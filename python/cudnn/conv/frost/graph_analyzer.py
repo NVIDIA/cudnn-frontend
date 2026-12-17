@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Recognize the small graph envelope served by the Frost convolution engine.
+"""Recognize the small graph envelope served by the Frost convolution engines.
 
 The analyzer deliberately separates graph matching from kernel compilation so
 new fusion patterns can be added without growing conditionals in the engine.
-Currently accepted patterns are a single convolution and a convolution whose
-output feeds one supported unary pointwise epilogue.
+Forward convolutions support the fusion patterns described by ``analyze_fprop``;
+weight gradients accept a convolution with an optional unary epilogue; data
+gradients accept a convolution with an optional unary or binary
+activation-backward epilogue.
 """
 
 from __future__ import annotations
@@ -44,6 +46,22 @@ SUPPORTED_UNARY_EPILOGUES = frozenset(
     )
 )
 
+SUPPORTED_BACKWARD_EPILOGUES = frozenset(
+    (
+        "elu_backward",
+        "gelu_approx_tanh_backward",
+        "gelu_backward",
+        "leaky_relu_backward",
+        "relu_backward",
+        "sigmoid_backward",
+        "softplus_backward",
+        "swish_backward",
+        "tanh_backward",
+    )
+)
+
+_DGRAD_EPILOGUES = SUPPORTED_UNARY_EPILOGUES | SUPPORTED_BACKWARD_EPILOGUES
+
 
 @dataclass(frozen=True)
 class BlockScaleData:
@@ -68,7 +86,7 @@ class OutputQuantizeData:
 
 
 @dataclass(frozen=True)
-class ConvGraph:
+class FpropGraph:
     """The kernel-relevant tensors and specialization selected from a graph."""
 
     context: GraphContext  # dtypes
@@ -81,6 +99,124 @@ class ConvGraph:
     epilogue_node: Optional[Node] = None
     block_scale_data: BlockScaleData | None = None
     output_quantize_data: OutputQuantizeData | None = None
+
+
+@dataclass(frozen=True)
+class WgradGraph:
+    """The materialized X, dY, and dW tensors for a weight-gradient graph."""
+
+    context: GraphContext
+    conv_node: Node
+    image: Tensor
+    loss: Tensor
+    weight: Tensor
+    epilogue: str = "identity"
+    epilogue_attrs: tuple[tuple[str, float], ...] = ()
+    epilogue_node: Optional[Node] = None
+
+
+@dataclass(frozen=True)
+class DgradGraph:
+    """The materialized dY, W, dX, and optional auxiliary pre-activation tensors for a data-gradient graph."""
+
+    context: GraphContext
+    conv_node: Node
+    loss: Tensor
+    weight: Tensor
+    dx: Tensor
+    epilogue: str = "identity"
+    epilogue_attrs: tuple[tuple[str, float], ...] = ()
+    epilogue_node: Optional[Node] = None
+    aux: Optional[Tensor] = None
+
+
+def _match_grad_conv_node(
+    graph: pygraph, node_type: NodeType, input_ports: tuple[str, str], output_port: str, owner: str
+) -> tuple[Tensor, Tensor, Tensor, Node]:
+    """Match the sole gradient convolution and bind its two inputs in port order."""
+    convs = [n for n in graph.nodes if n.node_type == node_type]
+    if len(convs) != 1:
+        raise NotImplementedError(f"{owner} requires one {node_type.name} node")
+    node = convs[0]
+    if node.inputs.keys() != set(input_ports) or node.outputs.keys() != {output_port}:
+        raise NotImplementedError(f"{owner} requires {input_ports[0]}, {input_ports[1]}, and {output_port} ports")
+    return node.inputs[input_ports[0]], node.inputs[input_ports[1]], node.outputs[output_port], node
+
+
+def _match_grad_epilogue(graph: pygraph, conv_output: Tensor, supported: frozenset[str], output_port: str, owner: str) -> Optional[tuple]:
+    """Match a layout-preserving unary or activation-backward epilogue."""
+    match = _match_pointwise_epilogue_node(graph, conv_output, supported)
+    if match is None:
+        return None
+
+    mode, attrs, epilogue_node, output = match
+    inputs = epilogue_node.inputs
+    aux = None
+    if mode in SUPPORTED_BACKWARD_EPILOGUES:
+        if inputs.keys() != {"IN_0", "IN_1"}:
+            raise NotImplementedError(f"{owner} backward epilogue requires two inputs (loss on IN_0 and input on IN_1)")
+        if inputs["IN_0"] is not conv_output:
+            raise NotImplementedError(f"{owner} backward epilogue requires conv_dgrad output on IN_0 (loss)")
+        aux = inputs["IN_1"]
+        if aux.is_virtual:
+            raise NotImplementedError(f"{owner} backward epilogue requires a materialized pre-activation input tensor")
+    elif inputs.keys() != {"IN_0"}:
+        raise NotImplementedError(f"{owner} requires a unary epilogue with one input and one output")
+
+    if not conv_output.is_virtual:
+        raise NotImplementedError(f"{owner} requires a virtual intermediate before its epilogue")
+    if tuple(conv_output.dim) != tuple(output.dim) or tuple(conv_output.stride) != tuple(output.stride):
+        raise NotImplementedError(f"{owner} epilogue must preserve {output_port} shape and layout")
+    return mode, attrs, epilogue_node, output, aux
+
+
+def _match_grad_conv(graph: pygraph, node_type: NodeType, input_ports: tuple[str, str], output_port: str, owner: str):
+    """Match one gradient convolution and its optional pointwise epilogue."""
+    in0, in1, output, conv_node = _match_grad_conv_node(graph, node_type, input_ports, output_port, owner)
+    supported = _DGRAD_EPILOGUES if node_type == NodeType.CONV_DGRAD else SUPPORTED_UNARY_EPILOGUES
+    mode, attrs, epilogue_node, aux = "identity", (), None, None
+    if match := _match_grad_epilogue(graph, output, supported, output_port, owner):
+        mode, attrs, epilogue_node, output, aux = match
+
+    if any(n not in (conv_node, epilogue_node) for n in graph.nodes):
+        raise NotImplementedError(f"{owner} supports only a single epilogue node")
+    if any(t.is_virtual for t in (in0, in1, output)):
+        raise NotImplementedError(f"{owner} requires materialized inputs and output")
+    return conv_node, in0, in1, output, mode, attrs, epilogue_node, aux
+
+
+def analyze_wgrad(graph: pygraph) -> WgradGraph:
+    """Match one weight-gradient convolution with an optional unary epilogue::
+
+        CONV_WGRAD(image, loss) [-> POINTWISE] -> dW
+
+    No other nodes are accepted. The inputs and final dW must be materialized.
+    If present, the epilogue consumes the virtual convolution result on
+    ``IN_0`` and preserves its shape and layout.
+    """
+    node, x, dy, output, mode, attrs, epi, _ = _match_grad_conv(graph, NodeType.CONV_WGRAD, ("image", "loss"), "DW", "frost_conv_wgrad")
+    return WgradGraph(graph.context, node, x, dy, output, mode, attrs, epi)
+
+
+def analyze_dgrad(graph: pygraph) -> DgradGraph:
+    """Match one data-gradient convolution with an optional unary epilogue::
+
+        CONV_DGRAD(loss, filter) [-> POINTWISE] -> dX
+
+    A binary activation-backward epilogue may take the place of the unary
+    epilogue. It takes the convolution result on ``IN_0`` and the saved
+    pre-activation on ``IN_1``::
+
+        CONV_DGRAD(loss, filter) --IN_0--+
+                                         +-> DPOINTWISE -> dX
+        aux (pre-activation) ------IN_1--+
+
+    No other nodes are accepted. All inputs, including ``aux`` when present,
+    and the final dX must be materialized. Either epilogue consumes the
+    virtual convolution result and preserves its shape and layout.
+    """
+    node, dy, w, output, mode, attrs, epi, aux = _match_grad_conv(graph, NodeType.CONV_DGRAD, ("loss", "filter"), "DX", "frost_conv_dgrad")
+    return DgradGraph(graph.context, node, dy, w, output, mode, attrs, epi, aux)
 
 
 def _conv_operands(node: Node) -> tuple[Tensor, Tensor, Tensor]:
@@ -137,16 +273,18 @@ def _match_pointwise_epilogue_node(graph: pygraph, tensor: Tensor, supported_epi
         raise NotImplementedError(f"frost_conv: expects exactly one epilogue node for tensor {tensor.name}, but got {len(epilogue_nodes)}")
 
     epilogue_node = epilogue_nodes[0]
+    if len(epilogue_node.outputs) != 1:
+        raise NotImplementedError("frost_conv: epilogue node must have exactly one output")
     epilogue = epilogue_node.params.get("mode")
     if epilogue not in supported_epilogues:
         supported = ", ".join(sorted(supported_epilogues))
-        raise NotImplementedError(f"frost_conv: unsupported unary epilogue {epilogue!r}; supported modes: {supported}")
+        raise NotImplementedError(f"frost_conv: unsupported epilogue {epilogue!r}; supported modes: {supported}")
 
     scalar_attrs = {name: value for name, value in epilogue_node.params.items() if name != "mode" and value is not None}
     try:
         epilogue_attrs = tuple(sorted((name, float(value)) for name, value in scalar_attrs.items()))
     except (TypeError, ValueError) as exc:
-        raise NotImplementedError(f"frost_conv: unary epilogue {epilogue!r} attributes must be numeric") from exc
+        raise NotImplementedError(f"frost_conv: epilogue {epilogue!r} attributes must be numeric") from exc
 
     epilogue_output = next(iter(epilogue_node.outputs.values()))
     return epilogue, epilogue_attrs, epilogue_node, epilogue_output
@@ -181,7 +319,7 @@ def _match_block_scale_quantize(graph: pygraph, tensor: Tensor) -> Optional[tupl
     return output_quantize_data, graph_output
 
 
-def analyze(graph: pygraph) -> ConvGraph:
+def analyze_fprop(graph: pygraph) -> FpropGraph:
     """Describe a structurally supported Frost convolution graph.
 
     The accepted graph grammar is one convolution, optionally followed by one
@@ -203,7 +341,7 @@ def analyze(graph: pygraph) -> ConvGraph:
     materializes both its data and scale outputs. No other operation results may
     be materialized in a block-scaled graph.
 
-    The returned :class:`ConvGraph` always exposes the buffers a plan binds as
+    The returned :class:`FpropGraph` always exposes the buffers a plan binds as
     ``image``, ``weight``, and ``output``. Dense graphs have
     ``block_scale_data=None``. Block-scaled graphs attach SFA/SFB and their
     dequantization nodes/tensors in :class:`BlockScaleData`. ``intermediate``
@@ -214,7 +352,7 @@ def analyze(graph: pygraph) -> ConvGraph:
 
     This function checks topology and fusion structure only. Device, dtype,
     shape, stride, scale layout, block size, and the narrower executable
-    epilogue contract are validated later by ``FrostConvEngine.check_support``.
+    epilogue contract are validated later by ``FrostConvFpropEngine.check_support``.
 
     Raises:
         NotImplementedError: If the graph does not match one of these forms.
@@ -271,7 +409,7 @@ def analyze(graph: pygraph) -> ConvGraph:
         if (not is_initial_input and not is_final_output) and not tensor.is_virtual:
             raise NotImplementedError(f"Intermediate tensor {tensor.name} must be virtual")
 
-    return ConvGraph(
+    return FpropGraph(
         context=graph.context,
         conv_node=conv_node,
         image=image,
@@ -285,4 +423,15 @@ def analyze(graph: pygraph) -> ConvGraph:
     )
 
 
-__all__ = ["BlockScaleData", "ConvGraph", "OutputQuantizeData", "SUPPORTED_UNARY_EPILOGUES", "analyze"]
+__all__ = [
+    "BlockScaleData",
+    "DgradGraph",
+    "FpropGraph",
+    "OutputQuantizeData",
+    "SUPPORTED_BACKWARD_EPILOGUES",
+    "SUPPORTED_UNARY_EPILOGUES",
+    "WgradGraph",
+    "analyze_dgrad",
+    "analyze_fprop",
+    "analyze_wgrad",
+]

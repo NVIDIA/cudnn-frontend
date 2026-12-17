@@ -302,6 +302,19 @@ def swa_kv_lo_tile(anchor_row, window_left: int, tile_n: int):
     )
 
 
+def swa_first_page(seqlen_q, seq_kv_len, window_left: int, mask_flags: int, page_size: int, bottom_right: bool):
+    """First page slot any query row of a request reads under a left window.
+
+    Every slot before it is masked for the whole request, so a paged load reads zeros there instead (page -1: a TMA-OOB
+    zero fill, or a zero-size cp.async on the gather path). Serving engines recycle those pages, and a NaN in V would
+    survive ``P = 0`` in the P.V MMA.
+    0 without a left window or under a top-left anchor (row 0 then reaches key 0).
+    """
+    if not (mask_flags & MASK_SWA) or not bottom_right:
+        return cutlass.Int32(0)
+    return swa_kv_lo_tile(seq_kv_len - seqlen_q, window_left, page_size)
+
+
 def compute_kv_loop_bounds(
     q_row_coord,
     seqlen_q,

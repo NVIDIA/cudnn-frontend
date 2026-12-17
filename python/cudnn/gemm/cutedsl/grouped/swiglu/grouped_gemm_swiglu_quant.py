@@ -1551,7 +1551,7 @@ class BlockScaledContiguousGroupedGemmKernel:
             for i in cutlass.range(num_offsets_per_thread, unroll_full=True):
                 idx = lane_id + i * 32
                 if idx < expert_cnt:
-                    padded_offsets_in_lanes[i] = padded_offsets[idx]
+                    padded_offsets_in_lanes[i] = cutlass.Int32(padded_offsets[idx])
                 else:
                     padded_offsets_in_lanes[i] = cutlass.Int32(0x7FFFFFFF)  # MAX_INT
 
@@ -2609,7 +2609,7 @@ class BlockScaledContiguousGroupedGemmKernel:
             c_pipeline.producer_tail()
             d_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

@@ -148,7 +148,10 @@ def _encode_graph(graph: "pygraph") -> Dict[str, Any]:
         "next_uid": graph._next_uid,
         "reserved_uids": sorted(graph._reserved_uids),
         "node_count": dict(graph._node_count),
-        "tensors": [{f: _encode(getattr(t, f), f"tensor {t.name!r}.{f}") for f in _tensor_fields()} for t in graph._tensor_by_uid.values()],
+        "tensors": [
+            {f: _encode(t.get_data_type() if f == "data_type" else getattr(t, f), f"tensor {t.name!r}.{f}") for f in _tensor_fields()}
+            for t in graph._tensor_by_uid.values()
+        ],
         "nodes": [
             {
                 "name": n.name,
@@ -217,6 +220,7 @@ def serialize(graph: "pygraph", include_kernels: bool) -> bytes:
             "format": FORMAT,
             "frontend_version": str(getattr(cudnn, "__version__", "unknown")),
             "graph": _encode_graph(graph),
+            "note_filters": [[kind, note.name, keep] for kind, note, keep in graph._note_filters],
             "plan": {
                 "engine_id": int(engine_id),
                 "engine_name": engine.name,
@@ -279,11 +283,16 @@ def deserialize(graph: "pygraph", data: Any, handle: Any = None, enforce_precomp
 
 
 def _rebuild(graph: "pygraph", header: Dict[str, Any], handle: Any, enforce_precompiled: bool, seeded_note: str) -> None:
+    import cudnn
+
     from .frost import compiled_cache
 
     if handle is not None:
         graph._handle = handle
     _decode_graph(graph, header["graph"])
+    for kind, name, keep in header.get("note_filters", ()):
+        note_type = {"behavior": cudnn.behavior_note, "numerical": cudnn.numerical_note}[kind]
+        graph._filter_notes(kind, [note_type[name]], keep=keep)
     plan = header["plan"]
     knobs = {_decode(k, {}): int(v) for k, v in plan["knobs"]}
     graph.validate()

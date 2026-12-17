@@ -11,7 +11,7 @@ import cudnn
 import pytest
 import torch
 
-from utils import make_input, requires_dense_cutedsl, requires_sm100, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_frost_conv_sm, select_and_build_frost_plan
 
 _DTYPES = (
     ("fp16", torch.float16, cudnn.data_type.HALF),
@@ -24,7 +24,7 @@ _DTYPE_COMBINATIONS = tuple(itertools.product(_DTYPES, repeat=2))
 _DTYPE_COMBINATION_IDS = tuple(f"{input_dtype[0]}-to-{output_dtype[0]}" for input_dtype, output_dtype in _DTYPE_COMBINATIONS)
 
 
-pytestmark = [pytest.mark.L0, requires_sm100, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L0, requires_frost_conv_sm, requires_dense_cutedsl]
 
 
 @pytest.mark.parametrize("input_dtype,output_dtype", _DTYPE_COMBINATIONS, ids=_DTYPE_COMBINATION_IDS)
@@ -61,7 +61,7 @@ def test_frost_conv_supported_dtype_combinations(monkeypatch, input_dtype, outpu
 
     output_gpu = torch.empty(reference.shape, dtype=output_torch_dtype, device="cuda", memory_format=torch.channels_last_3d)
     output.set_output(True).set_data_type(output_cudnn_dtype).set_dim(output_gpu.shape).set_stride(output_gpu.stride())
-    select_and_build_frost_plan(graph, "frost_conv")
+    select_and_build_frost_plan(graph, "frost_conv_fprop")
 
     workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     graph.execute({image: image_gpu, weight: weight_gpu, output: output_gpu}, workspace)

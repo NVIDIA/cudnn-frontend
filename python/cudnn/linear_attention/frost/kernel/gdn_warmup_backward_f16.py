@@ -32,7 +32,9 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
 import cutlass.experimental.cuda.tensor_map as tma
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
+from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
 from ..common import expand, gate_bwd, head_reduce, l2norm, split_k
@@ -41,8 +43,9 @@ from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_ch
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_interval_items, order_body
 from ..common.tail import gate_body
 from . import gdn_bprop_f16, gdn_bprop_summary_f16, gdn_chain_backward_f16, gdn_recompute_f16, gdn_tinv_f16, gdp_bprop_v64_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 warmup_backward_cache = {}
 
 TAIL_BUFFERS = (
@@ -404,6 +407,7 @@ def warmup_backward_host(
     l2norm_k: Optional[cute.Tensor] = None,
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
+    l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
     gate_blocks: cutlass.Int32 = 0,
     gate_bwd_dgate: Optional[cute.Tensor] = None,
     gate_bwd_gate: Optional[cute.Tensor] = None,
@@ -423,6 +427,7 @@ def warmup_backward_host(
     gather_dq: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
+    tail_has_piece_transitions: cutlass.Constexpr[bool] = False,
     tail_summary_q_step: cutlass.Constexpr[int] = 1,
     tail_tinv_cfg: cutlass.Constexpr = None,
     tail_summary_cfg: cutlass.Constexpr = None,
@@ -476,6 +481,7 @@ def warmup_backward_host(
     tail_seed_row_base: Optional[cute.Tensor] = None,
     ragged_unit_chunks: cutlass.Constexpr[int] = 0,
     ragged_chain_rows: cutlass.Constexpr[int] = 0,
+    ragged_has_piece_transitions: cutlass.Constexpr[bool] = False,
     ragged_summary_q_step: cutlass.Constexpr[int] = 1,
     ragged_tinv_cfg: cutlass.Constexpr = None,
     ragged_summary_cfg: cutlass.Constexpr = None,
@@ -602,6 +608,7 @@ def warmup_backward_host(
             l2norm_k_slots,
             l2norm_k_expand_num,
             stream,
+            l2norm_eps,
         )
     gate_sms = num_sms if cutlass.const_expr(item_limit_word is not None) else 0
     if cutlass.const_expr(tinv_pass):
@@ -792,7 +799,7 @@ def warmup_backward_host(
             tail_summary_cfg is not None,
             tail_series_cfg is not None,
             tinv_pass,
-            False,
+            tail_has_piece_transitions,
             tail_tinv_cfg,
             tail_summary_cfg,
             tail_transition_cfg,
@@ -892,7 +899,7 @@ def warmup_backward_host(
             ragged_summary_cfg is not None,
             ragged_series_cfg is not None,
             tinv_pass,
-            False,
+            ragged_has_piece_transitions,
             ragged_tinv_cfg,
             ragged_summary_cfg,
             ragged_transition_cfg,
@@ -1124,6 +1131,7 @@ def build_warmup_backward(
     item_limit_word=None,
     tail=None,
     tail_chain_rows=0,
+    tail_has_piece_transitions=False,
     tail_summary_q_step=1,
     tail_scalars=(),
     tail_buffers=(),
@@ -1133,12 +1141,16 @@ def build_warmup_backward(
     ragged_pieces=0,
     ragged_unit_chunks=0,
     ragged_chain_rows=0,
+    ragged_has_piece_transitions=False,
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    l2norm_eps=l2norm.L2_NORM_EPS,
+    compile_host=None,
 ):
     """Compile (cached per static config) the warmup or uncut backward launch over the buffers of one plan.  The
-    placeholders repeat the marks of the standalone builds so every kernel compiles as it does there."""
+    placeholders repeat the marks of the standalone builds so every kernel compiles as it does there.  ``l2norm_eps`` (the
+    q/k normalize's additive epsilon) is a launch argument, absent from the key."""
     DK = q.shape[2]
     DV = v.shape[-1]
     if not safe_gate:
@@ -1169,7 +1181,7 @@ def build_warmup_backward(
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(seed_checkpoints.dtype) if coarse else "none",
         str(cu_seqlens.dtype),
@@ -1179,7 +1191,6 @@ def build_warmup_backward(
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(state_in.dtype) if state_in is not None else "none",
         composed is not None,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1208,6 +1219,7 @@ def build_warmup_backward(
             (
                 int(tail.unit_chunks),
                 int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
                 int(tail_summary_q_step),
                 *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers),
                 *(buffer.shape[1] for name, buffer in zip(TAIL_BUFFERS, tail_buffers) if name in ("summary_q", "summary_do")),
@@ -1230,6 +1242,7 @@ def build_warmup_backward(
                 int(ragged_pieces),
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 int(tail_summary_q_step),
                 *(str(buffer.dtype) if buffer is not None else None for buffer in ragged_buffers),
             )
@@ -1237,7 +1250,8 @@ def build_warmup_backward(
             else None
         ),
     )
-    if key not in warmup_backward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in warmup_backward_cache:
         tinv_cfg = None
         if tinv_pass:
             tinv_cfg = gdn_tinv_f16.build_cfg(
@@ -1356,7 +1370,7 @@ def build_warmup_backward(
                 v_slots=v_slots,
                 beta_slots=beta_slots,
             )
-            tail_constexprs = (int(tail.unit_chunks), int(tail_chain_rows), int(tail_summary_q_step), *tail_cfgs)
+            tail_constexprs = (int(tail.unit_chunks), int(tail_chain_rows), bool(tail_has_piece_transitions), int(tail_summary_q_step), *tail_cfgs)
             tail_items = {}
             for name in ("work_items", "work_items_summary", "series_items"):
                 tail_items[name] = None
@@ -1427,7 +1441,7 @@ def build_warmup_backward(
         ragged_placeholders = ()
         if ragged_pieces:
             if tail is None:
-                tail_constexprs = (0, 0, 0, None, None, None, None, None, None)
+                tail_constexprs = (0, 0, False, 0, None, None, None, None, None, None)
                 tail_placeholders = [*(cutlass.Int32(0) for _ in range(5)), *([None] * len(TAIL_BUFFERS))]
             buffers = dict(zip(TAIL_BUFFERS, ragged_buffers))
             HO = gate.shape[1]
@@ -1454,7 +1468,7 @@ def build_warmup_backward(
                 v_slots=v_slots,
                 beta_slots=beta_slots,
             )
-            ragged_constexprs = (int(ragged_unit_chunks), int(ragged_chain_rows), int(tail_summary_q_step), *ragged_cfgs)
+            ragged_constexprs = (int(ragged_unit_chunks), int(ragged_chain_rows), bool(ragged_has_piece_transitions), int(tail_summary_q_step), *ragged_cfgs)
             ragged_items = {}
             for name in ("work_items", "work_items_summary", "series_items"):
                 ragged_items[name] = None
@@ -1550,7 +1564,7 @@ def build_warmup_backward(
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
             for buffer in post_buffers
         ]
-        warmup_backward_cache[key] = cute.compile(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_backward_host,
             facts.split,
             facts.b_t,
@@ -1643,14 +1657,20 @@ def build_warmup_backward(
             l2norm_k_slots,
             l2norm_k_expand_num,
             *l2norm_placeholders,
+            float(l2norm_eps),
             cutlass.Int32(int(gate_blocks)),
             *post_placeholders,
             *tail_constexprs,
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
+            cache_key=repr((__name__, disk_key)),
+            symbol="frost_la_gdn_warmup_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            warmup_backward_cache[key] = compiled
+        return compiled, facts
     return warmup_backward_cache[key], facts
 
 
@@ -1716,10 +1736,12 @@ def run_warmup_backward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    l2norm_eps=l2norm.L2_NORM_EPS,
 ) -> None:
     """Replay the warmup or uncut backward: one crossing into the DSL.  The plan validated the contract at
     build, so nothing here raises."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,
@@ -1783,6 +1805,7 @@ def run_warmup_backward(
         cuda.CUstream(int(stream)),
         item_limit_word,
         *lead_buffers,
+        float(l2norm_eps),
         int(gate_blocks),
         *post_buffers,
         *tail_scalars,
@@ -1881,6 +1904,7 @@ def warmup_summary_backward_host(
     l2norm_k: Optional[cute.Tensor] = None,
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
+    l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_transition_cfg: cutlass.Constexpr = None,
@@ -1933,6 +1957,7 @@ def warmup_summary_backward_host(
             l2norm_k_slots,
             l2norm_k_expand_num,
             stream,
+            l2norm_eps,
         )
     gdn_tinv_f16.host(tinv_cfg, True, k, tinv_words, gate, a_log, dt_bias, beta, cu_seqlens, tinv, tinv_rows, tinv_row_count, stream)
     if cutlass.const_expr(split):
@@ -2188,8 +2213,11 @@ def build_warmup_summary_backward(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    l2norm_eps=l2norm.L2_NORM_EPS,
+    compile_host=None,
 ):
-    """Compile (cached per static config) the backward summary launch over the buffers of one plan."""
+    """Compile (cached per static config) the backward summary launch over the buffers of one plan; ``l2norm_eps`` (the
+    q/k normalize's additive epsilon) is a launch argument, absent from the key."""
     DK = q.shape[2]
     DV = do.shape[2]
     HO = gate.shape[1]
@@ -2215,7 +2243,7 @@ def build_warmup_summary_backward(
     l2norm_k = l2norm_buffers[1]
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -2227,7 +2255,6 @@ def build_warmup_summary_backward(
         str(transition.dtype) if transition is not None else "none",
         transition_m is not None,
         int(transition_rows),
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -2249,7 +2276,8 @@ def build_warmup_summary_backward(
         l2norm_k_expand_num,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
-    if key not in warmup_summary_backward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in warmup_summary_backward_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
             io_dtype,
             num_sm=num_sm,
@@ -2365,7 +2393,7 @@ def build_warmup_summary_backward(
                     leading_dim=3
                 ),
             ]
-        warmup_summary_backward_cache[key] = cute.compile(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_summary_backward_host,
             facts.split,
             facts.b_t,
@@ -2435,10 +2463,16 @@ def build_warmup_summary_backward(
                 from_dlpack(buffer, assumed_align=16).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
                 for buffer in l2norm_buffers
             ),
+            float(l2norm_eps),
             *tail_constexprs,
             *tail_placeholders,
+            cache_key=repr((__name__, "summary", disk_key)),
+            symbol="frost_la_gdn_warmup_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            warmup_summary_backward_cache[key] = compiled
+        return compiled, facts
     return warmup_summary_backward_cache[key], facts
 
 
@@ -2477,9 +2511,11 @@ def run_warmup_summary_backward(
     l2norm_buffers=(None,) * 4,
     tail_scalars=(),
     tail_buffers=(),
+    l2norm_eps=l2norm.L2_NORM_EPS,
 ) -> None:
     """Replay the backward summary launch: one crossing into the DSL."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,
@@ -2524,6 +2560,10 @@ def run_warmup_summary_backward(
         cuda.CUstream(int(stream)),
         item_limit_word,
         *l2norm_buffers,
+        float(l2norm_eps),
         *tail_scalars,
         *tail_buffers,
     )
+
+
+frost_gdn_regenerate_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

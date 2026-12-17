@@ -629,6 +629,21 @@ init_properties(py::module_& m) {
         .value("INPUT_TMA_ENABLE", cudnn_frontend::KnobType_t::INPUT_TMA_ENABLE)
         .value("OUTPUT_TMA_ENABLE", cudnn_frontend::KnobType_t::OUTPUT_TMA_ENABLE)
         .value("TILE_CGA", cudnn_frontend::KnobType_t::TILE_CGA)
+        .value("FULL_PRECISION_MATH", cudnn_frontend::KnobType_t::FULL_PRECISION_MATH)
+        .value("SPLIT_K", cudnn_frontend::KnobType_t::SPLIT_K)
+        .value("USE_TEX", cudnn_frontend::KnobType_t::USE_TEX)
+        .value("KBLOCK", cudnn_frontend::KnobType_t::KBLOCK)
+        .value("LDGA", cudnn_frontend::KnobType_t::LDGA)
+        .value("LDGB", cudnn_frontend::KnobType_t::LDGB)
+        .value("CHUNK_K", cudnn_frontend::KnobType_t::CHUNK_K)
+        .value("SPLIT_H", cudnn_frontend::KnobType_t::SPLIT_H)
+        .value("WINO_TILE", cudnn_frontend::KnobType_t::WINO_TILE)
+        .value("CTA_SPLIT_K_MODE", cudnn_frontend::KnobType_t::CTA_SPLIT_K_MODE)
+        .value("SLICED", cudnn_frontend::KnobType_t::SLICED)
+        .value("SPLIT_RS", cudnn_frontend::KnobType_t::SPLIT_RS)
+        .value("SINGLEBUFFER", cudnn_frontend::KnobType_t::SINGLEBUFFER)
+        .value("LDGC", cudnn_frontend::KnobType_t::LDGC)
+        .value("NUM_C_PER_BLOCK", cudnn_frontend::KnobType_t::NUM_C_PER_BLOCK)
         // frontend-only band (knobs.h): never handed to the backend
         .value("SCHED_POLICY", cudnn_frontend::KnobType_t::SCHED_POLICY)
         .value("PACK_GQA", cudnn_frontend::KnobType_t::PACK_GQA)
@@ -640,7 +655,9 @@ init_properties(py::module_& m) {
         .value("CTA_GROUP", cudnn_frontend::KnobType_t::CTA_GROUP)
         .value("WARPS_M", cudnn_frontend::KnobType_t::WARPS_M)
         .value("WARPS_N", cudnn_frontend::KnobType_t::WARPS_N)
-        .value("CLUSTER_K_REDUCE", cudnn_frontend::KnobType_t::CLUSTER_K_REDUCE);
+        .value("CLUSTER_K_REDUCE", cudnn_frontend::KnobType_t::CLUSTER_K_REDUCE)
+        .value("KV_CHUNK_SPLIT", cudnn_frontend::KnobType_t::KV_CHUNK_SPLIT)
+        .value("SPLIT_KV_RUNTIME", cudnn_frontend::KnobType_t::SPLIT_KV_RUNTIME);
     m.attr("FRONTEND_KNOB_TYPE_BASE") = py::int_(cudnn_frontend::FRONTEND_KNOB_TYPE_BASE);
     m.def(
         "is_frontend_knob_type",
@@ -767,7 +784,8 @@ init_properties(py::module_& m) {
         .value("WINOGRAD_TILE_6x6", cudnn_frontend::NumericalNote_t::WINOGRAD_TILE_6x6)
         .value("WINOGRAD_TILE_13x13", cudnn_frontend::NumericalNote_t::WINOGRAD_TILE_13x13)
         .value("STRICT_NAN_PROP", cudnn_frontend::NumericalNote_t::STRICT_NAN_PROP)
-        .value("FULL_PRECISION_MATH", cudnn_frontend::NumericalNote_t::FULL_PRECISION_MATH);
+        .value("FULL_PRECISION_MATH", cudnn_frontend::NumericalNote_t::FULL_PRECISION_MATH)
+        .value("BATCH_INVARIANT", cudnn_frontend::NumericalNote_t::BATCH_INVARIANT);
 
     bind_enum<cudnn_frontend::CudaGraphRetention_t>(m, "cuda_graph_retention", R"pbdoc(
         How CUDA graphs recorded from a graph keep its execution plans' resources alive.

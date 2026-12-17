@@ -30,6 +30,17 @@ def test_native_graph(monkeypatch, dims, dtype, mask):
             assert torch.equal(outputs[0][name].view(torch.uint8), outputs[1][name].view(torch.uint8)), name
 
 
+def test_default_planning_serves_fp8(monkeypatch):
+    """Flag unset, nothing pinned: the backend has no FP8 backward on SM120, so the walk reaches the trailing FP8 row and its
+    gradients pass the reference."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    monkeypatch.setattr(fp8, "_D", 128)
+    run = fp8._run_fp8(b=2, hq=4, hkv=2, sq=19, skv=37, causal=True, pin=False)
+    engine = run.graph.selected_engine
+    assert engine is not None and engine.name == "sdpa_bwd_sm120_fp8", engine
+    run.check()
+
+
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float16, torch.bfloat16], ids=["e4m3", "fp16", "bf16"])
 @pytest.mark.parametrize("width", [192, 512])
 def test_replay_batch_and_golden(monkeypatch, dtype, width):

@@ -20,7 +20,12 @@ The engine Router picks the serving plan (FROST OSS kernels or cuDNN-backend
 engines) per configuration — these tests pass on either route.
 """
 
+import json
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -42,12 +47,11 @@ import torch.nn.functional as F  # noqa: E402
 
 import cudnn.torch as provider  # noqa: E402
 from cudnn.torch import sdpa_provider  # noqa: E402
+from sdpa.torch._provider_test_utils import assert_public_rejection, cudnn_rejection_reasons, provider_varlen  # noqa: E402
 
-# Where torch's varlen ops take a `backend` argument, the provider serves only
-# calls that selected cuDNN, and torch's rules decide which configs can select
-# it: full or causal windows only (test_torch_provider_backend.py covers the
-# routing itself).
-_SELECTS_BACKEND = sdpa_provider._has_backend_arg(torch.ops.torch_attn._varlen_attn.default)
+# Public calls follow the installed Torch selector. The separate operator
+# parameter keeps FE numerical coverage on architectures/GQA/windows that
+# Torch's public selector cannot yet send to cuDNN.
 
 
 @pytest.fixture(autouse=True)
@@ -127,6 +131,65 @@ def test_sdpa_dense_parity(B, Hq, Hkv, Sq, Skv, D, dtype, is_causal, scale, enab
         assert ours <= max(3 * flash, floor), f"{name}: cudnn err {ours:.4f} vs flash {flash:.4f}"
 
 
+def _attn_mask(form, B, H, S):
+    keep = torch.ones(B, 1, 1, S, dtype=torch.bool, device="cuda")
+    keep[0, ..., S - 96 :] = False
+    upper = torch.ones(S, S, dtype=torch.bool, device="cuda").triu(1)
+    return {
+        "key_padding": lambda: keep,
+        "key_padding_expanded": lambda: keep.expand(B, H, S, S),
+        "causal_2d": lambda: torch.zeros(S, S, device="cuda").masked_fill_(upper, float("-inf")),
+        "additive_4d": lambda: (torch.randn(B, 1, S, S, device="cuda") * 0.5).to(torch.bfloat16),
+    }[form]()
+
+
+def _masked_parity(mask, expected_calls):
+    B, H, S, D = mask.shape[0] if mask.dim() == 4 else 2, 8, mask.shape[-1], 64
+    q, k, v = (torch.randn(B, S, H, D, dtype=torch.bfloat16, device="cuda").transpose(1, 2).requires_grad_(True) for _ in range(3))
+    before = dict(provider.calls)
+    try:
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    except RuntimeError as error:
+        if "No available kernel" in str(error):
+            pytest.skip("this torch does not select cuDNN for the mask")
+        raise
+    grad_o = torch.randn_like(o)
+    o.backward(grad_o)
+    assert {name: n - before[name] for name, n in provider.calls.items() if n != before[name]} == expected_calls
+
+    q_ref, k_ref, v_ref = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.MATH]):
+        o_ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref, attn_mask=mask if mask.dtype == torch.bool else mask.float())
+    o_ref.backward(grad_o.float())
+    for ours, want in ((o, o_ref), (q.grad, q_ref.grad), (k.grad, k_ref.grad), (v.grad, v_ref.grad)):
+        assert (ours.detach().float() - want.detach()).abs().max().item() < 2.5e-2
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("form", ["key_padding", "key_padding_expanded", "causal_2d", "additive_4d"])
+def test_attn_mask_runs_on_python_api(form):
+    torch.manual_seed(0)
+    _masked_parity(_attn_mask(form, 2, 8, 512), {"fwd": 1, "bwd": 1})
+
+
+@pytest.mark.L0
+def test_attn_mask_without_a_python_plan_runs_the_cpp_worker(monkeypatch):
+    torch.manual_seed(0)
+    monkeypatch.setattr(sdpa_provider, "_dense_mask", lambda *args: None)
+    _masked_parity(_attn_mask("additive_4d", 2, 8, 512), {"fwd_cpp": 1, "bwd_cpp": 1})
+
+
+@pytest.mark.L0
+def test_per_key_mask_detection():
+    keep = torch.ones(2, 1, 1, 64, dtype=torch.bool, device="cuda")
+    for mask, batches in ((keep.expand(2, 4, 32, 64), 2), (keep[:1].expand(2, 1, 32, 64), 1), (keep.expand(2, 1, 1, 64), 2)):
+        vector = sdpa_provider._per_key(mask)
+        assert tuple(vector.shape) == (batches, 1, 1, 64) and vector.data_ptr() == keep.data_ptr()
+    assert sdpa_provider._per_key(torch.zeros(2, 1, 32, 64, device="cuda")) is None
+    assert sdpa_provider._per_key(torch.zeros(2, 4, 1, 64, device="cuda")) is None
+
+
 def ref_varlen(q, k, v, cu_q, cu_kv, is_causal, window_left=-1, window_right=-1):
     """Per-sequence fp32 dense reference; returns (out, q_ref, k_ref, v_ref)."""
     qr, kr, vr = (t.detach().float().requires_grad_(True) for t in (q, k, v))
@@ -186,9 +249,8 @@ VARLEN_CASES = [
 
 @pytest.mark.L0
 @pytest.mark.parametrize("Hq,Hkv,D,lens,window,enable_gqa,kv_packed", VARLEN_CASES)
-def test_varlen_attn(Hq, Hkv, D, lens, window, enable_gqa, kv_packed):
-    if _SELECTS_BACKEND and window not in ((-1, -1), (-1, 0)):
-        pytest.skip("torch's varlen_attn does not select cuDNN for this window")
+@pytest.mark.parametrize("entrypoint", ["public", "provider"])
+def test_varlen_attn(Hq, Hkv, D, lens, window, enable_gqa, kv_packed, entrypoint):
     torch.manual_seed(0)
     lens_t = torch.tensor(lens, device="cuda")
     cu = torch.nn.functional.pad(lens_t.cumsum(0), (1, 0)).to(torch.int32)
@@ -203,7 +265,18 @@ def test_varlen_attn(Hq, Hkv, D, lens, window, enable_gqa, kv_packed):
 
     fwd0, bwd0 = provider.calls["fwd"], provider.calls["bwd"]
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
-        out, lse = varlen_attn(q, k, v, cu, cu, mx, mx, window_size=window, enable_gqa=enable_gqa, return_aux=AuxRequest(lse=True))
+        if entrypoint == "provider":
+            out, lse = provider_varlen(q, k, v, cu, cu, mx, mx, window, enable_gqa)
+        else:
+            reasons = cudnn_rejection_reasons(q, k, v, cu, cu, mx, list(window), enable_gqa)
+
+            def public_call():
+                return varlen_attn(q, k, v, cu, cu, mx, mx, window_size=window, enable_gqa=enable_gqa, return_aux=AuxRequest(lse=True))
+
+            if reasons:
+                assert_public_rejection(reasons, public_call)
+                return
+            out, lse = public_call()
     grad = torch.randn_like(out)
     out.backward(grad)
     assert provider.calls["fwd"] == fwd0 + 1 and provider.calls["bwd"] == bwd0 + 1, "provider did not intercept"
@@ -251,7 +324,7 @@ def test_varlen_backward_does_not_sync():
 
     bwd0 = provider.calls["bwd"]
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
-        out = varlen_attn(q, k, v, cu, cu, mx, mx, window_size=(-1, 0))
+        out, _ = provider_varlen(q, k, v, cu, cu, mx, mx)
     grad = torch.randn_like(out)
 
     # Any blocking D2H inside the backward raises here.
@@ -268,7 +341,10 @@ def test_varlen_backward_does_not_sync():
 @pytest.mark.L0
 @pytest.mark.parametrize("case", ["causal", "gqa", "no_sync"])
 def test_varlen_backward_uses_prepared_stats(case, monkeypatch):
+    """The backward hands packed Stats on where the backend reads them ragged, and repads them with the prepared
+    conversion elsewhere; the Torch conversion serves neither."""
     from cudnn.sdpa import packed_lse
+    from cudnn.sdpa.fwd import torch_op
     from sdpa.torch.test_packed_lse import _require_prepared
 
     _require_prepared()
@@ -284,8 +360,11 @@ def test_varlen_backward_uses_prepared_stats(case, monkeypatch):
     if case == "no_sync":
         test_varlen_backward_does_not_sync()
     else:
-        test_varlen_attn(*next(param.values for param in VARLEN_CASES if param.id == case))
-    assert calls, "provider backward did not launch the prepared Stats conversion"
+        test_varlen_attn(*next(param.values for param in VARLEN_CASES if param.id == case), entrypoint="provider")
+    if torch_op._bwd_reads_ragged_stats(torch.device("cuda")):
+        assert not calls, "provider backward repadded Stats the backend reads ragged"
+    else:
+        assert calls, "provider backward did not launch the prepared Stats conversion"
 
 
 @pytest.mark.L0
@@ -390,3 +469,47 @@ def test_varlen_attn_out_with_an_undeclarable_pitch_falls_back(strides):
     out = torch.empty(T * strides[0] + 64, dtype=torch.bfloat16, device="cuda").as_strided((T, H, D), strides)
     lse = sp._varlen_fwd_out(out, q, k, v, cu, cu, mx, mx, is_causal=True)
     assert torch.equal(out, ref_o) and torch.equal(lse, ref_lse)
+
+
+# Runs in a fresh interpreter where cutlass and tvm_ffi, the CuTe DSL runtime, cannot be imported.
+_WITHOUT_CUTEDSL = """
+import json, sys
+class _NoCuteDsl:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("cutlass", "tvm_ffi"):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+sys.meta_path.insert(0, _NoCuteDsl())
+
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+import cudnn.torch as provider
+
+overrides = provider.install_sdpa_overrides()
+torch.manual_seed(0)
+q, k, v = (torch.randn(2, 4, 256, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+out.backward(torch.ones_like(out))
+grads = [t.grad.float() for t in (q, k, v)]
+ref_q, ref_k, ref_v = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+with sdpa_kernel([SDPBackend.MATH]):
+    ref = F.scaled_dot_product_attention(ref_q, ref_k, ref_v, is_causal=True)
+ref.backward(torch.ones_like(ref))
+overrides.remove()
+pairs = [(out.float(), ref)] + [(g, r.grad) for g, r in zip(grads, (ref_q, ref_k, ref_v))]
+errors = [((a - b).abs().max() / b.abs().max()).item() for a, b in pairs]
+print("@@" + json.dumps({"calls": dict(provider.sdpa_provider.calls), "errors": errors, "cutlass": "cutlass" in sys.modules}))
+"""
+
+
+@pytest.mark.L0
+def test_sdpa_is_served_without_the_cutedsl_runtime():
+    """Without nvidia-cutlass-dsl and apache-tvm-ffi, the cuDNN backend engines serve; FROST declines instead of failing."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(cudnn.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]))
+    run = subprocess.run([sys.executable, "-c", _WITHOUT_CUTEDSL], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr[-2000:]
+    result = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("@@"))[2:])
+    assert result["calls"]["fwd"] == 1 and result["calls"]["bwd"] == 1, result
+    assert max(result["errors"]) < 2e-2, result  # relative to the largest reference value
+    assert not result["cutlass"], result

@@ -246,6 +246,9 @@ class BenchmarkRunner:
                 cudnn_backend_version=result.get("cudnn_backend_version"),
                 peak_mma_tflops=result.get("peak_mma_tflops"),
                 backend_detail=result.get("backend_detail"),
+                host_build_ms=result.get("host_build_ms"),
+                host_exec_us=result.get("host_exec_us"),
+                dsl_version=result.get("dsl_version"),
             )
 
         except UnsupportedConfigError as e:
@@ -273,7 +276,7 @@ class BenchmarkRunner:
                 thd_min_fill=case["thd_min_fill"],
                 time_ms=float("inf"),
                 tflops=0.0,
-                max_diff=0.0,
+                max_diff=float("nan"),
                 num_iterations=case["num_iterations"],
                 success=False,
                 skipped=True,
@@ -302,7 +305,7 @@ class BenchmarkRunner:
                 thd_min_fill=case["thd_min_fill"],
                 time_ms=float("inf"),
                 tflops=0.0,
-                max_diff=0.0,
+                max_diff=float("nan"),
                 num_iterations=case["num_iterations"],
                 success=False,
                 error_message=str(e),
@@ -420,6 +423,9 @@ class BenchmarkRunner:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_path = output_dir / f"{config.name}_{timestamp}.csv"
 
+        if "max_diff" in df:
+            # Small measured errors can round to zero at the precision used for timings.
+            df["max_diff"] = df["max_diff"].astype("string")
         df.to_csv(output_path, index=False, float_format="%.3f")
         logger.info(f"Results saved to {output_path}")
 

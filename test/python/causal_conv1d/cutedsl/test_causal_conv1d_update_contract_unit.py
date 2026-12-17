@@ -23,10 +23,11 @@ def _meta_inputs(
     n_slots: int = 3,
     state_len: int = 4,
     width: int = 4,
+    dtype: torch.dtype = torch.bfloat16,
 ):
-    x = torch.empty(n_rows, n_channels, device="meta", dtype=torch.bfloat16)
-    state = torch.empty(n_slots, n_channels, state_len, device="meta", dtype=torch.bfloat16)
-    weight = torch.empty(n_channels, width, device="meta", dtype=torch.bfloat16)
+    x = torch.empty(n_rows, n_channels, device="meta", dtype=dtype)
+    state = torch.empty(n_slots, n_channels, state_len, device="meta", dtype=dtype)
+    weight = torch.empty(n_channels, width, device="meta", dtype=dtype)
     return x, state, weight
 
 
@@ -47,9 +48,8 @@ def test_only_cudnn_ops_exports_the_semantic_api(tmp_path):
 
     source = Path(__file__).resolve().parents[4] / "python" / "cudnn"
     probe = tmp_path / "cudnn"
-    # Other pytest workers may atomically replace bytecode while this tree is
-    # copied. The fresh interpreter needs source, not another process's cache.
-    shutil.copytree(source, probe, ignore=shutil.ignore_patterns("__pycache__", "*.py[co]"))
+    # Copy source and link the active binding below, including for in-place builds.
+    shutil.copytree(source, probe, ignore=shutil.ignore_patterns("__pycache__", "*.py[co]", "_compiled_module*.so"))
     compiled_modules = list(Path(cudnn.__file__).resolve().parent.glob("_compiled_module*.so"))
     if len(compiled_modules) != 1:
         pytest.skip(f"expected one compiled module next to {cudnn.__file__}, " f"found {len(compiled_modules)}")
@@ -105,10 +105,11 @@ def test_public_semantic_signature():
 
 @pytest.mark.parametrize("state_len", [3, 4], ids=["w-minus-one", "legacy-four"])
 @pytest.mark.parametrize("activation", [None, "identity", "silu", "swish"])
-def test_public_meta_contract_preserves_output_metadata(state_len, activation):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_public_meta_contract_preserves_output_metadata(state_len, activation, dtype):
     from cudnn.ops import causal_conv1d_update
 
-    x, state, weight = _meta_inputs(state_len=state_len)
+    x, state, weight = _meta_inputs(state_len=state_len, dtype=dtype)
     indices = torch.empty(x.shape[0], device="meta", dtype=torch.int32)
     output = causal_conv1d_update(
         x,
@@ -122,6 +123,30 @@ def test_public_meta_contract_preserves_output_metadata(state_len, activation):
     assert output.shape == x.shape
     assert output.dtype == x.dtype
     assert output.device == x.device
+
+
+@pytest.mark.parametrize("operand", ["conv_state", "weight", "bias"])
+def test_public_rejects_mixed_decode_dtypes(operand):
+    from cudnn.ops import causal_conv1d_update
+
+    x, state, weight = _meta_inputs(dtype=torch.float16)
+    tensors = {
+        "conv_state": state,
+        "weight": weight,
+        "bias": x.new_empty(x.shape[1]),
+    }
+    tensors[operand] = tensors[operand].to(torch.bfloat16)
+
+    with pytest.raises(TypeError, match=rf"{operand} must have dtype torch.float16"):
+        causal_conv1d_update(x, **tensors)
+
+
+def test_public_rejects_fp32_decode_operands():
+    from cudnn.ops import causal_conv1d_update
+
+    x, state, weight = _meta_inputs(dtype=torch.float32)
+    with pytest.raises(TypeError, match=r"x must have dtype torch.float16 or torch.bfloat16"):
+        causal_conv1d_update(x, state, weight)
 
 
 @pytest.mark.parametrize("channel_fast", [False, True])
@@ -215,3 +240,53 @@ def test_public_rejects_invalid_activation_and_autograd():
     grad_x = x.requires_grad_()
     with pytest.raises(RuntimeError, match="inference-only"):
         causal_conv1d_update(grad_x, state, weight)
+
+
+def _support_checked_plan(monkeypatch, capability, target_error):
+    """Run the plan's support check on host tensors as if they were on a device of this capability."""
+
+    try:
+        import cudnn.causal_conv1d_update_sm100.api as api_module
+    except (ImportError, OSError) as error:
+        pytest.skip(f"CuTe DSL dependencies unavailable: {error}")
+
+    asked = []
+
+    def requirement(compute_capability):
+        asked.append(compute_capability)
+        return target_error
+
+    x = torch.zeros(2, 8, dtype=torch.bfloat16)
+    weight = torch.zeros(8, 4, dtype=torch.bfloat16)
+    state = torch.zeros(3, 8, 4, dtype=torch.bfloat16)
+    plan = api_module._CausalConv1dUpdatePlan(x, weight, state, torch.empty_like(x), activation="silu")
+    monkeypatch.setattr(plan, "_require_cuda", lambda desc, name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(api_module, "cutedsl_target_requirement_error", requirement)
+    return plan, asked
+
+
+def test_plan_serves_sm107_with_a_dsl_for_its_target(monkeypatch):
+    plan, asked = _support_checked_plan(monkeypatch, (10, 7), None)
+
+    assert plan.check_support()
+    assert asked == [(10, 7)]
+    assert (plan.n_rows, plan.n_channels, plan.n_slots, plan.state_len) == (2, 8, 3, 4)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "SM107 requires a CuTe DSL build supporting sm_107a; found nvidia-cutlass-dsl 4.8.0 without that target",
+        "SM107 requires a CuTe DSL compiler with CUDA 13.4 or newer; found CUDA 12.9.",
+    ],
+)
+def test_plan_declines_sm107_when_the_dsl_cannot_compile_its_target(monkeypatch, missing):
+    plan, asked = _support_checked_plan(monkeypatch, (10, 7), missing)
+
+    with pytest.raises(RuntimeError) as declined:
+        plan.check_support()
+    assert str(declined.value).endswith(f"causal_conv1d_update: {missing}")
+    assert asked == [(10, 7)]
+    assert plan.n_rows is None

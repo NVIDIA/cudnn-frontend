@@ -22,7 +22,7 @@ import torch
 
 from cudnn.frost.compiled_cache import positional_entry
 
-from frost_test_utils import launch_f16, requires_pre_rubin_blackwell, requires_dsl
+from frost_test_utils import launch_f16, requires_pre_rubin_blackwell, requires_dsl, uncached_compile
 from sdpa_split_partial_test_utils import _partial_kwargs, _partial_o_dtype, _partial_tag
 
 # Pre-Rubin Blackwell only. Most of this module drives the SM100 kernel modules
@@ -130,8 +130,6 @@ def _run(splits, B, H, KH, SQ, SKV, dtype, causal, cta_mma=2, pack_gqa=False, si
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(splits, o_p),
         stream=stream,
-        # The compiled callable's generic signature hides the pointer arguments from launch_f16's
-        # inspection on the released DSL (4.7.x); the host entry carries the real one.
         host=mod._host,
     )
     if splits == 1:
@@ -469,6 +467,7 @@ def test_empty_splits_every_flavor(flavor):
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(S, o_p),
         stream=stream,
+        host=mod._host,
     )
     o_out = torch.zeros(B, SQ, H, d_v, device=dev, dtype=torch.float16)
     cfn = positional_entry(comb.compile_ptr(dtype_o="f16", has_lse=False, dtype_partial=_partial_tag(S, torch.float16)))
@@ -586,7 +585,8 @@ def _fp8_family_split(kfile, dtype_qkv, splits, cta_mma, mx, *, d_qk=128, d_v=12
 
         # Bind the pointer ABI directly to preserve inspection of partial O/LSE
         # before combine. Keep every scalar owner alive until the final sync.
-        scales = [torch.ones(1, dtype=torch.float32, device=dev) for _ in range(4)]
+        # descale_q/k/v, scale_o, then descale_s/scale_s after amax_o.
+        scales = [torch.ones(1, dtype=torch.float32, device=dev) for _ in range(6)]
         o_desc = torch.zeros(1, dtype=torch.int64, device=dev)
 
         fn(
@@ -616,12 +616,19 @@ def _fp8_family_split(kfile, dtype_qkv, splits, cta_mma, mx, *, d_qk=128, d_v=12
             None,
             (cutlass.Int64(0), cutlass.Int64(0)),
             cutlass.Int32(0),
-            *(ptr(t, cutlass.Float32, 4) for t in scales),
+            *(ptr(t, cutlass.Float32, 4) for t in scales[:4]),
             ptr(amax_o, cutlass.Float32, 4),
+            *(ptr(t, cutlass.Float32, 4) for t in scales[4:]),
             None,
             None,
             (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             None,
+            None,  # thd_origin_ptrs
+            # final O / Stats of the in-launch reduction: unused by the two-launch form, but the stride slots stay typed.
+            None,
+            None,
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             stream=stream,
         )
         qf, kf, vf = (t.float().permute(0, 2, 1, 3) for t in (q, k, v))
@@ -863,8 +870,6 @@ def test_combine_lse_matches_reference(splits, stats_log2):
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(splits, o_p),
         stream=stream,
-        # The compiled callable's generic signature hides the pointer arguments from launch_f16's
-        # inspection on the released DSL (4.7.x); the host entry carries the real one.
         host=mod._host,
     )
 
@@ -940,6 +945,7 @@ def test_even_splits_every_flavor_batched(flavor, dtype):
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(S, o_p),
         stream=stream,
+        host=mod._host,
     )
     o_out = torch.zeros(B, SQ, H, d_v, device=dev, dtype=dtype)
     cfn = positional_entry(comb.compile_ptr(dtype_o="f16" if dtype == torch.float16 else "bf16", has_lse=False, dtype_partial=_partial_tag(S, dtype)))
@@ -1003,6 +1009,7 @@ def _run_masked(kfile, d_qk, d_v, splits, *, B, H, KH, SQ, SKV, tp_kwargs, seq_k
         (seq_q_lens.data_ptr() if seq_q_lens is not None else 0),  # seq_q_lens_addr
         **_partial_kwargs(splits, o_p),
         stream=stream,
+        host=mod._host,
     )
     if splits == 1:
         torch.cuda.synchronize()
@@ -1814,3 +1821,16 @@ def test_split_does_not_overrun_a_narrow_head_dim(split, d):
     ref = torch.softmax(qf @ kf.transpose(-1, -2) / math.sqrt(d), dim=-1) @ vf
     assert (ws_full[wsb:] == 0xA5).all().item(), "the partial store wrote past the workspace reservation"
     assert (o.double() - ref).abs().max().item() <= 5e-3
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("launch", ["empty_splits", "even_splits", "masked"])
+def test_direct_launch_uncached_compile(monkeypatch, launch):
+    """Each direct launch with the compiled cache off, where ``mod.compile`` returns the DSL's in-process callable."""
+    uncached_compile(monkeypatch)
+    if launch == "empty_splits":
+        test_empty_splits_every_flavor("d128")
+    elif launch == "even_splits":
+        test_even_splits_every_flavor_batched("d128", torch.float16)
+    else:
+        test_split_kv_swa_causal(4)

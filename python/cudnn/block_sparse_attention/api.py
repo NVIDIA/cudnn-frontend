@@ -220,6 +220,9 @@ def block_sparse_attention_forward(
     Building a layout synchronizes the host with the stream, so prefer one
     layout built per sparse pattern and passed to every call that uses it.
     See "KPage" in ``docs/operations/sparse_attention/bsa.md`` for the contract.
+
+    On SM120, BF16 blk64 accepts ``kv_splits=4`` for long KV lists and
+    small query grids. The default of one keeps a single CTA per query tile.
     """
 
     batch, num_q_heads, num_kv_heads, seqlen_q, seqlen_k, head_dim, value_dim = _canonical_shapes(q_tensor, k_tensor, v_tensor, layout)
@@ -247,6 +250,10 @@ def block_sparse_attention_forward(
     elif arch_family == 12:
         if head_dim != 128 or value_dim != 128:
             raise NotImplementedError("SM120 forward requires QK and V dimensions of 128")
+        if kv_splits != 1 and not (
+            arch == 120 and sparse_block_size == 64 and q_tensor.dtype == torch.bfloat16 and isinstance(kv_splits, int) and kv_splits == 4
+        ):
+            raise NotImplementedError("SM120 split-KV requires BF16, sparse_block_size=64 and kv_splits=4 on compute capability 12.0")
     elif sparse_block_size == 64:
         if q_tensor.dtype != torch.bfloat16 or head_dim != 128 or value_dim != 128:
             raise NotImplementedError("SM100/SM110 blk64 forward requires BF16 and QK=V=128")
@@ -336,8 +343,8 @@ def block_sparse_attention_forward(
                 kv_splits=kv_splits,
             )
         else:
-            if kv_splits != 1 and arch_family != 9:
-                raise NotImplementedError("kv_splits is currently exposed only by the SM90 and " "SM100/SM110 blk64 CuTe DSL paths")
+            if kv_splits != 1 and arch_family in (10, 11):
+                raise NotImplementedError("SM100/SM110 kv_splits requires sparse_block_size=64")
             if use_clc is not None:
                 raise NotImplementedError("use_clc is currently exposed only by the SM100/SM110 blk64 CuTe DSL path")
             out, lse = _interface.bsa_attn_fwd(
@@ -506,7 +513,7 @@ def block_sparse_attention_backward(
     rows.  The forward may have run with or without ``kpage``.
 
     ``metadata`` takes the :class:`BsaBackwardMetadata` that
-    :func:`block_sparse_attention_prepare_backward` built from these metadata
+    :func:`block_sparse_attention_backward_metadata` built from these metadata
     tensors (SM90 blk64 only): the backward then launches no metadata kernels.
     It must describe the same tensors, shapes and ``bucket_size_blocks``;
     an object built from other metadata, or from these tensors before an
@@ -535,9 +542,9 @@ def block_sparse_attention_backward(
         if sparse_block_size != 128:
             raise NotImplementedError("the KPage backward requires sparse_block_size=128 (the blk64 KPage path is forward only)")
         if metadata is not None:
-            raise NotImplementedError("metadata (block_sparse_attention_prepare_backward) and kpage are exclusive; a KPageLayout already holds its metadata")
+            raise NotImplementedError("metadata (block_sparse_attention_backward_metadata) and kpage are exclusive; a KPageLayout already holds its metadata")
     if metadata is not None and (arch_family != 9 or sparse_block_size != 64):
-        raise NotImplementedError("block_sparse_attention_prepare_backward metadata serves the SM90 blk64 backward only")
+        raise NotImplementedError("block_sparse_attention_backward_metadata serves the SM90 blk64 backward only")
     if arch_family == 9 and head_dim != 128:
         raise NotImplementedError("SM90 backward requires head_dim=128")
     if sparse_block_size == 64 and head_dim != 128:
@@ -635,7 +642,7 @@ def block_sparse_attention_backward(
     return TupleDict(dq_tensor=dq, dk_tensor=dk, dv_tensor=dv)
 
 
-def block_sparse_attention_prepare_backward(
+def block_sparse_attention_backward_metadata(
     q2k_block_index: torch.Tensor,
     block_sparse_num: Optional[int] = None,
     block_sizes: Optional[torch.Tensor] = None,
@@ -677,7 +684,7 @@ def block_sparse_attention_prepare_backward(
     arch = _device_arch(q2k_block_index)
     if arch // 10 != 9 or sparse_block_size != 64:
         raise NotImplementedError(
-            f"block_sparse_attention_prepare_backward serves the SM90 blk64 backward only (sparse_block_size=64); found SM{arch}, {sparse_block_size}"
+            f"block_sparse_attention_backward_metadata serves the SM90 blk64 backward only (sparse_block_size=64); found SM{arch}, {sparse_block_size}"
         )
     if seqlen_q < 1 or seqlen_k < 1:
         raise ValueError(f"seqlen_q and seqlen_k must be positive, got {seqlen_q} and {seqlen_k}")
@@ -780,6 +787,6 @@ __all__ = [
     "block_sparse_attention_forward",
     "block_sparse_attention_fp8_forward",
     "block_sparse_attention_backward",
-    "block_sparse_attention_prepare_backward",
+    "block_sparse_attention_backward_metadata",
     "kpage_prepare_layout",
 ]

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import threading
 from collections import OrderedDict
 from contextvars import ContextVar
@@ -284,6 +285,19 @@ def _tensor_plan_signature(tensor: Optional[Tensor]):
     )
 
 
+def _per_sequence_plan_signature(tensor: Optional[Tensor]):
+    """Plan signature of a packed per-sequence operand, without its runtime N extent."""
+
+    if tensor is None:
+        return None
+    return (
+        tuple(tensor.shape[1:]),
+        tuple(tensor.stride()[1:]),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
 def _causal_conv1d_training_key(
     x_btd: Tensor,
     weight: Tensor,
@@ -296,23 +310,25 @@ def _causal_conv1d_training_key(
     """Key every plan-time field consumed by the exact-shape training backend.
 
     The routed backend is fixed to BF16 width-four SiLU. Tensor signatures key
-    its remaining specializations: dense versus packed presence, packed N,
-    bias and state presence, final-state output, shapes, strides, dtypes, and
-    device. Device properties key the architecture-dependent schedule, and the
-    torch deterministic-algorithms mode keys the dweight schedule. Runtime
-    ``cu_seqlens`` values are intentionally absent because the kernel consumes
-    them on device.
+    its remaining specializations: dense versus packed presence, bias and
+    state presence, final-state output, shapes, strides, dtypes, and device.
+    Device properties key the architecture-dependent schedule, and the torch
+    deterministic-algorithms mode keys the dweight schedule. Packed N
+    (``cu_seqlens`` length and the state leading extent) and ``cu_seqlens``
+    values are intentionally absent: the plan reads both at run time, so a
+    varying sequence count per microbatch reuses one plan.
     """
 
     properties = torch.cuda.get_device_properties(x_btd.device)
+    state_signature = _tensor_plan_signature if cu_seqlens is None else _per_sequence_plan_signature
     return (
         "bf16-width4-silu",
         "packed" if cu_seqlens is not None else "dense",
         _tensor_plan_signature(x_btd),
         _tensor_plan_signature(weight),
         _tensor_plan_signature(bias),
-        _tensor_plan_signature(cu_seqlens),
-        _tensor_plan_signature(initial_state),
+        _per_sequence_plan_signature(cu_seqlens),
+        state_signature(initial_state),
         bool(output_final_state),
         bool(deterministic),
         (properties.major, properties.minor),
@@ -495,14 +511,41 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     try:
-        from cudnn._causal_conv1d_arch import is_functional_arch
+        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 
         installed, version = cutedsl_state()
         capability = torch.cuda.get_device_capability(x.device)
+        if not (installed and not cutedsl_too_old(version) and is_functional_arch(capability)):
+            return False
+        # A target the installed DSL cannot compile for stays off the route instead of failing inside kernel compilation.
+        return cutedsl_target_requirement_error(capability) is None
     except (AttributeError, ImportError, OSError, RuntimeError):
         return False
-    return installed and not cutedsl_too_old(version) and is_functional_arch(capability)
+
+
+_BACKEND_STATUS_TEXT = re.compile(r"^(cudnn\w+) failed with status (\d+)$")
+# The cuDNN backend's NOT_SUPPORTED status family: the loaded library does not serve the call on this device.
+_BACKEND_NOT_SUPPORTED_STATUS = range(3000, 4000)
+
+
+def _causal_conv1d_backend_decline(error: RuntimeError, device: torch.device) -> Optional[NotImplementedError]:
+    """Return the typed decline for a backend status of the NOT_SUPPORTED family, or None.
+
+    The binding reports ``<backend call> failed with status <code>``. A code in
+    3000 .. 3999 says the loaded cuDNN library does not serve this call on this
+    device (a target it was not built for, a sublibrary that is not installed):
+    a decline of the call, not a failure of it. Every other error is left as is.
+    """
+
+    match = _BACKEND_STATUS_TEXT.match(str(error))
+    if match is None or int(match.group(2)) not in _BACKEND_NOT_SUPPORTED_STATUS:
+        return None
+    major, minor = torch.cuda.get_device_capability(device)
+    return NotImplementedError(
+        f"the loaded cuDNN library does not support this causal_conv1d call on compute capability {major}.{minor} "
+        f"({match.group(1)} returned the not-supported status {match.group(2)})"
+    )
 
 
 def _normalize_causal_conv1d_activation(activation: Optional[str]) -> str:
@@ -805,7 +848,13 @@ def causal_conv1d(
         raise NotImplementedError("BF16 activation with FP32 weight requires the native channel-last " "width-four SiLU route")
     if bias is None:
         bias = torch.zeros(weight.shape[0], device=x.device, dtype=x.dtype)
-    output = torch.ops.cudnn.causal_conv1d_fwd_primitive(x, weight, bias, normalized_activation)
+    try:
+        output = torch.ops.cudnn.causal_conv1d_fwd_primitive(x, weight, bias, normalized_activation)
+    except RuntimeError as error:
+        decline = _causal_conv1d_backend_decline(error, x.device)
+        if decline is None:
+            raise
+        raise decline from error
     _record_causal_conv1d_route("generic-cudnn")
     return output
 

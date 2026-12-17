@@ -673,7 +673,7 @@ class BlockScaledDiscreteWeightGroupedGemmBiasKernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    desc_init_kernel_device_ptrs.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    desc_init_kernel_device_ptrs.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -1573,7 +1573,7 @@ class BlockScaledDiscreteWeightGroupedGemmBiasKernel:
                 cpasync.prefetch_descriptor(tma_atom_d_col)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         #
         # Setup cta/thread coordinates
@@ -2856,7 +2856,7 @@ class BlockScaledDiscreteWeightGroupedGemmBiasKernel:
             c_pipeline.producer_tail()
             d_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

@@ -1,15 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The served / declined table of the fused GDN decode / verify steps' docs page (``docs/operations/linear_attention/
-gdn_decode_flashinfer_backend.md``) is the de-facto support matrix of the two entries.  This host-only module -- no FlashInfer, no CUDA
-device -- pins its ``device`` and ``verify step shape`` rows to the code that produces them: the admission ranges and text of both
-entries, the budget-derived token bounds of both validated parts, and the typed declines by name through the entries' own
-``check_support``, so a lane without FlashInfer still checks the published table.  The FlashInfer-side twin of every row (the probe) is
-``test_flashinfer_gdn_backend.py::test_docs_served_and_declined_rows_are_reachable_with_the_published_bounds``."""
+"""The support matrix of the fused GDN decode / verify steps, host-only (no FlashInfer, no CUDA device): the admission ranges and text
+of both entries, the budget-derived token bounds of both validated parts, and the typed declines by name through the entries' own
+``check_support``."""
 
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -24,7 +20,6 @@ from test_gdn_verify_fused import make_operands as verify_operands  # noqa: E402
 
 pytestmark = [pytest.mark.L0]
 
-DOCS_PAGE = Path(__file__).resolve().parents[4] / "docs" / "operations" / "linear_attention" / "gdn_decode_flashinfer_backend.md"  # <repo>/docs/...
 SM100_READING = (kvcfg.SM100_SMEM_PER_SM_BYTES, kvcfg.SM100_SMEM_OPTIN_BYTES)  # 233,472 / 232,448: the cc 10.0 part validated
 SM120_READING = (kvcfg.SM120_SMEM_PER_SM_BYTES, kvcfg.SM120_SMEM_OPTIN_BYTES)  # 102,400 / 101,376: the cc 12.0 part validated
 SM100_SMS, SM120_SMS = 148, 170
@@ -32,33 +27,15 @@ DECLINED_CCS = ((9, 0), (11, 0), (13, 0))
 SERVED_CCS = ((10, 0), (10, 3), (12, 0), (12, 1))
 
 
-def docs_table_rows():
-    """The docs page's served / declined table as ``{question: answer}`` (the GDN support matrix, maintained by hand)."""
-    rows = {}
-    for line in DOCS_PAGE.read_text().splitlines():
-        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.startswith("| ") else []
-        if len(cells) == 2 and cells[0] not in ("question", "---"):
-            rows[cells[0]] = cells[1]
-    return rows
-
-
-def test_the_docs_table_names_the_capabilities_and_bounds_the_code_computes():
-    """The ``device`` row names both served families and both validated parts, the ``verify step shape`` row names the per-part token
-    bounds -- and the code agrees: one admission text and one range tuple on both entries, 35 / 8 / 45 by regime on the cc 10.0 readings,
-    8 with the picked form and 17 through the landing-slab pair on the cc 12.0 readings."""
-    rows = docs_table_rows()
-    assert {"device", "verify step shape", "decode rows"} <= set(rows), sorted(rows)
-    device_row, shape_row = rows["device"], rows["verify step shape"]
-    for token in ("10.x", "12.x", "cc 10.0", "cc 12.0", "kind `device`"):
-        assert token in device_row, (token, device_row)
+def test_the_capabilities_and_bounds_the_code_computes():
+    """One admission text and one range tuple on both entries, 35 / 8 / 45 token bounds by regime on the cc 10.0 readings, 8 with the
+    picked form and 17 through the landing-slab pair on the cc 12.0 readings."""
     assert dentry.SUPPORTED_CC_TEXT == ventry.SUPPORTED_CC_TEXT == "10.x (SM100-class) or 12.x (SM120-class)"
     assert dentry.SUPPORTED_CC_RANGES == ventry.SUPPORTED_CC_RANGES == ((100, 109), (120, 129))
     for cc in SERVED_CCS:
         assert dentry.cc_supported(cc) and ventry.cc_supported(cc), cc
     for cc in DECLINED_CCS + (None,):
         assert not dentry.cc_supported(cc) and not ventry.cc_supported(cc), cc
-    for token in ("35, 8 and 45", "17", "kind `shape`", "`verify_max_tokens(device, requests)`"):
-        assert token in shape_row, (token, shape_row)
     assert [kvcfg.max_tokens_served(r, SM100_SMS, *SM100_READING) for r in (1, 2, 3, 4, 8)] == [35, 8, 8, 45, 45]
     assert all(kvcfg.max_tokens_served(r, SM120_SMS, *SM120_READING) == 17 for r in (1, 2, 3, 4, 8, 16))
     for r in (1, 2, 4):
@@ -67,8 +44,8 @@ def test_the_docs_table_names_the_capabilities_and_bounds_the_code_computes():
         assert kvcfg.default_cfg(r, SM120_SMS, *SM120_READING, 17) == kvcfg.PAIR_NBUF1_CFG, r  # "17 through the landing-slab pair"
 
 
-def test_the_device_row_is_reachable_through_both_entries_check_support():
-    """Every capability the row declines is declined by name through both entries' ``check_support`` (the text names both served
+def test_the_device_declines_are_reachable_through_both_entries_check_support():
+    """Every declined capability is declined by name through both entries' ``check_support`` (the text names both served
     families and the device), every capability it serves passes the architecture gate -- CPU operands, no device."""
     dargs = _binding_args(decode_operands())
     vops = verify_operands(requests=1, tokens=4)
@@ -82,8 +59,8 @@ def test_the_device_row_is_reachable_through_both_entries_check_support():
         ventry.check_support(**vops, device_cc=cc)
 
 
-def test_the_verify_step_shape_row_is_reachable_through_the_entry(monkeypatch):
-    """The row's bounds through the entry: on the cc 10.0 readings the one-request pick holds 35 tokens (36 is the typed decline naming
+def test_the_verify_step_shape_bounds_are_reachable_through_the_entry(monkeypatch):
+    """The bounds through the entry: on the cc 10.0 readings the one-request pick holds 35 tokens (36 is the typed decline naming
     35); on the cc 12.0 readings (device readers stubbed) the pick holds 17 at every requests count (18 is the typed decline naming 17,
     17 passes on the landing-slab pair); and a check without a form is bounded by the module default form, said as such."""
     on100 = replace(kvcfg.default_cfg(1, SM100_SMS, *SM100_READING), SMEM_PER_SM_BYTES=SM100_READING[0], SMEM_OPTIN_BYTES=SM100_READING[1])

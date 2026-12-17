@@ -14,6 +14,8 @@ from cutlass._mlir.dialects import arith
 from cutlass._mlir.dialects import arith
 from cutlass.base_dsl.typing import Pointer
 
+from cudnn._cutlass_compat import FastDivmodDivisor
+
 from .barrier import PipelineState, advance, wait, arrive_expect_tx
 
 
@@ -28,8 +30,13 @@ def lpt_tile_coords(linear, q_h, batch, q_tiles):
     return row, head, batch_idx
 
 
+def _imax(a, b):
+    return cutlass.Int32(arith.select((a < b).ir_value(), b.ir_value(), a.ir_value()))
+
+
 @cute.jit
-def lpt_l2_tile_coords(linear, q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_bytes_per_row, l2_bytes):
+def _lpt_l2_blocks(q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_bytes_per_row, l2_bytes):
+    """SCHED_LPT_L2's block shape: ``(active_groups, num_blocks, tiles_per_blk)``, a function of the launch alone."""
     n_kh = q_h // heads_per_kv
     num_groups = n_kh * batch
     # Guard per_group == 0: a zero KV length would divide by zero below.
@@ -63,8 +70,13 @@ def lpt_l2_tile_coords(linear, q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_
     tiles_per_grp = q_tiles * heads_per_kv
     tiles_per_blk = active_groups * tiles_per_grp
     num_blocks = (num_groups + active_groups - cutlass.Int32(1)) // active_groups
-    block_idx = linear // tiles_per_blk
-    within_blk = linear % tiles_per_blk
+    return active_groups, num_blocks, tiles_per_blk
+
+
+@cute.jit
+def _lpt_l2_unflatten(block_idx, within_blk, q_h, batch, q_tiles, heads_per_kv, active_groups, num_blocks):
+    n_kh = q_h // heads_per_kv
+    num_groups = n_kh * batch
     # The last block may hold fewer than active_groups groups — clamp so the
     # decoded group never lands outside [0, num_groups).
     is_last_block = (block_idx + cutlass.Int32(1)) == num_blocks
@@ -87,6 +99,98 @@ def lpt_l2_tile_coords(linear, q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_
     head = kv_head * heads_per_kv + sub_head
     row = (q_tiles - cutlass.Int32(1)) - row_rank
     return row, head, batch_idx
+
+
+@cute.jit
+def lpt_l2_tile_coords(linear, q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_bytes_per_row, l2_bytes):
+    active_groups, num_blocks, tiles_per_blk = _lpt_l2_blocks(q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_bytes_per_row, l2_bytes)
+    block_idx = linear // tiles_per_blk
+    within_blk = linear % tiles_per_blk
+    return _lpt_l2_unflatten(block_idx, within_blk, q_h, batch, q_tiles, heads_per_kv, active_groups, num_blocks)
+
+
+class LptL2Launch:
+    """``lpt_l2_tile_coords``' block shape, computed once per launch in the host function (``lpt_l2_launch``) and passed
+    to the kernel. With a runtime S the shape is not a constant, and deriving it in every CTA would put a chain of
+    integer divisions ahead of the first load; a constant shape lets the compiler fold them. Every divisor the decode
+    needs is therefore a fast divisor: the tiles per block, then a block's ``(sub_head, kv_group)`` rank and group
+    widths, separately for the last block, which may hold fewer groups."""
+
+    def __init__(self, active_groups, num_blocks, tiles_per_blk, rank, group, last_rank, last_group):
+        self.fields = (active_groups, num_blocks, tiles_per_blk, rank, group, last_rank, last_group)
+
+    def __extract_mlir_values__(self):
+        parts = [cutlass.extract_mlir_values(f) for f in self.fields]
+        self._widths = [len(p) for p in parts]
+        return [v for p in parts for v in p]
+
+    def __new_from_mlir_values__(self, values):
+        fields, at = [], 0
+        for f, n in zip(self.fields, self._widths):
+            fields.append(cutlass.new_from_mlir_values(f, values[at : at + n]))
+            at += n
+        return LptL2Launch(*fields)
+
+
+def lpt_l2_launch(q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_bytes_per_row: int, budget: int):
+    """Host side of the runtime-S SCHED_LPT_L2 decode: the block shape for ``lpt_l2_pow2_bytes``' resident bytes."""
+    l2_bytes = lpt_l2_pow2_bytes(seqlen_kv, kv_bytes_per_row, budget)
+    active_groups, num_blocks, tiles_per_blk = _lpt_l2_blocks(q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_bytes_per_row, l2_bytes)
+    last_groups = (q_h // heads_per_kv) * batch - (num_blocks - cutlass.Int32(1)) * active_groups
+    one = cutlass.Int32(1)
+    # An empty launch decodes nothing, but each divisor still needs a non-zero value.
+    return LptL2Launch(
+        active_groups,
+        num_blocks,
+        FastDivmodDivisor(_imax(tiles_per_blk, one)),
+        FastDivmodDivisor(_imax(active_groups * heads_per_kv, one)),
+        FastDivmodDivisor(_imax(active_groups, one)),
+        FastDivmodDivisor(_imax(last_groups * heads_per_kv, one)),
+        FastDivmodDivisor(_imax(last_groups, one)),
+    )
+
+
+def _select_divisor(pred, a, b):
+    """``a`` where ``pred`` else ``b``, for two fast divisors: one divmod chain instead of both."""
+    picked = [arith.select(pred.ir_value(), x, y) for x, y in zip(cutlass.extract_mlir_values(a), cutlass.extract_mlir_values(b))]
+    return cutlass.new_from_mlir_values(a, picked)
+
+
+@cute.jit
+def lpt_l2_launch_coords(linear, q_h, batch, q_tiles, heads_per_kv, launch):
+    """``lpt_l2_tile_coords`` over a host-computed ``LptL2Launch``: the same (Q tile, head, batch) for each ``linear``."""
+    active_groups, num_blocks, tiles_per_blk, rank, group, last_rank, last_group = launch.fields
+    n_kh = q_h // heads_per_kv
+    block_idx, within_blk = divmod(linear, tiles_per_blk)
+    # The last block may hold fewer groups: pick its divisors, then decode once.
+    is_last = block_idx + cutlass.Int32(1) == num_blocks
+    # in_rank lays out as (sub_head, kv_group), as in lpt_l2_tile_coords.
+    row_rank, in_rank = divmod(within_blk, _select_divisor(is_last, last_rank, rank))
+    sub_head, group_rank = cutlass.Int32(0), in_rank
+    if cutlass.const_expr(heads_per_kv != 1):
+        sub_head, group_rank = divmod(in_rank, _select_divisor(is_last, last_group, group))
+    kv_group = group_rank + block_idx * active_groups
+    kv_head = kv_group % n_kh
+    batch_idx = kv_group // n_kh
+    head = kv_head * heads_per_kv + sub_head
+    row = (q_tiles - cutlass.Int32(1)) - row_rank
+    return row, head, batch_idx
+
+
+def lpt_l2_pow2_bytes(seqlen_kv, kv_bytes_per_row: int, budget: int):
+    """``lpt_l2_tile_coords``' ``l2_bytes`` that keeps the largest power-of-two count of whole KV groups within
+    ``budget``. A Python ``seqlen_kv`` gives a Python int; an Int32 one, the same value at run time."""
+    if isinstance(seqlen_kv, int):
+        groups = budget // max(1, seqlen_kv * kv_bytes_per_row)
+        return (1 << groups.bit_length() - 1) * seqlen_kv * kv_bytes_per_row if groups > 1 else 0
+    # Int64: a long cache's per-group bytes exceed Int32, and a wrapped product would group KV heads the budget cannot hold.
+    per_group = cutlass.Int64(seqlen_kv) * cutlass.Int64(kv_bytes_per_row)
+    one = cutlass.Int64(1)
+    groups = cutlass.Int64(budget) // cutlass.Int64(arith.select((per_group < one).ir_value(), one.ir_value(), per_group.ir_value()))
+    # Highest set bit of groups (0 stays 0); fewer than two groups decode as one either way. groups <= budget < 2**31.
+    for shift in (1, 2, 4, 8, 16):
+        groups = groups | (groups >> cutlass.Int64(shift))
+    return cutlass.Int32((groups - (groups >> cutlass.Int64(1))) * per_group)
 
 
 def _read_tile_id_lane_geometry(cga_size: int):
@@ -306,6 +410,7 @@ def scheduler_warp_loop_persistent(
     live_off,
     cga_size: int,
     cga_m: int,
+    n_splits=None,
 ):
     """Persistent tile scheduler over a LIVE-ONLY unit range (THD).
 
@@ -344,6 +449,9 @@ def scheduler_warp_loop_persistent(
         if nvvm.elect_sync() and is_cga_first_cta:
             uid = cutlass.Int32(nvvm.atomicrmw(nvvm.AtomicOp.ADD, ctr_ptr, cutlass.Int32(1)))
             live = cutlass.Int32(meta[live_off])
+            if cutlass.const_expr(n_splits is not None):
+                # A runtime split count scales a total the setup published with splits=1.
+                live = live * n_splits
             valid = cutlass.Int32(arith.select((uid < live).ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
             # Stride by CGA_M, not the cluster size: the consumer decodes the
             # unit id back out as linear // CGA_M.

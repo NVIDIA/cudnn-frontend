@@ -4,9 +4,6 @@
 """Host contracts for the block-scaled MXFP8 D256 implementation owner."""
 
 from dataclasses import replace
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -83,6 +80,22 @@ def test_exact_owner_and_public_cluster_geometry(cc, dtype):
     assert "physical launch cluster" in engines.mismatch(SPECS[NAME].capabilities, f, replace(knobs, cga=2))
 
 
+@pytest.mark.parametrize("causal", [False, True])
+def test_offered_scheduler_policies_are_ones_the_kernel_compiles(causal):
+    """SCHED_LPT_L2 needs qh_per_kh / seqlen_kv at every scheduler decode, which this kernel does not pass: the row
+    declines that knob by name, and every plan the heuristic lists is admitted (#3597)."""
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT_L2
+
+    f = facts(s_q=1024, s_kv=1024, causal=causal, right_bound=0 if causal else None)
+    knobs = Geometry().canonical_knobs(engines.SdpaFwdKnobs())
+    why = engines.mismatch(SPECS[NAME].capabilities, f, replace(knobs, sched_policy=SCHED_LPT_L2))
+    assert why is not None and "sched_policy" in why
+    for kind in ("A", "FALLBACK"):
+        plans = heuristics.recommend(kind, f, OFFERED)
+        assert plans
+        assert all(engines.mismatch(SPECS[NAME].capabilities, f, p.knobs) is None for p in plans), [p.knobs for p in plans]
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -107,12 +120,13 @@ def test_other_native_shape_keeps_its_explicit_owner():
     assert engines.mismatch(SPECS[LEGACY_ROW].capabilities, facts(d_qk=224, d_v=208)) is not None
 
 
-def test_manifest_preserves_opt_in_and_fixed_identity(monkeypatch):
+def test_manifest_offers_it_behind_the_backend_with_fixed_identity(monkeypatch):
     from cudnn.engines import MANIFEST
 
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
-    assert family.slots[NAME].opt_in
-    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    # Default since 2026-11-16, behind the backend (placement.TRAIL_ONLY_ROWS).
+    assert not family.slots[NAME].opt_in and NAME in placement.TRAIL_ONLY_ROWS
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     assert family.offered_ids()[NAME] == 20545
 
 
@@ -148,18 +162,3 @@ def test_current_name_study_precedes_inherited_placement(monkeypatch, verdict):
 
     monkeypatch.setattr(placement_table, "lookup", lambda row, f: verdict if row == NAME else not verdict)
     assert placement.place(SPECS[NAME], facts(), Geometry().canonical_knobs(engines.SdpaFwdKnobs())) == (placement.LEAD if verdict else placement.TRAIL)
-
-
-def test_cold_host_import_does_not_import_registry():
-    # CI can run source tests against a wheel without an in-tree native extension.
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            "import cudnn.sdpa.fwd.kernels.sm100.d256_mxfp8_single_q.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)

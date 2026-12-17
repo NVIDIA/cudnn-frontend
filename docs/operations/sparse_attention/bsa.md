@@ -137,8 +137,20 @@ SM100/SM103. On SM90 or SM120, passing `sparse_block_size=128` selects a native
 KV128 kernel that consumes blk128 metadata directly; it does not
 expand the metadata or invoke the blk64 kernel. Passing `sparse_block_size=64`
 explicitly selects the SM100/SM103 blk64 CuTe DSL path, whose shape support is
-narrower. `kv_splits` is available on SM90 and the explicit Blackwell blk64
-path; `use_clc` applies only to the explicit Blackwell blk64 path.
+narrower. `use_clc` applies only to that explicit SM100/SM103 blk64 path.
+
+On SM120 (compute capability 12.0), BF16 blk64 forward with QK and V
+dimensions of 128 accepts `kv_splits=4`. Four CTAs divide each query
+tile's live KV list and merge FP32 partial results in cluster shared
+memory. This uses the same indices, counts, block sizes and O/LSE outputs
+as the default `kv_splits=1`. Empty splits contribute zero weight.
+There is no global split workspace or separate reduction launch.
+
+Try four splits when a few query tiles attend to long KV lists, for
+example a video model's dense prefix processed separately. It splits
+**every** query tile in the call. For many short rows the extra CTAs
+and synchronization can increase latency. Benchmark both settings on
+the actual lists. SM120 does not select a split count automatically.
 
 For SM120 blk128 with fixed `block_sparse_num`, full physical KV blocks
 (`block_sizes=None`), and a KV sequence length divisible by 128, the dispatcher
@@ -149,11 +161,11 @@ while still loading full KV128 blocks and using the parent Q block's original
 metadata. This is Q-work scheduling, not KV128-to-KV64 lowering. Variable
 per-row block counts, explicit block sizes, and partial final KV blocks use
 the general native blk128 kernel. The FA4-style specialization requires
-`nvidia-cutlass-dsl >= 4.7.0`; an older public DSL version is rejected with
+`nvidia-cutlass-dsl >= 4.8.0`; an older public DSL version is rejected with
 a version-specific error before the specialized kernel is imported. The
 package-wide downstream dependency floor is unchanged.
 
-`kv_splits=2..256` computes FP32 partial outputs and combines them, with
+On SM90 and SM100/SM103 blk64, `kv_splits=2..256` computes FP32 partial outputs and combines them, with
 workspace growing linearly in the split count. SM90 accepts an explicit integer
 split count or `kv_splits="auto"` (the default stays 1). On SM90, once a head's K/V
 exceeds L2 the unsplit kernel turns DRAM-bound, and a split grid orders every Q tile of one KV
@@ -408,7 +420,7 @@ On SM90 with `sparse_block_size=64` the backward's metadata kernels (the
 bucketed K-to-Q CSR build and, on the paired-KV path, the pair bitsets,
 matching, refinement and partitioned CSR; about 0.33 ms and ten launches on
 a 255K-token production mask) depend on the sparse metadata and the sequence
-lengths only, never on `q`, `k`, `v` or `dout`. `block_sparse_attention_prepare_backward`
+lengths only, never on `q`, `k`, `v` or `dout`. `block_sparse_attention_backward_metadata`
 runs them once and returns a `BsaBackwardMetadata`; a backward that takes it
 through `metadata=` launches only the preprocess, the main kernel and the
 dK/dV/dQ conversions (plus, on the paired-KV path, a copy of the object's small
@@ -417,17 +429,17 @@ layer of a training step, or the backward of the forward that has just been
 launched) pays for its metadata once, off the backward's critical path.
 
 ```python
-from cudnn.ops import block_sparse_attention_backward, block_sparse_attention_prepare_backward
+from cudnn.ops import block_sparse_attention_backward, block_sparse_attention_backward_metadata
 
 # Metadata as for the backward; the sequence lengths size the CSR. Runs on the current stream, never synchronizes.
-prepared = block_sparse_attention_prepare_backward(
+prepared = block_sparse_attention_backward_metadata(
     q2k_block_index, block_sparse_num, block_sizes, q2k_block_nums, seqlen_q=q.shape[2], seqlen_k=k.shape[2], sparse_block_size=64
 )
 for layer in layers:  # every backward over this mask skips the metadata kernels
     dq, dk, dv = block_sparse_attention_backward(do, q, k, v, o, lse, q2k_block_index, block_sparse_num, block_sizes, q2k_block_nums, sparse_block_size=64, metadata=prepared)
 ```
 
-The positional arguments of `block_sparse_attention_prepare_backward` have the
+The positional arguments of `block_sparse_attention_backward_metadata` have the
 backward's meaning; `bucket_size_blocks` is fixed when the object is built
 (`None` selects the SM90 default) and a backward may pass the same value or
 `None`. The object keeps the metadata tensors alive and remembers their

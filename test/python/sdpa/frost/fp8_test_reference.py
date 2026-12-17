@@ -15,13 +15,18 @@ _E5M2_EDGE_MAX = 4.25e-2  # upper edge of the measured window (0.0404, 0.0406, 0
 _CURRENT_ITEM_IS_KNOWN_EDGE = False
 
 # The kernels' softmax: 128-wide KV tiles, a running max in log2 units that moves only when a
-# tile beats it by more than config_sm100.rescale_threshold (4 at fp8), P cast to the INPUT fp8
-# type for P@V (scale_s/descale_s are accepted and ignored) while the row sum keeps the fp32 P,
-# and the sink added to the sum after the loop. sdpa.fp8_ref.compute_ref is that softmax
-# (BLOCK = 128, rescale_threshold in log2 units, sink_in_max=False); its s_scale is the cast
-# scale times 2**rescale_threshold. The d128 cell casts P * 2**4
-# (prefill_d128_fp8_sm100.P_CAST_LOG2_SCALE); the others cast P as is.
-_P_RESCALE_THRESHOLD_LOG2 = 4.0
+# tile beats it by more than config_common.rescale_threshold (0.75 at E4M3, 4 at E5M2), P cast to
+# the INPUT fp8 type for P@V with an internal bias while the row sum keeps the fp32 P, and the sink
+# added to the sum after the loop. sdpa.fp8_ref.compute_ref is that softmax (BLOCK = 128,
+# rescale_threshold in log2 units, sink_in_max=False); its s_scale is the cast scale times
+# 2**rescale_threshold. E4M3 casts P * 2**8 on every head dim (config_common.E4M3_P_CAST_LOG2_SCALE);
+# E5M2 casts P * 2**4 on the d128 cell and P as is on the others.
+
+
+def _p_rescale_threshold_log2(in_key):
+    from cudnn.sdpa.fwd.config_common import rescale_threshold
+
+    return rescale_threshold(0 if in_key == "e4m3" else 1)
 
 
 class _ReferenceWithStats(NamedTuple):
@@ -29,7 +34,11 @@ class _ReferenceWithStats(NamedTuple):
     stats: torch.Tensor
 
 
-def _p_cast_log2_scale(d_qk):
+def _p_cast_log2_scale(d_qk, in_key):
+    from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
+
+    if in_key == "e4m3":
+        return E4M3_P_CAST_LOG2_SCALE
     return 4.0 if d_qk <= 128 else 0.0
 
 
@@ -51,8 +60,12 @@ def _ref(
     seq_lens_q=None,
     seq_lens_kv=None,
     return_stats=False,
+    sink_max=False,
 ):
-    """sdpa.fp8_ref.compute_ref on this file's bhsd fp8 tensors (fp32 O, natural-log LSE [b, h, s])."""
+    """sdpa.fp8_ref.compute_ref on this file's bhsd fp8 tensors (fp32 O, natural-log LSE [b, h, s]).
+
+    ``sink_max`` is the D192 FP8 kernel's sink convention for rows whose keys fit one 128-key tile: P is cast relative to
+    max(sink, row max) and only the P@V numerator is rounded; the sink joins the fp32 row sum."""
     from sdpa.fp8_ref import compute_ref
 
     b, h_q, s_q, d_qk = q8.shape
@@ -64,7 +77,8 @@ def _ref(
             torch.as_tensor(seq_lens_q if seq_lens_q is not None else [s_q] * b, dtype=torch.int32, device=dev),
             torch.as_tensor(seq_lens_kv if seq_lens_kv is not None else [s_kv] * b, dtype=torch.int32, device=dev),
         )
-    s_scale = 2.0 ** (_p_cast_log2_scale(d_qk) + _P_RESCALE_THRESHOLD_LOG2)
+    threshold = 0.0 if sink_max else _p_rescale_threshold_log2(in_key)
+    s_scale = 2.0 ** (_p_cast_log2_scale(d_qk, in_key) + threshold)
     o, stats, _ = compute_ref(
         q8.transpose(1, 2),
         k8.transpose(1, 2),
@@ -82,10 +96,10 @@ def _ref(
         right_bound=right_bound if is_causal else None,
         diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT if bottom_right else cudnn.diagonal_alignment.TOP_LEFT,
         sink_token=sinks.view(1, h_q, 1, 1) if sinks is not None else None,
-        rescale_threshold=_P_RESCALE_THRESHOLD_LOG2,
+        rescale_threshold=threshold,
         dtype=torch.float64,
         quantize_o=False,
-        sink_in_max=False,
+        sink_in_max=sink_max,
     )
     o = o.transpose(1, 2)
     return _ReferenceWithStats(o, stats.squeeze(-1)) if return_stats else o
@@ -114,8 +128,8 @@ def _ref_kwargs(sdpa_kwargs):
 def _half_atol(in_key, d_v=None):
     # _ref casts P the way the kernels do, so this is the residual of what the
     # reference does NOT mirror. d128/d192/d512 cells: exp2 is MUFU, the cast
-    # reference matches to <= 0.006 (fp64, offline) except the d192 e5m2+sink
-    # path, whose kernel scales the rescale threshold by log2(e) (0.03). The
+    # reference matches to <= 0.006 (fp64, offline) except on d192 sink rows,
+    # whose kernel casts P relative to a sink-seeded max (``sink_max``). The
     # d256 cell computes exp2 with ex2_emulation_2 (degree-1/2 polynomial) on
     # part of every tile and, under a plain causal mask, for the rescale factor
     # too: ~40% of its P values sit one fp8 step off an exact-exp2 cast, up to

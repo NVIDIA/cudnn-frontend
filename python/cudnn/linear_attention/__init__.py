@@ -10,6 +10,7 @@ _LAZY_EXPORTS = {
     "kimi_delta_attention": ("cudnn.linear_attention.ops", "kimi_delta_attention"),
     "gated_delta_net_v2": ("cudnn.linear_attention.ops", "gated_delta_net_v2"),
     "gated_delta_product": ("cudnn.linear_attention.ops", "gated_delta_product"),
+    "gated_delta_product_open_chunk_size": ("cudnn.linear_attention.ops", "gated_delta_product_open_chunk_size"),
     "gated_delta_net_summary": ("cudnn.linear_attention.ops", "gated_delta_net_summary"),
     "kimi_delta_attention_summary": ("cudnn.linear_attention.ops", "kimi_delta_attention_summary"),
     "gated_delta_net_v2_summary": ("cudnn.linear_attention.ops", "gated_delta_net_v2_summary"),
@@ -66,13 +67,14 @@ def _collect(ids, *specs):
 
 
 def GdnEngines(ids):
-    """The GDN family, frost first and cuTile second (candidate order, not rank)."""
+    """The GDN family: frost, cuTile, the opt-in CAKE route and the Hopper sm90 path (candidate order, not rank)."""
     return _collect(
         ids,
         ("gdn_frost", "cudnn.linear_attention.frost.gdn_engine", "GdnFrostEngine"),
         ("gdn_cutile", "cudnn.linear_attention.cutile.gdn_engine", "GdnCuTileEngine"),
         ("gdn_summary_frost", "cudnn.linear_attention.frost.gdn_engine", "GdnSummaryFrostEngine"),
         ("gdn_cake_det", "cudnn.linear_attention.cake.gdn_engine", "GdnCakeDetEngine"),
+        ("gdn_hopper_cuda", "cudnn.linear_attention.hopper.gdn_cuda_engine", "GdnHopperCudaEngine"),
     )
 
 
@@ -87,6 +89,8 @@ def KdaEngines(ids):
         ("kda_cake", "cudnn.linear_attention.cake.kda_engine", "KdaCakeEngine"),
         ("kda_hopper", "cudnn.linear_attention.hopper.kda_engine", "KdaHopperEngine"),
         ("kda_hopper_cuda", "cudnn.linear_attention.hopper.cuda_engine", "KdaHopperCudaEngine"),
+        ("kda_summary_hopper_cuda", "cudnn.linear_attention.hopper.summary_engine", "KdaSummaryHopperCudaEngine"),
+        ("kda_summary_hopper_scan", "cudnn.linear_attention.hopper.summary_engine", "KdaSummaryHopperScanEngine"),
     )
 
 
@@ -105,6 +109,7 @@ def GdpEngines(ids):
         ids,
         ("gdp_frost", "cudnn.linear_attention.frost.gdp_engine", "GdpFrostEngine"),
         ("gdp_summary_frost", "cudnn.linear_attention.frost.gdp_engine", "GdpSummaryFrostEngine"),
+        ("gdp_step_frost", "cudnn.linear_attention.frost.gdp_engine", "GdpStepFrostEngine"),
     )
 
 

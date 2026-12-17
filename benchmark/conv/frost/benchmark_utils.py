@@ -8,16 +8,20 @@ from __future__ import annotations
 import argparse
 import csv
 import fnmatch
+import getpass
 import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import cudnn
 import torch
@@ -25,9 +29,17 @@ import torch
 from cudnn.conv.frost.tile_config import ConvTileConfig, by_name
 from cudnn.engines.engine_ids import is_backend_engine
 
-_L2_BYTES = 126 * 1024 * 1024  # B200 class
+_L2_BYTES_FALLBACK = 126 * 1024 * 1024  # only when the device cannot report its own L2 size
 _AUTO_POOL_BUDGET_BYTES = 4 * 1024 * 1024 * 1024
 _AUTO_NBUF_CAP = 1024
+
+
+def _l2_bytes() -> int:
+    """L2 size of the benchmark device, so the rotation pool stays larger than that cache."""
+    try:
+        return int(torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size)
+    except (AttributeError, RuntimeError):
+        return _L2_BYTES_FALLBACK
 
 
 @dataclass(frozen=True)
@@ -161,7 +173,7 @@ def resolve_nbuf(spec: str, per_set_bytes: int) -> int:
         except ValueError as exc:
             raise ValueError("--rotate-buffers must be 'auto' or a positive integer") from exc
 
-    nbuf = max(2, -(-int(1.5 * _L2_BYTES) // per_set_bytes))
+    nbuf = max(2, -(-int(1.5 * _l2_bytes()) // per_set_bytes))
     budget = _AUTO_POOL_BUDGET_BYTES
     if torch.cuda.is_available():
         free, _total = torch.cuda.mem_get_info()
@@ -239,18 +251,18 @@ def _report_tag(implementation: str, tile_config: Optional[str]) -> str:
 @contextmanager
 def _report_prefix(script: str, output: Optional[str], implementation: str, tile_config: Optional[str] = None):
     tag = _report_tag(implementation, tile_config)
-    if output is None:
-        stem = os.path.splitext(os.path.basename(script))[0]
-        with tempfile.TemporaryDirectory(prefix=f"{stem}_{tag}_") as workdir:
-            yield os.path.join(workdir, "report")
-        return
+    stem = os.path.splitext(os.path.basename(script))[0]
+    with tempfile.TemporaryDirectory(prefix=f"{stem}_{tag}_") as workdir:
+        if output is None:
+            yield os.path.join(workdir, "report"), workdir
+            return
 
-    base = os.path.abspath(os.path.expanduser(output))
-    if base.endswith(".nsys-rep"):
-        base = base[: -len(".nsys-rep")]
-    report_prefix = f"{base}_{tag}"
-    os.makedirs(os.path.dirname(report_prefix), exist_ok=True)
-    yield report_prefix
+        base = os.path.abspath(os.path.expanduser(output))
+        if base.endswith(".nsys-rep"):
+            base = base[: -len(".nsys-rep")]
+        report_prefix = f"{base}_{tag}"
+        os.makedirs(os.path.dirname(report_prefix), exist_ok=True)
+        yield report_prefix, workdir
 
 
 def profile(
@@ -260,6 +272,7 @@ def profile(
     shape: ConvShape,
     nbuf: int,
     tile_config: Optional[str] = None,
+    extra_inner: Sequence[str] = (),
 ) -> list[KernelStats]:
     nsys = "/usr/local/bin/nsys" if os.path.exists("/usr/local/bin/nsys") else shutil.which("nsys")
     if nsys is None:
@@ -293,8 +306,10 @@ def profile(
         inner += ["--check-correctness"]
     if tile_config is not None:
         inner += ["--_tile-config", tile_config]
+    if extra_inner:
+        inner += list(extra_inner)
 
-    with _report_prefix(script, args.output, implementation, tile_config) as report_prefix:
+    with _report_prefix(script, args.output, implementation, tile_config) as (report_prefix, workdir):
         profile_command = [
             nsys,
             "profile",
@@ -310,7 +325,13 @@ def profile(
         ]
         print(f"  + {shlex.join(profile_command)}", flush=True)
         env = os.environ.copy()
-        env.setdefault("TMPDIR", tempfile.gettempdir())
+        base_tmp = env.get("TMPDIR") or tempfile.gettempdir()
+        user = env.get("USER") or env.get("USERNAME") or getpass.getuser()
+        env.setdefault("CUTE_DSL_CACHE_DIR", os.path.join(base_tmp, user, "cutlass_python_cache"))
+        # Give each nsys invocation its own TMPDIR so its SessionManager teardown
+        # ($TMPDIR/nvidia/nsight_systems) cannot delete another concurrent session's
+        # quadd_session_* directory on a shared filesystem.
+        env["TMPDIR"] = env["TMP"] = env["TEMP"] = workdir
 
         if args.verbose:
             result = subprocess.run(profile_command, stdout=None, stderr=subprocess.PIPE, text=True, env=env)
@@ -470,3 +491,344 @@ def run_sweep(
         return 0
     print("  no Frost tile configuration completed successfully", file=sys.stderr)
     return 1
+
+
+GRAD_DTYPES = {
+    "bf16": (torch.bfloat16, cudnn.data_type.BFLOAT16),
+    "fp16": (torch.float16, cudnn.data_type.HALF),
+}
+
+
+def frost_output_dtype(dtype_name: str):
+    """Map CLI dtype name to its CuTeDSL output type lazily."""
+    import cutlass
+
+    return {"bf16": cutlass.BFloat16, "fp16": cutlass.Float16}[dtype_name]
+
+
+@dataclass(frozen=True)
+class GradCase:
+    """One measured convolution-gradient shape with derived geometry."""
+
+    name: str
+    shape: ConvShape
+    spatial: tuple[int, int, int]
+    flops: int
+    per_set_bytes: int
+
+
+def build_grad_cases(args, *, flops_fn: Callable[[ConvShape, tuple[int, int, int]], int]) -> list[GradCase]:
+    """Derive measured geometry, FLOPs, and buffer footprint for every requested shape."""
+    item_size = GRAD_DTYPES[args.dtype][0].itemsize
+    cases = []
+    for index, shape in enumerate(args.shape, start=1):
+        try:
+            spatial = output_spatial(shape, args.pre_padding, args.post_padding, args.stride, args.dilation)
+        except ValueError as exc:
+            raise ValueError(f"--shape {shape}: {exc}") from exc
+        flops = flops_fn(shape, spatial)
+        x_elements = shape.n * shape.c * shape.d * shape.h * shape.w
+        dy_elements = shape.n * shape.k * spatial[0] * spatial[1] * spatial[2]
+        w_elements = shape.k * shape.c * shape.t * shape.r * shape.s
+        per_set = item_size * (x_elements + dy_elements + w_elements)
+        cases.append(GradCase(f"S{index}", shape, spatial, flops, per_set))
+    return cases
+
+
+def parse_tile_configs(spec: str) -> list[str]:
+    """Parse and deduplicate comma-separated catalog tile config names."""
+    names = []
+    for name in (value.strip() for value in spec.split(",")):
+        if not name:
+            continue
+        by_name(name)  # unknown names fail here, before any GPU work
+        names.append(name)
+    if not names:
+        raise SystemExit("--configs selected no tile configuration")
+    return list(dict.fromkeys(names))
+
+
+def _shell(command: Sequence[str]) -> str:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=60).stdout.strip()
+    except Exception:  # noqa: BLE001 - context only, never fatal
+        return ""
+
+
+def _mhz(text: Optional[str]) -> Optional[int]:
+    digits = "".join(character for character in (text or "") if character.isdigit())
+    return int(digits) if digits else None
+
+
+def _device_uuid(index: Optional[int] = None) -> str:
+    """UUID of a visible device, as nvidia-smi prints it without its ``GPU-`` prefix."""
+    index = torch.cuda.current_device() if index is None else index
+    return str(getattr(torch.cuda.get_device_properties(index), "uuid", "") or "")
+
+
+def _nvidia_smi_rows(fields: str) -> dict[str, list[str]]:
+    """Query nvidia-smi fields per GPU, keyed by UUID; empty when nvidia-smi is unusable."""
+    text = _shell(["nvidia-smi", f"--query-gpu=uuid,{fields}", "--format=csv,noheader,nounits"])
+    rows = {}
+    for line in text.splitlines():
+        parts = [value.strip() for value in line.split(",")]
+        if len(parts) > 1:
+            rows[parts[0].removeprefix("GPU-")] = parts[1:]
+    return rows
+
+
+def _mhz_text(value: Optional[int]) -> str:
+    return f"{value} MHz" if value is not None else "unknown"
+
+
+def clock_status(args) -> dict:
+    """SM clock of the benchmark device, and whether it matches the reference clock."""
+    index = torch.cuda.current_device()
+    properties = torch.cuda.get_device_properties(index)
+    sm_clock, max_sm_clock, mem_clock = _nvidia_smi_rows("clocks.sm,clocks.max.sm,clocks.mem").get(_device_uuid(index), (None, None, None))
+    device = {
+        "index": index,
+        "name": properties.name,
+        "sm_clock_mhz": _mhz(sm_clock),
+        "max_sm_clock_mhz": _mhz(max_sm_clock),
+        "mem_clock_mhz": _mhz(mem_clock),
+    }
+    expected = args.expect_clock_mhz
+    locked = None if not expected else device["max_sm_clock_mhz"] == expected
+    return {"expected_sm_clock_mhz": expected, "locked": locked, "device": device}
+
+
+def print_clock_status(clocks: dict) -> None:
+    device = clocks["device"]
+    print(
+        f"  [clock: gpu{device['index']} {device['name']} sm={_mhz_text(device['sm_clock_mhz'])} "
+        f"max_sm={_mhz_text(device['max_sm_clock_mhz'])} mem={_mhz_text(device['mem_clock_mhz'])}]"
+    )
+    if clocks["locked"] is False:
+        expected = clocks["expected_sm_clock_mhz"]
+        print(f"  [WARNING: max SM clock is not the {expected} MHz reference; lock the clock (nvidia-smi -lgc {expected},{expected}) for comparable runs]")
+    elif clocks["locked"]:
+        print(f"  [clock: max SM clock matches the {clocks['expected_sm_clock_mhz']} MHz reference]")
+
+
+class ClockSampler:
+    """Sample the benchmark device's SM clock and power while the benchmark runs.
+
+    Nsight measures GPU kernel time, which says nothing about the clock the
+    kernel ran at. On an unlocked GPU two measurements taken seconds apart can
+    sit at different boost states, so every measurement records the clock it
+    actually ran at. The window spans the whole nsys invocation (process start,
+    JIT, the measured loop), so the peak sample is the clock the loop ran at.
+    """
+
+    def __init__(self, interval: float = 0.2) -> None:
+        self.interval = interval
+        self.uuid = _device_uuid()
+        self.samples: list[tuple[float, Optional[int], Optional[float]]] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="clock-sampler", daemon=True)
+
+    def _sample(self) -> tuple[Optional[int], Optional[float]]:
+        rows = _nvidia_smi_rows("clocks.sm,power.draw")
+        # Report the device this process runs on, not whichever GPU nvidia-smi lists first.
+        fields = rows.get(self.uuid, []) if self.uuid else next(iter(rows.values()), [])
+        power = None
+        if len(fields) > 1:
+            try:
+                power = float(fields[1])
+            except ValueError:
+                power = None
+        return (_mhz(fields[0]) if fields else None), power
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            clock, power = self._sample()
+            self.samples.append((time.monotonic(), clock, power))
+            self._stop.wait(self.interval)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def window(self, start: float, end: float) -> dict:
+        """Clock/power statistics over one measurement window."""
+        window = [sample for sample in self.samples if start <= sample[0] <= end]
+        if not window:
+            return {}
+        clocks = [clock for _, clock, _ in window if clock]
+        powers = [power for _, _, power in window if power is not None]
+        return {
+            "samples": len(window),
+            "sm_clock_mhz_mean": round(statistics.fmean(clocks)) if clocks else None,
+            "sm_clock_mhz_min": min(clocks) if clocks else None,
+            "sm_clock_mhz_max": max(clocks) if clocks else None,
+            "power_w_mean": round(statistics.fmean(powers), 1) if powers else None,
+        }
+
+
+def tflops(flops: int, ms: float) -> float:
+    return flops / (ms * 1e-3) / 1e12
+
+
+def clock_text(record: Optional[dict]) -> str:
+    value = ((record or {}).get("clock") or {}).get("sm_clock_mhz_max")
+    return f"{value:6d}" if value else "     -"
+
+
+def make_grad_parser(description: str, default_config: str) -> argparse.ArgumentParser:
+    """Build the shared CLI parser for multi-shape FROST convolution-gradient benchmarks."""
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "--shape",
+        type=ConvShape.parse,
+        action="append",
+        required=True,
+        metavar="N,C,D,H,W,K,T,R,S",
+        help="shape to benchmark; repeat the flag to measure several shapes under the same padding, stride and dilation",
+    )
+    parser.add_argument("--pre-padding", type=triplet, default=(0, 0, 0), help="lower D,H,W padding (default: 0,0,0)")
+    parser.add_argument("--post-padding", type=triplet, default=(0, 0, 0), help="upper D,H,W padding (default: 0,0,0)")
+    parser.add_argument("--stride", type=triplet, default=(1, 1, 1), help="D,H,W stride (default: 1,1,1)")
+    parser.add_argument("--dilation", type=triplet, default=(1, 1, 1), help="D,H,W dilation (default: 1,1,1)")
+    parser.add_argument("--dtype", default="bf16", choices=tuple(GRAD_DTYPES), help="operand dtype (default: bf16)")
+    parser.add_argument(
+        "--configs",
+        default=default_config,
+        help=f"comma-separated tile config names (default: {default_config})",
+    )
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--iters", type=int, default=100)
+    parser.add_argument(
+        "--rotate-buffers",
+        default="auto",
+        metavar="N",
+        help="number of independent tensor sets to rotate; 'auto' makes the pool larger than L2 (default: auto)",
+    )
+    parser.add_argument(
+        "--expect-clock-mhz",
+        type=int,
+        default=None,
+        help="max SM clock that --require-clock demands and reports when it is wrong (default: no reference clock)",
+    )
+    parser.add_argument("--require-clock", action="store_true", help="refuse to run unless the max SM clock equals --expect-clock-mhz")
+    parser.add_argument(
+        "-o",
+        "--output",
+        metavar="PREFIX",
+        help="keep the nsys reports under PREFIX, one per shape and tile configuration (default: temporary reports)",
+    )
+    parser.add_argument("--check-correctness", action="store_true", help="check each FROST config against the cuDNN backend before timing")
+    parser.add_argument("--_nsys-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_implementation", choices=("frost", "cudnn"), help=argparse.SUPPRESS)
+    parser.add_argument("--_tile-config", help=argparse.SUPPRESS)
+    parser.add_argument("-v", "--verbose", action="store_true", help="print worker output, kernel breakdowns and full failures")
+    return parser
+
+
+def run_grad_worker(
+    args,
+    case: GradCase,
+    nbuf: int,
+    *,
+    make_data: Callable,
+    build_frost: Callable,
+    build_cudnn: Callable,
+    check_correctness: Callable,
+) -> int:
+    """Execute one nsys worker process: optional correctness check, warmup, and profiled loop."""
+    torch_dtype, fe_dtype = GRAD_DTYPES[args.dtype]
+    warmup_data = make_data(case, torch_dtype)
+
+    if args._implementation == "frost":
+        plan_name, execute = build_frost(args._tile_config, case, fe_dtype, args)
+        if args.check_correctness:
+            check_correctness(args, case, warmup_data, torch_dtype, fe_dtype)
+    else:
+        plan_name, execute = build_cudnn(case, fe_dtype, args)
+
+    pool = [make_data(case, torch_dtype) for _ in range(nbuf)]
+    for _ in range(args.warmup):
+        execute(warmup_data)
+    torch.cuda.synchronize()
+    print(f"[worker] {args._implementation}: selected {plan_name!r}; capturing {args.iters} iterations", flush=True)
+
+    cudart = torch.cuda.cudart()
+    cudart.cudaProfilerStart()
+    try:
+        for iteration in range(args.iters):
+            execute(pool[iteration % nbuf])
+        torch.cuda.synchronize()
+    finally:
+        cudart.cudaProfilerStop()
+    return 0
+
+
+def print_grad_banner(title: str, clocks: dict, sampler: ClockSampler, args, cases: Sequence[GradCase], configs: Sequence[str]) -> bool:
+    """Print benchmark header and return False if --require-clock refuses to proceed."""
+    gpu_name = torch.cuda.get_device_name()
+    cc = torch.cuda.get_device_capability()
+    print(f"\n=== {title}, {args.dtype.upper()} ===")
+    print(f"  [gpu: {gpu_name}, sm{cc[0]}{cc[1]}, {torch.cuda.device_count()} visible]")
+    print_clock_status(clocks)
+    print("  [timer: nsys cudaProfilerApi capture range, cuda_gpu_kern_sum; graph build/JIT/allocation/warmup excluded]")
+    print(f"  [clock: sampled every {sampler.interval:.1f} s; the SM MHz column is the highest SM clock sampled during that measurement]")
+    print(f"  [warmup: {args.warmup}; measured iterations: {args.iters}]")
+    print("  [speedup: cuDNN kernel time / FROST kernel time]")
+    print(f"  [{len(cases)} shape(s), {len(configs)} tile configuration(s)]")
+    if args.check_correctness:
+        print("  [correctness: each FROST config checked against the cuDNN backend before the capture range; a mismatch fails that config]")
+    if args.require_clock and clocks["locked"] is not True:
+        print(
+            f"  [refusing to run: the max SM clock is not the {args.expect_clock_mhz} MHz reference. "
+            f"Lock it with `nvidia-smi -lgc {args.expect_clock_mhz},{args.expect_clock_mhz}`, or drop --require-clock "
+            f"to measure at the current clock]",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def print_grad_table(
+    cases: Sequence[GradCase],
+    configs: Sequence[str],
+    cudnn_results: dict,
+    per_config: dict,
+    *,
+    extra_column: Optional[tuple[str, str]] = None,
+) -> None:
+    """Print one FROST-versus-cuDNN table per tile configuration."""
+    extra_hdr = f" {extra_column[0]:>7s}" if extra_column else ""
+    header = f"  {'shape':6s}{extra_hdr} {'FROST µs':>10s} {'TFLOPS':>10s} {'cuDNN µs':>10s} {'TFLOPS':>10s} {'speedup':>8s} {'SM MHz':>7s}"
+    rule = "=" * len(header)
+    print("\n" + rule)
+    for index, config_name in enumerate(configs):
+        measured = per_config[config_name]
+        if index:
+            print()
+        print(f"  {config_name}")
+        print(header)
+        for case in cases:
+            frost = measured.get(case.name)
+            if frost is None:
+                blank_extra = f" {'':>7s}" if extra_column else ""
+                print(f"  {case.name:6s}{blank_extra} {'FAILED':>10s}")
+                continue
+            extra_val = f" {frost[extra_column[1]]:7d}" if extra_column else ""
+            frost_us = frost["kernel_ms"] * 1e3
+            baseline = cudnn_results.get(case.name)
+            if baseline is None:
+                print(f"  {case.name:6s}{extra_val} {frost_us:10.1f} {frost['tflops']:10.2f} {'':>10s} {'':>10s} {'':>8s} {clock_text(frost)}")
+            else:
+                base_us = baseline["kernel_ms"] * 1e3
+                print(
+                    f"  {case.name:6s}{extra_val} {frost_us:10.1f} {frost['tflops']:10.2f} "
+                    f"{base_us:10.1f} {baseline['tflops']:10.2f} {baseline['kernel_ms'] / frost['kernel_ms']:7.2f}x {clock_text(frost)}"
+                )
+        ratios = [
+            cudnn_results[case.name]["kernel_ms"] / measured[case.name]["kernel_ms"] for case in cases if case.name in measured and case.name in cudnn_results
+        ]
+        if ratios:
+            print(f"  geomean speedup vs cuDNN: {(torch.tensor(ratios).log().mean().exp().item()):.2f}x over {len(ratios)} shape(s)")
+    print(rule)

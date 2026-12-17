@@ -145,3 +145,37 @@ def test_public_grouped_record_rebuild_and_capture(monkeypatch, owner, thd, pack
     helper.check_case(fresh, workspace)
     with pytest.raises((ValueError, RuntimeError), match="20609|owned by|not supported|No execution plans"):
         helper.make_graph(case, LEGACY_ROW, 20609, record=(20609, {}))
+
+
+@requires_dsl
+@requires_bwd_engine_row(ACCUMULATION_OWNER)
+@pytest.mark.parametrize("owner", [ACCUMULATION_OWNER, TWO_CTA_OWNER])
+def test_thd_capacity_declaration_matches_tight_per_sequence(owner):
+    """A capacity-shaped THD declaration (a batch bucket padded with empty sequences, S and both totals set to the token
+    capacity) runs the same fixed body over the same live tokens as the tight declaration (S = the longest sequence): each
+    sequence's dK / dV are byte-identical across the two, and both pass the reference and guard checks. dQ accumulates in
+    FP32 atomics, so it is held to the reference only."""
+    import torch
+
+    import d128_grouped_test_utils as helper
+    from cudnn.sdpa.bwd import prepared_sm100_d128_grouped_2cta as pair
+    from test_sdpa_bwd_d128_accum_sm100 import _require_accumulation
+
+    _require_accumulation()
+    if owner == TWO_CTA_OWNER and pair.max_active_pairs(torch.device("cuda", torch.cuda.current_device())) < 1:
+        pytest.skip("device does not admit a two-CTA cluster")
+    lens, empty, capacity = (65, 0, 129, 33), (0,) * 4, 512
+    tight = helper.make_case(lens, lens, causal=True)
+    padded = lens + empty
+    sequences = tight.sequences + helper.reference_sequences(empty, empty, tight.hq, tight.hkv, tight.dtype, True)
+    wide = helper.make_case(padded, padded, causal=True, sequences=sequences, envelope=(capacity, capacity), capacities=(capacity, capacity))
+    for case in (tight, wide):
+        graph, refs = helper.make_graph(case, owner, OWNERS[owner])
+        workspace = helper.make_workspace(graph.get_workspace_size())
+        helper.poison(case, workspace)
+        graph.execute(helper.variant_pack(case, refs), workspace.tensor)
+        helper.check_case(case, workspace)
+    for role in ("dk", "dv"):
+        for i, n in enumerate(lens):
+            a, b = tight.origins[role][i], wide.origins[role][i]
+            assert torch.equal(tight.tensors[role][0, a : a + n].view(torch.int16), wide.tensors[role][0, b : b + n].view(torch.int16)), (role, i)

@@ -106,7 +106,9 @@ def reference_backward(q, k, v, out, dout, lse, topk_idxs, scale=SCALE, dtype=to
     return dq, dk, dv
 
 
-def make_inputs(seq_len, seed, grad_scale=1.0, device="cuda", h_kv=2, cu_seqlens=None, width=W, saved_output_dtype=torch.bfloat16, h_q=None):
+def make_inputs(
+    seq_len, seed, grad_scale=1.0, device="cuda", h_kv=2, cu_seqlens=None, width=W, saved_output_dtype=torch.bfloat16, h_q=None, dtype=torch.bfloat16
+):
     """Random QSA backward operands. ``grad_scale`` shrinks dO to training-like gradient magnitudes.
 
     ``cu_seqlens`` (a Python list) packs several sequences into the T rows; the returned dict then carries it as an
@@ -116,10 +118,10 @@ def make_inputs(seq_len, seed, grad_scale=1.0, device="cuda", h_kv=2, cu_seqlens
     h_q = GROUP * h_kv if h_q is None else h_q
 
     def randn(*shape):
-        return torch.randn(shape, device=device, generator=generator, dtype=torch.float32).to(torch.bfloat16)
+        return torch.randn(shape, device=device, generator=generator, dtype=torch.float32).to(dtype)
 
     q, k, v = randn(seq_len, h_q, D), randn(seq_len, h_kv, D), randn(seq_len, h_kv, D)
-    dout = (torch.randn((seq_len, h_q, D), device=device, generator=generator) * grad_scale).to(torch.bfloat16)
+    dout = (torch.randn((seq_len, h_q, D), device=device, generator=generator) * grad_scale).to(dtype)
     topk_idxs = make_topk_idxs(seq_len, generator, cu_seqlens, width)
     out, lse = reference_forward(q, k, v, topk_idxs, saved_output_dtype)
     if saved_output_dtype == torch.float32:
@@ -144,3 +146,30 @@ def assert_grads_close(name, actual, expected, rel_l2_tol=1e-2, row_rel_tol=5e-2
     worst = float(row_rel.max())
     assert rel_l2 <= rel_l2_tol, f"{name}: relative L2 error {rel_l2:.3e} > {rel_l2_tol}"
     assert worst <= row_rel_tol, f"{name}: worst row error {worst:.3e} > {row_rel_tol} at row {divmod(int(row_rel.argmax()), row_rel.shape[1])}"
+
+
+def queries_behind_keys(bounds, queries, seed, device="cuda", h_q=12, h_kv=1, dtype=torch.bfloat16):
+    """Operands of an indexed QSA call whose ``queries`` are the last rows of the K/V rows ``bounds`` describes.
+
+    ``bounds`` (a Python list) holds the document boundaries of the K/V rows. Returns the operands of all K/V rows
+    (index width 2052), the first query's key position ``Q0``, and the ``qsa_indexed_backward`` options of the
+    ``causal_topk`` mode, whose ``cu_seqlens`` and ``max_seq_len`` describe the K/V rows. The rows from ``Q0`` on of
+    ``q``, ``dout`` and ``topk_idxs`` are the call's queries.
+    """
+    keys = bounds[-1]
+    packed = len(bounds) > 2
+    inputs = make_inputs(
+        keys,
+        seed,
+        device=device,
+        h_kv=h_kv,
+        cu_seqlens=bounds if packed else None,
+        width=2052,
+        saved_output_dtype=torch.float32,
+        h_q=h_q,
+        dtype=dtype,
+    )
+    options = {"selection_mode": "causal_topk", "max_seq_len": max(end - start for start, end in zip(bounds[:-1], bounds[1:]))}
+    if packed:
+        options["cu_seqlens"] = inputs["cu_seqlens"]
+    return inputs, keys - queries, options

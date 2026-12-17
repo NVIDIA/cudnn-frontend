@@ -253,16 +253,20 @@ def test_split_launch_domain():
 
     params = config_sm90.TemplateParams(split_kv=3)
     config_sm90.validate_params(params)
-    with pytest.raises(ValueError, match="dense Q"):
-        config_sm90.validate_params(replace(params, thd_varlen=True))
+    with pytest.raises(ValueError, match="requires paged KV"):
+        config_sm90.validate_params(replace(params, thd_varlen=True, seq_kv_lens_present=True))
+    config_sm90.validate_params(replace(params, thd_varlen=True, seq_kv_lens_present=True, page_size=16))
     for splits in (0, 65536, True):
         with pytest.raises(ValueError, match="split_kv"):
             config_sm90.validate_params(replace(params, split_kv=splits))
     caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
     knobs = engines.SdpaFwdKnobs(split_kv=3, sched_policy=0)
-    assert engines.launch_grid_mismatch(caps, SimpleNamespace(b=65535, h_q=1), knobs) is None
+    assert engines.launch_grid_mismatch(caps, SimpleNamespace(b=65535, h_q=1, thd=False), knobs) is None
     for batch, heads, splits in ((65536, 1, 3), (1, 65536, 3), (1, 1, 65536)):
-        assert "65535" in engines.launch_grid_mismatch(caps, SimpleNamespace(b=batch, h_q=heads), replace(knobs, split_kv=splits))
+        assert "65535" in engines.launch_grid_mismatch(caps, SimpleNamespace(b=batch, h_q=heads, thd=False), replace(knobs, split_kv=splits))
+    # A THD launch puts batch x split_kv on gridDim.z.
+    assert engines.launch_grid_mismatch(caps, SimpleNamespace(b=21845, h_q=1, thd=True), knobs) is None
+    assert "gridDim.y/z" in engines.launch_grid_mismatch(caps, SimpleNamespace(b=21846, h_q=1, thd=True), knobs)
 
 
 @pytest.mark.parametrize("group", [12, 128])
@@ -275,3 +279,25 @@ def test_partial_pack_graph_binding(group, graph_mode, cudnn_handle):
 @pytest.mark.parametrize("group,splits,sched,mask", [(12, 1, 2, "causal"), (128, 3, 1, "br_window"), (128, 17, 0, "none")])
 def test_partial_pack_multiple_stages(dtype, group, splits, sched, mask):
     test_split_multiple_kv_stages(dtype, sched, True, mask, -0.125, splits, _heads=2 * group)
+
+
+@pytest.mark.parametrize("sq,splits", [(4, 2), (1, 32)], ids=["serial", "decode"])
+def test_split_combine_rows_past_int32_elements(sq, splits, _h=128, _d=512):
+    """The smallest batch whose half partial slab passes 2**31 elements: only the last split is live, so every output row
+    must be that split's row, read past the line."""
+    from cudnn.frost.compiled_cache import positional_entry
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b = 2**31 // (splits * sq * _h * _d) + 1
+    op = torch.zeros((splits * b, sq, _h, _d), dtype=torch.bfloat16, device="cuda")
+    lp = torch.full((splits * b, _h, sq), -float("inf"), device="cuda")
+    last = slice((splits - 1) * b, splits * b)
+    lp[last] = 0.0
+    pattern = (torch.arange(sq * _h * _d, device="cuda") % 251).view(1, sq, _h, _d) / 8
+    op[last] = pattern + (torch.arange(b, device="cuda") % 7).view(b, 1, 1, 1)
+    o = torch.full((b, sq, _h, _d), float("nan"), dtype=torch.bfloat16, device="cuda")
+    lse = torch.full((b, _h, sq), float("nan"), device="cuda")
+    fn = positional_entry(comb.compile_ptr(dtype_o="bf16", dtype_partial="bf16", has_lse=True))
+    fn(op.data_ptr(), lp.data_ptr(), o.data_ptr(), lse.data_ptr(), (b, _h, sq, _d), splits, o.stride(), lse.stride(), torch.cuda.current_stream().cuda_stream)
+    torch.testing.assert_close(o, op[last], atol=0, rtol=0)
+    torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)

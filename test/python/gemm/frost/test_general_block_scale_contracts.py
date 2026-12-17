@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 import types
 
 import cudnn
@@ -403,16 +404,17 @@ def test_gated_pair_weight_scales_of_one_shape_plan(lead):
 
 @requires_sm100_tree
 def test_frost_gemm_declines_cc_10_7_under_a_dsl_without_its_target(monkeypatch):
-    """The version floor admits nvidia-cutlass-dsl 4.7.x, whose Arch has no sm_107a: the support check names the
-    target and the version it found instead of admitting a plan whose compile fails inside the DSL."""
+    """A DSL build at the version floor can lack sm_107a (an internal RC): the support check names the target and the
+    version it found instead of admitting a plan whose compile fails inside the DSL."""
     g, _ = _moe_graph(4, 256, 256, 512)
     engine = FrostGemmEngine()
-    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.7.0")))
+    floor = ".".join(str(v) for v in buffers.CUTEDSL_MIN_VERSION)
+    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", floor)))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)
     monkeypatch.setattr(C, "_current_arch", lambda device=None: 107)
-    with pytest.raises(NotImplementedError, match=r"sm_107a.*4\.7\.0"):
+    with pytest.raises(NotImplementedError, match=rf"sm_107a.*{re.escape(floor)}"):
         C.probe_cutedsl()
-    with pytest.raises(NotImplementedError, match=r"frost_gemm: .*sm_107a.*4\.7\.0"):
+    with pytest.raises(NotImplementedError, match=rf"frost_gemm: .*sm_107a.*{re.escape(floor)}"):
         engine.check_support(g)
     facts = heuristics.analyze_facts(g)
     assert facts is not None and heuristics.recommend("A", facts, {"frost_gemm": 0}) == []
@@ -421,7 +423,7 @@ def test_frost_gemm_declines_cc_10_7_under_a_dsl_without_its_target(monkeypatch)
         monkeypatch.setattr(C, "_current_arch", lambda device=None, _a=arch: _a)
         C.probe_cutedsl()
     # A DSL with the target serves cc 10.7.
-    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", floor)))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(C, "_current_arch", lambda device=None: 107)
     C.probe_cutedsl()
@@ -432,7 +434,7 @@ def test_frost_gemm_declines_cc_10_7_under_a_dsl_without_its_target(monkeypatch)
         raise AssertionError("the target probe ran although the version floor declined")
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", unreachable)
-    with pytest.raises(NotImplementedError, match=r"requires nvidia-cutlass-dsl >= 4\.7\.0; found 4\.6\.0"):
+    with pytest.raises(NotImplementedError, match=rf"requires nvidia-cutlass-dsl >= {re.escape(floor)}; found 4\.6\.0"):
         C.probe_cutedsl()
 
 
@@ -517,20 +519,16 @@ def test_grouped_weight_scale_of_a_square_grid_is_refused_before_the_launch():
 
 @requires_sm100
 @pytest.mark.parametrize(
-    "N,layout,refused",
-    [
-        (512, "declared", False),
-        (512, "graph_contiguous", True),
-        (512, "kernel_contiguous", True),
-        (256, "graph_contiguous", False),
-        (256, "kernel_contiguous", False),
-    ],
+    "N,layout",
+    [(512, "declared"), (512, "graph_contiguous"), (512, "kernel_contiguous"), (256, "graph_contiguous"), (256, "kernel_contiguous")],
 )
-def test_grouped_weight_scale_bindings_through_graph_execute(N, layout, refused):
+def test_grouped_weight_scale_bindings_through_graph_execute(N, layout):
     """The public pack hands frost_gemm a buffer of the declared extents with its own strides, and describes a dense
     buffer of other extents (a kernel-order [E, N blocks, K blocks] one when N != K) as the declaration: either way the
-    plan reads the order that the call's shape settles, and refuses a square grid's buffer that only the declared
-    strides could settle."""
+    plan reads the order that the call's shape settles. A square grid's dense buffer (as many N blocks as K blocks)
+    addresses exactly the declared elements, so the pack describes it as the declaration and the plan reads it under
+    the declared strides, as the backend reads the pointer: the kernel-order buffer then reads right, and the
+    graph-order one as its transpose."""
     from cudnn.engines.manifest import MANIFEST
     from cudnn.gemm.frost.knobs import GemmKnobs
 
@@ -541,17 +539,22 @@ def test_grouped_weight_scale_bindings_through_graph_execute(N, layout, refused)
     g.create_execution_plan(engine_id, GemmKnobs.from_config(by_name(_TILE_128)).to_public())
     g.check_support()
     g.build_plans()
-    case.pack[case.t["sfb"][0]] = _scale_bindings(case.sb_nk[0])[layout]
+    buffer = _scale_bindings(case.sb_nk[0])[layout]
+    case.pack[case.t["sfb"][0]] = buffer
     workspace = torch.empty(max(1, g.get_workspace_size()), dtype=torch.uint8, device="cuda")
-    if refused:
-        with pytest.raises(ValueError, match=r"both the graph's order.*and the kernel's"):
-            g.execute(case.pack, workspace)
-        torch.cuda.synchronize()
-        assert torch.isnan(case.out.float()).all()
-        return
     g.execute(case.pack, workspace)
     torch.cuda.synchronize()
-    _check(case)
+    if N != 512 or layout != "graph_contiguous":
+        _check(case)
+        return
+    # The bytes of binding the declared view of the same storage.
+    got = case.out.clone()
+    declared = case.sb_nk[0].transpose(1, 2)
+    case.out.fill_(float("nan"))
+    case.pack[case.t["sfb"][0]] = torch.as_strided(buffer, declared.shape, declared.stride())
+    g.execute(case.pack, workspace)
+    torch.cuda.synchronize()
+    assert torch.equal(got.view(torch.int16), case.out.view(torch.int16))
 
 
 # A one-sided graph whose unscaled operand is bf16, fp16 or int8 (GPU)

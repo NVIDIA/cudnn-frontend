@@ -29,7 +29,15 @@ from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
 from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
-from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
+from cudnn.frost.tile_dsl.scheduler import (
+    SCHED_LPT_L2,
+    SCHED_NATURAL,
+    lpt_l2_launch,
+    lpt_l2_launch_coords,
+    lpt_l2_pow2_bytes,
+    lpt_l2_tile_coords,
+    lpt_tile_coords,
+)
 from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
 from cudnn.sdpa.fwd.config_sm100 import pack_gqa_group_size
@@ -176,6 +184,8 @@ class SM90FusedMultiHeadAttentionForward:
         seq_q_lens,
         seq_kv_lens,
         scale,
+        q_len,
+        kv_len,
         sP_xfer_raw,
         sQ,
         sK,
@@ -188,7 +198,6 @@ class SM90FusedMultiHeadAttentionForward:
         batch,
     ):
         q_base = tile * self.Q_TILE
-        q_len, kv_len = (cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv))
         bounds = compute_kv_loop_bounds(
             q_base, q_len, kv_len, 0, self.mask_flags, self.KV_TILE, self.Q_TILE, bottom_right=self.kv_loop_bottom_right, window_right=0
         )
@@ -266,7 +275,7 @@ class SM90FusedMultiHeadAttentionForward:
                         qk,
                         cutlass.Int32(0),
                         pipelines,
-                        active_masks=self.mask_flags | MASK_PADDED,
+                        active_masks=self.mask_flags | self.kv_tail_mask,
                         is_first_kv_tile=True,
                     )
                     right = cute.math.max(cutlass.Int32(0), work.kv_right)
@@ -287,18 +296,36 @@ class SM90FusedMultiHeadAttentionForward:
                             lo = hi
                     masked_end = cute.math.min(work.iterations, cute.math.max(cutlass.Int32(1), right - hi))
                     unmasked_end = cute.math.min(work.iterations, cute.math.max(masked_end, right - lo))
-                    for kv_step in cutlass.range(1, masked_end, unroll=1):
-                        pipelines = self.compute_one_kv_tile(
-                            basic_params, mma_params, softmax_params, qk, kv_step, pipelines, active_masks=self.mask_flags | MASK_PADDED, is_first_kv_tile=False
-                        )
+                    if cutlass.const_expr(not self.boundary_phases):
+                        masked_end, unmasked_end = cutlass.Int32(1), work.iterations
+                    if cutlass.const_expr(self.boundary_phases):
+                        for kv_step in cutlass.range(1, masked_end, unroll=1):
+                            pipelines = self.compute_one_kv_tile(
+                                basic_params,
+                                mma_params,
+                                softmax_params,
+                                qk,
+                                kv_step,
+                                pipelines,
+                                active_masks=self.mask_flags | self.kv_tail_mask,
+                                is_first_kv_tile=False,
+                            )
                     for kv_step in cutlass.range(masked_end, unmasked_end, unroll=1):
                         pipelines = self.compute_one_kv_tile(
                             basic_params, mma_params, softmax_params, qk, kv_step, pipelines, active_masks=MASK_NONE, is_first_kv_tile=False
                         )
-                    for kv_step in cutlass.range(unmasked_end, work.iterations, unroll=1):
-                        pipelines = self.compute_one_kv_tile(
-                            basic_params, mma_params, softmax_params, qk, kv_step, pipelines, active_masks=self.mask_flags | MASK_PADDED, is_first_kv_tile=False
-                        )
+                    if cutlass.const_expr(self.boundary_phases):
+                        for kv_step in cutlass.range(unmasked_end, work.iterations, unroll=1):
+                            pipelines = self.compute_one_kv_tile(
+                                basic_params,
+                                mma_params,
+                                softmax_params,
+                                qk,
+                                kv_step,
+                                pipelines,
+                                active_masks=self.mask_flags | self.kv_tail_mask,
+                                is_first_kv_tile=False,
+                            )
                     for row_half in cutlass.range_constexpr(2):
                         total = quad_reduce(softmax_params.partial_sum[row_half], "sum")
                         inv, value = normalize_row(softmax_params.anchor[row_half], softmax_params.scale, softmax_params.scale_log2, total, self.scale_mode)
@@ -309,7 +336,8 @@ class SM90FusedMultiHeadAttentionForward:
                         for row_half in cutlass.range_constexpr(2):
                             row = owned_row(local_tid, row_half)
                             token, subhead = (row // self.heads_per_tile + work.q_base, row % self.heads_per_tile)
-                            live = token < work.q_output_limit
+                            # Whole Q tiles launch no row past q_len.
+                            live = cutlass.Boolean(True) if cutlass.const_expr(self.q_rows_full) else token < work.q_output_limit
                             if live:
                                 q_head = work.head * self.heads_per_tile + subhead
                                 origin = cutlass.Int64(work.batch) * cutlass.Int64(lse.stride[0])
@@ -333,6 +361,9 @@ class SM90FusedMultiHeadAttentionForward:
         seq_q_lens,
         seq_kv_lens,
         scale: cutlass.Float32,
+        q_len: cutlass.Int32,
+        kv_len: cutlass.Int32,
+        lpt_l2=None,
         block_table=None,
         block_table_v=None,
     ):
@@ -387,28 +418,53 @@ class SM90FusedMultiHeadAttentionForward:
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync()
         tile_id, head, batch = cute.arch.block_idx()
-        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
+        if cutlass.const_expr(not self.runtime_s):
+            q_len, kv_len = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
+        # Facts the key carries let the length arithmetic fold: a square plan's diagonal offset is 0, and a whole-tile
+        # Q length divides by the tile exactly.
+        if cutlass.const_expr(self.square):
+            kv_len = q_len
+        if cutlass.const_expr(self.q_rows_full):
+            q_len = cute.assume(q_len, divby=self.tokens_per_tile)
+            if cutlass.const_expr(self.square):
+                kv_len = q_len
+        q_tiles = (q_len + self.tokens_per_tile - 1) // self.tokens_per_tile
+        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2 and not self.runtime_s):
             row_bytes = 2 * self.HEAD_TILE * self.storage_dtype.bytes
-            groups = SCHED_L2_BUDGET_BYTES // max(1, self.s_kv * row_bytes)
-            l2_bytes = (1 << groups.bit_length() - 1) * self.s_kv * row_bytes if groups > 1 else 0
+            l2_bytes = lpt_l2_pow2_bytes(self.s_kv, row_bytes, SCHED_L2_BUDGET_BYTES)
             tile_id, head, batch = lpt_l2_tile_coords(
-                tile_id,
-                cutlass.Int32(self.heads),
-                cutlass.Int32(self.b),
-                cutlass.Int32(self.q_tiles),
-                self.heads // self.h_kv,
-                cutlass.Int32(self.s_kv),
-                row_bytes,
-                l2_bytes,
+                tile_id, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, kv_len, row_bytes, l2_bytes
             )
+        elif cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
+            tile_id, head, batch = lpt_l2_launch_coords(tile_id, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, lpt_l2)
         elif cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
-            tile_id, head, batch = lpt_tile_coords(tile_id, cutlass.Int32(self.heads), cutlass.Int32(self.b), cutlass.Int32(self.q_tiles))
+            tile_id, head, batch = lpt_tile_coords(tile_id, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles)
         wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) // cute.arch.WARPS_PER_WARPGROUP
         self._run_unit(
-            tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, seq_q_lens, seq_kv_lens, scale, sP_raw, sQ, sK, sV, sO, bars, wg, tile_id, head, batch
+            tma_q_desc,
+            tma_k_desc,
+            tma_v_desc,
+            tma_o_desc,
+            lse,
+            sinks,
+            seq_q_lens,
+            seq_kv_lens,
+            scale,
+            q_len,
+            kv_len,
+            sP_raw,
+            sQ,
+            sK,
+            sV,
+            sO,
+            bars,
+            wg,
+            tile_id,
+            head,
+            batch,
         )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def __init__(
         self,
@@ -514,6 +570,10 @@ class SM90FusedMultiHeadAttentionForward:
         self.split_kv = split_kv
         self.thd_varlen = thd_varlen
         self.page_size = page_size
+        # Dense unpaged launches read S_q and S_kv from the views (__call__), except causal plans of whole-tile lengths:
+        # those keep S in the key, as a runtime S costs their short launches more than its compiles save.
+        whole_tiles = self.s_q % self.Q_TILE == 0 and self.s_kv % self.KV_TILE == 0
+        self.runtime_s = not thd_varlen and page_size == 0 and not (self.mask_flags & MASK_CAUSAL and whole_tiles)
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         self.thd_origins = thd_origins if thd_varlen else None
         # Dense graphs clamp per-sequence device lengths to the declared envelope; THD
@@ -548,14 +608,23 @@ class SM90FusedMultiHeadAttentionForward:
     def _setup_attributes(self):
         """Compute derived tile, MMA, SMEM, and TMA constants."""
 
-        # Tiling; a THD launch sizes its Q-tile axis from thd_max_sq instead.
+        # Tiling; __call__ sizes the Q-tile axis from the runtime Q extent (THD: thd_max_sq).
         self.tokens_per_tile = self.Q_TILE // self.heads_per_tile
-        self.q_tiles = (self.s_q + self.tokens_per_tile - 1) // self.tokens_per_tile
         self.heads = self.h_q // self.heads_per_tile
         # Every launched Q row is real only on a dense graph whose declared Q length is
         # whole tiles; online_softmax's row-validity test and _run_unit's partial-tile
         # guard fold away.
         self.q_rows_full = not self.thd_varlen and not self.dense_q_lengths and self.s_q % self.tokens_per_tile == 0
+        self.square = self.s_q == self.s_kv
+        # A runtime-S launch cannot fold length facts a constant S would, so state the ones the key implies:
+        # - a live row r of a square causal plan (no right window) sees columns <= r < S_q == S_kv, so the KV-tail mask
+        #   is implied;
+        # - without causal or a left window and with whole Q tiles, only the first (KV-tail) tile is ever masked.
+        causal_bounds_kv = self.square and self.mask_flags == MASK_CAUSAL and self.window_right == 0 and not (self.dense_q_lengths or self.dense_kv_lengths)
+        # S_kv a whole number of KV tiles leaves no column past the tail. The key names the mask this leaves (kv_tail_mask).
+        self.kv_aligned = self.runtime_s and not self.dense_kv_lengths and self.s_kv % self.KV_TILE == 0
+        self.kv_tail_mask = MASK_NONE if self.runtime_s and (causal_bounds_kv or self.kv_aligned) else MASK_PADDED
+        self.boundary_phases = not (self.runtime_s and self.mask_flags == MASK_NONE and self.q_rows_full)
         # Q_TILE == KV_TILE, so one Q_TILE x HEAD_TILE count sizes the Q, K and V/O
         # regions.
         self.qkv_tile_elems = self.Q_TILE * self.HEAD_TILE
@@ -977,11 +1046,20 @@ class SM90FusedMultiHeadAttentionForward:
             port_tma_desc(v, 1, self.kv_tma_rows, self.tma_orders[2]),
             port_tma_desc(o, self.heads_per_tile, self.Q_TILE, self.tma_orders[3]),
         )
+        # The dense lengths are the views' runtime extents, so one artifact serves every S of its key.
+        q_len, kv_len = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
+        if cutlass.const_expr(self.runtime_s):
+            q_len, kv_len = cutlass.Int32(q.shape[2]), cutlass.Int32(k.shape[2])
+        q_tiles = (q_len + self.tokens_per_tile - 1) // self.tokens_per_tile
+        lpt_l2 = None
+        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2 and self.runtime_s):
+            row_bytes = 2 * self.HEAD_TILE * self.storage_dtype.bytes
+            lpt_l2 = lpt_l2_launch(cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, kv_len, row_bytes, SCHED_L2_BUDGET_BYTES)
         # The LPT policies launch the same tiles on one axis, which kernel unflattens.
         # THD is NATURAL, over ceil(thd_max_sq / tokens_per_tile) tiles.
-        grid = (self.q_tiles, self.heads, self.b)
+        grid = (q_tiles, cutlass.Int32(self.heads), cutlass.Int32(self.b))
         if cutlass.const_expr(self.sched_policy != SCHED_NATURAL or self.split_kv > 1):
-            grid = (self.q_tiles * self.heads * self.b, 1, self.split_kv)
+            grid = (q_tiles * cutlass.Int32(self.heads * self.b), cutlass.Int32(1), cutlass.Int32(self.split_kv))
         if cutlass.const_expr(self.thd_varlen):
             meta_words = thd_meta_words(self.b, self.thd_origins is not None)
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):
@@ -1078,21 +1156,24 @@ class SM90FusedMultiHeadAttentionForward:
         read_q_lens = seq_q_lens if cutlass.const_expr(self.dense_q_lengths) else None
         read_kv_lens = seq_kv_lens if cutlass.const_expr(self.thd_varlen or self.dense_kv_lengths) else None
         if cutlass.const_expr(self.page_size > 0):
-            self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, block_table, block_table_v).launch(
-                grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
-            )
+            self.kernel(
+                tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, q_len, kv_len, lpt_l2, block_table, block_table_v
+            ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
         else:
-            self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale).launch(
+            self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, q_len, kv_len, lpt_l2).launch(
                 grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
             )
 
 
-SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d64_one_wg", remove_cutlass_symbol=True)
+SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d64_one_wg")
 
 
 def compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target="sm_90a", d_qk=64, d_v=64):
-    """Compile one exact dense D64 pointer artifact without allocating device storage."""
-    cache_key = template_key(globals(), locals(), "compile")
+    """Compile one dense D64 pointer artifact without allocating device storage.
+
+    The artifact reads S_q and S_kv from the launch; its key names only whether S_q is whole Q tiles and each port's
+    stride order, so the plans of one batch and head shape share it across sequence lengths. A causal plan whose S_q and
+    S_kv are whole tiles keeps both in the key (``runtime_s``)."""
     if (d_qk, d_v) != (64, 64):
         raise ValueError("native SM90 D64 requires exact D_QK=D_V=64")
     why = native_d64_mismatch(bottom_right=PARAMS.causal and PARAMS.bottom_right is not False, s_q=s_q, s_kv=s_kv)
@@ -1117,4 +1198,18 @@ def compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse
         order(stride, shape)
         for stride, shape in ((q_stride, (b, h_q, s_q)), (k_stride, (b, h_kv, s_kv)), (v_stride, (b, h_kv, s_kv)), (o_stride, (b, h_q, s_q)))
     )
+    traced = dict(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        q_rows_full=kernel.q_rows_full,
+        square=kernel.square,
+        kv_tail_mask=kernel.kv_tail_mask,
+        s=None if kernel.runtime_s else (s_q, s_kv),
+        tma_orders=kernel.tma_orders,
+        target=target,
+        d_qk=d_qk,
+        d_v=d_v,
+    )
+    cache_key = template_key(globals(), traced, "compile")
     return compile_host(kernel, STORAGE_DTYPE, 64, 64, PARAMS.has_lse, False, cache_key, target)

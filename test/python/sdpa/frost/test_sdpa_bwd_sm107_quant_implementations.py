@@ -66,26 +66,29 @@ def test_fixed_record_rebuild_rebind_and_changed_input_capture(monkeypatch, fami
         second.graph.execute(pack, workspace)
     stream.synchronize()
     capture = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(capture, stream=stream):
-        second.graph.execute(pack, workspace)
+    try:
+        with torch.cuda.graph(capture, stream=stream):
+            second.graph.execute(pack, workspace)
 
-    # Zero all representations of the upstream gradient after capture. Every
-    # gradient and requested amax must then be zero, despite poisoned outputs.
-    for port, value in pack.items():
-        name = port.get_name()
-        if name in ("dO", "dO_T", "dO_f16"):
-            value.zero_()
-    output_uids = {port.get_uid() for port in second.graph.get_outputs()}
-    output_ports = [port for port in pack if port.get_uid() in output_uids]
-    assert len(output_ports) == (7 if family == "fp8" else 3)
-    for _ in range(4):
-        for port in output_ports:
-            pack[port].fill_(float("nan"))
-        workspace.fill_(0xBD)
-        capture.replay()
-        torch.cuda.synchronize()
-        for port in output_ports:
-            assert torch.count_nonzero(pack[port]) == 0, port.get_name()
+        # Zero all representations of the upstream gradient after capture. Every
+        # gradient and requested amax must then be zero, despite poisoned outputs.
+        for port, value in pack.items():
+            name = port.get_name()
+            if name in ("dO", "dO_T", "dO_f16"):
+                value.zero_()
+        output_uids = {port.get_uid() for port in second.graph.get_outputs()}
+        output_ports = [port for port in pack if port.get_uid() in output_uids]
+        assert len(output_ports) == (7 if family == "fp8" else 3)
+        for _ in range(4):
+            for port in output_ports:
+                pack[port].fill_(float("nan"))
+            workspace.fill_(0xBD)
+            capture.replay()
+            torch.cuda.synchronize()
+            for port in output_ports:
+                assert torch.count_nonzero(pack[port]) == 0, port.get_name()
+    finally:
+        capture.reset()
 
     inputs = {port.get_name(): first.pack[port] for port in first.graph.get_inputs()}
     outputs = dict(first.outs[0])

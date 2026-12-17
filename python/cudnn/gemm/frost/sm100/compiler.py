@@ -41,7 +41,9 @@ def _check_own_family(tmpl) -> None:
 
 
 def _as_custream(stream):
-    return _cuda.CUstream(stream or 0)
+    from cudnn.engines.base import require_stream
+
+    return _cuda.CUstream(require_stream(stream, "frost_gemm"))
 
 
 from ..dtypes import (
@@ -3859,7 +3861,7 @@ def probe_supported(graph: cudnn.pygraph, config: "TileConfig | None" = None) ->
 
 def probe_cutedsl() -> None:
     """The cutedsl gate shared by check_support and the family heuristics: the version floor, then the target of the
-    GPU the plan is built for (Rule 7: the floor admits a 4.7.x DSL, whose Arch has no sm_107a, on a cc 10.7 part)."""
+    GPU the plan is built for (Rule 7: a DSL build at the floor can lack a part's target, such as sm_107a on cc 10.7)."""
     installed, version = buffers.cutedsl_state()
     if not installed:
         raise NotImplementedError("frost_gemm requires the cutedsl extra (nvidia-cutlass-dsl)")

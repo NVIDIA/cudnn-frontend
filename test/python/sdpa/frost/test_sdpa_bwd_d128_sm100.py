@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense d128 backward: graph eligibility, one launch, zero workspace, replay."""
 
+import gc
 from types import SimpleNamespace
 from unittest import mock
 
@@ -192,6 +193,8 @@ def _case(
         **({"diagonal_band_left_bound": left} if left is not None else {}),
     )
     select_engine(graph, {"recompute": _RECOMPUTE_ENGINE, "pair": _PAIR_ENGINE, "accumulation": _ACCUMULATION_ENGINE}[implementation])
+    if check_build:
+        gc.collect()  # earlier tests' garbage collected during the build would read as a negative allocation
     before = torch.cuda.memory_allocated()
     if check_build:
         torch.cuda.set_sync_debug_mode("error")

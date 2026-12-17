@@ -46,8 +46,8 @@ def test_half_row_serves_the_fold_only(flavor):
 def test_fp8_row_serves_the_half_exponent_only(flavor):
     assert sk.served_softmax_knob_sets("fp8", *flavor) == (DEFAULT, HALF_SET)
     assert sk.served_softmax_knob_sets("fp8", *flavor, thd=True) == (DEFAULT, HALF_SET), "FP8 THD is served on every cc 10.7 flavor"
-    expected_paged = (DEFAULT, HALF_SET) if flavor == (512, 512) else (DEFAULT,)
-    assert sk.served_softmax_knob_sets("fp8", *flavor, paged=True) == expected_paged, "native FP8 paging serves dense-query D512"
+    expected_paged = (DEFAULT,) if flavor == (192, 128) else (DEFAULT, HALF_SET)
+    assert sk.served_softmax_knob_sets("fp8", *flavor, paged=True) == expected_paged, "native FP8 paging serves dense-query D128/D256/D512"
     assert sk.served_softmax_knob_sets("fp8", *flavor, thd=True, paged=True) == (DEFAULT,), "no FP8 THD over pools"
 
 

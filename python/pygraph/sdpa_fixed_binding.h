@@ -22,7 +22,7 @@ class FixedSdpaOperands {
     using Geometry = std::vector<std::pair<int64_t, int64_t>>;
     struct Operand {
         bool enabled  = false;
-        int64_t bytes = 0, alignment = 1;
+        int64_t bytes = 0, required = 0, alignment = 1;
         std::string name, dtype;
         uint8_t code = 0, bits = 0;
         Geometry geometry;
@@ -88,7 +88,11 @@ class FixedSdpaOperands {
             } else {
                 invalid("native fixed binding does not support " + op.dtype);
             }
-            op.bytes     = multiply(nanobind::cast<int64_t>(value.attr("span")), op.bits / 8);
+            op.bytes = multiply(nanobind::cast<int64_t>(value.attr("span")), op.bits / 8);
+            // Optional: an operand type without the attribute (the SM80 forward) requires its full span.
+            const auto min_span =
+                nanobind::hasattr(value, "min_span") ? nanobind::cast<int64_t>(value.attr("min_span")) : int64_t(-1);
+            op.required  = min_span < 0 ? op.bytes : multiply(min_span, op.bits / 8);
             op.alignment = nanobind::cast<int64_t>(value.attr("alignment"));
             if (op.alignment <= 0) invalid("invalid operand alignment");
         }
@@ -114,9 +118,9 @@ class FixedSdpaOperands {
             invalid(op.name + " must be " + op.dtype);
         if (f.pointer <= 0 || f.pointer % op.alignment)
             invalid(op.name + " base address must be " + std::to_string(op.alignment) + "-byte aligned");
-        if (f.observed_bytes >= 0 && f.observed_bytes < op.bytes)
+        if (f.observed_bytes >= 0 && f.observed_bytes < op.required)
             invalid(op.name + " backing storage is too small for the declared strides");
-        end(f.pointer, op.bytes);
+        end(f.pointer, op.required);
         return true;
     }
 };

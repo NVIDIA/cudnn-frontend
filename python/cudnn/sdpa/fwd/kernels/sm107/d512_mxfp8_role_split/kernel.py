@@ -109,6 +109,7 @@ import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls c
 # parameters travel as typed dataclasses). The loader injects
 # FROST_TEMPLATE_PARAMS before this body runs; the default keeps a plain
 # `import` usable as a standalone driver.
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.config_sm107 import TemplateParams, make_cfg_d512_mxfp8
 from cudnn.sdpa.fwd.kernels.sm107.d512_mxfp8_role_split import contract as _implementation_contract
 
@@ -286,6 +287,17 @@ else:
     raise ValueError(
         f"prefill_sdpa_d512_mxfp8 (SM107): DTYPE_QKV={CFG.DTYPE_QKV} not supported " f"(expected 0=E4M3 or 1=E5M2; BF16/FP16 ship in prefill_sdpa_d512_f16.py)"
     )
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp offset and total_sum
+# carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
+# which keeps the LSE and the sink fold unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
 
 # Block-scale MXFP8 MMA kind + scale-vec size (32-element blocks share one
 # E8M0 SF byte; mirrors d256_mxfp8.py).
@@ -570,7 +582,7 @@ assert _TMEM_SG1_COLS <= 576, f"sg1 O TMEM overflow: {_TMEM_SG1_COLS} > 576"
 # | mb_tma_o_full[c]         | N_O_CHUNKS (=8)  | COMPUTE_LANES (=128)       | sg1 corr (all-thread) : arrive per chunk        | sg1 TMA-STG (per-chunk TMA)           | local; not bootstrapped                             |
 # | mb_tma_o_empty           | 1                | ONE_WARP (=32)             | sg1 TMA-STG warp : arrive after STG drain       | sg1 corr (next-tile O staging reuse)  | local; pre-arm via PipelineState(0,1)               |
 # | mb_empty_mainloop        | 1                | TWO_LANES_TOTAL (=2)       | sg1 corr (both CTAs, elect) : arrive_on_peer→leader| sg1 MMA leader (empty-kv branch)   | cga2 leader-waited                                  |
-# | mb_tmem_dealloc          | 1                | ONE_LANE                   | both sgs compute (elect) : arrive_on_peer→partner| both sgs MMA (alloc/dealloc fence)   | local; not bootstrapped                             |
+# | mb_tmem_dealloc          | 1                | 2*ONE_LANE (=2)            | both sgs compute (elect, after the 128-thread reader join): arrive + arrive_on_peer→partner | both sgs MMA (alloc/dealloc fence)   | local; not bootstrapped                             |
 # ============================================================================
 class Bars(NamedTuple):
     """DSv4 role-split mbarrier inventory (Rubin SM107 baseline)."""
@@ -699,7 +711,9 @@ def _make_dsv4_bars(CFG, N_O_CHUNKS: int):
         mb_tma_o_empty=MBarrier(_alloc(1), stages=1, init_count=CFG.ONE_WARP, producer=Producer.THREAD),
         # Teardown
         mb_empty_mainloop=MBarrier(_alloc(1), stages=1, init_count=TWO_LANES_TOTAL, producer=Producer.LEADER, scope=Scope.LEADER),
-        mb_tmem_dealloc=MBarrier(_alloc(1), stages=1, init_count=CFG.ONE_LANE, producer=Producer.THREAD),
+        # Rule S16: one local and one peer credit, each posted by an elected lane after its CTA's 128-thread reader join
+        # (see the end of _compute_warp_group).
+        mb_tmem_dealloc=MBarrier(_alloc(1), stages=1, init_count=2 * CFG.ONE_LANE, producer=Producer.THREAD),
     )
 
 
@@ -1242,8 +1256,8 @@ def _kernel(
         scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-_kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
+_kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
 # ============================================================================
@@ -1374,6 +1388,7 @@ def _sg0_softmax_kv_iter(
     total_max, alpha, new_total_max = running_max_step_finite_sentinel(
         current_max_raw, current_max, total_max, NEG_INF_F32, RESCALE_THRESHOLD_F32, masked=CFG.MASK_FLAGS != MASK_NONE
     )
+    new_total_max = _p_cast_offset(new_total_max)
 
     # ---- Write P[tid, :] to SMEM xfer ring slot[parity] (K1 swizzle hoist + K2 fp8 pack) ----
     # K1: the Swizzle(3,4,3) XOR term of every 16-B vector of this lane's P row is LOOP-INVARIANT: the swizzle XORs bits
@@ -1794,7 +1809,7 @@ def _compute_warp_group(
             stats_sum_slot = sStats_xfer_raw.subview(tid_in_wg)
             stats_max_slot = sStats_xfer_raw.subview(cutlass.Int32(CFG.TILE_M) + tid_in_wg)
             stats_sum_slot.store(final_sum)
-            stats_max_slot.store(total_max)
+            stats_max_slot.store(_p_cast_offset(total_max))
 
             nvvm.fence_proxy("async.shared", space="cta")
             nvvm.barrier_cta_sync(barrier_id=8, thread_count=128)
@@ -2197,10 +2212,18 @@ def _compute_warp_group(
                     bars.mb_stats_xfer_empty.wait(stats_xfer_empty_phase)
             nvvm.bar_warp_sync(cute.arch.FULL_MASK)
 
-        # Each CTA's compute warp fires 1 elect-arrive_on_peer to its cga2
-        # partner → 1 arrive per CTA (init = ONE_LANE matches).
+        # The elected credits release TMEM for all four local compute warps.
+        # Join every reader after its final tcgen05.wait::ld; a faster lead
+        # warp must not let the MMA pair deallocate a lagging warp's O tail.
+        nvvm.barrier_cta_sync(barrier_id=8, thread_count=128)
+        # Each MMA warp waits for BOTH reader groups (Rule S16). A peer-only
+        # credit leaves its own CTA's readers unguarded when the other CTA
+        # finishes first; tcgen05.dealloc is not a reader join for the issuing CTA.
         peer_cta = cta_id_x ^ cutlass.Int32(1)
-        bars.mb_tmem_dealloc.arrive_on_peer(peer_cta, pred=is_lead_warp & nvvm.elect_sync())
+        if is_lead_warp:
+            if nvvm.elect_sync():
+                bars.mb_tmem_dealloc.arrive_on_peer(peer_cta)
+                bars.mb_tmem_dealloc.arrive()
 
 
 # ============================================================================

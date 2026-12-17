@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.frost.tile_dsl.thd import THD_BWD_META_WORDS
+from .d128_contract import WORKSPACE_SLACK
 from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES
 
 
@@ -78,7 +79,12 @@ def compile_plan(api, stage2, mm_lo, mm_hi):
         geometry.append(geom)
         shape, strides = geom
         span = 0 if not math.prod(shape) else 1 + sum((n - 1) * st for n, st in zip(shape, strides))
-        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, alignment, desc.dtype.itemsize))
+        # max_total_seq_len_* bounds the token count, not the allocation: a port addressed at bound offsets touches only
+        # rows below offsets[B]. Head-major Stats keeps its full extent because its head stride is physical.
+        addressed_at_origin = origins and role in ro_ports and not (role == "stats" and not api._thd_lse_token_major)
+        operands.append(
+            Operand(str(desc.dtype).split(".")[-1], shape, strides, span, alignment, desc.dtype.itemsize, min_span=min(span, 1) if addressed_at_origin else -1)
+        )
     operands.extend([Operand("int32", (b,), (1,), b, 4, 4, (b, b + 1)) if api.thd else None for _ in range(2)])
     if origins:
         for name in api._thd_origin_dtypes:
@@ -103,6 +109,7 @@ def compile_plan(api, stage2, mm_lo, mm_hi):
     dkw = region((actual_batch, tk, h, d), 2) if hk != h else None
     dvw = region((actual_batch, tk, h, d), 2) if hk != h else None
     org = region((9, b), 8) if origins else None
+    offset += WORKSPACE_SLACK
     if offset != api.scratch_workspace_bytes():
         raise RuntimeError("SM100 backward prepared workspace differs from its advertised requirement")
     # Stage 2's q span per cluster: CLUSTER_Q_ROWS on the 2x2 twin, TILE_M * CTA_MMA on the role split (both 256).

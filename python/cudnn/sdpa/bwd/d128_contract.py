@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only selection and workspace contract for dense d128 backward."""
 
+import functools
+import heapq
 import math
 import re
 import struct
@@ -9,6 +11,7 @@ import struct
 ACCUMULATION = "accumulation"
 RECOMPUTE = "recompute"
 PAIR = "pair"
+RELAY = "relay"
 WORKSPACE_ALIGNMENT = 256
 WORKSPACE_SLACK = WORKSPACE_ALIGNMENT - 16
 ABI_VERSION = 3
@@ -53,22 +56,43 @@ def validate_accumulation_scale(scale):
         if not math.isfinite(rounded) or rounded <= 0 or not math.isfinite(exponent) or exponent <= 0:
             raise ValueError
     except (TypeError, ValueError, OverflowError, struct.error):
-        raise ValueError("dense d128 accumulation requires scale and scale*log2(e) finite and positive in FP32") from None
+        raise ValueError("dense d128 accumulation needs a positive attn_scale: attn_scale and attn_scale*log2(e) finite and positive in FP32") from None
+
+
+def validate_signed_scale(scale):
+    """Check the FP32 scales of a body that serves any sign of attn_scale, zero included."""
+    try:
+        rounded = _float32(scale)
+        if not math.isfinite(scale) or not math.isfinite(rounded) or not math.isfinite(_float32(rounded * _float32(1.4426950408889634))):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError, struct.error):
+        raise ValueError("attn_scale requires scale and scale*log2(e) finite in FP32") from None
 
 
 # The parts the accumulation chain (dense, THD and grouped) is admitted on, BY NAME: GB200 (cc 10.0, the measured part), GB300 (cc 10.3,
 # admitted 2026-10-28: the same tcgen05 / cta_group::2 / TMEM / CLC feature set) and Rubin (cc 10.7, admitted 2026-11-03: the same bodies,
 # unchanged).  The compile target follows the device in every prepared host (``--gpu-arch sm_{sm}a`` with ``sm = cc[0] * 10 + cc[1]``), so
 # admitting a part is this tuple plus the engine row's sm range -- never a copy of a kernel into another arch directory.
-ACCUMULATION_CCS = ((10, 0), (10, 3), (10, 7))
+ACCUMULATION_CCS = ((10, 0), (10, 3), (10, 7), (11, 0))
 # The text every decline off these parts carries (the graph row's declaration check and the THD / grouped standalone adapters pin ONE token).
-ACCUMULATION_PARTS = "SM100, SM103 or SM107 (cc 10.0 / 10.3 / 10.7)"
+ACCUMULATION_PARTS = "SM100, SM103, SM107 or SM110 (cc 10.0 / 10.3 / 10.7 / 11.0)"
 # The dense MHA envelope of the ``sdpa_bwd_sm100_d128`` row (its ``Capabilities.sm_lo`` / ``sm_hi``, inclusive): the one-launch recompute body
 # serves every cc in it, the accumulation chain the ``ACCUMULATION_CCS`` parts only; cc 10.7 closes the range (SM108+ is declined by name
 # until a part is admitted).  Read by the engine spec and the dense adapter's ``check_support`` -- one place.
 DENSE_SM_RANGE = (100, 107)
+# Parts outside that range the row also serves (Thor, cc 11.0: an SM100-class part), as cc pairs and as the engine row's sm codes.
+DENSE_EXTRA_CCS = ((11, 0),)
+DENSE_EXTRA_SMS = frozenset(major * 10 + minor for major, minor in DENSE_EXTRA_CCS)
+DENSE_PARTS = f"SM{DENSE_SM_RANGE[0]}-{DENSE_SM_RANGE[1]}" + "".join(f" or SM{code}" for code in sorted(DENSE_EXTRA_SMS))
+
+
+def dense_part_admitted(cc) -> bool:
+    code = cc[0] * 10 + cc[1]
+    return DENSE_SM_RANGE[0] <= code <= DENSE_SM_RANGE[1] or code in DENSE_EXTRA_SMS
+
+
 # The parts the deterministic kernel pair is measured on; elsewhere a deterministic dense MHA request keeps the recompute body.
-PAIR_CCS = ((10, 0), (10, 3))
+PAIR_CCS = ((10, 0), (10, 3), (10, 7))
 D192_FP8_CCS = ACCUMULATION_CCS
 
 
@@ -180,9 +204,105 @@ def pair_workspace_layout(batch, heads, sq, split=1, heads_kv=0, skv=0, d=0):
     return tuple(regions), total
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
-    """Validate current addresses and scale before any of the three launches."""
-    validate_accumulation_scale(scale)
+def validate_relay_launch(batch, heads):
+    """The relay chain's launches place the batch and the query heads on grid.y / grid.z."""
+    if batch > 65535 or heads > 65535:
+        raise ValueError("relay chain batch and query-head counts must be at most 65535")
+
+
+def relay_halves(d):
+    """The head-dim halves the relay chain splits a head into: two 128-column halves at D 256, otherwise one."""
+    return 2 if d == 256 else 1
+
+
+# The split model's costs in 64-row query steps: a CTA's fixed work (resident tiles, fp32 partial stores), and the fold's
+# per-SM share of each split's partial key tiles. Fit to H100 split sweeps.
+_SPLIT_CTA_OVERHEAD = 4
+_SPLIT_FOLD_COST = 2
+_SPLIT_MAX_ITEMS = 1 << 15
+# a split must beat no split by this predicted margin; below it the model's error exceeds the gain
+_SPLIT_MIN_GAIN = 0.9
+
+
+def _split_makespan(batch, kv_heads, sq, skv, d, ratio, splits, sms, diagonal_offset):
+    """Greedy start-order makespan of the key-owner grid: each CTA's query steps plus its fixed work, claimed key-tile-major
+    (heaviest causal tiles first), plus the fold."""
+    nk, tiles = (skv + 127) // 128, (sq + 63) // 64
+    counts = []
+    for k in range(nk):
+        if diagonal_offset is None:
+            counts.append(tiles)
+        else:
+            first = max(0, k * 128 - diagonal_offset) // 64
+            counts.append(max(0, tiles - first))
+    work = [c * (ratio // splits) + _SPLIT_CTA_OVERHEAD for c in counts for _ in range(splits)]
+    slots = [0] * min(sms, batch * kv_heads * relay_halves(d) * len(work))
+    end = 0
+    for _ in range(batch * kv_heads * relay_halves(d)):
+        for w in work:
+            t = heapq.heappop(slots) + w
+            end = max(end, t)
+            heapq.heappush(slots, t)
+    fold = _SPLIT_FOLD_COST * splits * batch * kv_heads * nk * 2 / sms if splits > 1 else 0
+    return end + fold
+
+
+@functools.lru_cache(maxsize=1024)
+def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None):
+    """How many CTAs share each key tile, each walking ``ratio / splits`` of its query heads (a divisor of the ratio).
+
+    Splitting fills a grid of ``batch * kv_heads * ceil(S_kv / 128)`` CTAs (twice that at D 256) that leaves SMs idle, and
+    evens out causal key tiles of unequal length; each split adds fixed work per CTA and an fp32 dK / dV partial plane. The
+    pick minimizes a greedy schedule of the grid in claim order. The split depends on the batch count and sets the dK / dV
+    summation order, so a deterministic (batch-invariant) request must not use it."""
+    if ratio <= 1 or sms <= 0:
+        return 1
+    if batch * kv_heads * relay_halves(d) * ((skv + 127) // 128) * ratio > _SPLIT_MAX_ITEMS:
+        return 1
+    candidates = [s for s in range(1, ratio + 1) if ratio % s == 0]
+    cost = {s: _split_makespan(batch, kv_heads, sq, skv, d, ratio, s, sms, diagonal_offset) for s in candidates}
+    pick = min(candidates, key=lambda s: (cost[s], s))
+    return pick if cost[pick] < _SPLIT_MIN_GAIN * cost[1] else 1
+
+
+def relay_workspace_layout(batch, heads, sq, d, kv_heads=None, skv=None, dv=None, splits=1):
+    """The ordered-relay chain's scratch: the fp32 dQ accumulator and delta rows over the 128-row-rounded S_q, then one
+    int32 turn counter per (batch, query head, 64-row query tile) and one key-tile ticket per (batch, query head), both
+    repeated per 128-column head-dim half at D 256. A split query-head group (``splits`` > 1) adds the fp32 dK and dV
+    partial planes, ``(batch * splits, S_kv rounded to 128, H_kv, D)`` each."""
+    if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)) or d not in (64, 128, 192, 256):
+        raise ValueError("relay workspace dimensions must be positive integers with a head dimension of 64, 128, 192 or 256")
+    if type(splits) is not int or splits <= 0 or (splits > 1 and any(type(n) is not int or n <= 0 for n in (kv_heads, skv, dv))):
+        raise ValueError("a split relay workspace needs positive KV heads, S_kv and D_V")
+    rounded = (sq + 127) // 128 * 128
+    # per half: one turn counter per 64-row query tile, then the head's key-tile ticket
+    slots = relay_halves(d) * (rounded // 64 + 1)
+    dq_bytes = 4 * batch * rounded * heads * d
+    delta_bytes = 4 * batch * heads * rounded
+    turn_bytes = 4 * batch * heads * slots
+    regions = (
+        (0, (batch, rounded, heads, d), (rounded * heads * d, heads * d, d, 1)),
+        (dq_bytes, (batch, heads, rounded), (heads * rounded, rounded, 1)),
+        (dq_bytes + delta_bytes, (batch, heads, slots), (heads * slots, slots, 1)),
+    )
+    total = dq_bytes + delta_bytes + turn_bytes
+    if splits > 1:
+        kv_rounded = (skv + 127) // 128 * 128
+        for width in (d, dv):
+            offset = (total + WORKSPACE_ALIGNMENT - 1) // WORKSPACE_ALIGNMENT * WORKSPACE_ALIGNMENT
+            regions += ((offset, (batch * splits, kv_rounded, kv_heads, width), (kv_rounded * kv_heads * width, kv_heads * width, width, 1)),)
+            total = offset + 4 * batch * splits * kv_rounded * kv_heads * width
+    total += WORKSPACE_SLACK
+    if total > 2**63 - 1:
+        raise ValueError("relay workspace exceeds the signed pointer range")
+    return regions, total
+
+
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, overlaps=None, *, signed_scale=False):
+    """Validate current addresses and scale before any of the three launches. ``overlaps(i, j)`` refines a gradient whose
+    extent meets operand ``j``'s (interleaved runs of one buffer share an extent without sharing an address). Only a body
+    that serves any sign of attn_scale passes ``signed_scale``; the others need it positive."""
+    (validate_signed_scale if signed_scale else validate_accumulation_scale)(scale)
     if len(pointers) != 9 or len(spans) != 9:
         raise ValueError("dense d128 accumulation requires nine bound operands")
     if workspace <= 0 or workspace % 16 or workspace + workspace_bytes > 2**63 - 1:
@@ -194,5 +314,5 @@ def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
             raise ValueError("dense d128 caller workspace overlaps an operand")
         if i >= 6:
             for j in range(i):
-                if ptr < pointers[j] + spans[j] and pointers[j] < ptr + span:
+                if ptr < pointers[j] + spans[j] and pointers[j] < ptr + span and (overlaps is None or overlaps(i, j)):
                     raise ValueError("dense d128 gradient output overlaps another operand")

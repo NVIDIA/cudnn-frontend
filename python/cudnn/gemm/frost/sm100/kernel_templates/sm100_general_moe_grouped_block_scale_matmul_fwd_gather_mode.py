@@ -49,6 +49,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 from cudnn.gemm.frost.tile_helpers import moe_gather_row
 
 
@@ -101,7 +102,7 @@ SCHED_STAGES = 2
 SCHED_BCAST_STAGES = 2
 SCHED_SLOT_WORDS = 9 if glu_pair else 8
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 EPI_SMEM_STAGES = 2
 EPI_SYNC_BAR_ID = 1
 TMEM_ALLOC_BARRIER_ID = 2
@@ -2367,7 +2368,7 @@ def _kernel(
         nvvm.barrier_cluster_wait()
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

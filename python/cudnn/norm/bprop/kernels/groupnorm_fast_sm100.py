@@ -30,32 +30,24 @@ back to global: traffic is then the minimal 3 units (read dy, read x, write dx).
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import math
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
-from cudnn.norm.utils import ws_bytes, ws_empty, ws_zeros, cur_stream, dyn, fake_stream, smem_budget, dsl_compile_lock
+from cudnn.norm.utils import sm_count, ws_bytes, ws_zeros, cur_stream, dyn, fake_stream, smem_budget, dsl_compile_lock
 
 _CTA_SS = nvvm.SharedSpace.shared_cta
 _INT_TY = {2: cutlass.Int16, 4: cutlass.Int32}
 _FULL = 0xFFFFFFFF
 _BFLY_CLAMP = 0x1F  # shfl width == 32
 _SMEM_CAP_PREF = 160 * 1024  # measured on sm_100; smem_budget clamps it elsewhere
-_SM_COUNT = None
-
-
-def _nsm():
-    global _SM_COUNT
-    if _SM_COUNT is None:
-        import torch
-
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
-    return _SM_COUNT
 
 
 def red_scratch_len(block_threads: int) -> int:
@@ -218,7 +210,7 @@ def _gn_bwd_fast_kernel(
             mDBp[bid * CPG + tid] = aggb
 
 
-_gn_bwd_fast_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_fast_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -252,7 +244,7 @@ def _gn_bwd_finalize_kernel(
             mDBeta[c] = sb
 
 
-_gn_bwd_finalize_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_finalize_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -367,7 +359,7 @@ def scratch_bytes(spec, params, shape=None, has_beta=False, knobs=None):
     allocation the workspace exists to remove.
     """
     GPS, R = int(spec.groups_per_sample), int(spec.R)
-    ctas = max(GPS, (max(1, min(4 * _nsm(), R)) // GPS) * GPS)
+    ctas = max(GPS, (max(1, min(4 * sm_count(), R)) // GPS) * GPS)
     if ctas > R:
         ctas = max(GPS, (R // GPS) * GPS) or GPS
     n = ctas * int(spec.channels_per_group)
@@ -393,7 +385,7 @@ def backward(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, cfg, params, out_d
 
     # ctas MUST be a multiple of GPS so every row a CTA sees shares its group
     # index -- that is what makes the channel set fixed and the partials [ctas,CPG].
-    target = max(1, min(4 * _nsm(), R))
+    target = max(1, min(4 * sm_count(), R))
     ctas = max(GPS, (target // GPS) * GPS)
     if ctas > R:
         ctas = max(GPS, (R // GPS) * GPS) or GPS
@@ -417,7 +409,7 @@ def backward(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, cfg, params, out_d
     args = (dyn(dyf), dyn(xf), dyn(dxf), dyn(gamma), dyn(mean), dyn(rstd), dyn(dgp), dyn(dbp), dyn(dgamma), dyn(dbeta), cutlass.Int32(R), cutlass.Int32(ctas))
     ce = (M, V, CPG, SPAN, GPS, bt, it_ty, et, spec.has_mean, has_beta, smem_bytes, fgrid, fbt)
     # dyn() specializes strides 0 and 1; larger strides are dynamic.
-    key = (params.io_dtype, ctas, min(gamma.stride(0), 2), min(mean.stride(0), 2), min(rstd.stride(0), 2)) + ce
+    key = (params.io_dtype, ctas, min(gamma.stride(0), 2), min(mean.stride(0), 2), min(rstd.stride(0), 2)) + ce + (current_device(),)
     fn = _KCACHE.get(key)
     if fn is None:
         with dsl_compile_lock():

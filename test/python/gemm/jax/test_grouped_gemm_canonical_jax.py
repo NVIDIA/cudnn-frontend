@@ -352,6 +352,24 @@ def test_jax_wgrad_rejects_invalid_sf():
         jax.jit(cudnn.grouped_gemm_wgrad_jax_sm100)(**inputs)
 
 
+def test_jax_wgrad_backward_checks_the_operand_gpu(monkeypatch):
+    """An eager array is checked on its own GPU; a traced one, which has no placement, on the current GPU."""
+    skip_unless_sm100()
+    from cudnn import grouped_gemm_wgrad_wrapper_sm100
+    from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
+    from cudnn.ops import grouped_gemm_wgrad_backward
+
+    arrays = wgrad_problem((256,))
+    inputs = {name: jnp.asarray(array) for name, array in arrays.items()}
+    operand_gpu = next(iter(inputs["a_tensor"].devices())).local_hardware_id
+    # The operand's GPU reports SM100 and the current GPU SM90.
+    monkeypatch.setattr(wgrad_api, "get_compute_capability", lambda device_index=None: (10, 0) if device_index == operand_gpu else (9, 0))
+    backward = partial(grouped_gemm_wgrad_backward, sf_vec_size=32)
+    assert_outputs(backward(**inputs), grouped_gemm_wgrad_wrapper_sm100(**torch_inputs(arrays), sf_vec_size=32))
+    with pytest.raises(RuntimeError, match="grouped_gemm_wgrad_backward requires SM100"):
+        jax.jit(backward)(**inputs)
+
+
 @pytest.mark.parametrize("b_major,fp8_output,with_prob", [("k", False, True), ("n", False, True), ("k", True, False), ("n", True, True)])
 @pytest.mark.parametrize("experts", [1, 4])
 @pytest.mark.parametrize("shared_wrapper", [False, True], ids=["jax_entry", "wrapper"])
@@ -770,9 +788,15 @@ def test_canonical_jax_wrappers_without_torch():
         dglu = partial(grouped_gemm_dglu_wrapper_sm100, sfb_tensor=sf, norm_const_tensor=ones, dprob_tensor=None, d_dtype=fp8, sf_vec_size=32)
         out = jax.jit(dglu)(a, c, sf, offsets, ones, ones, prob, b_tensor=b)
         assert np.isfinite(np.asarray(out['dprob_tensor'])).all()
+        import cudnn.ops
+        dglu = partial(cudnn.ops.grouped_gemm_dglu_backward, sfb_tensor=sf, norm_const_tensor=ones, dprob_tensor=None, d_dtype=fp8, sf_vec_size=32)
+        out = jax.jit(dglu)(a, c, sf, offsets, ones, ones, prob, b_tensor=b)
+        assert np.isfinite(np.asarray(out['dprob_tensor'])).all()
         wgrad = partial(grouped_gemm_wgrad_wrapper_sm100, sf_vec_size=32)
         sf_t = jnp.full((256, 8), 127, jnp.uint8)
         out = jax.jit(wgrad)(a, a, sf_t, sf_t, offsets)
+        np.testing.assert_array_equal(np.asarray(out['wgrad_tensor']).astype(np.float32), 256)
+        out = jax.jit(partial(cudnn.ops.grouped_gemm_wgrad_backward, sf_vec_size=32))(a, a, sf_t, sf_t, offsets)
         np.testing.assert_array_equal(np.asarray(out['wgrad_tensor']).astype(np.float32), 256)
         quant = partial(grouped_gemm_quant_wrapper_sm100, sf_vec_size=32, generate_amax=False)
         out = jax.jit(quant)(a, sf, offsets, ones, b_tensor=b, sfb_tensor=sf)

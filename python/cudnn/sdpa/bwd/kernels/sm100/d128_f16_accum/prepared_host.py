@@ -9,20 +9,21 @@ import cutlass.cute as cute
 from cuda.bindings import driver
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.template_loader import load_template
+from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
 from cudnn.sdpa.bwd.d128_contract import ABI_VERSION as DENSE_ABI_VERSION
 from cudnn.sdpa.bwd.d128_grouped_contract import ABI_VERSION as GROUPED_ABI_VERSION
 from cudnn.sdpa.bwd.d128_grouped_contract import dkv_accum_fp32, resolve_dkv_accum, validate_fp32_accum_fits
 from cudnn.sdpa.bwd.d128_grouped_contract import thd_workspace_offsets as grouped_thd_workspace_offsets
 from cudnn.sdpa.bwd.d128_thd_contract import ABI_VERSION as THD_ABI_VERSION
 from cudnn.sdpa.bwd.d128_thd_contract import MAPS_PER_SEQUENCE as THD_MAPS_PER_SEQUENCE
-from cudnn.sdpa.bwd.d128_thd_contract import ORIGIN_PORTS, workspace_offsets
+from cudnn.sdpa.bwd.d128_thd_contract import ORIGIN_PORTS
 from cudnn.sdpa.bwd.kernels.sm100._d128_chain import cast_dq_host, delta_zero_host
 from cudnn.sdpa.bwd.kernels.sm100._prepared_d128_common import _view, _scratch_fp32_region
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import host_accum as accumulation_host
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import host_grouped_dense as grouped_dense_chain_host
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import host_grouped_thd as grouped_thd_chain_host
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import host_thd as thd_chain_host
-from cudnn.sdpa.bwd.kernels.sm100._prepared_d128_common import _scratch_region, _io, _scratch
+from cudnn.sdpa.bwd.kernels.sm100._prepared_d128_common import _scratch_region, _io, _scratch, thd_carve, thd_lengths, thd_stats_view
 
 # ======================================================================================================================
 # Shared head-width specialization for accumulation and the deterministic pair
@@ -187,6 +188,7 @@ def host_thd(
     max_sq: cutlass.Int64,
     max_skv: cutlass.Int64,
     stats_head_stride: cutlass.Int64,
+    batch: cutlass.Int64,
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -216,25 +218,14 @@ def host_thd(
     stream: driver.CUstream,
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
 ):
-    batch, heads, token_major = config
+    heads, token_major = config
     q, k, v = _io(q_ptr, t_q_phys, heads), _io(k_ptr, t_kv_phys, heads), _io(v_ptr, t_kv_phys, heads)
     o, do = _io(o_ptr, t_q_phys, heads), _io(do_ptr, t_q_phys, heads)
     dq, dk, dv = _io(dq_ptr, t_q_phys, heads), _io(dk_ptr, t_kv_phys, heads), _io(dv_ptr, t_kv_phys, heads)
-    if cutlass.const_expr(token_major):
-        stats = cute.make_tensor(stats_ptr, cute.make_layout((t_q_phys, heads), stride=(heads, 1)))
-    else:
-        stats = cute.make_tensor(stats_ptr, cute.make_layout((1, heads, stats_head_stride), stride=(heads * stats_head_stride, stats_head_stride, 1)))
-    payload = (workspace + cutlass.Int64(255)) & cutlass.Int64(-256)
-    rounded, delta_off, meta_off, origins_off, maps_off, _ = workspace_offsets(batch, heads, t_q)
-    dq_accum = _scratch(payload, cutlass.Int64(0), cutlass.Float32, (1, rounded, heads, 128), (rounded * heads * 128, heads * 128, 128, 1))
-    delta = _scratch(payload, delta_off, cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
-    meta = _scratch(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
-    origins = _scratch(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
-    maps = _scratch(payload, maps_off, cutlass.Int64, (THD_MAPS_PER_SEQUENCE * batch * 16,), (1,))
-    q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((batch + 1,), stride=(1,)))
-    kv_lens = cute.make_tensor(kv_lens_ptr, cute.make_layout((batch + 1,), stride=(1,)))
+    stats = thd_stats_view(stats_ptr, t_q_phys, heads, stats_head_stride, token_major)
+    dq_accum, delta, meta, origins, maps = thd_carve(workspace, batch, heads, t_q, 128)
     ro_ptrs = (ro_q_ptr, ro_k_ptr, ro_v_ptr, ro_o_ptr, ro_do_ptr, ro_dq_ptr, ro_dk_ptr, ro_dv_ptr, ro_stats_ptr)
-    ro = tuple(cute.make_tensor(ptr, cute.make_layout((batch + 1,), stride=(1,))) if cutlass.const_expr(ptr is not None) else None for ptr in ro_ptrs)
+    q_lens, kv_lens, ro = thd_lengths(q_lens_ptr, kv_lens_ptr, ro_ptrs, batch)
     thd_chain_host(
         q,
         k,
@@ -256,8 +247,8 @@ def host_thd(
         origin_specs,
         lens_form,
         batch,
-        cutlass.Int32(max_sq),
-        cutlass.Int32(max_skv),
+        cutlass.Int32(t_q),
+        cutlass.Int32(t_kv),
         scale,
         causal,
         stream,
@@ -266,7 +257,7 @@ def host_thd(
 
 
 def compile_host_thd(config, origin_specs, origin_dtypes, dtype, causal, sm, *, diag_delete_dq_reduce_add=False):
-    """Capacities and bounds are runtime scalars, never artifact key values.
+    """The batch, capacities and bounds are runtime scalars, never artifact key values.
 
     ``diag_delete_dq_reduce_add`` (DIAGNOSTIC, default False) renders the shipped kernels under the unchanged cache key; the
     armed build (dQ stays zero by design) is keyed apart so it can never be served to a default plan."""
@@ -282,7 +273,7 @@ def compile_host_thd(config, origin_specs, origin_dtypes, dtype, causal, sm, *, 
     ]
     return compile_cached(
         host_thd,
-        *([cutlass.Int64(0)] * 7),
+        *([cutlass.Int64(0)] * 8),
         *args,
         cutlass.Int64(0),
         cutlass.Float32(1),
@@ -313,6 +304,7 @@ def host_grouped_thd(
     max_sq: cutlass.Int64,
     max_skv: cutlass.Int64,
     stats_head_stride: cutlass.Int64,
+    batch: cutlass.Int64,
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -343,7 +335,7 @@ def host_grouped_thd(
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
     dkv_fp32: cutlass.Constexpr[bool] = False,
 ):
-    batch, heads, kv_heads, token_major = config
+    heads, kv_heads, token_major = config
     q, k, v = _io(q_ptr, t_q_phys, heads), _io(k_ptr, t_kv_phys, kv_heads), _io(v_ptr, t_kv_phys, kv_heads)
     o, do = _io(o_ptr, t_q_phys, heads), _io(do_ptr, t_q_phys, heads)
     dq, dk, dv = _io(dq_ptr, t_q_phys, heads), _io(dk_ptr, t_kv_phys, kv_heads), _io(dv_ptr, t_kv_phys, kv_heads)
@@ -357,7 +349,7 @@ def host_grouped_thd(
     delta = _scratch(payload, delta_off, cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
     dk_part = _scratch(payload, dk_off, q.element_type, (1, rounded_k, heads, 128), (rounded_k * heads * 128, heads * 128, 128, 1))
     dv_part = _scratch(payload, dv_off, q.element_type, (1, rounded_k, heads, 128), (rounded_k * heads * 128, heads * 128, 128, 1))
-    meta = _scratch(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
+    meta = _scratch(payload, meta_off, cutlass.Int32, (THD_WORK_META_WORDS(batch),), (1,))
     origins = _scratch(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
     maps = _scratch(payload, maps_off, cutlass.Int64, (THD_MAPS_PER_SEQUENCE * batch * 16,), (1,))
     if cutlass.const_expr(dkv_fp32):
@@ -396,6 +388,8 @@ def host_grouped_thd(
         batch,
         cutlass.Int32(max_sq),
         cutlass.Int32(max_skv),
+        cutlass.Int32(t_q),
+        cutlass.Int32(t_kv),
         scale,
         causal,
         stream,
@@ -407,7 +401,7 @@ def host_grouped_thd(
 
 
 def compile_host_grouped_thd(config, origin_specs, origin_dtypes, dtype, causal, sm, *, diag_delete_dq_reduce_add=False, dkv_accum=None):
-    """Capacities and bounds are runtime scalars, never artifact key values.
+    """The batch, capacities and bounds are runtime scalars, never artifact key values.
 
     ``diag_delete_dq_reduce_add`` (DIAGNOSTIC, default False) renders the shipped kernels under the unchanged cache key; the
     armed build (dQ stays zero by design) is keyed apart so it can never be served to a default plan.  ``dkv_accum`` (the op-level
@@ -416,7 +410,7 @@ def compile_host_grouped_thd(config, origin_specs, origin_dtypes, dtype, causal,
     form = resolve_dkv_accum(dkv_accum)
     fp32 = dkv_accum_fp32(form)
     if fp32:
-        validate_fp32_accum_fits(config[1], config[2])
+        validate_fp32_accum_fits(config[0], config[1])
     key = ("sdpa_bwd_sm100_d128_grouped_thd", GROUPED_ABI_VERSION, config, origin_specs, origin_dtypes, str(dtype), bool(causal), sm)
     if diag_delete_dq_reduce_add:
         key += ("diag_delete_dq_reduce_add",)
@@ -431,7 +425,7 @@ def compile_host_grouped_thd(config, origin_specs, origin_dtypes, dtype, causal,
     ]
     return compile_cached(
         host_grouped_thd,
-        *([cutlass.Int64(0)] * 7),
+        *([cutlass.Int64(0)] * 8),
         *args,
         cutlass.Int64(0),
         cutlass.Float32(1),

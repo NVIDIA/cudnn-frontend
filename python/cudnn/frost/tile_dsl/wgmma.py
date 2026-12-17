@@ -3,7 +3,7 @@
 
 """SM90 WGMMA helpers for SW128 shared memory and FP32 accumulators.
 
-The supported forms are SS and RS ``m64n{64,128,256}k16`` with F16 or BF16 inputs. For warpgroup-local thread ``t``, C
+The supported forms are SS ``m64n{8,16,24,48,64,128,256}k16`` and RS ``m64n{64,128,256}k16`` with F16 or BF16 inputs. For warpgroup-local thread ``t``, C
 slot ``i`` maps to row ``16*(t//32) + (t%32)//4 + 8*((i//2)%2)`` and column
 ``2*(t%4) + i%2 + 8*(i//4)``; RS A words use the same rows. Callers frame the
 instructions with the WGMMA fence, commit, and wait primitives and keep every
@@ -52,25 +52,68 @@ def _field(name, byte_offset):
 
 
 @dsl_user_op
-def wgmma_m64nNk16_f32(c, a, b_desc, ab_dtype, *, transpose_b=False, accumulate=True, loc=None, ip=None) -> cutlass.Vector:
-    """Dispatch one ``m64n{64|128|256}k16`` WGMMA and return its FP32 C vector.
+def wgmma_m64nNk16_f32(c, a, b_desc, ab_dtype, *, transpose_a=False, transpose_b=False, accumulate=True, loc=None, ip=None) -> cutlass.Vector:
+    """Dispatch one ``m64nNk16`` WGMMA and return its FP32 C vector.
 
     SS A is a SMEM descriptor/value; RS A is a four-word ``Vector``.
-    Both forms accept 32, 64 or 128 C slots (n64, n128 or n256).
+    Both forms accept 32, 64, 96 or 128 C slots (n64, n128, n192 or n256); the SS form also 4, 8, 12, 16, 24 and 48 (n8, n16, n24, n32, n48, n96).
     B is always a SMEM descriptor/value; ``transpose_b`` selects its major
-    layout. The caller owns the surrounding fence/commit/wait and operand
+    layout, ``transpose_a`` that of a SMEM A operand. The caller owns the surrounding fence/commit/wait and operand
     lifetime.
     """
     if cutlass.const_expr(ab_dtype != cutlass.Float16 and ab_dtype != cutlass.BFloat16):
         raise TypeError(f"A/B dtype must be Float16 or BFloat16, got {ab_dtype}")
     register_a = isinstance(a, cutlass.Vector)
-    if cutlass.const_expr(c.shape[0] not in (32, 64, 128)):
-        raise ValueError(f"wgmma_m64nNk16_f32: C must hold 32, 64 or 128 slots, got {c.shape[0]}")
+    if cutlass.const_expr(c.shape[0] not in (4, 8, 12, 16, 24, 32, 48, 64, 96, 128) or (c.shape[0] in (4, 8, 12, 16, 24, 48) and register_a)):
+        raise ValueError(f"wgmma_m64nNk16_f32: C must hold 32, 64, 96 or 128 slots (4, 8, 12, 16, 24 and 48 for SS only), got {c.shape[0]}")
     if cutlass.const_expr(register_a):
         if cutlass.const_expr(a.shape != (4,)):
             raise ValueError(f"wgmma_m64nNk16_f32: RS A must be four packed words, got shape {a.shape}")
+        if cutlass.const_expr(transpose_a):
+            raise ValueError("wgmma_m64nNk16_f32: a register A operand has no major layout")
     kind = nvvm.WGMMATypes.f16 if cutlass.const_expr(ab_dtype == cutlass.Float16) else nvvm.WGMMATypes.bf16
-    return _tied(_wgmma_rs if cutlass.const_expr(register_a) else _wgmma_ss, c, a, b_desc, kind, transpose_b, accumulate, loc=loc, ip=ip)
+    if cutlass.const_expr(register_a):
+        return _tied(_wgmma_rs, c, a, b_desc, kind, transpose_b, accumulate, loc=loc, ip=ip)
+    return _tied(_wgmma_ss, c, a, b_desc, kind, transpose_a, transpose_b, accumulate, loc=loc, ip=ip)
+
+
+_F8_KINDS = {cutlass.Float8E4M3FN: "e4m3", cutlass.Float8E5M2: "e5m2"}
+
+
+@dsl_user_op
+def wgmma_m64nNk32_f8_f32(c, a, b_desc, a_dtype, b_dtype, *, accumulate=True, loc=None, ip=None) -> cutlass.Vector:
+    """Dispatch one FP8 ``m64nNk32`` WGMMA (E4M3 / E5M2, mixed allowed) and return its FP32 C vector.
+
+    Both operands are K-major (FP8 WGMMA has no transposed form). SS A is a SMEM descriptor over SW128 rows; RS A is
+    four words, the A fragment of the k32 step: word ``2 * h + r`` holds row ``r`` (``owned_row``'s row half) at
+    columns ``16 * h + 4 * (t % 4) + {0, 1, 2, 3}``. C has ``n / 2`` slots, ``n`` a multiple of 8 up to 256.
+    """
+    if cutlass.const_expr(a_dtype not in _F8_KINDS or b_dtype not in _F8_KINDS):
+        raise TypeError(f"A/B dtype must be Float8E4M3FN or Float8E5M2, got {a_dtype} and {b_dtype}")
+    if cutlass.const_expr(c.shape[0] % 4 != 0 or not 4 <= c.shape[0] <= 128):
+        raise ValueError(f"wgmma_m64nNk32_f8_f32: C must hold a multiple of 4 slots up to 128 (n8 .. n256), got {c.shape[0]}")
+    acc_type = llvm.StructType.get_literal([cutlass.Float32.mlir_type] * c.shape[0])
+    acc = [value.ir_value(loc=loc, ip=ip) for value in c.to_elements()]
+    n = 2 * len(acc)
+    slots = n // 2
+    kinds = f"{_F8_KINDS[a_dtype]}.{_F8_KINDS[b_dtype]}"
+    out = "{" + ",".join(f"${i}" for i in range(slots)) + "}"
+    if cutlass.const_expr(isinstance(a, cutlass.Vector)):
+        if cutlass.const_expr(a.shape != (4,)):
+            raise ValueError(f"wgmma_m64nNk32_f8_f32: RS A must be four packed words, got shape {a.shape}")
+        operands = "{" + ",".join(f"${n + i}" for i in range(4)) + "}" + f", ${n + 4}"
+        constraints = ",".join(["=f"] * slots + [str(i) for i in range(slots)] + ["r"] * 4 + ["l"])
+        inputs = [v.ir_value(loc=loc, ip=ip) for v in (*a.to_elements(), b_desc)]
+    else:
+        operands = f"${n}, ${n + 1}"
+        constraints = ",".join(["=f"] * slots + [str(i) for i in range(slots)] + ["l", "l"])
+        inputs = [cutlass.Int64(a).ir_value(loc=loc, ip=ip), cutlass.Int64(b_desc).ir_value(loc=loc, ip=ip)]
+    asm = f"wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{kinds} {out}, {operands}, {int(cutlass.const_expr(accumulate))}, 1, 1;"
+    result = llvm.inline_asm(
+        acc_type, acc + inputs, asm, constraints, has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip
+    )
+    values = tuple(cutlass.Float32(llvm.extractvalue(cutlass.Float32.mlir_type, result, [i], loc=loc, ip=ip)) for i in range(c.shape[0]))
+    return cutlass.Vector.from_elements(values, cutlass.Float32, loc=loc, ip=ip)
 
 
 def _tied(issue, c, *args, loc, ip):
@@ -81,7 +124,7 @@ def _tied(issue, c, *args, loc, ip):
     return cutlass.Vector.from_elements(values, cutlass.Float32, loc=loc, ip=ip)
 
 
-def _wgmma_ss(acc_type, acc, a, b_desc, kind, transpose_b, accumulate, *, loc, ip):
+def _wgmma_ss(acc_type, acc, a, b_desc, kind, transpose_a, transpose_b, accumulate, *, loc, ip):
     """Issue an SS WGMMA through the NVVM dialect op.
 
     The 4.8.0.dev0 public wrapper re-wraps descriptors as DSL ``Int64`` values;
@@ -103,7 +146,7 @@ def _wgmma_ss(acc_type, acc, a, b_desc, kind, transpose_b, accumulate, *, loc, i
         scale_d=nvvm.WGMMAScaleOut.one if cutlass.const_expr(accumulate) else nvvm.WGMMAScaleOut.zero,
         scale_a=nvvm.WGMMAScaleIn.one,
         scale_b=nvvm.WGMMAScaleIn.one,
-        layout_a=nvvm.MMALayout.row,
+        layout_a=nvvm.MMALayout.col if cutlass.const_expr(transpose_a) else nvvm.MMALayout.row,
         layout_b=nvvm.MMALayout.row if cutlass.const_expr(transpose_b) else nvvm.MMALayout.col,
         loc=loc,
         ip=ip,
@@ -118,8 +161,8 @@ def _rs_asm(n, kind, accumulate_bit, transpose_bit):
     words ``$n..$(n+3)`` and the B descriptor ``$(n+4)``. ``kind`` is formatted
     into the shape suffix exactly as given.
     """
-    if n not in (64, 128, 256):
-        raise ValueError(f"_rs_asm: the RS form serves n64, n128 or n256, got n{n}")
+    if n not in (64, 128, 192, 256):
+        raise ValueError(f"_rs_asm: the RS form serves n64, n128, n192 or n256, got n{n}")
     slots = n // 2
     a_words = ",".join(f"${n + i}" for i in range(4))
     registers = "{" + ",".join(f"${i}" for i in range(slots)) + "}, {" + a_words + "}, " + f"${n + 4}"

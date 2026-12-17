@@ -29,7 +29,9 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
+from cudnn.frost.compiled_cache import compile_cached
 
 from ..common import split_k
 from ..common.host import get_dtype
@@ -126,6 +128,7 @@ def warmup_forward_host(
     workspace: cute.Tensor,
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
+    level_order: Optional[cute.Tensor] = None,
     fold_rows: cutlass.Constexpr[int] = 0,
     fold_update: Optional[cute.Tensor] = None,
     fold_transition: Optional[cute.Tensor] = None,
@@ -261,6 +264,10 @@ def warmup_forward_host(
         gate_sms=gate_sms,
         gate_chain_pieces=ragged_gate_pieces,
         gate_tail=tail_prefill_cfg is not None,
+        level_blocks=prefill_cfg.max_active_clusters if cutlass.const_expr(prefill_cfg.level_plan) else 0,
+        level_order=level_order,
+        level_group=prefill_cfg.level_group,
+        level_pool_rows=seed_indices if cutlass.const_expr(prefill_cfg.level_plan) else None,
     )
     mamba2_prefill_f16.host(
         prefill_cfg,
@@ -289,6 +296,7 @@ def warmup_forward_host(
         dt_max,
         workspace,
         stream,
+        level_order,
     )
     if cutlass.const_expr(tail_summary_cfg is not None):
         mamba2_chain_forward_f16.chain_forward_host(
@@ -450,8 +458,14 @@ def build_warmup_forward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    level_plan=False,
+    level_group=1,
+    level_order=None,
+    compile_host=None,
 ):
-    """Compile (cached per static config) the warmup or uncut forward launch over the buffers of one plan."""
+    """Compile (cached per static config) the warmup or uncut forward launch over the buffers of one plan.  ``level_plan``: the uncut prologue writes the levelled table and the prefill runs it."""
+    if level_plan and (split or item_limit_word is not None):
+        raise ValueError("a level plan has no split table and no tail: its prologue takes no item-limit word")
     _HQ, DK = q.shape[1], q.shape[2]
     _HV, DV = v.shape[1], v.shape[2]
     facts = split_k.split_table_facts(
@@ -470,7 +484,7 @@ def build_warmup_forward(
     io_dtype = get_dtype(q.dtype)
     state_source = state_in if state_in is not None else state_out
     state_dtype = get_dtype(state_source.dtype) if state_source is not None else cutlass.Float32
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -481,7 +495,6 @@ def build_warmup_forward(
         o_pre is not None,
         str(cu_seqlens.dtype),
         str(state_source.dtype) if state_source is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -510,8 +523,10 @@ def build_warmup_forward(
             if ragged_pieces
             else None
         ),
+        (True, int(level_group)) if level_plan else False,
     )
-    if key not in warmup_forward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in warmup_forward_cache:
         prefill_cfg = mamba2_prefill_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -530,6 +545,8 @@ def build_warmup_forward(
             store_pre_gate=o_pre is not None,
             d_k=DK,
             d_v=DV,
+            level_plan=bool(level_plan),
+            level_group=level_group,
         )
 
         gate_table_placeholder = None
@@ -671,7 +688,7 @@ def build_warmup_forward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        warmup_forward_cache[key] = cute.compile(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_forward_host,
             facts.split,
             facts.b_t,
@@ -724,16 +741,21 @@ def build_warmup_forward(
             from_dlpack(workspace, assumed_align=128).mark_layout_dynamic(),
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
+            from_dlpack(level_order, assumed_align=4).mark_layout_dynamic() if level_plan else None,
             fold_rows,
             *fold_placeholders,
             *tail_constexprs,
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
+            cache_key=repr((__name__, disk_key)),
+            symbol="frost_la_mamba2_warmup_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-    compiled = warmup_forward_cache[key]
-    return compiled, facts
+        if compile_host is None:
+            warmup_forward_cache[key] = compiled
+        return compiled, facts
+    return warmup_forward_cache[key], facts
 
 
 def run_warmup_forward(
@@ -775,9 +797,11 @@ def run_warmup_forward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    level_order=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue and prefill launches."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,
@@ -821,6 +845,7 @@ def run_warmup_forward(
         workspace,
         cuda.CUstream(int(stream)),
         item_limit_word,
+        level_order,
         *fold_buffers,
         *tail_scalars,
         *tail_buffers,
@@ -1056,6 +1081,7 @@ def build_recompute(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the recompute launch (the state chain alone) over the buffers of one plan."""
     _HK, DK = k.shape[1], k.shape[2]
@@ -1076,14 +1102,13 @@ def build_recompute(
     io_dtype = get_dtype(k.dtype)
     state_source = state_in if state_in is not None else state_out
     state_dtype = get_dtype(state_source.dtype) if state_source is not None else cutlass.Float32
-    key = (
+    disk_key = (
         str(k.dtype),
         str(gate.dtype),
         str(a.dtype),
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(cu_seqlens.dtype),
         str(state_source.dtype) if state_source is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1096,6 +1121,7 @@ def build_recompute(
         str(seed_indices.dtype) if seed_indices is not None else "none",
         str(final_indices.dtype) if final_indices is not None else "none",
         int(checkpoint_every_n_tokens) > 0,
+        str(checkpoints.dtype) if int(checkpoint_every_n_tokens) > 0 else "none",
         str(transition.dtype) if transition is not None else "none",
         item_limit_word is not None,
         (
@@ -1104,7 +1130,8 @@ def build_recompute(
             else None
         ),
     )
-    if key not in recompute_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in recompute_cache:
         recompute_cfg = mamba2_recompute_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -1188,7 +1215,7 @@ def build_recompute(
                 from_dlpack(buffers["seed"], assumed_align=4).mark_layout_dynamic(leading_dim=3) if buffers["seed"] is not None else None,
                 from_dlpack(buffers["final_state"], assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        recompute_cache[key] = cute.compile(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             recompute_host,
             facts.split,
             facts.b_t,
@@ -1238,10 +1265,14 @@ def build_recompute(
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
             *tail_constexprs,
             *tail_placeholders,
+            cache_key=repr((__name__, "recompute", disk_key)),
+            symbol="frost_la_mamba2_recompute_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-    compiled = recompute_cache[key]
-    return compiled, facts
+        if compile_host is None:
+            recompute_cache[key] = compiled
+        return compiled, facts
+    return recompute_cache[key], facts
 
 
 def run_recompute(
@@ -1276,7 +1307,8 @@ def run_recompute(
     tail_buffers=(),
 ) -> None:
     """Replay the recompute: one crossing into the DSL for the table, prologue and kernel launches."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,

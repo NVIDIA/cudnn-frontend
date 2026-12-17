@@ -133,6 +133,7 @@ def test_DSA_indexer_top_k_compile_execute(
         )
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("return_val", [True, False])
@@ -695,6 +696,7 @@ def test_DSA_indexer_top_k_wrapper_staging_outlives_the_released_original():
     assert torch.equal(torch.sort(got["indices"], dim=1).values, torch.sort(expected["indices"], dim=1).values)
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("dtype,num_cols", [(torch.bfloat16, 17), (torch.float32, 9)], ids=["bf16", "fp32"])
 def test_DSA_indexer_top_k_wrapper_short_misaligned_row(dtype, num_cols):
@@ -1047,3 +1049,228 @@ def test_DSA_indexer_top_k_deterministic_k2048_short_rows_and_graph_replay():
             assert torch.all(torch.isneginf(values[row, valid:]))
     finally:
         graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("return_val,deterministic,tie_break", [(False, False, 1), (True, False, 2), (True, True, 0), (False, True, 2)])
+def test_indexer_top_k_starts(dtype, return_val, deterministic, tie_break):
+    """Compare original column ids and values with a per-interval oracle, including cutoff ties."""
+    dsa = _import_dsa()
+    width, k = 2053, 33
+    starts_list = [1900, 1970, 5, 7, 2030, width]
+    ends_list = [2003, 39, width]
+    next_n = 2
+    starts = torch.tensor(starts_list, dtype=torch.int32, device="cuda").repeat_interleave(2)[::2]
+    ends = torch.tensor(ends_list, dtype=torch.int32, device="cuda")
+    scores = (torch.arange(width, device="cuda") % 11).to(dtype).repeat(len(starts_list), 1)
+    expected = []
+    for r, start in enumerate(starts_list):
+        end = ends_list[r // next_n] - next_n + r % next_n + 1
+        scores[r, :start] = torch.inf
+        scores[r, end:] = torch.inf
+        cols = torch.arange(start, max(start, end), device="cuda")
+        if tie_break == 2:
+            cols = cols.flip(0)
+        chosen = cols[scores[r, cols].argsort(descending=True, stable=True)[:k]]
+        expected.append(chosen.sort().values)
+
+    result = dsa.indexer_top_k_wrapper(scores, ends, k, next_n, return_val, tie_break=tie_break, deterministic=deterministic, starts=starts)
+    for r, cols in enumerate(expected):
+        n = cols.numel()
+        ids = result["indices"][r, :n].long()
+        torch.testing.assert_close(ids if deterministic else ids.sort().values, cols)
+        assert (result["indices"][r, n:] == -1).all()
+        if return_val:
+            torch.testing.assert_close(result["values"][r, :n], scores[r, ids])
+            assert result["values"][r, n:].isneginf().all()
+    if not return_val:
+        assert result["values"] is None
+
+
+@pytest.mark.L0
+def test_indexer_top_k_starts_graph_replay():
+    """Replay a prepared plan with changed lower bounds at the captured address."""
+    dsa = _import_dsa()
+    width, k = 1024, 32
+    scores = -torch.arange(width, device="cuda", dtype=torch.float32).repeat(2, 1)
+    ends = torch.full((2,), width, device="cuda", dtype=torch.int32)
+    starts = torch.zeros_like(ends)
+    op = dsa.IndexerTopK(scores, ends, k, deterministic=True, has_starts=True)
+    op.check_support()
+    op.compile()
+    ids, values, workspace = _allocate_outputs(op, scores)
+    outputs = dict(out_indices=ids, out_values=values, workspace=workspace)
+    with pytest.raises(ValueError, match="starts"):
+        op.execute(scores, ends, **outputs)
+    with pytest.raises(ValueError, match="overlaps starts"):
+        op.execute(scores, ends, starts=ids.flatten()[:2], **outputs)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            op.execute(scores, ends, starts=starts, **outputs)
+        for bounds in ((977, 1019), (width, 51), (977, 1019)):
+            starts.copy_(torch.tensor(bounds, dtype=starts.dtype, device="cuda"))
+            ids.fill_(-7)
+            values.fill_(torch.nan)
+            graph.replay()
+            cols = starts[:, None] + torch.arange(k, device="cuda", dtype=torch.int32)
+            expected = torch.where(cols < width, cols, -1)
+            torch.testing.assert_close(ids, expected)
+            torch.testing.assert_close(values, torch.where(cols < width, -cols.float(), -torch.inf))
+    finally:
+        graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_indexer_top_k_starts_batch_invariance_and_compile_cache(monkeypatch, dtype):
+    """Runtime lower bounds and row regrouping reuse one bounded specialization."""
+    from unittest.mock import Mock
+
+    _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_decode_varlen as kernel
+    from cudnn.deepseek_sparse_attention.indexer_top_k import api
+
+    monkeypatch.setattr(kernel, "_compile_cache", {})
+    monkeypatch.setattr(api, "_cache_of_IndexerTopKObjects", {})
+    compile_spy = Mock(wraps=kernel.cute.compile)
+    monkeypatch.setattr(kernel.cute, "compile", compile_spy)
+
+    scores = (torch.arange(2053, device="cuda") % 7).to(dtype).repeat(3, 1)
+    ends = torch.tensor([2048, 137, 27], dtype=torch.int32, device="cuda")
+    starts = torch.tensor([1931, 7, 33], dtype=torch.int32, device="cuda")
+    kwargs = dict(top_k=32, deterministic=True)
+    original = api.indexer_top_k_wrapper(scores, ends, starts=starts, **kwargs)
+    for order in ([2, 0, 0], [1]):
+        result = api.indexer_top_k_wrapper(scores[order], ends[order], starts=starts[order], **kwargs)
+        for key in ("indices", "values"):
+            assert torch.equal(result[key].view(torch.uint8), original[key][order].view(torch.uint8))
+    assert compile_spy.call_count == 1
+    api.indexer_top_k_wrapper(scores, ends, **kwargs)
+    assert compile_spy.call_count == 2
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=99)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize(
+    "tie_break,deterministic",
+    [(0, False), (1, False), (2, False), (1, True), (2, True)],
+    ids=["tb0-fast", "tb1-fast", "tb2-fast", "tb1-det", "tb2-det"],
+)
+def test_DSA_indexer_top_k_selector_regimes_and_sample_miss(dtype, tie_break, deterministic):
+    """Exercise all single-CTA selector regimes, including sample overflow/underflow fallbacks and large_occupancy."""
+    DSA = _import_dsa()
+    n_rows, num_cols, top_k = 160, 16384, 2048
+    device = "cuda"
+    cols = torch.arange(num_cols, device=device)
+
+    patterns = torch.empty((12, num_cols), dtype=dtype, device=device)
+    lengths_12 = torch.full((12,), num_cols, dtype=torch.int32, device=device)
+
+    # 0..2: Regime 0 (short rows <= short_cap).
+    lengths_12[0] = 4096
+    patterns[0] = torch.rand(num_cols, dtype=torch.float32, device=device).to(dtype)
+    lengths_12[1] = 4096
+    patterns[1] = (cols % 8).to(dtype)
+    lengths_12[2] = 4096
+    patterns[2].fill_(-1.0)
+    patterns[2, : top_k - 1] = 2.0
+    patterns[2, top_k - 1] = 1.0
+    patterns[2, 4090] = 1.0
+
+    # 3: Regime A Case 1 (all equal).
+    patterns[3].fill_(1.0)
+    # 4..5: Regime A Case 2 (random and duplicates).
+    patterns[4] = torch.rand(num_cols, dtype=torch.float32, device=device).to(dtype)
+    patterns[5] = (cols % 8).to(dtype)
+    # Compute the 32-element sample chunk mask for s_cur=1024 at num_cols=16384 (rank-173 cutoff).
+    sample_mask = torch.zeros(num_cols, dtype=torch.bool, device=device)
+    for g in range(32):
+        base = (g * (num_cols - 32)) // 32
+        sample_mask[base : base + 32] = True
+    sample_idx = torch.where(sample_mask)[0]
+    non_sample = torch.where(~sample_mask)[0]
+
+    # 6..8: Regime A Case 3 (exact sample-boundary tie branch: t_sample == 1.0, n_lt < top_k <= n_lt + n_eq).
+    # 6: Non-uniform sample (100x 2.0, 300x 1.0 -> Step 0 rank-173 cutoff is 1.0), rem == 1.
+    patterns[6].fill_(-1.0)
+    patterns[6, sample_idx[:100]] = 2.0
+    patterns[6, sample_idx[100:400]] = 1.0
+    patterns[6, non_sample[: top_k - 1 - 100]] = 2.0
+    # 7: Uniform sample (all 1024 sampled == 1.0 -> s_and == s_or == 1.0), plus tie at col num_cols-1, rem == 1.
+    patterns[7].fill_(-1.0)
+    patterns[7, sample_idx] = 1.0
+    patterns[7, non_sample[: top_k - 1]] = 2.0
+    patterns[7, num_cols - 1] = 1.0
+    # 8: Non-uniform sample (rank-173 cutoff == 1.0) with rem == 65 > 1 (vectorized boundary-tie collector).
+    patterns[8].fill_(-1.0)
+    patterns[8, sample_idx[:100]] = 2.0
+    patterns[8, sample_idx[100:400]] = 1.0
+    patterns[8, non_sample[: top_k - 65 - 100]] = 2.0
+    patterns[8, non_sample[top_k : top_k + 200 * 50 : 50]] = 1.0
+
+    # Verify patterns 6..8 genuinely land on Case 3 (t_sample == 1.0, n_lt < top_k <= n_lt + n_eq).
+    for row_idx, exp_rem in ((6, 1), (7, 1), (8, 65)):
+        sample_cutoff = patterns[row_idx, sample_idx].float().sort(descending=True).values[172].item()
+        assert sample_cutoff == 1.0
+        n_lt = int((patterns[row_idx] > 1.0).sum().item())
+        n_eq = int((patterns[row_idx] == 1.0).sum().item())
+        assert top_k - n_lt == exp_rem and n_lt + n_eq >= top_k
+
+    # 9: Regime A Case 4 OVERFLOW (n_lt > cand_cap): >9000 non-sampled winners above sampled 0.0.
+    patterns[9].fill_(0.0)
+    patterns[9, non_sample[:9000]] = 2.0
+    patterns[9, non_sample[9000:9200]] = 1.0
+
+    # 10: Regime A Case 4 UNDERFLOW (n_lt + n_eq < top_k): 300 sampled 10.0s force t_sample=10.0.
+    patterns[10].fill_(0.0)
+    patterns[10, sample_idx[:300]] = 10.0
+    patterns[10, non_sample[:2500]] = 5.0
+
+    # 11: Unaligned length exercising prologue/epilogue edges.
+    lengths_12[11] = num_cols - 3
+    patterns[11] = ((cols * 13) % 19 - 9).to(dtype)
+
+    row_map = torch.arange(n_rows, device=device) % 12
+    scores = patterns[row_map].contiguous()
+    seq_lens = lengths_12[row_map].contiguous()
+
+    # Verify zero host sync during execute (Rule 3) on large_occupancy=True.
+    op = DSA.IndexerTopK(scores, seq_lens, top_k, return_val=True, tie_break=tie_break, deterministic=deterministic)
+    assert op.check_support()
+    op.compile()
+    out_indices, out_values, workspace = _allocate_outputs(op, scores)
+    prev_sync_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        op.execute(scores, seq_lens, out_indices=out_indices, out_values=out_values, workspace=workspace)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync_mode)
+    torch.cuda.synchronize()
+
+    effective_tb = 1 if (deterministic and tie_break == 0) else tie_break
+    check_ref_indexer_top_k(
+        scores[:12],
+        seq_lens[:12],
+        top_k,
+        1,
+        out_indices[:12],
+        out_values[:12],
+        True,
+        tie_break=effective_tb,
+    )
+    if deterministic:
+        assert torch.all(out_indices[:12, 1:] >= out_indices[:12, :-1])
+        perm = [11, 9, 10, 0, 6, 7, 8, 1, 2, 3, 4, 5]
+        reordered = DSA.indexer_top_k_wrapper(
+            scores[perm].contiguous(),
+            seq_lens[perm].contiguous(),
+            top_k,
+            return_val=True,
+            tie_break=tie_break,
+            deterministic=True,
+        )
+        assert torch.equal(reordered["indices"].view(torch.uint8), out_indices[perm].view(torch.uint8))
+        assert torch.equal(reordered["values"].view(torch.uint8), out_values[perm].view(torch.uint8))

@@ -33,8 +33,20 @@ from typing import Dict, Optional, Tuple
 
 import torch
 import cudnn
+from cudnn.cpp_launcher import cpp_launched
 
-from .common import check_composed_state, check_composed_summaries, execute_graph, make_execution_resources, select_plan, torch_dtype_to_cudnn
+from .common import (
+    check_composed_state,
+    check_composed_summaries,
+    check_context,
+    eager_backward,
+    eager_dispatch,
+    execute_graph,
+    make_execution_resources,
+    select_plan,
+    summary_dispatch,
+    torch_dtype_to_cudnn,
+)
 
 # ---------------------------------------------------------------------------
 # Module-level state
@@ -159,6 +171,7 @@ def build_fprop_graph(
     checkpoint_dtype=None,
     composed_rows=None,
     checkpoint_after_block=False,
+    output_context=False,
 ):
     graph = cudnn.pygraph()
     q_t = graph.tensor([total, G, K], data_type=io_dtype, name="q")
@@ -212,6 +225,7 @@ def build_fprop_graph(
         output_pre_gate=output_pre_gate or None,
         batch_invariant=batch_invariant,
         overwrite_initial_state=overwrite_initial_state or None,
+        output_context=output_context or None,
         name="mamba2",
     )
     if state_checkpoints_t is not None:
@@ -244,6 +258,7 @@ def build_fprop_graph(
 # ---------------------------------------------------------------------------
 
 
+@cpp_launched
 def run_mamba2_fwd(
     x: torch.Tensor,
     dt: torch.Tensor,
@@ -269,7 +284,8 @@ def run_mamba2_fwd(
     preceding_state_update: Optional[torch.Tensor] = None,
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    output_context: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal Mamba-2 forward over a cached single-node MAMBA2 pygraph in THD layout.
 
     Returns ``(y, final_state, state_checkpoints, y_pre, composed_initial_state)``; ``final_state`` /
@@ -283,6 +299,8 @@ def run_mamba2_fwd(
     ``composed_initial_state`` (fp32 ``[1, H, P_dim, N_dim]``) that the first local sequence starts from; the caller's
     ``initial_state`` row 0, when given, is the state beyond the farthest rank and the other rows stay the other
     sequences' starts (zero without one).  Zero-size without summaries, as with an empty ``P = 0`` pair.
+    ``output_context`` adds a sixth value, the uint8 context this forward leaves for the backward of the same tokens
+    (zero-size without it, or when the plan keeps nothing).
     """
     total, H, V = x.shape
     G, K = C.shape[1], C.shape[2]
@@ -405,7 +423,7 @@ def run_mamba2_fwd(
         composed_rows or None,
         checkpoint_after_block=bool(checkpoint_after_block),
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
-    )
+    ) + (bool(output_context),)
     if cache_key not in fprop_cache:
         fprop_cache[cache_key] = build_fprop_graph(
             total,
@@ -436,6 +454,7 @@ def run_mamba2_fwd(
             checkpoint_dtype=checkpoint_dtype,
             composed_rows=composed_rows or None,
             checkpoint_after_block=bool(checkpoint_after_block),
+            output_context=bool(output_context),
         )
         select_plan(fprop_cache[cache_key][0], plan_name)
 
@@ -482,8 +501,9 @@ def run_mamba2_fwd(
         y_pre = torch.empty(total, H, V, dtype=x.dtype, device=device)
         variant_pack[t["O_pre"]] = y_pre
     workspace, handle = make_execution_resources(graph, device)
-    execute_graph(graph, variant_pack, workspace, handle)
-    return y, final_state, state_checkpoints, y_pre, composed
+    context_out = torch.empty(graph.get_context_size() if output_context else 0, dtype=torch.uint8, device=device)
+    execute_graph(graph, variant_pack, workspace, handle, context_out if context_out.numel() else None)
+    return y, final_state, state_checkpoints, y_pre, composed, context_out
 
 
 @torch.library.custom_op("cudnn::mamba2_fwd", mutates_args=())
@@ -510,7 +530,8 @@ def mamba2_fwd_op(
     preceding_state_update: Optional[torch.Tensor] = None,
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    output_context: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Functional Mamba-2 forward: :func:`run_mamba2_fwd` with fresh outputs; the autograd formula registers below."""
     return run_mamba2_fwd(
         x=x,
@@ -535,6 +556,7 @@ def mamba2_fwd_op(
         preceding_state_update=preceding_state_update,
         preceding_transition=preceding_transition,
         checkpoint_after_block=checkpoint_after_block,
+        output_context=output_context,
     )
 
 
@@ -563,7 +585,7 @@ def mamba2_fwd_overwrite_state_op(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """In-place Mamba-2 forward: the final state overwrites ``initial_state`` (or the ``state_indices`` rows of the
     pool it addresses).  Inference only: no autograd formula."""
-    y, _, state_checkpoints, _, _ = run_mamba2_fwd(
+    y, _, state_checkpoints, _, _, _ = run_mamba2_fwd(
         x=x,
         dt=dt,
         A=A,
@@ -613,6 +635,7 @@ def mamba2_fwd_fake(
     preceding_state_update=None,
     preceding_transition=None,
     checkpoint_after_block=False,
+    output_context=False,
 ):
     total, H, V = x.shape
     K = C.shape[2]
@@ -634,7 +657,8 @@ def mamba2_fwd_fake(
     else:
         state_checkpoints = x.new_empty(0)
     y_pre = x.new_empty((total, H, V) if (output_pre_gate and z is not None) else (0,))
-    return y, final, state_checkpoints, y_pre, composed
+    context_out = x.new_empty(torch.library.get_ctx().new_dynamic_size() if output_context else 0, dtype=torch.uint8)
+    return y, final, state_checkpoints, y_pre, composed, context_out
 
 
 @mamba2_fwd_overwrite_state_op.register_fake
@@ -660,7 +684,7 @@ def mamba2_fwd_overwrite_state_fake(
     checkpoint_dtype=None,
     checkpoint_after_block=False,
 ):
-    y, _, state_checkpoints, _, _ = mamba2_fwd_fake(
+    y, _, state_checkpoints, _, _, _ = mamba2_fwd_fake(
         x=x,
         dt=dt,
         A=A,
@@ -720,6 +744,8 @@ def build_bprop_graph(
     composed_rows=None,
     has_composed_state=False,
     checkpoint_after_block=False,
+    input_context=False,
+    context_from_forward=False,
 ):
     graph = cudnn.pygraph()
     q_t = graph.tensor([total, G, K], data_type=io_dtype, name="q")
@@ -779,6 +805,8 @@ def build_bprop_graph(
         dt_min=dt_min,
         dt_max=None if dt_max == float("inf") else dt_max,
         batch_invariant=batch_invariant,
+        input_context=input_context or None,
+        context_from_forward=context_from_forward or None,
         name="mamba2_bwd",
     )
     return graph, dict(
@@ -810,8 +838,8 @@ def build_bprop_graph(
     )
 
 
-@torch.library.custom_op("cudnn::mamba2_bwd", mutates_args=())
-def mamba2_bwd_op(
+@cpp_launched
+def run_mamba2_bwd(
     dy: torch.Tensor,
     x: torch.Tensor,
     dt: torch.Tensor,
@@ -836,6 +864,8 @@ def mamba2_bwd_op(
     following_transition: Optional[torch.Tensor] = None,
     composed_initial_state: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
+    context: Optional[torch.Tensor] = None,
+    context_from_forward: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal Mamba-2 backward over a cached single-node MAMBA2_BWD pygraph in THD layout.
 
@@ -846,8 +876,11 @@ def mamba2_bwd_op(
     one-row gradient state that the last local sequence starts from (the caller's ``d_final_state`` row, when given, is
     the gradient beyond the farthest rank; every other sequence starts from its ``d_final_state`` row, or zero).
     ``composed_initial_state`` (fp32 ``[1, H, P_dim, N_dim]``, the forward's fifth output) is the first local sequence's
-    initial state under context parallelism, beside the caller's optional ``initial_state``.  Returns ``(dx, ddt, dA,
-    dB, dC, dD, ddt_bias, dz, d_initial_state)``; the gradients of absent inputs come back as zero-size tensors.
+    initial state under context parallelism, beside the caller's optional ``initial_state``.  ``context`` with
+    ``context_from_forward`` is the one the forward of the same tokens left (its ``output_context``, prepared at the
+    forward's ``checkpoint_every_n_tokens`` and ``batch_invariant``, which this call must be given); a zero-size tensor
+    is none.  Returns ``(dx, ddt, dA, dB, dC, dD, ddt_bias, dz, d_initial_state)``; the gradients of absent inputs come
+    back as zero-size tensors.
     """
     total, H, V = x.shape
     G, K = C.shape[1], C.shape[2]
@@ -878,6 +911,9 @@ def mamba2_bwd_op(
     composed_state = check_composed_state("mamba2", composed_initial_state, (H, V, K), device)
     dt_max_value = float("inf") if dt_max is None else float(dt_max)
     checkpoint = int(checkpoint_every_n_tokens) if state_checkpoints is not None else 0
+    has_context = context is not None and context.numel() > 0
+    if has_context and not context_from_forward:
+        raise ValueError("mamba2: context is the forward's (its output_context) and requires context_from_forward=True")
     cache_key = make_bprop_cache_key(
         total,
         N,
@@ -907,7 +943,7 @@ def mamba2_bwd_op(
         composed_rows or None,
         composed_state is not None,
         bool(checkpoint_after_block),
-    )
+    ) + (has_context, has_context and bool(context_from_forward))
     if cache_key not in bprop_cache:
         bprop_cache[cache_key] = build_bprop_graph(
             total,
@@ -936,6 +972,8 @@ def mamba2_bwd_op(
             composed_rows=composed_rows or None,
             has_composed_state=composed_state is not None,
             checkpoint_after_block=bool(checkpoint_after_block),
+            input_context=has_context,
+            context_from_forward=has_context and bool(context_from_forward),
         )
         select_plan(bprop_cache[cache_key][0], plan_name)
 
@@ -991,8 +1029,12 @@ def mamba2_bwd_op(
         dz = torch.empty(total, H, V, dtype=z.dtype, device=device)
         variant_pack[t["dZ"]] = dz
     workspace, handle = make_execution_resources(graph, device)
-    execute_graph(graph, variant_pack, workspace, handle)
+    context = check_context("mamba2", context, graph, device) if has_context else None
+    execute_graph(graph, variant_pack, workspace, handle, context)
     return dx, ddt, dA, dB, dC, dD, ddt_bias, dz, dstate0
+
+
+mamba2_bwd_op = torch.library.custom_op("cudnn::mamba2_bwd", run_mamba2_bwd, mutates_args=())
 
 
 @mamba2_bwd_op.register_fake
@@ -1021,6 +1063,8 @@ def mamba2_bwd_fake(
     following_transition=None,
     composed_initial_state=None,
     checkpoint_after_block=False,
+    context=None,
+    context_from_forward=False,
 ):
     total, H, V = x.shape
     G, K = C.shape[1], C.shape[2]
@@ -1061,6 +1105,7 @@ def mamba2_setup_context(ctx, inputs, output):
         preceding_state_update,
         preceding_transition,
         checkpoint_after_block,
+        output_context,
     ) = inputs
     saved = [x, dt, A, B, C, cu_seqlens]
     ctx.checkpoint_reuse = (
@@ -1087,6 +1132,9 @@ def mamba2_setup_context(ctx, inputs, output):
         saved.append(output[3])
     if ctx.composed:
         saved.append(output[4])
+    ctx.context_from_forward = output[5].numel() > 0 and checkpoint_every_n_tokens == ctx.checkpoint_every_n_tokens
+    if ctx.context_from_forward:
+        saved.append(output[5])
     ctx.save_for_backward(*saved)
     ctx.dt_softplus = bool(dt_softplus)
     ctx.dt_min = float(dt_min)
@@ -1094,10 +1142,10 @@ def mamba2_setup_context(ctx, inputs, output):
     ctx.batch_invariant = bool(batch_invariant)
     ctx.plan_name = plan_name
     ctx.set_materialize_grads(False)
-    ctx.mark_non_differentiable(output[2], output[3], output[4])
+    ctx.mark_non_differentiable(output[2], output[3], output[4], output[5])
 
 
-def mamba2_backward(ctx, dy, dFinal, dstate_checkpoints, dy_pre, d_composed_initial_state):
+def mamba2_backward(ctx, dy, dFinal, dstate_checkpoints, dy_pre, d_composed_initial_state, d_context, bwd=None):
     # read ctx.saved_tensors once
     saved_tensors = list(ctx.saved_tensors)
     x, dt, A, B, C, cu_seqlens = saved_tensors[:6]
@@ -1109,11 +1157,12 @@ def mamba2_backward(ctx, dy, dFinal, dstate_checkpoints, dy_pre, d_composed_init
     initial_state = rest.pop(0) if ctx.has_initial_state else None
     y_pre = rest.pop(0) if ctx.has_z else None
     composed_state = rest.pop(0) if ctx.composed else None
+    context = rest.pop(0) if ctx.context_from_forward else None
 
     if dy is None:
         dy = torch.zeros_like(x)
     dstate_in = dFinal if (dFinal is not None and dFinal.numel() > 0) else None
-    dx, ddt, dA, dB, dC, dD, ddt_bias, dz, dstate0 = torch.ops.cudnn.mamba2_bwd(
+    dx, ddt, dA, dB, dC, dD, ddt_bias, dz, dstate0 = (bwd or torch.ops.cudnn.mamba2_bwd)(
         dy,
         x,
         dt,
@@ -1135,6 +1184,8 @@ def mamba2_backward(ctx, dy, dFinal, dstate_checkpoints, dy_pre, d_composed_init
         dt_max=ctx.dt_max,
         batch_invariant=ctx.batch_invariant,
         plan_name=ctx.plan_name,
+        context=context,
+        context_from_forward=ctx.context_from_forward,
     )
     return (
         dx,
@@ -1159,6 +1210,7 @@ def mamba2_backward(ctx, dy, dFinal, dstate_checkpoints, dy_pre, d_composed_init
         None,
         None,
         None,
+        None,
     )
 
 
@@ -1167,6 +1219,55 @@ torch.library.register_autograd(
     mamba2_backward,
     setup_context=mamba2_setup_context,
 )
+
+
+# ---------------------------------------------------------------------------
+# Eager path: the forward op and its autograd formula without the custom op's dispatch
+# ---------------------------------------------------------------------------
+
+FWD_ARGS = (
+    "x",
+    "dt",
+    "A",
+    "B",
+    "C",
+    "cu_seqlens",
+    "D",
+    "dt_bias",
+    "z",
+    "initial_state",
+    "output_final_state",
+    "output_pre_gate",
+    "checkpoint_every_n_tokens",
+    "dt_softplus",
+    "dt_min",
+    "dt_max",
+    "batch_invariant",
+    "plan_name",
+    "checkpoint_dtype",
+    "preceding_state_update",
+    "preceding_transition",
+    "checkpoint_after_block",
+    "output_context",
+)
+
+
+class EagerMamba2(torch.autograd.Function):
+    """``cudnn::mamba2_fwd`` with its registered autograd formula (:func:`mamba2_setup_context`,
+    :func:`mamba2_backward`), applied directly."""
+
+    @staticmethod
+    def forward(*args):
+        return run_mamba2_fwd(**dict(zip(FWD_ARGS, args)))
+
+    setup_context = staticmethod(mamba2_setup_context)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        # create_graph=True runs the backward with grad on: keep the op, whose missing double-backward formula raises when
+        # differentiated (the eager body's outputs would silently carry no graph); a profile names the op's range, and a
+        # trace or mode that started after the forward has to see the op
+        return mamba2_backward(ctx, *grads, bwd=run_mamba2_bwd if eager_backward(grads) else None)
 
 
 # ---------------------------------------------------------------------------
@@ -1198,6 +1299,7 @@ def mamba2(
     preceding_state_update: Optional[torch.Tensor] = None,
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
+    output_context: bool = False,
 ):
     """Mamba-2 state space duality (SSD) layer, the chunked scan of ``mamba_chunk_scan_combined``.
 
@@ -1263,6 +1365,11 @@ def mamba2(
             crosses the rank boundary.  The backward starts from that composed state, which the op returns;
             ``initial_state`` itself then gets no gradient.
         preceding_transition: the matching ``transition`` outputs, fp32 ``[P, H]`` (log2 decay products).
+        output_context: also return, as the last value, the uint8 context this forward leaves for the backward of
+            the same tokens: without ``checkpoint_every_n_tokens``, the decay products of a chained forward's pieces
+            and the states they start from (zero-size when the plan keeps none).  Autograd gives it to the backward,
+            which then does not recompute them; ``torch.ops.cudnn.mamba2_bwd`` takes it as ``context`` with
+            ``context_from_forward=True``.
 
     Returns:
         ``(y, final_state)`` with ``y`` shaped like ``x``, or ``(y, final_state, state_checkpoints)``
@@ -1270,7 +1377,7 @@ def mamba2(
         when ``preceding_state_update`` is given (the composed state is fp32 ``[N_seq, H, P, N]``, the
         forward's starting state; pass it as ``initial_state`` to ``torch.ops.cudnn.mamba2_bwd``).
         ``final_state`` is empty unless ``output_final_state=True``; under ``overwrite_initial_state``
-        or ``state_indices`` it is the caller's buffer.
+        or ``state_indices`` it is the caller's buffer.  ``output_context`` appends the context.
     """
     if x.dim() != 3 or B.dim() != 3 or C.dim() != 3 or dt.dim() != 2:
         raise ValueError("expected THD [total_tokens, heads, dim] tensors")
@@ -1282,6 +1389,8 @@ def mamba2(
             raise ValueError("mamba2: overwrite_initial_state requires initial_state")
         if preceding_state_update is not None or preceding_transition is not None:
             raise ValueError("mamba2: preceding summaries cannot combine with overwrite_initial_state or state_indices")
+        if output_context:
+            raise ValueError("mamba2: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
         y, state_checkpoints = torch.ops.cudnn.mamba2_fwd_overwrite_state(
             x,
             dt,
@@ -1306,32 +1415,44 @@ def mamba2(
         )
         final_state = initial_state if (output_final_state or overwrite_initial_state) else initial_state.new_empty(0)
     else:
-        y, final_state, state_checkpoints, _, composed_initial_state = torch.ops.cudnn.mamba2_fwd(
+        args = (
             x,
             dt,
             A,
             B,
             C,
             cu_seqlens,
-            D=D,
-            dt_bias=dt_bias,
-            z=z,
-            initial_state=initial_state,
-            output_final_state=bool(output_final_state),
-            output_pre_gate=needs_grad and z is not None,
-            checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
-            dt_softplus=bool(dt_softplus),
-            dt_min=float(dt_min),
-            dt_max=None if dt_max is None else float(dt_max),
-            batch_invariant=bool(batch_invariant),
-            plan_name=plan_name,
-            checkpoint_dtype=checkpoint_dtype,
-            preceding_state_update=preceding_state_update,
-            preceding_transition=preceding_transition,
-            checkpoint_after_block=bool(checkpoint_after_block),
+            D,
+            dt_bias,
+            z,
+            initial_state,
+            bool(output_final_state),
+            needs_grad and z is not None,
+            int(checkpoint_every_n_tokens),
+            bool(dt_softplus),
+            float(dt_min),
+            None if dt_max is None else float(dt_max),
+            bool(batch_invariant),
+            plan_name,
+            checkpoint_dtype,
+            preceding_state_update,
+            preceding_transition,
+            bool(checkpoint_after_block),
+            bool(output_context),
         )
+        if not eager_dispatch(args):
+            outputs = torch.ops.cudnn.mamba2_fwd(*args)
+        elif torch.is_grad_enabled() and any(a.requires_grad for a in args if isinstance(a, torch.Tensor)):
+            outputs = EagerMamba2.apply(*args)
+        else:
+            outputs = run_mamba2_fwd(**dict(zip(FWD_ARGS, args)))
+        y, final_state, state_checkpoints, _, composed_initial_state, context_out = outputs
         if preceding_state_update is not None:
+            if output_context:
+                return y, final_state, state_checkpoints, composed_initial_state, context_out
             return y, final_state, state_checkpoints, composed_initial_state
+        if output_context:
+            return (y, final_state, state_checkpoints, context_out) if checkpoint_every_n_tokens > 0 else (y, final_state, context_out)
     if checkpoint_every_n_tokens > 0:
         return y, final_state, state_checkpoints
     return y, final_state
@@ -1473,8 +1594,8 @@ def check_summary_args(op, dt, A, B, cu_seqlens, dt_bias, state, state_name, tot
     return N
 
 
-@torch.library.custom_op("cudnn::mamba2_summary", mutates_args=())
-def mamba2_summary_op(
+@cpp_launched
+def run_mamba2_summary(
     x: torch.Tensor,
     dt: torch.Tensor,
     A: torch.Tensor,
@@ -1561,6 +1682,9 @@ def mamba2_summary_op(
     return final_state, transition
 
 
+mamba2_summary_op = torch.library.custom_op("cudnn::mamba2_summary", run_mamba2_summary, mutates_args=())
+
+
 @mamba2_summary_op.register_fake
 def mamba2_summary_fake(
     x,
@@ -1585,8 +1709,8 @@ def mamba2_summary_fake(
     return final_state, transition
 
 
-@torch.library.custom_op("cudnn::mamba2_summary_bwd", mutates_args=())
-def mamba2_summary_bwd_op(
+@cpp_launched
+def run_mamba2_summary_bwd(
     dy: torch.Tensor,
     dt: torch.Tensor,
     A: torch.Tensor,
@@ -1675,6 +1799,9 @@ def mamba2_summary_bwd_op(
     return d_initial_state, transition
 
 
+mamba2_summary_bwd_op = torch.library.custom_op("cudnn::mamba2_summary_bwd", run_mamba2_summary_bwd, mutates_args=())
+
+
 @mamba2_summary_bwd_op.register_fake
 def mamba2_summary_bwd_fake(
     dy,
@@ -1727,7 +1854,9 @@ def mamba2_summary(
     """
     if x.dim() != 3 or B.dim() != 3 or dt.dim() != 2:
         raise ValueError("expected THD [total_tokens, heads, dim] tensors")
-    final_state, transition = torch.ops.cudnn.mamba2_summary(
+    final_state, transition = summary_dispatch(
+        torch.ops.cudnn.mamba2_summary,
+        run_mamba2_summary,
         x,
         dt,
         A,
@@ -1774,7 +1903,9 @@ def mamba2_summary_bwd(
     """
     if dy.dim() != 3 or C.dim() != 3 or dt.dim() != 2:
         raise ValueError("expected THD [total_tokens, heads, dim] tensors")
-    d_initial_state, transition = torch.ops.cudnn.mamba2_summary_bwd(
+    d_initial_state, transition = summary_dispatch(
+        torch.ops.cudnn.mamba2_summary_bwd,
+        run_mamba2_summary_bwd,
         dy,
         dt,
         A,

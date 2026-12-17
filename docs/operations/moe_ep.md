@@ -8,7 +8,8 @@ Inference and training share one `MoeEp` object but use separate call
 surfaces:
 
 - `MoeEp.__call__` and `warmup` for inference;
-- `prepare_training`, `training_forward`, and `training_backward` for training.
+- `prepare_training`, `training_forward`, `training_backward`, and the opt-in Rubin
+  `training_backward_with_wgrad` for training.
 
 Training is stateless with respect to caller tensors. The operator retains
 compiled kernels, runtime state, and one instance-owned NVSHMEM workspace, but it does not
@@ -146,11 +147,11 @@ The old constructor accepted negative `gate_up_clamp` values and used their
 absolute magnitude. The config-only API rejects negatives; callers must pass
 the intended non-negative magnitude explicitly.
 
-The three phase tuning fields are independent. Training backward accepts only
-`token_back_mode="epi_warps"` with
-`reduce_topk_in_kernel=False`. `dgrad_optimization` is a backward-only tuning
-choice; inference and training forward require its default value,
-`"baseline"`.
+The three phase tuning fields are independent. `dgrad_optimization` and rank
+input deduplication apply to training backward. Inference and training forward
+require `dgrad_optimization="baseline"` and deduplication disabled.
+`scheduling`, `fc2_bulk_store`, and `mixed_cga` select implementations for
+inference and training forward. Training backward requires their defaults.
 
 ### Dgrad optimization profiles
 
@@ -158,9 +159,22 @@ choice; inference and training forward require its default value,
 dgrad configurations:
 
 - `"baseline"` preserves the grouped schedule and all existing defaults;
-- `"rolling"` selects the upstream rolling/phase-interleaved schedule;
+- `"rolling"` selects the upstream phase-interleaved schedule with its tuned
+  defaults;
 - `"ds3_ep4_pattern"` selects the upstream preset named for its original DS3
-  EP4 workload.
+  EP4 workload. It adds rank input deduplication and asynchronous token-in
+  flags to the `"rolling"` schedule.
+
+The tuned defaults of `"rolling"` and `"ds3_ep4_pattern"` depend on the
+architecture:
+
+- On Rubin SM107 both use M16 traversal and scaled FP8 conversion and require
+  compiling for `sm_107a`, which is the default when `CUTE_DSL_ARCH` is unset.
+- On Blackwell SM100 both keep the portable FP8 conversion and `"rolling"`
+  keeps M1 traversal. `"ds3_ep4_pattern"` requires the qualified DS3 EP4
+  workload with `combine_format="mxfp8"`. For other workloads,
+  `prepare_training()` raises `NotImplementedError` for this preset.
+- SM103 always requires BF16 combine, so it cannot use `"ds3_ep4_pattern"`.
 
 For example:
 
@@ -177,23 +191,170 @@ config = replace(
 )
 ```
 
-The name identifies the preset's origin, not an EP4-only runtime restriction.
-Additional topologies and problem shapes are supported, subject to the generic
-kernel resource, layout, output, full-route-capacity, and MXFP8 constraints.
+On Rubin SM107 the name identifies the preset's origin, not an EP4-only runtime
+restriction. Additional topologies and problem shapes are supported, subject
+to the generic kernel resource, layout, output, full-route-capacity, and MXFP8
+constraints.
 Both contiguous and discrete native backward weights are supported.
 
+`"rolling"` and `"ds3_ep4_pattern"` both publish dFC2 progress through a ready
+mask of at most 30 bits, two for each 256-column tile of the intermediate
+dimension, so both profiles require `intermediate_size <= 3840`. This limit is
+the same on Rubin SM107 and Blackwell SM100. For a larger `intermediate_size`,
+`prepare_training()` raises `ValueError` on every rank, because the check
+depends only on the configuration that all ranks share. Use `"baseline"` for
+such models.
+
 DS3 owns its scheduling and transport preset fields. It requires
-`token_back_mode="epi_warps"`, `token_in_flag_batch=1`, `group_hint=None`, and
-`reduce_topk_in_kernel=False`. The default `epi_flag_batch=(1, 1)` is treated
+`token_back_mode="epi_warps"`, rank input deduplication,
+`token_in_flag_batch=1`, and `group_hint=None`.
+The default `epi_flag_batch=(1, 1)` is treated
 as handing that field to the preset and is canonicalized to `(4, 2)`;
 explicit `(4, 2)` is equivalent. Other values are rejected instead of
 creating a custom DS3 variant.
+
+### Backward combine and dispatch
+
+Training backward defaults to `token_back_mode="epi_warps"`. On Rubin SM107,
+`"standalone_warps"` uses dedicated warps to return the per-route input
+gradients for combine. Both combine modes support the `"baseline"` and
+`"rolling"` profiles.
+
+`input_dedup_mode="rank"` allows backward dispatch to fetch one input per
+source token and destination rank when several experts on that rank use it.
+Use `"off"` to disable deduplication. Omitting the field or passing `None`
+selects the profile default, which is `"rank"` for `"ds3_ep4_pattern"` and
+`"off"` for the other profiles. The DS3 preset requires `"rank"`.
+
+For example, set `training_backward_tuning` to the following on Rubin:
+
+```python
+MoeEpTuningConfig(
+    dgrad_optimization="rolling",
+    token_back_mode="standalone_warps",
+    input_dedup_mode="rank",
+)
+```
+
+Rank deduplication requires a receive pool large enough for all routes in the
+EP topology. Use `physical_recv_pool_rows=None` to size it automatically, or
+set an explicit capacity that meets the same bound. Training preparation
+raises `NotImplementedError` if the required padded capacity reaches
+`2**22` rows.
+
+### Forward kernel scheduling and transport
+
+`inference_tuning` and `training_forward_tuning` select three implementation
+choices of the forward kernel. The defaults keep the original behavior. The
+fields map to upstream kernel parameters, which the kernel's own error
+messages name:
+
+| Field | Value | Upstream kernel parameters |
+|---|---|---|
+| `scheduling` | `"static"` (default) | `load_balance_mode="static"`, `schedule_mode="grouped"` |
+| | `"atomic"` | `load_balance_mode="atomic_counter"`, `schedule_mode="grouped"` |
+| | `"phase_interleave"` | `load_balance_mode="atomic_counter"`, `schedule_mode="phase_interleave"` |
+| `fc2_bulk_store` | `"off"` (default) | `fc2_use_bulk=False` |
+| | `"auto"` | `fc2_use_bulk=True`, kernel-chosen `fc2_tma_stages` |
+| | `1`, `2`, `4`, or `8` | `fc2_use_bulk=True`, `fc2_tma_stages=<value>` |
+| `mixed_cga` | `False` (default) | `cluster_shape_mnk=(2, 1, 1)` |
+| | `True` | `cluster_shape_mnk=(4, 1, 1)`, `fallback_cluster_shape_mn=(2, 1)` |
+
+- `"phase_interleave"` interleaves FC1 and FC2 work claims. An explicit
+  `group_hint` must cover one FC2 claim wave; the kernel rejects a smaller
+  hint when the operator is prepared.
+- FC2 bulk stores stage FC2 output in shared memory and issue bulk copies:
+  128-byte peer copies under `token_back_mode="epi_warps"`, and TMA stores
+  into the local FC2 buffer under the dispatch token-back modes, whose
+  token-back warps then send the rows to the source ranks. They require
+  `hidden_size` divisible by 256. An
+  explicit depth is limited to 4 stages (BF16 combine) or 2 stages (MXFP8
+  combine) under `epi_warps`, and to 8 stages under the dispatch modes.
+  `"auto"` uses one stage for peer copies and up to four stages, bounded by
+  the free FC1 scratch memory, for TMA stores.
+  For dispatch token-back, the communication component completes pending
+  writes to peer ranks before the kernel reaches its tail barrier.
+- `mixed_cga=True` launches preferred (4, 1, 1) clusters and fills the SMs
+  they leave idle with fallback (2, 1, 1) clusters, the only combination that
+  upstream validates. With `P` resident 4-CTA clusters and `F` resident 2-CTA
+  clusters, the backend launches `P` preferred clusters and
+  `floor((2F - 4P) / 4) * 2` fallback clusters, `P + fallback / 2`
+  preferred-cluster slots in total. When no fallback cluster fits, the launch
+  is a uniform (4, 1, 1) launch. Training backward keeps (2, 1, 1) clusters.
+  Upstream covers this geometry at EP1; MoeEp's tests also compare
+  mixed-CGA outputs with the reference for inference at EP4, EP8, EP12 and
+  EP16 and for training at EP4, EP8, EP16 and EP32, and replay training
+  CUDA Graphs with mixed CGA at EP2, EP4, EP8, EP16 and EP32.
+- The Blackwell SM100 training forward kernel has neither the interleaved
+  schedule nor mixed-CGA launches, and stages FC2 bulk stores only for an
+  MXFP8 combine. `prepare_training()` raises `NotImplementedError` there for
+  `scheduling="phase_interleave"`, `mixed_cga=True`, and an `fc2_bulk_store`
+  other than `"off"` with `combine_format="bf16"`.
+
+The forward kernel is persistent: every launched CTA must be co-resident.
+The backend sizes the launch from the device's occupancy, so MoeEp requires
+exclusive use of the GPU. MPS, green contexts, or kernels running
+concurrently on other streams can leave fewer clusters resident than the
+launch assumes, and the kernel then deadlocks instead of reporting an error.
+This holds for every launch and matters more with `mixed_cga=True`, whose
+fallback clusters fill the last idle SMs.
+
+These fields change only how work is scheduled and transported. The forward
+output bytes match the default tuning for the same inputs.
 
 `MoeEpFc1WeightLayout.GATE_THEN_UP` denotes conventional source ordering.
 `GATE_UP_INTERLEAVED_32` denotes alternating 32-row gate/up strips. Inference
 supports both layouts and normalizes them to the same kernel-native layout.
 Training preparation, instance packing, native weights, and standalone pack
 functions support only `GATE_UP_INTERLEAVED_32`.
+
+### Bitwise-matched rollout and training forward
+
+Set `batch_invariant=True` on each participating `MoeEpConfig`. The mode uses
+the Blackwell MXFP8 kernel on SM100 and SM103 and the Rubin MXFP8 kernel on
+SM107. Set the same `data_path.operand_format` on both instances.
+The default `MoeFormat.MXFP8` selects E4M3. Select
+`MoeFormat.MXFP8_E5M2` for E5M2 activations and expert weights with E8M0
+scales. Both formats use BF16 combine and BF16 output.
+On a fixed GPU architecture and EP topology, the BF16 output row for
+a token matches bit for bit across rollout decode, rollout prefill and
+training forward. The token's activation, ordered expert IDs, routing weights,
+expert weights (including MXFP8 scales), and `gate_up_clamp` must agree.
+Batch size, token order, neighboring tokens and `max_tokens_per_rank` may
+differ. The contract covers the primary forward
+output. Training also produces the auxiliary tensors used by backward.
+
+```python
+from dataclasses import replace
+
+rollout_config = replace(
+    config,
+    batch_invariant=True,
+    data_path=replace(config.data_path, operand_format=MoeFormat.MXFP8_E5M2),
+)
+training_config = replace(
+    rollout_config,
+    data_path=replace(rollout_config.data_path, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32),
+)
+rollout = MoeEp(rollout_config)
+train = MoeEp(training_config)
+```
+
+Call `rollout(...)` for both decode and prefill. For training, pack the same
+logical MXFP8 weight bank with `train.pack_forward_weights(...)` and use the
+usual `prepare_training` and `training_forward` calls. Both phases stage
+ordinary BF16 or FP32 activations with the same row-wise MXFP8 quantizer.
+An axis-1 MXFP8 activation supplies its payload and scales directly. For
+E5M2, use `BlockScaledTensor(format=MoeFormat.MXFP8_E5M2, ...)` with
+`torch.float8_e5m2` data and `torch.float8_e8m0fnu` scales. This also
+applies to prequantized FC1 and FC2 weights.
+
+The default forward tuning, BF16 combine, 128-row token and scale padding,
+and `physical_recv_pool_rows=None` satisfy this mode. An explicit pool must
+hold all routes at maximum capacity including expert padding. The two forward
+tunings may each select `epi_flag_batch=(1, 1)` or `(4, 2)`. Keep the other
+forward knobs at their defaults, or set `group_hint` to the resident cluster
+count. Incompatible forward configurations raise an error.
 
 ### Routing contract
 
@@ -269,9 +430,7 @@ matching forward outside timing to create saved tensors, then times only
 backward.
 
 The current `MoeEpTuningConfig` is prepended as a baseline, duplicate values
-are removed, and the normalized list is limited to 32 candidates. Autotuning
-keeps `reduce_topk_in_kernel` fixed because that flag changes where top-k
-reduction is performed. Each timed iteration is reduced with rank MAX and the
+are removed, and the normalized list is limited to 32 candidates. Each timed iteration is reduced with rank MAX and the
 candidate score is the median of those slow-rank samples. Equal scores select
 the earlier candidate. `MoeEpAutotuneResult` reports `winner`, per-candidate
 `latency_ms` and `samples_ms` as `MoeEpAutotuneCandidateResult` entries, and
@@ -282,7 +441,10 @@ remains fail-fast: if a selected profile violates a generic kernel resource,
 layout, or capacity constraint, the sweep aborts instead of silently skipping
 that candidate. The reported winner contains the canonical public tuning;
 `group_hint=None` still resolves to the resident cluster count of the runtime
-device.
+device, or to the preferred-cluster slot count when `mixed_cga=True`.
+Inference and training-forward candidates may vary `scheduling`,
+`fc2_bulk_store`, and `mixed_cga`; a candidate that violates a forward-kernel
+constraint ends the sweep like any other candidate failure.
 
 The sweep is fail-fast. Any validation, allocation, compile, launch, timing,
 synchronization, or teardown error ends the whole sweep. An existing active
@@ -353,7 +515,7 @@ from cudnn import (
 
 Each `MoeEpNativeWeight` contains:
 
-- `payload`: kernel-native E4M3 data;
+- `payload`: kernel-native FP8 data in the configured operand format;
 - `scale`: contiguous Rubin-blocked E8M0 scales;
 - `layout_id`: the exact versioned payload-and-scale layout.
 
@@ -422,6 +584,10 @@ native_fw = MoeEpNativeDiscreteForwardWeights(
     ),
 )
 ```
+
+For E5M2, pass `operand_format=MoeFormat.MXFP8_E5M2` on each
+`MoeEpNativeDiscreteWeight`. The pointer tables themselves contain only
+addresses. The default format for discrete weights is E4M3.
 
 Build the backward bundle analogously with
 `MoeEpNativeDiscreteBackwardWeights` and the discrete-only
@@ -563,17 +729,97 @@ capacity, not the model's top-k value:
 
 The fixed tensor extent is storage capacity, not a promise that every row is
 defined. For local expert `e`, let `begin` be zero when `e == 0` and
-`expert_offsets[e - 1]` otherwise. Only
-`[begin, begin + valid_route_counts[e])` is valid. The remainder of that
-expert's padded segment, and the capacity tail after `expert_offsets[-1]`,
-hold unspecified data and scale values. Consumers must use both metadata
-tensors: `expert_offsets` locates each physical segment and
-`valid_route_counts` limits the rows read from it.
+`expert_offsets[e - 1]` otherwise; the expert's padded segment is
+`[begin, expert_offsets[e])`, a multiple of 128 rows.
 
-The existing grouped WGrad API derives its GEMM K extent from adjacent
-`expert_offsets` and therefore reads complete padded segments. Under this
-validity contract MoeEP operands are **not** guaranteed to be directly
-consumable by that API.
+- The first `valid_route_counts[e]` rows of the segment carry routed data.
+- The remaining rows of the segment are zero-contribution padding: their FP8
+  payload is zero and every scale byte of the segment is finite (never the
+  E8M0 NaN encoding `0xFF`). A consumer may therefore reduce over the whole
+  padded segment.
+- The capacity tail after `expert_offsets[-1]` holds unspecified data and
+  scale values and must not be read.
+
+`MoeEp.training_wgrad` (below) and the grouped WGrad API both derive each
+expert's K extent from adjacent `expert_offsets`, so both consume these
+operands directly.
+
+### Rubin fused backward and WGrad
+
+Set `enable_combine_wgrad=True` in `op.prepare_training(device=device)` on
+every EP rank. Use `training_backward_with_wgrad` with the same forward
+state and backward output buffers shown above, plus `wgrad_out` with dense,
+row-major BF16 buffers of shapes `(E_local, H, 2I)` and `(E_local, I, H)`.
+The method returns the active grad-activation and dprob views and overwrites
+both weight gradients. Use the same CUDA stream for the forward and backward.
+Warm the requested input geometry before CUDA Graph capture and keep the same
+buffer addresses and token count during replay.
+
+Fused training requires Rubin SM107, MXFP8 E4M3 operands, a CuTe DSL CUDA compiler version 13.4 or
+later with Rubin TMA overrides, contiguous native weights, and
+`drop_on_overflow=False`. Use up to eight EP ranks within one NVLink domain.
+Hidden and intermediate sizes must be multiples of 512. Use `baseline + off`
+or `rolling + rank` backward tuning with the default `token_back_mode`.
+Prepare a separate instance for the standalone training path.
+
+### Training WGrad
+
+```python
+from cudnn import MoeEpTrainingWgradOutputs
+
+op.training_wgrad(
+    operands,
+    out=MoeEpTrainingWgradOutputs(
+        fc1=grad_w1.transpose(1, 2),  # grad_w1: contiguous (E_local, 2I, H)
+        fc2=grad_w2.transpose(1, 2),  # grad_w2: contiguous (E_local, H, I)
+    ),
+    accumulate=False,
+)
+```
+
+`training_wgrad` computes `dW1[e] = fc1_a[e]^T @ fc1_b[e]` and
+`dW2[e] = fc2_a[e]^T @ fc2_b[e]` for every local expert with the Rubin MXFP8
+WGrad kernel, one launch per GEMM on the current stream. It reads the
+`operands` returned by `training_backward` in place: no operand is copied,
+transposed, re-padded, or rescaled, and no other kernel runs.
+
+- `operands` must be the caller-owned buffers in the exact shapes, strides,
+  dtypes, and alignments that `prepare_training()` returned; any other layout
+  is rejected.
+- `out` is a `MoeEpTrainingWgradOutputs` of BF16 or FP32 tensors in GEMM
+  orientation: `fc1` is `(E_local, H, 2I)` and `fc2` is `(E_local, I, H)`.
+  Each is either row-major in that shape (`MoeEpWgradLayout.GEMM_ROW_MAJOR`)
+  or the transpose of a contiguous weight-oriented buffer
+  (`WEIGHT_ROW_MAJOR`), as in the example. dW1 columns keep `fc1_b`'s
+  32-column gate/up interleave, which matches the `GATE_UP_INTERLEAVED_32`
+  source weights that training requires.
+- `out` may instead be a `MoeEpTrainingDiscreteWgradOutputs` with CUDA
+  `int64[E_local]` pointer tables `fc1_ptrs` and `fc2_ptrs`, one `dtype`, and
+  one `layout`. Each pointer addresses one expert's dense `(H, 2I)` / `(I, H)`
+  buffer (`GEMM_ROW_MAJOR`) or `(2I, H)` / `(H, I)` buffer
+  (`WEIGHT_ROW_MAJOR`, the default), 16-byte aligned. Strict validation reads
+  the tables once eagerly, like discrete weights, before graph capture.
+- `accumulate=False` overwrites `out`; an expert without routed tokens gets
+  zeros. `accumulate=True` adds the gradient to `out` (gradient accumulation
+  across micro-batches); an expert without routed tokens is left unchanged.
+- Each `(dtype, layout, storage, accumulate)` combination compiles once per
+  process, at its first eager call. Run every combination eagerly before CUDA
+  Graph capture; a first use during capture raises.
+- Results are bitwise identical to the grouped WGrad API on the same
+  operands, are bitwise reproducible across replays, and an expert's bytes do
+  not depend on the other experts' routes.
+
+The kernel issues Rubin TMA descriptor overrides with a residue tensor. Every
+supported CUTLASS DSL, public `nvidia-cutlass-dsl` 4.8.0 and later, provides
+them. If an installed DSL lacks them, `prepare_training()` still succeeds for
+forward and backward, and `training_wgrad` raises `RuntimeError` naming the
+missing capability; the grouped WGrad API remains available as the consumer
+of `operands`. Blackwell has no vendored WGrad kernel, so
+`training_wgrad` raises `RuntimeError` there in the same way.
+
+The K tile equals the 128-row token padding, so no expert's reduction reads
+past its segment, and every M and N tile is complete, so no TMA box is
+clipped.
 
 ### Ownership and lifetime
 
@@ -586,7 +832,8 @@ consumable by that API.
   matching backward; cuDNN has no private preactivation fallback or workspace
   alias.
 - Forward WGrad outputs, segment metadata, and backward WGrad outputs remain
-  live until the independent grouped WGrad consumer completes.
+  live until their WGrad consumer (`training_wgrad` or the grouped WGrad API)
+  completes. `training_wgrad` destinations are caller-owned.
 - cuDNN owns one set of local and NVSHMEM symmetric instance storage; only the documented
   input and final-output views are exposed to the caller.
 - One `MoeEp` instance does not support overlapping GPU work. Prepare, warmup,
@@ -603,6 +850,10 @@ consumable by that API.
   launch order and required CUDA-event dependencies on every EP rank.
 - All EP ranks must submit distributed forward/backward calls in identical
   order.
+- Use the same wheel build on every rank in an EP group. For NCCL groups, bind
+  each rank to its CUDA device before calling training preparation or training
+  autotuning. This lets ranks exchange preparation errors before entering the
+  NVSHMEM runtime.
 - Concurrent replay of multiple graphs from one instance is unsupported,
   including replay on independent CUDA streams. For multiple instances on
   different streams, the caller must establish the same total device-execution
@@ -645,10 +896,11 @@ consumed.
 1. Collectively call `prepare_training`.
 2. Allocate every capture binding from the returned requirements.
 3. Materialize or provide native weights at stable addresses.
-4. Run ordinary forward/backward warmups for every captured specialization.
+4. Run ordinary forward/backward warmups for every captured specialization,
+   and one eager `training_wgrad` per captured WGrad output combination.
 5. Capture calls using every caller-owned destination returned by
    `prepare_training()`, including primary outputs, saved forward state, and
-   forward/backward WGrad tensors.
+   forward/backward WGrad tensors, plus the `training_wgrad` destinations.
 6. Keep all captured input, output, saved-state, staging, and native-pack
    addresses stable until every referencing graph executable is destroyed.
 
@@ -671,25 +923,45 @@ new operator preparation; caller-address changes require recapture.
 
 ## Execution support
 
-- NVIDIA Rubin SM107 GPUs (compute capability 10.7).
+- NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,
+  including `training_wgrad`, backward standalone combine, and backward rank
+  deduplication with `"baseline"` and `"rolling"`.
+- Blackwell SM100 supports ordinary training. Set `batch_invariant=True`
+  for inference on SM100 and for both inference and training on SM103.
+  Both targets use the Blackwell training kernels. Backward requires
+  epilogue combine and defaults to no rank deduplication. Enabling rank
+  deduplication on Blackwell requires the DS3 preset on SM100 with the
+  qualified EP4 workload, MXFP8 combine and `batch_invariant=False`.
+  Unsupported backward transport modes raise `NotImplementedError`.
+  Neither target has a vendored WGrad kernel.
+- Other compute capabilities raise `NotImplementedError`.
+- `CUTE_DSL_ARCH` must name the device's target (`sm_107a`, `sm_100a` or
+  `sm_103a`, with or without the `a` suffix). When it is unset, MoeEp sets
+  it from the device. A mismatched value raises `RuntimeError`.
 - CUDA and PyTorch execution.
 - `nvidia-cutlass-dsl[cu13]>=4.8.0`, provided by the package-wide required
   dependency except on Windows ARM64. The CuTe DSL and TVM-FFI runtime dependencies
   are excluded from the base installation on Windows ARM64, so the base install
-  does not enable these kernels there. The Rubin kernels also
-  check target support at runtime.
+  does not enable these kernels there. The kernels also check target support
+  at runtime.
 - Fused SwiGLU with contiguous expert sharding.
 - `apply_topk_in_fc1=True`.
 - `hidden_size` divisible by 128.
 - `intermediate_size` divisible by 256.
 - `top_k <= min(32, num_experts)`.
 - `num_experts` divisible by the expert-parallel group size.
-- An explicit positive `max_tokens_per_rank`.
+- An explicit positive `max_tokens_per_rank` no greater than 65536. The
+  routing metadata stores the source token index in 16 bits.
+- An expert-parallel group size no greater than 256. The routing metadata
+  stores the source rank in 8 bits.
+- `training_wgrad` is currently available on Rubin. It uses TMA descriptor overrides, which public
+  `nvidia-cutlass-dsl` 4.8.0 and later provide. On a DSL without them the
+  method raises and the rest of training remains available.
 
-The stateless training CUDA Graph path has hardware acceptance through EP32 when
-all ranks are in one direct-P2P MNNVL peer-access domain. The Python capability
-layer does not impose an EP-size ceiling; cross-MNNVL execution is not part of
-the validated support surface. This acceptance requires one identical total
+On Rubin the stateless training CUDA Graph path has hardware acceptance through EP32 when
+all ranks are in one direct-P2P MNNVL peer-access domain. Beyond the 256-rank
+routing-metadata bound, the Python capability layer does not impose an EP-size
+ceiling; cross-MNNVL execution is not part of the validated support surface. This acceptance requires one identical total
 device-execution order across all EP ranks. Unordered concurrent replay of
 graphs from one instance is unsupported and must not be used. When separate
 instances use separate streams, establish identical CUDA-event ordering on all
@@ -697,8 +969,9 @@ EP ranks; identical host submission order does not establish device order.
 
 ## Data formats
 
-`output_format` and `combine_format` take a `MoeFormat` enum value or its
-string name: `"bf16"`, `"mxfp8"`, or `"nvfp4"`. Anywhere this page says a
+`output_format` and `combine_format` take a `MoeFormat` enum value.
+`operand_format` selects `MoeFormat.MXFP8` (E4M3) or, with
+`batch_invariant=True`, `MoeFormat.MXFP8_E5M2`. Anywhere this page says a
 tensor may be plain or block-scaled, the accepted Python type is
 `MoeTensor`, which is `Union[torch.Tensor, BlockScaledTensor]`.
 
@@ -712,8 +985,10 @@ BF16 or MXFP8. NVFP4 types are represented by the public API but native NVFP4
 operands, combine, and output are not executable by this backend.
 
 Training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
-gradient inputs. Execution weights use versioned kernel-native E4M3 payload
-and Rubin-blocked E8M0 scale layouts.
+gradient inputs. Execution weights use the configured E4M3 or E5M2
+payload and blocked E8M0 scale layouts. The Rubin `training_wgrad` and
+`training_backward_with_wgrad` operations require E4M3. With E5M2, use
+`training_backward` to produce the gradients and WGrad operands.
 
 ## Tensor contracts
 

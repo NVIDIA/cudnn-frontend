@@ -10,15 +10,28 @@ from __future__ import annotations
 
 import math
 from operator import itemgetter
-
 import cudnn
-from cudnn.engines.base import BaseEngine, CompiledPlan
+from cudnn import cpp_launcher
+from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.device import build_device, current_device, multiprocessor_count
+from cudnn.frost.buffers import data_ptr
+from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
-from ..graph_analyzer import analyze
+from ..graph_analyzer import analyze, qk_l2norm_eps
 from .common.context import backward_context, forward_apply_context, forward_context
-from .engine import FrostLaPlan, context_gate, frost_la_gate, summary_support_gates
+from .engine import FrostLaPlan, LevelFacts, context_gate, frost_la_gate, level_plan_refusal, summary_support_gates
+
+TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "state_checkpoints", "initial_state", "final_state"})
+
+
+def dense_rows(t) -> bool:
+    """Whether the rows of a sub-token operand (``[tokens, n, heads, dim]`` or ``[tokens * n, heads, dim]``) lie back to back."""
+    strides, expect = tuple(int(stride) for stride in t.stride()), 1
+    for extent, stride in zip(reversed(t.shape), reversed(strides)):
+        if int(extent) > 1 and stride != expect:
+            return False
+        expect *= int(extent)
+    return True
 
 
 def build_gdn(graph):
@@ -61,7 +74,6 @@ def gdn_support_gates(engine: str, facts) -> None:
             raise NotImplementedError(f"{engine}: 'state_indices' must be int32 or int64, got {facts.state_indices_dtype}")
         if facts.is_bwd:
             raise NotImplementedError(f"{engine}: 'state_indices' is a forward-only pool addressing mode")
-    io = (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     state_dtypes = (cudnn.data_type.FLOAT, cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     beta_wants = (cudnn.data_type.FLOAT, facts.io_dtype)
     if facts.beta_dtype not in beta_wants + (None,):
@@ -89,8 +101,8 @@ def gdn_support_gates(engine: str, facts) -> None:
             raise NotImplementedError(f"{engine}: 'd_initial_state' must mirror initial_state ({state_grad_want}), got an unset dtype")
         if facts.dg_dtype not in (facts.g_dtype, None):
             raise NotImplementedError(f"{engine}: 'dG' must match 'g' ({facts.g_dtype}), got {facts.dg_dtype}")
-        if facts.do_dtype not in io + (None,):
-            raise NotImplementedError(f"{engine}: 'dO' must be fp16/bf16, got {facts.do_dtype}")
+        if facts.do_dtype not in (facts.io_dtype, None):
+            raise NotImplementedError(f"{engine}: 'dO' must match the io dtype ({facts.io_dtype}), got {facts.do_dtype}")
         if facts.io_dtype is not None and facts.state_checkpoints_dtype not in checkpoint_dtypes + (None,):
             raise NotImplementedError(
                 f"{engine}: 'state_checkpoints' must be {' or '.join(str(w) for w in checkpoint_dtypes)}, got {facts.state_checkpoints_dtype}"
@@ -120,10 +132,7 @@ class GdnFrostEngine(BaseEngine):
         gdn_support_gates("GdnFrostEngine", facts)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_gdn(graph))
+        return FrostLaPlan(build_gdn(graph))
 
 
 class CompiledGdn:
@@ -131,11 +140,20 @@ class CompiledGdn:
     (one item per sequence and head), ``warmup`` (decay-warmup split-K), ``dv_split`` (two uncut items per sequence and head,
     each owning half of d_v) or ``chain`` (per-piece H and M from the fused summary, an fp32 state chain seeding every piece,
     the prefill over the pieces as independent sequences).  The chunk factor T comes from the T pass in chain
-    plans."""
+    plans and in ``call_invariant`` plans, which stay uncut at every batch.  A ``call_invariant`` GDP node with the
+    ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
+    ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device.
+    A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
+    length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
+    against the scheme it would run instead; a whole-batch chain whose scheme below would carry the chain group stays."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import (
             DV_SPLIT_TILES,
+            chain_group_pays,
+            chain_pays,
             chain_rows_per_cta,
             choose_pieces,
             is_dv_split,
@@ -147,7 +165,7 @@ class CompiledGdn:
 
         from .kernel.gdn_chain_forward_f16 import CHAIN_FORWARD_BUFFERS, build_chain_forward, run_chain_forward
         from .kernel.gdn_warmup_forward_f16 import TAIL_BUFFERS, build_warmup_forward, run_warmup_forward
-        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows
+        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, level_scheduler_words, max_work_items, split_scratch_rows
         from .common.tail import GATE_WORDS, choose_tail
 
         self.node = node
@@ -162,10 +180,14 @@ class CompiledGdn:
         self.chain_buffer_names = CHAIN_FORWARD_BUFFERS
         self.stream_type = CUstream
         self.plan_name = "GdpFrostEngine (GDP)" if node.node_type.name == "GDP" else "GdnFrostEngine (GDN)"
+        self.call_invariant = bool(node.params.get("call_invariant", False))
+        if self.call_invariant:
+            self.plan_name = "GdpStepFrostEngine (GDP)"
         self.device = current_device()
         self.num_householder = int(node.params.get("num_householder", 1) or 1)
         self.expand_num = self.num_householder
         self.use_qk_l2norm = bool(node.params.get("use_qk_l2norm", False))
+        self.qk_l2norm_eps = qk_l2norm_eps(node.params)
         scale = node.params.get("scale")
         self.scale = float(scale) if scale is not None else 1.0 / math.sqrt(node.inputs["q"].dim[-1])
         self.safe_gate = bool(node.params.get("safe_gate", False))
@@ -212,27 +234,40 @@ class CompiledGdn:
             batch_invariant=self.batch_invariant,
             expand_num=self.expand_num,
         )
-        self.chain = self.pieces > 0
-        self.dv_split = (
-            not self.chain
-            and not self.batch_invariant
-            and is_dv_split(
-                num_seqs=B,
-                heads_out=HO,
-                dim_v=V,
-                num_sm=self.num_sm,
-                total_tokens=self.q_rows,
-                b_t=self.b_t,
-                expand_num=self.expand_num,
-                unit_chunks=self.unit_chunks,
-            )
+        dv_split = not self.batch_invariant and is_dv_split(
+            num_seqs=B,
+            heads_out=HO,
+            dim_v=V,
+            num_sm=self.num_sm,
+            total_tokens=self.q_rows,
+            b_t=self.b_t,
+            expand_num=self.expand_num,
+            unit_chunks=self.unit_chunks,
+            uncut=self.overwrite_initial_state,
         )
+        # A context port fixes the pieces by the shared rule (common/context.py) and batch_invariant by the length rule.  A plan
+        # that does not overwrite its initial state runs the split-K table below the chain, whose pace follows the gates, and
+        # keeps the shared rule too.  Every other GDN forward chains only where the chain beats the plan it would run instead.
+        by_shape = self.batch_invariant or self.has_context or node.params.get("output_context", False)
+        chain_by_cost = self.expand_num == 1 and self.overwrite_initial_state and not by_shape
+        chain_group = 0
+        if not self.batch_invariant and "preceding_state_update" not in node.inputs and "composed_initial_state" not in node.inputs:
+            chain_group = ragged_pieces(heads_out=HO, num_sm=self.num_sm, total_tokens=self.q_rows)
+            group = dict(pieces=chain_group, num_seqs=B, heads_out=HO, num_sm=self.num_sm, total_tokens=self.q_rows)
+            if chain_group and chain_by_cost and not chain_group_pays(**group):
+                chain_group = 0
+        # chain_pays reads the chain against a plan without the chain group, so a chain whose plan below would carry one stays.
+        if self.pieces and chain_by_cost and not chain_group and not chain_pays(pieces=self.pieces, num_seqs=B, total_tokens=self.q_rows, split=dv_split):
+            self.pieces = 0
+        if self.call_invariant:
+            # one uncut item per sequence and head at any batch: a chain of pieces has other bytes
+            self.pieces = 0
+        self.chain = self.pieces > 0
+        self.dv_split = not self.chain and dv_split
         self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
         self.tiles_per_head = DV_SPLIT_TILES if self.dv_split else 1
         self.tail = None
-        self.ragged_pieces = 0
-        if not self.chain and not self.batch_invariant and "preceding_state_update" not in node.inputs and "composed_initial_state" not in node.inputs:
-            self.ragged_pieces = ragged_pieces(heads_out=HO, num_sm=self.num_sm, total_tokens=self.q_rows)
+        self.ragged_pieces = 0 if self.chain else chain_group
         if not self.chain and not self.dv_split and not self.batch_invariant:
             self.tail = choose_tail(
                 num_seqs=B,
@@ -246,10 +281,56 @@ class CompiledGdn:
             )
             if self.tail is not None and self.tail.batch_base == 0 and ("preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs):
                 self.tail = None
+            chain_tail = self.tail is not None and not self.tail.dv_split
+            if chain_tail and chain_by_cost and not chain_pays(pieces=self.tail.pieces, num_seqs=B, total_tokens=self.q_rows, tail=True):
+                self.tail = None
+        # The levelled table (level_plan_refusal); everything else keeps the plan above.  Where the levelled table is taken it
+        # runs the whole batch: it ranks above the tail, which is dropped there.
+        if self.call_invariant and (self.chain or self.dv_split or self.split or self.tail is not None or self.ragged_pieces):
+            raise ValueError(f"{self.plan_name}: call_invariant runs one uncut item per sequence and head (batch_invariant, no chain of pieces)")
+        self.level_group = HO // HK if HK and HO % HK == 0 else 1
+        self.level_refusal = level_plan_refusal(
+            kernel_module,
+            LevelFacts(
+                io_name=self.io_name,
+                dim_k=K,
+                dim_v=V,
+                heads_out=HO,
+                heads_key=HK,
+                num_seqs=B,
+                rows=self.q_rows,
+                b_t=self.b_t,
+                num_sm=self.num_sm,
+                compute_capability=compute_capability(self.device),
+                expand_num=self.expand_num,
+                scheme="chain" if self.chain else "dv_split" if self.dv_split else "warmup" if self.split else "uncut",
+                batch_invariant=self.batch_invariant,
+                tail_pieces=self.tail.pieces if self.tail is not None and not self.tail.dv_split else 0,
+                ragged_pieces=bool(self.ragged_pieces),
+                state_in_place=bool(
+                    self.overwrite_initial_state
+                    and self.has_final_state
+                    and "initial_state" in node.inputs
+                    and node.inputs["initial_state"].get_data_type().name == "FLOAT"
+                ),
+                folded_seed="preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs,
+                checkpoints=bool(self.checkpoint or self.has_state_checkpoints),
+                context=bool(node.params.get("output_context", False)),
+            ),
+        )
+        self.level_plan = self.level_refusal is None
+        if self.level_plan:
+            self.tail = None
+        self.uncut_launch = None
         self.length_rule = self.chain and self.batch_invariant
         self.num_pieces = piece_capacity(num_seqs=B, pieces=self.pieces, total_tokens=self.q_rows, batch_invariant=self.batch_invariant) if self.chain else B
-        self.tinv_pass = self.chain
+        self.tinv_pass = self.chain or self.call_invariant
+        self.open_chunk = "open_chunk" in node.inputs
+        self.heads_k, self.heads_v = HK, int(v.dim[-2])
+        # tokens a forward of an open_chunk plan may hold: each sequence's open block and the call's own tokens
+        factor_tokens = self.q_rows + 64 * B if self.open_chunk else self.q_rows
         self.output_context = bool(node.params.get("output_context", False))
+        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         if self.output_context:
             from .kernel import gdn_tinv_f16 as tinv_module
 
@@ -272,12 +353,19 @@ class CompiledGdn:
                 batch_invariant=self.batch_invariant,
                 use_qk_l2norm=self.use_qk_l2norm,
                 tinv_rows=tinv_module.tinv_rows,
+                has_preceding=has_preceding,
+                save_piece_states=True,
             )
             self.context_size = self.context.size
             self.has_context = self.context_size > 0
         self.output_normalized_rows = self.output_context and self.context.has_rows
         self.output_chunk_factors = self.output_context and self.context.has_tables
         self.output_piece_transitions = self.output_context and self.context.has_tables
+        self.output_piece_states = self.output_piece_transitions and self.context.has_states
+        self.output_tail_transitions = self.output_context and self.tail is not None and not self.tail.dv_split and self.context.has_tail_tables
+        self.output_tail_states = self.output_tail_transitions and self.context.has_tail_states
+        self.output_ragged_transitions = self.output_context and bool(self.ragged_pieces) and self.context.has_ragged_tables
+        self.output_ragged_states = self.output_ragged_transitions and self.context.has_ragged_states
 
         layout = WorkspaceLayout()
         from .common.host import tensormap_workspace_bytes
@@ -314,20 +402,28 @@ class CompiledGdn:
             ]
             if not self.output_piece_transitions:
                 regions.append(("state_m", layout.add(self.num_pieces * HO * K * K * 4), "float32", (self.num_pieces, HO, K, K)))
-            regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
+            if not self.output_piece_states:
+                regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
         else:
-            self.tensormap_words = tensormap_workspace_bytes(kernel_module, B, self.num_householder) // 8
+            # a sequence plan's forward keeps a second set of maps behind the first (the rows behind a sequence's first block)
+            self.tensormap_words = (2 if self.open_chunk else 1) * (tensormap_workspace_bytes(kernel_module, B, self.num_householder) // 8)
             regions.append(("tensormaps", layout.add(self.tensormap_words * 8), "int64", (self.tensormap_words,)))
-            regions.append(("scheduler", layout.add(8), "int32", (2,)))
+            # the levelled table: a level word per CTA behind the two ticket words
+            scheduler_words = level_scheduler_words(self.num_sm) if self.level_plan else 2
+            regions.append(("scheduler", layout.add(4 * scheduler_words), "int32", (scheduler_words,)))
             self.n_tiles = B * HO * self.tiles_per_head
             if self.split:
                 self.ideal = compute_ideal_chunks(total, HO, self.num_sm, self.b_t)
                 self.work_item_rows = max_work_items(total, B, HO, self.ideal, self.b_t, self.num_sm)
             else:
                 self.ideal = None
-                self.work_item_rows = self.n_tiles
+                # the levelled table: one more row per share border that cuts a tile, at most num_sm - 1
+                self.work_item_rows = self.n_tiles + (self.num_sm - 1 if self.level_plan else 0)
             regions.append(("work_items", layout.add(self.work_item_rows * WORK_ITEM_FIELDS * 4), "int32", (self.work_item_rows, WORK_ITEM_FIELDS)))
             regions.append(("work_count", layout.add(4), "int32", (1,)))
+            if self.level_plan:
+                # the levelled table's order entries, one per work-item row
+                regions.append(("level_order", layout.add(self.work_item_rows * 4), "int32", (self.work_item_rows,)))
             if self.tail is not None or self.ragged_pieces:
                 off_gate = layout.add(4 * GATE_WORDS, align=16)
                 regions += [("gate", off_gate, "int32", (GATE_WORDS,)), ("ragged_enable", off_gate + 8, "int32", (1,))]
@@ -375,9 +471,11 @@ class CompiledGdn:
                 ("tail_summary_count", off_tail_table + table.summary_count, "int32", (1,)),
                 ("tail_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("tail_state_h", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
-                ("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)),
-                ("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
             ]
+            if not self.output_tail_transitions:
+                regions.append(("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)))
+            if not self.output_tail_states:
+                regions.append(("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)))
             rows = tail_tinv_module.tinv_rows(self.q_rows, self.tail_pieces_total, self.expand_num, self.b_t)
             regions.append(("tail_tinv", layout.add(rows * HO * self.b_t * self.b_t * 2), self.io_name, (rows, HO, self.b_t, self.b_t)))
             tail_tinv_words = tensormap_workspace_bytes(tail_tinv_module, self.tail_pieces_total, self.num_householder) // 8
@@ -412,9 +510,11 @@ class CompiledGdn:
                 ("ragged_summary_count", off_ragged_table + table.summary_count, "int32", (1,)),
                 ("ragged_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("ragged_state_h", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
-                ("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)),
-                ("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
             ]
+            if not self.output_ragged_transitions:
+                regions.append(("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)))
+            if not self.output_ragged_states:
+                regions.append(("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)))
             rows = ragged_tinv_module.tinv_rows(self.q_rows, slots, self.expand_num, self.b_t)
             regions.append(("ragged_tinv", layout.add(rows * HO * self.b_t * self.b_t * 2), self.io_name, (rows, HO, self.b_t, self.b_t)))
             ragged_tinv_words = tensormap_workspace_bytes(ragged_tinv_module, slots, self.num_householder) // 8
@@ -424,18 +524,87 @@ class CompiledGdn:
         if self.tinv_pass:
             from .kernel import gdn_tinv_f16 as tinv_module
 
-            rows = tinv_module.tinv_rows(self.q_rows, self.num_pieces, self.expand_num, self.b_t)
+            rows = tinv_module.tinv_rows(factor_tokens, self.num_pieces, self.expand_num, self.b_t)
             if not self.output_chunk_factors:
                 regions.append(("tinv", layout.add(rows * HO * self.b_t * self.b_t * 2), self.io_name, (rows, HO, self.b_t, self.b_t)))
-            tinv_words = tensormap_workspace_bytes(tinv_module, self.num_pieces, self.num_householder) // 8
+            tinv_words = (2 if self.open_chunk else 1) * (tensormap_workspace_bytes(tinv_module, self.num_pieces, self.num_householder) // 8)
             regions.append(("tinv_tensormaps", layout.add(tinv_words * 8, align=128), "int64", (tinv_words,)))
             regions.append(("tinv_rows", layout.add(rows * 16), "int32", (rows, 4)))
             regions.append(("tinv_row_count", layout.add(4), "int32", (1,)))
+        if self.open_chunk:
+            from .common.gdp_slot import BLOCK_TOKENS, slot_tables
+            from .common.thd import SEQ_PLAN_FIELDS
+            from .kernel.gdp_open_chunk_f16 import MAX_SEQS, PHASES
+
+            if self.b_t != BLOCK_TOKENS:  # the forward stores a sequence's state at its last block of b_t tokens
+                raise ValueError(f"{self.plan_name}: open_chunk blocks are {BLOCK_TOKENS} tokens, the forward's chunks {self.b_t} rows")
+            if not self.call_invariant or self.use_qk_l2norm or B > MAX_SEQS or B < 1:
+                raise ValueError(
+                    f"{self.plan_name}: open_chunk runs call_invariant forwards of 1 to {MAX_SEQS} sequences on rows normalized by the caller, "
+                    f"got call_invariant={self.call_invariant}, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
+                )
+            self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
+            # the slot forward always runs; a second token can leave tokens behind the open block
+            tokens = self.q_rows
+            self.phase_tokens = (BLOCK_TOKENS * B, tokens if tokens >= 2 else 0)
+            # both phases as one sequence of one forward, where the call's k and v rows lie as the slot's do
+            single_tokens = BLOCK_TOKENS * B + tokens
+            off_cu = layout.add(PHASES * (B + 1) * 4)
+            off_plan = layout.add(PHASES * B * SEQ_PLAN_FIELDS * 8, align=16)
+            off_enable = layout.add(PHASES * 16, align=16)
+            regions += [
+                ("oc_cu", off_cu, "int32", (PHASES, B + 1)),
+                ("oc_plan", off_plan, "int64", (PHASES, B, SEQ_PLAN_FIELDS)),
+                ("oc_rows", layout.add(B * 4), "int32", (B,)),
+                ("oc_good", layout.add(B * 4), "int32", (B,)),
+                ("oc_enable", off_enable, "int32", (PHASES, 4)),
+            ]
+            for phase, (name, held) in enumerate(zip(("slot", "rest"), self.phase_tokens)):
+                # each phase's rows of the three tables above, as the forward's own operands
+                regions += [
+                    (f"oc_cu_{name}", off_cu + phase * (B + 1) * 4, "int32", (B + 1,)),
+                    (f"oc_plan_{name}", off_plan + phase * B * SEQ_PLAN_FIELDS * 8, "int64", (B, SEQ_PLAN_FIELDS)),
+                    (f"oc_enable_{name}", off_enable + phase * 16, "int32", (1,)),
+                ]
+                if held:
+                    gate_bytes, beta_bytes = (4 if dtype == "float32" else 2 for dtype in (self.gate_name, self.beta_name))
+                    regions.append((f"oc_gate_{name}", layout.add(held * HO * gate_bytes), self.gate_name, (held, HO)))
+                    regions.append((f"oc_beta_{name}", layout.add(held * self.expand_num * HO * beta_bytes), self.beta_name, (held * self.expand_num, HO)))
+            gate_bytes, beta_bytes = (4 if dtype == "float32" else 2 for dtype in (self.gate_name, self.beta_name))
+            regions.append(("oc_gate_single", layout.add(single_tokens * HO * gate_bytes), self.gate_name, (single_tokens, HO)))
+            regions.append(
+                ("oc_beta_single", layout.add(single_tokens * self.expand_num * HO * beta_bytes), self.beta_name, (single_tokens * self.expand_num, HO))
+            )
+            tables = slot_tables(HK, int(v.dim[-2]), HO)
+            block_rows = BLOCK_TOKENS * self.expand_num
+            self.slot_bytes = tables.size
+            self.slot_names = ("header", "slot_k", "slot_v", "slot_beta", "slot_g", "rows_k", "rows_v")
+            self.slot_carve = carve_plan(
+                self.plan_name,
+                [
+                    (0, "int64", (2,)),
+                    (tables.k, self.io_name, (BLOCK_TOKENS, self.expand_num, HK, K)),
+                    (tables.v, self.io_name, (BLOCK_TOKENS, self.expand_num, int(v.dim[-2]), V)),
+                    (tables.beta, self.beta_name, (BLOCK_TOKENS, self.expand_num, HO)),
+                    (tables.g, self.gate_name, (BLOCK_TOKENS, HO)),
+                    # the k / v tables in the call's own rank, for the forward that reads a slot's rows
+                    (tables.k, self.io_name, (BLOCK_TOKENS, self.expand_num, HK, K) if len(k_dim) == 4 else (block_rows, HK, K)),
+                    (tables.v, self.io_name, (BLOCK_TOKENS, self.expand_num, int(v.dim[-2]), V) if len(v.dim) == 4 else (block_rows, int(v.dim[-2]), V)),
+                ],
+            )
+            self.open_launch = {}
+            self.phase_launches = {}
+            # the one-token step and the fill behind a longer call: bf16 rows, plain gates, one head count
+            self.step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
+            self.step_call = self.step_served and tokens == B
+            self.step_launch = None
+            self.fill_launch = None
         if self.use_qk_l2norm and not self.output_normalized_rows:
             regions.append(("q_n", layout.add(self.q_rows * HQ * K * 2), self.io_name, (self.q_rows, HQ, K)))
             if not self.has_k_normalized:
                 regions.append(("k_n", layout.add(total * HK * K * 2), self.io_name, (total, HK, K)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -460,6 +629,8 @@ class CompiledGdn:
         self.index_preceding_state_update = pos.get("preceding_state_update")
         self.index_preceding_transition = pos.get("preceding_transition")
         self.index_composed = pos.get("composed_initial_state")
+        self.index_open_chunk = pos.get("open_chunk")
+        self.index_positions = pos.get("positions")
         if self.chain:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
             if self.has_context:
@@ -485,6 +656,8 @@ class CompiledGdn:
                 aliases |= {"tinv": "context_tinv"}
             if self.output_piece_transitions:
                 aliases |= {"state_m": "context_state_m"}
+            if self.output_piece_states:
+                aliases |= {"state_x": "context_state_x"}
             absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             if not self.safe_gate:
                 positions.pop("a_log", None)
@@ -499,22 +672,24 @@ class CompiledGdn:
             self.chain_scalars = (int(self.pieces), int(self.n_heads_out), int(self.num_seqs), int(self.checkpoint or 0), float(self.scale), 0, 0)
         if self.tail is not None:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {
                 "scheduler_summary": "tail_scheduler_h",
                 "tinv_words": "tail_tinv_tensormaps",
                 "summary_words": "tail_fused_tensormaps",
                 "state_h_summary": "tail_state_h",
-                "state_m_summary": "tail_state_m",
+                "state_m_summary": "context_tail_state_m" if self.output_tail_transitions else "tail_state_m",
                 "state_h_chain": "tail_state_h",
-                "state_m_chain": "tail_state_m",
-                "state_x_chain": "tail_state_x",
-                "state_x_prefill": "tail_state_x",
+                "state_m_chain": "context_tail_state_m" if self.output_tail_transitions else "tail_state_m",
+                "state_x_chain": "context_tail_state_x" if self.output_tail_states else "tail_state_x",
+                "state_x_prefill": "context_tail_state_x" if self.output_tail_states else "tail_state_x",
                 "seed": "initial_state",
                 "work_count": "tail_work_count" if self.tail.dv_split else "tail_main_count",
                 "scheduler": "tail_scheduler" if self.tail.dv_split else "tail_scheduler_prefill",
                 "workspace": "tail_tensormaps",
             }
-            absent = len(names) + len(self.carve_names)
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             if self.tail.dv_split:
                 positions.pop("initial_state", None)
             indices = [positions.get(aliases.get(name, "tail_" + name), absent) for name in self.tail_buffer_names]
@@ -529,22 +704,24 @@ class CompiledGdn:
             )
         if self.ragged_pieces:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {
                 "scheduler_summary": "ragged_scheduler_h",
                 "tinv_words": "ragged_tinv_tensormaps",
                 "summary_words": "ragged_fused_tensormaps",
                 "state_h_summary": "ragged_state_h",
-                "state_m_summary": "ragged_state_m",
+                "state_m_summary": "context_ragged_state_m" if self.output_ragged_transitions else "ragged_state_m",
                 "state_h_chain": "ragged_state_h",
-                "state_m_chain": "ragged_state_m",
-                "state_x_chain": "ragged_state_x",
-                "state_x_prefill": "ragged_state_x",
+                "state_m_chain": "context_ragged_state_m" if self.output_ragged_transitions else "ragged_state_m",
+                "state_x_chain": "context_ragged_state_x" if self.output_ragged_states else "ragged_state_x",
+                "state_x_prefill": "context_ragged_state_x" if self.output_ragged_states else "ragged_state_x",
                 "seed": "initial_state",
                 "work_count": "ragged_main_count",
                 "scheduler": "ragged_scheduler_prefill",
                 "workspace": "ragged_tensormaps",
             }
-            absent = len(names) + len(self.carve_names)
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "ragged_" + name), absent) for name in self.tail_buffer_names]
             self.ragged_buffers = itemgetter(*indices)
             self.ragged_scalars = (
@@ -563,7 +740,15 @@ class CompiledGdn:
             carved = workspace.carve(self.carve)
             context_views = context.carve(self.context.carve) if self.has_context else ()
             merged = (*views, *carved, *context_views, None)
-            self.chain_launch(*self.chain_scalars, *self.chain_buffers(merged), self.stream_type(int(stream or 0)), None, *self.chain_lead(merged))
+            cpp_launcher.launch(
+                self.chain_launch,
+                *self.chain_scalars,
+                *self.chain_buffers(merged),
+                self.stream_type(require_stream(stream, type(self).__name__)),
+                None,
+                *self.chain_lead(merged),
+                self.qk_l2norm_eps,
+            )
             return
         k = views[self.index_k]
         v = views[self.index_v]
@@ -577,7 +762,7 @@ class CompiledGdn:
         state_checkpoints = views[self.index_state_checkpoints] if self.index_state_checkpoints is not None else None
         a_log = views[self.index_a_log] if self.index_a_log is not None else None
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         context_region = self.context.regions(context) if self.has_context else {}
         fold = self.index_preceding_state_update is not None
@@ -598,10 +783,16 @@ class CompiledGdn:
             region["tinv"] = context_region["tinv"]
         if self.output_piece_transitions:
             region["state_m"] = context_region["state_m"]
+        if self.output_piece_states:
+            region["state_x"] = context_region["state_x"]
         if self.chain:
             self.run_chain(
                 q, k, v, g, beta, cu, state0, composed, o, final_state, state_checkpoints, a_log, dt_bias, state_indices, region, stream, lead_buffers
             )
+            return
+        if self.open_chunk:
+            slots = views[self.index_open_chunk], views[self.index_positions]
+            self.run_open_chunk(q, k, v, g, beta, cu, state0, o, final_state, a_log, dt_bias, state_indices, *slots, region, stream)
             return
 
         buffers = dict(
@@ -629,18 +820,26 @@ class CompiledGdn:
             item_limit_word=region.get("gate"),
             tail_scalars=self.tail_scalars if self.tail is not None else (0,) * 6 if self.ragged_pieces else (),
             tail_buffers=(
-                self.tail_buffers((*views, *region.values(), None))
+                self.tail_buffers((*views, *region.values(), *context_region.values(), None))
                 if self.tail is not None
                 else (None,) * len(self.tail_buffer_names) if self.ragged_pieces else ()
             ),
             lead_buffers=lead_buffers,
+            l2norm_eps=self.qk_l2norm_eps,
             ragged_enable=region.get("ragged_enable") if self.ragged_pieces else None,
             ragged_scalars=self.ragged_scalars if self.ragged_pieces else (),
-            ragged_buffers=self.ragged_buffers((*views, *region.values(), None)) if self.ragged_pieces else (),
+            ragged_buffers=self.ragged_buffers((*views, *region.values(), *context_region.values(), None)) if self.ragged_pieces else (),
         )
-        if self.warmup_launch is None:
+        if self.call_invariant:
+            buffers["factor_buffers"] = (region["tinv"], region["tinv_tensormaps"], region["tinv_rows"], region["tinv_row_count"])
+        # A cut tile's second item starts from the row its first item stored: the plan is levelled only while ONE buffer
+        # is bound as the seed and as the final state.  Two buffers run the uncut build over the same regions.
+        level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)
+        buffers["level_order"] = region.get("level_order") if level_plan else None
+        launch = self.warmup_launch if level_plan == self.level_plan else self.uncut_launch
+        if launch is None:
             tail = self.tail
-            self.warmup_launch = self.build_warmup_forward(
+            launch = self.build_warmup_forward(
                 **buffers,
                 ragged_pieces=self.ragged_pieces,
                 ragged_unit_chunks=self.unit_chunks if self.ragged_pieces else 0,
@@ -668,8 +867,157 @@ class CompiledGdn:
                 scale=self.scale,
                 device=self.device,
                 stream=stream,
+                level_plan=level_plan,
+                level_group=self.level_group,
+                call_invariant_rows=self.call_invariant,
             )
-        self.run_warmup_forward(*self.warmup_launch, **buffers, checkpoint_every_n_tokens=self.checkpoint, scale=self.scale, stream=stream)
+            if level_plan == self.level_plan:
+                self.warmup_launch = launch
+            else:
+                self.uncut_launch = launch
+        self.run_warmup_forward(*launch, **buffers, checkpoint_every_n_tokens=self.checkpoint, scale=self.scale, stream=stream)
+
+    def run_open_chunk(self, q, k, v, g, beta, cu, pool, o, final_state, a_log, dt_bias, state_indices, open_chunk, positions, region, stream) -> None:
+        """The slot form of the ``call_invariant`` forward.  A call of one token per sequence by its shape is the step of
+        ``kernel/gdp_step_f16.py``; any other call is ``enter``, the forwards of the phases its shape allows (each over
+        the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the step regions to the new position."""
+        from .common.gdp_slot import FORMAT_STEP, format_word
+        from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
+        from .kernel import gdp_open_chunk_f16 as slot_kernels
+
+        if final_state is None or data_ptr(final_state) != data_ptr(pool):
+            raise ValueError(f"{self.plan_name}: open_chunk writes each sequence's state to the pool, so final_state must be bound to the initial_state buffer")
+        slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))
+        word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name)
+        if self.step_served:
+            from .kernel import gdp_step_f16 as step_kernels
+
+            word |= FORMAT_STEP
+            step = dict(
+                positions=positions,
+                cu_seqlens=cu,
+                state_indices=state_indices,
+                header=slot["header"],
+                q=q,
+                k=k,
+                v=v,
+                gate=g,
+                beta=beta,
+                slot_beta=slot["slot_beta"],
+                slot_g=slot["slot_g"],
+                pool=pool,
+                o=o,
+            )
+            step_launch = dict(
+                row_bytes=int(open_chunk.stride()[0]),
+                n_pool=int(open_chunk.shape[0]),
+                word=word,
+                max_tokens=LENGTH_RULE_PIECE_TOKENS,
+                scale=self.scale,
+                num_ctas=self.num_seqs * self.n_heads_out,
+                stream=stream,
+            )
+            build = dict(log_gate=self.log_gate, heads=self.n_heads_out, device=self.device, stream=stream)
+            if self.step_call:
+                if self.step_launch is None:
+                    self.step_launch = step_kernels.build_step(step, fill=False, **build)
+                step_kernels.run_step(self.step_launch, step, fill=False, **step_launch)
+                return
+        # the slot's k / v rows are dense and token-major: a call whose rows lie the same way runs one forward
+        single = all(dense_rows(rows) for rows in (k, v))
+        buffers = dict(
+            positions=positions,
+            cu_seqlens=cu,
+            state_indices=state_indices,
+            header=slot["header"],
+            k=k,
+            v=v,
+            gate=g,
+            beta=beta,
+            slot_k=slot["slot_k"],
+            slot_v=slot["slot_v"],
+            slot_beta=slot["slot_beta"],
+            slot_g=slot["slot_g"],
+            cu_out=region["oc_cu"],
+            plan=region["oc_plan"],
+            rows=region["oc_rows"],
+            good=region["oc_good"],
+            enable=region["oc_enable"],
+            gate_slot=region["oc_gate_single" if single else "oc_gate_slot"],
+            beta_slot=region["oc_beta_single" if single else "oc_beta_slot"],
+            gate_rest=None if single else region.get("oc_gate_rest"),
+            beta_rest=None if single else region.get("oc_beta_rest"),
+            o=o,
+        )
+        if self.open_launch.get(single) is None:
+            self.open_launch[single] = slot_kernels.build_open_chunk(buffers, single=single, device=self.device, stream=stream)
+        enter, leave = self.open_launch[single]
+        launch = dict(
+            row_bytes=int(open_chunk.stride()[0]),
+            n_pool=int(open_chunk.shape[0]),
+            word=word,
+            max_tokens=LENGTH_RULE_PIECE_TOKENS,
+            # every multiprocessor takes a share of a short batch's rows
+            num_ctas=self.num_seqs * (self.num_sm // self.num_seqs) if self.num_seqs <= self.num_sm else self.num_sm,
+            stream=stream,
+        )
+        slot_kernels.run_enter(enter, buffers, **launch)
+        phases = (("slot", "single", (k, v)),) if single else (("slot", "slot", (slot["rows_k"], slot["rows_v"])), ("rest", "rest", (k, v)))
+        for name, gates, rows in phases:
+            if not single and not self.phase_tokens[("slot", "rest").index(name)]:
+                continue
+            forward = dict(
+                q=q,
+                k=rows[0],
+                v=rows[1],
+                gate=region[f"oc_gate_{gates}"],
+                beta=region[f"oc_beta_{gates}"],
+                a_log=a_log if self.safe_gate else None,
+                dt_bias=dt_bias if self.safe_gate else None,
+                o=o,
+                cu_seqlens=region[f"oc_cu_{name}"],
+                state_in=pool,
+                composed=None,
+                state_out=pool,
+                seed_indices=region["oc_rows"],
+                final_indices=region["oc_rows"],
+                checkpoints=None,
+                work_items=region["work_items"],
+                work_count=region["work_count"],
+                item_scratch=None,
+                chunk_scratch=None,
+                scheduler=region["scheduler"],
+                workspace=region["tensormaps"],
+                tail_enable=region[f"oc_enable_{name}"],
+                factor_buffers=(region["tinv"], region["tinv_tensormaps"], region["tinv_rows"], region["tinv_row_count"]),
+                seq_plan=region[f"oc_plan_{name}"],
+            )
+            compiled = self.phase_launches.get(gates)
+            if compiled is None:
+                compiled = self.phase_launches[gates] = self.build_warmup_forward(
+                    **forward,
+                    split=False,
+                    n_tiles=self.n_tiles,
+                    ideal_chunks=self.ideal,
+                    num_sm=self.num_sm,
+                    b_t=self.b_t,
+                    log_gate=self.log_gate,
+                    safe_gate=self.safe_gate,
+                    use_beta_sigmoid=self.use_beta_sigmoid,
+                    allow_neg_eigval=self.allow_neg_eigval,
+                    expand_num=self.expand_num,
+                    checkpoint_every_n_tokens=0,
+                    scale=self.scale,
+                    device=self.device,
+                    stream=stream,
+                    call_invariant_rows=True,
+                )
+            self.run_warmup_forward(*compiled, **forward, checkpoint_every_n_tokens=0, scale=self.scale, stream=stream)
+        slot_kernels.run_leave(leave, buffers, **launch)
+        if self.step_served:
+            if self.fill_launch is None:
+                self.fill_launch = step_kernels.build_step(step, fill=True, **build)
+            step_kernels.run_step(self.fill_launch, step, fill=True, **step_launch)
 
     def run_chain(
         self, q, k, v, g, beta, cu, state0, composed, o, final_state, state_checkpoints, a_log, dt_bias, state_indices, region, stream, lead_buffers
@@ -713,6 +1061,7 @@ class CompiledGdn:
             final_indices=state_indices,
             checkpoints=state_checkpoints,
             lead_buffers=lead_buffers,
+            l2norm_eps=self.qk_l2norm_eps,
         )
         if self.chain_launch is None:
             self.chain_launch = self.build_chain_forward(
@@ -757,6 +1106,8 @@ class CompiledGdnBwd:
     d_initial_state.  The GDP bprop summary reads compact q / dO at every d_v; only the d_v = 128 main bprop reads the
     expanded pack."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, bwd_module, recompute_module):
         from .common.piece_chain import chain_rows_per_cta, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
         from .kernel.gdn_chain_backward_f16 import build_chain_backward, run_chain_backward
@@ -785,6 +1136,7 @@ class CompiledGdnBwd:
         scale = node.params.get("scale")
         self.scale = float(scale) if scale is not None else 1.0 / math.sqrt(node.inputs["q"].dim[-1])
         self.use_qk_l2norm = bool(node.params.get("use_qk_l2norm", False))
+        self.qk_l2norm_eps = qk_l2norm_eps(node.params)
         self.safe_gate = bool(node.params.get("safe_gate", False))
         self.log_gate = (node.params.get("gate_domain") or "log") == "log"
         self.wants_d_a_log = "d_a_log" in node.outputs
@@ -851,13 +1203,13 @@ class CompiledGdnBwd:
         self.split = not self.chain and not self.batch_invariant and not self.overwrite_initial_state
         self.length_rule = self.chain and self.batch_invariant
         self.num_pieces = piece_capacity(num_seqs=B, pieces=self.pieces, total_tokens=self.q_rows, batch_invariant=self.batch_invariant) if self.chain else B
-        self.fused_h_m = self.chain and not self.has_state_checkpoints
         self.pack_bwd_needed = self.num_householder > 1 and not self.compact_qdo
         self.summary_q_step = self.num_householder if self.pack_bwd_needed and self.use_qk_l2norm else 1
         self.tinv_pass = self.chain or self.needs_recompute
         self.has_context = bool(node.params.get("input_context", False))
         self.context_from_forward = self.has_context and bool(node.params.get("context_from_forward", False))
         self.context = None
+        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         if self.context_from_forward:
             from .kernel import gdn_tinv_f16 as tinv_module
 
@@ -880,6 +1232,8 @@ class CompiledGdnBwd:
                 batch_invariant=self.batch_invariant,
                 use_qk_l2norm=self.use_qk_l2norm,
                 tinv_rows=tinv_module.tinv_rows,
+                has_preceding=has_preceding,
+                save_piece_states=True,
             )
         elif self.has_context:
             from .kernel import gdn_tinv_f16 as tinv_module
@@ -913,8 +1267,36 @@ class CompiledGdnBwd:
         self.has_normalized_rows = self.has_context and self.context.has_rows
         self.has_chunk_factors = same_cut and self.chain
         self.has_piece_tables = same_cut and self.chain and not self.context_from_forward
+        self.has_piece_states = (
+            same_cut and self.chain and not self.has_state_checkpoints and self.context_from_forward and self.context.has_states and not final_state_grad
+        )
+        self.fused_h_m = self.chain and not self.has_state_checkpoints and not self.has_piece_states
         self.has_piece_transitions = same_cut and self.chain and not self.fused_h_m and not (self.context_from_forward and final_state_grad)
         self.has_m_count = self.chain and not self.fused_h_m and not self.has_piece_transitions and not final_state_grad
+
+        same_tail_cut = (
+            self.has_context
+            and self.context_from_forward
+            and self.tail is not None
+            and self.context.has_tail_tables
+            and (self.tail.num_seqs, self.tail.pieces, self.tail.unit_chunks, self.tail.batch_base, self.tail.first_head_lo) == self.context.tail_key
+            and not final_state_grad
+        )
+        self.has_tail_states = same_tail_cut and not self.has_state_checkpoints and self.context.has_tail_states
+        self.tail_fused_h_m = (self.tail is not None) and not self.has_state_checkpoints and not self.has_tail_states
+        self.has_tail_transitions = same_tail_cut and not self.tail_fused_h_m
+
+        same_ragged_cut = (
+            self.has_context
+            and self.context_from_forward
+            and bool(self.ragged_pieces)
+            and self.context.has_ragged_tables
+            and (self.ragged_pieces, self.unit_chunks) == self.context.ragged_key
+            and not final_state_grad
+        )
+        self.has_ragged_states = same_ragged_cut and not self.has_state_checkpoints and self.context.has_ragged_states
+        self.ragged_fused_h_m = bool(self.ragged_pieces) and not self.has_state_checkpoints and not self.has_ragged_states
+        self.has_ragged_transitions = same_ragged_cut and not self.ragged_fused_h_m
 
         layout = WorkspaceLayout()
         regions = []
@@ -1030,7 +1412,7 @@ class CompiledGdnBwd:
                 regions.append(("m_count", layout.add(4), "int32", (1,)))
             if not self.has_piece_tables:
                 regions.append(("state_g", layout.add(self.num_pieces * HO * V * K * 4), "float32", state_shape))
-            if not self.has_state_checkpoints:
+            if not self.has_state_checkpoints and not self.has_piece_states:
                 regions.append(("state_h", layout.add(self.num_pieces * HO * V * K * 4), "float32", state_shape))
                 regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", state_shape))
         if self.tinv_pass:
@@ -1067,7 +1449,7 @@ class CompiledGdnBwd:
             regions.append(("tail_recompute_tensormaps_m", layout.add(words * 8), "int64", (words,)))
             if self.needs_recompute:
                 regions.append(("tail_recompute_tensormaps_series", layout.add(words * 8), "int64", (words,)))
-            if not self.has_state_checkpoints:
+            if self.tail_fused_h_m:
                 from .kernel import gdn_summary_f16 as tail_fused_module
 
                 words = tensormap_workspace_bytes(tail_fused_module, self.tail_pieces_total, self.num_householder) // 8
@@ -1088,11 +1470,12 @@ class CompiledGdnBwd:
                 ("tail_main_count", off_tail_table + table.main_count, "int32", (1,)),
                 ("tail_summary_count", off_tail_table + table.summary_count, "int32", (1,)),
                 ("tail_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)),
                 ("tail_state_g", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", state_shape),
                 ("tail_state_dx_end", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", state_shape),
             ]
-            if not self.has_state_checkpoints:
+            if not self.has_tail_transitions:
+                regions.append(("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)))
+            if self.tail_fused_h_m:
                 regions.append(("tail_state_h", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", state_shape))
                 regions.append(("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", state_shape))
             if not self.tinv_pass:
@@ -1125,7 +1508,7 @@ class CompiledGdnBwd:
             regions.append(("ragged_recompute_tensormaps_m", layout.add(words * 8), "int64", (words,)))
             if self.needs_recompute:
                 regions.append(("ragged_recompute_tensormaps_series", layout.add(words * 8), "int64", (words,)))
-            if not self.has_state_checkpoints:
+            if self.ragged_fused_h_m:
                 from .kernel import gdn_summary_f16 as ragged_fused_module
 
                 words = tensormap_workspace_bytes(ragged_fused_module, slots, self.num_householder) // 8
@@ -1146,11 +1529,12 @@ class CompiledGdnBwd:
                 ("ragged_main_count", off_ragged_table + table.main_count, "int32", (1,)),
                 ("ragged_summary_count", off_ragged_table + table.summary_count, "int32", (1,)),
                 ("ragged_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)),
                 ("ragged_state_g", layout.add(slots * HO * V * K * 4), "float32", state_shape),
                 ("ragged_state_dx_end", layout.add(slots * HO * V * K * 4), "float32", state_shape),
             ]
-            if not self.has_state_checkpoints:
+            if not self.has_ragged_transitions:
+                regions.append(("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)))
+            if self.ragged_fused_h_m:
                 regions.append(("ragged_state_h", layout.add(slots * HO * V * K * 4), "float32", state_shape))
                 regions.append(("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", state_shape))
             if not self.tinv_pass:
@@ -1163,6 +1547,7 @@ class CompiledGdnBwd:
         self.recompute_orders = self.needs_recompute and not self.coarse_checkpoints
         self.bwd_orders = not self.recompute_orders
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1215,12 +1600,12 @@ class CompiledGdnBwd:
                 "summary_do": "dO",
                 "tinv": "tinv" if self.tinv_pass else "tail_tinv",
                 "state_h_summary": "tail_state_h",
-                "state_m_main": "tail_state_m",
+                "state_m_main": "context_tail_state_m" if self.has_tail_transitions else "tail_state_m",
                 "state_h_chain": "tail_state_h",
-                "state_m_chain": "tail_state_m",
+                "state_m_chain": "context_tail_state_m" if self.has_tail_transitions else "tail_state_m",
                 "state_x_chain": "tail_state_x",
                 "seed": "initial_state",
-                "state_x_series": "tail_state_x",
+                "state_x_series": "context_tail_state_x" if self.has_tail_states else "tail_state_x",
                 "dseed": "d_final_state",
             }
             absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
@@ -1254,12 +1639,12 @@ class CompiledGdnBwd:
                 "summary_do": "dO",
                 "tinv": "tinv" if self.tinv_pass else "ragged_tinv",
                 "state_h_summary": "ragged_state_h",
-                "state_m_main": "ragged_state_m",
+                "state_m_main": "context_ragged_state_m" if self.has_ragged_transitions else "ragged_state_m",
                 "state_h_chain": "ragged_state_h",
-                "state_m_chain": "ragged_state_m",
+                "state_m_chain": "context_ragged_state_m" if self.has_ragged_transitions else "ragged_state_m",
                 "state_x_chain": "ragged_state_x",
                 "seed": "initial_state",
-                "state_x_series": "ragged_state_x",
+                "state_x_series": "context_ragged_state_x" if self.has_ragged_states else "ragged_state_x",
                 "dseed": "d_final_state",
             }
             absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
@@ -1295,7 +1680,7 @@ class CompiledGdnBwd:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         d_a_log = views[self.index_d_a_log] if self.index_d_a_log is not None else None
         d_dt_bias = views[self.index_d_dt_bias] if self.index_d_dt_bias is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
 
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         context_region = self.context.regions(context) if self.has_context else {}
@@ -1306,6 +1691,7 @@ class CompiledGdnBwd:
         tinv = context_region["tinv"] if self.has_chunk_factors else region.get("tinv")
         state_m = context_region["state_m"] if self.has_piece_transitions else region.get("state_m")
         state_g = context_region["state_g"] if self.has_piece_tables else region.get("state_g")
+        state_x = context_region["state_x"] if self.has_piece_states else region.get("state_x")
         fold = self.index_following_state_grad is not None
         dcomposed = region["composed_dstate"] if fold else None
         scheduler_recompute = region["scheduler_recompute"]
@@ -1379,6 +1765,7 @@ class CompiledGdnBwd:
                 tinv,
                 state_m,
                 state_g,
+                state_x,
                 inv_q,
                 inv_k,
                 lead_buffers,
@@ -1437,6 +1824,7 @@ class CompiledGdnBwd:
                 ragged_scalars=self.ragged_scalars if self.ragged_pieces else (),
                 ragged_buffers=self.ragged_buffers((*views, *region.values(), *context_region.values(), None)) if self.ragged_pieces else (),
                 lead_buffers=lead_buffers,
+                l2norm_eps=self.qk_l2norm_eps,
                 gate_blocks=self.gate_bwd_blocks,
                 post_buffers=post_buffers,
             )
@@ -1454,11 +1842,13 @@ class CompiledGdnBwd:
                     ragged_chain_rows=(
                         self.chain_rows_per_cta(self.dim_v, self.dim_k, self.num_seqs, self.n_heads_out, self.num_sm) if self.ragged_pieces else 0
                     ),
+                    ragged_has_piece_transitions=self.has_ragged_transitions,
                     **seeds,
                     scale=self.scale,
                     use_initial_state=state0 is not None or composed is not None,
                     tail=tail,
                     tail_chain_rows=self.chain_rows_per_cta(self.dim_v, self.dim_k, tail.num_seqs, self.n_heads_out, self.num_sm) if tail is not None else 0,
+                    tail_has_piece_transitions=self.has_tail_transitions,
                     tail_summary_q_step=self.summary_q_step,
                     split=self.split,
                     n_tiles=self.n_tiles,
@@ -1524,6 +1914,7 @@ class CompiledGdnBwd:
         tinv,
         state_m,
         state_g,
+        state_x,
         inv_q,
         inv_k,
         lead_buffers,
@@ -1578,7 +1969,7 @@ class CompiledGdnBwd:
             tinv=tinv,
             state_h=region.get("state_h"),
             state_m=state_m,
-            state_x=region.get("state_x"),
+            state_x=state_x,
             state_g=state_g,
             state_dx_end=region["state_dx_end"],
             seed=state0,
@@ -1589,6 +1980,7 @@ class CompiledGdnBwd:
             inv_q=inv_q,
             inv_k=inv_k,
             lead_buffers=lead_buffers,
+            l2norm_eps=self.qk_l2norm_eps,
             gate_blocks=self.gate_bwd_blocks,
             post_buffers=post_buffers,
             m_count=region.get("m_count"),
@@ -1661,13 +2053,13 @@ class GdnSummaryFrostEngine(BaseEngine):
             raise NotImplementedError(f"GdnSummaryFrostEngine: k head dim must be 64 or 128, got {facts.d_qk}")
         if facts.d_v not in (64, 128):
             raise NotImplementedError(f"GdnSummaryFrostEngine: v head dim must be 64 or 128, got {facts.d_v}")
+        checkpoint = facts.checkpoint_every_n_tokens
+        if checkpoint and checkpoint % 64 != 0:
+            raise NotImplementedError(f"GdnSummaryFrostEngine: checkpoint_every_n_tokens must be a positive multiple of 64 (got {checkpoint})")
         summary_support_gates("GdnSummaryFrostEngine", facts, graph)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_gdn_summary(graph))
+        return FrostLaPlan(build_gdn_summary(graph))
 
 
 class CompiledGdnSummary:
@@ -1678,6 +2070,8 @@ class CompiledGdnSummary:
     plans per filled piece, composed by one fp32 state chain whose tail is ``final_state`` and whose running product is
     ``transition``.  Without ``transition`` the state-only recompute kernel writes ``final_state`` alone.  The chunk factor T
     comes from the T pass."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, recompute_module):
         from .common.host import tensormap_workspace_bytes
@@ -1700,6 +2094,7 @@ class CompiledGdnSummary:
         self.device = current_device()
         self.num_householder = int(node.params.get("num_householder", 1) or 1)
         self.use_qk_l2norm = bool(node.params.get("use_qk_l2norm", False))
+        self.qk_l2norm_eps = qk_l2norm_eps(node.params)
         self.safe_gate = bool(node.params.get("safe_gate", False))
         self.log_gate = (node.params.get("gate_domain") or "log") == "log"
         self.use_beta_sigmoid = bool(node.params.get("use_beta_sigmoid", False))
@@ -1746,6 +2141,7 @@ class CompiledGdnSummary:
                 b_t=self.b_t,
                 expand_num=self.num_householder,
                 unit_chunks=self.unit_chunks,
+                uncut=self.overwrite_initial_state,
             )
         )
         self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
@@ -1868,6 +2264,7 @@ class CompiledGdnSummary:
         if self.use_qk_l2norm and not self.has_k_normalized:
             regions.append(("k_n", layout.add(total * HK * K * 2), self.io_name, (total, HK, K)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1916,7 +2313,7 @@ class CompiledGdnSummary:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         final_state = views[self.index_final_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
 
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         context_region = self.context.regions(context) if self.has_k_normalized else {}
@@ -1952,6 +2349,7 @@ class CompiledGdnSummary:
             tinv_row_count=region["tinv_row_count"],
             item_limit_word=region.get("gate"),
             l2norm_k=l2norm_k,
+            l2norm_eps=self.qk_l2norm_eps,
             tail_scalars=self.tail_scalars if tail is not None else (),
             tail_buffers=self.tail_buffers((*views, *region.values(), None)) if tail is not None else (),
         )
@@ -2007,6 +2405,7 @@ class CompiledGdnSummary:
             final_state=final_state,
             transition=transition,
             l2norm_k=l2norm_k,
+            l2norm_eps=self.qk_l2norm_eps,
         )
         if self.chain_launch is None:
             self.chain_launch = self.build_chain_summary(
@@ -2043,6 +2442,8 @@ class CompiledGdnSummaryBwd:
     recompute's transition arm.  ``chain`` summarizes every filled piece (G, M) and composes them with one reverse fp32
     state chain whose tail is ``d_initial_state`` and whose running product is ``transition``."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, summary_module):
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import chain_rows_per_cta, choose_pieces, piece_capacity, piece_table_layout
@@ -2064,6 +2465,7 @@ class CompiledGdnSummaryBwd:
         self.device = current_device()
         self.num_householder = int(node.params.get("num_householder", 1) or 1)
         self.use_qk_l2norm = bool(node.params.get("use_qk_l2norm", False))
+        self.qk_l2norm_eps = qk_l2norm_eps(node.params)
         scale = node.params.get("scale")
         self.scale = float(scale) if scale is not None else 1.0 / math.sqrt(node.inputs["q"].dim[-1])
         self.safe_gate = bool(node.params.get("safe_gate", False))
@@ -2260,6 +2662,7 @@ class CompiledGdnSummaryBwd:
             words = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total, self.num_householder) // 8
             regions.append(("tail_recompute_tensormaps_m", layout.add(words * 8, align=128), "int64", (words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -2309,7 +2712,7 @@ class CompiledGdnSummaryBwd:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         dstate0 = views[self.index_d_initial_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
 
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         context_region = self.context.regions(context) if self.has_context else {}
@@ -2355,6 +2758,7 @@ class CompiledGdnSummaryBwd:
             transition_words=region.get("recompute_tensormaps"),
             item_limit_word=region.get("gate"),
             l2norm_buffers=l2norm_buffers,
+            l2norm_eps=self.qk_l2norm_eps,
             tail_scalars=self.tail_scalars if tail is not None else (),
             tail_buffers=self.tail_buffers((*views, *region.values(), None)) if tail is not None else (),
         )
@@ -2415,6 +2819,7 @@ class CompiledGdnSummaryBwd:
             dstate0=dstate0,
             transition=transition,
             l2norm_buffers=l2norm_buffers,
+            l2norm_eps=self.qk_l2norm_eps,
         )
         if self.chain_launch is None:
             self.chain_launch = self.build_chain_summary_backward(

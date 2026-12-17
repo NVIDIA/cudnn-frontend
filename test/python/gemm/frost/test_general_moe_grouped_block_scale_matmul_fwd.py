@@ -177,22 +177,21 @@ def _run(
     assert select_template(plan.chain, plan._compiled.config).file == _TEMPLATES[(gather, swap)]
 
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    dev = "cuda"
-    tok = (torch.randn(1, S, K, device=dev, generator=gen) * 0.5).to(torch.float8_e4m3fn)
-    w = (torch.randn(E, N, K, device=dev, generator=gen) * 0.5).to(torch.float8_e4m3fn)
+    tok = (torch.randn(1, S, K, device="cuda", generator=gen) * 0.5).to(torch.float8_e4m3fn)
+    w = (torch.randn(E, N, K, device="cuda", generator=gen) * 0.5).to(torch.float8_e4m3fn)
     am, ak = ceil_div(S, block_a[0]), ceil_div(K, block_a[1])
     bk, bn = ceil_div(K, block_b[0]), ceil_div(N, block_b[1])
 
     def scale(shape, dt):
-        s = (torch.rand(shape, device=dev, generator=gen) * 1.5 + 0.25) * (torch.randint(0, 2, shape, device=dev, generator=gen) * 2 - 1)
+        s = (torch.rand(shape, device="cuda", generator=gen) * 1.5 + 0.25) * (torch.randint(0, 2, shape, device="cuda", generator=gen) * 2 - 1)
         return s.to(_TORCH[dt])
 
     sa = scale((1, am, ak), sfa)
     sb_nk = scale((E, bn, bk), sfb)  # the graph tensor is its [E, k blocks, n blocks] transpose
     tok_f = tok[0].float() * sa[0].float().repeat_interleave(block_a[0], 0)[:S].repeat_interleave(block_a[1], 1)[:, :K]
     w_f = w.float() * sb_nk.float().repeat_interleave(block_b[1], 1)[:, :N].repeat_interleave(block_b[0], 2)[:, :, :K]
-    idx = torch.randint(0, S, (1, rows, 1), device=dev, generator=gen, dtype=torch.int32) if gather else None
-    ref = torch.zeros(rows, N, device=dev)
+    idx = torch.randint(0, S, (1, rows, 1), device="cuda", generator=gen, dtype=torch.int32) if gather else None
+    ref = torch.zeros(rows, N, device="cuda")
     for gi in range(len(offsets) - 1):
         lo, hi = offsets[gi], offsets[gi + 1]
         if hi > lo:
@@ -201,13 +200,13 @@ def _run(
     if relu:
         ref = ref.relu()
 
-    result = torch.full((1, rows, N), float("nan"), device=dev, dtype=_TORCH[out])
+    result = torch.full((1, rows, N), float("nan"), device="cuda", dtype=_TORCH[out])
     pack = {
         t["tok"]: tok if place_token is None else place_token(tok),
         t["w"]: w.transpose(1, 2),
         t["sfa"]: sa,
         t["sfb"]: sb_nk.transpose(1, 2),
-        t["fto"]: torch.tensor(offsets, dtype=getattr(torch, offset_dtype), device=dev).view(-1, 1, 1),
+        t["fto"]: torch.tensor(offsets, dtype=getattr(torch, offset_dtype), device="cuda").view(-1, 1, 1),
         t["out"]: result,
     }
     if gather:
@@ -216,24 +215,24 @@ def _run(
     top_k = scatter or combine
     if top_k:
         # Routed row r goes to slot dest[r] % top_k of token dest[r] // top_k.
-        dest = torch.randperm(S, device=dev, generator=gen).to(torch.int32)
+        dest = torch.randperm(S, device="cuda", generator=gen).to(torch.int32)
         pack[t["idx"]], pack[t["ks"]] = (dest // top_k).view(1, S, 1), (dest % top_k).view(1, S, 1)
         if combine:
-            scores = torch.rand(1, S // combine, combine, device=dev, generator=gen)
-            result = torch.full((1, S // combine, N), -123.0, device=dev, dtype=_TORCH[combine_out])
+            scores = torch.rand(1, S // combine, combine, device="cuda", generator=gen)
+            result = torch.full((1, S // combine, N), -123.0, device="cuda", dtype=_TORCH[combine_out])
             pack[t["scores"]], pack[t["out"]] = scores, result
         plan(pack)
         torch.cuda.synchronize()
         placed = dest[:used].long()
         if combine:
             # Every token's row is the score-weighted sum of its routed slots; a token without one is zero.
-            expected = torch.zeros(S // combine, N, device=dev)
+            expected = torch.zeros(S // combine, N, device="cuda")
             expected.index_add_(0, placed // combine, ref[:used] * scores[0, placed // combine, placed % combine, None])
             got = result[0].float()
         else:
             # The routed rows land at their destinations; no other row is written.
             expected, got = ref[:used], result[0, placed].float()
-            untouched = torch.ones(S, dtype=torch.bool, device=dev)
+            untouched = torch.ones(S, dtype=torch.bool, device="cuda")
             untouched[placed] = False
             assert torch.isnan(result[0, untouched].float()).all()
         err = float((got - expected).norm() / expected.norm())

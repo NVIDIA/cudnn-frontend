@@ -97,6 +97,8 @@ def frost_qsa_compact(
     mode,
 ):
     tid = cute.arch.thread_idx()[0]
+    if cutlass.const_expr(mode is None):
+        cute.arch.griddepcontrol_launch_dependents()
     rows_per_warp = cutlass.const_expr(8 if mode is not None else 1)
     row0 = cute.arch.block_idx()[0] * (4 * rows_per_warp) + tid // 32
     lane = tid % 32
@@ -111,15 +113,19 @@ def frost_qsa_compact(
                 _compact_row(sel, lo, hi, first, last, ids, counts, Int64(row), Int32(lane))
 
 
-frost_qsa_compact.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_compact.set_name_prefix("cudnn")
+
+
+@cute.jit
+def _fast_scan(sel):
+    # The bit scan is tuned for long sparse rows. Preserve short-row dispatch.
+    return (sel.shape[1] >= 8192) & (sel.shape[1] % 16 == 0) & (sel.iterator.toint() % 16 == 0)
 
 
 @cute.jit
 def _compact_host(sel, lo, hi, first, last, ids, counts, stream: cuda.CUstream):
-    # The bit scan is tuned for long sparse rows. Preserve short-row dispatch.
-    use_fast = (sel.shape[1] >= 8192) & (sel.shape[1] % 16 == 0) & (sel.iterator.toint() % 16 == 0)
-    if use_fast:
-        _metadata_fast.frost_qsa_fast_compact_host(sel, lo, hi, first, last, ids, counts, stream)
+    if _fast_scan(sel):
+        _metadata_fast.frost_qsa_fast_compact_host(sel, lo, hi, first, last, ids, counts, None, stream)
     else:
         frost_qsa_compact(sel, lo, hi, first, last, ids, counts, None).launch(grid=(cute.ceil_div(sel.shape[0], 4), 1, 1), block=(128, 1, 1), stream=stream)
 

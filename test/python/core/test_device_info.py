@@ -29,6 +29,13 @@ def test_device_info_one_per_ordinal_and_caches_on_the_instance():
     assert d0.sm_version == cc[0] * 10 + cc[1]  # derived, cannot drift from the tuple
 
 
+def test_total_memory_is_the_device_memory():
+    if not is_available():
+        pytest.skip("no CUDA device")
+    torch = pytest.importorskip("torch")
+    assert device_info(0).total_memory == torch.cuda.get_device_properties(0).total_memory > 0
+
+
 def test_handle_device_is_the_shared_device_info():
     if not is_available():
         pytest.skip("no CUDA device")
@@ -51,3 +58,49 @@ def test_frost_facts_are_shims_onto_the_common_device_info():
     assert F.shared_memory_per_block_optin(0) == d.shared_memory_per_block_optin
     assert F.l2_cache_bytes(0) == d.l2_cache_bytes
     assert F.device_name(0) == d.device_name
+
+
+def test_dsl_target_error_names_a_device_zero_of_another_part(monkeypatch):
+    """A kernel for the current device cannot be built when the DSL would target another part's device 0."""
+    from cudnn.frost import device as F
+
+    parts = {0: (8, 0), 1: (10, 0), 2: (8, 0)}
+    monkeypatch.setattr(F, "compute_capability", lambda device: parts[device])
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    for current, declined in ((0, False), (1, True), (2, False)):
+        monkeypatch.setattr(F, "current_device", lambda current=current: current)
+        error = F.dsl_target_error()
+        assert (error is not None) == declined, (current, error)
+        assert error is None or ("device 0" in error and "CUTE_DSL_ARCH" in error)
+    monkeypatch.setattr(F, "current_device", lambda: 1)
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    assert F.dsl_target_error() is None, "a named target stands"
+
+
+@pytest.mark.parametrize(
+    "current,target,declined",
+    [
+        (1, "sm_107a", False),
+        (1, "sm_100a", True),  # device 0's target, named for the whole process
+        (1, "sm_80", True),  # a plain target does not reach another major
+        (2, "sm_80", False),  # ... and serves the later parts of its own
+        (2, "sm_89a", False),
+        (2, "sm_100a", True),
+        (3, "sm_120f", False),  # a family target serves the family from its part on
+        (3, "sm_121a", False),
+        (3, "sm_120a", True),
+        (0, "sm_107a", False),  # device 0: the caller's cross-compilation
+        (1, "not-a-target", False),  # an unknown name is left to the DSL
+    ],
+)
+def test_dsl_target_error_checks_a_named_target_against_the_current_device(monkeypatch, current, target, declined):
+    """A named target stands only where it builds for the current device; device 0 is not checked."""
+    from cudnn.frost import device as F
+
+    parts = {0: (10, 0), 1: (10, 7), 2: (8, 9), 3: (12, 1)}
+    monkeypatch.setattr(F, "compute_capability", lambda device: parts[device])
+    monkeypatch.setattr(F, "current_device", lambda: current)
+    monkeypatch.setenv("CUTE_DSL_ARCH", target)
+    error = F.dsl_target_error()
+    assert (error is not None) == declined, error
+    assert error is None or (f"CUTE_DSL_ARCH={target}" in error and f"device {current}" in error)

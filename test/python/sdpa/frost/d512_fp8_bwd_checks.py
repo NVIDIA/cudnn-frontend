@@ -1,19 +1,19 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""D512 per-tensor FP8 backward through the graph contract."""
+"""Large-head per-tensor FP8 backward through the graph contract."""
 
 import pytest
 import torch
 
 
 @pytest.mark.parametrize(
-    "kwargs", [dict(d=256), dict(d_v=256), dict(bottom_right=True), dict(right_bound=4), dict(padded=True), dict(sink=True), dict(bhsd=True)]
+    "kwargs", [dict(d=192), dict(d_v=128), dict(bottom_right=True), dict(right_bound=4), dict(padded=True), dict(sink=True), dict(bhsd=True)]
 )
 def test_unsupported_graphs_decline(d512, monkeypatch, kwargs):
     kwargs = dict(kwargs)
     if kwargs.pop("bhsd", False):
         kwargs["stride_fn"] = d512._bhsd
-    reason = d512._decline_reason(monkeypatch, engine="sdpa_bwd_d512_fp8", cc=torch.cuda.get_device_capability(), **{"d": 512, **kwargs})
+    reason = d512._decline_reason(monkeypatch, engine="sdpa_bwd_d512_fp8", cc=torch.cuda.get_device_capability(), **{"d": d512._D, **kwargs})
     assert reason is not None
 
 
@@ -34,11 +34,18 @@ def test_graph_numerics(d512, dtype, shape):
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float16, torch.bfloat16], ids=["e4m3", "fp16", "bf16"])
 def test_replay_batch_and_golden(d512, dtype):
+    _check_replay_batch_and_golden(d512, dtype)
+
+
+def _check_replay_batch_and_golden(d512, dtype):
     import cudnn
+    from cudnn.datatypes import torch_to_cudnn_data_type
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
     from frost_test_utils import select_engine
 
-    run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=9, grad_dtype=dtype, seed=91457).check()
+    left = getattr(d512, "_REPLAY_LEFT", 9)  # the D128 pair serves no window; D64 runs it with this one
+    run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=left, grad_dtype=dtype, seed=91457).check()
+    payload = run.inputs["q"].dtype
     sources = {name: value.clone() for name, value in run.inputs.items()}
     scalars = {name: run.pack[run.ts[name]].clone() for name in d512._SCALARS}
     before = snapshot({**sources, **scalars})
@@ -47,14 +54,25 @@ def test_replay_batch_and_golden(d512, dtype):
     def prepare(order):
         batch = len(order)
         if batch not in plans:
-            dt = {torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3, torch.float16: cudnn.data_type.HALF, torch.bfloat16: cudnn.data_type.BFLOAT16}[dtype]
+            dt = torch_to_cudnn_data_type(dtype)
             graph, ports = d512._graph_and_ports(
-                batch, 2, 17, 512, hkv=1, skv=33, causal=True, left_bound=9, deterministic=True, grad_dtypes=(dt,) * 3, scale=run.scale
+                batch,
+                2,
+                17,
+                d512._D,
+                fp8=torch_to_cudnn_data_type(payload),
+                hkv=1,
+                skv=33,
+                causal=True,
+                left_bound=left,
+                deterministic=True,
+                grad_dtypes=(dt,) * 3,
+                scale=run.scale,
             )
             graph.validate()
             graph.build_operation_graph()
             graph.create_execution_plans([cudnn.heur_mode.A])
-            select_engine(graph, "sdpa_bwd_d512_fp8")
+            select_engine(graph, d512._ENGINE)
             graph.check_support()
             graph.build_plans()
             assert graph.get_workspace_size() < 4 * batch * 2 * 128 + 256
@@ -90,21 +108,39 @@ def test_replay_batch_and_golden(d512, dtype):
         if len(order) == 3 and order[0] == 0:
             baseline = result
         captured = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(captured):
-            graph.execute(pack, workspace)
-        inputs["dO"].view(torch.uint8).bitwise_xor_(128)
-        eager_changed = snapshot(execute())
-        for name in out:
-            torch.testing.assert_close(eager_changed[name].float(), -result[name].float(), atol=0, rtol=0)
-        for value in (*out.values(), *am.values()):
-            value.fill_(float("nan"))
-        workspace.fill_(255)
-        captured.replay()
-        assert_bitwise(snapshot({**out, **{"amax_" + name: value for name, value in am.items()}}), eager_changed, "changed-input CUDA Graph")
+        try:
+            with torch.cuda.graph(captured):
+                graph.execute(pack, workspace)
+            inputs["dO"][1:].view(torch.uint8).bitwise_xor_(128)
+            eager_changed = snapshot(execute())
+            for name in out:
+                assert_bitwise({name: eager_changed[name][:1]}, {name: result[name][:1]}, "changed neighbor")
+                torch.testing.assert_close(eager_changed[name][1:].float(), -result[name][1:].float(), atol=0, rtol=0)
+            for value in (*out.values(), *am.values()):
+                value.fill_(float("nan"))
+            workspace.fill_(255)
+            captured.replay()
+            assert_bitwise(snapshot({**out, **{"amax_" + name: value for name, value in am.items()}}), eager_changed, "changed-input CUDA Graph")
+        finally:
+            captured.reset()
         torch.cuda.set_sync_debug_mode("error")
         try:
             graph.execute(pack, workspace)
         finally:
             torch.cuda.set_sync_debug_mode("default")
     assert_bitwise(snapshot({**sources, **scalars}), before, "inputs preserved")
-    assert_golden("sdpa_d512_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
+    if d512._D in (512, 128, 64):
+        assert_golden(f"sdpa_d{d512._D}_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
+    elif dtype == torch.bfloat16:
+        assert_golden(f"sdpa_d256_fp8_bwd_{payload}_bf16", before, baseline)
+
+
+def test_default_planning_serves_large_head(d512, monkeypatch):
+    """Default planning reaches the trailing owner when the backend declines."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("the backend's D512 quantized backward coverage was checked on cc 10.0 / 10.3")
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    run = d512._run_fp8(sq=129, skv=257, hq=2, hkv=1, causal=True, left=127, pin=False)
+    engine = run.graph.selected_engine
+    assert engine is not None and engine.name == "sdpa_bwd_d512_fp8", engine
+    run.check()

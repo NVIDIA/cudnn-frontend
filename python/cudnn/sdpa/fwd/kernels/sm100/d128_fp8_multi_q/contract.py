@@ -12,6 +12,8 @@ NAME = "sdpa_fwd_sm100_d128_fp8_multi_q"
 TEMPLATE_NAME = "prefill_d128_fp8"
 KERNEL_FILE = "sm100/d128_fp8_multi_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm100_fp8"
+# PackGQA packs the whole group when it fits the Q tile; the rows past (tile // G) * G stay dead.
+PACK_GQA_REQUIRES_DIVISIBLE = False
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class Geometry:
     lowering_row_name: str = LEGACY_ROW
     query_tile: int = 128
     decode_q_tile: int = 0
+    pack_gqa_requires_divisible: bool = PACK_GQA_REQUIRES_DIVISIBLE
 
     @property
     def cluster_m(self):

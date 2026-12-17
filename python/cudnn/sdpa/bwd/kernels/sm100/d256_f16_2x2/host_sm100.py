@@ -23,8 +23,8 @@ chunking, the workspace carve, the standalone ``execute`` and every decline.  Th
 EXPLICITLY here -- ``api_dsl_sm107._stage3_cgrp_tile_mn`` keys on the Rubin line by design and is not widened -- and the
 stage-3 granularity comes from the 2x2 config's ``kv_pad_rows_2x2`` (the pair, NOT the 128-row block). D192 uses a
 single-CTA (128, 192) tile; D256 retains the (256, 256) pair. Both M tiles fit within one workspace write pair.
-Dense pairs with D_V in {192, 256} and D_V <= D_QK <= 256 compute on the D256 geometry; their tensor maps keep
-the real widths, so TMA zero-fills the loads past them and clips the stores.
+Every other pair with D_V <= D_QK <= 256, dense or THD, computes on the D256 geometry; its tensor maps keep the
+real widths, so TMA zero-fills the loads past them and clips the stores.
 
 Native D192 folds dK into the main kernel, alongside dV; only dQ uses stage 3.
 The main kernel reuses dS in shared memory for dK and loads Q through its
@@ -59,11 +59,14 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
     _NAME = "sdpa_bwd_sm100_d256"
     _BATCH_CHUNKING = True
     _BATCH_PADDED_BSHD = True
+    _DENSE_FLEX_IO = True
+    _BIAS_ARM = True
     _THD_SUPPORTED = True
     _THD_ORIGINS_SUPPORTED = True
     # dV owns each KV tile; dQ/dK GEMMs and the GQA fold reduce in fixed order.
     # Persistent work claims only choose output ownership, never summation order.
     _DETERMINISTIC_SUPPORTED = True
+    _DETERMINISTIC_THD = True
     _IO_DTYPES = SdpaBwdDslSm107._IO_DTYPES
 
     # The half row serves per-batch kv lengths on its standalone surface (its body reads ``seq_kv_lens[b]`` under the
@@ -113,8 +116,8 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
         return super().check_support()
 
     def _check_head_dims(self) -> None:
-        """Native (256, 256) and (192, 128), plus the dense envelope pairs that compute on the (256, 256) geometry with
-        the tensor maps at their real widths (``contract.sm100_head_pair_envelope``)."""
+        """Native (256, 256) and (192, 128), plus the envelope pairs that compute on the (256, 256) geometry with the
+        tensor maps at their real widths (``contract.sm100_head_pair_envelope``)."""
         if self._native_half_d192():
             return
         dq, dv = self.head_dim_qk, self.head_dim_v
@@ -122,9 +125,8 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
             return
         self._value_error_if(
             not sm100_head_pair_envelope(dq, dv),
-            f"{self._NAME}: head dims must be (256, 256), (192, 128), or d_v in {{192, 256}} with d_v <= d_qk <= 256 and d_qk a multiple of 8; got {dq} / {dv}",
+            f"{self._NAME}: head dims must be multiples of 8 with d_v <= d_qk <= 256; got {dq} / {dv}",
         )
-        self._value_error_if(self.thd, f"{self._NAME}: the head-pair envelope ({dq} / {dv}) is dense BSHD only")
 
     def _datapath_2x2_profile(self) -> int:
         """Profile 1 (one 64-row sub-block per CTA, 128-row kv block, 227 KiB, descriptor version 0) -- NOT the Rubin twin

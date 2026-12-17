@@ -88,8 +88,9 @@ from cudnn.frost.tile_dsl.tma import (
     tma_tensormap_acquire,
 )
 from .mamba2_recompute_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 
 class Mamba2RecomputeBars(NamedTuple):
@@ -373,7 +374,7 @@ def tcgen05_mma_warp(
     elect_one = nvvm.elect_sync()
 
     nvvm.tcgen05_alloc(tmem_base_slot, cutlass.Int32(512), group=nvvm.CTAGroup.CTA_1)
-    nvvm.barrier_cta_sync_aligned(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
+    nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
 
     # ---- chunk-invariant GEMM descriptor ---------------------------------------------
     bytes_per_element = cfg.io_dtype.width // 8
@@ -600,7 +601,7 @@ def compute1_warp_group(
     sU_base = sU_raw.data_ptr()
     checkpoint_count = cutlass.Int32(0)
 
-    nvvm.barrier_cta_sync_aligned(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
+    nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
     tmem_base = tmem_base_slot.load()
     tmem_col = tmem_base & 0xFFFF
     tmem_row = tmem_base >> 16
@@ -610,10 +611,11 @@ def compute1_warp_group(
 
     scheduler_state = PipelineState.start(phase=0)
     tile_idx = cutlass.Int32(bidx)
+    ahead = (cutlass.Int32(0),) * 10
+    if tile_idx < total_tiles:
+        ahead = decode_work_item(cfg, tile_idx, mWorkItems)
     while tile_idx < total_tiles:
-        batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = decode_work_item(
-            cfg, tile_idx, mWorkItems
-        )
+        batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = ahead
         head_o, v_offset = decode_head(cfg, head_idx)
         seed_row = batch_idx
         if cutlass.const_expr(mSeedIndices is not None):
@@ -768,6 +770,10 @@ def compute1_warp_group(
                     bars.mb_v_done[v_idx].arrive()
                     bars.mb_gate_done[gate_idx].arrive()
 
+        # ---- the next item, ahead of this item's final-state store: its ticket and its row ----
+        next_tile, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+        ahead = decode_work_item(cfg, next_tile if next_tile < total_tiles else tile_idx, mWorkItems)
+
         # ---- final state store: TMEM -> GMEM (V-major); every item is its own row ---------
         if n_local > 0:
             bars.mb_state_acc_ready[0].wait(state_acc_index.phase)
@@ -806,7 +812,7 @@ def compute1_warp_group(
                     for p in cutlass.range_constexpr(cfg.d_v):
                         gState_out[p + v_offset, cg1_tidx] = cutlass.Float32(0.0).to(mState_out.element_type)
 
-        tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+        tile_idx = next_tile
 
     bars.mb_tmem_done[0].arrive()
 

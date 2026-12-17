@@ -12,12 +12,17 @@ import math
 from operator import itemgetter
 
 import cudnn
-from cudnn.engines.base import BaseEngine, CompiledPlan
+from cudnn import cpp_launcher
+from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.device import build_device, current_device, multiprocessor_count
+from cudnn.frost.buffers import data_ptr
+from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze
-from .engine import FrostLaPlan, frost_la_gate, summary_support_gates
+from .common.context import forward_apply_context
+from .engine import FrostLaPlan, LevelFacts, frost_la_gate, level_plan_refusal, summary_support_gates
+
+TMA_PORTS = frozenset({"q", "k", "v", "O", "O_pre", "z", "dO", "dQ", "dK", "dV", "state_checkpoints"})
 
 
 def build_mamba2(graph):
@@ -54,7 +59,6 @@ def mamba2_support_gates(engine: str, facts) -> None:
             raise NotImplementedError(f"{engine}: 'state_indices' must be int32 or int64, got {facts.state_indices_dtype}")
         if facts.is_bwd:
             raise NotImplementedError(f"{engine}: 'state_indices' is a forward-only pool addressing mode")
-    io = (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     state_dtypes = (cudnn.data_type.FLOAT, cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     param_dtypes = (cudnn.data_type.FLOAT, cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     for port, got in (("a", facts.a_dtype), ("dt_bias", facts.dt_bias_dtype), ("d", facts.d_dtype)):
@@ -87,8 +91,8 @@ def mamba2_support_gates(engine: str, facts) -> None:
             raise NotImplementedError(f"{engine}: 'd_initial_state' must mirror initial_state ({state_grad_want}), got an unset dtype")
         if facts.dg_dtype not in (facts.g_dtype, None):
             raise NotImplementedError(f"{engine}: 'dG' must match 'g' ({facts.g_dtype}), got {facts.dg_dtype}")
-        if facts.do_dtype not in io + (None,):
-            raise NotImplementedError(f"{engine}: 'dO' must be fp16/bf16, got {facts.do_dtype}")
+        if facts.do_dtype not in (facts.io_dtype, None):
+            raise NotImplementedError(f"{engine}: 'dO' must match the io dtype ({facts.io_dtype}), got {facts.do_dtype}")
         if facts.io_dtype is not None and facts.state_checkpoints_dtype not in checkpoint_dtypes + (None,):
             raise NotImplementedError(
                 f"{engine}: 'state_checkpoints' must be {' or '.join(str(w) for w in checkpoint_dtypes)}, got {facts.state_checkpoints_dtype}"
@@ -108,6 +112,8 @@ class Mamba2FrostEngine(BaseEngine):
     def check_support(self, graph) -> None:
         facts = graph._facts_for(analyze)
         frost_la_gate("Mamba2FrostEngine", facts, "MAMBA2")
+        if facts.is_bwd and facts.input_context and not facts.context_from_forward:
+            raise NotImplementedError("Mamba2FrostEngine: a backward reads the forward's context only (context_from_forward)")
         if facts.d_qk != 128:
             raise NotImplementedError(f"Mamba2FrostEngine: the state dimension (B / C head dim) must be 128, got {facts.d_qk}")
         if facts.d_v != 64:
@@ -115,10 +121,7 @@ class Mamba2FrostEngine(BaseEngine):
         mamba2_support_gates("Mamba2FrostEngine", facts)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_mamba2(graph))
+        return FrostLaPlan(build_mamba2(graph))
 
 
 def warmup_split_applies(dt_softplus: bool, dt_min: float, dt_max: float) -> bool:
@@ -131,9 +134,11 @@ class CompiledMamba2:
     build: ``uncut`` (one item per sequence and head), ``warmup`` (decay-warmup split-K) or ``chain`` (per-piece
     summaries and an fp32 state chain seeding every piece)."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, kernel_module):
         from .common.piece_chain import CHAIN_THREADS, LENGTH_RULE_PIECE_TOKENS, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
-        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows
+        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, level_scheduler_words, max_work_items, split_scratch_rows
         from .common.tail import GATE_WORDS, choose_tail
         from cuda.bindings.driver import CUstream
 
@@ -142,6 +147,7 @@ class CompiledMamba2:
 
         self.node = node
         self.warmup_launch = None
+        self.uncut_launch = None
         self.chain_launch = None
         self.chain_buffer_names = CHAIN_FORWARD_BUFFERS
         self.tail_buffer_names = TAIL_BUFFERS
@@ -210,6 +216,72 @@ class CompiledMamba2:
             and total >= LENGTH_RULE_PIECE_TOKENS  # the split table (plan, scan, walk) costs a short batch more than its cuts save
             and warmup_split_applies(self.dt_softplus, self.dt_min, self.dt_max)
         )
+        HK = node.inputs["k"].dim[1]
+        self.level_group = HO // HK if HK and HO % HK == 0 else 1
+        self.level_refusal = level_plan_refusal(
+            kernel_module,
+            LevelFacts(
+                io_name=self.io_name,
+                dim_k=K,
+                dim_v=V,
+                heads_out=HO,
+                heads_key=HK,
+                num_seqs=B,
+                rows=total,
+                b_t=self.b_t,
+                num_sm=self.num_sm,
+                compute_capability=compute_capability(self.device),
+                scheme="chain" if self.chain else "warmup" if self.split else "uncut",
+                batch_invariant=self.batch_invariant,
+                tail_pieces=self.tail.pieces if self.tail is not None else 0,
+                ragged_pieces=bool(self.ragged_pieces),
+                state_in_place=bool(
+                    self.overwrite_initial_state
+                    and self.has_final_state
+                    and "initial_state" in node.inputs
+                    and node.inputs["initial_state"].get_data_type().name == "FLOAT"
+                ),
+                folded_seed="preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs,
+                checkpoints=bool(self.checkpoint or self.has_state_checkpoints),
+                context=bool(node.params.get("output_context", False)),
+            ),
+        )
+        self.level_plan = self.level_refusal is None
+        if self.level_plan:
+            self.tail = None
+
+        self.output_context = bool(node.params.get("output_context", False))
+        self.has_context = False
+        self.context_size = 0
+        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
+        if self.output_context:
+            self.context = forward_apply_context(
+                self.plan_name,
+                normalized_rows=False,
+                chunk_factors=False,
+                total=total,
+                num_householder=1,
+                num_seqs=B,
+                h_q=q.dim[1],
+                h_k=node.inputs["k"].dim[1],
+                h_o=HO,
+                d_k=K,
+                d_v=V,
+                b_t=self.b_t,
+                io_name=self.io_name,
+                num_sm=self.num_sm,
+                cadence_tokens=self.checkpoint,
+                batch_invariant=self.batch_invariant,
+                use_qk_l2norm=False,
+                has_preceding=has_preceding,
+                save_piece_states=True,
+                scalar_transition=True,
+            )
+            self.context_size = self.context.size
+            self.has_context = self.context_size > 0
+        self.output_piece_states = self.output_context and self.context.has_states
+        self.output_tail_states = self.output_context and self.tail is not None and self.context.has_tail_states
+        self.output_ragged_states = self.output_context and bool(self.ragged_pieces) and self.context.has_ragged_states
 
         layout = WorkspaceLayout()
         from .common.host import tensormap_workspace_bytes
@@ -237,23 +309,27 @@ class CompiledMamba2:
                 ("summary_count", off_piece_table + table.summary_count, "int32", (1,)),
                 ("work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("state_h", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
-                ("transition", layout.add(self.num_pieces * HO * 4), "float32", (self.num_pieces, HO)),
-                ("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
             ]
+            if not self.output_piece_states:
+                regions.append(("transition", layout.add(self.num_pieces * HO * 4), "float32", (self.num_pieces, HO)))
+                regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
             # one 16-byte state vector per thread per slot: the chain prefetches every slot's vector before its walk
             self.chain_rows = 4 * CHAIN_THREADS // K
         else:
             self.num_pieces = B
-            regions.append(("scheduler", layout.add(8), "int32", (2,)))
+            scheduler_words = level_scheduler_words(self.num_sm) if self.level_plan else 2
+            regions.append(("scheduler", layout.add(4 * scheduler_words), "int32", (scheduler_words,)))
             self.n_tiles = B * HO
             if self.split:
                 self.ideal = compute_ideal_chunks(total, HO, self.num_sm, self.b_t)
                 self.work_item_rows = max_work_items(total, B, HO, self.ideal, self.b_t, self.num_sm)
             else:
                 self.ideal = None
-                self.work_item_rows = self.n_tiles
+                self.work_item_rows = self.n_tiles + (self.num_sm - 1 if self.level_plan else 0)
             regions.append(("work_items", layout.add(self.work_item_rows * WORK_ITEM_FIELDS * 4), "int32", (self.work_item_rows, WORK_ITEM_FIELDS)))
             regions.append(("work_count", layout.add(4), "int32", (1,)))
+            if self.level_plan:
+                regions.append(("level_order", layout.add(self.work_item_rows * 4), "int32", (self.work_item_rows,)))
             if self.tail is not None or self.ragged_pieces:
                 off_gate = layout.add(4 * GATE_WORDS, align=16)
                 regions += [("gate", off_gate, "int32", (GATE_WORDS,)), ("ragged_enable", off_gate + 8, "int32", (1,))]
@@ -282,9 +358,10 @@ class CompiledMamba2:
                     ("tail_summary_count", off_tail_table + table.summary_count, "int32", (1,)),
                     ("tail_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                     ("tail_state_h", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
-                    ("tail_transition", layout.add(self.tail_pieces_total * HO * 4), "float32", (self.tail_pieces_total, HO)),
-                    ("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
                 ]
+                if not self.output_tail_states:
+                    regions.append(("tail_transition", layout.add(self.tail_pieces_total * HO * 4), "float32", (self.tail_pieces_total, HO)))
+                    regions.append(("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)))
                 self.chain_rows = 4 * CHAIN_THREADS // K
                 tail_words = tensormap_workspace_bytes(kernel_module, self.tail_pieces_total) // 8
                 regions.append(("tail_tensormaps", layout.add(tail_words * 8, align=128), "int64", (tail_words,)))
@@ -308,15 +385,17 @@ class CompiledMamba2:
                     ("ragged_summary_count", off_ragged_table + table.summary_count, "int32", (1,)),
                     ("ragged_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                     ("ragged_state_h", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
-                    ("ragged_transition", layout.add(slots * HO * 4), "float32", (slots, HO)),
-                    ("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
                 ]
+                if not self.output_ragged_states:
+                    regions.append(("ragged_transition", layout.add(slots * HO * 4), "float32", (slots, HO)))
+                    regions.append(("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)))
                 self.chain_rows = 4 * CHAIN_THREADS // K
                 ragged_words = tensormap_workspace_bytes(kernel_module, slots) // 8
                 regions.append(("ragged_tensormaps", layout.add(ragged_words * 8, align=128), "int64", (ragged_words,)))
         self.tensormap_words = tensormap_workspace_bytes(kernel_module, self.num_pieces) // 8
         regions.append(("tensormaps", layout.add(self.tensormap_words * 8, align=128), "int64", (self.tensormap_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -345,6 +424,8 @@ class CompiledMamba2:
         self.index_o_pre = pos.get("O_pre")
         if self.chain:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {
                 "gate": "g",
                 "o": "O",
@@ -356,7 +437,9 @@ class CompiledMamba2:
                 "o_pre": "O_pre",
                 "words": "tensormaps",
             }
-            absent = len(names) + len(self.carve_names)
+            if self.output_piece_states:
+                aliases |= {"transition": "context_transition", "state_x": "context_state_x"}
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             if not (self.has_state_checkpoints and self.checkpoint):
                 positions.pop("state_checkpoints", None)
             indices = [positions.get(aliases.get(name, name), absent) for name in self.chain_buffer_names]
@@ -373,20 +456,28 @@ class CompiledMamba2:
             )
         if self.tail is not None:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {"words": "tail_tensormaps", "seed": "initial_state"}
-            absent = len(names) + len(self.carve_names)
+            if self.output_tail_states:
+                aliases |= {"transition": "context_tail_transition", "state_x": "context_tail_state_x"}
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "tail_" + name), absent) for name in self.tail_buffer_names]
             self.tail_buffers = itemgetter(*indices)
             self.tail_scalars = (int(self.tail.pieces), int(self.tail.num_seqs), int(self.tail.batch_base), int(self.tail.first_head_lo))
         if self.ragged_pieces:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {"words": "ragged_tensormaps", "seed": "initial_state"}
-            absent = len(names) + len(self.carve_names)
+            if self.output_ragged_states:
+                aliases |= {"transition": "context_ragged_transition", "state_x": "context_ragged_state_x"}
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "ragged_" + name), absent) for name in self.tail_buffer_names]
             self.ragged_buffers = itemgetter(*indices)
             self.ragged_scalars = (int(self.ragged_pieces), int(self.num_seqs), 0, 0)
 
-    def run(self, views, workspace, stream) -> None:
+    def run(self, views, workspace, stream, context=None) -> None:
         composed = views[self.index_composed] if self.index_composed is not None else None
         fold = self.index_preceding_state_update is not None
         fold_buffers = (
@@ -398,7 +489,15 @@ class CompiledMamba2:
         q = views[self.index_q]
         if self.chain and self.chain_launch is not None:
             carved = workspace.carve(self.carve)
-            self.chain_launch(*self.chain_scalars, *self.chain_buffers((*views, *carved, None)), self.stream_type(int(stream or 0)), None, *fold_buffers)
+            context_views = context.carve(self.context.carve) if self.has_context else ()
+            cpp_launcher.launch(
+                self.chain_launch,
+                *self.chain_scalars,
+                *self.chain_buffers((*views, *carved, *context_views, None)),
+                self.stream_type(require_stream(stream, type(self).__name__)),
+                None,
+                *fold_buffers,
+            )
             return
         k = views[self.index_k]
         v = views[self.index_v]
@@ -414,8 +513,12 @@ class CompiledMamba2:
         final_state = views[self.index_final_state] if self.index_final_state is not None else None
         state_checkpoints = views[self.index_state_checkpoints] if self.index_state_checkpoints is not None else None
         o_pre = views[self.index_o_pre] if self.index_o_pre is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
+        context_region = self.context.regions(context) if self.has_context else {}
+        if self.output_piece_states:
+            region["transition"] = context_region["transition"]
+            region["state_x"] = context_region["state_x"]
         if self.chain:
             self.run_chain(
                 q, k, v, g, a, dt_bias, d, z, cu, state0, composed, state_indices, o, final_state, state_checkpoints, o_pre, region, stream, fold_buffers
@@ -449,17 +552,22 @@ class CompiledMamba2:
             item_limit_word=region.get("gate"),
             tail_scalars=self.tail_scalars if self.tail is not None else (0,) * 4 if self.ragged_pieces else (),
             tail_buffers=(
-                self.tail_buffers((*views, *region.values(), None))
+                self.tail_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None))
                 if self.tail is not None
                 else (None,) * len(self.tail_buffer_names) if self.ragged_pieces else ()
             ),
             ragged_enable=region.get("ragged_enable") if self.ragged_pieces else None,
             ragged_scalars=self.ragged_scalars if self.ragged_pieces else (),
-            ragged_buffers=self.ragged_buffers((*views, *region.values(), None)) if self.ragged_pieces else (),
+            ragged_buffers=(
+                self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None)) if self.ragged_pieces else ()
+            ),
             fold_buffers=fold_buffers,
         )
-        if self.warmup_launch is None:
-            self.warmup_launch = self.build_warmup_forward(
+        level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)
+        buffers["level_order"] = region.get("level_order") if level_plan else None
+        launch = self.warmup_launch if level_plan == self.level_plan else self.uncut_launch
+        if launch is None:
+            launch = self.build_warmup_forward(
                 **buffers,
                 ragged_pieces=self.ragged_pieces,
                 ragged_unit_chunks=self.unit_chunks if self.ragged_pieces else 0,
@@ -478,9 +586,15 @@ class CompiledMamba2:
                 checkpoint_after_block=self.checkpoint_after_block,
                 device=self.device,
                 stream=stream,
+                level_plan=level_plan,
+                level_group=self.level_group,
             )
+            if level_plan == self.level_plan:
+                self.warmup_launch = launch
+            else:
+                self.uncut_launch = launch
         self.run_warmup_forward(
-            *self.warmup_launch,
+            *launch,
             **buffers,
             checkpoint_every_n_tokens=self.checkpoint,
             dt_min=self.dt_min,
@@ -564,6 +678,8 @@ class CompiledMamba2Bwd:
     """Compiled FROST Mamba-2 backward plan over the resolved node buffers: the nine gradients from the forward's
     checkpoint series (regenerated by the recompute kernel when absent, coarser than a chunk or fp32), the z gate ahead of
     the bprop, the dt-gate and parameter sums behind it, the per-head dQ / dK folded to the groups."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, bwd_module, prefill_module, recompute_module):
         from .common.host import tensormap_workspace_bytes
@@ -662,6 +778,49 @@ class CompiledMamba2Bwd:
             and total >= LENGTH_RULE_PIECE_TOKENS  # the split table (plan, scan, walk) costs a short batch more than its cuts save
             and warmup_split_applies(self.dt_softplus, self.dt_min, self.dt_max)
         )
+        self.has_context = bool(node.params.get("input_context", False))
+        self.context = None
+        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
+        if self.has_context:
+            self.context = forward_apply_context(
+                self.plan_name,
+                normalized_rows=False,
+                chunk_factors=False,
+                total=total,
+                num_householder=1,
+                num_seqs=B,
+                h_q=HQ,
+                h_k=HK,
+                h_o=HO,
+                d_k=K,
+                d_v=V,
+                b_t=self.b_t,
+                io_name=self.io_name,
+                num_sm=self.num_sm,
+                cadence_tokens=int(node.params.get("checkpoint_every_n_tokens", 0) or 0),
+                batch_invariant=self.batch_invariant,
+                use_qk_l2norm=False,
+                has_preceding=has_preceding,
+                save_piece_states=True,
+                scalar_transition=True,
+            )
+        self.context_size = self.context.size if self.has_context else 0
+        same_cut = self.has_context and self.context.has_tables and (self.pieces, self.unit_chunks) == (self.context.pieces, self.context.unit_chunks)
+        self.has_piece_states = same_cut and self.chain and not self.has_state_checkpoints and self.context.has_states
+        same_tail_cut = (
+            self.has_context
+            and self.tail is not None
+            and self.context.has_tail_tables
+            and (self.tail.num_seqs, self.tail.pieces, self.tail.unit_chunks, self.tail.batch_base, self.tail.first_head_lo) == self.context.tail_key
+        )
+        self.has_tail_states = same_tail_cut and not self.has_state_checkpoints and self.context.has_tail_states
+        same_ragged_cut = (
+            self.has_context
+            and bool(self.ragged_pieces)
+            and self.context.has_ragged_tables
+            and (self.ragged_pieces, self.unit_chunks) == self.context.ragged_key
+        )
+        self.has_ragged_states = same_ragged_cut and not self.has_state_checkpoints and self.context.has_ragged_states
         self.fold_dq = HQ < HO
         self.fold_dk = HK < HO
 
@@ -688,10 +847,11 @@ class CompiledMamba2Bwd:
                 ("work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("state_g", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
                 ("state_dx", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
-                ("transition", layout.add(self.num_pieces * HO * 4), "float32", (self.num_pieces, HO)),
-                ("exit_base", layout.add(self.num_pieces * 4), "int32", (self.num_pieces,)),
             ]
-            if not self.reuse_series and not self.coarse_checkpoints:
+            if not self.has_piece_states:
+                regions.append(("transition", layout.add(self.num_pieces * HO * 4), "float32", (self.num_pieces, HO)))
+            regions.append(("exit_base", layout.add(self.num_pieces * 4), "int32", (self.num_pieces,)))
+            if not self.reuse_series and not self.coarse_checkpoints and not self.has_piece_states:
                 regions += [
                     ("state_h", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
                     ("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
@@ -736,8 +896,10 @@ class CompiledMamba2Bwd:
         regions.append(("gate_slots", layout.add(self.n_slots * 8), "int32", (self.n_slots, 2)))
         if self.skip_bwd_in_kernel and self.d_per_channel:
             regions.append(("skip_bwd_part", layout.add(4 * self.n_slots * HO * V * 4), "float32", (4 * self.n_slots, HO, V)))
+            regions.append(("skip_bwd_part_flat", regions[-1][1], "float32", (4 * self.n_slots * HO * V,)))
         elif self.skip_bwd_in_kernel:
             regions.append(("skip_bwd_part", layout.add(4 * self.n_slots * HO * 4), "float32", (4 * self.n_slots, HO)))
+            regions.append(("skip_bwd_part_flat", regions[-1][1], "float32", (4 * self.n_slots * HO,)))
         regions.append(("dot_q", layout.add(total * HO * 4), "float32", (total, HO)))
         regions.append(("dot_k", layout.add(total * HO * 4), "float32", (total, HO)))
         regions.append(("gate_part_a", layout.add(self.n_slots * HO * 4), "float32", (self.n_slots * HO,)))
@@ -784,10 +946,11 @@ class CompiledMamba2Bwd:
                 ("tail_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("tail_state_g", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
                 ("tail_state_dx", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
-                ("tail_transition", layout.add(self.tail_pieces_total * HO * 4), "float32", (self.tail_pieces_total, HO)),
-                ("tail_exit_base", layout.add(self.tail_pieces_total * 4), "int32", (self.tail_pieces_total,)),
             ]
-            if not self.reuse_series and not self.coarse_checkpoints:
+            if not self.has_tail_states:
+                regions.append(("tail_transition", layout.add(self.tail_pieces_total * HO * 4), "float32", (self.tail_pieces_total, HO)))
+            regions.append(("tail_exit_base", layout.add(self.tail_pieces_total * 4), "int32", (self.tail_pieces_total,)))
+            if not self.reuse_series and not self.coarse_checkpoints and not self.has_tail_states:
                 regions += [
                     ("tail_state_h", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
                     ("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
@@ -823,10 +986,11 @@ class CompiledMamba2Bwd:
                 ("ragged_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("ragged_state_g", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
                 ("ragged_state_dx", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
-                ("ragged_transition", layout.add(slots * HO * 4), "float32", (slots, HO)),
-                ("ragged_exit_base", layout.add(slots * 4), "int32", (slots,)),
             ]
-            if not self.reuse_series and not self.coarse_checkpoints:
+            if not self.has_ragged_states:
+                regions.append(("ragged_transition", layout.add(slots * HO * 4), "float32", (slots, HO)))
+            regions.append(("ragged_exit_base", layout.add(slots * 4), "int32", (slots,)))
+            if not self.reuse_series and not self.coarse_checkpoints and not self.has_ragged_states:
                 regions += [
                     ("ragged_state_h", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
                     ("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
@@ -840,6 +1004,7 @@ class CompiledMamba2Bwd:
                 ragged_recompute_words = tensormap_workspace_bytes(prefill_module, slots) // 8
                 regions.append(("ragged_recompute_tensormaps", layout.add(ragged_recompute_words * 8, align=128), "int64", (ragged_recompute_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -876,6 +1041,8 @@ class CompiledMamba2Bwd:
         self.index_dz = pos.get("dZ")
         if self.tail is not None:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {
                 "scheduler_bprop": "tail_scheduler_bwd",
                 "prefill_words": "tail_recompute_tensormaps",
@@ -883,12 +1050,16 @@ class CompiledMamba2Bwd:
                 "seed": "initial_state",
                 "dfs": "d_final_state",
             }
-            absent = len(names) + len(self.carve_names)
+            if self.has_tail_states:
+                aliases |= {"transition": "context_tail_transition", "state_x": "context_tail_state_x"}
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "tail_" + name), absent) for name in self.tail_buffer_names]
             self.tail_buffers = itemgetter(*indices)
             self.tail_scalars = (int(self.tail.pieces), int(self.tail.num_seqs), int(self.tail.batch_base), int(self.tail.first_head_lo))
         if self.ragged_pieces:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {
                 "scheduler_bprop": "ragged_scheduler_bwd",
                 "prefill_words": "ragged_recompute_tensormaps",
@@ -896,12 +1067,14 @@ class CompiledMamba2Bwd:
                 "seed": "initial_state",
                 "dfs": "d_final_state",
             }
-            absent = len(names) + len(self.carve_names)
+            if self.has_ragged_states:
+                aliases |= {"transition": "context_ragged_transition", "state_x": "context_ragged_state_x"}
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "ragged_" + name), absent) for name in self.tail_buffer_names]
             self.ragged_buffers = itemgetter(*indices)
             self.ragged_scalars = (int(self.ragged_pieces), int(self.num_seqs), 0, 0)
 
-    def run(self, views, workspace, stream) -> None:
+    def run(self, views, workspace, stream, context=None) -> None:
         q = views[self.index_q]
         k = views[self.index_k]
         v = views[self.index_v]
@@ -919,9 +1092,6 @@ class CompiledMamba2Bwd:
         o_pre = views[self.index_o_pre] if self.index_o_pre is not None else None
         dq = views[self.index_dq]
         dk = views[self.index_dk]
-        for port, grad, fold in (("dQ", dq, self.fold_dq), ("dK", dk, self.fold_dk)):
-            if fold and any(s % 2 for s in tuple(grad.stride())[:-1]):
-                raise ValueError(f"{self.plan_name}: buffer for {port!r} must have even outer strides (grouped B / C fold), got {tuple(grad.stride())}")
         dv = views[self.index_dv]
         dg = views[self.index_dg]
         da = views[self.index_da]
@@ -929,8 +1099,12 @@ class CompiledMamba2Bwd:
         d_dt_bias = views[self.index_d_dt_bias] if self.index_d_dt_bias is not None else None
         dd = views[self.index_dd] if self.index_dd is not None else None
         dz = views[self.index_dz] if self.index_dz is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
+        context_region = self.context.regions(context) if self.has_context else {}
+        if self.has_piece_states:
+            region["transition"] = context_region["transition"]
+            region["state_x"] = context_region["state_x"]
         fold = self.index_following_state_grad is not None
         dcomposed = region["composed_dstate"] if fold else None
         fold_buffers = (
@@ -957,7 +1131,7 @@ class CompiledMamba2Bwd:
             dg,
             region["gate_part_a"],
             region.get("gate_part_dt"),
-            skip_bwd_part.view(-1) if self.skip_bwd_in_kernel else None,
+            region.get("skip_bwd_part_flat"),
             da,
             d_dt_bias,
             dd if self.skip_bwd_in_kernel else None,
@@ -1014,11 +1188,11 @@ class CompiledMamba2Bwd:
                 region,
                 stream,
                 (
-                    self.tail_buffers((*views, *region.values(), None))
+                    self.tail_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None))
                     if self.tail is not None
                     else (None,) * len(self.tail_buffer_names) if self.ragged_pieces else ()
                 ),
-                self.ragged_buffers((*views, *region.values(), None)) if self.ragged_pieces else (),
+                self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None)) if self.ragged_pieces else (),
                 post_buffers,
                 fold_buffers,
             )
@@ -1083,7 +1257,7 @@ class CompiledMamba2Bwd:
             prefill_words=region["recompute_tensormaps"] if regenerate else None,
             bprop_words=region["tensormaps"],
             series=region["state_checkpoints"] if regenerate else state_checkpoints,
-            state_h=region["state_h"] if regenerate and not coarse else None,
+            state_h=region["state_h"] if regenerate and not coarse and not self.has_piece_states else None,
             transition=region["transition"],
             state_x=region["state_x"] if regenerate and not coarse else None,
             seed_checkpoints=state_checkpoints if coarse else None,
@@ -1312,6 +1486,8 @@ class CompiledMamba2Summary:
     ``final_state`` (``initial_state`` honored) and, when bound, ``transition``, the log2 of every sequence's decay
     product."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, kernel_module):
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import CHAIN_THREADS, choose_pieces, piece_capacity, piece_table_layout
@@ -1419,6 +1595,7 @@ class CompiledMamba2Summary:
             tail_words = tensormap_workspace_bytes(mamba2_prefill_f16, self.tail_pieces_total) // 8
             regions.append(("tail_tensormaps", layout.add(tail_words * 8, align=128), "int64", (tail_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1454,7 +1631,7 @@ class CompiledMamba2Summary:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         final_state = views[self.index_final_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
 
         if self.chain:
@@ -1565,6 +1742,8 @@ class CompiledMamba2SummaryBwd:
     head), the reverse state-gradient recurrence seeded by ``d_final_state`` (zero when unbound) writing
     ``d_initial_state`` and, when bound, ``transition``, the log2 of every sequence's decay product."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, kernel_module):
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import CHAIN_THREADS, choose_pieces, piece_capacity, piece_table_layout
@@ -1673,6 +1852,7 @@ class CompiledMamba2SummaryBwd:
             tail_words = tensormap_workspace_bytes(mamba2_prefill_f16, self.tail_pieces_total) // 8
             regions.append(("tail_tensormaps", layout.add(tail_words * 8, align=128), "int64", (tail_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1708,7 +1888,7 @@ class CompiledMamba2SummaryBwd:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         dstate0 = views[self.index_d_initial_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
 
         if self.chain:
@@ -1810,10 +1990,11 @@ class Mamba2SummaryFrostEngine(BaseEngine):
             raise NotImplementedError(f"Mamba2SummaryFrostEngine: the state dimension must be 128, got {facts.d_qk}")
         if facts.d_v != 64:
             raise NotImplementedError(f"Mamba2SummaryFrostEngine: the head dim must be 64, got {facts.d_v}")
+        if facts.h_v != facts.h_o:
+            raise NotImplementedError(f"Mamba2SummaryFrostEngine: x (v) must carry every head ({facts.h_o}); B / C (k / q) may be grouped")
+        if facts.a_dtype not in (cudnn.data_type.FLOAT, cudnn.data_type.BFLOAT16, cudnn.data_type.HALF, None):
+            raise NotImplementedError(f"Mamba2SummaryFrostEngine: 'a' must be fp32/bf16/fp16, got {facts.a_dtype}")
         summary_support_gates("Mamba2SummaryFrostEngine", facts, graph)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_mamba2_summary(graph))
+        return FrostLaPlan(build_mamba2_summary(graph))

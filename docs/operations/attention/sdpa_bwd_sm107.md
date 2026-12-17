@@ -44,7 +44,7 @@ the half-precision FROST d > 256 backward on cc 10.7. cuDNN 9.26 builds no
 d > 256 backward plan on cc 10.7, so a pin by
 `startswith("sdpa_bwd_sm107_d512")` is still the honest way to measure it.
 
-The opt-in `sdpa_bwd_d512_fp8` pair serves exact D512 per-tensor E4M3
+The `sdpa_bwd_d512_fp8` pair (default-offered, ranked after the backend) serves exact D512 per-tensor E4M3
 `sdpa_fp8_backward` graphs on SM100, SM103 and SM107. Inputs use compact BSHD
 storage, with FP32 Stats and the standard tensor descales/scales; gradients
 may be E4M3, FP16 or BF16. It supports MHA/GQA/MQA, top-left causal or
@@ -285,9 +285,10 @@ on this line.  Served: d in (256, 512] in multiples of 8 (envelope-served on
 512-wide tiles: d = 264 pays d = 512's MMA; the floor is exclusive at 256, which the
 d256 rows above own), any S_q / S_kv (padded to 256 / 128 and masked), dense,
 top-left and bottom-right causal, right-band widening, sliding window (left),
-MHA / GQA / MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16.  Declined
-on day one (each asserted by `test_sdpa_bwd_d512_sm107.py` and flipped only with
-a board-run accept + tracker line): THD / ragged, `dense_flex` layouts, dense
+MHA / GQA / MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16, and THD /
+ragged with declared totals, packed or at independent per-port ragged offsets (the
+SM100 row's THD path).  Declined (each asserted by `test_sdpa_bwd_d512_sm107.py` and
+flipped only with a board-run accept + tracker line): `dense_flex` layouts, dense
 padding masks, sink / dSink, bias / dBias, deterministic, decode shapes.  Pin it by
 `startswith("sdpa_bwd_sm107_d512")`; there is no backend d > 256 backward plan on
 cc 10.7 to fall back to.
@@ -629,7 +630,7 @@ plan creation.
   tile capacity and the per-sequence SF tile prefixes). Use
   `graph.get_workspace_size()`.
 
-The separate opt-in `sdpa_bwd_d512_mxfp8` row supplies D512 block-scale
+The separate `sdpa_bwd_d512_mxfp8` row (default-offered, ranked after the backend) supplies D512 block-scale
 backward on SM100/SM103/SM107 with CuTeDSL4.8.0. It consumes canonical
 F8_128x4 E8M0 scales and separately quantized Q_T/K_T/dO_T payloads directly,
 produces FP16/BF16 gradients, and keeps only FP32 row-delta scratch. Its

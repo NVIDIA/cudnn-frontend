@@ -624,6 +624,7 @@ def test_general_block_scale_public_plan():
 
 
 @requires_sm100
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("config,paired", [("CONFIG_sm100_128x128x128_128x128x32_cluster2x1_2ctamma", True), (_TILE_128, False)], ids=["2cta", "1cta"])
 def test_general_block_scale_pairs_end_on_a_cluster_barrier(config, paired, monkeypatch, tmp_path):
     """A pair's follower releases the leader's partial accumulators with relaxed remote arrives, which nothing else

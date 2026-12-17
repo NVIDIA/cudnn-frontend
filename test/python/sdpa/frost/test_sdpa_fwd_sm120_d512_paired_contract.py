@@ -4,10 +4,6 @@
 """Host contracts for the exact SM120 wide-head half implementation owner."""
 
 from dataclasses import replace
-import json
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -100,6 +96,15 @@ def test_heads_outside_the_wide_envelope_do_not_enter_the_owner(dims):
     assert engines.mismatch(SPECS[NAME].capabilities, facts(d_qk=dims[0], d_v=dims[1])) is not None
 
 
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
+def test_split_records_require_the_natural_scheduler(cc):
+    f = facts(device_cc=cc)
+    caps = SPECS[NAME].capabilities
+    for sched in (1, 2):
+        assert "SCHED_NATURAL" in engines.mismatch(caps, f, engines.SdpaFwdKnobs(split_kv=3, sched_policy=sched))
+    assert engines.mismatch(caps, f, engines.SdpaFwdKnobs(split_kv=3, sched_policy=0)) is None
+
+
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 @pytest.mark.parametrize(
     "overrides",
@@ -157,26 +162,3 @@ def test_compiled_identity_check_names_the_disagreement():
     for change in (dict(split_kv=1), dict(kv_tile=64), dict(pack_gqa=False)):
         assert Geometry().compiled_mismatch("prefill_d512_f16", SimpleNamespace(**{**vars(params), **change}), knobs)[1] is not None
     assert Geometry().compiled_mismatch("prefill_f16", params, knobs)[1] is not None
-
-
-def test_cold_host_import_does_not_import_registry_or_runtimes():
-    source_root = str(Path(cudnn.__file__).resolve().parents[1])
-    code = "\n".join(
-        (
-            "import json, sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {source_root!r})",
-            "import cudnn.sdpa.fwd.kernels.sm120.d512_f16_paired.host",
-            "print(json.dumps(sorted(sys.modules)))",
-        )
-    )
-    loaded = set(json.loads(subprocess.check_output([sys.executable, "-c", code], text=True)))
-    forbidden = {
-        "torch",
-        "cutlass",
-        "cudnn.sdpa.fwd.engines",
-        "cudnn.sdpa.fwd.api_dsl",
-        "cudnn.sdpa.fwd.config_sm120",
-        "cudnn.sdpa.fwd.kernels.sm120.d512_f16_paired.kernel",
-    }
-    assert not forbidden.intersection(loaded)

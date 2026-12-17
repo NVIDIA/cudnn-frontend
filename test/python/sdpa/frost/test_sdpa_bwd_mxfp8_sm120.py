@@ -39,6 +39,16 @@ def _check_gradients(run):
     return run
 
 
+def test_default_planning_serves_mxfp8(monkeypatch):
+    """Flag unset, nothing pinned: no backend MXFP8 backward plan builds on SM120, so the walk reaches the trailing MXFP8 row
+    and its gradients pass the reference."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    run = mx._run(b=2, hq=4, hkv=2, sq=19, skv=37, d=128, dv=128, out_dt=torch.bfloat16, causal=True, pin=False)
+    engine = run.graph.selected_engine
+    assert engine is not None and engine.name == "sdpa_bwd_sm120_mxfp8", engine
+    _check_gradients(run)
+
+
 def _independent_run(mx, monkeypatch, width, **kwargs):
     original = torch.randn
     generator = torch.Generator(device="cpu").manual_seed(118037)

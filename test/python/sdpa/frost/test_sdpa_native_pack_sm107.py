@@ -96,7 +96,8 @@ def _check_native_d128_packing_dense_replay(dtype_name, sched_policy, with_stats
     if tile_n is not None:
         assert (cfg.TILE_N, cfg.S_SLOTS) == (tile_n, 2 if tile_n == 64 else 1)
         assert (api._k_mod.PARAMS.tile_n, api._k_mod.PARAMS.s_slots) == (cfg.TILE_N, cfg.S_SLOTS)
-    assert (cfg.PACK_G, cfg.STAGES_KV, cfg.SOFTMAX_WARPGROUPS) == (math.gcd(group, 128), 4, 2)
+    # A group up to the 128-row tile packs whole (dead tail rows when it does not divide); a larger one packs a divisor.
+    assert (cfg.PACK_G, cfg.STAGES_KV, cfg.SOFTMAX_WARPGROUPS) == (group if group <= 128 else math.gcd(group, 128), 4, 2)
     ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

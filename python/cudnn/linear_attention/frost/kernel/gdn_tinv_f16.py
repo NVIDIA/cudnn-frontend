@@ -32,6 +32,7 @@ Algorithm overview (per chunk c of sequence b, tokens [cC, (c+1)C); heads indepe
   KK GEMM        : W_kk[2BT,2BT] = [K0;K1] @ [K0;K1]^T   (one M = N = 2 BT GEMM per pair; member m is diagonal block m)
   KK epilogue    : M_kk[i,j] = W_kk[i,j] * exp2(cumsumlog[i] - cumsumlog[j]) * Beta[i]   (i >= j, else 0)
   Inverse        : T_inv = (I + strict_lower(M_kk))^-1   blockwise 8 -> 16 -> 32 -> 64, both members in parallel
+                   (a call_invariant_rows build: by rows, common/rowwise_inverse.py, from -M_kk in its own tile)
   Beta scaling   : tile[i,j] = T_inv[i,j] * Beta[j]      in place, then the TMA store
 
 Tiles run in PAIRS (one KK GEMM and one accumulator stage per pair); CTA c owns the contiguous items
@@ -40,8 +41,9 @@ the next row's; the per-batch K descriptors zero-fill the rows past the sequence
 
 SMEM layout (stage counts live in gdn_tinv_config.py; sizes at DK = 128):
   Buffer                       Size (B)  Stages
-  K (two-box stage)               32768       4    <-- both members' BT x DK boxes
+  K (two-box stage)               32768       4    <-- both members' BT x DK boxes; 3 in a call_invariant_rows build
   tile ring                        8192   2 x 4    <-- one 4-stage ring per compute group
+  -M_kk                            8192   2 x 2    <-- call_invariant_rows builds only: the pair in flight of each group
   cumsumlog / Beta                  512   2 x 4    <-- both members, one 4-stage ring per compute group
 
 TMEM layout (512 columns):
@@ -73,6 +75,8 @@ import cutlass.experimental.cuda.tensor_map as tma
 from cutlass.cute.runtime import from_dlpack
 
 from ..common.thd import (
+    SEQ_PLAN_K,
+    SEQ_PLAN_SKIP,
     emit_checkpoint_seq_descs,
     emit_family_descs,
     emit_seq_descs,
@@ -90,6 +94,7 @@ from ..common.blockwise_inverse import (
     blockwise_diagonal_32x32_to_64x64,
     invert_diagonal_NxN,
 )
+from ..common.rowwise_inverse import GROUP_ROWS, rowwise_inverse_64x64
 from cudnn.frost.buffers import probe
 from cudnn.frost.device import multiprocessor_count
 
@@ -101,8 +106,9 @@ from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fadd2, fmul2, fp32_to_f
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 from .gdn_tinv_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 KEY_DIMS = (64, 128)
 
 
@@ -253,101 +259,114 @@ def gate_warp(
         t0 = 2 * p
         have_m1 = t0 + cutlass.Int32(1) < n_tiles
         wrap1 = head0 + cutlass.Int32(1) == heads_out.divisor
-        r1 = r0 + cutlass.Int32(1) if wrap1 else r0
-        head1 = cutlass.Int32(0) if wrap1 else head0 + cutlass.Int32(1)
+        r1 = r0 + cutlass.Int32(1) if have_m1 and wrap1 else r0
+        head1 = (cutlass.Int32(0) if wrap1 else head0 + cutlass.Int32(1)) if have_m1 else head0
+        lds = []
+        for member in cutlass.range_constexpr(2):
+            r = r0 if cutlass.const_expr(member == 0) else r1
+            head_idx = head0 if cutlass.const_expr(member == 0) else head1
+            chunk_offset = mRows[r, 2] + mRows[r, 0] * cutlass.Int32(cfg.b_t)
+            member_end = mRows[r, 3]
+
+            # ---- safe-gate per-head parameters: a = -exp(A_log) / ln 2, bias -----
+            if cutlass.const_expr(cfg.safe_gate and mA_log is None):
+                a = opaque_f32_zero() - cutlass.Float32(RCP_LN2)
+            else:
+                a = cutlass.Float32(0.0)
+            bias = cutlass.Float32(0.0)
+            if cutlass.const_expr(cfg.safe_gate and mA_log is not None):
+                a = -cute.math.exp2(mA_log[head_idx].to(cutlass.Float32) * cutlass.Float32(RCP_LN2), fastmath=True) * cutlass.Float32(RCP_LN2)
+            if cutlass.const_expr(cfg.safe_gate and mDt_bias is not None):
+                bias = mDt_bias[head_idx].to(cutlass.Float32)
+
+            # ---- Gate load: GMEM -> registers (OOB neutral: 1.0 -> log2 = 0.0) ----
+            tok_lo = chunk_offset + lane_idx
+            tok_hi = tok_lo + cutlass.Int32(cfg.threads_per_warp)
+            pos_valid_lo = tok_lo < member_end
+            pos_valid_hi = tok_hi < member_end
+            if cutlass.const_expr(cfg.expand_num > 1):
+                row_lo = tok_lo // cutlass.Int32(cfg.expand_num)
+                row_hi = tok_hi // cutlass.Int32(cfg.expand_num)
+                gate_valid_lo = pos_valid_lo and (tok_lo - row_lo * cutlass.Int32(cfg.expand_num) == 0)
+                gate_valid_hi = pos_valid_hi and (tok_hi - row_hi * cutlass.Int32(cfg.expand_num) == 0)
+                gate_row_end = member_end // cutlass.Int32(cfg.expand_num)
+                raw_lo = mGate[cutlass.min(row_lo, gate_row_end - 1), head_idx]
+                raw_hi = mGate[cutlass.min(row_hi, gate_row_end - 1), head_idx]
+            else:
+                gate_valid_lo = pos_valid_lo
+                gate_valid_hi = pos_valid_hi
+                raw_lo = mGate[cutlass.min(tok_lo, member_end - 1), head_idx]
+                raw_hi = mGate[cutlass.min(tok_hi, member_end - 1), head_idx]
+
+            # ---- Beta load: GMEM -> registers ------------------------------------
+            beta_rows = [cutlass.min(tok_lo, member_end - 1), cutlass.min(tok_hi, member_end - 1)]
+            if cutlass.const_expr(cfg.beta_slots == 1):
+                raws = [mBeta[row, 0, head_idx] for row in beta_rows]
+            else:
+                beta_toks = [row // cutlass.Int32(cfg.beta_slots) for row in beta_rows]
+                raws = [mBeta[tok, row - tok * cutlass.Int32(cfg.beta_slots), head_idx] for row, tok in zip(beta_rows, beta_toks)]
+            lds.append((a, bias, gate_valid_lo, gate_valid_hi, raw_lo, raw_hi, raws, pos_valid_lo, pos_valid_hi))
+
+        outs = []
+        for member in cutlass.range_constexpr(2):
+            a, bias, gate_valid_lo, gate_valid_hi, raw_lo, raw_hi, raws, pos_valid_lo, pos_valid_hi = lds[member]
+            gate_valid = [gate_valid_lo, gate_valid_hi]
+            gate_vals = [raw_lo.to(cutlass.Float32) if gate_valid_lo else oob_neutral, raw_hi.to(cutlass.Float32) if gate_valid_hi else oob_neutral]
+
+            # ---- Gate transform into the log2 domain -----------------------------
+            if cutlass.const_expr(cfg.safe_gate):
+                for col in cutlass.range_constexpr(0, n_cols, 2):
+                    biased_lo, biased_hi = fadd2(gate_vals[col], gate_vals[col + 1], bias, bias)
+                    sp_lo, sp_hi = softplus2(biased_lo, biased_hi)
+                    contrib_lo, contrib_hi = fmul2(sp_lo, sp_hi, a, a)
+                    gate_vals[col] = contrib_lo if gate_valid[col] else cutlass.Float32(0.0)
+                    gate_vals[col + 1] = contrib_hi if gate_valid[col + 1] else cutlass.Float32(0.0)
+            elif cutlass.const_expr(cfg.log_gate):
+                rcp_ln2 = opaque_f32_zero() + cutlass.Float32(RCP_LN2)
+                for col in cutlass.range_constexpr(0, n_cols, 2):
+                    gate_vals[col], gate_vals[col + 1] = fmul2(gate_vals[col], gate_vals[col + 1], rcp_ln2, rcp_ln2)
+            else:
+                floor = cutlass.Float32(1e-10)
+                for col in cutlass.range_constexpr(0, n_cols, 2):
+                    shifted_lo, shifted_hi = fadd2(gate_vals[col], gate_vals[col + 1], floor, floor)
+                    gate_vals[col] = cute.math.log2(shifted_lo, fastmath=True)
+                    gate_vals[col + 1] = cute.math.log2(shifted_hi, fastmath=True)
+
+            # ---- 64-token cumsum: warp scan, then the column carry ---------------
+            for offset in [1, 2, 4, 8, 16]:
+                for col in cutlass.range_constexpr(n_cols):
+                    n = nvvm.shfl_sync(0xFFFFFFFF, gate_vals[col], offset, 0, kind=nvvm.Shfl.UP)
+                    if lane_idx >= offset:
+                        gate_vals[col] = gate_vals[col] + n
+            for col in cutlass.range_constexpr(1, n_cols):
+                last_v = nvvm.shfl_sync(
+                    0xFFFFFFFF,
+                    gate_vals[col - 1],
+                    cfg.threads_per_warp - 1,
+                    cfg.threads_per_warp - 1,
+                    kind=nvvm.Shfl.IDX,
+                )
+                gate_vals[col] += last_v
+            valids = [pos_valid_lo, pos_valid_hi]
+            betas = []
+            for col in cutlass.range_constexpr(n_cols):
+                beta_value = raws[col].to(cutlass.Float32)
+                if cutlass.const_expr(cfg.beta_sigmoid):
+                    beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                betas.append(beta_value if valids[col] else cutlass.Float32(0.0))
+            outs.append((gate_vals, betas))
+
         bars.mb_gate_done[gate_slot].wait(((j // cutlass.Int32(GS)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
         for member in cutlass.range_constexpr(2):
             member_live = cutlass.Boolean(True) if cutlass.const_expr(member == 0) else have_m1
+            gate_vals, betas = outs[member]
             if member_live:
-                r = r0 if cutlass.const_expr(member == 0) else r1
-                head_idx = head0 if cutlass.const_expr(member == 0) else head1
-                chunk_offset = mRows[r, 2] + mRows[r, 0] * cutlass.Int32(cfg.b_t)
-                member_end = mRows[r, 3]
-
-                # ---- safe-gate per-head parameters: a = -exp(A_log) / ln 2, bias -----
-                if cutlass.const_expr(cfg.safe_gate and mA_log is None):
-                    a = opaque_f32_zero() - cutlass.Float32(RCP_LN2)
-                else:
-                    a = cutlass.Float32(0.0)
-                bias = cutlass.Float32(0.0)
-                if cutlass.const_expr(cfg.safe_gate and mA_log is not None):
-                    a = -cute.math.exp2(mA_log[head_idx].to(cutlass.Float32) * cutlass.Float32(RCP_LN2), fastmath=True) * cutlass.Float32(RCP_LN2)
-                if cutlass.const_expr(cfg.safe_gate and mDt_bias is not None):
-                    bias = mDt_bias[head_idx].to(cutlass.Float32)
-
-                # ---- Gate load: GMEM -> registers (OOB neutral: 1.0 -> log2 = 0.0) ----
-                tok_lo = chunk_offset + lane_idx
-                tok_hi = tok_lo + cutlass.Int32(cfg.threads_per_warp)
-                pos_valid_lo = tok_lo < member_end
-                pos_valid_hi = tok_hi < member_end
-                if cutlass.const_expr(cfg.expand_num > 1):
-                    row_lo = tok_lo // cutlass.Int32(cfg.expand_num)
-                    row_hi = tok_hi // cutlass.Int32(cfg.expand_num)
-                    gate_valid_lo = pos_valid_lo and (tok_lo - row_lo * cutlass.Int32(cfg.expand_num) == 0)
-                    gate_valid_hi = pos_valid_hi and (tok_hi - row_hi * cutlass.Int32(cfg.expand_num) == 0)
-                    gate_row_end = member_end // cutlass.Int32(cfg.expand_num)
-                    raw_lo = mGate[cutlass.min(row_lo, gate_row_end - 1), head_idx]
-                    raw_hi = mGate[cutlass.min(row_hi, gate_row_end - 1), head_idx]
-                else:
-                    gate_valid_lo = pos_valid_lo
-                    gate_valid_hi = pos_valid_hi
-                    raw_lo = mGate[cutlass.min(tok_lo, member_end - 1), head_idx]
-                    raw_hi = mGate[cutlass.min(tok_hi, member_end - 1), head_idx]
-                gate_valid = [gate_valid_lo, gate_valid_hi]
-                gate_vals = [raw_lo.to(cutlass.Float32) if gate_valid_lo else oob_neutral, raw_hi.to(cutlass.Float32) if gate_valid_hi else oob_neutral]
-
-                # ---- Gate transform into the log2 domain -----------------------------
-                if cutlass.const_expr(cfg.safe_gate):
-                    for col in cutlass.range_constexpr(0, n_cols, 2):
-                        biased_lo, biased_hi = fadd2(gate_vals[col], gate_vals[col + 1], bias, bias)
-                        sp_lo, sp_hi = softplus2(biased_lo, biased_hi)
-                        contrib_lo, contrib_hi = fmul2(sp_lo, sp_hi, a, a)
-                        gate_vals[col] = contrib_lo if gate_valid[col] else cutlass.Float32(0.0)
-                        gate_vals[col + 1] = contrib_hi if gate_valid[col + 1] else cutlass.Float32(0.0)
-                elif cutlass.const_expr(cfg.log_gate):
-                    rcp_ln2 = opaque_f32_zero() + cutlass.Float32(RCP_LN2)
-                    for col in cutlass.range_constexpr(0, n_cols, 2):
-                        gate_vals[col], gate_vals[col + 1] = fmul2(gate_vals[col], gate_vals[col + 1], rcp_ln2, rcp_ln2)
-                else:
-                    floor = cutlass.Float32(1e-10)
-                    for col in cutlass.range_constexpr(0, n_cols, 2):
-                        shifted_lo, shifted_hi = fadd2(gate_vals[col], gate_vals[col + 1], floor, floor)
-                        gate_vals[col] = cute.math.log2(shifted_lo, fastmath=True)
-                        gate_vals[col + 1] = cute.math.log2(shifted_hi, fastmath=True)
-
-                # ---- 64-token cumsum: warp scan, then the column carry ---------------
-                for offset in [1, 2, 4, 8, 16]:
-                    for col in cutlass.range_constexpr(n_cols):
-                        n = nvvm.shfl_sync(0xFFFFFFFF, gate_vals[col], offset, 0, kind=nvvm.Shfl.UP)
-                        if lane_idx >= offset:
-                            gate_vals[col] = gate_vals[col] + n
-                for col in cutlass.range_constexpr(1, n_cols):
-                    last_v = nvvm.shfl_sync(
-                        0xFFFFFFFF,
-                        gate_vals[col - 1],
-                        cfg.threads_per_warp - 1,
-                        cfg.threads_per_warp - 1,
-                        kind=nvvm.Shfl.IDX,
-                    )
-                    gate_vals[col] += last_v
                 for col in cutlass.range_constexpr(n_cols):
                     pos = lane_idx + col * cfg.threads_per_warp
                     sCumsumlog[pos, 0, member, gate_slot] = gate_vals[col]
-
-                # ---- Beta load: GMEM -> registers ------------------------------------
-                beta_rows = [cutlass.min(tok_lo, member_end - 1), cutlass.min(tok_hi, member_end - 1)]
-                if cutlass.const_expr(cfg.beta_slots == 1):
-                    raws = [mBeta[row, 0, head_idx] for row in beta_rows]
-                else:
-                    beta_toks = [row // cutlass.Int32(cfg.beta_slots) for row in beta_rows]
-                    raws = [mBeta[tok, row - tok * cutlass.Int32(cfg.beta_slots), head_idx] for row, tok in zip(beta_rows, beta_toks)]
-                valids = [pos_valid_lo, pos_valid_hi]
                 for col in cutlass.range_constexpr(n_cols):
                     pos = lane_idx + col * cfg.threads_per_warp
-                    beta_value = raws[col].to(cutlass.Float32)
-                    if cutlass.const_expr(cfg.beta_sigmoid):
-                        beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
-                    sBeta[pos, 0, member, gate_slot] = beta_value if valids[col] else cutlass.Float32(0.0)
+                    sBeta[pos, 0, member, gate_slot] = betas[col]
         bars.mb_gate_ready[gate_slot].arrive()
         head0 = head0 + pair_heads
         r0 = r0 + pair_rows
@@ -425,6 +444,8 @@ def tmaldg_warp(
     heads_out,
     k_ratio,
     arr_words,
+    late_words=None,
+    mSeqPlan=None,
 ):
     """TMA-LDG warp role (warp 8): K tiles of pair p into K stage p % SMEM_K_STAGES, as far
     ahead as the ring allows, through K's (token, slot, head, dim) descriptor family."""
@@ -444,6 +465,10 @@ def tmaldg_warp(
             for b in cutlass.range(batch_first, batch_last + cutlass.Int32(1), unroll=1):
                 for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.k_slots == 0 else cfg.k_slots + 1):
                     tma_tensormap_acquire((desc_k_base + b * cutlass.Int32(TENSOR_MAP_QWORDS) + s * arr_words).tospace(cutlass.AddressSpace.generic))
+                    if cutlass.const_expr(late_words is not None):
+                        tma_tensormap_acquire(
+                            (desc_k_base + b * cutlass.Int32(TENSOR_MAP_QWORDS) + s * arr_words + late_words).tospace(cutlass.AddressSpace.generic)
+                        )
     pair_rows = cutlass.Int32(2) // heads_out
     pair_heads = cutlass.Int32(2) - pair_rows * heads_out.divisor
     for p in cutlass.range(n_pairs):
@@ -460,16 +485,46 @@ def tmaldg_warp(
         desc_k1 = desc_k_base + mRows[r1, 1] * cutlass.Int32(TENSOR_MAP_QWORDS)
         head_k0 = head_o0 // k_ratio
         head_k1 = head_o1 // k_ratio
+        late_rows0 = None
+        late_rows1 = None
+        if cutlass.const_expr(late_words is not None):
+            # a late map starts at the sequence's first row of the call: its skipped tokens lie below
+            late_rows0 = cutlass.Int32(mSeqPlan[mRows[r0, 1], SEQ_PLAN_SKIP]) * cutlass.Int32(cfg.expand_num)
+            late_rows1 = cutlass.Int32(mSeqPlan[mRows[r1, 1], SEQ_PLAN_SKIP]) * cutlass.Int32(cfg.expand_num)
 
         # ---- K load ------------------------------------------------------------------
         mb_k_ready_stage = bars.mb_k_ready[k_stage]
         bars.mb_k_done[k_stage].wait(done_phase)
         if elect_one:
             mb_k_ready_stage.arrive(n_bytes=cutlass.Int32(cfg.tma_k_bytes) * (cutlass.Int32(2) if have_m1 else cutlass.Int32(1)))
-        tma_load_family(sK_tma[k_stage], desc_k0, arr_words, head_k0, mRows[r0, 0], mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots)
+        tma_load_family(
+            sK_tma[k_stage],
+            desc_k0,
+            arr_words,
+            head_k0,
+            mRows[r0, 0],
+            mb_k_ready_stage.smem_ptr,
+            zero,
+            cfg.b_t,
+            cfg.k_slots,
+            late_words=late_words,
+            late_chunk=cfg.expand_num,
+            late_rows=late_rows0,
+        )
         if have_m1:
             tma_load_family(
-                sK_tma[k_stage].shifted(half_elements), desc_k1, arr_words, head_k1, mRows[r1, 0], mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots
+                sK_tma[k_stage].shifted(half_elements),
+                desc_k1,
+                arr_words,
+                head_k1,
+                mRows[r1, 0],
+                mb_k_ready_stage.smem_ptr,
+                zero,
+                cfg.b_t,
+                cfg.k_slots,
+                late_words=late_words,
+                late_chunk=cfg.expand_num,
+                late_rows=late_rows1,
             )
         head_o0 = head_o0 + pair_heads
         r0 = r0 + pair_rows
@@ -492,9 +547,15 @@ def compute_warp_group(
     sCumsumlog,
     sBeta,
     bars,
+    item_begin,
+    mRows,
+    heads_out,
+    sFactorIn,
 ):
     """Compute warp-group role (4 warps): pairs group, group + groups, ...: each pair's KK epilogues, blockwise inverse and
-    beta column scaling into the group's tile ring; ``cfg.inverse_barrier_id`` is this group's named barrier."""
+    beta column scaling into the group's tile ring; ``cfg.inverse_barrier_id`` is this group's named barrier.  A
+    ``call_invariant_rows`` build inverts by rows (``common/rowwise_inverse.py``) at the chunk's index modulo
+    ``expand_num``, from the pair's ``-M`` tiles in ``sFactorIn`` into the ring."""
     nvvm.setmaxregister(cfg.num_regs_compute, nvvm.SetMaxRegisterAction.INCREASE)
     NG = len(cfg.compute_group_warp_ids)
     AS = cfg.tmem_acc_stages
@@ -576,7 +637,11 @@ def compute_warp_group(
         kk_beta_idx = beta1_idx if pair_half == 1 else beta0_idx
         kk_beta = []
         for r in (row_u0_lo, row_u0_hi, row_u1_lo, row_u1_hi):
-            kk_beta.append(sBeta[r, 0, kk_beta_idx, stage])
+            if cutlass.const_expr(cfg.call_invariant_rows):
+                # the row solve takes -M
+                kk_beta.append(mask_zero - sBeta[r, 0, kk_beta_idx, stage])
+            else:
+                kk_beta.append(sBeta[r, 0, kk_beta_idx, stage])
 
         # ---- the pair's tile stages are free once the epilogue warp has read them ----
         bars.mb_tile_done[tile_slot0].wait(((tile_seq0 // cutlass.Int32(TS)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
@@ -588,6 +653,8 @@ def compute_warp_group(
         acc1_idx = cutlass.Int32(1) if have_m1 else cutlass.Int32(0)
         kk_acc_idx = acc1_idx if pair_half == 1 else acc0_idx
         kk_base = tinv1_base if pair_half == 1 else tinv0_base
+        if cutlass.const_expr(cfg.call_invariant_rows):
+            kk_base = sFactorIn + (cutlass.Int32(2 * group) + pair_half) * cutlass.Int32(cfg.b_t * cfg.b_t)
         acc_col = tmem_base + acc_stage * cutlass.Int32(2 * ACC_STAGE_COLS) + kk_acc_idx * ACC_STAGE_COLS
         bars.mb_acc_ready[acc_stage].wait(acc_phase)
         if do_kk:
@@ -619,26 +686,33 @@ def compute_warp_group(
             inv_base = tinv1_base if warp_id >= 2 else tinv0_base
         do_inv = have_m1 or warp_id < 2
 
-        # ---- diagonal 8x8 inverse ----------------------------------------------------
-        nvvm.barrier_cta_sync_aligned(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
-        if do_inv:
-            invert_diagonal_NxN(cfg, inv_base, inv_base, (inverse_local_warp * cfg.threads_per_warp + lane_idx) // 8, tidx, 8)
-        nvvm.barrier_cta_sync_aligned(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
+        nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
+        if cutlass.const_expr(cfg.call_invariant_rows):
+            # ---- row-order forward substitution, two warps per matrix ----------------
+            if do_inv:
+                inv_item = item_begin + t0 + pair_half
+                rowwise_inverse_64x64(cfg, kk_base, inv_base, lane_idx, mRows[inv_item // heads_out, 0] % cutlass.Int32(cfg.expand_num), inverse_local_warp)
+            nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
+        else:
+            # ---- diagonal 8x8 inverse ------------------------------------------------
+            if do_inv:
+                invert_diagonal_NxN(cfg, inv_base, inv_base, (inverse_local_warp * cfg.threads_per_warp + lane_idx) // 8, tidx, 8)
+            nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
 
-        # ---- 8x8 -> 16x16 ------------------------------------------------------------
-        blockwise_diagonal_8x8_to_16x16(cfg, tinv0_base, tinv0_base, warp_id * 16, lane_idx)
-        if have_m1:
-            blockwise_diagonal_8x8_to_16x16(cfg, tinv1_base, tinv1_base, warp_id * 16, lane_idx)
-        nvvm.barrier_cta_sync_aligned(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
+            # ---- 8x8 -> 16x16 ------------------------------------------------------------
+            blockwise_diagonal_8x8_to_16x16(cfg, tinv0_base, tinv0_base, warp_id * 16, lane_idx)
+            if have_m1:
+                blockwise_diagonal_8x8_to_16x16(cfg, tinv1_base, tinv1_base, warp_id * 16, lane_idx)
+            nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
 
-        # ---- 16x16 -> 32x32 ----------------------------------------------------------
-        if do_inv:
-            blockwise_diagonal_16x16_to_32x32(cfg, inv_base, inv_base, inverse_local_warp * 32, lane_idx)
-        nvvm.barrier_cta_sync_aligned(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
+            # ---- 16x16 -> 32x32 ----------------------------------------------------------
+            if do_inv:
+                blockwise_diagonal_16x16_to_32x32(cfg, inv_base, inv_base, inverse_local_warp * 32, lane_idx)
+            nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
 
-        # ---- 32x32 -> 64x64 ----------------------------------------------------------
-        blockwise_diagonal_32x32_to_64x64(cfg, inv_base, inv_base, inverse_local_warp, lane_idx, cfg.inverse_barrier_id, cfg.inverse_barrier_threads)
-        nvvm.barrier_cta_sync_aligned(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
+            # ---- 32x32 -> 64x64 ----------------------------------------------------------
+            blockwise_diagonal_32x32_to_64x64(cfg, inv_base, inv_base, inverse_local_warp, lane_idx, cfg.inverse_barrier_id, cfg.inverse_barrier_threads)
+            nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
 
         # ---- Beta column scaling, member 0: T^-1[i,j] *= Beta[j] ---------------------
         beta_col = []
@@ -685,7 +759,7 @@ def compute_warp_group(
 
         # ---- publish the finished tiles to the epilogue warp -------------------------
         nvvm.fence_proxy("async.shared", space="cta")
-        nvvm.barrier_cta_sync_aligned(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
+        nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
         if storer:
             bars.mb_tile_ready[tile_slot0].arrive()
             if have_m1:
@@ -752,14 +826,25 @@ def build_descs_body(
     b_t: cutlass.Constexpr[int],
     expand_num: cutlass.Constexpr[int],
     k_slots: cutlass.Constexpr[int] = 1,
+    seq_plan=None,
+    n_emit=None,
 ) -> None:
-    """Per-batch descriptor-array build on one warp, the K array then the tinv array."""
+    """Per-batch descriptor-array build on one warp, the K array then the tinv array.  ``seq_plan``: the sequence plan
+    (``common/thd.py``) that places each sequence's k rows.  ``n_emit``: the sequences whose descriptors are emitted
+    (``n_batch``, or 0 for a launch without rows)."""
     arr_words = n_batch * cutlass.Int32(TENSOR_MAP_QWORDS)
+    if cutlass.const_expr(n_emit is not None):
+        n_batch = n_emit
+    late_words = None
+    if cutlass.const_expr(seq_plan is not None):
+        late_words = cutlass.Int32(desc_workspace.shape[0]) // cutlass.Int32(2)  # the workspace's second half holds the late maps
     family_arrays = 1 if b_t % expand_num == 0 else expand_num + 1
     desc_k_arr = cute.make_tensor(desc_workspace.iterator, cute.make_layout((family_arrays * arr_words,), stride=(1,)))
     desc_tinv_arr = cute.make_tensor(desc_workspace.iterator + family_arrays * arr_words, cute.make_layout((arr_words,), stride=(1,)))
     if widx == 0:
-        emit_family_descs(base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32)
+        emit_family_descs(
+            base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words
+        )
         emit_tile_seq_descs(base_tinv, desc_tinv_arr, cu_seqlens, tinv, n_batch, b_t, 3, expand_num, lanes=32)
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
@@ -777,17 +862,30 @@ def frost_gdn_tinv_prologue(
     mRows: cute.Tensor,
     mCount: cute.Tensor,
     k_slots: cutlass.Constexpr[int] = 1,
+    mSeqPlan: Optional[cute.Tensor] = None,
+    mEnable: Optional[cute.Tensor] = None,
 ):
     """One warp: emit the per-batch K and tinv descriptor arrays (from the kernel-parameter maps the launch encoded) into
-    the caller's workspace (a CUDA-graph replay re-emits from the captured maps), then build the row table."""
+    the caller's workspace (a CUDA-graph replay re-emits from the captured maps), then build the row table.  ``mEnable``:
+    a device word; at 0 the launch has no rows and emits nothing."""
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
     widx = cutlass.Int32(tidx) // cutlass.Int32(32)
     lane_idx = cutlass.Int32(tidx) % cutlass.Int32(32)
     n_batch = cutlass.Int32(cu_seqlens.shape[0]) - cutlass.Int32(1)
-    build_descs_body(widx, base_k, base_tinv, desc_words, cu_seqlens, k, tinv, n_batch, b_t, expand_num, k_slots=k_slots)
-    emit_tinv_rows(b_t, expand_num, cu_seqlens, mRows, mCount, lane_idx)
+    n_emit = None
+    if cutlass.const_expr(mEnable is not None):
+        n_emit = n_batch if cutlass.Int32(mEnable[0]) != cutlass.Int32(0) else cutlass.Int32(0)
+    build_descs_body(widx, base_k, base_tinv, desc_words, cu_seqlens, k, tinv, n_batch, b_t, expand_num, k_slots=k_slots, seq_plan=mSeqPlan, n_emit=n_emit)
+    if cutlass.const_expr(mEnable is not None):
+        if cutlass.Int32(mEnable[0]) != cutlass.Int32(0):
+            emit_tinv_rows(b_t, expand_num, cu_seqlens, mRows, mCount, lane_idx)
+        else:
+            if lane_idx == cutlass.Int32(0):
+                mCount[0] = cutlass.Int32(0)
+    else:
+        emit_tinv_rows(b_t, expand_num, cu_seqlens, mRows, mCount, lane_idx)
 
 
 @cute.jit
@@ -805,6 +903,8 @@ def host(
     rows: cute.Tensor,
     row_count: cute.Tensor,
     stream: cuda.CUstream,
+    seq_plan: Optional[cute.Tensor] = None,
+    enable: Optional[cute.Tensor] = None,
 ):
     # ---- grid: one CTA per SM, capped by the tile count ------------------------------
     heads_out = cutlass.Int32(gate.shape[1])
@@ -844,9 +944,9 @@ def host(
 
     # ---- launch ----------------------------------------------------------------------
     if cutlass.const_expr(publish_desc):
-        frost_gdn_tinv_prologue(cfg.b_t, cfg.expand_num, base_desc_k, base_desc_tinv, k_desc, cu_seqlens, k, tinv, rows, row_count, cfg.k_slots).launch(
-            grid=(1, 1, 1), block=(cfg.threads_per_warp, 1, 1), stream=stream, use_pdl=USE_PDL
-        )
+        frost_gdn_tinv_prologue(
+            cfg.b_t, cfg.expand_num, base_desc_k, base_desc_tinv, k_desc, cu_seqlens, k, tinv, rows, row_count, cfg.k_slots, seq_plan, enable
+        ).launch(grid=(1, 1, 1), block=(cfg.threads_per_warp, 1, 1), stream=stream, use_pdl=USE_PDL)
     frost_gdn_tinv(
         cfg,
         cute.FastDivmodDivisorV2(heads_out),
@@ -861,6 +961,7 @@ def host(
         row_count,
         tinv,
         cutlass.Int32(cu_seqlens.shape[0] - 1),
+        seq_plan,
     ).launch(
         grid=(num_ctas, 1, 1),
         block=(cfg.threads_per_cta, 1, 1),
@@ -885,9 +986,11 @@ def frost_gdn_tinv(
     mCount: cute.Tensor,
     mTinv: cute.Tensor,
     num_batches: cutlass.Int32,
+    mSeqPlan: Optional[cute.Tensor] = None,
 ):
     """Chunk-factor kernel: persistent CTAs each own a contiguous block of the row table's (chunk row, head) tiles,
-    warp-specialized pair loop over the block."""
+    warp-specialized pair loop over the block.  ``mSeqPlan``: the sequence plan; the k rows behind a sequence's first block load
+    through the maps in the workspace's second half (``common/thd.py``)."""
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
@@ -896,6 +999,9 @@ def frost_gdn_tinv(
     bidx = cutlass.Int32(cute.arch.block_idx()[0])
     arr_words = num_batches * cutlass.Int32(TENSOR_MAP_QWORDS)
     desc_k_base = mDesc.iterator.raw_ptr()
+    late_words = None
+    if cutlass.const_expr(mSeqPlan is not None):
+        late_words = cutlass.Int32(mDesc.shape[0]) // cutlass.Int32(2)
     desc_tinv_base = desc_k_base + cutlass.Int32(1 if cfg.b_t % cfg.expand_num == 0 else cfg.expand_num + 1) * arr_words
     n_items = cutlass.Int32(mCount[0]) * heads_out.divisor
     item_begin = (bidx * n_items) // num_ctas
@@ -959,6 +1065,8 @@ def frost_gdn_tinv(
         tma_granu_elems=cfg.b_t,
         tma_subtile_stride_elems=cfg.b_t * cfg.b_t,
     )
+    if cutlass.const_expr(cfg.call_invariant_rows):
+        sFactorIn_raw = cutlass.Array(cfg.io_dtype, NG * 2 * cfg.b_t * cfg.b_t, space=SMEM, alignment=cfg.buffer_align_bytes)
     bars = make_bars(cfg)
     tmem_base_slot = cutlass.Array(cutlass.Int32, 1, space=SMEM, alignment=16)
     cumsumlog_smem_layout_staged = cute.make_layout((cfg.b_t, 1, 2, NG * GS))
@@ -1007,6 +1115,8 @@ def frost_gdn_tinv(
             mRows,
             desc_k_base=desc_k_base,
             arr_words=arr_words,
+            late_words=late_words,
+            mSeqPlan=mSeqPlan,
             sK_tma=sK_tma,
             bars=bars,
             heads_out=heads_out,
@@ -1078,6 +1188,10 @@ def frost_gdn_tinv(
                         cute.make_layout((cfg.b_t, 1, 2, GS)),
                     ),
                     bars=bars,
+                    item_begin=item_begin,
+                    mRows=mRows,
+                    heads_out=heads_out,
+                    sFactorIn=sFactorIn_raw.data_ptr() if cutlass.const_expr(cfg.call_invariant_rows) else None,
                 )
 
     nvvm.barrier_cta_sync()
@@ -1098,6 +1212,7 @@ class GdnTinvCfg:
     safe_gate: bool = False
     beta_sigmoid: bool = False
     allow_neg_eigval: bool = False
+    call_invariant_rows: bool = False
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
     b_t: int = CFG.B_T
@@ -1146,10 +1261,15 @@ def build_cfg(
     expand_num: int = 1,
     k_slots: int = 1,
     beta_slots: int = 1,
+    call_invariant_rows: bool = False,
 ) -> GdnTinvCfg:
-    """Build the per-compile ``GdnTinvCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32)."""
+    """Build the per-compile ``GdnTinvCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32).
+    ``call_invariant_rows``: the factor of the three-step product rows whose bytes do not depend on the call
+    (``gdn_prefill_f16.build_cfg``); raises at another ``expand_num``."""
     if d_k not in KEY_DIMS:
         raise ValueError(f"the chunk-factor pass serves d_k in {KEY_DIMS}, got d_k={d_k}")
+    if call_invariant_rows and expand_num != GROUP_ROWS:
+        raise ValueError(f"call_invariant_rows needs expand_num = {GROUP_ROWS}, got expand_num={expand_num}")
     cfg = GdnTinvCfg(
         io_dtype=io_dtype,
         acc_dtype=cutlass.Float32,
@@ -1162,7 +1282,11 @@ def build_cfg(
         expand_num=expand_num,
         k_slots=k_slots,
         beta_slots=beta_slots,
+        call_invariant_rows=bool(call_invariant_rows),
     )
+    if call_invariant_rows:
+        # the M tiles of the pairs in flight take a K stage's room
+        cfg.smem_k_stages = CFG.SMEM_K_STAGES - 1
     n_groups = len(cfg.compute_group_warp_ids)
     n_group_warps = len(cfg.compute_group_warp_ids[0])
     other_threads = cfg.threads_per_warp * 4

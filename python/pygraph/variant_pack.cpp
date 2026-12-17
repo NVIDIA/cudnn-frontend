@@ -223,11 +223,41 @@ numel_of(const std::vector<int64_t> &shape) {
     return n;
 }
 
+// Whether two layouts address the same elements in another axis order: equal (extent, stride) pairs over the
+// non-singleton axes, as multisets.
+bool
+same_axes_permuted(const std::vector<int64_t> &shape,
+                   const std::vector<int64_t> &stride,
+                   const std::vector<int64_t> &want_shape,
+                   const std::vector<int64_t> &want_stride) {
+    auto axes = [](const std::vector<int64_t> &n, const std::vector<int64_t> &st) {
+        std::vector<std::pair<int64_t, int64_t>> out;
+        for (size_t d = 0; d < n.size() && d < st.size(); d++)
+            if (n[d] != 1) out.emplace_back(n[d], st[d]);
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    if (stride.size() != shape.size() || want_stride.size() != want_shape.size()) return false;
+    return axes(shape, stride) == axes(want_shape, want_stride);
+}
+
 std::vector<int64_t>
 dense_stride_of(const std::vector<int64_t> &shape) {
     std::vector<int64_t> dense(shape.size(), 1);
     for (int d = static_cast<int>(shape.size()) - 2; d >= 0; d--) dense[d] = dense[d + 1] * shape[d + 1];
     return dense;
+}
+
+// Row-major dense on its non-singleton axes (a singleton's stride is free).
+bool
+dense_on_extents(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
+    if (stride.size() != shape.size()) return false;
+    int64_t dense = 1;
+    for (size_t d = shape.size(); d-- > 0;) {
+        if (shape[d] != 1 && stride[d] != dense) return false;
+        dense *= shape[d];
+    }
+    return true;
 }
 
 // A cuDNN (element) geometry as the STORAGE-slot geometry a buffer reports
@@ -997,6 +1027,30 @@ class VariantPackNative {
             }
             if (operand.shape == want.shape) {
                 if (own_bytes == want.slot_bytes && want.dtype.bits > 0) operand.dtype = want.dtype;
+                // Equal extents do not name the axes: with S == H a (B, S, H, D) storage slice has the shape of its
+                // (B, H, S, D) declaration. A declaration spelling non-dense strides names the storage, so a buffer
+                // addressing exactly its elements is read as declared, as the backend does. Under a dense
+                // declaration the caller's own strides stay.
+                if (own_bytes == want.slot_bytes && operand.stride != want.stride &&
+                    !dense_on_extents(want.shape, want.stride)) {
+                    const auto own_stride = operand.stride.empty() ? dense_stride_of(operand.shape) : operand.stride;
+                    if (own_stride != want.stride &&
+                        same_axes_permuted(operand.shape, own_stride, want.shape, want.stride)) {
+                        operand.stride = want.stride;
+                        described.push_back(i);
+                    }
+                }
+                continue;
+            }
+            // A strided view of the declared elements in another axis order (K and V bound as (B, S, H, D) slices of
+            // one interleaved buffer for a (B, H, S, D) declaration) is the declaration: the graph names the axes.
+            if (own_bytes == want.slot_bytes && !operand.stride.empty() &&
+                same_axes_permuted(operand.shape, operand.stride, want.shape, want.stride)) {
+                operand.ndim   = static_cast<int32_t>(want.shape.size());
+                operand.shape  = want.shape;
+                operand.stride = want.stride;
+                if (want.dtype.bits > 0) operand.dtype = want.dtype;
+                described.push_back(i);
                 continue;
             }
             const int64_t own_span =
@@ -1041,6 +1095,28 @@ class VariantPackNative {
                     return false;
                 }
                 break;
+            }
+        }
+        return true;
+    }
+
+    bool
+    all_tma_layout(const std::vector<size_t> &indices, std::string &offender) const {
+        for (size_t i : indices) {
+            const Operand &operand = operands_.at(i);
+            if (!operand.filled || operand.ndim < 3) continue;
+            const int64_t bytes = (static_cast<int64_t>(operand.dtype.bits) * operand.dtype.lanes) / 8;
+            if (bytes <= 0 || 16 % bytes != 0) continue;
+            bool aligned    = reinterpret_cast<uintptr_t>(operand.data) % 16 == 0;
+            int64_t compact = 1;
+            for (int d = operand.ndim - 1; aligned && d >= 0; d--) {
+                const int64_t stride = operand.stride.empty() ? compact : operand.stride[d];
+                if (d < operand.ndim - 1 && operand.shape[d] != 1 && stride % (16 / bytes) != 0) aligned = false;
+                compact *= operand.shape[d];
+            }
+            if (!aligned) {
+                offender = std::to_string(i);
+                return false;
             }
         }
         return true;
@@ -1307,15 +1383,42 @@ read_buffer_extent(py::handle buffer) {
     return read_buffer_extent_with_device(buffer, nullptr);
 }
 
-// The graph owns this provider-independent schema. It owns no Python objects,
-// tensor addresses, stream, or plan: selection and observations remain per call.
+// The graph owns this provider-independent schema. It retains no caller
+// buffers, addresses, stream, or plan. Only graph-owned scalar default bytes
+// are copied here; explicit bindings and observations remain per call.
 // Only the most recent metadata snapshot is cached. In-flight packs own their
 // immutable snapshot, so re-entry cannot change an earlier call's overrides.
 class OrderedBindingSchema {
     std::vector<int64_t> uids_;
     DeclaredLayout declared_;
     bool strict_;
+    struct ScalarDefault {
+        size_t slot;
+        int code;
+        int bits;
+        alignas(8) unsigned char value[8]{};
+    };
+    std::vector<ScalarDefault> defaults_;
     std::shared_ptr<const OrderedGeometry> cached_;
+
+    void
+    fill_defaults(VariantPackNative &pack, const std::vector<size_t> &unread = {}) const {
+        for (auto const &value : defaults_) {
+            if (pack.is_filled(value.slot) || std::find(unread.begin(), unread.end(), value.slot) != unread.end())
+                continue;
+            auto const &declared = declared_.slots()[value.slot];
+            pack.set_operand(value.slot,
+                             reinterpret_cast<int64_t>(value.value),
+                             declared.present ? declared.shape : std::vector<int64_t>{1, 1, 1, 1},
+                             declared.present ? declared.stride : std::vector<int64_t>{1, 1, 1, 1},
+                             value.code,
+                             value.bits,
+                             1,
+                             value.bits / 8,
+                             kDLCPU,
+                             0);
+        }
+    }
 
     static py::sequence
     sequence(py::handle object, const char *name) {
@@ -1440,17 +1543,46 @@ class OrderedBindingSchema {
     }
 
    public:
-    OrderedBindingSchema(std::vector<int64_t> uids, const DeclaredLayout &declared, bool strict)
+    OrderedBindingSchema(std::vector<int64_t> uids,
+                         const DeclaredLayout &declared,
+                         bool strict,
+                         const py::dict &defaults)
         : uids_(std::move(uids)), declared_(declared), strict_(strict) {
         if (uids_.size() != declared_.size() || !std::is_sorted(uids_.begin(), uids_.end()) ||
             std::adjacent_find(uids_.begin(), uids_.end()) != uids_.end())
             throw py::value_error("An ordered binding schema needs distinct sorted graph uids and their layout");
+        defaults_.reserve(defaults.size());
+        for (auto item : defaults) {
+            auto uid = py::cast<int64_t>(item.first);
+            // Workspace/replacement targets can have cached values too, but
+            // they are not caller inputs and must remain internal.
+            auto found = std::lower_bound(uids_.begin(), uids_.end(), uid);
+            if (found == uids_.end() || *found != uid) continue;
+            auto scalar = py::cast<py::tuple>(item.second);
+            if (scalar.size() != 3) throw py::value_error("Invalid scalar default metadata");
+            ScalarDefault value{
+                static_cast<size_t>(found - uids_.begin()), py::cast<int>(scalar[0]), py::cast<int>(scalar[1])};
+            auto bytes = py::cast<py::bytes>(scalar[2]);
+            if (value.bits <= 0 || value.bits % 8 || bytes.size() != static_cast<size_t>(value.bits / 8) ||
+                bytes.size() > sizeof(value.value))
+                throw py::value_error("Invalid scalar default width");
+            std::memcpy(value.value, bytes.data(), bytes.size());
+            defaults_.push_back(value);
+        }
+    }
+
+    std::vector<size_t>
+    read_mapping(VariantPackNative &pack, const py::dict &inputs) const {
+        auto unread = pack.read_from(inputs, uids_);
+        fill_defaults(pack, unread);
+        return unread;
     }
 
     std::vector<size_t>
     finish(VariantPackNative &pack, const std::vector<size_t> &from_graph) const {
         if (!pack.ordered_geometry || pack.size() != uids_.size())
             throw py::value_error("Invalid ordered execution pack");
+        fill_defaults(pack);
         if (strict_) {
             auto hole = pack.first_unfilled();
             if (hole >= 0)
@@ -1709,7 +1841,12 @@ per graph; ``VariantPackNative.describe_from`` compares a whole pack against it.
         .def("__len__", &DeclaredLayout::size);
 
     py::class_<OrderedBindingSchema>(m, "_OrderedBindingSchema")
-        .def(py::init<std::vector<int64_t>, const DeclaredLayout &, bool>())
+        .def(py::init<std::vector<int64_t>, const DeclaredLayout &, bool, const py::dict &>(),
+             py::arg("uids"),
+             py::arg("declared"),
+             py::arg("strict"),
+             py::arg("defaults") = py::dict())
+        .def("read_mapping", &OrderedBindingSchema::read_mapping)
         .def(
             "read",
             [](OrderedBindingSchema &schema,
@@ -1791,9 +1928,15 @@ its parts.
                  bool ok = self.all_contiguous(offender);
                  return py::make_tuple(ok, offender);
              })
-        .def("all_dense_layout", [](const VariantPackNative &self) {
+        .def("all_dense_layout",
+             [](const VariantPackNative &self) {
+                 std::string offender;
+                 bool ok = self.all_dense_layout(offender);
+                 return py::make_tuple(ok, offender);
+             })
+        .def("all_tma_layout", [](const VariantPackNative &self, const std::vector<size_t> &indices) {
             std::string offender;
-            bool ok = self.all_dense_layout(offender);
+            bool ok = self.all_tma_layout(indices, offender);
             return py::make_tuple(ok, offender);
         });
     init_sdpa_thd_binding(m);

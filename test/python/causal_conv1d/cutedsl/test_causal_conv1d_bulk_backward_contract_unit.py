@@ -222,15 +222,13 @@ def test_v2_cpasync_planner_is_safe_for_arbitrary_t_d_and_sm(monkeypatch):
 
 def test_v2_cpasync_burst_store_uses_compact_row_major_staging():
     # This is the only test in this host-contract module that imports a kernel
-    # implementation directly.  The public dependency floor stays at 4.6.2 for
-    # downstreams such as vLLM/SGLang, while FROST's tile-DSL primitives require
-    # 4.7.0.  Keep exercising the host contracts on 4.6.2 and skip only this
-    # implementation-detail assertion there.
+    # implementation directly.  Keep exercising the host contracts below the
+    # DSL floor and skip only this implementation-detail assertion there.
     from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
-        pytest.skip("the v2-cpasync kernel requires nvidia-cutlass-dsl>=4.7.0")
+        pytest.skip("the v2-cpasync kernel requires nvidia-cutlass-dsl>=4.8.0")
 
     from cudnn.causal_conv1d_bulk_sm100.backward_kernel_vec2_cpasync import (
         _DX_STAGE_STRIDE,
@@ -377,6 +375,19 @@ def test_backward_rejects_wrong_packed_metadata_dtype(monkeypatch):
 def test_backward_uses_the_shared_architecture_allowlist(monkeypatch):
     with pytest.raises(RuntimeError, match="does not support compute capability"):
         _support_checked_api(monkeypatch, capability=(10, 1))
+
+
+def test_backward_serves_sm107_only_with_a_dsl_for_its_target(monkeypatch):
+    backward, *_ = _load_backward()
+
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda compute_capability: None)
+    api, *_ = _support_checked_api(monkeypatch, capability=(10, 7))
+    assert api.kernel_variant == _support_checked_api(monkeypatch, capability=(10, 3))[0].kernel_variant
+
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda compute_capability: "an older compiler" if compute_capability == (10, 7) else None)
+    with pytest.raises(RuntimeError, match="causal_conv1d_bulk backward: an older compiler"):
+        _support_checked_api(monkeypatch, capability=(10, 7))
+    _support_checked_api(monkeypatch, capability=(10, 3))
 
 
 @pytest.mark.parametrize("case", ["rank", "shape", "dtype", "stride", "alignment"])

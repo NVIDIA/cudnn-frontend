@@ -39,6 +39,7 @@ def test_manifest_names_every_dependency_and_is_deterministic():
         "compute_capability",
         "sm_count",
         "l2_bytes",
+        "pdl",
     ):
         assert field in m and isinstance(m[field], str) and m[field], field
     assert m["schema"] == cc._SCHEMA and m["cudnn_frontend"] == cudnn.__version__
@@ -65,6 +66,52 @@ def test_source_digest_covers_every_directory_of_the_package(tmp_path, monkeypat
     monkeypatch.setattr(cudnn, "__path__", installed[:1])
     monkeypatch.setattr(cc, "_SOURCE_DIGESTS", {})
     assert cc._cudnn_source_digest() == cc.source_tree_digest(pathlib.Path(installed[0])) != first
+
+
+def test_manifest_separates_the_pdl_opt_out(monkeypatch):
+    """Kernel modules read the PDL opt-out when they load, so a kernel compiled under it must not serve a process without it."""
+    from cudnn.frost.pdl import ENV_DISABLE
+
+    from cudnn.frost import pdl
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(ENV_DISABLE, raising=False)
+    on = cc.environment_manifest(portable=True)
+    monkeypatch.setenv(ENV_DISABLE, "1")
+    off = cc.environment_manifest(portable=True)
+    assert (on["pdl"], off["pdl"]) == ("on", "off")
+    assert {k: v for k, v in on.items() if k != "pdl"} == {k: v for k, v in off.items() if k != "pdl"}
+
+
+def test_manifest_refuses_a_process_whose_pdl_reads_disagree(monkeypatch):
+    """A kernel constant read the opt-out before it changed: this process holds objects of both policies, so its manifest is
+    unknown and the persistent cache neither serves nor stores them."""
+    from cudnn.frost import pdl
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(pdl.ENV_DISABLE, raising=False)
+    assert pdl.graph_pdl_default()  # an import-time read
+    monkeypatch.setenv(pdl.ENV_DISABLE, "1")
+    assert cc.environment_manifest(portable=True)["pdl"] == "unknown"
+
+
+def test_portable_manifest_keeps_only_what_every_object_depends_on(monkeypatch):
+    """A portable entry survives another driver, part name, SM count or L2 of the same compute capability."""
+    full, portable = cc.environment_manifest(), cc.environment_manifest(portable=True)
+    assert portable["tier"] == "portable" and portable["host_arch"] not in ("", "unknown")
+    for k in ("cuda_driver", "device_name", "sm_count", "l2_bytes"):
+        assert k not in portable
+    for k in ("schema", "cudnn_frontend", "cudnn_source", "cutlass_dsl", "tvm_ffi", "compute_capability"):
+        assert portable[k] == full[k]
+    from cudnn.frost import device as dev
+
+    monkeypatch.setattr(dev, "multiprocessor_count", lambda d: 68)
+    monkeypatch.setattr(dev, "device_name", lambda d: "another part")
+    assert cc.environment_manifest(portable=True) == portable
+    assert cc.environment_manifest() != full
+    other_cc = (10, 0) if full["compute_capability"] == "9.0" else (9, 0)
+    monkeypatch.setattr(dev, "compute_capability", lambda d: other_cc)
+    assert cc.environment_manifest(portable=True) != portable
 
 
 def test_entry_location_is_the_content_hash_of_manifest_and_key(tmp_path):
@@ -593,6 +640,36 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     return entry
 
 
+def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(tmp_path, monkeypatch):
+    """The memo is per tier: a kernel first compiled environment-keyed and then requested portable reaches the portable
+    directory too, so a plan recorded under each tier carries an entry."""
+    manifests = {
+        False: {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "sm_count": "148"},
+        True: {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "tier": "portable"},
+    }
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifests[portable]))
+    tiers = []
+
+    def persistent(fn, args, kwargs, *, cache_key, symbol, options, portable=False):
+        tiers.append(portable)
+        _fake_entry(tmp_path, manifests[portable])
+        return object()
+
+    monkeypatch.setattr(cc, "_compile_persistent", persistent)
+    monkeypatch.setattr(cc, "memo_enabled", lambda: True)
+    cc.set_cache_dir(tmp_path)
+    try:
+        with cc.record_entries() as environment_keyed:
+            first = cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi")
+        with cc.record_entries() as portable:
+            second = cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi", portable=True)
+        assert tiers == [False, True] and first is not second
+        assert len(environment_keyed) == 1 and len(portable) == 1 and environment_keyed != portable
+        assert cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi", portable=True) is second
+    finally:
+        cc.set_cache_dir(None)
+
+
 def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, monkeypatch):
     manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "cuda_driver": "13020"}
     monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))
@@ -633,3 +710,31 @@ def test_record_entries_collects_only_persisted_entries(tmp_path, monkeypatch):
         cc._record("k", "kernel", "--enable-tvm-ffi")  # outside any block: a no-op
     finally:
         cc.set_cache_dir(None)
+
+
+def test_manifest_separates_bound_compiler_and_arch_override(monkeypatch, tmp_path):
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (13, 4))
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    native = cc.environment_manifest()
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (12, 9))
+    cu12 = cc.environment_manifest()
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (13, 4))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100f")
+    forced = cc.environment_manifest()
+    entries = [cc._entry_dir(tmp_path, m, "same-kernel") for m in (native, cu12, forced)]
+    assert len(set(entries)) == 3
+
+
+def test_in_process_memo_separates_forced_architecture(monkeypatch):
+    monkeypatch.setattr(cc, "_compile_persistent", lambda *a, **k: object())
+    monkeypatch.setattr(cc, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(cc, "_memo_device", lambda: (0, 0))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    native = cc.compile_cached(lambda: None, cache_key="arch-test")
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100f")
+    family = cc.compile_cached(lambda: None, cache_key="arch-test")
+    assert family is not native
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    assert cc.compile_cached(lambda: None, cache_key="arch-test") is native

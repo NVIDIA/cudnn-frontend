@@ -4,8 +4,9 @@
 """Bitwise replay and batch invariance of the blk64 block-sparse attention API (``sparse_block_size=64``).
 
 The suite drives the public ``block_sparse_attention_forward`` / ``block_sparse_attention_backward`` /
-``block_sparse_attention_prepare_backward`` entry points on SM90 (the blk64 kernels this PR changes) and, through the
-same API, the SM100/SM103 blk64 path. Every case is L0.
+``block_sparse_attention_backward_metadata`` entry points on SM90 (the blk64 kernels this PR changes) and, through the
+same API, the SM100/SM103 blk64 path. The SM120 cluster cases cover BF16 forward with four splits.
+SM120 has no BSA backward. Every case is L0.
 
 Forward (BF16 and FP16): four configurations, each run in both datatypes for replay and for batch invariance:
 fixed-count lists; variable counts with empty rows (``allow_empty_block_nums=True``) and partial KV blocks through
@@ -22,7 +23,7 @@ of skipping.
 Backward (BF16, head dimension 128, MHA by contract) on its routes: the regular kernel with direct dK/dV stores
 (one Q group, whole KV blocks), the regular kernel with the FP32 dK/dV workspace (several Q groups), the paired-KV
 kernel (forced through ``_BLK64_PAIRED_KV_MIN_KV_TASKS`` as the sibling tests do, several Q groups), and on SM90
-the prepared-metadata route (``block_sparse_attention_prepare_backward`` + ``metadata=``) over the regular and the
+the prepared-metadata route (``block_sparse_attention_backward_metadata`` + ``metadata=``) over the regular and the
 paired kernels (off SM90 those cases skip by contract, again only after the API has rejected the prepare call).
 Every route is asserted through the dispatcher's own decisions, checked against the FP32 reference, and its
 empty-row dQ must be zero; the prepared route must match the default route numerically and, where the arithmetic
@@ -50,7 +51,7 @@ import torch
 
 import frost_routing
 from block_sparse_attention.cutedsl.bsa_reference import attention_reference, block_sparse_mask
-from block_sparse_attention.cutedsl.bsa_utils import import_bsa
+from block_sparse_attention.cutedsl.bsa_utils import cuda_graph, import_bsa
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 from test_utils import bitwise_bits
 
@@ -98,7 +99,7 @@ FORWARD_CASES = {f"{name}-{config}": (DTYPES[name], *FORWARD_CONFIGS[config]) fo
 # instance of it: the text the rejection must carry, and the clause the skip names.
 CONTRACT = {
     "fp16": ("BF16", "the SM100/SM103 blk64 forward serves BF16 only"),
-    "prepared": ("SM90 blk64 backward only", "block_sparse_attention_prepare_backward serves the SM90 blk64 backward only"),
+    "prepared": ("SM90 blk64 backward only", "block_sparse_attention_backward_metadata serves the SM90 blk64 backward only"),
 }
 
 
@@ -321,7 +322,7 @@ def force_paired(monkeypatch, interface):
 
 
 def prepare(ops, inputs, bucket):
-    return ops.block_sparse_attention_prepare_backward(
+    return ops.block_sparse_attention_backward_metadata(
         inputs["idx"],
         inputs["width"],
         inputs["sizes"],
@@ -487,6 +488,46 @@ class TestBlk64Forward:
         check_forward_reference(inputs, actual)
         recorded = {**tensors_of(inputs), "width": torch.tensor([inputs["width"]], dtype=torch.int32)}
         assert_golden(f"bsa-blk64-fprop-{name}", recorded, actual, allowed_inf=ALLOWED_INF)
+
+
+class TestSm120Cluster:
+    @pytest.fixture
+    def ops(self):
+        return import_bsa(archs=(120,), min_cutedsl=(4, 8, 0))
+
+    def test_bf16_split4_replay_and_batch(self, ops):
+        problem = make_problem(dtype=torch.bfloat16, **STRESS_SHAPE, counts="variable", sizes="tail", seed=7415)
+        inputs = pack(problem, problem.samples)
+        actual = assert_replays(lambda: run_forward(ops, inputs, kv_splits=4), allowed_inf=ALLOWED_INF)
+        check_forward_reference(inputs, actual)
+        first, other = problem.samples
+        neighbor = make_problem(dtype=torch.bfloat16, **STRESS_SHAPE, counts="variable", sizes=problem.sizes, seed=7416).samples[0]
+        for samples in ((first,), (other, first), (first, neighbor, first)):
+            result = run_forward(ops, pack(problem, samples), kv_splits=4)
+            for pos, sample in enumerate(samples):
+                if sample is first:
+                    assert_bitwise(piece(result, pos), piece(actual, 0), f"batch size {len(samples)}, position {pos}")
+
+    def test_bf16_split4_golden(self, ops):
+        problem = make_problem(dtype=torch.bfloat16, **FORWARD_SHAPE, counts="variable", sizes="partial", seed=7415)
+        inputs = pack(problem, problem.samples)
+        actual = assert_replays(lambda: run_forward(ops, inputs, kv_splits=4), repeats=3, allowed_inf=ALLOWED_INF)
+        check_forward_reference(inputs, actual)
+        assert_golden("bsa-sm120-blk64-fprop-bf16-split4", tensors_of(inputs), actual, allowed_inf=ALLOWED_INF)
+
+    def test_bf16_split4_warm_stress(self, ops):
+        from warm_stress import StressCase, assert_warm_stress, stress_validation
+
+        problem = make_problem(dtype=torch.bfloat16, batch=1, heads=4, q_blocks=16, kv_blocks=16, width=16, counts="fixed", sizes=None, seed=7415)
+        inputs = pack(problem, problem.samples)
+        check_forward_reference(inputs, run_forward(ops, inputs, kv_splits=4))
+        with cuda_graph() as graph:
+            with torch.cuda.graph(graph):
+                result = ops.block_sparse_attention_forward(inputs["q"], inputs["k"], inputs["v"], inputs["idx"], 16, sparse_block_size=64, kv_splits=4)
+            assert_warm_stress(
+                StressCase("sm120-blk64-bf16-split4", graph.replay, dict(result), thread_blocks=4 * 16 * 4, refills_per_launch=3),
+                validation=stress_validation(cluster=4),
+            )
 
 
 class TestBlk64Backward:

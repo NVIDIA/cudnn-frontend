@@ -553,6 +553,7 @@ def _gated_plan(kind="moe", E=6, S=512, N=256, K=512, *, rows=None, fp8=False, s
 
 
 @requires_sm100
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("case", list(_GATED_RELEASES))
 def test_a_gated_pair_releases_its_slot_behind_every_word_it_read(case, monkeypatch, tmp_path):
     """In the generated PTX of a pair: every slot release is computed from the words read, the pass word included."""
@@ -567,6 +568,7 @@ def test_a_gated_pair_releases_its_slot_behind_every_word_it_read(case, monkeypa
 
 
 @requires_sm100
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("kind", ["moe", "gather"])
 def test_a_lanes_quantize_stores_what_it_read_of_the_column_maxima(kind, monkeypatch, tmp_path):
     """In the generated PTX of a quantize block across the lanes: the maxima a lane loads behind the epilogue's
@@ -1105,6 +1107,7 @@ def test_only_a_general_gated_pair_evaluates_silu_through_tanh_approx():
 
 
 @requires_sm100
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize(
     "case",
     ["dense_bf16", "gather_fp8", "gather_swap_fp8", "dense_one_gemm"],

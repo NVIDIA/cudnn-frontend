@@ -44,8 +44,12 @@ from cuda.bindings import driver as _cuda
 from cutlass.cute.runtime import make_fake_stream
 
 from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.pdl import graph_pdl_default
 from cudnn.frost.tile_dsl.tma import st_global_v4
 
+# Under CUDNN_FRONTEND_DISABLE_PDL=1 the fill is an ordinary stream-ordered launch (its griddepcontrol instructions are
+# then no-ops), like the general grouped template behind it.
+USE_PDL = graph_pdl_default()
 THREADS = 128
 VEC_BYTES = 16
 # Thread blocks per SM the grid is capped at: a 512-token output of 7168 fp32 columns (14.7 MB) is 14 stores per thread
@@ -86,7 +90,7 @@ def frost_moe_combine_zero(base: cutlass.Int64, pitch: cutlass.Int64, row_vecs: 
         row += cutlass.Int64(gdy)
 
 
-frost_moe_combine_zero.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_moe_combine_zero.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -99,7 +103,7 @@ def _launch(
     grid_y: cutlass.Int32,
     stream: _cuda.CUstream,
 ):
-    frost_moe_combine_zero(base, pitch, row_vecs, rows).launch(grid=(grid_x, grid_y, 1), block=(THREADS, 1, 1), use_pdl=True, stream=stream)
+    frost_moe_combine_zero(base, pitch, row_vecs, rows).launch(grid=(grid_x, grid_y, 1), block=(THREADS, 1, 1), use_pdl=USE_PDL, stream=stream)
 
 
 class CombineZero:
