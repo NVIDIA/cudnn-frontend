@@ -4364,67 +4364,63 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
     CHECK_CUDNN_FRONTEND_ERROR(check_sm90_fp8_dropout_());
     CHECK_CUDNN_FRONTEND_ERROR(check_backend_supports_disable_cooperative_());
 
-    // A node's preferred engine (INode::override_heuristics_query) goes FIRST and the heuristics' configs follow it:
-    // the deterministic SDPA backward on Blackwell needs the part's own bprop engine, which no heuristics mode proposes
-    // (they return only the SM80 bprop over a quadratic dS workspace, 5-26x slower on cc 10.7, or nothing for D192 /
-    // D256). A preference that the backend cannot create is skipped with a WARN (cuDNN 9.24.0.43 declines engine 17 on
-    // cc 10.7); one that is created but fails later leaves the heuristics' configs behind it for build_plans.
-    bool preferred_enqueued = false;
+    // A node's preferred engine (INode::override_heuristics_query) ranks against the heuristics' configs as the node
+    // says (INode::preferred_config_rank). The deterministic SDPA backward on Blackwell needs the part's own bprop
+    // engine, which no heuristics mode proposes (they return only the SM80 bprop over a quadratic dS workspace, 5-26x
+    // slower on cc 10.7, or nothing for D192 / D256). A preference that the backend cannot create is skipped with a
+    // WARN (cuDNN 9.24.0.43 declines engine 17 on cc 10.7), unless it is the ONLY admissible config; one that is
+    // created but fails later leaves the heuristics' configs beside it for build_plans.
+    using PreferredConfigRank = INode::PreferredConfigRank;
+    std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>> preferred{-1, {}};
+    PreferredConfigRank preferred_rank = PreferredConfigRank::AHEAD;
     for (auto &sub_node : sub_nodes) {
-        if (auto [engine_id, user_knobs] = sub_node->override_heuristics_query(); engine_id != -1) {
+        if (preferred = sub_node->override_heuristics_query(); preferred.first != -1) {
+            preferred_rank = sub_node->preferred_config_rank();
+            break;
+        }
+    }
+    bool preferred_enqueued      = false;
+    auto const enqueue_preferred = [&]() -> error_t {
+        auto const &[engine_id, user_knobs] = preferred;
+        char const *const where = preferred_rank == PreferredConfigRank::AHEAD    ? " ahead of the heuristics query"
+                                  : preferred_rank == PreferredConfigRank::BEHIND ? " behind the heuristics query"
+                                                                                  : " as the only admissible config";
 #ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
-            CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with user knobs "
-                                                                  << nlohmann::json(user_knobs).dump()
-                                                                  << " ahead of the heuristics query");
+        CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with user knobs "
+                                                              << nlohmann::json(user_knobs).dump() << where);
 #else
-            CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with "
-                                                                  << static_cast<int>(user_knobs.size())
-                                                                  << " user knobs ahead of the heuristics query");
+        CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with "
+                                                              << static_cast<int>(user_knobs.size()) << " user knobs"
+                                                              << where);
 #endif
-            int64_t const plan_count_before = get_execution_plan_count();
-            auto preferred_status           = create_execution_plan(engine_id, user_knobs);
-            if (preferred_status.is_good()) {
-                preferred_enqueued = true;
-            } else {
-                // Nothing enqueued yet: the graph takes the path a graph without a preference takes. A failure past
-                // the enqueue is a property query on a created config and still propagates.
-                RETURN_CUDNN_FRONTEND_ERROR_IF(get_execution_plan_count() != plan_count_before,
-                                               preferred_status.get_code(),
-                                               preferred_status.get_message());
-                CUDNN_FE_LOG_LABEL_ENDL("WARN: The backend does not serve the preferred engine ID "
-                                        << engine_id << " for this graph on this device ("
-                                        << preferred_status.get_message() << "); using the heuristics query alone.");
-            }
-            break;
-        }
-    }
-
-    // A node's last-resort config (INode::fallback_heuristics_query) goes BEHIND the heuristics' configs: a
-    // deterministic FP8 SDPA backward the caller did not ask for is used only when the backend offers nothing else.
-    std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>> fallback{-1, {}};
-    for (auto &sub_node : sub_nodes) {
-        if (fallback = sub_node->fallback_heuristics_query(); fallback.first != -1) {
-            break;
-        }
-    }
-    auto const enqueue_fallback = [&]() -> error_t {
-        if (fallback.first == -1) {
-            return {error_code_t::OK, ""};
-        }
         int64_t const plan_count_before = get_execution_plan_count();
-        auto fallback_status            = create_execution_plan(fallback.first, fallback.second);
-        if (fallback_status.is_good()) {
-            CUDNN_FE_LOG_LABEL_ENDL("INFO: Appended fallback engine ID " << fallback.first
-                                                                         << " behind the heuristics' configs.");
+        auto preferred_status           = create_execution_plan(engine_id, user_knobs);
+        if (preferred_status.is_good()) {
+            preferred_enqueued = true;
             return {error_code_t::OK, ""};
         }
-        RETURN_CUDNN_FRONTEND_ERROR_IF(
-            get_execution_plan_count() != plan_count_before, fallback_status.get_code(), fallback_status.get_message());
-        CUDNN_FE_LOG_LABEL_ENDL("WARN: The backend does not serve the fallback engine ID "
-                                << fallback.first << " for this graph on this device (" << fallback_status.get_message()
-                                << ").");
+        // Nothing enqueued yet: the graph takes the path a graph without a preference takes. A failure past the
+        // enqueue is a property query on a created config and still propagates.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(get_execution_plan_count() != plan_count_before,
+                                       preferred_status.get_code(),
+                                       preferred_status.get_message());
+        RETURN_CUDNN_FRONTEND_ERROR_IF(preferred_rank == PreferredConfigRank::ONLY,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "The backend does not serve engine ID " + std::to_string(engine_id) +
+                                           ", the only admissible config for this graph on this device (" +
+                                           preferred_status.get_message() + ").");
+        CUDNN_FE_LOG_LABEL_ENDL("WARN: The backend does not serve the preferred engine ID "
+                                << engine_id << " for this graph on this device (" << preferred_status.get_message()
+                                << "); using the heuristics query alone.");
         return {error_code_t::OK, ""};
     };
+    if (preferred.first != -1 && preferred_rank != PreferredConfigRank::BEHIND) {
+        CHECK_CUDNN_FRONTEND_ERROR(enqueue_preferred());
+        if (preferred_rank == PreferredConfigRank::ONLY) {
+            CUDNN_FE_LOG_BANNER("  HEURISTICS QUERY ALL OK  ");
+            return {error_code_t::OK, ""};
+        }
+    }
 
     // Separate OPENSOURCE from cuDNN modes
     bool has_opensource = false;
@@ -4470,21 +4466,15 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
                                                                      device_properties,
                                                                      plans.get_max_shared_mem_allowed(),
                                                                      context.get_disable_cooperative());
+        if (heuristics_status.is_bad() && preferred.first != -1 && preferred_rank == PreferredConfigRank::BEHIND) {
+            CHECK_CUDNN_FRONTEND_ERROR(enqueue_preferred());
+        }
         if (heuristics_status.is_bad() && preferred_enqueued) {
             // The heuristics have nothing for this graph (D192 / D256 deterministic backward), but the preferred config
             // does: the plan list is that config alone.
             CUDNN_FE_LOG_LABEL_ENDL("INFO: The heuristics query returned no configs ("
                                     << heuristics_status.get_message() << "); the preferred engine stands alone.");
             return {error_code_t::OK, ""};
-        }
-        if (heuristics_status.is_bad() && fallback.first != -1) {
-            int64_t const plan_count_before = get_execution_plan_count();
-            CHECK_CUDNN_FRONTEND_ERROR(enqueue_fallback());
-            if (get_execution_plan_count() != plan_count_before) {
-                CUDNN_FE_LOG_LABEL_ENDL("INFO: The heuristics query returned no configs ("
-                                        << heuristics_status.get_message() << "); the fallback engine stands alone.");
-                return {error_code_t::OK, ""};
-            }
         }
         CHECK_CUDNN_FRONTEND_ERROR(heuristics_status);
 
@@ -4502,8 +4492,10 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
 
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Querying engine config properties.");
         CHECK_CUDNN_FRONTEND_ERROR(plans.query_properties());
+    }
 
-        CHECK_CUDNN_FRONTEND_ERROR(enqueue_fallback());
+    if (preferred.first != -1 && preferred_rank == PreferredConfigRank::BEHIND) {
+        CHECK_CUDNN_FRONTEND_ERROR(enqueue_preferred());
     }
 
     CUDNN_FE_LOG_BANNER("  HEURISTICS QUERY ALL OK  ");

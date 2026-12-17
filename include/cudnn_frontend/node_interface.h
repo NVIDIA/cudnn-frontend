@@ -491,11 +491,13 @@ class INode {
         return {-1, {}};
     }
 
-    // A backend engine config this node accepts only as a last resort: appended BEHIND the heuristics' configs, and
-    // the plan list alone when the heuristics have none (-1 = none). Same rarity rules as override_heuristics_query.
-    virtual std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>>
-    fallback_heuristics_query() const {
-        return {-1, {}};
+    // Where override_heuristics_query's config ranks in the plan list. AHEAD and BEHIND keep the heuristics' configs as
+    // candidates too, and the config stands alone when the heuristics have none; ONLY admits no other config, so a
+    // backend that does not serve it fails the query.
+    enum class PreferredConfigRank { AHEAD, BEHIND, ONLY };
+    virtual PreferredConfigRank
+    preferred_config_rank() const {
+        return PreferredConfigRank::AHEAD;
     }
 
     // An SDPA forward with one query row (decode); Graph::create_execution_plans reads it.
