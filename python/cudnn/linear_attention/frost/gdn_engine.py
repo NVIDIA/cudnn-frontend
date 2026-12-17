@@ -336,6 +336,8 @@ class CompiledGdn:
                 tail=self.tail is not None or bool(self.ragged_pieces),
                 context=bool(self.has_context or node.params.get("output_context", False)),
                 open_chunk="open_chunk" in node.inputs,
+                io_name=self.io_name,
+                dim_k=K,
             )
         )
         self.output_first = self.output_first_refusal is None

@@ -104,10 +104,12 @@ def build_plan(
     cadence=0,
     summary=False,
     context=False,
+    half=False,
 ):
-    """The plan object the FROST engine builds for one GDN node (GDP with ``householders`` > 1), or for one GDN summary node."""
+    """The plan object the FROST engine builds for one GDN node (GDP with ``householders`` > 1), or for one GDN summary node.
+    ``half``: fp16 operands in place of bf16 ones."""
     total, heads_out = sum(lengths), max(heads, value_heads)
-    bf16, fp32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
+    bf16, fp32 = cudnn.data_type.HALF if half else cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
     graph = cudnn.pygraph()
     ports = dict(
         k=graph.tensor([total * householders, heads, WIDTH], data_type=bf16, name="k"),

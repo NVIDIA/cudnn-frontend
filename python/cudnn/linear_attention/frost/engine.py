@@ -199,17 +199,20 @@ class OutputFirstFacts(NamedTuple):
     tail: bool = False  # a tail or a chain group runs beside the prefill
     context: bool = False  # the forward reads or leaves a context
     open_chunk: bool = False
+    io_name: str = "bfloat16"  # the dtype of q, k, v and the output: float16 or bfloat16
+    dim_k: int = 128  # the key width
 
 
 def output_first_refusal(facts: OutputFirstFacts):
     """Why a forward plan keeps the prefill kernel's default order, or ``None`` where it takes the output-first one
     (``kernel/gdn_prefill_f16.py``: the operands of a chunk's output product first; the same bytes).  The order is a
     choice of speed, made from the call's configuration alone, and it is taken only where it measured faster than the
-    default order: on compute capability 10.0, for one sequence that runs as one launch of the value-width split (two
-    tiles of half the value columns per head, on an fp32 state table that is the seed and receives the final state), at
-    one step per token, with ``OUTPUT_FIRST_ROWS[0]`` to ``OUTPUT_FIRST_ROWS[1]`` token rows.  Several sequences measured
-    slower with it, and a chain of pieces spends its time in other kernels; a plan with checkpoint rows, a tail, a
-    context or an open chunk is not measured and keeps the default order."""
+    default order: on compute capability 10.0, for one bf16 sequence of key width 128 that runs as one launch of the
+    value-width split (two tiles of half the value columns per head, on an fp32 state table that is the seed and receives
+    the final state), at one step per token, with ``OUTPUT_FIRST_ROWS[0]`` to ``OUTPUT_FIRST_ROWS[1]`` token rows.
+    Several sequences measured slower with it, and a chain of pieces spends its time in other kernels; a plan with
+    checkpoint rows, a tail, a context or an open chunk, fp16 operands and key width 64 are not measured and keep the
+    default order."""
     if tuple(facts.compute_capability) != (10, 0):
         return "capability"
     if facts.num_seqs != 1:
@@ -228,6 +231,10 @@ def output_first_refusal(facts: OutputFirstFacts):
         return "context"
     if facts.open_chunk:
         return "open_chunk"
+    if facts.io_name != "bfloat16":
+        return "dtype"
+    if facts.dim_k != 128:
+        return "key_width"
     if not OUTPUT_FIRST_ROWS[0] <= facts.rows <= OUTPUT_FIRST_ROWS[1]:
         return "rows"
     return None

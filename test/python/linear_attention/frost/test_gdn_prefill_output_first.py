@@ -4,11 +4,12 @@
 """The output-first order of the chunked GDN prefill kernel: which plans take it, and that it writes the default order's bytes.
 
 The order puts the operands of a chunk's output product first in the two compute groups (``gdn_prefill_f16.py``).  It is a
-choice of speed that the plan makes from the call's configuration (``engine.output_first_refusal``): one sequence that runs
-as one launch of the value-width split on compute capability 10.0, inside a range of token rows.  Every other plan builds
-the default order.  The selection tests need no GPU; the plan tests read the plan object the engine builds for a graph node
-and launch nothing; the byte tests run the public op twice on the same operands, once as the plan chooses and once with the
-selection refused, and compare output and state pool bit for bit, and against the fp64 recurrence."""
+choice of speed that the plan makes from the call's configuration (``engine.output_first_refusal``): one bf16 sequence of
+key width 128 that runs as one launch of the value-width split on compute capability 10.0, inside a range of token rows.
+Every other plan builds the default order.  The selection tests need no GPU; the plan tests read the plan object the engine
+builds for a graph node and launch nothing; the byte tests run the public op twice on the same operands, once as the plan
+chooses and once with the selection refused, and compare output and state pool bit for bit, and against the fp64
+recurrence."""
 
 import pytest
 import torch
@@ -59,6 +60,8 @@ REFUSED = [
     pytest.param(dict(tail=True), "tail", id="tail"),
     pytest.param(dict(context=True), "context", id="context"),
     pytest.param(dict(open_chunk=True), "open_chunk", id="open_chunk"),
+    pytest.param(dict(io_name="float16"), "dtype", id="fp16_operands"),
+    pytest.param(dict(dim_k=64), "key_width", id="key_width_64"),
     pytest.param(dict(rows=FIRST_ROWS - 1), "rows", id="below_the_first_row"),
     pytest.param(dict(rows=LAST_ROWS + 1), "rows", id="past_the_last_row"),
 ]
@@ -127,6 +130,7 @@ PLANS = [
     pytest.param(dict(lengths=[MID_ROWS], batch_invariant=True), SERVED, "uncut", "scheme", id="batch_invariant"),
     pytest.param(dict(lengths=[FIRST_ROWS], householders=SUB_TOKENS), SERVED, "dv_split", "expand_num", id="expanded_timeline"),
     pytest.param(dict(lengths=[FIRST_ROWS], cadence=B_T), SERVED, "dv_split", "checkpoints", id="checkpoint_rows"),
+    pytest.param(dict(lengths=[MID_ROWS], half=True), SERVED, "dv_split", "dtype", id="fp16_operands"),
 ]
 
 
