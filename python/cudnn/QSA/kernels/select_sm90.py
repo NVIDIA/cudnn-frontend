@@ -71,6 +71,7 @@ def _view(cta_smem, offset, dtype, count, alignment=16):
 
 # ---------------------------------------------------------------------------
 # Warp-MMA fallback scorer (short decode rows, >65535 batch, or unaligned kbar)
+# TODO: Retire this fallback once the WGMMA scorer adds grid.z K-splitting, batch striding, and a unified kbar alignment policy.
 # ---------------------------------------------------------------------------
 
 
