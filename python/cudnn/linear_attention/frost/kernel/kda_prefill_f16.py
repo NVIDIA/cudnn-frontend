@@ -1133,7 +1133,7 @@ def tmaldg_warp(
             if beta_token < batch_seqlen:
                 beta_carry = mBeta[batch_start + beta_token, head_o].to(cutlass.Float32)
                 if cutlass.const_expr(cfg.beta_sigmoid):
-                    beta_carry = (sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                    beta_carry = sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)
 
         for chunk_idx in cutlass.range(compute_start, write_end, 1, unroll=1):
             chunk_start = chunk_idx * cfg.b_t
@@ -1149,7 +1149,7 @@ def tmaldg_warp(
                 if beta_token < batch_seqlen:
                     beta_carry = mBeta[batch_start + beta_token, head_o].to(cutlass.Float32)
                     if cutlass.const_expr(cfg.beta_sigmoid):
-                        beta_carry = (sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                        beta_carry = sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)
 
             # ---- Q / K / Gate / V loads: one transaction barrier per stage -----------
             bars.mb_raw_done[raw_index.idx].wait(raw_index.phase)

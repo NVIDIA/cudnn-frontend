@@ -49,9 +49,10 @@ HIDDEN_STEP = VEC * WARP
 MAX_HIDDEN = VEC * 1024
 #: the widths the entry serves (each is its own byte class: the sum tree and the divisor follow the width).
 SERVED_HIDDEN: Tuple[int, ...] = (5120,)
-#: the served row ceiling per call.  Above the rows one scheduling wave holds on every served part (``CTAS_PER_SM`` x the SM count),
-#: so the suite's largest cell crosses a wave boundary.
-MAX_ROWS = 1024
+#: the served row ceiling per call: the rows of one prompt of 8192 tokens (a row per token), so a decode step's row counts and a
+#: prompt's are served by the one compiled kernel.  Many times the rows one scheduling wave holds on every served part
+#: (``CTAS_PER_SM`` x the SM count): the suite's cells from 1024 rows up cross a wave boundary.
+MAX_ROWS = 8192
 #: the element index ``row x hidden + column`` is a signed 32-bit value.
 ROW_ADDRESS_LIMIT = 2**31 - 1
 #: threads one SM holds: ``SM_THREADS // THREADS`` thread blocks co-reside (threads bind before registers and shared memory here).

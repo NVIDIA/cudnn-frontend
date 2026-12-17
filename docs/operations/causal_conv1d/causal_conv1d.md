@@ -50,10 +50,24 @@ state to a private full-width buffer without exposing its storage or layout.
 `seq_idx` remains reserved and declines explicitly until a matching backend
 exists.
 
+The optimized route runs on compute capabilities 8.0, 8.6, 8.7, 8.9, 9.0,
+10.0, 10.3, 10.7, 11.0, 12.0, and 12.1. Compute capability 10.7 compiles for
+its own target, so there the route additionally needs a CuTe DSL build that
+names that target and binds a CUDA 13.4 or newer compiler; without one the
+route is not taken (a stateful or packed call then declines with
+`NotImplementedError`, and a plain call uses the cuDNN library's primitive).
+When the loaded cuDNN library reports that it does not support a call on the
+device (a status of its `NOT_SUPPORTED` family), `cudnn.ops.causal_conv1d`
+raises `NotImplementedError` naming the compute capability and the status;
+every other library error is raised unchanged.
+
 `backend="auto"` runs a dense call without initial or final state on the
 [SE backend](#se-backend) whenever dense SE admits it, for inference and for
-training. Deterministic training is the exception: the dense SE backward
-reduces parameter gradients with atomics, so those calls take the routes below.
+training. Two kinds of training call are exceptions and take the routes
+below: deterministic training, because the dense SE backward reduces parameter
+gradients with atomics; and a single sequence of at least 8192 tokens without
+bias and with a channel count that is a multiple of 512, where the native
+backward streams the sequence and is faster.
 
 Other calls run inference on SE whenever SE admits them. That covers packed
 calls, and dense calls with state and channel-last storage, which are viewed

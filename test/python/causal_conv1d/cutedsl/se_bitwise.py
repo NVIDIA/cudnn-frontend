@@ -75,6 +75,11 @@ def parameter_difference(actual, expected, reduction_size):
 def run_case(case):
     """Compare repeated backend and candidate executions with exact data and atomic-gradient tolerances."""
     import cudnn
+    import pytest
+
+    # The backend reference these cases match bitwise changed in cuDNN 9.27.
+    if cudnn.backend_version() < 92700:
+        pytest.skip("bitwise backend reference requires cuDNN >= 9.27")
     from cutlass import cute
     from cutlass.cute.runtime import from_dlpack
     import cuda.bindings.driver as cuda

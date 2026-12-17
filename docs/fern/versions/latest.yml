@@ -171,6 +171,9 @@ navigation:
           - page: Fused GDN Decode / Verify Steps (FlashInfer Backend)
             path: ../../operations/linear_attention/gdn_decode_flashinfer_backend.md
             slug: gdn_decode_flashinfer_backend
+          - page: Fused GDP Block
+            path: ../../operations/linear_attention/gdp_block_fused.md
+            slug: gdp_block_fused
           - page: Batch-invariant Recurrent KDA Forward
             path: ../../operations/linear_attention/batch_invariant_recurrent_kda.md
             slug: batch_invariant_recurrent_kda
@@ -285,6 +288,9 @@ navigation:
           - page: Norm Pair + Quantize Decode Step (SM100-class)
             path: ../../operations/normalizations/norm_pair_quant_decode.md
             slug: norm_pair_quant_decode
+          - page: Gated RMSNorm + Quantize Prefill Step (SM100-class)
+            path: ../../operations/normalizations/gated_norm_quant_prefill.md
+            slug: gated_norm_quant_prefill
       - section: Pointwise and Reduction
         path: ../../operations/Pointwise.md
         slug: operations/Pointwise

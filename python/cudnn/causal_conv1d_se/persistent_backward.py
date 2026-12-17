@@ -318,5 +318,5 @@ def launch_supported_backward(
         dense_tail_fixup(x, w, b, cu, dy, dx).launch(grid=(3 * (cu.shape[0] - 1) * cute.ceil_div(x.shape[1], 256), 1, 1), block=(32, 1, 1), stream=stream)
 
 
-persistent.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-dense_tail_fixup.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+persistent.set_name_prefix("cudnn")
+dense_tail_fixup.set_name_prefix("cudnn")

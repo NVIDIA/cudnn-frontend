@@ -183,4 +183,4 @@ class PoolCacheKernel:
                             tail[block, 0, tail_slot % self.pool_size, dim] = keys[row, dim]
                             tail[block, 1, tail_slot % self.pool_size, dim] = gates[row, dim]
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

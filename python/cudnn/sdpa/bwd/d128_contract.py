@@ -56,7 +56,7 @@ def validate_accumulation_scale(scale):
         if not math.isfinite(rounded) or rounded <= 0 or not math.isfinite(exponent) or exponent <= 0:
             raise ValueError
     except (TypeError, ValueError, OverflowError, struct.error):
-        raise ValueError("dense d128 accumulation requires scale and scale*log2(e) finite and positive in FP32") from None
+        raise ValueError("dense d128 accumulation needs a positive attn_scale: attn_scale and attn_scale*log2(e) finite and positive in FP32") from None
 
 
 def validate_signed_scale(scale):

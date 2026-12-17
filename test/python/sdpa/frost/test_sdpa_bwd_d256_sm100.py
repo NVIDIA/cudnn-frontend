@@ -135,8 +135,8 @@ def test_capabilities_match_what_is_implemented():
     assert c.layouts == frozenset({"bshd", "dense_flex"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
     assert c.deterministic
-    for deferred in ("padded", "sink", "dsink"):
-        assert not getattr(c, deferred), f"{deferred} is deferred: claim it together with its accept test here and the tracker line"
+    assert not c.padded, "padded is deferred: claim it together with its accept test here and the tracker line"
+    assert c.sink and c.dsink and c.dsink_pass == "always", "sink / dSink through the shared dSink pass"
     for never in (
         "dropout",
         "score_mod",
@@ -146,11 +146,11 @@ def test_capabilities_match_what_is_implemented():
         "rng_dump",
         "score_max",
         "score_sum_exp",
-        "dynamic_scale",
         "unfuse_fma",
         "seq_q_trim",
     ):
         assert not getattr(c, never), never
+    assert c.dynamic_scale
 
 
 def test_adapter_is_the_rubin_chain_over_the_2x2_body():
@@ -274,8 +274,9 @@ def test_reject_right_band_widening(monkeypatch):
     assert _decline_reason(monkeypatch, diagonal_band_right_bound=64) is not None
 
 
-def test_reject_sink(monkeypatch):
-    assert _decline_reason(monkeypatch, sink=True) is not None
+def test_accept_sink(monkeypatch):
+    """Served by the shared dSink pass; the numerics are ``test_sdpa_bi_fwd_det_bwd.py``."""
+    assert _decline_reason(monkeypatch, sink=True) is None
 
 
 def test_accept_thd(monkeypatch):

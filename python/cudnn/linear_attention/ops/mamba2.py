@@ -425,7 +425,7 @@ def run_mamba2_fwd(
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
     ) + (bool(output_context),)
     if cache_key not in fprop_cache:
-        fprop_cache[cache_key] = build_fprop_graph(
+        built = build_fprop_graph(
             total,
             N,
             H,
@@ -456,7 +456,8 @@ def run_mamba2_fwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
         )
-        select_plan(fprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        fprop_cache[cache_key] = built
 
     graph, t = fprop_cache[cache_key]
 
@@ -945,7 +946,7 @@ def run_mamba2_bwd(
         bool(checkpoint_after_block),
     ) + (has_context, has_context and bool(context_from_forward))
     if cache_key not in bprop_cache:
-        bprop_cache[cache_key] = build_bprop_graph(
+        built = build_bprop_graph(
             total,
             N,
             H,
@@ -975,7 +976,8 @@ def run_mamba2_bwd(
             input_context=has_context,
             context_from_forward=has_context and bool(context_from_forward),
         )
-        select_plan(bprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        bprop_cache[cache_key] = built
 
     graph, t = bprop_cache[cache_key]
 
@@ -1646,7 +1648,7 @@ def run_mamba2_summary(
         plan_name,
     )
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_summary_graph(
+        built = build_summary_graph(
             total,
             N,
             H,
@@ -1665,7 +1667,8 @@ def run_mamba2_summary(
             float(dt_min),
             dt_max_value,
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
     graph, t = summary_cache[cache_key]
     final_state = torch.empty(N, H, V, K, dtype=torch.float32, device=device)
     variant_pack = {t["k"]: B, t["v"]: x, t["g"]: dt, t["a"]: A, t["cu"]: cu_seqlens, t["fs"]: final_state}
@@ -1763,7 +1766,7 @@ def run_mamba2_summary_bwd(
         plan_name,
     )
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_summary_bwd_graph(
+        built = build_summary_bwd_graph(
             total,
             N,
             H,
@@ -1782,7 +1785,8 @@ def run_mamba2_summary_bwd(
             float(dt_min),
             dt_max_value,
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
     graph, t = summary_cache[cache_key]
     d_initial_state = torch.empty(N, H, V, K, dtype=torch.float32, device=device)
     variant_pack = {t["q"]: C, t["k"]: C, t["g"]: dt, t["a"]: A, t["cu"]: cu_seqlens, t["dO"]: dy, t["dstate0"]: d_initial_state}

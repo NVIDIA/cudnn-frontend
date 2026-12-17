@@ -765,4 +765,4 @@ def moved_bytes(
     return 2 * rows_read_total * D + 2 * written * D * 2 + int(n_items) * top_k * 4 + int(n_items) * max_pages * 4
 
 
-frost_qsa_kv_upcast.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_kv_upcast.set_name_prefix("cudnn")

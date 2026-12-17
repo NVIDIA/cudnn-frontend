@@ -41,7 +41,7 @@ def packed_validate_empty(cu: cute.Tensor):
     _validate_offsets(cu, cutlass.Int64(0))
 
 
-packed_validate_empty.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_validate_empty.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -108,7 +108,7 @@ def packed_forward(
                 y[pos, h] = _activate(acc, silu, x.element_type.width == 16).to(y.element_type)
 
 
-packed_forward.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_forward.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -124,7 +124,7 @@ def packed_final_state(x: cute.Tensor, cu: cute.Tensor, initial: cute.Tensor, fi
             final[cutlass.Int64(seq), k, h] = _input(x, initial, seq, start, end - width + 1 + k, h, width).to(final.element_type)
 
 
-packed_final_state.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_final_state.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -196,7 +196,7 @@ def packed_dz(
         dz[cutlass.Int64(pos), h] = grad
 
 
-packed_dz.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_dz.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -219,7 +219,7 @@ def packed_dx(w: cute.Tensor, cu: cute.Tensor, dz: cute.Tensor, dfinal: cute.Ten
         dx[pos, h] = acc.to(dx.element_type)
 
 
-packed_dx.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_dx.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -243,7 +243,7 @@ def packed_dinitial(w: cute.Tensor, cu: cute.Tensor, dz: cute.Tensor, dfinal: cu
             dinitial[cutlass.Int64(seq), j, h] = acc.to(dinitial.element_type)
 
 
-packed_dinitial.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_dinitial.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -325,7 +325,7 @@ def packed_parameter_partials(x: cute.Tensor, cu: cute.Tensor, initial: cute.Ten
             partials[cutlass.Int64(split), k, h] = accum[k]
 
 
-packed_parameter_partials.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_parameter_partials.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -342,7 +342,7 @@ def packed_parameter_reduce(partials: cute.Tensor, dw: cute.Tensor, db: cute.Ten
                 db[h] = acc.to(db.element_type)
 
 
-packed_parameter_reduce.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_parameter_reduce.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -362,7 +362,7 @@ def packed_parameter_reduce_parallel(partials: cute.Tensor, dw: cute.Tensor, db:
             db[h] = acc.to(db.element_type)
 
 
-packed_parameter_reduce_parallel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_parameter_reduce_parallel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -518,7 +518,7 @@ def packed_forward_tiled(
         _packed_forward_rows(sx, weights, biases, cu, initial, y, token_start, h0, col, rbase, seq, start, end, width, silu, rows, th, True, index_type)
 
 
-packed_forward_tiled.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_forward_tiled.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -642,7 +642,7 @@ def packed_forward_short(
                     cute.copy(atom, state_out, destination)
 
 
-packed_forward_short.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_forward_short.set_name_prefix("cudnn")
 
 
 def _use_tma_forward():
@@ -727,7 +727,7 @@ def packed_forward_tma(
         _packed_forward_rows(sx, weights, biases, cu, initial, y, token_start, h0, col, rbase, seq, start, end, width, silu, rows, th, True, index_type)
 
 
-packed_forward_tma.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_forward_tma.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -878,7 +878,7 @@ def packed_forward_register(
             )
 
 
-packed_forward_register.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_forward_register.set_name_prefix("cudnn")
 
 
 def _use_register_forward():
@@ -1051,7 +1051,7 @@ def packed_forward_short_prefetch(
                         cute.copy(atom, state_out, destination)
 
 
-packed_forward_short_prefetch.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_forward_short_prefetch.set_name_prefix("cudnn")
 
 
 def _use_owned_short_forward():
@@ -1585,7 +1585,7 @@ def packed_backward_tiled(
                 partials[cutlass.Int64(split), k, h0 + col + v] = value
 
 
-packed_backward_tiled.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_backward_tiled.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1723,7 +1723,7 @@ def packed_backward_pipelined(
                 partials[cutlass.Int64(split), k, h0 + col + v] = value
 
 
-packed_backward_pipelined.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_backward_pipelined.set_name_prefix("cudnn")
 
 
 def _use_pipelined_backward():
@@ -1817,7 +1817,7 @@ def packed_state_gradient(cu: cute.Tensor, dfinal: cute.Tensor, dx: cute.Tensor,
                 dinitial[cutlass.Int64(seq), j, h] = value.to(dinitial.element_type)
 
 
-packed_state_gradient.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_state_gradient.set_name_prefix("cudnn")
 
 
 @cute.jit
