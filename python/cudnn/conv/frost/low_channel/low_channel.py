@@ -2,15 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Small-channel implicit convolution using FROST-style register MMA primitives."""
 
-from importlib.metadata import version
-
-_dsl_version = version("nvidia-cutlass-dsl")
-if tuple(int(x) for x in _dsl_version.split(".")[:2]) < (4, 7):
-    raise RuntimeError(f"CUTLASS DSL >=4.7.0 required, installed {_dsl_version}")
 import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 
@@ -165,25 +159,3 @@ class Conv:
     @cute.jit
     def __call__(self, x: cute.Tensor, w: cute.Tensor, b: cute.Tensor, side: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
         lowc_conv(x, w, b, side, y, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)
-
-
-def make_runner(tensors, shape, config=(4, 1, 8, 1)):
-    from prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    assert tensors[0].dtype in (torch.float16, torch.bfloat16)
-    assert all(t.shape[1] == 1 or t.stride(1) == 1 for t in (tensors[0], tensors[-1]))
-    assert tensors[1].is_contiguous(memory_format=torch.channels_last)
-
-    def args(t):
-        return [from_dlpack(x, assumed_align=16) for x in t]
-
-    compiled = cute.compile(Conv(shape, *config), *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    return run

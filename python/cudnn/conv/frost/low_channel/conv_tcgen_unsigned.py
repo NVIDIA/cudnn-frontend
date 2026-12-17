@@ -6,7 +6,6 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.cuda as cexp
 from cutlass.experimental import primitives as p
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 
 
@@ -255,23 +254,3 @@ class Conv:
                 swizzle=cexp.TensorMapSwizzle.s32b if self.nt == 16 else (cexp.TensorMapSwizzle.s64b if self.nt == 32 else cexp.TensorMapSwizzle.s128b),
             )
         conv_kernel(x, w, b, y, side, desc, *self.args).launch(grid=self.grid, block=(128, 1, 1), stream=stream)
-
-
-def make_runner(tensors, shape, config=(32, 2, 0, False)):
-    from prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    assert torch.cuda.get_device_capability(tensors[0].device)[0] == 10
-
-    def args(t):
-        return [from_dlpack(v, assumed_align=16) for v in t]
-
-    compiled = cute.compile(Conv(shape, *config), *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    return run
