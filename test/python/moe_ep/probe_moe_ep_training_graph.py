@@ -217,7 +217,10 @@ def _prepare_case(
             device=device,
         )
         if rank == 0:
-            topk_idx.reshape(-1)[0] = pattern.num_experts // world_size
+            # Two nonempty experts on rank 0 need two padded blocks.
+            # Rank 1 receives one route and fits in its single block.
+            topk_idx[0, 0] = pattern.num_experts // world_size
+            topk_idx[0, 1] = 1
         topk_weights = args[4][:1].expand(token_count, -1).contiguous()
         args = (
             activation,
