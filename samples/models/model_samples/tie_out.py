@@ -311,6 +311,13 @@ ATTENTION_SPACINGS = 1.0
 #: difference over the rms of the reference, for its output and for its final state (``test/python/linear_attention/test_la.py``:
 #: ``FWD_TOL``, ``STATE_TOL``).  Not a tolerance of this sample: it moves only with those tests
 GDN_OP_BAND = 2e-2
+#: the bar of a row-wise block of a prompt pass beside the band of its row -- a block the decode step has too, served in a
+#: pass by the step's row at the rows of the pass: the cosine of every bf16 output of a call against its twin's is above
+#: this.  The band of such a row is an element bracket and the tighter of the two; the bar is the one a block of a pass
+#: is held to at every row count, and it does not move to make a run pass
+BLOCK_COSINE = 0.999
+#: printed beside it and gating nothing: the largest distance of an element of those outputs from the twin's, against this
+BLOCK_ELEMENT = 2e-2
 BANDS = {
     "same": "the provider is the reference chain",
     "bitwise": "byte-identical",
@@ -489,11 +496,25 @@ class BlockStats:
     batch_calls: int = 0
     batch_equal: int = 0
     notes: List[str] = field(default_factory=list)
+    #: a row-wise block of a prompt pass: the smallest cosine of a bf16 output of a call against its twin's (``None``: no such output was
+    #: compared), gated against ``BLOCK_COSINE``, and the largest distance of an element of those outputs, printed against ``BLOCK_ELEMENT``
+    cosine: Optional[float] = None
+    element: float = 0.0
 
     def worst_cell(self, of: Dict[int, Tuple[float, str]]) -> Tuple[float, str]:
         return min(of.values(), default=(1.0, "no cell"))
 
     def line(self) -> str:
+        """What the calls of the block showed, in the words of its band; behind them the bar of a row-wise block of a prompt
+        pass, where its calls were held to it (``PassTap``)."""
+        if self.cosine is None:
+            return self._band_line()
+        return (
+            f"{self._band_line()}; cosine of a bf16 output of a call against its twin's {self.cosine:.6f} at the smallest (above {BLOCK_COSINE:g}: "
+            f"gated); largest distance of an element {self.element:.3g} (against {BLOCK_ELEMENT:g}: printed, not gated)"
+        )
+
+    def _band_line(self) -> str:
         loud = "" if self.finite else "; NON-FINITE VALUES"
         if self.band == "gdn_step":
             share = self.equal_bytes / max(self.total_bytes, 1)
@@ -790,6 +811,26 @@ class BlockTap:
         stats.ok = stats.ok and stats.finite and stats.state_equal
 
 
+def _judge_cosine(stats: BlockStats, out, ref) -> None:
+    """One call of a row-wise block of a prompt pass against its twin, beside the band of its row: every bf16 output of the
+    call is held to the twin's at a cosine above ``BLOCK_COSINE``, accumulated in fp64 over the whole output.  Two
+    outputs of zeros are equal; an output of zeros against one that is not, an output of another shape and a cosine
+    that is no number fail the row.  The largest distance of an element is kept for the line and gates nothing."""
+    for o, r in zip(out, ref):
+        if o.dtype != torch.bfloat16:
+            continue
+        cosine = float("nan")
+        if o.shape == r.shape:
+            a, b = o.double().flatten(), r.double().flatten()
+            norms = float(a.norm() * b.norm())
+            cosine = float(torch.dot(a, b)) / norms if norms > 0.0 else (1.0 if bool((a == b).all()) else 0.0)
+            stats.element = _largest(stats.element, float((a - b).abs().amax()) if a.numel() else 0.0)
+        so_far = 1.0 if stats.cosine is None else stats.cosine
+        stats.cosine = float("nan") if math.isnan(cosine) or math.isnan(so_far) else min(so_far, cosine)
+    if stats.cosine is not None:
+        stats.ok = stats.ok and stats.cosine > BLOCK_COSINE  # False for a NaN
+
+
 def _worst_ratio(out: torch.Tensor, ref: torch.Tensor, keep: int) -> Tuple[float, Tuple[int, ...]]:
     """The largest rms ratio among the cells of the first ``keep`` axes of ``out`` / ``ref`` -- per cell the rms of the
     difference over the rms of the reference, each over the cell's other axes, accumulated in fp64 -- and the index of
@@ -875,7 +916,12 @@ class PassTap:
 
     ``reference(tokens)`` is the plan of a pass of that chunk size on the reference stack.  A block on its chain's row, or
     on PyTorch's own (band ``same``), is called as it is and counted nowhere.  One sequence alone is not run here:
-    no row of a pass names a class on which its entry is batch-invariant."""
+    no row of a pass names a class on which its entry is batch-invariant.
+
+    A row-wise block -- one the decode step has too, served in a pass by the step's row at the rows of the pass -- is
+    held to one bar beside the band of its row: the cosine of every bf16 output of a call against the twin's above
+    ``BLOCK_COSINE`` (``_judge_cosine``).  The largest distance of an element is printed with it against
+    ``BLOCK_ELEMENT`` and gates nothing."""
 
     def __init__(self, session, reference, forced: str = "provider", on_demand=None):
         if forced not in ("provider", "reference"):
@@ -903,7 +949,10 @@ class PassTap:
         after = BlockTap._save(holders)
         BlockTap._load(holders, before)
         ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))
-        BlockTap._judge(stats, compared, _tensors(ref.compared(ref_out)), after, BlockTap._save(holders), layer, ref)
+        ref_compared = _tensors(ref.compared(ref_out))
+        BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
+        if name in self.session.model.provider_table:  # a row-wise block: the step's block at the rows of the pass, with the bar beside its band
+            _judge_cosine(stats, compared, ref_compared)
         if self.forced == "reference":  # the pass goes on from what the chain left
             return ref_out
         BlockTap._load(holders, after)

@@ -1009,7 +1009,14 @@ class Session:
         """The weights this session's load keeps on their stored format ALONE, without a bf16 copy (named as
         ``stored_weights`` names them): a provider multiplying on the stored format serves their calls in this session's
         plan and in the plan of every session that will run on its weights (``plan_table(later)``), so no block of the
-        run reads a copy.  The reference blocks of the checks do, and get theirs per call (``on_demand``)."""
+        run reads a copy.  The reference blocks of the checks do, and get theirs per call (``on_demand``).
+
+        None where a session of the run feeds its prompt in passes: a pass has readers of a copy that no plan names under
+        the weight's own block -- the chain of an attention layer multiplies on the copies of both of its projections,
+        the twin of a kernel row of a pass is called on the session's own weights, and the decode steps a pass is held
+        to are a reference session on the same load -- so the load of such a run keeps the copy of every weight."""
+        if any(session.pass_model is not None for session in (self, *self._followers)):
+            return ()
         return self._on_stored(every=True)
 
     def stored_layouts(self) -> dict:
