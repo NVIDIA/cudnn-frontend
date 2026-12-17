@@ -2523,9 +2523,14 @@ once -- so its call is held to a **band** against the chain kept stage by stage 
 | item | bar |
 |---|---|
 | branch, gated attention output | the cosine of every sequence's rows above 0.999 |
-| cache | the pool rows of the call's positions are, bitwise, the keys and values the block's attention read; every other byte of the pool is untouched |
+| cache | the pool rows of the call's positions are, bitwise, the keys and values the block's attention read; every key row and every value row of them -- one position of one key / value head -- is at a cosine above 0.999 against the chain's row; every other byte of the pool is untouched |
 | 8-bit operand of the out-projection | bitwise the cast of the block's own gated output |
 | every value | finite |
+
+The rows a call writes into the cache are not the chain's bytes, and every decode step behind the pass reads them. A
+row the block made wrongly, wrote and read is, bit for bit, the row its attention read, so the bitwise item cannot see
+it: the cosine of each key row and each value row against the chain's row is what holds it, at the band's one bar (a
+row of zeros is at cosine 0).
 
 Printed with the line and not gated: how far the rows the block wrote and its 8-bit codes are from the chain's own
 bytes -- the block rounds its keys, values and gated output at other points than the chain -- and the distance of the
@@ -2618,7 +2623,7 @@ prompt passes against decode steps (1 sequence, a prompt of 26 tokens fed as 26 
   last rows         the final-norm row of every sequence differ (largest distance 0.0508; a pass runs on a kernel)    REPORTED
   first new token   ... differ at the logits behind part 0 (positions 0 to 25) (largest distance 0.227; a pass runs on a kernel)    REPORTED
   next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS
-  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999886, gated output cosine >= 0.999990; ...    PASS
+  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999886, gated output cosine >= 0.999990, key row cosine >= ..., value row cosine >= ...; ...    PASS
 ```
 
 The run ends in `[00] PASS`. A pass of that run that hands over no recurrent state ends it in `[00] FAIL` on the line
@@ -2674,7 +2679,7 @@ the same call (`tie_out.PassTap`), and prints the band under it:
 
 ```
   next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS
-  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999875, gated output cosine >= 0.999989; 399,339 gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.015625; ...    PASS
+  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999875, gated output cosine >= 0.999989, key row cosine >= ..., value row cosine >= ...; 399,339 gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.015625; ...    PASS
     band: against the reference chain of the layer, per call: the branch and the gated attention output of every sequence at a cosine above 0.999; ...
 ```
 

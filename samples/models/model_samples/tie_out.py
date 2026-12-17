@@ -285,7 +285,10 @@ ATTENTION_WEIGHT_TERM = 2.0**-8
 ATTENTION_SPACINGS = 1.0
 #: the bars of an attention layer of a prompt pass on the gated attention block, against the reference chain of the layer
 #: (``attention_block_extend``).  Gated: ``BLOCK_COSINE``, the cosine of a sequence's rows, of the branch and of the gated
-#: attention output -- the bar the block's own tests hold at these widths; it does not move to make a run pass.  Printed
+#: attention output -- the bar the block's own tests hold at these widths; it does not move to make a run pass.  The same
+#: bar holds every key row and every value row a call wrote into the cache -- one position of one key / value head --
+#: against the chain's row: those rows are not the chain's bytes, and a row the block made wrongly, wrote and read is
+#: seen by no bitwise hold (a row of zeros is at cosine 0, on either side).  Printed
 #: with every line and gating nothing: the distance of a gated element against ``BLOCK_ABSOLUTE`` where the chain's
 #: magnitude is below ``BLOCK_SCOPE`` (the one pair of bf16 neighbours across it, ``BLOCK_ACROSS`` apart, counted with the
 #: elements from ``BLOCK_SCOPE`` on).  That is the scope and the bar of the block's own tests against THEIR twin, which
@@ -354,8 +357,9 @@ BANDS = {
     ),
     "attention_block_extend": (
         f"against the reference chain of the layer, per call: the branch and the gated attention output of every sequence at a cosine above "
-        f"{BLOCK_COSINE:g}; in the cache, the rows of the call's positions those the block's attention read, bitwise, and every other byte of the "
-        "pool untouched; the 8-bit operand of the out-projection the cast of the block's own gated output, bitwise; every value finite.  The "
+        f"{BLOCK_COSINE:g}; in the cache, the rows of the call's positions those the block's attention read, bitwise, every key row and every "
+        f"value row of them (a position of a key / value head) at a cosine above {BLOCK_COSINE:g} against the chain's row, and every other byte "
+        "of the pool untouched; the 8-bit operand of the out-projection the cast of the block's own gated output, bitwise; every value finite.  The "
         f"distance of a gated element is printed against {BLOCK_ABSOLUTE:g}, below magnitude {BLOCK_SCOPE:g} and from it on, and gates nothing"
     ),
 }
@@ -410,6 +414,13 @@ def _largest(so_far: float, value: float) -> float:
     if math.isnan(so_far) or math.isnan(value):
         return float("nan")
     return max(so_far, value)
+
+
+def _least(so_far: float, value: float) -> float:
+    """The smaller of the two, and NaN as soon as one of them is: Python's ``min(x, nan)`` returns ``x``."""
+    if math.isnan(so_far) or math.isnan(value):
+        return float("nan")
+    return min(so_far, value)
 
 
 @dataclass
@@ -468,11 +479,14 @@ class BlockStats:
     #: attention_block_extend: the smallest cosine of a sequence's rows against the chain, of the branch and of the gated output; the largest
     #: distance of a gated element below the scope's magnitude (``worst_units``, in the values' own unit) and those of them beyond the
     #: printed bar (``inside_over``); the gated elements from that magnitude on, those of them beyond the bar and their largest distance;
-    #: whether the pool rows of a call are the rows its attention read and the 8-bit operand the cast of its own gated output; and, printed
+    #: whether the pool rows of a call are the rows its attention read and the 8-bit operand the cast of its own gated output; the smallest
+    #: cosine of a key row and of a value row a call wrote (a position of a key / value head) against the chain's row; and, printed
     #: alone, the key and value elements and the 8-bit codes that are not the chain's byte (``keys_outside`` / ``other_value`` / ``second_codes``)
     #: with the largest distance of a key and of a value element from the chain's, in bf16 units
     cosine: float = 1.0
     gated_cosine: float = 1.0
+    key_cosine: float = 1.0
+    value_cosine: float = 1.0
     inside_over: int = 0
     beyond: int = 0
     beyond_over: int = 0
@@ -546,7 +560,8 @@ class BlockStats:
         if self.band == "attention_block_extend":
             pool = max(self.total_bytes, 1)
             return (
-                f"branch cosine >= {self.cosine:.6f}, gated output cosine >= {self.gated_cosine:.6f}; {self.elements:,} gated elements below magnitude "
+                f"branch cosine >= {self.cosine:.6f}, gated output cosine >= {self.gated_cosine:.6f}, key row cosine >= {self.key_cosine:.6f}, "
+                f"value row cosine >= {self.value_cosine:.6f}; {self.elements:,} gated elements below magnitude "
                 f"{BLOCK_SCOPE:g}, {self.inside_over:,} of them beyond {BLOCK_ABSOLUTE:g}, largest distance {self.worst_units:.6f}; {self.beyond:,} from "
                 f"that magnitude on, {self.beyond_over:,} of them beyond {BLOCK_ABSOLUTE:g}, largest {self.beyond_worst:.6f} (printed, not gated); the pool rows of a call "
                 f"{'those its attention read' if self.pool_equal else 'NOT THOSE ITS ATTENTION READ'}; the rest of the pool "
@@ -888,6 +903,11 @@ def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, twin) -> 
     index = _pool_rows(pool, terms)  # the row of the pool of every row of the call, in the call's order
     written, ref_written = pool[index[:, 0], :, index[:, 1]], ref_pool[index[:, 0], :, index[:, 1]]  # [rows, key / value heads, 2 * head width]
     stats.pool_equal = stats.pool_equal and bytes_equal(written[..., :width], keys) and bytes_equal(written[..., width:], values)
+    # ... and against the chain's rows, a position of a key / value head at a time: a row the block made wrongly, wrote AND read
+    halves = (2, width)  # of a row of the pool: its key, its value
+    rows_cosine = torch.nn.functional.cosine_similarity(written.double().unflatten(-1, halves), ref_written.double().unflatten(-1, halves), dim=-1)
+    stats.key_cosine = _least(stats.key_cosine, float(rows_cosine[..., 0].min()))
+    stats.value_cosine = _least(stats.value_cosine, float(rows_cosine[..., 1].min()))
     other = torch.ones((int(pool.shape[0]), page), dtype=torch.bool, device=pool.device)
     other[index[:, 0], index[:, 1]] = False
     stats.state_equal = stats.state_equal and bytes_equal(pool.transpose(1, 2)[other], ref_pool.transpose(1, 2)[other])
@@ -900,7 +920,7 @@ def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, twin) -> 
     stats.value_units = _largest(stats.value_units, float(bf16_units(written[..., width:], ref_written[..., width:]).amax()))
     stats.blocks += codes.numel()
     stats.second_codes += int((codes != ref_codes).sum())
-    bars = stats.cosine > BLOCK_COSINE and stats.gated_cosine > BLOCK_COSINE  # False for a NaN
+    bars = all(least > BLOCK_COSINE for least in (stats.cosine, stats.gated_cosine, stats.key_cosine, stats.value_cosine))  # False for a NaN
     stats.ok = stats.ok and stats.finite and bars and stats.pool_equal and stats.state_equal and stats.cast_equal
 
 

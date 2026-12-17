@@ -3850,8 +3850,8 @@ def _block_lines(out, sequences, prompts, stack, kernels=True, attention_layers=
     assert all("are those of the decode steps    PASS" in line for line in chosen)
     for line in served:
         assert "the pool rows of a call those its attention read; the rest of the pool untouched; the 8-bit operand the cast of the gated output; " in line
-        cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", line)]
-        assert len(cosines) == 2 and min(cosines) > 0.999, line
+        cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", line)]  # the branch, the gated output, the key rows, the value rows
+        assert len(cosines) == 4 and min(cosines) > 0.999, line
     integers = [line for line in lines if line.startswith(("  parts  ", "  position  "))]
     assert len(integers) == 4 * len(prompts) and all(line.endswith("    PASS") for line in integers), integers
     reported = [line for line in lines if line.startswith(("  recurrent state", "  history", "  attention cache", "  last rows", "  first new token"))]
@@ -4226,8 +4226,8 @@ def _pass_check_lines(lines, start, on_the_block):
     chosen, block = lines[start + 8], lines[start + 9]
     assert chosen == "  next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS", chosen
     assert block.startswith("  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: ") and block.endswith("    PASS"), block
-    cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", block)]
-    assert len(cosines) == 2 and min(cosines) > 0.999, block
+    cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", block)]  # the branch, the gated output, the key rows, the value rows
+    assert len(cosines) == 4 and min(cosines) > 0.999, block
     return {**compared, "next token": chosen, "block of a pass": block}
 
 

@@ -97,7 +97,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
      finding, and the family README says beside the row that the row is not within one bf16 unit of the chain.
      A second exception is an entry that serves a whole layer in one call and whose own suite holds its element bar
      against a twin the sample does not have: its twin here is the layer's reference chain kept stage by stage. Its
-     band gates the cosine bar of the entry's page and, bitwise, what the entry wrote against what it read; it prints
+     band gates the cosine bar of the entry's page -- on its outputs and, row by row, on the cache rows it wrote
+     against the chain's -- and, bitwise, what the entry wrote against what it read; it prints
      the element bar and gates nothing with it; no number of it comes from a run; and the family README says beside
      the row that the element bar is not held against this chain (`attention_block_extend`).
    - A band names the outputs it applies to; an unnamed output is judged by its dtype, and updated state byte for byte.

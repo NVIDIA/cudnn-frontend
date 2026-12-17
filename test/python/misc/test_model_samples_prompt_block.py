@@ -26,6 +26,7 @@ The row of the block and what holds its call:
   call, and the ids behind the prompt to the decode steps' (a stand-in kernel: the chain with one rounding moved);
   ids that differ fail the comparison, and the pass goes on with the block's cache, never the twin's; a row the pass
   writes behind the prompt, or over a row its block wrote, fails the line of the attention cache, which is reported;
+  a key or value row the block made wrongly, wrote and read fails the block's line by its cosine against the chain's;
 * what the adapter hands the block, on a block that records its calls: the form of the row, and per call the
   operands, the rows of the state's tables and the scales of the layer it is called for, at two attention layers;
   the declaration a plan makes is the one the first pass calls, in the layout of the session's state;
@@ -550,7 +551,8 @@ def test_the_twin_of_the_block_is_the_layers_chain_kept_stage_by_stage():
 def _a_call(sequences=4, tokens=3, position=62, seed=5):
     """One call of a block of a whole attention layer and its twin's, as the tie-out is handed them: outputs that agree with
     the chain inside every bar of the band, on a pool of two pages per sequence or more whose rows at the call's
-    positions (they cross a page border) both wrote.  -> a namespace of the judge's arguments."""
+    positions (they cross a page border) both wrote -- the block's every element within a hundredth of the chain's:
+    its own bytes, inside the cosine of a row.  -> a namespace of the judge's arguments."""
     from model_samples.weights import quantize_fp8
 
     generator = torch.Generator().manual_seed(seed)
@@ -569,7 +571,8 @@ def _a_call(sequences=4, tokens=3, position=62, seed=5):
     pool = ref_pool.clone()
     at = [(s * pages + (position + t) // page, (position + t) % page) for s in range(sequences) for t in range(tokens)]
     index = torch.tensor(at)
-    pool[index[:, 0], :, index[:, 1]] = bf16(rows, heads, 2 * width)  # the block's rows at the call's positions: its own bytes
+    near = 1 + (torch.rand(rows, heads, 2 * width, generator=generator) - 0.5) * 0.02
+    pool[index[:, 0], :, index[:, 1]] = (ref_pool[index[:, 0], :, index[:, 1]].float() * near).to(torch.bfloat16)  # the block's rows: its own bytes
     written = pool[index[:, 0], :, index[:, 1]]
     terms = SimpleNamespace(gated=ref_gated, codes=quantize_fp8(ref_gated, scale).codes, position=position, tokens=tokens, sequences=sequences, scale=scale)
     return SimpleNamespace(
@@ -594,11 +597,13 @@ def _judged(call):
 def test_a_call_of_the_block_is_held_to_its_band():
     """The band of the block against the layer's chain, item by item (``attention_block_extend``).  A call inside every bar
     passes, and its line says what was gated and what was printed.  Each gated item fails alone: the cosine of a
-    sequence's branch rows, the cosine of its gated output, a pool row at the call's positions that is not the row
-    the block's attention read, a byte of the pool outside those rows, an 8-bit operand that is not the cast of the
-    block's own gated output, a value that is not finite.  What is printed gates nothing: a gated element farther
-    than 0.02 from the chain's -- counted below magnitude 2 and from it on --, and the block's key and value rows and
-    codes against the chain's bytes.  The gates are the same at every shape."""
+    sequence's branch rows, the cosine of its gated output, the cosine of one key row and of one value row the call
+    wrote against the chain's row -- a row the block wrote AND read, so the pool holds what its attention read --, a
+    pool row at the call's positions that is not the row the block's attention read, a byte of the pool outside
+    those rows, an 8-bit operand that is not the cast of the block's own gated output, a value that is not finite.
+    What is printed gates nothing: a gated element farther than 0.02 from the chain's -- counted below magnitude 2
+    and from it on --, and the bytes of the block's key and value rows and of its codes against the chain's.  The
+    gates are the same at every shape."""
     from model_samples import tie_out
     from model_samples.weights import quantize_fp8
 
@@ -608,11 +613,14 @@ def test_a_call_of_the_block_is_held_to_its_band():
     assert held.cosine > 0.999 and held.gated_cosine > 0.999 and 0 < held.worst_units <= 0.011 and (held.beyond, held.beyond_over) == (3, 0)
     assert held.elements == 12 * 16 - 3 and held.keys_outside > 0 and held.other_value > 0, "the block's rows are its own bytes: printed"
     assert held.key_units > 1 and held.value_units > 1 and f"(at most {held.key_units:.2f} bf16 units away)" in held.line()
+    assert 0.999 < held.key_cosine < 1 and 0.999 < held.value_cosine < 1, "and inside the cosine of a row against the chain's: gated"
     line = held.line()
     assert (
         line.startswith("branch cosine >= 1.000000, gated output cosine >= 0.9999")
+        and f", key row cosine >= {held.key_cosine:.6f}, value row cosine >= {held.value_cosine:.6f}; 189 gated elements below magnitude 2, " in line
         and "; 189 gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.0" in line
     )
+    assert f"a cosine above {tie_out.BLOCK_COSINE:g} against the chain's row" in tie_out.BANDS[BAND], "the bar of the rows is the band's one cosine"
     assert (
         "; 3 from that magnitude on, 0 of them beyond 0.02, largest 0.0" in line
         and " (printed, not gated); the pool rows of a call those its attention read; " in line
@@ -642,6 +650,16 @@ def test_a_call_of_the_block_is_held_to_its_band():
         call.out[1][0, 0] = (call.ref[1][0, 0].float() + 0.06).to(torch.bfloat16)
         call.out[2] = quantize_fp8(call.out[1], call.twin.terms.scale).codes
 
+    def far_key_row(call):  # a key row the block made wrongly, wrote and read: the pool holds what the attention read
+        page, row = call.index[5]
+        call.out[3][5, 1] = -call.out[3][5, 1]
+        call.pool[page, 1, row, : call.out[3].shape[-1]] = call.out[3][5, 1]
+
+    def far_value_row(call):  # zeros
+        page, row = call.index[0]
+        call.out[4][0, 0] = 0
+        call.pool[page, 0, row, call.out[3].shape[-1] :] = 0
+
     def other_key_row(call):  # the pool holds another row than the attention read
         call.out[3][5, 1, 2] = -call.out[3][5, 1, 2] - 1
 
@@ -660,6 +678,8 @@ def test_a_call_of_the_block_is_held_to_its_band():
     for change, flags in (
         (far_branch, ["cosine"]),
         (far_gated, ["gated_cosine"]),
+        (far_key_row, ["key_cosine"]),
+        (far_value_row, ["value_cosine"]),
         (other_key_row, ["pool_equal"]),
         (other_value_row, ["pool_equal"]),
         (written_elsewhere, ["state_equal"]),
@@ -669,10 +689,14 @@ def test_a_call_of_the_block_is_held_to_its_band():
         stats = failed(change)
         assert not stats.ok, change.__name__
         bars = {"cosine": stats.cosine > 0.999, "gated_cosine": stats.gated_cosine > 0.999}
+        bars.update(key_cosine=stats.key_cosine > 0.999, value_cosine=stats.value_cosine > 0.999)
         bars.update(pool_equal=stats.pool_equal, state_equal=stats.state_equal, cast_equal=stats.cast_equal, finite=stats.finite)
         assert not stats.finite if flags is None else [name for name, fine in bars.items() if not fine] == flags, change.__name__
     assert "NOT THOSE ITS ATTENTION READ" in failed(other_key_row).line() and "the rest of the pool WRITTEN" in failed(written_elsewhere).line()
     assert "NOT THE CAST OF THE GATED OUTPUT" in failed(other_cast).line()
+    wrong_row = failed(far_key_row)
+    assert wrong_row.pool_equal and ", key row cosine >= -1.000000, " in wrong_row.line() and "those its attention read" in wrong_row.line()
+    assert ", value row cosine >= 0.000000; " in failed(far_value_row).line(), "a row of zeros is at cosine 0"
 
     # one far element moves no cosine: printed with its count, below the scope's magnitude and from it on, and gating nothing
     printed = failed(far_large_element)
@@ -687,6 +711,7 @@ def test_a_call_of_the_block_is_held_to_its_band():
     for shape in (dict(sequences=2), dict(sequences=1, tokens=600, position=0)):
         assert failed(far_element, **shape).ok and failed(far_element, **shape).inside_over == 1, shape
         assert not failed(far_branch, **shape).ok and not failed(other_cast, **shape).ok, shape
+        assert not failed(far_key_row, **shape).ok and not failed(far_value_row, **shape).ok, shape
     # a twin that keeps no stages is a wrong table, never a pass
     call = _a_call()
     call.twin = SimpleNamespace()
@@ -702,14 +727,17 @@ def test_a_call_of_the_block_is_held_to_its_band():
 
 
 # ---------------------------------------------------------------------- a checked pass
-def _a_kernel_of_the_layer(model, spoil=None, marked=None):
+def _a_kernel_of_the_layer(model, spoil=None, marked=None, wrote=None):
     """A stand-in for the block of an attention layer of a pass: the layer's chain under another type that says what the
     adapter of the block says -- the stored weights it multiplies on, the pool of pages and the tables it reads, its
     twin (the chain kept stage by stage) -- and hands the tie-out the five tensors the adapter hands it: the branch,
     the gated output, its codes, and the key and value rows of the call's positions as the pool holds them.
     ``spoil(branch)`` changes the branch it returns.  ``marked``: a list; the stand-in then leaves one value element of
     the first row it wrote one bf16 place off the chain's -- rows that are its own, bit for bit -- and adds, per
-    call, ``(position, the pool as the call found it, the pool as it left it)``."""
+    call, ``(position, the pool as the call found it, the pool as it left it)``.  ``wrote(pool, at, width)`` changes the
+    pool behind the chain's write and in front of the rows the stand-in says its attention read -- ``at``: the page and
+    the row of that page of every row of the call, in the call's order; ``width``: of a key -- so a row it changes is
+    one the kernel made wrongly, wrote AND read."""
     from model_samples.providers import fe, torch_ref
 
     def make(served):
@@ -734,8 +762,10 @@ def _a_kernel_of_the_layer(model, spoil=None, marked=None):
                     pool[position // 64, 0, position % 64, -1:].view(torch.int16).bitwise_xor_(1)
                     marked.append((position, found, pool.clone()))
                 at = torch.tensor([(s * pages + (position + t) // 64, (position + t) % 64) for s in range(terms.sequences) for t in range(tokens)])
-                rows = pool[at[:, 0], :, at[:, 1]]
-                self._last = (terms.gated, terms.codes, rows[..., :width].clone(), rows[..., width:].clone())
+                if wrote is not None:
+                    wrote(pool, at, width)
+                read = pool[at[:, 0], :, at[:, 1]]
+                self._last = (terms.gated, terms.codes, read[..., :width].clone(), read[..., width:].clone())
                 return out if spoil is None else spoil(out)
 
             def compared(self, out):
@@ -747,7 +777,7 @@ def _a_kernel_of_the_layer(model, spoil=None, marked=None):
 
 
 @contextlib.contextmanager
-def _routed_pair(model, sequences, capacity, spoil=None, marked=None):
+def _routed_pair(model, sequences, capacity, spoil=None, marked=None, wrote=None):
     """Inside: ``_pair`` with the attention layer of a pass served by the stand-in of the block, on a row under the block's
     band, as the block's own rows carry it.  The stand-in stays in place for the plans a pass resolves at its first
     use (a chunk of another size than the full one)."""
@@ -758,7 +788,7 @@ def _routed_pair(model, sequences, capacity, spoil=None, marked=None):
     table, rows = configs.PROMPT_PROVIDERS, configs.PROMPT_PROVIDERS["attention.prompt"]
     table["attention.prompt"] = [dataclasses.replace(rows[-1], band=BAND)]
     try:
-        with _served_by(torch_ref__attention_prompt=_a_kernel_of_the_layer(model, spoil, marked)):
+        with _served_by(torch_ref__attention_prompt=_a_kernel_of_the_layer(model, spoil, marked, wrote)):
             yield _pair(model, sequences, capacity)
     finally:
         table["attention.prompt"] = rows
@@ -804,7 +834,8 @@ def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypat
     assert lines["next token"] == "  next token        the ids behind the prompt and behind each of its 3 parts are those of the decode steps    PASS"
     block = lines["block of a pass"]
     assert block.startswith(
-        "  block of a pass   attention.prompt on torch_ref.attention_prompt, 3 calls: branch cosine >= 1.000000, gated output cosine >= 1.000000; "
+        "  block of a pass   attention.prompt on torch_ref.attention_prompt, 3 calls: branch cosine >= 1.000000, gated output cosine >= 1.000000, "
+        "key row cosine >= 1.000000, value row cosine >= 1.000000; "
     )
     assert " gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.000000; " in block
     same_bytes = "against the chain 0.000% of the key elements (at most 0.00 bf16 units away), 0.000% of the value elements (at most 0.00) and 0.000% of the 8-bit codes another byte"
@@ -846,6 +877,7 @@ def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypat
         and "the pool rows of a call those its attention read; the rest of the pool untouched; " in lines["block of a pass"]
     )
     assert " of the value elements (at most 1.00) and " in lines["block of a pass"], "the block's rows are one bf16 place off the chain's"
+    assert ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in lines["block of a pass"], "and inside the cosine of a row: its own bytes pass"
     assert [position for position, _, _ in marked] == [0, 40, 64], "one checked feed of the prompt: three calls of the block"
     assert all(not _same(found, left) for _, found, left in marked)
     assert all(_same(found, left) for (_, _, left), (_, found, _) in zip(marked, marked[1:])), "each call finds the pool the call before it left"
@@ -998,6 +1030,81 @@ def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_t
     assert lines["block of a pass"].endswith("    PASS") and lines["next token"].endswith("    PASS"), "each call was inside its band; the byte moved behind it"
 
 
+def _a_key_row_of_zeros(pool, at, width):
+    page, row = at[3]
+    pool[page, :, row, :width] = 0
+
+
+def _a_value_row_of_zeros(pool, at, width):  # of the last sequence, under the second key / value head alone
+    page, row = at[-2]
+    pool[page, 1, row, width:] = 0
+
+
+def _key_rows_one_position_on(pool, at, width):  # an index that is off by one: every key row of the call is its neighbour's
+    pool[at[:, 0], :, at[:, 1], :width] = pool[at[:, 0], :, at[:, 1], :width].roll(1, 0)
+
+
+@pytest.mark.parametrize(
+    "wrote, which",
+    [
+        (_a_key_row_of_zeros, ", key row cosine >= 0.000000, value row cosine >= 1.000000; "),
+        (_a_value_row_of_zeros, ", key row cosine >= 1.000000, value row cosine >= 0.000000; "),
+        (_key_rows_one_position_on, ", key row cosine >= -"),
+    ],
+    ids=["a key row of zeros", "a value row of zeros", "every key row its neighbour's"],
+)
+def test_a_checked_pass_holds_the_cache_rows_its_block_wrote_to_the_chains_rows(wrote, which):
+    """A row of the cache that the block made wrongly, wrote AND read.  The pool then holds what the block's attention
+    read, bit for bit, so the bitwise hold of the block's line says nothing about it, and the line of the attention
+    cache is reported where a pass runs on a kernel -- while every decode step behind the pass reads that row.  The
+    block's line therefore holds every key row and every value row a call wrote -- one position of one key / value
+    head -- to the chain's row at the cosine bar of the band.  A key row of zeros, a value row of zeros under one
+    head, and the key rows of a call each at its neighbour's position fail the comparison by the block's line alone,
+    and the line says which of the two cosines; the ids and the other lines stand as they stood.  Rows that are the
+    block's own bytes and inside that bar pass: the stand-in one bf16 place off the chain's, in the test of the twin
+    above."""
+    from model_samples import tie_out
+
+    model = _tiny_model()
+    prompts = _prompts(2, 70)  # one pass of 70 tokens per sequence: one call of the block, 140 rows
+
+    def checked(wrote):
+        with _routed_pair(model, 2, 80, wrote=wrote) as (decode, passes):
+            checks = tie_out.prompt_checks(passes, decode, prompts)
+        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+
+    lines, checks = checked(None)
+    assert checks.ok and checks.judged == 4 and lines["block of a pass"].endswith("    PASS"), checks.text()
+    clean = lines["block of a pass"]
+    lines, checks = checked(wrote)
+    block = lines["block of a pass"]
+    assert not checks.ok and block.endswith("    FAIL"), checks.text()
+    assert [name for name, line in lines.items() if line.endswith("    FAIL")] == ["block of a pass"], checks.text()
+    on = "  block of a pass   attention.prompt on torch_ref.attention_prompt, 1 call: branch cosine >= 1.000000, gated output cosine >= 1.000000"
+    assert clean.startswith(on + ", key row cosine >= 1.000000, value row cosine >= 1.000000; ") and block.startswith(on + which), block
+    assert "the pool rows of a call those its attention read; the rest of the pool untouched; " in block, "the pool holds what the attention read"
+    assert lines["attention cache"].endswith("; a pass runs on a kernel)    REPORTED") and " differ at layer 1 (largest distance " in lines["attention cache"]
+    assert lines["next token"].endswith("    PASS"), "the stand-in's outputs are the chain's: no id moves"
+
+
+def test_the_comparison_of_two_pass_sizes_holds_the_cache_rows_of_a_side_to_the_chains_rows():
+    """The same row under the comparison of two pass sizes (``tie_out.pass_size_checks``), where both sides run the block: a
+    key row of zeros that the larger pass made, wrote and read fails the line of its side; the line of the smaller
+    passes, whose rows are the chain's, holds."""
+    from model_samples import tie_out
+
+    def of_the_larger_pass(pool, at, width):
+        if len(at) == 200:
+            _a_key_row_of_zeros(pool, at, width)
+
+    with _routed_sizes(_tiny_model(), 210, 256, 64, wrote=of_the_larger_pass) as (larger, smaller):
+        checks = tie_out.pass_size_checks(larger, smaller, _prompts(1, 200))
+    blocks = [line for line in checks.lines[1:] if line.startswith("  block of a pass   ")]
+    assert not checks.ok and len(blocks) == 2 and blocks[0].endswith("    FAIL") and blocks[1].endswith("    PASS"), checks.text()
+    assert " 1 call of the larger passes: " in blocks[0] and ", key row cosine >= 0.000000, value row cosine >= 1.000000; " in blocks[0]
+    assert " 4 calls of the smaller passes: " in blocks[1] and ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in blocks[1]
+
+
 # ---------------------------------------------------------------------- what the adapter hands the block
 def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_block_keep(monkeypatch):
     """Where a pass ran a block on a kernel the lines of the recurrent state and of the history are reported, and they still
@@ -1099,11 +1206,11 @@ def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_blo
 
 
 @contextlib.contextmanager
-def _routed_sizes(model, capacity, rows, smaller_rows, spoil=None, served=True):
+def _routed_sizes(model, capacity, rows, smaller_rows, spoil=None, served=True, wrote=None):
     """Inside: two sessions of the route on one load, one sequence, the reference stack on the CPU: the first feeds passes of
     ``rows`` rows at most, the second of ``smaller_rows``.  The attention layer of every pass of both is served by the
-    stand-in of the block, as in ``_routed_pair``; with ``served=False`` by its reference chain.  -> ``(larger,
-    smaller)``, loaded."""
+    stand-in of the block, as in ``_routed_pair``; with ``served=False`` by its reference chain.  ``wrote``: the stand-in's
+    hook on the rows a call wrote (``wrote`` of ``_a_kernel_of_the_layer``).  -> ``(larger, smaller)``, loaded."""
     import dataclasses
 
     from model_samples import Session, TextIO
@@ -1115,7 +1222,7 @@ def _routed_sizes(model, capacity, rows, smaller_rows, spoil=None, served=True):
     if served:
         table["attention.prompt"] = [dataclasses.replace(kept[-1], band=BAND)]
     try:
-        with _served_by(**({"torch_ref__attention_prompt": _a_kernel_of_the_layer(model, spoil)} if served else {})):
+        with _served_by(**({"torch_ref__attention_prompt": _a_kernel_of_the_layer(model, spoil, wrote=wrote)} if served else {})):
             larger = Session(model, text, pass_rows=rows, **common)
             smaller = Session(model, text, share=larger, pass_rows=smaller_rows, **common)
             larger.plan_table([smaller])
@@ -1175,8 +1282,9 @@ def test_a_pass_on_a_kernel_is_held_to_smaller_passes_by_its_ids_and_by_the_line
     ids = "  next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, {}    {}"
     assert lines["next token"] == ids.format("are those of the smaller passes", "PASS")
     on = "  block of a pass   attention.prompt on torch_ref.attention_prompt, "
-    assert blocks[0].startswith(on + "1 call of the larger passes: branch cosine >= 1.000000, gated output cosine >= 1.000000; ")
-    assert blocks[1].startswith(on + "4 calls of the smaller passes: branch cosine >= 1.000000, gated output cosine >= 1.000000; ")
+    cosines = "branch cosine >= 1.000000, gated output cosine >= 1.000000, key row cosine >= 1.000000, value row cosine >= 1.000000; "
+    assert blocks[0].startswith(on + "1 call of the larger passes: " + cosines)
+    assert blocks[1].startswith(on + "4 calls of the smaller passes: " + cosines)
     assert all(line.endswith("    PASS") and "the rest of the pool untouched" in line for line in blocks)
     assert checks.lines[-1] == f"    band: {tie_out.BANDS[BAND]}" and sum(line == checks.lines[-1] for line in checks.lines) == 2
 

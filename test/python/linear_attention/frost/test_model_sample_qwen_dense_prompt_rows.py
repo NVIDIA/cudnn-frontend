@@ -237,7 +237,8 @@ def _held_on_the_block(out, first, header):
     lines pass; no band is declared for the distance between two pass sizes, so every byte line is reported, with the
     block's row, and never passed; and the lines the block states its bar on pass -- the ids at the one part end both
     sides share against the smaller passes', and the block of either side, every call inside the band of its row:
-    both cosines above 0.999, the pool rows, the rest of the pool and the 8-bit operand byte for byte."""
+    its four cosines above 0.999 (the branch, the gated output, the key rows and the value rows it wrote), the pool rows, the rest
+    of the pool and the 8-bit operand byte for byte."""
     found, lines = _compared(out, first)
     assert found == header, found
     assert list(lines) == list(LINES), list(lines)
@@ -257,8 +258,8 @@ def _held_on_the_block(out, first, header):
     for line in more[1:]:
         assert line.endswith("    PASS"), line
         assert "the pool rows of a call those its attention read; the rest of the pool untouched; the 8-bit operand the cast of the gated output; " in line
-        cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", line)]
-        assert len(cosines) == 2 and min(cosines) > 0.999, line
+        cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", line)]  # the branch, the gated output, the key rows, the value rows
+        assert len(cosines) == 4 and min(cosines) > 0.999, line
     lines.update({"next token": more[0], "block of the larger passes": more[1], "block of the smaller passes": more[2]})
     return lines
 
