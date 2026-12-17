@@ -1001,3 +1001,86 @@ def test_bf16_pdl_placement_in_ptx(tmp_path, kernel):
     waits = [i for i, op in ops if op == "wait"]
     assert triggers and max(triggers) < copies[0], f"trigger_then_wait_at_exit: a trigger after the first TMA copy: {where}"
     assert waits and min(waits) > copies[-1], f"trigger_then_wait_at_exit: no wait, or a wait before the last TMA copy: {where}"
+
+
+@pytest.mark.L0
+def test_bf16_elected_exit_join_contract():
+    _require_sm100()
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode, WGradInputOrder
+
+    options = dict(use_pdl=True, pdl_mode="trigger_then_wait_at_exit", atomic_counter_claim=True)
+    assert not MoEGroupedGemmWgradBF16Kernel(**options).pdl_elected_exit_join
+    for override in (
+        {"atomic_counter_claim": False},
+        {"streaming_signal_rows": 256},
+        {"accumulate_on_output": True},
+        {"pdl_mode": "wait_at_start"},
+        {"weight_mode": MoEWeightMode.DISCRETE},
+        {"input_order": WGradInputOrder.TensorRagged},
+    ):
+        with pytest.raises(ValueError, match="pdl_elected_exit_join|pdl_mode"):
+            MoEGroupedGemmWgradBF16Kernel(**(options | override), pdl_elected_exit_join=True)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("clusters", [1, 8], ids=["one-cluster", "more-clusters-than-tiles"])
+def test_bf16_elected_exit_join_counter_reuse(clusters):
+    """Independent predecessor join, complete dW, and zero-reset counter reuse across changed inputs."""
+    _require_sm100()
+    from cuda.bindings import driver as cuda
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+    from gemm.cutedsl.test_grouped_gemm_wgrad_atomic_counter import _compile_bf16_kernel
+    from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import (
+        assert_grouped_gemm_wgrad_close,
+        grouped_gemm_wgrad_bf16_reference,
+        make_grouped_gemm_wgrad_bf16_problem,
+    )
+    from determinism_utils import assert_bitwise
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256,), m=256, n=256)
+    changed = dict(problem, a=(-problem["a"]).contiguous(), logical_a=-problem["logical_a"])
+    options = dict(use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1), expert_cnt=1, atomic_counter_claim=True)
+    stock = MoEGroupedGemmWgradBF16Kernel(**options)
+    kernel = MoEGroupedGemmWgradBF16Kernel(**options, use_pdl=True, pdl_mode="trigger_then_wait_at_exit", pdl_elected_exit_join=True)
+    workspace = torch.zeros(max(kernel.get_workspace_bytes(), 128), dtype=torch.uint8, device="cuda")
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="scheduler_counter"):
+        invalid = MoEGroupedGemmWgradBF16Kernel(**options, use_pdl=True, pdl_mode="trigger_then_wait_at_exit", pdl_elected_exit_join=True)
+        _compile_bf16_kernel(invalid, problem, workspace, clusters, None)
+    serial = _compile_bf16_kernel(stock, problem, workspace, clusters, counter)
+    compiled = _compile_bf16_kernel(kernel, problem, workspace, clusters, counter)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    expected = []
+    for p in (problem, changed):
+        out = torch.full_like(problem["output"], float("nan"))
+        counter.zero_()
+        serial(p["a"], p["b"], out, p["offsets"], workspace, stream, None, counter)
+        torch.cuda.synchronize()
+        assert_grouped_gemm_wgrad_close(out, grouped_gemm_wgrad_bf16_reference(p))
+        expected.append(out.clone())
+    src = torch.full((1 << 20,), 0x5A, dtype=torch.uint8, device="cuda")
+    produced, joined = torch.empty_like(src), torch.empty_like(src)
+    writer, copy, output_copy = EarlyReleaseWriter(src.device), DependentCopy(src.device), DependentCopy(src.device)
+    seen = torch.empty_like(expected[0])
+    writer(src, produced)
+    copy(produced, joined)
+    output_copy(expected[0], seen)
+    torch.cuda.synchronize()
+    for index in (0, 1, 0):
+        p = (problem, changed)[index]
+        out = torch.full_like(problem["output"], float("nan"))
+        counter.zero_()
+        produced.zero_()
+        joined.zero_()
+        seen.fill_(float("nan"))
+        torch.cuda._sleep(1_000_000)
+        writer(src, produced)
+        compiled(p["a"], p["b"], out, p["offsets"], workspace, stream, None, counter)
+        output_copy(out, seen)
+        copy(produced, joined)
+        assert_bitwise(
+            {"dw": out, "copy": seen, "joined": joined}, {"dw": expected[index], "copy": expected[index], "joined": src}, "elected wgrad counter reuse"
+        )
+        assert counter.item() > 1  # Includes terminal claims, including clusters that never received work.

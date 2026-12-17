@@ -258,3 +258,206 @@ def test_bf16_deterministic_dprob_at_scale(use_dynamic_sched):
     det = assert_replays(lambda: outputs(run(p, "dswiglu", deterministic=True, **launch), p["valid_m"]))
     assert_bitwise({"d_row": det["d_row"]}, {"d_row": atomic["d_row"]})
     torch.testing.assert_close(det["dprob"], atomic["dprob"], rtol=1e-3, atol=1e-3)
+
+
+def test_bf16_dglu_elected_exit_join_contract():
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
+
+    options = dict(
+        acc_dtype=cutlass.Float32,
+        use_2cta_instrs=True,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        vectorized_f32=False,
+        expert_cnt=1,
+        weight_mode=MoEWeightMode.DENSE,
+        deterministic=True,
+        use_pdl=True,
+    )
+    assert not MoEGroupedGemmDgluDbiasBf16Kernel(**options).pdl_elected_exit_join
+    for override in (
+        {"use_pdl": False},
+        {"deterministic": False},
+        {"use_dynamic_sched": True},
+        {"weight_mode": MoEWeightMode.DISCRETE},
+        {"use_dynamic_sched": True, "streaming_signal_capacity": 4},
+    ):
+        with pytest.raises(ValueError, match="pdl_elected_exit_join"):
+            MoEGroupedGemmDgluDbiasBf16Kernel(**(options | override), pdl_elected_exit_join=True)
+
+
+def _check_bf16_dglu_elected_exit_join_replays(clusters, generate_dprob=True, swiglu_limit=None):
+    """D and every FP32 dprob slot retain their bytes, and the whole grid joins an independent predecessor."""
+    import cutlass
+    from cutlass import cute
+    from cutlass.cute.nvgpu import OperandMajorMode
+    from cutlass.cute.runtime import from_dlpack, make_fake_stream
+    from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
+    from determinism_utils import snapshot
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    p = make_problem(group_m=(512, 0, 256) if generate_dprob else (768,), tail_m=0, n=512, k=512, seed=17)
+    m, n = p["valid_m"], p["n"]
+    if swiglu_limit is not None:
+        # An exact FP32 GEMM midpoint and BF16 inputs isolate the raw clamp edges.
+        p["a"].zero_()
+        p["a"][:, :2, :].fill_(1)
+        p["b_reference"].zero_()
+        p["b_reference"][:, :, 0].fill_(1)
+        p["b_reference"][:, :, 1].fill_(2**-8)
+        p["alpha"].fill_(1)
+        p["beta"].fill_(1)
+        p["prob"].fill_(1)
+        gate = torch.tensor([-12, -10, -1, 0, 1, 9.9375, 10, 10.0625], device="cuda", dtype=torch.bfloat16).repeat(m, n // 8)
+        up = torch.tensor([-10.0625, -10, -9.9375, -1, 0, 1, 10, 10.0625], device="cuda", dtype=torch.bfloat16).repeat(m, n // 8)
+        p["c"].squeeze(-1).copy_(torch.stack((gate.reshape(m, -1, 32), up.reshape(m, -1, 32)), dim=2).reshape(m, 2 * n))
+    workspace = torch.zeros(128, dtype=torch.uint8, device="cuda")
+    d = torch.empty_like(p["c"])
+    slots = torch.zeros(m, n // 256, 1, dtype=torch.float32, device="cuda")
+    tensors = [p[name] for name in ("a", "b", "c")] + [d] + [p[name] for name in ("offsets", "alpha", "beta", "prob")] + [slots, workspace]
+    inputs = {name: p[name] for name in ("a", "b", "c", "offsets", "alpha", "beta", "prob")}
+    saved_inputs = snapshot(inputs)
+
+    def compile_kernel(elected):
+        kernel = MoEGroupedGemmDgluDbiasBf16Kernel(
+            acc_dtype=cutlass.Float32,
+            use_2cta_instrs=True,
+            mma_tiler_mn=(256, 256),
+            cluster_shape_mn=(2, 1),
+            vectorized_f32=False,
+            expert_cnt=p["experts"],
+            weight_mode=MoEWeightMode.DENSE,
+            deterministic=True,
+            use_pdl=elected,
+            launch_pdl_dependents_at_entry=elected,
+            pdl_elected_exit_join=elected,
+            generate_dprob=generate_dprob if elected else True,
+            act_func="dgeglu" if swiglu_limit is not None else "dswiglu",
+            glu_clamp_max=swiglu_limit or 7.0,
+            glu_clamp_min=-(swiglu_limit or 7.0),
+            geglu_alpha=1.0,
+        )
+
+        @cute.jit
+        def launch(a, b, c, d, ends, alpha, beta, prob, dprob, ws, stream):
+            kernel(
+                a,
+                b,
+                cutlass.Int32(0),
+                cutlass.Int32(0),
+                cutlass.Int64(0),
+                OperandMajorMode.K,
+                ws.iterator,
+                c,
+                d,
+                ends,
+                alpha,
+                beta,
+                prob,
+                dprob,
+                cutlass.Float32(0),
+                None,
+                clusters,
+                stream,
+            )
+
+        views = [from_dlpack(t, assumed_align=128 if t is workspace else 4 if t is p["offsets"] else 16, enable_tvm_ffi=True) for t in tensors]
+        return cute.compile(launch, *views, make_fake_stream(use_tvm_ffi_env_stream=False), options="--enable-tvm-ffi")
+
+    serial, elected = compile_kernel(False), compile_kernel(True)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    serial(*tensors, stream)
+    expected = snapshot({"d": d, "slots": slots})
+    if swiglu_limit is None:
+        ref_d, ref_dp, _ = grouped_gemm_dglu_bf16_reference(p, act_func="dswiglu", linear_offset=0.0, generate_dbias=False)
+    else:
+        da = (p["a"].squeeze(-1).double() @ p["b_reference"][0].double().T).float()
+        raw = p["c"].squeeze(-1).float().reshape(m, -1, 2, 32)
+        raw_gate, raw_up = raw[:, :, 0].reshape(m, n), raw[:, :, 1].reshape(m, n)
+        gate, up = raw_gate.clamp(max=swiglu_limit), raw_up.clamp(-swiglu_limit, swiglu_limit)
+        sigmoid = gate.sigmoid()
+        dg = da * up * sigmoid * (1 + gate * (1 - sigmoid)) * (raw_gate <= swiglu_limit)
+        du = da * gate * sigmoid * ((raw_up >= -swiglu_limit) & (raw_up <= swiglu_limit))
+        ref_d = torch.stack((dg.reshape(m, -1, 32), du.reshape(m, -1, 32)), dim=2).reshape(m, 2 * n, 1)
+        ref_dp = (da * gate * sigmoid * up).sum(-1).reshape(m, 1, 1)
+    assert_grouped_gemm_dglu_close(expected["d"], ref_d)
+    assert_grouped_gemm_dglu_close(expected["slots"].sum(dim=1, keepdim=True), ref_dp)
+    src = torch.full((1 << 20,), 0x5A, device="cuda", dtype=torch.uint8)
+    produced, joined = torch.empty_like(src), torch.empty_like(src)
+    copied_d = torch.empty_like(d)
+    # D is a dense (M, 2N, 1) permutation of (1, M, 2N). Remove the
+    # singleton's non-unit final stride before reinterpreting its bytes.
+    # These aliases share physical storage; no copy may serialize the PDL chain.
+    d_storage, copied_storage = d.squeeze(-1), copied_d.squeeze(-1)
+    for original, storage in ((d, d_storage), (copied_d, copied_storage)):
+        assert storage.is_contiguous() and storage.numel() == original.numel()
+        assert storage.data_ptr() == original.data_ptr()
+    writer, copy, output_copy = EarlyReleaseWriter(src.device), DependentCopy(src.device), DependentCopy(src.device)
+    writer(src, produced)
+    copy(produced, joined)
+    output_copy(d_storage, copied_storage)
+    torch.cuda.synchronize()
+    for replay in range(3):
+        d.fill_(float("nan"))
+        # A subnormal canary detects writes even if a computed zero is atomically added.
+        slots.view(torch.int32).fill_(0 if generate_dprob else 1)
+        produced.zero_()
+        joined.zero_()
+        copied_d.fill_(float("nan"))
+        torch.cuda._sleep(1_000_000)
+        writer(src, produced)
+        elected(*tensors, stream)
+        output_copy(d_storage, copied_storage)
+        copy(produced, joined)
+        assert_bitwise(snapshot({"d": d}), {"d": expected["d"]}, f"elected dGLU replay {replay}")
+        if generate_dprob:
+            assert_bitwise({"slots": slots}, {"slots": expected["slots"]}, f"elected dprob replay {replay}")
+        else:
+            assert torch.all(slots.view(torch.int32) == 1), "disabled dprob wrote its unused slots"
+        assert_bitwise({"d": copied_d, "joined": joined}, {"d": expected["d"], "joined": src}, "dGLU output and predecessor join")
+    assert_bitwise(inputs, saved_inputs, "elected dGLU inputs unchanged")
+
+
+@pytest.mark.parametrize("clusters", [1, 4], ids=["one-cluster", "many-clusters"])
+def test_bf16_dglu_elected_exit_join_replays(clusters):
+    _check_bf16_dglu_elected_exit_join_replays(clusters)
+
+
+def test_bf16_dglu_shared_nodprob_contract():
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
+
+    options = dict(
+        acc_dtype=cutlass.Float32,
+        use_2cta_instrs=True,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        vectorized_f32=False,
+        expert_cnt=1,
+        weight_mode=MoEWeightMode.DENSE,
+        deterministic=True,
+    )
+    assert MoEGroupedGemmDgluDbiasBf16Kernel(**options).generate_dprob
+    assert not MoEGroupedGemmDgluDbiasBf16Kernel(**options, generate_dprob=False).generate_dprob
+    assert not MoEGroupedGemmDgluDbiasBf16Kernel(**options, act_func="dgeglu", generate_dprob=False).generate_dprob
+    for override in (
+        {"act_func": "dsituglu"},
+        {"expert_cnt": 2},
+        {"weight_mode": MoEWeightMode.DISCRETE},
+        {"use_dynamic_sched": True},
+        {"streaming_signal_capacity": 4},
+        {"deterministic": False},
+    ):
+        with pytest.raises(ValueError, match="generate_dprob=False"):
+            MoEGroupedGemmDgluDbiasBf16Kernel(**(options | override), generate_dprob=False)
+
+
+@pytest.mark.parametrize("swiglu_limit", [None, 10.0], ids=["unclamped", "clamp10"])
+@pytest.mark.parametrize("clusters", [1, 4], ids=["one-cluster", "many-clusters"])
+def test_bf16_dglu_shared_nodprob_reference_and_replay(clusters, swiglu_limit):
+    """Shared D stays byte-identical to stock and its dprob allocation is entirely untouched."""
+    _check_bf16_dglu_elected_exit_join_replays(clusters, generate_dprob=False, swiglu_limit=swiglu_limit)

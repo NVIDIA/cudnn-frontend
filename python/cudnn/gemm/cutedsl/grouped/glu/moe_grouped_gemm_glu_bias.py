@@ -84,14 +84,20 @@ class MoEGroupedGemmGluBiasBf16Kernel:
     :param device_layout: With ``streaming_signal_capacity``: the producer writes ``padded_offsets`` while this kernel runs,
         and the scheduler waits for them. ``padded_offsets`` must then be ``layout[1:E+1]`` of an ``E + 1`` int32
         buffer that the caller sets to -1 before the producer starts (``layout[0]`` is read too).
-    :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; every thread waits
-        for that grid before it exits.
+    :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; by default every
+        thread waits for that grid before it exits (``pdl_elected_exit_join`` can restrict that wait).
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry; with
         ``streaming_signal_capacity``, after each CTA's last claim instead (``pdl_release_placement``).
     :param producer_is_pdl_primary: With ``streaming_signal_capacity`` and ``launch_pdl_dependents_at_entry``: the producer
         is this GEMM's programmatic primary on the same stream, so the release stays at entry (``pdl_release_placement``).
     :param situ_beta1: Compile-time gate tanh scale for SiTU-GLU. The default ``4.0`` enables an algebraic
         sigmoid-reuse specialization.
+    :param pdl_elected_exit_join: Only the first complete cluster joins the prior grid at exit.
+        Requires DENSE static scheduling or one expert with caller_initialized_scheduler=True.
+        All inputs must be ready before the PDL chain. Streaming input is unsupported.
+    :param caller_initialized_scheduler: Skip the claim-counter helper for one DENSE expert with
+        dynamic scheduling. Zero the first int32 of workspace before the whole PDL chain on each
+        invocation, and use independent counters for concurrent calls.
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -154,6 +160,8 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         launch_pdl_dependents_at_entry: bool = False,
         situ_beta1: float = 4.0,
         producer_is_pdl_primary: bool = False,
+        pdl_elected_exit_join: bool = False,
+        caller_initialized_scheduler: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -239,11 +247,27 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         if self.use_streaming_signal_sched:
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
         self.device_layout = device_layout
-        if use_pdl and (weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and not self.use_streaming_signal_sched)):
+        if pdl_elected_exit_join and (
+            not use_pdl
+            or weight_mode != MoEWeightMode.DENSE
+            or self.use_streaming_signal_sched
+            or (use_dynamic_sched and (not caller_initialized_scheduler or expert_cnt != 1))
+        ):
+            raise ValueError(
+                "pdl_elected_exit_join requires use_pdl=True, DENSE static or one-expert caller-initialized dynamic scheduling, and no streaming input"
+            )
+        self.pdl_elected_exit_join = pdl_elected_exit_join
+        if caller_initialized_scheduler and (weight_mode != MoEWeightMode.DENSE or not use_dynamic_sched or self.use_streaming_signal_sched or expert_cnt != 1):
+            raise ValueError("caller_initialized_scheduler requires one DENSE expert, use_dynamic_sched=True, and no streaming_signal_capacity")
+        self.caller_initialized_scheduler = caller_initialized_scheduler
+        self.launches_helper = weight_mode == MoEWeightMode.DISCRETE or (
+            use_dynamic_sched and not self.use_streaming_signal_sched and not caller_initialized_scheduler
+        )
+        if use_pdl and self.launches_helper:
             raise ValueError(
                 "use_pdl=True: the host launch puts helper_kernel (discrete B descriptors, dynamic claim counter reset) "
                 "right before this kernel, so the helper would be its programmatic primary, which it waits for only at exit. "
-                "Use use_pdl with streaming_signal_capacity."
+                "Use use_pdl with streaming_signal_capacity or caller_initialized_scheduler=True."
             )
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
@@ -693,7 +717,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             self.epi_tile,
         )
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_helper = cutlass.const_expr(self.launches_helper)
         if cutlass.const_expr(_need_helper):
             _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
             _helper_args = (
@@ -1998,7 +2022,13 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             scheduler.internal_finalize()
         # Work after this kernel on the stream must also follow the grid this launch overlapped.
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.pdl_elected_exit_join):
+                # Keep a complete cluster until the predecessor finishes. Dynamic claims drain each
+                # cluster's final remote acknowledgement before its existing C/D store tails.
+                if bidx < self.cluster_shape_mn[0] and bidy < self.cluster_shape_mn[1] and bidz == 0:
+                    cute.arch.griddepcontrol_wait()
+            else:
+                cute.arch.griddepcontrol_wait()
 
     kernel.set_name_prefix("cudnn")
 

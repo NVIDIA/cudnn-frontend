@@ -84,6 +84,11 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
 
     :param streaming_signal_capacity, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary: a streaming input producer of A (the
         dispatched output gradient); see docs/operations/moe/streaming_signal_contract.md (section 4a).
+    :param pdl_elected_exit_join: Only the first complete cluster joins the prior grid at exit.
+        Requires PDL, DENSE deterministic static scheduling, independent operands and no streaming.
+    :param generate_dprob: False omits the dprob computation, reduction and stores for a single DENSE
+        expert with static deterministic dSwiGLU or dGeGLU. Pass None for dprob or an unused buffer.
+        The forward probability operand remains required. For a local expert provide a vector of ones.
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -152,6 +157,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         producer_is_pdl_primary: bool = False,
         situ_beta1: float = 4.0,
         situ_beta2: float = 25.0,
+        pdl_elected_exit_join: bool = False,
+        generate_dprob: bool = True,
     ):
         # Validate FIX_PAD_SIZE compatibility with tile size
         mma_tile_m = mma_tiler_mn[0]
@@ -165,6 +172,21 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
         if act_func not in ("dswiglu", "dgeglu", "dsituglu"):
             raise ValueError(f"Invalid activation function: {act_func}")
+        if pdl_elected_exit_join and (
+            not use_pdl or not deterministic or weight_mode != MoEWeightMode.DENSE or use_dynamic_sched or streaming_signal_capacity is not None
+        ):
+            raise ValueError("pdl_elected_exit_join requires use_pdl=True, deterministic=True, DENSE static scheduling, and no streaming input")
+        if not generate_dprob and (
+            act_func not in ("dswiglu", "dgeglu")
+            or expert_cnt != 1
+            or weight_mode != MoEWeightMode.DENSE
+            or use_dynamic_sched
+            or streaming_signal_capacity is not None
+            or not deterministic
+        ):
+            raise ValueError("generate_dprob=False requires deterministic dSwiGLU or dGeGLU, one DENSE expert, static scheduling, and no streaming input")
+        self.generate_dprob = generate_dprob
+        self.pdl_elected_exit_join = pdl_elected_exit_join
         self.init_streaming_input_signal(
             streaming_signal_capacity,
             use_dynamic_sched=use_dynamic_sched,
@@ -364,7 +386,6 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         )
 
         self.epilogue_prefetch_more = False
-        self.generate_dprob = True
 
     def get_desc_workspace_bytes(self) -> int:
         """Return descriptor workspace size in bytes."""
@@ -473,7 +494,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         alpha: cute.Tensor,
         beta: cute.Tensor,
         prob: cute.Tensor,
-        dprob: cute.Tensor,
+        dprob: Optional[cute.Tensor],
         linear_offset: Float32,
         dbias_tensor: Optional[cute.Tensor],
         max_active_clusters: cutlass.Constexpr,
@@ -492,7 +513,9 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         d = kernel_facing_mx(d)
         activation = kernel_facing_mx(activation)
         prob = kernel_facing_prob(prob)
-        dprob = kernel_facing_prob(dprob)
+        if cutlass.const_expr(self.generate_dprob and dprob is None):
+            raise ValueError("generate_dprob=True requires a dprob tensor")
+        dprob = kernel_facing_prob(dprob) if cutlass.const_expr(self.generate_dprob) else None
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
             b = kernel_facing_b(b, b_major_mode == OperandMajorMode.MN)
         # Setup static attributes before smem/grid/tma computation
@@ -516,6 +539,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         self.d_layout = LayoutEnum.from_tensor(d)
 
         # dBias configuration
+        if cutlass.const_expr(self.pdl_elected_exit_join and dbias_tensor is not None):
+            raise ValueError("pdl_elected_exit_join does not support dbias accumulation")
         self.generate_dbias = dbias_tensor is not None
         self.dbias_cross_warp_reduce = self.generate_dbias  # always cross-warp reduce
 
@@ -1317,7 +1342,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
                     dprob_swiglu[i] = prob_grad
 
             primal = activation_vec.load() if cutlass.const_expr(activation_vec is not None) else None
-            return dx1_vec.load(), dx2_vec.load(), dprob_swiglu.load(), primal
+            dprob_result = dprob_swiglu.load() if cutlass.const_expr(self.generate_dprob) else None
+            return dx1_vec.load(), dx2_vec.load(), dprob_result, primal
 
     @cute.jit
     def stg_256(self, ptr, vec8_f32, *, loc=None, ip=None):
@@ -1376,7 +1402,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         alpha: cute.Tensor,
         beta: cute.Tensor,
         prob: cute.Tensor,
-        dprob: cute.Tensor,
+        dprob: Optional[cute.Tensor],
         linear_offset: Float32,
         mDbias_tensor: Optional[cute.Tensor],
         workspace_ptr,
@@ -2310,7 +2336,13 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             #
             c_pipeline.producer_tail(c_pipeline_producer_state)
 
-        self.streaming_input_exit(scheduler)
+        if cutlass.const_expr(self.pdl_elected_exit_join):
+            # Static clusters have no remote scheduler handoff. The selected complete cluster keeps the
+            # grid alive until its predecessor completes; all existing epilogue/store tails remain above.
+            if bidx < self.cluster_shape_mn[0] and bidy < self.cluster_shape_mn[1] and bidz == 0:
+                cute.arch.griddepcontrol_wait()
+        else:
+            self.streaming_input_exit(scheduler)
 
     kernel.set_name_prefix("cudnn")
 

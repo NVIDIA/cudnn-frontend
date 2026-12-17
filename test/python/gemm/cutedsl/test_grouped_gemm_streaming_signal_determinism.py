@@ -231,10 +231,21 @@ def pack(bank, packing, n, k):
 
 
 # (GLU, option): both signal layouts on both kernels; N_CHUNK output notify on the plain kernel, its tested contract.
-BATCH_CASES = [(glu, mode) for glu in (False, True) for mode in ("signal-host-layout", "signal-device-layout")] + [(False, "n-chunk")]
+BATCH_CASES = [(glu, mode) for glu in (False, True) for mode in ("signal-host-layout", "signal-device-layout")] + [
+    (False, "n-chunk"),
+    (False, "caller_initialized_scheduler"),
+    (False, "n-chunk-caller_initialized_scheduler"),
+    (False, "elected_exit_join"),
+    (True, "elected_exit_join"),
+]
 
 
 def batch_kernel(glu, mode, n):
+    if mode == "elected_exit_join":
+        return build_kernel(glu, SLOTS, use_pdl=True, launch_pdl_dependents_at_entry=True, pdl_elected_exit_join=True), None
+    if "caller_initialized_scheduler" in mode:
+        kernel = caller_initialized_kernel(SLOTS, n, mode.startswith("n-chunk"), use_pdl=True)
+        return kernel, lambda workspace: initialize_caller_workspace(kernel, workspace)
     if mode == "n-chunk":
         from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import (
             StreamingOutputNotifyConfig,
@@ -249,7 +260,15 @@ def batch_kernel(glu, mode, n):
 
 
 # Each kernel and each option at L0 once: plain host layout, GLU device layout, plain N_CHUNK.
-BATCH_L0 = {(False, "signal-host-layout"), (True, "signal-device-layout"), (False, "n-chunk")}
+BATCH_L0 = {
+    (False, "signal-host-layout"),
+    (True, "signal-device-layout"),
+    (False, "n-chunk"),
+    (False, "caller_initialized_scheduler"),
+    (False, "n-chunk-caller_initialized_scheduler"),
+    (False, "elected_exit_join"),
+    (True, "elected_exit_join"),
+}
 
 
 @pytest.mark.parametrize("glu, mode", levels(BATCH_CASES, BATCH_L0, lambda glu, mode: f"{kernel_id(glu)}-{mode}"))
@@ -298,3 +317,196 @@ def test_output_notify_replays_match_dynamic(n_and_chunk):
         results[clusters_beside_consumer] = assert_replays(lambda: launcher(problem), repeats=REPLAYS)
         assert_bitwise(results[clusters_beside_consumer], expected, f"N_CHUNK, {clusters_beside_consumer} cluster(s) beside the consumer, vs stock")
     assert_bitwise(results[1], results[1000], "early-stopping vs non-stopping extra clusters")
+
+
+def caller_initialized_kernel(experts, n, notify, use_pdl):
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import (
+        StreamingOutputNotifyConfig,
+        StreamingOutputNotifyMode,
+        streaming_output_notify_capacity,
+    )
+
+    output = None
+    if notify:
+        output = StreamingOutputNotifyConfig(
+            StreamingOutputNotifyMode.N_CHUNK, 512, streaming_output_notify_capacity(512, n), caller_reset=True, clusters_beside_consumer=1
+        )
+    return make_kernel(
+        False,
+        experts,
+        streaming_output_notify=output,
+        caller_initialized_scheduler=True,
+        use_pdl=use_pdl,
+        launch_pdl_dependents_at_entry=True,
+    )
+
+
+def initialize_caller_workspace(kernel, workspace):
+    """The caller initializes the claim counter and any N_CHUNK state before the whole PDL chain."""
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import streaming_output_notify_offsets
+
+    workspace.zero_()
+    if kernel.streaming_output_notify.enabled:
+        offset = streaming_output_notify_offsets(kernel)["signal"]
+        workspace[offset:].view(torch.int32).fill_(-1)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("notify", [False, True], ids=["bf16-dynamic", "bf16-n-chunk-partial"])
+def test_caller_initialized_scheduler_replays_and_exit_join(notify):
+    """Caller-owned reset preserves all C/D bytes, and the exit wait joins an independent early-release predecessor."""
+    import cuda.bindings.driver as cuda
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import streaming_output_notify_offsets
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    tokens = [700, 0, 256, 1]
+    problem = make_problem(tokens, 768, HIDDEN, seed=37)
+    rows = int(problem["offsets"][-1].item())
+    inputs = {name: problem[name] for name in ("a", "b", "alpha", "prob", "offsets")}
+    original_inputs = snapshot(inputs)
+    stock = Launcher(make_kernel(False, len(tokens)), problem, False, max_active_clusters=4)
+    expected = snapshot(stock(problem))
+    # An independent FP64 reference checks values separately from the stock-vs-new byte comparisons.
+    begin = 0
+    for expert, end in enumerate(problem["offsets"].tolist()):
+        ref_c = (problem["a"][begin:end].double() @ problem["b"][expert].double().T) * problem["alpha"][expert].double()
+        ref_d = ref_c * problem["prob"][begin:end, 0, 0].double()[:, None]
+        torch.testing.assert_close(expected["c"][begin:end].double(), ref_c, rtol=2**-8, atol=1e-4)
+        torch.testing.assert_close(expected["d"][begin:end].double(), ref_d, rtol=2**-8, atol=1e-4)
+        begin = end
+
+    serial_kernel = caller_initialized_kernel(len(tokens), problem["n"], notify, use_pdl=False)
+    serial = Launcher(serial_kernel, problem, False, max_active_clusters=4)
+    serial_result = serial(problem, lambda workspace: initialize_caller_workspace(serial_kernel, workspace))
+    assert_bitwise(snapshot(serial_result), expected, "caller-owned reset, serial vs stock")
+
+    kernel = caller_initialized_kernel(len(tokens), problem["n"], notify, use_pdl=True)
+    launcher = Launcher(kernel, problem, False, max_active_clusters=4)
+    src = torch.full((1 << 20,), 0x5A, device="cuda", dtype=torch.uint8)
+    predecessor_output, joined_output = torch.empty_like(src), torch.empty_like(src)
+    writer, copy = EarlyReleaseWriter(src.device), DependentCopy(src.device)
+    # Compile all neighbors before the timed topology exists. The writer modifies no GEMM operand or workspace.
+    writer(src, predecessor_output)
+    copy(predecessor_output, joined_output)
+    torch.cuda.synchronize()
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    for replay in range(REPLAYS):
+        buffers = launcher.buffers(problem)
+        initialize_caller_workspace(kernel, buffers[2])
+        predecessor_output.fill_(0)
+        joined_output.fill_(0)
+        args = launch_args(kernel_args(problem, False, *buffers))
+        # A short gate lets the host submit the complete chain. No helper/reset may occur between writer and GEMM.
+        torch.cuda._sleep(1_000_000)
+        writer(src, predecessor_output)
+        launcher._compiled(*args, stream)
+        copy(predecessor_output, joined_output)
+        actual = snapshot({"c": buffers[0][:rows], "d": buffers[1][:rows]})
+        assert_bitwise(actual, expected, f"caller-owned reset PDL replay {replay}")
+        assert_bitwise({"joined": joined_output}, {"joined": src}, f"independent predecessor joined at GEMM exit, replay {replay}")
+        if notify:
+            offset = streaming_output_notify_offsets(kernel)["signal"]
+            assert buffers[2][offset:].view(torch.int32).tolist() == list(range(kernel.streaming_output_notify.n_chunk_capacity))
+    assert_bitwise(inputs, original_inputs, "caller-owned scheduler must not mutate inputs")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("glu,caller", [(False, False), (True, False), (True, True)], ids=["plain", "glu", "glu-caller_initialized_scheduler"])
+@pytest.mark.parametrize("clusters", [1, 4], ids=["one-cluster", "many-clusters"])
+def test_elected_exit_join_replays_and_predecessor(glu, caller, clusters):
+    """All output tiles complete, and a downstream PDL consumer still joins the independent predecessor."""
+    import cuda.bindings.driver as cuda
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    tokens = [700] if caller else [700, 0, 256, 1]
+    problem = make_problem(tokens, 768, HIDDEN, seed=93)
+    rows = int(problem["offsets"][-1].item())
+    inputs = {name: problem[name] for name in ("a", "b", "alpha", "prob", "offsets")}
+    original_inputs = snapshot(inputs)
+    stock = Launcher(build_kernel(glu, len(tokens)), problem, glu, max_active_clusters=clusters)
+    expected = snapshot(stock(problem))
+    begin = 0
+    for expert, end in enumerate(problem["offsets"].tolist()):
+        ref_c = (problem["a"][begin:end].double() @ problem["b"][expert].double().T) * problem["alpha"][expert].double()
+        ref_d = ref_c
+        if glu:
+            blocks = ref_c.reshape(end - begin, problem["n"] // 64, 2, 32)
+            gate, up = blocks[:, :, 0, :], blocks[:, :, 1, :]
+            ref_d = (gate * torch.sigmoid(gate) * up).reshape(end - begin, problem["n"] // 2)
+        ref_d = ref_d * problem["prob"][begin:end, 0, 0].double()[:, None]
+        torch.testing.assert_close(expected["c"][begin:end].double(), ref_c, rtol=2**-8, atol=1e-4)
+        torch.testing.assert_close(expected["d"][begin:end].double(), ref_d, rtol=2**-8, atol=1e-4)
+        begin = end
+
+    kernel = build_kernel(
+        glu,
+        len(tokens),
+        use_pdl=True,
+        launch_pdl_dependents_at_entry=True,
+        pdl_elected_exit_join=True,
+        use_dynamic_sched=caller,
+        caller_initialized_scheduler=caller,
+    )
+    launcher = Launcher(kernel, problem, glu, max_active_clusters=clusters)
+    src = torch.full((1 << 20,), 0x5A, device="cuda", dtype=torch.uint8)
+    predecessor_output, joined_output = torch.empty_like(src), torch.empty_like(src)
+    writer, copy = EarlyReleaseWriter(src.device), DependentCopy(src.device)
+    writer(src, predecessor_output)
+    copy(predecessor_output, joined_output)
+    # Also exercise a downstream PDL read of all GEMM output tiles, not only a host snapshot.
+    copied_d = torch.empty_like(expected["d"])
+    output_copy = DependentCopy(src.device)
+    output_copy(expected["d"], copied_d)
+    torch.cuda.synchronize()
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    for replay in range(REPLAYS):
+        buffers = launcher.buffers(problem)
+        if caller:
+            buffers[2].zero_()
+        predecessor_output.fill_(0)
+        joined_output.fill_(0)
+        copied_d.fill_(float("nan"))
+        args = launch_args(kernel_args(problem, glu, *buffers))
+        torch.cuda._sleep(1_000_000)
+        writer(src, predecessor_output)
+        launcher._compiled(*args, stream)
+        output_copy(buffers[1][:rows], copied_d)
+        copy(predecessor_output, joined_output)
+        assert_bitwise(snapshot({"c": buffers[0][:rows], "d": buffers[1][:rows]}), expected, f"elected exit join replay {replay}")
+        assert_bitwise({"d": copied_d}, {"d": expected["d"]}, f"whole-grid output dependency, replay {replay}")
+        assert_bitwise({"joined": joined_output}, {"joined": src}, f"independent predecessor joined, replay {replay}")
+    assert_bitwise(inputs, original_inputs, "elected exit join must not mutate inputs")
+
+
+@pytest.mark.L0
+def test_glu_caller_initialized_scheduler_rebind_and_graph_reset():
+    """Reuse one compiled GLU with independent streams, then reset the same claim counter on each graph replay."""
+    problem = make_problem([700], 768, HIDDEN, seed=702)
+    stock = Launcher(build_kernel(True, 1), problem, True)
+    expected = snapshot(stock(problem))
+    kernel = make_kernel(True, 1, caller_initialized_scheduler=True, use_pdl=True, pdl_elected_exit_join=True)
+    launcher = Launcher(kernel, problem, True, max_active_clusters=4)
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    work = [launcher.buffers(problem) for _ in streams]
+    for stream, buffers in zip(streams, work):
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            buffers[2].zero_()
+            launcher.launch(problem, buffers)
+    for stream, (c, d, workspace) in zip(streams, work):
+        torch.cuda.current_stream().wait_stream(stream)
+        assert_bitwise({"c": c, "d": d}, expected, "caller GLU concurrent stream")
+        assert workspace[:4].view(torch.int32).item() > 0
+
+    graph = torch.cuda.CUDAGraph()
+    c, d, workspace = work[0]
+    with torch.cuda.graph(graph, stream=streams[0]):
+        workspace.zero_()
+        launcher.launch(problem, work[0])
+    for _ in range(REPLAYS):
+        c.fill_(float("nan"))
+        d.fill_(float("nan"))
+        workspace.fill_(127)
+        graph.replay()
+        assert_bitwise({"c": c, "d": d}, expected, "caller GLU captured reset")
+        assert workspace[:4].view(torch.int32).item() > 0

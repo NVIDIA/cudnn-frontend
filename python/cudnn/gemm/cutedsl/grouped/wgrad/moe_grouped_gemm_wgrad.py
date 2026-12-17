@@ -129,6 +129,10 @@ class MoEGroupedGemmWgradBF16Kernel:
     :param producer_is_pdl_primary: The ``streaming_signal`` producer is this kernel's programmatic primary on the same
         stream, so ``launch_pdl_dependents_at_entry`` keeps the release at entry. Requires ``streaming_signal_rows`` and
         ``launch_pdl_dependents_at_entry``.
+    :param pdl_elected_exit_join: Only with ``trigger_then_wait_at_exit``, atomic-counter scheduling and
+        caller-owned ``scheduler_counter``, Tensor2D/DENSE overwrite, and no streaming input. The first full
+        cluster joins the predecessor at exit; other clusters retire after existing scheduler/store tails.
+        The caller initializes the counter and all inputs before the whole PDL chain. CLC is excluded.
     """
 
     FIX_PAD_SIZE = 256
@@ -228,6 +232,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         pdl_mode: str = "wait_at_start",
         streaming_signal_rows: int = 0,
         producer_is_pdl_primary: bool = False,
+        pdl_elected_exit_join: bool = False,
     ):
         if pdl_mode not in PDL_MODES:
             raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
@@ -238,6 +243,17 @@ class MoEGroupedGemmWgradBF16Kernel:
             raise ValueError(f"pdl_mode={pdl_mode!r}: the kernel reads the descriptors its helper kernel writes; use Tensor2D input and dense output")
         if not isinstance(streaming_signal_rows, int) or streaming_signal_rows < 0:
             raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
+        if pdl_elected_exit_join and (
+            not use_pdl
+            or not wait_at_exit
+            or not atomic_counter_claim
+            or streaming_signal_rows
+            or input_order != WGradInputOrder.Tensor2D
+            or weight_mode != MoEWeightMode.DENSE
+            or accumulate_on_output
+        ):
+            raise ValueError("pdl_elected_exit_join requires trigger_then_wait_at_exit, atomic_counter_claim, Tensor2D/DENSE overwrite, and no streaming input")
+        self.pdl_elected_exit_join = pdl_elected_exit_join
         self.expert_cnt = expert_cnt
         self.acc_dtype = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
@@ -1353,6 +1369,12 @@ class MoEGroupedGemmWgradBF16Kernel:
         # pdl_mode='trigger_then_wait_at_exit': every thread waits for the grid before this one last, so this grid ends
         # after it.
         if cutlass.const_expr(self._wait_at_exit):
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.pdl_elected_exit_join):
+                # The final claim already drains each cluster's remote acknowledgements. Keep a complete
+                # cluster for the grid dependency; other clusters can retire after their C store tail.
+                if bidx < self.cluster_shape_mn[0] and bidy < self.cluster_shape_mn[1] and bidz == 0:
+                    cute.arch.griddepcontrol_wait()
+            else:
+                cute.arch.griddepcontrol_wait()
 
     kernel.set_name_prefix("cudnn")
