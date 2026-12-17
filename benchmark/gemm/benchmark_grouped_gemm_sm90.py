@@ -34,13 +34,13 @@ from pathlib import Path
 import torch
 import cudnn
 from cudnn.gemm.cutedsl.grouped.unfused import moe_grouped_gemm_sm90
-from cudnn.gemm.cutedsl.grouped.unfused.api import _GroupedGemmSm90
+from cudnn.gemm.cutedsl.grouped.unfused.api import GroupedGemmSm90
 
 SCHEDULES = ("cooperative", "pingpong")
 #: direction -> its public function, the class it runs (timed with fixed buffers) and the schedules its kernel runs.
 DIRECTIONS = dict(
-    forward=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
-    dgrad=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
+    forward=(cudnn.ops.grouped_gemm_forward, GroupedGemmSm90, SCHEDULES),
+    dgrad=(cudnn.ops.grouped_gemm_forward, GroupedGemmSm90, SCHEDULES),
 )
 
 
