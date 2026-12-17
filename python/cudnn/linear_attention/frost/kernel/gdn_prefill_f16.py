@@ -2281,6 +2281,18 @@ def final_key_held(final_keys, guard_items: int, key):
     return held
 
 
+def require_state_stage_per_chunk(cfg):
+    """The output-first order of compute group 1 waits for a chunk's gate stage inside the chunk's state stage and advances
+    the stage outside it.  That is right only where every chunk has a state stage, which an initial state gives: a build
+    whose first chunk has none would read that chunk's gate words without the wait.  Raises for such a build while the
+    kernel is traced (``build_cfg`` refuses it first)."""
+    if cfg.output_first and not cfg.use_initial_state:
+        raise ValueError(
+            "output_first: compute group 1 waits for a chunk's gate stage inside the chunk's state stage, so every chunk needs "
+            "one; got use_initial_state=False, where the first chunk has none"
+        )
+
+
 @cute.jit
 def publish_output_stage(bars, o_stage):
     """Hand a stored output stage to the store warp: the cross-proxy fence behind this thread's last store to the stage,
@@ -2728,6 +2740,8 @@ def compute1_warp_group(
                                 )
                         nvvm.tcgen05_wait("store")
                     if cutlass.const_expr(cfg.output_first):
+                        # The wait this advance belongs to stands inside the state stage above.
+                        require_state_stage_per_chunk(cfg)
                         gate_index = advance(gate_index, cfg.smem_gate_stages)
 
                     # ---- per-row Gate register builds --------------------------------
