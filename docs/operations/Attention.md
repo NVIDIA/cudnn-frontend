@@ -435,6 +435,8 @@ graph.sdpa(
 
 - **Diagonal Band Left Bound** (`diagonal_band_left_bound`): Specifies that attention scores at or before column `row_idx - left_bound` are masked with negative infinity. This enables sliding window attention. Note that `0` is not "no left bound": it masks every key at or before the diagonal, so with `diagonal_band_right_bound=0` every key is masked and the rows follow the empty-row convention (`O = 0`, see the `kv_mask` section). Omit the attribute to disable left masking.
 
+- **Band bound limit (FROST forward engines)**: the FROST forward engines add band bounds to 32-bit token coordinates, so they decline `diagonal_band_right_bound >= 2**30` and `diagonal_band_left_bound > 2**30` at admission, on every architecture ([support](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/README.md#forward-band-bound-limit)). The cuDNN backend engines and the FROST backward engines are not affected.
+
 - **Common masking patterns**:
   - Causal mask (top-left): `diagonal_alignment=TOP_LEFT`, `right_bound=0`
   - Causal mask (bottom-right): `diagonal_alignment=BOTTOM_RIGHT`, `right_bound=0`
@@ -555,6 +557,11 @@ batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573 an
 engine 20572 at D64 / D128 also over THD (ragged) queries, and any other graph that binds it is unsupported rather than
 silently unmasked. Under THD queries the mask keeps its padded $(B, 1, S_q, W)$ form, with $S_q$ the declared maximum query
 length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a request's length are never read.
+
+A key set that reaches keys after its query (no causal edge) together with a sliding window is the band with
+`diagonal_alignment=BOTTOM_RIGHT`, the window as `diagonal_band_left_bound` and a `diagonal_band_right_bound` past every key:
+the bottom-right anchor puts the window at each query's own position, a bottom-right anchor needs a right bound, and one past
+every key masks nothing; it must stay below $2^{30}$ (see the band bound limit above).
 
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
@@ -1265,6 +1272,7 @@ The current FP8 support is a subset of the options supported in FP16 and BF16 su
 - Head dimension must be a multiple of 16.
 - Masking support is limited compared to FP16/BF16; FP8 supports causal, padding and bias masks.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
+- **Known issue (cuDNN 9.21 through 9.30 and later until a fix is recorded; dropout, cc 9.0)**: no backend plan computes per-tensor FP8 SDPA with dropout correctly on SM90, forward or backward, and none raises. In the forward, the engine 9 (or engine 2) plan at `TILE_N` 3, often the heuristics' first, writes shared memory out of bounds and the launch fails with an illegal address; the `TILE_N` 2 plan returns O without the dropout mask applied. The backward (engine 6) returns wrong dQ / dK / dV. A dropout node with probability 0 still lowers the RNG in the backward, which is equally wrong. The frontend declines these graphs, a dropout probability of 0 included, with `GRAPH_NOT_SUPPORTED` in plan creation, in explicit engine pins and in `check_support`; with a device-properties descriptor (deviceless AoT) the descriptor's target SM decides. A restored serialized plan skips these checks: discard SM90 FP8 dropout plans serialized with an earlier frontend and rebuild them. Use FP16/BF16 SDPA for dropout on SM90, or build the FP8 graph without a dropout node.
 
 #### Tensors
 

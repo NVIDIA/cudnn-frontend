@@ -1370,7 +1370,9 @@ The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20
 so a row's bytes depend only on its own key set, and a mask equal to the causal pattern stores the causal graph's bytes. THD
 rows store the dense padded rows' bytes. Tested on cc 10.0 across every plan, phases, layouts, CUDA Graph replay and a keyless
 row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128, and D256 on engine 20573), where a row's
-bytes depend on its key set ANDed with its window. The D256 lookahead declines it.
+bytes depend on its key set ANDed with its window. The same holds for a key set with no causal edge and a window, spelled
+as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows on 20573). The D256
+lookahead declines it.
 
 ## SM120 batch-invariant SDPA forward
 

@@ -50,8 +50,8 @@ body's 16 KiB staging tile + the scale array + two SF tiles, plus the reduce's `
 job's).  A light job therefore runs at the heavy job's residency: pin a fused job's HBM GB/s against its standalone set's before
 trusting the fusion -- a loss is fixed by giving that job more rows per block, never reported.
 
-**The rebuild job's persistent cap is its RESIDENCY, not the amax job's.** The MX token-tile arm is resident 5 CTAs / SM on the norm
-arm (REG 90 -> 65536 / (128 x 96)) and 6 RoPE-only (SMEM-bound) -- ``qk_norm_rope_tma.mx_rebuild_ctas_per_sm`` -- so ``n_rec`` is
+**The rebuild job's persistent cap is its RESIDENCY, not the amax job's.** The MX token-tile arm's residency is
+``qk_norm_rope_tma.mx_rebuild_ctas_per_sm`` (the lower of its register and SMEM bounds, per arm), so ``n_rec`` is
 capped at ``SMs x`` that (``n_rec_cap``), one grid-stride wave.  The amax job's ``SMs x 8`` cap on the same job launched 1.6 waves:
 measured on Rubin cc 10.7 (212 SMs, locked clocks, CUPTI device time, 397B geometry, S = 8K) the norm arm 0.1105 -> 0.1021 ms
 (+8 %) and the RoPE-only arm 0.146 -> 0.128 ms (+14 %) at the residency cap, every cap bitwise identical.  At the residency cap
@@ -525,8 +525,8 @@ class Mxfp8BwdPrologueRecipe(NamedTuple):
     threads: int
     const_slot0: int = 0
     n_consts: int = 0
-    # Appended: the rebuild job's persistent cap = SMs x its RESIDENCY (qk_norm_rope_tma.mx_rebuild_ctas_per_sm: 5 CTAs / SM on the
-    # norm arm, 6 RoPE-only); 0 = fall back to n_ctas_cap (the amax job's SMs x 8, which launched a 1.6-wave grid-stride tail).
+    # Appended: the rebuild job's persistent cap = SMs x its RESIDENCY (qk_norm_rope_tma.mx_rebuild_ctas_per_sm, per arm);
+    # 0 = fall back to n_ctas_cap (the amax job's SMs x 8, which launched a 1.6-wave grid-stride tail).
     n_rec_cap: int = 0
 
 
@@ -678,7 +678,7 @@ def compile_mxfp8_bwd_prologue(
 def prologue_grid(r: Mxfp8BwdPrologueRecipe, batch: int, seq_len: int) -> tuple:
     """``(n_amax, n_rec, n_v8)`` for ``batch x seq_len`` tokens -- the three job widths of the launch (its grid is ``1 + their sum``):
     the amax job's partial count ``min(ceil(T * h_dy / rows_per_cta), n_ctas_cap)``, the rebuild's persistent CTAs ``min(n_tiles_mx,
-    n_rec_cap)`` -- its cap is the MX arm's RESIDENCY (``SMs x 5 / 6``, norm / RoPE-only; ``n_rec_cap == 0`` falls back to
+    n_rec_cap)`` -- its cap is the MX arm's RESIDENCY (``SMs x mx_rebuild_ctas_per_sm``, per arm; ``n_rec_cap == 0`` falls back to
     ``n_ctas_cap``) so the grid-stride walk runs ONE wave -- (``mx_tile_counts``: ``B * ceil128(S)/32 * (h_q + h_kv)`` token tiles),
     the v8 job's blocks ``B * h_kv * ceil(S / 128)`` (one per 128-row SF unit of the V band)."""
     batch, seq_len = int(batch), int(seq_len)
