@@ -1406,8 +1406,8 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format"])
-def test_training_agreement_rejects_different_effective_config(monkeypatch, mismatch):
+@pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format", None])
+def test_training_agreement_checks_effective_config(monkeypatch, mismatch):
     from cudnn import MoeEpTuningConfig
     from cudnn.moe_ep import _backend
     from cudnn.moe_ep import api as api_module
@@ -1420,10 +1420,13 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
         peer_config = replace(op.config, batch_invariant=True)
     elif mismatch == "operand_format":
         peer_config = replace(op.config, data_path=replace(op.config.data_path, operand_format=MoeFormat.MXFP8_E5M2))
-    else:
+    elif mismatch == "transport":
         peer_config = replace(op.config, training_backward_tuning=MoeEpTuningConfig(token_back_mode="standalone_warps", input_dedup_mode="rank"))
+    else:
+        peer_config = op.config
     peer = replace(resolved, public_config=peer_config)
-    exchanges = iter((("contiguous", False), api_module._training_prepare_signature(peer)))
+    # MXFP8 has no NVFP4 environment signature. A matching peer also participates in backend preflight.
+    exchanges = iter([("contiguous", False), (api_module._training_prepare_signature(peer), None)] + ([None] if mismatch is None else []))
 
     def gather(output, value, *, group):
         assert group is op.ep_group
@@ -1432,10 +1435,16 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    monkeypatch.setattr(_backend, "create_backend", lambda *args: pytest.fail("backend creation should not follow unequal requests"))
-    with pytest.raises(RuntimeError, match="config must match on every expert-parallel rank"):
+
+    def create_backend(*args):
+        assert mismatch is None, "backend creation should not follow unequal requests"
+        raise RuntimeError("reached backend creation")
+
+    monkeypatch.setattr(_backend, "create_backend", create_backend)
+    expected = "reached backend creation" if mismatch is None else "config must match on every expert-parallel rank"
+    with pytest.raises(RuntimeError, match=expected):
         op.prepare_training(device=device)
-    assert next(exchanges, None) is None
+    assert list(exchanges) == []
 
 
 @pytest.mark.L0
