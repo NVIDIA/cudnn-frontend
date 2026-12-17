@@ -1333,9 +1333,10 @@ class Session:
         for each, tokens in (*self._kinds(), *reversed(self._draft_kinds())):
             for name, block in each.items():
                 if getattr(block, "compiles", False):
-                    rows = self.sequences * tokens
+                    called = each.block_tokens.get(name, tokens)  # the head of a pass compiles at the rows it is called with: one per sequence
+                    rows = self.sequences * called
                     with self.stages.stage(f"compile and first launch {name} ({rows} row{'s' if rows > 1 else ''})"):
-                        block.compile(self.sequences, tokens)
+                        block.compile(self.sequences, called)
         self.reset(fresh=True)
         if self.prefill_plan is not None:  # one decode step of a prompt, on token 0 of the state the verify steps run on
             with self.stages.stage("warm-up, the prompt's decode step"):

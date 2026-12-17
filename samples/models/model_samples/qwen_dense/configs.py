@@ -912,6 +912,24 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
     return rows
 
 
+#: the MLP of a pass on the decode step's rows.  The gate / up entry serves a pass whose rows are one token tile at most
+#: -- its four rows of the step, each with its own range and token tile, from two rows --; above ``GATE_UP_TILES[-1][1]``
+#: rows the block stays on its chain: the entry's grid of token tiles reads the weight once per tile and is no measured
+#: pick there.  The down multiply is the library's at every row count of a pass (stack ``native``), on the 4-bit operand
+#: the entry hands it in the kernel's layout or the chain row by row.  Launch order: the entry signals early and the
+#: library's kernel waits in front of its first load, the decode step's pair; every other neighbour of the two in a
+#: pass is a reference chain, whose launches are PyTorch's and carry no attribute
+_GATE_UP_PASS_ROWS = _step_rows("mlp.gate_up")
+_DOWN_PASS_ROWS = _step_rows("mlp.down")
+#: the head of a pass on the decode step's rows.  A plan of a pass resolves the head at one row per sequence, the rows it
+#: is called with (``model.PromptPass.tokens_of``).  The quantise entry reads one block of memory and makes no copy: the
+#: last row of ONE sequence is that, the last rows of several sequences are a strided view of the final-norm rows -- so
+#: its row names one sequence, and the chain serves two or more.  The head multiply is the library's at every sequence
+#: count of a pass (stack ``native``), on the codes of the entry or of the chain.  Launch order: the decode step's own
+#: (the quantise entry releases early behind the final norm's chain or entry; the library's kernel waits)
+_HEAD_QUANTIZE_PASS_ROWS = _step_rows("output_head.quantize", first=1, sequences=(1, 1), tokens=(1, None))
+_HEAD_PASS_ROWS = _step_rows("output_head", first=1, last=PASS_ROWS // ATTENTION_PAGE, tokens=(1, None))
+
 #: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every block has a row that serves every stack and every
 #: GPU class: a reference chain, named as one in the table a run prints.  The two blocks a pass has and a step has not
 #: run the step's chains token by token at the step's own shapes, so what a pass leaves on the reference stack is what
@@ -941,11 +959,11 @@ PROMPT_PROVIDERS = {
         _pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token"),
     ],
     "projection.fp8.out": [_pass_row("torch_ref.linear")],
-    "mlp.gate_up": [_pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
-    "mlp.down": [_pass_row("torch_ref.linear")],
+    "mlp.gate_up": [*_GATE_UP_PASS_ROWS, _pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
+    "mlp.down": [*_DOWN_PASS_ROWS, _pass_row("torch_ref.linear")],
     "attention.prompt": [_pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token")],
-    "output_head.quantize": [_pass_row("torch_ref.quantize")],
-    "output_head": [_pass_row("torch_ref.linear")],
+    "output_head.quantize": [*_HEAD_QUANTIZE_PASS_ROWS, _pass_row("torch_ref.quantize")],
+    "output_head": [*_HEAD_PASS_ROWS, _pass_row("torch_ref.linear")],
     "token_choice": [ProviderRow(*ANY, "torch.argmax", EVERY, serves="any")],
 }
 

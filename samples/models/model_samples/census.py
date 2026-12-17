@@ -567,11 +567,14 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
     (``Plan.at``): where several rows serve the calls of a block, each call has the census entries of its own row.  An entry that declines to state them for a row count
     its row claims, or a call site the row has no form for, is recorded on the site (``wrong``): the check then fails,
     because the table is wrong.  A block that states what a recording of the step holds beside its kernels
-    (``recording_only``) is asked for it at the same rows (``Site.recording``)."""
-    rows = plan.sequences * plan.tokens if rows is None else rows
+    (``recording_only``) is asked for it at the same rows (``Site.recording``).  Where ``rows`` is left out and the plan
+    holds a block that is called with another count of tokens per sequence than its own (``Plan.tokens_of``: the head of
+    a prompt pass), that block's entry is asked at the rows of its own calls."""
+    asked, called_with = rows, getattr(plan, "tokens_of", None)
     stated: Dict[Tuple[str, str], Tuple[tuple, Optional[Facts], str, tuple]] = {}
     sites = []
     for (name, layer), at in zip(model.wiring(), call_sites(model)):
+        rows = plan.sequences * (called_with(name) if callable(called_with) else plan.tokens) if asked is None else asked
         unserved = ""
         try:
             row, block = _part(plan, name, at)  # of this call's site, for a block whose calls several rows serve
