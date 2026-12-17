@@ -419,7 +419,7 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
     torch.testing.assert_close(w_g, torch.full_like(w_g, 8.0), atol=1e-4, rtol=1e-4)
     assert math.isfinite(out_amax.item()) and out_amax.item() > 0.0
 
-    # int32 device step tensor must match scalar step identically (fused in-kernel FP64 bias correction)
+    # Integer steps use repeated squaring. Compare the FP32 update across step representations.
     w_i32 = torch.full((k, k), 10.0, device="cuda", dtype=torch.float32)
     m_i32 = torch.zeros_like(w_i32)
     v_i32 = torch.zeros_like(w_i32)
@@ -427,6 +427,67 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
         step_t32 = torch.tensor([step_idx], device="cuda", dtype=torch.int32)
         cudnn.ops.nvfp4_adamw_step_forward(w_i32, g_g, m_i32, v_i32, enc, lr=1.0, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0, step=step_t32)
     torch.testing.assert_close(w_i32, w_e, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_clear_memo_releases_compiled_owner(monkeypatch):
+    import weakref
+
+    from cudnn.frost import compiled_cache
+
+    pytest.importorskip("cudnn.quantize.nvfp4_training.fused_api")
+    kernels = pytest.importorskip("cudnn.quantize.nvfp4_training.fused_kernels")
+
+    class Owner:
+        pass
+
+    monkeypatch.setattr(kernels, "_FAST_MEMO_KEYS", {})
+    monkeypatch.setattr(compiled_cache, "_MEMO", {})
+    monkeypatch.setattr(compiled_cache, "_stats", compiled_cache.stats())
+    monkeypatch.setattr(compiled_cache, "_memo_device", lambda: (0, 0))
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.setenv("CUTE_DSL_ARCH", "auto")
+
+    def compile_stub(op, *, cache_key, symbol, options):
+        key = (0, 0, "auto", cache_key, symbol, options, False)
+        owner = Owner()
+        owner._compiled_cache_raw = Owner()
+        compiled_cache._MEMO[key] = owner
+        return owner
+
+    monkeypatch.setattr(kernels, "compile_cached", compile_stub)
+
+    def resolve():
+        return kernels._resolve_compiled(("release-test",), "release-test", None, (), (10, 0), 0)
+
+    owner, entry = resolve()
+    assert resolve() == (owner, entry)
+    refs = weakref.ref(owner), weakref.ref(entry)
+    compiled_cache.clear_memo()
+    assert owner._compiled_cache_raw is entry
+    del owner, entry
+    assert all(ref() is None for ref in refs)
+    new_owner, new_entry = resolve()
+    assert new_owner._compiled_cache_raw is new_entry
+
+
+def test_adamw_step_representation_near_cancellation():
+    _require_sm100()
+    enc = torch.tensor([2.0**30], device="cuda")
+    lr = 2.0**-25 * (1 + 2.0**-24 - 2.0**-27 - 2.0**-29)
+
+    def run(step):
+        w, g, m, v = (torch.ones((128, 128), device="cuda") for _ in range(4))
+        out = cudnn.ops.nvfp4_adamw_step_forward(w, g, m, v, enc, beta1=1 - 2.0**-27, beta2=0.0, eps=0.0, weight_decay=0.0, lr=lr, step=step)
+        return w, out["packed_tensor"].view(torch.uint8)
+
+    reference, _ = run(4)
+    for dtype in (torch.int32, torch.int64, torch.float64):
+        step = torch.tensor([4], device="cuda", dtype=dtype)
+        weight, codes = run(step)
+        torch.testing.assert_close(weight, reference, atol=1e-5, rtol=1e-5)
+        replay, replay_codes = run(step)
+        assert torch.equal(weight.view(torch.uint8), replay.view(torch.uint8))
+        assert torch.equal(codes, replay_codes)
 
 
 def test_rmsnorm_persistent_grid_over_4096_rows():

@@ -822,7 +822,9 @@ def nvfp4_adamw_step_forward(
         step: Finite scalar ``>= 1`` (non-``bool``) or 1-element real numeric CUDA tensor
             (validated asynchronously — in-kernel for ``int32``/``int64`` step tensors and via
             ``torch._assert_async(isfinite(step) & (step >= 1))`` for other real dtypes — for
-            CUDA-Graph replay with dynamic bias correction; default ``1``).
+            CUDA-Graph replay with dynamic bias correction; default ``1``). Integer tensors
+            use FP64 repeated squaring. Rounding can change the FP32 update and packed
+            weights across step representations. Keep the representation fixed for byte replay.
         grad_scale: Finite gradient multiplier (default ``1.0``).
         return_transpose: Also emit ``W^T`` packed weights and scales (default ``True``).
         swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales for ``W`` (default ``True``).

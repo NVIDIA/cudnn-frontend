@@ -54,7 +54,7 @@ def _device_trap(*, loc=None, ip=None) -> None:
 
 @cute.jit
 def _pow_f64_i64(base: Float64, exp: Int64) -> Float64:
-    """Exact IEEE-754 FP64 binary exponentiation base**exp for exp >= 1."""
+    """FP64 repeated squaring for positive integer steps. Each multiply rounds independently."""
     res = Float64(1.0)
     b = base
     e = exp
@@ -1370,11 +1370,8 @@ _FUSED_CACHE_SYMBOL = "nvfp4_training_fused"
 # rebuilding symbolic CuTe fake tensors before delegating to compile_cached(),
 # which remains the single source of truth for per-device memoization and stats.
 _SPEC_CACHE: dict[tuple, tuple[str, object, tuple]] = {}
-# Process-local fast path mapping (device_index, scoped_device, arch_env, spec_key) ->
-# (memo_key, compiled_obj, fast_positional_entry). Always checks compiled_cache.memo_enabled()
-# and validates membership in compiled_cache._MEMO under compiled_cache._LOCK so clear_memo(),
-# CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO=0, CUTE_DSL_ARCH, and build_device() stay exact.
-_FAST_ENTRY_CACHE: dict[tuple, tuple[tuple, object, object]] = {}
+# Keep only lookup keys here. The shared memo owns the compiled object and its positional entry.
+_FAST_MEMO_KEYS: dict[tuple, tuple] = {}
 
 
 def _dtype_tag(torch_dtype) -> str:
@@ -1396,14 +1393,14 @@ def _resolve_compiled(spec_key: tuple, cache_key: str, op, fake_args: tuple, arc
     arch_env = os.environ.get("CUTE_DSL_ARCH", "auto")
     if dev_idx is not None and memo_on and not getattr(_cc._RECORDING, "stack", None):
         fast_key = (dev_idx, scoped_dev, arch_env, spec_key)
-        hit = _FAST_ENTRY_CACHE.get(fast_key)
-        if hit is not None:
-            memo_key, compiled_obj, entry = hit
+        memo_key = _FAST_MEMO_KEYS.get(fast_key)
+        if memo_key is not None:
             with _cc._LOCK:
-                if _cc._MEMO.get(memo_key) is compiled_obj:
+                compiled = _cc._MEMO.get(memo_key)
+                if compiled is not None:
                     _cc._stats["memo_hits"] += 1
-                    return compiled_obj, entry
-            _FAST_ENTRY_CACHE.pop(fast_key, None)
+            if compiled is not None:
+                return compiled, positional_entry(compiled) or compiled
 
     options = _compile_options(arch)
     compiled = compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options=options)
@@ -1411,9 +1408,8 @@ def _resolve_compiled(spec_key: tuple, cache_key: str, op, fake_args: tuple, arc
     if dev_idx is not None and memo_on:
         memo_key = (*_cc._memo_device(), arch_env, cache_key, _FUSED_CACHE_SYMBOL, options, False)
         with _cc._LOCK:
-            in_memo = _cc._MEMO.get(memo_key) is compiled
-        if in_memo:
-            _FAST_ENTRY_CACHE[(dev_idx, scoped_dev, arch_env, spec_key)] = (memo_key, compiled, entry)
+            if _cc._MEMO.get(memo_key) is compiled:
+                _FAST_MEMO_KEYS[(dev_idx, scoped_dev, arch_env, spec_key)] = memo_key
     return compiled, entry
 
 
