@@ -767,6 +767,17 @@ class CompiledGdn:
                 0,
             )
 
+    def check_producers(self, variant_pack, slots) -> None:
+        """Refuse a ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
+        if not self.train_states:
+            return
+        slot, need = slots[self.index_train_states], 4 * math.prod(self.train_shape)
+        capacity = variant_pack.observed_bytes(slot)
+        if 0 <= capacity < need:
+            raise ValueError(f"{self.plan_name}: train_states storage holds {capacity} bytes, the declared {self.train_shape} needs {need}")
+        if tuple(variant_pack.observed_device(slot)) not in ((-1, -1), (2, self.device)):
+            raise ValueError(f"{self.plan_name}: train_states must be on cuda:{self.device}")
+
     def run(self, views, workspace, stream, context=None) -> None:
         composed = views[self.index_composed] if self.index_composed is not None else None
         q = views[self.index_q]

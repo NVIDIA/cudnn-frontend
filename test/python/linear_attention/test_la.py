@@ -5679,7 +5679,7 @@ def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
     inside = store[:count].view(shape)
     gate = store[64 : 64 + g.numel()].view(g.shape)
     refused = [
-        ("must be bound to", short[1:2], {}),
+        ("storage holds", short[1:2], {}),
         ("must be bound to", torch.zeros(shape, dtype=torch.float64, device="cuda"), {}),
         ("must be bound to", torch.zeros(2 * rows, *shape[1:], device="cuda")[::2], {}),
         ("must be bound to", torch.zeros(shape, device="cuda").transpose(0, 1), {}),
@@ -5721,6 +5721,53 @@ def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
     builder.gdp(*tensors, *([None] * 8), n, 0.125)
     series = builder.tensor(list(shape), data_type=cudnn.data_type.FLOAT, name="train_states")
     cudnn.pygraph().gdp(*tensors, train_states=series, num_householder=n, batch_invariant=True, call_invariant=True)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("gate", [False, True])
+def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend, monkeypatch, gate):
+    """A graph executed with shape overrides that describe a one-row buffer as the declared rows is refused on the
+    producer's byte count, and nothing behind the producer is written; the full buffer under the same overrides runs and
+    stays inside its rows; a host tensor is refused on its device.  With gate parameters the buffer's slot is not its port
+    position."""
+    import cudnn
+    from cudnn.linear_attention.ops import gdp as gdp_ops
+
+    original = cudnn.pygraph
+    monkeypatch.setattr(cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
+    case = step_case(seq_lens=[70], H=2)
+    q, k, v, g, beta, cu, n = op_args(case)
+    params = dict(a_log=torch.randn(case.HO, device="cuda") * 0.3, dt_bias=torch.randn(case.HO, device="cuda") * 0.3) if gate else {}
+    shape = (la_ops.gated_delta_product_train_state_slots(70, 1), case.HO, case.V, case.K)
+    known = set(gdp_ops.fprop_cache)
+    out = train_fwd(case, torch.full(shape, TRAIN_FILL, device="cuda"), output_final_state=False, **(dict(safe_gate=True, **params) if gate else {}))[0]
+    (key,) = set(gdp_ops.fprop_cache) - known
+    graph, ports = gdp_ops.fprop_cache.pop(key)
+    strides = list(torch.empty(shape, device="meta").stride())
+
+    def execute(states):
+        held = dict(q=q, k=k, v=v, g=g, beta=beta, cu=cu, O=torch.empty_like(out), train_states=states, **params)
+        workspace, handle = gdp_ops.make_execution_resources(graph, q.device)
+        uid = getattr(ports["train_states"], "uid", ports["train_states"])
+        graph.execute(
+            {ports[name]: t for name, t in held.items()},
+            workspace=workspace,
+            handle=handle,
+            override_uids=[uid],
+            override_shapes=[list(shape)],
+            override_strides=[strides],
+        )
+
+    whole = torch.full((2, *shape), TRAIN_FILL, device="cuda")
+    execute(whole[0])
+    assert not bool((whole[0] == TRAIN_FILL).all()), "the full buffer was not written under overrides"
+    assert bool((whole[1] == TRAIN_FILL).all()), "the full buffer's execute wrote behind it"
+    whole.fill_(TRAIN_FILL)
+    with pytest.raises(ValueError, match="train_states storage holds"):
+        execute(whole[0, :1])
+    assert bool((whole == TRAIN_FILL).all()), "a refused execute wrote behind the producer"
+    with pytest.raises(ValueError, match="train_states must be on cuda"):
+        execute(torch.full(shape, TRAIN_FILL))
 
 
 def token_major_views(case, pad=24):
