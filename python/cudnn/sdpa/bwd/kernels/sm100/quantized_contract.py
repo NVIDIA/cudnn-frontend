@@ -19,6 +19,12 @@ def d128_fp8_on_pair(d, window_left, deterministic):
     return (window_left is None and d == 128) or bool(deterministic)
 
 
+def kernel_window(window_left, s_q, s_kv):
+    """The quantized kernels' left window in keys (0 = none). A window as wide as the longer sequence masks no score, so a
+    wider one is clamped there: the kernels form key-range endpoints from it in Int32, and a window near 2**31 wraps them."""
+    return 0 if window_left is None else min(int(window_left), max(int(s_q), int(s_kv))) + 1
+
+
 def d128_fp8_pair_serves_window(window_left, s_q, s_kv):
     """The pair's dQ consumer waits for a first K stage even when a query tile's window holds no key."""
     return window_left is None or s_q <= s_kv + window_left
