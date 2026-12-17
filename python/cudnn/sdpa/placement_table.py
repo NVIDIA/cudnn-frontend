@@ -46,8 +46,9 @@ def _dtype_name(dtype) -> Optional[str]:
 DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm90"})
 SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_narrow` on sdpa_bwd_sm80 prefill_det (256 measured, 512 not)
 SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_q, off the decode tile, keys `gqa_body`
-# sdpa_fwd_prefill_sm120 dense-query paged prefill past SM120_PAGED_BODY_MAX_S_Q keys on its planned launch (`_sm120_dense_q_plan`)
-# over the range sm120_dense_q_plan_20261215 timed: these heads, pages and caches, on parts of these SM counts.
+# sdpa_fwd_prefill_sm120 dense-query paged prefill past SM120_PAGED_BODY_MAX_S_Q (D128: from SM120_PAGED_DENSE_Q_D128_MIN_S_Q) keys on its
+# planned launch (`_sm120_dense_q_plan`) over the range sm120_dense_q_plan_v2_20261217 timed: these heads, pages and caches, on parts of
+# these SM counts.
 SM120_DENSE_Q_PLAN_HEADS = ((64, 64), (128, 128))
 SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
 SM120_DENSE_Q_PLAN_KV = (1024, 65536)
@@ -286,7 +287,7 @@ def _sm120_paged_body(row: str, facts) -> bool:
 def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
     """``m<TILE_M>`` (``p`` when packed) of the first FROST plan for an SM120 dense-query paged half prefill inside the timed range,
     else None. The class follows the plan the row runs (``heuristics.planned_launch``): its query tile and packing set the launch, which
-    the shape alone does not (sm120_dense_q_plan_20261215). Mask and phase are checked by the caller."""
+    the shape alone does not (sm120_dense_q_plan_v2_20261217). Mask and phase are checked by the caller."""
     if row != "sdpa_fwd_prefill_sm120" or not facts.has_paged_kv or facts.thd or facts.s_q <= SM120_PAGED_BODY_MAX_S_Q:
         return None
     if (facts.d_qk, facts.d_v) not in SM120_DENSE_Q_PLAN_HEADS or facts.kv_dtype != facts.dtype:
