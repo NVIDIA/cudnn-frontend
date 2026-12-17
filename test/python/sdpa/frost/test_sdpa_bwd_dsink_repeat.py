@@ -261,10 +261,12 @@ def test_pass_declines_tokens_past_int32():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("bad", ["short_dsink", "sink_in_workspace", "dq_in_pass_scratch"])
+@pytest.mark.parametrize("bad", ["short_dsink", "sink_in_workspace", "dq_in_pass_scratch", "dsink_on_dq"])
 def test_composite_refuses_bad_sink_binding_before_writing(bad):
-    """The pass's binding is checked against the whole caller workspace, and dQ / dK / dV against the pass's scratch,
-    before the row's chain writes a gradient."""
+    """The pass's binding is checked against the whole caller workspace, and dQ / dK / dV against the pass's scratch and
+    dSink, before the row's chain writes a gradient."""
+    if bad == "dsink_on_dq" and _SM // 10 == 12:
+        pytest.skip("SM12x rows compute dSink in their own chain, whose binder does not check it against dQ (GitHub #3725)")
     case = _Case("dense", 128, torch.bfloat16)
     g, p, vp, plans = _frost_plans(case)
     for i in plans:
@@ -281,6 +283,8 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
         dsink = torch.full((1, H_Q, 1, 1), 7.0, device="cuda")
         if bad == "short_dsink":
             dsink = torch.full((H_Q // 2,), 7.0, device="cuda")
+        elif bad == "dsink_on_dq":
+            dsink = canary["dq"].view(-1)[: 2 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
         elif bad == "sink_in_workspace":
             sink = ws[: 4 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
             sink.copy_(case.sink.view(1, H_Q, 1, 1))
