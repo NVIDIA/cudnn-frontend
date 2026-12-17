@@ -569,7 +569,9 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
     because the table is wrong.  A block that states what a recording of the step holds beside its kernels
     (``recording_only``) is asked for it at the same rows (``Site.recording``).  Where ``rows`` is left out and the plan
     holds a block that is called with another count of tokens per sequence than its own (``Plan.tokens_of``: the head of
-    a prompt pass), that block's entry is asked at the rows of its own calls."""
+    a prompt pass), that block's entry is asked at the rows of its own calls.  A block whose launches follow what the plan
+    puts in front of it states its census entries for the plan (``kernels_in(plan)``: the library's 4-bit multiply behind
+    a reference chain brings the chain's block scales into its layout by a launch of PyTorch's)."""
     asked, called_with = rows, getattr(plan, "tokens_of", None)
     stated: Dict[Tuple[str, str], Tuple[tuple, Optional[Facts], str, tuple]] = {}
     sites = []
@@ -601,7 +603,9 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
                     wrong = str(error)
             stated[(name, at)] = (form, facts, wrong, only)
         form, facts, wrong, only = stated[(name, at)]
-        sites.append(Site(name, layer, tuple(block.kernels), block.entry, form, facts, wrong, at, only))
+        in_plan = getattr(block, "kernels_in", None)  # a block whose launches follow the block that hands it its operand
+        kernels = tuple(in_plan(plan)) if callable(in_plan) else tuple(block.kernels)
+        sites.append(Site(name, layer, kernels, block.entry, form, facts, wrong, at, only))
     return sites
 
 

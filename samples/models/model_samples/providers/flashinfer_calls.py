@@ -21,7 +21,8 @@ with its block scales in that layout (``weights.TiledBlockScaledWeight``), built
 
 ``flashinfer.mm_fp4_head`` is the same call for the output head: the same kernel module on the vocabulary's weight, whose
 shape the scratch call of its first use needs.  Its operand is what the quantise block in front of it hands over; the
-adapter reads it as the down multiply's does and launches nothing in front of the library's kernel.
+adapter reads it as the down multiply's does and, behind the quantise entry, launches nothing in front of the library's
+kernel.
 
 ``flashinfer.bmm_fp8`` calls ``flashinfer.gemm.bmm_fp8(backend="auto")``, the multiply of an 8-bit activation by an 8-bit
 weight on the stored codes of both.  Which kernel serves it is the choice of the library among its own: its tuner's where
@@ -573,6 +574,19 @@ class MmFp4Block(LibraryBlock):
     # the library's function of the operands' shape: printed with the kernel check, never derived
     kernels = (Kernel("fi_mm_fp4", "FlashInfer", "exact", launches=1, variants=True),)
     fields = MM_FP4_FORM
+    #: the block whose 4-bit output this multiply is handed, by its name in a plan; and what a call launches beside the
+    #: library's kernel where a reference chain serves that block: the chain's block scales come row by row, and bringing
+    #: them into the layout is this block's own launch -- PyTorch's (``_operand``, ``weights.tile_scales``)
+    operand_block = "mlp.gate_up"
+    layout_kernels = (Kernel("pytorch", "PyTorch"),)
+
+    def kernels_in(self, plan) -> tuple:
+        """The census entries of a call of this block in ``plan``: the library's kernel alone behind a kernel on the stored
+        formats, which hands the block scales in the layout -- the decode step's pair; behind a reference chain (the
+        gate / up of a prompt pass above the entry's rows, the head's quantise of a pass of several sequences) also
+        PyTorch's launches that bring the scales into it."""
+        row = getattr(plan, "rows", {}).get(self.operand_block)
+        return (*self.kernels, *self.layout_kernels) if row is not None and row.band == "same" else self.kernels
 
     def _shape(self) -> tuple:
         """``(out features, in features)`` of the weight this block multiplies: the MLP's down projection."""
@@ -636,6 +650,8 @@ class MmFp4Block(LibraryBlock):
 class MmFp4HeadBlock(MmFp4Block):
     """The same multiply for the output head: one launch of the library's kernel per call, on the 4-bit operand the quantise
     block in front of it hands over.  What differs from the down multiply is the weight's shape."""
+
+    operand_block = "output_head.quantize"
 
     def _shape(self) -> tuple:
         """``(out features, in features)`` of the weight this block multiplies: the output head's -- for a model whose head
