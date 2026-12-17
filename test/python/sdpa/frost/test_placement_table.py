@@ -7,6 +7,7 @@ graphs. Entries are exercised synthetically; whether the measured entries pick n
 ``test_placement_near_best.py``'s job, on recorded timings."""
 
 import math
+import re
 
 import pytest
 
@@ -48,6 +49,9 @@ def _install(monkeypatch, entries):
     monkeypatch.setattr(pt, "TABLE", dict(entries))
 
 
+_SM120_PLAN_GROUP = re.compile(r"(gqa|mha)_m(64|128)p?")
+
+
 @pytest.mark.L0
 def test_entries_are_well_formed_and_name_known_rows():
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS as BWD
@@ -81,8 +85,10 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert (
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
-            and group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache")
+            and (group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache") or _SM120_PLAN_GROUP.fullmatch(group))
         )
+        # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
+        assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
         assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")

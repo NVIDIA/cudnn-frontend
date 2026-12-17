@@ -70,6 +70,12 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not _class.in_domain(facts):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
+    return placement_mismatch(facts, knobs)
+
+
+def placement_mismatch(facts, knobs):
+    """The placement's rules on a graph its architecture's class serves; shared with the Rubin row, which runs this body
+    too."""
     if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128), (256, 256)):
         return "the batch-invariant swap-AB placement serves exact D64, D128 and D256"
     if facts.thd or not facts.has_paged_kv:
@@ -154,7 +160,7 @@ def pdl_early_release(facts, knobs) -> bool:
     return pdl_launch(facts) and bounded and ctas <= (facts.device_sm_count or 0)
 
 
-def lower(spec, facts, knobs, *, lower_impl, knob_type):
+def lower(spec, facts, knobs, *, lower_impl, knob_type, geometry_type=None):
     knobs = knobs or knob_type()
     knobs = replace(knobs, sched_policy=0, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     head_dim = 256 if facts.d_qk == 256 else 128
@@ -162,7 +168,7 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     live_columns = 8 if _live_rows(facts, knobs) <= 8 else LIVE_COLUMNS
     # The persistent walk keeps the grid-exit release: an early fixup parks its CTAs on the walk's resident slots.
     persist_ctas = PERSIST_CTAS_PER_SM * facts.device_sm_count if knobs.kv_chunk_split == 2 else 0
-    geometry = Geometry(
+    geometry = (geometry_type or Geometry)(
         SWAP_AB,
         QUERY_TILE,
         head_dim=head_dim,
