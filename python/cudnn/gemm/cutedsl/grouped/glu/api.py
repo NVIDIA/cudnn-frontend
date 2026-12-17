@@ -24,6 +24,7 @@ import math
 
 from ..backend_utils import (
     LAUNCHER_ENV,
+    _torch_stream_context,
     GroupedGemmBackend,
     backend_cache_key,
     block_scaled_sfd_tensors,
@@ -1189,11 +1190,14 @@ def _glu_stride_order(tensor: torch.Tensor) -> Tuple[int, ...]:
     )
 
 
-def _glu_allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device):
+def _glu_allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device, current_stream: Optional[cuda.CUstream]):
     if framework == "torch":
         import torch
 
-        return torch.empty_strided(shape, stride, dtype=framework_dtype(dtype, "torch"), device=device)
+        # On the launch stream: a block freed with work pending on another stream must not back an output that the
+        # kernel writes on current_stream.
+        with _torch_stream_context(current_stream, device):
+            return torch.empty_strided(shape, stride, dtype=framework_dtype(dtype, "torch"), device=device)
     import jax
     import jax.numpy as jnp
 
@@ -1240,7 +1244,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
     canonical = len(a_shape) == 2
 
     def _allocate_output(cols, dtype):
-        return _glu_allocate_output(framework, *row_major_layout(valid_m, cols, canonical), dtype, call.a_tensor.device)
+        return _glu_allocate_output(framework, *row_major_layout(valid_m, cols, canonical), dtype, call.a_tensor.device, call.current_stream)
 
     c_tensor = _allocate_output(n_full, call.c_dtype)
     d_tensor = _allocate_output(n_out, call.d_dtype)
@@ -1581,8 +1585,8 @@ def _grouped_gemm_glu_wrapper(
     if memo is not None and memo[0].backend is GroupedGemmBackend.BF16:
         api, framework, valid_m, n_full, n_out, memo_c_dtype, memo_d_dtype = memo
         canonical = len(get_shape(a_tensor)) == 2
-        c_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_full, canonical), memo_c_dtype, a_tensor.device)
-        d_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_out, canonical), memo_d_dtype, a_tensor.device)
+        c_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_full, canonical), memo_c_dtype, a_tensor.device, current_stream)
+        d_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_out, canonical), memo_d_dtype, a_tensor.device, current_stream)
         _glu_bf16_execute(
             api,
             framework,
@@ -1876,7 +1880,9 @@ def grouped_gemm_glu_forward(
     The streaming input keywords are those of ``grouped_gemm_glu_wrapper_sm100`` (docs/operations/moe/
     streaming_signal_contract.md, sections 4c and 4d), with the same caller-owned ``streaming_signal_workspace``. On SM90
     the BF16 kernel takes ``streaming_signal_capacity``, ``device_layout``, ``use_pdl`` and
-    ``launch_pdl_dependents_at_entry`` (CTA tile M 128, cluster (2, 1)); ``compact_sfa_sf_warp`` raises ``ValueError``.
+    ``launch_pdl_dependents_at_entry`` (CTA tile M 128, cluster (2, 1)); with ``streaming_signal_capacity`` the dependent
+    is released once each CTA's claims have ended, not at entry. ``compact_sfa_sf_warp`` and ``producer_is_pdl_primary``
+    raise ``ValueError``.
 
     Args:
         a_tensor: CUDA torch tensor, ``(M, K)`` activations with 256-row padded expert segments.

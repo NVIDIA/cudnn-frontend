@@ -739,7 +739,8 @@ def grouped_gemm_forward(
     needs a CTA tile M of 128 and cluster (2, 1). ``device_layout`` lets the producer also write ``padded_offsets`` (the
     view ``layout[1:]``). ``use_pdl`` launches the GEMM as the programmatic dependent of the kernel before it (only with
     ``streaming_signal_capacity``: otherwise the claim counter reset is that kernel); ``launch_pdl_dependents_at_entry``
-    lets the GEMM's own dependent launch at entry. The defaults leave the call and its compiled kernel unchanged. On
+    lets the GEMM's own dependent launch: with ``streaming_signal_capacity`` once each CTA's claims have ended, not at
+    entry, since until its last claim the GEMM waits on the producer (section 5). The defaults leave the call and its compiled kernel unchanged. On
     SM100-class GPUs, where ``grouped_gemm_wrapper_sm100`` runs, these options raise ``ValueError``.
 
     Args:

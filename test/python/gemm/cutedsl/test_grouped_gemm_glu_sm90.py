@@ -12,7 +12,7 @@ import torch
 
 from cudnn.tensor_adapter import has_wgmma
 
-from gemm.cutedsl.test_grouped_gemm_sm90 import override_schedule
+from gemm.cutedsl.test_grouped_gemm_sm90 import allocation_streams, override_schedule
 from test_utils import operand_and_current_gpus
 
 pytestmark = pytest.mark.L0
@@ -251,6 +251,26 @@ def test_sm90_glu_explicit_dynamic_sched_and_int64_offsets():
     for name in ("c_tensor", "d_tensor"):
         assert torch.equal(result[name], expected[name]), name
         assert torch.equal(wide[name], expected[name]), name
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "memo"])
+def test_sm90_glu_outputs_are_allocated_on_the_launch_stream(monkeypatch, warm):
+    """With torch on stream A and current_stream=B, C and D come from B's pool (see the plain GEMM's test)."""
+    from cuda.bindings import driver as cuda
+
+    from cudnn.gemm.cutedsl.grouped.glu import api
+
+    problem = make_problem((256, 512), n=256, k=128)
+    launch = torch.cuda.Stream()
+    if warm:
+        run_glu(problem)
+    else:
+        api._glu_wrapper_memo.clear()
+        api._cache_of_GroupedGemmGluSm100Objects.clear()
+    torch.cuda.synchronize()
+    result, allocations = allocation_streams(monkeypatch, problem["a"].device, lambda: run_glu(problem, current_stream=cuda.CUstream(launch.cuda_stream)))
+    assert len(allocations) >= 2 and set(allocations) == {launch.cuda_stream}, allocations
+    check_glu(problem, result)
 
 
 def test_sm90_glu_rejects_unsupported():

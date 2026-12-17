@@ -348,8 +348,8 @@ keywords, the caller-owned workspace and its checks of section 4c:
 | Function (SM90 kernel) | Keywords (defaults) |
 |---|---|
 | `cudnn.ops.grouped_gemm_forward` (`MoEGroupedGemmBf16KernelSm90`) | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `device_layout=False`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False` |
-| `cudnn.ops.grouped_gemm_glu_forward` (`MoEGroupedGemmGluBf16KernelSm90`) | Those of `grouped_gemm_glu_wrapper_sm100`; `compact_sfa_sf_warp=True` raises `ValueError` |
-| `cudnn.ops.grouped_gemm_dglu_backward` (`MoEGroupedGemmDgluBf16KernelSm90`) | Those of `grouped_gemm_dglu_wrapper_sm100`; `compact_sfa_sf_warp=True` raises `ValueError` |
+| `cudnn.ops.grouped_gemm_glu_forward` (`MoEGroupedGemmGluBf16KernelSm90`) | Those of `grouped_gemm_glu_wrapper_sm100`; `compact_sfa_sf_warp=True` and `producer_is_pdl_primary=True` raise `ValueError` |
+| `cudnn.ops.grouped_gemm_dglu_backward` (`MoEGroupedGemmDgluBf16KernelSm90`) | Those of `grouped_gemm_dglu_wrapper_sm100`; `compact_sfa_sf_warp=True` and `producer_is_pdl_primary=True` raise `ValueError` |
 
 | Item | Contract |
 |---|---|
@@ -358,6 +358,7 @@ keywords, the caller-owned workspace and its checks of section 4c:
 | M tile t | A rows `[256 t, 256 (t + 1))`: the two CTA tiles (M 128) of a (2, 1) cluster, which multicasts B. CTA tile M 128 and cluster (2, 1) are required; other tiles and clusters raise `ValueError`. |
 | schedules | Cooperative (both MMA warp groups on one tile) and pingpong (128x192 tile, each warp group on alternate tiles of the scheduler's sequence) for the plain and GLU kernels; the dGLU is cooperative. |
 | GEMM | The scheduler warp's claim acquires `signal[t]`; the TMA warp issues `fence.proxy.async.global` before each tile's loads. Every CTA passes a cluster barrier before it exits. |
+| release | `launch_pdl_dependents_at_entry=True` with `streaming_signal_capacity` releases the GEMM's dependent once each CTA's claims have ended, not at entry (section 5). `producer_is_pdl_primary=True`, which keeps the release at entry, is not supported on SM90. |
 | `use_pdl` | Only with `streaming_signal_capacity`: without it the claim counter reset is the launch right before the GEMM (`ValueError`, section 5). The dGLU then accumulates dprob with atomics (`deterministic=True` with a `dprob_tensor` is rejected), as in section 4c. |
 | SM100 | `grouped_gemm_forward` runs `grouped_gemm_wrapper_sm100`, which takes none of these keywords: on SM100-class GPUs each raises `ValueError`. The GLU and dGLU functions pass them to their SM100 wrappers unchanged. |
 | other | Dense weights, `padded_offsets` in global memory, `use_dynamic_sched=True` (the SM90 default). |

@@ -2027,7 +2027,9 @@ def grouped_gemm_dglu_backward(
     The streaming input keywords are those of :func:`grouped_gemm_dglu_wrapper_sm100`
     (docs/operations/moe/streaming_signal_contract.md, sections 4c and 4d), with the same caller-owned
     ``streaming_signal_workspace``. On SM90 the BF16 kernel takes ``streaming_signal_capacity``, ``use_pdl`` and
-    ``launch_pdl_dependents_at_entry`` (CTA tile M 128, cluster (2, 1)); ``compact_sfa_sf_warp`` raises ``ValueError``.
+    ``launch_pdl_dependents_at_entry`` (CTA tile M 128, cluster (2, 1)); with ``streaming_signal_capacity`` the dependent
+    is released once each CTA's claims have ended, not at entry. ``compact_sfa_sf_warp`` and ``producer_is_pdl_primary``
+    raise ``ValueError``.
     """
     args = dict(locals())
     major, minor = _backward_capability(a_tensor)
