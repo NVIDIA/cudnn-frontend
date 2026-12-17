@@ -320,6 +320,11 @@ GDN_OP_BAND = 2e-2
 BLOCK_COSINE = 0.999
 BLOCK_ABSOLUTE = 2e-2
 ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4")
+#: the bands of ``ROW_WISE_BANDS`` whose calls write 4-bit codes with their block scales and no bf16 output.  The bar of a
+#: pass is the same one, ``BLOCK_COSINE``, held on the rows the codes stand for (``_code_rows``): the cosine of every
+#: dequantised row against the same row of the twin's.  The distance of an element is the band's own statement there,
+#: code by code under the block scale the kernel stored, and is not printed a second time
+CODE_ROW_BANDS = ("row_quantize_fp4", "swiglu_fp4")
 BANDS = {
     "same": "the provider is the reference chain",
     "bitwise": "byte-identical",
@@ -513,6 +518,8 @@ class BlockStats:
         """The line of the band, and behind it the bars of a row-wise block of a prompt pass where a call was held in them."""
         if not self.row_outputs:
             return self._band_line()
+        if self.band in CODE_ROW_BANDS:  # 4-bit codes with their block scales: the bar is held on the rows they stand for
+            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g})"
         return (
             f"{self._band_line()}; of a pass: the cosine of a row of a bf16 output >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}), the largest "
             f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated)"
@@ -941,6 +948,8 @@ class PassTap:
         BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
         if row.band in ROW_WISE_BANDS:
             _judge_rows(stats, compared, ref_compared)
+        if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
+            _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
         if self.forced == "reference":  # the pass goes on from what the chain left
             if ref is chain or getattr(ref, "returns_chain", False):
                 return ref_out
@@ -969,6 +978,21 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
         stats.row_distance = _largest(stats.row_distance, float(distance.amax()))
         stats.row_beyond += int((distance > BLOCK_ABSOLUTE).sum())
     stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE  # False for a NaN
+
+
+def _code_rows(out) -> tuple:
+    """The rows the 4-bit output of a call stands for, as the bars of a pass are handed them (``CODE_ROW_BANDS``): ``out`` is
+    the packed codes and their block scales, row by row; -> one bf16 tensor ``[rows, width]``, every code times the scale
+    of its block of sixteen -- exact in bf16 (``weights.dequantize``).  The static scale of the call is left out: it
+    multiplies every element of the block's rows and of its twin's alike, so the cosine of a row is the same with it.
+    A block scale that is no finite value gives rows that are not numbers, and the bar fails them.  Anything else than
+    such a pair gives no rows: the band of the row has failed that call."""
+    from .weights import BLOCK, _block_values
+
+    if len(out) != 2 or any(t.dtype != torch.uint8 or t.dim() != 2 for t in out) or 2 * out[0].shape[1] != BLOCK * out[1].shape[1]:
+        return ()
+    packed, scales = out
+    return (_block_values(packed, scales),)
 
 
 class _CallMarks:

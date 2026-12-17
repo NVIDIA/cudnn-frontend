@@ -14,7 +14,8 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
 * stack ``native`` without the library declines, by name: it does not fall to a chain;
 * both kinds of 4-bit operand a pass hands the library's multiply, and the launch that brings a chain's block scales
   into its layout in the census of such a call;
-* the bars beside the band of a row-wise block of a pass, and a held pass that goes on with the chain's bytes where
+* the bars beside the band of a row-wise block of a pass -- of a bf16 output, and of the rows the codes of a 4-bit
+  output stand for, with faults planted in those codes -- and a held pass that goes on with the chain's bytes where
   the twin of a row is written at a kernel's rounding points;
 * the README's lines of these rows are the rendered table's.
 
@@ -397,6 +398,85 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
     codes = tie_out.BlockStats("row_quantize_fp4")
     tie_out._judge_rows(codes, (torch.zeros(2, 8, dtype=torch.uint8),), (torch.ones(2, 8, dtype=torch.uint8),))
     assert (codes.row_outputs, codes.ok) == (0, True) and "gated above" not in codes.line()
+
+
+@pytest.mark.parametrize("block", ["mlp.gate_up", "output_head.quantize"])
+def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
+    """The gate / up entry and the head's quantise entry write 4-bit codes with their block scales and no bf16 output.  Beside
+    its band the hook of a checked pass holds such a call at the same bar on the rows the codes stand for -- every code
+    times the scale of its block of sixteen -- row by row against the twin's.  The twin's own bytes are at 1 and pass.
+    Planted in the block's output, one each: two rows exchanged, one row with every sign turned, and a block scale
+    that is no finite value.  Each fails the call, and each fails the bar where the rows are judged alone, without
+    the band; the block's line prints the figure, or that it is not a number."""
+    from model_samples import tie_out
+    from model_samples.providers import Quant, torch_ref
+    from model_samples.weights import BlockScaledTensor, dequantize, quantize_nvfp4
+
+    band = BAND[block]
+    assert band in tie_out.CODE_ROW_BANDS and set(tie_out.CODE_ROW_BANDS) < set(tie_out.ROW_WISE_BANDS) and "bf16_rounding" not in tie_out.CODE_ROW_BANDS
+    torch.manual_seed(11)
+    width, rows = 256, 4
+    if block == "mlp.gate_up":  # four rows of a 256-wide activation on a merged weight of 64 gate and 64 up rows
+        merged = dequantize(quantize_nvfp4(torch.randn(128, width) * width**-0.5, 6.5 * width**-0.5 / (448 * 6)))
+        operands = (quantize_nvfp4(torch.randn(rows, width), 8.0 / (448 * 6)), merged, Quant("nvfp4", 32.0 / (448 * 6)))
+        twin, written = (torch_ref.GateUpFp4Bound(None, None, None, {}) for _ in range(2))
+    else:  # four bf16 rows
+        operands = ((torch.randn(rows, width) * 1.7).to(torch.bfloat16), Quant("nvfp4", 0.0205544))
+        twin, written = (torch_ref.QuantizeBracket(None, None, None, {}) for _ in range(2))
+
+    class Entry:
+        """A stand-in for the entry's adapter: the bytes its twin writes -- inside the band -- with one fault planted in them."""
+
+        state_args = ()
+
+        def __init__(self, fault=""):
+            self.fault = fault
+
+        def __call__(self, *handed):
+            out = written(*handed)
+            codes, scales = out.codes.clone(), out.block_scales.clone()
+            if self.fault == "two rows exchanged":
+                codes[[0, 1]], scales[[0, 1]] = codes[[1, 0]], scales[[1, 0]]
+            elif self.fault == "one row with every sign turned":
+                codes[2] ^= 0x88  # the sign bit of both codes of a byte
+            elif self.fault == "a block scale that is no finite value":
+                scales[3, 0] = 0x7F
+            return BlockScaledTensor(codes, scales, out.scale)
+
+        def compared(self, out):
+            return out
+
+        def twin(self, reference):
+            return twin
+
+    session = SimpleNamespace(_running=SimpleNamespace(rows={block: SimpleNamespace(band=band)}, tokens=rows))
+
+    def checked(fault=""):
+        held = tie_out.PassTap(session, lambda tokens: {block: None})
+        held(block, 0, Entry(fault), operands)
+        return held.stats[block]
+
+    control = checked()
+    assert (control.ok, control.calls, control.row_outputs, control.row_cosine) == (True, 1, 1, 1.0), control.line()
+    assert control.line().endswith("; of a pass: the cosine of a dequantised row >= 1.000000000 (gated above 0.999)") and "bf16 output" not in control.line()
+    dequantised = tie_out._code_rows(written(*operands).tensors())
+    assert len(dequantised) == 1 and dequantised[0].dtype == torch.bfloat16 and tuple(dequantised[0].shape) == (rows, written(*operands).shape[-1])
+    figures = {}
+    for fault in ("two rows exchanged", "one row with every sign turned", "a block scale that is no finite value"):
+        stats = checked(fault)
+        assert not stats.ok and stats.row_outputs == 1 and not stats.row_cosine > tie_out.BLOCK_COSINE, (fault, stats.line())
+        alone = tie_out.BlockStats(band)  # the rows alone, without the band: the bar itself fails them
+        tie_out._judge_rows(alone, tie_out._code_rows(Entry(fault)(*operands).tensors()), dequantised)
+        assert alone.row_outputs == 1 and not alone.ok, fault
+        assert alone.row_cosine == stats.row_cosine or (alone.row_cosine != alone.row_cosine and stats.row_cosine != stats.row_cosine), fault
+        figures[fault] = stats
+    assert abs(figures["two rows exchanged"].row_cosine) < 0.5, "two rows of drawn values have no direction in common"
+    assert figures["one row with every sign turned"].row_cosine == pytest.approx(-1.0)
+    lost = figures["a block scale that is no finite value"]
+    assert lost.row_cosine != lost.row_cosine and "the cosine of a dequantised row >= nan (gated above 0.999)" in lost.line()
+    # what is no pair of packed codes and block scales gives no rows: the band of the row has failed such a call
+    assert tie_out._code_rows((torch.zeros(2, 8, dtype=torch.bfloat16),)) == () and tie_out._code_rows(()) == ()
+    assert tie_out._code_rows((torch.zeros(2, 8, dtype=torch.uint8), torch.zeros(2, 2, dtype=torch.uint8))) == (), "8 bytes of codes are 16 elements: one block"
 
 
 @pytest.mark.parametrize("twin", ["the chain", "at the kernel's rounding points", "returns the chain's bytes"])

@@ -12,8 +12,9 @@ Every cell is a small program in a fresh interpreter (the helper of ``test_model
 * **accept, one sequence and four** -- prompts around the last row of the gate / up entry.  Each goes through
   ``tie_out.prompt_checks`` against decode steps of the reference stack on the same load: the seven lines of the held
   pass byte for byte (the pass goes on with the chain's own result behind every kernel row), every kernel row of the
-  pass inside the band of its row at every call, with the cosine of every row of a bf16 output beside it
-  (``blocks of a pass``), the pass as the run makes it against the decode steps (``hand-over``) and one traced pass
+  pass inside the band of its row at every call, with the cosine of every row beside it -- of a bf16 output, or of
+  the rows the codes of a 4-bit output stand for -- (``blocks of a pass``), the pass as the run makes it against
+  the decode steps (``hand-over``) and one traced pass
   whose every call launched what its row declares (``kernels, a pass``).  The run names the row of each block at each
   size, and the cells hold it to the table of a pass: the entry to 64 rows on the row of its token tile and the chain
   above, the down multiply on the library at every size, the quantise entry at one sequence and the chain at four,
@@ -258,7 +259,8 @@ def _rows(out, sequences, tokens):
 
 def _the_rows_hold(out, sequences, tokens, body, calls=1):
     """The rows of a pass of ``sequences`` x ``tokens`` are the table's, and each kernel row among them has its line under
-    ``blocks of a pass``: its calls (``calls`` passes), its band, the cosine beside it for a bf16 output, ``PASS``."""
+    ``blocks of a pass``: its calls (``calls`` passes), its band, the cosine beside it -- of the rows of a bf16 output, or
+    of the rows the codes of a 4-bit output stand for --, ``PASS``."""
     rows, expected = _rows(out, sequences, tokens), _expected(sequences, tokens)
     assert {block: rows[block][0] for block in BLOCKS} == expected, (sequences, tokens, rows)
     assert rows["mlp.down"][2] == tokens and rows["output_head"][2] == rows["output_head.quantize"][2] == 1, "the head: one row per sequence"
@@ -272,11 +274,10 @@ def _the_rows_hold(out, sequences, tokens, body, calls=1):
             continue
         assert len(judged) == 1 and judged[0].endswith(f"[band: {BAND[block]}]  PASS"), (block, judged)
         assert int(judged[0].split()[1]) == calls * (LAYERS if block.startswith("mlp.") else 1), judged[0]
-        cosine = re.search(r"of a pass: the cosine of a row of a bf16 output >= ([0-9.]+) \(gated above 0.999\)", judged[0])
-        if BAND[block] == "bf16_rounding":
-            assert cosine and float(cosine.group(1)) > 0.999, judged[0]
-        else:
-            assert cosine is None, f"codes and block scales: the band holds those bytes ({judged[0]})"
+        # the bar beside the band: of a bf16 output its rows, of 4-bit codes with their block scales the rows those stand for
+        held = "a row of a bf16 output" if BAND[block] == "bf16_rounding" else "a dequantised row"
+        cosine = re.search(rf"of a pass: the cosine of {held} >= ([0-9.]+) \(gated above 0.999\)", judged[0])
+        assert cosine and float(cosine.group(1)) > 0.999, judged[0]
     return ", ".join(f"{block} on {'its kernel row' if expected[block] == KERNEL[block] else 'its chain'}" for block in BLOCKS)
 
 
