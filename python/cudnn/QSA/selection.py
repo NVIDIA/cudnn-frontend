@@ -26,9 +26,11 @@ Contract (prefill, THD-packed queries):
   token ``t`` of sequence ``s`` (``cu_seqlens_q[s] <= t < cu_seqlens_q[s + 1]``) sits at position
   ``pos_t = q_pos0[s] + (t - cu_seqlens_q[s])`` (``q_pos0 = None`` = every sequence starts at 0).
 * ``kbar``: ``[B, n_blocks_max, head_dim]`` bf16, the compressed keys of every sequence, one row per
-  complete block, padded to the longest sequence. A token reads rows ``[0, floor((pos_t + 1) / block_size))``
-  of its sequence; the caller guarantees those rows are complete blocks (``n_blocks_s >=
-  floor((q_pos0[s] + S_q[s]) / block_size)``) -- rows past them are never read.
+  complete block, padded to the longest sequence. A token selects from rows
+  ``[0, floor((pos_t + 1) / block_size))`` of its sequence; the caller guarantees those rows are complete
+  blocks (``n_blocks_s >= floor((q_pos0[s] + S_q[s]) / block_size)``). Rows past them do not affect the
+  output (they may hold arbitrary values such as NaN), though tiled TMA loads may touch padded rows within
+  ``kbar``, so the full buffer must remain readable and free of concurrent writes until selection completes.
 * ``block_ids``: ``[T, top_k]`` int32, LOCAL block ids of the token's sequence, ``-1`` padded where a token
   sees fewer than ``top_k`` blocks (the first ``block_size * top_k + block_size - 1`` tokens of a sequence
   select every visible block -- the identity region), unsorted. ``scores`` are the selected logits
@@ -574,7 +576,9 @@ def qsa_select_decode_forward(
       (4, 8, 16, 32, 64), ``head_dim == 128``. ``float8_e4m3fn`` together with an e4m3 ``kbar`` = the fp8 indexer
       cache arm (the module docstring): the dense MXFP8 scorer at its 128-row tile with all-ones scales.
     * ``kbar``: ``[B, n_blocks_max, head_dim]`` bf16 (or fp16 on SM90, or e4m3 with an e4m3 ``qi``), contiguous, the compressed keys of
-      every sequence (one row per complete block; rows at or past a row's visible count are never read);
+      every sequence (one row per complete block; rows at or past a row's visible count do not affect the output,
+      though tiled TMA loads may touch padded rows within ``kbar``, so the full buffer must remain readable and
+      free of concurrent writes until selection completes);
       ``n_blocks_max`` a multiple of 8 (the fp32 score rows are vector-read; size the compressed-key cache to a
       multiple-of-8 row capacity).
     * ``kv_lens``: ``[B]`` int32 CUDA, the logical KV length per sequence INCLUDING the new tokens (the serving

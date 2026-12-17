@@ -498,6 +498,8 @@ def test_qsa_select_thd_tails_and_chunked_prefill():
     lengths, pos0 = [5, 2051, 133], [0, 0, 1024]
     n_blocks = [(p + n) // QSA_BLOCK_SIZE for p, n in zip(pos0, lengths)]
     qi, kbar, cu = _inputs(lengths, max(n_blocks), device, seed=7)
+    for s, n_done in enumerate(n_blocks):
+        kbar[s, n_done:] = float("nan")
     q_pos0 = torch.tensor(pos0, dtype=torch.int32, device=device)
 
     result = qsa_select_forward(qi, kbar, cu, q_pos0=q_pos0, n_blocks_per_seq=n_blocks, max_seqlen_q=max(lengths))
@@ -869,6 +871,8 @@ def test_qsa_select_e4m3_cache_thd_tails_and_chunked_prefill():
     n_blocks = [(p + n) // QSA_BLOCK_SIZE for p, n in zip(pos0, lengths)]
     qi, kbar, cu = _inputs(lengths, max(n_blocks), device, seed=23)
     q8, k8 = qi.to(_E4M3), kbar.to(_E4M3)
+    for s, n_done in enumerate(n_blocks):
+        k8[s, n_done:] = float("nan")
     q_pos0 = torch.tensor(pos0, dtype=torch.int32, device=device)
 
     result = qsa_select_forward(q8, k8, cu, q_pos0=q_pos0, n_blocks_per_seq=n_blocks, max_seqlen_q=max(lengths))
