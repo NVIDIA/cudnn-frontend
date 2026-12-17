@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Public API for the unfused BF16 grouped GEMM: ``cudnn.ops.grouped_gemm_forward`` (SM90 and SM100-class) and the
-SM100-class (tcgen05) class / wrapper ``GroupedGemmSm100`` / ``grouped_gemm_wrapper_sm100``."""
+"""Public API for the unfused BF16 grouped GEMM: ``cudnn.ops.grouped_gemm_forward`` (SM90 and SM100-class), and the
+per-architecture classes / wrappers ``GroupedGemmSm100`` / ``grouped_gemm_wrapper_sm100`` (SM100-class, tcgen05) and
+``GroupedGemmSm90`` / ``grouped_gemm_wrapper_sm90`` (SM90, kept for existing callers)."""
 
 from __future__ import annotations
 
+import inspect
 import os
 from contextlib import nullcontext
 from typing import Any, Optional, Tuple
@@ -14,6 +16,7 @@ from cuda.bindings import driver as cuda
 
 import cutlass
 
+from cudnn._api import cudnn_api, kernel_range
 from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict
 from cudnn.datatypes import _convert_to_cutlass_data_type
@@ -34,7 +37,14 @@ from cudnn.tensor_adapter import (
 
 from ._bf16_api import GroupedGemmBf16API, _validate_pointer_tensor
 from .moe_grouped_gemm_sm90 import schedule_override
-from ..backend_utils import LAUNCHER_ENV, execute_with_wrapper_workspace, reject_streaming_options, row_major_layout, streaming_kernel_options
+from ..backend_utils import (
+    LAUNCHER_ENV,
+    _torch_stream_context,
+    execute_with_wrapper_workspace,
+    reject_streaming_options,
+    row_major_layout,
+    streaming_kernel_options,
+)
 from ..canonical import b_nkl, check_canonical_contiguous
 from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace
 from ..moe_utils import MoEWeightMode
@@ -153,11 +163,11 @@ class GroupedGemmSm100(APIBase):
         self._compiled_kernel = self._implementation._compiled_kernel
 
 
-class _GroupedGemmSm90(GroupedGemmSm100):
+class GroupedGemmSm90(GroupedGemmSm100):
     """:class:`GroupedGemmSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 kernel.
 
-    Private: ``grouped_gemm_forward`` is the public entry point on SM90. Also takes the SM90 kernel's streaming input
-    options (docs/operations/moe/streaming_signal_contract.md, section 4d).
+    ``cudnn.ops.grouped_gemm_forward`` is the function entry point; this class keeps the compile-once lifecycle. Also
+    takes the SM90 kernel's streaming input options (docs/operations/moe/streaming_signal_contract.md, section 4d).
     """
 
     _ARCH = "sm90"
@@ -253,13 +263,16 @@ def _operand_meta(tensor: Optional[torch.Tensor]) -> Optional[tuple]:
     return (get_shape(tensor), get_strides(tensor), tensor.dtype, device.type, device.index)
 
 
-def _allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device) -> Any:
+def _allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device, current_stream: Optional[cuda.CUstream]) -> Any:
     from cudnn.tensor_adapter import framework_dtype
 
     if framework == "torch":
         import torch
 
-        return torch.empty_strided(shape, stride, dtype=framework_dtype(dtype, "torch"), device=device)
+        # On the launch stream: a block freed with work pending on another stream must not back an output that the
+        # kernel writes on current_stream.
+        with _torch_stream_context(current_stream, device):
+            return torch.empty_strided(shape, stride, dtype=framework_dtype(dtype, "torch"), device=device)
     import jax
     import jax.numpy as jnp
 
@@ -486,28 +499,33 @@ def _grouped_gemm_wrapper(
     memo = _wrapper_memo.get(_memo_key)
     if memo is not None:
         op, framework, expected_shape, expected_stride, memo_c_dtype, memo_d_dtype, is_dense = memo
-        internal_c = c_tensor if c_tensor is not None else _allocate_output(framework, expected_shape, expected_stride, memo_c_dtype, a_tensor.device)
-        d_out = d_tensor if d_tensor is not None else _allocate_output(framework, expected_shape, expected_stride, memo_d_dtype, a_tensor.device)
-        _execute(
-            op,
-            framework,
-            streaming_signal_workspace,
-            a_tensor=a_tensor,
-            c_tensor=internal_c,
-            d_tensor=d_out,
-            padded_offsets=padded_offsets,
-            alpha_tensor=alpha_tensor,
-            b_tensor=b_tensor if is_dense else None,
-            b_ptrs=None if is_dense else b_ptrs,
-            bias_tensor=bias_tensor,
-            prob_tensor=prob_tensor,
-            current_stream=current_stream,
+        internal_c = (
+            c_tensor if c_tensor is not None else _allocate_output(framework, expected_shape, expected_stride, memo_c_dtype, a_tensor.device, current_stream)
         )
+        d_out = (
+            d_tensor if d_tensor is not None else _allocate_output(framework, expected_shape, expected_stride, memo_d_dtype, a_tensor.device, current_stream)
+        )
+        with kernel_range(f"grouped_gemm_{op_class._ARCH}"):
+            _execute(
+                op,
+                framework,
+                streaming_signal_workspace,
+                a_tensor=a_tensor,
+                c_tensor=internal_c,
+                d_tensor=d_out,
+                padded_offsets=padded_offsets,
+                alpha_tensor=alpha_tensor,
+                b_tensor=b_tensor if is_dense else None,
+                b_ptrs=None if is_dense else b_ptrs,
+                bias_tensor=bias_tensor,
+                prob_tensor=prob_tensor,
+                current_stream=current_stream,
+            )
         return TupleDict(d_tensor=d_out, c_tensor=internal_c if generate_c else None)
 
     framework = detect_framework(a_tensor)
     if framework not in ("torch", "jax"):
-        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_wrapper_sm100; pass torch tensors or JAX arrays")
+        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_wrapper_{op_class._ARCH}; pass torch tensors or JAX arrays")
     acc_dtype = _convert_to_cutlass_data_type(acc_dtype) if acc_dtype is not None else cutlass.Float32
     c_dtype = _convert_to_cutlass_data_type(c_dtype) if c_dtype is not None else cutlass.BFloat16
     d_dtype = _convert_to_cutlass_data_type(d_dtype) if d_dtype is not None else cutlass.BFloat16
@@ -535,7 +553,7 @@ def _grouped_gemm_wrapper(
     expected_shape, expected_stride = row_major_layout(tensor_m, n_out, len(get_shape(a_tensor)) == 2)
 
     def _allocate(dtype):
-        return _allocate_output(framework, expected_shape, expected_stride, dtype, a_tensor.device)
+        return _allocate_output(framework, expected_shape, expected_stride, dtype, a_tensor.device, current_stream)
 
     if c_tensor is None:
         internal_c = _allocate(c_dtype)
@@ -632,21 +650,22 @@ def _grouped_gemm_wrapper(
 
     _wrapper_memo[_memo_key] = (op, framework, expected_shape, expected_stride, c_dtype, d_dtype, is_dense)
 
-    _execute(
-        op,
-        framework,
-        streaming_signal_workspace,
-        a_tensor=a_tensor,
-        c_tensor=internal_c,
-        d_tensor=d_tensor,
-        padded_offsets=padded_offsets,
-        alpha_tensor=alpha_tensor,
-        b_tensor=b_tensor if is_dense else None,
-        b_ptrs=None if is_dense else b_ptrs,
-        bias_tensor=bias_tensor,
-        prob_tensor=prob_tensor,
-        current_stream=current_stream,
-    )
+    with kernel_range(f"grouped_gemm_{op_class._ARCH}"):
+        _execute(
+            op,
+            framework,
+            streaming_signal_workspace,
+            a_tensor=a_tensor,
+            c_tensor=internal_c,
+            d_tensor=d_tensor,
+            padded_offsets=padded_offsets,
+            alpha_tensor=alpha_tensor,
+            b_tensor=b_tensor if is_dense else None,
+            b_ptrs=None if is_dense else b_ptrs,
+            bias_tensor=bias_tensor,
+            prob_tensor=prob_tensor,
+            current_stream=current_stream,
+        )
     return TupleDict(
         d_tensor=d_tensor,
         c_tensor=internal_c if generate_c else None,
@@ -683,6 +702,17 @@ def grouped_gemm_wrapper_sm100(
     return _grouped_gemm_wrapper(GroupedGemmSm100, **locals())
 
 
+def grouped_gemm_wrapper_sm90(*args, **kwargs) -> TupleDict:
+    """:func:`grouped_gemm_wrapper_sm100` on SM90 (Hopper): the same arguments and outputs, running the SM90 kernel.
+
+    ``cudnn.ops.grouped_gemm_forward`` dispatches here on SM90 GPUs, after rejecting by name what the SM90 kernel lacks."""
+    return _grouped_gemm_wrapper(GroupedGemmSm90, *args, **kwargs)
+
+
+grouped_gemm_wrapper_sm90.__signature__ = inspect.signature(grouped_gemm_wrapper_sm100)
+
+
+@cudnn_api(stability="experimental")
 def grouped_gemm_forward(
     a_tensor: torch.Tensor,
     padded_offsets: torch.Tensor,
@@ -777,7 +807,7 @@ def grouped_gemm_forward(
         if has_wgmma(major):
             _check_sm90_arguments(b_ptrs, bias_tensor, c_dtype, d_dtype, vector_f32, use_dynamic_sched)
             args["use_dynamic_sched"] = True
-            return _grouped_gemm_wrapper(_GroupedGemmSm90, **args)
+            return _grouped_gemm_wrapper(GroupedGemmSm90, **args)
     raise RuntimeError(f"grouped_gemm_forward requires an SM90 or SM100-class GPU; cuda:{ordinal} is SM{major}{minor}")
 
 
@@ -801,10 +831,13 @@ def _check_sm90_arguments(b_ptrs, bias_tensor, c_dtype, d_dtype, vector_f32, use
 
 
 grouped_gemm_wrapper_sm100.supports_bf16_canonical_layouts = True
+grouped_gemm_wrapper_sm90.supports_bf16_canonical_layouts = True
 grouped_gemm_forward.supports_bf16_canonical_layouts = True
 
 __all__ = [
     "GroupedGemmSm100",
+    "GroupedGemmSm90",
     "grouped_gemm_forward",
     "grouped_gemm_wrapper_sm100",
+    "grouped_gemm_wrapper_sm90",
 ]

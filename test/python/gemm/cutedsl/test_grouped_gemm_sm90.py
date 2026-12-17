@@ -419,6 +419,69 @@ def test_sm90_forward_matches_sm100_wrapper_signature():
     assert forward["use_dynamic_sched"].default is None
 
 
+def test_sm90_legacy_names_match_forward():
+    """The SM90 names of earlier releases stay exported and give grouped_gemm_forward's bytes."""
+    import inspect
+
+    import cudnn
+    from cudnn.gemm.cutedsl.grouped.unfused import api
+
+    assert cudnn.GroupedGemmSm90 is api.GroupedGemmSm90 and issubclass(cudnn.GroupedGemmSm90, cudnn.GroupedGemmSm100)
+    assert inspect.signature(cudnn.grouped_gemm_wrapper_sm90) == inspect.signature(cudnn.grouped_gemm_wrapper_sm100)
+    problem = make_problem((256, 512), n=256, k=128)
+    expected = run(problem)
+    actual = cudnn.grouped_gemm_wrapper_sm90(
+        a_tensor=problem["a"],
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["weights"],
+        prob_tensor=problem["prob"],
+        generate_c=True,
+    )
+    for name in ("c_tensor", "d_tensor"):
+        assert torch.equal(actual[name].view(torch.int16), expected[name].view(torch.int16)), name
+
+
+def allocation_streams(monkeypatch, device, call):
+    """``call()`` with torch on a fresh stream: its result and the current stream at each ``torch.empty_strided``."""
+    allocations = []
+    original_empty_strided = torch.empty_strided
+
+    def empty_strided(*args, **kwargs):
+        allocations.append(torch.cuda.current_stream(device).cuda_stream)
+        return original_empty_strided(*args, **kwargs)
+
+    ambient = torch.cuda.Stream()
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty_strided", empty_strided)
+        with torch.cuda.stream(ambient):
+            result = call()
+            assert torch.cuda.current_stream().cuda_stream == ambient.cuda_stream
+    torch.cuda.synchronize()
+    return result, allocations
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "memo"])
+def test_sm90_outputs_are_allocated_on_the_launch_stream(monkeypatch, warm):
+    """With torch on stream A and current_stream=B, C and D come from B's pool: a block freed with work pending on A
+    must not back an output the kernel writes on B."""
+    from cuda.bindings import driver as cuda
+
+    from cudnn.gemm.cutedsl.grouped.unfused import api
+
+    problem = make_problem((256, 512), n=256, k=128)
+    launch = torch.cuda.Stream()
+    if warm:
+        run(problem)
+    else:
+        api._wrapper_memo.clear()
+        api._cache_of_GroupedGemmSm100Objects.clear()
+    torch.cuda.synchronize()
+    result, allocations = allocation_streams(monkeypatch, problem["a"].device, lambda: run(problem, current_stream=cuda.CUstream(launch.cuda_stream)))
+    assert len(allocations) >= 2 and set(allocations) == {launch.cuda_stream}, allocations
+    check(problem, result)
+
+
 def test_sm90_rejects_sm100_names():
     import cudnn
 

@@ -41,15 +41,15 @@ import cudnn
 from cudnn.gemm.cutedsl.grouped.dglu.api import _GroupedGemmDgluSm90
 from cudnn.gemm.cutedsl.grouped.glu.api import _GroupedGemmGluSm90
 from cudnn.gemm.cutedsl.grouped.unfused import moe_grouped_gemm_sm90
-from cudnn.gemm.cutedsl.grouped.unfused.api import _GroupedGemmSm90
+from cudnn.gemm.cutedsl.grouped.unfused.api import GroupedGemmSm90
 
 SCHEDULES = ("cooperative", "pingpong")
 #: direction -> its public function, the class it runs (timed with fixed buffers) and the schedules its kernel runs.
 DIRECTIONS = dict(
-    forward=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
+    forward=(cudnn.ops.grouped_gemm_forward, GroupedGemmSm90, SCHEDULES),
     glu=(cudnn.ops.grouped_gemm_glu_forward, _GroupedGemmGluSm90, SCHEDULES),
     dglu=(cudnn.ops.grouped_gemm_dglu_backward, _GroupedGemmDgluSm90, ("cooperative",)),
-    dgrad=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
+    dgrad=(cudnn.ops.grouped_gemm_forward, GroupedGemmSm90, SCHEDULES),
 )
 
 

@@ -432,7 +432,7 @@ elif operation.startswith("sm90_"):
     from cudnn.gemm.cutedsl.grouped.glu import _bf16_api as glu_bf16
     from cudnn.gemm.cutedsl.grouped.glu.api import _GroupedGemmGluSm90
     from cudnn.gemm.cutedsl.grouped.unfused import _bf16_api as unfused_bf16
-    from cudnn.gemm.cutedsl.grouped.unfused.api import _GroupedGemmSm90
+    from cudnn.gemm.cutedsl.grouped.unfused.api import GroupedGemmSm90
 
     def host_workspace(framework, nbytes, device):
         raw = torch.empty(max(int(nbytes), 1) + 128, dtype=torch.uint8)
@@ -451,7 +451,7 @@ elif operation.startswith("sm90_"):
     common.update(cluster_shape_mn=(2, 1), use_dynamic_sched=True, streaming_signal_capacity=m // 256)
     if operation == "sm90_gemm_signal":
         c = torch.zeros(m, n, dtype=torch.bfloat16)
-        op = _GroupedGemmSm90(sample_c=c, sample_d=c.clone(), sample_b=torch.zeros(experts, n, k, dtype=torch.bfloat16), generate_c=True, **common)
+        op = GroupedGemmSm90(sample_c=c, sample_d=c.clone(), sample_b=torch.zeros(experts, n, k, dtype=torch.bfloat16), generate_c=True, **common)
     elif operation == "sm90_glu_signal":
         c, d = torch.zeros(m, 2 * n, dtype=torch.bfloat16), torch.zeros(m, n, dtype=torch.bfloat16)
         op = _GroupedGemmGluSm90(

@@ -227,6 +227,14 @@ naming the parameter:
   explicit cluster has power-of-two sides, at most 8 CTAs, and a cluster M tile
   (`tile_m * cluster_m`) that divides 256.
 
+`GroupedGemmSm90` and `grouped_gemm_wrapper_sm90`, the SM90 names of earlier
+releases, remain exported. They take exactly the arguments of `GroupedGemmSm100`
+and `grouped_gemm_wrapper_sm100`, run the same Hopper kernel as the function, and
+keep their earlier behavior: `b_ptrs`, `bias` and FP32 `C`/`D` raise
+`NotImplementedError`, while `use_dynamic_sched=False` and `vector_f32` are
+accepted and ignored. Use `GroupedGemmSm90` to compile once and execute many
+times; new code calls `cudnn.ops.grouped_gemm_forward`.
+
 ### Streaming input on SM90
 
 `cudnn.ops.grouped_gemm_forward` also runs the SM90 kernel as the consumer of a concurrent producer
