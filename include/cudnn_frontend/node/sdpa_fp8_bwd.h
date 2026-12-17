@@ -31,6 +31,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
     // heuristics' configs (see pre_validate_node()).
     mutable bool is_deterministic_bprop_candidate_on_blackwell = false;  // Will be edited in pre_validate_node()
     mutable bool is_deterministic_bprop_ranked_behind          = false;  // Will be edited in pre_validate_node()
+    mutable bool is_deterministic_bprop_only_correct_config    = false;  // Will be edited in pre_validate_node()
     // MXFP8 with d_qk == d_v == 256 on Blackwell and Rubin. This shape has NO cuDNN
     // backend plan; it is served only by the frontend-only FROST engines
     // (sdpa_bwd_sm100_mxfp8 on SM 10.0-10.6, sdpa_bwd_sm107_mxfp8 on SM 10.7-11.9;
@@ -332,39 +333,22 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                                        error_code_t::ATTRIBUTE_NOT_SET,
                                        "Intermediate tensor data type needs to be set as internal tensors require it.");
 
-        // MXFP8, and per-tensor FP8 with d_qk <= 192 and d_v <= 128, on Blackwell: a caller that did not ask for the
-        // deterministic algorithm puts no constraint on determinism, so the deterministic bprop config is one more
-        // candidate beside the heuristics' configs, ranked where it is faster (preferred_config_rank), and the only
-        // plan where the heuristics have none. is_deterministic_algorithm is never flipped here: only the caller's
-        // request narrows the plan list to the deterministic config.
+        // MXFP8, and per-tensor FP8 with d_qk <= 192 and d_v <= 128, on Blackwell are routed to the deterministic bprop
+        // config, and so is any deterministic request there. A caller that did not ask for the deterministic algorithm
+        // puts no constraint on determinism, so for it that config is one more candidate beside the heuristics'
+        // configs, ranked where it is faster (preferred_config_rank), and the only plan where the heuristics have none.
+        // is_deterministic_algorithm is never flipped here: only the caller's request narrows the plan list to it.
         // NOTE: prop_major == 10 also covers the Rubin line (SM 10.7-11.9 has major 10 / 11). The frontend-only FROST
         // rows that serve the d_qk == d_v == 256 MXFP8 shape there (sdpa_bwd_sm107_mxfp8) read the graph's build-time
         // kwargs, not this attribute, and decline use_deterministic_algorithm=True until their two-run pin lands.
+        // The effective choice is derived afresh on every validate; the caller's request is only read.
+        is_deterministic_algorithm_supported_on_blackwell = false;
+        is_deterministic_bprop_candidate_on_blackwell     = false;
+        is_deterministic_bprop_ranked_behind              = false;
+        is_deterministic_bprop_only_correct_config        = false;
         bool const is_mxfp8 = is_mxfp8_scaling();
         bool const is_supported_dims = (d_qk <= 192) && (d_v <= 128);
-        bool const deterministic_bprop_available =
-            (detail::get_backend_version() >= 91900) && !is_dropout;
-        if ((prop_major == 10) && !attributes.is_deterministic_algorithm && deterministic_bprop_available) {
-            if (is_mxfp8) {
-                getLogger() << "[cudnn_frontend] INFO: MXFP8 SDPA backward detected on Blackwell - "
-                            << "auto-routing to deterministic algorithm (non-deterministic not supported for MXFP8)"
-                            << std::endl;
-                is_deterministic_bprop_candidate_on_blackwell = true;
-            } else if (is_supported_dims) {
-                is_deterministic_bprop_candidate_on_blackwell = true;
-                // The heuristics' own per-tensor configs are faster here: D64 on cc 10.0 / 10.3, and GQA D128 on
-                // cc 10.0.
-                is_deterministic_bprop_ranked_behind =
-                    (sm_version <= 103) && ((d_qk <= 64) || ((sm_version == 100) && (h_q != h_k)));
-                getLogger() << "[cudnn_frontend] INFO: FP8 SDPA backward with d_qk=" << d_qk << ", d_v=" << d_v
-                            << " detected on Blackwell - auto-routing to deterministic algorithm"
-                            << (is_deterministic_bprop_ranked_behind ? " behind" : " ahead of")
-                            << " the heuristics' configs" << std::endl;
-            }
-        }
-
-        // validate options for deterministic algorithm
-        if (attributes.is_deterministic_algorithm && (prop_major == 10)) {
+        if ((prop_major == 10) && (attributes.is_deterministic_algorithm || is_mxfp8 || is_supported_dims)) {
             RETURN_CUDNN_FRONTEND_ERROR_IF((detail::get_backend_version() < 91900),
                                            error_code_t::GRAPH_NOT_SUPPORTED,
                                            "FP8 deterministic algorithm (required for MXFP8 and d_qk=192/d_v=128) is not supported on Blackwell with cuDNN version below 9.19.0");
@@ -373,7 +357,36 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                                            error_code_t::GRAPH_NOT_SUPPORTED,
                                            "FP8 deterministic algorithm (required for MXFP8 and d_qk=192/d_v=128) is not supported on Blackwell when dropout is enabled");
 
-            is_deterministic_algorithm_supported_on_blackwell = true;
+            // The deterministic config does not compile with a custom dropout mask (cuDNN 9.29, 9.30), so only the
+            // heuristics' configs serve one, and on a ragged layout they return a wrong dQ (cuDNN 9.19 to 9.30).
+            RETURN_CUDNN_FRONTEND_ERROR_IF(is_dropout_custom && (attributes.is_deterministic_algorithm || is_ragged),
+                                           error_code_t::GRAPH_NOT_SUPPORTED,
+                                           "FP8 SDPA backward with a custom dropout mask on Blackwell is served only by non-deterministic configs, which do not support a ragged layout");
+
+            if (attributes.is_deterministic_algorithm) {
+                is_deterministic_algorithm_supported_on_blackwell = true;
+            } else if (!is_dropout_custom) {
+                is_deterministic_bprop_candidate_on_blackwell = true;
+                // On a ragged layout the heuristics' configs return a wrong dQ, so the deterministic config is the only
+                // one admitted there.
+                is_deterministic_bprop_only_correct_config = is_ragged;
+                if (is_mxfp8) {
+                    getLogger() << "[cudnn_frontend] INFO: MXFP8 SDPA backward detected on Blackwell - "
+                                << "auto-routing to deterministic algorithm (non-deterministic not supported for MXFP8)"
+                                << std::endl;
+                } else {
+                    // The heuristics' own per-tensor configs are faster here: D64 on cc 10.0 / 10.3, and GQA D128 on
+                    // cc 10.0.
+                    is_deterministic_bprop_ranked_behind =
+                        !is_ragged && (sm_version <= 103) && ((d_qk <= 64) || ((sm_version == 100) && (h_q != h_k)));
+                    getLogger() << "[cudnn_frontend] INFO: FP8 SDPA backward with d_qk=" << d_qk << ", d_v=" << d_v
+                                << " detected on Blackwell - auto-routing to deterministic algorithm"
+                                << (is_ragged ? " as the only correct config on a ragged layout"
+                                              : (is_deterministic_bprop_ranked_behind ? " behind the heuristics' configs"
+                                                                                      : " ahead of the heuristics' configs"))
+                                << std::endl;
+                }
+            }
         }
         // Off cc 10.x the backend FP8 backward has only the atomic dQ path, and the backend graph cannot ask for
         // anything else, so a deterministic request is declined rather than served by it.
@@ -382,6 +395,20 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                                        "FP8 SDPA backward has no deterministic algorithm on compute capability " +
                                            std::to_string(sm_version / 10) + "." + std::to_string(sm_version % 10) +
                                            " in the cuDNN backend.");
+
+        // No backend returns correct dQ and dK for a generated keep mask. A probability of 0 is exact.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout && attributes.dropout_probability.value() != 0.0f,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with a dropout probability is not supported: dQ and dK would be wrong. Pass a custom "
+            "dropout mask (SM100/SM103/SM107), or use FP16/BF16 SDPA backward for dropout.");
+        // The SM90 FP8 backward kernels mishandle dropout, so a custom mask is admitted only where the backend
+        // computes it correctly. MXFP8 shares this graph but is not yet checked against a masked reference.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout_custom && (is_mxfp8_scaling() || (sm_version != 100 && sm_version != 103 && sm_version != 107)),
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with a custom dropout mask is supported only for per-tensor FP8 on SM100, SM103 and "
+            "SM107. Use FP16/BF16 SDPA backward for dropout.");
 
         // if output data type is half or bfloat16 for any of dq, dk, dv, and version is below 9.13 or is not blackwell, return NOT_SUPPORTED
         RETURN_CUDNN_FRONTEND_ERROR_IF(
@@ -1251,7 +1278,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
     // request admits the one config the backend documents as deterministic (STAGES 2) and nothing else.
     PreferredConfigRank
     preferred_config_rank() const {
-        if (is_deterministic_algorithm_supported_on_blackwell) {
+        if (is_deterministic_algorithm_supported_on_blackwell || is_deterministic_bprop_only_correct_config) {
             return PreferredConfigRank::ONLY;
         }
         return is_deterministic_bprop_ranked_behind ? PreferredConfigRank::BEHIND : PreferredConfigRank::AHEAD;

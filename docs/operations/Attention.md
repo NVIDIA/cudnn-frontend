@@ -1465,6 +1465,7 @@ Returns:
 - Dropout in FP8 backward needs per-tensor scaling (`sdpa_fp8_backward`), a custom dropout mask passed as `dropout=(mask, scale, scale_inv)`, and SM100, SM103 or SM107. `scale_inv` is required although the custom-mask graph does not read it. Bottom-right causal masking does not combine with dropout. A dropout probability above 0, a custom mask on any other architecture, or any dropout in `sdpa_mxfp8_backward` declines with `GRAPH_NOT_SUPPORTED`.
 - Only causal masking is supported.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
+- `use_deterministic_algorithm=True` on compute capability 10.x (cuDNN 9.19 or newer, no dropout probability) admits only the backend's deterministic bprop configuration; when the backend does not serve it, the graph declines with `GRAPH_NOT_SUPPORTED`. On other architectures the backend FP8 backward accumulates dQ atomically, so a deterministic request declines there. Left at `False`, the request constrains nothing: the deterministic configuration and the backend's other configurations are all candidates, ordered by measured speed, and for MXFP8 and D192/V128 the deterministic configuration is the only backend plan. On a ragged (THD) layout the deterministic configuration is the only one admitted, because the other configurations return a wrong dQ there (cuDNN 9.19 to 9.30). A custom dropout mask is served only by the non-deterministic configurations, so it declines with `use_deterministic_algorithm=True` or a ragged layout.
 
 #### Tensors
 

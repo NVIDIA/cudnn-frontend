@@ -218,7 +218,7 @@ def test_deterministic_backward_replays_and_is_batch_invariant(mode):
 @pytest.mark.L0
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9 or cudnn.backend_version() < 90100,
-    reason="Hopper has the backend FP8 backward and no frontend-only engine for it",
+    reason="checked on Hopper, whose FP8 backward is the backend one alone",
 )
 def test_deterministic_request_declines_on_hopper():
     """Hopper's backend FP8 backward accumulates dQ atomically, so a deterministic request has no plan."""
