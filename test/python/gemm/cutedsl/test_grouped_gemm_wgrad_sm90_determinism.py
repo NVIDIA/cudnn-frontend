@@ -66,11 +66,13 @@ def test_sm90_wgrad_replays_bitwise():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("margin", ["33", "62"], ids=["half-clusters", "four-clusters"])
-def test_sm90_wgrad_claim_order_invariance(monkeypatch, margin):
+@pytest.mark.parametrize("remaining", ["half", "four"], ids=["half-clusters", "four-clusters"])
+def test_sm90_wgrad_claim_order_invariance(monkeypatch, remaining):
     # Fewer persistent clusters (H100: 66 of (2, 1)) claim the same tiles in another order.
     slices = expert_slices(GROUPS)
     expected = run(slices)
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
+    margin = str(clusters - (clusters // 2 if remaining == "half" else min(4, clusters)))
     monkeypatch.setenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", margin)
     assert_bitwise(run(slices), expected, f"margin {margin}")
 

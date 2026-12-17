@@ -659,8 +659,8 @@ def grouped_gemm_wgrad_wrapper_sm100(
 ) -> TupleDict:
     """Compile and execute grouped GEMM wgrad through the selected backend API.
 
-    ``scheduler_counter_tensor`` (torch block-scaled, with ``atomic_counter_claim``): a caller-owned contiguous 1-D CUDA
-    int32 claim counter in place of the per-call one. No launch resets it; the caller zeroes it on the stream before the
+    ``scheduler_counter_tensor`` (torch, with ``atomic_counter_claim``): a caller-owned contiguous 1-D CUDA
+    int32 claim counter (one element for BF16) in place of the per-call one. No launch resets it; the caller zeroes it on the stream before the
     first of the calls that share it, and those calls split one tile list.
     """
     return _grouped_gemm_wgrad_wrapper(GroupedGemmWgradSm100, **locals())
