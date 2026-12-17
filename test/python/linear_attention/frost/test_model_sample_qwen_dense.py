@@ -3888,6 +3888,48 @@ def test_runs_on_route_prompt_pass_at_other_counts_and_on_the_other_stacks(stack
     _routed_asserts(lines, tuple(int(count) for count in sequences.split(",")), stack, layers)
 
 
+def _logits_band_gate():
+    """``(units, layers)``: the seeded model's logits band in bf16 units and the layer count that band is validated at, read
+    from the model's configuration.  The helper layer is on the path for the read alone and leaves with it."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples.qwen_dense import configs
+
+        return configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+
+
+@pytest.mark.L1
+def test_a_run_at_the_validated_depth_holds_the_logits_band_behind_a_prompt_pass():
+    """The seeded model with as many layers as its logits band is validated at (``configs.LOGITS_BAND_VALIDATED_LAYERS``), on
+    the cuDNN Frontend rows alone, in a fresh interpreter: the prompt in one prompt pass, then decode steps.  At that
+    depth the band is a gate.  The run's ``tokens`` line and, where the pass has its kernel row, the ``hand-over``
+    line of the pass check print a distance inside the declared band and end in ``PASS`` -- neither is reported --,
+    and the run ends in ``PASS`` (or, without the profiler's records, in its ``RAN`` line) with exit code 0."""
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    units, depth = _logits_band_gate()
+    stack = "fe-entries"
+    arguments = ["--stack", stack, "--layers", str(depth), *ROUTED, "--sequences", "1"]
+    code, lines, verdict = _routed_run(arguments, stack)
+    assert code == 0 and verdict.startswith(("[00] PASS", f"[00] RAN {stack} stack (kernels not observed: ")), "\n".join(lines[-60:])
+    assert not any(line.endswith("    FAIL") for line in lines), "\n".join(lines[-60:])
+    _routed_asserts(lines, (1,), stack, depth)
+    gated = {name: [line for line in lines if line.startswith(f"  {name}  ")] for name in ("tokens", "hand-over")}
+    assert (len(gated["tokens"]), len(gated["hand-over"])) == (1, int(_pass_has_the_kernel_row(lines))), gated
+    read = []
+    for name, (line,) in ((name, found) for name, found in gated.items() if found):
+        distance = float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
+        assert distance <= units and line.endswith("    PASS"), f"inside the band, which is a gate at {depth} layers: {line}"
+        assert f"[band: {units:g} units = " in line and ", declared]" in line and "a gate up to" not in line, f"gated, not reported: {line}"
+        read.append(f"{name} {distance:.2f} bf16 units")
+    frost_routing.measured(_job_key(arguments) + ": the logits band", "; ".join(read) + f"; band {units:g} units, a gate up to {depth} layers")
+
+
 @pytest.mark.L1
 def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_token_line(tmp_path):
     """``--perf --prompt-route prompt-pass`` on the reduced seeded model, the sample's stack, in a fresh interpreter: every

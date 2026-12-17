@@ -994,6 +994,17 @@ FIRST_LAUNCH_RESERVE = {"cc12.x": 3 * GIB}
 #: logit.  It is declared for the reduced seeded model (measured by this sample: 1.0 unit with two layers, 1.2 with four, 1.4
 #: with eight); a real checkpoint declares its own
 LOGITS_BAND_UNITS = 4.0
+#: the deepest reduced seeded model for which that band is a gate: the layer count it is validated at.  The distance of two
+#: correct stacks grows with the depth -- every layer's quantisers carry the rounding of the layers in front on -- and the
+#: band is held only as deep as correct stacks were measured inside it.  Measured by this sample on compute capability 10.0,
+#: one sequence of 16 tokens, against the fp64-accumulated reference: behind a prompt pass on its kernel row 1.12 units with
+#: 4 layers, 2.30 with 8 and 2.97 with 16; the same tokens through decode steps, over all 16 steps, 1.00 / 1.08 / 2.90 for
+#: the reference stack with IEEE fp32 accumulation and 1.05 / 1.30 / 3.22 for a provider stack.  With 32 layers the provider
+#: stack's decode steps were 4.40 units away, and with 48 and 64 layers all three were outside the band (5.03 to 6.11
+#: units), every greedy token equal: from there the band fails correct stacks and separates nothing.  Above this depth the
+#: number stays what it is and is not held: a line of the token check prints the distance as REPORTED beside the band, and
+#: keeps its gate on the greedy tokens (``tie_out.logits_band``, ``tie_out.token_check``)
+LOGITS_BAND_VALIDATED_LAYERS = 16
 #: the logits band for a checkpoint read from local disk (the published depth, trained weights): none.  The token line of
 #: such a run is REPORTED and gated on finite logits only (``tie_out.token_check`` with ``band_units=None``).
 #: The model quantises its MLP inputs to 4 bits per element and its projection inputs to 8, so a difference of one bf16
