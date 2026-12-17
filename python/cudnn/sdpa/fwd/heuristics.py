@@ -3308,20 +3308,16 @@ def _sm80_paged_decode_split(caps: Capabilities, facts) -> bool:
 
 def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
     """A candidate (packing ``pack_g``, CGA ``cga``) that select_sm100_small_fp8_geometry resolves to the swap-AB tile on the
-    paged FP8 D64 decode route, every live row in one eight-column unit: its split model counts its own light CTAs
+    paged FP8 D64 decode route, every live row in one unit (d64_paged_max_rows): its split model counts its own light CTAs
     (_SM100_FP8_D64_PAGED_SWAP_SPLIT). The split is chosen before the body is resolved, so this asks the selector."""
     if not (
-        caps.is_fp8
-        and caps.sm_lo == 100
-        and facts.is_fp8
-        and facts.has_paged_kv
-        and not facts.thd
-        and (facts.d_qk, facts.d_v) == (64, 64)
-        and facts.h_kv > 0
-        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
+        caps.is_fp8 and caps.sm_lo == 100 and facts.is_fp8 and facts.has_paged_kv and not facts.thd and (facts.d_qk, facts.d_v) == (64, 64) and facts.h_kv > 0
     ):
         return False
-    from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
+    from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB, d64_paged_max_rows
+
+    if facts.s_q * (facts.h_q // facts.h_kv) > d64_paged_max_rows(facts.device_cc, facts.h_q // facts.h_kv):
+        return False
     from .kernels.sm100.small_fp8_contract import in_domain
 
     return in_domain(facts) and isinstance(select_sm100_small_fp8_geometry(facts, SdpaFwdKnobs(pack_gqa=pack_g > 1, cga=cga)), SwapAB)
@@ -3612,12 +3608,13 @@ def _split_points(
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
         and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
-        # the measured domain: eight live columns, single-token D128 / D128 decode over the whole cache (no top-left causal diagonal, which
-        # leaves only the first key visible), no window or sink, every unit owning its KV head's stream (packed, or MHA);
+        # the measured domain: eight live columns, single-token D128 / D128 decode over the whole cache (no top-left causal diagonal or
+        # band, which leaves only the first keys visible), no window or sink, every unit owning its KV head's stream (packed, or MHA);
         # an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
         and facts.s_q == 1
         and (facts.d_qk, facts.d_v) == (128, 128)
-        and (not facts.causal or facts.bottom_right)
+        # (a right bound reaching the last key binds nothing)
+        and (facts.bottom_right or not (facts.causal or (facts.right_band_widening and (facts.right_bound or 0) < facts.s_kv - 1)))
         and swap_pack_g * facts.h_kv == facts.h_q
         and facts.window_left is None
         and not facts.has_sink
@@ -3811,7 +3808,8 @@ def paged_d256_prefix_launch(caps: Capabilities, facts) -> Optional[_SplitKvLaun
 
 SM100_PAGED_PACKED_SPLIT_CGA = {(64, 64): 1, (256, 256): 2}  # SM100/103 paged half packed split: D64 decode tile, D256 pair
 SM100_PAGED_PACKED_SPLIT_GROUPS = (2, 4, 8, 16)
-SM100_PAGED_PACKED_SPLIT_Q = (8, 1024)  # declared S_q range measured (B200 study sm100_paged_d64_d256_prefill_20261111)
+# Declared S_q range measured (B200 study sm100_paged_d64_d256_prefill_20261111; 1-15: study sm100_paged_short_declared_q_20261211)
+SM100_PAGED_PACKED_SPLIT_Q = (1, 1024)
 SM100_PAGED_PACKED_SPLIT_KV = (2048, 131072)  # declared S_kv range measured (to 131072: study paged_thd_long_kv_split_20261127)
 SM100_PAGED_PACKED_SPLIT_KV_PER_Q = 2  # declared S_kv >= this x S_q
 # Past the first wave (study sm100_paged_packed_split_waves_20261112; B200, B300 transfer): the parts timed, the declared S_q up to which the
@@ -3917,7 +3915,7 @@ def _sm100_paged_packed_wave_split(caps: Capabilities, facts) -> int:
 SM100_PAGED_TAIL_SPLIT_CGA = {(64, 64): 1, (256, 256): 2}
 SM100_PAGED_TAIL_SPLIT_CCS = frozenset({(10, 0), (10, 3)})
 SM100_PAGED_TAIL_SPLIT_MAX_B = 16
-SM100_PAGED_TAIL_SPLIT_Q = (16, 1024)  # declared S_q range measured
+SM100_PAGED_TAIL_SPLIT_Q = (1, 1024)  # declared S_q range measured (1-15: study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_TAIL_SPLIT_KV = (2048, 131072)  # declared S_kv range measured (to 131072: study paged_thd_long_kv_split_20261127)
 SM100_PAGED_TAIL_SPLIT_ONE_TILE_DIMS = frozenset({64})
 SM100_PAGED_TAIL_SPLIT_MULTI_TILE_BREAK_EVEN = {256: 74}
@@ -4045,7 +4043,10 @@ def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
 SM100_PAGED_D128_WIDE_CCS = frozenset({(10, 0), (10, 3)})
 SM100_PAGED_D128_WIDE_PAGES = (16, 32, 64, 128)
 SM100_PAGED_D128_WIDE_MAX_B = 16
-SM100_PAGED_D128_WIDE_MIN_Q = 16
+SM100_PAGED_D128_PACKED_MAX_B = 512  # cc 10.0 / 10.3: one packed Q tile (s_q * G <= 128), study sm100_paged_d128_wide_batch_split_20261211
+SM100_PAGED_D128_PACKED_SPLIT_BYTES = 120 << 20  # its device-split partials; with the plan metadata within a 128 MiB caller workspace
+SM100_PAGED_D128_WIDE_MIN_Q = 16  # cc 10.7
+SM100_PAGED_D128_SHORT_MIN_Q = 1  # cc 10.0 / 10.3: declared S_q 1-15 (study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_D128_WIDE_MAX_KV = 131072
 SM107_PAGED_PREFILL_SPLIT_WAVES = 2  # Rubin paged d128 GQA (group >= 4) split budget past one Q tile, in waves of SMs
 # Rubin paged d128 on caches up to SM107_PAGED_SPLIT_WAVE_MAX_KV keys: a split that needs a second wave of CTAs must bring its loop work
@@ -4060,6 +4061,20 @@ SM107_PAGED_D64_SPLIT_MAX_B = 16
 SM107_PAGED_D64_SPLIT_Q = (16, 1024)
 SM107_PAGED_D64_SPLIT_KV = (2048, 131072)
 SM107_PAGED_D64_SPLIT_PAGES = (16, 64)
+
+
+def _sm100_paged_d128_max_b(facts) -> int:
+    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one packed Q tile per unit splits: unsplit, the pair tile leaves most rows idle.
+
+    The device split reserves partials for twice the declared Q capacity. Past SM100_PAGED_D128_PACKED_SPLIT_BYTES a fixed caller
+    workspace would deselect the split and fall to the unsplit pair tile, which trails the backend on G2 (#3480)."""
+    group = facts.h_q // facts.h_kv if facts.h_kv else 0
+    capacity = facts.b * facts.s_q
+    if facts.max_total_seq_len_q is not None:
+        capacity = min(capacity, facts.max_total_seq_len_q)
+    partials = 2 * capacity * facts.h_q * (facts.d_v + 1) * 4
+    fits = group > 1 and facts.s_q * group <= 128 and partials <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
+    return SM100_PAGED_D128_PACKED_MAX_B if fits else SM100_PAGED_D128_WIDE_MAX_B
 
 
 def _sm107_paged_d64_split_domain(caps: Capabilities, facts) -> bool:
@@ -4101,8 +4116,8 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     three waves when no first-wave split fits. ``first_wave`` scores Rubin with the first-wave budget only (the runner
     listed after the default; a mixed-length KV batch can lose with fewer partials). SM100/103 D128 takes :func:`sm100_paged_d128_split_class`,
     D64 / D256 GQA prefixes :func:`sm100_paged_packed_split_choice` (packed); Rubin D64 GQA prefixes take the Rubin budget below inside
-    ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 and cc 10.7 the D128 envelope also admits pages 32 / 64 / 128 and s_q from 16
-    (``SM100_PAGED_D128_WIDE_*``); cc 10.3 also S_kv to 131072 and b to 16.
+    ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 and cc 10.7 the D128 envelope also admits pages 32 / 64 / 128 and s_q from 16 (from 1 on cc 10.0 / 10.3)
+    (``SM100_PAGED_D128_WIDE_*``, ``SM100_PAGED_D128_SHORT_MIN_Q``); cc 10.3 also S_kv to 131072 and b to 16.
     """
     sm100_splits = sm100_paged_packed_split_choice(caps, facts)
     if sm100_splits > 1:
@@ -4115,7 +4130,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and (facts.d_qk, facts.d_v) == (128, 128)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
-        and 1 <= facts.b <= (64 if caps.sm_lo == 107 else SM100_PAGED_D128_WIDE_MAX_B if wide else 4)
+        and 1 <= facts.b <= (64 if caps.sm_lo == 107 else _sm100_paged_d128_max_b(facts) if wide else 4)
         and 4 <= facts.h_q <= 64
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
@@ -4124,7 +4139,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and facts.causal
         and facts.bottom_right
         and facts.window_left is None
-        and (SM100_PAGED_D128_WIDE_MIN_Q if wide else 64) <= facts.s_q <= 1024
+        and ((SM100_PAGED_D128_SHORT_MIN_Q if caps.sm_lo == 100 else SM100_PAGED_D128_WIDE_MIN_Q) if wide else 64) <= facts.s_q <= 1024
         and 2048 <= facts.s_kv <= (SM100_PAGED_D128_WIDE_MAX_KV if wide else SM107_PAGED_PREFIX_SPLIT_MAX_KV if caps.sm_lo == 107 else 32768)
         and facts.k_t is not None
         and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
@@ -4670,7 +4685,7 @@ def select_sm100_small_fp8_geometry(facts, knobs):
     from .config_sm100 import supports_d64_fp8_swap_ab, supports_dense_fp8_swap_ab
     from .kernels.sm100.d128_fp8_multi_q.contract import Geometry as MultiQ
     from .kernels.sm100.d128_fp8_dual_kv.contract import Geometry as DualKV
-    from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
+    from .kernels.sm100.d128_fp8_swap_ab.contract import d64_paged_max_rows
     from .kernels.sm100.small_fp8_contract import in_domain
     from .kernels.sm100.fp8_flavor_contract import padded_shape
 
@@ -4703,20 +4718,20 @@ def select_sm100_small_fp8_geometry(facts, knobs):
             and supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n)
         )
         or (
-            # Paged D64 decode with every live row in one eight-column unit: the 128-row multi-Q tile would carry 8 live rows.
-            # Any scheduler request resolves to swap-AB's own (canonical_knobs). Only the domain of
+            # Paged D64 decode with every live row in one swap-AB unit (d64_paged_max_rows): the 128-row multi-Q tile would
+            # carry at most 32 live rows. Any scheduler request resolves to swap-AB's own (canonical_knobs). Only the domain of
             # _sm100_fp8_paged_d64_swap_split, whose split model this route needs: logical D64, and the candidate's rows
             # are the packed S_q x G (an unpacked GQA candidate would be priced as packed).
             (facts.d_qk, facts.d_v) == (64, 64)
             and knobs.swap_ab is None
-            and 0 < rows == facts.s_q * (facts.h_q // facts.h_kv) <= 8
+            and 0 < rows == facts.s_q * (facts.h_q // facts.h_kv) <= d64_paged_max_rows(facts.device_cc, group)
             and supports_d64_fp8_swap_ab(shape, **geometry)
         )
     )
     if decode_semantics and (explicit_decode or automatic_decode):
-        from .kernels.sm100.d128_fp8_swap_ab.contract import live_columns
+        from .kernels.sm100.d128_fp8_swap_ab.contract import geometry
 
-        return SwapAB(d_flavor=shape[0], live_columns=live_columns(facts, knobs))
+        return geometry(facts, knobs)
     if fp8_dual_kv_stream_routed() and shape == (128, 128) and knobs.cga == 1 and not facts.thd and rows <= FP8_DUAL_KV_STREAM_MAX_ROWS:
         return DualKV()
     return MultiQ(d_flavor=shape[0], cga=cga)

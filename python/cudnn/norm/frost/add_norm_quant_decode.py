@@ -30,7 +30,7 @@ FORMS.  Three residual modes (``add=True``; ``add=False, store_residual=True``; 
 (``None`` and ``kernel.add_norm_quant_decode_config.QUANT_FORMS``); the call's return is the same 3-tuple ``(out, codes, scales)`` for
 every form, with ``None`` in a slot the form does not produce.
 
-Served (declined otherwise, by name): ``hidden`` 5120; ``rows`` 1 .. 1024 (a RUNTIME kernel argument); ``x`` / ``residual`` /
+Served (declined otherwise, by name): ``hidden`` 5120; ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` / ``residual`` /
 ``weight`` / ``out`` bf16; ``scale`` one fp32 element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` --
 its value is never read on the host, and outside that range the reciprocal chains overflow or flush) under ``"e4m3_static"`` and
 ``"nvfp4"``, and ``None`` under ``"e4m3_row"``, which forms each row's scale from the row; ``codes`` E4M3 ``[>= rows, hidden]``
@@ -427,7 +427,7 @@ class AddNormQuantDecode:
     # ---- the form and the compile key ----
     def cfg_for(self, rows: int) -> Cfg:
         """The config a call of ``rows`` rows runs: the entry's ONE config at every served row count (a row count outside
-        1 .. 1024 raises its typed decline)."""
+        1 .. 8192 raises its typed decline)."""
         validate_rows(rows)
         return self.cfg
 

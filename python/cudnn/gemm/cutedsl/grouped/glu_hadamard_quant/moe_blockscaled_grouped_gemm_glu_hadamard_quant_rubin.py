@@ -736,7 +736,7 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -3218,4 +3218,4 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                 dq_pipeline.producer_tail()
         # END OF KERNEL
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
