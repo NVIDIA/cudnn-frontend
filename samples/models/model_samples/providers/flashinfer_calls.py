@@ -576,17 +576,12 @@ class MmFp4Block(LibraryBlock):
     fields = MM_FP4_FORM
     #: the block whose 4-bit output this multiply is handed, by its name in a plan; and what a call launches beside the
     #: library's kernel where a reference chain serves that block: the chain's block scales come row by row, and bringing
-    #: them into the layout is this block's own launch -- PyTorch's (``_operand``, ``weights.tile_scales``)
+    #: them into the layout is this block's own launch -- PyTorch's (``_operand``, ``weights.tile_scales``).  So the census
+    #: of a call (``kernels_in``) is the library's kernel alone behind a kernel on the stored formats -- the decode step's
+    #: pair -- and also PyTorch's launches behind a chain: the gate / up of a prompt pass above the entry's rows, the
+    #: head's quantise of a pass of several sequences
     operand_block = "mlp.gate_up"
     layout_kernels = (Kernel("pytorch", "PyTorch"),)
-
-    def kernels_in(self, plan) -> tuple:
-        """The census entries of a call of this block in ``plan``: the library's kernel alone behind a kernel on the stored
-        formats, which hands the block scales in the layout -- the decode step's pair; behind a reference chain (the
-        gate / up of a prompt pass above the entry's rows, the head's quantise of a pass of several sequences) also
-        PyTorch's launches that bring the scales into it."""
-        row = getattr(plan, "rows", {}).get(self.operand_block)
-        return (*self.kernels, *self.layout_kernels) if row is not None and row.band == "same" else self.kernels
 
     def _shape(self) -> tuple:
         """``(out features, in features)`` of the weight this block multiplies: the MLP's down projection."""

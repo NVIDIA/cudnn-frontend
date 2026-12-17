@@ -338,7 +338,11 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
     assert ids("mlp.down", several) == [library], "64 rows of four sequences: behind the entry"
     step = plan(configs.PROVIDERS, model.regimes, DeviceFacts((10, 0)), 4, 1, "native", model=model)
     assert ids("mlp.down", step) == ids("output_head", step) == [library], "the decode step's pair: as it was"
-    assert all(step[block].kernels_in(step) is step[block].kernels for block in ("mlp.down", "output_head"))
+    # the gate / up entry reads the row of the norm in front of the MLP the same way: a chain in a pass, a kernel in a step
+    entry = ("swiglu_fp4", "cuDNN FE", "exact")
+    assert (small.rows["add_norm_quantize"].band, several.rows["add_norm_quantize"].band) == ("same", "same") != (step.rows["add_norm_quantize"].band,) * 2
+    assert ids("mlp.gate_up", small) == ids("mlp.gate_up", several) == [entry, layout] and ids("mlp.gate_up", step) == [entry]
+    assert all(step[block].kernels_in(step) is step[block].kernels for block in step.rows), "a decode step on its kernels: every census entry as it was"
 
     # the census of a pass asks a block that states its entries for the plan, and no other
     asked, mark = [], census.Kernel("pytorch", "a stand-in's own launches")

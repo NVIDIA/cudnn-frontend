@@ -2567,7 +2567,10 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
 
 * **MLP gate / up.** The entry serves a pass of 2 to 64 rows -- sequences x tokens per sequence --, each row count on
   the row of its token tile (2-8, 9-16, 17-32, 33-64), as in a verify step. **Above 64 rows the block stays on its
-  reference chain**: the entry reads the weight once per token tile, and no measurement picks it there.
+  reference chain**: the entry reads the weight once per token tile, and no measurement picks it there. Its operand
+  is the quantised row of the norm in front of the MLP, a reference chain in a pass today: the block scales come row
+  by row, and the block brings them into its layout by launches of PyTorch's, which the kernel check of a pass names
+  beside the entry's kernel. Behind that norm's kernel, as in a decode step, the call is the entry's one launch.
 * **MLP down.** The library's 4-bit multiply at every row count of a pass, 2 to 8,192. Behind the entry it reads the
   entry's operand as it is, the decode step's pair. Behind the chain the block scales come row by row, and the block
   brings them into its layout by a launch of PyTorch's: the kernel check of a pass names that launch beside the
