@@ -2318,6 +2318,61 @@ def test_half_adapter_admits_thd_and_sizes_its_packed_workspace_at_build():
         bad.check_support()
 
 
+def test_half_adapter_admits_bshd_with_singleton_axis_strides():
+    """Singleton-axis strides are never stepped and canonicalized by ``prepared_sm107._payload_operand``:
+    SBHD at B=1 and BHSD K/V at H_kv=1 are physically BSHD and must pass ``check_support``, while non-BSHD
+    strides on non-singleton axes remain rejected."""
+    from cudnn.api_base import TensorDesc
+    from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
+    from cudnn.sdpa.bwd.prepared_sm107 import _tensor_operands
+
+    def _desc(shape, stride, name):
+        return TensorDesc(
+            dtype=torch.bfloat16,
+            shape=shape,
+            stride=stride,
+            stride_order=TensorDesc._compute_stride_order(shape, stride),
+            device=torch.device("cuda", 0),
+            name=name,
+        )
+
+    # SBHD with B=1: stride_B = H * D instead of S * H * D (physically compact BSHD).
+    b, hq, hkv, sq, skv, d = 1, 8, 1, 512, 512, _D
+    sbhd_b1 = _adapter(SdpaBwdDslSm107, b=b, hq=hq, hkv=hkv, sq=sq, skv=skv, d=d)
+    for role in ("q", "o", "do", "dq"):
+        setattr(sbhd_b1, f"{role}_desc", _desc((b, hq, sq, d), (hq * d, d, hq * d, 1), role))
+    for role in ("k", "v", "dk", "dv"):
+        setattr(sbhd_b1, f"{role}_desc", _desc((b, hkv, skv, d), (hkv * d, d, hkv * d, 1), role))
+    assert sbhd_b1.check_support()
+    geom, _ops = _tensor_operands(sbhd_b1)
+    assert geom[0] == ((b, sq, hq, d), (sq * hq * d, hq * d, d, 1))
+    assert geom[1] == ((b, skv, hkv, d), (skv * hkv * d, hkv * d, d, 1))
+
+    # BHSD K/V with H_kv=1 and B=2: stride_H = S * D instead of D (physically compact BSHD).
+    bhsd_mqa = _adapter(SdpaBwdDslSm107, b=2, hq=4, hkv=1, sq=512, skv=512, d=d)
+    for role in ("k", "v", "dk", "dv"):
+        setattr(bhsd_mqa, f"{role}_desc", _desc((2, 1, 512, d), (512 * d, 512 * d, d, 1), role))
+    assert bhsd_mqa.check_support()
+    geom_mqa, _ops = _tensor_operands(bhsd_mqa)
+    assert geom_mqa[1] == ((2, 512, 1, d), (512 * d, d, d, 1))
+
+    # Negative controls: SBHD with B>1, BHSD with H>1 at B=1, and non-unit D stride at B=1.
+    sbhd_b2 = _adapter(SdpaBwdDslSm107, b=2, hq=4, hkv=1, sq=512, skv=512, d=d)
+    sbhd_b2.q_desc = _desc((2, 4, 512, d), (4 * d, d, 2 * 4 * d, 1), "q")
+    with pytest.raises(ValueError, match="BSHD-physical"):
+        sbhd_b2.check_support()
+
+    bhsd_b1 = _adapter(SdpaBwdDslSm107, b=1, hq=4, hkv=1, sq=512, skv=512, d=d)
+    bhsd_b1.q_desc = _desc((1, 4, 512, d), (4 * 512 * d, 512 * d, d, 1), "q")
+    with pytest.raises(ValueError, match="BSHD-physical"):
+        bhsd_b1.check_support()
+
+    bad_d_stride = _adapter(SdpaBwdDslSm107, b=1, hq=4, hkv=1, sq=512, skv=512, d=d)
+    bad_d_stride.q_desc = _desc((1, 4, 512, d), (4 * d, d, 4 * d, 2), "q")
+    with pytest.raises(ValueError, match="BSHD-physical"):
+        bad_d_stride.check_support()
+
+
 def test_half_adapter_admits_per_batch_kv_lengths():
     """The standalone surface of the half row serves the caller's per-batch kv lengths (``seq_kv_lens_present=True`` at
     construction, ``execute(seq_kv_lens=)``): the body's padded-mask arm (``seq_kv_lens_present`` on the template record, the
