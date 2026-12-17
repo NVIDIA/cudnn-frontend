@@ -2570,7 +2570,10 @@ compute capability 10.0, in a pass of up to 32 rows on the stack `native`, the t
 What counts is the rows of a pass, `sequences x C`, not its tokens: 32 tokens of one sequence and 8 tokens of four are
 on the in-projection's row, 33 tokens of one sequence and 9 of four on its chain. So a prompt of one sequence of
 8,192 tokens runs its out-projection on the library and its in-projection on the chain, and a short prompt -- or the
-short last part of a long one -- runs both on their rows. On the stacks `fe-cublas` and `reference`, on compute
+short last part of a long one -- runs both on their rows. An override of the step's in-projection
+(`--provider projection.fp8.in=torch_ref.linear`) selects no row of a pass, and with it no plan the load is planned
+with reads the 8-bit codes of that weight, so the load keeps none: a part of 2 to 32 rows then runs its in-projection
+on the row of the full chunk's plan, the chain, and not on the entry (`Session.pass_plan`). On the stacks `fe-cublas` and `reference`, on compute
 capability 10.3, 10.7 and every other class, and for a checkpoint with other weight shapes both blocks are their
 chains: the rows name the class they have run on at the rows of a pass, and are widened when they have run on
 another. The step's rows of the entry for the out-projection of a verify step are no rows of a pass. On the stack

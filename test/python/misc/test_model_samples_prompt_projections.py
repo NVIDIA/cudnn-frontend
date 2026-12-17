@@ -21,6 +21,8 @@ own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` 
   the cosine bar beside them; a distance inside the band, and one beyond it; a pass of more rows than the
   in-projection's row;
 * the cosine bar of a row-wise block on its own: what it gates, what it prints and what it leaves alone;
+* a part of a prompt behind a step's override of the in-projection: the row of the full chunk's plan, where the load
+  kept no 8-bit codes for the entry;
 * the README: the lines of the rows are rendered from the table.
 
 No GPU, no weights on disk, no profiler."""
@@ -422,6 +424,61 @@ def test_the_cosine_bar_of_a_row_wise_block_of_a_pass():
     codes = judged([torch.zeros(4, 4, dtype=torch.uint8)], [torch.ones(4, 4, dtype=torch.uint8)])
     assert codes.ok and codes.cosine is None and codes.line() == codes._band_line() and "cosine" not in codes.line()
     assert (tie_out.BLOCK_COSINE, tie_out.BLOCK_ELEMENT) == (0.999, 2e-2)
+
+
+# ---------------------------------------------------------------------- a part behind a step's override
+def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_the_full_chunk(monkeypatch):
+    """A step's override of the in-projection (``--provider projection.fp8.in=torch_ref.linear``) selects no row of a
+    pass, and it takes the block's 8-bit codes out of what the load keeps: no plan the load is planned with multiplies
+    on them -- the step's is the chain now, the full chunk's is the chain by its rows.  A part of 2 to 32 rows, planned
+    at its first pass, then runs its in-projection on the row of the full chunk's plan, as it did before the block had
+    a row of a pass, and not on a row whose form of the weight the load does not hold; the out-projection, whose row
+    serves every part, stays on it.  Without the override, with one of another block, at a part the row does not
+    serve, and for a part planned before the load, the rows of the part are the table's.  Stated device facts, no load."""
+    import types
+
+    import model_samples
+    from model_samples import blocks
+    from model_samples.qwen_dense import QwenDense
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = model_samples.TextIO.synthetic(full.geometry.vocab)
+
+    def planned(stack, overrides):
+        session = model_samples.Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides)
+        session.plan_table()
+        return session
+
+    def loaded(stack, overrides):
+        session = planned(stack, overrides)
+        session.weights = types.SimpleNamespace(stored=session.stored_weights(), uncopied=session.uncopied_weights())  # what its load keeps
+        return session
+
+    def keys(plan):
+        return plan.rows[IN].key, plan.rows[OUT].key
+
+    for stack, out in (("native", LIBRARY_KEY), ("fe-entries", CHAIN_KEY)):
+        plain = loaded(stack, {})
+        assert IN in plain.weights.stored and keys(plain.pass_plan(26)) == (ENTRY_KEY, out), stack
+        moved = loaded(stack, {IN: CHAIN_KEY})
+        chunk = moved.pass_plans[moved.pass_chunk]
+        assert moved.plan.rows[IN].key == CHAIN_KEY and keys(chunk) == (
+            CHAIN_KEY,
+            out,
+        ), "the override is the step's; the full chunk is on the chain by its rows"
+        assert IN not in moved.weights.stored, "no plan of the load multiplies on the stored codes of the in-projection"
+        part = moved.pass_plan(26)
+        assert keys(part) == (CHAIN_KEY, out), f"{stack}: the part runs the in-projection on the row of the full chunk's plan"
+        assert part.overridden == () and moved.pass_plans[26] is part, "the stack's own choice, kept as the plan of that part"
+        assert keys(moved.pass_plan(33)) == (CHAIN_KEY, out), "a part of more rows than the row's: the chain, by its rows"
+        early = planned(stack, {IN: CHAIN_KEY})
+        assert keys(early.pass_plan(26)) == (ENTRY_KEY, out) and IN in early.stored_weights(), "a part planned before the load is a plan of the load"
+    other = loaded("native", {OUT: CHAIN_KEY})
+    assert other.plan.rows[OUT].key == CHAIN_KEY and OUT in other.weights.stored, "the full chunk's plan multiplies on the stored codes"
+    assert keys(other.pass_plan(26)) == (ENTRY_KEY, LIBRARY_KEY), "an override of the step's out-projection moves no row of a part"
 
 
 # ---------------------------------------------------------------------- the README

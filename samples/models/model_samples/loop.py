@@ -817,13 +817,35 @@ class Session:
         -- is resolved at its first pass, where its blocks make their first use: a reference chain compiles nothing
         there, a block on an operation of cuDNN Frontend plans its call for that chunk size.  An override of the
         session that names a block only a pass has selects its row here (``_overrides``); every other override is the
-        step's and selects no row of a pass."""
+        step's and selects no row of a pass.
+
+        A plan resolved behind the load reads the forms of the weights that load kept, and the load was planned with
+        the full chunk's rows.  A block with a row for a range of row counts can have a row at a part's rows that the
+        full chunk has not; where that row multiplies on a stored form the load did not keep (``_unkept``: a step's
+        override took the block off the row that reads it, so no plan of the load named the form), the part is served
+        by the row of the full chunk's plan -- the stack's own choice, not a selected one."""
         plan = self.pass_plans.get(tokens)
         if plan is None:
             self.resolve()
-            plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, self._overrides(of_pass=True))
+            own = self._overrides(of_pass=True)
+            plan = self._resolve(tokens, self.pass_model, own)
+            moved = {name: self.pass_plans[self.pass_chunk].rows[name].key for name in self._unkept(plan)}
+            if moved:
+                plan = self._resolve(tokens, self.pass_model, {**own, **moved})
+                plan.overridden = tuple(own)
+            self.pass_plans[tokens] = plan
             plan.first_use()
         return plan
+
+    def _unkept(self, plan: blocks.Plan) -> tuple:
+        """The blocks of ``plan`` whose row multiplies on the stored format of a weight that this session's load did not
+        keep on it.  None before the load -- a plan resolved there is one the load is planned with -- and none for a
+        family whose loader holds one form of every weight."""
+        kept = getattr(self.weights, "stored", None)
+        if kept is None:
+            return ()
+        on_stored = ((name, site) for _, name, site, _, block in plan.parts() if getattr(block, "stored_weights", False))
+        return tuple(dict.fromkeys(name for name, site in on_stored if name not in kept and not (site and blocks.scoped(name, site) in kept)))
 
     def pass_table(self) -> str:
         """The line in front of the table of a prompt pass and that table, at this session's full chunk, as ``plan_table`` prints
