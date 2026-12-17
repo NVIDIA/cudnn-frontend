@@ -3739,8 +3739,9 @@ def _routed_asserts(lines, counts, stack, layers=2):
     by_provider = PASS_BY_PROVIDER[on_rows]
     chains = sum(line.strip() == f"by provider: {by_provider}" for line in lines)
     assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel rows"
-    again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the row in the passes the run's checks feed again
-    assert len(again) == (len(counts) if with_row else 0) and all(line.endswith("    PASS") for line in again), again
+    again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the rows in the passes the run's checks feed again
+    every = f": {len(on_rows)} of {len(on_rows)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    assert len(again) == (len(counts) if with_row else 0) and all(line.endswith(every) for line in again), again  # the count of the run's own table
     said = [line for line in lines if line.startswith("[00] pass check: ")]
     assert said == [
         f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of {tokens} tokens)"
@@ -3761,6 +3762,8 @@ def _routed_asserts(lines, counts, stack, layers=2):
         of_row = [line for line in lines[start + 8 : end] if line.startswith(("  blocks of a pass  ", "  hand-over  "))]
         if with_row:  # the kernel row: judged in the band of its block in the held pass, and the pass as the run makes it handed over
             assert [line[2:20].strip() for line in of_row] == ["blocks of a pass", "hand-over"] and all(line.endswith("    PASS") for line in of_row), of_row
+            judged = f"  blocks of a pass  {len(on_rows)} of {len(on_rows)} kernel row{'s' if len(on_rows) != 1 else ''} of the passes inside their bands "
+            assert of_row[0].startswith(judged), f"every kernel row of the run's own table of a pass is judged: {of_row[0]}"
         else:
             assert of_row == [], "a pass of reference chains alone has no kernel row to judge"
         held.append(compared)
