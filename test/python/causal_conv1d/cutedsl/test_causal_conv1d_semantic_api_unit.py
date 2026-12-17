@@ -660,15 +660,23 @@ def test_route_check_takes_sm107_only_with_a_dsl_for_its_target(monkeypatch):
     assert asked == []
 
 
+def _without_se(monkeypatch, module):
+    """``auto`` asks SE first; these cases check the native and library routes behind it."""
+
+    monkeypatch.setattr(module, "_se_admits", lambda *args, **kwargs: False)
+    monkeypatch.setattr(module, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
+
+
 def test_sm107_with_a_dsl_for_its_target_takes_the_native_route(monkeypatch):
     module = _ops_module()
     x, weight = _native_layout_operands()
     _device_with_dsl(monkeypatch, module, (10, 7), None)
+    _without_se(monkeypatch, module)
 
     def generic(*args):
         raise AssertionError("the generic route must not run")
 
-    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", lambda x_btd, native_weight, bias, cu_seqlens: torch.empty_like(x_btd))
+    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", lambda x_btd, native_weight, bias, cu_seqlens, forward_output=None: torch.empty_like(x_btd))
     monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", generic)
 
     output = module.causal_conv1d(x, weight, activation="silu")
@@ -681,6 +689,7 @@ def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch)
     x, weight = _native_layout_operands()
     expected = torch.empty_like(x)
     _device_with_dsl(monkeypatch, module, (10, 7), "an older compiler")
+    _without_se(monkeypatch, module)
 
     def native(*args, **kwargs):
         raise AssertionError("the native route must not run")
