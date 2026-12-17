@@ -46,9 +46,11 @@ class _FrostSdpaPlan(CompiledPlan):
         # before bypassing the Python guards. Older extensions keep that path.
         native_workspace = getattr(native, "ordered_workspace_bytes", None)
         # A runtime attn_scale is read by the prepared launch itself, which the ordered lane bypasses.
+        # A launch with launches after the row's own (``bwd.dsink_pass``) declares ``ordered_lane = False``.
         self._ordered_native = (
             native
             if hasattr(native, "execute_ordered")
+            and getattr(self._prepared, "ordered_lane", True)
             and (not self._workspace_bytes or native_workspace == self._workspace_bytes)
             and not getattr(self._prepared, "reads_runtime_scale", False)
             else None

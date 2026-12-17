@@ -768,6 +768,98 @@ def test_paged_split_empty_declared_capacity_has_no_division():
 
 
 @requires_dsl
+@pytest.mark.L0
+def test_sm120_thd_packs_short_plain_gqa_first():
+    """SM120 THD queries rank the packed set first only on a short, plain GQA graph at D64 / D128 whose packed launch fills
+    _SM120_THD_PACK_MIN_UNITS or, over paged K/V, splits KV; a longer query, a window, a sink, MHA, a small unsplit packed launch,
+    a group the tile cannot hold or a wider head keep unpacked first."""
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    base = dict(thd=True, has_paged_kv=True, page_size=16, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188)
+    base.update(s_kv=4096, b=16, h_q=64, h_kv=8, s_q=16)
+
+    def first_packed(**over):
+        sets = heur._knob_sets(spec, _facts(**{**base, **over}))
+        return bool(sets) and bool(sets[0].pack_gqa)
+
+    max_sq = heur._SM120_THD_PACK_MAX_SQ
+    for d in (64, 128):
+        assert first_packed(d_qk=d, d_v=d)
+        assert first_packed(d_qk=d, d_v=d, s_q=max_sq)
+        assert not first_packed(d_qk=d, d_v=d, s_q=max_sq + 1)
+        small = dict(b=1, h_q=16, h_kv=2, s_q=2)
+        assert first_packed(d_qk=d, d_v=d, **small)
+        for over in (dict(window_left=127), dict(has_sink=True), dict(h_kv=64), dict(small, has_paged_kv=False), dict(h_q=192, h_kv=1)):
+            assert not first_packed(d_qk=d, d_v=d, **over), over
+    assert not first_packed(d_qk=192, d_v=128)
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_thd_wide_short_query_takes_the_64_row_tile():
+    """SM120 THD queries over paged K/V with a wide D_v < D_qk head take the 64-row query tile while one such tile holds every
+    query, at any launch size or mask; a longer query, equal widths and an unmeasured padded width (D256/V248) keep the 128-row tile."""
+    from cudnn.sdpa.fwd.kernels.sm120.half_exact_contract import GENERAL
+
+    spec = next(s for s in ENGINE_SPECS if s.name == GENERAL)
+    base = dict(thd=True, has_paged_kv=True, page_size=16, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188)
+    base.update(s_kv=4096, h_q=16, h_kv=2)
+
+    def tile_m(**over):
+        return heur._sm120_tiles(spec.capabilities, _facts(**{**base, **over}))[0]
+
+    rows = heur._SM120_THD_WIDE_SHORT_TILE_M
+    for d_qk, b, mask in product((192, 256), (1, 64), (dict(), dict(window_left=127), dict(has_sink=True))):
+        for s_q in (2, rows // 2, rows):
+            assert tile_m(d_qk=d_qk, d_v=128, b=b, s_q=s_q, **mask) == 64, (d_qk, b, s_q, mask)
+        assert tile_m(d_qk=d_qk, d_v=128, b=b, s_q=rows + 1, **mask) == 128, (d_qk, b, mask)
+        assert d_qk != 192 or tile_m(d_qk=d_qk, d_v=d_qk, b=b, s_q=rows, **mask) == 128, (b, mask)
+        assert d_qk != 256 or tile_m(d_qk=d_qk, d_v=248, b=b, s_q=8, **mask) == 128, (b, mask)
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc,sm_count", [((12, 1), 48), ((12, 0), 188)])
+def test_sm120_dense_mha_prices_tile_and_split_together(device_cc, sm_count):
+    """A dense MHA half prefill on SM120 leads with the (tile, split) choose_split_kv prices cheapest: the tile minimizes
+    _sm120_tile_cost and the lead split is that tile's own split. Other graphs keep the tile rule."""
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    caps = spec.capabilities
+
+    def facts(**kw):
+        return _facts(**{**dict(h_kv=kw.get("h_q", 32), device_cc=device_cc, device_sm_count=sm_count), **kw})
+
+    for b, h, s_q, s_kv, d, causal in product((1, 4), (8, 32), (33, 2048), (33, 4096, 62208), (64, 128), (False, True)):
+        f = facts(b=b, h_q=h, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d, causal=causal, bottom_right=causal)
+        assert heur._sm120_priced_tiles(caps, f)
+        lead = heur._knob_sets(spec, f)[0]
+        tiles = [t for t in heur._SM120_KV_TILE_PRICE if heur._sm120_fits_smem(f, *t)]
+        assert (lead.tile_m, lead.tile_n) == min(tiles, key=lambda t: heur._sm120_tile_cost(caps, f, *t))
+        launch = heur._split_launch(caps, f, lead.tile_m, lead.tile_n, None, 1)
+        split, _ = heur.split_kv_choice(
+            q_tiles=launch.q_tiles,
+            heads_q=launch.heads_q,
+            batch=b,
+            kv_tiles=launch.kv_tiles,
+            sm_count=sm_count,
+            combine_rows=s_q * h * b,
+            serial_combine=s_q >= heur._SERIAL_COMBINE_MIN_SQ,
+            **heur._sm120_split_model(lead.tile_m, lead.tile_n),
+        )
+        assert lead.split_kv == split, (b, h, s_q, s_kv, d, causal)
+    for unpriced in (
+        dict(h_kv=4),
+        dict(thd=True),
+        dict(has_paged_kv=True, page_size=16),
+        dict(window_left=127),
+        dict(has_sink=True),
+        dict(d_qk=256, d_v=256),
+        dict(causal=True),
+    ):
+        assert not heur._sm120_priced_tiles(caps, facts(b=1, h_q=32, s_q=33, s_kv=4096, **unpriced)), unpriced
+    assert heur._sm120_priced_tiles(caps, facts(b=1, h_q=32, s_q=33, s_kv=4096, causal=True, bottom_right=True))
+
+
+@requires_dsl
 @pytest.mark.parametrize(
     "row,device_cc,sm_count,dtype",
     [

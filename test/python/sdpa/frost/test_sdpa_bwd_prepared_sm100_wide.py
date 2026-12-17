@@ -36,7 +36,7 @@ def test_prepared_sm100_physical_batch_stride(role, wide_product, hkv):
 # vector index were Int32 product chains that the DSL sign-extends only at the byte multiply (``mul.wide.s32 ..., 2``),
 # so the rows past 2^31 elements read 8 GiB below the tensor: a silently wrong delta (B1 S64K H72 / H96 d512 passed the
 # lane's probes with a 2-3x larger dq error) and a Warp MMU fault once the span reaches 2^32 (B1 S64K H128, B2 S32K H128,
-# B32 S2K H128 -- cuda-gdb on the coredump: ``cudnn_kernel_dot_do_o_kernel`` grid (16, 128, 32), block (15, 6, 29) = batch
+# B32 S2K H128 -- cuda-gdb on the coredump: ``cudnn_kernel_cutlass_dot_do_o_kernel`` grid (16, 128, 32), block (15, 6, 29) = batch
 # 29; the first batch whose base passes 2^31 is 16).  Detectors below: the chain's delta region against torch's rowsum
 # (a wrong read is O(100 %) off; the true values agree to 1e-3) and dQ/dK/dV of the FIRST and LAST batch against the fp32
 # reference.  Memory: ~77 GiB (MHA) / ~45 GiB (GQA) of device memory, so the test skips where that is not free.

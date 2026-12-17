@@ -55,7 +55,7 @@ _CENSUS = {
     "BULK_WAIT": r"cp\.async\.bulk\.wait_group",
     "LOCAL": r"\.local",
     "NANOSLEEP": r"nanosleep\.u32",
-    "ENTRY_FOLD": r"\.entry\s+cudnn_kernel_dkv_reduce_thd_origins_kernel",
+    "ENTRY_FOLD": r"\.entry\s+cudnn_kernel_cutlass_dkv_reduce_thd_origins_kernel",
     "ENTRIES": r"\.entry\s+",
 }
 
@@ -112,7 +112,7 @@ def _render(tmp_path, chain, **fields):
     path = next(line.split(" ", 1)[1] for line in proc.stdout.splitlines() if line.startswith("PTX_FILE "))
     symbol = "bprop_d128_accum_grouped_2cta_stail_kernel" if chain == "pair" else "bprop_d128_accum_grouped_thd_kernel"
     with open(path) as artifact:
-        ptx_entry(artifact.read(), "cudnn_kernel_" + symbol)
+        ptx_entry(artifact.read(), "cudnn_kernel_cutlass_" + symbol)
     return md5, census
 
 
@@ -341,7 +341,7 @@ def test_dkv_accum_fp32_capped_aux_grid_strides_over_the_kv_total(body):
 
 @pytest.mark.parametrize("body", _BODY_IDS)
 def test_dkv_accum_fp32_launch_census_is_four_with_no_host_work(body, monkeypatch):
-    """The fold launch is gone: four ``cudnn_kernel_`` launches (setup, delta_zero, MAIN, cast_dq) and no fold entry; the R9 gate (no allocation,
+    """The fold launch is gone: four ``cudnn_kernel_cutlass_`` launches (setup, delta_zero, MAIN, cast_dq) and no fold entry; the R9 gate (no allocation,
     no host read, no Python tensor plumbing over three executes) holds as on the default chain."""
     _require_accumulation()
     import cutlass.cute as cute
@@ -375,7 +375,7 @@ def test_dkv_accum_fp32_launch_census_is_four_with_no_host_work(body, monkeypatc
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         api.execute(**args, workspace=workspace.tensor)
         torch.cuda.synchronize()
-    kernels = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA and e.name.startswith("cudnn_kernel_")]
+    kernels = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA and e.name.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 4, kernels
     assert not any("dkv_reduce" in n for n in kernels), kernels
     # the delta launch by the chain's stats form: the compact `delta_zero_thd_d128_kernel` (1-CTA; the pair under ldg) or the padded-stats

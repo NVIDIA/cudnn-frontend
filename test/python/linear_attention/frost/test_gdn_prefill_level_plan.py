@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The levelled plan of the chunked GDN prefill kernel (``LEVEL_PLAN``).
+"""The levelled plan of the chunked GDN prefill kernel.
 
 The plan lays the (sequence, head) tiles end to end, in groups of the value heads of one key head, shares them out to the
 thread blocks and runs a tile that crosses a share border as two work items, the second started from the state the first
@@ -10,6 +10,7 @@ the first, and the plan is taken only where the engine and the device can both t
 
 import random
 import sys
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -40,8 +41,29 @@ from test_gdn_value_width_split import build_plan
 gdn_prefill_f16 = pytest.importorskip("cudnn.linear_attention.frost.kernel.gdn_prefill_f16")
 gdn_warmup_forward_f16 = pytest.importorskip("cudnn.linear_attention.frost.kernel.gdn_warmup_forward_f16")
 
-SEED_COPY_FORM = ("STATE_IO_COALESCED", "TILE_HANDOVER_EARLY", "STATE_SEED_COPY")
 B_T = gdn_prefill_f16.CFG.B_T
+
+
+class LevelCell(NamedTuple):
+    """A batch the levelled plan was measured at: the part, the kernel's geometry and the batch."""
+
+    compute_capability: tuple
+    sms: int
+    io: str
+    d_k: int
+    d_v: int
+    heads_key: int
+    heads_out: int
+    sequences: int
+    chunks: int
+
+
+# The cells the cost model is held to, on the 152-SM part of compute capability 10.0 (bf16, 128 x 128, 16 key x 48 value
+# heads): the ones it admits and the ones it refuses for their cost.
+MEASURED_CELLS = tuple(
+    LevelCell((10, 0), 152, "bfloat16", 128, 128, 16, 48, n, c) for n, c in ((16, 16), (4, 16), (7, 16), (10, 16), (13, 16), (4, 64), (4, 32), (11, 16))
+)
+REFUSED_CELLS = tuple(LevelCell((10, 0), 152, "bfloat16", 128, 128, 16, 48, n, 16) for n in (6, 12, 15))
 UNWRITTEN = -(1 << 30)  # what a device case leaves in the prologue's tables in front of a call: no row, order entry or count reads so
 # Shapes beside the measured cells: (tiles, chunks, SMs, heads per sequence, group).
 SWEEP = [
@@ -55,7 +77,7 @@ SWEEP = [
 
 def measured_shapes():
     """``(tiles, chunks, SMs, heads per sequence, group)`` of every measured cell."""
-    cells = gdn_prefill_f16.LEVEL_MEASURED_CELLS
+    cells = MEASURED_CELLS
     return [(cell.sequences * cell.heads_out, cell.chunks, cell.sms, cell.heads_out, cell.heads_out // cell.heads_key) for cell in cells]
 
 
@@ -132,13 +154,6 @@ def order_problems(parts, order, n_tiles, chunks, num_sms, group):
     return problems
 
 
-@pytest.fixture
-def level_form(monkeypatch):
-    """The kernel's build switches of a level plan."""
-    for switch in SEED_COPY_FORM + ("LEVEL_PLAN",):
-        monkeypatch.setattr(gdn_prefill_f16, switch, True)
-
-
 def facts_of(cell, **overrides):
     """The engine's facts of a batch that is the line ``cell``."""
     facts = gdn_engine.LevelFacts(
@@ -158,13 +173,13 @@ def facts_of(cell, **overrides):
 
 def cell_facts(**overrides):
     """The engine's facts of the first measured cell."""
-    return facts_of(gdn_prefill_f16.LEVEL_MEASURED_CELLS[0], **overrides)
+    return facts_of(MEASURED_CELLS[0], **overrides)
 
 
 def line_of(facts):
     """The line the admission looks up for the engine's facts."""
     chunks = -(-(facts.rows // facts.num_seqs) // B_T)
-    return gdn_prefill_f16.LevelCell(
+    return LevelCell(
         tuple(facts.compute_capability), facts.num_sm, facts.io_name, facts.dim_k, facts.dim_v, facts.heads_key, facts.heads_out, facts.num_seqs, chunks
     )
 
@@ -178,13 +193,12 @@ def engine_tail(cell, chunks=None):
 
 def tail_cells():
     """``(cell, chunk counts beside it)`` of every measured cell the engine's own plan has a tail at: the counts one
-    chunk longer or shorter that keep a tail and that no line names."""
-    cells = gdn_prefill_f16.LEVEL_MEASURED_CELLS
+    chunk longer or shorter that keep a tail."""
 
     def beside(cell):
-        return [chunks for chunks in (cell.chunks + 1, cell.chunks - 1) if engine_tail(cell, chunks) and cell._replace(chunks=chunks) not in cells]
+        return [chunks for chunks in (cell.chunks + 1, cell.chunks - 1) if engine_tail(cell, chunks)]
 
-    return [(cell, beside(cell)) for cell in cells if engine_tail(cell)]
+    return [(cell, beside(cell)) for cell in MEASURED_CELLS if engine_tail(cell)]
 
 
 def batches_without_the_chain_tail():
@@ -192,7 +206,7 @@ def batches_without_the_chain_tail():
     tail and the engine's own plan of the in-place call carries neither it -- the chain does not pay there
     (``tail_scheme``) -- nor a chain group: as lines, measured or not."""
     found = []
-    for cell in gdn_prefill_f16.LEVEL_MEASURED_CELLS:
+    for cell in MEASURED_CELLS:
         heads = dict(heads=cell.heads_key, value_heads=cell.heads_out, value_dim=cell.d_v)
         for chunks in (cell.chunks - 1, cell.chunks, cell.chunks + 1):
             lengths = [chunks * B_T] * cell.sequences
@@ -331,49 +345,86 @@ ADMISSION_BATCHES = [
 
 
 @pytest.mark.parametrize("batches", ADMISSION_BATCHES)
-def test_admission_takes_every_measured_cell_and_no_other_shape(level_form, batches):
-    """Every measured cell is a shape the table can be laid out for and is admitted; of the sequence counts, lengths and
-    SM counts around the cells exactly the cells are admitted."""
+def test_admission_takes_every_measured_cell_and_refuses_the_refused_cells(batches):
+    """Every measured cell is a shape the table can be laid out for and is admitted, every cell of ``REFUSED_CELLS`` is
+    refused for its cost; around them the verdict is the shape rule's or the cost model's and no other reason."""
     other_sms, seq_counts, chunk_counts = batches
-    cells = set(gdn_prefill_f16.LEVEL_MEASURED_CELLS)
-    for shape, cell in zip(measured_shapes(), gdn_prefill_f16.LEVEL_MEASURED_CELLS):
+    for shape, cell in zip(measured_shapes(), MEASURED_CELLS):
         assert split_k.level_plan_shape(*shape)
         assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(cell)) is None
+    for cell in REFUSED_CELLS:
+        assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(cell)) == "cost"
     base = cell_facts()
-    for sms in sorted({cell.sms for cell in cells} | set(other_sms)):
+    group = base.heads_out // base.heads_key
+    for sms in sorted({cell.sms for cell in MEASURED_CELLS} | set(other_sms)):
         for num_seqs in seq_counts:
             for chunks in chunk_counts:
                 facts = base._replace(num_sm=sms, num_seqs=num_seqs, rows=num_seqs * chunks * B_T)
-                assert (gdn_engine.level_plan_refusal(gdn_prefill_f16, facts) is None) == (line_of(facts) in cells), line_of(facts)
+                refusal = gdn_engine.level_plan_refusal(gdn_prefill_f16, facts)
+                n_tiles = num_seqs * base.heads_out
+                if not split_k.level_plan_shape(n_tiles, chunks, sms, base.heads_out, group):
+                    assert refusal == "shape", line_of(facts)
+                else:
+                    assert refusal in (None, "cost") and (refusal is None) == split_k.level_plan_pays(n_tiles, chunks, sms, group, B_T), line_of(facts)
+
+
+@pytest.mark.L0
+def test_cost_model_prices_the_plans_in_chunk_times():
+    """The model's measure: the uncut table costs ``ceil(tiles / SMs)`` rounds of a tile, the levelled table a thread
+    block's share of the chunks plus its overhead; a measured cell clears the margin, a refused cell does not; a chain
+    tail cheaper than the uncut table is the rival, and a value-width tail is priced as the uncut table."""
+    overhead, margin = split_k.LEVEL_OVERHEAD_CHUNKS, split_k.LEVEL_MARGIN_PCT
+    for cell, pays in [(MEASURED_CELLS[1], True), (REFUSED_CELLS[0], False)]:
+        n_tiles, group = cell.sequences * cell.heads_out, cell.heads_out // cell.heads_key
+        uncut = -(-n_tiles // cell.sms) * cell.chunks
+        levelled = n_tiles * cell.chunks / (cell.sms // group * group) + overhead
+        assert ((uncut - levelled) * 100 > margin * uncut) == pays == split_k.level_plan_pays(n_tiles, cell.chunks, cell.sms, group, B_T)
+    n_tiles, chunks, sms = 4 * 48, 128, 152
+    assert split_k.level_plan_pays(n_tiles, chunks, sms, 3, B_T, tail_pieces=3) and split_k.level_plan_pays(n_tiles, chunks, sms, 3, B_T, tail_pieces=0)
+    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, cell_facts(num_seqs=4, rows=4 * chunks * B_T, tail_pieces=3)) is None
+    assert split_k.level_plan_pays(5 * 48, 64, sms, 3, B_T, tail_pieces=0) and not split_k.level_plan_pays(5 * 48, 64, sms, 3, B_T, tail_pieces=16)
 
 
 ADMISSION_REFUSALS = {
-    "another_sm_count": (dict(num_sm=148), "cell"),
-    "another_part_of_the_same_sm_count": (dict(compute_capability=(10, 3)), "cell"),
-    "another_operand_type": (dict(io_name="float16"), "cell"),
-    "the_same_tiles_as_other_sequences_and_heads": (dict(heads_out=96, heads_key=32, num_seqs=8, rows=8 * 16 * B_T), "cell"),
-    "a_batch_no_line_names": (dict(num_seqs=15, rows=15 * 16 * B_T), "cell"),
-    "another_key_width": (dict(dim_k=64), "cell"),
-    "one_value_head_per_key_head": (dict(heads_key=48), "cell"),
+    "a_refused_cell": (dict(num_seqs=15, rows=15 * 16 * B_T), "cost"),
     "value_heads_not_in_whole_groups": (dict(heads_key=5), "heads"),
     "a_total_that_does_not_divide": (dict(rows=16 * 16 * B_T + 1), "lengths"),
     "no_sequence": (dict(num_seqs=0, rows=0), "lengths"),
     "batch_invariant": (dict(batch_invariant=True), "batch_invariant"),
     "checkpoints": (dict(checkpoints=True), "checkpoints"),
-    "sub_token_expansion": (dict(expand_num=2), "expand_num"),
     "ragged_pieces": (dict(ragged_pieces=True), "tail"),
     "a_chain_plan": (dict(scheme="chain"), "scheme"),
     "a_value_width_split": (dict(scheme="dv_split"), "scheme"),
-    "another_node": (dict(gdn=False), "scheme"),
     "no_state_in_place": (dict(state_in_place=False), "state"),
     "a_folded_seed": (dict(folded_seed=True), "state"),
-    "a_value_width_without_the_seed_copy": (dict(dim_v=64), "level_plan_form"),
+    "a_key_width_without_the_coalesced_form": (dict(dim_k=48), "level_plan_form"),
 }
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("unit", [2, 3])
+def test_levelled_table_cuts_at_block_ends(unit):
+    """GDP's sub-token expansion: ``unit`` chunks form a token block the kernel never splits.  Every cut of the table stands at
+    a block's end, every first part is an even number of chunks (a border moves up by one block for it), the table keeps the
+    order, a chain of one block is refused, and the admission takes a product batch at its expanded chunk count."""
+    for n_seqs, blocks, sms, heads, group in ((4, 16, 152, 48, 1), (7, 5, 148, 48, 3), (11, 7, 152, 48, 1), (16, 3, 152, 48, 3)):
+        n_tiles, chunks = n_seqs * heads, blocks * unit
+        assert split_k.level_plan_shape(n_tiles, chunks, sms, heads, group, unit), (n_seqs, blocks)
+        parts, order = split_k.level_table(n_tiles, chunks, sms, group, unit)
+        assert split_k.level_table_gate(parts, order, n_tiles, chunks, sms)
+        firsts = [end for (chain, start, end), entry in zip(parts, order) if entry > 0]
+        assert firsts and all(end % unit == 0 and end % 2 == 0 for end in firsts), (unit, n_seqs, blocks)
+    assert not split_k.level_plan_shape(4 * 48, unit, 152, 48, 1, unit), "one block is not two"
+    assert not split_k.level_plan_shape(4 * 48, 2 * unit + 1, 152, 48, 1, unit), "a chain of whole blocks"
+    tokens = 16 * B_T
+    facts = cell_facts(expand_num=unit, rows=cell_facts().num_seqs * tokens)
+    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts) is None
+    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts._replace(rows=facts.rows + facts.num_seqs)) == "lengths" or unit > 1
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("refusal", list(ADMISSION_REFUSALS))
-def test_admission_refuses(level_form, refusal):
+def test_admission_refuses(refusal):
     """A measured cell is admitted; the same cell with one fact changed keeps the uncut plan, for that fact's reason."""
     change, reason = ADMISSION_REFUSALS[refusal]
     assert gdn_engine.level_plan_refusal(gdn_prefill_f16, cell_facts()) is None
@@ -381,46 +432,39 @@ def test_admission_refuses(level_form, refusal):
 
 
 @pytest.mark.L0
-def test_a_measured_cell_ranks_above_the_tail(level_form):
-    """Where the engine's own plan runs a batch's last partial wave as a tail, a measured cell takes the levelled table
-    in the tail's place.  The same sequences one chunk longer or shorter, a batch no line names, keep the tail, and
-    ragged pieces refuse a cell as they refuse any batch."""
+def test_the_levelled_table_is_priced_against_the_tail():
+    """Where the engine's own plan runs a batch's last partial wave as a tail, the levelled table is priced against that
+    plan: a measured cell with a tail is admitted, and its sequences one chunk longer or shorter keep the cost model's
+    verdict; ragged pieces refuse a cell as they refuse any batch."""
     cells = tail_cells()
     assert cells and all(beside for _, beside in cells)
     for cell, beside in cells:
-        assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(cell, tail=True)) is None
-        assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(cell, tail=True, ragged_pieces=True)) == "tail"
+        tail = engine_tail(cell)
+        pieces = 0 if tail.dv_split else tail.pieces
+        assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(cell, tail_pieces=pieces)) is None
+        assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(cell, tail_pieces=pieces, ragged_pieces=True)) == "tail"
         for chunks in beside:
-            assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(cell, tail=True, rows=cell.sequences * chunks * B_T)) == "tail"
+            facts = facts_of(cell, tail_pieces=pieces, rows=cell.sequences * chunks * B_T)
+            n_tiles, group = cell.sequences * cell.heads_out, cell.heads_out // cell.heads_key
+            assert (gdn_engine.level_plan_refusal(gdn_prefill_f16, facts) is None) == split_k.level_plan_pays(n_tiles, chunks, cell.sms, group, B_T, pieces)
 
 
 @pytest.mark.L0
-def test_admission_is_asked_for_the_plan_the_chain_rule_leaves(monkeypatch, level_form):
+def test_admission_is_asked_for_the_plan_the_chain_rule_leaves(monkeypatch):
     """Where the tail rule alone would run a batch's last partial wave as a chain and the chain rule drops that chain, the
-    plan the engine builds carries no tail, and that plan is the one its admission is asked for: a measured cell is
-    levelled, and a batch no line names keeps the uncut table for the reason a batch without a tail is given."""
+    plan the engine builds carries no tail, and that plan is the one its admission is asked for."""
     batches = batches_without_the_chain_tail()
-    cells = set(gdn_prefill_f16.LEVEL_MEASURED_CELLS)
-    assert any(batch not in cells for batch in batches)
+    assert batches
     for batch in batches:
         plan_for(monkeypatch, batch)
         plan = build_plan([batch.chunks * B_T] * batch.sequences, heads=batch.heads_key, value_heads=batch.heads_out, value_dim=batch.d_v)
         assert plan.tail is None, batch
         assert plan.level_refusal == gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(batch)), batch
-        assert plan.level_plan == (batch in cells), batch
+        assert plan.level_plan == (plan.level_refusal is None), batch
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("off", SEED_COPY_FORM + ("LEVEL_PLAN",))
-def test_admission_needs_the_switch_and_the_seed_copy_form(monkeypatch, level_form, off):
-    """With the level switch or one switch of the seed-copy form off no plan is levelled."""
-    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, cell_facts()) is None
-    monkeypatch.setattr(gdn_prefill_f16, off, False)
-    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, cell_facts()) == "level_plan_form"
-
-
-@pytest.mark.L0
-def test_level_form_is_the_build_configs_seed_copy(monkeypatch, level_form):
+def test_level_form_is_the_build_configs_seed_copy(monkeypatch):
     """The geometry of a level plan has one source: the form is taken exactly where ``build_cfg`` takes the seed copy."""
     import cutlass
 
@@ -440,9 +484,9 @@ def test_level_form_is_the_build_configs_seed_copy(monkeypatch, level_form):
 
 
 @pytest.mark.L0
-def test_test_knobs_are_inert_without_the_test_switch(monkeypatch, level_form):
-    """A build without ``LEVEL_TEST`` orders its cut tiles and takes neither a delay, a count nor a batch no line names,
-    whatever the test knobs say; with the switch they act, and a forced admission still asks the shape rule."""
+def test_test_knobs_are_inert_without_the_test_switch(monkeypatch):
+    """A build without ``LEVEL_TEST`` orders its cut tiles and takes neither a delay, a count nor a batch the cost model
+    refuses, whatever the test knobs say; with the switch they act, and a forced admission still asks the shape rule."""
     import cutlass
 
     def build(level_plan=True):
@@ -458,23 +502,19 @@ def test_test_knobs_are_inert_without_the_test_switch(monkeypatch, level_form):
             level_group=3,
         )
 
-    unlisted = cell_facts(num_seqs=15, rows=15 * 16 * B_T)
-    served_key = gdn_prefill_f16.level_build_key(True, 3)
+    refused = cell_facts(num_seqs=15, rows=15 * 16 * B_T)
     served = build()
     assert (served.level_wait, served.level_stress, served.level_reload_count, served.level_group) == (1, (), False, 3)
     monkeypatch.setattr(gdn_prefill_f16, "LEVEL_UNORDERED", True)
     monkeypatch.setattr(gdn_prefill_f16, "LEVEL_STRESS", (1, 2, 3, 4))
     monkeypatch.setattr(gdn_prefill_f16, "LEVEL_FORCE", True)
     monkeypatch.setattr(gdn_prefill_f16, "LEVEL_RELOAD_COUNT", True)
-    assert gdn_prefill_f16.level_build_key(True, 3) == served_key
     assert build() == served
-    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, unlisted) == "cell"
+    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, refused) == "cost"
     monkeypatch.setattr(gdn_prefill_f16, "LEVEL_TEST", True)
     tested = build()
     assert (tested.level_wait, tested.level_stress) == (0, (1, 2, 3, 4))
-    assert gdn_prefill_f16.level_build_key(True, 3) != served_key
-    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, unlisted) is None
-    # the forced admission lifts the measured cells alone: a batch the table cannot be laid out for is still refused
+    assert gdn_engine.level_plan_refusal(gdn_prefill_f16, refused) is None
     assert gdn_engine.level_plan_refusal(gdn_prefill_f16, cell_facts(num_seqs=1, rows=16 * B_T)) == "shape"
     assert build(level_plan=False).level_wait == 0
     monkeypatch.setattr(gdn_prefill_f16, "LEVEL_UNORDERED", False)
@@ -483,20 +523,18 @@ def test_test_knobs_are_inert_without_the_test_switch(monkeypatch, level_form):
 
 
 @pytest.mark.L0
-def test_a_build_that_holds_a_row_sets_its_word(level_form):
+def test_a_build_that_holds_a_row_sets_its_word():
     """The load warp of a level build holds a tile's second item for a level word; a compute group that would not compile
-    the set of that word -- no early hand-over, no stored final state -- does not build."""
+    the set of that word -- no stored final state -- does not build."""
     import cutlass
 
     def build(**kwargs):
         return gdn_prefill_f16.build_cfg(cutlass.BFloat16, cutlass.Float32, max_active_clusters=152, use_initial_state=True, d_k=128, d_v=128, **kwargs)
 
     level = build(store_final_state=True, level_plan=True, level_group=3)
-    assert gdn_prefill_f16.level_orders(level) and gdn_prefill_f16.level_sets(level, True)
-    with pytest.raises(ValueError, match="early_handover"):
-        gdn_prefill_f16.level_sets(level, False)
+    assert level.level_plan and level.level_wait == 1
     uncut = build(store_final_state=True)
-    assert not gdn_prefill_f16.level_orders(uncut) and not gdn_prefill_f16.level_sets(uncut, False)
+    assert not uncut.level_plan and uncut.level_wait == 0
     with pytest.raises(ValueError, match="level_plan"):
         build(store_final_state=False, level_plan=True, level_group=3)
 
@@ -678,17 +716,9 @@ def frost(monkeypatch):
     clear_caches()
 
 
-def set_level(monkeypatch, on):
-    """The seed-copy form with the level plan on or off."""
-    for switch in SEED_COPY_FORM:
-        monkeypatch.setattr(gdn_prefill_f16, switch, True)
-    monkeypatch.setattr(gdn_prefill_f16, "LEVEL_PLAN", on)
-    clear_caches()
-
-
 def smallest_cell(cells=None):
     """The measured cell with the fewest chunks to run (of ``cells``)."""
-    return min(cells or gdn_prefill_f16.LEVEL_MEASURED_CELLS, key=lambda cell: cell.sequences * cell.chunks)
+    return min(cells or MEASURED_CELLS, key=lambda cell: cell.sequences * cell.chunks)
 
 
 def cell_case(cell=None, seq_lens=None):
@@ -705,13 +735,14 @@ def plan_for(monkeypatch, cell):
     monkeypatch.setattr(gdn_engine, "compute_capability", lambda device: cell.compute_capability)
 
 
-def pooled_forward(backend, case, packed, indices=None, cu=None):
-    """The op on a fresh pool holding ``packed`` (``cu``: other cumulative lengths over the case's tokens): ``(o, pool, indices)``."""
+def pooled_forward(backend, case, packed, indices=None, cu=None, **kw):
+    """The op on a fresh pool holding ``packed`` (``cu``: other cumulative lengths over the case's tokens; ``batch_invariant``:
+    the uncut plan, which the admission refuses the levelled table to): ``(o, pool, indices)``."""
     pool, table, _ = state_pool(case, packed)
     indices = table if indices is None else indices
     if indices is not table:
         pool[indices.long()] = packed
-    o, final_state = run_fwd(backend, case, cu=cu, initial_state=pool, state_indices=indices, output_final_state=True)
+    o, final_state = run_fwd(backend, case, cu=cu, initial_state=pool, state_indices=indices, output_final_state=True, **kw)
     assert final_state is pool
     torch.cuda.synchronize()
     return o, pool, indices
@@ -737,27 +768,50 @@ def device_table(regions, case):
 def test_levelled_plan_keeps_the_uncut_plans_bytes(monkeypatch, frost):
     """A measured cell planned for its SM count: the prologue writes the levelled table -- both tables as the host form
     has them -- every level word a row sets reads the lanes of compute group 1 behind the launch and no other word is
-    touched, and output and pool are bitwise the uncut plan's and agree with the fp64 reference."""
+    touched, and output and pool are bitwise the uncut plan's (the same call under ``batch_invariant``, which the
+    admission refuses) and agree with the fp64 reference."""
     backend, built, regions = frost
     case, cell = cell_case()
     group = case.HO // case.HK
     plan_for(monkeypatch, cell)
     packed = random_state(case)
-    set_level(monkeypatch, False)
-    o_off, pool_off, indices = pooled_forward(backend, case, packed)
+    o_off, pool_off, indices = pooled_forward(backend, case, packed, batch_invariant=True)
     assert not any(cfg.level_plan for cfg in built)
     count_off, _, order_off, _ = device_table(regions, case)
     assert count_off == case.N * case.HO and order_off is None
-    set_level(monkeypatch, True)
     o_on, pool_on, _ = pooled_forward(backend, case, packed)
     assert any(cfg.level_plan and cfg.level_wait == 1 and cfg.level_group == group for cfg in built)
     count, parts, order, words = device_table(regions, case)
     host_parts, host_order = split_k.level_table(case.N * case.HO, cell.chunks, cell.sms, group)
     assert (count, parts, order) == (len(host_parts), host_parts, host_order)
-    lanes = gdn_prefill_f16.level_set_lanes(next(cfg for cfg in built if cfg.level_plan))
+    lanes = next(cfg.threads_per_warp * len(cfg.compute_group_1_warp_ids) for cfg in built if cfg.level_plan)
     assert words == [lanes if word in {entry for entry in host_order if entry > 0} else 0 for word in range(cell.sms)]
     assert_bitwise("o[level plan]", o_on, o_off)
     assert_bitwise("pool[level plan]", pool_on, pool_off)
+    o_ref, fs_ref = reference(case, initial_state=packed)
+    assert_rms_close("o", o_on, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", pool_on[indices.long()], fs_ref, STATE_TOL[case.dtype])
+
+
+@pytest.mark.L0
+def test_levelled_plan_at_value_width_64_keeps_the_uncut_plans_bytes(monkeypatch, frost):
+    """The smallest measured cell at a value width of 64: the seed copy lands the 64-row seed on the M = 64 lanes through
+    the padded subtile and the final state leaves through 16 live lanes per warp; the levelled plan is taken and output and
+    pool are bitwise the uncut plan's (the same call under ``batch_invariant``) and agree with the fp64 reference."""
+    backend, built, regions = frost
+    cell = smallest_cell()._replace(d_v=64)
+    case, _ = cell_case(cell)
+    plan_for(monkeypatch, cell)
+    packed = random_state(case)
+    o_off, pool_off, indices = pooled_forward(backend, case, packed, batch_invariant=True)
+    assert not any(cfg.level_plan for cfg in built)
+    o_on, pool_on, _ = pooled_forward(backend, case, packed)
+    assert any(cfg.level_plan and cfg.state_live_lanes == 16 and cfg.seed_row_boxes == 4 for cfg in built)
+    count, parts, order, _ = device_table(regions, case)
+    host_parts, host_order = split_k.level_table(case.N * case.HO, cell.chunks, cell.sms, case.HO // case.HK)
+    assert (count, parts, order) == (len(host_parts), host_parts, host_order)
+    assert_bitwise("o[level plan, d_v 64]", o_on, o_off)
+    assert_bitwise("pool[level plan, d_v 64]", pool_on, pool_off)
     o_ref, fs_ref = reference(case, initial_state=packed)
     assert_rms_close("o", o_on, o_ref, FWD_TOL[case.dtype])
     assert_rms_close("final_state", pool_on[indices.long()], fs_ref, STATE_TOL[case.dtype])
@@ -773,9 +827,7 @@ def test_levelled_plan_of_partial_last_chunks_keeps_the_uncut_plans_bytes(monkey
     case, _ = cell_case(cell, seq_lens=[cell.chunks * B_T - 1] * cell.sequences)
     plan_for(monkeypatch, cell)
     packed = random_state(case)
-    set_level(monkeypatch, False)
-    o_off, pool_off, _ = pooled_forward(backend, case, packed)
-    set_level(monkeypatch, True)
+    o_off, pool_off, _ = pooled_forward(backend, case, packed, batch_invariant=True)
     o_on, pool_on, _ = pooled_forward(backend, case, packed)
     assert any(cfg.level_plan for cfg in built)
     count, parts, order, _ = device_table(regions, case)
@@ -786,21 +838,19 @@ def test_levelled_plan_of_partial_last_chunks_keeps_the_uncut_plans_bytes(monkey
 
 
 @pytest.mark.L0
-def test_levelled_plan_is_taken_on_a_measured_grid_only(monkeypatch, frost):
-    """The same batch planned for the device itself: the plan is levelled exactly where the device is a measured cell's
-    part -- its compute capability and its SM count -- and output and pool are the uncut plan's either way."""
+def test_levelled_plan_is_taken_where_the_cost_model_says_for_the_device(monkeypatch, frost):
+    """The same batch planned for the device itself: the plan is levelled exactly where the cost model admits it for the
+    device's SM count, and output and pool are the uncut plan's either way."""
     backend, built, regions = frost
     case, cell = cell_case()
     device = torch.cuda.current_device()
     part = cell._replace(compute_capability=tuple(gdn_engine.compute_capability(device)), sms=gdn_engine.multiprocessor_count(device))
-    measured = part in gdn_prefill_f16.LEVEL_MEASURED_CELLS
+    admitted = gdn_engine.level_plan_refusal(gdn_prefill_f16, facts_of(part)) is None
     packed = random_state(case)
-    set_level(monkeypatch, False)
-    o_off, pool_off, _ = pooled_forward(backend, case, packed)
-    set_level(monkeypatch, True)
+    o_off, pool_off, _ = pooled_forward(backend, case, packed, batch_invariant=True)
     o_on, pool_on, _ = pooled_forward(backend, case, packed)
-    assert any(cfg.level_plan for cfg in built) == measured
-    assert (device_table(regions, case)[0] > case.N * case.HO) == measured
+    assert any(cfg.level_plan for cfg in built) == admitted
+    assert (device_table(regions, case)[0] > case.N * case.HO) == admitted
     assert_bitwise("o[device grid]", o_on, o_off)
     assert_bitwise("pool[device grid]", pool_on, pool_off)
 
@@ -819,7 +869,6 @@ def test_a_plan_the_admission_refuses_builds_no_level_plan(monkeypatch, frost, p
     case, cell = cell_case()
     plan_for(monkeypatch, cell)
     pool, indices, _ = state_pool(case, random_state(case))
-    set_level(monkeypatch, True)
     run_fwd(backend, case, initial_state=pool, state_indices=indices, output_final_state=True, **REFUSED_PLANS[plan])
     torch.cuda.synchronize()
     assert built and not any(cfg.level_plan for cfg in built)
@@ -829,10 +878,12 @@ def test_a_plan_the_admission_refuses_builds_no_level_plan(monkeypatch, frost, p
 
 @pytest.mark.L0
 def test_levelled_plan_takes_the_tails_place_at_a_measured_cell(monkeypatch, frost):
-    """A measured cell whose last partial wave the engine's own plan runs as a tail, planned for its part.  With the
-    switches as they are committed, and with the seed-copy form alone, the engine runs that tail: the main launch's table
-    stops at the full waves.  With the level switch on the whole batch runs levelled -- both tables as the host form has them
-    -- and output and pool are bitwise those of the plan without a tail."""
+    """A measured cell whose last partial wave the engine's own plan runs as a tail, planned for its part.  With the cost
+    model's margin out of reach and no tail allowed the engine runs the uncut table (the batch is above the length rule's
+    8192 tokens, so ``batch_invariant`` would run a chain instead).  With the tail allowed again the engine runs that tail:
+    the main launch's table stops at the full waves, and the value-width tail keeps the uncut bytes.  With the margin as it
+    stands the whole batch runs levelled -- both tables as the host form has them -- and output and pool are bitwise the
+    uncut plan's."""
     backend, built, regions = frost
     cell = smallest_cell([cell for cell, _ in tail_cells()])
     case, _ = cell_case(cell)
@@ -840,47 +891,29 @@ def test_levelled_plan_takes_the_tails_place_at_a_measured_cell(monkeypatch, fro
     n_tiles = case.N * case.HO
     full_waves = n_tiles // cell.sms * cell.sms
     packed = random_state(case)
-    pooled_forward(backend, case, packed)
-    assert device_table(regions, case)[0] == full_waves
-    waves = tail_rule.TAIL_MAX_WAVES
+    waves, margin = tail_rule.TAIL_MAX_WAVES, split_k.LEVEL_MARGIN_PCT
+    monkeypatch.setattr(split_k, "LEVEL_MARGIN_PCT", 10**6)
     monkeypatch.setattr(tail_rule, "TAIL_MAX_WAVES", 0)
-    set_level(monkeypatch, False)
+    clear_caches()
     o_uncut, pool_uncut, _ = pooled_forward(backend, case, packed)
     assert device_table(regions, case)[0] == n_tiles
+    assert not any(cfg.level_plan for cfg in built)
     monkeypatch.setattr(tail_rule, "TAIL_MAX_WAVES", waves)
-    set_level(monkeypatch, False)
-    pooled_forward(backend, case, packed)
+    clear_caches()
+    o_tail, pool_tail, _ = pooled_forward(backend, case, packed)
     assert device_table(regions, case)[0] == full_waves
     assert not any(cfg.level_plan for cfg in built)
-    set_level(monkeypatch, True)
+    monkeypatch.setattr(split_k, "LEVEL_MARGIN_PCT", margin)
+    clear_caches()
     o_on, pool_on, _ = pooled_forward(backend, case, packed)
     assert any(cfg.level_plan for cfg in built)
     count, parts, order, _ = device_table(regions, case)
     host_parts, host_order = split_k.level_table(n_tiles, cell.chunks, cell.sms, case.HO // case.HK)
     assert (count, parts, order) == (len(host_parts), host_parts, host_order)
+    assert_bitwise("o[tail]", o_tail, o_uncut)
+    assert_bitwise("pool[tail]", pool_tail, pool_uncut)
     assert_bitwise("o[level plan in the tail's place]", o_on, o_uncut)
     assert_bitwise("pool[level plan in the tail's place]", pool_on, pool_uncut)
-
-
-@pytest.mark.L0
-def test_a_batch_beside_a_measured_cell_keeps_its_tail(monkeypatch, frost):
-    """The sequences of a measured cell with a tail, one chunk longer or shorter -- a batch no line names: the level
-    switch changes nothing.  The engine builds no level plan, runs the tail and returns the same bytes."""
-    backend, built, regions = frost
-    cell, beside = min(tail_cells(), key=lambda entry: entry[0].sequences * entry[0].chunks)
-    case, _ = cell_case(cell, seq_lens=[beside[0] * B_T] * cell.sequences)
-    plan_for(monkeypatch, cell)
-    full_waves = case.N * case.HO // cell.sms * cell.sms
-    packed = random_state(case)
-    set_level(monkeypatch, False)
-    o_off, pool_off, _ = pooled_forward(backend, case, packed)
-    assert device_table(regions, case)[0] == full_waves
-    set_level(monkeypatch, True)
-    o_on, pool_on, _ = pooled_forward(backend, case, packed)
-    assert not any(cfg.level_plan for cfg in built)
-    assert device_table(regions, case)[0] == full_waves
-    assert_bitwise("o[beside a cell]", o_on, o_off)
-    assert_bitwise("pool[beside a cell]", pool_on, pool_off)
 
 
 def unequal(lens):
@@ -908,10 +941,8 @@ def test_other_lengths_take_the_uncut_table(monkeypatch, frost, lengths):
     assert int(case.cu[-1]) == int(even.cu[-1])
     plan_for(monkeypatch, cell)
     packed = random_state(case)
-    set_level(monkeypatch, False)
-    o_off, pool_off, _ = pooled_forward(backend, case, packed)
+    o_off, pool_off, _ = pooled_forward(backend, case, packed, batch_invariant=True)
     _, parts_off, _, _ = device_table(regions, case)
-    set_level(monkeypatch, True)
     o_on, pool_on, _ = pooled_forward(backend, case, packed)
     assert any(cfg.level_plan for cfg in built)
     count, parts, order, words = device_table(regions, case)
@@ -932,10 +963,8 @@ def test_lengths_short_of_the_token_rows_take_the_uncut_table(monkeypatch, frost
     packed = random_state(case)
     cu = (case.cu // 2).contiguous()
     rows = int(cu[-1])
-    set_level(monkeypatch, False)
-    o_off, pool_off, _ = pooled_forward(backend, case, packed, cu=cu)
+    o_off, pool_off, _ = pooled_forward(backend, case, packed, cu=cu, batch_invariant=True)
     _, parts_off, _, _ = device_table(regions, case)
-    set_level(monkeypatch, True)
     o_on, pool_on, _ = pooled_forward(backend, case, packed, cu=cu)
     assert any(cfg.level_plan for cfg in built)
     count, parts, order, words = device_table(regions, case)
@@ -954,7 +983,6 @@ def test_a_pool_row_named_twice_takes_the_uncut_table(monkeypatch, frost):
     case, cell = cell_case()
     plan_for(monkeypatch, cell)
     packed = random_state(case)
-    set_level(monkeypatch, True)
     _, _, indices = pooled_forward(backend, case, packed)
     assert any(cfg.level_plan for cfg in built)
     levelled = device_table(regions, case)
@@ -973,7 +1001,7 @@ def test_a_pool_row_named_twice_takes_the_uncut_table(monkeypatch, frost):
 def test_two_state_buffers_run_the_uncut_build(monkeypatch, frost):
     """The final state bound to another buffer than the seed: a cut tile's second item would start from the seed buffer,
     which its first item did not write.  The engine runs the uncut build then, and the level build when one buffer is
-    bound for both; either gives the uncut plan's bytes."""
+    bound for both, with the uncut plan's bytes."""
     backend, built, regions = frost
     case, cell = cell_case()
     plan_for(monkeypatch, cell)
@@ -989,13 +1017,9 @@ def test_two_state_buffers_run_the_uncut_build(monkeypatch, frost):
         assert_bitwise("seed", seed, packed if two_buffers else final)
         return o, final, [cfg.level_plan for cfg in built[builds:]]
 
-    set_level(monkeypatch, False)
-    o_off, final_off, _ = forward(True)
-    set_level(monkeypatch, True)
-    o_two, final_two, level_two = forward(True)
+    o_off, final_off, level_two = forward(True)
     assert not any(level_two) and device_table(regions, case)[0] == case.N * case.HO
     o_one, final_one, level_one = forward(False)
     assert any(level_one) and device_table(regions, case)[0] > case.N * case.HO
-    for name, o, final in (("two buffers", o_two, final_two), ("one buffer", o_one, final_one)):
-        assert_bitwise(f"o[{name}]", o, o_off)
-        assert_bitwise(f"final_state[{name}]", final, final_off)
+    assert_bitwise("o[one buffer]", o_one, o_off)
+    assert_bitwise("final_state[one buffer]", final_one, final_off)

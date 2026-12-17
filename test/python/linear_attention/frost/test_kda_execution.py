@@ -9,9 +9,9 @@ import pytest
 import torch
 
 import cudnn
-from cudnn.linear_attention.ops import kimi_delta_attention
+from cudnn.linear_attention.ops import kimi_delta_attention, kimi_delta_attention_summary, kimi_delta_attention_summary_bwd
 
-from linear_attention.test_la import Backend, CUDNN_DTYPE, LEAF_NAMES, assert_bwd_parity, frost_la_unavailable, make_case, thd_tensors
+from linear_attention.test_la import Backend, CUDNN_DTYPE, LEAF_NAMES, assert_bwd_parity, assert_fwd_parity, frost_la_unavailable, make_case, thd_tensors
 
 requirement_error = frost_la_unavailable()
 if requirement_error:
@@ -236,3 +236,197 @@ def test_kda_backward_only_changed_input_replay(dim, dtype, optional, length):
     finally:
         torch.cuda.synchronize()
         graph.reset()
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("regime", ["normal", "big_key", "steep_gate"])
+def test_kda_steep_decay_fast_scan_parity(dim, dtype, regime):
+    """Unnormalized KDA forward/backward matches FP64 across normal, large-key, and steep-gate chunks."""
+    case = make_case("kda", dtype, T=65, H=2, K=dim, V=dim, seed=421)
+    if regime == "big_key":
+        # Push a single key channel past the warp-wide exponent threshold to trigger the exact fallback.
+        case.k[0, 3, 0, dim - 1] = 2048.0 if dtype == torch.float16 else 1e4
+    elif regime == "steep_gate":
+        case.gates["g"][0, :, 1, 0] = -12.0 if dtype == torch.bfloat16 else -2.5
+    assert_bwd_parity(Backend("frost"), case, l2norm=False)
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_kda_steep_decay_fast_scan_key_dependent_fallback(dim, dtype):
+    """Discriminator for the key-dependent threshold: log2 prefix sits above the dtype floor
+    (-120 bf16 / -14 fp16) but below ``log2(|k|) - limit`` (-113 bf16 / -4 fp16), so dropping
+    the key scan misses the exact fallback and overflows K_inv."""
+    case = make_case("kda", dtype, T=32, H=2, K=dim, V=dim, seed=422)
+    case.q.zero_()
+    case.k.zero_()
+    case.v.fill_(1.0)
+    case.gates["g"].zero_()
+    case.q[..., -1] = 1.0
+    if dtype == torch.bfloat16:
+        case.k[:, 15::16, :, -1] = 16384.0
+        case.gates["beta"].fill_(2.0**-14)
+        case.gates["g"][..., -1] = -115.0 * math.log(2.0) / 16.0
+    else:
+        case.k[:, 15::16, :, -1] = 2048.0
+        case.gates["beta"].fill_(2.0**-11)
+        case.gates["g"][..., -1] = -7.0 * math.log(2.0) / 16.0
+    assert_fwd_parity(Backend("frost"), case, l2norm=False)
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("beta_dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("allow_neg_eigval", [False, True], ids=["pos", "neg_eig"])
+def test_kda_beta_sigmoid_avoids_lowp_roundtrip(dim, beta_dtype, allow_neg_eigval):
+    """Low-precision beta logits with ``use_beta_sigmoid_in_kernel=True`` stay in FP32
+    after sigmoid rather than round-tripping through ``mBeta.element_type``.
+
+    Verifies bitwise parity against ``beta.float()`` on forward/backward outputs and
+    checks that high positive logits (where BF16/FP16 sigmoid would round to 1.0/2.0
+    and zero ``beta * (1 - beta)``) preserve non-zero ``dBeta`` gradients.
+    """
+    gen = torch.Generator().manual_seed(701)
+    T, H = 128, 2
+    q, k, v, do = [(torch.randn((T, H, dim), generator=gen) * 0.25).to(beta_dtype).cuda() for _ in range(4)]
+    g = (torch.randn((T, H, dim), generator=gen) * 0.5 - 1.0).to(beta_dtype).cuda()
+    beta_raw = torch.randn((T, H), generator=gen).to(beta_dtype).cuda()
+    high_logit = 7.0 if beta_dtype == torch.bfloat16 else 8.5
+    beta_raw[T // 2 :] = high_logit
+    cu = torch.tensor([0, T], device="cuda", dtype=torch.int32)
+
+    def run(beta_in):
+        ql = q.detach().clone().requires_grad_(True)
+        kl = k.detach().clone().requires_grad_(True)
+        vl = v.detach().clone().requires_grad_(True)
+        gl = g.detach().clone().requires_grad_(True)
+        bl = beta_in.detach().clone().requires_grad_(True)
+        o, fs = kimi_delta_attention(
+            ql,
+            kl,
+            vl,
+            gl,
+            bl,
+            cu,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            allow_neg_eigval=allow_neg_eigval,
+            safe_gate=True,
+            plan_name="kda_frost",
+        )
+        grads = torch.autograd.grad(o, (ql, kl, vl, gl, bl), do)
+        return o, fs, grads
+
+    o_low, fs_low, grads_low = run(beta_raw)
+    o_f32, fs_f32, grads_f32 = run(beta_raw.float())
+
+    assert torch.equal(o_low, o_f32)
+    assert torch.equal(fs_low, fs_f32)
+    for got, want in zip(grads_low[:4], grads_f32[:4], strict=True):
+        assert torch.equal(got, want)
+    assert torch.equal(grads_low[4], grads_f32[4].to(beta_dtype))
+    assert (grads_low[4][T // 2 :] != 0).float().mean().item() > 0.9
+
+
+def test_kda_beta_sigmoid_all_kernels_fp32_parity():
+    """Verify FP32 post-sigmoid beta parity across prep, recompute, summary, and summary_bwd."""
+    gen = torch.Generator().manual_seed(709)
+    T, H, dim = 2048, 2, 128
+    q, k, v, do = [(torch.randn((T, H, dim), generator=gen) * 0.25).bfloat16().cuda() for _ in range(4)]
+    g = (torch.randn((T, H, dim), generator=gen) * 0.5 - 1.0).bfloat16().cuda()
+    beta_bf16 = torch.randn((T, H), generator=gen).bfloat16().cuda()
+    beta_bf16[T // 2 :] = 7.0
+    beta_f32 = beta_bf16.float()
+    cu = torch.tensor([0, T], device="cuda", dtype=torch.int32)
+
+    # Prep forward + chain/recompute backward (H=2, T=2048, D=128 with checkpoints).
+    def run_full(beta_in):
+        ql = q.detach().clone().requires_grad_(True)
+        kl = k.detach().clone().requires_grad_(True)
+        vl = v.detach().clone().requires_grad_(True)
+        gl = g.detach().clone().requires_grad_(True)
+        bl = beta_in.detach().clone().requires_grad_(True)
+        o, fs, _ = kimi_delta_attention(
+            ql,
+            kl,
+            vl,
+            gl,
+            bl,
+            cu,
+            output_final_state=True,
+            checkpoint_every_n_tokens=64,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            plan_name="kda_frost",
+        )
+        grads = torch.autograd.grad(o, (ql, kl, vl, gl, bl), do)
+        return o, fs, grads
+
+    o_low, fs_low, grads_low = run_full(beta_bf16)
+    o_f32, fs_f32, grads_f32 = run_full(beta_f32)
+    assert torch.equal(o_low, o_f32)
+    assert torch.equal(fs_low, fs_f32)
+    for got, want in zip(grads_low[:4], grads_f32[:4], strict=True):
+        assert torch.equal(got, want)
+    assert torch.equal(grads_low[4], grads_f32[4].bfloat16())
+
+    # Forward summary (direct kda_summary_f16 via batch_invariant=True, and prep summary via False).
+    for bi in (True, False):
+        h_low, m_low = kimi_delta_attention_summary(
+            k,
+            v,
+            g,
+            beta_bf16,
+            cu,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            batch_invariant=bi,
+            plan_name="kda_summary_frost",
+        )
+        h_f32, m_f32 = kimi_delta_attention_summary(
+            k,
+            v,
+            g,
+            beta_f32,
+            cu,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            batch_invariant=bi,
+            plan_name="kda_summary_frost",
+        )
+        assert torch.equal(h_low, h_f32)
+        assert torch.equal(m_low, m_f32)
+
+    # Backward summary (kda_bprop_summary_f16).
+    g_low, bm_low = kimi_delta_attention_summary_bwd(
+        q,
+        k,
+        g,
+        beta_bf16,
+        do,
+        cu,
+        output_transition=True,
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        plan_name="kda_summary_frost",
+    )
+    g_f32, bm_f32 = kimi_delta_attention_summary_bwd(
+        q,
+        k,
+        g,
+        beta_f32,
+        do,
+        cu,
+        output_transition=True,
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        plan_name="kda_summary_frost",
+    )
+    assert torch.equal(g_low, g_f32)
+    assert torch.equal(bm_low, bm_f32)
