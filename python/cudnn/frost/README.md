@@ -1246,6 +1246,16 @@ fp32(1 / (448 * 512)))` and `inv = div.rn(1, scale)`: the per-row FP8 scale
 and its reciprocal, two IEEE divisions). The FP8 row quantization decode
 kernel (`row_quantize/frost/kernel/row_quantize_fp8_decode_f16.py`) is these
 helpers around one `block_reduce(..., kind="max", order=None)`.
+A reduction that closes inside a warp uses
+`lane_group_sum_ascending(value, lanes)`: the sum over each aligned group of
+`lanes` consecutive lanes (a power of two in 2 .. 32), in every lane of the
+group, by butterflies with the offsets 1, 2, 4, ... -- the balanced tree in
+lane order, the first level of `block_reduce(..., order="ascending")` cut
+at the group; no slot array and no barrier. The pairing is part of the
+bytes (`tile_dsl.pointwise.lane_group_sum` pairs in the opposite order). The
+gated RMSNorm + quantize prefill kernel
+(`norm/frost/kernel/gated_norm_quant_prefill_f16.py`) sums each head of 128
+with it: sixteen lanes of eight elements.
 One helper serves a sixteen-element-per-thread kernel:
 `row_store16_e2m1(addr, values, encode)` (the E2M1 codes of
 `values[j] * encode` as one 64-bit store, the code of `values[j]` in nibble
@@ -1383,7 +1393,8 @@ block scale in the 128 x 4 layout of a padded `rows x columns` scale matrix is
     `NormPairQuantDecode`,
     `RowArgmaxDecode`, `RowQuantizeFp8Decode`; `SharedExpertDecode`,
     `RowQuantizeFp4Decode` (they allocate: record and order);
-    `Fp8ProjectionDecode`, `SwigluFp4Decode` (they own nothing: order).
+    `Fp8ProjectionDecode`, `SwigluFp4Decode`,
+    `GatedNormQuantPrefill` (they own nothing: order).
     Not yet, to follow in a separate change: `GdnDecodeFused`, `GdnVerifyFused`
     (they allocate: record and order). Until then the caller orders (allocates
     on the stream its calls run on, or orders that stream behind the allocating

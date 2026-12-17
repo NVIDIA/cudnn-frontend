@@ -431,6 +431,7 @@ def run_gdp_fwd(
     call_invariant: bool = False,
     open_chunk: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -452,6 +453,8 @@ def run_gdp_fwd(
     ``call_invariant`` selects the ``gdp_step_frost`` forward (:func:`gated_delta_product`); ``open_chunk`` and
     ``positions`` (a CUDA int32 or int64 ``[N]`` tensor) are the slot operands of that forward over the state pool,
     which the engine reads and writes on the device; ``final_state_out`` is then that pool (``initial_state``).
+    ``output`` binds ``o`` to a caller buffer (contiguous, 16-byte aligned ``[tokens, max(H, HV), V]`` in ``q``'s dtype on ``q``'s
+    device, overlapping no operand: the caller checks that).
     """
     total, H, K = q.shape
     n = int(num_householder)
@@ -607,7 +610,7 @@ def run_gdp_fwd(
         positions_dtype=positions.dtype if open_chunk is not None else None,
     ) + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), has_context, bool(output_context))
     if cache_key not in fprop_cache:
-        fprop_cache[cache_key] = build_fprop_graph(
+        built = build_fprop_graph(
             total,
             N,
             H,
@@ -648,12 +651,21 @@ def run_gdp_fwd(
             open_chunk_shape=tuple(open_chunk.shape) if open_chunk is not None else None,
             positions_dtype=torch_dtype_to_cudnn(positions.dtype) if open_chunk is not None else None,
         )
-        select_plan(fprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        fprop_cache[cache_key] = built
 
     graph, t = fprop_cache[cache_key]
 
     HO = max(H, HV)
-    o = torch.empty(total, HO, V, dtype=q.dtype, device=device)
+    if output is None:
+        o = torch.empty(total, HO, V, dtype=q.dtype, device=device)
+    else:
+        o = output
+        if tuple(o.shape) != (total, HO, V) or o.dtype != q.dtype or o.device != q.device or not o.is_contiguous() or o.data_ptr() % 16:
+            raise ValueError(
+                f"gated_delta_product: output must be a contiguous, 16-byte aligned [{total}, {HO}, {V}] {q.dtype} tensor on {q.device}; "
+                f"got {tuple(o.shape)} {o.dtype} on {o.device}, strides {tuple(o.stride())}, data_ptr % 16 = {o.data_ptr() % 16}"
+            )
     variant_pack = {
         t["q"]: q,
         t["k"]: k,
@@ -1281,7 +1293,7 @@ def run_gdp_bwd(
         + (has_context, has_context and bool(context_from_forward))
     )
     if cache_key not in bprop_cache:
-        bprop_cache[cache_key] = build_bprop_graph(
+        built = build_bprop_graph(
             total,
             N,
             H,
@@ -1319,7 +1331,8 @@ def run_gdp_bwd(
             qk_l2norm_eps=eps,
             call_invariant=bool(call_invariant),
         )
-        select_plan(bprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        bprop_cache[cache_key] = built
 
     graph, t = bprop_cache[cache_key]
 
@@ -2143,7 +2156,7 @@ def run_gdp_summary(
         beta_shape=tuple(beta.shape),
     ) + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), bool(output_context), eps)
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_gdp_summary_graph(
+        built = build_gdp_summary_graph(
             total,
             N,
             HK,
@@ -2172,7 +2185,8 @@ def run_gdp_summary(
             output_context=bool(output_context),
             qk_l2norm_eps=eps,
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 
@@ -2486,7 +2500,7 @@ def run_gdp_summary_bwd(
         eps,
     )
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_gdp_summary_bwd_graph(
+        built = build_gdp_summary_bwd_graph(
             total,
             N,
             HQ,
@@ -2517,7 +2531,8 @@ def run_gdp_summary_bwd(
             checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
             qk_l2norm_eps=eps,
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 

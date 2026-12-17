@@ -42,7 +42,9 @@ exact for every admitted input and its bytes do not depend on the rest of the
 batch. The cost is the forward's speed when a launch has few (sequence, head)
 pairs; see the pull request for measurements.
 
-Scope: THD q/k/v in bf16 with equal head counts and head dim 128, q/k as given
+Scope: THD q/k/v in bf16 with head dim 128 and equal head counts, except that
+the forward also takes grouped value heads (``h_v`` a multiple of ``h_q == h_k``,
+each q/k head shared by a contiguous group of value heads); q/k as given
 (the in-kernel L2 norm is declined), a log-space fp32 gate and a post-sigmoid fp32 beta, with or without carried
 state. Everything else is declined in ``check_support`` so another GDN engine
 serves it.
@@ -52,7 +54,7 @@ from typing import TYPE_CHECKING
 
 from cudnn import behavior_note
 from cudnn._torch_stream import launch_stream
-from cudnn.engines.base import BaseEngine, CompiledPlan, bind_ports
+from cudnn.engines.base import BaseEngine, CompiledPlan, bind_ports, check_engine_support
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 from cudnn.graph_types import NodeType
@@ -71,7 +73,7 @@ STATE_ITEM = HEAD_DIM * HEAD_DIM * 4  # one fp32 [128, 128] state, bytes
 MAX_GRID_Y = 65535  # CUDA's limit on a launch grid's y extent
 _DLPACK_CUDA = 2  # DLDeviceType kDLCUDA, as VariantPack.observed_device reports it
 
-# (device, is_bwd) -> why the kernels could not be compiled or loaded there. The op builds a graph
+# (device, is_bwd, gqa) -> why the kernels could not be compiled or loaded there. The op builds a graph
 # per distinct token count, so without this an environment that cannot compile or cache would
 # repeat the whole NVRTC compile for every new shape only to decline again.
 _LOAD_FAILURES = {}
@@ -83,8 +85,10 @@ class _GdnHopperCudaPlanBase(CompiledPlan):
 
     def __init__(self, graph, device=None):
         (node,) = graph.nodes
-        q, cu = (node.inputs[p] for p in ("q", "cu_seqlens"))
-        self.total, self.h, self.k = (int(d) for d in q.dim)
+        q, v, cu = (node.inputs[p] for p in ("q", "v", "cu_seqlens"))
+        self.total, self.h_qk, self.k = (int(d) for d in q.dim)
+        # The head grid, gate, beta, state and output are at the value heads; q and k at h_qk.
+        self.h = int(v.dim[1])
         self.n_seqs = int(cu.dim[0]) - 1
         self.state_bytes = self.n_seqs * self.h * STATE_ITEM
         self.ports = None
@@ -216,6 +220,7 @@ class GdnHopperCudaPlan(_GdnHopperCudaPlanBase):
             n_seqs=self.n_seqs,
             n_heads=self.h,
             q_scale=self.q_scale,
+            n_qk_heads=self.h_qk,
             scalar_gate=True,
             # One chain per (sequence, head), from the sequence's start. A split forward warms each
             # later piece up from a history cut by a gate-only bound, which is exact only for
@@ -350,8 +355,14 @@ class GdnHopperCudaEngine(BaseEngine):
             raise NotImplementedError(f"{ENGINE}: q/k/v must be THD [total_T, heads, dim]")
         if facts.d_qk != HEAD_DIM or facts.d_v != HEAD_DIM:
             raise NotImplementedError(f"{ENGINE}: head dims must be {HEAD_DIM}, got K={facts.d_qk} V={facts.d_v}")
-        if not (facts.h_q == facts.h_k == facts.h_v):
-            raise NotImplementedError(f"{ENGINE}: q, k and v head counts must match (got {facts.h_q}/{facts.h_k}/{facts.h_v})")
+        if facts.h_q != facts.h_k:
+            raise NotImplementedError(f"{ENGINE}: q and k head counts must match (got {facts.h_q}/{facts.h_k})")
+        if facts.h_q <= 0:
+            raise NotImplementedError(f"{ENGINE}: needs at least one query head (got {facts.h_q}/{facts.h_v} q/v heads)")
+        if facts.h_v < facts.h_q or facts.h_v % facts.h_q:
+            raise NotImplementedError(f"{ENGINE}: value heads must be a whole multiple of query heads (got {facts.h_q}/{facts.h_v})")
+        if facts.is_bwd and facts.h_v != facts.h_q:
+            raise NotImplementedError(f"{ENGINE}: the backward kernels need equal q/k/v head counts (got {facts.h_q}/{facts.h_k}/{facts.h_v})")
         if facts.gate_channels:
             raise NotImplementedError(f"{ENGINE}: the GDN gate is one value per (token, head), got {facts.gate_channels} channels")
         if not facts.gates_at_ho:
@@ -360,12 +371,30 @@ class GdnHopperCudaEngine(BaseEngine):
             raise NotImplementedError(f"{ENGINE}: needs at least one token and one sequence (got {facts.total_t} tokens, {facts.n_seq} sequences)")
         # The backward scan launches one grid row per (sequence, head) and the forward one per
         # (sequence, piece). Declined in both directions, so one engine serves a graph and its gradient.
-        if facts.n_seq * facts.h_q > MAX_GRID_Y:
-            raise NotImplementedError(f"{ENGINE}: {facts.n_seq} sequences x {facts.h_q} heads exceeds a launch grid ({MAX_GRID_Y})")
+        if facts.n_seq * facts.h_v > MAX_GRID_Y:
+            raise NotImplementedError(f"{ENGINE}: {facts.n_seq} sequences x {facts.h_v} heads exceeds a launch grid ({MAX_GRID_Y})")
         # Outputs only: a padded input is repacked at execute (see layout.py).
         reason = declared_layout_reason(node, ENGINE, inputs_too=False)
         if reason is not None:
             raise NotImplementedError(reason)
+        # The launches take T, N and the head counts from q and v, so every other port must be declared at exactly
+        # the extent the kernels index; a smaller one would be written past its end, and grouped heads carried only
+        # by dO / dV would reach the equal-head backward.
+        t, n, hq, hv, d = facts.total_t, facts.n_seq, facts.h_q, facts.h_v, HEAD_DIM
+        want = {
+            **dict.fromkeys(("q", "k", "dQ", "dK"), (t, hq, d)),
+            **dict.fromkeys(("v", "O", "dO", "dV"), (t, hv, d)),
+            **dict.fromkeys(("g", "beta", "dG", "dBeta"), (t, hv)),
+            **dict.fromkeys(("initial_state", "final_state", "d_initial_state", "d_final_state"), (n, hv, d, d)),
+            "cu_seqlens": (n + 1,),
+        }
+        for ports in (node.inputs, node.outputs):
+            for name, tensor in ports.items():
+                if tensor is None or name not in want:
+                    continue
+                got = tuple(int(x) for x in tensor.dim)
+                if got != want[name]:
+                    raise NotImplementedError(f"{ENGINE}: '{name}' must be declared {want[name]} for q {(t, hq, d)} and v {(t, hv, d)}, got {got}")
 
         # --- dtypes. q/k/v and their gradients are bf16; the gate, beta and their gradients
         # fp32; a state is carried in fp32 and converted at execute when it arrives as bf16.
@@ -418,6 +447,8 @@ class GdnHopperCudaEngine(BaseEngine):
         # batch either (the 64-column scan only groups value columns differently per CTA).
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
+        # A plan created by engine id (create_execution_plan) reaches here without the ranked path's admission.
+        check_engine_support(self, graph)
         (node,) = graph.nodes
         is_bwd = node.node_type == NodeType.GDN_BWD
         # Compile (or load the cached cubin) here rather than at the first execute. build_plans()
@@ -434,7 +465,8 @@ class GdnHopperCudaEngine(BaseEngine):
                 err, device = runtime.cudaGetDevice()
                 if int(err) != 0:
                     raise RuntimeError(f"cudaGetDevice failed ({err})")
-            key = (int(device), is_bwd)
+            gqa = int(node.inputs["v"].dim[1]) != int(node.inputs["q"].dim[1])
+            key = (int(device), is_bwd, gqa)
             if key in _LOAD_FAILURES:
                 raise RuntimeError(_LOAD_FAILURES[key])
             try:
@@ -445,7 +477,7 @@ class GdnHopperCudaEngine(BaseEngine):
                 else:
                     from . import cuda_host
 
-                    cuda_host._library(int(device), 0, False, True)
+                    cuda_host._library(int(device), 0, gqa, True)
             except Exception as exc:  # noqa: BLE001
                 _LOAD_FAILURES[key] = f"{type(exc).__name__}: {exc}"
                 raise
