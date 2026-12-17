@@ -3638,6 +3638,9 @@ SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequenc
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a pass serves: the recurrence of a linear-attention layer
 PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
+#: the blocks the longest pass of one sequence has on a kernel row in the sample's stack, in the order of its table, by what the GPU class
+#: has: none; the recurrence alone; and beside it the MLP's down multiply and the head with the quantise of its operand
+PASS_KERNEL_BLOCKS = ((), (PASS_KERNEL_BLOCK,), (PASS_KERNEL_BLOCK, "mlp.down", "output_head.quantize", "output_head"))
 
 
 def _pass_has_the_kernel_row(lines):
@@ -3929,10 +3932,11 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
     blocks = prompt["pass_blocks"]  # the blocks of a pass by what serves them, read from the plan of the pass: none on a copy, and on a kernel ...
-    assert blocks["copies"] == [] and blocks["kernels"] in ([], [PASS_KERNEL_BLOCK]), blocks  # ... the recurrence alone, where this GPU has its row
+    assert blocks["copies"] == [] and tuple(blocks["kernels"]) in PASS_KERNEL_BLOCKS, blocks  # ... the blocks with a kernel row, where this GPU has them
+    assert not set(blocks["kernels"]) & set(blocks["chains"]), blocks
     served = "every block of a pass is a reference chain: no prefill kernel"
     if blocks["kernels"]:
-        served = f"of a pass a kernel serves {PASS_KERNEL_BLOCK}; a reference chain serves {', '.join(blocks['chains'])}"
+        served = f"of a pass a kernel serves {', '.join(blocks['kernels'])}; a reference chain serves {', '.join(blocks['chains'])}"
     assert said.startswith("time to first token   reduced model: ") and said.endswith(
         f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; {served}; not a time to first token of record)"
     ), said

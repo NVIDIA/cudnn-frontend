@@ -253,10 +253,11 @@ def _case(out, sequences, calls):
     return lines[start], body, named
 
 
-def _planned_rows(out, of):
+def _planned_rows(out, of, tag="[op]"):
     """The blocks the plans of a prompt's passes serve on a kernel row, as the run read them from those plans before it fed the
-    prompt (its ``[op] kernel rows of the plans, <of>: N (blocks)`` line): the count a ``blocks of a pass`` line is held to."""
-    found = re.search(rf"^\[op\] kernel rows of the plans, {re.escape(of)}: (\d+) \((.*)\)$", out, re.MULTILINE)
+    prompt (its ``<tag> kernel rows of the plans, <of>: N (blocks)`` line): the count a line of the run that counts the kernel
+    rows of its passes is held to."""
+    found = re.search(rf"^{re.escape(tag)} kernel rows of the plans, {re.escape(of)}: (\d+) \((.*)\)$", out, re.MULTILINE)
     assert found, f"the run prints the kernel rows of the plans of its passes ({of})"
     names = found.group(2).split(", ") if found.group(2) else []
     assert int(found.group(1)) == len(names) == len(set(names)) and BLOCK in names, found.group(0)
@@ -449,7 +450,7 @@ assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{c
 import torch
 sys.path.insert(0, {models!r})
 import model_samples
-from model_samples import census, tie_out
+from model_samples import census, loop, tie_out
 from model_samples.qwen_dense import QwenDense
 
 SEQUENCES, PASS, RUN, STEPS, TOKENS, LAYERS = {sequences}, {tokens}, {run}, {steps}, {window}, {layers}
@@ -457,6 +458,8 @@ SEQUENCES, PASS, RUN, STEPS, TOKENS, LAYERS = {sequences}, {tokens}, {run}, {ste
 
 def say(text):
     print(text, file=sys.stderr, flush=True)
+
+{kernel_rows}
 
 
 def hold(name, held, text, reported=False):
@@ -484,6 +487,8 @@ except NotImplementedError as error:
     raise SystemExit(0)
 {row_or_skip}
 say(f"[hand-over] {{model_samples.check_environment().header()}}")
+planned = kernel_rows(session, [PASS])  # from the plans of the passes of the prompt, before it is fed
+say(f"[hand-over] kernel rows of the plans, {{SEQUENCES}} x {{PASS}} tokens: {{len(planned)}} ({{', '.join(planned)}})")
 session.load()
 verify.load()
 plain.load()
@@ -570,16 +575,20 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     sequences, tokens, run, steps, window = 1, 65, 12, 3, 6
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
     fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"))
+    fields["kernel_rows"] = KERNEL_ROWS
     out = area._program(HAND_OVER_PROGRAM, "[hand-over]", key, "run of a pass, decode steps and a verify step", **fields)
     lines = out.splitlines()
     # the run's own checks: the steps behind the pass, the row judged in the pass fed again, the pass traced on its own
     assert f"checks (1 sequence, {run} steps: {run} decode; behind a prompt of {tokens} tokens fed as {tokens} tokens)" in lines
     assert sum(line.startswith("  replay  ") and line.endswith("    PASS") for line in lines) == 1
     assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
+    # every kernel row of the plans of the prompt's passes judged in the passes fed again: the count is the plans' own
+    planned = _planned_rows(out, f"{sequences} x {tokens} tokens", "[hand-over]")
     blocks = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]
-    assert len(blocks) == 1 and blocks[0].endswith(
-        "1 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
-    ), blocks
+    inside = re.search(
+        r": (\d+) of (\d+) provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS$", "\n".join(blocks)
+    )
+    assert len(blocks) == 1 and inside and int(inside.group(1)) == int(inside.group(2)) == len(planned), (blocks, planned)
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
     assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], judged[0]

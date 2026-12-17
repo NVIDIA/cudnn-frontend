@@ -457,8 +457,10 @@ reads `8 passes, 8 x ... tokens`, so a row of a chart says whether its prompt we
 
 Its words about a prefill kernel are read from the plan of the pass: block by block, what a kernel serves, what a
 library call over a copy of the weights and what a reference chain. The line above is the one of a pass on reference
-chains alone; with the kernel row of the recurrence (compute capability 10.0, the provider stacks) it reads `of a pass
-a kernel serves linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`. While a
+chains alone; with the kernel row of the recurrence alone (compute capability 10.0, the stack `fe-cublas`) it reads `of
+a pass a kernel serves linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`,
+and in `native` on that class, where the MLP's down multiply and the head have their rows too, `of a pass a kernel
+serves linear_attention.prompt, mlp.down, output_head.quantize, output_head; a reference chain serves ...`. While a
 block of a pass is on a fallback row -- a reference chain, a library call over a copy -- the line keeps `not a time to
 first token of record` and the run's class is `orientation` with the reason `blocks of a prompt pass on fallback
 rows`: one kernel row beside chains does not
