@@ -8,8 +8,9 @@ The functions keep the quantisation rules and every intermediate cast of the ker
 a SiLU, a gate, the conv taps and the core output of the linear-attention step are each rounded to bf16 where those round them), and they
 accumulate every multiply and every reduction in ``acc`` -- fp64 by default.  fp64 is deliberate: an fp32 reference changes with
 the matmul precision mode of the environment, and a small accumulation error can cross a bf16 rounding midpoint.  The
-linear-attention step rounds each of its values to bf16 ONCE from that precision (:func:`round_bf16`): a cast of an fp64
-tensor rounds twice, and takes the even bf16 neighbour of a value near a midpoint whichever side the value stands on.
+linear-attention step rounds each of its values to bf16 ONCE from that precision (:func:`round_bf16`), and so does the
+twin of a prompt pass on its entries for its conv and its gated norm: a cast of an fp64 tensor rounds twice, and takes
+the even bf16 neighbour of a value near a midpoint whichever side the value stands on.
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -580,7 +581,7 @@ def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -
         if tap_rounding:
             product = product.to(BF16).to(acc)
         total = product if total is None else total.add_(product)
-    return F.silu(total).to(BF16).transpose(1, 2).flatten(0, 1)
+    return round_bf16(F.silu(total)).transpose(1, 2).flatten(0, 1)
 
 
 def gdn_gates(hidden, p, acc) -> torch.Tensor:
@@ -1173,7 +1174,7 @@ class GdnPromptEntries(GdnPromptRecurrence):
         o = rows.to(self.acc)
         inv = torch.rsqrt(o.square().mean(-1, keepdim=True) + self.eps)
         gate = self.gate.to(self.acc).reshape(o.shape)
-        return (((o * inv) * p.norm_weight.to(self.acc)) * (gate / (1 + torch.exp(-gate)))).to(BF16).flatten(1)
+        return round_bf16(((o * inv) * p.norm_weight.to(self.acc)) * (gate / (1 + torch.exp(-gate)))).flatten(1)
 
 
 class AttentionPrompt(_Reference):

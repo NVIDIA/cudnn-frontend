@@ -3432,6 +3432,57 @@ def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_on
     assert all(torch.equal(a, b) for a, b in zip(step(torch.float64), plain)), "the step's codes and state: those of the integer rounding at its four points"
 
 
+def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_norm_once(monkeypatch):
+    """The twin of a prompt pass on its entries forms two of the step's values for a whole pass: the SiLU of the conv
+    (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each goes
+    from the accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``), as the step's own functions round
+    them.  On made-up rows wide enough to hold values within half an fp32 unit of a midpoint both have the bytes of the
+    rounding in integer arithmetic where a cast has others; the conv of a pass with every product rounded is the step's conv
+    token by token, and the gated norm of handed rows is the value the step's gated norm codes."""
+    from types import SimpleNamespace
+
+    import torch.nn.functional as F
+    from model_samples.providers import GdnParams, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    generator = torch.Generator().manual_seed(11)
+    draw = lambda *shape: torch.randn(*shape, generator=generator).to(torch.bfloat16)  # noqa: E731
+    # (1) the conv of a pass: one sequence of two tokens, 2**20 channels; token t reads the columns t .. t + taps of the line
+    channels, taps, tokens = 1 << 20, 3, 2
+    wide = GdnParams(1, 1, 1, draw(channels, taps + 1), None, None, None, None, None)
+    slots, one_slot = RecurrentSlots(torch.zeros(2, 1, 1, 1), draw(2, taps, channels)), torch.ones(1, dtype=torch.int32)
+    x, history = draw(tokens, channels), slots.conv[one_slot.long()]  # the history in front of the pass, [1, channels, taps]: a copy
+    line, weight = torch.cat((history[0], x.T), dim=1).double(), wide.conv_weight.double()
+    for tap_rounding in (False, True):  # the entry's rounding points, then the chain's: every product rounded to bf16 first
+        total = None
+        for tap in range(taps + 1):  # a product of two bf16 values is exact in fp64
+            product = line[:, tap : tap + tokens].T * weight[:, tap]
+            product = product.to(torch.bfloat16).double() if tap_rounding else product
+            total = product if total is None else total + product
+        silu = F.silu(total)
+        want = _bf16_of_fp64_by_integers(silu)
+        rows = torch_ref.gdn_conv_rows(x, history, wide, tokens, torch.float64, tap_rounding=tap_rounding)
+        assert rows.dtype == torch.bfloat16 and torch.equal(rows.view(torch.int16), want.view(torch.int16)), "the conv of a pass: the fp64 SiLU rounded once"
+        assert int((silu.to(torch.bfloat16) != want).sum()) > 0, "the control: among these rows a cast takes another neighbour"
+    step = torch.cat([torch_ref.gdn_conv(x[token : token + 1], one_slot, wide, slots, torch.float64) for token in range(tokens)])
+    assert torch.equal(rows.double(), step), "with every product rounded: the step's conv, token by token"
+    # (2) the gated norm of handed rows: 64 rows of 32 value heads, 1,024 wide
+    count, heads, width, eps = 64, 32, 1024, 1e-6
+    layer = GdnParams(1, heads, width, None, None, None, 1 + 0.2 * draw(width), None, torch.tensor([0.05]), 0.05)
+    o, z = draw(count, heads, width), draw(count, heads, width)
+    twin = SimpleNamespace(params=layer, gate=z, eps=eps, acc=torch.float64)  # what the method reads of its twin: the last call's gate rows and parameters
+    normed = torch_ref.GdnPromptEntries.normed_of(twin, o)
+    wide_o, gate = o.double(), z.double()
+    value = ((wide_o * torch.rsqrt(wide_o.square().mean(-1, keepdim=True) + eps)) * layer.norm_weight.double()) * (gate / (1 + torch.exp(-gate)))
+    want = _bf16_of_fp64_by_integers(value).flatten(1)
+    assert normed.dtype == torch.bfloat16 and torch.equal(normed.view(torch.int16), want.view(torch.int16)), "the gated norm: the fp64 value rounded once"
+    assert int((value.to(torch.bfloat16).flatten(1) != want).sum()) > 0, "the control: among these rows a cast takes another neighbour"
+    real, coded = torch_ref.round_bf16, []
+    monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (coded.append(real(t)), coded[-1])[1])
+    torch_ref.gdn_norm_quantize(o, z, layer, eps, torch.float64)
+    assert len(coded) == 1 and torch.equal(coded[0].flatten(1).view(torch.int16), normed.view(torch.int16)), "the value the step's gated norm codes"
+
+
 def test_a_run_of_the_native_stack_through_its_last_line(monkeypatch, capsys, tmp_path):
     """The sample's ``main()`` with ``--stack native``, on stand-in providers, to its last line.  The kernel check runs without
     a flag; the planned table ends in its count of a step; the gate entry is judged against its twin inside its band,
