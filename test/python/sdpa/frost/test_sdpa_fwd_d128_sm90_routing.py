@@ -28,12 +28,14 @@ def _caps(name=_ROW):
 
 
 def _two_flavor_row(**over):
-    """The SM90 row with the D128 template's 128 x 128 tile spelled out, as #378 spells it: the
-    (128, 128) d-shape's Q and KV tile domains hold 64 (the D512 body) and 128 (D128). Equal to the
-    shipped row (test_two_flavor_policy_retains_the_historical_geometry); ``over`` varies one field."""
+    """Pin the SM90 tile domains independently of the shipped row.
+
+    At (128, 128) both axes offer 64 and 128. Row-split MLA at (192, 128)
+    also offers 128 query rows but keeps the 64-column KV tile.
+    """
     row = dataclasses.replace(
         _caps(),
-        tile_ms_by_d_shape=((_D128, frozenset({64, 128})),),
+        tile_ms_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 128}))),
         tile_ns_by_d_shape=((_D128, frozenset({64, 128})),),
     )
     return dataclasses.replace(row, **over)
@@ -199,6 +201,7 @@ _NOT_SERVED_GRAPHS = {
     "paged": (dict(has_paged_kv=True, page_size=64, padded=True), {}),
     "split_kv": ({}, dict(split_kv=2)),
     "sink": (dict(has_sink=True), {}),
+    "score_max": (dict(has_score_max=True), {}),
     "window_left": (dict(causal=True, window_left=16), {}),
     "window_right": (dict(right_band_widening=True, right_bound=4), {}),
     "pack_gqa": (dict(h_kv=2), dict(pack_gqa=True)),
@@ -314,6 +317,9 @@ def test_effective_tiles_read_the_selected_flavor():
 
     row, shipped = _two_flavor_row(), _caps()
     bare = dataclasses.replace(shipped, tile_ms_by_d_shape=(), tile_ns_by_d_shape=())
+    mla = _facts((192, 128), has_score_max=True)
+    assert engines.effective_tile_ms(row, mla) == {64, 128}
+    assert engines.effective_tile_ns(row, mla) == {64}
     for read in (engines.effective_tile_ms, engines.effective_tile_ns):
         assert read(row, _facts(128)) == read(row, _facts((120, 72))) == frozenset({64, 128})
         assert read(row, _facts(512)) == read(row, _facts((264, 504))) == read(row, _facts(256)) == read(row, _facts(64)) == frozenset({64})
@@ -336,10 +342,8 @@ def test_effective_tiles_read_the_selected_flavor():
     ids=["d128-128", "d128-64", "d128-mixed", "d120x72-128", "d512-own", "d512-pins-128", "d256-pins-128", "envelope-pins-128"],
 )
 def test_tile_knobs_are_judged_per_flavor(d, tile, why):
-    """mismatch() judges a pinned tile against the SELECTED d-shape's domain: (128, 128) admits both
-    tiles (each names its template), every other d-shape only the D512 body's 64, so no plan is
-    ranked at a tile its kernel would refuse at build. Inside (128, 128) the 128 tile names the D128
-    template: both axes must ask for it, and only exact (128, 128) head dims ride it."""
+    """Check square tiles against each selected head shape. Only exact (128, 128)
+    head dimensions can use the dedicated 128 x 128 tile. Row-split MLA uses 128 x 64."""
     from cudnn.sdpa.fwd import engines
 
     reason = engines.mismatch(_two_flavor_row(), _facts(d), engines.SdpaFwdKnobs(tile_m=tile[0], tile_n=tile[1]))
@@ -477,7 +481,7 @@ def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     assert c.FLAVOR_TILES == {c.D512_FLAVOR: (c.TILE_M, c.TILE_N), c.D128_FLAVOR: (128, 128)}
 
 
-@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
+@pytest.mark.parametrize("feature", list(_NOT_SERVED_GRAPHS))
 def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     """Decided once, up front: a (128, 128) declaration naming a feature D128 does not serve selects
     D512 directly, with or without other features; one D128 serves selects D128."""
@@ -496,7 +500,9 @@ def test_declared_features_spells_each_flag_once():
     assert c.declared_features() == c.declared_features(window_left=None, window_right=0, split_kv=1) == frozenset()
     assert c.declared_features(window_left=0) == {"window_left"}
     assert c.declared_features(window_right=1) == {"window_right"}
-    named = c.declared_features(thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2, bias_fp32=True)
+    named = c.declared_features(
+        thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2, bias_fp32=True, score_max=True
+    )
     assert named == set(c.D128_NOT_SERVED) | {"lengths"}
 
 
@@ -509,6 +515,7 @@ def test_d128_refusal_and_the_picker_read_one_table():
     flags = dict(
         thd_varlen=(False, True),
         has_sink=(False, True),
+        has_score_max=(False, True),
         window_left=(None, 16),
         window_right=(None, 4),
         seq_kv_lens_present=(False, True),
@@ -525,6 +532,7 @@ def test_d128_refusal_and_the_picker_read_one_table():
         declared = c.declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
+            score_max=params.has_score_max,
             window_left=params.window_left,
             window_right=params.window_right,
             lengths=params.seq_q_lens_present or params.seq_kv_lens_present,
@@ -560,7 +568,9 @@ def test_d512_template_params_messages_are_unchanged():
     cases = {
         "SM90 D512 requires uniform FP16 or BF16 Q/K/V/O": dict(dtype_qkv=0),
         "SM90 D512 PackGQA requires a positive head ratio sharing a factor with tile_m=64": dict(pack_gqa=True, qh_per_kh=3),
-        "SM90 D512 THD uses the natural single-tile work decoder": dict(thd_varlen=True, seq_kv_lens_present=True, sched_policy=1),
+        "SM90 D512 THD uses the natural single-tile work decoder; causal packed MLA score_max also supports LPT": dict(
+            thd_varlen=True, seq_kv_lens_present=True, sched_policy=1
+        ),
         "SM90 D512 window_left must be an integer in [0, 2**30)": dict(window_left=-1),
         "SM90 D512 bottom_right repeats the alignment causal implies; the canonical spelling is None": dict(causal=True, bottom_right=True),
     }
@@ -576,6 +586,7 @@ def test_d512_template_params_messages_are_unchanged():
     [
         (dict(thd_varlen=True, seq_kv_lens_present=True), "THD"),
         (dict(has_sink=True), "attention sinks"),
+        (dict(has_score_max=True), "score_max output"),
         (dict(window_left=16), "a sliding window"),
         (dict(window_right=4), "a widened right band"),
         (dict(pack_gqa=True, qh_per_kh=2), "PackGQA"),
@@ -583,7 +594,7 @@ def test_d512_template_params_messages_are_unchanged():
         (dict(split_kv=2), "split-KV"),
         (dict(has_bias=True, bias_fp32=True, head_tile=128), "an FP32 additive bias"),
     ],
-    ids=["thd", "sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
+    ids=["thd", "sink", "score-max", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
 )
 def test_d128_template_params_refuse_what_d512_keeps(over, feature):
     """validate_params(flavor=D128), one case per refusal; each is a specialization D512 accepts."""
