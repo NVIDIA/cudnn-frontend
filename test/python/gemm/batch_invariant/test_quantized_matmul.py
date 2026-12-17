@@ -105,6 +105,17 @@ def test_quantized_direct_training_preserves_rows(quantized_device, fmt):
     assert_bitwise(actual, {"out": training[..., indices, :]}, "repacked and repeated training rows")
 
 
+def test_mixed_decode_rows_match_prefill_at_partial_k_block(gemm_device):
+    # K = 384 is not a multiple of the 256-element k-block: decode and prefill must still run the same padded K-steps
+    case = make_case("mxfp8_mxfp4", gemm_device, m=257, n=256, k=384)
+    prefill = build_quantized(case, torch.bfloat16)()["out"]
+    x, w = case.decoded()
+    torch.testing.assert_close(prefill, ((x @ w.transpose(-2, -1)) * case.alpha).to(prefill.dtype), rtol=0.008, atol=0.002)
+    for indices in ([256], [0, 17, 256, 17]):
+        decode = build_quantized(case.select_rows(indices), torch.bfloat16)()
+        assert_bitwise(decode, {"out": prefill[..., indices, :]}, f"decode rows {indices}")
+
+
 def test_groupwise_k_scale_staging_preserves_rows(gemm_device):
     # K-contiguous scales: the multi-wave launch and the few-row launch stage them differently.
     case = make_case("groupwise", gemm_device, m=4096, n=4096, k=512)

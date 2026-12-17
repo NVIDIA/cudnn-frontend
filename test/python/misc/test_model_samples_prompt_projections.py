@@ -28,8 +28,12 @@ own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` 
 * the bars of a row-wise block on their own: the cosine of every row, which is gated, what is printed, and what the
   bars leave alone;
 * a part of a prompt behind a step's override of the in-projection: the row of the full chunk's plan, where the load
-  kept no 8-bit codes for the entry;
-* the README: the lines of the rows are rendered from the table.
+  kept no 8-bit codes for the entry -- selected before the entry is asked, so under a merge rule the entry does not
+  take the part still runs, and the entry's decline stays where the entry was asked for;
+* what a run says served the passes of a prompt it fed: read from the plan of every part, where the full chunk's plan
+  -- the table a run prints before the load -- names the in-projection's chain: a short prompt, a full chunk with a
+  short remainder, a prompt of one token;
+* the lines the table renders of the rows for a README (``configs.readme_table``): the row of that pass.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -55,6 +59,9 @@ GRAPH_KEY = "fe.batch_invariant_matmul_fp8"  # the row behind each of the two: a
 BAND = "bf16_rounding"
 BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
 LAST_ROWS = 32  # the last row count of the in-projection's row
+#: the blocks of the MLP and of the head, which have kernel rows of a pass of their own (``test_model_samples_prompt_mlp_head.py``):
+#: where a test of this module states the whole list of what serves a pass, they are held to their chains
+BEHIND = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -251,7 +258,8 @@ def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
 
     passes = QwenDense().pass_model()
     table = configs.PROMPT_PROVIDERS
-    on_chain = {RECURRENCE: "torch_ref.gdn_prompt"}  # the linear-attention block on its chain: its row is not this module's
+    # the linear-attention block, the MLP and the head on their chains: their rows are not this module's
+    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: table[block][-1].key for block in BEHIND}}
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
         return blocks.plan(table, passes.regimes, facts, sequences, tokens, stack, on_chain, model=passes, options=options or None, source=passes.table_source)
@@ -487,18 +495,17 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
     the part are the table's.  Stated device facts, no load."""
     import types
 
-    import model_samples
-    from model_samples import blocks
+    from model_samples import Session, TextIO, blocks
     from model_samples.qwen_dense import QwenDense, configs
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
     full = QwenDense()
-    text = model_samples.TextIO.synthetic(full.geometry.vocab)
+    text = TextIO.synthetic(full.geometry.vocab)
 
     def planned(stack, overrides):
-        session = model_samples.Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides)
+        session = Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides)
         session.plan_table()
         return session
 
@@ -544,11 +551,154 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
     assert keys(other.pass_plan(26)) == (ENTRY_KEY, LIBRARY_KEY), "an override of the step's out-projection moves no row of a part"
 
 
-# ---------------------------------------------------------------------- the README
-def test_the_readme_names_the_rows_as_the_table_renders_them():
-    """The family README's lines of the two rows are the table's own (``configs.readme_table``): a pass of 32 rows on the
-    stack ``native`` and compute capability 10.0 shows both, a pass of 64 rows the graph's row of each -- a block with
-    a row for a range of row counts shows the row of that pass -- and the stack ``reference`` the chains."""
+def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds_no_codes_for_is_asked(monkeypatch):
+    """The merge rule ``own_scale`` keeps one scale per weight row, which ``cudnn.Fp8ProjectionDecode`` does not take: a
+    session with it names another row for the step's in-projection (``projection.fp8.in=cublas.bf16_dequantized``).
+    Where the full chunk is on the chain by its rows -- a table with the step's rows alone above the chains --, the load
+    keeps no 8-bit codes of that weight, and a part of 2 to 32 rows runs the row of the full chunk's plan -- selected
+    from the table before the entry is built: built, the entry is asked for its support and declines the merge rule
+    on behalf of a call the part never makes.  The entry's decline stays where the entry is the row that was asked
+    for: a part planned before the load, a load that holds the 8-bit codes, and a step without the override.  On the
+    table as it is the graph's row serves the full chunk on the stored codes: the load keeps them and a short part
+    runs its entry, and under ``own_scale`` the graph declines the full chunk by its name, before the load.  Stated
+    device facts, no load."""
+    import types
+
+    from model_samples import Session, TextIO, blocks
+    from model_samples.qwen_dense import QwenDense, configs
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    other_row = "cublas.bf16_dequantized"
+
+    def planned(merge_rule, overrides):
+        session = Session(full, text, sequences=1, stack="fe-entries", device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides, merge_rule=merge_rule)
+        session.plan_table()
+        return session
+
+    def loaded(merge_rule, stored=()):
+        session = planned(merge_rule, {IN: other_row})
+        session.weights = types.SimpleNamespace(stored=(*session.stored_weights(), *stored), uncopied=session.uncopied_weights())  # what its load keeps
+        return session
+
+    # the table as it is: the graph's row serves the full chunk on the stored codes, so the load keeps them and a part runs its own row;
+    # under the rule that keeps one scale per weight row the graph declines the full chunk by its name, before the load
+    kept = loaded("largest_scale")
+    assert kept.plan.rows[IN].key == other_row and kept.pass_plans[kept.pass_chunk].rows[IN].key == GRAPH_KEY and IN in kept.weights.stored
+    assert (kept.pass_plan(33).rows[IN].key, kept.pass_plan(26).rows[IN].key) == (GRAPH_KEY, ENTRY_KEY) and kept.pass_plan(26).overridden == ()
+    with pytest.raises(NotImplementedError, match="numerical note BATCH_INVARIANT takes one scale per weight; the merge rule 'own_scale' keeps one"):
+        planned("own_scale", {IN: other_row})
+
+    # a table with the step's rows alone above the chains: the full chunk of the in-projection on its chain, by its rows
+    table = configs.PROMPT_PROVIDERS
+    monkeypatch.setitem(table, IN, [*configs._step_rows(IN), table[IN][-1]])
+    monkeypatch.setitem(table, OUT, [*configs._step_rows(OUT, keep=lambda row: row.key == LIBRARY_KEY), table[OUT][-1]])
+    for merge_rule in ("largest_scale", "own_scale"):
+        session = loaded(merge_rule)
+        assert session.plan.rows[IN].key == other_row and IN not in session.weights.stored, merge_rule
+        assert session.pass_plan(33).rows[IN].key == CHAIN_KEY, f"{merge_rule}: more rows than the row's, the chain by its rows"
+        part = session.pass_plan(26)
+        assert part.rows[IN].key == CHAIN_KEY, f"{merge_rule}: the part runs the in-projection on the row of the full chunk's plan"
+        assert part.overridden == () and session.pass_plans[26] is part, "the stack's own choice, kept as the plan of that part"
+    # where the entry is the row that was asked for, its decline is the answer
+    with pytest.raises(NotImplementedError, match="own_scale"):
+        planned("own_scale", {IN: other_row}).pass_plan(26)  # planned before the load: a plan the load is planned with
+    with pytest.raises(NotImplementedError, match="own_scale"):
+        loaded("own_scale", stored=(IN,)).pass_plan(26)  # a load that holds the 8-bit codes: the part's own row serves
+    with pytest.raises(NotImplementedError, match="own_scale"):
+        planned("own_scale", {})  # the step's own row is the entry
+    assert planned("largest_scale", {IN: other_row}).pass_plan(26).rows[IN].key == ENTRY_KEY, "the entry's own rule: a part planned before the load"
+
+
+# ---------------------------------------------------------------------- what served the passes of a prompt
+def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
+    """On a table with the step's rows alone above the chains -- the graph's rows behind them, and what a run says with
+    them, are held in ``test_model_samples_prompt_graph_block.py`` -- the in-projection has a row for 2 to 32 rows of a
+    pass and its chain above them.  The full chunk's plan -- the table
+    of a pass a run prints before the load, ``Session.pass_blocks`` -- therefore names the chain, and a prompt of 26
+    tokens of one sequence runs the entry.  What a run says served the passes of a prompt it fed
+    (``Session.fed_blocks``, the list of a performance report and of its first-token line) is read from the plan of
+    every part: a short prompt names the entry; a prompt of a full chunk and a short remainder names the block in both
+    lists, each time with the passes it is said of; a prompt whose passes are all served as the full chunk is, and a
+    prompt of one token -- a decode step, no pass -- have the full chunk's lists; a part behind a step's override is
+    named on the row it ran; a session on route ``decode-step`` has no list.  Rows count, not tokens.  Stated device
+    facts, no load."""
+    import types
+
+    from model_samples import Session, TextIO, blocks, loop
+    from model_samples.qwen_dense import QwenDense, configs
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    for block in BEHIND:  # the MLP and the head on their chains: their rows are not this module's, and its lists are whole
+        monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, configs.PROMPT_PROVIDERS[block][-1:])
+    # the step's rows alone above the chains: the full chunk of the in-projection on its chain, by its rows
+    table = configs.PROMPT_PROVIDERS
+    monkeypatch.setitem(table, IN, [*configs._step_rows(IN), table[IN][-1]])
+    monkeypatch.setitem(table, OUT, [*configs._step_rows(OUT, keep=lambda row: row.key == LIBRARY_KEY), table[OUT][-1]])
+
+    def loaded(stack, sequences=1, **more):
+        session = Session(full, text, sequences=sequences, stack=stack, device="cuda:0", capacity=600, **{"prefill": ROUTE, **more})
+        session.plan_table()
+        session.weights = types.SimpleNamespace(stored=session.stored_weights(), uncopied=session.uncopied_weights())  # what its load keeps
+        return session
+
+    def fed(session, tokens):
+        """``(the parts of a prompt of ``tokens`` tokens as a run prints them, what served the passes among them)``."""
+        parts = session.prompt_parts(tokens)
+        return loop.parts_text(parts), session.fed_blocks(parts)
+
+    native = loaded("native")
+    nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
+    assert native.pass_chunk == 8192 and nominal["kernels"] == [RECURRENCE, OUT] and IN in nominal["chains"] and not nominal["copies"]
+    chains = [label for label in nominal["chains"] if label != IN]
+    # a short prompt: its one pass ran the entry, and the list names it -- the full chunk's names the chain of a pass that did not run
+    parts, short = fed(native, 26)
+    assert parts == "26 tokens" and short == {"kernels": [IN, RECURRENCE, OUT], "copies": [], "chains": chains} and short != nominal
+    assert native.pass_plans[26].rows[IN].key == ENTRY_KEY and short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
+    assert loop.pass_blocks_text(short) == f"of a pass a kernel serves {IN}, {RECURRENCE}, {OUT}; a reference chain serves {', '.join(chains)}"
+    assert loop.pass_fallbacks(short) == chains, "blocks on a fallback row remain: the time of that prompt is no figure of record"
+    # a full chunk and a short remainder: the block is on its chain in one pass and on its entry in the other, and each list says of which
+    parts, both = fed(native, 8192 + 26)
+    assert parts == "8,192 + 26 tokens" and both["kernels"] == [f"{IN} (passes of 26 tokens)", RECURRENCE, OUT] and both["copies"] == []
+    assert both["chains"] == [f"{IN} (passes of 8,192 tokens)" if label == IN else label for label in nominal["chains"]]
+    said = loop.pass_blocks_text(both)
+    assert said.startswith(f"of a pass a kernel serves {IN} (passes of 26 tokens), {RECURRENCE}, {OUT}; a reference chain serves ")
+    assert f", {IN} (passes of 8,192 tokens), " in said and IN in " ".join(loop.pass_fallbacks(both))
+    assert fed(native, 3 * 8192 + 2)[1]["kernels"][0] == f"{IN} (passes of 2 tokens)", "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
+    # passes that are all served as the full chunk is: its lists, word for word
+    for tokens, parts in ((33, "33 tokens"), (8192, "8,192 tokens"), (8192 + 33, "8,192 + 33 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
+        assert fed(native, tokens) == (parts, nominal), tokens
+    # a prompt of one token is a decode step: no pass ran, and the lists are those of the pass the route has
+    assert native.prompt_parts(1) == [(0, 1)] and fed(native, 1) == ("1 decode step", nominal)
+    # rows, not tokens: at four sequences a pass of 8 tokens is 32 rows and one of 26 tokens 104
+    four = loaded("native", sequences=4)
+    assert fed(four, 8)[1] == short and fed(four, 26)[1] == four.pass_blocks() == nominal and four.pass_chunk == 2048
+    # the stack of the entries alone: the in-projection beside the recurrence, the out-projection on its chain; a stack without the rows: no change
+    entries = loaded("fe-entries")
+    assert fed(entries, 26)[1]["kernels"] == [IN, RECURRENCE] and OUT in fed(entries, 26)[1]["chains"] and IN in entries.pass_blocks()["chains"]
+    for stack in ("fe-cublas", "reference"):
+        other = loaded(stack)
+        assert fed(other, 26)[1] == fed(other, 8192 + 26)[1] == other.pass_blocks(), stack
+    # behind a step's override the part runs on the row of the full chunk's plan, the chain: named as it ran
+    moved = loaded("native", overrides={IN: CHAIN_KEY})
+    assert fed(moved, 26)[1] == moved.pass_blocks() and moved.pass_plans[26].rows[IN].key == CHAIN_KEY
+    # route decode-step has no pass: no parts, no list
+    steps = loaded("native", prefill="decode-step")
+    assert steps.prompt_parts(26) == [] and steps.fed_blocks([]) is None and steps.pass_blocks() is None
+
+
+# ---------------------------------------------------------------------- the lines of the rows as the table renders them
+def test_the_table_renders_the_row_of_that_pass_for_each_projection():
+    """The lines of the two rows as the table renders them for a README (``configs.readme_table``): a pass of 32 rows on
+    the stack ``native`` and compute capability 10.0 shows both, a pass of 64 rows the graph's row of each -- a block
+    with a row for a range of row counts shows the row of that pass -- and the stack ``reference`` the chains."""
     from model_samples.qwen_dense import QwenDense, configs
 
     calls = QwenDense().pass_model().calls_text()
@@ -571,6 +721,3 @@ def test_the_readme_names_the_rows_as_the_table_renders_them():
     assert lines("fe-entries", (10, 0), LAST_ROWS)[IN] == short[IN] and lines("fe-entries", (10, 0), LAST_ROWS)[OUT] == on_chain
     for stack, cc in (("reference", (10, 0)), ("native", (10, 3)), ("native", (10, 7)), ("fe-cublas", (10, 0))):
         assert f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[IN] and f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[OUT], (stack, cc)
-    readme = (MODELS / "qwen_dense" / "README.md").read_text()
-    assert short[IN] in readme and short[OUT] in readme, "the README's lines of the two rows are rendered from the table"
-    assert longer[IN] in readme and longer[OUT] in readme, "... and the lines of the graph's rows"

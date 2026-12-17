@@ -64,6 +64,12 @@ OTHER_ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"  # a ke
 AROUND = "cudnn_kernel_cutlass_frost_state_snapshot"  # a kernel of cuDNN Frontend that no entry names
 CHAIN_KERNEL = "void at::native::(anonymous namespace)::elementwise_kernel<at::native::mul>(int)"
 GATHER = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int>(int)"
+#: the blocks of the MLP and of the head, which have kernel rows of a pass of their own (``test_model_samples_prompt_mlp_head.py``):
+#: where a test of this module states the whole list of what serves a pass, or writes out the launches of one, they are held to their chains
+BEHIND = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
+#: the row of the linear-attention block that runs the public operation alone, between the chain's functions: the default row of a
+#: pass runs the conv and the gated norm on their entries beside it (``test_model_samples_prompt_layer.py``)
+OPERATION_KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -400,7 +406,8 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
 
     passes = QwenDense().pass_model()
     table = configs.PROMPT_PROVIDERS
-    on_chain = {RECURRENCE: "torch_ref.gdn_prompt"}  # the linear-attention block on its chain: its row is not this module's
+    # the linear-attention block, the MLP and the head on their chains: their rows are not this module's
+    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: table[block][-1].key for block in BEHIND}}
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
         return blocks.plan(table, passes.regimes, facts, sequences, tokens, stack, on_chain, model=passes, options=options or None, source=passes.table_source)
@@ -756,7 +763,8 @@ def test_the_kernel_check_holds_a_call_of_the_graph_to_the_kernels_of_its_engine
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
-    on_chain = {RECURRENCE: "torch_ref.gdn_prompt"}
+    # the linear-attention block, the MLP and the head on their chains: the records below are written for the graph's calls and for chains
+    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: configs.PROMPT_PROVIDERS[block][-1].key for block in BEHIND}}
     plan = blocks.plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 8192, "native", on_chain, model=passes, source=passes.table_source)
     sites = census.expected(plan, passes)
     graphs = [index for index, site in enumerate(sites) if site.block in (IN, OUT)]
@@ -811,7 +819,9 @@ def test_a_kernel_of_the_graphs_engine_is_no_kernel_of_the_recurrence():
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
-    plan = blocks.plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 8192, "native", None, model=passes, source=passes.table_source)
+    # the row of the operation alone, and the MLP and the head on their chains: the records are written for these rows
+    selected = {RECURRENCE: OPERATION_KEY, **{block: configs.PROMPT_PROVIDERS[block][-1].key for block in BEHIND}}
+    plan = blocks.plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 8192, "native", selected, model=passes, source=passes.table_source)
     sites = census.expected(plan, passes)
     operation = next(index for index, site in enumerate(sites) if site.block == RECURRENCE)
     assert [(kernel.id, kernel.relation) for kernel in sites[operation].kernels if kernel.relation == "engine"] == [("gdn_forward", "engine")]

@@ -177,6 +177,27 @@ and makes the chain's codes of handed rows (``torch_ref.GdnPromptRecurrence``; b
 both parts of the block; ``torch_ref.gdn_chains`` in it stands for the three functions of the chain around the call
 and is no name of ``torch_ref`` itself.
 
+``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates`` is the same block with two more of
+its parts on entries of the package, one call each for the whole pass: the causal conv on ``cudnn.ops.causal_conv1d``
+(``docs/operations/causal_conv1d/causal_conv1d.md``) and the gated RMSNorm with the static 8-bit quantisation on
+``cudnn.GatedNormQuantPrefill`` (``docs/operations/normalizations/gated_norm_quant_prefill.md``).  The conv is handed the
+rows of the pass as channel-last storage of its own -- one copy, this adapter's launch: the rows it is handed are a
+slice of the in-projection's rows -- with the history of every sequence as the initial state, and returns the conv's
+rows and the history the pass leaves, which the adapter writes into the slots.  The norm reads the operation's rows and
+the gate rows where they stand (the rows of the wider in-projection row bind as they are), the layer's norm weight and
+static scale on the device, and writes the bf16 rows and the codes into buffers of the call's own.  The beta / alpha
+projection has no entry and stays the chain's function (``torch_ref.gdn_gates``), in ONE call for every row of the
+pass where the chain calls it once a token: the function is row-wise and keeps no state, so the adapter hands it the
+rows of the pass as they stand.  That a row's value is the same bf16 value at both row counts is the multiply's
+doing and no statement of the function, so a checked pass holds the values of that one call to the chain's, byte for
+byte, on a line of its own (``tie_out``: ``gate values``).  It holds where the run accumulates in fp64, the default:
+there the two sums of a row are far closer than a bf16 step.  Under fp32 accumulation (``reference_precision``
+``ieee-fp32``) they are not -- a few values in ten thousand come out on the other side of a rounding -- so there the
+adapter keeps the chain's calls, one a token.  The conv sums its
+four products in fp32 without a rounding in between, where the chain rounds every product to bf16, and the norm
+normalises in fp32 and rounds once: the adapter names its twin, the chain of a pass that also keeps each part at the
+entry's rounding points and the gate values token by token (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
+
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;
 ``launch_facts`` hands the kernel check the entry's own answers for a row count -- the symbols of the kernels it compiled, its
@@ -249,6 +270,9 @@ SOURCE_FILES = (
     "norm/frost/norm_pair_quant_decode.py",
     "norm/frost/kernel/norm_pair_quant_decode_config.py",
     "norm/frost/kernel/norm_pair_quant_decode_f16.py",
+    "norm/frost/gated_norm_quant_prefill.py",
+    "norm/frost/kernel/gated_norm_quant_prefill_config.py",
+    "norm/frost/kernel/gated_norm_quant_prefill_f16.py",
     "gemm/frost/projection_decode/fp8_projection_decode.py",
     "gemm/frost/projection_decode/kernel/fp8_projection_decode_config.py",
     "gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py",
@@ -833,12 +857,16 @@ class GatedDeltaNetPromptBlock(BlockBase):
             declined = error.__cause__
             if not isinstance(declined, self._declines()):
                 raise
-            name = self.entry.split(" ")[0]
+            name = self._declining()
             if self._unmet():
                 raise NotImplementedError(f"{name} declines this installation at its first use: {declined}") from None
             if self.row.form and self._default_form_serves(sequences, tokens):
                 raise NotImplementedError(f"{name} declines what the row passes at its first use ({form_of(self.row.form)}): {declined}") from None
             raise ValueError(f"{name} declined the operands this adapter built for its first use: {declined}") from None
+
+    def _declining(self) -> str:
+        """The entry a decline of the last call is the answer of, as a sentence names it: the operation."""
+        return self.entry.split(" ")[0]
 
     def _default_form_serves(self, sequences: int, tokens: int) -> bool:
         """Whether the operation takes the scratch operands of the pass's shape in its default form -- the row's form left
@@ -913,6 +941,172 @@ class GatedDeltaNetPromptBlock(BlockBase):
         except self._declines() as error:
             raise RuntimeError(f"cudnn.linear_attention.gated_delta_net declined the operands of this pass: {error}") from error
         return gdn_norm_quantize(self.rows, z, p, self.eps, self.acc)
+
+
+class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
+    """The linear-attention layer of a prompt pass with three of its four parts on entries of cuDNN Frontend, each ONE call
+    a layer for every token of every sequence of the pass: the causal conv (``cudnn.ops.causal_conv1d``, the history of
+    every sequence in and out), the recurrence (``cudnn.linear_attention.gated_delta_net``, in place on the layer's state
+    pool, as the block above calls it) and the gated RMSNorm with the static 8-bit quantisation
+    (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry: the chain's function, ONE call a layer
+    for every row of the pass as well where the run accumulates in fp64 (``_gate_values``), and the chain's calls
+    token by token where it accumulates in fp32 (``_gate_values_by_token``)."""
+
+    #: the conv's kernels are the operation's route for the call and the recurrence's its engine's plan; the norm's entry is
+    #: one launch a call; around them the chains' families (the beta / alpha projection, the copies and gathers of this adapter)
+    kernels = (
+        Kernel("causal_conv1d", "cuDNN FE", "engine"),
+        Kernel("gdn_forward", "cuDNN FE", "engine"),
+        Kernel("gated_norm_quant_prefill", "cuDNN FE", "exact", 1),
+        *PYTORCH_CHAIN_WITH_MULTIPLY,
+    )
+    #: set around a call a check of the pass compares (``tie_out.PassTap``); every other call keeps none of the three below,
+    #: so a plan a session caches for a pass size holds no tensor of the pass it last ran
+    comparing = False
+    conv = None  # of a compared call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
+    normed = None  # of a compared call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
+    gate_values = None  # of a compared call: the beta / alpha logits ``[rows, 2 V]`` bf16, as the one call of the chain's function made them
+    _asked = "cudnn.linear_attention.gated_delta_net"  # the entry the last call reached last: whose answer a decline is
+
+    def _declining(self) -> str:
+        return self._asked
+
+    def release(self) -> None:
+        """Drops what a compared call kept: behind the comparison the block holds none of the pass's tensors."""
+        self.conv = self.normed = self.gate_values = None
+
+    def _causal_conv(self):
+        """The public conv, or ``None`` where the installed package has none that takes and returns a history."""
+        import inspect
+
+        try:
+            from cudnn.ops import causal_conv1d as operation
+        except ImportError:
+            return None
+        named = inspect.signature(operation).parameters
+        return operation if "initial_states" in named and "return_final_states" in named else None
+
+    def _norm_entry(self):
+        """The class of the gated norm + quantise entry, or ``None`` where the installed package has none."""
+        import cudnn
+
+        try:
+            return cudnn.GatedNormQuantPrefill
+        except (AttributeError, ImportError):
+            return None
+
+    def _installed(self) -> None:
+        import cudnn
+
+        super()._installed()
+        for found, what in (
+            (self._causal_conv(), "cudnn.ops.causal_conv1d with a history (initial_states)"),
+            (self._norm_entry(), "cudnn.GatedNormQuantPrefill"),
+        ):
+            if found is None:
+                raise NotImplementedError(f"needs nvidia-cudnn-frontend with {what}; this is {cudnn.__version__}: install from the checkout (see README)")
+
+    def _norm(self, device, heads: int):
+        """The entry of the gated norm for ``heads`` value heads on ``device``, in the form that writes the bf16 rows beside
+        the codes, built once."""
+        key = ("GatedNormQuantPrefill", str(device), heads, self.eps)
+        if key not in _ENTRIES:
+            entry = self._norm_entry()(device, heads, self.eps, bf16=True, quant="e4m3_static")
+            entry.compile()
+            _ENTRIES[key] = entry
+        return _ENTRIES[key]
+
+    def _conv_rows(self, x, slot_ids, p, slots, sequences: int, tokens: int):
+        """The conv of every token of the pass in one call -> ``[rows, channels]`` bf16, sequence by sequence.  The entry
+        reads channel-last rows of its own: the rows of the pass are copied once into ``[sequences, tokens, channels]``.
+        The history of every sequence goes in as the initial state and what the entry returns for it is written back
+        into the slots: the last columns of the old history and the rows of the pass, as that many decode steps leave it."""
+        idx = slot_ids.long()
+        rows = x.unflatten(0, (sequences, tokens)).contiguous()
+        weight = p.conv_weight if p.conv_weight.is_contiguous() else p.conv_weight.contiguous()
+        history = slots.conv_storage[idx].transpose(1, 2).contiguous()  # [sequences, channels, taps]: a block of the call's own
+        out, history = self._causal_conv()(rows.transpose(1, 2), weight, None, "silu", initial_states=history, return_final_states=True)
+        slots.conv_storage[idx] = history.transpose(1, 2)
+        return out.transpose(1, 2).flatten(0, 1)
+
+    def _gated_norm(self, o, z, p):
+        """The gated norm and the codes of every row of the pass in one call -> ``(rows [rows, V * D] bf16, codes [rows,
+        V * D] uint8)``, buffers of the call's own."""
+        import torch
+
+        rows, width = o.shape[0], p.value_heads * p.head_dim
+        normed = torch.empty((rows, width), dtype=torch.bfloat16, device=o.device)
+        codes = torch.empty((rows, width), dtype=torch.float8_e4m3fn, device=o.device)
+        self._norm(o.device, p.value_heads)(o if o.is_contiguous() else o.contiguous(), z, p.norm_weight, p.out_scale, codes, normed)
+        return normed, codes.view(torch.uint8)
+
+    def _gate_values(self, hidden, p):
+        """The beta / alpha logits of every row of the pass -> ``[rows, 2 V]`` bf16, the beta logits first: ONE call of
+        the chain's function over the rows of the pass, in the run's accumulation precision.  The chain calls that
+        function once a token, with one row a sequence; a checked pass holds these values to the chain's byte for
+        byte (``compared``, ``tie_out``: the line ``gate values``)."""
+        import torch
+
+        from .torch_ref import gdn_gates
+
+        return gdn_gates(hidden, p, self.acc).to(torch.bfloat16)
+
+    def _gate_values_by_token(self, hidden, p, sequences: int, tokens: int):
+        """The same logits as the chain makes them -> ``[rows, 2 V]`` bf16: the chain's function once a token, one row a
+        sequence, stacked in the pass's row order.  The way of a run that accumulates in fp32: there the multiply does
+        not sum a row's products to the same bf16 value at both row counts, and one call over the rows of the pass
+        gives other bytes than the chain's calls."""
+        import torch
+
+        from .torch_ref import gdn_gates
+
+        hs = hidden.unflatten(0, (sequences, tokens))
+        return torch.stack([gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16) for t in range(tokens)], dim=1).flatten(0, 1)
+
+    def compared(self, out):
+        """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
+        block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it -- and the
+        gate values the one call of the chain's function made.  The last three are those of a call made while
+        ``comparing`` was set; of any other call they are ``None``."""
+        return (self.rows, out.codes, self.conv, self.normed, self.gate_values)
+
+    def twin(self, reference):
+        """The reference chain of a pass, which also keeps each part at its entry's rounding points and its own gate
+        values, token by token; it is handed this block, whose conv rows of the same call its recurrence is fed for
+        the band of the operation."""
+        from .torch_ref import GdnPromptEntries
+
+        return GdnPromptEntries(reference.row, reference.model, reference.facts, reference.options, block=self)
+
+    def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
+        import torch
+
+        p, sequences = params, int(slot_ids.shape[0])
+        K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
+        declines = self._declines()
+        try:
+            self._asked = "cudnn.ops.causal_conv1d"
+            c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
+            # the beta / alpha projection has no entry: the chain's function -- one call for the rows of the pass where the
+            # run accumulates in fp64, the chain's calls token by token where it accumulates in fp32
+            if self.acc == torch.float64:
+                ba = self._gate_values(hidden, p)
+            else:
+                ba = self._gate_values_by_token(hidden, p, sequences, tokens)
+            q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
+            k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
+            v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
+            g, beta = ba[:, p.value_heads :].contiguous(), ba[:, : p.value_heads].contiguous()
+            cu_seqlens = torch.arange(0, (sequences + 1) * tokens, tokens, dtype=torch.int32, device=x.device)
+            self._asked = "cudnn.linear_attention.gated_delta_net"
+            self.rows = self._recurrence(q, k, v, g, beta, cu_seqlens, slots.state, slot_ids, p.a_log, p.dt_bias)
+            self._asked = "cudnn.GatedNormQuantPrefill"
+            normed, codes = self._gated_norm(self.rows, z, p)
+        except declines as error:
+            raise RuntimeError(f"{self._asked} declined the operands of this pass: {error}") from error
+        if self.comparing:  # the twin of this call reads the conv's rows, the comparison all three
+            self.conv, self.normed, self.gate_values = c, normed, ba
+        return ScaledTensor(codes, p.out_scale_value)
 
 
 def form_of(form) -> str:
@@ -2297,6 +2491,11 @@ class SwigluFp4DecodeBlock(EntryBlock):
     what = "the fused 4-bit gate / up decode step"
     kernels = (Kernel("swiglu_fp4", "cuDNN FE", "exact", launches=1, shape="entry"),)  # one launch per call of the block
     stored_weights = True  # the weight is multiplied on its stored 4-bit codes: the loader keeps them for this block, in ``stored_layout``
+    # the operand is the quantised row of the norm in front of the MLP: from that block's kernel in the layout (the decode
+    # step's pair: one launch), from its reference chain row by row -- a prompt pass today -- and then ``_operand`` brings
+    # the block scales into the layout by launches of PyTorch's, which the census of such a plan names (``kernels_in``)
+    operand_block = "add_norm_quantize"
+    layout_kernels = (Kernel("pytorch", "PyTorch"),)
     _twin = None
     _scalars = None  # (kind, values, device) -> the one-element fp32 tensor the kernel reads: built once per value, never inside a later step
 

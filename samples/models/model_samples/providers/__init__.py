@@ -48,6 +48,10 @@ ENTRY_NAMES: Dict[str, str] = {
     "fe.gdn_decode_fused": "cudnn.GdnDecodeFused",
     "fe.gdn_verify_fused": "cudnn.GdnVerifyFused",
     "fe.gated_delta_net+torch_ref.gdn_chains": "cudnn.linear_attention.gated_delta_net between torch_ref.gdn_conv, torch_ref.gdn_gates and torch_ref.gdn_norm_quantize",
+    "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": (
+        "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
+        "torch_ref.gdn_gates in front of the recurrence (one call for the pass as well under fp64 accumulation)"
+    ),
     "fe.attention_prepare_decode": "cudnn.AttentionPrepareDecode",
     "fe.attention_gate_quant_decode": "cudnn.AttentionGateQuantDecode",
     "fe.attention_gate_row_quant_decode": "cudnn.AttentionGateRowQuantDecode",
@@ -195,10 +199,22 @@ class BlockBase:
     #: for a block whose first use does more than build an entry's kernel -- a library that builds kernels of its own with
     #: the installed compiler: the sentence a sample prints before the plan makes that first use.  Empty: nothing to announce
     first_use_note = ""
+    #: for a kernel that reads a 4-bit operand with its block scales in the layout of the kernel: the block whose output it
+    #: is handed, by its name in a plan, and what a call launches beside ``kernels`` where a reference chain serves that
+    #: block.  The chain's block scales come row by row, and bringing them into the layout is the reading block's own
+    #: launch (``weights.tile_scales``); a kernel on the stored formats hands them in the layout, and nothing is added
+    operand_block = None
+    layout_kernels: Tuple[Kernel, ...] = ()
 
     def __init__(self, row, model, facts, options):
         self.row, self.model, self.facts, self.options = row, model, facts, options
         self.entry = self.entry or ENTRY_NAMES[row.key]
+
+    def kernels_in(self, plan) -> tuple:
+        """The census entries of a call of this block in ``plan``: ``kernels``, and behind a reference chain that hands a
+        4-bit operand row by row (``operand_block``) also the launches that bring its block scales into the layout."""
+        row = getattr(plan, "rows", {}).get(self.operand_block) if self.operand_block else None
+        return (*self.kernels, *self.layout_kernels) if row is not None and row.band == "same" else self.kernels
 
     def check_support(self, sequences: int, tokens: int) -> None:
         return None
@@ -260,6 +276,7 @@ def factories() -> Dict[str, Callable]:
         "fe.gdn_decode_fused": fe.GdnDecodeFusedBlock,
         "fe.gdn_verify_fused": fe.GdnVerifyFusedBlock,
         "fe.gated_delta_net+torch_ref.gdn_chains": fe.GatedDeltaNetPromptBlock,
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": fe.GdnPromptEntriesBlock,
         "fe.attention_prepare_decode": fe.AttentionPrepareDecodeBlock,
         "fe.attention_gate_quant_decode": fe.AttentionGateQuantDecodeBlock,
         "fe.attention_gate_row_quant_decode": fe.AttentionGateRowQuantDecodeBlock,
