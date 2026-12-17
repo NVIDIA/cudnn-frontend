@@ -10,10 +10,10 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804`.
+  `acf36d4861c9f34c2517786db1cc02d1b5236e8d`.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-08.
+- **Last synced**: 2026-12-17.
 - **Vendored subset**: the exact export closure produced for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
   `RubinTrainingWgrad`, `RubinTrainingCombineWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
@@ -21,10 +21,10 @@ documented in the parent backend `README.md`.
   `kernel_src/rubin/custom_mix_cga_helpers.py` (from
   `kernel_src/blackwell/custom_mix_cga_helpers.py`). Adding the Blackwell
   kernels to the export leaves the Rubin and shared source bodies unchanged.
-- **Raw exported source files**: 71 (plus 22 generated package markers).
-- **Expected vendored Python files**: 93 after the local overlay.
+- **Raw exported source files**: 77 (plus 23 generated package markers).
+- **Expected vendored Python files**: 100 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `b20973bb47cfcfccf302f6cd61edf862e628f69a5764641ba4201e4389f07f27`.
+  `26d3fac3e5da24fb0e181fe3f5519728883c80dbf1d2665976dcac4e5346adfc`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -44,9 +44,16 @@ The WGrad closure adds `helpers/cute_py_helpers.py`,
 `kernel_src/rubin/training/traditional/wgrad/block_scaled_moe_wgrad_*.py`
 modules.
 
-The Combine–WGrad export adds the six Python files under
-`kernel_src/rubin/training/mega/combine_wgrad/`. The existing source bodies
-and local capacity and row-major overlays were carried over byte for byte.
+The Combine–WGrad export includes four files under
+`kernel_src/rubin/training/mega/combine_wgrad/` and uses the shared
+`communication/nvlink_domain/{combine_reduce,combine_smem_plan}.py`.
+The closure also includes SM-specialized dispatch and Blackwell combine
+configuration. MoeEP keeps warp-specialized dispatch on Rubin and
+in-dgrad combine on Blackwell.
+
+All four MegaMoE entry points use upstream physical receive capacity.
+MoeEP passes only `data_token_capacity`. The router checks the actual
+padded rows against the usable pool and retains the full raw route bound.
 
 The forward closure also includes `helpers/training_fwd_batch_invariant.py`.
 MoeEP passes `MoeEpConfig.batch_invariant` to both forward kernels for
@@ -89,7 +96,7 @@ Blackwell backward retains the waits already present in its upstream caller.
 - Comments, docstrings and error-message text may be worded differently from
   upstream, for example to keep them self-contained. Such wording-only
   differences are not listed below.
-- Temporary exception: the MoeEP `data_token_capacity` and row-major
+- Temporary exception: the MoeEP row-major
   column-requantization overlays are carried in the Rubin and Blackwell
   kernel copies. Remove the corresponding overlays and this exception once
   upstream provides equivalent options.
@@ -121,18 +128,6 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
   unspecified. The previous-size snapshot region is still allocated and
   maintained. Remove this overlay when upstream supports row-major clearing
   or MoeEP adopts the upstream K-major layout.
-- MoeEP supplies an optional `data_token_capacity` physical-row count
-  independently from the upstream `max_recv_size_per_rank` logical route
-  limit. Both architectures pass it to the deterministic communication
-  component. The component defaults the new field to
-  upstream's padded logical capacity for non-MoeEP consumers, while MoeEP
-  always supplies its exact caller-prescribed pool rows. Upstream topology
-  clamps remain intact, and the component rejects physical capacity below the
-  padded requirement for the clamped logical limit. This kernel workspace
-  extent cannot be supplied through the existing upstream descriptor without
-  changing the logical route limit. Removal: the upstream
-  physical-capacity mode, once it is synchronized and MoeEP passes only the
-  physical row count.
 - `communication/nvlink_domain/combine_push/` and
   `kernel_src/rubin/training/mega/combine_wgrad/kernel.py` validate the shared
   packed `src_pool` contract before either launch. The byte copies require
@@ -177,7 +172,7 @@ Blackwell training MegaMoE closure.
    outputs, including the Blackwell clearing behavior documented above.
    Verify that training token-back write completion comes from the current
    upstream communication component.
-4. Run `test_vendored_mega_kernels_keep_data_token_capacity_overlay` in
+4. Run `test_vendored_mega_kernels_accept_physical_capacity` in
    `test/python/moe_ep/test_moe_ep_forward.py` and the layout, ring progress
    and pool capacity checks in
    `test/python/moe_ep/test_megamoe_vendor_contracts.py`. Update those checks
@@ -235,5 +230,7 @@ The vendored Rubin sources require a CUTLASS DSL distribution that provides
   and PTX conversion helpers.
 - `_megamoe_backend/mxfp8/_wgrad_compile.py`: Rubin MXFP8 WGrad preparation,
   compilation, and launch.
+- `_megamoe_backend/mxfp8/_combine_wgrad_compile.py` prepares and launches
+  the Rubin Combine–WGrad entry with MN-major dW1 A.
 - `_megamoe_backend/mxfp8/_fingerprint.py` and `_training_resources.py`:
   vendored source-tree fingerprint.

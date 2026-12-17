@@ -96,7 +96,7 @@ class Mxfp8KernelConfig:
     gate_up_clamp: float | None
     generate_c: bool
     physical_recv_pool_size: int
-    # The vendored upstream kernel interprets this field as a logical route limit.
+    # Raw topology bound for plan identity. Only physical rows go to the kernel.
     max_recv_size_per_rank: int
     kernel_drop_on_overflow: bool
     enable_col_quant: bool
@@ -205,10 +205,10 @@ class Mxfp8KernelConfig:
         sf_padding_block = 128 if training else parallel.sf_padding_size
         receive_capacity = config.receive_capacity
         physical_recv_pool_size = receive_capacity.physical_recv_pool_rows
-        if training:
-            logical_route_limit = receive_capacity.training_logical_route_capacity
-        else:
-            logical_route_limit = receive_capacity.inference_logical_route_capacity
+        if physical_recv_pool_size < token_padding_block:
+            raise ValueError(f"physical_recv_pool_rows must hold at least one token_padding_block ({token_padding_block} rows)")
+        if sf_padding_block % token_padding_block and token_padding_block % sf_padding_block:
+            raise ValueError("token_padding_size and sf_padding_size must divide one another")
         ds3 = dgrad_optimization == "ds3_ep4_pattern"
         if backward:
             load_balance_mode = "atomic_counter" if dgrad_optimization in ("rolling", "ds3_ep4_pattern") else "static"
@@ -241,7 +241,7 @@ class Mxfp8KernelConfig:
             operand_format=data_path.operand_format,
             generate_c=training,
             physical_recv_pool_size=physical_recv_pool_size,
-            max_recv_size_per_rank=logical_route_limit,
+            max_recv_size_per_rank=receive_capacity.raw_route_count,
             # Token communication must always complete its publish/tail protocol.
             # The public policy is applied after the kernel returns.
             kernel_drop_on_overflow=True,

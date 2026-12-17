@@ -13,54 +13,21 @@ So any mix of cluster shapes, down to 2x1 clusters only, runs all of dW1 / dW2, 
 starts once every rank's rows have landed (``sync.wait_rows``); the last CTA frees the landing buffer for the peers'
 next launch and resets the per-launch counters, so back-to-back launches need no host work. Work is claimed from GMEM
 counters (wgrad tickets by cluster leaders, push rows and reduce tokens by any CTA). The push and the reduce reuse the
-wgrad SMEM arena after a cluster barrier, and a 2x1 CTA's wgrad reuses the push's (``smem_plan``).
+wgrad SMEM arena after a cluster barrier, and a 2x1 CTA's wgrad reuses the push's (``combine_smem_plan``).
 """
 from __future__ import annotations
-
-from typing import NamedTuple
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.base_dsl.dsl import get_mlir_types, new_from_mlir_values
-from cutlass.base_dsl.runtime.jit_arg_adapters import JitArgAdapterRegistry
-from cutlass.base_dsl.typing import get_c_pointers
-from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Int32
+from cutlass.cute.nvgpu import OperandMajorMode
 
-from ......helpers.ptx_helpers import mbarrier_inval
 from ......communication.nvlink_domain.combine_push.role import CombinePushRole
-from .reduce_role import TopkReduceRole
-from .smem_plan import mbarrier_free_span
+from ......communication.nvlink_domain.combine_reduce import CombineBuffers, TopkReduceRole
+from ......communication.nvlink_domain.combine_smem_plan import mbarrier_free_span
+from ......helpers.ptx_helpers import mbarrier_inval
 from .wgrad_role import DualWgradRole, DualWgradScheduler, WgradOperands, gemm_views
-
-
-class CombineBuffers(NamedTuple):
-    """Buffers of the push and the reduce. ``counter`` / ``aux`` are zeroed once, before the first launch."""
-
-    src_pool: cute.Tensor   # (pool rows, row_bytes) byte tensor with strides (row_bytes, 1)
-    metadata: cute.Tensor   # the pool rows' token source metadata
-    counts: cute.Tensor     # Int32[experts]: the producer's per-expert row counts (device)
-    landing: cute.Tensor    # (T, topk, row_bytes) uint8, symmetric
-    counter: cute.Tensor    # symmetric Int64[counter_words]
-    aux: cute.Tensor        # local Int32[aux_words]
-    output: cute.Tensor     # (T, hidden): the reduced grad_x
-    mapper: object          # SymmetricBufferHost of the symmetric pool
-    my_rank: Int32
-
-    # the DSL adapts only top-level arguments, so the group adapts its mapper itself before flattening
-    def _jit_fields(self) -> tuple:
-        adapter = JitArgAdapterRegistry.get_registered_adapter(self.mapper)
-        return tuple(self._replace(mapper=adapter(self.mapper))) if adapter else tuple(self)
-
-    def __c_pointers__(self) -> list:
-        return get_c_pointers(self._jit_fields())
-
-    def __get_mlir_types__(self) -> list:
-        return get_mlir_types(self._jit_fields())
-
-    def __new_from_mlir_values__(self, values: list) -> "CombineBuffers":
-        return CombineBuffers(*new_from_mlir_values(self._jit_fields(), values))
 
 
 class CombineWgradKernel:
@@ -78,8 +45,7 @@ class CombineWgradKernel:
     push_cluster_mn = (2, 1)
 
     def __init__(self, *, experts: int, hidden: int, intermediate: int, num_topk: int, world: int, quant_kind: str,
-                 combine_format: str, pool_padding: int, slots: int,
-                 dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K) -> None:
+                 combine_format: str, pool_padding: int, slots: int, dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K) -> None:
         slots = int(slots)
         if slots <= 0:
             raise ValueError("slots must be positive")

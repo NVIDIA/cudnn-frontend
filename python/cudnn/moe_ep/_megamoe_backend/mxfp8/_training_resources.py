@@ -419,7 +419,7 @@ def _build_training_abi_facts(
             "top_k": public.model.top_k,
             "max_tokens_per_rank": public.parallel.max_tokens_per_rank,
             "physical_recv_pool_rows": capacity.physical_recv_pool_rows,
-            "logical_recv_route_capacity": (capacity.training_logical_route_capacity),
+            "logical_recv_route_capacity": capacity.raw_route_count,
             "required_padded_rows": capacity.training_required_padded_rows,
             "activation_sf_pool_rows": capacity.training_sf_pool_rows,
             "combine_sf_pool_rows": capacity.physical_recv_pool_rows,

@@ -34,7 +34,7 @@ from ......helpers.ptx_helpers import (
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
-from ..helpers.utils import quant_sfd_row, swiglu_act
+from ......helpers.act_quant import quant_sfd_row, swiglu_act
 from ......quant_def import CombineFormat
 from ......communication.token_protocol import TokenSrcMetadata
 from .....schedulers.fc12_mapping import BlockPhase

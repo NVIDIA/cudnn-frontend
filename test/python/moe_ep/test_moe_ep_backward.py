@@ -1122,7 +1122,9 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
         name = kernel.name()
         assert "_gusplit" not in name and "_notb" not in name
         assert prepared.pool_token_capacity == kernel.pool_token_capacity
-        assert kernel.token_comm.worst_case_sf_token_count > 0
+        assert kernel.token_comm.physical_capacity_mode
+        assert kernel.token_comm._router.logical_route_capacity == resolved.receive_capacity.raw_route_count
+        assert kernel.token_comm.worst_case_sf_token_count == resolved.receive_capacity.training_sf_pool_rows
         assert kernel.get_workspace_sizes()
         kernel._mega_device_workspace.region(_TOKEN_SRC_METADATA_REGION)
     forward.kernel._mega_device_workspace.region(forward.kernel.col_quant_sizes_region)
@@ -1316,7 +1318,7 @@ def test_backward_transport_tuning_defaults_and_phase_isolation():
 
     combined = replace(standalone, input_dedup_mode="rank")
     resolved = _training_config(training_backward_tuning=combined, physical_recv_pool_rows=None)
-    assert resolved.receive_capacity.training_logical_route_capacity == resolved.receive_capacity.raw_route_count
+    assert resolved.receive_capacity.physical_recv_pool_rows >= resolved.receive_capacity.training_required_padded_rows
     backward = Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=16)
     for config in (
         Mxfp8KernelConfig.for_inference(resolved, launch_cluster_count=16),
@@ -1768,14 +1770,14 @@ def test_resolved_dgrad_profile_guard_rejects_upstream_drift():
     with pytest.raises(RuntimeError, match="resolution drifted"):
         _validate_resolved_dgrad_profile(
             ds3,
-            SimpleNamespace(resolved_dgrad_config={**resolved, "use_scaled_cvt": False}),
+            SimpleNamespace(resolved_dgrad_config={**resolved, "dfc1_m_group": 1}),
             RUBIN_SM107,
         )
 
     # Blackwell keeps upstream's named presets; overrides rename ds3_ep4_v1.
     resolved = dict(_BLACKWELL_RESOLVED_DGRAD_PROFILES["ds3_ep4_pattern"])
     _validate_resolved_dgrad_profile(ds3, SimpleNamespace(resolved_dgrad_config=resolved), BLACKWELL_SM100)
-    for drift in ({"dgrad_optimization_profile": "ds3_ep4_v1_custom"}, {"use_scaled_cvt": True}):
+    for drift in ({"dgrad_optimization_profile": "ds3_ep4_v1_custom"}, {"token_in_async_flags": False}):
         with pytest.raises(RuntimeError, match="resolution drifted"):
             _validate_resolved_dgrad_profile(
                 ds3,

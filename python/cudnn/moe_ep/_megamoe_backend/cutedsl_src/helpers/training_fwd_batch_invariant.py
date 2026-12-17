@@ -22,10 +22,13 @@ def validate_training_fwd_batch_invariant(problem_desc: ProblemDesc, impl_desc: 
     if experts % world_size or not 1 <= topk <= min(32, experts):
         raise ValueError("batch_invariant requires equally sharded experts and 1 <= topk <= min(32, expert_count).")
     route_capacity = world_size * problem_desc["max_tokens_per_rank"] * topk
-    if problem_desc["max_recv_size_per_rank"] < route_capacity:
-        raise ValueError(
-            "batch_invariant requires receive capacity for every route (world_size * max_tokens_per_rank * topk)."
-        )
+    # The token router validates the padded pool size when physical capacity is specified.
+    if problem_desc.get("data_token_capacity") is None:
+        logical_capacity = problem_desc.get("max_recv_size_per_rank")
+        if logical_capacity is None or logical_capacity < route_capacity:
+            raise ValueError(
+                "batch_invariant requires receive capacity for every route (world_size * max_tokens_per_rank * topk)."
+            )
 
     # Only auxiliary stores and physical weight storage vary between roles.
     # Both publication batch sizes below use the same per-slot BF16 stores.

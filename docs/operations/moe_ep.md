@@ -168,8 +168,10 @@ dgrad configurations:
 The tuned defaults of `"rolling"` and `"ds3_ep4_pattern"` depend on the
 architecture:
 
-- On Rubin SM107 both use M16 traversal and scaled FP8 conversion and require
-  compiling for `sm_107a`, which is the default when `CUTE_DSL_ARCH` is unset.
+- On Rubin SM107 both use M16 traversal for supported shapes. Compile for
+  `sm_107a`, the default when `CUTE_DSL_ARCH` is unset. On this target all
+  three profiles use scaled FP8 conversion with E8M0 scales, including
+  `"baseline"`. This can change rounding relative to earlier releases.
 - On Blackwell SM100 both keep the portable FP8 conversion and `"rolling"`
   keeps M1 traversal. `"ds3_ep4_pattern"` requires the qualified DS3 EP4
   workload with `combine_format="mxfp8"`. For other workloads,
@@ -1064,15 +1066,20 @@ capacity = (active + (raw - active) // token_padding_size) * token_padding_size
 `raw` above is the unbounded raw-route limit; the padded capacity is
 deliberately not the same as rounding that route count once.
 
-An explicit capacity `P` must satisfy `P % 128 == 0`. For each operation
-padding policy, the frontend resolves the largest logical route limit `L`
-bounded by `raw` whose worst-case padded requirement is at most `P`. The
-kernel receives `L` and exact `P` independently, so overprovisioned tail rows
-remain part of the strict tensor/workspace ABI without becoming work items.
-Because `L` is conservative, a favorable expert distribution that would in
-fact fit in `P` can still be refused. On
-overflow the launch may raise or drop work according to `drop_on_overflow`,
-and its numerical outputs are not guaranteed usable.
+An explicit capacity `P` must satisfy `P % 128 == 0`. The pool retains
+exactly `P` rows. Each operation can use `C = (P // block) * block` rows,
+where `block` is 128 for training and `token_padding_size` for inference.
+The pool must hold at least one such block. Token and scale-factor padding
+sizes must divide one another.
+
+For each destination rank, round each expert's actual route count up to
+`block` and sum the results. A sum above `C` causes overflow. Earlier
+versions could reject a distribution that fits because they applied a
+conservative logical limit. For example, four experts with 128 routes each
+fit in 512 rows at block size 128. Counts of 129, 127, 128 and 128 require
+640 rows. The existing `drop_on_overflow` policy applies to the whole group.
+Batch invariance and rank input deduplication still require a pool that can
+hold the worst-case distribution.
 
 For the qualified DS3 workload, the backward kernel requires the exact
 logical route limit

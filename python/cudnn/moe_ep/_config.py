@@ -222,41 +222,12 @@ def _required_padded_rows(
     return padded_block_count * padding_block
 
 
-def _max_safe_logical_route_capacity(
-    physical_rows: int,
-    *,
-    raw_route_count: int,
-    experts_per_rank: int,
-    padding_block: int,
-) -> int:
-    """Return the largest topology-valid L whose padded rows fit in P."""
-
-    lower = 0
-    upper = raw_route_count
-    while lower < upper:
-        candidate = (lower + upper + 1) // 2
-        required_rows = _required_padded_rows(
-            candidate,
-            experts_per_rank=experts_per_rank,
-            padding_block=padding_block,
-        )
-        if required_rows <= physical_rows:
-            lower = candidate
-        else:
-            upper = candidate - 1
-    if lower <= 0:
-        raise ValueError("physical_recv_pool_rows cannot hold any positive logical route " f"capacity with padding_block={padding_block}: P={physical_rows}")
-    return lower
-
-
 @dataclass(frozen=True)
 class _ResolvedMoeEpReceiveCapacity:
-    """Static exact-P contract plus operation-scoped logical capacities."""
+    """Exact data pool and full-topology padding requirements."""
 
     raw_route_count: int
     physical_recv_pool_rows: int
-    training_logical_route_capacity: int
-    inference_logical_route_capacity: int
     training_required_padded_rows: int
     inference_required_padded_rows: int
     training_sf_pool_rows: int
@@ -278,87 +249,46 @@ def _resolve_receive_capacity(
 
     training_padding = _PHYSICAL_RECV_POOL_ALIGNMENT
     inference_padding = parallel.token_padding_size
-    if parallel.physical_recv_pool_rows is None:
-        canonical_rows = max(
-            _required_padded_rows(
-                raw_route_count,
-                experts_per_rank=topology.experts_per_rank,
-                padding_block=training_padding,
-            ),
-            _required_padded_rows(
-                raw_route_count,
-                experts_per_rank=topology.experts_per_rank,
-                padding_block=inference_padding,
-            ),
-        )
-        physical_rows = (canonical_rows + _PHYSICAL_RECV_POOL_ALIGNMENT - 1) // _PHYSICAL_RECV_POOL_ALIGNMENT * _PHYSICAL_RECV_POOL_ALIGNMENT
-    else:
-        physical_rows = parallel.physical_recv_pool_rows
+
+    def full_rows(block: int) -> int:
+        return _required_padded_rows(raw_route_count, experts_per_rank=topology.experts_per_rank, padding_block=block)
+
+    training_required = full_rows(training_padding)
+    inference_required = full_rows(inference_padding)
+    physical_rows = parallel.physical_recv_pool_rows
+    if physical_rows is None:
+        canonical_rows = max(training_required, inference_required)
+        physical_rows = (canonical_rows + training_padding - 1) // training_padding * training_padding
     if physical_rows > _MAX_KERNEL_ROUTE_INDEX:
-        raise ValueError("resolved physical receive pool exceeds the kernel Int32 " f"route-index limit: P={physical_rows}")
+        raise ValueError(f"resolved physical receive pool exceeds the kernel Int32 route-index limit: P={physical_rows}")
 
-    training_logical = _max_safe_logical_route_capacity(
-        physical_rows,
-        raw_route_count=raw_route_count,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=training_padding,
-    )
-    inference_logical = _max_safe_logical_route_capacity(
-        physical_rows,
-        raw_route_count=raw_route_count,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=inference_padding,
-    )
-    training_required = _required_padded_rows(
-        training_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=training_padding,
-    )
-    inference_required = _required_padded_rows(
-        inference_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=inference_padding,
-    )
-
-    if config.training_backward_tuning._effective_input_dedup_mode == "rank":
-        required_for_all_routes = _required_padded_rows(
-            raw_route_count,
-            experts_per_rank=topology.experts_per_rank,
-            padding_block=training_padding,
-        )
-        if physical_rows < required_for_all_routes:
-            raise ValueError(
-                "training backward rank input deduplication requires "
-                "physical_recv_pool_rows >= the padded full-topology "
-                f"capacity ({required_for_all_routes}), got {physical_rows}"
-            )
-        training_logical = raw_route_count
-        training_required = required_for_all_routes
-
-    training_sf_required = _required_padded_rows(
-        training_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=_PHYSICAL_RECV_POOL_ALIGNMENT,
-    )
-    inference_sf_required = _required_padded_rows(
-        inference_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=parallel.sf_padding_size,
-    )
-    training_sf_rows = max(physical_rows, training_sf_required)
-    inference_sf_rows = max(physical_rows, inference_sf_required)
-    if max(training_sf_rows, inference_sf_rows) > _MAX_KERNEL_ROUTE_INDEX:
+    if config.training_backward_tuning._effective_input_dedup_mode == "rank" and physical_rows < training_required:
         raise ValueError(
-            "resolved scale-factor row capacity exceeds the kernel Int32 " "route-index limit: " f"training={training_sf_rows}, inference={inference_sf_rows}"
+            "training backward rank input deduplication requires "
+            "physical_recv_pool_rows >= the padded full-topology "
+            f"capacity ({training_required}), got {physical_rows}"
         )
+
+    # With coarser SF padding, bound SF rows by both raw routes and the
+    # token blocks that fit. Finer SF padding never needs more than P rows.
+    sf = parallel.sf_padding_size
+    inference_sf_rows = physical_rows
+    if sf % inference_padding == 0:
+        block_bound = _required_padded_rows(
+            physical_rows // inference_padding,
+            experts_per_rank=topology.experts_per_rank,
+            padding_block=sf // inference_padding,
+        )
+        inference_sf_rows = max(physical_rows, min(full_rows(sf), block_bound * inference_padding))
+    if inference_sf_rows > _MAX_KERNEL_ROUTE_INDEX:
+        raise ValueError(f"resolved scale-factor row capacity exceeds the kernel Int32 route-index limit: inference={inference_sf_rows}")
+
     return _ResolvedMoeEpReceiveCapacity(
         raw_route_count=raw_route_count,
         physical_recv_pool_rows=physical_rows,
-        training_logical_route_capacity=training_logical,
-        inference_logical_route_capacity=inference_logical,
         training_required_padded_rows=training_required,
         inference_required_padded_rows=inference_required,
-        training_sf_pool_rows=training_sf_rows,
+        training_sf_pool_rows=physical_rows,
         inference_sf_pool_rows=inference_sf_rows,
     )
 

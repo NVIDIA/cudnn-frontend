@@ -54,6 +54,15 @@ indices, contiguous FP32 routing weights, and independent native forward and
 backward weight packs. Every active routing index is a valid global expert ID;
 the `-1` sentinel is reserved for private capacity-tail staging.
 
+## Receive capacity
+
+All four MegaMoE kernels receive the exact physical row count as
+`data_token_capacity`. The raw route count in the plan identifies the
+topology. The deterministic router checks the sum of actual padded expert
+sizes against the complete token blocks in the pool. Batch invariance and
+rank input deduplication still require a full pool. Scale-factor and ready
+storage follow the kernel's physical bounds.
+
 ## Execution state
 
 `MoeEp.prepare_training` creates one private `Mxfp8TrainingState`, which owns

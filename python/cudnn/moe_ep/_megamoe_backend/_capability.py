@@ -105,7 +105,7 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
         if (parallel.token_padding_size, parallel.sf_padding_size) != (128, 128):
             raise NotImplementedError("batch_invariant requires token_padding_size=128 and sf_padding_size=128")
         capacity = config.receive_capacity
-        if min(capacity.inference_logical_route_capacity, capacity.training_logical_route_capacity) < capacity.raw_route_count:
+        if capacity.physical_recv_pool_rows < max(capacity.training_required_padded_rows, capacity.inference_required_padded_rows):
             raise ValueError("batch_invariant requires physical_recv_pool_rows sufficient for every route; use None for the full receive pool")
     for name, tuning in (
         ("inference_tuning", config.public_config.inference_tuning),

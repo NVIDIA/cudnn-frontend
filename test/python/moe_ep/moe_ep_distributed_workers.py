@@ -472,6 +472,8 @@ def _distributed_inference_policy_mismatch_worker(
 
         if mismatch == "drop_on_overflow":
             overrides = {"drop_on_overflow": bool(rank % 2)}
+        elif mismatch == "small_pool":
+            overrides = {"physical_recv_pool_rows": 128, "token_padding_size": 256 if rank == 0 else 128}
         elif mismatch == "forward_tuning":
             overrides = {"inference_tuning": MoeEpTuningConfig(scheduling="atomic" if rank % 2 else "static")}
         else:
@@ -490,8 +492,13 @@ def _distributed_inference_policy_mismatch_worker(
         try:
             try:
                 op(*args)
-            except RuntimeError as exc:
-                assert "must match on every expert-parallel rank" in str(exc)
+            except (RuntimeError, ValueError) as exc:
+                if mismatch == "small_pool":
+                    assert "token_padding_block" in str(exc)
+                    if rank != 0:
+                        assert "rank 0" in str(exc)
+                else:
+                    assert "must match on every expert-parallel rank" in str(exc)
             else:
                 raise AssertionError(f"rank-mismatched {mismatch} reached the kernel")
         finally:
@@ -793,7 +800,7 @@ def _run_combine_wgrad_case(
             if small_pool:
                 counts = (128, 1) if rank == 0 else (65, 64)
                 assert tuple(op._training_state.combine_buffers.counts.tolist()) == counts
-                assert op._execution_state.resolved_config.receive_capacity.training_logical_route_capacity == 129
+                assert op.physical_recv_pool_rows == 256
                 assert op._training_state.views(token_count=tokens).scratch.backward_overflow.item() == 0
         torch.cuda.synchronize(device)
         if ep_group is not None:
@@ -1706,8 +1713,6 @@ def _check_ds3_profiles(outputs, resolved, expected) -> None:
     # The optimized profiles only reschedule work. With the same FP8 conversion as
     # baseline they must reproduce its bits; dprob may differ only by FP32 reduction order.
     for profile in ("rolling", "ds3_ep4_pattern"):
-        if resolved[profile]["use_scaled_cvt"] != resolved["baseline"]["use_scaled_cvt"]:
-            continue
         actual = outputs[profile]
         for name in ("y", "dx", "valid_route_counts", "expert_offsets"):
             _assert_same_bits(f"{profile} {name}", actual[name], baseline[name])

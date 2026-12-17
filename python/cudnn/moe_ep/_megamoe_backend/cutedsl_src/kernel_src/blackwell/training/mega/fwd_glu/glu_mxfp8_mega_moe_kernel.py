@@ -18,7 +18,7 @@ from ......helpers.topk_reduce import TopkReduce
 from ......helpers.training_fwd_batch_invariant import validate_training_fwd_batch_invariant
 from ......helpers.utils import ceil_div, round_up
 from ......quant_def import CombineFormat, QuantKind
-from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic
+from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic, resolve_receive_limit
 from ......helpers.discrete_weight import (
     WeightStorageMode,
     discrete_weight_descriptor_workspace_alignment,
@@ -61,8 +61,10 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             "local_rank": int,
             "topk": int,
             "max_tokens_per_rank": int,
-            "max_recv_size_per_rank": int,
-            "data_token_capacity": OptionalRequirement(int),
+            # Logical route limit L (legacy mode); optional once data_token_capacity is given.
+            "max_recv_size_per_rank": OptionalRequirement(int),
+            # Physical receive-pool rows P; selects the physical capacity mode.
+            "data_token_capacity": OptionalRequirement(Optional[int]),
             "gate_up_clamp": Optional[float],
             "batch_invariant": OptionalRequirement(bool),
         }
@@ -120,6 +122,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             + ("" if self.gate_up_interleaved else "_gusplit")
             + ("_bi_v1" if self.batch_invariant else "")
             + (f"_cqctas{self._col_quant_num_ctas}" if self.batch_invariant and self.enable_col_quant and self._col_quant_num_ctas > 0 else "")
+            + (f"_pool{self.pool_token_capacity}" if self.token_comm.physical_capacity_mode else "")
             + ("_skiptopk" if self.skip_topk_reduce else "")
             + ("_clearcoltail1" if self.enable_col_quant else "")
             + (f"_lb{self.load_balance_mode}" if self.load_balance_mode != "static" else "")
@@ -277,11 +280,11 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         local_rank: int,
         num_topk: int,
         max_tokens_per_rank: int,
-        max_recv_size_per_rank: int,
+        max_recv_size_per_rank: Optional[int] = None,
+        data_token_capacity: Optional[int] = None,
         hidden: int,
         launch_cluster_count: int,
         drop_on_overflow: bool,
-        data_token_capacity: Optional[int] = None,
         fc2_in_kernel_topk_reduce: bool = False,
         skip_topk_reduce: bool = False,
         token_back_mode: Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] = "epi_warps",
@@ -332,12 +335,14 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "local_rank": local_rank,
                 "topk": num_topk,
                 "max_tokens_per_rank": max_tokens_per_rank,
-                "max_recv_size_per_rank": max_recv_size_per_rank,
+                # Present only when given (absent == physical capacity mode needs no L).
                 **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
+                    {"max_recv_size_per_rank": max_recv_size_per_rank}
+                    if max_recv_size_per_rank is not None
                     else {}
                 ),
+                # Present only for the physical capacity mode (absent == legacy logical limit).
+                **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
                 "batch_invariant": batch_invariant,
             }
@@ -398,10 +403,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         local_rank = problem_desc["local_rank"]
         num_topk = problem_desc["topk"]
         max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
-        max_recv_size_per_rank = min(
-            problem_desc["max_recv_size_per_rank"], world_size * max_tokens_per_rank * num_topk
+        max_recv_size_per_rank, data_token_capacity = resolve_receive_limit(
+            problem_desc, raw_route_count=world_size * max_tokens_per_rank * num_topk
         )
-        data_token_capacity = problem_desc.get("data_token_capacity")
         hidden = problem_desc["hidden_size"]
         gate_up_clamp = problem_desc["gate_up_clamp"]
         combine_format = problem_desc["combine_format"]
@@ -535,11 +539,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "topk": num_topk,
                 "max_tokens_per_rank": max_tokens_per_rank,
                 "max_recv_size_per_rank": max_recv_size_per_rank,
-                **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
-                    else {}
-                ),
+                **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "hidden_size": hidden,
                 "quant_kind": str(quant_kind),
                 "combine_format": combine_format,

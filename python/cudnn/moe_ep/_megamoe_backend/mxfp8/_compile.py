@@ -194,7 +194,6 @@ def prepare_kernel(
         local_rank=0,
         num_topk=config.top_k,
         max_tokens_per_rank=config.max_tokens_per_rank,
-        max_recv_size_per_rank=config.max_recv_size_per_rank,
         data_token_capacity=config.physical_recv_pool_size,
         hidden=config.hidden,
         launch_cluster_count=config.launch_cluster_count,

@@ -114,6 +114,9 @@ def _copy_atom(dtype, num_bits_per_copy: int):
     return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=num_bits_per_copy)
 
 
+DEFAULT_POOL_SOURCE_INTERLEAVE: int = 128
+
+
 class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     """Sort and push routing metadata into each destination rank's final pool."""
 
@@ -181,7 +184,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             # (adaptive_route.py). 0 (the default) reads them as slot ids.
             "adaptive_route_experts": OptionalRequirement(int),
             # > 0: inside an expert the source ranks take turns in blocks of this many tokens instead of
-            # each owning one contiguous segment. 0 (the default) keeps the segments.
+            # each owning one contiguous segment. Defaults to 128 for one NVLink domain (0 disables it).
             "pool_source_interleave": OptionalRequirement(int),
         }
 
@@ -189,17 +192,18 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
-        raw_interleave = impl_desc.get("pool_source_interleave", 0)
-        if raw_interleave is None:
-            raw_interleave = 0
-        if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
-            raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
-        self.pool_source_interleave = raw_interleave
         self.world_size = problem_desc["world_size"]
         self.ranks_per_node = impl_desc.get("ranks_per_node", self.world_size)
         if self.ranks_per_node <= 0 or self.world_size % self.ranks_per_node != 0:
             raise ValueError(f"ranks_per_node={self.ranks_per_node} must divide world_size={self.world_size}.")
         self.num_nodes = self.world_size // self.ranks_per_node
+        default_interleave = DEFAULT_POOL_SOURCE_INTERLEAVE if self.num_nodes == 1 else 0
+        raw_interleave = impl_desc.get("pool_source_interleave", default_interleave)
+        if raw_interleave is None:
+            raw_interleave = default_interleave
+        if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
+            raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
+        self.pool_source_interleave = raw_interleave
         self.expert_count = problem_desc["expert_count"]
         self.topk = problem_desc["topk"]
         if not 0 <= self.adaptive_route_experts <= self.expert_count:
@@ -1773,6 +1777,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 combine_stage_depth=self.combine_stage_depth,
                 token_back_schedule_mode=self.token_back_schedule_mode,
                 token_back_mode=self.token_back_mode,
+                tokens_per_block=self.tokens_per_fc1_ready_slot,
             )
             # Dispatch may need a token-back retirement before any dispatch warp can finish.
             if self.fc2_output_in_ring and self.combine_gated_warps == self.combine_warp_count and self.dispatch_gate_threshold > 0:
@@ -1856,7 +1861,12 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
 
     @staticmethod
     def validate_ring_paths(
-        *, dispatch_stage_depth: int, combine_stage_depth: int, token_back_schedule_mode: str, token_back_mode: str
+        *,
+        dispatch_stage_depth: int,
+        combine_stage_depth: int,
+        token_back_schedule_mode: str,
+        token_back_mode: str,
+        tokens_per_block: int,
     ) -> None:
         """Refuse a ring workspace that the token-in and token-back paths of this component cannot serve.
 
@@ -1865,9 +1875,13 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
         where that ring would save nothing the kernel runs without it and the component never sees it, and a
         requested ring is checked as a ring whatever the problem size.
         """
-        if dispatch_stage_depth != 1:
-            # The staged token_in loop has no ring rows and no admission.
-            raise NotImplementedError("The ring workspace requires comm_stage_depths[0]=1.")
+        if dispatch_stage_depth != 1 and tokens_per_block % 128 != 0:
+            # Grouped scale stores of _token_in_multi_stage span one 128-row scale atom; every 128-row atom must
+            # sit inside one ring token block.
+            raise NotImplementedError(
+                "The ring workspace with comm_stage_depths[0]>1 requires a token tile divisible by 128 "
+                f"(got {tokens_per_block})."
+            )
         if token_back_mode == "standalone_warps":
             # The local FC2 output of this mode is in the ring (fc2_output_in_ring).
             if combine_stage_depth != 1:
@@ -2736,6 +2750,37 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 group_in_this_expert = first_group_in_this_expert + group_round * global_warp_count - expert_group_begin
                 block_idx = group_in_this_expert // Int32(32)
                 column_in_block = group_in_this_expert - block_idx * Int32(32)
+                if cutlass.const_expr(self.ring_enabled):
+                    # Each 128-row scale atom sits inside one ring token block (validated: tokens_per_fc1_ready_slot % 128 == 0),
+                    # so all tokens in this group share one ready slot and one ring slot. Skip empty padding groups so a
+                    # warp that contributes no ready flag never writes into a ring slot after that block can retire.
+                    sf_blocks_per_ring_slot = self.tokens_per_fc1_ready_slot // 128
+                    group_has_valid_token = block_idx * Int32(128) + column_in_block < expert_token_count
+                    ring_ready_slot_idx = expert_ready_slot_begin + block_idx // Int32(sf_blocks_per_ring_slot)
+                    ring_slot = ring_ready_slot_idx % Int32(self.ring_token_blocks)
+                    ring_sub_block = block_idx % Int32(sf_blocks_per_ring_slot)
+                    ring_group_row_base = (
+                        ring_slot * Int32(self.tokens_per_fc1_ready_slot)
+                        + ring_sub_block * Int32(128)
+                        + column_in_block
+                    )
+                    # Keep loop-carried state order explicit when flag_tracker is rebound on ring wait.
+                    pull_phase_mask = pull_phase_mask
+                    if group_has_valid_token:
+                        if ring_ready_slot_idx >= Int32(self.ring_token_blocks):
+                            retired = self._previous_occupant_retired(ring_ready_slot_idx)
+                            if not retired:
+                                if cutlass.const_expr(self.token_in_flag_batch > 1):
+                                    # Drain any in-flight bulk stores before publishing held flags and sleeping.
+                                    cute.arch.cp_async_bulk_wait_group(0)
+                                    cute.arch.sync_warp()
+                                    flag_tracker.fire()
+                                    flag_tracker = flag_tracker.drained()
+                                iket.range_push("token_in.ring_wait")
+                                while not retired:
+                                    nanosleep(500)
+                                    retired = self._previous_occupant_retired(ring_ready_slot_idx)
+                                iket.range_pop()
 
                 for token_in_group in cutlass.range_constexpr(group_size):
                     if cutlass.const_expr(group_stage_sets == 0 and token_in_group % batch_tokens == 0):
@@ -2767,10 +2812,13 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                             (pull_phase_mask >> stage_idx) & Int32(1),
                         )
                         pull_phase_mask = pull_phase_mask ^ (Int32(1) << stage_idx)
+                        if cutlass.const_expr(self.ring_enabled):
+                            pool_row_idx = ring_group_row_base + Int32(32 * token_in_group)
+                        else:
+                            pool_row_idx = pool_expert_base + token_in_expert
                         destination_activation = cute.make_ptr(
                             self.activation_dtype,
-                            fc1_activation_pointer.toint()
-                            + Int64(pool_expert_base + token_in_expert) * Int64(self.bytes_per_token),
+                            fc1_activation_pointer.toint() + Int64(pool_row_idx) * Int64(self.bytes_per_token),
                             AddressSpace.gmem,
                             assumed_align=16,
                         )
@@ -2832,28 +2880,37 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                         cute.arch.cp_async_bulk_wait_group(0)
                 cute.arch.sync_warp()
 
-                sf_block_byte_base = Int64(expert_sf_begin + block_idx * Int32(128)) // Int64(128) * Int64(
-                    sf_block_bytes
-                ) + Int64(column_in_block) * Int64(4 * group_size)
-                for store_round in cutlass.range_constexpr(ceil_div(k_groups, 32)):
-                    k_group_idx = Int32(store_round * 32) + lane_idx
-                    if k_group_idx < Int32(k_groups):
-                        destination_sf = cute.make_tensor(
-                            cute.make_ptr(
-                                self.activation_sf_dtype,
-                                fc1_activation_sf_pointer.toint()
-                                + sf_block_byte_base
-                                + Int64(k_group_idx) * Int64(512),
-                                AddressSpace.gmem,
-                                assumed_align=16,
-                            ),
-                            cute.make_layout(4 * group_size),
-                        )
-                        cute.copy(
-                            store_atom,
-                            sf_group[transfer_warp_idx, k_group_idx, None],
-                            destination_sf,
-                        )
+                if cutlass.const_expr(self.ring_enabled):
+                    ring_sf_block_idx = ring_slot * Int32(sf_blocks_per_ring_slot) + ring_sub_block
+                    sf_block_byte_base = Int64(ring_sf_block_idx) * Int64(sf_block_bytes) + Int64(
+                        column_in_block
+                    ) * Int64(4 * group_size)
+                    store_sf = group_has_valid_token
+                else:
+                    sf_block_byte_base = Int64(expert_sf_begin + block_idx * Int32(128)) // Int64(128) * Int64(
+                        sf_block_bytes
+                    ) + Int64(column_in_block) * Int64(4 * group_size)
+                    store_sf = True
+                if store_sf:
+                    for store_round in cutlass.range_constexpr(ceil_div(k_groups, 32)):
+                        k_group_idx = Int32(store_round * 32) + lane_idx
+                        if k_group_idx < Int32(k_groups):
+                            destination_sf = cute.make_tensor(
+                                cute.make_ptr(
+                                    self.activation_sf_dtype,
+                                    fc1_activation_sf_pointer.toint()
+                                    + sf_block_byte_base
+                                    + Int64(k_group_idx) * Int64(512),
+                                    AddressSpace.gmem,
+                                    assumed_align=16,
+                                ),
+                                cute.make_layout(4 * group_size),
+                            )
+                            cute.copy(
+                                store_atom,
+                                sf_group[transfer_warp_idx, k_group_idx, None],
+                                destination_sf,
+                            )
                 cute.arch.sync_warp()
 
                 for token_in_group in cutlass.range_constexpr(group_size):

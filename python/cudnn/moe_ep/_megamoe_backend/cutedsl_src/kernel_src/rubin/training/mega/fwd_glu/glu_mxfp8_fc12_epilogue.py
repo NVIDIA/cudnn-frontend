@@ -29,14 +29,14 @@ from cutlass.cute.typing import Float32
 
 from ......helpers.iket_compat import iket
 from ......helpers.tmem_transpose import _TmemTranspose16x32Core
-from ......helpers.flag_batch import GpuReleaseFlagBatchTracker
+from ......helpers.flag_batch import GpuAsyncReleaseFlagBatchTracker, GpuReleaseFlagBatchTracker
 from ......helpers.ptx_helpers import (
     cp_async_bulk_s2g,
     red_add_relaxed_sys_v2_bf16x2 as _red_add_relaxed_sys_v2_bf16x2,
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
-from ..helpers.utils import quant_sfd_row, swiglu_act
+from ......helpers.act_quant import quant_sfd_row, swiglu_act
 from ......quant_def import CombineFormat
 from ......communication.token_protocol import TokenSrcMetadata
 from .....function_mapping import CoordinateSpace, FunctionMapping
@@ -83,14 +83,14 @@ def make_fc2_ublk_store_out_mapping(
     wire_width: int,
     cta_token_tile_size: int,
     cta_hidden_tile_size: int,
+    ublk_bytes: int = 128,
 ) -> FunctionMapping:
-    """Per-128B UBLK destination mapping.
+    """Per-UBLK (128B or 256B) destination mapping.
 
-    MXFP8 combines four 32-hidden accumulator subtiles per issue; BF16 combines
-    two.  In both cases one epilogue thread owns one token and every issue stays
+    In all cases one epilogue thread owns one token and every issue stays
     within that token's contiguous hidden row.
     """
-    elems_per_ublk = 128 * 8 // wire_width
+    elems_per_ublk = ublk_bytes * 8 // wire_width
     copy_iters = cta_hidden_tile_size // elems_per_ublk
     return FunctionMapping(
         domain=CoordinateSpace(
@@ -436,7 +436,9 @@ class GluMxfp8Epilogue:
 
     _SubtileBarIdBase = 4
     # Named barrier for cross-warp sync during raw-C TMA stores.
-    _CStoreBarId = 10
+    _CStoreBarId = 13
+    # Set by the kernel: fc2_done counts per cluster token tile instead of per expert.
+    fc2_done_per_token_tile = False
 
     def _validate_tile_shape(self) -> None:
         assert self._cta_tile_m == self._epi_tile_m, (
@@ -475,9 +477,12 @@ class GluMxfp8Epilogue:
         act_func: str = "swiglu",
         fc2_use_bulk: bool = False,
         fc2_tma_stages: Optional[int] = None,
+        fc2_ublk_bytes: int = 128,
         one_task_per_cta: bool = False,
         fc1_done_slot_m: Optional[int] = None,
         gate_up_interleaved: bool = True,
+        epi_async_flags: bool = False,
+        epi_defer_bulk_drain: bool = False,
     ) -> None:
         """``one_task_per_cta``: one work tile per CTA, so a single accumulator stage suffices."""
         # False: the fc1 tile holds gate in its first N/2 columns and up in its last N/2.
@@ -580,6 +585,8 @@ class GluMxfp8Epilogue:
         )
         self._epi_fc1_batch = max(1, epi_flag_batch[0])
         self._epi_fc2_batch = max(1, epi_flag_batch[1])
+        self._epi_async_flags = bool(epi_async_flags)
+        self._epi_defer_bulk_drain = bool(epi_defer_bulk_drain)
 
         self.glu_clamp = (
             cutlass.Float32(glu_clamp) if glu_clamp is not None else None
@@ -634,15 +641,30 @@ class GluMxfp8Epilogue:
             and bulk_hidden_doable
         )
         self._fc2_needs_staging = self._fc2_use_tma or self._fc2_use_ublk
-        # Phases that commit bulk (TMA / cp.async.bulk) stores and need the drain in run().
+        # Phases that commit bulk (TMA / cp.async.bulk) stores.
         self._fc1_bulk_store = (not self._use_stg_fc1) or self._generate_c
         self._fc2_bulk_store = self._fc2_needs_staging
+        # Defer post-kernel bulk drains (fc1_c TMA under STG-FC1 and peer UBLK) to epilogue exit.
+        self._fc1_tile_bulk_drain = (
+            (not self._use_stg_fc1) if self._epi_defer_bulk_drain else self._fc1_bulk_store
+        )
+        self._fc2_tile_bulk_drain = (
+            self._fc2_use_tma if self._epi_defer_bulk_drain else self._fc2_bulk_store
+        )
+        self._epi_exit_bulk_drain = (
+            self._epi_defer_bulk_drain and (self._fc1_bulk_store or self._fc2_bulk_store)
+        )
         self._fc2_wire_dtype = (
             self._combine_format.act_dtype if self._combine_mxfp8 else cutlass.BFloat16
         )
         self._fc2_wire_bytes = self._fc2_wire_dtype.width // 8
-        self._fc2_ublk_bytes = 128
+        if fc2_ublk_bytes not in (128, 256):
+            raise ValueError(f"fc2_ublk_bytes must be 128 or 256, got {fc2_ublk_bytes}.")
+        self._fc2_ublk_bytes = int(fc2_ublk_bytes)
         self._fc2_ublk_elems = self._fc2_ublk_bytes // self._fc2_wire_bytes
+        if self._fc2_ublk_elems > self._cta_tile_n:
+            self._fc2_ublk_elems = self._cta_tile_n
+            self._fc2_ublk_bytes = self._fc2_ublk_elems * self._fc2_wire_bytes
         self._fc2_ublk_subtiles = self._fc2_ublk_elems // EpilogueTileN
         self._fc2_ublk_issue_count = (
             self._fc2_subtile_cnt // self._fc2_ublk_subtiles
@@ -695,7 +717,10 @@ class GluMxfp8Epilogue:
             )
         self._fc2_store_out_mapping = (
             make_fc2_ublk_store_out_mapping(
-                self._fc2_wire_dtype.width, self._epi_tile_m, self._cta_tile_n
+                self._fc2_wire_dtype.width,
+                self._epi_tile_m,
+                self._cta_tile_n,
+                ublk_bytes=self._fc2_ublk_bytes,
             )
             if self._fc2_use_ublk
             else make_fc2_stg_store_out_mapping(
@@ -1086,9 +1111,13 @@ class GluMxfp8Epilogue:
         acc_release: bool = True,
     ) -> None:
         """MXFP8 fc1 task-tile: TmemTranspose16x32 TMEM loading + cross-warp E8M0 exchange."""
-        real_fc1_output, _    = sched_ext.get_gmem_tensor("d",    gmem_fc1_output,    work_tile_info)
+        real_fc1_output, _    = sched_ext.get_gmem_tensor(
+            "d", gmem_fc1_output, work_tile_info, fc1_output_ring=True
+        )
         if cutlass.const_expr(self.fc1_output_dtype.width == 8):
-            real_fc1_output_sf, _ = sched_ext.get_gmem_tensor("sfd",  gmem_fc1_output_sf, work_tile_info)
+            real_fc1_output_sf, _ = sched_ext.get_gmem_tensor(
+                "sfd", gmem_fc1_output_sf, work_tile_info, fc1_output_ring=True
+            )
         else:
             real_fc1_output_sf = None
 
@@ -1107,6 +1136,13 @@ class GluMxfp8Epilogue:
 
         if cutlass.const_expr(acc_wait):
             acc_pipeline.consumer_wait(acc_consumer_state)
+        # FC1-output ring: the slot's previous block must be fully read by its FC2 tiles.
+        if cutlass.const_expr(sched_ext.fc1_ring_enabled):
+            if warp_idx == 0:
+                iket.range_push("fc1_ring_wait")
+            sched_ext.wait_fc1_ring_slot(work_tile_info, async_writer=not self._use_stg_fc1)
+            if warp_idx == 0:
+                iket.range_pop()
         if warp_idx == 0:
             iket.range_push("fc1_epi_tile")
 
@@ -2219,6 +2255,7 @@ class GluMxfp8Epilogue:
         tidx,
         token_comm_args=None,
         gmem_fc2_output_sf=None,
+        sched_ext=None,
     ) -> Fc2OutputRouter:
         """Build one data/SF router for this FC2 task tile and epilogue thread."""
         epi_tid = cutlass.Int32(
@@ -2356,6 +2393,7 @@ class GluMxfp8Epilogue:
             tidx=tidx,
             token_comm_args=token_comm_args,
             gmem_fc2_output_sf=gmem_fc2_output_sf,
+            sched_ext=sched_ext,
         )
         fc2_tma_tile_router = None
         if cutlass.const_expr(self._fc2_use_tma):
@@ -2612,12 +2650,23 @@ class GluMxfp8Epilogue:
 
         work_tile_info = sched_consumer.consume_work()
 
-        flag_tracker = GpuReleaseFlagBatchTracker(
-            flag_address=Int64(0),
-            accumulated_flags=cutlass.Int32(0),
-            phase=cutlass.Int32(work_tile_info.phase),
-            thread_idx=tidx % (len(self._epilogue_warp_ids) * WarpThreadCount),
-        )
+        _epi_local_tidx = tidx % (len(self._epilogue_warp_ids) * WarpThreadCount)
+        if cutlass.const_expr(self._epi_async_flags):
+            flag_tracker = GpuAsyncReleaseFlagBatchTracker(
+                flag_address=Int64(0),
+                accumulated_flags=cutlass.Int32(0),
+                phase=cutlass.Int32(work_tile_info.phase),
+                warp_idx=cute.arch.make_warp_uniform(
+                    _epi_local_tidx // cutlass.Int32(WarpThreadCount)
+                ),
+            )
+        else:
+            flag_tracker = GpuReleaseFlagBatchTracker(
+                flag_address=Int64(0),
+                accumulated_flags=cutlass.Int32(0),
+                phase=cutlass.Int32(work_tile_info.phase),
+                thread_idx=_epi_local_tidx,
+            )
 
         while work_tile_info.is_valid_tile:
             acc_stage_index = acc_consumer_state.index
@@ -2701,22 +2750,35 @@ class GluMxfp8Epilogue:
                 + work_tile_info.tile_m_idx // cutlass.Int32(self._fc1_done_slot_m)
             )
             cur_fc2_expert_idx = work_tile_info.expert_idx
+            cur_ring_slot = sched_ext._counter_slot(work_tile_info)
+            if cutlass.const_expr(self.fc2_done_per_token_tile):
+                # Per token-tile fc2_done: the slot of this tile's cluster token block, the same
+                # indexing as fc1_ready (token_back waits per token tile instead of per expert).
+                cur_fc2_expert_idx = work_tile_info.cumulative_token_block_count + work_tile_info.tile_m_idx // cutlass.Int32(
+                    self._cluster_m
+                )
 
             work_tile_info = sched_consumer.consume_work()
 
-            # Drain only the phases that issued asynchronous bulk stores.
+            # Drain only the phases whose bulk stores are consumed in-kernel.
             if cutlass.const_expr(
-                self._fc1_bulk_store and self._fc2_bulk_store
+                self._fc1_tile_bulk_drain and self._fc2_tile_bulk_drain
             ):
                 GluMxfp8Epilogue._drain_bulk_stores()
-            elif cutlass.const_expr(self._fc1_bulk_store):
+            elif cutlass.const_expr(self._fc1_tile_bulk_drain):
                 if cur_was_linear1:
                     GluMxfp8Epilogue._drain_bulk_stores()
-            elif cutlass.const_expr(self._fc2_bulk_store):
+            elif cutlass.const_expr(self._fc2_tile_bulk_drain):
                 if not cur_was_linear1:
                     GluMxfp8Epilogue._drain_bulk_stores()
 
             task_tile_boundary_bar.arrive_and_wait()
+
+            if cutlass.const_expr(sched_ext.fc1_ring_enabled):
+                # Every epilogue thread is past this FC2 tile, so its MMAs (and A loads) are done.
+                if not cur_was_linear1:
+                    if tidx % (len(self._epilogue_warp_ids) * WarpThreadCount) == cutlass.Int32(0):
+                        sched_ext.signal_fc2_ring_read(cur_ring_slot)
 
             if cur_was_linear1:
                 flag_tracker = flag_tracker.accumulate(
@@ -2730,9 +2792,10 @@ class GluMxfp8Epilogue:
                     and token_comm_args is not None
                 )
                 if cutlass.const_expr(_fire_fc2_counter):
-                    # Fence before (deferred) counter release: make the fc2
-                    # pool-output STG writes device-visible.
-                    cute.arch.fence_acq_rel_gpu()
+                    # No per-tile fence.acq_rel.gpu here: the tracker publishes with
+                    # red.release.gpu after task_tile_boundary_bar, and release is
+                    # cumulative over the warpgroup's FC2 STGs ordered before it by the
+                    # barrier (same as the fc1_done path above).
                     fc2_flag_addr = (
                         token_comm_args.fc2_done_counter.iterator + cur_fc2_expert_idx
                     ).toint()
@@ -2747,3 +2810,5 @@ class GluMxfp8Epilogue:
                 )
 
         flag_tracker.fire()
+        if cutlass.const_expr(self._epi_exit_bulk_drain):
+            GluMxfp8Epilogue._drain_bulk_stores()

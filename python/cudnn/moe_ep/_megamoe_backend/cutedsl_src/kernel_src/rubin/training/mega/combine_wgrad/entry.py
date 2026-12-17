@@ -8,8 +8,9 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Int32, Int64
 
 from ......api import KernelClass
+from ......communication.nvlink_domain.combine_reduce import CombineBuffers
 from ......communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
-from .kernel import CombineBuffers, CombineWgradKernel
+from .kernel import CombineWgradKernel
 from .wgrad_role import WgradOperands
 
 

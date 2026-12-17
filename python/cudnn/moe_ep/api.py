@@ -242,9 +242,9 @@ class MoeEp:
     aliasing, and overflow checks remain enabled in both modes.
 
     ``physical_recv_pool_rows`` is the exact number of physical padded
-    receive-pool rows. An explicit value ``P`` must satisfy ``P % 128 == 0``;
-    the backend derives an operation-scoped logical route limit without
-    shrinking the requested backing pool. ``None`` selects a static canonical
+    receive-pool rows. An explicit value ``P`` must satisfy ``P % 128 == 0``.
+    Only complete token padding blocks are usable. Overflow depends on the
+    actual padded rows per destination. ``None`` selects a static canonical
     pool that covers both inference and training padding policies.
     """
 
