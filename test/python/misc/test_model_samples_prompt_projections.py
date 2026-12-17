@@ -459,18 +459,17 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
     serve, and for a part planned before the load, the rows of the part are the table's.  Stated device facts, no load."""
     import types
 
-    import model_samples
-    from model_samples import blocks
+    from model_samples import Session, TextIO, blocks
     from model_samples.qwen_dense import QwenDense
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
     full = QwenDense()
-    text = model_samples.TextIO.synthetic(full.geometry.vocab)
+    text = TextIO.synthetic(full.geometry.vocab)
 
     def planned(stack, overrides):
-        session = model_samples.Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides)
+        session = Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides)
         session.plan_table()
         return session
 
