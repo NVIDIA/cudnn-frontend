@@ -186,10 +186,14 @@ slice of the in-projection's rows -- with the history of every sequence as the i
 rows and the history the pass leaves, which the adapter writes into the slots.  The norm reads the operation's rows and
 the gate rows where they stand (the rows of the wider in-projection row bind as they are), the layer's norm weight and
 static scale on the device, and writes the bf16 rows and the codes into buffers of the call's own.  The beta / alpha
-projection has no entry and stays the chain's function, token by token (``torch_ref.gdn_gates``).  The conv sums its
+projection has no entry and stays the chain's function (``torch_ref.gdn_gates``), in ONE call for every row of the
+pass where the chain calls it once a token: the function is row-wise and keeps no state, so the adapter hands it the
+rows of the pass as they stand.  That a row's value is the same bf16 value at both row counts is the multiply's
+doing and no statement of the function, so a checked pass holds the values of that one call to the chain's, byte for
+byte, on a line of its own (``tie_out``: ``gate values``).  The conv sums its
 four products in fp32 without a rounding in between, where the chain rounds every product to bf16, and the norm
 normalises in fp32 and rounds once: the adapter names its twin, the chain of a pass that also keeps each part at the
-entry's rounding points (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
+entry's rounding points and the gate values token by token (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
 
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;
@@ -941,7 +945,8 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     a layer for every token of every sequence of the pass: the causal conv (``cudnn.ops.causal_conv1d``, the history of
     every sequence in and out), the recurrence (``cudnn.linear_attention.gated_delta_net``, in place on the layer's state
     pool, as the block above calls it) and the gated RMSNorm with the static 8-bit quantisation
-    (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry: the chain's function, token by token."""
+    (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry: the chain's function, ONE call a layer
+    for every row of the pass as well (``_gate_values``)."""
 
     #: the conv's kernels are the operation's route for the call and the recurrence's its engine's plan; the norm's entry is
     #: one launch a call; around them the chains' families (the beta / alpha projection, the copies and gathers of this adapter)
@@ -953,6 +958,7 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     )
     conv = None  # of the last call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
     normed = None  # of the last call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
+    gate_values = None  # of the last call: the beta / alpha logits ``[rows, 2 V]`` bf16, as the one call of the chain's function made them
     _asked = "cudnn.linear_attention.gated_delta_net"  # the entry the last call reached last: whose answer a decline is
 
     def _declining(self) -> str:
@@ -1023,14 +1029,27 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         self._norm(o.device, p.value_heads)(o if o.is_contiguous() else o.contiguous(), z, p.norm_weight, p.out_scale, codes, normed)
         return normed, codes.view(torch.uint8)
 
+    def _gate_values(self, hidden, p):
+        """The beta / alpha logits of every row of the pass -> ``[rows, 2 V]`` bf16, the beta logits first: ONE call of
+        the chain's function over the rows of the pass, in the run's accumulation precision.  The chain calls that
+        function once a token, with one row a sequence; a checked pass holds these values to the chain's byte for
+        byte (``compared``, ``tie_out``: the line ``gate values``)."""
+        import torch
+
+        from .torch_ref import gdn_gates
+
+        return gdn_gates(hidden, p, self.acc).to(torch.bfloat16)
+
     def compared(self, out):
         """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
-        block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it."""
-        return (self.rows, out.codes, self.conv, self.normed)
+        block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it -- and the
+        gate values the one call of the chain's function made."""
+        return (self.rows, out.codes, self.conv, self.normed, self.gate_values)
 
     def twin(self, reference):
-        """The reference chain of a pass, which also keeps each part at its entry's rounding points; it is handed this
-        block, whose conv rows of the same call its recurrence is fed for the band of the operation."""
+        """The reference chain of a pass, which also keeps each part at its entry's rounding points and its own gate
+        values, token by token; it is handed this block, whose conv rows of the same call its recurrence is fed for
+        the band of the operation."""
         from .torch_ref import GdnPromptEntries
 
         return GdnPromptEntries(reference.row, reference.model, reference.facts, reference.options, block=self)
@@ -1038,17 +1057,14 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
         import torch
 
-        from .torch_ref import gdn_gates
-
         p, sequences = params, int(slot_ids.shape[0])
         K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
         declines = self._declines()
         try:
             self._asked = "cudnn.ops.causal_conv1d"
             self.conv = c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
-            hs = hidden.unflatten(0, (sequences, tokens))
-            # the beta / alpha projection has no entry: the chain's function, at the decode step's shapes
-            ba = torch.stack([gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16) for t in range(tokens)], dim=1).flatten(0, 1)
+            # the beta / alpha projection has no entry: the chain's function, one call for the rows of the pass
+            self.gate_values = ba = self._gate_values(hidden, p)
             q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()

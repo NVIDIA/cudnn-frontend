@@ -6,21 +6,25 @@ linear-attention layer on entries of cuDNN Frontend, ONE call each a layer for t
 (``cudnn.ops.causal_conv1d``), the recurrence (``cudnn.linear_attention.gated_delta_net``) and the gated RMSNorm with
 the static 8-bit quantisation (``cudnn.GatedNormQuantPrefill``), at the published head pair of the family (16 key
 heads, 48 value heads of 128), on the stack of cuDNN Frontend's entries (``fe-entries``).  The beta / alpha projection
-has no entry and stays the reference chain's.  The row is reached by an override of the block; the host tests of the
-row are ``test/python/misc/test_model_samples_prompt_layer.py``; here the entries themselves run.
+has no entry and stays the reference chain's function, called once a layer for the rows of the pass.  The row is
+reached by an override of the block; the host tests of the row are
+``test/python/misc/test_model_samples_prompt_layer.py``; here the entries themselves run.
 
 Every cell is a small program in a fresh interpreter (the helper of ``test_model_sample_qwen_dense``), on seeded
 weights:
 
 * **accept** -- prompts through passes on the row against decode steps of the reference stack on the same load
   (``tie_out.prompt_checks``): the seven lines of the held pass byte for byte, every part of the block inside its own
-  entry's band (``blocks of a pass``, band ``gdn_prompt_entries``), the pass as the run makes it (``hand-over``) and
-  one traced pass (``kernels, a pass``).  At one sequence: two tokens, the smallest pass -- fewer tokens than the
+  entry's band (``blocks of a pass``, band ``gdn_prompt_entries``), the gate values of the one call a layer byte for
+  byte the chain's token by token (``gate values``), the pass as the run makes it (``hand-over``) and one traced pass
+  (``kernels, a pass``).  At one sequence: two tokens, the smallest pass -- fewer tokens than the
   conv has taps --, and 65 tokens.  At four sequences: a prompt in two calls of 64 tokens, the second pass from the
   state and the conv history the first left in the slots.
 * **reject** -- the same checks with ONE defect planted in what the adapter hands an entry or takes from it: the conv's
   taps in reverse order, the norm weight doubled, one code changed.  Each must fail the block's line by what it did
-  while the seven lines of the held pass still hold; the same prompt without a defect passes.
+  while the seven lines of the held pass still hold.  And one planted in the gate values: one value of a call moved
+  to the bf16 value next to it must fail the line ``gate values`` by its count.  The same prompt without a defect
+  passes.
 
 The cells run where the row serves: the run reads that from the sample's own table.  Elsewhere they skip by the run's
 own line -- uncovered there, not passing."""
@@ -40,6 +44,7 @@ KEY = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref
 BYTE_LINES = ("recurrent state", "history", "attention cache", "last rows", "first new token")
 LAYERS = 4  # the last four layers of the published order: three linear-attention layers and one attention layer
 RECURRENT = 3  # ... the linear-attention layers among them: the calls of each entry in a pass
+GATE_VALUES = 2 * 48  # a row of a call: the beta and the alpha logit of each of the 48 value heads
 
 HEAD = """
 import faulthandler, sys, time
@@ -114,7 +119,7 @@ REJECT_PROGRAM = HEAD + """
 import dataclasses
 
 CLS = fe.GdnPromptEntriesBlock
-REAL = dict(_conv_rows=CLS._conv_rows, _gated_norm=CLS._gated_norm)
+REAL = dict(_conv_rows=CLS._conv_rows, _gated_norm=CLS._gated_norm, _gate_values=CLS._gate_values)
 
 
 def reversed_taps(self, x, slot_ids, p, slots, sequences, tokens):
@@ -131,14 +136,23 @@ def other_code(self, o, z, p):
     return normed, codes
 
 
+def next_gate_value(self, hidden, p):
+    values = REAL["_gate_values"](self, hidden, p)
+    values.view(torch.int16)[0, 0] += 1  # one unit of its last bit: the bf16 value next to it
+    return values
+
+
+# a defect -> (the adapter's method it is planted in, the method with the defect, the line that must fail, what that line must say)
+OF_BLOCK, OF_GATES = "the block", "the gate values"
 DEFECTS = {{
-    "the conv's taps in reverse order": ("_conv_rows", reversed_taps, r"conv: [1-9][0-9,]* of [0-9,]+ elements outside the conv's band"),
-    "the norm weight doubled": ("_gated_norm", doubled_weight, r"gated norm: [1-9][0-9,]* of [0-9,]+ elements beyond one bf16 unit"),
-    "one code changed": ("_gated_norm", other_code, r"the codes NOT THE STATIC RULE'S OF THE ENTRY'S OWN ROWS in [0-9]+ bytes"),
+    "the conv's taps in reverse order": ("_conv_rows", reversed_taps, OF_BLOCK, r"conv: [1-9][0-9,]* of [0-9,]+ elements outside the conv's band"),
+    "the norm weight doubled": ("_gated_norm", doubled_weight, OF_BLOCK, r"gated norm: [1-9][0-9,]* of [0-9,]+ elements beyond one bf16 unit"),
+    "one code changed": ("_gated_norm", other_code, OF_BLOCK, r"the codes NOT THE STATIC RULE'S OF THE ENTRY'S OWN ROWS in [0-9]+ bytes"),
+    "one gate value of a call the bf16 value next to it": ("_gate_values", next_gate_value, OF_GATES, r"[0-9,]+ values compared byte for byte, [1-9][0-9,]* differ"),
 }}
 prompts = prompts_of(CASES[0])
 missed = []
-for name, (method, planted, said) in DEFECTS.items():
+for name, (method, planted, which, said) in DEFECTS.items():
     setattr(CLS, method, planted)
     try:
         against = tie_out.prompt_checks(session, plain, prompts, kernels=False)
@@ -147,10 +161,14 @@ for name, (method, planted, said) in DEFECTS.items():
     lines = against.lines
     named = {{line[2:20].strip(): line.rsplit("    ", 1)[-1] for line in lines[1:] if line.startswith("  ") and not line.startswith("    ")}}
     judged = next((line for line in lines if line.startswith(f"    {{BLOCK}} ")), "")
+    gates = next((line for line in lines if line.startswith("  gate values  ")), "")
     held = all(named.get(each) == "PASS" for each in ("parts", "position", *BYTE_LINES))
-    found = __import__("re").search(said, judged)
-    caught = (not against.ok) and named.get("blocks of a pass") == "FAIL" and judged.endswith("[band: gdn_prompt_entries]  FAIL") and bool(found)
-    say(f"[layer] defect '{{name}}': {{'caught by the line of the block' if caught else 'MISSED'}} ({{found.group(0) if found else 'not said'}}); the seven "
+    found = __import__("re").search(said, judged if which == OF_BLOCK else gates)
+    if which == OF_BLOCK:
+        caught = (not against.ok) and named.get("blocks of a pass") == "FAIL" and judged.endswith("[band: gdn_prompt_entries]  FAIL") and bool(found)
+    else:  # the line of the gate values fails by its count, whatever the band of the block says of the recurrence those values fed
+        caught = (not against.ok) and named.get("gate values") == "FAIL" and bool(found)
+    say(f"[layer] defect '{{name}}': {{f'caught by the line of {{which}}' if caught else 'MISSED'}} ({{found.group(0) if found else 'not said'}}); the seven "
         f"lines of the held pass {{'hold' if held else 'DO NOT HOLD'}}")
     if not (caught and held):
         missed.append(name)
@@ -200,6 +218,11 @@ def _a_pass_holds(out, sequences, calls):
     normed = re.search(r"gated norm: (\d[\d,]*) of (\d[\d,]*) elements beyond one bf16 unit", line)
     assert normed and normed.group(1) == "0", line
     assert "; the codes the static rule's of the entry's own rows, byte for byte; " in line, line
+    # the gate values: one call of the chain's function a layer and part, every value the chain's token by token
+    gates = re.search(r": ([\d,]+) values compared byte for byte, ([\d,]+) differ    PASS$", named["gate values"])
+    assert gates and gates.group(2) == "0", named["gate values"]
+    assert int(gates.group(1).replace(",", "")) == sequences * sum(calls) * RECURRENT * GATE_VALUES, f"every row of every judged call: {named['gate values']}"
+    assert f"the beta / alpha logits of {RECURRENT * len(calls)} calls, each call's from ONE call of the chain's function" in named["gate values"]
     assert named["hand-over"].endswith("    PASS"), named["hand-over"]
     # one traced pass: at least one kernel of the conv and of the recurrence in every call of the block, exactly one launch of the norm's
     # entry.  Without the profiler's records the line says so: uncovered there, not passing
@@ -214,7 +237,7 @@ def _a_pass_holds(out, sequences, calls):
     return (
         f"{' + '.join(str(tokens) for tokens in calls)} tokens: conv 0 of {conv.group(2)} outside its band ({conv.group(3)} % the bytes of the conv with one "
         f"rounding); rms ratios {ratios[0]:.2e} (rows), {ratios[1]:.2e} (state); gated norm 0 of {normed.group(2)} beyond one unit; codes the static rule's; "
-        f"kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}"
+        f"gate values 0 of {gates.group(1)} differ; kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}"
     )
 
 
@@ -237,12 +260,14 @@ def test_a_defect_in_what_an_entry_is_handed_or_returns_fails_the_line_of_the_bl
     themselves: the conv handed its taps in reverse order, the norm handed twice its weight, one returned code
     changed.  Each fails ``blocks of a pass`` by what it did -- conv elements outside the conv's band, normed
     elements beyond one unit, a code that is not the static rule's -- while the seven byte and integer lines of the
-    held pass still hold; the same prompt without a defect passes."""
+    held pass still hold.  A fourth is planted in the gate values the adapter makes in one call a layer: one value
+    of a call moved to the bf16 value next to it fails the line ``gate values`` by its count.  The same prompt
+    without a defect passes."""
     out = _run(REJECT_PROGRAM, 2, [[33]], "reject")
     said = [line for line in out.splitlines() if line.startswith("[layer] defect '")]
-    assert len(said) == 3 and all(
-        ": caught by the line of the block (" in line and line.endswith("the seven lines of the held pass hold") for line in said
-    ), said
+    assert len(said) == 4 and all(line.endswith("the seven lines of the held pass hold") for line in said), said
+    assert [": caught by the line of the block (" in line for line in said] == [True, True, True, False], said
+    assert ": caught by the line of the gate values (" in said[3] and said[3].startswith("[layer] defect 'one gate value of a call"), said[3]
     assert "[layer] the same prompt without a defect: held" in out
     frost_routing.measured(
         "model sample qwen_dense prompt pass with the conv and the gated norm on entries: defects", "; ".join(line[len("[layer] ") :] for line in said)

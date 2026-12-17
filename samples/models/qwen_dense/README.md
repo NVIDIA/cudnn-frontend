@@ -2556,13 +2556,13 @@ and gate nothing: no band is declared for a cell.
 plan takes the first row that serves, so a pass runs on it by an override of the block alone
 (`--provider linear_attention.prompt=fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates`,
 or `overrides=` of a session), on compute capability 10.0, in the three provider stacks, at the published head counts
-and the conv's four taps. On that row three of the four parts of the layer are ONE call each for every token of every
-sequence of the pass:
+and the conv's four taps. On that row every part of the layer is ONE call for every token of every sequence of the
+pass, three of them on entries of cuDNN Frontend:
 
 | call of a linear-attention layer | served by | how it is called |
 |---|---|---|
 | causal conv + SiLU, with its history | `cudnn.ops.causal_conv1d`, one call a layer and pass | `causal_conv1d(x, weight, None, "silu", initial_states=<the history of the sequences' slots>, return_final_states=True)`: `x` is `[sequences, channels, tokens]` over one contiguous copy of the pass's conv rows, the history `[sequences, channels, 3]`; what the operation returns as the history behind the call is written back into the slots |
-| beta / alpha projection (the gate values) | reference chain (`torch_ref.gdn_gates`), token by token | no entry of cuDNN Frontend serves it apart from the fused step: it stays reference code |
+| beta / alpha projection (the gate values) | reference code (`torch_ref.gdn_gates`), one call a layer and pass | no entry of cuDNN Frontend serves it apart from the fused step: it stays the chain's function, handed every row of the pass at once where the chain hands it one row a sequence, once a token. The function is row-wise and keeps no state; a checked pass holds its values to the chain's byte for byte (the line `gate values`, below) |
 | recurrence | `cudnn.linear_attention.gated_delta_net`, one call a layer and pass | as on the row above |
 | gated RMSNorm + 8-bit quantise | `cudnn.GatedNormQuantPrefill(device, 48, eps, bf16=True, quant="e4m3_static")`, one call a layer and pass | `entry(o, z, norm_weight, out_scale, codes, out)`: `o` the rows the recurrence returned, `z` the gate rows as the in-projection left them, the norm weight as stored, the scale as one fp32 element; `codes` and the bf16 rows `out` are buffers of the call |
 
@@ -2582,6 +2582,15 @@ handed in the same call, so no part is charged with the distance of the part in 
   static rule on the bf16 rows the entry wrote (`weights.quantize_fp8`: the reciprocal of the scale formed in fp32 and
   one multiplication, the entry's documented last step). The chain divides by the scale, so its codes of the same
   rows are a printed share.
+
+**The gate values** are no part of that band. They are made by the chain's own function in one call for the rows of
+the pass, and nothing in that function reads another row, a position or a state -- but that the multiply inside it
+sums a row's products to the same bf16 value at both row counts is the library's doing and stated nowhere. So every
+checked pass computes both: the adapter's one call, and the chain's calls token by token at the decode step's shapes,
+which the twin keeps of the same call. A line of its own, `gate values`, compares them element for element and
+prints the count compared and the count that differ; it passes at zero differing values and on finite values alone.
+No band stands behind it. A plain pass makes the one call and no other. The line is the only one that sees a single
+value on the other side of a rounding: the recurrence such a value feeds stays far inside the operation's band.
 
 Printed beside them and gated nowhere: the rms ratios against the chain's OWN rows and state, the conv's distance
 included; the shares of code bytes equal to the chain's; the largest ratio of one (sequence, value head) and of one

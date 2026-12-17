@@ -395,6 +395,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
       The row that also runs the conv and the gated norm on their entries: `test_model_samples_prompt_layer.py`
       (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
       GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
+      A reference function that such a row calls at another row count than the chain does is held to the chain's
+      values byte for byte in every checked pass, on a line of its own that one planted value fails (`gate values`).
 
 ## Checks, tests and kernels: lessons
 

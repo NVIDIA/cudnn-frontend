@@ -66,7 +66,8 @@ run, between the chain's own conv, beta / alpha projection and gated norm; an ov
 (``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  A second row below it is selected
 by an override alone (``linear_attention.prompt=fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``):
 the conv and the gated norm + quantise around that recurrence are then one call each of their own entries of cuDNN
-Frontend, and the beta / alpha projection, which has no entry, stays the chain's.
+Frontend, and the beta / alpha projection, which has no entry, stays the chain's function -- one call for the rows of
+the pass, held byte for byte to the chain's calls token by token in a checked pass.
 """
 
 from __future__ import annotations
@@ -899,7 +900,7 @@ PROMPT_PROVIDERS = {
         ),
         # the same recurrence with the conv and the gated norm + quantise around it on their own entries of cuDNN Frontend, one
         # call each for the whole pass (``cudnn.ops.causal_conv1d``, ``cudnn.GatedNormQuantPrefill``); the beta / alpha
-        # projection has no entry and stays the chain's.  Below the row above: a plan takes the first row that serves, so
+        # projection has no entry and stays the chain's function, one call for the pass.  Below the row above: a plan takes the first row that serves, so
         # this one is reached by an override of the block alone, until it has run as the default of a pass
         ProviderRow(
             ("cc10.0",),  # the class the row has run on
