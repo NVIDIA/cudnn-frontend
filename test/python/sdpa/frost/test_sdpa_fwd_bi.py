@@ -1532,16 +1532,41 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("chunks", [32, 33])
-def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
-    """The ordered fixup folds up to 32 chunks within a warp and more with the block scan: a one-request decode over 32
-    and over 33 chunks stores the fused plan's bytes under every split plan."""
+def test_split_fixup_across_fold_segments(d, chunks):
+    """The ordered fixup folds 32-chunk segments: a one-request decode over one and over two segments (32 and 33 chunks)
+    stores the fused plan's bytes under every split plan."""
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=(chunks * 512,))
     run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
-    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    # A persistent-walk plan runs the same fixup, so only an unsplit plan is an independent reference.
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) > 0]
     fused = [p for p in run.plans if p not in split]
     assert split and fused, run.plans
     reference = run.launch(fused[0])
+    for plan in split:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("chunks, overflow", [(65, 1), (97, 33)], ids=["first-buffer", "second-buffer"])
+def test_split_fixup_never_folds_a_stale_overflowed_partial(chunks, overflow):
+    """The ordered fixup's two register buffers alternate 32-chunk segments, so a last segment of one chunk (65 or 97
+    chunks) reuses registers that still hold an earlier segment's partials. With Q = K = 0 and V = 2^126 in column 0 of
+    chunk ``overflow``, that chunk's partial O overflows to +inf: every split plan stores the fused plan's bytes (+inf in
+    column 0), not the NaN of inf * 0 from a stale slot past the last live one."""
+    dtype, d = torch.bfloat16, 64
+    n = chunks * 512
+    q = torch.zeros(n, H_Q, d, dtype=dtype, device="cuda")
+    k = torch.zeros(n, H_KV, d, dtype=dtype, device="cuda")
+    v = torch.zeros(n, H_KV, d, dtype=dtype, device="cuda")
+    v[overflow * 512 : (overflow + 1) * 512, :, 0] = 2.0**126
+    run = _dense([(q, k, v)], [(0, n - 1, n)], d, dtype, page=64)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) > 0]
+    fused = [p for p in run.plans if p not in split]
+    assert split and fused, run.plans
+    reference = run.launch(fused[0])
+    assert torch.isinf(reference[(0, n - 1)][0].float()[..., 0]).all(), "the fused plan's column 0 overflows to +inf"
     for plan in split:
         _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
 
@@ -1629,6 +1654,35 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
         **extra,
     )
     warm_stress.assert_warm_stress(case, validation=validation)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB persistent walk is the SM100 / SM103 class's")
+@pytest.mark.parametrize("d, kv_dtype", [(128, None), (256, None), (256, torch.float8_e4m3fn)], ids=["d128", "d256", "d256-e4m3_kv"])
+def test_swap_ab_walk_rows_match_fused_over_unbalanced_lengths(d, kv_dtype):
+    """The persistent walk's CTAs find their shares of the launch's chunks by scanning the requests 32 at a time, so over
+    more than 32 requests whose lengths differ by orders of magnitude, most ending in a partial chunk, a share starts in a
+    later block of requests and mid-way through a request's chunks. Every row stores the fused plan's bits."""
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.batch_invariant import PERSIST_CTAS_PER_SM
+
+    if kv_dtype is not None and d not in FP8_KV_DIMS:
+        pytest.skip("the swap-AB placement takes FP8 K/V at D256")
+    dtype = torch.bfloat16
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    lengths = (6100, 1, 513, 64, 2049, 1500, 777, 4097, 129, 3000) * 12
+    # More chunks than the walk has CTAs, so its shares cut inside requests.
+    assert H_KV * sum(-(-n // 512) for n in lengths) > PERSIST_CTAS_PER_SM * sms
+    reqs = _problem(dtype, d, lengths=lengths, kv_dtype=kv_dtype)
+    run = _dense(reqs, [(r, n - 1, n) for r, n in enumerate(lengths)], d, dtype, page=64)
+    swap = {}
+    for plan in run.plans:
+        name = run.g.get_plan_name_at_index(plan)
+        knobs = run.g.get_engine_and_knobs_at_index(plan)[1]
+        if name.startswith(SWAP) and knobs.get(cudnn.knob_type.PACK_GQA, 0):
+            swap.setdefault(knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0), plan)
+    assert {0, 2} <= set(swap), [run.g.get_plan_name_at_index(p) for p in run.plans]
+    fused = run.launch(swap[0])
+    _assert_rows_equal(fused, run.launch(swap[2]), f"persistent walk against {run.g.get_plan_name_at_index(swap[0])}")
 
 
 @pytest.mark.L0
@@ -3278,6 +3332,47 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 
     runs(chain, same)
     runs(replayed(chain), same)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("d, n", [(256, 16), (256, 97), (64, 40)])
+@pytest.mark.parametrize("one_wave", [False, True], ids=["unhinted", "one_wave"])
+def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n, one_wave):
+    """The ascending fixup folds each row through its last live slot (L > 0); a later slot's O may never have been stored.
+    Rows with empty slots inside their live chunks (stored zero O), dead slots after them and no live slot at all, over one to
+    four 32-slot segments, store the same O and Stats bytes whether those dead slots hold NaN or zeros, and finite O. The
+    one-wave hints select the lane fold past 32 slots; without them the fixup folds one segment or the whole block."""
+    from cudnn.frost.compiled_cache import positional_entry
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+    B, H, SQ = 1, 4, 1
+    gen = torch.Generator(device="cpu").manual_seed(7 + n)
+    o_part = torch.randn(B * n, SQ, H, d, generator=gen) * 8
+    ms = torch.randn(B * n, H, SQ, generator=gen) * 4
+    ell = torch.rand(B * n, H, SQ, generator=gen) * 50 + 1
+    after = torch.zeros(B * n, SQ, H, d, dtype=torch.bool)
+    for h, live in enumerate((n, n - 9, 1, 0)):
+        for k in range(n):
+            if k >= live or k % 7 == 3:
+                ms[k, h, 0], ell[k, h, 0] = -float("inf"), 0.0
+                o_part[k, 0, h] = 0.0
+                after[k, 0, h] = k >= live
+    ml = torch.cat([ms.reshape(-1), ell.reshape(-1)]).cuda()
+    hints = dict(fixup_ctas=B * H * SQ, max_splits=n) if one_wave else {}
+    fn = positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=d, has_lse=True, ascending=True, **hints))
+    outs = []
+    for dead in (0.0, float("nan")):
+        slab = o_part.masked_fill(after, dead).cuda()
+        o_out = torch.full((B, SQ, H, d), float("nan"), dtype=torch.bfloat16, device="cuda")
+        lse_out = torch.full((B, H, SQ), float("nan"), device="cuda")
+        stream = torch.cuda.current_stream().cuda_stream
+        fn(slab.data_ptr(), ml.data_ptr(), o_out.data_ptr(), lse_out.data_ptr(), (B, H, SQ, d), n, o_out.stride(), lse_out.stride(), stream, None)
+        torch.cuda.synchronize()
+        assert torch.isfinite(o_out.float()).all(), f"dead slots holding {dead}: a never-stored slot reached O"
+        outs.append((o_out.view(torch.int16), lse_out.view(torch.int32)))
+    assert torch.equal(outs[0][0], outs[1][0]), "O bytes depend on a dead slot after the last live one"
+    assert torch.equal(outs[0][1], outs[1][1]), "Stats bytes depend on a dead slot after the last live one"
 
 
 _SWAP_PDL_PROBE = """

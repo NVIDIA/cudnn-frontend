@@ -1,0 +1,490 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-only tests of the performance mode of a run with draft tokens (``samples/models/model_samples/perf_draft.py``,
+``run.py --perf --draft-tokens N``).
+
+* A request: the prompt, the first new token, then steps of speculative decoding with nothing but the loop inside -- per
+  step one ``speculate``, ONE host read, the host's count and ``accept`` -- and where every stamp stands.
+* The statistics, on requests written out here: the rate is formed from the time per new token, never from a step.
+* The mode: the warm-up and the timed requests come first, the traced request and the first profiler pass behind the
+  last timed one; a run says that its steps are launched from Python, calls itself ``orientation`` for it, and prints
+  no rate for a reduced model; the file is strict JSON of the mode's own schema with a definition beside every number.
+* A timed request that does not give the checked request's tokens: no rate, and the run fails.
+* The flags: ``--perf`` with draft tokens is the mode, and what does not apply beside it is refused by its sentence.
+
+The sessions run the seeded tiny model and its seeded drafter on the reference stack, on the CPU.  No GPU, no weights."""
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+pytestmark = [pytest.mark.L0]
+
+MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
+GIB = 2**30
+
+
+@pytest.fixture(scope="module", autouse=True)
+def helper_layer():
+    """``samples/models`` on ``sys.path`` for this module only: the path and every ``model_samples`` module leave with it."""
+    sys.path.insert(0, str(MODELS))
+    yield
+    sys.path.remove(str(MODELS))
+    for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+        del sys.modules[name]
+
+
+def _tiny_model(reduced=True):
+    from model_samples.qwen_dense import Geometry, QwenDense
+
+    geometry = Geometry(
+        layer_kinds=("linear_attention", "full_attention"),
+        hidden=64,
+        vocab=272,
+        mlp=96,
+        la_key_heads=1,
+        la_value_heads=2,
+        la_head_dim=8,
+        attn_heads=2,
+        attn_kv_heads=1,
+        attn_head_dim=8,
+        rotary_dim=4,
+    )
+    return QwenDense(geometry, reductions=("tiny geometry",) if reduced else ())
+
+
+def _session(drafted=3, limit=13, prompt=4, reduced=True):
+    """A session with a seeded drafter on the reference stack, on the CPU, loaded; the prompt; the plain run's tokens; and
+    the table of the scheduled drafts as a seeded run builds it before its first step: ``[new tokens so far - 1, count]``
+    -> the drafted tokens of a step that keeps ``count`` of them."""
+    from model_samples import Session, TextIO, tie_out
+    from model_samples.qwen_dense import QwenDenseDrafter
+
+    model = _tiny_model(reduced)
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=1, stack="reference", device="cpu", capacity=prompt + limit + drafted)
+    plain = Session(model, text, **common)
+    session = Session(model, text, share=plain, draft_tokens=drafted, drafter=QwenDenseDrafter.seeded(model), **common)
+    plain.plan_table([session])
+    plain.load()
+    session.load()
+    generator = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, model.geometry.vocab, (prompt,), generator=generator)
+    step = plain.prefill([ids])
+    stream = plain.read(step)
+    for _ in range(limit + drafted - 2):
+        step = plain.step(step)
+        stream += plain.read(step)
+    plain.reset(fresh=True)
+    vocab = model.geometry.vocab
+    table = [[tie_out.forced_drafts(stream[done:], count, drafted, vocab) for count in range(drafted + 1)] for done in range(1, limit)]
+    return session, ids, stream, torch.tensor(table, dtype=torch.int32)
+
+
+class _Clock:
+    """A clock that counts its readings: reading ``n`` is ``n`` seconds, so a stamp says where it was taken."""
+
+    def __init__(self, events):
+        self.events, self.readings = events, 0
+
+    def __call__(self):
+        self.readings += 1
+        self.events.append(("clock", self.readings))
+        return float(self.readings)
+
+
+def _logged(monkeypatch, session, events):
+    """The four calls of the loop write their name into ``events``."""
+    for name in ("prefill", "speculate", "read", "accept"):
+        real = getattr(session, name)
+
+        def call(*args, _real=real, _name=name, **more):
+            events.append((_name,))
+            return _real(*args, **more)
+
+        monkeypatch.setattr(session, name, call)
+
+
+def test_a_request_is_the_prompt_the_first_token_and_steps_of_one_host_read_each(monkeypatch):
+    """One request of the mode, on a clock that counts.  It is the prompt and the read of the first new token, then per
+    step the launch stamp, ``speculate``, the ONE host read, the host's count of the kept tokens, ``accept`` and the token
+    stamp -- and nothing else.  With the drafts of a seeded run scheduled the tokens are the plain run's and the steps
+    keep 0, 1, .., the count of draft tokens in turn; the tokens a last step yields behind the request's count are not
+    emitted.  The figures of a request follow from its stamps alone."""
+    from model_samples import perf_draft, sampling
+
+    session, prompt, stream, forced = _session(drafted=3, limit=13)
+    events = []
+    _logged(monkeypatch, session, events)
+    made = perf_draft.request(session, prompt, 13, sampling.accepted, forced, clock=_Clock(events))
+    assert made.kind == "timed" and made.ids == stream[:13], "the plain run's tokens: every emitted token is the model's own"
+    assert made.kept == [0, 1, 2, 3, 0, 1], "the schedule: 0 to 3 drafted tokens kept in turn"
+    assert sum(count + 1 for count in made.kept) == 13 - 1 + 1, "the last step yields one token more than the request holds"
+    step = [("clock",), ("speculate",), ("read",), ("accept",), ("clock",)]
+    assert [event[:1] for event in events] == [("clock",), ("prefill",), ("read",), ("clock",)] + step * len(made.kept)
+    assert (
+        (made.t_request, made.t_first) == (1.0, 2.0) and made.t_launch == [3.0, 5.0, 7.0, 9.0, 11.0, 13.0] and made.t_token == [4.0, 6.0, 8.0, 10.0, 12.0, 14.0]
+    )
+    assert made.steps_ms() == [2000.0] * 6, "between the host reads of two consecutive steps; the first one from the first new token's"
+    assert made.time_per_output_token_ms() == (14.0 - 2.0) * 1e3 / 12, "(last step on the host - first new token on the host) / (new tokens - 1)"
+    assert made.time_to_first_token_ms() == 1000.0 and len(made.ids_digest()) == 64
+
+    # the drafter's own proposals (a run on a checkpoint): nothing is forced, and what a step keeps is what the comparison says
+    session.reset(fresh=False, recorded=False)
+    own = perf_draft.request(session, prompt, 6, sampling.accepted, None, "warm-up")
+    assert own.kind == "warm-up" and own.ids == stream[:6] and all(0 <= count <= 3 for count in own.kept), "greedy verification: the plain run's tokens again"
+    # a request of one new token has no step
+    session.reset(fresh=False, recorded=False)
+    one = perf_draft.request(session, prompt, 1, sampling.accepted, forced)
+    assert one.ids == stream[:1] and one.kept == [] and one.t_launch == [] and one.steps_ms() == []
+
+
+def _made(kind, first, tokens, kept, request=0.0):
+    """A request written out: the stamp of its first new token, of the host read of every step, and what each step kept."""
+    from model_samples import perf_draft
+
+    ids = list(range(1 + sum(count + 1 for count in kept)))
+    return perf_draft.Request(kind, request, first, [t - 0.001 for t in tokens], list(tokens), ids, list(kept))
+
+
+def test_the_rate_is_formed_from_the_time_per_new_token_and_never_from_a_step():
+    """The statistics of two requests written out.  Each has 10 new tokens behind its first in 4 steps: the one over 80 ms,
+    8 ms per new token, the other over 120 ms, 12 ms.  The run's value is the median over its requests, 10 ms: the rate
+    is 100 tokens/s, not the 40 the median step of 25 ms would give.  The spread is the requests'; the steps, the tokens
+    a step yields and the kept counts are pooled; every entry carries its definition and its unit, and a run that prints
+    no rate carries the reason in its place."""
+    from model_samples import perf_draft
+
+    first = _made("timed", 1.000, [1.020, 1.040, 1.060, 1.080], [1, 2, 3, 0], request=0.5)  # 4 steps, 2 + 3 + 4 + 1 = 10 tokens behind the first
+    second = _made("timed", 2.000, [2.030, 2.060, 2.090, 2.120], [1, 2, 3, 0], request=1.6)
+    assert first.time_per_output_token_ms() == pytest.approx(8.0) and second.time_per_output_token_ms() == pytest.approx(12.0)
+    stats = perf_draft.statistics_of([first, second], 3, "")
+    assert set(stats) == set(perf_draft.DEFINITIONS) and all(stats[key]["definition"] == perf_draft.DEFINITIONS[key][1] for key in stats)
+    assert all(stats[key]["unit"] == perf_draft.DEFINITIONS[key][0] for key in stats)
+    tpot, rate = stats["time_per_output_token"], stats["decode_rate"]
+    assert (
+        tpot["value"] == pytest.approx(10.0)
+        and tpot["n"] == 2
+        and tpot["per_request"] == pytest.approx([8.0, 12.0])
+        and tpot["spread_percent"] == pytest.approx(40.0)
+    )
+    assert rate["value"] == pytest.approx(100.0) and rate["reason"] is None and rate["draft_tokens"] == 3 and rate["unit"] == "tokens/s"
+    assert stats["step"]["median"] == pytest.approx(25.0) and stats["step"]["n"] == 8, "the steps of both requests, pooled: four of 20 ms, four of 30 ms"
+    assert 1e3 / stats["step"]["median"] == pytest.approx(40.0), "a step yields one to four tokens: its reciprocal is not the rate"
+    assert stats["tokens_per_step"]["value"] == pytest.approx(2.5) and stats["kept_per_step"]["value"] == pytest.approx(1.5)
+    assert stats["kept_per_step"]["counts"] == {"0": 2, "1": 2, "2": 2, "3": 2} and stats["kept_per_step"]["of"] == 3
+    assert stats["time_to_first_token"]["value"] == pytest.approx(450.0) and stats["time_to_first_token"]["per_request"] == pytest.approx([500.0, 400.0])
+    silent = perf_draft.statistics_of([first, second], 3, "not printed: a reason")
+    assert silent["decode_rate"]["value"] is None and silent["decode_rate"]["reason"] == "not printed: a reason"
+    assert silent["time_per_output_token"]["value"] == pytest.approx(10.0), "the times stay in the file"
+
+
+def _mode(monkeypatch, tmp_path, drafted=3, steps=12, requests=2, warmup=4, reduced=True, scheduled=True, accepted=None, name="report.json", **more):
+    """One run of the mode behind a checked request, on the CPU: ``(outcome, the lines it said, the events of the session,
+    the report file's path)``.  The checked request is made here as the program makes it, with the loop of the mode.
+    ``more``: further arguments of the mode's ``run``; ``said=`` is the list that takes the lines."""
+    from model_samples import Environment, blocks, perf, perf_draft, sampling
+
+    session, prompt, stream, forced = _session(drafted, steps + 1, reduced=reduced)
+    forced = forced if scheduled else None
+    checked = perf_draft.request(session, prompt, steps + 1, sampling.accepted, forced, "checked")
+    events, said = [], more.pop("said", [])
+    real_reset, real_trace, real_request = session.reset, session.trace, perf_draft.request
+
+    def reset(fresh=True, recorded=True):
+        events.append(("reset", fresh, recorded))
+        return real_reset(fresh=fresh, recorded=recorded)
+
+    def trace(steps_traced, records=None):
+        events.append(("trace", steps_traced))
+        return real_trace(steps_traced, records)
+
+    def request(*args, **more):
+        made = real_request(*args, **more)
+        events.append((made.kind, len(made.ids)))
+        return made
+
+    monkeypatch.setattr(session, "reset", reset)
+    monkeypatch.setattr(session, "trace", trace)
+    monkeypatch.setattr(perf_draft, "request", request)
+    facts = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
+    environment = Environment("1.36.0", "1.36.0", True, "0123456789ab", "2.13.0", "4.8.0")
+    report = tmp_path / name
+    outcome = perf_draft.run(
+        session,
+        prompt,
+        (checked.ids, checked.kept),
+        perf.Protocol(warmup, steps, requests),
+        sampling.accepted if accepted is None else accepted,
+        lambda *lines, **more: said.extend("\n".join(lines).splitlines() if lines else [""]),
+        name="qwen_dense, reduced model" if reduced else "a-checkpoint",
+        facts=facts,
+        environment=environment,
+        report=str(report),
+        held=True,
+        judged=0,
+        forced=forced,
+        traced_steps=4,
+        real=not reduced,
+        source="the seeded prompt",
+        **more,
+    )
+    return outcome, said, events, report
+
+
+def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_are_launched_from_python(monkeypatch, tmp_path):
+    """The mode on the seeded tiny model, 3 draft tokens.  Its order: the state zeroed in place and nothing recorded, the
+    warm-up request, every timed request behind a zeroing of its own; then -- behind the last timed request -- the state
+    zeroed with the recorder on, the traced request and the one profiler pass.  The screen says that every step is
+    launched from Python, on a line of its own and as a reason of the record class, which is ``orientation``; a reduced
+    model prints no rate and says why; no line is wider than 110 characters.  The file is the screen's data."""
+    from model_samples import perf, perf_draft
+
+    outcome, said, events, report = _mode(monkeypatch, tmp_path)
+    assert events == [
+        ("reset", False, False),
+        ("warm-up", 5),
+        ("reset", False, False),
+        ("timed", 13),
+        ("reset", False, False),
+        ("timed", 13),
+        ("reset", False, True),
+        ("traced", 13),
+        ("trace", 4),
+    ], "the profiler's one pass is the last thing the session does: no timed request stands behind it"
+    assert outcome.passed and outcome.unwritten == "" and outcome.unobserved == "the traced pass kept no launch records"
+    assert said[0] == (
+        "[02] performance mode: a warm-up request, 2 timed requests of 13 new tokens, then a traced request and the kernel check on its first "
+        "steps; the report follows"
+    )
+    start = said.index("cuDNN Frontend model sample: decode performance report with 3 draft tokens")
+    screen = said[start:]
+    assert all(len(line) <= perf.WIDTH for line in screen), [line for line in screen if len(line) > perf.WIDTH]
+    assert screen[1].startswith("record class          orientation, not a number of record: reduced model;")
+    record = " ".join(line.strip() for line in screen[1 : screen.index(next(line for line in screen if line.startswith("launch path")))])
+    assert "; launched from Python;" in record and "; kernels not observed;" in record, record
+    path = screen.index(next(line for line in screen if line.startswith("launch path")))
+    told = " ".join(" ".join(screen[path : screen.index(next(line for line in screen if line.startswith("scope ")))]).split())
+    assert told == "launch path " + perf_draft.FROM_PYTHON and "no figure of this report is a controlled figure" in told
+    assert "model       qwen_dense, reduced model, 2 layers | 1 sequence | greedy verification of the drafted tokens" in screen
+    assert "protocol    warm-up 5 new tokens | timed 13 new tokens x 2 requests, end token ignored" in screen
+    assert "            launched from Python, not captured" in screen
+    assert "checks      the checked request, against decode steps of the same tokens and against the reference: PASS" in screen
+    assert "            timed requests give the checked request's tokens and kept counts: PASS" in screen
+    assert "            kernels, traced steps: NOT OBSERVED (the traced pass kept no launch records)" in screen
+    assert perf_draft.SCHEDULED == "not printed for a reduced model: its acceptance is scheduled, not measured"
+    assert "decode rate           " + perf_draft.SCHEDULED in screen
+    assert not any("tokens/s" in line for line in screen), "a reduced model prints no rate"
+    assert any(line.startswith(" " * 22 + "step-to-step interval: reduced model: median ") for line in screen)
+    assert " " * 22 + "new tokens per step: 2.00 (1.17 of 3 drafted tokens kept, scheduled)" in screen, "12 new tokens behind the first in 6 steps"
+    first = next(line for line in screen if line.startswith("time to first token"))
+    assert first.startswith("time to first token   reduced model: ") and "ms for a 4-token prompt" in first
+    assert "plain decode          not run by this mode: --perf without draft tokens reports it, in a run of its own" in screen
+    assert screen[-1] == "report file           report.json (every number, its definition, the protocol, the environment)"
+    assert not any("speed-up" in line or "baseline" in line for line in screen)
+
+    # the file: strict JSON, the mode's schema, a definition beside every statistic, no path of this machine
+    written = report.read_text()
+    data = json.loads(written, parse_constant=lambda name: pytest.fail(f"the file holds {name}"))
+    assert data == json.loads(json.dumps(outcome.data)) and perf_draft.screen(data) == screen, "the screen is rendered from the file's data and nothing else"
+    assert data["schema"] == perf_draft.SCHEMA == "model-sample-performance-draft/1" and data["kind"] == "run" and data["report_file"] == "report.json"
+    assert str(tmp_path) not in written and os.sep + "home" + os.sep not in written
+    assert data["record"] == {"class": "orientation", "reasons": data["record"]["reasons"], "timing_role": "orientation", "performance_claim_eligible": False}
+    assert data["record"]["reasons"][:2] == ["reduced model", "fallback rows present"] or data["record"]["reasons"][:2] == [
+        "reduced model",
+        "launched from Python",
+    ]
+    protocol = data["protocol"]
+    assert (protocol["draft_tokens"], protocol["new_tokens"], protocol["timed_requests"], protocol["warmup_new_tokens"]) == (3, 13, 2, 5)
+    assert (protocol["launch_path"], protocol["launch_path_note"], protocol["acceptance"]) == ("python", perf_draft.FROM_PYTHON, "scheduled")
+    assert protocol["prompt"]["tokens"] == 4 and protocol["prompt"]["source"] == "the seeded prompt" and len(protocol["prompt"]["ids_sha256"]) == 64
+    assert set(data["statistics"]) == set(perf_draft.DEFINITIONS) and all(entry["definition"] and entry["unit"] for entry in data["statistics"].values())
+    assert data["statistics"]["decode_rate"]["value"] is None and data["statistics"]["decode_rate"]["reason"] == perf_draft.SCHEDULED
+    assert data["statistics"]["time_per_output_token"]["value"] > 0 and data["statistics"]["kept_per_step"]["counts"] == {"0": 4, "1": 4, "2": 2, "3": 2}
+    kinds = [made["kind"] for made in data["requests"]]
+    assert kinds == ["warm-up", "timed", "timed", "traced"] and all(made["t_request_s"] == 0.0 for made in data["requests"])
+    timed = data["requests"][1]
+    assert timed["kept"] == [0, 1, 2, 3, 0, 1] and timed["new_tokens"] == 13 and len(timed["t_token_s"]) == len(timed["t_launch_s"]) == 6
+    assert all(launch < token for launch, token in zip(timed["t_launch_s"], timed["t_token_s"])) and timed["t_first_s"] < timed["t_launch_s"][0]
+    assert len({made["ids_sha256"] for made in data["requests"][1:]}) == 1 and data["model"]["reduced"] and data["model"]["reductions"] == ["tiny geometry"]
+    assert data["model"]["drafter_served_by"]["draft.token_choice"] == "torch.argmax+lookup" and data["environment"]["stack"] == "reference"
+    # a report file is never written over: the same name again leaves the file as it is and says so
+    again, said_again, _, _ = _mode(monkeypatch, tmp_path)
+    assert again.unwritten.startswith("--perf-report report.json: ") and report.read_text() == written
+    assert said_again[-1].startswith("report file           not written: --perf-report report.json: ")
+    # a file of another schema is not this mode's
+    with pytest.raises(
+        ValueError, match=r"^a report file of schema 'model-sample-performance/5' is not read by this version of the performance mode with draft"
+    ):
+        perf_draft.screen({"schema": "model-sample-performance/5"})
+
+
+def test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orientation(monkeypatch, tmp_path):
+    """The same run where the model is not a reduced one and nothing is scheduled: the drafter's own proposals, the kept
+    counts measured.  The rate is printed -- under ``(orientation)``, the tokens per second formed from the time per new
+    token -- and the record class is still ``orientation``: its first reason is not the model, and ``launched from
+    Python`` is among them whatever else holds."""
+    from model_samples import perf_draft
+
+    outcome, said, events, report = _mode(monkeypatch, tmp_path, reduced=False, scheduled=False)
+    assert outcome.passed, said[-30:]
+    data = json.loads(report.read_text())
+    assert data["record"]["class"] == "orientation" and "reduced model" not in data["record"]["reasons"] and "launched from Python" in data["record"]["reasons"]
+    assert data["record"]["performance_claim_eligible"] is False and data["protocol"]["acceptance"] == "measured"
+    rate, tpot = data["statistics"]["decode_rate"], data["statistics"]["time_per_output_token"]
+    assert rate["reason"] is None and rate["value"] == pytest.approx(1e3 / tpot["value"])
+    screen = said[said.index("cuDNN Frontend model sample: decode performance report with 3 draft tokens") :]
+    at = next(index for index, line in enumerate(screen) if line.startswith("decode rate (orientation)   "))
+    line = " ".join(" ".join(screen[at : at + 2]).split())  # the bracket moves to a line of its own where both do not fit one
+    assert f"decode rate (orientation) {rate['value']:.1f} tokens/s with 3 draft tokens ({tpot['value']:.3f} ms per token; 2 requests within " in line, line
+    assert any(line.strip().endswith("drafted tokens kept, measured)") for line in screen)
+    assert not any("reduced model" in line for line in screen)
+    assert perf_draft.screen(data) == screen
+    # no plain run is made beside a checkpoint's run, so no token of this run is held against one: the report says so
+    at = next(index for index, line in enumerate(screen) if line.startswith("plain decode   "))
+    told = " ".join(" ".join(screen[at : at + 2]).split())
+    assert told == "plain decode " + perf_draft.PLAIN + perf_draft.PLAIN_TOKENS == "plain decode " + data["plain_decode"], told
+    assert told.endswith("in a run of its own, and the tokens of the two runs are not compared: on a checkpoint they may differ")
+    # the text of the checked request of a checkpoint: nothing of it before the report; behind the report's last line one line
+    # that says where it goes, and then the text, once
+    import serving_options
+
+    lines, written = [], []
+
+    class Out:
+        def write(self, text):
+            written.append((len(lines), text))
+
+        def flush(self):
+            pass
+
+    sink = serving_options.TextSink(streamed=False, stream=Out())
+    _mode(monkeypatch, tmp_path, reduced=False, scheduled=False, name="text.json", said=lines, sink=sink, text="the text of the checked request")
+    assert lines[-2].startswith("report file           text.json ")
+    assert lines[-1] == "text out              the 13 new tokens of the checked request: goes to stdout after this report"
+    assert written == [(len(lines), "the text of the checked request\n")], "once, behind the last line of the report"
+
+
+def test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_no_rate(monkeypatch, tmp_path):
+    """A defect planted in the host's count of the kept tokens of ONE step of the second timed request (it keeps one
+    drafted token too many, so the request emits a token the model did not choose): the mode's own check names the
+    request, the run does not pass, no rate is printed, and the reason is a reason of the record class.  The same defect
+    in the traced request is named as the traced request's."""
+    from model_samples import sampling
+
+    def planted(at):
+        calls = []
+
+        def accepted(window, greedy):
+            calls.append(1)
+            kept = sampling.accepted(window, greedy)
+            return kept + 1 if len(calls) == at and kept < 3 else kept
+
+        return accepted
+
+    # the warm-up request makes 3 steps (5 new tokens), a timed request 6: call 11 is the second step of the second timed request
+    outcome, said, events, report = _mode(monkeypatch, tmp_path, reduced=False, accepted=planted(3 + 6 + 2))
+    assert not outcome.passed
+    data = json.loads(report.read_text())
+    assert data["checks"]["timed_requests"] in ("FAIL (request 2, tokens)", "FAIL (request 2, kept counts)"), data["checks"]
+    assert data["statistics"]["decode_rate"] == {
+        **data["statistics"]["decode_rate"],
+        "value": None,
+        "reason": "not printed: the timed requests did not compute the checked request's tokens",
+    }
+    assert "a check did not hold" in data["record"]["reasons"]
+    screen = said[said.index("cuDNN Frontend model sample: decode performance report with 3 draft tokens") :]
+    assert any(line.strip().startswith("timed requests give the checked request's tokens and kept counts: FAIL (request 2, ") for line in screen)
+    assert not any("tokens/s" in line for line in screen)
+    assert "decode rate           not printed: the timed requests did not compute the checked request's tokens" in screen
+    # the control: the same run without the defect passes and prints its rate
+    clean, said_clean, _, _ = _mode(monkeypatch, tmp_path, reduced=False, name="clean.json")
+    assert clean.passed and any("tokens/s" in line for line in said_clean)
+    # the traced request: 3 + 6 + 6 steps are in front of it
+    late, said_late, _, late_report = _mode(monkeypatch, tmp_path, reduced=False, accepted=planted(3 + 6 + 6 + 2), name="late.json")
+    assert not late.passed and json.loads(late_report.read_text())["checks"]["timed_requests"].startswith("FAIL (traced request, ")
+    assert "decode rate           not printed: the traced request did not compute the checked request's tokens" in said_late
+
+
+def _sample_script(monkeypatch):
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
+    monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
+    spec = importlib.util.spec_from_file_location("model_sample_run_perf_draft", MODELS / "run.py")
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    return sample
+
+
+def test_the_flags_of_the_mode_with_draft_tokens(monkeypatch, capsys):
+    """``--perf`` beside ``--draft-tokens N`` (or a client's object) is the performance mode at that count: the mode's
+    counts take their defaults, a request is the first new token and ``--perf-steps`` new tokens behind it, and the
+    kernels are checked.  A flag of the mode without ``--perf``, and what does not apply beside it, is a usage error by
+    its own sentence -- exit code 2, nothing on standard output."""
+    sample = _sample_script(monkeypatch)
+    args = sample._arguments(["--draft-tokens", "3", "--perf"])
+    assert (args.drafting, args.draft_tokens, args.perf, args.check_kernels) == (True, 3, True, True)
+    assert (args.perf_warmup, args.perf_steps, args.perf_requests, args.force_tokens) == (32, 256, 3, 257)
+    args = sample._arguments(
+        ["--draft-tokens", "5", "--perf", "--perf-steps", "64", "--perf-warmup", "16", "--perf-requests", "2", "--perf-clock-lock", "2000"]
+    )
+    assert (args.perf_warmup, args.perf_steps, args.perf_requests, args.force_tokens, args.perf_clock_lock) == (16, 64, 2, 65, 2000)
+    config = '{"method": "mtp", "num_speculative_tokens": 1, "use_local_argmax_reduction": true}'
+    assert sample._arguments(["--speculative-config", config, "--perf", "--perf-report", "one.json"]).perf_report == "one.json"
+    assert not sample._arguments(["--draft-tokens", "3"]).perf, "without --perf it is the ordinary run with draft tokens"
+    monkeypatch.setattr(sys, "argv", ["run.py"])  # the program's name in a usage error is its file's
+    fixed = "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, the end token ignored; "
+    for arguments, sentence in (
+        (["--draft-tokens", "5", "--perf-steps", "8"], "--perf-steps: a flag of the performance mode; it needs --perf"),
+        (
+            ["--draft-tokens", "5", "--perf-warmup", "2", "--perf-report", "r.json"],
+            "--perf-warmup, --perf-report: a flag of the performance mode; it needs --perf",
+        ),
+        (["--draft-tokens", "5", "--perf-clock-lock", "2000"], "--perf-clock-lock: a flag of the performance mode; it needs --perf"),
+        (
+            ["--draft-tokens", "5", "--perf", "--perf-trace-records", "100"],
+            "--perf-trace-records: not with draft tokens; the traced request of such a run is held to its first recorded steps",
+        ),
+        (
+            ["--draft-tokens", "5", "--perf", "--stack", "reference"],
+            "--perf times a provider stack and holds it against the reference; --stack reference has no provider to time",
+        ),
+        (["--draft-tokens", "5", "--perf", "--force-tokens", "40"], fixed + "--force-tokens does not apply beside it"),
+        (["--draft-tokens", "5", "--perf", "--max-tokens", "40"], fixed + "--max-tokens does not apply beside it"),
+        (["--draft-tokens", "5", "--perf", "--prompt", "a", "--prompt", "b"], "--perf times one prompt; 2 were given (--prompt, --messages)"),
+        (["--draft-tokens", "5", "--perf", "--perf-steps", "1"], "--perf-warmup and --perf-requests take positive integers, --perf-steps an integer from 2"),
+        (["--draft-tokens", "5", "--perf", "--perf-requests", "0"], "--perf-warmup and --perf-requests take positive integers, --perf-steps an integer from 2"),
+        (["--draft-tokens", "5", "--perf", "--perf-clock-lock", "0"], "--perf-clock-lock takes the declared SM clock in MHz, a positive integer"),
+        (
+            ["--draft-tokens", "5", "--perf", "--dump-census", "c.json"],
+            "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step",
+        ),
+    ):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as stop:
+            sample._arguments(arguments)
+        out, err = capsys.readouterr()
+        assert stop.value.code == 2 and out == "" and err.startswith("usage: run.py ") and err.endswith(f"run.py: error: {sentence}\n"), (arguments, err[-400:])
+
+
+def test_the_line_before_the_load_is_a_rule_and_counts():
+    """What a run of the mode says before it loads anything: the requests it will make and their counts -- no time."""
+    from model_samples import perf, perf_draft
+
+    said = perf_draft.line(perf.Protocol(16, 64, 2), 5, 14)
+    assert said == (
+        "performance mode with 5 draft tokens: one checked request and its checks, one warm-up request of up to 17 new tokens, 2 timed requests "
+        "of 65 new tokens each, one traced request and the kernel check on its first steps; a prompt of 14 tokens is 14 decode steps in front of "
+        "each, every one but the first behind one pass of the drafter; every step is launched from Python"
+    )
+    assert perf_draft.line(perf.Protocol(1, 2, 1), 1, 3).startswith(
+        "performance mode with 1 draft token: "
+    ) and " 1 timed request of 3 new " in perf_draft.line(perf.Protocol(1, 2, 1), 1, 3)
+    assert " ms" not in said and "tokens/s" not in said

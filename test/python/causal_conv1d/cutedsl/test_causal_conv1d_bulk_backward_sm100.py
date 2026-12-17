@@ -25,17 +25,21 @@ def _load_autograd_prototype():
 
 
 def _dense_reference(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """Evaluate the reference formula on the CPU in float64 and return it on the device and in the dtype of ``x``.
+
+    Both moves are differentiable, so ``backward`` still reaches the caller's leaves. The formula is not evaluated
+    on the device: for a one-token sequence (the first packed sequence of the offsets cells) the device convolution
+    of the reference can return a wrong preactivation, which fails the comparison on the reference side.
+    """
     tokens = x.shape[1]
     preactivation = F.conv1d(
-        x.transpose(1, 2),
-        weight.unsqueeze(1),
-        bias,
+        x.cpu().double().transpose(1, 2),
+        weight.cpu().double().unsqueeze(1),
+        None if bias is None else bias.cpu().double(),
         padding=3,
         groups=x.shape[2],
-    )[
-        ..., :tokens
-    ].transpose(1, 2)
-    return F.silu(preactivation)
+    )[..., :tokens].transpose(1, 2)
+    return F.silu(preactivation).to(device=x.device, dtype=x.dtype)
 
 
 def _reference(
