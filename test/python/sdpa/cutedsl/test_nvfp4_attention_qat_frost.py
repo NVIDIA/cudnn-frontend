@@ -4,8 +4,7 @@
 
 import importlib.util
 import math
-import subprocess
-import sys
+import os
 import textwrap
 
 import pytest
@@ -239,39 +238,66 @@ def test_frost_runtime_buffers_and_device_contract():
     assert all(not output.requires_grad for output in outputs)
 
 
-_STRESSED_RUN = textwrap.dedent("""
+_DELAYED_CHILD = textwrap.dedent(r"""
+    import importlib.util
     import sys
-    import torch
-    from cudnn import Nvfp4AttentionQatBackward
-    from cudnn.sdpa.bwd.qat import _frost_kernel
+    from pathlib import Path
 
-    _frost_kernel.DK_READY_STRESS_US = int(sys.argv[2])
-    inputs = torch.load(sys.argv[1])
+    expected_fe, inputs_path, outputs_path, work = sys.argv[1:]
+    sys.path.insert(0, str(Path(expected_fe).parents[1]))
+    import torch
+    import cudnn
+
+    assert Path(cudnn.__file__).resolve() == Path(expected_fe).resolve(), (cudnn.__file__, expected_fe)
+    from cudnn import Nvfp4AttentionQatBackward
+    from cudnn.sdpa.bwd.qat import _frost, _frost_kernel
+
+    # Private copy of the dK/dV kernel whose leader MMA warp sleeps after its last dK commit, so the
+    # follower CTA reaches its exit before the leader's final K/V release lands in its SMEM.
+    source = Path(_frost_kernel.__file__).read_text()
+    anchor = "        bars.mb_dk_ready.arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)\n"
+    assert source.count(anchor) == 1, "the mb_dk_ready commit moved; re-anchor the delay"
+    delayed = source.replace(anchor, anchor + "        timer_sleep(50)\n") + "\nfrom cudnn.frost.tile_dsl.barrier import timer_sleep\n"
+    target = Path(work) / "_frost_kernel_delayed.py"
+    target.write_text(delayed)
+    spec = importlib.util.spec_from_file_location("cudnn.sdpa.bwd.qat._frost_kernel_delayed", target)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    served = []
+
+    def compile_delayed(*args, **kwargs):
+        served.append(args)
+        return module.compile(*args, **kwargs)
+
+    _frost.compile_core = compile_delayed
+    inputs = torch.load(inputs_path)
     op = Nvfp4AttentionQatBackward(*inputs[:6], softmax_scale=inputs[6], backend="frost")
     op.check_support()
     op.compile()
+    assert len(served) == 1, f"the delayed dK/dV copy compiled {len(served)} times"
     outputs = tuple(torch.empty_like(t) for t in inputs[:3])
     workspace = torch.empty(op.scratch_workspace_bytes(), dtype=torch.uint8, device=inputs[0].device)
     op.execute(*inputs[:6], *outputs, workspace)
     torch.cuda.synchronize()
-    torch.save(outputs, sys.argv[3])
+    torch.save(outputs, outputs_path)
+    print("DELAYED_DKDV_PASS", flush=True)
     """)
 
 
 @torch_fork_set_rng(seed=103)
 def test_frost_follower_outlives_last_kv_release(tmp_path):
     """The leader MMA warp held back after the last dK commit: the follower CTA must still wait for the K/V release the
-    leader multicasts into its SMEM before it exits.  A fault is sticky, so the held-back run gets its own process."""
+    leader multicasts into its SMEM before it exits.  A fault is sticky, so the delayed copy runs in its own process."""
+    import cudnn
+    from sdpa.frost.prepared_bwd_cache_utils import run_artifact_child
+
     inputs, _ = _reference_case(256, 256, is_causal=False)
     torch.save(inputs, tmp_path / "inputs.pt")
-    proc = subprocess.run(
-        [sys.executable, "-c", _STRESSED_RUN, str(tmp_path / "inputs.pt"), "50", str(tmp_path / "outputs.pt")],
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )
-    assert proc.returncode == 0, proc.stderr[-3000:]
+    env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=str(tmp_path / "compiled"))
+    args = [cudnn.__file__, str(tmp_path / "inputs.pt"), str(tmp_path / "outputs.pt"), str(tmp_path)]
+    proc = run_artifact_child(_DELAYED_CHILD, args, env=env, cwd=tmp_path, timeout=900)
+    assert proc.returncode == 0 and "DELAYED_DKDV_PASS" in proc.stdout, f"rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
     op, outputs, ws = _prepare(inputs, backend="frost")
     op.execute(*inputs[:6], *outputs, ws)
-    for stressed, plain in zip(torch.load(tmp_path / "outputs.pt"), outputs):
-        assert torch.equal(stressed.view(torch.uint8), plain.view(torch.uint8))
+    for delayed, plain in zip(torch.load(tmp_path / "outputs.pt"), outputs):
+        assert torch.equal(delayed.view(torch.uint8), plain.view(torch.uint8))
