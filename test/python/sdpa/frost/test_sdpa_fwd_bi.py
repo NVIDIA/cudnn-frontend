@@ -787,7 +787,7 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
 def test_long_kv_decode_fixup_every_plan(d, chunks):
     """The ordered fixup over more than 32 chunks, with a short request's dead trailing slots in the same batch: every plan
     keeps the fused rows, within the usual tolerance of FP64. A batch padded with short requests until its fixup grid spans
-    several waves (the block fold, where the narrow batch runs the warp fold) stores the same rows in every split plan."""
+    several waves stores the same rows in every split plan."""
     if not HAS_SPLIT:
         pytest.skip("no split placement on this arch")
     dtype = torch.bfloat16
@@ -3337,12 +3337,13 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
 @pytest.mark.parametrize("d, n", [(256, 16), (256, 97), (64, 40)])
-@pytest.mark.parametrize("one_wave", [False, True], ids=["unhinted", "one_wave"])
-def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n, one_wave):
+@pytest.mark.parametrize("hinted", [False, True], ids=["unhinted", "hinted"])
+def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n, hinted):
     """The ascending fixup folds each row through its last live slot (L > 0); a later slot's O may never have been stored.
     Rows with empty slots inside their live chunks (stored zero O), dead slots after them and no live slot at all, over one to
-    four 32-slot segments, store the same O and Stats bytes whether those dead slots hold NaN or zeros, and finite O. The
-    one-wave hints select the lane fold past 32 slots; without them the fixup folds one segment or the whole block."""
+    four 32-slot segments, store the same O and Stats bytes whether those dead slots hold NaN or zeros, and finite O. With the
+    plan's split capacity as a hint, a fixup that never passes 32 slots folds one segment per warp; otherwise, and without
+    the hint, one slot per lane."""
     from cudnn.frost.compiled_cache import positional_entry
     from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
 
@@ -3359,7 +3360,7 @@ def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n, one_wave):
                 o_part[k, 0, h] = 0.0
                 after[k, 0, h] = k >= live
     ml = torch.cat([ms.reshape(-1), ell.reshape(-1)]).cuda()
-    hints = dict(fixup_ctas=B * H * SQ, max_splits=n) if one_wave else {}
+    hints = dict(max_splits=n) if hinted else {}
     fn = positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=d, has_lse=True, ascending=True, **hints))
     outs = []
     for dead in (0.0, float("nan")):
