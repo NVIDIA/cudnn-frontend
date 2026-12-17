@@ -952,3 +952,31 @@ def test_the_kernel_check_of_a_traced_pass_names_the_kernels_of_the_three_entrie
     # the table of a plan says how the row's kernels are checked
     assert "name; its operations by name, at least one a call: their own plans, printed" in table
     assert "causal_conv1d, gdn_forward, gated_norm_quant_prefill, " in table
+
+
+def test_the_first_line_of_the_kernel_check_counts_a_call_by_every_operation_with_an_engine():
+    """The first line of the kernel check counts the calls of a row as the verdict judges them: a call of a row with two
+    operations that have engines of their own is among those that launched their kernels where a kernel of EACH was
+    launched.  A call without a kernel of the conv -- or without one of the recurrence -- fails the check by its name,
+    and the line counts one call of two: the other operation's kernels in that call do not count it in."""
+    from model_samples import census
+
+    with _the_entries_are():
+        _, passes = _pair(2, 80)
+        sites = census.expected(passes.pass_plans[passes.pass_chunk], passes.pass_model)
+    first = next(index for index, site in enumerate(sites) if site.block == BLOCK)
+    line = "calls of an operation with an engine of its own launched its kernels"
+    whole = census.TracedPass.of(sites, _records(census, sites))
+    assert whole.judge() == (census.PASS, []) and whole.summary().endswith(f"; 2 of 2 {line}")
+    for missing, kernel_id, others in ((CONV_KERNEL, "causal_conv1d", 2), (ENGINE, "gdn_forward", 1)):
+
+        def without(index, site, call, launch, missing=missing):
+            return [r for r in call if r.name != missing] if index == first else call
+
+        traced = census.TracedPass.of(sites, _records(census, sites, change=without))
+        status, sentences = traced.judge()
+        assert status == census.FAIL and len(sentences) == 1 and f"({kernel_id}: none among {others + 2} launches)" in sentences[0], sentences
+        assert traced.engine_launches(first) == others, "the other operation's kernels were launched in that call"
+        assert traced.summary().endswith(f"; 1 of 2 {line}"), f"the verdict fails the call for {kernel_id}; the first line says: {traced.summary()}"
+        assert not traced.engines_launched(first)
+    assert all(whole.engines_launched(index) for index, site in enumerate(sites) if site.block == BLOCK)
