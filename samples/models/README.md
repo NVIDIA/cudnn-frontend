@@ -198,7 +198,9 @@ where the family has a prompt pass): a chunk of every sequence at once, with a p
 byte for byte to the decode steps of its tokens on the reference stack. On compute capability 10.0, in the provider
 stacks and at the published head counts, the recurrence of a linear-attention layer over a pass of two tokens per
 sequence or more is one call of cuDNN Frontend's public operation `cudnn.linear_attention.gated_delta_net` in its
-default form, held to the band that operation's own tests hold it to; every other call of a pass is a reference chain.
+default form, held to the band that operation's own tests hold it to; in the stacks `native` and `fe-entries` blocks
+of the MLP and of the head of a pass run on the decode step's kernel rows, at the row counts those rows serve; every
+other call of a pass is a reference chain.
 The program takes the route by
 `--prompt-route prompt-pass` (default `decode-step`): the checks of a run feed both of their sides by the run's route, so
 such a run makes one check more, the pass check (`tie_out.pass_checks`), and counts it into its last line on every
