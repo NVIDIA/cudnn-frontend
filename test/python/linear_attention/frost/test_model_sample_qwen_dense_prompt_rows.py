@@ -295,7 +295,7 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     # the kernel row of a pass, where the run's table of a pass names it: judged at both sizes, and the pass as the run makes it handed over
     of_sides = [line for line in lines if line.startswith("  blocks of a pass  ")]
     handed = [line for line in lines if line.startswith("  hand-over  ")]
-    if area._pass_has_the_kernel_row(lines):
+    if area._pass_kernel_rows(lines):
         assert len(of_sides) == 2 and all(line.endswith("    PASS") for line in of_sides), of_sides
         assert " of up to 8,192 tokens per sequence inside their bands " in of_sides[0] and " of up to 1,024 tokens per sequence inside " in of_sides[1]
         assert len(handed) == 1 and handed[0].endswith("    PASS") and "the ids behind 1 of 1 part ends both sides share equal; " in handed[0], handed

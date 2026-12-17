@@ -232,6 +232,16 @@ def _case(out, sequences, calls):
     return lines[start], body, named
 
 
+def _every_row_inside(line, of=""):
+    """Whether a ``blocks of a pass`` line says that every kernel row of the passes (``of``: of which size) is inside its
+    band.  The count is the table's of the run: the row of the operation, and every other kernel row the run's stack has
+    for a block of a pass."""
+    found = re.match(
+        rf"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes{of} inside their bands against the fp64-accumulated reference chain, ", line
+    )
+    return bool(found) and int(found.group(1)) == int(found.group(2)) >= 1
+
+
 def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRENT):
     """What a case whose every part is a pass shows: ``parts`` is the text of its parts; -> what the record keeps of it."""
     header, body, named = _case(out, sequences, calls)
@@ -242,10 +252,7 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
     # the operation at every layer and part, against the chain from the chain's own state
-    assert named["blocks of a pass"].startswith(
-        "  blocks of a pass  1 of 1 kernel row of the passes inside their bands against the fp64-accumulated reference chain, "
-    )
-    assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
+    assert _every_row_inside(named["blocks of a pass"]) and named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     count = len(parts.split(" + ")) if " x " not in parts else int(parts.split(" x ")[0])
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS"), judged
@@ -361,10 +368,9 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
-    assert [line.split(" inside their bands ")[0] for line in of_sides] == [
-        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {full:,} tokens per sequence",
-        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {SMALLER:,} tokens per sequence",
-    ], of_sides
+    assert len(of_sides) == 2 and all(
+        _every_row_inside(line, f" of up to {size:,} tokens per sequence") for line, size in zip(of_sides, (full, SMALLER))
+    ), of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     assert len(judged) == 2 and all(line.endswith("[band: gdn_prompt_op]  PASS") for line in judged), judged

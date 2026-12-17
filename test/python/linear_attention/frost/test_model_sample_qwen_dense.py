@@ -3638,6 +3638,15 @@ SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequenc
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a pass serves: the recurrence of a linear-attention layer
 PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
+PASS_NORM_BLOCK = "add_norm_quantize"  # a block of a pass that a decode step's entry serves at the rows of a pass, where its stack has the row
+#: block -> the entry a run's table of a pass names where a kernel row serves the block, in the order of the table
+PASS_KERNEL_ROWS = {PASS_NORM_BLOCK: "cudnn.AddNormQuantDecode", PASS_KERNEL_BLOCK: PASS_KERNEL_ENTRY}
+#: the kernel rows of a pass -> the count of providers under its table: a row less on a chain for every block on a kernel
+PASS_BY_PROVIDER = {
+    (): "fallbacks 8 (PyTorch chains 8) | PyTorch 2",
+    (PASS_KERNEL_BLOCK,): "cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2",
+    (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK): "cuDNN FE 1 | cuDNN FE + PyTorch 1 | fallbacks 6 (PyTorch chains 6) | PyTorch 2",
+}
 
 
 def _pass_has_the_kernel_row(lines):
@@ -3649,6 +3658,27 @@ def _pass_has_the_kernel_row(lines):
         if columns[0] == PASS_KERNEL_BLOCK and any(column.startswith(PASS_KERNEL_ENTRY) for column in columns[1:]):
             return True
     return False
+
+
+def _pass_kernel_rows(lines):
+    """The blocks a run's table of a pass serves with a kernel row, in the order of the table: read from the tables of a pass
+    among the run's lines -- a table that has the row of a block only a pass has -- and never from the table of a
+    step, which names the same entry for a block both have."""
+    named, table = [], []
+    for line in lines:
+        if line.startswith("served by ("):
+            table = []
+        elif line.strip().startswith("by provider:"):
+            rows = [re.split(r"\s{2,}", row.strip()) for row in table]
+            if any(columns[0] == PASS_KERNEL_BLOCK for columns in rows):
+                for columns in rows:
+                    entry = PASS_KERNEL_ROWS.get(columns[0])
+                    if entry and any(column.startswith(entry) for column in columns[1:]) and columns[0] not in named:
+                        named.append(columns[0])
+            table = []
+        else:
+            table.append(line)
+    return tuple(block for block in PASS_KERNEL_ROWS if block in named)
 
 
 def _routed_run(arguments, stack, key=None):
@@ -3687,8 +3717,9 @@ def _routed_asserts(lines, counts, stack, layers=2):
     prompt, the table of a pass with every block of it on a reference chain -- but the recurrence of a linear-attention
     layer where the table names its kernel row --, the route on the first-token line of the report, the checks behind
     the prompt with what they do not hold, and the pass check -- the whole prompt against decode steps of the
-    reference stack, every line gated and held; with the kernel row the pass is a held pass, and ``blocks of a pass``
-    and ``hand-over`` follow the seven lines.  Returns the lines of the pass check per count."""
+    reference stack, every line gated and held; with a kernel row the pass is a held pass, and ``blocks of a pass``
+    and ``hand-over`` follow the seven lines.  The kernel rows are read from the run's own table of a pass
+    (``_pass_kernel_rows``): the recurrence's, and the norm's in the stacks of its row.  Returns the lines of the pass check per count."""
     tokens, held = SEEDED_PROMPT, []
     rows, page = _pass_limits()
     decoding = [line for line in lines if line.startswith("[00] decoding: ")]
@@ -3700,11 +3731,14 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert len(first) == len(counts) and all(
         f"prefill route: prompt pass, {tokens} tokens as {tokens} tokens; not a time to first token of record" in line for line in first
     ), first
-    with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
-    assert not (with_row and stack == "reference"), "the reference stack has no kernel row"
-    by_provider = "cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" if with_row else "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
+    on_rows = _pass_kernel_rows(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
+    with_row = bool(on_rows)
+    assert (PASS_KERNEL_BLOCK in on_rows) == _pass_has_the_kernel_row(lines) and not (
+        with_row and stack == "reference"
+    ), "the reference stack has no kernel row"
+    by_provider = PASS_BY_PROVIDER[on_rows]
     chains = sum(line.strip() == f"by provider: {by_provider}" for line in lines)
-    assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel row"
+    assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel rows"
     again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the row in the passes the run's checks feed again
     assert len(again) == (len(counts) if with_row else 0) and all(line.endswith("    PASS") for line in again), again
     said = [line for line in lines if line.startswith("[00] pass check: ")]
@@ -3742,7 +3776,8 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     """The cells of the route read from a run's own table of a pass whether the recurrence of a pass is on its kernel row, and
     ask the run's lines for what follows from it.  Without a GPU, on the tables a plan of a pass prints for stated
     devices: the row is found on compute capability 10.0 on a provider stack, with the count of providers the cells
-    expect under it; it is not found on another class or on the reference stack, where the chain serves.  The table
+    expect under it -- beside the row of the norm's entry in the stacks that row names --; it is not found on another
+    class or on the reference stack, where the chain serves.  The table
     prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
     the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
     entry, and the row of another block, are no row of the recurrence."""
@@ -3758,16 +3793,26 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
             facts = blocks.DeviceFacts(cc, "stated device", 152, 2**36, 2**36)
             return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, SEEDED_PROMPT, stack, model=view).table().splitlines()
 
-        with_row = table((10, 0), "native")
+        with_row, one_row = table((10, 0), "native"), table((10, 0), "fe-cublas")
         chains = [table((10, 3), "native"), table((12, 0), "native"), table((10, 0), "reference")]
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
-    assert _pass_has_the_kernel_row(with_row), with_row
-    assert "  by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" in with_row, with_row
+    # the stack of the norm's row has both kernel rows of a pass; a provider stack without it the recurrence's alone
+    for lines, rows in ((with_row, (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK)), (one_row, (PASS_KERNEL_BLOCK,))):
+        assert _pass_has_the_kernel_row(lines) and _pass_kernel_rows(lines) == rows, lines
+        assert f"  by provider: {PASS_BY_PROVIDER[rows]}" in lines, lines
     for lines in chains:
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
+        assert _pass_kernel_rows(lines) == () and f"  by provider: {PASS_BY_PROVIDER[()]}" in lines, lines
+    # the table of a step names the norm's entry too: it is no table of a pass, and its row is not read
+    step = [
+        "served by (stack native, 4 sequences, cc 10.0)",
+        f"  {PASS_NORM_BLOCK}  5  cuDNN FE  cudnn.AddNormQuantDecode  rows 1-1,024  none",
+        "  by provider: cuDNN FE 1",
+    ]
+    assert _pass_kernel_rows(step) == () and _pass_kernel_rows([*step, *one_row]) == (PASS_KERNEL_BLOCK,)
     quoting = (
         f"  hand-over         the results of {PASS_KERNEL_ENTRY} going on    PASS",
         f"  attention.prompt  1  PyTorch  {PASS_KERNEL_ENTRY}  any  none",
@@ -3916,10 +3961,10 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
     blocks = prompt["pass_blocks"]  # the blocks of a pass by what serves them, read from the plan of the pass: none on a copy, and on a kernel ...
-    assert blocks["copies"] == [] and blocks["kernels"] in ([], [PASS_KERNEL_BLOCK]), blocks  # ... the recurrence alone, where this GPU has its row
+    assert blocks["copies"] == [] and tuple(blocks["kernels"]) in PASS_BY_PROVIDER, blocks  # ... the blocks with a kernel row, where this GPU has them
     served = "every block of a pass is a reference chain: no prefill kernel"
     if blocks["kernels"]:
-        served = f"of a pass a kernel serves {PASS_KERNEL_BLOCK}; a reference chain serves {', '.join(blocks['chains'])}"
+        served = f"of a pass a kernel serves {', '.join(blocks['kernels'])}; a reference chain serves {', '.join(blocks['chains'])}"
     assert said.startswith("time to first token   reduced model: ") and said.endswith(
         f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; {served}; not a time to first token of record)"
     ), said
