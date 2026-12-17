@@ -1676,7 +1676,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
 
 
 def _sm100_d128_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, padded_rows
+    from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, MIN_SCALE, padded_rows
 
     if cutedsl_too_old(version, floor=CUTEDSL_FLOOR):
         want = ".".join(str(v) for v in CUTEDSL_FLOOR)
@@ -1688,8 +1688,8 @@ def _sm100_d128_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) 
     if facts.scale is None and not facts.dynamic_scale:
         return "the sm100 d128 MXFP8 backward needs a plan-time attn_scale; the graph's scale is not modeled"
     # A runtime scale is range-checked at every launch (the adapter's ValueError names attn_scale).
-    if facts.scale is not None and not (math.isfinite(facts.scale) and 0 < facts.scale <= MAX_SCALE):
-        return f"the sm100 d128 MXFP8 backward serves a finite attn_scale in (0, 2^12]; graph has {facts.scale!r}"
+    if facts.scale is not None and not (math.isfinite(facts.scale) and MIN_SCALE <= facts.scale <= MAX_SCALE):
+        return f"the sm100 d128 MXFP8 backward serves an attn_scale in [2^-64, 2^12]; graph has {facts.scale!r}"
     if padded_rows(facts.b, facts.h_q, facts.s_q) > MAX_ROWS:
         return "the sm100 d128 MXFP8 backward indexes rows in int32: B * H_q * S (S rounded up to 256) must stay below 2^31"
     for name, dim, stride in facts.port_layouts:

@@ -737,6 +737,38 @@ def test_native_thd_initial_wave_geometry_rebinds(hq, hk, pack, bindings):
 
 
 @pytest.mark.parametrize(
+    "hq,hk,tokens_per_unit,bindings", [(24, 8, 168, [(1, 505, 32), (1, 504, 24), (2, 505, 40)]), (40, 8, 100, [(1, 501, 48)])], ids=["g3", "g5"]
+)
+def test_native_thd_whole_group_unit_geometry_bounds_the_packed_units(hq, hk, tokens_per_unit, bindings):
+    """A whole group the tile does not divide packs fewer tokens per unit than the unpacked bound assumes: the binder counts
+    the packed token clusters (G 3 at 505 tokens: 32 units, where the unpacked bound gives 24)."""
+    s, facts, _ = _fixture(layout=None, rank=3)
+    s.b, s.s_q_max, s.total_q, s.qh, s.kh = 4096, 65536, None, hq, hk
+    for role, heads in (("q", hq), ("k", hk), ("v", hk), ("o", hq)):
+        tokens = facts[role].shape[0]
+        s.decl[role] = (heads, 128, heads * 128, 128, 1, heads * 128)
+        facts[role] = facts[role]._replace(shape=(tokens, heads, 128), strides=(heads * 128, 128, 1), span=tokens * heads * 128)
+    s.template[s.index["n_thd_units"]] = 4096 * 65536
+    s.unit_geometry = (tokens_per_unit, hk)
+    s.native = cudnn._pybind_module._SdpaThdBinder(s)
+    for batch, tokens, expected in bindings:
+        current = dict(facts)
+        for role in ("q", "o"):
+            current[role] = facts[role]._replace(ptr=facts[role].ptr + tokens * 4096, shape=(tokens, hq, 128), span=tokens * hq * 128)
+        for role in ("q_lens", "kv_lens"):
+            current[role] = facts[role]._replace(shape=(batch + 1,), span=batch + 1)
+        assert _equal(s, current)[s.index["n_thd_units"]] == expected
+
+
+@pytest.mark.parametrize("geometry", [(0, 2), (168, 0), (168, 3), (168, 1), (168, 16)])
+def test_native_thd_rejects_invalid_unit_geometry(geometry):
+    s, _, _ = _fixture(layout=None)
+    s.unit_geometry = geometry
+    with pytest.raises(ValueError, match="unit geometry"):
+        cudnn._pybind_module._SdpaThdBinder(s)
+
+
+@pytest.mark.parametrize(
     "geometry,policy",
     [
         ((128, 2, 178), None),

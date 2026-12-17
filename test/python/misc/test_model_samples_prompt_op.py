@@ -19,13 +19,15 @@ the operation's own arithmetic -- which the GPU cells of ``test/python/linear_at
 * the checks of a pass with the row: the held pass and its seven byte lines, the block line, the hand-over line; the
   run's own checks; one defect per line;
 * the kernel check of a traced pass on written-out launch records: every call's kernels by name, the engine's kernels
-  in the calls of the operation and nowhere else;
+  in the calls of the operation and nowhere else; and the last line of a run of the program whose traced pass was
+  not observed;
 * an override that names a block only a pass has; the decode step's chain as four functions.
 
 No GPU, no weights on disk, no profiler."""
 
 import contextlib
 import dataclasses
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,11 +51,12 @@ BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "fir
 
 @pytest.fixture(scope="module", autouse=True)
 def helper_layer():
-    """``samples/models`` on ``sys.path`` for this module only: the path and every ``model_samples`` module leave with it."""
+    """``samples/models`` on ``sys.path`` for this module only: the path, every ``model_samples`` module, ``serving_options``
+    and the program's two modules beside it (``run_options``, ``run_report``) leave with it."""
     sys.path.insert(0, str(MODELS))
     yield
     sys.path.remove(str(MODELS))
-    for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+    for name in [n for n in sys.modules if n in ("model_samples", "serving_options", "run_options", "run_report") or n.startswith("model_samples.")]:
         del sys.modules[name]
 
 
@@ -204,11 +207,15 @@ def _two_sizes(sequences, capacity, rows, smaller_rows):
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
     decode = Session(model, text, **common)
-    routed = [Session(model, text, share=decode, prefill=ROUTE, overrides={BLOCK: KEY}, pass_rows=size, **common) for size in (rows, smaller_rows)]
-    decode.plan_table(routed)
-    for session in (decode, *routed):
+
+    def routed(size):
+        return Session(model, text, share=decode, prefill=ROUTE, overrides={BLOCK: KEY}, pass_rows=size, **common)
+
+    larger, smaller = routed(rows), routed(smaller_rows)
+    decode.plan_table([larger, smaller])
+    for session in (decode, larger, smaller):
         session.load()
-    return (decode, *routed)
+    return decode, larger, smaller
 
 
 def _prompts(sequences, tokens, seed=1, vocab=272):
@@ -562,7 +569,7 @@ def test_the_band_holds_a_distance_inside_it_and_judges_against_the_chains_slots
     assert not stats.ok and "conv history DIFFERS" in stats.line()
     stats = tie_out.BlockStats("gdn_prompt_op")
     tie_out.BlockTap._judge(stats, (rows, codes), (rows, codes), [(pool * float("nan"), conv)], [(pool, conv)], 0, twin)
-    assert not stats.ok and not stats.finite and stats.state_rms != stats.state_rms
+    assert not stats.ok and not stats.finite and math.isnan(stats.state_rms)
 
 
 # ---------------------------------------------------------------------- the checks of a pass
@@ -1131,6 +1138,114 @@ def test_the_kernel_check_traces_one_pass_with_a_host_read_behind_every_call(mon
         monkeypatch.setattr(tie_out, "TRACED_PASS_ROW_LAYERS", 16 * layers * 64)  # a part of the bound's own size is traced whole
         passes.prefill(prompts)
         assert tie_out.pass_kernel_check(passes)[2][0].endswith(" (16 x 64 tokens)    PASS")
+
+
+#: overrides that put every block of a decode step of a provider stack on its reference row: this module's copy of the list in
+#: test_model_samples_prompt_route.py
+REFERENCE_ROWS = (
+    "projection.fp8.in=torch_ref.linear",
+    "linear_attention.step=torch_ref.gdn_decode_step",
+    "projection.fp8.out=torch_ref.linear",
+    "mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize",
+    "mlp.down=torch_ref.linear",
+    "output_head=torch_ref.linear",
+)
+
+
+def _sample_on_the_cpu(monkeypatch, built):
+    """The sample's program as a module whose runs stay on the CPU, as ``test_model_samples_prompt_route.py`` builds it: stated
+    device facts (compute capability 10.0), the tiny geometry in the place of the reduced model, every session on the
+    CPU, and the environment check answered.  ``built`` takes every session the program builds.  The path and the
+    environment default the program sets leave with the test, its modules with this module (``helper_layer``)."""
+    import importlib
+    import importlib.util
+    import os
+
+    from model_samples import blocks
+    from model_samples.qwen_dense import QwenDense
+
+    model_samples = importlib.import_module("model_samples")  # the package as an object: its names are patched below
+    real_session, gib = model_samples.Session, 1 << 30
+
+    def session(model, text, **options):
+        built.append(real_session(model, text, **dict(options, device="cpu")))
+        return built[-1]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (80 * gib, 180 * gib))
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 180 * gib, 80 * gib)))
+    monkeypatch.setattr(model_samples, "check_environment", lambda: model_samples.Environment("1.34.0", "1.34.0", True, "0123456789ab", "2.13.0", "4.8.0"))
+    monkeypatch.setattr(model_samples, "Session", session)
+    monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=None: _tiny_model()))
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
+    monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
+    spec = importlib.util.spec_from_file_location("model_sample_run_prompt_op", MODELS / "run.py")
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    return sample
+
+
+def test_a_run_whose_traced_pass_was_not_observed_ends_in_ran_and_never_in_pass(monkeypatch, capsys):
+    """``main()`` on the CPU, to its last line: a run on the route that checks its kernels, its passes on the row of the
+    operation, its decode steps on reference chains.  Such a run makes two traces: its traced steps, and one pass
+    traced on its own (``kernels, a pass``).  With both observed it ends in ``[00] PASS``.  Where the records of the
+    traced pass come without the host reads that end its block calls -- the traced steps observed as before, their
+    ``kernels`` line still PASS -- the line ``kernels, a pass`` says NOT OBSERVED with the reason, and the run ends
+    as a run whose traced steps were not observed does: ``[00] RAN <stack> stack (kernels not observed: <reason>)``
+    with that reason and exit code 0, never ``PASS``.  (Stand-ins for the profiler run the steps and the pass and
+    write the records: of a step the gather of its lookup and the host read that ends it, which is what the plan of
+    a step on reference chains holds by name.)"""
+    from model_samples import census, loop, tie_out
+
+    built, marks = [], [True]
+
+    def traced_steps(step, count, device=None, records=None, tail=0):
+        for index in range(count + tail):
+            step(index)
+            records.append(census.Launch(GATHER, "kernel", float(index), index + 0.25))
+            records.append(census.Launch(f"{census.HOST_READ} (Device -> Pageable)", census.COPY, index + 0.5, index + 0.75, bytes=4))
+        return None, ""
+
+    def traced_pass(step, count, device=None, records=None, **more):
+        step(0)
+        session = built[-1]  # the run's: the pass it has just fed stands at the count of its tokens
+        written = _records(census, census.expected(session.pass_plan(session.state.position), session.pass_model))
+        records.extend(record for record in written if marks[0] or not record.name.startswith(census.HOST_READ))
+        return None, ""
+
+    arguments = ["--stack", "fe-cublas", "--check-kernels", "--prompt-route", ROUTE, "--sequences", "1", "--force-tokens", "4"]
+    for row in (f"{BLOCK}={KEY}", *REFERENCE_ROWS):
+        arguments += ["--provider", row]
+
+    def run():
+        capsys.readouterr()
+        code = sample.main(list(arguments))
+        lines = capsys.readouterr().err.splitlines()
+        of_steps, of_pass = ([line for line in lines if line.startswith(start)] for start in ("  kernels           ", "  kernels, a pass   "))
+        assert len(of_steps) == len(of_pass) == 1, "\n".join(lines[-30:])
+        return code, lines, of_steps[0], of_pass[0]
+
+    with _the_operation_is(_recurrence()):
+        sample = _sample_on_the_cpu(monkeypatch, built)
+        monkeypatch.setattr(loop, "trace_steps", traced_steps)
+        monkeypatch.setattr(tie_out, "trace_steps", traced_pass)
+        code, lines, of_steps, of_pass = run()
+        assert of_steps.startswith("  kernels           3 traced steps: 1 launches per step; 1 on exact rows, ") and of_steps.endswith("    PASS"), of_steps
+        assert of_pass.startswith("  kernels, a pass   of a prompt pass: ") and of_pass.endswith("    PASS"), of_pass
+        assert (code, lines[-1]) == (0, "[00] PASS"), "\n".join(lines[-12:])
+        # the same run, the records of its traced pass without the reads that end the block calls of the pass
+        marks[0] = False
+        code, lines, steps_again, of_pass = run()
+        assert steps_again == of_steps, "the traced steps are observed, and hold, as before"
+        said = "  kernels, a pass   of a prompt pass not observed: "
+        assert of_pass.startswith(said) and of_pass.endswith("    NOT OBSERVED"), of_pass
+        reason = of_pass[len(said) :].rsplit(" (1 x ", 1)[0]
+        assert reason.startswith("the records show 0 ended block calls for the ") and " calls of a pass" in reason, reason
+        assert (code, lines[-1]) == (0, f"[00] RAN fe-cublas stack (kernels not observed: {reason})"), "\n".join([of_steps, of_pass, *lines[-2:]])
+        assert "[00] PASS" not in lines and not any(line.endswith("    FAIL") for line in lines), "its other checks held: the run is reported, not passed"
 
 
 # ---------------------------------------------------------------------- overrides, and the chain as four functions
