@@ -39,13 +39,17 @@ def _must_serve(mask_source):
 
 
 def _dropout_decline(mask_source):
-    """The dropout check's own message, where it is the check that declines: cuDNN 9.1+ other than 9.10.0, which
-    decline FP8 backward earlier, and a custom mask off the SM100/SM103/SM107 rows it is served on."""
+    """The message of the check that declines this test's D128 graph. cuDNN below 9.1 and 9.10.0 decline FP8 backward
+    before any dropout check. On compute capability 10.x the graph is routed to the deterministic algorithm first,
+    which needs cuDNN 9.19 and refuses a dropout probability."""
     version = cudnn.backend_version()
     if version < 90100 or version == 91000:
         return None
+    major = torch.cuda.get_device_capability()[0]
+    if major == 10 and version < 91900:
+        return "cuDNN version below 9.19.0"
     if mask_source == "generated":
-        return "dropout probability is not supported"
+        return "not supported on Blackwell when dropout is enabled" if major == 10 else "dropout probability is not supported"
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
         return "custom dropout mask is supported only"
     return None

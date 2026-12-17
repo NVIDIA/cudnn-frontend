@@ -419,9 +419,13 @@ TEST_CASE("SDPA FP8 backward declines a custom dropout mask with bottom-right ca
     REQUIRE(cudaGetDevice(&device) == cudaSuccess);
     cudaDeviceProp prop{};
     REQUIRE(cudaGetDeviceProperties(&prop, device) == cudaSuccess);
-    if (prop.major < 10 || fe::detail::get_backend_version() < 90700) {
-        SKIP("bottom-right causal FP8 backward needs Blackwell or newer and cuDNN 9.7+");
+    auto const version = fe::detail::get_backend_version();
+    if (prop.major < 10 || version < 90700 || version == 91000) {
+        SKIP("bottom-right causal FP8 backward needs Blackwell or newer and cuDNN 9.7+ other than 9.10.0");
     }
+    // On compute capability 10.x this D128 graph is routed to the deterministic algorithm, which needs cuDNN 9.19;
+    // the masked case declines at the bottom-right check before that floor.
+    bool const control_builds = prop.major != 10 || version >= 91900;
 
     for (bool const with_mask : {false, true}) {
         CAPTURE(with_mask);
@@ -486,7 +490,7 @@ TEST_CASE("SDPA FP8 backward declines a custom dropout mask with bottom-right ca
         if (with_mask) {
             REQUIRE(status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
             REQUIRE(status.get_message().find(id) != std::string::npos);
-        } else {
+        } else if (control_builds) {
             REQUIRE(status.is_good());
         }
     }
