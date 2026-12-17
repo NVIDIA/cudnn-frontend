@@ -4425,6 +4425,13 @@ With the B200 environment and commands above, use `-m L0` for the GDN-2 and
 Mamba-2 test files and for the KDA gate rebind and level-plan tests.
 SM103 and SM107 replays of these kernel changes are unverified.
 
+The SM100 GDN-2 prefill carry certificate and direct FP32 summary writes
+passed all 33 GDN-2 L0 tests on B200 with cuDNN 9.28, CUDA 13.5, and
+CuTe DSL 4.8.0. The one-wave replay covers reused packed offsets for one
+token and one full chunk plus a trailing token, along with the preceding
+extents and gate changes. The combined KDA and GDN-2 run also passed all
+67 L0 tests on that B200 before the GDN-2 dispatch change.
+
 ### GDN-2 dense state recompute — B200, 2026-12-16
 
 `test_dense_recompute_certificate_with_changed_gates` passed on B200 SM100

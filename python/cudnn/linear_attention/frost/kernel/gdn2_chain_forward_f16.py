@@ -34,13 +34,14 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
 from cudnn import cpp_launcher
-from cudnn.frost.buffers import DeviceView
+from cudnn.frost.buffers import DeviceView, data_ptr
 
 from cudnn.frost.compiled_cache import compile_cached
 
 from ..common.host import get_dtype
 from ..common.head_wave import state_wave_items
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
+from ..common.thd import TENSOR_MAP_QWORDS
 from . import gdn2_chain_prologue_f16, gdn2_prefill_f16, gdn2_summary_f16
 from cudnn.frost.pdl import graph_pdl_default
 
@@ -151,6 +152,8 @@ def chain_forward_host(
     state_head_divisor: cutlass.Constexpr[int] = 1,
     state_wave_counts: Optional[cute.Tensor] = None,
     single_wave: cutlass.Constexpr[bool] = False,
+    guarded_entries: cutlass.Constexpr[bool] = False,
+    shared_forward_maps: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
         launch_state_chain(
@@ -214,7 +217,7 @@ def chain_forward_host(
         scheduler_all,
         None,
         None,
-        summary_words,
+        summary_words if cutlass.const_expr(not shared_forward_maps) else None,
         None,
         None,
         None,
@@ -246,7 +249,17 @@ def chain_forward_host(
         tail_enable=tail_enable,
         summary_skip=1,
         single_wave=single_wave,
+        shared_forward_maps=shared_forward_maps,
     )
+    summary_maps = summary_words
+    if cutlass.const_expr(shared_forward_maps):
+        # ADAPT https://gitlab-master.nvidia.com/gkwasniewski/adapt
+        # Prefill writes Q, K, V, gate, beta, W, O. Summary reads its five middle arrays.
+        words_per_array = cutlass.Int32(TENSOR_MAP_QWORDS)
+        summary_maps = cute.make_tensor(
+            prefill_words.iterator + words_per_array,
+            cute.make_layout((5 * words_per_array,), stride=(1,)),
+        )
     for state_phase in cutlass.range(state_head_divisor):
         active_main_count = main_count
         active_summary_count = summary_count
@@ -284,8 +297,9 @@ def chain_forward_host(
             work_items_summary,
             active_summary_count,
             scheduler_summary,
-            summary_words,
+            summary_maps,
             stream,
+            publish_entry_extrema=guarded_entries,
         )
         launch_state_chain(
             heads_out,
@@ -315,6 +329,7 @@ def chain_forward_host(
             head_divisor=state_head_divisor,
             head_phase=state_phase,
             skip_zero_transition=single_wave,
+            published_guard=guarded_entries,
         )
         gdn2_prefill_f16.host(
             prefill_cfg,
@@ -340,6 +355,7 @@ def chain_forward_host(
             checkpoint_every_n,
             scale,
             stream,
+            entry_guard_words=state_m_summary if cutlass.const_expr(guarded_entries) else None,
         )
 
 
@@ -402,6 +418,7 @@ def build_chain_forward(
     state_head_divisor=1,
     state_wave_counts=None,
     compile_host=None,
+    private_piece_states=False,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags and bound, beta guard, checkpoint and final-state
     presence, seed dtype, chain rows, device) the chain forward launch over the buffers of one plan; ``pieces``,
@@ -429,6 +446,17 @@ def build_chain_forward(
         and gdn2_chain_prologue_f16.single_wave_fits(pieces, HO, num_sm)
         and all(buffer is None for buffer in (composed, seed_indices, final_indices, final_state, checkpoints, tail_enable, *lead_buffers))
     )
+    guarded_entries = (
+        private_piece_states
+        and single_wave
+        and DK == DV == 128
+        and chain_rows == 16
+        and state_dtype == cutlass.Float32
+        and dtype_name(state_m.dtype) == "float32"
+        and int(state_m.shape[0]) == pieces
+        and data_ptr(state_h) == data_ptr(state_x)
+    )
+    implicit_piece_heads = int(HO) if guarded_entries and num_sm <= 256 else 0
     disk_key = (
         str(q.dtype),
         str(state_x.dtype),
@@ -468,6 +496,8 @@ def build_chain_forward(
         fold_rows,
         int(state_head_divisor),
         single_wave,
+        guarded_entries,
+        implicit_piece_heads,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
@@ -494,6 +524,7 @@ def build_chain_forward(
             use_initial_state=True,
             store_final_state=final_state is not None,
             enable_checkpoints=int(checkpoint_every_n_tokens) > 0,
+            defer_query=guarded_entries and num_sm <= 256,
             checkpoint_dtype=get_dtype(checkpoints.dtype) if int(checkpoint_every_n_tokens) > 0 else None,
             checkpoint_after_block=bool(checkpoint_after_block),
             l2norm=use_qk_l2norm,
@@ -509,6 +540,17 @@ def build_chain_forward(
             single_wave=single_wave,
         )
         summary_cfg.state_head_divisor = prefill_cfg.state_head_divisor = state_head_divisor
+        summary_cfg.sequence_tensormap = prefill_cfg.sequence_tensormap = guarded_entries and num_sm <= 256
+        summary_cfg.implicit_piece_heads = prefill_cfg.implicit_piece_heads = implicit_piece_heads
+        if prefill_cfg.sequence_tensormap and prefill_cfg.defer_query and b_t == 16 and prefill_cfg.steep_mode == gdn2_prefill_f16.STEEP_OFF:
+            prefill_cfg.joint_state_projection = True
+            prefill_cfg.tmem_state_k_acc_offset = prefill_cfg.tmem_q_state_acc_offset
+            prefill_cfg.tmem_q_state_acc_offset += b_t
+            extra_cols = (prefill_cfg.tmem_q_state_acc_stages - 1) * b_t
+            prefill_cfg.tmem_u_acc_offset += extra_cols
+            prefill_cfg.tmem_y_input_offset += extra_cols
+            prefill_cfg.tmem_u_input_offset += extra_cols
+            assert prefill_cfg.tmem_u_input_offset + b_t // 2 <= 512
 
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
@@ -592,6 +634,8 @@ def build_chain_forward(
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
             single_wave=single_wave,
+            guarded_entries=guarded_entries and summary_cfg.steep_mode == gdn2_summary_f16.STEEP_OFF,
+            shared_forward_maps=guarded_entries and num_sm <= 256,
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",

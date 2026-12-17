@@ -218,6 +218,8 @@ class TestGDN2(LinearAttentionDeterminism):
             ("unsampled", 0, length),
             ("short", 0, length - chunk),
             ("shifted", chunk, length - chunk),
+            ("one-token", 5, 6),
+            ("chunk-and-tail", 5, 5 + chunk + 1),
             ("empty", chunk, chunk),
             ("restored", 0, length),
         )

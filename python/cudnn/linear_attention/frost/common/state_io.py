@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """Coalesced state I/O between global memory and tensor memory through a per-warp shared-memory scratch, shared by the
 FROST linear-attention kernels whose state lives in tensor memory with one lane per state row (the form of the chunked GDN
@@ -199,4 +200,39 @@ def coalesced_state_from_tmem(
             store_pieces = scratch_take(xfer_base, xfer_co_off, piece_elems)
             for g in cutlass.range_constexpr(len(xfer_co_off)):
                 (gmem_rows[g] + (i * round_cols + x * cols) + gmem_col).store(store_pieces[g], alignment=16)
+    return minimum, maximum
+
+
+@cute.jit
+def store_full_word_state(tmem_state_addr, gState, warp_row, lane, columns: cutlass.Constexpr[int], track_minimum: cutlass.Constexpr[bool]):
+    """Store a full 32-row FP32 TMEM partition without staging through shared memory.
+
+    For .16x256b, each group of four lanes reads two adjacent words in each
+    of two rows. The resulting 8-byte stores fill one sector per row.
+    """
+    low_row = warp_row + lane // 4
+    column = (lane % 4) * 2
+    minimum = cutlass.Uint32(0x7F800000)
+    maximum = cutlass.Uint32(0)
+    for half in cutlass.range_constexpr(2):
+        row = low_row + half * 16
+        dst_low = (gState.iterator + gState.layout((row, column))).raw_ptr()
+        dst_high = (gState.iterator + gState.layout((row + 8, column))).raw_ptr()
+        for block in cutlass.range_constexpr(columns // 32):
+            values = nvvm.tcgen05_ld(
+                "16x256b", nvvm.make_tmem_ptr(tmem_state_addr + ((half * 16) << 16) + block * 32, cutlass.Float32), num=4
+            )
+            nvvm.tcgen05_wait("load")
+            for group in cutlass.range_constexpr(4):
+                index = group * 4
+                offset = block * 32 + group * 8
+                low_words = cutlass.Vector.from_elements((values[index], values[index + 1]), cutlass.Float32)
+                high_words = cutlass.Vector.from_elements((values[index + 2], values[index + 3]), cutlass.Float32)
+                (dst_low + offset).store(low_words, alignment=8)
+                (dst_high + offset).store(high_words, alignment=8)
+                for i in cutlass.range_constexpr(4):
+                    magnitude = values[index + i].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+                    if cutlass.const_expr(track_minimum):
+                        minimum = cutlass.min(minimum, magnitude)
+                    maximum = cutlass.max(maximum, magnitude)
     return minimum, maximum

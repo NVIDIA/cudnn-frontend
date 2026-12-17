@@ -58,6 +58,7 @@ def emit_seq_descs(
     plan_field: cutlass.Constexpr[int] = 0,
     plan_box: cutlass.Constexpr[int] = 0,
     end_pad: cutlass.Constexpr[int] = 0,
+    reuse_full_extent: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Per-BATCH TMA-descriptor array for a VARLEN (THD) tensor whose base
     descriptor carries the head axis as a real dimension (``(d, head,
@@ -77,8 +78,9 @@ def emit_seq_descs(
     with GLOBAL_DIM capped to ``seq_plan[b, SEQ_PLAN_QO_TOKENS]`` and the box of
     ``plan_box`` tokens shortened by ``seq_plan[b, SEQ_PLAN_SKIP]``: the box then
     holds the block's tokens from that one on, which the kernel loads and stores
-    behind the skipped rows of its tile. ``end_pad`` includes verified right
-    context in the sequence extent when the consumer's work table covers it."""
+    behind the skipped rows of its tile. ``end_pad`` extends the descriptor
+    when the consumer work table covers the right context.
+    ``reuse_full_extent`` reuses the full map for an unshifted binding."""
     desc_base = desc_words.iterator.raw_ptr()
     src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
     cu = cutlass.make_array_view(cu_seqlens)
@@ -107,18 +109,19 @@ def emit_seq_descs(
                 )
             else:
                 addr = base + cutlass.Int64(seq_plan[b, plan_field])
-        nvvm.tensormap_replace(
-            nvvm.TensormapField.GLOBAL_ADDRESS,
-            dptr,
-            new_value=addr.toint(cutlass.Int64),
-        )
-        nvvm.tensormap_replace(
-            nvvm.TensormapField.GLOBAL_DIM,
-            dptr,
-            new_value=s_b,
-            ord=seq_ord,
-        )
-        set_tensor_map_bit21(dptr, cutlass.Int64(s_b) * cutlass.Int64(base_ptr.stride[0]) * cutlass.Int64(base_ptr.element_type.width // 8))
+        if not cutlass.const_expr(reuse_full_extent) or cu_b != 0 or s_b != base_ptr.shape[0]:
+            nvvm.tensormap_replace(
+                nvvm.TensormapField.GLOBAL_ADDRESS,
+                dptr,
+                new_value=addr.toint(cutlass.Int64),
+            )
+            nvvm.tensormap_replace(
+                nvvm.TensormapField.GLOBAL_DIM,
+                dptr,
+                new_value=s_b,
+                ord=seq_ord,
+            )
+            set_tensor_map_bit21(dptr, cutlass.Int64(s_b) * cutlass.Int64(base_ptr.stride[0]) * cutlass.Int64(base_ptr.element_type.width // 8))
 
 
 @cute.jit

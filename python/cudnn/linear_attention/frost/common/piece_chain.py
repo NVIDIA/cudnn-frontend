@@ -39,7 +39,7 @@ import cutlass.experimental.primitives as nvvm
 from cutlass.cute.runtime import from_dlpack
 
 from cudnn.frost.buffers import DeviceView
-from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
+from cudnn.frost.tile_dsl.barrier import launch_dependent_grids, wait_on_dependent_grids
 from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fadd2, ffma2, fp32_to_fp16
 from cudnn.frost.tile_dsl.tma import (
     cp_async_commit,
@@ -695,6 +695,8 @@ def frost_state_chain(
 
     if cutlass.const_expr(published_guard):
         if check_published_entries(mM, HO, h, count, tidx, cutlass.Int32(bid[2])):
+            if cutlass.const_expr(USE_PDL):
+                launch_dependent_grids()
             nvvm.exit()
 
     sWalk = cutlass.Array(cutlass.Float32, rows * K, space=cutlass.AddressSpace.smem, alignment=16)

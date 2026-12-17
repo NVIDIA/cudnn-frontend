@@ -289,22 +289,34 @@ def max_work_items(total_tokens: int, batch_size: int, n_heads_out: int, ideal_c
 
 
 @cute.jit
-def decode_work_item(cfg, tile_idx, mWorkItems):
+def decode_work_item(cfg, tile_idx, mWorkItems, mCuPieces=None, piece_heads: cutlass.Constexpr[int] = 0):
     """Tile decode shared by every warp body of the main kernels: read the
     work-item row (an uncut table row IS the whole sequence).  Returns
     ``(batch_idx, head_idx, batch_start, batch_end, batch_seqlen,
     batch_num_chunks, write_start, write_end, compute_start,
     compute_end)`` with chunk-unit bounds."""
-    batch_idx = mWorkItems[tile_idx, 0]
-    head_idx = mWorkItems[tile_idx, 1]
-    write_start = mWorkItems[tile_idx, 2]
-    write_end = mWorkItems[tile_idx, 3]
-    compute_start = mWorkItems[tile_idx, 4]
-    compute_end = mWorkItems[tile_idx, 5]
-    batch_start = mWorkItems[tile_idx, 6]
-    batch_end = mWorkItems[tile_idx, 7]
-    batch_seqlen = batch_end - batch_start
-    batch_num_chunks = cute.ceil_div(batch_seqlen, cfg.b_t)
+    if cutlass.const_expr(mCuPieces is not None):
+        batch_idx = tile_idx // piece_heads
+        head_idx = tile_idx % piece_heads
+        batch_start = mCuPieces[batch_idx]
+        batch_end = mCuPieces[batch_idx + 1]
+        batch_seqlen = batch_end - batch_start
+        batch_num_chunks = cute.ceil_div(batch_seqlen, cfg.b_t)
+        write_start = cutlass.Int32(0)
+        write_end = batch_num_chunks
+        compute_start = cutlass.Int32(0)
+        compute_end = batch_num_chunks
+    else:
+        batch_idx = mWorkItems[tile_idx, 0]
+        head_idx = mWorkItems[tile_idx, 1]
+        write_start = mWorkItems[tile_idx, 2]
+        write_end = mWorkItems[tile_idx, 3]
+        compute_start = mWorkItems[tile_idx, 4]
+        compute_end = mWorkItems[tile_idx, 5]
+        batch_start = mWorkItems[tile_idx, 6]
+        batch_end = mWorkItems[tile_idx, 7]
+        batch_seqlen = batch_end - batch_start
+        batch_num_chunks = cute.ceil_div(batch_seqlen, cfg.b_t)
     return batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end
 
 
@@ -1097,6 +1109,7 @@ def single_wave_tables(
     work_items_summary,
     scheduler,
     summary_skip: cutlass.Constexpr[int] = 1,
+    synchronize: cutlass.Constexpr[bool] = True,
 ):
     """Write a single sequence's two one-wave tables without sorting."""
     start = cutlass.Int32(offsets[0])
@@ -1118,20 +1131,22 @@ def single_wave_tables(
         summary_count[0] = summary_items
     for i in cutlass.range(tidx, scheduler.shape[0], n_threads, unroll=1):
         scheduler[i] = cutlass.Int32(0)
-    if tidx < (last + 1) * heads:
-        slot = tidx // heads
-        head = tidx % heads
-        row_start = start + cutlass.min(cutlass.Int64(slot) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
-        row_end = start + cutlass.min(cutlass.Int64(slot + 1) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
-        row_chunks = cute.ceil_div(row_end - row_start, b_t)
-        first = cutlass.Int32(0) if slot == 0 else cutlass.Int32(-1)
-        final = cutlass.Int32(0) if slot == last else cutlass.Int32(-1)
-        write_piece_item(work_items, tidx, slot, head, row_start, row_end, row_chunks, final, first)
-        if cutlass.const_expr(work_items_summary is not None):
-            if slot < last:
-                final = cutlass.Int32(0) if slot == last - 1 else cutlass.Int32(-1)
-                write_piece_item(work_items_summary, tidx, slot, head, row_start, row_end, row_chunks, final, first)
-    nvvm.barrier_cta_sync()
+    if cutlass.const_expr(work_items is not None):
+        if tidx < (last + 1) * heads:
+            slot = tidx // heads
+            head = tidx % heads
+            row_start = start + cutlass.min(cutlass.Int64(slot) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+            row_end = start + cutlass.min(cutlass.Int64(slot + 1) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+            row_chunks = cute.ceil_div(row_end - row_start, b_t)
+            first = cutlass.Int32(0) if slot == 0 else cutlass.Int32(-1)
+            final = cutlass.Int32(0) if slot == last else cutlass.Int32(-1)
+            write_piece_item(work_items, tidx, slot, head, row_start, row_end, row_chunks, final, first)
+            if cutlass.const_expr(work_items_summary is not None):
+                if slot < last:
+                    final = cutlass.Int32(0) if slot == last - 1 else cutlass.Int32(-1)
+                    write_piece_item(work_items_summary, tidx, slot, head, row_start, row_end, row_chunks, final, first)
+    if cutlass.const_expr(synchronize):
+        nvvm.barrier_cta_sync()
 
 
 @cute.jit

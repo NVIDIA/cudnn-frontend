@@ -886,6 +886,7 @@ class CompiledGdn2:
                 scale=self.scale,
                 chain_rows=self.chain_rows_per_cta(state_h.shape[2], state_h.shape[3], self.num_seqs, self.n_heads_out, self.num_sm),
                 state_head_divisor=self.state_head_divisor,
+                private_piece_states=not self.output_context and compute_capability(self.device) == (10, 0),
                 device=self.device,
                 num_sm=self.num_sm,
                 stream=stream,

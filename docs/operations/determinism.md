@@ -658,11 +658,12 @@ for replay, batch-invariance, and stress-test results.
   bytes for full, shortened, shifted, empty, and restored extents.
   The seedless GDN-2 prefill can write the piece tables directly when one
   sequence's pieces and heads fit in one scheduling wave. Each summary and
-  prefill CTA consumes one item. The state chain skips a transition product
-  only when its full matrix is zero and the incoming FP32 state is finite.
-  SM100 replay coverage for this specialization includes changed gates and
-  shorter, shifted, and empty device extents within one CUDA Graph. SM103 and
-  SM107 replay coverage is unverified.
+  prefill CTA consumes one item. On SM100 the private FP32 piece chain can
+  also use direct entry states when a certificate on the live summaries bounds
+  each ordered correction below the adjacent FP32 rounding threshold. A failed
+  certificate takes the ordered carry path. SM100 replay coverage includes
+  changed gates and shortened, shifted, single-token, partial-chunk, and empty
+  device extents within one CUDA Graph.
   The SM100 standalone GDN-2 recompute also has a certified BF16 path for
   an implicit dense 4,096-token sequence with 16 heads and FP32 output
   state. Replays with changed gates preserve the original FP32 state bytes.

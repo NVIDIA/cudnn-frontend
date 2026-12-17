@@ -29,7 +29,7 @@ import cutlass.cute as cute
 import cutlass.experimental.cuda.tensor_map as tma
 import cutlass.experimental.primitives as nvvm
 
-from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
+from cudnn.frost.tile_dsl.barrier import launch_dependent_grids, wait_on_dependent_grids
 
 from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body, single_wave_tables
@@ -114,9 +114,12 @@ def frost_gdn2_chain_prologue(
     m_count: Optional[cute.Tensor] = None,
     summary_skip: cutlass.Constexpr[int] = 0,
     single_wave: cutlass.Constexpr[bool] = False,
+    shared_forward_maps: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
+        if cutlass.const_expr(shared_forward_maps):
+            launch_dependent_grids()
     tidx = cutlass.Int32(cute.arch.thread_idx()[0])
     widx = tidx // cutlass.Int32(32)
     n_heads_out = cutlass.Int32(heads_out)
@@ -130,23 +133,29 @@ def frost_gdn2_chain_prologue(
     if enabled:
         n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
         if cutlass.const_expr(single_wave):
-            single_wave_tables(
-                SINGLE_WAVE_THREADS,
-                pieces,
-                unit_chunks,
-                b_t,
-                n_heads_out,
-                tidx,
-                cu_seqlens,
-                cu_pieces,
-                main_rows,
-                summary_rows,
-                main_count,
-                summary_count,
-                work_items,
-                work_items_summary,
-                scheduler,
-            )
+            if not cutlass.const_expr(shared_forward_maps) or cute.arch.block_idx()[0] == 0:
+                single_wave_tables(
+                    256 if cutlass.const_expr(shared_forward_maps) else SINGLE_WAVE_THREADS,
+                    pieces,
+                    unit_chunks,
+                    b_t,
+                    n_heads_out,
+                    tidx,
+                    cu_seqlens,
+                    cu_pieces,
+                    main_rows,
+                    summary_rows,
+                    main_count,
+                    summary_count,
+                    None if cutlass.const_expr(shared_forward_maps) else work_items,
+                    work_items_summary,
+                    scheduler,
+                    synchronize=not shared_forward_maps,
+                )
+                if cutlass.const_expr(shared_forward_maps):
+                    # ADAPT https://gitlab-master.nvidia.com/gkwasniewski/adapt
+                    # The next grid waits for this prologue before reading the tables.
+                    nvvm.exit()
         else:
             # ---- piece table -----------------------------------------------------------------
             piece_table_body(
@@ -338,7 +347,7 @@ def frost_gdn2_chain_prologue(
             )
         if cutlass.const_expr(prefill_words is not None):
             gdn2_prefill_f16.build_descs_body(
-                widx - cutlass.Int32(5 if single_wave else 18),
+                widx - cutlass.Int32(0 if shared_forward_maps else 5 if single_wave else 18),
                 base_q,
                 base_k,
                 base_v,
@@ -348,7 +357,7 @@ def frost_gdn2_chain_prologue(
                 base_o,
                 base_checkpoint,
                 prefill_words,
-                cu_pieces,
+                cu_seqlens if cutlass.const_expr(shared_forward_maps) else cu_pieces,
                 q,
                 k,
                 v,
@@ -357,10 +366,11 @@ def frost_gdn2_chain_prologue(
                 w,
                 o,
                 checkpoints,
-                n_pieces,
+                cutlass.Int32(1) if cutlass.const_expr(shared_forward_maps) else n_pieces,
                 checkpoint_every_n,
                 checkpoint_after_block=checkpoint_after_block,
                 checkpoint_row_base=checkpoint_row_base,
+                reuse_full_extent=shared_forward_maps,
             )
         if cutlass.const_expr(bprop_words is not None):
             for pass_offset in cutlass.range_constexpr(2):
@@ -487,6 +497,7 @@ def chain_prologue(
     m_count=None,
     summary_skip: cutlass.Constexpr[int] = 0,
     single_wave: cutlass.Constexpr[bool] = False,
+    shared_forward_maps: cutlass.Constexpr[bool] = False,
 ) -> None:
     swizzle_128b = tma.TensorMapSwizzle.s128b
     head_floor = cutlass.Int32(0)
@@ -671,7 +682,13 @@ def chain_prologue(
         m_count,
         summary_skip,
         single_wave,
-    ).launch(grid=(1, 1, 1), block=(SINGLE_WAVE_THREADS if single_wave else ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        shared_forward_maps,
+    ).launch(
+        grid=(2 if cutlass.const_expr(shared_forward_maps) else 1, 1, 1),
+        block=(256 if shared_forward_maps else SINGLE_WAVE_THREADS if single_wave else ORDER_THREADS, 1, 1),
+        stream=stream,
+        use_pdl=USE_PDL,
+    )
 
 
 frost_gdn2_chain_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)
