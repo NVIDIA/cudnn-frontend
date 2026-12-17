@@ -46,12 +46,21 @@ from ..census import Kernel
 ENTRY_NAMES: Dict[str, str] = {
     "fe.gdn_decode_fused": "cudnn.GdnDecodeFused",
     "fe.gdn_verify_fused": "cudnn.GdnVerifyFused",
+    "fe.gated_delta_net+torch_ref.gdn_chains": "cudnn.linear_attention.gated_delta_net between torch_ref.gdn_conv, torch_ref.gdn_gates and torch_ref.gdn_norm_quantize",
+    "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": (
+        "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
+        "torch_ref.gdn_gates in front of the recurrence"
+    ),
     "fe.attention_prepare_decode": "cudnn.AttentionPrepareDecode",
     "fe.attention_gate_quant_decode": "cudnn.AttentionGateQuantDecode",
+    "fe.attention_gate_row_quant_decode": "cudnn.AttentionGateRowQuantDecode",
     "fe.add_norm_quant_decode": "cudnn.AddNormQuantDecode",
+    "fe.norm_pair_quant_decode": "cudnn.NormPairQuantDecode",
     "fe.fp8_projection_decode": "cudnn.Fp8ProjectionDecode",
     "fe.swiglu_fp4_decode": "cudnn.SwigluFp4Decode",
     "fe.row_quantize_fp4_decode": "cudnn.RowQuantizeFp4Decode",
+    "fe.row_quantize_fp8_decode": "cudnn.RowQuantizeFp8Decode",
+    "fe.row_argmax_decode": "cudnn.RowArgmaxDecode",
     "flashinfer.mm_fp4": "flashinfer.gemm.mm_fp4",
     "flashinfer.mm_fp4_head": "flashinfer.gemm.mm_fp4",
     "flashinfer.bmm_fp8": "flashinfer.gemm.bmm_fp8",
@@ -72,6 +81,8 @@ ENTRY_NAMES: Dict[str, str] = {
     "torch_ref.linear": "torch_ref.linear",
     "torch_ref.linear+torch_ref.silu_mul_quantize": "torch_ref.linear + torch_ref.silu_mul_quantize",
     "torch_ref.gdn_decode_step": "torch_ref.gdn_decode_step",
+    "torch_ref.gdn_prompt": "torch_ref.gdn_prompt",
+    "torch_ref.attention_prompt": "torch_ref.attention_prompt",
 }
 KEYS: Tuple[str, ...] = tuple(ENTRY_NAMES)
 
@@ -250,12 +261,18 @@ def factories() -> Dict[str, Callable]:
     return {
         "fe.gdn_decode_fused": fe.GdnDecodeFusedBlock,
         "fe.gdn_verify_fused": fe.GdnVerifyFusedBlock,
+        "fe.gated_delta_net+torch_ref.gdn_chains": fe.GatedDeltaNetPromptBlock,
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": fe.GdnPromptEntriesBlock,
         "fe.attention_prepare_decode": fe.AttentionPrepareDecodeBlock,
         "fe.attention_gate_quant_decode": fe.AttentionGateQuantDecodeBlock,
+        "fe.attention_gate_row_quant_decode": fe.AttentionGateRowQuantDecodeBlock,
         "fe.add_norm_quant_decode": fe.AddNormQuantDecodeBlock,
+        "fe.norm_pair_quant_decode": fe.NormPairQuantDecodeBlock,
         "fe.fp8_projection_decode": fe.Fp8ProjectionDecodeBlock,
         "fe.swiglu_fp4_decode": fe.SwigluFp4DecodeBlock,
         "fe.row_quantize_fp4_decode": fe.RowQuantizeFp4DecodeBlock,
+        "fe.row_quantize_fp8_decode": fe.RowQuantizeFp8DecodeBlock,
+        "fe.row_argmax_decode": fe.RowArgmaxDecodeBlock,
         "flashinfer.mm_fp4": flashinfer_calls.MmFp4Block,
         "flashinfer.mm_fp4_head": flashinfer_calls.MmFp4HeadBlock,
         "flashinfer.bmm_fp8": flashinfer_calls.BmmFp8Block,
@@ -276,6 +293,8 @@ def factories() -> Dict[str, Callable]:
         "torch_ref.linear": torch_ref.Linear,
         "torch_ref.linear+torch_ref.silu_mul_quantize": torch_ref.GateUp,
         "torch_ref.gdn_decode_step": torch_ref.GdnDecodeStep,
+        "torch_ref.gdn_prompt": torch_ref.GdnPrompt,
+        "torch_ref.attention_prompt": torch_ref.AttentionPrompt,
     }
 
 

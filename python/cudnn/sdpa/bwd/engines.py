@@ -454,6 +454,11 @@ class Capabilities:
     # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
     # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
     bias_strided: bool = False
+    # dSink from the shared fixed-order pass after the row's launch (``bwd/dsink_pass.py``); the row's adapter is then built
+    # without the sink ports, which its main kernels do not need (Stats carry the sink). Set with ``sink`` and ``dsink``.
+    # "always": the row's kernels take no sink. "deterministic": the row's own dSink is not fixed-order, so the pass
+    # replaces it only under ``use_deterministic_algorithm``.
+    dsink_pass: str = ""
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
@@ -730,6 +735,12 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
 
     if facts.has_dsink and not facts.has_sink:
         return "dSink_token output requires a sink_token input"
+    if capabilities.dsink_pass and facts.has_sink:
+        from .dsink_pass import port_mismatch, uses_pass
+
+        reason = port_mismatch(facts) if uses_pass(capabilities, facts) else None
+        if reason is not None:
+            return reason
     if facts.s_q == 1 and not capabilities.decode:
         return "s_q == 1 (decode) is out of scope for the prefill kernels"
     if band_facts.anchor == band.ANCHOR_BOTTOM_RIGHT and not band_facts.has_diagonal:
@@ -1085,8 +1096,12 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
     thd = thd_facts["thd"]
     stats_token_major, stats_head_stride = thd_facts["thd_stats_token_major"], thd_facts["thd_stats_head_stride"]
     # Sink ports: geometry straight from the IR tensors (fp32 (1, H_q, 1, 1)).
-    sink_geom = (tuple(facts.sink_t.get_dim()), tuple(facts.sink_t.get_stride())) if facts.has_sink else None
-    dsink_geom = (tuple(facts.dsink_t.get_dim()), tuple(facts.dsink_t.get_stride())) if facts.has_dsink else None
+    # Under ``dsink_pass`` the adapter never sees the sink ports; the pass reads them after the row's launch.
+    from .dsink_pass import uses_pass
+
+    sink_pass = uses_pass(spec.capabilities, facts)
+    sink_geom = (tuple(facts.sink_t.get_dim()), tuple(facts.sink_t.get_stride())) if facts.has_sink and not sink_pass else None
+    dsink_geom = (tuple(facts.dsink_t.get_dim()), tuple(facts.dsink_t.get_stride())) if facts.has_dsink and not sink_pass else None
     bias_geom = (tuple(facts.bias_t.get_dim()), tuple(facts.bias_t.get_stride())) if facts.has_bias else None
     dbias_geom = (tuple(facts.dbias_t.get_dim()), tuple(facts.dbias_t.get_stride())) if facts.has_dbias else None
 
@@ -1164,13 +1179,15 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         dv=facts.dv_t,
         seq_len_kv=seq_kv_t,
         seq_len_q=seq_q_t,
-        sink_token=facts.sink_t if facts.has_sink else None,
-        dsink=facts.dsink_t if facts.has_dsink else None,
+        sink_token=facts.sink_t if facts.has_sink and not sink_pass else None,
+        dsink=facts.dsink_t if facts.has_dsink and not sink_pass else None,
         bias=facts.bias_t if facts.has_bias else None,
         dbias=facts.dbias_t if facts.has_dbias else None,
         attn_scale=facts.scale_t,
         **{"ragged_" + port: ro for port, (ro, _, _) in _ragged.items()},
     )
+    if sink_pass and getattr(api, "_prepared", None) is None:
+        raise NotImplementedError(f"{spec.name}: the dSink pass runs after a prepared launch; this plan has none")
 
     # Every adapter that records a prepared spec is launched through it (SM120, SM100, SM80 native, SM107); the
     # torch closure below serves only an adapter without one (SM80's staged path executes through its own spec).
@@ -1178,10 +1195,25 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         from types import SimpleNamespace
         from .prepared import PreparedBwdLaunch
 
+        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested))
+        if sink_pass:
+            from .dsink_pass import build_launch
+
+            binding = replace(binding, sink_token=facts.sink_t, dsink=facts.dsink_t if facts.has_dsink else None)
+            if facts.has_dsink:
+                prepared, total_workspace_bytes = build_launch(
+                    facts,
+                    ports,
+                    stats_geom,
+                    _ragged_ports(facts, ("o", "do", "stats")) if thd else {},
+                    prepared,
+                    total_workspace_bytes,
+                    int(api.q_desc.device.index or 0),
+                )
         return SimpleNamespace(
             binding=binding,
             workspace_bytes=total_workspace_bytes,
-            prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+            prepared=prepared,
             default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
         )
 
@@ -1340,6 +1372,7 @@ def _sm80_spec() -> EngineSpec:
             deterministic=True,  # ordered dQ KV-tile reduction
             dbias=True,
             dsink=True,
+            dsink_pass="deterministic",  # the chain's own dSink adds per (batch, head) atomically
             bias=True,
             right_band_widening=True,
             seq_q_trim=False,
@@ -1629,6 +1662,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         # declines THD at eligibility, the SM107 one serves it).
         **_thd_ctor_facts(facts, stats_geom),
         **({"amax_requested": tuple(name for name, tensor in amaxes.items() if tensor is not None)} if spec.capabilities.amax_dgrad else {}),
+        **({"runtime_scale": facts.dynamic_scale} if api_type == _SM100_D128_MXFP8 else {}),
         **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
@@ -1675,7 +1709,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
 
 
 def _sm100_d128_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, padded_rows
+    from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, MIN_SCALE, padded_rows
 
     if cutedsl_too_old(version, floor=CUTEDSL_FLOOR):
         want = ".".join(str(v) for v in CUTEDSL_FLOOR)
@@ -1684,10 +1718,11 @@ def _sm100_d128_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) 
         return f"the sm100 d128 MXFP8 backward serves (D_QK, D_V) = (128, 128); graph has ({facts.d_qk}, {facts.d_v})"
     if facts.s_q != facts.s_kv:
         return f"the sm100 d128 MXFP8 backward serves S_q == S_kv only; graph has S_q={facts.s_q}, S_kv={facts.s_kv}"
-    if facts.scale is None:
+    if facts.scale is None and not facts.dynamic_scale:
         return "the sm100 d128 MXFP8 backward needs a plan-time attn_scale; the graph's scale is not modeled"
-    if not (math.isfinite(facts.scale) and 0 < facts.scale <= MAX_SCALE):
-        return f"the sm100 d128 MXFP8 backward serves a finite attn_scale in (0, 2^12]; graph has {facts.scale!r}"
+    # A runtime scale is range-checked at every launch (the adapter's ValueError names attn_scale).
+    if facts.scale is not None and not (math.isfinite(facts.scale) and MIN_SCALE <= facts.scale <= MAX_SCALE):
+        return f"the sm100 d128 MXFP8 backward serves an attn_scale in [2^-64, 2^12]; graph has {facts.scale!r}"
     if padded_rows(facts.b, facts.h_q, facts.s_q) > MAX_ROWS:
         return "the sm100 d128 MXFP8 backward indexes rows in int32: B * H_q * S (S rounded up to 256) must stay below 2^31"
     for name, dim, stride in facts.port_layouts:
@@ -1723,7 +1758,6 @@ def _sm100_d128_mxfp8_spec() -> EngineSpec:
             bottom_right=True,  # S_q == S_kv only (declaration check): the bottom-right diagonal is the top-left one
             deterministic=True,
             decode=False,
-            dynamic_scale=False,  # attn_scale is folded into the compiled kernel constants (geometry.py)
             layouts=frozenset({"dense_flex"}),
             declaration_check=_sm100_d128_mxfp8_declaration_mismatch,
             band=band.BandSupport.from_legacy_flags(causal=True, bottom_right=True),
@@ -1877,9 +1911,10 @@ def _sm107_spec() -> EngineSpec:
     path, so the graph form is declined rather than served while ignoring the q
     lengths; the body DOES read per-batch kv lengths, which the adapter serves on its
     standalone surface (``seq_kv_lens_present=True`` + ``execute(seq_kv_lens=)``,
-    ``api_dsl_sm107`` module doc; the quantized rows serve the same surface) -- sink /
-    dSink, bias / dBias, right-band widening, decode shapes,
-    ``dense_flex`` layouts, and ``deterministic`` THD graphs.  Dense graphs are ``deterministic``:
+    ``api_dsl_sm107`` module doc; the quantized rows serve the same surface) --
+    bias / dBias, right-band widening, decode shapes,
+    ``dense_flex`` layouts, and ``deterministic`` THD graphs.  Sink / dSink ride the shared dSink pass (``dsink_pass``).
+    Dense graphs are ``deterministic``:
     the chain has no atomics, and replay, batch-reorder and neighbor-isolation tests cover both
     bodies.  The bf16 d256 graph has a native backend competitor (engine 17, which forces its own
     deterministic flag): pin the engine when validating or measuring this row.
@@ -1918,6 +1953,9 @@ def _sm107_spec() -> EngineSpec:
             decode=False,  # prefill bodies: a 128-row q tile per iteration
             layouts=frozenset({"bshd"}),
             deterministic=True,  # dense only: _sm107_half_mismatch declines a deterministic THD graph
+            sink=True,
+            dsink=True,
+            dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107),
     )
@@ -2106,7 +2144,7 @@ def _sm107_fp8_spec() -> EngineSpec:
             sm_hi=_RUBIN[1],
             d=frozenset({128, 192, 256}),
             dqk_ge_dv=True,
-            declaration_check=_native_d256_launch_mismatch,
+            declaration_check=_sm107_fp8_declaration_mismatch,
             d_envelope=False,
             dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
             is_fp8=True,
@@ -2287,6 +2325,14 @@ def _native_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optiona
     return _native_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
 
 
+def _sm107_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    # The THD chain launches through the origin wrapper with the positive-scale validator (prepared_sm107.compile_plan_fp8_thd),
+    # so a scale <= 0 is declined here (and a runtime one refused before launch) rather than failing at execute.
+    if facts.thd and facts.scale is not None and not facts.scale > 0:
+        return "the sm107 FP8 THD backward needs a positive attn_scale"
+    return _native_d256_launch_mismatch(facts, version)
+
+
 def _native_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     pair = (facts.d_qk, facts.d_v)
     if pair == (256, 256):
@@ -2372,8 +2418,9 @@ def _sm100_d256_spec() -> EngineSpec:
     stride order with 16-byte pitches (``dense_flex``), port by port; packed THD io stays BSHD rows.  A dense additive
     bias ``(1|B, 1|H_q, S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
     value per key row when the query axis broadcasts, one per cell otherwise.  Declined, each
-    asserted by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, sink / dSink, dBias, right-band
-    widening and decode shapes. Dense and THD deterministic requests use the same fixed-order chain.  ``sm_hi = 106``: 107+ is the native Rubin
+    asserted by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, dBias, right-band
+    widening and decode shapes. Dense and THD deterministic requests use the same fixed-order chain.  Sink / dSink: the
+    shared dSink pass (``dsink_pass``).  ``sm_hi = 106``: 107+ is the native Rubin
     row's.  The native competitor on this box is cuDNN backend ENGINE 5 (``eng5_k14=3_k24=2_k27=0_k38=0_k40=3_k41=2``, the
     FORT flash_bprop 128x128x256 cga2x1x1 chain) -- opt_in, and every test / benchmark pins the FROST plan by name.
     """
@@ -2402,6 +2449,9 @@ def _sm100_d256_spec() -> EngineSpec:
             layouts=frozenset({"bshd", "dense_flex"}),
             bias=True,
             bias_strided=True,
+            sink=True,
+            dsink=True,
+            dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM100_D256),
     )
@@ -2435,6 +2485,9 @@ def _sm107_d192_spec() -> EngineSpec:
             thd_ragged_offsets=True,
             decode=False,  # prefill body: a 128-row q tile per iteration
             layouts=frozenset({"bshd"}),
+            sink=True,
+            dsink=True,
+            dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107_D192_2X2),
     )
@@ -2696,6 +2749,9 @@ def _sm100_d128_pair_spec() -> EngineSpec:
         partial(lower_dsl_bwd, api_type=_SM100_D128_PAIR),
         sm_hi=107,
         sm_extra=frozenset(),
+        sink=True,
+        dsink=True,
+        dsink_pass="always",
         thd=False,
         thd_declared_totals=False,
         thd_ragged_offsets=False,
@@ -2719,8 +2775,8 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
         return "unpadded bottom-right causal requires S_q <= S_kv"
     if facts.window_left is not None:
         return "the SM90 backward chain does not serve sliding windows"
-    if facts.has_bias or facts.has_sink or facts.has_dropout:
-        return "the SM90 backward chain serves graphs without bias, sinks or dropout"
+    if facts.has_bias or facts.has_dropout:
+        return "the SM90 backward chain serves graphs without bias or dropout"
     if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
         return "the SM90 backward chain requires an integral head ratio"
     for name, dim, stride in facts.port_layouts:
@@ -2757,6 +2813,9 @@ def _sm90_spec() -> EngineSpec:
             # bs3hd / sb3hd / bs2hd views. The tensor maps take each port's strides; interleaved gradients share no address.
             layouts=frozenset({"bshd", "dense_flex"}),
             gqa=True,
+            sink=True,
+            dsink=True,
+            dsink_pass="always",
             # Masks select after the exponential, so any finite scale (zero and negative included) is served.
             zero_scale=True,
             declaration_check=_sm90_declaration_mismatch,

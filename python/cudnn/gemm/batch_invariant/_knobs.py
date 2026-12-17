@@ -272,8 +272,10 @@ def can_implement(
         # columns (`chunk_unit`: 128 elements for the MX classes)
         if b_major != "k" or K % k_granule(in_fmt) or (chunks > 1 and Kc % chunk_unit(in_fmt)):
             return False
-        if chunks > 1 and knobs.k_block and Kc % knobs.k_block:
-            return False  # a chunk is whole k-tiles of the record's k-block
+        if knobs.k_block and Kc % knobs.k_block:
+            # a chunk is whole k-tiles of the record's k-block: a wider k-tile would zero-pad more MMA steps than the default
+            # one, and a padded +0 product can turn a -0 sum into +0
+            return False
         if knobs.swap_ab:
             # the decode specialisation: the kernel's M is N (the weights), its N is M (the tokens), all tokens in one
             # tile (the scale-factor atom read from its start); the M-major output needs N aligned. The mixed classes'

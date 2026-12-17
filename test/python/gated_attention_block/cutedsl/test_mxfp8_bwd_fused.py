@@ -503,7 +503,7 @@ def _cuobjdump():
 @requires_cuda
 @_QK_NORM
 def test_prologue_persistent_cap_is_the_sm107a_residency(qk_norm, tmp_path):
-    """The rebuild job's persistent cap is the MX arm's RESIDENCY per SM, ``min(register cap, SMEM cap)`` = 5 (norm) / 6 (RoPE-only):
+    """The rebuild job's persistent cap is the MX arm's RESIDENCY per SM, ``min(register cap, SMEM cap)`` = 5 on both arms:
     the arithmetic (``register_cap_ctas_per_sm``: 65536 / (128 x ceil8(REG)); REG 90 and 96 -> 5, 80 -> 6, 72 -> 7, the SMEM-bound 6)
     runs anywhere; then the prologue is trace-compiled for sm_107a here (no device match needed) and REG read off the cubin with
     ``cuobjdump --dump-resource-usage`` -- the register cap it yields, clipped by the SMEM cap, must still be the table's value, so a
@@ -516,7 +516,7 @@ def test_prologue_persistent_cap_is_the_sm107a_residency(qk_norm, tmp_path):
         and TMA.register_cap_ctas_per_sm(72) == 7
     )
     assert TMA.register_cap_ctas_per_sm(97) == 4 and TMA.register_cap_ctas_per_sm(64) == 8
-    assert TMA.MX_REBUILD_CTAS_PER_SM == {True: 5, False: 6} and TMA.mx_rebuild_ctas_per_sm(qk_norm) == (5 if qk_norm else 6)
+    assert TMA.MX_REBUILD_CTAS_PER_SM == {True: 5, False: 5} and TMA.mx_rebuild_ctas_per_sm(qk_norm) == 5
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
     cuobjdump = _cuobjdump()

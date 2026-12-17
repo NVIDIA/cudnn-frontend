@@ -53,6 +53,7 @@ def test_operation_package_does_not_publish_backend_lifecycle():
         (9, 0),
         (10, 0),
         (10, 3),
+        (10, 7),
         (11, 0),
         (12, 0),
         (12, 1),
@@ -256,6 +257,8 @@ def test_constructor_and_wrapper_reject_non_tensor_bias():
         ((10, 0), 8, True),
         ((10, 0), 7, False),
         ((10, 3), 8, True),
+        ((10, 7), 8, True),
+        ((10, 7), 7, False),
         ((11, 0), 8, True),
         ((12, 0), 8, True),
         ((12, 1), 8, True),
@@ -273,10 +276,98 @@ def test_support_selects_schedule_from_exact_arch(monkeypatch, capability, n_cha
     monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    # The schedule choice is read here; what the installed DSL compiles for is the next test's subject.
+    monkeypatch.setattr(api_module, "cutedsl_target_requirement_error", lambda compute_capability: None)
 
     assert api.check_support()
     assert api.compute_capability == capability
     assert api.use_vec8_schedule is expected_vec8
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "SM107 requires a CuTe DSL build supporting sm_107a; found nvidia-cutlass-dsl 4.8.0 without that target",
+        "SM107 requires a CuTe DSL compiler with CUDA 13.4 or newer; found CUDA 12.9.",
+    ],
+)
+def test_support_declines_sm107_when_the_dsl_cannot_compile_its_target(monkeypatch, missing):
+    _, api_class, _ = _load_private_backend()
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    x = torch.zeros(1, 2, 8, dtype=torch.bfloat16)
+    weight = torch.zeros(8, 4, dtype=torch.bfloat16)
+    output = torch.empty_like(x)
+    api = api_class(x, weight, output)
+    asked = []
+
+    def target_error(compute_capability):
+        asked.append(compute_capability)
+        return missing
+
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 7))
+    monkeypatch.setattr(api_module, "cutedsl_target_requirement_error", target_error)
+
+    with pytest.raises(RuntimeError) as error:
+        api.check_support()
+    assert missing in str(error.value)
+    assert asked == [(10, 7)]
+
+
+@pytest.mark.L0
+def test_target_requirement_reads_the_dsl_only_for_sm107(monkeypatch):
+    import cudnn._causal_conv1d_arch as arch
+    import cudnn.frost.buffers as buffers
+
+    asked = []
+
+    def gate(name, answer):
+        def check(compute_capability):
+            asked.append((name, compute_capability))
+            return answer
+
+        return check
+
+    monkeypatch.setattr(buffers, "cutedsl_arch_requirement_error", gate("target", None))
+    monkeypatch.setattr(buffers, "cutedsl_compiler_requirement_error", gate("compiler", None))
+    for capability in sorted(arch.FUNCTIONAL_COMPUTE_CAPABILITIES - {(10, 7)}):
+        assert arch.cutedsl_target_requirement_error(capability) is None
+    assert asked == []
+
+    assert arch.is_functional_arch((10, 7))
+    assert arch.uses_vec8_schedule((10, 7), 8)
+    assert arch.cutedsl_target_requirement_error((10, 7)) is None
+    assert asked == [("target", (10, 7)), ("compiler", (10, 7))]
+
+    monkeypatch.setattr(buffers, "cutedsl_compiler_requirement_error", gate("compiler", "an older compiler"))
+    assert arch.cutedsl_target_requirement_error((10, 7)) == "an older compiler"
+    monkeypatch.setattr(buffers, "cutedsl_arch_requirement_error", gate("target", "no such target"))
+    assert arch.cutedsl_target_requirement_error((10, 7)) == "no such target"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("failing", ["cutedsl_arch_requirement_error", "cutedsl_compiler_requirement_error"])
+def test_target_requirement_answers_when_the_dsl_cannot_be_imported(monkeypatch, failing):
+    import cudnn._causal_conv1d_arch as arch
+    import cudnn.frost.buffers as buffers
+
+    def dsl_import(compute_capability):
+        raise ModuleNotFoundError("No module named 'cutlass'")
+
+    monkeypatch.setattr(buffers, "cutedsl_arch_requirement_error", lambda compute_capability: None)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_requirement_error", lambda compute_capability: None)
+    monkeypatch.setattr(buffers, failing, dsl_import)
+
+    reason = arch.cutedsl_target_requirement_error((10, 7))
+    assert reason is not None
+    assert "SM107 requires an importable CuTe DSL" in reason
+    assert "No module named 'cutlass'" in reason
+    # Every other target still asks nothing of the DSL.
+    assert arch.cutedsl_target_requirement_error((10, 3)) is None
 
 
 @pytest.mark.L0

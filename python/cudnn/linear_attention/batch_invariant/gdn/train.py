@@ -4,7 +4,7 @@
 #
 # Adapted from FlashInfer's flashinfer/batch_invariant/gdn/train.py (2cc98cb7b792).
 
-"""State series of the stateless call: ``batch_invariant_gated_delta_net_forward(..., train_states=<buffer>)``.
+"""State series of the stateless call: ``gated_delta_net_forward(..., batch_invariant=True, train_states=<buffer>)``.
 
 The same launch as the stateless call, with the state every 64-token chunk of every sequence starts from stored in
 ``train_states``, a caller-owned fp32 buffer ``[slots, HV, 128, 128]`` with at least :func:`training_state_slots`

@@ -633,9 +633,11 @@ def build_warmup_forward(
     call_invariant_rows=False,
     factor_buffers=(None,) * 4,
     seq_plan=None,
+    output_first=False,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, the split-K geometry, the d_v split, state and checkpoint
-    presence, device, ``level_plan``, ``call_invariant_rows``, ``seq_plan`` presence) the warmup or uncut forward launch over the buffers of one plan.
+    presence, device, ``level_plan``, ``call_invariant_rows``, ``seq_plan`` presence, ``output_first``) the warmup or uncut forward launch over the
+    buffers of one plan.
     The placeholders repeat the marks
     of the standalone split-table and prefill builds so every kernel compiles as it does there.  ``l2norm_eps`` (the q/k
     normalize's additive epsilon) is a launch argument, absent from the key.  ``level_plan``: the uncut prologue writes the
@@ -646,7 +648,8 @@ def build_warmup_forward(
     without a tail; the chunk factor then comes from the chunk-factor pass (``gdn_tinv_f16.py``, launched here between the
     prologue and the prefill) through ``factor_buffers``, the plan's ``(tinv, tinv_words, tinv_rows, tinv_row_count)``.
     ``seq_plan``: the int64 ``[N, SEQ_PLAN_FIELDS]`` sequence plan (``common/thd.py``) of a ``call_invariant_rows`` plan;
-    ``cu_seqlens`` then only counts each sequence's tokens and ``gate`` / ``beta`` are packed by it."""
+    ``cu_seqlens`` then only counts each sequence's tokens and ``gate`` / ``beta`` are packed by it.  ``output_first``: the
+    prefill's output-first order (``gdn_prefill_f16.build_cfg``), which the plan chooses (``engine.output_first_refusal``)."""
     DK = q.shape[2]
     DV = v.shape[-1]
     if call_invariant_rows and (split or tail is not None or ragged_pieces or level_plan):
@@ -745,6 +748,7 @@ def build_warmup_forward(
             else False
         ),
         seq_plan is not None,
+        bool(output_first),
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_forward_cache:
@@ -774,6 +778,7 @@ def build_warmup_forward(
             level_plan=bool(level_plan),
             level_group=level_group,
             call_invariant_rows=bool(call_invariant_rows),
+            output_first=bool(output_first),
         )
         factor_cfg = None
         factor_placeholders = [None] * 4

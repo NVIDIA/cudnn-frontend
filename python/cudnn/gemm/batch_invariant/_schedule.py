@@ -216,14 +216,19 @@ def _tf32_candidates(m, n, k, b_major, chunks, widen):
     return [c for c in candidates if not c.k_block]
 
 
+def candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen=""):
+    """The records the kernel admits for the shape and the widen ``widen`` (``Geometry.widen``); the cost model picks among them."""
+    if fmt != "tf32":
+        return [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
+    candidates = _tf32_candidates(m, n, k, b_major, chunks, widen)
+    if widen == "kernel":
+        candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
+    return candidates
+
+
 def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen=""):
     widen_a = widen == "kernel"
-    if fmt == "tf32":
-        candidates = _tf32_candidates(m, n, k, b_major, chunks, widen)
-        if widen_a:
-            candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
-    else:
-        candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
+    candidates = candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen)
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
     if widen_a and m <= TF32_WIDEN_KERNEL_DECODE_M:
