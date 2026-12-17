@@ -190,6 +190,13 @@ def test_combine_wgrad_empty_group_and_noncontiguous_subgroup(torchrun_world):
     world = torchrun_world
     if world.world_size != 4 or world.local_world_size != 4:
         pytest.skip("requires a single-node WORLD4")
+    from cudnn.moe_ep._megamoe_backend._runtime import get_runtime_manager
+
+    # Earlier cases close their instances but leave an idle WORLD binding.
+    manager = get_runtime_manager()
+    dist.barrier()
+    manager.shutdown()
+    dist.barrier()
     groups = [dist.new_group(list(members)) for members in ((0, 2), (1, 3))]
     group = groups[world.rank % 2]
     try:
@@ -208,9 +215,13 @@ def test_combine_wgrad_empty_group_and_noncontiguous_subgroup(torchrun_world):
                     empty_source=True,
                     all_empty=all_empty,
                 )
-        dist.barrier()
+        # Finalize while each noncontiguous group is still valid.
+        dist.barrier(group=group)
+        manager.shutdown()
+        dist.barrier(group=group)
     finally:
         dist.destroy_process_group(group)
+    dist.barrier()
 
 
 @pytest.mark.L0
