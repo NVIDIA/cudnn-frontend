@@ -85,6 +85,9 @@ RECOMPUTE_CASES = {
     f"{family}-recompute-4096-{gate}": (family, gate)
     for family in ("kda", "gdn2") for gate in ("strong", "weak")
 }
+REVERSE_SUMMARY_CASES = {
+    f"{family}-reverse-summary-4096-{gate}": (family, heads, gate) for family, heads in (("kda", 24), ("gdn2", 16)) for gate in ("strong", "weak")
+}
 KDA_RAGGED_CASE = "kda-ragged-32k-h24"
 GDP_CASE = "gdp-8192-h16"
 MAMBA_SUMMARY_BWD_CASES = {f"mamba2-adjoint-summary-{length}": length for length in (513, 1537)}
@@ -94,6 +97,7 @@ RISK_CASES = tuple(
     if case not in CASES
 )
 ALL_CASES = (*CASES, *RISK_CASES)
+CASE_MATRICES = {"baseline": CASES, "risk": RISK_CASES, "all": ALL_CASES, "reverse-summary": tuple(REVERSE_SUMMARY_CASES)}
 
 
 def tensor_records(tensors, *, require_finite=False):
@@ -149,7 +153,7 @@ def measure(run, warmup, samples):
         graph.reset()
 
 
-def case_inputs(case, seed=SEED):
+def case_inputs(case, seed=SEED, *, reverse_summary_path="prepared"):
     generator = torch.Generator().manual_seed(seed)
 
     def normal(shape, scale, dtype=torch.bfloat16):
@@ -157,6 +161,85 @@ def case_inputs(case, seed=SEED):
 
     def offsets(batch, length):
         return (torch.arange(batch + 1, dtype=torch.int32) * length).cuda()
+
+    if case in REVERSE_SUMMARY_CASES:
+        from importlib import import_module
+
+        from cudnn.frost.device import current_device, multiprocessor_count
+        from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+        from cudnn.linear_attention.frost.common.split_k import WORK_ITEM_FIELDS
+
+        family, heads, gate = REVERSE_SUMMARY_CASES[case]
+        namespace = "cudnn.linear_attention.frost.kernel"
+        dispatch = import_module(f"{namespace}.{family}_uncut_backward_f16")
+        kernel = import_module(f"{namespace}.{family}_bprop_summary_f16")
+        tokens, width = 4096, 128
+        shape = (tokens, heads, width)
+        gate_logit = -12.0 if gate == "weak" else (1.0 if family == "kda" else -2.0)
+        inputs = dict(
+            q=normal(shape, 1.0),
+            k=normal(shape, 1.0),
+            do=normal(shape, 0.5),
+            gate=torch.full(shape, gate_logit, dtype=torch.bfloat16, device="cuda"),
+            beta=normal(shape[:2] if family == "kda" else shape, 1.0) - 0.5,
+            cu_seqlens=offsets(1, tokens),
+        )
+        state = torch.empty((1, heads, width, width), dtype=torch.float32, device="cuda")
+        scheduler = torch.empty(2, dtype=torch.int32, device="cuda")
+        buffers = dict(
+            inputs,
+            a_log=None,
+            dt_bias=None,
+            dstate0=state,
+            dstate_in=None,
+            work_items=torch.empty((heads, WORK_ITEM_FIELDS), dtype=torch.int32, device="cuda"),
+            work_count=torch.empty(1, dtype=torch.int32, device="cuda"),
+            scheduler=scheduler,
+            scheduler_all=scheduler,
+            workspace=torch.empty(tensormap_workspace_bytes(kernel, 1) // 8, dtype=torch.int64, device="cuda"),
+            dstate_scratch=torch.empty_like(state),
+            transition=None,
+            transition_m=None,
+            transition_words=None,
+            scheduler_transition=None,
+        )
+        device = current_device()
+        stream = torch.cuda.current_stream(device).cuda_stream
+        scale = width**-0.5
+        options = dict(
+            scale=scale,
+            device=device,
+            num_sm=multiprocessor_count(device),
+            b_t=16,
+            log_gate=True,
+            safe_gate=True,
+            gate_lower_bound=-5.0,
+            use_qk_l2norm=True,
+            use_beta_sigmoid=True,
+            allow_neg_eigval=False,
+            transition_rows=1,
+        )
+        if family == "gdn2":
+            options["beta_guard"] = False
+        ordered = dispatch.build_uncut_summary_backward(**buffers, **options, stream=stream)
+        prepared = None
+        scratch = None
+        if reverse_summary_path == "prepared":
+            certificate = import_module(f"{namespace}.{family}_certified_reverse_f16")
+            scratch = torch.empty(certificate.CertifiedReverseWorkspace("int32").size, dtype=torch.uint8, device="cuda")
+            prepared = dispatch.prepare_dense_uncut_summary_backward(scratch, buffers, ordered, **options, stream=stream)
+            if prepared is None:
+                raise ValueError(f"{case}: prepared reverse summary requires SM100 with at least 144 SMs")
+
+        def run():
+            stream = torch.cuda.current_stream(device).cuda_stream
+            if prepared is None:
+                dispatch.run_uncut_summary_backward(ordered, **buffers, scale=scale, stream=stream)
+            else:
+                prepared.run(scratch, buffers, stream=stream)
+            return dict(d_initial_state=state)
+
+        return inputs, run
 
     if case == KDA_RAGGED_CASE:
         from itertools import accumulate
@@ -416,8 +499,9 @@ def case_inputs(case, seed=SEED):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=ALL_CASES, action="append", help="select one or more named cases")
-    parser.add_argument("--matrix", choices=("baseline", "risk", "all"), default="baseline", help="select a suite when --case is omitted")
+    parser.add_argument("--case", choices=(*ALL_CASES, *REVERSE_SUMMARY_CASES), action="append", help="select one or more named cases")
+    parser.add_argument("--matrix", choices=CASE_MATRICES, default="baseline", help="select a suite when --case is omitted")
+    parser.add_argument("--reverse-summary-path", choices=("ordered", "prepared"), default="prepared", help="set the reverse-summary replay path")
     parser.add_argument("--list-cases", action="store_true", help="list cases in the selected suite and exit")
     parser.add_argument("--seed", type=int, default=SEED, help="seed for all input generators")
     parser.add_argument("--warmup", type=int, default=5, help="untimed graph replays per case")
@@ -425,7 +509,7 @@ def main():
     args = parser.parse_args()
     if args.warmup < 0 or args.samples < 1:
         parser.error("warmup must be nonnegative and samples must be positive")
-    cases = args.case or {"baseline": CASES, "risk": RISK_CASES, "all": ALL_CASES}[args.matrix]
+    cases = args.case or CASE_MATRICES[args.matrix]
     if args.list_cases:
         print(*cases, sep="\n")
         return
@@ -449,11 +533,13 @@ def main():
     }
     print(json.dumps(metadata, sort_keys=True), flush=True)
     for case in cases:
-        inputs, run = case_inputs(case, args.seed)
+        inputs, run = case_inputs(case, args.seed, reverse_summary_path=args.reverse_summary_path)
         before = tensor_records(inputs)
         result = measure(run, args.warmup, args.samples)
         if tensor_records(inputs) != before:
             raise ValueError(f"{case} changed its inputs")
+        if case in REVERSE_SUMMARY_CASES:
+            result["reverse_summary_path"] = args.reverse_summary_path
         print(json.dumps({"case": case, "inputs": before, **result}, sort_keys=True), flush=True)
 
 

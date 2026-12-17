@@ -169,6 +169,27 @@ python benchmark/linear_attention/benchmark_frost_replay.py \
 Use `--matrix all` to include the default and additional cases. Use the same
 `--seed` in every arm when repeating a comparison on different input draws.
 
+### Prepared reverse summaries on B200
+
+The `reverse-summary` matrix covers one 4,096-token BF16 sequence with 24
+KDA or 16 GDN-2 heads and 128 key and value channels. It uses explicit
+`[0, 4096]` offsets and measures the standalone state-only reverse-summary
+launchers. The ordered path runs the full reverse recurrence. The prepared
+path includes the certificate work and the stream synchronization in the
+timed graph replay. Strong decay uses raw gate logits of `+1` for KDA and
+`-2` for GDN-2. Weak decay uses `-12` for both.
+
+Use a B200 with at least 144 SMs and run on the same idle GPU throughout the
+comparison. Match the input and output hashes across arms. The prepared arm
+also compares its captured output against the eager ordered output.
+
+```bash
+for path in ordered prepared ordered; do
+  python benchmark/linear_attention/benchmark_frost_replay.py \
+    --matrix reverse-summary --reverse-summary-path "$path" --warmup 5 --samples 30
+done
+```
+
 ### Packed-ragged KDA schedule
 
 `benchmark_kda_e2e.py --ragged-suite` exercises packed batches whose declared
