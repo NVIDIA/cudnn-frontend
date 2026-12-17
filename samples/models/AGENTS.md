@@ -360,10 +360,13 @@ does not hold is printed as not known and ignored, so a new name for one of them
       line `attention cache`, the cache rows a judged call wrote as the pass went on with them and every row behind
       the prompt as the zeros of the reset state. The checks of a run hold the same rows with the block's own
       results going on, in the passes they feed again (`cache rows`: kept at the call, read behind the prompt); the
-      feed of `hand-over` has no hook and reads no row at its call. Hold what no band holds -- the operands the
-      adapter hands the entry, layer by layer -- byte for byte on an entry that records its calls. Detector:
-      `test/python/misc/test_model_samples_prompt_block.py`; the GPU cells skip, by a gate read from the table,
-      where no row of the block serves the device.
+      feed of `hand-over` has no hook and reads no row at its call. A GPU cell of such a row therefore makes both
+      -- the comparison, then a run of the route and its checks -- and asserts the line `cache rows` by name: a
+      run without the line fails the cell. Hold what no band holds -- the operands the adapter hands the entry,
+      layer by layer -- byte for byte on an entry that records its calls. Detector:
+      `test/python/misc/test_model_samples_prompt_block.py`; `_block_cache_rows` of the GPU module, with a host
+      case on a stand-in of the block; the GPU cells skip, by a gate read from the table, where no row of the
+      block serves the device.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 8,192 rows
       a pass (`configs.PASS_ROWS`, the one number; fewer for a session built with `pass_rows`), a part of one token a
       decode step. What the rule does not serve is refused by name where the session is built, never fed by another

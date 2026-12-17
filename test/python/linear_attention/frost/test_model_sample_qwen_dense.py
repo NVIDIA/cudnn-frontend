@@ -3703,6 +3703,21 @@ for calls in PROMPTS:
         against = tie_out.prompt_checks(session, other, handed)
         say(against.text())
         passed = passed and against.ok
+    # behind the comparison, a run of the route and the run's own checks: the prompt in its calls, the decode steps behind it, and the
+    # checks, which feed the run's passes again with the block's own results going on.  Their line ``cache rows`` holds every row a
+    # call of the block wrote to the end of the prompt, byte for byte -- the comparison above holds those rows on its held pass, where
+    # the chain's results go on.  The kernel check is this program's own, at its end: the first prompt's pass, traced on its own
+    session.reset(fresh=True)
+    for call in fed:
+        ids = session.prefill(call)
+    session.read(ids)
+    for _ in range(STEPS):
+        ids = session.step(ids)
+        session.read(ids)
+    session.read_tail()
+    own = tie_out.run_checks(session, prompt_tokens=tokens, kernels=tie_out.DEFERRED)
+    say(own.text())
+    passed = passed and own.ok
     # what a pass hands over: the same decode steps behind it as behind the decode-step route, id for id
     session.reset(fresh=True)
     decode.reset(fresh=True)
@@ -3818,17 +3833,61 @@ def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False, layers
     )
 
 
+#: the line of a run's own checks that holds the cache rows the judged calls of its passes wrote (``tie_out.run_checks``), up to its count of rows
+CACHE_ROWS = (
+    "  cache rows        the prompt's passes: every row a judged call wrote into the cache of its layer is, behind the prompt, byte for byte "
+    "what the call left there "
+)
+
+
+def _checks_of_runs(lines):
+    """A program's lines apart from the checks of its runs, and those checks, run by run: each from its line ``checks (`` to the
+    last line that stands under it."""
+    rest, runs, at = [], [], 0
+    while at < len(lines):
+        if lines[at].startswith("checks ("):
+            end = next((index for index in range(at + 1, len(lines)) if not lines[index].startswith("  ")), len(lines))
+            runs.append(lines[at:end])
+            at = end
+        else:
+            rest.append(lines[at])
+            at += 1
+    return rest, runs
+
+
+def _block_cache_rows(lines, sequences, prompts, attention_layers=1):
+    """What every cell of the block holds of the runs its program makes behind the comparisons, one a prompt.  The run's own
+    checks feed its passes again with the block's own results going on, as the run's do, and print ONE line ``cache
+    rows``: every row a judged call of the block wrote into the cache of its layer is, behind the prompt, byte for byte
+    what the call left there.  The line ends ``PASS`` and counts the rows of every position of the prompt, per sequence
+    and attention layer -- the prompts of these cells are fed in passes alone, none in a part of one token.  A run
+    without the line, with two of them, or with one that fails or counts other rows fails the cell: a row changed
+    behind its call where the block's own results go on is seen by this line and by no line of the comparison.
+    -> the program's lines without the checks of its runs."""
+    rest, runs = _checks_of_runs(lines)
+    assert len(runs) == len(prompts), f"the checks of one run a prompt: {[run[0] for run in runs]}"
+    for calls, checks in zip(prompts, runs):
+        of = f"checks ({sequences} sequence{'s' if sequences > 1 else ''}, "
+        assert checks[0].startswith(of) and f"; behind a prompt of {sum(calls)} tokens fed as " in checks[0] and "decode step" not in checks[0], checks[0]
+        kept = [line for line in checks if line.startswith("  cache rows  ")]
+        rows = f"({sequences * sum(calls) * attention_layers:,} pool rows of {attention_layers} attention layer{'s' if attention_layers != 1 else ''})"
+        assert kept == [f"{CACHE_ROWS}{rows}    PASS"], kept or checks
+    return rest
+
+
 def _block_lines(out, sequences, prompts, stack, kernels=True, attention_layers=1):
     """What every cell of the block holds of a run's lines: the plan of a pass names the block, and its row has eight exact
     launches a call.  Per prompt, against decode steps of the reference stack and of the run's own stack: the pass is
     a held pass -- the chain's results go on -- whose kernel rows are judged in their bands, the block's line among
     them; the pass as the run makes it is handed over; and the ids of that feed are those of the decode steps
     (``next token``).  The integer lines pass; the byte lines are gated and byte-identical against the reference
-    stack, and reported, never failed, against the run's own stack, whose decode steps run on kernels.  The
-    hand-over to decode steps and the second run hold.  The kernels of the first prompt's pass, traced on its own:
-    every call held to the row of its block, the block's eight of a call in the order of its row with nothing
-    between them, once per attention layer -- at every sequence count.  -> the block's lines, two per prompt."""
-    lines = out.splitlines()
+    stack, and reported, never failed, against the run's own stack, whose decode steps run on kernels.  Behind the
+    comparisons of a prompt, a run of the route and its own checks: their line ``cache rows`` holds the rows the
+    block's calls wrote, the block's own results going on (``_block_cache_rows``).  The hand-over to decode steps
+    and the second run hold.  The kernels of the first prompt's pass, traced on its own: every call held to the row
+    of its block, the block's eight of a call in the order of its row with nothing between them, once per attention
+    layer -- at every sequence count.  -> the block's lines, two per prompt."""
+    lines = _block_cache_rows(out.splitlines(), sequences, prompts, attention_layers)  # the checks of the runs: read there, and not among the lines below
     assert any(
         line.startswith("  attention.prompt ") and " cuDNN FE " in line and " cudnn.GatedAttentionBlockFwd " in line for line in lines
     ), "the plan of a pass"
@@ -4153,6 +4212,94 @@ def test_the_cells_of_the_attention_block_run_where_a_row_of_the_block_serves_th
         assert absent == "runs" if stack == "fe-entries" else absent.startswith("the stack native calls FlashInfer, which is not installed here"), cell.__name__
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert all(called(cell, (10, 0)) == "needs a CUDA GPU" for cell, _ in BLOCK_CELLS)
+
+
+def _block_host_module():
+    """The host module of the block, loaded by path for its stand-in of the block on the CPU (``_routed_pair``): the attention
+    layer of a pass on the layer's chain, on a row under the block's band and judged against its twin as the block is."""
+    path = Path(__file__).resolve().parents[2] / "misc" / "test_model_samples_prompt_block.py"
+    spec = importlib.util.spec_from_file_location("model_samples_prompt_block_host", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.L0
+def test_a_cell_of_the_attention_block_fails_on_a_cache_row_changed_behind_a_pass_of_a_run(monkeypatch):
+    """What the block's cells ask of the runs of their program (``_block_cache_rows``), without a GPU.  The calls the program
+    makes for a prompt -- the comparison of the two routes, then a run of the route and its own checks -- on the CPU:
+    two sequences of 70 tokens in passes of 40, 24 and 6, the attention layer of a pass on the stand-in of the block's
+    host module.  Clean, the lines hold, and what is left of them are the comparison's.  A pass that leaves one key
+    element of a row of the prompt one bf16 place off what its call wrote, wherever the block's own results go on --
+    never on the held pass of the comparison --, passes every line of the comparison and fails the cell by the line
+    ``cache rows`` of the run's checks, behind the first pass and behind the last.  Lines without that line fail the
+    cell as well: the comparison alone, and a run whose passes are chains."""
+    host = _block_host_module()
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples import tie_out
+        from model_samples.qwen_dense import QwenDense
+
+        model = host._tiny_model()
+        prompts = host._prompts(2, 70)
+        calls = [[p[:40] for p in prompts], [p[40:] for p in prompts]]
+        prompt_pass = QwenDense.prompt_pass
+
+        def program(decode, passes, behind=None):
+            """The comparison and the checks of a run, as the block's program makes them for one prompt; ``behind``: the tokens
+            of the pass that leaves a row of the prompt changed where the block's own results go on."""
+
+            def moves_a_row(self, call, weights, state, ids, tokens):
+                out = prompt_pass(self, call, weights, state, ids, tokens)
+                held = getattr(passes.pass_tap, "forced", None) == "reference"  # the held pass of the comparison: the chain's results go on
+                if tokens == behind and state is passes.state and not held:
+                    state.layers[1].tensors()[0][0, 0, 9, 1:2].view(torch.int16).bitwise_xor_(1)  # layer 1, sequence 0, position 9: a key element
+                return out
+
+            monkeypatch.setattr(QwenDense, "prompt_pass", moves_a_row)
+            try:
+                against = tie_out.prompt_checks(passes, decode, calls)
+                passes.reset(fresh=True)
+                for call in calls:
+                    ids = passes.prefill(call)
+                for _ in range(3):
+                    ids = passes.step(ids)
+                own = tie_out.run_checks(passes, prompt_tokens=70, kernels=tie_out.DEFERRED)
+            finally:
+                monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+            return against, own
+
+        with host._routed_pair(model, 2, 200) as (decode, passes):
+            clean = program(decode, passes)
+            wrong = [program(decode, passes, behind) for behind in (40, 6)]
+        chains = program(*host._pair(model, 2, 200))
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    of_the_cell = (2, [[40, 30]])  # two sequences, one prompt of 70 tokens in two calls
+    behind_the_run = "[block] hand-over to decode steps, 2 x 40 + 30 tokens: 4 of 4 id rows equal to the decode-step route's    PASS"
+    against, own = clean
+    assert against.ok and own.ok, against.text() + own.text()
+    assert _block_cache_rows([*against.lines, *own.lines, behind_the_run], *of_the_cell) == [*against.lines, behind_the_run]
+    gone = "a row a pass wrote is no longer as its call left it, at layer 1 (140 pool rows of 1 attention layer read behind the prompt)    FAIL"
+    for against, own in wrong:
+        assert against.ok and not any(line.endswith("    FAIL") for line in against.lines), "the comparison alone passes every line\n" + against.text()
+        assert not own.ok and [line for line in own.lines if line.endswith("    FAIL")] == ["  cache rows        the prompt's passes: " + gone], own.text()
+        with pytest.raises(AssertionError, match="cache rows"):
+            _block_cache_rows([*against.lines, *own.lines, behind_the_run], *of_the_cell)
+    against, own = clean
+    with pytest.raises(AssertionError, match="one run a prompt"):  # no run behind the comparison
+        _block_cache_rows([*against.lines, behind_the_run], *of_the_cell)
+    with pytest.raises(AssertionError, match="cache rows"):  # two such lines in the checks of one run
+        _block_cache_rows([*against.lines, *own.lines, f"{CACHE_ROWS}(140 pool rows of 1 attention layer)    PASS", behind_the_run], *of_the_cell)
+    with pytest.raises(AssertionError, match="cache rows"):  # the rows of another prompt
+        _block_cache_rows([*against.lines, *own.lines, behind_the_run], 2, [[40, 30]], attention_layers=2)
+    against, own = chains  # passes of chains alone: the run holds, and its checks have no such line
+    assert against.ok and own.ok and not any(line.startswith("  cache rows  ") for line in own.lines), own.text()
+    with pytest.raises(AssertionError, match="checks \\(2 sequences, "):
+        _block_cache_rows([*against.lines, *own.lines, behind_the_run], *of_the_cell)
 
 
 # ---------------------------------------------------------------------- the program on route prompt-pass
