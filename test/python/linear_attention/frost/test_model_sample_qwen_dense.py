@@ -3871,14 +3871,13 @@ def _block_lines(out, sequences, prompts, stack, kernels=True, attention_layers=
     assert len(single) == 1 and single[0].endswith("    PASS"), single
     if kernels:
         traced = [line for line in lines if line.startswith("  kernels, a pass   ")]
-        assert len(traced) == 1 and traced[0].endswith(("    PASS", "    NOT OBSERVED")), traced
+        assert len(traced) == 1 and traced[0].endswith("    PASS"), traced
         assert "the records show " not in traced[0], f"the records of the traced pass were not cut into its calls: {traced[0]}"
-        if traced[0].endswith("    PASS"):
-            several = f"; the exact kernels of {attention_layers} call{'s' if attention_layers > 1 else ''} of several held in the order of their row, with "
-            assert several + "nothing between them" in traced[0], "the block's eight of a call, once per attention layer"
-            assert f"({sequences} x {sum(prompts[0])} tokens)    PASS" in traced[0], "the whole first pass was traced"
-            engines = re.search(r"; (\d+) of (\d+) calls of an operation with an engine of its own launched its kernels", traced[0])
-            assert bool(engines) == with_row and (not engines or engines.group(1) == engines.group(2)), traced[0]
+        several = f"; the exact kernels of {attention_layers} call{'s' if attention_layers > 1 else ''} of several held in the order of their row, with "
+        assert several + "nothing between them" in traced[0], "the block's eight of a call, once per attention layer"
+        assert f"({sequences} x {sum(prompts[0])} tokens)    PASS" in traced[0], "the whole first pass was traced"
+        engines = re.search(r"; (\d+) of (\d+) calls of an operation with an engine of its own launched its kernels", traced[0])
+        assert bool(engines) == with_row and (not engines or engines.group(1) == engines.group(2)), traced[0]
     return served
 
 
