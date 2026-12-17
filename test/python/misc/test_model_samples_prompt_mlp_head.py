@@ -359,7 +359,8 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
     """Every bf16 output of a call of a row-wise block of a pass is held, row by row, to its twin's at a cosine above
     ``BLOCK_COSINE``; the largest distance of an element is counted against ``BLOCK_ABSOLUTE`` and gates nothing.  A
     row that is its twin's byte for byte is at 1; a row of another direction, and a cosine that is not a number, fail
-    the row and stay.  Codes and block scales are no bf16 output: the band of their row holds those bytes."""
+    the row and stay: no later call and no later output of the same call that holds puts its figure, or a pass, in
+    their place.  Codes and block scales are no bf16 output, and this judge reads none of them."""
     from model_samples import tie_out
 
     assert (tie_out.BLOCK_COSINE, tie_out.BLOCK_ABSOLUTE) == (0.999, 0.02) and set(BAND.values()) <= set(tie_out.ROW_WISE_BANDS)
@@ -384,6 +385,15 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
     assert zeros.ok and zeros.row_cosine == 1.0, "two rows of zeros are equal"
     tie_out._judge_rows(zeros, (torch.zeros(2, 8, dtype=torch.bfloat16),), (torch.ones(2, 8, dtype=torch.bfloat16),))
     assert not zeros.ok and zeros.row_cosine != zeros.row_cosine, "a row of zeros against one that is not has no angle"
+    tie_out._judge_rows(zeros, (rows,), (rows.clone(),))
+    assert (
+        not zeros.ok and zeros.row_cosine != zeros.row_cosine and zeros.row_outputs == 3
+    ), "a later call that holds does not print over a cosine that was not a number"
+    both = tie_out.BlockStats("bf16_rounding")
+    tie_out._judge_rows(both, (torch.zeros(2, 8, dtype=torch.bfloat16), rows), (torch.ones(2, 8, dtype=torch.bfloat16), rows.clone()))
+    assert (
+        not both.ok and both.row_cosine != both.row_cosine
+    ), "two bf16 outputs of one call: the second, which holds, does not pass the first, which is not a number"
     codes = tie_out.BlockStats("row_quantize_fp4")
     tie_out._judge_rows(codes, (torch.zeros(2, 8, dtype=torch.uint8),), (torch.ones(2, 8, dtype=torch.uint8),))
     assert (codes.row_outputs, codes.ok) == (0, True) and "gated above" not in codes.line()

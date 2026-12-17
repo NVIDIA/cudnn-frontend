@@ -954,7 +954,8 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
     """The bars of a row-wise block of a prompt pass beside its band: of every bf16 output of a call, the smallest cosine of
     one row against the same row of the twin, in fp64 -- gated above ``BLOCK_COSINE`` -- and the largest distance of an
     element with the count of those beyond ``BLOCK_ABSOLUTE``, which are printed and gate nothing.  A row that is the
-    twin's byte for byte is at 1: a row of zeros has no angle.  A cosine that is not a number fails the bar."""
+    twin's byte for byte is at 1: a row of zeros has no angle.  A cosine that is not a number fails the bar and stays
+    the block's figure: no later output or call that holds replaces it."""
     for o, r in zip(out, ref):
         if o.dtype != torch.bfloat16 or r.dtype != torch.bfloat16 or o.shape != r.shape:
             continue
@@ -964,7 +965,7 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
         smallest = float("nan") if bool(torch.isnan(cosine).any()) else float(cosine.min())
         distance = (a - b).abs()
         stats.row_outputs += 1
-        stats.row_cosine = smallest if math.isnan(smallest) or math.isnan(stats.row_cosine) else min(stats.row_cosine, smallest)
+        stats.row_cosine = float("nan") if math.isnan(smallest) or math.isnan(stats.row_cosine) else min(stats.row_cosine, smallest)
         stats.row_distance = _largest(stats.row_distance, float(distance.amax()))
         stats.row_beyond += int((distance > BLOCK_ABSOLUTE).sum())
     stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE  # False for a NaN
