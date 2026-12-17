@@ -10,8 +10,8 @@
 The FP32 output is the value the BF16 output rounds: the same schedule and fold, with the final conversion omitted.
 
 The ``tf32`` class takes an FP32 weight that the MMA reads as TF32 (``kind::tf32``, K8 steps, each operand rounded to TF32 to nearest even)
-against an FP32 activation, or a BF16 one widened exactly: by converter warps in shared memory, or by a cast kernel into the
-workspace first (``_schedule.widen_in_kernel`` places it; both give the same bits). FP32 accumulate, the
+against an FP32 activation, or a BF16 one widened exactly: in shared or tensor memory, or by a cast kernel into the
+workspace first. All placements give the same bits. FP32 accumulate, the
 same fixed K chunking and fold order as the other classes, FP32 or BF16 output."""
 
 from dataclasses import dataclass
@@ -26,7 +26,7 @@ from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
 from cudnn.frost.pdl import graph_pdl_default
 
-from ._fixup import reduce_partials
+from ._fixup import ROW_STRIDE, reduce_partials
 from ._quantized.kernel import BiasedBlockGemm, BlockGemm
 from ._quantized.operands import OUT_DT
 from ._schedule import select_schedule
@@ -47,7 +47,7 @@ _CAST_VEC = 8  # one 16-byte BF16 load, two 16-byte FP32 stores per thread
 
 
 @cute.kernel
-def _widen_kernel(a: cute.Tensor, out: cute.Tensor, rows: Int32, pdl: cutlass.Constexpr):
+def _widen_kernel(a: cute.Tensor, out: cute.Tensor, pdl: cutlass.Constexpr):
     """``out[r, c] = f32(a[r, c])``, exact (BF16 is a prefix of binary32). K is a multiple of 8."""
     bx, by, _ = cute.arch.block_idx()
     if cutlass.const_expr(pdl):
@@ -56,8 +56,8 @@ def _widen_kernel(a: cute.Tensor, out: cute.Tensor, rows: Int32, pdl: cutlass.Co
     vec = bx * _CAST_THREADS + cute.arch.thread_idx()[0]
     m, k = a.shape
     if vec * _CAST_VEC < k:
-        for i in cutlass.range((m - 1 - by) // rows + 1, unroll=1):
-            row = by + i * rows
+        for i in cutlass.range((m - 1 - by) // ROW_STRIDE + 1, unroll=1):
+            row = by + i * ROW_STRIDE
             src = cute.local_tile(a, (1, _CAST_VEC), (row, vec))
             dst = cute.local_tile(out, (1, _CAST_VEC), (row, vec))
             frag = cute.make_rmem_tensor(src.layout, BFloat16)
@@ -73,8 +73,8 @@ _widen_kernel.set_name_prefix("cudnn")
 @cute.jit
 def _widen(a, out, stream, pdl: cutlass.Constexpr):
     m, k = a.shape
-    rows = cutlass.min(m, Int32(65535))
-    _widen_kernel(a, out, rows, pdl).launch(grid=((k - 1) // (_CAST_THREADS * _CAST_VEC) + 1, rows, 1), block=(_CAST_THREADS, 1, 1), stream=stream, use_pdl=pdl)
+    grid = ((k - 1) // (_CAST_THREADS * _CAST_VEC) + 1, cutlass.min(m, Int32(ROW_STRIDE)), 1)
+    _widen_kernel(a, out, pdl).launch(grid=grid, block=(_CAST_THREADS, 1, 1), stream=stream, use_pdl=pdl)
 
 
 class _Gemm:
@@ -82,7 +82,7 @@ class _Gemm:
         self.in_fmt = in_fmt
         self.in_dt = TFloat32 if in_fmt == "tf32" else BFloat16
         self.a_widen = widen == "prepass"  # tf32 with a BF16 activation: widen it into the workspace first
-        self.a_dt = BFloat16 if widen in ("kernel", "tmem") else self.in_dt  # ... or in the kernel (into smem or TMEM)
+        self.a_dt = BFloat16 if widen in ("kernel", "resident", "tmem") else self.in_dt  # ... or in the kernel
         self.pdl = pdl
         self.b_major = b_major
         self.chunks = chunks
@@ -98,8 +98,9 @@ class _Gemm:
             enable_pdl=pdl,
             a_box_rows=a_box_rows,
             widen_a=widen in ("kernel", "tmem"),
-            b_prefetch_tiles=b_prefetch_tiles,
             widen_tmem=widen == "tmem",
+            resident_a=widen == "resident",
+            b_prefetch_tiles=b_prefetch_tiles,
         )
 
     @cute.jit
@@ -164,7 +165,11 @@ class _Gemm:
                 cute.make_layout((m, n, chunks), stride=(n_stride, 1, Int64(m) * n_stride)),
             )
             self.body(a, b, partials, resident, stream)
-            reduce_partials(chunks, partials, out, None, None, bias, stream)
+            # Spread narrow TF32 rows across more blocks while each thread folds one column in chunk order.
+            if cutlass.const_expr(self.in_fmt == "tf32"):
+                reduce_partials(chunks, partials, out, None, None, bias, stream, vec=1, pdl=self.pdl)
+            else:
+                reduce_partials(chunks, partials, out, None, None, bias, stream)
         else:
             self.body._launch(a, b, out, resident, stream, None, None, bias)
 

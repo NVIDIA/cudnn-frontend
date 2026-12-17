@@ -798,22 +798,18 @@ def _strip_symbols(text):
     return re.sub(r"cudnn_kernel_cutlass_frost_attention_gate_quant_\w+", "ENTRY", text)
 
 
-def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
-    """Rule 4 on the compiled kernel: the launch arguments the ENTRY builds from CUDA tensors -- of 1 row, of 160 and of 8192 rows -- compile to the
-    PTX text of the fake-tensor rendering pinned above, byte for byte, the kernel symbol and its parameter block included.  So the kernel
-    the entry ships is the pinned one whatever the first call's row count is: no extent of an operand enters it, and a launch at another
-    row count re-binds a kernel that was compiled for a runtime extent.  A binding that declares the first call's extents fails here twice:
-    its symbol and its parameter block differ from the pinned rendering, and the two row counts compile to two texts.  Compile-only, for
-    ``sm_100a`` (a target both compiler flavours assemble): any CUDA device serves, whatever its compute capability; nothing is launched."""
+def test_entry_binding_compiles_the_pinned_rendering(tmp_path_factory):
+    """Compare PTX from the pinned rendering with entry bindings at three row counts."""
     if not torch.cuda.is_available():
         pytest.skip("a CUDA device is required to build the entry's launch arguments (any compute capability: the cell compiles, never launches)")
     msg = entry._dsl_error((10, 0))
     if msg is not None:
         pytest.skip(msg)
     specs = ["256:0", "bind:1", "bind:160", f"bind:{kcfg.MAX_ROWS}"]
-    _, kept = _render(tmp_path, "sm_100a", specs)
     texts = {}
     for spec in specs:
+        # Equivalent bindings can emit the same PTX filename.
+        _, kept = _render(tmp_path_factory.mktemp("gate_binding"), "sm_100a", [spec])
         ptx_files = [f for f in kept.get(spec, []) if f.endswith(".ptx")]
         assert len(ptx_files) == 1, f"{spec}: expected one PTX, kept {kept.get(spec)}"
         texts[spec] = Path(ptx_files[0]).read_text()

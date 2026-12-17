@@ -24,27 +24,19 @@ def tma_produce_ktiles(
     tBsB: cute.Tensor,
     a_mcast_mask,
     b_mcast_mask,
-    land_producer=None,
 ):
-    """The k-tiles of one tile (or of one chunk of a tile), ascending, into the ring. Returns the producer (loop-carried).
-    ``land_producer``: A goes to its own per-CTA ring (the TMEM widen), unicast."""
+    """The k-tiles of one tile (or of one chunk of a tile), ascending, into the ring. Returns the producer (loop-carried)."""
     ab_producer.reset()
-    if cutlass.const_expr(land_producer is not None):
-        land_producer.reset()  # its count is the k-tile index
     peek_empty = ab_producer.try_acquire()
     for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-        if cutlass.const_expr(land_producer is not None):
-            land = land_producer.acquire_and_advance()
-            cute.copy(tma_atom_a, tAgA_slice[(None, land.count)], tAsA[(None, land.index)], tma_bar_ptr=land.barrier)
         handle = ab_producer.acquire_and_advance(peek_empty)  # slot empty; leader arms the tx barrier
-        if cutlass.const_expr(land_producer is None):
-            cute.copy(
-                tma_atom_a,
-                tAgA_slice[(None, handle.count)],
-                tAsA[(None, handle.index)],
-                tma_bar_ptr=handle.barrier,
-                mcast_mask=a_mcast_mask,
-            )
+        cute.copy(
+            tma_atom_a,
+            tAgA_slice[(None, handle.count)],
+            tAsA[(None, handle.index)],
+            tma_bar_ptr=handle.barrier,
+            mcast_mask=a_mcast_mask,
+        )
         cute.copy(
             tma_atom_b,
             tBgB_slice[(None, handle.count)],
@@ -55,8 +47,6 @@ def tma_produce_ktiles(
         peek_empty = cutlass.Boolean(1)
         if handle.count + 1 < k_tile_cnt:
             peek_empty = ab_producer.try_acquire()
-    if cutlass.const_expr(land_producer is not None):
-        return ab_producer, land_producer
     return ab_producer
 
 
@@ -77,12 +67,9 @@ def tma_producer_loop(
     chunks=1,
     cc: cutlass.Constexpr = False,
     chunk=None,
-    land_producer=None,
 ):
     """``cc``: the in-CTA chunk fold (static); ``chunks`` is then its count, a runtime value (the operands' batch extent).
     ``chunk``: the in-cluster split's rank, the one chunk of the split views this CTA streams for every tile."""
-    # the landing ring holds this CTA's own rows: its block index is the CTA's M tile, not the pair's
-    a_div = 1 if land_producer is not None else atom_thr_size
     work_tile = tile_sched.initial_work_tile_info()
     while work_tile.is_valid_tile:
         coord = work_tile.tile_idx
@@ -91,13 +78,24 @@ def tma_producer_loop(
             l = coord[2]
             if cutlass.const_expr(chunk is not None):
                 l = chunk
-            tAgA_slice = tAgA[(None, coord[0] // a_div, None, l)]
+            tAgA_slice = tAgA[(None, coord[0] // atom_thr_size, None, l)]
             tBgB_slice = tBgB[(None, coord[1], None, l)]
-            if cutlass.const_expr(land_producer is not None):
-                ab_producer, land_producer = tma_produce_ktiles(
-                    k_tile_cnt, ab_producer, tma_atom_a, tma_atom_b, tAgA_slice, tBgB_slice, tAsA, tBsB, None, b_mcast_mask, land_producer
-                )
-            else:
+            ab_producer = tma_produce_ktiles(
+                k_tile_cnt,
+                ab_producer,
+                tma_atom_a,
+                tma_atom_b,
+                tAgA_slice,
+                tBgB_slice,
+                tAsA,
+                tBsB,
+                a_mcast_mask,
+                b_mcast_mask,
+            )
+        else:
+            for c in cutlass.range(0, chunks, 1, unroll=1):  # chunks ascending: the batch mode of the split views
+                tAgA_slice = tAgA[(None, coord[0] // atom_thr_size, None, c)]
+                tBgB_slice = tBgB[(None, coord[1], None, c)]
                 ab_producer = tma_produce_ktiles(
                     k_tile_cnt,
                     ab_producer,
@@ -110,29 +108,38 @@ def tma_producer_loop(
                     a_mcast_mask,
                     b_mcast_mask,
                 )
-        else:
-            for c in cutlass.range(0, chunks, 1, unroll=1):  # chunks ascending: the batch mode of the split views
-                tAgA_slice = tAgA[(None, coord[0] // a_div, None, c)]
-                tBgB_slice = tBgB[(None, coord[1], None, c)]
-                if cutlass.const_expr(land_producer is not None):
-                    ab_producer, land_producer = tma_produce_ktiles(
-                        k_tile_cnt, ab_producer, tma_atom_a, tma_atom_b, tAgA_slice, tBgB_slice, tAsA, tBsB, None, b_mcast_mask, land_producer
-                    )
-                else:
-                    ab_producer = tma_produce_ktiles(
-                        k_tile_cnt,
-                        ab_producer,
-                        tma_atom_a,
-                        tma_atom_b,
-                        tAgA_slice,
-                        tBgB_slice,
-                        tAsA,
-                        tBsB,
-                        a_mcast_mask,
-                        b_mcast_mask,
-                    )
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     ab_producer.tail()
-    if cutlass.const_expr(land_producer is not None):
-        land_producer.tail()
+
+
+@cute.jit
+def _stream_ktiles(k_tile_cnt, producer, atom, tiles, dst):
+    """The k-tiles of one tile (or of one chunk of a tile), ascending, into ``producer``'s ring. Returns the producer
+    (loop-carried)."""
+    producer.reset()
+    peek = producer.try_acquire()
+    for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        stage = producer.acquire_and_advance(peek)
+        cute.copy(atom, tiles[(None, stage.count)], dst[(None, stage.index)], tma_bar_ptr=stage.barrier)
+        peek = cutlass.Boolean(1)
+        if stage.count + 1 < k_tile_cnt:
+            peek = producer.try_acquire()
+    return producer
+
+
+@cute.jit
+def stream_operand(k_tile_cnt, tile_sched, producer, atom, src, dst, dim: cutlass.Constexpr, chunks=1, cc: cutlass.Constexpr = False):
+    """Unicast one operand: each tile's k-tiles, of its chunk (a workspace split) or, with ``cc`` (the in-CTA chunk fold), of
+    each of its ``chunks`` chunks, ascending. B can stream while the converters prepare A."""
+    tile = tile_sched.initial_work_tile_info()
+    while tile.is_valid_tile:
+        coord = tile.tile_idx
+        if cutlass.const_expr(cc):
+            for c in cutlass.range(0, chunks, 1, unroll=1):  # chunks ascending: the batch mode of the split views
+                producer = _stream_ktiles(k_tile_cnt, producer, atom, src[(None, coord[dim], None, c)], dst)
+        else:
+            producer = _stream_ktiles(k_tile_cnt, producer, atom, src[(None, coord[dim], None, coord[2])], dst)
+        tile_sched.advance_to_next_work()
+        tile = tile_sched.get_current_work()
+    producer.tail()

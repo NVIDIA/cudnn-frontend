@@ -262,8 +262,8 @@ def _tf32(t):
 
 @pytest.mark.parametrize(
     "n,k,a_dtype",
-    [(72, 264, torch.bfloat16), (64, 8192, torch.bfloat16), (4096, 1024, torch.float32)],
-    ids=["kfold-tail-bf16x", "router-chunks-bf16x", "lm-head-fp32x"],
+    [(72, 264, torch.bfloat16), (64, 8192, torch.bfloat16), (520, 8704, torch.bfloat16), (4096, 1024, torch.float32)],
+    ids=["kfold-tail-bf16x", "router-chunks-bf16x", "router-16-chunks-tail-bf16x", "lm-head-fp32x"],
 )
 def test_batch_invariant_tf32_rows_and_replays(gemm_device, n, k, a_dtype):
     """FP32 weight read as TF32 against a BF16 or FP32 activation, FP32 output: rows of any batch are the batch's rows."""
@@ -330,6 +330,77 @@ def test_batch_invariant_a_widen_declines_without_a_widened_activation(gemm_devi
         a = x if b.dtype == torch.bfloat16 else x.float()
         with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="A_WIDEN"):
             build_matmul(a, b, out_dtype=torch.float32, knobs={cudnn.knob_type.A_WIDEN: 2})
+
+
+def _router_profile(device):
+    from cudnn.gemm.batch_invariant._schedule import _hardware
+
+    part, _, _, capacity = _hardware(device.index)
+    if part.family != "sm_103" or capacity[1] < 128:
+        pytest.skip("the two TF32 decode placements require SM103 with at least 128 single-block clusters")
+
+
+@pytest.mark.parametrize("k,chunks", [(4352, 8), (4608, 8), (8704, 16), (9216, 16)])
+def test_batch_invariant_tf32_router_decode(gemm_device, k, chunks):
+    """Compare a padded BF16 input against the same rows cast explicitly. Include both sides of each placement change."""
+    from cudnn.gemm.batch_invariant._schedule import select_schedule
+
+    _router_profile(gemm_device)
+    rng = torch.Generator(device=gemm_device).manual_seed(5301)
+    x = torch.randn((513, k + 8), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    x[:, k:] = torch.nan
+    x = x[:, :k]
+    w = torch.randn((512, k), device=gemm_device, dtype=torch.float32, generator=rng) * k**-0.5
+    # Ordered FP32 summation gives 1, while a tree of adjacent pairs gives 0.
+    cols = torch.arange(4, device=gemm_device) * (k // chunks)
+    x[:, cols] = 1
+    w[0].zero_()
+    w[0, cols] = torch.tensor([2**27, 1, -(2**27), 1], dtype=w.dtype, device=gemm_device)
+    expected = build_matmul(x.float(), w.T, out_dtype=torch.float32)()["out"]
+    assert torch.all(expected[:, 0] == 1)
+    edge = 128 // chunks
+    for m in (1, edge, edge + 1, 128, 256, 384, 512, 513):
+        cfg = select_schedule(m, 512, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True)
+        assert cfg.chunks == chunks
+        if m <= 512:  # past 512 tokens the prefill placement (``_place_widen``) takes over
+            assert cfg.widen == ("resident" if m <= edge else "tmem")
+        if cfg.widen == "resident":
+            assert cfg.total_clusters == cfg.resident_clusters == 128
+        got = build_matmul(x[-m:], w.T, out_dtype=torch.float32)
+        assert_bitwise(assert_replays(got), {"out": expected[-m:]}, f"{cfg.widen}, last {m} tokens")
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("m", [128, 512])
+def test_batch_invariant_tf32_router_refill(gemm_device, m):
+    """The A producer refills each shared stage while the converters are writing another stage to TMEM."""
+    from cudnn.gemm.batch_invariant._schedule import select_schedule
+    from warm_stress import StressCase, assert_warm_stress, stress_validation
+
+    _router_profile(gemm_device)
+    n, k = 512, 8704
+    cfg = select_schedule(m, n, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True)
+    assert cfg.widen == "tmem"
+    rng = torch.Generator().manual_seed(851)
+    a = torch.randint(-4, 5, (m, k), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)
+    b = torch.randint(-4, 5, (n, k), generator=rng).to(device=gemm_device, dtype=torch.float32).T
+    run = build_matmul(a, b, out_dtype=torch.float32)
+    out = torch.empty((m, n), dtype=torch.float32, device=gemm_device)
+    # A and B have equally deep rings. Bound their combined capacity without counting the epilogue or barriers.
+    stage_row_bytes = 2 * cfg.knobs.tile_m + 4 * cfg.knobs.tile_n
+    max_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // stage_row_bytes
+    assert_warm_stress(
+        StressCase(
+            "batch_invariant_tf32_router_tmem",
+            lambda: run(out),
+            {"out": out},
+            thread_blocks=cfg.resident_clusters,
+            refills_per_launch=(k // cfg.chunks - 1) // max_k,
+            reference={"out": (a.double() @ b.double()).float()},
+        ),
+        validation=stress_validation(gemm_device, cluster=1),
+    )
 
 
 def test_batch_invariant_tf32_rounds_weight_to_nearest(gemm_device):

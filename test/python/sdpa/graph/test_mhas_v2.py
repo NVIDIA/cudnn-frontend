@@ -3438,6 +3438,7 @@ def test_sdpa_fwd_dense_mtp_decode_tile_sink_keyless_rows_frost_L0(env_info, req
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
 def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle):
     """Packed-THD decode whose whole-buffer size exceeds INT32_MAX elements.
 
@@ -3451,8 +3452,9 @@ def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle
     128 heads x d_qk=192 x 90,800 packed KV tokens = 2.23e9 > 2^31. K alone is
     4.4 GiB -- that size is the bug's precondition, not a knob.
     """
-    if torch.cuda.get_device_properties(0).total_memory < 16 * 2**30:
-        pytest.skip("needs a >4 GiB packed K buffer (plus V and reference)")
+    # Peak is about 8.4 GiB. Other processes on the card (CUDA contexts, other pipelines) can still hold memory.
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("needs 10 GiB free: a >4 GiB packed K buffer plus V and reference")
     seq_len_kv = [11400] * 4 + [11300] * 4  # 90,800 tokens; each K token is 128*192 elements
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     test.cfg = ExecConfig(

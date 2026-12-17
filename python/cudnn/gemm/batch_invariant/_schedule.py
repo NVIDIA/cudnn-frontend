@@ -115,8 +115,9 @@ class Geometry:
     total_clusters: int
     resident_clusters: int
     #: tf32 with a BF16 activation: "kernel" (converter warps widen it in shared memory), "tmem" (converter warps widen it
-    #: into tensor memory, which the MMA reads as A) or "prepass" (a cast kernel widens it into the workspace and the GEMM
-    #: reads FP32); "" otherwise. All read the same values, so the bits are the same.
+    #: into tensor memory, which the MMA reads as A), "resident" (the whole chunk widened once into shared memory) or
+    #: "prepass" (a cast kernel widens it into the workspace and the GEMM reads FP32); "" otherwise. All read the same
+    #: values, so the bits are the same.
     widen: str = ""
     b_prefetch_tiles: int = 0  # the bf16 kernel's early release and weight L2 prefetch (BlockGemm.b_prefetch_tiles)
 
@@ -179,6 +180,34 @@ def widen_in_kernel(m: int, n: int, k: int, chunks: int, sm_count: int) -> bool:
     if m <= TF32_WIDEN_KERNEL_DECODE_M:
         return _decode_folds_in_cluster(m, n, chunks, sm_count)
     return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M and m * k >= TF32_WIDEN_KERNEL_NARROW_MIN_MK
+
+
+def _router_decode(m, n, k, b_major, chunks, part, capacity):
+    """BF16 activations and TF32 weights on SM103. Keep the weight's chunk count and ordered workspace fold.
+
+    For a handful of tokens the whole A chunk fits in shared memory. A single tile per block is essential here:
+    the epilogue warps help load A once, before they take their usual role. For larger batches amortize the
+    cost of converting 128 rows by feeding the MMA from TMEM. Target a wave of 128 blocks. For narrow N
+    tiles, doubling the K stage halves the number of hand-offs between the TMA, converter and MMA warps.
+    """
+    if part.family != "sm_103" or b_major != "k" or n != 512 or m > 512 or chunks not in (8, 16) or capacity[1] < 128:
+        return None
+    if k % (32 * chunks) or not 512 <= k // chunks <= 576:
+        return None
+    if m * chunks <= 128:
+        widen = "resident"
+        tm, tn = 64, n * chunks // 128
+    else:
+        widen = "tmem"
+        tm = 128
+        target = -(-m // tm) * n * chunks // 128
+        # Beyond one wave, two complete passes at 128 beat the padded 192-wide pass.
+        tn = target if target in (32, 64, 192) else 128
+    kb = 64 if widen == "tmem" and tn <= 64 else 0
+    knobs = Knobs((tm, tn), (1, 1), use_2cta_instrs=False, k_block=kb)
+    if not can_implement(knobs, m, n, k, b_major, chunks, "tf32"):
+        return None
+    return widen, knobs
 
 
 def _ctas(m, n, knobs):
@@ -284,9 +313,15 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     capacity = dict(capacities)
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
-    if widen is None:
-        widen = _place_widen(m, n, k, b_major, chunks, sm_count) if widen_a else ""
-    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen)
+    decode = None
+    if widen is None and widen_a and fmt == "tf32" and batch == 1:
+        decode = _router_decode(m, n, k, b_major, chunks, part, capacity)
+    if decode is not None:
+        widen, knobs = decode
+    else:
+        if widen is None:
+            widen = _place_widen(m, n, k, b_major, chunks, sm_count) if widen_a else ""
+        knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen)
     pm, pn = (n, m) if knobs.swap_ab else (m, n)
     cm, cn = knobs.cluster_shape_mn
     rows, cols = knobs.cta_tile_mn
@@ -298,6 +333,7 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     total = clusters_m * clusters_n * planes
     size = cm * cn * knobs.cluster_k
     resident = min(total, capacity[size])
+    assert widen != "resident" or total == resident, "the entire A chunk is loaded only for the first tile"
     # The in-cluster fold launches all its output tiles on grid.z with adjacent K collaborators.
     advance = total if knobs.cluster_k > 1 else resident
     slow_axis = clusters_m if knobs.raster_along == "m" else clusters_n

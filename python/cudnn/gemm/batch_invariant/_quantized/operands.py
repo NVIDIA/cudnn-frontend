@@ -75,6 +75,9 @@ CONVERT_WARPS = (6, 7, 8, 9)
 THREADS_WIDENED = THREADS + 32 * len(CONVERT_WARPS)
 BAR_EPILOGUE = 1  # named barrier ids
 BAR_TMEM_ALLOC = 2
+BAR_RESIDENT_A = 3
+RESIDENT_K_TILES = 18  # 576 elements in 32-element stages
+RESIDENT_THREADS = RESIDENT_K_TILES * 32  # one warp per stage for eight rows
 
 
 class StaticPlan:
@@ -98,6 +101,7 @@ class StaticPlan:
         reserve_smem_bytes: int = 0,
         stage_extra_bytes: int = 0,
         a_in_tmem: bool = False,
+        resident_a: bool = False,
     ):
         """``k_blocks`` overrides the instruction K-steps per smem stage (default ``MMA_K_BLOCKS``: one 128-byte swizzle atom
         of K per row; the grouped MoE kernels take two atoms for bf16) -- the lowering's inner radix, a placement of the same
@@ -127,6 +131,7 @@ class StaticPlan:
         cta_group = tcgen05.CtaGroup.TWO if knobs.use_2cta_instrs else tcgen05.CtaGroup.ONE
         # a_in_tmem: the MMA reads A from a TMEM ring next to the accumulator (K-major); A then takes no smem stage
         self.a_in_tmem = a_in_tmem
+        self.resident_a = resident_a
         a_src = tcgen05.OperandSource.TMEM if a_in_tmem else tcgen05.OperandSource.SMEM
         # the instruction variant (A2 surface): kind::f16 K=16 or kind::f8f6f4 K=32, cta_group 1/2, tile MxN
         self.tiled_mma = utils.sm100.make_trivial_tiled_mma(a_dtype, b_dtype, a_major, b_major, ACC_DTYPE, cta_group, knobs.mma_tiler_mn, a_src)
@@ -150,7 +155,12 @@ class StaticPlan:
         self.num_mcast_ctas_b = cute.size(self.cluster_layout_vmnk.shape[1])
         self.is_a_mcast = self.num_mcast_ctas_a > 1
         self.is_b_mcast = self.num_mcast_ctas_b > 1
-        self.epi_tile = utils.sm100.compute_epilogue_tile_shape(self.cta_tile_shape_mnk, knobs.use_2cta_instrs, c_layout, c_dtype)
+        if a_in_tmem and knobs.tile_n >= 128:
+            # Smaller stores leave more room for staging the wide router tiles.
+            # With narrow tiles the extra stores cost more at small M.
+            self.epi_tile = (cute.make_layout(128), cute.make_layout(16))
+        else:
+            self.epi_tile = utils.sm100.compute_epilogue_tile_shape(self.cta_tile_shape_mnk, knobs.use_2cta_instrs, c_layout, c_dtype)
         c_one = utils.sm100.make_smem_layout_epi(c_dtype, c_layout, self.epi_tile, 1)
         self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes()
         # the in-cluster split's mailbox: one fp32 slot per peer for the CTA tile, one mbarrier per epilogue subtile
@@ -162,6 +172,12 @@ class StaticPlan:
         if self.cluster_k > 1:
             self.reserve_smem_bytes += self.mailbox_elems * 4 + self.num_subtiles * 8 + 16
         self.num_acc_stage, self.num_ab_stage, self.num_c_stage = self._stages(c_one)
+        if resident_a:
+            # A and B never wrap. Keep enough room for the longest supported chunk plus the tail of
+            # the last compressed A stage (reserved by the caller).
+            assert self.num_ab_stage >= RESIDENT_K_TILES
+            self.num_ab_stage = RESIDENT_K_TILES
+            self.num_c_stage = NUM_C_STAGE_MIN
         self.a_smem_layout_staged = utils.sm100.make_smem_layout_a(self.tiled_mma, self.mma_tiler, a_dtype, self.num_ab_stage)
         self.b_smem_layout_staged = utils.sm100.make_smem_layout_b(self.tiled_mma, self.mma_tiler, b_dtype, self.num_ab_stage)
         self.c_smem_layout_staged = utils.sm100.make_smem_layout_epi(c_dtype, c_layout, self.epi_tile, self.num_c_stage) if self.c_in_smem else None
@@ -229,7 +245,9 @@ class TmaSetup:
             st.a_smem_layout_staged,
             mode=list(range(cute.rank(st.a_smem_layout_staged) - 1)),
         )
-        if a_landing is not None:
+        if st.resident_a:
+            self.atom_a, self.tensor_a = None, a
+        elif a_landing is not None:
             a_one = a_landing
             self.atom_a, self.tensor_a = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileG2SOp(), a, a_one, (cute.size(a_landing, mode=[0]), cute.size(a_landing, mode=[1]))
@@ -248,7 +266,8 @@ class TmaSetup:
         )
         self.atom_b, self.tensor_b = cute.nvgpu.make_tiled_tma_atom_B(b_op, b, b_one, st.mma_tiler, st.tiled_mma, st.cluster_layout_vmnk.shape)
         a_dtype = a.element_type if a_landing is not None else st.a_dtype  # the landing stage holds the activation as loaded
-        self.tx_bytes = (cute.size_in_bytes(a_dtype, a_one) + cute.size_in_bytes(st.b_dtype, b_one)) * st.atom_thr_size
+        a_bytes = 0 if st.resident_a else cute.size_in_bytes(a_dtype, a_one)
+        self.tx_bytes = (a_bytes + cute.size_in_bytes(st.b_dtype, b_one)) * st.atom_thr_size
         self.atom_c = self.tensor_c = None
         if c is not None:
             epi_smem = cute.select(st.c_smem_layout_staged, mode=[0, 1])

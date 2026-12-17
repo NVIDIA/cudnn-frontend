@@ -4,7 +4,7 @@
 
 A BF16 value is exactly representable in FP32 and in TF32, so the widening changes no value: the MMA sees the activation the
 caller passed. The converter follows the TMA ring stage by stage (the same tile order and k-tile count as the producer) and
-fills an A ring of the same depth that the MMA warp consumes next to the weight stage."""
+fills the A ring consumed by the MMA warp. Very small batches instead load a chunk once, directly into shared memory."""
 
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ def acquire_tmem_a(a_consumer):
 
 #: elements each converter thread widens per row slab: one 8-byte BF16 load, one 16-byte FP32 store (one swizzle unit)
 VEC = 4
-#: the widest tile whose TMEM converter widens two stages per pass (``widen_loop_tmem``'s ``pair``): its MMA takes half the
-#: 128-wide tile's time per k-tile, less than one pass of the converter
+#: the widest tile whose TMEM converter widens two 32-wide stages per pass (``widen_loop_tmem``'s ``pair``): its MMA takes
+#: half the 128-wide tile's time per k-tile, less than one pass of the converter (a 64-wide ``k_block`` stage holds two)
 TMEM_WIDEN_PAIR_MAX_TN = 64
 
 
@@ -103,9 +103,11 @@ def _load_row(land_consumer, a_producer, sLand: cute.Tensor, row, narrow):
     landed = land_consumer.wait_and_advance()
     handle = a_producer.acquire_and_advance()
     stage = sLand[(None, None, landed.index)]
-    # the landing stage is 64-byte swizzled: 16-byte chunk j of a row sits at chunk j ^ ((row >> 1) & 3)
+    # the landing stage is swizzled by its row width (64 bytes for 32 elements, 128 for 64): 16-byte chunk j of a row sits
+    # at chunk j ^ xor
+    xor = row & 7 if cutlass.const_expr(bk == 64) else (row >> 1) & 3
     for j in cutlass.range_constexpr(bk // 8):
-        src = cute.make_tensor((stage.iterator + row * bk + ((j ^ ((row >> 1) & 3)) * 8)).align(16), cute.make_layout(8))
+        src = cute.make_tensor((stage.iterator + row * bk + ((j ^ xor) * 8)).align(16), cute.make_layout(8))
         dst8 = cute.make_tensor(narrow.iterator + j * 8, cute.make_layout(8))
         cute.autovec_copy(src, dst8)
     return landed, handle, land_consumer, a_producer
@@ -122,6 +124,7 @@ def _store_row(landed, handle, tA: cute.Tensor, thr_copy, tiled_copy, narrow, wi
     for i in cutlass.range_constexpr(cute.size(nw)):
         ww[2 * i] = nw[i] << 16
         ww[2 * i + 1] = nw[i] & cutlass.Int32(-65536)  # 0xffff0000
+    tcgen05_fence_after_thread_sync()  # the MMA's reads of this TMEM stage (its release) before the store
     cute.copy(tiled_copy, wide, thr_copy.partition_D(tA[(None, None, handle.index)]))
     # Rule 11, the store-anchored form: the store's registers are computed from every word loaded from the landing stage, so
     # once it has issued no load of the stage is unread, and the arrive is issued after it (SASS: the LDS.128s, the
@@ -184,3 +187,28 @@ def widen_loop_tmem(
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     a_producer.tail()
+
+
+@cute.jit
+def load_resident_a(a: cute.Tensor, sA: cute.Tensor, rows: cutlass.Constexpr, chunk, tid):
+    """Widen one whole BF16 K chunk. Warp w loads stage w, eight rows per pass. No second tile can reuse this block.
+    Both K and the chunk length are multiples of 32. The existing compressed K-major layout uses a 128-byte swizzle.
+    """
+    stage = tid // 32
+    col = (tid % 4) * 8
+    base = cutlass.Int64(sA.iterator.toint())
+    for i in cutlass.range_constexpr(rows // 8):
+        row = i * 8 + (tid % 32) // 4
+        if stage * 32 < a.shape[1] and row < a.shape[0]:
+            offset = cutlass.Int64(row) * a.stride[0] + cutlass.Int64(chunk) * a.stride[2] + stage * 32 + col
+            src = cute.make_tensor((a.iterator + offset).align(16), cute.make_layout(8))
+            frag = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+            cute.autovec_copy(src, frag)
+            wide = cute.make_rmem_tensor((8,), Float32)
+            wide.store(frag.load().to(Float32))
+            for j in cutlass.range_constexpr(2):
+                addr = base + ((stage * rows + row) * 32 + col + j * 4) * 4
+                addr = addr ^ (((addr >> 7) & 7) << 4)
+                dst = cute.make_tensor(cute.make_ptr(Float32, addr, cutlass.AddressSpace.smem, assumed_align=16), cute.make_layout(4))
+                cute.autovec_copy(cute.make_tensor(wide.iterator + j * 4, cute.make_layout(4)), dst)
+    cute.arch.fence_view_async_shared()

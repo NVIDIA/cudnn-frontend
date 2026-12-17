@@ -30,10 +30,11 @@ def mma_fold(
     tCtAcc_base: cute.Tensor,
     a_consumer=None,
     a_tmem: cutlass.Constexpr = False,
+    chunk_k=None,
 ):
     """One ``kstep`` fold (a tile, or one chunk of a tile) into the accumulator stage ``acc_state`` points at, then the
-    stage's commit to the epilogue. ``a_consumer``: the widened classes' A ring, filled by the converter warps in lockstep with
-    the TMA ring (the same stage index). Returns the participants it advanced (the DSL carries a loop's objects only through
+    stage's commit to the epilogue. ``a_consumer``: the widened classes' A ring, filled by the converter warps. Its depth can differ
+    from the weight ring. Returns the participants it advanced (the DSL carries a loop's objects only through
     names the loop body stores)."""
     tCtAcc = tCtAcc_base[(None, None, None, acc_state.index)]
     ab_consumer.reset()
@@ -55,7 +56,13 @@ def mma_fold(
                 a_crd = crd
                 if cutlass.const_expr(a_consumer is not None):
                     a_crd = (None, None, j, a_handle.index)  # the widened A ring's own stage
-                cute.gemm(tiled_mma, tCtAcc, tCrA[a_crd], tCrB[crd], tCtAcc)  # one fold step
+                # A 64-wide TMEM stage can end in a single 32-element half. Skip its padded MMA
+                # steps so even the sign of zero agrees with the 32-wide lowering.
+                if cutlass.const_expr(a_tmem and j >= 4):
+                    if k_tile * 64 + 32 < chunk_k:
+                        cute.gemm(tiled_mma, tCtAcc, tCrA[a_crd], tCrB[crd], tCtAcc)
+                else:
+                    cute.gemm(tiled_mma, tCtAcc, tCrA[a_crd], tCrB[crd], tCtAcc)
             handle.release()
             if cutlass.const_expr(a_consumer is not None):
                 a_handle.release()
@@ -88,6 +95,7 @@ def mma_loop(
     cc: cutlass.Constexpr = False,
     a_consumer=None,
     a_tmem: cutlass.Constexpr = False,
+    chunk_k=None,
 ):
     """``cc``: the in-CTA chunk fold (static); ``chunks`` is then the class's chunk count, a runtime value (``k_tile_cnt``
     is the k-tiles of ONE chunk and the fold is issued per chunk, chunks ascending, each committed to the epilogue).
@@ -111,6 +119,7 @@ def mma_loop(
                     tCtAcc_base,
                     a_consumer,
                     a_tmem,
+                    chunk_k,
                 )
         elif cutlass.const_expr(not cc):
             ab_consumer, acc_state = mma_fold(
