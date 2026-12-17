@@ -152,6 +152,7 @@ class Plan:
 def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
     """Collectively prepare an eager KDA plan for equal contiguous THD shards on SM100.
 
+    This setup step builds a shared plan for both forward and backward.
     All members of the NCCL process group supply identical 1D CPU int32 or int64
     document offsets, strictly increasing from zero to the global token count.
     Set the current CUDA device before calling. Preparation initializes the
@@ -373,6 +374,7 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     Accepts matching FP16 or BF16 Q/K/V, gate logits (or log gates with safe_gate=False) and activated beta, equal 128-wide
     heads, and checkpoint intervals divisible by 16 (default 16, zero disables periodic checkpoints). The smaller of Hq and Hv must divide the
     larger. Hk must equal either count, and output and dO have max(Hq, Hv) heads.
+    Lazy negative views are materialized before communication.
     Inputs remain live and unmodified through backward. Each process issues calls
     on its current CUDA stream in group order.
     """
@@ -408,17 +410,19 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     current.wait_event(plan.ready)
     for tensor in (*tensors, *plan.offset_tensors, *(p for p in (a_log, dt_bias) if p is not None)):
         tensor.record_stream(current)
-    # Normalize TMA operands before any receive is posted. Aligned THD views
+    # Normalize TMA operands before any receive is posted. Aligned THD views without a negative bit
     # keep their storage. The scalar beta and dbeta adapters require four-byte alignment.
     q, k, v, g = (_aligned_thd(x) for x in tensors[:4])
     if beta.dtype != torch.float32 and heads % 2:
         # A token cut can start on an odd halfword, including in the gradient
         # destination. FP32 rows keep all subviews aligned in both directions.
         beta = beta.to(dtype=torch.float32, memory_format=torch.contiguous_format)
-    elif beta.data_ptr() % 4:
+    elif beta.is_neg() or beta.data_ptr() % 4:
         beta = beta.clone(memory_format=torch.contiguous_format)
     else:
         beta = beta.contiguous()
+    if a_log is not None:
+        gate["a_log"] = a_log.resolve_neg()
     if dt_bias is not None:
         # FROST vector-loads the bias with a 16-byte alignment assumption.
         gate["dt_bias"] = _aligned_thd(dt_bias)
@@ -452,14 +456,17 @@ def _aligned_thd(tensor):
     # A contiguous view may still have a misaligned storage offset.
     unit = 16 // tensor.element_size()
     strides = tensor.stride()
-    if tensor.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(s % unit for s in strides[:-1]):
+    if tensor.is_neg() or tensor.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(s % unit for s in strides[:-1]):
         return tensor.clone(memory_format=torch.contiguous_format)
     return tensor
 
 
 @torch.no_grad()
 def kda_cp_backward(dO, saved):
-    """Differentiate this forward and accumulate optional gate parameter gradients over the local slab."""
+    """Differentiate this forward and accumulate optional gate parameter gradients over the local slab.
+
+    Materialize lazy negative or incompatible dO views before communication.
+    """
     plan = saved.plan
     if plan.closed:
         raise ValueError("KDA CP plan is closed")

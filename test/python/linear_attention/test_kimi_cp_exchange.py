@@ -340,6 +340,15 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
             try:
                 output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16, **gate)
                 actual = (output, *kda_cp_backward(dy[slab], saved))
+                if not options and mode == "parameters":
+                    # Same logical inputs, opposite storage. A raw pointer alone loses the negative bit.
+                    snapshot = [x.clone() for x in actual]
+                    neg_gate = {**gate, **{name: torch._neg_view(-x) for name, x in parameters.items()}}
+                    repeated, frame = kda_cp_forward(*(torch._neg_view(-x) for x in local), plan=plan, **neg_gate)
+                    replay = (repeated, *kda_cp_backward(torch._neg_view(-dy[slab]), frame))
+                    with _collective_checks(dist.group.WORLD):
+                        for first, second in zip(snapshot, replay, strict=True):
+                            assert torch.equal(first.contiguous().view(torch.uint8), second.contiguous().view(torch.uint8))
                 if not options and size in (4, 8) and mode in ("default", "parameters"):
                     snapshot = [x.clone() for x in actual]
                     busy = torch.cuda.Stream(device=device)
@@ -797,6 +806,10 @@ def test_kda_upstream_alignment():
     dense = torch.arange(64 * 2 * 128, dtype=torch.float32).reshape(64, 2, 128).bfloat16()
     padded = torch.empty(64, 2, 136, dtype=dense.dtype)[..., :128]
     assert _aligned_thd(dense) is dense and _aligned_thd(padded) is padded
+    negative = torch._neg_view(-dense)
+    assert negative.is_neg() and negative.data_ptr() % 16 == 0
+    resolved = _aligned_thd(negative)
+    assert not resolved.is_neg() and torch.equal(resolved, dense)
     for x in (torch.empty(64, 2, 129, dtype=dense.dtype)[..., :128], torch.empty(dense.numel() + 1, dtype=dense.dtype)[1:].view_as(dense)):
         x.copy_(dense)
         out = _aligned_thd(x)
