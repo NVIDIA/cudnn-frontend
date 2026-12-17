@@ -13,11 +13,11 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
   (the row and the entry's own check, the first use, the compile, the census), and a plan of a step is as it was;
 * stack ``native`` without the library declines, by name: it does not fall to a chain;
 * both kinds of 4-bit operand a pass hands the library's multiply, and the launch that brings a chain's block scales
-  into its layout in the census of such a call;
+  into its layout in the census of such a call and in the planned kernel table of the run;
 * the bars beside the band of a row-wise block of a pass -- of a bf16 output, and of the rows the codes of a 4-bit
   output stand for, with faults planted in those codes -- and a held pass that goes on with the chain's bytes where
   the twin of a row is written at a kernel's rounding points;
-* the README's lines of these rows are the rendered table's.
+* the README's lines of these rows are the rendered table's, and the table of a pass of any length is the plan's.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -303,7 +303,8 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
     block brings them into the layout -- the same bytes, by a launch of PyTorch's.  A bf16 operand is refused by name.
     The census of a call follows the plan: behind a chain it names PyTorch's launches beside the library's kernel --
     the down multiply of a pass above the entry's 64 rows, the head of a pass of several sequences --, behind the
-    entry the library's one launch alone, which is the decode step's pair."""
+    entry the library's one launch alone, which is the decode step's pair.  The planned kernel table of a run prints
+    the same entries the kernel check holds a call to."""
     from model_samples import census
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
@@ -344,6 +345,21 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
     assert (small.rows["add_norm_quantize"].band, several.rows["add_norm_quantize"].band) == ("same", "same") != (step.rows["add_norm_quantize"].band,) * 2
     assert ids("mlp.gate_up", small) == ids("mlp.gate_up", several) == [entry, layout] and ids("mlp.gate_up", step) == [entry]
     assert all(step[block].kernels_in(step) is step[block].kernels for block in step.rows), "a decode step on its kernels: every census entry as it was"
+
+    # the planned kernel table names, per block, the entries of the plan: the same ones ``expected`` holds a call to
+    def planned(resolved):
+        lines = [line.split("  ") for line in census.table(resolved).splitlines()[2:]]
+        return {cells[1].strip(): [cell.strip() for cell in cells[2:] if cell.strip()] for cells in lines if cells[1].strip() in resolved.rows}
+
+    for resolved in (large, small, several, step):
+        printed = planned(resolved)
+        for block in ("mlp.gate_up", "mlp.down", "output_head"):
+            assert ", ".join(kernel.id for kernel in resolved[block].kernels_in(resolved)) in printed[block], (block, printed[block])
+    assert "fi_mm_fp4, pytorch" in planned(large)["mlp.down"] and "fi_mm_fp4, pytorch" not in planned(small)["mlp.down"]
+    assert "fi_mm_fp4, pytorch" in planned(several)["output_head"] and "fi_mm_fp4, pytorch" not in planned(large)["output_head"]
+    assert not any(
+        "pytorch" in cell for block in ("mlp.gate_up", "mlp.down", "output_head") for cell in planned(step)[block]
+    ), "a decode step's table: as it was"
 
     # the census of a pass asks a block that states its entries for the plan, and no other
     asked, mark = [], census.Kernel("pytorch", "a stand-in's own launches")
@@ -531,14 +547,18 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
     """The family README shows, under the table of a pass on reference chains, the lines the kernel rows of the MLP and the head
     put in their place on compute capability 10.0: the rendered table of a pass of one sequence of 64 tokens, in the
     stacks ``native`` and ``fe-entries`` -- for the gate / up entry the row of that pass's token tile.  On another
-    class, and in the other two stacks, the table of a pass holds the chains' lines."""
+    class, and in the other two stacks, the table of a pass holds the chains' lines.  The table of a pass of any length
+    names for each of the four blocks the row a plan of that pass selects: the head is asked at the one row per sequence
+    it is called with, so that a pass above the range of the head's rows still shows them."""
+    from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
     page = (MODELS / "qwen_dense" / "README.md").read_text()
 
     def rendered(stack, cc=(10, 0), tokens=64):
-        table = configs.readme_table(passes.calls_text(), stack, cc, configs.PROMPT_PROVIDERS, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=tokens)
+        of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=tokens, tokens_of=passes.tokens_of)
+        table = configs.readme_table(passes.calls_text(), stack, cc, **of_pass)
         return {block: line for block, line in zip(configs.PROMPT_PROVIDERS, table.splitlines()[2:])}
 
     chains = rendered("reference")
@@ -552,3 +572,12 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
         assert "[TOKEN_TILE 8, " in rendered(stack, tokens=8)["mlp.gate_up"] and rendered(stack, tokens=65)["mlp.gate_up"] == chains["mlp.gate_up"]
         assert all(rendered(stack, cc)[block] == chains[block] for cc in OTHER_CLASSES[:2] for block in BLOCKS), stack
     assert all(rendered("fe-cublas")[block] == chains[block] for block in BLOCKS)
+    # the table of a pass is the plan of that pass: at every length, the row of each block -- the head's at one row per sequence
+    for stack in ("native", "fe-entries"):
+        for tokens in (*SIZES, 129):
+            planned = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, tokens, stack, model=passes)
+            lines = rendered(stack, tokens=tokens)
+            assert all(f"| `{planned.rows[block].key}` | " in lines[block] for block in BLOCKS), (stack, tokens, [planned.rows[block].key for block in BLOCKS])
+    for tokens in (129, 8192):  # above the last row the head's quantise entry serves: the head of such a pass is one row
+        lines = rendered("native", tokens=tokens)
+        assert all(f"| `{KERNEL[block]}` | " in lines[block] for block in ("output_head.quantize", "output_head")), tokens

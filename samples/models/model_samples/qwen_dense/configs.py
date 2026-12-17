@@ -35,7 +35,8 @@ linear-attention call is the FP8 projection entry's in a verify step, in a split
 (``VERIFY_OUT_ROWS``).
 
 ``readme_table()`` renders the tables of the decode step as the family README shows them; a host test keeps the two in
-agreement.
+agreement.  The table of a prompt pass is rendered with the pass model's own count of the tokens a block is called with
+(``tokens_of``), so that it shows the rows a plan of that pass selects.
 
 The checkpoint's drafter has a table of its own, ``DRAFTER_PROVIDERS``: the blocks of its draft pass, each with a last
 row that serves every stack at any row count.  The blocks whose table entry has two rows have a kernel in front of that
@@ -1060,21 +1061,27 @@ LOGITS_BAND_UNITS = 4.0
 CHECKPOINT_LOGITS_BAND_UNITS = None
 
 
-def readme_table(calls: dict, stack: str = "fe-cublas", cc=(10, 0), table=None, titles=None, per: str = "step (64 layers)", tokens: int = 1) -> str:
+def readme_table(
+    calls: dict, stack: str = "fe-cublas", cc=(10, 0), table=None, titles=None, per: str = "step (64 layers)", tokens: int = 1, tokens_of=None
+) -> str:
     """The block table of the family README (markdown) for ``stack`` on compute capability ``cc``, with ``calls`` per step of
     the full model: per block the first row of the stack that serves the class in a step of one token per sequence -- the
     decode step -- with the form its entry is called in.  ``table`` and ``titles`` name another provider table of the
     family and its block titles (the drafter's: ``DRAFTER_PROVIDERS``, ``DRAFTER_BLOCK_TITLES``), and ``per`` what its
     calls are counted over (``"pass"``).  ``tokens``: the tokens per sequence of the call the table is of, where it is
     not a decode step -- a prompt pass of one sequence of that many (a row is of the table where its tokens range holds
-    them and it serves a pass of those rows: a block with one row per range of row counts shows the row of that pass)."""
+    them and it serves a pass of those rows: a block with one row per range of row counts shows the row of that pass).
+    ``tokens_of``: the model's own count of the tokens a block is called with in such a pass (``PromptPass.tokens_of``:
+    the head of a pass runs on one row per sequence, whatever the rows of the pass), so that the table shows for every
+    block the row a plan of that pass selects; without it every block is asked at ``tokens``."""
     from ..providers import ENTRY_NAMES
 
     table, titles = PROVIDERS if table is None else table, BLOCK_TITLES if titles is None else titles
     lines = [f"| block | calls per {per} | provider key | entry [form] |", "|---|---|---|---|"]
     for block, rows in table.items():
-        of_call = [r for r in rows if stack in r.stacks and r.serves_class(cc) and r.tokens[0] <= tokens and (r.tokens[1] is None or tokens <= r.tokens[1])]
-        row = next(r for r in of_call if tokens == 1 or r.serves_run(1, tokens))
+        at = tokens_of(block, tokens) if tokens_of is not None else tokens  # the head of a pass: one row per sequence
+        of_call = [r for r in rows if stack in r.stacks and r.serves_class(cc) and r.tokens[0] <= at and (r.tokens[1] is None or at <= r.tokens[1])]
+        row = next(r for r in of_call if tokens == 1 or r.serves_run(1, at))
         forms = f" + one of {len(row.served)} forms, by call site" if row.sites else ""
         entry = ENTRY_NAMES[row.key] + form_text(row.form) + forms + (f", fallback: {row.fallback}" if row.fallback else "")
         lines.append(f"| {titles[block]} | {calls[block]} | `{row.key}` | {entry} |")

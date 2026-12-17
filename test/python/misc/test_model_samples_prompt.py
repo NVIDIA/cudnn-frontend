@@ -524,7 +524,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
     # the README's table of a pass is rendered from this data: the chains' table, the same in every stack and class where no
     # kernel row serves a full pass (a pass of 64 tokens per sequence: every row of the table holds it)
     def rendered_for(stack, cc):
-        return configs.readme_table(passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=64)
+        return configs.readme_table(
+            passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=64, tokens_of=passes.tokens_of
+        )
 
     rendered = rendered_for("reference", (10, 0))
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11

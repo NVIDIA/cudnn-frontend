@@ -1343,7 +1343,8 @@ def table(plan) -> str:
     parts = _parts(plan)
     for label, name, site, row, block in parts:
         calls = plan.calls.get(label, "")
-        kernels = tuple(block.kernels)
+        in_plan = getattr(block, "kernels_in", None)  # as the kernel check holds a call (``expected``): with what it launches behind a chain
+        kernels = tuple(in_plan(plan)) if callable(in_plan) else tuple(block.kernels)
         launches, checked = "--", "nothing declared"
         if any(kernel.relation == "exact" for kernel in kernels):
             per_call = sum(kernel.launches for kernel in kernels if kernel.relation == "exact")

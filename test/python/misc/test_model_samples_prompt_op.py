@@ -282,7 +282,7 @@ def test_the_row_of_the_operation_and_where_it_serves():
         selected((10, 0), 4, 256, "native", key=KEY, model=tiny)
     # the README's table of a pass names the row where it serves a full pass, and the chain where it does not
     calls = published.calls_text()
-    of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64)
+    of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64, tokens_of=published.tokens_of)
     served = configs.readme_table(calls, "native", (10, 0), **of_pass)
     assert f"| linear-attention layer over the tokens of a pass | 48 | `{KEY}` | {providers.ENTRY_NAMES[KEY]} |" in served
     for stack, cc in (("native", (12, 0)), ("native", (10, 7)), ("reference", (10, 0))):
