@@ -377,6 +377,19 @@ def test_backward_uses_the_shared_architecture_allowlist(monkeypatch):
         _support_checked_api(monkeypatch, capability=(10, 1))
 
 
+def test_backward_serves_sm107_only_with_a_dsl_for_its_target(monkeypatch):
+    backward, *_ = _load_backward()
+
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda compute_capability: None)
+    api, *_ = _support_checked_api(monkeypatch, capability=(10, 7))
+    assert api.kernel_variant == _support_checked_api(monkeypatch, capability=(10, 3))[0].kernel_variant
+
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda compute_capability: "an older compiler" if compute_capability == (10, 7) else None)
+    with pytest.raises(RuntimeError, match="causal_conv1d_bulk backward: an older compiler"):
+        _support_checked_api(monkeypatch, capability=(10, 7))
+    _support_checked_api(monkeypatch, capability=(10, 3))
+
+
 @pytest.mark.parametrize("case", ["rank", "shape", "dtype", "stride", "alignment"])
 def test_backward_rejects_invalid_bias_contract(monkeypatch, case):
     backward, _, api_class, _ = _load_backward()

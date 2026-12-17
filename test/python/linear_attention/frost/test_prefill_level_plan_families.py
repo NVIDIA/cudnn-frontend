@@ -14,7 +14,7 @@ import torch
 from cudnn import cpp_launcher
 from cudnn.frost.device import current_device, multiprocessor_count
 from cudnn.linear_attention.frost import engine
-from cudnn.linear_attention.frost.common import split_k
+from cudnn.linear_attention.frost.common import piece_chain, split_k
 from linear_attention.test_la import (
     FWD_TOL,
     STATE_TOL,
@@ -31,12 +31,13 @@ from linear_attention.test_la import (
 )
 
 UNWRITTEN = -(1 << 30)  # what a device case leaves in the prologue's tables in front of a call
+CELL_HEADS = 48  # heads of a cell, a key head per value head: chains in groups of one
 
 
 class Family(NamedTuple):
     """One prefill family: its kernel and forward-host modules, the host's compile cache and run function, its chunk size,
-    the sequence length of the device cell (a partial last wave of 4 x 48 tiles on every supported part, admitted by the
-    cost model) and the extra ``build_cfg`` flags of its level build."""
+    the sequence length of the device cell at its longest (how many sequences the cell has, and of how many chunks, follows
+    the part's SM count: :func:`device_cell`) and the extra ``build_cfg`` flags of its level build."""
 
     prefill: str
     host: str
@@ -110,7 +111,7 @@ def build(variant, **kwargs):
     return prefill.build_cfg(*args, **flags)
 
 
-def facts(variant, sequences, chunks, heads=48, heads_key=48, sms=152, **changes):
+def facts(variant, sequences, chunks, heads=CELL_HEADS, heads_key=CELL_HEADS, sms=152, **changes):
     """The admission's facts of an in-place bf16 batch of ``sequences`` sequences of ``chunks`` chunks of the family's tokens."""
     family = FAMILIES[variant]
     base = dict(
@@ -127,6 +128,31 @@ def facts(variant, sequences, chunks, heads=48, heads_key=48, sms=152, **changes
         expand_num=family.expand,
     )
     return engine.LevelFacts(**dict(base, **changes))
+
+
+def device_cell(prefill, variant, sms):
+    """``(sequences, chunks)`` of the family's device cell on a part of ``sms`` SMs: the fewest sequences the admission takes
+    on ``CELL_HEADS`` heads, each of the family's ``cell_tokens`` tokens -- or, where that many would pass
+    ``LENGTH_RULE_PIECE_TOKENS`` in all, of the whole chunks that stay inside it: a longer batch chains under
+    ``batch_invariant``, and the device cases compare with that call as the uncut plan.  The count follows the part because
+    a fixed batch is under one wave on a part with more SMs than the batch has tiles, where the admission refuses it for its
+    shape.  Two at least, so the uneven-lengths case has a token to move between sequences; the scan ends at the largest
+    batch the order table holds, and a part on which nothing up to there is admitted fails the test."""
+    family = FAMILIES[variant]
+    for sequences in range(2, split_k.ORDER_CAPACITY // CELL_HEADS + 1):
+        tokens = min(family.cell_tokens, piece_chain.LENGTH_RULE_PIECE_TOKENS // sequences // family.b_t * family.b_t)
+        chunks = tokens * family.expand // family.b_t
+        if chunks and engine.level_plan_refusal(prefill, facts(variant, sequences, chunks, sms=sms)) is None:
+            return sequences, chunks
+    raise AssertionError(f"{variant}: no batch of sequences of up to {family.cell_tokens} tokens on {CELL_HEADS} heads takes the levelled table on {sms} SMs")
+
+
+def cell_lengths(variant):
+    """The sequence lengths of the family's device cell on the device at hand."""
+    prefill, _ = modules(variant)
+    family = FAMILIES[variant]
+    sequences, chunks = device_cell(prefill, variant, multiprocessor_count(current_device()))
+    return [chunks * family.b_t // family.expand] * sequences
 
 
 ADMITTED = {
@@ -152,7 +178,7 @@ def test_admission_in_the_familys_chunks(variant):
         assert engine.level_plan_refusal(prefill, facts(variant, sequences, chunks, heads_key=16)) is None, (sequences, chunks)
     for sequences, chunks in REFUSED_BY_COST[variant]:
         assert engine.level_plan_refusal(prefill, facts(variant, sequences, chunks)) == "cost", (sequences, chunks)
-        assert not split_k.level_plan_pays(sequences * 48, chunks, 152, 1, b_t)
+        assert not split_k.level_plan_pays(sequences * CELL_HEADS, chunks, 152, 1, b_t)
     assert engine.level_plan_refusal(prefill, facts(variant, 3, ADMITTED[variant][0][1])) == "shape"
     sequences, chunks = ADMITTED[variant][0]
     for change, reason in (
@@ -191,6 +217,23 @@ def test_level_form_and_build(variant):
         build(variant, level_plan=True, store_final_state=False)
     with pytest.raises(ValueError, match="level_plan"):
         build(variant, level_plan=True, enable_checkpoints=True)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("variant", list(FAMILIES))
+def test_device_cell_is_levelled_at_every_sm_count(variant):
+    """The device cell at every SM count from two sequences' tiles to past the widest part the engines serve: the admission
+    takes a batch there, the ``batch_invariant`` plan of that batch does not chain, and its table cuts chains at more than
+    one share border -- more rows than tiles and more than one level word set."""
+    prefill, _ = modules(variant)
+    family = FAMILIES[variant]
+    for sms in range(2 * CELL_HEADS, 257):
+        sequences, chunks = device_cell(prefill, variant, sms)
+        tokens = sequences * chunks * family.b_t // family.expand
+        rule = dict(num_seqs=sequences, heads_out=CELL_HEADS, num_sm=sms, total_tokens=tokens, b_t=family.b_t, cadence_tokens=0, expand_num=family.expand)
+        assert piece_chain.choose_pieces(batch_invariant=True, **rule)[0] == 0, (sms, sequences, chunks)
+        parts, order = split_k.level_table(sequences * CELL_HEADS, chunks, sms, 1, family.expand)
+        assert len(parts) > sequences * CELL_HEADS and sum(entry > 0 for entry in order) > 1, (sms, sequences)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -268,19 +311,19 @@ def in_place(backend, case, packed, **kw):
 @pytest.mark.L0
 @pytest.mark.parametrize("frost", list(FAMILIES), indirect=True)
 def test_levelled_plan_keeps_the_uncut_plans_bytes(frost, request):
-    """The family's cell in place (4 sequences on 48 heads: a partial last wave the cost model admits on every supported
-    part).  The levelled build is made and the prologue writes the levelled table -- both tables as the host form has them
-    -- every level word a row sets reads the lanes of compute group 1 behind the launch in the first bank, any other bank
-    (the exact launch of a steep pair) is untouched, and output and final state are bitwise the uncut plan's (the two-buffer
-    call under ``batch_invariant``, which refuses the levelled table and the tail) and agree with the fp64 reference."""
+    """The family's cell in place (the sequences of :func:`device_cell` on 48 heads: a partial last wave the cost model admits
+    on the part).  The levelled build is made and the prologue writes the levelled table -- both tables as the host form has
+    them, chains cut at more than one share border -- every level word a row sets reads the lanes of compute group 1 behind
+    the launch in the first bank, any other bank (the exact launch of a steep pair) is untouched, and output and final state
+    are bitwise the uncut plan's (the two-buffer call under ``batch_invariant``, which refuses the levelled table and the
+    tail) and agree with the fp64 reference."""
     backend, built, regions = frost
     variant = request.node.callspec.params["frost"]
-    prefill, _ = modules(variant)
     family = FAMILIES[variant]
     sms = multiprocessor_count(current_device())
-    chunks = family.cell_tokens * family.expand // family.b_t
-    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * 4, H=48, lo=0.9)
-    assert engine.level_plan_refusal(prefill, facts(variant, 4, chunks, sms=sms)) is None, "the cell is admitted on every supported part"
+    lengths = cell_lengths(variant)
+    chunks = lengths[0] * family.expand // family.b_t
+    case = make_case(variant, torch.bfloat16, seq_lens=lengths, H=CELL_HEADS, lo=0.9)
     packed = random_state(case)
     o_off, fs_off = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True, batch_invariant=True)
     torch.cuda.synchronize()
@@ -295,6 +338,7 @@ def test_levelled_plan_keeps_the_uncut_plans_bytes(frost, request):
     assert (count, parts, order) == (len(host_parts), host_parts, host_order)
     lanes = level[0].threads_per_warp * len(level[0].compute_group_1_warp_ids)
     setters = {entry for entry in host_order if entry > 0}
+    assert count > case.N * case.HO and len(setters) > 1, "the cell cuts chains at more than one share border"
     assert words[:sms] == [lanes if word in setters else 0 for word in range(sms)]
     assert words[sms:] == [0] * (len(words) - sms), "no steep tile: the exact launch's bank is untouched"
     assert_bitwise(f"o[{variant}, level plan]", o_on, o_off)
@@ -313,9 +357,10 @@ def test_uneven_chunk_counts_take_the_uncut_table(frost, request):
     backend, built, regions = frost
     variant = request.node.callspec.params["frost"]
     family = FAMILIES[variant]
-    tokens = family.cell_tokens
-    lengths = [tokens + 1, tokens - 1, tokens, tokens]
-    case = make_case(variant, torch.bfloat16, seq_lens=lengths, H=48, lo=0.9)
+    lengths = cell_lengths(variant)
+    lengths[0] += 1
+    lengths[1] -= 1
+    case = make_case(variant, torch.bfloat16, seq_lens=lengths, H=CELL_HEADS, lo=0.9)
     packed = random_state(case)
     o_off, fs_off = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True, batch_invariant=True)
     torch.cuda.synchronize()
@@ -351,8 +396,7 @@ def test_two_state_buffers_run_the_uncut_build(frost, request):
     uncut build's bytes."""
     backend, built, regions = frost
     variant = request.node.callspec.params["frost"]
-    family = FAMILIES[variant]
-    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * 4, H=48, lo=0.9)
+    case = make_case(variant, torch.bfloat16, seq_lens=cell_lengths(variant), H=CELL_HEADS, lo=0.9)
     packed = random_state(case)
 
     def forward(two_buffers):

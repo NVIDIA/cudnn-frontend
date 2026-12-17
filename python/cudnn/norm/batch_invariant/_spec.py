@@ -37,6 +37,15 @@ that width takes the fewest lanes that fold at most that many,
 ``pow2_ceil(ceil(H / 64))``, up to ``MAX_LANES``. Such a class has several
 blocks in step 4, and only a cluster of CTAs holds it.
 
+A class with a zero-centered scale (``zero_centered``, the dtype ``d`` the graph
+declares for its ``1 + w``) multiplies by
+
+    g[i]   = rd(add.rn(w[i], 1))
+
+in place of every ``w[i]`` here and below, where ``rd`` is the
+round-to-nearest-even conversion to ``d`` widened back (exact for FP32): a
+row's bits are those of the class without it over the FP32 weight ``g``.
+
 A class with a residual add normalizes the sum of two rows ``a`` and ``b`` of the
 input dtype, rounded to that dtype and written out as the new residual:
 
@@ -277,7 +286,8 @@ class RmsNormClass:
     the granule size V and ``lanes`` the lane count L. With ``residual`` the row
     is the rounded sum of two rows of ``in_dtype``, which is also written out;
     with ``fp32_sum`` too, the row is their FP32 sum, written out rounded.
-    With ``quant`` the row's Y is encoded as that quantization states.
+    With ``quant`` the row's Y is encoded as that quantization states. With
+    ``zero_centered``, a dtype tag, the scale is ``1 + w`` rounded to that dtype.
     """
 
     hidden: int
@@ -287,6 +297,7 @@ class RmsNormClass:
     residual: bool = False
     quant: Optional[QuantEpilogue] = None
     fp32_sum: bool = False
+    zero_centered: str = ""
 
     @property
     def input_rows(self) -> int:
@@ -318,19 +329,25 @@ class RmsNormClass:
 
     @property
     def name(self) -> str:
+        scale = f",zero-centered-{self.zero_centered}" if self.zero_centered else ""
         add = (",residual-fp32" if self.fp32_sum else ",residual") if self.residual else ""
         quant = f",{self.quant.name}" if self.quant is not None else ""
-        return f"rmsnorm.bi.v1[{self.in_dtype},H={self.hidden},V={self.vector},L={self.lanes}{add}{quant}]"
+        return f"rmsnorm.bi.v1[{self.in_dtype},H={self.hidden},V={self.vector},L={self.lanes}{scale}{add}{quant}]"
 
 
-def class_for(hidden: int, in_dtype: str, residual: bool = False, quant: Optional[QuantEpilogue] = None, fp32_sum: bool = False) -> RmsNormClass:
+def class_for(
+    hidden: int, in_dtype: str, residual: bool = False, quant: Optional[QuantEpilogue] = None, fp32_sum: bool = False, zero_centered: str = ""
+) -> RmsNormClass:
     """The class of a row of ``hidden`` elements of ``in_dtype``, the sum of two such rows with ``residual`` (their
-    FP32 sum with ``fp32_sum`` too), its Y encoded by ``quant``.
+    FP32 sum with ``fp32_sum`` too), its Y encoded by ``quant``, scaled by ``1 + w`` rounded to the dtype
+    ``zero_centered`` when it is set.
 
     Raises ``NotImplementedError`` for shapes the class does not define.
     """
     if in_dtype not in ELEMENT_BYTES:
         raise NotImplementedError(f"batch_invariant_rmsnorm does not support input dtype {in_dtype}")
+    if zero_centered and zero_centered not in ELEMENT_BYTES:
+        raise NotImplementedError(f"batch_invariant_rmsnorm rounds a zero-centered scale to FP32, FP16 or BF16, got {zero_centered}")
     if hidden <= 0:
         raise NotImplementedError(f"batch_invariant_rmsnorm requires a positive hidden size, got {hidden}")
     vector = min(hidden & -hidden, VECTOR_BYTES // ELEMENT_BYTES[in_dtype])
@@ -342,4 +359,4 @@ def class_for(hidden: int, in_dtype: str, residual: bool = False, quant: Optiona
         raise NotImplementedError(f"batch_invariant_rmsnorm supports at most {MAX_LANES * MAX_ELEMENTS_PER_THREAD} elements per row, got {hidden}")
     if fp32_sum and not residual:
         raise NotImplementedError("batch_invariant_rmsnorm: an FP32 sum is the sum of a residual add")
-    return RmsNormClass(hidden, in_dtype, vector, lanes, residual, quant, fp32_sum and in_dtype != "fp32")
+    return RmsNormClass(hidden, in_dtype, vector, lanes, residual, quant, fp32_sum and in_dtype != "fp32", zero_centered)

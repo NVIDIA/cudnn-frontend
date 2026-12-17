@@ -1451,6 +1451,16 @@ def attn_scale_in_range(value: float) -> bool:
     return math.isfinite(scale) and math.isfinite(ctypes.c_float(scale * _LOG2E_F32).value)
 
 
+_FLT_MIN_NORMAL = 2.0**-126
+
+
+def attn_scale_positive_in_fp32(value: float) -> bool:
+    """Whether a kernel compiled for a positive scale may take ``value``: it must narrow to a normal FP32 number, since
+    zero or a flushed subnormal turns a masked -inf logit into NaN. With log2(e) > 1, ``value * log2(e)`` is then
+    normal too."""
+    return ctypes.c_float(value).value >= _FLT_MIN_NORMAL
+
+
 def _checked_runtime_scalar(value: float, name: str) -> float:
     if name == "attn_scale":
         if not attn_scale_in_range(value):
@@ -1692,6 +1702,60 @@ def _safe_uid(t: Any) -> Optional[int]:
     except Exception:  # noqa: BLE001
         return None
     return uid if isinstance(uid, int) and uid >= 0 else None
+
+
+def positive_scale_refusal(scale: float, why: str) -> ValueError:
+    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive."""
+    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose another plan")
+
+
+# The first backend version whose scale-folding engines reject attn_scale <= 0 or non-finite: NOT_SUPPORTED at build for
+# a constant scale, a refusal at execute for a runtime one; older backends return NaN or wrong values. Every 9.30.0 build reports this
+# version, the earlier ones without the refusal, so the gate admits them and the exact refusal text below decides.
+BACKEND_REJECTS_NONPOSITIVE_SCALE: Optional[int] = 93000
+
+# cudnnBackendExecute refusing the scale: plans.h's execute text around the backend's own message and status. A
+# descriptor finalize failing with BAD_PARAM, or any other execute failure, keeps its error.
+BACKEND_SCALE_REFUSAL_PREFIX = (
+    "execute(handle, plan->get_raw_desc(), variant_pack_descriptor.get_ptr()) failed with message: SDPA requires a finite, positive attention scale"
+)
+_BACKEND_SCALE_REFUSAL_SUFFIX = ", and code: CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND"
+
+
+def backend_scale_refusal(graph, bound: dict, error: BaseException) -> Optional[ValueError]:
+    """The ValueError a FROST plan raises for the same scale, when ``error`` is a backend execute rejecting the SDPA
+    graph's bound runtime attn_scale (<= 0 or not finite); None when the cause is anything else or cannot be confirmed."""
+    if BACKEND_REJECTS_NONPOSITIVE_SCALE is None or cudnn.backend_version() < BACKEND_REJECTS_NONPOSITIVE_SCALE:
+        return None
+    text = str(error)
+    if not (text.startswith(BACKEND_SCALE_REFUSAL_PREFIX) and text.endswith(_BACKEND_SCALE_REFUSAL_SUFFIX)):
+        return None
+    node = _single_sdpa_node(graph)
+    if node is None:
+        return None
+    t = node.params.get("attn_scale")
+    if t is None:
+        t = node.inputs.get("attn_scale")
+    if t is None or isinstance(t, (int, float)) or isinstance(getattr(t, "pass_by_value", None), (int, float)) or not _host_fp32_scalar(t):
+        return None
+    value = _host_fp32_value(bound.get(t.uid))
+    if value is None:
+        return None
+    if not attn_scale_in_range(value):
+        return ValueError(f"cudnn.sdpa: attn_scale must keep attn_scale * log2(e) finite in FP32; got {value}")
+    return None if value > 0 else positive_scale_refusal(value, "a backend engine that folds it into the softmax")
+
+
+def _host_fp32_value(buf) -> Optional[float]:
+    """The value of a binding known to be one host FP32 element (a Python float or a one-element CPU float32 tensor);
+    None for anything else, a bare address included: it may name device memory."""
+    from cudnn.datatypes import _is_torch_tensor
+
+    if type(buf) is float:
+        return buf
+    if _is_torch_tensor(buf) and buf.device.type == "cpu" and str(buf.dtype) == "torch.float32" and buf.numel() == 1:
+        return float(buf.reshape(-1)[0])
+    return None
 
 
 def read_runtime_scale_buffer(buf, name: str = "attn_scale") -> float:
