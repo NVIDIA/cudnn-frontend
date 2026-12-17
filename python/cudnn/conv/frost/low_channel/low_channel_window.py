@@ -170,7 +170,7 @@ def lowc_conv(
             prims.store_ext(bits, yp + mm * CO + nn)
 
 
-lowc_conv.set_name_prefix("cudnn_lowc_window", remove_cutlass_symbol=True)
+lowc_conv.set_name_prefix("cudnn")
 
 
 class Conv:

@@ -214,7 +214,7 @@ def conv_kernel(
     p.barrier_cta_sync(0)
 
 
-conv_kernel.set_name_prefix("cudnn_conv_unsigned", remove_cutlass_symbol=True)
+conv_kernel.set_name_prefix("cudnn")
 
 
 class Conv:
