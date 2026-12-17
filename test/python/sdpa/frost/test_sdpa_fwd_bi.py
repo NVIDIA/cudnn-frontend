@@ -1673,6 +1673,35 @@ def test_d256_lookahead_chunk_split_needs_two_chunks(s_kv):
 
 
 @pytest.mark.L0
+def test_sm107_d256_lookahead_declines_a_kv_split():
+    """The SM107 D256 placement shares the SM100 lookahead pair's admission but runs the fused fold only: a pinned
+    KV_CHUNK_SPLIT (bare, without SPLIT_KV) or SPLIT_KV is declined, not dropped by the lowering. Declarations only, with
+    the graph's facts retargeted to cc 10.7, so it runs on any device."""
+    import dataclasses
+
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, SdpaFwdKnobs, mismatch
+    from cudnn.sdpa.fwd.kernels.sm107.shared_d256_f16_lookahead import batch_invariant as sm107_lookahead
+
+    d, s_kv, bf16 = 256, 513, cudnn.data_type.BFLOAT16
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[1, H_Q, 1, d], stride=[H_Q * d, d, H_Q * d, 1], data_type=bf16)
+    k, v = (g.tensor(dim=[1, H_KV, s_kv, d], stride=[H_KV * s_kv * d, s_kv * d, d, 1], data_type=bf16) for _ in range(2))
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5)
+    o.set_output(True).set_dim([1, H_Q, 1, d]).set_stride([H_Q * d, d, H_Q * d, 1])
+    st.set_output(True).set_dim([1, H_Q, 1, 1]).set_stride([H_Q, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    facts = dataclasses.replace(g._facts_for(ga.analyze), device_cc=(10, 7))
+    caps = next(sp for sp in ENGINE_SPECS if sp.name == sm107_lookahead.NAME).capabilities
+    assert not sm107_lookahead.split_domain(facts)
+    assert sm107_lookahead.mismatch(facts, SdpaFwdKnobs()) is None
+    for knobs in (SdpaFwdKnobs(kv_chunk_split=1), SdpaFwdKnobs(kv_chunk_split=2), SdpaFwdKnobs(split_kv=2)):
+        assert mismatch(caps, facts, knobs) is not None, knobs
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
 @pytest.mark.parametrize(
     "kv, batch, s_kv, admitted",
