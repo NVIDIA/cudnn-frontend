@@ -179,7 +179,7 @@ def test_rejected_overlaps(bi_device, case):
 def test_staging_placements_compute_the_class(bi_device, hidden, dtype, residual):
     """Direct and staged loads of both rows, rows held in registers or read back from shared memory (an FP32 sum added
     again from both staged rows), and CTAs of several rows."""
-    assert_placements(bi_device, ROWS, hidden, dtype, staging_placements, residual=True)
+    assert_placements(bi_device, ROWS, hidden, dtype, staging_placements, residual=residual)
 
 
 @pytest.mark.parametrize("residual", [True, "fp32"], ids=["rounded-sum", "fp32-sum"])

@@ -131,7 +131,7 @@ def convert_fp8_smem_tile(
         )
 
 
-def _nvfp4_strided_asm(out_dtype, chunks: int, src_step: int, dst_step: int, sf_steps, via_f16: bool = False):
+def _nvfp4_strided_asm(out_dtype, chunks: int, src_step: int, dst_step: int, sf_steps, via_f16: bool = False, vals: int = 8):
     """``chunks`` groups of eight e2m1 values (four bytes at ``$0 + u * src_step``, element 2i in the low nibble of byte
     i) times their block's e4m3 scale (the byte at ``$2 + sf_steps[u]``) -> eight half values at ``$1 + u * dst_step``.
     Every load first, then each group's widening and store (:func:`_strided_asm`). Each step is exact: e2m1 and e4m3
@@ -139,42 +139,62 @@ def _nvfp4_strided_asm(out_dtype, chunks: int, src_step: int, dst_step: int, sf_
     packed ``mul.rn`` never rounds (FlashInfer #9290's f32 chain computes the same bits). bf16 needs the direct
     e2m1 / e4m3 -> bf16x2 conversions of PTX 9.2 (CUDA 13.2); older toolkits widen through f32. ``via_f16`` (SM90, no e2m1
     conversion): each nibble's sign and exponent-mantissa bits placed at f16 bits 15 and 9 are its value times 2^-14, so one
-    exact ``mul.f16x2`` by 2^14 decodes it; the scaled f16 product then rounds exactly to bf16."""
+    exact ``mul.f16x2`` by 2^14 decodes it; the scaled f16 product then rounds exactly to bf16. ``vals == 16``: each group
+    is one whole scale block (eight bytes at ``$0``), its two halves stored at ``$1`` and ``$3`` (the swizzled 16-byte
+    chunks of its first and last eight values), with one scale load and conversion per block."""
+    if vals not in (8, 16):
+        raise ValueError("NVFP4 KV: a strided group holds 8 values or one 16-value scale block")
+    halves = vals // 8
     bf16 = out_dtype == cutlass.BFloat16
     direct = not bf16 or (CUDA_VERSION.major, CUDA_VERSION.minor) >= (13, 2)
     dst = "bf16x2" if bf16 else "f16x2"
-    body = "{ .reg .b32 " + ", ".join(f"x{u}" for u in range(chunks)) + ", h0, h1, h2, h3, sp, y0, y1, y2, y3; "
+    body = "{ .reg .b32 " + ", ".join(f"x{u}" for u in range(chunks * halves)) + ", h0, h1, h2, h3, sp, y0, y1, y2, y3; "
     body += ".reg .b16 " + ", ".join(f"s{u}" for u in range(chunks)) + ", sd, sc, sx; .reg .b8 b0, b1, b2, b3; "
     body += ".reg .f32 fs, f0, f1; .reg .b16 a0, a1; .reg .b32 t, w, lo, k; "
     if via_f16:
         body += "mov.b32 k, 0x74007400; "
     for u in range(chunks):
-        body += f"ld.shared.b32 x{u}, [$0+{u * src_step}]; ld.shared.u8 s{u}, [$2+{sf_steps[u]}]; "
-    for u in range(chunks):
-        body += f"mov.b32 {{b0, b1, b2, b3}}, x{u}; mul.lo.u16 sd, s{u}, 257; "
-        if via_f16:
-            body += "cvt.rn.f16x2.e4m3x2 sp, sd; "
-            for i in range(4):
-                body += (
-                    f"shr.b32 t, x{u}, {8 * i}; and.b32 lo, t, 15; shr.b32 t, t, 4; and.b32 t, t, 15; shl.b32 t, t, 16; "
-                    "or.b32 w, lo, t; and.b32 t, w, 0x00080008; shl.b32 t, t, 12; and.b32 w, w, 0x00070007; shl.b32 w, w, 9; "
-                    f"or.b32 h{i}, t, w; mul.rn.f16x2 h{i}, h{i}, k; mul.rn.f16x2 y{i}, h{i}, sp; "
-                )
-                if bf16:
-                    body += f"mov.b32 {{a0, a1}}, y{i}; cvt.rn.bf16.f16 a0, a0; cvt.rn.bf16.f16 a1, a1; mov.b32 y{i}, {{a0, a1}}; "
-        elif direct:
-            body += f"cvt.rn.{dst}.e4m3x2 sp, sd; "
-            for i in range(4):
-                body += f"cvt.rn.{dst}.e2m1x2 h{i}, b{i}; mul.rn.{dst} y{i}, h{i}, sp; "
+        if halves == 2:
+            body += f"ld.shared.v2.b32 {{x{2 * u}, x{2 * u + 1}}}, [$0+{u * src_step}]; "
         else:
-            body += "cvt.rn.f16x2.e4m3x2 sp, sd; mov.b32 {sc, sx}, sp; cvt.f32.f16 fs, sc; "
-            for i in range(4):
-                body += (
-                    f"cvt.rn.f16x2.e2m1x2 h{i}, b{i}; mov.b32 {{a0, a1}}, h{i}; cvt.f32.f16 f0, a0; cvt.f32.f16 f1, a1; "
-                    f"mul.rn.f32 f0, f0, fs; mul.rn.f32 f1, f1, fs; cvt.rn.bf16x2.f32 y{i}, f1, f0; "
-                )
-        body += f"st.shared.v4.b32 [$1+{u * dst_step}], {{y0, y1, y2, y3}}; "
+            body += f"ld.shared.b32 x{u}, [$0+{u * src_step}]; "
+        body += f"ld.shared.u8 s{u}, [$2+{sf_steps[u]}]; "
+    for u in range(chunks):
+        body += f"mul.lo.u16 sd, s{u}, 257; "
+        body += "cvt.rn.f16x2.e4m3x2 sp, sd; " if via_f16 or not direct else f"cvt.rn.{dst}.e4m3x2 sp, sd; "
+        if not via_f16 and not direct:
+            body += "mov.b32 {sc, sx}, sp; cvt.f32.f16 fs, sc; "
+        for half in range(halves):
+            body += _nvfp4_half(f"x{halves * u + half}", out_dtype, via_f16, direct)
+            body += f"st.shared.v4.b32 [${1 if half == 0 else 3}+{u * dst_step}], {{y0, y1, y2, y3}}; "
     return body + "}"
+
+
+def _nvfp4_half(x, out_dtype, via_f16, direct):
+    """Eight e2m1 values (the four bytes of register ``x``) times the scale pair ``sp`` (``fs`` on the f32 path) into
+    ``y0 .. y3``."""
+    bf16 = out_dtype == cutlass.BFloat16
+    dst = "bf16x2" if bf16 else "f16x2"
+    body = f"mov.b32 {{b0, b1, b2, b3}}, {x}; "
+    if via_f16:
+        for i in range(4):
+            body += (
+                f"shr.b32 t, {x}, {8 * i}; and.b32 lo, t, 15; shr.b32 t, t, 4; and.b32 t, t, 15; shl.b32 t, t, 16; "
+                "or.b32 w, lo, t; and.b32 t, w, 0x00080008; shl.b32 t, t, 12; and.b32 w, w, 0x00070007; shl.b32 w, w, 9; "
+                f"or.b32 h{i}, t, w; mul.rn.f16x2 h{i}, h{i}, k; mul.rn.f16x2 y{i}, h{i}, sp; "
+            )
+            if bf16:
+                body += f"mov.b32 {{a0, a1}}, y{i}; cvt.rn.bf16.f16 a0, a0; cvt.rn.bf16.f16 a1, a1; mov.b32 y{i}, {{a0, a1}}; "
+    elif direct:
+        for i in range(4):
+            body += f"cvt.rn.{dst}.e2m1x2 h{i}, b{i}; mul.rn.{dst} y{i}, h{i}, sp; "
+    else:
+        for i in range(4):
+            body += (
+                f"cvt.rn.f16x2.e2m1x2 h{i}, b{i}; mov.b32 {{a0, a1}}, h{i}; cvt.f32.f16 f0, a0; cvt.f32.f16 f1, a1; "
+                f"mul.rn.f32 f0, f0, fs; mul.rn.f32 f1, f1, fs; cvt.rn.bf16x2.f32 y{i}, f1, f0; "
+            )
+    return body
 
 
 def _nvfp4_sf_steps(chunks: int, step: int, width: int, rows: int, sf_row: int, swizzled: bool):
@@ -206,6 +226,7 @@ def convert_nvfp4_smem_tile(
     parts: cutlass.Constexpr[int] = 1,
     sf_swizzled: cutlass.Constexpr[bool] = False,
     via_f16: cutlass.Constexpr[bool] = False,
+    vals: cutlass.Constexpr[int] = 8,
 ):
     """Widen one packed-FP4 byte-TMA tile into its half MMA SMEM layout, applying the E4M3 block scales.
 
@@ -215,7 +236,7 @@ def convert_nvfp4_smem_tile(
     (key, block) at key ``(key // 4) * 4 + block // per`` and byte ``(block % per) * 4 + key % 4``, ``per`` = D / 64). Each lane widens ``chunks`` groups of eight contiguous values (one 32-bit load and one
     128-bit store each, all eight in one 16-element block) spaced ``elems_per_stage / chunks`` apart, in one asm block
     (see :func:`_strided_asm`); ``parts`` warps split the slab (warp ``part`` takes every ``parts``-th 256-element row of
-    groups). ``via_f16`` decodes without the e2m1 / e4m3 -> bf16 conversions, which SM90 lacks. Called by all 32 lanes of
+    groups; with ``vals == 16`` each group is a whole 16-value scale block and a row of groups 512 elements). ``via_f16`` decodes without the e2m1 / e4m3 -> bf16 conversions, which SM90 lacks. Called by all 32 lanes of
     each converting warp after the raw tile and its scales are complete."""
     width = cutlass.const_expr(dst.tma_granu_elems)
     if cutlass.const_expr(width * 2 != dst_swizzle):
@@ -226,14 +247,15 @@ def convert_nvfp4_smem_tile(
     # subtile (or a whole number of subtiles) keeps every group's scale offset a constant.
     if cutlass.const_expr(dst.elems_per_stage % chunks != 0 or step % (8 * width) != 0 or (width * rows) % step != 0 and step % (width * rows) != 0):
         raise ValueError("NVFP4 KV: strided conversion needs a step of whole 8-row swizzle periods that tiles the subtiles")
-    if cutlass.const_expr((step // 256) % parts != 0):
+    row_elems = cutlass.const_expr(32 * vals)
+    if cutlass.const_expr(vals not in (8, 16) or step % row_elems != 0 or (step // row_elems) % parts != 0):
         raise ValueError("NVFP4 KV: the strided conversion's groups must split evenly over the converter warps")
     per = cutlass.const_expr(sf_row_elems // 4)
     sf_steps = cutlass.const_expr(_nvfp4_sf_steps(chunks, step, width, rows, sf_row_elems, sf_swizzled))
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
-    asm = cutlass.const_expr(_nvfp4_strided_asm(out_dtype, chunks, step // 2, 2 * step, sf_steps, via_f16))
-    for base in cutlass.range(part * 256, step, 256 * parts, unroll=1):
-        logical = base + lane * cutlass.Int32(8)
+    asm = cutlass.const_expr(_nvfp4_strided_asm(out_dtype, chunks, step // 2, 2 * step, sf_steps, via_f16, vals))
+    for base in cutlass.range(part * row_elems, step, row_elems * parts, unroll=1):
+        logical = base + lane * cutlass.Int32(vals)
         col = logical % cutlass.Int32(width)
         row = (logical // cutlass.Int32(width)) % cutlass.Int32(rows)
         sub = logical // cutlass.Int32(width * rows)
@@ -248,4 +270,9 @@ def convert_nvfp4_smem_tile(
             )
         else:
             sf_idx = row * cutlass.Int32(sf_row_elems) + blk
-        inline_ptx(asm, read_only_args=[src.base.subview(src_idx).data_ptr(), dst.base.subview(dst_idx).data_ptr(), sf.subview(sf_idx).data_ptr()])
+        args = [src.base.subview(src_idx).data_ptr(), dst.base.subview(dst_idx).data_ptr(), sf.subview(sf_idx).data_ptr()]
+        if cutlass.const_expr(vals == 16):
+            # The block's last eight values: the next 16-byte chunk of the row before the swizzle.
+            dst_hi = sub * cutlass.Int32(width * rows) + row * cutlass.Int32(width) + swizzle_xor(row, col + cutlass.Int32(8), width, 2)
+            args.append(dst.base.subview(dst_hi).data_ptr())
+        inline_ptx(asm, read_only_args=args)

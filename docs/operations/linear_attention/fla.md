@@ -53,13 +53,15 @@ y, cache = causal_conv1d_update(
 ```
 
 The native route is deliberately restricted to inference on compute
-capabilities 8.0, 8.6, 8.7, 8.9, 9.0, 10.0, 10.3, 11.0, 12.0, and 12.1 with BF16, a
+capabilities 8.0, 8.6, 8.7, 8.9, 9.0, 10.0, 10.3, 10.7, 11.0, 12.0, and 12.1 with BF16, a
 contiguous `[N, D, 4]` cache, contiguous `[D, 4]` weights, no residual or bias,
 and `silu`/`swish`. Every admitted architecture uses the same one-row
 functional schedule. Input layouts `[N, D]`, `[N, 1, D]`, and `[1, N, D]` are
 normalized to `[N, D]` with zero-copy views. Compact X rows accept every D;
 padded `(ld, 1)` rows, including slices of wider fused projections, require `ld > D`
 and `ld % 8 == 0`. Output shape and cache object identity are preserved.
+On compute capability 10.7 the native route additionally needs a CuTe DSL
+build that names that target and binds a CUDA 13.4 or newer compiler.
 Everything else executes the saved original FLA callable. Typed
 unsupported-kernel declines fall back, while unexpected native binding,
 allocation, and launch failures propagate.
@@ -69,7 +71,7 @@ package-wide `nvidia-cutlass-dsl[cu13]>=4.8.0` floor. If an environment bypasses
 that dependency and the native import is unavailable, the adapter catches the
 typed `ImportError` and executes FLA's original path. Hardware correctness
 coverage is SM80, SM89, SM90, and SM100;
-the native kernel is additionally runtime-validated on SM103 and SM120.
+the native kernel is additionally runtime-validated on SM103, SM107, and SM120.
 SM86, SM87, SM110, and SM121 are compile-validated only. The SM110 kernel
 cross-compiles with CUTLASS DSL 4.7, but no SM110 hardware execution is claimed.
 

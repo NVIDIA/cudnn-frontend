@@ -44,6 +44,7 @@ from cutlass.cute.runtime import make_fake_stream
 from cudnn._causal_conv1d_arch import (
     F32X2_COMPUTE_CAPABILITIES,
     FUNCTIONAL_COMPUTE_CAPABILITIES,
+    cutedsl_target_requirement_error,
     is_functional_arch,
 )
 from cudnn.api_base import APIBase, TensorDesc
@@ -236,12 +237,13 @@ class CausalConv1dBulkBwdPrototype(APIBase):
             raise ValueError(f"{name} must be a CUDA tensor, got device {desc.device}")
 
     def packed_tile_capacity_for(self, num_sequences: int) -> int:
-        """Tight shape-only bound on sum_i ceil(length_i / K) over N non-empty sequences."""
+        """Tight shape-only bound on sum_i ceil(length_i / BT); at most min(N, total) sequences are non-empty."""
 
         if not self.is_packed:
             return 0
         assert self.total_tokens is not None and self.tokens_per_cta is not None
-        return num_sequences + (self.total_tokens - num_sequences) // self.tokens_per_cta
+        tiled_sequences = min(num_sequences, self.total_tokens)
+        return tiled_sequences + (self.total_tokens - tiled_sequences) // self.tokens_per_cta
 
     def packed_tile_map_numel_for(self, num_sequences: int) -> int:
         return self.packed_tile_capacity_for(num_sequences) * _WIDTH
@@ -359,10 +361,6 @@ class CausalConv1dBulkBwdPrototype(APIBase):
                 num_sequences > _MAX_PACKED_SEQUENCES,
                 f"Packed N exceeds the safe Int32 limit: {num_sequences}",
             )
-            self._value_error_if(
-                num_sequences > total_tokens,
-                f"Packed N={num_sequences} cannot exceed total_T={total_tokens} " "when every sequence must be non-empty",
-            )
 
         self._check_tensor_shape(self.weight_desc, (n_channels, _WIDTH), "Weight")
         self._check_tensor_shape(self.dy_desc, (batch_size, sequence_length, n_channels), "dY")
@@ -469,6 +467,8 @@ class CausalConv1dBulkBwdPrototype(APIBase):
             f"{compute_capability[0]}.{compute_capability[1]}; supported capabilities are "
             f"{sorted(FUNCTIONAL_COMPUTE_CAPABILITIES)}",
         )
+        target_error = cutedsl_target_requirement_error(compute_capability)
+        self._runtime_error_if(target_error is not None, f"causal_conv1d_bulk backward: {target_error}")
         self._value_error_if(
             total_tokens * n_channels > _INT32_MAX,
             "The scalar backward schedule requires X, dY, and dX to contain at most " f"{_INT32_MAX} elements",
@@ -552,9 +552,10 @@ class CausalConv1dBulkBwdPrototype(APIBase):
             tokens_per_cta = config.tokens_per_cta
             tiles_per_sequence = (sequence_length - 1) // tokens_per_cta + 1
             if self.is_packed:
-                # Tight shape-only upper bound for sum_i ceil(length_i / K) when
-                # every sequence is non-empty. It avoids a host read of offsets.
-                packed_tile_capacity = num_sequences + (total_tokens - num_sequences) // tokens_per_cta
+                # Tight shape-only upper bound for sum_i ceil(length_i / BT); at most
+                # min(N, total) sequences are non-empty. It avoids a host read of offsets.
+                tiled_sequences = min(num_sequences, total_tokens)
+                packed_tile_capacity = tiled_sequences + (total_tokens - tiled_sequences) // tokens_per_cta
                 num_dweight_partials = packed_tile_capacity
             else:
                 packed_tile_capacity = 0

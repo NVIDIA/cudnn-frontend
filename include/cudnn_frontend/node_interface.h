@@ -497,6 +497,12 @@ class INode {
         return false;
     }
 
+    // A per-tensor FP8 SDPA (forward or backward) with a dropout probability, 0 included; Graph reads it to decline.
+    virtual bool
+    is_fp8_dropout_sdpa() const {
+        return false;
+    }
+
     std::shared_ptr<Tensor_attributes> matmul(std::shared_ptr<Tensor_attributes>,
                                               std::shared_ptr<Tensor_attributes>,
                                               Matmul_attributes);

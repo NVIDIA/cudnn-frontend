@@ -15,6 +15,8 @@ codes and FP32 scales (by column) are those of its exact model (``bi_rmsnorm_uti
 graphs run over ``BLOCK_CASES``, one input per code path of the encode, and are compared as rows: the codes and the
 scales of each row (the padding of the 128x4 and column layouts is checked in ``test_bi_rmsnorm_block_quant.py``). Every residual
 graph also runs over the FP32 sum of the add, which an identity stores (``"fp32"`` in ``KINDS``), on ``FP32_SUM_CASES``.
+The graphs of ``ZERO_CENTERED_KINDS`` scale by ``1 + w`` (the weight near zero, ``centered_weight``), whose bytes are
+those of the class without it over the FP32 weight ``rd(add.rn(w, 1))`` (``zero_centered_weight``).
 """
 
 from pathlib import Path
@@ -36,6 +38,7 @@ from bi_rmsnorm_utils import (
     build_add,
     build_block_quant,
     build_quant,
+    centered_weight,
     cluster_placements,
     exact,
     exact_block_quant,
@@ -43,7 +46,9 @@ from bi_rmsnorm_utils import (
     norm_input,
     nvfp4_chain,
     row_group_placements,
+    staging_placements,
     weight,
+    zero_centered_weight,
 )
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
@@ -89,16 +94,39 @@ FP32_SUM_CASES = ("bf16-h4096", "bf16-h131072-cluster", "h4096")
 #: Block-scaled graphs that run their first block case alone with the residual add: the add is the same code path
 #: under every recipe, which their graphs without it run over every block case.
 ONE_CASE_WITH_ADD = ("nvfp4_b32", "fp8_1x128")
+#: Graphs whose scale is zero-centered, ``1 + w`` rounded to ``zero_centered``: every epilogue and both residual adds
+#: rounded in FP32, and RMSNorm rounded to each 16-bit dtype. Each runs the first input case of its kind; the
+#: zero-centered scale changes the weight a granule's Y multiplies by, the same step under every placement.
+ZERO_CENTERED_KINDS = [
+    *((False, quant, "fp32") for quant in (None, "fp8", *BLOCK_GRAPHS)),
+    (True, None, "fp32"),
+    ("fp32", None, "fp32"),
+    (False, None, "bf16"),
+    (False, None, "fp16"),
+]
+#: The zero-centered graphs that shape overrides and committed bytes run: RMSNorm and the residual add of the FP32 sum,
+#: rounded in FP32.
+ZERO_CENTERED_FORMS = [(False, None, "fp32"), ("fp32", None, "fp32")]
+#: The other inputs the zero-centered RMSNorm graphs run, by the rounding of ``1 + w``: granules of one element (the
+#: kernel's scalar path) under each rounding, and in FP32 also an FP32 weight, FP16 rows and granules of two.
+ZERO_CENTERED_CASES = {
+    "fp32": ("bf16-fp32w-h8192", "fp16-h5120", "bf16-h7-2byte-granules", "bf16-fp32w-h1002-4byte-granules"),
+    "bf16": ("bf16-h7-2byte-granules",),
+    "fp16": ("bf16-h7-2byte-granules",),
+}
 
 
-def _kind_id(residual, quant):
-    return {False: "rmsnorm", True: "add-rmsnorm", "fp32": "add-fp32-rmsnorm"}[residual] + (f"-{quant}" if quant else "")
+def _kind_id(residual, quant, zero_centered=""):
+    scale = f"zero-centered-{zero_centered}-" if zero_centered else ""
+    return scale + {False: "rmsnorm", True: "add-rmsnorm", "fp32": "add-fp32-rmsnorm"}[residual] + (f"-{quant}" if quant else "")
 
 
-def graphs(names, cases, block_cases):
-    """Parametrize ``residual, quant`` over ``KINDS`` and the ``names`` over ``cases`` (``pytest.param`` values): every
-    case for a graph storing Y or quantizing it to FP8, ``block_cases`` for a block-scaled graph (the first alone for
-    ``ONE_CASE_WITH_ADD`` with the add); a graph normalizing the FP32 sum takes the ``FP32_SUM_CASES`` among them."""
+def graphs(names, cases, block_cases, zero_centered_kinds=ZERO_CENTERED_KINDS):
+    """Parametrize ``residual, quant, zero_centered`` over ``KINDS`` and ``zero_centered_kinds``, and the ``names`` over
+    ``cases`` (``pytest.param`` values): every case for a graph storing Y or quantizing it to FP8, ``block_cases`` for a
+    block-scaled graph (the first alone for ``ONE_CASE_WITH_ADD`` with the add); a graph normalizing the FP32 sum takes
+    the ``FP32_SUM_CASES`` among them. A zero-centered graph takes the first of its cases, and an RMSNorm graph also the
+    ``ZERO_CENTERED_CASES`` of its rounding among them."""
 
     def cases_of(residual, quant):
         if quant not in BLOCK_GRAPHS:
@@ -106,12 +134,18 @@ def graphs(names, cases, block_cases):
         return block_cases[:1] if residual and quant in ONE_CASE_WITH_ADD else block_cases
 
     params = [
-        pytest.param(residual, quant, *case.values, id=f"{_kind_id(residual, quant)}-{case.id}")
+        pytest.param(residual, quant, "", *case.values, id=f"{_kind_id(residual, quant)}-{case.id}")
         for residual, quant in KINDS
         for case in cases_of(residual, quant)
         if residual != "fp32" or case.id in FP32_SUM_CASES
     ]
-    return pytest.mark.parametrize(f"residual,quant,{names}", params)
+    for residual, quant, zero_centered in zero_centered_kinds:
+        first, *others = cases_of(residual, quant)
+        extra = [case for case in others if case.id in ZERO_CENTERED_CASES[zero_centered]] if (residual, quant) == (False, None) else []
+        params += [
+            pytest.param(residual, quant, zero_centered, *case.values, id=f"{_kind_id(residual, quant, zero_centered)}-{case.id}") for case in (first, *extra)
+        ]
+    return pytest.mark.parametrize(f"residual,quant,zero_centered,{names}", params)
 
 
 INPUTS = graphs("in_dtype,w_dtype,hidden", CASES, BLOCK_CASES)
@@ -124,6 +158,11 @@ KNOWN_HIDDEN = [pytest.param(4096, id="h4096"), pytest.param(131072, id="h131072
 def _residual(x, seed, residual):
     """With ``residual``, rows of the shape and dtype of ``x`` to add into it; otherwise None."""
     return adversarial(x.shape[0], x.shape[-1], x.dtype, seed, x.device) if residual else None
+
+
+def _weight(hidden, dtype, seed, device, zero_centered):
+    """The weight of a graph: ``weight``, or for a zero-centered scale one near zero (``centered_weight``)."""
+    return (centered_weight if zero_centered else weight)(hidden, dtype, seed, device)
 
 
 def _block_rows(out, quant, rows, hidden):
@@ -242,38 +281,47 @@ def _reference_close(x, w, out, quant=None):
 
 @INPUTS
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual, quant):
+def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual, quant, zero_centered):
+    check_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual, quant, zero_centered)
+
+
+def check_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual, quant, zero_centered=""):
+    """A graph kind replays its bytes, which are those of the exact model, and lies within rounding of an FP64
+    reference."""
     x = adversarial(ROWS, hidden, in_dtype, 11, bi_device)
-    w = weight(hidden, w_dtype, 12, bi_device)
+    w = _weight(hidden, w_dtype, 12, bi_device, zero_centered)
     r = _residual(x, 13, residual)
-    graph, run = _build(x, r, w, quant, training=training, fp32_sum=residual == "fp32")
+    graph, run = _build(x, r, w, quant, training=training, fp32_sum=residual == "fp32", zero_centered=zero_centered)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
     got = assert_replays(run)
-    assert_bitwise(got, _expected(x, r, w, training, quant, fp32_sum=residual == "fp32"), "exact model")
+    scale = zero_centered_weight(w, zero_centered)
+    assert_bitwise(got, _expected(x, r, scale, training, quant, fp32_sum=residual == "fp32"), "exact model")
     if r is not None:
         assert torch.equal(got["sum"], x + r), "the sum differs from torch.add"
-    _reference_close(x if r is None else (add_fp32(x, r) if residual == "fp32" else got["sum"]), w, got, quant)
+    _reference_close(x if r is None else (add_fp32(x, r) if residual == "fp32" else got["sum"]), scale, got, quant)
 
 
 @pytest.mark.parametrize(
-    "residual,quant,in_dtype,w_dtype,hidden",
+    "residual,quant,in_dtype,w_dtype,hidden,zero_centered",
     [
-        pytest.param(False, None, *CASES[0].values, id="rmsnorm-bf16-h4096"),
-        pytest.param(False, None, *CASES[-1].values, id="rmsnorm-bf16-h131072-cluster"),
-        pytest.param("fp32", "nvfp4", *CASES[0].values, id="add-fp32-rmsnorm-nvfp4-bf16-h4096"),
+        pytest.param(False, None, *CASES[0].values, "", id="rmsnorm-bf16-h4096"),
+        pytest.param(False, None, *CASES[-1].values, "", id="rmsnorm-bf16-h131072-cluster"),
+        pytest.param("fp32", "nvfp4", *CASES[0].values, "", id="add-fp32-rmsnorm-nvfp4-bf16-h4096"),
+        pytest.param("fp32", None, *CASES[0].values, "fp32", id="zero-centered-fp32-add-fp32-rmsnorm-bf16-h4096"),
     ],
 )
-def test_pdl_launch_computes_the_class(bi_device, in_dtype, w_dtype, hidden, residual, quant):
+def test_pdl_launch_computes_the_class(bi_device, in_dtype, w_dtype, hidden, residual, quant, zero_centered):
     """A graph whose rmsnorm sets ``enable_pdl`` computes the class's bytes: the wait before the first global access
     (after a cluster's barrier) and the release after the row walk (before the 128x4 padding pass) are the code PDL
-    adds, the same under every graph kind."""
+    adds, the same under every graph kind, a zero-centered scale included."""
     x = adversarial(ROWS, hidden, in_dtype, 14, bi_device)
-    w = weight(hidden, w_dtype, 15, bi_device)
+    w = _weight(hidden, w_dtype, 15, bi_device, zero_centered)
     r = _residual(x, 16, residual)
     fp32_sum = residual == "fp32"
-    graph, run = _build(x, r, w, quant, training=True, pdl=True, fp32_sum=fp32_sum)
+    graph, run = _build(x, r, w, quant, training=True, pdl=True, fp32_sum=fp32_sum, zero_centered=zero_centered)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
-    assert_bitwise(assert_replays(run), _expected(x, r, w, True, quant, fp32_sum=fp32_sum), "exact model")
+    expected = _expected(x, r, zero_centered_weight(w, zero_centered), True, quant, fp32_sum=fp32_sum)
+    assert_bitwise(assert_replays(run), expected, "exact model")
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "cuda-graph"])
@@ -326,17 +374,18 @@ def test_pdl_launches_read_the_preceding_rows(bi_device, capture):
 
 
 @INPUTS
-def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual, quant):
+def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual, quant, zero_centered):
     x = adversarial(ROWS, hidden, in_dtype, 21, bi_device)
-    w = weight(hidden, w_dtype, 22, bi_device)
+    w = _weight(hidden, w_dtype, 22, bi_device, zero_centered)
     r = _residual(x, 24, residual)
-    full = _build(x, r, w, quant, training=True, fp32_sum=residual == "fp32")[1]()
+    kinds = dict(training=True, fp32_sum=residual == "fp32", zero_centered=zero_centered)
+    full = _build(x, r, w, quant, **kinds)[1]()
 
     def rows_of(index):
         return {name: value[index] for name, value in full.items()}
 
     def run(index):
-        return _build(x[index], _rows(r, index), w, quant, training=True, fp32_sum=residual == "fp32")[1]()
+        return _build(x[index], _rows(r, index), w, quant, **kinds)[1]()
 
     rows = [129, 0, 129, 134, 17]
     assert_bitwise(run(rows), rows_of(rows), "reordered and duplicated rows")
@@ -347,17 +396,17 @@ def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual
     r_neighbours = _residual(x, 25, residual)
     if r is not None:
         r_neighbours[129] = r[129]
-    changed = _build(neighbours, r_neighbours, w, quant, training=True, fp32_sum=residual == "fp32")[1]()
+    changed = _build(neighbours, r_neighbours, w, quant, **kinds)[1]()
     assert_bitwise({name: value[129] for name, value in changed.items()}, rows_of(129), "changed neighbours")
 
 
-@INPUTS
-def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden, residual, quant):
+@graphs("in_dtype,w_dtype,hidden", CASES, BLOCK_CASES, ZERO_CENTERED_FORMS[:1])
+def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden, residual, quant, zero_centered):
     x = adversarial(ROWS, hidden, in_dtype, 31, bi_device)
-    w = weight(hidden, w_dtype, 32, bi_device)
+    w = _weight(hidden, w_dtype, 32, bi_device, zero_centered)
     r = _residual(x, 33, residual)
-    inference = _build(x, r, w, quant, fp32_sum=residual == "fp32")[1]()
-    training = _build(x, r, w, quant, training=True, fp32_sum=residual == "fp32")[1]()
+    inference = _build(x, r, w, quant, fp32_sum=residual == "fp32", zero_centered=zero_centered)[1]()
+    training = _build(x, r, w, quant, training=True, fp32_sum=residual == "fp32", zero_centered=zero_centered)[1]()
     assert_bitwise({name: training[name] for name in inference}, inference, "training vs inference")
 
 
@@ -367,6 +416,23 @@ def test_every_placement_computes_the_class(bi_device, hidden):
     from cudnn.norm.batch_invariant._knobs import knob_space
 
     assert_placements(bi_device, ROWS, hidden, torch.bfloat16, knob_space)
+
+
+@pytest.mark.parametrize(
+    "hidden, heads, quant, zero_centered, choose_placements",
+    [
+        pytest.param(4096, 1, None, "fp32", staging_placements, id="fp32-h4096"),
+        pytest.param(7, 1, None, "bf16", row_group_placements, id="bf16-h7-2byte-granules"),
+        pytest.param(128, 8, None, "fp32", row_group_placements, id="fp32-8x128-heads"),
+        pytest.param(4096, 1, "nvfp4", "fp32", staging_placements, id="fp32-h4096-nvfp4"),
+    ],
+)
+def test_zero_centered_placements_compute_the_class(bi_device, hidden, heads, quant, zero_centered, choose_placements):
+    """Placements of a zero-centered scale: staged and direct loads, rows held in registers or read back, CTAs of
+    several rows (of several tokens and heads), granules of one element, and a block-scaled Y."""
+    assert_placements(
+        bi_device, 17 * heads if heads > 1 else ROWS, hidden, torch.bfloat16, choose_placements, heads=heads, quant=quant, zero_centered=zero_centered
+    )
 
 
 @pytest.mark.parametrize("hidden, dtype", CLUSTER_CLASSES)
@@ -440,9 +506,9 @@ def test_rows_across_waves(bi_device):
     assert_bitwise(build(x[picks], w)[1](), {"y": full["y"][picks]}, "rows of later waves")
 
 
-@graphs("hidden,most", OVERRIDE_SHAPES, OVERRIDE_SHAPES[:1])
+@graphs("hidden,most", OVERRIDE_SHAPES, OVERRIDE_SHAPES[:1], ZERO_CENTERED_FORMS)
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_row_count_overrides(bi_device, hidden, most, training, residual, quant):
+def test_row_count_overrides(bi_device, hidden, most, training, residual, quant, zero_centered):
     """One graph runs every row count through shape overrides (of every row operand and the inverse RMS), with the bytes
     of a graph built for that count."""
     from cudnn.norm.batch_invariant._heuristic import reachable
@@ -450,9 +516,10 @@ def test_row_count_overrides(bi_device, hidden, most, training, residual, quant)
     from cudnn.norm.batch_invariant._spec import QuantEpilogue
 
     x = adversarial(most, hidden, torch.bfloat16, 71, bi_device)
-    w = weight(hidden, torch.bfloat16, 72, bi_device)
+    w = _weight(hidden, torch.bfloat16, 72, bi_device, zero_centered)
     r = _residual(x, 73, residual)
-    graph, run = _build(x, r, w, quant, training=training, override=True, fp32_sum=residual == "fp32")
+    kinds = dict(training=training, fp32_sum=residual == "fp32", zero_centered=zero_centered)
+    graph, run = _build(x, r, w, quant, override=True, **kinds)
     # One row count per placement the plan may pick, the smallest that picks it, and the declared count.
     epilogue = None
     if quant == "fp8":
@@ -460,14 +527,16 @@ def test_row_count_overrides(bi_device, hidden, most, training, residual, quant)
     elif quant is not None:
         epilogue = block_epilogue(BLOCK_GRAPHS[quant][0])
     first = {}
+    shape = dict(residual=residual, quant=epilogue, fp32_sum=residual == "fp32", zero_centered=zero_centered)
     for rows in range(1, most + 1):
-        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index, residual=residual, quant=epilogue).knobs, rows)
-    cls = select_schedule(most, hidden, "bf16", bi_device.index, residual=residual, quant=epilogue).cls
+        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index, **shape).knobs, rows)
+    cls = select_schedule(most, hidden, "bf16", bi_device.index, **shape).cls
     assert set(first) == reachable(cls, *part_for(bi_device.index, cls))
+    scale = zero_centered_weight(w, zero_centered)
     for rows in sorted({*first.values(), most}):
-        expected = _expected(x[:rows], _rows(r, slice(rows)), w, training, quant, fp32_sum=residual == "fp32")
+        expected = _expected(x[:rows], _rows(r, slice(rows)), scale, training, quant, fp32_sum=residual == "fp32")
         assert_bitwise(run(rows), expected, f"{rows} rows through overrides")
-        built = _build(x[:rows], _rows(r, slice(rows)), w, quant, training=training, fp32_sum=residual == "fp32")[1]()
+        built = _build(x[:rows], _rows(r, slice(rows)), w, quant, **kinds)[1]()
         assert_bitwise(run(rows), built, f"{rows} rows against a graph built for them")
 
 
@@ -594,23 +663,25 @@ def test_kernel_row_strides(bi_device):
     assert torch.isnan(y_store[:, hidden:].float()).all(), "the kernel wrote outside its rows"
 
 
-@graphs("hidden", KNOWN_HIDDEN, KNOWN_HIDDEN[:1])
+@graphs("hidden", KNOWN_HIDDEN, KNOWN_HIDDEN[:1], ZERO_CENTERED_FORMS)
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_known_bytes(bi_device, hidden, training, residual, quant):
+def test_known_bytes(bi_device, hidden, training, residual, quant, zero_centered):
     x = adversarial(37, hidden, torch.bfloat16, 71, bi_device)
-    w = weight(hidden, torch.bfloat16, 72, bi_device)
+    w = _weight(hidden, torch.bfloat16, 72, bi_device, zero_centered)
     r = _residual(x, 73, residual)
     fp32_sum = residual == "fp32"
     if quant in BLOCK_GRAPHS:
         # The raw buffers, the padding of the 128x4 (or the column) layout included.
         recipe, layout, copy = BLOCK_GRAPHS[quant]
         layout = layout if isinstance(layout, tuple) or layout == "column" else "128x4"
-        run = build_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training, fp32_sum=fp32_sum)[1]
-        expected = exact_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training, fp32_sum=fp32_sum)
+        kinds = dict(recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training, fp32_sum=fp32_sum)
+        run = build_block_quant(x, w, **kinds, zero_centered=zero_centered)[1]
+        expected = exact_block_quant(x, zero_centered_weight(w, zero_centered), **kinds)
     else:
-        run, expected = _build(x, r, w, quant, training=training, fp32_sum=fp32_sum)[1], _expected(x, r, w, training, quant, fp32_sum=fp32_sum)
+        run = _build(x, r, w, quant, training=training, fp32_sum=fp32_sum, zero_centered=zero_centered)[1]
+        expected = _expected(x, r, zero_centered_weight(w, zero_centered), training, quant, fp32_sum=fp32_sum)
     out = assert_replays(run)
     assert_bitwise(out, expected, "exact model")
-    op = _kind_id(residual, None).replace("-", "_") + (f"_{quant}" if quant else "")
+    op = _kind_id(residual, None, zero_centered).replace("-", "_") + (f"_{quant}" if quant else "")
     inputs = {"x": x, "w": w} if r is None else {"x": x, "residual": r, "w": w}
     assert_golden(f"batch_invariant_{op}_bf16_h{hidden}_{'training' if training else 'inference'}", inputs, out, baseline_dir=GOLDENS)
