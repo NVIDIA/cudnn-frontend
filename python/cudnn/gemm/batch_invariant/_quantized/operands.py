@@ -155,9 +155,9 @@ class StaticPlan:
         self.num_mcast_ctas_b = cute.size(self.cluster_layout_vmnk.shape[1])
         self.is_a_mcast = self.num_mcast_ctas_a > 1
         self.is_b_mcast = self.num_mcast_ctas_b > 1
-        if a_in_tmem and knobs.tile_n >= 128:
-            # Smaller stores leave more room for staging the wide router tiles.
-            # With narrow tiles the extra stores cost more at small M.
+        if a_in_tmem and knobs.tile_n >= 128 and not cta_chunks:
+            # Smaller stores leave more room for staging the wide router tiles of a workspace split.
+            # With narrow tiles, or the in-CTA chunk fold, the extra stores cost more than that room gains.
             self.epi_tile = (cute.make_layout(128), cute.make_layout(16))
         else:
             self.epi_tile = utils.sm100.compute_epilogue_tile_shape(self.cta_tile_shape_mnk, knobs.use_2cta_instrs, c_layout, c_dtype)
