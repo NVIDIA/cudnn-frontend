@@ -4345,8 +4345,8 @@ _STRUCTURED_OPS = {
             "preceding_transition",
             "open_chunk",
             "positions",
-            "train_states",
         ),
+        keyword_inputs=("train_states",),
         attrs=(
             "num_householder",
             "scale",

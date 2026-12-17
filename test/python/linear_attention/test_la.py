@@ -5506,7 +5506,8 @@ def test_gdp_train_states_custom_op_matches_the_eager_call(backend):
 def test_gdp_train_states_declines_by_name(backend):
     """A ``train_states`` the forward cannot honour is refused with a typed error that names it, before anything is
     written: outside the stateless ``call_invariant`` call, of another dtype, shape, row count, layout or alignment,
-    sharing bytes with an operand, or in a call that asks for a gradient."""
+    sharing bytes with an operand (as given, a zero-stride view included), with a lazily negated operand, or in a call
+    that asks for a gradient."""
     case = step_case(seq_lens=[130, 70])
     q, k, v, g, beta, cu, n = op_args(case)
     kw = dict(batch_invariant=True, call_invariant=True)
@@ -5562,6 +5563,14 @@ def test_gdp_train_states_declines_by_name(backend):
             args = {**operands, name: inside(t, at)}
             with pytest.raises(ValueError, match=f"train_states must not alias {name}"):
                 call(states, tuple(args.values()))
+    for name in ("k", "v", "beta"):  # a zero-stride view is checked where it lies, not where its copy does
+        t = operands[name]
+        row = store[: t[0].numel() * t.element_size() // 4].view(t.dtype).view(1, *t.shape[1:])
+        with pytest.raises(ValueError, match=f"train_states must not alias {name}"):
+            call(states, tuple({**operands, name: row.expand(t.shape)}.values()))
+    for name in ("q", "k", "v", "g", "beta"):
+        with pytest.raises(NotImplementedError, match=f"stored bytes of {name}"):
+            call(states, tuple({**operands, name: torch._neg_view(operands[name])}.values()))
     for name in ("q", "beta"):
         leaf = operands[name].clone().requires_grad_(True)
         with pytest.raises(NotImplementedError, match=f"forward only \\({name} requires grad\\)"):
@@ -5628,6 +5637,90 @@ def test_gdp_train_states_version_moves_only_for_a_call_that_wrote(backend):
     train_fwd(case, states)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         loss.backward()
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
+    """A graph with the ``train_states`` port protects the buffer without the wrapper: it does not build with fewer rows
+    than the call can store, and each execute refuses a bound buffer of another dtype or extent, with spaced rows, off a
+    16-byte boundary or sharing bytes with an operand, on a cold plan and behind many rebinds.  A lazily negated read
+    operand is refused behind a warm launcher as on the first call, and ``train_states`` is a keyword of the builder."""
+    import cudnn
+    from cudnn import cpp_launcher
+    from cudnn.linear_attention.ops import gdp as gdp_ops
+
+    case = step_case(seq_lens=[67], H=2)
+    q, k, v, g, beta, cu, n = op_args(case)
+    rows = la_ops.gated_delta_product_train_state_slots(67, 1)
+    shape = (rows, case.HO, case.V, case.K)
+    assert rows == 2
+    short = torch.full((3, *shape[1:]), TRAIN_FILL, device="cuda")
+    with monkeypatch.context() as patched:
+        patched.setattr(gdp_ops, "check_train_states", lambda *args, **kwargs: None)
+        with pytest.raises(ValueError, match="train_states must be \\[rows, .* with rows >= 2"):
+            train_fwd(case, short[1:2], output_final_state=False)
+    assert bool((short == TRAIN_FILL).all())
+
+    known = set(gdp_ops.fprop_cache)
+    want_states = torch.full(shape, TRAIN_FILL, device="cuda")
+    want = train_fwd(case, want_states, output_final_state=False)[0].clone()
+    (key,) = set(gdp_ops.fprop_cache) - known
+    graph, ports = gdp_ops.fprop_cache[key]
+
+    def execute(states, **swap):
+        held = dict(q=q, k=k, v=v, g=g, beta=beta, cu=cu, O=torch.empty_like(want)) | swap
+        pack = {ports[name]: t for name, t in held.items()} | {ports["train_states"]: states}
+        workspace, handle = gdp_ops.make_execution_resources(graph, q.device)
+        gdp_ops.execute_graph(graph, pack, workspace, handle, None)
+        return held["O"]
+
+    count = math.prod(shape)
+    store = torch.full((count + 4096,), TRAIN_FILL, device="cuda")
+    inside = store[:count].view(shape)
+    gate = store[64 : 64 + g.numel()].view(g.shape)
+    refused = [
+        ("must be bound to", short[1:2], {}),
+        ("must be bound to", torch.zeros(shape, dtype=torch.float64, device="cuda"), {}),
+        ("must be bound to", torch.zeros(2 * rows, *shape[1:], device="cuda")[::2], {}),
+        ("must be bound to", torch.zeros(shape, device="cuda").transpose(0, 1), {}),
+        ("must be bound to", store[1 : 1 + count].view(shape), {}),
+        ("must not share bytes with g", inside, dict(g=gate)),
+        ("must not share bytes with O", inside, dict(O=store[1024 : 1024 + want.numel() // 2].view(want.dtype).view(want.shape))),
+    ]
+    assert rows == case.HO  # the transposed buffer has the declared shape
+    for _ in range(2):
+        for message, states, swap in refused:
+            with pytest.raises(ValueError, match=f"train_states {message}"):
+                execute(states, **swap)
+        assert bool((store == TRAIN_FILL).all()) and bool((short == TRAIN_FILL).all()), "a refused execute wrote"
+        for _warm in range(2 * cpp_launcher.HOT_CALLS + 2):  # warm rebinds, each to a fresh buffer
+            states = torch.full(shape, TRAIN_FILL, device="cuda")
+            assert_bitwise("o of a rebound execute", execute(states), want)
+            assert_bitwise("rows of a rebound execute", states, want_states)
+
+    for _ in range(2 * cpp_launcher.HOT_CALLS + 2):
+        train_fwd(case, torch.full(shape, TRAIN_FILL, device="cuda"), output_final_state=False)
+    states = torch.full(shape, TRAIN_FILL, device="cuda")
+    for name, t in dict(q=q, k=k, v=v, g=g, beta=beta).items():
+        lazy = {**dict(q=q, k=k, v=v, g=g, beta=beta), name: torch._neg_view(t)}
+        with pytest.raises(NotImplementedError, match=f"stored bytes of {name}"), torch.no_grad():
+            op("gdp")(*lazy.values(), cu, n, batch_invariant=True, call_invariant=True, train_states=states)
+    assert bool((states == TRAIN_FILL).all())
+    plain = train_fwd(case, states, output_final_state=False)[0].clone()
+    with torch.no_grad():
+        resolved = op("gdp")(q, k, torch._neg_view(v).resolve_neg(), g, beta, cu, n, batch_invariant=True, call_invariant=True, train_states=states)[0].clone()
+        direct = op("gdp")(q, k, -v, g, beta, cu, n, batch_invariant=True, call_invariant=True, train_states=states)[0]
+    assert_bitwise("o of a resolved negative view", resolved, direct)
+    assert not torch.equal(resolved, plain)
+
+    builder = cudnn.pygraph()
+    tensors = [
+        builder.tensor(list(t.shape), data_type=gdp_ops.torch_dtype_to_cudnn(t.dtype), name=name)
+        for name, t in dict(q=q, k=k, v=v, g=g, beta=beta, cu=cu).items()
+    ]
+    builder.gdp(*tensors, *([None] * 8), n, 0.125)
+    series = builder.tensor(list(shape), data_type=cudnn.data_type.FLOAT, name="train_states")
+    cudnn.pygraph().gdp(*tensors, train_states=series, num_householder=n, batch_invariant=True, call_invariant=True)
 
 
 def token_major_views(case, pad=24):

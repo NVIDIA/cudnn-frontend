@@ -468,6 +468,7 @@ def run_gdp_fwd(
     """
     if train_states is not None and _train_phase.at is None:  # never back from "launch": verify mode runs the body twice
         _train_phase.at = "checks"
+    given = (k, v, beta)
     total, H, K = q.shape
     n = int(num_householder)
     if n < 1:
@@ -555,7 +556,7 @@ def run_gdp_fwd(
     if train_states is not None:
         if not call_invariant or initial_state is not None:
             raise ValueError("gated_delta_product: train_states is written by a stateless call_invariant call from the zero state (no initial_state)")
-        read = (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias))
+        read = (("q", q), *zip(("k", "v", "beta"), given), ("g", g), ("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias))
         check_train_states(train_states, q, max(H, HV), N, n, (("output", output),), read)
     state0 = initial_state if initial_state is not None else None
     state_out_dtype = state0.dtype if state0 is not None else torch.float32

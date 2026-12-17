@@ -11,7 +11,7 @@ from typing import List, Sequence
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint
-from ..frost.common.gdp_slot import BLOCK_TOKENS, KEY_DIM, STEPS, VALUE_DIM
+from ..frost.common.gdp_slot import BLOCK_TOKENS, KEY_DIM, STEPS, VALUE_DIM, block_start_rows
 
 NAME = "gated_delta_product"
 
@@ -22,7 +22,7 @@ def train_state_slots(total_tokens: int, num_sequences: int) -> int:
     T, N = int(total_tokens), int(num_sequences)
     if T < 0 or N < 0:
         raise ValueError(f"{NAME}: train_states is sized by non-negative counts, got {T} tokens in {N} sequences")
-    return max(1, min(T, (T + (BLOCK_TOKENS - 1) * N) // BLOCK_TOKENS))
+    return block_start_rows(T, N)
 
 
 def train_state_rows(seq_lens: Sequence[int]) -> List[List[int]]:
@@ -37,15 +37,26 @@ def train_state_rows(seq_lens: Sequence[int]) -> List[List[int]]:
 
 
 OPERAND_NAMES = ("q", "k", "v", "g", "beta", "cu_seqlens", "a_log", "dt_bias")
+IS_NEG = torch.Tensor.is_neg
 
 
 def refuse_train_states_flags(train_states, operands) -> None:
     """The checks a launcher signature does not hold, over the call's tensors in ``OPERAND_NAMES`` order: ``TypeError``
-    for a non-tensor, ``NotImplementedError`` for grad or the lazy negative bit."""
+    for a non-tensor, ``NotImplementedError`` for grad or the lazy negative bit (on the buffer and on what the kernels read)."""
     if not isinstance(train_states, torch.Tensor):
         raise TypeError(f"{NAME}: train_states must be a torch.Tensor, got {type(train_states).__name__}")
     if train_states.is_neg():
         raise NotImplementedError(f"{NAME}: train_states is written as stored bytes and cannot carry the lazy negative bit")
+    try:
+        lazy = True in map(IS_NEG, operands[:6]) or (operands[6] is not None and operands[6].is_neg()) or (operands[7] is not None and operands[7].is_neg())
+    except (TypeError, AttributeError):  # a non-tensor operand fails in the op's own checks
+        lazy = False
+    if lazy:
+        name = next(name for name, t in zip(OPERAND_NAMES, operands) if isinstance(t, torch.Tensor) and t.is_neg())
+        raise NotImplementedError(
+            f"{NAME}: a call with train_states reads the stored bytes of {name}, and the values of a tensor with the lazy negative bit "
+            f"(is_neg()) are their negation; pass {name}.resolve_neg()"
+        )
     if torch.is_grad_enabled():
         if train_states.requires_grad:
             raise NotImplementedError(f"{NAME}: train_states is written in place and cannot require grad")
