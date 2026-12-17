@@ -1183,6 +1183,94 @@ def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_t
     assert (tap.stats["attention.prompt"].calls, tap.stats["attention.prompt"].ok, tap.wrote) == (1, True, [])
 
 
+CACHE_ROWS = "  cache rows        the prompt's passes: "
+
+
+def _a_checked_run(model, monkeypatch, calls, moved=None, behind=40, steps=3, served=True):
+    """A run on route ``prompt-pass`` -- ``calls`` fed, then ``steps`` decode steps -- and its checks (``tie_out.run_checks``),
+    the attention layer of a pass on the stand-in of the block (``served``).  ``moved``: the feeds of the run's
+    session whose pass of ``behind`` tokens per sequence leaves, behind its last call, one key element of a row of
+    the prompt (layer 1, sequence 0, position 9) one bf16 place off what the call wrote -- ``"every"``: the run's
+    own feed and the one its checks make (a defect of the pass); ``"checks"``: the feed of the checks alone.  The
+    passes of the reference stack's own session are never touched.  -> ``(the checks, their lines by name, the
+    passes the run's session made)``."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    prompt_pass = QwenDense.prompt_pass
+    made = []
+
+    def moves_a_row(self, call, weights, state, ids, tokens):
+        out = prompt_pass(self, call, weights, state, ids, tokens)
+        if state is passes.state:  # a pass of the run's session, not of the reference stack's
+            made.append(tokens)
+            if tokens == behind and (moved == "every" or (moved == "checks" and made.count(behind) == 2)):
+                state.layers[1].tensors()[0][0, 0, 9, 1:2].view(torch.int16).bitwise_xor_(1)
+        return out
+
+    with _routed_pair(model, 2, 200) if served else contextlib.nullcontext(_pair(model, 2, 200)) as (_, passes):
+        monkeypatch.setattr(QwenDense, "prompt_pass", moves_a_row)
+        try:
+            for call in calls:
+                ids = passes.prefill(call)
+            for _ in range(steps):
+                ids = passes.step(ids)
+            checks = tie_out.run_checks(passes, prompt_tokens=0)
+        finally:
+            monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+    return checks, _named(checks), made
+
+
+def test_the_checks_of_a_run_hold_every_byte_of_the_cache_rows_its_passes_wrote(monkeypatch):
+    """The checks of a run feed its passes again with the block's own results going on, as the run's do, and judge every call
+    of the block at its call.  The rows a judged call wrote into the pool are kept once and read again behind the
+    prompt, on a line of their own, ``cache rows``.  A pass that leaves one element of a row of the prompt one bf16
+    place off what its call wrote -- in every feed of the session, so the replay repeats it, every call is judged
+    in front of it and the tokens stay inside their band -- fails that line and the run, by the layer; no other line
+    of the run fails.  So does the same change in the passes of the checks alone, and one behind the last pass of
+    the prompt.  A run whose passes are chains prints no such line, and the line counts in no ``judged``."""
+    model = _tiny_model()
+    prompts = _prompts(2, 70)
+    calls = [[p[:40] for p in prompts], [p[40:] for p in prompts]]  # passes of 40, 24 and 6 tokens per sequence
+    held = CACHE_ROWS + (
+        "every row a judged call wrote into the cache of its layer is, behind the prompt, byte for byte what the call left there "
+        "(140 pool rows of 1 attention layer)    PASS"
+    )
+    gone = CACHE_ROWS + "a row a pass wrote is no longer as its call left it, at layer 1 (140 pool rows of 1 attention layer read behind the prompt)    FAIL"
+
+    def failed(lines):
+        return [name for name, line in lines.items() if line.endswith("    FAIL")]
+
+    # nothing moved: the line holds, behind the lines of the block in the passes fed again and in front of the tokens
+    clean, lines, made = _a_checked_run(model, monkeypatch, calls)
+    assert made == [40, 24, 6, 40, 24, 6], "two feeds of the session: the run's, then the one its checks make"
+    assert clean.ok and lines["cache rows"] == held and not failed(lines), clean.text()
+    of_passes = [line for line in clean.lines if line.startswith("  blocks            the prompt's passes: ")]
+    assert len(of_passes) == 1 and of_passes[0].endswith("    PASS"), clean.text()
+    at = clean.lines.index(held)
+    assert clean.lines.index(of_passes[0]) < at < clean.lines.index(lines["tokens"]), clean.text()
+    assert any(line.startswith("    attention.prompt ") and "    3 calls  " in line and line.endswith(HELD) for line in clean.lines[:at]), clean.text()
+
+    # a row of the prompt moved behind a pass of every feed: every call was judged in front of it and the replay repeats it
+    for behind in (40, 6):  # behind the first pass of the prompt, and behind its last
+        wrong, lines, made = _a_checked_run(model, monkeypatch, calls, "every", behind)
+        assert made == [40, 24, 6, 40, 24, 6]
+        assert not wrong.ok and failed(lines) == ["cache rows"] and lines["cache rows"] == gone, (behind, wrong.text())
+        assert [line for line in wrong.lines if line.startswith("    attention.prompt ")] == [
+            line for line in clean.lines if line.startswith("    attention.prompt ")
+        ], "each call was inside its band, to the digit: the row moved behind it"
+        assert wrong.judged == clean.judged, "the line is no judged block"
+
+    # ... and behind a pass of the checks' feed alone: the line fails by its name there too
+    wrong, lines, _ = _a_checked_run(model, monkeypatch, calls, "checks")
+    assert not wrong.ok and lines["cache rows"] == gone, wrong.text()
+
+    # passes of chains alone: no call wrote a pool under the hook, and no such line is printed
+    plain, lines, made = _a_checked_run(model, monkeypatch, calls, served=False)
+    assert plain.ok and made == [40, 24, 6, 40, 24, 6] and "cache rows" not in lines, plain.text()
+    assert not any("the prompt's passes: " in line and line.startswith(("  blocks  ", "  cache rows  ")) for line in plain.lines), plain.text()
+
+
 def _a_key_row_of_zeros(pool, at, width):
     page, row = at[3]
     pool[page, :, row, :width] = 0

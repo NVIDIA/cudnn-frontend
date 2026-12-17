@@ -2669,7 +2669,15 @@ decode steps -- a pass that is wrong is wrong alike on both -- and a line under 
 serves a block of the passes, the passes fed again run under a hook (`tie_out.PassTap`): every call of that block is
 judged in the band of its row against its twin, from the state the pass left, on `blocks` lines of their own (`the
 prompt's passes:`), and with the kernel check one pass is traced on its own behind the steps' check (`kernels, a pass`,
-below).
+below). Where such a call writes the attention cache -- an attention layer on the gated attention block -- one line
+more stands behind those `blocks` lines, `cache rows`: the rows of the call's positions are kept once, as the call left
+them, and read again behind the prompt, in front of the first step. These passes go on with the block's own results,
+as the run's do, so the rows are the block's own; a row that is no longer, byte for byte, what its call left there
+fails the line by its layer, and the run. A run without such a call prints no such line.
+
+```
+  cache rows        the prompt's passes: every row a judged call wrote into the cache of its layer is, behind the prompt, byte for byte what the call left there (<rows> pool rows of <n> attention layers)    PASS
+```
 
 **The pass check of a run.** A run of the program on the route therefore makes one check more, behind its other checks
 and on every stack -- `--stack reference`, whose plain run checks nothing else, included: `tie_out.pass_checks(session,
@@ -2792,7 +2800,11 @@ the feed of `hand-over` have a line of their own:
   recurrent states behind the prompt -- the operation's against the decode steps' -- is printed and never gated: no
   band is declared for it, and the state the row leaves in a call is judged in the band of its block. The rows
   behind the prompt of every attention cache are gated byte for byte against the decode steps': this feed leaves
-  them untouched too, whatever serves its blocks, and a write there fails the line by the layer's name.
+  them untouched too, whatever serves its blocks, and a write there fails the line by the layer's name. The feed runs
+  without a hook, as a run does, so the rows of the prompt's own positions are not read at their calls here: what a
+  call of the block wrote is held to the end of the prompt on the held pass (`attention cache`, the chain's rows
+  going on) and, with the block's own rows going on, by the checks of a run in the passes they feed again (`cache
+  rows`, "The checks" above) -- not by this line.
 * `next token`, where the attention layer of the pass is on the gated attention block: of the same feed as
   `hand-over`, the ids `prefill` returned, the ids the state keeps and the ids of the last token of every part and
   behind it are those of the decode steps, byte for byte -- whatever the decode steps run on, and whether or not the

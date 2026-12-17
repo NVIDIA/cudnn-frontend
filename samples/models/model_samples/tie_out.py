@@ -1062,17 +1062,21 @@ class PassTap:
     on PyTorch's own (band ``same``), is called as it is and counted nowhere.  One sequence alone is not run here:
     no row of a pass names a class on which its entry is batch-invariant.
 
-    ``wrote`` keeps, of a pass that goes on with the reference's results, per judged call that writes a pool of pages
-    -- an attention layer in one call, whose twin keeps the position, the tokens per sequence and the sequences of
-    the call (``terms``) --, the layer, the cache, and ONE copy of the rows the call's positions name, as the pass
-    goes on with them: the comparison holds the end of the prompt to them, every byte (``_left_lines``).  The
-    whole-cache copies a call is judged with are dropped when it returns: a checked prompt keeps its own rows once
-    per attention layer, whatever the capacity of the session."""
+    ``wrote`` keeps, per judged call that writes a pool of pages -- an attention layer in one call, whose twin keeps
+    the position, the tokens per sequence and the sequences of the call (``terms``) --, the layer, the cache, and
+    ONE copy of the rows the call's positions name, as the pass goes on with them.  A pass that goes on with the
+    reference's results keeps them, the chain's rows: the comparison holds the end of the prompt to them, every
+    byte, on its line **attention cache** (``_left_lines``).  A pass that goes on with the provider's keeps them
+    where it is asked to (``rows=True``), the block's own rows: the checks of a run hold the end of the prompt to
+    them, every byte, on their line **cache rows** (``_wrote_line``); asked for nothing it keeps none, and no line
+    reads them.  The whole-cache copies a call is judged with are dropped when it returns: a checked prompt keeps
+    its own rows once per attention layer, whatever the capacity of the session."""
 
-    def __init__(self, session, reference, forced: str = "provider", on_demand=None):
+    def __init__(self, session, reference, forced: str = "provider", on_demand=None, rows: Optional[bool] = None):
         if forced not in ("provider", "reference"):
             raise ValueError(f"a checked pass goes on with the provider's results or the reference's; got forced={forced!r}")
         self.session, self.reference, self.forced, self.on_demand = session, reference, forced, on_demand
+        self.keeps = forced == "reference" if rows is None else bool(rows)  # whether ``wrote`` is filled
         self.stats: Dict[str, BlockStats] = {}
         self.rows: Dict[str, object] = {}
         self.blocks: Dict[str, object] = {}
@@ -1100,12 +1104,28 @@ class PassTap:
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
             BlockTap._load(holders, after)
         terms = getattr(ref, "terms", None)  # of the twin of a whole attention layer: the position, the tokens per sequence, the sequences of the call
-        for holder in holders if self.forced == "reference" and getattr(terms, "sequences", None) is not None else ():
+        for holder in holders if self.keeps and getattr(terms, "sequences", None) is not None else ():
             for number, pool in enumerate(_tensors(holder)):
                 if hasattr(holder, "keys") and pool.dim() == 4:  # the attention cache of the layer, a pool of pages: a position is written once
                     index = _pool_rows(pool, terms)
                     self.wrote.append((layer, holder, number, index, pool[index[:, 0], :, index[:, 1]].clone()))
         return ref_out if self.forced == "reference" else out
+
+
+def _wrote_line(wrote: Sequence[tuple]) -> Tuple[bool, str]:
+    """The line **cache rows** of a run's checks: the rows that the judged calls of the passes fed again wrote into a pool of
+    pages (``PassTap.wrote``: one copy per call, as the pass went on with them -- the kernel row's own results) against
+    the same rows of the same pool as they stand now, byte for byte.  The caller reads it behind the prompt and in
+    front of the first step: a row that anything behind its call changed -- a later call, a later pass, the wiring
+    of a pass -- fails the line, which names the layer of the first such row.  -> ``(ok, the line)``."""
+    moved = [layer for layer, holder, number, index, left in wrote if not bytes_equal(_tensors(holder)[number][index[:, 0], :, index[:, 1]], left)]
+    layers = len({layer for layer, *_ in wrote})
+    kept = f"{sum(int(left.shape[0]) for *_, left in wrote):,} pool rows of {layers} attention layer{'s' if layers != 1 else ''}"
+    if moved:
+        text = f"a row a pass wrote is no longer as its call left it, at layer {moved[0]} ({kept} read behind the prompt)"
+    else:
+        text = f"every row a judged call wrote into the cache of its layer is, behind the prompt, byte for byte what the call left there ({kept})"
+    return not moved, f"  cache rows        the prompt's passes: {text}    {_verdict(not moved)}"
 
 
 class _CallMarks:
@@ -1719,7 +1739,12 @@ def run_checks(
     -- and a line under ``tokens`` says so; :func:`prompt_checks` is the comparison that does.  Where a kernel row
     serves a block of the passes, the passes fed again run under :class:`PassTap`: every call of that block is
     judged in the band of its row against its twin, from the state the pass left, on ``blocks`` lines of their own
-    (``the prompt's passes:``); and with the kernel check one pass is traced on its own behind the steps' check
+    (``the prompt's passes:``).  Where such a call writes a pool of pages -- an attention layer in one call, on the
+    gated attention block -- the rows of its positions are kept once, as the call left them, and read again behind
+    the prompt, in front of the first step: the line **cache rows** holds them byte for byte in these passes, which
+    go on with the block's own results as the run's do, names the layer of a row that is no longer as its call left
+    it, and fails the run (``_wrote_line``; it does not count in ``Checks.judged``).  A run without such a call
+    prints no such line.  And with the kernel check one pass is traced on its own behind the steps' check
     (:func:`pass_kernel_check`, the lines ``kernels, a pass``) -- a kernel of it that is not its block's fails the
     run, and a pass that could not be observed makes the run's kernels not observed."""
     if kernels is None:
@@ -1809,14 +1834,18 @@ def run_checks(
     if session.drafter is not None and session.draft_plan.provider_parts():
         draft_tap = BlockTap(session.draft_plan, session.draft_reference_plan(), cost)
     # the passes of a routed run, fed again: a kernel row of a pass is judged there against its twin, from the state the pass left
-    pass_tap = PassTap(session, reference.pass_plan, "provider", cost) if routed else None  # every session: the hook reads the plan of each pass
+    # ... and the rows such a call wrote into a pool of pages are kept, as the pass goes on with them: read again behind the prompt
+    pass_tap = PassTap(session, reference.pass_plan, "provider", cost, rows=True) if routed else None  # every session: the hook reads the plan of each pass
     session.reset(fresh=True)
+    wrote_ok, wrote_line = True, None  # of the passes fed again: the cache rows their judged calls wrote, read behind the prompt
     try:
         own = None  # of a replayed run: the ids the step in front chose, as this pass computed them
         if routed and fed:  # the prompt again by the run's route, in its parts and launched from Python: the steps stand on what it leaves
             session.pass_tap = pass_tap
             own = session._feed_parts(prompt, parts, python=True)  # ... and the first of them feeds on the ids behind it
             session.pass_tap = None
+            if pass_tap.wrote:  # a judged call wrote a pool of pages: its rows now, behind the prompt and in front of the first step
+                wrote_ok, wrote_line = _wrote_line(pass_tap.wrote)
         for t in range(0 if routed else fed):  # the prompt's decode steps, on the decode plan: the first of them under its block check
             session.tap = prompt_tap if t < judged_prompt else None
             session.draft_tap = draft_tap if t < judged_prompt else None
@@ -1935,6 +1964,8 @@ def run_checks(
     for what, each in taps + ([("the prompt's passes: ", pass_tap)] if in_passes else []):
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
+    if wrote_line is not None:  # the passes fed again went on with rows a kernel row wrote into a pool of pages: held from each call to the end of the prompt
+        lines.append(wrote_line)
     # what the drafter's plan serves on a provider, against what a call of was judged: the two are read apart, from the plan
     # and from the tap, so that a pass that ran untapped fails here and no line of a run says its blocks were compared.  A
     # block is owed a judged call where a pass ran it in front of a step the check held: the body of a pass runs in front of
@@ -1990,7 +2021,7 @@ def run_checks(
                 f"    the prompt's decode steps: {fed} replayed in front of the traced window, their kernels not observed (the check is of the verify steps)"
             )
     session.reset(fresh=True)
-    ok = replay_ok and tail_ok and blocks_ok and tokens_ok and batch_ok and stored_ok and status != census.FAIL
+    ok = replay_ok and tail_ok and blocks_ok and wrote_ok and tokens_ok and batch_ok and stored_ok and status != census.FAIL
     recorded = ""
     if replays:
         recorded = "PASS" if replay_ok and tail_ok else (f"FAIL (first at step {first_wrong})" if not replay_ok else "FAIL (the step's own tail)")

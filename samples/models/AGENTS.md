@@ -358,8 +358,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
     - A row whose band is one of `tie_out.EXACT_IDS_BANDS` (the gated attention block) also holds the ids of the
       pass as the run feeds it to the other side's, byte for byte (`next token`), and its held feed holds, on the
       line `attention cache`, the cache rows a judged call wrote as the pass went on with them and every row behind
-      the prompt as the zeros of the reset state. Hold what no band holds -- the operands the adapter hands the
-      entry, layer by layer -- byte for byte on an entry that records its calls. Detector:
+      the prompt as the zeros of the reset state. The checks of a run hold the same rows with the block's own
+      results going on, in the passes they feed again (`cache rows`: kept at the call, read behind the prompt); the
+      feed of `hand-over` has no hook and reads no row at its call. Hold what no band holds -- the operands the
+      adapter hands the entry, layer by layer -- byte for byte on an entry that records its calls. Detector:
       `test/python/misc/test_model_samples_prompt_block.py`; the GPU cells skip, by a gate read from the table,
       where no row of the block serves the device.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 8,192 rows
