@@ -2045,6 +2045,29 @@ def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
+@pytest.mark.parametrize("page", [16, 2])
+def test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile(page, monkeypatch):
+    """Four-token steps at a group of 8 (32 live rows per KV head) pack into the swap-AB placement's 32-row tile with FP8
+    K/V at D256, over TMA-loaded pages and pages the TMA warp copies; every offered plan (fused, one chunk per CTA and the
+    persistent walk, packed or not) stores the dense prefill's rows bit for bit."""
+    monkeypatch.setitem(globals(), "H_Q", 16)
+    dtype, d = torch.bfloat16, 256
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
+    n = reqs[0][0].shape[0]
+    reference = _dense(reqs, _full(reqs), d, dtype, page=64, descale=_DESCALE).launch()
+    run = _dense(reqs, [(0, n - 4, n), (1, 513, 517), (2, 60, 64)], d, dtype, page=page, descale=_DESCALE)
+    wide = set()
+    for plan in run.plans:
+        name = run.g.get_plan_name_at_index(plan)
+        knobs = run.g.get_engine_and_knobs_at_index(plan)[1]
+        if name.startswith(SWAP) and knobs.get(cudnn.knob_type.TILE_M) == 32:
+            wide.add(knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0))
+        _assert_rows_equal(reference, run.launch(plan), f"page {page}, plan {name}")
+    assert wide == {0, 1, 2}, (wide, [run.g.get_plan_name_at_index(p) for p in run.plans])
+
+
+@pytest.mark.L0
 def test_sm_count_does_not_change_bits(monkeypatch):
     """The proposer reads the SM count (the split placement leads on a sparse grid); the rows never do."""
     from cudnn.sdpa import graph_analyzer
