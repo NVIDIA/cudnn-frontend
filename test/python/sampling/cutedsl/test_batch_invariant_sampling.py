@@ -1172,7 +1172,7 @@ def test_shapes_views_and_empty_batches(sampling_device):
     huge = torch.zeros(1, 1, device="cuda", dtype=torch.bfloat16).expand(2**32 + 1, 1)
     allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
     with pytest.raises(BatchInvariantUnsupportedError, match=r"2\^31 - 1"):
-        softmax_batch_invariant(huge)
+        softmax_batch_invariant(huge, config=C.parse_config("T32_R1_V1"))  # one row per CTA, whatever the default picks
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations
 
 
