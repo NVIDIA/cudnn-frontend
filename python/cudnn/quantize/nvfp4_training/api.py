@@ -21,7 +21,7 @@ from cuda.bindings import driver as cuda
 
 from cudnn._torch_stream import device_context, record_streams, stream_context
 from cudnn._tupledict import TupleDict
-from cudnn.frost.buffers import cutedsl_requirement_error
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_requirement_error
 
 _dsl_error = cutedsl_requirement_error("NVFP4 training quantization", require_installed=True)
 if _dsl_error is not None:
@@ -67,6 +67,9 @@ def _check_sm100_or_newer(device) -> tuple[int, int]:
     if major < 10:
         raise NotImplementedError(f"NVFP4 training quantization requires SM100+; found SM{major}{minor}")
     arch = (major, minor)
+    error = cutedsl_arch_requirement_error(arch) or cutedsl_compiler_requirement_error(arch)
+    if error:
+        raise NotImplementedError(error)
     _DEVICE_ARCHS[dev_idx] = arch
     return arch
 
@@ -148,8 +151,9 @@ def nvfp4_training_quantize_forward(
     from counter-based Philox4x32-7 keyed by ``(group_index, rng_offset, rng_seed)``.
     Repeated calls (including repeated CUDA Graph replays) with unchanged tensor
     coordinates and ``(rng_seed, rng_offset)`` produce bitwise-identical rounding
-    draws; advance ``rng_offset`` (or ``rng_seed``) per step or microbatch to
-    obtain independent stochastic draws.
+    draws. Reordering a batch can change group indices. Advance ``rng_offset``
+    (or ``rng_seed``) on a new launch or capture for fresh draws. Graph replay
+    uses the values fixed at capture.
     """
     torch = _torch()
 
