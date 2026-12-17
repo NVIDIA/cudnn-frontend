@@ -19,10 +19,21 @@ def d128_fp8_on_pair(d, window_left, deterministic):
     return (window_left is None and d == 128) or bool(deterministic)
 
 
-def select_d128_fp8(facts):
-    """prepared_sm100_d128_fp8.compile_plan: every packed THD graph and the :func:`d128_fp8_on_pair` dense graphs run the pair;
-    everything else the accumulation body."""
-    return D128_FP8_PAIR if facts.thd or d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic) else D128_FP8_ACCUMULATION
+def d128_fp8_pair_serves_window(window_left, s_q, s_kv):
+    """The pair's dQ consumer waits for a first K stage even when a query tile's window holds no key."""
+    return window_left is None or s_q <= s_kv + window_left
+
+
+def select_d128_fp8(facts, accumulation_serves=True):
+    """The legal bodies, default first. Every packed THD graph and the :func:`d128_fp8_on_pair` dense graphs run the pair.
+    Any other graph defaults to the accumulation body, and the pair stays a candidate wherever it serves the graph, since
+    determinism unspecified is no constraint. ``accumulation_serves`` is False where only the pair takes the graph."""
+    if facts.thd or d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic):
+        return D128_FP8_PAIR
+    pair = d128_fp8_pair_serves_window(facts.window_left, facts.s_q, facts.s_kv)
+    if not accumulation_serves:
+        return D128_FP8_PAIR if pair else D128_FP8_ACCUMULATION
+    return (D128_FP8_ACCUMULATION, D128_FP8_PAIR) if pair else D128_FP8_ACCUMULATION
 
 
 def select_mxfp8(facts):

@@ -9,7 +9,7 @@ import torch
 
 from cudnn.sdpa.bwd.api_dsl import SdpaBwdDsl
 from .d128_contract import ACCUMULATION, select_implementation, validate_dense_bounds, workspace_layout
-from .kernels.sm100.quantized_contract import d128_fp8_on_pair
+from .kernels.sm100.quantized_contract import D128_FP8_PAIR, d128_fp8_on_pair
 
 FP8_AMAX = ("amax_dQ", "amax_dK", "amax_dV", "amax_dP")
 _GRAD_DTYPES = (torch.float8_e4m3fn, torch.bfloat16, torch.float16)
@@ -53,8 +53,10 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         thd_ragged_offsets=None,
         amax_requested=(),
         external_delta=False,
+        implementation=None,
     ):
         names = tuple(amax_requested)
+        self._body = implementation
         unknown = [n for n in names if n not in FP8_AMAX]
         if unknown:
             raise ValueError(f"{self._NAME}: unknown amax outputs {unknown}; expected a subset of {FP8_AMAX}")
@@ -95,6 +97,12 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
     def _initialize_implementation(self):
         self._prepared = None
         self._implementation = None
+
+    def _on_pair(self, head_dim):
+        """Whether the dense graph runs the dK/dV + dQ pair: fixed by an explicit body engine, else by the declaration."""
+        if self._body is not None:
+            return self._body == D128_FP8_PAIR
+        return d128_fp8_on_pair(head_dim, self.window_size_left, self.deterministic)
 
     def check_support(self):
         if self.thd:
@@ -148,11 +156,11 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         require(self.grad_dtype in _GRAD_DTYPES, f"dQ/dK/dV dtype {self.grad_dtype} not in {_GRAD_DTYPES}")
         require(self.dk_desc.dtype == self.grad_dtype and self.dv_desc.dtype == self.grad_dtype, "dQ/dK/dV must share one dtype")
         require(
-            not (h > hk and d == 64 and self.grad_dtype == torch.float16) or d128_fp8_on_pair(d, self.window_size_left, self.deterministic),
+            not (h > hk and d == 64 and self.grad_dtype == torch.float16) or self._on_pair(d),
             "FP16 gradients are not served on the grouped d64 route",
         )
         require(
-            not d128_fp8_on_pair(d, self.window_size_left, self.deterministic) or self.window_size_left is None or sq <= sk + self.window_size_left,
+            not self._on_pair(d) or self.window_size_left is None or sq <= sk + self.window_size_left,
             "the pair serves a sliding window while every query row keeps a key (S_q <= S_kv + window_size_left)",
         )
         for role in ROLES[:9]:
@@ -189,7 +197,7 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         self._ensure_support_checked()
         if self.thd:
             return self._thd_workspace_bytes
-        if d128_fp8_on_pair(self.head_dim_qk, self.window_size_left, self.deterministic):
+        if self._on_pair(self.head_dim_qk):
             from .kernels.sm100.prepared_d192_fp8_host import workspace_layout as pair_workspace_layout
 
             return pair_workspace_layout(self.batch_size, self.h_q, self.s_q_max)[1]
