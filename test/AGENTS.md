@@ -75,6 +75,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 - `pytest_configure` asserts `torch.cuda.is_available()`; there is no CPU-only mode.
 - Custom CLI options exist (`--dryrun`, `--repro`, `--seed`, `--perf`, per-op overrides like `--b/--s_q`, `--nsa-*`, `--dsa-*`); check `pytest_addoption` before adding one.
 - **Crash isolation** (`# Crash isolation` block): `pytest_cmdline_main` injects `-n1 --max-worker-restart=100000`, so a segfault, poisoned CUDA context or hang kills one xdist worker, which is replaced. After every test `pytest_runtest_logfinish` probes the context with `torch.cuda.synchronize()`. A per-test `faulthandler.dump_traceback_later(exit=True)` deadline (`CUDNN_TEST_TIMEOUT`, default 1500 s, `0` disables) covers the probe; it is a C watchdog because a hung driver call holds the GIL. Not injected under `-n<N>`, `-s`, `--pdb`, `--collect-only`, or `CUDNN_TEST_NO_ISOLATION=1`; then a dead context stops the run via `pytest.exit`. Killing a worker does not stop a kernel it left running; the next worker can block behind it.
+- **`cudnn_handle` executes on its own `cudaStreamNonBlocking` stream**, which never waits for torch's stream. A warm graph build no longer synchronizes the device, so `graph.execute` right after `torch.randn` can read inputs that are not written yet. Call `torch.cuda.synchronize()` before executing on torch-produced tensors. Detector: enqueue `torch.cuda._sleep(6_000_000_000)` before the input fills; a racing test then reads zero outputs (`test_sdpa_stats_log2.py`).
 - **Several pytest processes on one tree or one GPU** (pins: `test_conftest_parallel.py`):
   1. FROST routing tallies (`# FROST routing summary` block) go to a per-run directory `test/python/.frost_routing_<host>_<run id>`. The controller mints the id in `pytest_configure` and exports `CUDNN_TEST_RUN_ID`; workers inherit it (fallback `PYTEST_XDIST_TESTRUNUID`); a child pytest spawned by a test is its own run (`pytest_cmdline_main` drops inherited `PYTEST_XDIST_*` / `CUDNN_TEST_RUN_ID` unless `config.workerinput`). `pytest_sessionstart` (`_sweep_stale_routing_dirs`) removes only this host's directories whose controller pid is dead; other hosts' and old-layout directories expire after `_ROUTING_LEFTOVER_TTL_S` (one day). The banner prints `Test run id: <id>`. Never revert to one shared directory.
   2. The GPU memory gate (`# GPU memory gate` block: wait for free memory before each test, `torch.cuda.empty_cache()` after, one retry on `torch.OutOfMemoryError`; `CUDNN_TEST_MEM_GATE_FRACTION`, default 0.2, `CUDNN_TEST_MEM_GATE_TIMEOUT`, default 30 s) arms only under several xdist workers. For K independent processes on one GPU, set `CUDNN_TEST_SHARED_GPU=1` in each (stderr shows `[mem-gate] armed by CUDNN_TEST_SHARED_GPU=1`).
@@ -226,9 +227,20 @@ torch 2.14 changed `clamp`'s backward exactly on the limit. State the kernel's c
 
 ### Sanitizer diagnostic controls
 
+For SM100-family H96/H128 sparse prefill, run the D512 and D576 cases of `test_DSA_sparse_attention_forward_executes_all_frozen_instances` under Racecheck. Run `test_DSA_sparse_attention_forward_head128_long_prefix` under Memcheck to catch scalar accesses beyond head 95 that the TMA bounds cannot mask. Check that both CTAs complete pipeline initialization before TMEM allocation if the allocator warp reports a barrier hazard.
+
+For SM100/SM103 D576 backward, run `test_DSA_sparse_attention_backward_sm100_h96_native_boundaries` with `-m "L0 or L1"` under Racecheck. Include the unsplit case to cover index slot reuse during KV loads as well as the split path's prefetch reads.
+
 Keep `--dump-kernel-launches` out of the pass/fail sanitizer run: some builds count dump records in `ERROR SUMMARY`. Verify with a valid-memory control and a known-bad canary. Run racecheck for scratch reuse (sparse metadata, cross-warp reductions, paged rings, V-scale tails).
 
 A read past a caller tensor's end usually lands in a neighbouring allocation and faults only intermittently under CI's memory churn. For a regression test that faults on every run without the sanitizer, place the operand with `frost_test_utils.tensor_ending_at_unmapped_page` (`test_dense_tail_tile_reads_stats_in_bounds`). Run the sanitizer with `--report-api-errors no`, or cuda-python's `cuGetProcAddress` probes use up `--print-limit` before the kernel errors print.
+
+For SM100 two-CTA D576 backward, run
+`test_DSA_sparse_attention_backward_sm100_h96_native_boundaries` under
+Synccheck for both sentinel padding and explicit lengths. A split dedicated
+to dQ can release the P/dS stage before its producer commits. A split
+can also advance a dQ- or dKV-only barrier with no waiter. Numerical
+checks can pass in both cases.
 
 ## Determinism and batch invariance
 
@@ -236,7 +248,7 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - Name parameter IDs with direction, dtype and shape; report collected cases separately from replay executions. Cover tile/routing boundaries, grouped-head reductions, duplicate sequences, changed neighbors and isolated upstream-gradient sources.
 - Backward batch checks slice fixed upstream gradients with the inputs; never a batch-mean loss. Validate with all gradients.
 - GDP expands K/V/beta by `num_householder`; Q/G stay on the token axis. QSA packing shifts token and block metadata and keeps each sequence's selection mask.
-- DSA: shift valid Top-K indices by the KV offset, keep invalid ones invalid; use unique active indices except in cases pinned to an SM100/SM103 conflict-rank dKV layout (assert that layout). dKV is not batch invariant once a batch spans several waves: compare forward, dQ and generic dSink and name the gap. H128 D576 has no public forward kernel; feed reference forward results. Isolate the target's upstream gradient for the shared sink gradient; check signed infinity sentinels before byte comparison.
+- DSA: shift valid Top-K indices by the KV offset, keep invalid ones invalid; use unique active indices except in cases pinned to an SM100/SM103 conflict-rank dKV layout (assert that layout). dKV is not batch invariant once a batch spans several waves: compare forward, dQ and generic dSink and name the gap. Feed the public forward outputs to H128 D576 backward (detector: `test_DSA_determinism.py -k h128-d576`). Isolate the target's upstream gradient for the shared sink gradient; check signed infinity sentinels before byte comparison.
 - DSA indexer backward: restore mutated score buffers, keep `loss_coeff / query_count` and `grad_loss` fixed, compare all three gradients and scores, test BF16/FP32 dK separately, remap Top-K IDs and keep negative padding. Cover large TopK with more than twice as many query rows as producer planes; poison workspace/outputs; use `assert_bitwise_runs` (`test_DSA_indexer_backward_deterministic_topk2048_boundary`, L1).
 - Split batch-invariance fixtures reserve total-Q capacity for inserted/duplicated sequences and keep `max_total_seq_len_q`; head-major Stats controls need storage for `H * head_stride`.
 - API-by-dtype/GPU support goes in [the status page](../docs/operations/determinism.md); counts, commands, runtimes and diagnostics go in [the test report](python/determinism_goldens/README.md).
@@ -288,6 +300,7 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - When retiring a fake-tensor builder, move negative guards to `cute.runtime.make_fake_tensor` / `make_fake_compact_tensor`; patching a deleted helper with `raising=False` proves nothing.
 - After a kernel consolidation, trace each public wrapper to the kernel it compiles and run regressions through the public wrapper.
 - Keep earlier PTX probe arguments live when parameter positions matter. Measure launch counts with a launch-counter test.
+- Exercise caller-provided contiguous outputs with a zero stride on a singleton axis both before and after compiling with a regular output. A warm cache can hide CuTe stride-order failures (`test_DSA_sparse_attention_forward_singleton_output`).
 - Unchanged device-function ASTs do not imply unchanged code; a unit-stride fast path also exercises nonunit strides (`test_d256_paged_host_rebinds_table_column_stride`).
 - Compiled DSL call arity excludes `cutlass.Constexpr` parameters and the stream keyword (`test_every_combine_call_site_matches_the_compiled_arity`).
 - A standalone FROST adapter compiles at plan time: every driver calls `compile()` before `execute()`. Detector: an `.execute(` without a preceding `.compile(` in the same driver (`sdpa/frost/test_sdpa_fwd_sparse_sm107.py`, `sdpa/frost/sparse_item_sequences.py`).

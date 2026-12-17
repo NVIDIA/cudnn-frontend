@@ -2334,7 +2334,7 @@ for c in cands:
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
 sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-sass = kernel_sass(sass, "cudnn_kernel_fold_quant_pair_kernel")
+sass = kernel_sass(sass, "cudnn_kernel_cutlass_fold_quant_pair_kernel")
 def cnt(pat):
     rx = re.compile(pat)
     return sum(1 for ln in sass if rx.search(ln))
@@ -2427,7 +2427,7 @@ def test_fp8_fold_pass_sass_reads_128_bit_vectors_and_folds_one_atomic_per_cta(t
     assert proc.returncode == 0, f"sm_107a trace-compile of fold_quant_pair_host failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
     out = proc.stdout.splitlines()
     ptx = next(dump.glob("*.ptx")).read_text()
-    _, body = ptx_entry(ptx, "cudnn_kernel_fold_quant_pair_kernel")
+    _, body = ptx_entry(ptx, "cudnn_kernel_cutlass_fold_quant_pair_kernel")
     _assert_fold_amax_handoff(body)
     # Remove one CTA sync at a time. The other output arm must not mask the missing handoff.
     for barrier in _CTA_SYNC.finditer(body):

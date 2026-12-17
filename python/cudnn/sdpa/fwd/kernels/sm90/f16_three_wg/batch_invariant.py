@@ -80,8 +80,8 @@ def mismatch(facts, knobs):
         # The three-warpgroup producer widens raw FP8 tiles whole, one TMA box per page part.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
             return "FP8 K/V needs pages of at least 8 tokens"
-        if knobs is not None and knobs.tile_m == 128:
-            return "FP8 K/V runs the 64 x 64 three-WG placement of the class"
+        if facts.kv_descale_token_head and knobs is not None and knobs.tile_m == 128:
+            return "per-(token, KV head) FP8 descales run the 64 x 64 three-WG placement of the class"
     if nvfp4_kv(facts):
         # The same producer widens raw NVFP4 tiles with their block scales; only the 64 x 64 placement takes them.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
@@ -99,6 +99,8 @@ def mismatch(facts, knobs):
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
         if knobs.kv_chunk_split:
+            if knobs.kv_chunk_split == 2:
+                return "KV_CHUNK_SPLIT=2 (the persistent live-chunk walk) is the swap-AB placement's form"
             if not split_domain(facts):
                 return "KV_CHUNK_SPLIT serves dense queries, or THD queries over paged K/V, at head dims up to 256"
             if knobs.split_kv not in (None, chunk_count(facts)):

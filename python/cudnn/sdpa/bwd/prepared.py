@@ -13,10 +13,17 @@ import math
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.prepared import _native_pack_from_facts, facts_of_roles
-from cudnn.sdpa.graph_analyzer import read_runtime_scale
+from cudnn.sdpa.graph_analyzer import attn_scale_positive_in_fp32, positive_scale_refusal, read_runtime_scale
 
 ROLES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_q", "seq_kv", "sink", "dsink", "bias", "dbias")
 ATTRIBUTES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_len_q", "seq_len_kv", "sink_token", "dsink", "bias", "dbias")
+
+
+def native_frames_runtime_ints() -> bool:
+    """The loaded extension's ``_SdpaBwdBinder`` frames ``BwdLaunchSpec.runtime_ints``; an older build omits them."""
+    from cudnn import _pybind_module
+
+    return bool(getattr(getattr(_pybind_module, "_SdpaBwdBinder", None), "supports_runtime_ints", False))
 
 
 @dataclass(frozen=True)
@@ -80,6 +87,10 @@ class BwdLaunchSpec:
     # the q side (``sf_q``, ``sf_q_T``, ``sf_do``, ``sf_do_T``) and the kv side (``sf_k``, ``sf_k_T``, ``sf_v``); a count of 0 (no live
     # tile on that side) is framed as 1 -- a tensor map needs a positive extent, and the kernels' clamped maps never read it.
     packed_tile_groups: tuple = ()
+    # Plan integers the artifact takes at run time rather than baking in (appended; empty on most plans): framed in this
+    # order after every other scalar, right before the stream.  The dense half d256 plan frames its sequence extents here
+    # (``prepared_sm107.RUNTIME_S_DIMS``), so plans that differ only in S share one artifact.
+    runtime_ints: tuple = ()
     native_binding: bool = field(kw_only=True)
     native: object = field(init=False, default=None, repr=False, compare=False)
     native_roles: tuple = field(init=False, default=(), repr=False, compare=False)
@@ -89,6 +100,8 @@ class BwdLaunchSpec:
         if self.native_binding:
             from cudnn import _pybind_module
 
+            if self.runtime_ints and not native_frames_runtime_ints():
+                raise RuntimeError(f"{self.name}: the loaded frontend extension does not frame runtime_ints; rebuild it")
             object.__setattr__(self, "native_roles", self.roles[: len(self.operands)])
             object.__setattr__(self, "native_indices", tuple(range(len(self.operands))))
             object.__setattr__(self, "native", _pybind_module._SdpaBwdBinder(self, (None,) * len(self.operands)))
@@ -269,6 +282,7 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
         if len(set(counts.values())) > 1:
             raise ValueError(f"{spec.name}: {' / '.join(group)} must share one packed SF tile count; got {counts}")
         frame.append(max(1, next(iter(counts.values()), 0)))
+    frame.extend(spec.runtime_ints)
     frame.append(stream_int)
     return frame
 
@@ -279,10 +293,12 @@ def execute(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None
 
 
 class PreparedBwdLaunch:
-    def __init__(self, spec, binding, *, runtime_scale=False):
+    def __init__(self, spec, binding, *, runtime_scale=False, scale_refusal=None):
         self.spec = spec
         # A runtime attn_scale: read from the pack at every execute and handed to the binder in natural units.
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale else None
+        # Why this plan refuses a runtime scale <= 0 (None = served): the row's constant-scale admission at -1.
+        self._scale_refusal = scale_refusal
         self._scale_index = None
         # A role listed in ``BwdLaunchSpec.standalone_only_roles`` is ABSENT on the graph path (framed as None by ``bind``):
         # the sm107 half row's ``delta`` slot (``prepared_sm107.EXTERNAL_DELTA_ROLE``), which no graph declares.  Every
@@ -310,6 +326,8 @@ class PreparedBwdLaunch:
             if self._scale_uid is not None:
                 self._scale_index = pack.index_of(self._scale_uid)
         scale = None if self._scale_uid is None else read_runtime_scale(pack, self._scale_index)
+        if scale is not None and self._scale_refusal is not None and not attn_scale_positive_in_fp32(scale):
+            raise positive_scale_refusal(scale, self._scale_refusal)
         if self._native is not None:
             if self._native_indices is None:
                 indices = dict(zip(self._roles, self._indices))

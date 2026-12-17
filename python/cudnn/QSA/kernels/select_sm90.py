@@ -30,6 +30,11 @@ def _word(ptr, offset: Int64, ELEMENTS: cutlass.Constexpr[int]):
 
 
 @cute.jit
+def _words4(ptr, offset: Int64, ELEMENTS: cutlass.Constexpr[int]):
+    return (ptr + offset).load(count=4 * ELEMENTS, alignment=16).bitcast(Int32)
+
+
+@cute.jit
 def _prefix(n: Int64, ratio: Int32):
     whole = n // Int64(ratio)
     tail = n - whole * Int64(ratio)
@@ -48,22 +53,24 @@ def frost_qsa_select_score_sm90(
     scale: Float32,
     ratio: Int32,
     HEADS: cutlass.Constexpr[int],
+    K_VEC: cutlass.Constexpr[bool],
 ):
     lane = Int32(cute.arch.thread_idx()[0] % 32)
     warp = Int32(cute.arch.thread_idx()[0] // 32)
     tile, key_tile_y, batch_z = cute.arch.block_idx()
     grid_y = cute.arch.grid_dim()[1]
     grid_z = cute.arch.grid_dim()[2]
-    n_key_tiles = (Int32(k.shape[1]) + Int32(127)) // Int32(128)
     group, col = lane // 4, lane % 4
     per_tile = cutlass.const_expr(max(1, 16 // HEADS))
     m_tiles = cutlass.const_expr(max(1, HEADS // 16))
     fp8 = cutlass.const_expr(q.element_type == cutlass.Float8E4M3FN)
     elements = cutlass.const_expr(4 if fp8 else 2)
     steps = cutlass.const_expr(4 if fp8 else 8)
-    for batch in cutlass.range(batch_z, k.shape[0], grid_z, unroll=1):
+    batch = Int64(batch_z)
+    while batch < k.shape[0]:
         first, end = cu[batch], cu[batch + 1]
-        start = Int32(tile) * per_tile
+        # Later tokens see more keys: hand the heaviest tiles out first.
+        start = (Int32(cute.arch.grid_dim()[0]) - 1 - Int32(tile)) * per_tile
         origin = Int32(0)
         if cutlass.const_expr(pos is not None):
             origin = pos[batch]
@@ -83,7 +90,9 @@ def frost_qsa_select_score_sm90(
                     words = []
                     for step in cutlass.range_constexpr(steps):
                         for part in cutlass.range_constexpr(2):
-                            d = step * (elements * 8) + col * elements + part * (elements * 4)
+                            # Each thread owns 32 contiguous channels of q and k under one shared
+                            # channel order, so the dot product is unchanged and k loads vectorize.
+                            d = col * 32 + (step * 2 + part) * elements
                             word = Int32(0)
                             if token < end:
                                 offset = Int64(token) * q.stride[0] + Int64(head) * q.stride[1] + d
@@ -98,20 +107,33 @@ def frost_qsa_select_score_sm90(
                     wh.append(weight)
                 a_words.append(halves)
                 weights.append(wh)
-            for key_tile in cutlass.range(key_tile_y, n_key_tiles, grid_y, unroll=1):
+            rows = []
+            for half in cutlass.range_constexpr(2 if HEADS < 16 else 1):
+                row = start + (group + half * 8) // HEADS
+                visible = cute.math.min((origin + row + 1) // ratio, Int32(k.shape[1]))
+                if first + row >= end:
+                    visible = Int32(0)
+                base = offsets[batch] + _prefix(Int64(origin) + row, ratio) - _prefix(Int64(origin), ratio)
+                rows.append((visible, base))
+            for key_tile in cutlass.range(key_tile_y, (max_visible + 127) // 128, grid_y, unroll=1):
                 key0 = Int32(key_tile) * 128 + warp * 32
                 if key0 < max_visible:
                     for n in cutlass.range_constexpr(4):
-                        key = key0 + n * 8 + group
+                        # Keys past max_visible read the last visible row; their scores are never stored.
+                        key = cute.math.min(key0 + n * 8 + group, max_visible - 1)
+                        k_row = (Int64(batch) * k.shape[1] + key) * 128 + col * 32
+                        k_words = []
+                        if cutlass.const_expr(K_VEC):
+                            for c in cutlass.range_constexpr(steps // 2):
+                                vec = _words4(k_ptr, k_row + c * 4 * elements, elements)
+                                for i in cutlass.range_constexpr(4):
+                                    k_words.append(vec[i])
+                        else:
+                            for i in cutlass.range_constexpr(2 * steps):
+                                k_words.append(_word(k_ptr, k_row + i * elements, elements))
                         accum = [[opaque_f32_zero() for _ in range(4)] for _ in range(m_tiles)]
                         for step in cutlass.range_constexpr(steps):
-                            kw = []
-                            for part in cutlass.range_constexpr(2):
-                                d = step * (elements * 8) + col * elements + part * (elements * 4)
-                                word = Int32(0)
-                                if key < max_visible:
-                                    word = _word(k_ptr, (Int64(batch) * k.shape[1] + key) * 128 + d, elements)
-                                kw.append(word)
+                            kw = [k_words[2 * step], k_words[2 * step + 1]]
                             for m in cutlass.range_constexpr(m_tiles):
                                 lo, hi = a_words[m][0], a_words[m][1]
                                 if cutlass.const_expr(fp8):
@@ -136,10 +158,7 @@ def frost_qsa_select_score_sm90(
                                     )
                                 accum[m] = [c0, c1, c2, c3]
                         for half in cutlass.range_constexpr(2 if HEADS < 16 else 1):
-                            mr = group + half * 8
-                            row = start + mr // HEADS
-                            visible = cute.math.min((origin + row + 1) // ratio, Int32(k.shape[1]))
-                            base = offsets[batch] + _prefix(Int64(origin) + row, ratio) - _prefix(Int64(origin), ratio)
+                            visible, base = rows[half]
                             for side in cutlass.range_constexpr(2):
                                 value = Float32(0)
                                 for m in cutlass.range_constexpr(m_tiles):
@@ -151,11 +170,12 @@ def frost_qsa_select_score_sm90(
                                 for shift in cutlass.range_constexpr((min(HEADS, 8)).bit_length() - 1):
                                     value += cute.arch.shuffle_sync_bfly(value, 4 << shift)
                                 output_key = key0 + n * 8 + col * 2 + side
-                                if group % min(HEADS, 8) == 0 and first + row < end and output_key < visible:
+                                if group % min(HEADS, 8) == 0 and output_key < visible:
                                     cand[base + output_key] = value * scale
+        batch += Int64(grid_z)
 
 
-frost_qsa_select_score_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_select_score_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -170,13 +190,15 @@ def _host(
     scale: Float32,
     ratio: Int32,
     max_q: Int32,
+    grid_y: Int32,
     stream: cuda.CUstream,
     HEADS: cutlass.Constexpr[int],
+    K_VEC: cutlass.Constexpr[bool],
 ):
-    frost_qsa_select_score_sm90(q, k, w, cu, pos, offsets, cand, scale, ratio, HEADS).launch(
+    frost_qsa_select_score_sm90(q, k, w, cu, pos, offsets, cand, scale, ratio, HEADS, K_VEC).launch(
         grid=(
             cute.ceil_div(max_q, max(1, 16 // HEADS)),
-            cute.math.min((Int32(k.shape[1]) + Int32(127)) // Int32(128), Int32(65535)),
+            cute.math.max(cute.math.min(grid_y, cute.math.min((Int32(k.shape[1]) + Int32(127)) // Int32(128), Int32(65535))), Int32(1)),
             cute.math.min(Int32(k.shape[0]), Int32(65535)),
         ),
         block=(128, 1, 1),
@@ -193,7 +215,7 @@ def _compact(dtype, shape, align=4):
     )
 
 
-def compile_score(heads, dtype, weight_dtype, has_pos):
+def compile_score(heads, dtype, weight_dtype, has_pos, k_vec=False):
     total, batch, blocks, prefixes = (cute.sym_int64() for _ in range(4))
     q = make_fake_tensor(
         dtype,
@@ -213,13 +235,13 @@ def compile_score(heads, dtype, weight_dtype, has_pos):
     )
     key = template_key(
         globals(),
-        dict(heads=heads, dtype=str(dtype), weights=str(weight_dtype), has_pos=has_pos),
+        dict(heads=heads, dtype=str(dtype), weights=str(weight_dtype), has_pos=has_pos, k_vec=k_vec),
         "compile_score",
     )
     return compile_cached(
         _host,
         q,
-        _compact(dtype, (batch, blocks, 128), dtype.width // 8),
+        _compact(dtype, (batch, blocks, 128), 16 if k_vec else dtype.width // 8),
         w,
         _compact(Int32, (prefixes,)),
         _compact(Int32, (batch,)) if has_pos else None,
@@ -228,8 +250,10 @@ def compile_score(heads, dtype, weight_dtype, has_pos):
         Float32(1),
         Int32(4),
         Int32(1),
+        Int32(1),
         make_fake_stream(use_tvm_ffi_env_stream=False),
         heads,
+        k_vec,
         options="--enable-tvm-ffi --gpu-arch=sm_90a",
         cache_key=key,
         symbol="qsa_select_score_sm90",

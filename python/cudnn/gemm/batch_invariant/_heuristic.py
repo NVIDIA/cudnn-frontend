@@ -19,7 +19,9 @@ from ._knobs import Knobs
 class Part:
     """A part's nominal numbers. ``family`` is the compute capability's family (sm_107 / sm_100 / sm_103); ``capacity`` the
     co-resident cluster count per cluster size at the nominal SM count (the driver's GPC-aware occupancy); the rates are per
-    SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size."""
+    SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size; ``cta_stream_bytes_per_clk`` the most weight bytes per
+    cycle one CTA streams from HBM at bf16 decode, None where unmeasured (that part keeps the general decode placement);
+    ``decode_b_prefetch_tiles`` the weight k-tiles a bf16 decode CTA prefetches into L2 after its PDL wait (with an early release), 0 where unmeasured."""
 
     family: str
     sm_count: int
@@ -28,6 +30,8 @@ class Part:
     load_bytes_per_clk: float = 64.0
     hbm_bytes_per_clk: float = 32.0
     l2_bytes: float = 112 * 2**20
+    cta_stream_bytes_per_clk: Optional[float] = None
+    decode_b_prefetch_tiles: int = 0
 
 
 _SM107_CAPACITY = ((1, 204), (2, 102), (4, 42), (8, 20))
@@ -35,15 +39,17 @@ _B200_CAPACITY = ((1, 148), (2, 74), (4, 33), (8, 15))
 
 PART_TABLE: Dict[str, Part] = {
     "sm_107": Part("sm_107", 204, _SM107_CAPACITY, hbm_bytes_per_clk=32.0),
-    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20),
-    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20),
+    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0, decode_b_prefetch_tiles=4),
+    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0, decode_b_prefetch_tiles=4),
 }
 
 CONSTANTS: Dict[str, float] = dict(
     rows64_eff=0.7,  # MMA efficiency of a 64-row CTA tile relative to 128 rows
+    pair64_eff=0.8,  # ... of a 2-CTA pair's 128-row instruction (64 rows per CTA); the 1-CTA 64-row rate is rows64_eff
     eff16b=0.15,  # transaction efficiency of a B box 16 bytes wide ...
     eff32b=0.2,  # ... 32 bytes ...
     eff64b=0.6,  # ... 64 bytes (128 and wider: 1)
+    pair_eff64b=0.72,  # the 2-CTA pair's 64-byte B half with 16-bit inputs on sm_100 / sm_103 (the pair's MMA spans the full tile N)
     mcast_pow=1.25,  # multicast divides an operand's traffic by cluster_dim ** mcast_pow
     l2_frac=1.0,  # the shared L2 fabric delivers this fraction of SMs x load bandwidth in aggregate
     l2_resident=0.6,  # the fraction of the L2 the HBM traffic model may keep resident between a panel's uses
@@ -185,13 +191,15 @@ def estimate_cycles(
     waves = -(-clusters // capacity)
     ksteps = max(1.0, (K / (chunks if (ws or k.cluster_k > 1) else 1)) / kk)
     flops = 2.0 * rows * tn * kk
-    mma_eff = 1.0 if rows >= 128 else p["rows64_eff"]
+    mma_eff = 1.0 if rows >= 128 else p["pair64_eff"] if k.use_2cta_instrs else p["rows64_eff"]
     mma_cycles = flops / (rate * mma_eff)
     # a narrow N tile (the CTA's share tn / group, in bytes of a one-byte element): its B box wastes transactions for a
     # row-major weight and each MMA's A-operand read is amortised over fewer MACs in either layout; the cost is measured
     # alike in both layouts, per MMA column: a 4-bit element is a column like an 8-bit one
     wb = tn / group * max(eb, 1.0)
     b_eff = p["eff16b"] if wb <= 16 else p["eff32b"] if wb <= 32 else p["eff64b"] if wb <= 64 else 1.0
+    if k.use_2cta_instrs and eb >= 2 and 32 < wb <= 64 and part.family in ("sm_100", "sm_103"):
+        b_eff = p["pair_eff64b"]  # sm_107 keeps eff64b: the pair loses there
     if k.swap_ab:
         b_eff = 1.0  # the swapped record's narrow tile is the token tile, one per CTA for the whole K: no such cost is measured for it
     a_bytes = rows * kk * ea / (cn ** p["mcast_pow"])
@@ -216,6 +224,10 @@ def estimate_cycles(
             + p["step_floor"]
         )
     body = waves * ksteps * step
+    if in_fmt == "bf16" and M <= DECODE_M and part.cta_stream_bytes_per_clk:
+        # one CTA streams its weight panel from HBM at most this fast, so a decode grid that leaves SMs idle streams slower
+        # than the part: the narrowest tile that still fits one wave puts the most CTAs on the weight
+        body = max(body, waves * ksteps * b_bytes / part.cta_stream_bytes_per_clk)
     active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = active * ksteps * (a_bytes + b_bytes) / (part.load_bytes_per_clk * sms * p["l2_frac"])
     body = max(body, l2_total)

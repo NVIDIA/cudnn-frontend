@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Config of the add + RMSNorm + quantize DECODE kernel (``add_norm_quant_decode_f16.py``): the limits it serves, the form of one
-kernel body as a frozen ``Cfg``, and the two tables a reader audits (the barrier ledger, the shared-memory table).  Importable without
-the CuTe DSL and without torch (the host entry validates a ``Cfg`` before the DSL version gate runs).
+kernel body as a frozen ``Cfg``, and the tables a reader audits (the barrier table with its ledger, the shared-memory table).
+Importable without the CuTe DSL and without torch (the host entry validates a ``Cfg`` before the DSL version gate runs).
 
 The op, per row of an ``[rows, hidden]`` slab (fp32 arithmetic on bf16 operands)::
 
@@ -13,10 +13,12 @@ The op, per row of an ``[rows, hidden]`` slab (fp32 arithmetic on bf16 operands)
     out    = y                                              (BF16_OUT)
     codes  = e4m3( y * (1 / scale) )                        (QUANT == "e4m3_static")
     codes, scales = nvfp4( y ; global scale )               (QUANT == "nvfp4": 16-element blocks, E4M3 block scales, 128 x 4 layout)
+    codes, scales = e4m3( y * (1 / s) ), s                  (QUANT == "e4m3_row": s = max(max|y| / 448, 1 / (448 x 512)), one fp32 per row)
 
 One thread block per row, ``VEC`` contiguous elements per thread, so ``THREADS = hidden / VEC`` threads in ``WARPS`` full warps.  The
 row's sum of squares is a fixed tree whose shape depends on ``hidden`` alone (a fused multiply-add chain over a thread's ``VEC``
-elements, a butterfly over the 32 lanes of a warp, a butterfly over the warps); everything behind it is element-wise.
+elements, a butterfly over the 32 lanes of a warp, a butterfly over the warps); everything behind it is element-wise, except the
+row form's scale: the row's largest ``|y|`` is a second reduction over the block (a maximum: exact in any order).
 
 WHAT CHANGES BYTES: ``HIDDEN`` (the tree and the divisor), ``EPS``, ``ADD`` (the function that is normalized) and ``QUANT`` (which
 codes exist).  WHAT NEVER DOES: the row count, a row's position, the other rows, ``BF16_OUT`` and ``STORE_RESIDUAL`` (they select
@@ -47,9 +49,10 @@ HIDDEN_STEP = VEC * WARP
 MAX_HIDDEN = VEC * 1024
 #: the widths the entry serves (each is its own byte class: the sum tree and the divisor follow the width).
 SERVED_HIDDEN: Tuple[int, ...] = (5120,)
-#: the served row ceiling per call.  Above the rows one scheduling wave holds on every served part (``CTAS_PER_SM`` x the SM count),
-#: so the suite's largest cell crosses a wave boundary.
-MAX_ROWS = 1024
+#: the served row ceiling per call: the rows of one prompt of 8192 tokens (a row per token), so a decode step's row counts and a
+#: prompt's are served by the one compiled kernel.  Many times the rows one scheduling wave holds on every served part
+#: (``CTAS_PER_SM`` x the SM count): the suite's cells from 1024 rows up cross a wave boundary.
+MAX_ROWS = 8192
 #: the element index ``row x hidden + column`` is a signed 32-bit value.
 ROW_ADDRESS_LIMIT = 2**31 - 1
 #: threads one SM holds: ``SM_THREADS // THREADS`` thread blocks co-reside (threads bind before registers and shared memory here).
@@ -60,7 +63,9 @@ SF_TILE_ROWS = 128
 SF_ATOM_COLS = 4
 SF_ATOM_BYTES = SF_TILE_ROWS * SF_ATOM_COLS
 #: the vocabulary of ``Cfg.QUANT`` besides ``None``.  A literal: an appended form is a visible diff.
-QUANT_FORMS: Tuple[str, ...] = ("e4m3_static", "nvfp4")
+QUANT_FORMS: Tuple[str, ...] = ("e4m3_static", "nvfp4", "e4m3_row")
+#: ``QUANT == "e4m3_row"``: bytes of one row scale (one fp32 per row, the value the consumer multiplies by).
+ROW_SCALE_BYTES = 4
 
 
 def eps_bits(eps: float) -> int:
@@ -92,9 +97,20 @@ class Cfg:
         return self.THREADS // WARP
 
     @property
+    def TAKES_SCALE(self) -> bool:
+        """Whether the form reads the caller's ``scale`` operand: the static and the NVFP4 form.  The row form makes its own."""
+        return self.QUANT in ("e4m3_static", "nvfp4")
+
+    @property
+    def ROW_SCALE(self) -> bool:
+        """Whether the form writes one fp32 scale per row, formed from the row's own maximum."""
+        return self.QUANT == "e4m3_row"
+
+    @property
     def SMEM_BYTES(self) -> int:
-        """The kernel's one shared-memory buffer: one fp32 slot per warp."""
-        return 4 * self.WARPS
+        """The kernel's shared memory: one fp32 slot per warp for each reduction over the block -- the row sum in every form, the
+        row maximum in the row form (two arrays at alignment 16, one behind the other without padding)."""
+        return 4 * self.WARPS * (2 if self.ROW_SCALE else 1)
 
     @property
     def SF_BLOCKS(self) -> int:
@@ -208,24 +224,41 @@ def scale_byte_offset(cfg: Cfg, row: int, block: int) -> int:
 
 
 def smem_table(cfg: Cfg) -> Tuple[Dict[str, Any], ...]:
-    """The kernel's shared-memory buffers, one row each (the kernel docstring's table as data).  ONE buffer: an fp32 slot per warp,
-    written once by lane 0 of its warp before the thread-block barrier and read once behind it by lanes ``0 .. WARPS - 1`` of every
-    warp.  It is never refilled inside a launch, so nothing releases it."""
-    return (
-        dict(
-            name="warp_sums",
+    """The kernel's shared-memory buffers, one row each (the kernel docstring's table as data).  One buffer per reduction over the
+    block: an fp32 slot per warp, written once by lane 0 of its warp before that reduction's thread-block barrier and read once
+    behind it by lanes ``0 .. WARPS - 1`` of every warp.  Every form has the warp sums; the row form has the warp maxima too, in
+    an array of their own.  No buffer is refilled inside a launch, so nothing releases one."""
+
+    def buffer(name: str, barrier: str) -> Dict[str, Any]:
+        return dict(
+            name=name,
             dtype="float32",
             elements=cfg.WARPS,
-            bytes=cfg.SMEM_BYTES,
+            bytes=4 * cfg.WARPS,
             lane_stride_bytes=4,
-            writers="lane 0 of each warp, before the thread-block barrier",
-            readers=f"lanes 0 .. {cfg.WARPS - 1} of every warp, behind the thread-block barrier",
+            writers=f"lane 0 of each warp, before {barrier}",
+            readers=f"lanes 0 .. {cfg.WARPS - 1} of every warp, behind {barrier}",
             refilled=False,
-        ),
-    )
+        )
+
+    if not cfg.ROW_SCALE:
+        return (buffer("warp_sums", "the thread-block barrier"),)
+    return (buffer("warp_sums", "the thread-block barrier of the row sum"), buffer("warp_maxima", "the thread-block barrier of the row maximum"))
 
 
 def barrier_ledger(cfg: Cfg) -> Dict[str, int]:
-    """The one thread-block barrier: every thread of the block takes part and every thread issues it exactly once, so the two
-    counts are equal by construction (``participants == issuing_lanes == THREADS``).  No other synchronization object exists."""
+    """The ledger of EACH thread-block barrier of the form: every thread of the block takes part and every thread issues it
+    exactly once, so the two counts are equal by construction (``participants == issuing_lanes == THREADS``).  No other
+    synchronization object exists; :func:`barrier_table` lists the barriers."""
     return dict(participants=cfg.THREADS, issuing_lanes=WARP * cfg.WARPS)
+
+
+def barrier_table(cfg: Cfg) -> Tuple[Dict[str, Any], ...]:
+    """The kernel's barriers in issue order, one row each (the kernel docstring's table as data): the thread-block barrier of the
+    row sum in every form and, in the row form, the thread-block barrier of the row maximum behind it.  ``guard`` names the
+    compile-time condition under which the form has the barrier; no barrier sits inside a run-time branch."""
+    ledger = barrier_ledger(cfg)
+    table = (dict(name="row_sum", guard="none", **ledger),)
+    if cfg.ROW_SCALE:
+        table += (dict(name="row_max", guard='compile time: QUANT == "e4m3_row"', **ledger),)
+    return table

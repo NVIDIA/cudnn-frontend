@@ -33,7 +33,7 @@ from cudnn.deepseek_sparse_attention.score_recompute._block_scaled import (
     validate_sf_vec_size,
     validate_thd_scale_contract,
 )
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_options, gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.runtime import (
     ceil_div as _ceil_div,
     maybe_contiguous as _maybe_contiguous,
@@ -992,6 +992,7 @@ def _run_compress_gemm_varlen(
     head_dim_padded = (head_dim + 15) // 16 * 16
     unified_k_block_size = 64 if head_dim_padded % 64 == 0 else head_dim_padded
 
+    gpu_arch = gpu_arch_flag(q.device)
     if precision in BLOCK_SCALED_FORMATS:
         # Data uses compact cu_seqlens offsets. Scale regions are independently padded
         # per sequence, concatenated along MN, and addressed by the two required
@@ -1000,12 +1001,13 @@ def _run_compress_gemm_varlen(
         # caller validates the complete scale contract before entering here.
         compile_key = (
             f"{precision}_varlen_compress",
+            q.device.index,
+            gpu_arch,
             q.dtype,
             k.dtype,
             w.dtype,
             q_scale.dtype,
             k_scale.dtype,
-            bs,
             n_heads_kv,
             head_dim,
             qhead_per_kv_head,
@@ -1013,8 +1015,6 @@ def _run_compress_gemm_varlen(
             m_block_size,
             n_block_size,
             sf_vec_size,
-            int(max_seqlen_q),
-            int(max_seqlen_k),
             q_causal_offsets is not None,
             bool(want_lse),
         )
@@ -1046,27 +1046,28 @@ def _run_compress_gemm_varlen(
                 compute_lse=want_lse,
                 is_compressed_logits=True,
             )
-            _compile_cache[compile_key] = cute.compile(
-                kernel_obj,
-                q_cute,
-                k_cute,
-                w_cute,
-                q_scale_cute,
-                k_scale_cute,
-                cand_cute,
-                denom_cute,
-                cutlass.Float32(sm_scale),
-                cutlass.Int32(int(max_seqlen_q)),
-                cutlass.Int32(int(max_seqlen_k)),
-                cu_q_cute,
-                cu_k_cute,
-                cu_q_scale_cute,
-                cu_k_scale_cute,
-                qco_cute,
-                stream,
-                offs_cute,
-                options=compile_options(),
-            )
+            with torch.cuda.device(q.device):
+                _compile_cache[compile_key] = cute.compile(
+                    kernel_obj,
+                    q_cute,
+                    k_cute,
+                    w_cute,
+                    q_scale_cute,
+                    k_scale_cute,
+                    cand_cute,
+                    denom_cute,
+                    cutlass.Float32(sm_scale),
+                    cutlass.Int32(int(max_seqlen_q)),
+                    cutlass.Int32(int(max_seqlen_k)),
+                    cu_q_cute,
+                    cu_k_cute,
+                    cu_q_scale_cute,
+                    cu_k_scale_cute,
+                    qco_cute,
+                    stream,
+                    offs_cute,
+                    options=compile_options(gpu_arch=gpu_arch),
+                )
         stream = resolve_stream(None)
         with torch.cuda.nvtx.range(f"indexer_fwd_compress_gemm_varlen_{precision}"):
             _compile_cache[compile_key](
@@ -1090,11 +1091,14 @@ def _run_compress_gemm_varlen(
             )
         return cand, offsets
 
+    # B and max_seqlen_q/k are runtime arguments over layout-dynamic tensors: keying on them
+    # would recompile for every document packing.
     compile_key = (
         "bf16_varlen_compress",
+        q.device.index,
+        gpu_arch,
         q.dtype,
         w.dtype,
-        bs,
         n_heads_kv,
         head_dim,
         qhead_per_kv_head,
@@ -1102,8 +1106,6 @@ def _run_compress_gemm_varlen(
         m_block_size,
         n_block_size,
         unified_k_block_size,
-        int(max_seqlen_q),
-        None if page_size else int(max_seqlen_k),  # paged: a runtime bound, not a layout parameter
         q_causal_offsets is not None,
         bool(want_lse),
         page_size,
@@ -1133,25 +1135,26 @@ def _run_compress_gemm_varlen(
             is_compressed_logits=True,
             page_size=page_size,
         )
-        _compile_cache[compile_key] = cute.compile(
-            kernel_obj,
-            q_cute,
-            k_cute,
-            w_cute,
-            cand_cute,
-            denom_cute,
-            cutlass.Float32(sm_scale),
-            cutlass.Int32(int(max_seqlen_q)),
-            cutlass.Int32(int(max_seqlen_k)),
-            cu_q_cute,
-            cu_k_cute,
-            qco_cute,
-            stream,
-            offs_cute,
-            bt_cute,
-            kvl_cute,
-            options=compile_options(),
-        )
+        with torch.cuda.device(q.device):
+            _compile_cache[compile_key] = cute.compile(
+                kernel_obj,
+                q_cute,
+                k_cute,
+                w_cute,
+                cand_cute,
+                denom_cute,
+                cutlass.Float32(sm_scale),
+                cutlass.Int32(int(max_seqlen_q)),
+                cutlass.Int32(int(max_seqlen_k)),
+                cu_q_cute,
+                cu_k_cute,
+                qco_cute,
+                stream,
+                offs_cute,
+                bt_cute,
+                kvl_cute,
+                options=compile_options(gpu_arch=gpu_arch),
+            )
     stream = resolve_stream(None)
     with torch.cuda.nvtx.range("indexer_fwd_compress_gemm_varlen"):
         _compile_cache[compile_key](

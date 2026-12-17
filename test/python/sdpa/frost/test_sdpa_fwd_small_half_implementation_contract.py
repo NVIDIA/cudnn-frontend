@@ -24,7 +24,10 @@ def test_multi_q_configuration_defaults_are_independent(dim, monkeypatch):
     original = getattr(legacy, f"CfgD{dim}")
     expected = asdict(original())
     assert record.__bases__ == (object,)
-    assert asdict(record()) == expected
+    own_fields = asdict(record())
+    # The batch-invariant class fields exist only on the isolated record and default to off.
+    assert {k: v for k, v in own_fields.items() if k not in expected} in ({}, {"BI": 0, "BI_CHUNK_TILES": 0, "BI_OM_SLOTS": 0})
+    assert {k: own_fields[k] for k in expected} == expected
     monkeypatch.setattr(original, "STAGES_KV", 999)
     assert record.STAGES_KV == expected["STAGES_KV"]
 

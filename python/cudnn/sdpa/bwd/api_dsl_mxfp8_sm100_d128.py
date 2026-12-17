@@ -15,10 +15,14 @@ import torch
 
 from .api_dsl_mxfp8_sm100 import _ATTRIBUTES, _ROLES, SdpaBwdDslSm100Mxfp8
 from .kernels.sm100.d128_mxfp8.contract import NAME as ROW
-from .kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, padded_rows
+from .kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, MIN_SCALE, padded_rows
 
 _AMAX_ROLES = ("amax_dq", "amax_dk", "amax_dv")
 _AMAX_ATTRIBUTES = ("amax_dQ", "amax_dK", "amax_dV")
+
+
+def _scale_in_range(scale: float) -> bool:
+    return math.isfinite(scale) and MIN_SCALE <= scale <= MAX_SCALE
 
 
 def _bhsd_compact(desc) -> bool:
@@ -29,10 +33,12 @@ def _bhsd_compact(desc) -> bool:
 class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
     """D = 128 block-scale MXFP8 backward on SM100 / SM103 (see the module docstring)."""
 
-    def __init__(self, *args, amax_requested=(), **kwargs) -> None:
+    def __init__(self, *args, amax_requested=(), runtime_scale=False, **kwargs) -> None:
         # names among amax_dQ / amax_dK / amax_dV the graph made real outputs (the sibling rows' spelling)
         self.amax_requested = frozenset(amax_requested)
-        super().__init__(*args, **kwargs)
+        # runtime_scale: attn_scale is read at every launch (a graph's pass-by-value tensor) instead of compiled in; the base
+        # class owns the attribute, so it is passed through rather than set here (the base __init__ would reset it)
+        super().__init__(*args, runtime_scale=runtime_scale, **kwargs)
 
     def check_support(self) -> bool:
         """Validate the adapter contract independently of graph eligibility."""
@@ -83,8 +89,8 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
         self._value_error_if(self.causal_bottom_right and not self.is_causal, f"{ROW}: a bottom-right anchor needs a causal mask")
         self._value_error_if((self.window_size_right or 0) != 0, f"{ROW}: right-band widening is not implemented")
         self._value_error_if(
-            not (math.isfinite(self.scale_softmax) and 0 < self.scale_softmax <= MAX_SCALE),
-            f"{ROW}: attn_scale must be finite in (0, 2^12]; got {self.scale_softmax}",
+            not self.runtime_scale and not _scale_in_range(self.scale_softmax),
+            f"{ROW}: attn_scale must be in [2^-64, 2^12]; got {self.scale_softmax}",
         )
         self._value_error_if(self.tile_m not in (None, 128) or self.tile_n not in (None, 128), f"{ROW}: tiles are fixed at 128 x 128")
         return True
@@ -100,6 +106,7 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
             float(self.scale_softmax),
             bool(self.amax_requested),
             bool(self.is_causal),
+            self.runtime_scale,
         )
 
     def scratch_workspace_bytes(self) -> int:
@@ -159,6 +166,8 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
         if chain is None:
             raise NotImplementedError(f"{ROW} requires a positional tvm-ffi entry")
         kv_grid, dq_clusters = int(plan.kv_grid), int(plan.dq_clusters)
+        runtime_scale = self.runtime_scale
+        scale_memo = [None, (g.c1, g.c2, g.ndelta_scale, g.neg_log2_scale)]  # a constant build ignores these
 
         def fn(*frame):
             # the prepared binder's frame: one device pointer per role (None: absent), workspace, attn_scale, stream
@@ -168,7 +177,12 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
                 ptrs[len(_ROLES) :] = [p or (ws + amax_scratch + 4 * i) for i, p in enumerate(ptrs[len(_ROLES) :])]
             else:
                 ptrs += [0, 0, 0]
-            chain(*ptrs, ws, kv_grid, dq_clusters, frame[n + 2])
+            if runtime_scale and frame[n + 1] != scale_memo[0]:
+                scale = float(frame[n + 1])
+                if not _scale_in_range(scale):
+                    raise ValueError(f"runtime attn_scale = {scale}: {ROW} serves an attn_scale in [2^-64, 2^12]")
+                scale_memo[:] = [scale, G.scale_args(scale)]
+            chain(*ptrs, ws, kv_grid, dq_clusters, *scale_memo[1], frame[n + 2])
 
         owner = SimpleNamespace(entry=entry, plan=plan, workspace_bytes=workspace)
         self._prepared = BwdLaunchSpec(

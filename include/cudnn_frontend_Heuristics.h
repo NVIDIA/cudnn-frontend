@@ -120,6 +120,7 @@ class EngineHeuristics_v8 : public BackendDescriptor {
     std::string opGraphTag;
     int32_t target_sm_count     = -1;
     int64_t shared_memory_limit = -1;
+    bool disable_cooperative    = false;
 
     static std::mutex &
     get_heur_b_mutex() {
@@ -172,6 +173,14 @@ class EngineHeuristicsBuilder_v8 {
     auto
     setSharedMemoryLimit(int64_t shared_memory_limit_) -> EngineHeuristicsBuilder_v8 & {
         m_heuristics.shared_memory_limit = shared_memory_limit_;
+        return *this;
+    }
+
+    //! When true, the heuristics return only engine configurations that do not need all CTAs co-resident
+    //! (CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE, cuDNN 9.31.0+).
+    auto
+    setDisableCooperative(bool disable_cooperative_) -> EngineHeuristicsBuilder_v8 & {
+        m_heuristics.disable_cooperative = disable_cooperative_;
         return *this;
     }
     /** @} */
@@ -274,6 +283,35 @@ class EngineHeuristicsBuilder_v8 {
         }
 #endif
 
+        if (m_heuristics.disable_cooperative) {
+#if (CUDNN_VERSION >= 93100)
+            NV_CUDNN_FE_DYNAMIC_CHECK_BACKEND_DESCRIPTOR(93100,
+                                                         m_heuristics,
+                                                         "CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR: SetAttribute "
+                                                         "CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE requires cudnn "
+                                                         "version 9.31.0");
+            bool const disable_cooperative = true;
+            status                         = detail::set_attribute(m_heuristics.pointer->get_backend_descriptor(),
+                                           CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE,
+                                           CUDNN_TYPE_BOOLEAN,
+                                           1,
+                                           &disable_cooperative);
+            if (status != CUDNN_STATUS_SUCCESS) {
+                set_error_and_throw_exception(&m_heuristics,
+                                              status,
+                                              "CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR: SetAttribute "
+                                              "CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE Failed");
+                return std::move(m_heuristics);
+            }
+#else
+            set_error_and_throw_exception(&m_heuristics,
+                                          CUDNN_STATUS_NOT_SUPPORTED,
+                                          "CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR: "
+                                          "CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE requires cudnn version 9.31.0");
+            return std::move(m_heuristics);
+#endif
+        }
+
         if (m_heuristics.mode == CUDNN_HEUR_MODE_B) {
             EngineHeuristics_v8::get_heur_b_mutex().lock();
         }
@@ -366,13 +404,15 @@ get_heuristics_list_impl(cudnnBackendHeurMode_t heur_mode,
                          int32_t sm_count,
                          EngineConfigList &filtered_configs,
                          std::shared_ptr<const DeviceProperties> device_properties = nullptr,
-                         int64_t shared_memory_limit                               = -1) {
+                         int64_t shared_memory_limit                               = -1,
+                         bool disable_cooperative                                  = false) {
     auto heuristics = EngineHeuristicsBuilder_v8()
                           .setDeviceProperties(device_properties)
                           .setOperationGraph(opGraph)
                           .setHeurMode(heur_mode)
                           .setSMCount(sm_count)
                           .setSharedMemoryLimit(shared_memory_limit)
+                          .setDisableCooperative(disable_cooperative)
                           .build();
     NV_CUDNN_RETURN_IF_ERROR(heuristics);
     auto num_config = heuristics.getEngineConfigCount();
@@ -393,7 +433,8 @@ get_heuristics_list(std::vector<std::string> const &modes,
                     bool evaluate_all                                         = false,
                     int32_t sm_count                                          = -1,
                     std::shared_ptr<const DeviceProperties> device_properties = nullptr,
-                    int64_t shared_memory_limit                               = -1) {
+                    int64_t shared_memory_limit                               = -1,
+                    bool disable_cooperative                                  = false) {
     std::vector<cudnnStatus_t> statuses;
 
     // Try building the heuristics for each mode
@@ -403,8 +444,14 @@ get_heuristics_list(std::vector<std::string> const &modes,
             mode.find("heuristics_mode_a") != std::string::npos) {
             auto heur_mode = CUDNN_HEUR_MODE_A;
             NV_CUDNN_FE_TRY();
-            auto status_l = get_heuristics_list_impl(
-                heur_mode, opGraph, filter_fn, sm_count, filtered_configs, device_properties, shared_memory_limit);
+            auto status_l = get_heuristics_list_impl(heur_mode,
+                                                     opGraph,
+                                                     filter_fn,
+                                                     sm_count,
+                                                     filtered_configs,
+                                                     device_properties,
+                                                     shared_memory_limit,
+                                                     disable_cooperative);
             NV_CUDNN_SET_STATUS_BREAK_OR_CONTINUE(status_l, true);
             NV_CUDNN_FE_CATCH(NV_CUDNN_SET_STATUS_BREAK_OR_CONTINUE(e.getCudnnStatus(), true));
 
@@ -416,14 +463,21 @@ get_heuristics_list(std::vector<std::string> const &modes,
                                                      sm_count,
                                                      filtered_configs,
                                                      device_properties,
-                                                     shared_memory_limit);
+                                                     shared_memory_limit,
+                                                     disable_cooperative);
             NV_CUDNN_SET_STATUS_BREAK_OR_CONTINUE(status_l, true);
             NV_CUDNN_FE_CATCH(NV_CUDNN_SET_STATUS_BREAK_OR_CONTINUE(e.getCudnnStatus(), true));
         } else if (mode.find("heuristics_mode_b") != std::string::npos) {
             auto heur_mode = CUDNN_HEUR_MODE_B;
             NV_CUDNN_FE_TRY();
-            auto status_l = get_heuristics_list_impl(
-                heur_mode, opGraph, filter_fn, sm_count, filtered_configs, device_properties, shared_memory_limit);
+            auto status_l = get_heuristics_list_impl(heur_mode,
+                                                     opGraph,
+                                                     filter_fn,
+                                                     sm_count,
+                                                     filtered_configs,
+                                                     device_properties,
+                                                     shared_memory_limit,
+                                                     disable_cooperative);
 
             // Between cudnn version 8.3 and 8.6, when heur_mode_b heuristics did not succeed,
             // there was no fallback to the instant mode. We are here manually adding instant mode
@@ -436,7 +490,8 @@ get_heuristics_list(std::vector<std::string> const &modes,
                                                     sm_count,
                                                     filtered_configs,
                                                     device_properties,
-                                                    shared_memory_limit);
+                                                    shared_memory_limit,
+                                                    disable_cooperative);
             }
 #endif
             NV_CUDNN_SET_STATUS_BREAK_OR_CONTINUE(status_l, true);
@@ -445,8 +500,14 @@ get_heuristics_list(std::vector<std::string> const &modes,
         }
         catch (cudnn_frontend::cudnnException &) {
             NV_CUDNN_FE_TRY();
-            auto status_ = get_heuristics_list_impl(
-                heur_mode, opGraph, filter_fn, sm_count, filtered_configs, device_properties, shared_memory_limit);
+            auto status_ = get_heuristics_list_impl(heur_mode,
+                                                    opGraph,
+                                                    filter_fn,
+                                                    sm_count,
+                                                    filtered_configs,
+                                                    device_properties,
+                                                    shared_memory_limit,
+                                                    disable_cooperative);
             statuses.push_back(status_);
             NV_CUDNN_FE_CATCH(NV_CUDNN_SET_STATUS_BREAK_OR_CONTINUE(e.getCudnnStatus(), true));
         }
@@ -467,7 +528,8 @@ get_heuristics_list(std::vector<cudnn_frontend::HeurMode_t> const &modes,
                     bool evaluate_all                                         = false,
                     int32_t sm_count                                          = -1,
                     std::shared_ptr<const DeviceProperties> device_properties = nullptr,
-                    int64_t shared_memory_limit                               = -1) {
+                    int64_t shared_memory_limit                               = -1,
+                    bool disable_cooperative                                  = false) {
     std::unordered_map<HeurMode_t, std::string> mode_to_string = {
         {HeurMode_t::A, "heuristics_mode_a"},
         {HeurMode_t::B, "heuristics_mode_b"},
@@ -486,7 +548,8 @@ get_heuristics_list(std::vector<cudnn_frontend::HeurMode_t> const &modes,
                                evaluate_all,
                                sm_count,
                                device_properties,
-                               shared_memory_limit);
+                               shared_memory_limit,
+                               disable_cooperative);
 }
 
 template <std::size_t SIZE>
