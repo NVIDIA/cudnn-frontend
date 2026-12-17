@@ -2080,7 +2080,7 @@ the bytes were equal and, beside it, this statement.
 
 **What is not here.** Kernels for every block of the
 drafter: where no kernel row serves a block of its passes it is a reference chain -- on `native` four of the thirteen blocks on compute capability 10.3 and 10.7 and ten on 12.x, on `fe-entries` two on 10.0, six on 10.3 and 10.7 and ten on 12.x --, and an ordinary run with
-draft tokens prints no rate; the performance mode reports one as an orientation figure and says why. A drafter at more than one sequence. Without a drafter nothing decides how many tokens to keep:
+draft tokens prints no rate; the performance mode reports one, as an orientation figure wherever a step of its timed requests was launched from Python, and says why. A drafter at more than one sequence. Without a drafter nothing decides how many tokens to keep:
 the caller says it. One count
 per step for all sequences: a step that keeps another number of tokens per sequence needs a position per sequence
 in the attention blocks, which is not built. A decode step behind a keep: a session built with `draft_tokens=`

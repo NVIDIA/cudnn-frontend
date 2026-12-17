@@ -364,8 +364,8 @@ def _perf_flags(parser) -> None:
         help="the performance mode: one checked request, a warm-up request, timed requests with nothing but the step inside, then one traced "
         "request and the kernel check on it; prints the decode performance report and writes a report file. Implies one sequence count, the "
         "kernel check, forced steps with the end token ignored, and the text written once, after the report; not with --stack reference. "
-        "With --draft-tokens N: the decode rate at N draft tokens, every step launched from Python (the report says so); --perf-steps then "
-        "counts the new tokens of a request behind its first",
+        "With --draft-tokens N: the decode rate at N draft tokens; the report says what the steps of its timed requests launched from Python, "
+        "by a count; --perf-steps then counts the new tokens of a request behind its first",
     )
     for flag, (default, what) in PERF_COUNTS.items():
         parser.add_argument(flag, type=int, default=None, metavar="N", help=f"with --perf: {what} (default {default})")

@@ -68,7 +68,7 @@ a checkpoint on the seeded model with its seeded drafter and scheduled drafts, s
 same tokens; with `--model`, a draft vocabulary and a speculative configuration as a JSON
 object, text out and the tokens a step kept. An ordinary run with draft tokens prints no rate; a block of a draft
 pass that no row named above serves is a reference chain. `--perf` beside `--draft-tokens N` reports the rate of a
-checkpoint's loop, as an orientation figure ("With draft tokens" below). The destination is a runnable
+checkpoint's loop, and says what the steps of its timed requests launched from Python ("With draft tokens" below). The destination is a runnable
 performance reference. Until a sample reaches it, its
 README says what the sample measures and what it does not, and no README here carries a performance table: numbers are
 published through the formal mode of the `benchmark/` folder.
