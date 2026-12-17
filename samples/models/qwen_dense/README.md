@@ -2660,6 +2660,10 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   of a pass. The step is then on the chain by the override and the full chunk by its rows, no plan the load is
   planned with reads the 4-bit codes of that weight in the entry's row order, and the load keeps none: a part of 2 to
   64 rows runs the block on the row of the full chunk's plan, the chain, and not on the entry (`Session.pass_plan`).
+  The table of a pass a run prints before the load is the full chunk's and names the block's chain; what the
+  performance mode says served the passes of a prompt is read from the plan of every part (`Session.fed_blocks`): a
+  prompt of 26 tokens names the block under its kernels, and a prompt of a full chunk and a short remainder names it
+  in both lists, each time with its passes (`mlp.gate_up (passes of 26 tokens)`).
 * **MLP down.** The library's 4-bit multiply at every row count of a pass, 2 to 8,192. Behind the entry it reads the
   entry's operand as it is, the decode step's pair. Behind the chain the block scales come row by row, and the block
   brings them into its layout by a launch of PyTorch's: the kernel check of a pass names that launch beside the
