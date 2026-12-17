@@ -327,8 +327,9 @@ def test_the_longest_prompt_pass_with_its_norms_on_the_decode_entry_is_held_to_p
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
+    rows = op._kernel_rows(lines)  # of the run's own table of a pass: the norm's row and the recurrence's on this stack
     assert len(of_sides) == 2 and all(
-        op._every_row_inside(line, f" of up to {size:,} tokens per sequence") for line, size in zip(of_sides, (full, SMALLER))
+        op._every_row_inside(line, rows, f" of up to {size:,} tokens per sequence") for line, size in zip(of_sides, (full, SMALLER))
     ), of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
