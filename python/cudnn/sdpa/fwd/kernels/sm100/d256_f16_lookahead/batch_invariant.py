@@ -33,6 +33,12 @@ def mismatch(facts, knobs):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
     if (facts.d_qk, facts.d_v) != (256, 256):
         return "the batch-invariant lookahead placement serves exact D256"
+    return placement_mismatch(facts, knobs)
+
+
+def placement_mismatch(facts, knobs):
+    """The placement's rules on an exact-D256 graph its architecture serves; shared with the Rubin row, which runs this
+    body too."""
     if facts.softmax_precision is not None:
         from cudnn import data_type
 

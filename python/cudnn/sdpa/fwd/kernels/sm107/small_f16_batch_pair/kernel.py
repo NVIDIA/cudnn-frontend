@@ -322,7 +322,7 @@ from cudnn.frost.tile_dsl.bias import (
     packed_row_max_words,
     packed_pair_max_f32,
 )
-from cudnn.frost.tile_dsl.mask import kv_mask_keep_words
+from cudnn.frost.tile_dsl.mask import kv_mask_keep_words, _div_up
 from cudnn.frost.tile_dsl.pointwise import fmax_f32 as _fmax_f32, tmem_load_max_reduction as _tmem_load_max_reduction
 
 # === Additive bias (resident row-block) + per-key boolean mask: CFG.BIAS_MODE / CFG.KV_MASK_FORM ===
@@ -1726,7 +1726,7 @@ def _tmaldg_warp_group(
 
     n_pages_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()

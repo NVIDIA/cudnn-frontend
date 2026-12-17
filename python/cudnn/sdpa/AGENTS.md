@@ -27,8 +27,9 @@ General (unnumbered):
   scheduler. SM100 FP8 D128 decode puts batch in `gridDim.y`, so it replaces the existing body only for batch <= 65535.
 - **Swap-AB decode** counts token units by live softmax columns, not padded MMA width (SM100 FP8: 16 physical, 8 live).
   Detector: D64 cases in `TestNativeFp8Decode` (Q3/G8, Q4/G8, explicit `SWAP_AB=1`, unset/zero controls).
-- **Paged live-page counts** stay scalar: keep `(length + page_size - 1) // page_size` in persistent loaders;
-  `cute.ceil_div(Int32, Int32)` can fail with an illegal `cute.derefine` on CuTe DSL 4.8. Detector: page8 case in
+- **Paged live-page counts** stay scalar: use `tile_dsl.mask._div_up(length, page_size)` in persistent loaders, never
+  `length + page_size - 1` (it leaves Int32 near INT32_MAX); `cute.ceil_div(Int32, Int32)` can fail with an illegal
+  `cute.derefine` on CuTe DSL 4.8. Detector: page8 case in
   `TestNativeSingleQPaged`. For an opaque compiler failure, retain the module after the failing pass with line info.
 - **Backward band narrowing.** When narrowing a backward owner's mask flags with `dataclasses.replace`, pass
   `band=None` so `BandSupport` is recomputed. The band matrix samples each owner's real non-mask domain. Detectors:

@@ -15,14 +15,14 @@ import torch
 
 from .api_dsl_mxfp8_sm100 import _ATTRIBUTES, _ROLES, SdpaBwdDslSm100Mxfp8
 from .kernels.sm100.d128_mxfp8.contract import NAME as ROW
-from .kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, padded_rows
+from .kernels.sm100.d128_mxfp8.geometry import CUTEDSL_FLOOR, MAX_ROWS, MAX_SCALE, MIN_SCALE, padded_rows
 
 _AMAX_ROLES = ("amax_dq", "amax_dk", "amax_dv")
 _AMAX_ATTRIBUTES = ("amax_dQ", "amax_dK", "amax_dV")
 
 
 def _scale_in_range(scale: float) -> bool:
-    return math.isfinite(scale) and 0 < scale <= MAX_SCALE
+    return math.isfinite(scale) and MIN_SCALE <= scale <= MAX_SCALE
 
 
 def _bhsd_compact(desc) -> bool:
@@ -90,7 +90,7 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
         self._value_error_if((self.window_size_right or 0) != 0, f"{ROW}: right-band widening is not implemented")
         self._value_error_if(
             not self.runtime_scale and not _scale_in_range(self.scale_softmax),
-            f"{ROW}: attn_scale must be finite in (0, 2^12]; got {self.scale_softmax}",
+            f"{ROW}: attn_scale must be in [2^-64, 2^12]; got {self.scale_softmax}",
         )
         self._value_error_if(self.tile_m not in (None, 128) or self.tile_n not in (None, 128), f"{ROW}: tiles are fixed at 128 x 128")
         return True
@@ -180,7 +180,7 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
             if runtime_scale and frame[n + 1] != scale_memo[0]:
                 scale = float(frame[n + 1])
                 if not _scale_in_range(scale):
-                    raise ValueError(f"runtime attn_scale = {scale}: {ROW} serves an attn_scale finite in (0, 2^12]")
+                    raise ValueError(f"runtime attn_scale = {scale}: {ROW} serves an attn_scale in [2^-64, 2^12]")
                 scale_memo[:] = [scale, G.scale_args(scale)]
             chain(*ptrs, ws, kv_grid, dq_clusters, *scale_memo[1], frame[n + 2])
 
