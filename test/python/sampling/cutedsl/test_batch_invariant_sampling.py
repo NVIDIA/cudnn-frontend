@@ -540,14 +540,16 @@ def test_unsupported_inputs_raise_before_any_kernel():
     with pytest.raises(BatchInvariantUnsupportedError, match="lse.row"):
         cudnn.ops.log_probs_forward(x, ids, batch_invariant=True)
     with pytest.raises(BatchInvariantUnsupportedError, match=r"2\^31 - 1"):
-        sapi.check_launch_grid(C.default_config(1, 2**32 + 1, 2, 148, row_output=True), 2**32 + 1, 1)  # the review's case
-    multi_row = next(c for c in C.lse_valid_configs(64, 2) if c.rows_per_cta > 1)
-    for cfg, N, launched in (  # launched: the CTAs of one row group along grid X
-        (C.default_config(1, 1, 2, 148, True), 1, 1),  # T32_R1_V1: one row per CTA
-        (multi_row, 64, 1),  # T32_R2_V4: two rows per CTA
-        (C.default_config(4097, 64, 2, 148, True), 4097, 2),  # T32_R1_V1_C2: a register cluster of two CTAs
-        (C.default_config(151936, 4096, 2, 148, True), 151936, 5),  # T128_R1_V8_RR_C8: re-reading, 5 of 8 CTAs live
+        sapi.check_launch_grid(C.parse_config("T32_R1_V1"), 2**32 + 1, 1)  # the review's case: the N = 1 plan it reported
+    # explicit members, so that a tuning change cannot move the cases; launched: the CTAs of one row group along grid X
+    for desc, N, launched in (
+        ("T32_R1_V1", 1, 1),  # one row per CTA
+        ("T32_R2_V4", 64, 1),  # two rows per CTA
+        ("T32_R1_V1_C2", 4097, 2),  # a register cluster of two CTAs
+        ("T128_R1_V8_RR_C8", 151936, 5),  # a re-reading cluster: 5 of its 8 CTAs own a block of the row
     ):
+        cfg = C.parse_config(desc)
+        cfg.validate(N, 2)
         top = (2**31 - 1) // launched * cfg.rows_per_cta  # the most rows one launch covers
         sapi.check_launch_grid(cfg, top, N)
         with pytest.raises(BatchInvariantUnsupportedError, match=r"2\^31 - 1"):
