@@ -42,7 +42,9 @@ the honest answer while nobody has timed it.
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import threading
 from dataclasses import replace
 from math import gcd
 from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
@@ -5558,6 +5560,77 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
             if knobs is not None and PlanConfig(engine_id, knobs) not in out:
                 out.append(PlanConfig(engine_id, knobs))
     return out
+
+
+class PlannedLaunch(NamedTuple):
+    """The launch of the first plan :func:`recommend` proposes, which the default dispatch runs when FROST leads."""
+
+    implementation: str
+    tile_m: Optional[int]
+    tile_n: Optional[int]
+    pack_g: int  # query heads one tile packs per KV head (1 = unpacked)
+    split_kv: int
+    ctas: int
+    waves: float  # ctas / device_sm_count
+
+
+_PLANNED = threading.local()
+
+
+def _launch_of(facts, spec: Optional[EngineSpec], knobs) -> Optional[PlannedLaunch]:
+    if spec is None or not isinstance(knobs, SdpaFwdKnobs) or not facts.device_sm_count or not facts.h_kv:
+        return None
+    split = knobs.split_kv or 1
+    # The heads one packed tile holds, as the engine packs them (a partial pack when the ratio overflows the tile).
+    pack_g = _pack_gqa_group(spec.capabilities, facts, knobs.tile_m, knobs.pack_gqa, split) or 1
+    shape = _split_launch(spec.capabilities, facts, knobs.tile_m, knobs.tile_n, knobs.cga, pack_g, split_kv=split)
+    ctas = shape.q_tiles * shape.heads_q * facts.b * split * shape.ctas_per_tile
+    return PlannedLaunch(spec.capabilities.implementation or spec.name, knobs.tile_m, knobs.tile_n, pack_g, split, ctas, ctas / facts.device_sm_count)
+
+
+def planned_plan(facts) -> Optional[Tuple[Optional[EngineSpec], object]]:
+    """``(spec, knobs)`` of the first FROST plan for ``facts`` (``spec`` None when no engine spec owns it), or None where FROST
+    proposes none: the plan :func:`holding_plan` holds for ``facts``, else :func:`recommend`'s first (kept per thread for the same
+    facts object). Placement reads the plan here so it runs ``recommend`` once per graph."""
+    held = getattr(_PLANNED, "held", None)
+    if held is not None and held[0] is facts:
+        return held[1]
+    cached = getattr(_PLANNED, "default", None)
+    if cached is not None and cached[0] is facts:
+        return cached[1]
+    from cudnn.engines.manifest import MANIFEST
+
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plans = recommend("A", facts, offered)
+    plan = None
+    if plans:
+        plan = (next((s for s in ENGINE_SPECS if offered.get(s.name) == plans[0].engine_id), None), plans[0].knobs)
+    _PLANNED.default = (facts, plan)
+    return plan
+
+
+def planned_launch(facts, spec: Optional[EngineSpec] = None, knobs=None) -> Optional[PlannedLaunch]:
+    """The launch of the first FROST plan for ``facts`` (:func:`planned_plan`), or None where FROST proposes none. ``spec`` /
+    ``knobs`` name the plan when the caller already holds it. Its CTA count is :func:`_split_launch`'s, the launch model the
+    split chooser prices."""
+    if spec is None or knobs is None:
+        plan = planned_plan(facts)
+        if plan is None:
+            return None
+        spec, knobs = plan
+    return _launch_of(facts, spec, knobs)
+
+
+@contextlib.contextmanager
+def holding_plan(facts, spec: EngineSpec, knobs):
+    """While open, :func:`planned_plan` answers ``facts`` with this plan (``propose``'s own first plan, handed to placement)
+    instead of running :func:`recommend`; the previous holding is restored on exit."""
+    previous = getattr(_PLANNED, "held", None)
+    _PLANNED.held = (facts, (spec, knobs))
+    try:
+        yield
+    finally:
+        _PLANNED.held = previous
 
 
 def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
