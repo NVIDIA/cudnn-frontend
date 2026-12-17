@@ -125,11 +125,13 @@ Dense (padded, non-THD) half queries over paged K/V on the SM120 prefill body (p
 ``_sm120_paged_dense_q_lead`` (study sm120_paged_dense_q_20261213, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN
 9.24.0.43 / 9.30.0.22, eng8 / eng11 leading): half K/V matching Q, bottom-right causal, equal D64 / D128 heads, pages of
 16 / 32 / 64 tokens, caches of 1k-64k, and b * h_q 64-row query tiles within one wave of SMs; D128 also needs 256 query rows (shorter ran up to 1.65x).
-Past one wave FROST still won most cells, but by the tile and packing the plan picks, which placement cannot see: the same
-launch-size rule read on the first proposed plan led a group-5 cell that ran unpacked on the 64-row tile at 1.15 / 1.24x.
+Past one wave FROST still won most cells, by the tile and packing the plan picks: on 188-SM parts, bf16 D64 graphs past 16
+query rows on the 128-key tile key on the first FROST plan's query tile and packing (``placement_table._sm120_dense_q_plan``) and
+the entries of study sm120_dense_q_plan_20261215 answer them; this rule decides the rest (D128, f16, other SM counts, off-tile
+caches, and D64 MHA plans on the 128-row tile).
 168-cell lattice (b 1 / 8, heads 32/8, 64/8, 32/32, 8/1, s_q 16-4096, KV 1k-32k): 36 led at geomean 0.58, worst 0.67 / 0.71;
 56-cell seeded holdout (bf16 / f16, groups 1-16, b 1-16, pages 16-64, ragged caches, KV 2k-64k): 10 led at geomean 0.56, worst
-0.71 / 0.82 (9.24 / 9.30). Generated table entries still answer first for the classes they measured.
+0.71 / 0.82 (9.24 / 9.30).
 THD queries over paged K/V (D <= 256) are placed by ``_sm120_paged_thd_lead`` (study
 sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22, both
 leading eng8 here). The unpacked 128-row tile reads the cache once per query head, so it wins only when the backend leaves SMs
@@ -745,6 +747,7 @@ longer cache (equal Q and KV extents and, with packed totals declared, equal tot
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Optional
 
@@ -1395,7 +1398,9 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120 import half_exact_contract as sm120_half
 
+    sm120_plan = None
     if spec.capabilities.implementation in sm120_half.IMPLEMENTATIONS:
+        sm120_plan = spec
         spec = sm100_legacy_policy_spec(sm120_half.LEGACY_ROW)
 
     from .kernels.sm90.d64_f16_one_wg import contract as sm90_d64
@@ -1431,49 +1436,54 @@ def place(spec, facts, knobs=None) -> str:
         # a shallow copy, as dataclasses.replace re-runs every field's init.
         facts = copy.copy(facts)
         object.__setattr__(facts, "bottom_right", True)
-    if _sm107_divisor_lead(spec, facts):
-        return LEAD
-    if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
-        return LEAD
-    if _sm100_paged_d192x128_behind_fast_backend(facts):
-        return TRAIL
-    measured = placement_table.lookup(spec.name, facts)
-    if measured is not None:
-        return LEAD if measured else TRAIL
-    if spec.name == "sdpa_fwd_prefill_sm107":
-        return _place_sm107_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm107_mxfp8":
-        return _place_sm107_mxfp8(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm100":
-        from .kernels.sm100.d256_f16_contract import in_pilot_domain
-        from .kernels.sm100.d512_f16_contract import in_domain as in_wide_half_domain
-        from .kernels.sm100.d192_half_contract import in_domain as in_d192_half_domain
+    from .heuristics import holding_plan
 
-        if in_pilot_domain(facts) or in_wide_half_domain(facts) or in_d192_half_domain(facts) or in_small_half_domain(facts):
-            # Historical study queries can still use the old row name. Its
-            # class and hand-rule fallback must use the same policy domain.
-            spec = sm100_legacy_policy_spec()
-        return _place_sm100_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm120":
-        return _place_sm120_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm90":
-        return _place_sm90_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm100_fp8":
-        return _place_sm100_fp8(spec.capabilities, facts, knobs)
-    if spec.name == "sdpa_fwd_prefill_sm107_fp8":
-        return _place_sm107_fp8(spec.capabilities, facts, knobs)
-    if spec.name == "sdpa_fwd_prefill_sm120_fp8":
-        return _place_sm120_fp8(facts)
-    if spec.name == "sdpa_fwd_sm90_d128_fp8":
-        # The backend serves SM90 FP8 with FP8 O only, and runs it faster; a half O has no backend plan.
-        return TRAIL if facts.dtype_o in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2) else LEAD
-    if spec.name == "sdpa_fwd_prefill_sm120_mxfp8":
-        return LEAD  # the backend declines MXFP8 SDPA on cc 12.x ("only supported on Blackwell Data Center")
-    if spec.name == MXFP8_LEGACY_ROW and _sm100_quant_window_square_leads(spec.capabilities, facts, mxfp8=True):
+    # propose's own first plan: the class key reads this launch instead of re-running recommend.
+    held = holding_plan(facts, sm120_plan, knobs) if sm120_plan is not None and knobs is not None else nullcontext()
+    with held:
+        if _sm107_divisor_lead(spec, facts):
+            return LEAD
+        if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
+            return LEAD
+        if _sm100_paged_d192x128_behind_fast_backend(facts):
+            return TRAIL
+        measured = placement_table.lookup(spec.name, facts)
+        if measured is not None:
+            return LEAD if measured else TRAIL
+        if spec.name == "sdpa_fwd_prefill_sm107":
+            return _place_sm107_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm107_mxfp8":
+            return _place_sm107_mxfp8(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm100":
+            from .kernels.sm100.d256_f16_contract import in_pilot_domain
+            from .kernels.sm100.d512_f16_contract import in_domain as in_wide_half_domain
+            from .kernels.sm100.d192_half_contract import in_domain as in_d192_half_domain
+
+            if in_pilot_domain(facts) or in_wide_half_domain(facts) or in_d192_half_domain(facts) or in_small_half_domain(facts):
+                # Historical study queries can still use the old row name. Its
+                # class and hand-rule fallback must use the same policy domain.
+                spec = sm100_legacy_policy_spec()
+            return _place_sm100_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm120":
+            return _place_sm120_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm90":
+            return _place_sm90_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm100_fp8":
+            return _place_sm100_fp8(spec.capabilities, facts, knobs)
+        if spec.name == "sdpa_fwd_prefill_sm107_fp8":
+            return _place_sm107_fp8(spec.capabilities, facts, knobs)
+        if spec.name == "sdpa_fwd_prefill_sm120_fp8":
+            return _place_sm120_fp8(facts)
+        if spec.name == "sdpa_fwd_sm90_d128_fp8":
+            # The backend serves SM90 FP8 with FP8 O only, and runs it faster; a half O has no backend plan.
+            return TRAIL if facts.dtype_o in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2) else LEAD
+        if spec.name == "sdpa_fwd_prefill_sm120_mxfp8":
+            return LEAD  # the backend declines MXFP8 SDPA on cc 12.x ("only supported on Blackwell Data Center")
+        if spec.name == MXFP8_LEGACY_ROW and _sm100_quant_window_square_leads(spec.capabilities, facts, mxfp8=True):
+            return LEAD
+        if spec.name in TRAIL_ONLY_ROWS or spec.name == MXFP8_LEGACY_ROW:
+            return TRAIL
         return LEAD
-    if spec.name in TRAIL_ONLY_ROWS or spec.name == MXFP8_LEGACY_ROW:
-        return TRAIL
-    return LEAD
 
 
 def _d128_one_decode_tile_wave(caps: Capabilities, facts) -> bool:
