@@ -5870,12 +5870,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         return self.batch_size * ((s_q_decl + tokens - 1) // tokens) * heads
 
     def _thd_unit_geometry(self):
-        """(Q tokens, head units) of one THD work unit: ``(CGA_TILE_M, h_q)``, or the body's packed token cluster and packed
-        heads when it packs a whole group the tile does not divide (``tile // G`` tokens per row-group, dead tail rows). The
-        unpacked count does not bound such a pack (G 3 at 505 tokens: 32 units against 24)."""
-        tokens, per = int(getattr(self._k_mod, "CGA_TOKENS", 0)), int(getattr(self._k_mod, "HEADS_PER_TILE", 1))
-        if tokens > 0 and per > 1 and int(self._k_mod.CFG.TILE_M) % per:
-            return tokens, self.h_q // per
+        """(Q tokens, head units) of one THD work unit: ``(CGA_TILE_M, h_q)``, or, for a body that declares
+        ``THD_UNIT_TOKENS`` (a whole group the tile does not divide, dead tail rows), that token cluster per packed head.
+        The unpacked count does not bound such a pack (G 3 at 505 tokens: 32 units against 24)."""
+        tokens = int(getattr(self._k_mod, "THD_UNIT_TOKENS", 0))
+        if tokens > 0:
+            return tokens, self.h_q // int(self._k_mod.HEADS_PER_TILE)
         return int(self._k_mod.CGA_TILE_M), self.h_q
 
     def _thd_meta_words(self):
