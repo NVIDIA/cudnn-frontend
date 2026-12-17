@@ -839,6 +839,91 @@ def test_a_kernel_of_the_graphs_engine_is_no_kernel_of_the_recurrence():
     assert status == census.FAIL and sentences == [said]
 
 
+# ---------------------------------------------------------------------- what served the passes of a prompt
+def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
+    """What a run says served the passes of a prompt it fed (``Session.fed_blocks``: the list of a performance report and
+    of its first-token line) is read from the plan of every part, with the graph's rows in the table.  The full
+    chunk's plan -- the table of a pass a run prints before the load, ``Session.pass_blocks`` -- names the graph for
+    both projections, and a short prompt runs neither on it.  On the stack of the entries a prompt of 26 tokens runs
+    the out-projection on its chain, and the lists of that prompt name the chain; a prompt of a full chunk and a short
+    remainder names the block in both lists, each time with the passes it is said of.  A block every pass has on a
+    kernel row -- the in-projection on its entry in one pass and on the graph in the other, the out-projection of the
+    sample's stack on the library's multiply and on the graph -- is named once, and the plan of each part has the
+    row it ran.  Rows count, not tokens.  Stated device facts, no load."""
+    from model_samples import Session, TextIO, blocks, loop
+    from model_samples.qwen_dense import QwenDense, configs
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    for block in BEHIND:  # the MLP and the head on their chains: their rows are not this module's, and its lists are whole
+        monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, configs.PROMPT_PROVIDERS[block][-1:])
+
+    def loaded(stack, sequences=1):
+        session = Session(full, text, sequences=sequences, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE)
+        session.plan_table()
+        session.weights = types.SimpleNamespace(stored=session.stored_weights(), uncopied=session.uncopied_weights())  # what its load keeps
+        return session
+
+    def fed(session, tokens):
+        """``(the parts of a prompt of ``tokens`` tokens as a run prints them, what served the passes among them)``."""
+        parts = session.prompt_parts(tokens)
+        return loop.parts_text(parts), session.fed_blocks(parts)
+
+    def rows(session, tokens):
+        """The rows of the two projections in the plan of a pass of ``tokens`` tokens per sequence."""
+        plan = session.pass_plan(tokens)
+        return plan.rows[IN].key, plan.rows[OUT].key
+
+    def of_passes(label, tokens):
+        return f"{label} (passes of {tokens} tokens)"
+
+    # the stack of the entries alone: the out-projection is on its chain below the graph's first row count
+    entries = loaded("fe-entries")
+    of_chunk = entries.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
+    assert entries.pass_chunk == 8192 and rows(entries, 8192) == (KEY, KEY)
+    assert of_chunk["kernels"] == [IN, RECURRENCE, OUT] and of_chunk["copies"] == [] and not {IN, OUT} & set(of_chunk["chains"])
+    # a short prompt: its one pass ran the chain, and the list names it -- the full chunk's names the graph of a pass that did not run
+    parts, short = fed(entries, 26)
+    assert parts == "26 tokens" and rows(entries, 26) == (ENTRY_KEY, CHAIN_KEY)
+    assert short != of_chunk and short == loop.served_by(entries.pass_plans[26]), "read from the plan the pass runs on"
+    assert short["kernels"] == [IN, RECURRENCE] and short["copies"] == [] and OUT in short["chains"]
+    assert [label for label in short["chains"] if label != OUT] == of_chunk["chains"]
+    assert loop.pass_blocks_text(short) == f"of a pass a kernel serves {IN}, {RECURRENCE}; a reference chain serves {', '.join(short['chains'])}"
+    assert OUT in loop.pass_fallbacks(short), "the out-projection of that prompt ran on a fallback row"
+    # a full chunk and a short remainder: the block is on the graph in one pass and on its chain in the other, and each list says of which
+    parts, both = fed(entries, 8192 + 26)
+    assert parts == "8,192 + 26 tokens" and both["kernels"] == [IN, RECURRENCE, of_passes(OUT, "8,192")] and both["copies"] == []
+    assert both["chains"] == [of_passes(OUT, 26) if label == OUT else label for label in short["chains"]]
+    said = loop.pass_blocks_text(both)
+    assert said.startswith(f"of a pass a kernel serves {IN}, {RECURRENCE}, {of_passes(OUT, '8,192')}; a reference chain serves ")
+    assert f"{of_passes(OUT, 26)}, " in said.split("; ")[1] and of_passes(OUT, 26) in loop.pass_fallbacks(both)
+    assert fed(entries, 3 * 8192 + 2)[1]["kernels"][2] == of_passes(OUT, "8,192"), "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
+    # a remainder of 33 to 63 tokens: the in-projection on the graph in both passes, the out-projection still served two ways
+    assert fed(entries, 8192 + 33)[1]["kernels"] == [IN, RECURRENCE, of_passes(OUT, "8,192")] and rows(entries, 33) == (KEY, CHAIN_KEY)
+    # passes that are all served as the full chunk is: its lists, word for word
+    for tokens, parts in ((64, "64 tokens"), (8192, "8,192 tokens"), (8192 + 64, "8,192 + 64 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
+        assert fed(entries, tokens) == (parts, of_chunk), tokens
+    # rows, not tokens: at four sequences a pass of 15 tokens is 60 rows and one of 16 tokens 64
+    four = loaded("fe-entries", sequences=4)
+    assert four.pass_chunk == 2048 and fed(four, 15)[1] == short and fed(four, 16)[1] == four.pass_blocks() == of_chunk
+
+    # the sample's stack: both projections on a kernel row in every pass -- the lists of every prompt are the full chunk's, and each pass has its rows
+    native = loaded("native")
+    nominal = native.pass_blocks()
+    assert native.pass_chunk == 8192 and rows(native, 8192) == (KEY, KEY) and nominal == of_chunk
+    for tokens, parts, of_part in (
+        (26, "26 tokens", (ENTRY_KEY, LIBRARY_KEY)),
+        (8192 + 26, "8,192 + 26 tokens", (ENTRY_KEY, LIBRARY_KEY)),
+        (8192 + 33, "8,192 + 33 tokens", (KEY, LIBRARY_KEY)),
+        (8192 + 64, "8,192 + 64 tokens", (KEY, KEY)),
+    ):
+        assert fed(native, tokens) == (parts, nominal) and rows(native, tokens % 8192) == of_part, tokens
+    assert fed(native, 26)[1] == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
+
+
 # ---------------------------------------------------------------------- the README
 def test_the_readme_names_the_rows_of_the_graph_as_the_table_renders_them():
     """The family README's lines of the graph's rows are the table's own (``configs.readme_table``), in both stacks that
