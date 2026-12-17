@@ -183,7 +183,7 @@ def level_plan_refusal(kernel_module, facts: LevelFacts):
 
 # Token rows of a one-sequence call that takes the prefill kernel's output-first order (``output_first_refusal``): the
 # range in which that order measured faster than the default one.
-OUTPUT_FIRST_ROWS = (256, 8192)
+OUTPUT_FIRST_ROWS = (1024, 12096)
 
 
 class OutputFirstFacts(NamedTuple):
