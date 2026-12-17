@@ -165,7 +165,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 ### Public API index and bindings
 
-- When adding a public Python export (including an enum member), regenerate `test/python/api_index/api_index.txt` from the built package, inspect the diff, and run the API-index suite with `CUDNN_API_INDEX_PACKAGE_ROOT` set (otherwise the runtime check skips). No GPU needed. The scanner inspects Enum descriptors without evaluating them (`api_index/test_api_index.py`). Signature tests accept `object` and `object | None` for `None` defaults.
+- When adding or removing a function in `cudnn.ops` or one of its families, regenerate `test/python/api_index/api_index.txt` from the built package, inspect the diff, and run the API-index suite with `CUDNN_API_INDEX_PACKAGE_ROOT` set (otherwise the runtime check skips). No GPU needed. The index holds only those functions; classes, constants and other packages are not indexed. Signature tests accept `object` and `object | None` for `None` defaults.
 - When changing direct CPython C API calls, build with `CUDNN_FRONTEND_PYTHON_STABLE_ABI=ON` and import the abi3 module (`PyFloat_AS_DOUBLE` is unavailable under `Py_LIMITED_API`; use `PyFloat_AsDouble`). To qualify a build flag, inspect compiler definitions; `CUDNN_FRONTEND_SKIP_JSON_LIB=ON` in a CMake cache alone proves nothing.
 - For DLPack dtype regressions, assert the descriptor dtype right after `tensor_like`, and exercise the raw C++ binding separately from the wrapper (`core/graph/test_raw_tensor_like_dtype.py`).
 - When patching a newly allocated pybind tuple, move its unique ownership; an extra owning cast makes `PyTuple_SetItem` reject it.
