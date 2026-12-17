@@ -681,7 +681,9 @@ for replay, batch-invariance, and stress-test results.
   have not been requalified on SM103 or SM107; earlier architecture coverage
   remains recorded separately in the test report.
 - `gated_delta_net` on SM90: `gdn_hopper_cuda` is the default engine, for BF16
-  Q/K/V with K=V=128 and an FP32 gate, beta and state. It accepts
+  Q/K/V with K=V=128 and an FP32 gate, beta and state; a forward with grouped
+  value heads writes the same bytes as the same call with `q` / `k` repeated per
+  value head. It accepts
   `batch_invariant=True`, and its bytes are the same with or without it: the
   forward runs one unsplit chain per (sequence, head), and the backward's
   per-(sequence, head) arithmetic does not depend on the batch. Other SM90 GDN

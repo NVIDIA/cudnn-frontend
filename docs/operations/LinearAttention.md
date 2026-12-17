@@ -40,6 +40,7 @@ Requires an SM100 / SM103 / SM107 GPU (Blackwell data center) and the CuTe DSL r
 On SM90, `GDN` and `GDN_BWD` run on `gdn_hopper_cuda`, a CUDA engine compiled with NVRTC from the SM90 KDA kernels in their scalar-gate build. It is the default there; `plan_name="gdn_hopper_cuda"` pins it.
 
 - It serves packed THD BF16 `q` / `k` / `v` with equal head counts and `K` = `V` = 128, a log-space FP32 gate, a post-sigmoid FP32 `beta`, and an optional FP32 or BF16 state.
+- The forward also serves grouped value heads: `HV` a whole multiple of `H` (`q` and `k` at `H` heads; `v`, `g`, `beta`, the state and `O` at `HV`), with each `q` / `k` head shared by a contiguous group of value heads. The backward needs equal head counts and declines grouped value heads.
 - The forward runs one chain per (sequence, head), so `batch_invariant` is served with the same kernels.
 - It declines `use_qk_l2norm_in_kernel`, `safe_gate`, `use_beta_sigmoid_in_kernel`, the linear gate domain, `allow_neg_eigval`, `state_checkpoints`, `state_indices`, `overwrite_initial_state`, `output_context` and the summary / context-parallel ports.
 - Of those, `use_qk_l2norm_in_kernel` and a forward `safe_gate` run on the cuTile engine `gdn_cutile`, which needs the `cuda.tile` runtime, CUDA 13.3 or newer and an FP32 state. It also serves FP16 `q` / `k` / `v` and head dims other than 128 (up to 256). The rest have no SM90 engine, and those graphs raise `cudnnGraphNotSupportedError` on SM90.
