@@ -9,7 +9,9 @@ key width 128 that runs as one launch of the value-width split on compute capabi
 Every other plan builds the default order.  The selection tests need no GPU; the plan tests read the plan object the engine
 builds for a graph node and launch nothing; the byte tests run the public op twice on the same operands, once as the plan
 chooses and once with the selection refused, and compare output and state pool bit for bit, and against the fp64
-recurrence."""
+recurrence.  The selection does not read the gate options of a call (q / k normalisation, the safe gate, the beta sigmoid
+and its doubled form, the linear gate domain), and each set of them is its own build of the kernel: the byte tests run
+every set the order is taken with."""
 
 import pytest
 import torch
@@ -19,12 +21,15 @@ from cudnn.linear_attention.frost.common.piece_chain import DV_SPLIT_TILES
 from cudnn.linear_attention.frost.engine import OUTPUT_FIRST_ROWS, OutputFirstFacts, output_first_refusal
 from linear_attention.test_la import (
     FWD_TOL,
+    SEED,
     STATE_TOL,
     Backend,
     assert_bitwise,
     assert_rms_close,
     clear_caches,
     frost_la_unavailable,
+    gate_domain_pair,
+    gate_mode_case,
     make_case,
     random_state,
     reference,
@@ -131,6 +136,7 @@ PLANS = [
     pytest.param(dict(lengths=[FIRST_ROWS], householders=SUB_TOKENS), SERVED, "dv_split", "expand_num", id="expanded_timeline"),
     pytest.param(dict(lengths=[FIRST_ROWS], cadence=B_T), SERVED, "dv_split", "checkpoints", id="checkpoint_rows"),
     pytest.param(dict(lengths=[MID_ROWS], half=True), SERVED, "dv_split", "dtype", id="fp16_operands"),
+    pytest.param(dict(lengths=[MID_ROWS], key_dim=WIDTH // 2), SERVED, "dv_split", "key_width", id="key_width_64"),
 ]
 
 
@@ -181,13 +187,46 @@ def frost(monkeypatch):
     clear_caches()
 
 
-def pooled_forward(backend, case, packed):
+def pooled_forward(backend, case, packed, **options):
     """The op on a fresh state pool that holds ``packed`` and receives the final state: ``(o, pool, indices)``."""
     pool, indices, _ = state_pool(case, packed)
-    o, final_state = run_fwd(backend, case, initial_state=pool, state_indices=indices, output_final_state=True)
+    o, final_state = run_fwd(backend, case, initial_state=pool, state_indices=indices, output_final_state=True, **options)
     assert final_state is pool
     torch.cuda.synchronize()
     return o, pool, indices
+
+
+def one_sequence(tokens):
+    """One sequence of 16 key / 48 value heads of width 128."""
+    return make_case("gdn", torch.bfloat16, seq_lens=[tokens], H=KEY_HEADS, HV=VALUE_HEADS, K=WIDTH, V=WIDTH, lo=0.9)
+
+
+def assert_writes_the_default_orders_bytes(monkeypatch, frost, case, options=None, flags=None, twin=None, oracle=None):
+    """``case`` through the op with ``options`` twice on a state pool, as the plan chooses and with the selection refused.
+    Where the plan takes the order (compute capability ``SERVED`` only) the output-first build carries the config fields
+    ``flags``, and output and pool are bit for bit those of the refused plan and agree with the fp64 recurrence of ``twin``
+    (``case`` itself by default) under ``oracle``; on every other compute capability the plan builds the default order."""
+    backend, built = frost
+    options, flags, oracle = options or {}, flags or {}, oracle or {}
+    packed = random_state(case)
+    taken = tuple(gdn_engine.compute_capability(torch.cuda.current_device())) == SERVED
+    o_on, pool_on, indices = pooled_forward(backend, case, packed, **options)
+    assert built and any(cfg.output_first for cfg in built) == taken
+    if not taken:
+        return
+    ordered = [cfg for cfg in built if cfg.output_first]
+    assert all(cfg.tiles_per_head == DV_SPLIT_TILES for cfg in ordered)
+    assert all(getattr(cfg, name) == value for cfg in ordered for name, value in flags.items())
+    built.clear()
+    monkeypatch.setattr(gdn_engine, "output_first_refusal", lambda facts: "refused by the test")
+    clear_caches()
+    o_off, pool_off, _ = pooled_forward(backend, case, packed, **options)
+    assert built and not any(cfg.output_first for cfg in built)
+    assert_bitwise("o[output-first order]", o_on, o_off)
+    assert_bitwise("pool[output-first order]", pool_on, pool_off)
+    o_ref, fs_ref = reference(case if twin is None else twin, initial_state=packed, **oracle)
+    assert_rms_close("o", o_on, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", pool_on[indices.long()], fs_ref, STATE_TOL[case.dtype])
 
 
 @pytest.mark.L0
@@ -204,22 +243,72 @@ def test_output_first_order_writes_the_default_orders_bytes(monkeypatch, frost, 
     chunks), one token past it (an odd number of chunks, the last one partial) and over several pairs.  Where the plan
     takes the order, output and pool are bit for bit those of the same plan with the selection refused, and agree with the
     fp64 recurrence; on every other compute capability the plan builds the default order."""
-    backend, built = frost
-    case = make_case("gdn", torch.bfloat16, seq_lens=[tokens], H=KEY_HEADS, HV=VALUE_HEADS, K=WIDTH, V=WIDTH, lo=0.9)
-    packed = random_state(case)
-    taken = tuple(gdn_engine.compute_capability(torch.cuda.current_device())) == SERVED
-    o_on, pool_on, indices = pooled_forward(backend, case, packed)
-    assert built and any(cfg.output_first for cfg in built) == taken
-    if not taken:
-        return
-    assert all(cfg.tiles_per_head == DV_SPLIT_TILES for cfg in built if cfg.output_first)
-    built.clear()
-    monkeypatch.setattr(gdn_engine, "output_first_refusal", lambda facts: "refused by the test")
-    clear_caches()
-    o_off, pool_off, _ = pooled_forward(backend, case, packed)
-    assert built and not any(cfg.output_first for cfg in built)
-    assert_bitwise("o[output-first order]", o_on, o_off)
-    assert_bitwise("pool[output-first order]", pool_on, pool_off)
-    o_ref, fs_ref = reference(case, initial_state=packed)
-    assert_rms_close("o", o_on, o_ref, FWD_TOL[case.dtype])
-    assert_rms_close("final_state", pool_on[indices.long()], fs_ref, STATE_TOL[case.dtype])
+    assert_writes_the_default_orders_bytes(monkeypatch, frost, one_sequence(tokens))
+
+
+GATE_OPTIONS = [
+    pytest.param(("l2norm",), id="l2norm"),
+    pytest.param(("safe_gate",), id="safe_gate"),
+    pytest.param(("beta_sigmoid",), id="beta_sigmoid"),
+    pytest.param(("l2norm", "safe_gate"), id="l2norm_safe_gate"),
+    pytest.param(("l2norm", "beta_sigmoid"), id="l2norm_beta_sigmoid"),
+    pytest.param(("safe_gate", "beta_sigmoid"), id="safe_gate_beta_sigmoid"),
+    pytest.param(("l2norm", "safe_gate", "beta_sigmoid"), id="l2norm_safe_gate_beta_sigmoid"),
+    pytest.param(("beta_sigmoid", "neg_eigval"), id="beta_sigmoid_neg_eigval"),
+    pytest.param(("l2norm", "safe_gate", "beta_sigmoid", "neg_eigval"), id="l2norm_safe_gate_beta_sigmoid_neg_eigval"),
+    pytest.param(("linear_gate",), id="linear_gate"),
+    pytest.param(("linear_gate", "beta_sigmoid"), id="linear_gate_beta_sigmoid"),
+]
+
+
+def with_gate_options(case, chosen):
+    """``case`` under the gate options ``chosen``: ``(the op's case, its kwargs, the build config fields of the prefill
+    kernel, the fp64 recurrence's case, its kwargs)``.  ``safe_gate`` hands raw gate logits with drawn ``a_log`` and
+    ``dt_bias``; ``beta_sigmoid`` hands beta logits; ``neg_eigval`` doubles that sigmoid, which the recurrence takes as the
+    activated beta; ``linear_gate`` hands the decay itself, which the recurrence takes as its logarithm."""
+    options, oracle = {}, {}
+    if "l2norm" in chosen:
+        options["use_qk_l2norm_in_kernel"], oracle["l2norm"] = True, True
+    if "safe_gate" in chosen:
+        case, safe_options, safe_oracle = gate_mode_case(case, "safe", params="random")
+        options.update(safe_options)
+        oracle.update(safe_oracle)
+    twin = case
+    if "linear_gate" in chosen:
+        twin, case = gate_domain_pair(case, torch.float32)
+        options["gate_domain"] = "linear"
+    if "beta_sigmoid" in chosen:
+        case, sigmoid_options, sigmoid_oracle = gate_mode_case(case, "sigmoid_beta", seed=SEED + 11)
+        options.update(sigmoid_options)
+        logits = case.gates["beta"]
+        if "neg_eigval" in chosen:
+            options["allow_neg_eigval"] = True
+            twin = twin.clone(gates=dict(twin.gates, beta=2.0 * logits.float().sigmoid()))
+        else:
+            oracle.update(sigmoid_oracle)
+            twin = twin.clone(gates=dict(twin.gates, beta=logits))
+    flags = dict(
+        log_gate="linear_gate" not in chosen,
+        safe_gate="safe_gate" in chosen,
+        beta_sigmoid="beta_sigmoid" in chosen,
+        allow_neg_eigval="neg_eigval" in chosen,
+    )
+    return case, options, flags, twin, oracle
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        pytest.param(FIRST_ROWS, id="whole_chunks"),
+        pytest.param(FIRST_ROWS + 1, id="odd_chunk_count_and_a_partial_chunk"),
+    ],
+)
+@pytest.mark.parametrize("chosen", GATE_OPTIONS)
+def test_output_first_order_writes_the_default_orders_bytes_under_gate_options(monkeypatch, frost, chosen, tokens):
+    """The sequence of the test above under every set of gate options the order is taken with, each one a build of its
+    own: q / k normalisation, the safe gate and the beta sigmoid one, two and three at a time, the doubled beta sigmoid,
+    and the linear gate domain.  At the first row of the range and one token past it, the output-first build carries the
+    options, and output and pool are bit for bit those of the refused plan and agree with the fp64 recurrence."""
+    case, options, flags, twin, oracle = with_gate_options(one_sequence(tokens), chosen)
+    assert_writes_the_default_orders_bytes(monkeypatch, frost, case, options, flags, twin, oracle)
