@@ -1182,6 +1182,51 @@ def test_the_comparison_of_two_pass_sizes_holds_the_cache_rows_of_a_side_to_the_
     assert " 4 calls of the smaller passes: " in blocks[1] and ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in blocks[1]
 
 
+@pytest.mark.parametrize(
+    "stage, which",
+    [
+        (0, ": branch cosine >= nan, gated output cosine >= 1.000000, key row cosine >= 1.000000, value row cosine >= 1.000000; "),
+        (1, ": branch cosine >= 1.000000, gated output cosine >= nan, key row cosine >= 1.000000, value row cosine >= 1.000000; "),
+    ],
+    ids=["the chain's branch", "the chain's gated output"],
+)
+def test_a_checked_pass_fails_a_block_whose_chain_holds_a_value_that_is_not_a_number(monkeypatch, stage, which):
+    """A value of the CHAIN that is not a number.  The block's own outputs are held finite; the chain's are what they are
+    compared with.  One NaN in the branch, or in the gated output, that the twin hands the tie-out for the second of
+    two sequences makes the cosine of that sequence a NaN: its rows were compared with nothing.  The smallest cosine
+    of the call is then a NaN, never the cosine of the other sequence, so the comparison fails by the block's line
+    alone: the line prints ``nan`` for that cosine and says nothing of the block's own values, the line under it
+    names the row, and the ids and the other lines stand as they stood."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    model = _tiny_model()
+    prompts = _prompts(2, 70)  # one pass of 70 tokens per sequence: one call of the block, 140 rows
+    compared = torch_ref.AttentionPromptStages.compared
+
+    def with_a_nan(self, out):  # what the twin hands the tie-out: the last row is a row of the second sequence
+        stages = [tensor.clone() for tensor in compared(self, out)]
+        stages[stage][-1, 0] = float("nan")
+        return tuple(stages)
+
+    def checked():
+        with _routed_pair(model, 2, 80) as (decode, passes):
+            checks = tie_out.prompt_checks(passes, decode, prompts)
+        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+
+    lines, checks = checked()
+    assert checks.ok and lines["block of a pass"].endswith("    PASS"), checks.text()
+    monkeypatch.setattr(torch_ref.AttentionPromptStages, "compared", with_a_nan)
+    lines, checks = checked()
+    block = lines["block of a pass"]
+    assert not checks.ok and block.endswith("    FAIL"), checks.text()
+    assert [name for name, line in lines.items() if line.endswith("    FAIL")] == ["block of a pass"], checks.text()
+    assert which in block and "NON-FINITE VALUES" not in block, block
+    rows = next(line for line in checks.lines if line.startswith("    rows: "))
+    assert f"{('branch', 'gated output')[stage]} nan at layer 1, sequence 1, position 69" in rows, rows
+    assert lines["next token"].endswith("    PASS"), "the stand-in's outputs are the chain's: no id moves"
+
+
 # ---------------------------------------------------------------------- what the adapter hands the block
 def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_block_keep(monkeypatch):
     """Where a pass ran a block on a kernel the lines of the recurrent state and of the history are reported, and they still

@@ -908,8 +908,8 @@ def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, layer: in
 
     for sequence in range(sequences):
         rows = slice(sequence * tokens, (sequence + 1) * tokens)
-        stats.cosine = min(stats.cosine, cosine(branch[rows], ref_branch[rows]))
-        stats.gated_cosine = min(stats.gated_cosine, cosine(gated[rows], ref_gated[rows]))
+        stats.cosine = _least(stats.cosine, cosine(branch[rows], ref_branch[rows]))
+        stats.gated_cosine = _least(stats.gated_cosine, cosine(gated[rows], ref_gated[rows]))
 
     # printed alone: the smallest cosine of ONE row of the call with its place -- a sequence's cosine does not see one wrong row of many
     def where(row: int) -> str:
