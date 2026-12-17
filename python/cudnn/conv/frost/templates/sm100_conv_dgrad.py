@@ -34,7 +34,7 @@ from cudnn._cutlass_helpers import static_persistent_tile_scheduler as scheduler
 from cudnn.frost.device import build_target, device_context, shared_memory_per_block_optin
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 from ..tile_config import ConvTileConfig
-from .epilogue import get_backward_epilogue_op, get_epilogue_op
+from .epilogue import get_backward_epilogue_op, get_unary_epilogue_op
 from .sm100_common import (
     DEFAULT_CONFIG,
     MNMajorOperandLayout,
@@ -452,7 +452,7 @@ class _DgradKernel:
         self.ab_dtype = ab_dtype
         self.c_dtype = c_dtype
         self.aux_dtype = aux_dtype
-        self.epilogue = get_backward_epilogue_op(epilogue, attrs) if aux_dtype is not None else get_epilogue_op(epilogue, attrs)
+        self.epilogue = get_backward_epilogue_op(epilogue, attrs) if aux_dtype is not None else get_unary_epilogue_op(epilogue, attrs)
         k_tile = config.cta_tile_k(ab_dtype.width)
         self.a_stage_bytes = config.cta_tile_m * config.cta_tile_k_bytes
         self.b_layout = MNMajorOperandLayout(

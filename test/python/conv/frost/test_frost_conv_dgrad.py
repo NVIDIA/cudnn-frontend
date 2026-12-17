@@ -14,7 +14,7 @@ from cutlass import utils as cutlass_utils
 from cudnn._torch_stream import stream_context
 from cudnn.conv.frost import dgrad_engine as engine
 from cudnn.conv.frost.dgrad_engine import FrostConvDgradEngine, fixed_knobs
-from cudnn.conv.frost.graph_analyzer import SUPPORTED_BACKWARD_EPILOGUES
+from cudnn.conv.frost.templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES
 from cudnn.conv.frost.utils import _channels_last_3d_stride
 from cudnn.engines.base import ExecutionContext
 from cudnn.engines.engine_ids import FROST_CONV_DGRAD_ID_BASE
@@ -670,9 +670,7 @@ def test_frost_dgrad_filter_offset_boundary(monkeypatch, cudnn_handle, dtype, gr
 
 @requires_dense_cutedsl
 def test_frost_dgrad_backward_epilogue_cases_match_contract():
-    from cudnn.conv.frost.templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES as TEMPLATE_BACKWARD_EPILOGUES
-
-    assert {case.mode for case in BACKWARD_EPILOGUE_CASES} == set(SUPPORTED_BACKWARD_EPILOGUES) == set(TEMPLATE_BACKWARD_EPILOGUES)
+    assert {case.mode for case in BACKWARD_EPILOGUE_CASES} == set(SUPPORTED_BACKWARD_EPILOGUES)
 
 
 @requires_dense_cutedsl

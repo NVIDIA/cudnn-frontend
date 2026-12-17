@@ -84,7 +84,7 @@ def _tan(x):
 
 # Stable module-level callables keep compile caches keyed by the semantic mode
 # string instead of a fresh function object created by each graph analysis.
-_EPILOGUE_OPS_WITHOUT_ATTRS = {
+_UNARY_EPILOGUE_OPS_WITHOUT_ATTRS = {
     "abs": cute.math.abs,
     "ceil": cute.math.ceil,
     "cos": cute.math.cos,
@@ -109,7 +109,7 @@ _EPILOGUE_OPS_WITHOUT_ATTRS = {
     "tanh": _tanh,
 }
 
-_EPILOGUE_ATTRS = {
+_UNARY_EPILOGUE_ATTRS = {
     "relu": frozenset(("negative_slope", "lower_clip", "upper_clip")),
     "leaky_relu": frozenset(("negative_slope",)),
     "swish": frozenset(("swish_beta",)),
@@ -155,13 +155,13 @@ def _make_swish_epilogue(**kwargs):
     return op
 
 
-_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
+_UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
     "relu": _make_relu_epilogue,
     "leaky_relu": _make_leaky_relu_epilogue,
     "swish": _make_swish_epilogue,
 }
 
-SUPPORTED_EPILOGUES = frozenset(_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_EPILOGUE_OP_WITH_ATTRS_GETTERS)
+SUPPORTED_UNARY_EPILOGUES = frozenset(_UNARY_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS)
 
 
 def _resolve_epilogue_op(
@@ -189,14 +189,14 @@ def _resolve_epilogue_op(
     return getter(**attrs)
 
 
-def get_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
+def get_unary_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
     """Return the CuTe elementwise callable for a graph epilogue."""
     return _resolve_epilogue_op(
         epilogue,
         epilogue_attrs,
-        _EPILOGUE_OPS_WITHOUT_ATTRS,
-        _EPILOGUE_ATTRS,
-        _EPILOGUE_OP_WITH_ATTRS_GETTERS,
+        _UNARY_EPILOGUE_OPS_WITHOUT_ATTRS,
+        _UNARY_EPILOGUE_ATTRS,
+        _UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS,
         "convolution epilogue",
     )
 
@@ -312,4 +312,4 @@ def get_backward_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, flo
     )
 
 
-__all__ = ["SUPPORTED_BACKWARD_EPILOGUES", "SUPPORTED_EPILOGUES", "get_backward_epilogue_op", "get_epilogue_op"]
+__all__ = ["SUPPORTED_BACKWARD_EPILOGUES", "SUPPORTED_UNARY_EPILOGUES", "get_backward_epilogue_op", "get_unary_epilogue_op"]

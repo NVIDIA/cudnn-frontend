@@ -65,7 +65,7 @@ from cudnn.gemm.frost.kernel_templates.split_k_reduction_epilogue_fusion import 
 )
 
 from ..tile_config import ConvTileConfig
-from .epilogue import get_epilogue_op
+from .epilogue import get_unary_epilogue_op
 from .sm100_common import (
     DEFAULT_CONFIG,
     MNMajorOperandLayout,
@@ -538,7 +538,7 @@ class _SplitKWgradKernel:
         self.ab_dtype = ab_dtype
         self.c_dtype = c_dtype
         self.split_k_slices = split_k_slices
-        self.epilogue = _make_splitk_epilogue(get_epilogue_op(epilogue, attrs), c_dtype)
+        self.epilogue = _make_splitk_epilogue(get_unary_epilogue_op(epilogue, attrs), c_dtype)
         reduction_per_stage = config.cta_tile_k(ab_dtype.width)  # reduction pixels per stage
         # A (dY) tiles the K-out channels; B (X) tiles the C-in channels, split
         # over the CTA group.

@@ -42,7 +42,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from cudnn.frost.device import build_target, device_context
 
-from .epilogue import get_epilogue_op
+from .epilogue import get_unary_epilogue_op
 from .sm100_common import _select_epi_datapath, _c_smem_swizzle, _to_tensor_map_swizzle, _mma_kind_for_dtype
 from ..tile_config import ConvTileConfig, _get_config
 
@@ -1639,7 +1639,7 @@ def _compile_cached(
 ):
     """Reuse runtime geometry within each device, target, and C96 schedule variant."""
     with device_context(device):
-        epilogue_op = get_epilogue_op(epilogue, epilogue_attrs)
+        epilogue_op = get_unary_epilogue_op(epilogue, epilogue_attrs)
         fprop_op = _FpropKernel(
             cutlass.Float32,
             tile_config,

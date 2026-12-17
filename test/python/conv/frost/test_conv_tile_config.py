@@ -372,7 +372,7 @@ def test_block_scale_compiler_cache_keys_on_epilogue_attributes(monkeypatch) -> 
     from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
     sm100_block_scale_conv_fprop._compile_cached.cache_clear()
-    monkeypatch.setattr(sm100_block_scale_conv_fprop, "get_epilogue_op", lambda epilogue, attrs: attrs)
+    monkeypatch.setattr(sm100_block_scale_conv_fprop, "get_unary_epilogue_op", lambda epilogue, attrs: attrs)
     monkeypatch.setattr(sm100_block_scale_conv_fprop.cute, "compile", lambda kernel, *args, **kwargs: args[6])
     config = ConvTileConfig(128, 64, 32, 1)
     compile_kwargs = {
