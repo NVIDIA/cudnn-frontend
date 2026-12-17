@@ -197,10 +197,22 @@ class BlockBase:
     #: for a block whose first use does more than build an entry's kernel -- a library that builds kernels of its own with
     #: the installed compiler: the sentence a sample prints before the plan makes that first use.  Empty: nothing to announce
     first_use_note = ""
+    #: for a kernel that reads a 4-bit operand with its block scales in the layout of the kernel: the block whose output it
+    #: is handed, by its name in a plan, and what a call launches beside ``kernels`` where a reference chain serves that
+    #: block.  The chain's block scales come row by row, and bringing them into the layout is the reading block's own
+    #: launch (``weights.tile_scales``); a kernel on the stored formats hands them in the layout, and nothing is added
+    operand_block = None
+    layout_kernels: Tuple[Kernel, ...] = ()
 
     def __init__(self, row, model, facts, options):
         self.row, self.model, self.facts, self.options = row, model, facts, options
         self.entry = self.entry or ENTRY_NAMES[row.key]
+
+    def kernels_in(self, plan) -> tuple:
+        """The census entries of a call of this block in ``plan``: ``kernels``, and behind a reference chain that hands a
+        4-bit operand row by row (``operand_block``) also the launches that bring its block scales into the layout."""
+        row = getattr(plan, "rows", {}).get(self.operand_block) if self.operand_block else None
+        return (*self.kernels, *self.layout_kernels) if row is not None and row.band == "same" else self.kernels
 
     def check_support(self, sequences: int, tokens: int) -> None:
         return None

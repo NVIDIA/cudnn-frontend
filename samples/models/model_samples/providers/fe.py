@@ -2481,6 +2481,11 @@ class SwigluFp4DecodeBlock(EntryBlock):
     what = "the fused 4-bit gate / up decode step"
     kernels = (Kernel("swiglu_fp4", "cuDNN FE", "exact", launches=1, shape="entry"),)  # one launch per call of the block
     stored_weights = True  # the weight is multiplied on its stored 4-bit codes: the loader keeps them for this block, in ``stored_layout``
+    # the operand is the quantised row of the norm in front of the MLP: from that block's kernel in the layout (the decode
+    # step's pair: one launch), from its reference chain row by row -- a prompt pass today -- and then ``_operand`` brings
+    # the block scales into the layout by launches of PyTorch's, which the census of such a plan names (``kernels_in``)
+    operand_block = "add_norm_quantize"
+    layout_kernels = (Kernel("pytorch", "PyTorch"),)
     _twin = None
     _scalars = None  # (kind, values, device) -> the one-element fp32 tensor the kernel reads: built once per value, never inside a later step
 
