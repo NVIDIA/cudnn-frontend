@@ -154,7 +154,7 @@ def lowc_conv(
                             (v0, v1), (bb[0].to(cutlass.Float32), bb[1].to(cutlass.Float32)), ftz=False, rnd=prims.FPRoundingMode.RN
                         )
                     if cutlass.const_expr(RELU):
-                        v0, v1 = cute.arch.fmax(v0, cutlass.Float32(0.0)), cute.arch.fmax(v1, cutlass.Float32(0.0))
+                        v0, v1 = cute.math.max(v0, cutlass.Float32(0.0), propagate_nan=True), cute.math.max(v1, cutlass.Float32(0.0), propagate_nan=True)
                     packed = cutlass.Vector.from_elements((v0.to(Y.element_type), v1.to(Y.element_type)), Y.element_type).bitcast(cutlass.Int32)[0]
                     local_m = warp_m * 16 + lane // 4 + mi * WM * 16 + rr * 8
                     local_n = warp_n * 8 + ni * WN * 8 + cc

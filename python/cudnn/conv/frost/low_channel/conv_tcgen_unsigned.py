@@ -190,7 +190,7 @@ def conv_kernel(
                         bv = cutlass.Vector.from_elements((bb,), cutlass.Int32).bitcast(X.element_type)
                         v0, v1 = p.add_packed_f32x2((v0, v1), (bv[0].to(cutlass.Float32), bv[1].to(cutlass.Float32)), ftz=False, rnd=p.FPRoundingMode.RN)
                 if cutlass.const_expr(RELU):
-                    v0, v1 = cute.arch.fmax(v0, cutlass.Float32(0.0)), cute.arch.fmax(v1, cutlass.Float32(0.0))
+                    v0, v1 = cute.math.max(v0, cutlass.Float32(0.0), propagate_nan=True), cute.math.max(v1, cutlass.Float32(0.0), propagate_nan=True)
                 packed[k] = cutlass.Vector.from_elements((v0.to(Y.element_type), v1.to(Y.element_type)), Y.element_type).bitcast(cutlass.Int32)[0]
             p.store_ext(
                 cutlass.Vector.from_elements((packed[0], packed[1], packed[2], packed[3]), cutlass.Int32),
