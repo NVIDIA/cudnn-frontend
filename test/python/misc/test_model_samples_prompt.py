@@ -4,8 +4,10 @@
 """Host-only tests of the prompt pass of the model sample (``samples/models``): a prompt fed in passes -- a chunk of every
 sequence at once -- instead of one decode step per token (``Session(prefill="prompt-pass")``).
 
-Every block of a pass is a reference chain, so the gate of these tests is exact: on the reference stack a pass leaves
-on the state, byte for byte, what its tokens leave as decode steps.
+On the reference stack, and on the host, every block of a pass is a reference chain, so the gate of these tests is
+exact: a pass leaves on the state, byte for byte, what its tokens leave as decode steps.  (The kernel row of a pass --
+the recurrence of a linear-attention layer on cuDNN Frontend's operation -- has its own host tests in
+``test_model_samples_prompt_op.py``.)
 
 * the reference chains a pass calls at ``sequences x C`` rows give a row the bytes it has in a call of its own;
 * the parts a prompt is fed in (``loop.prompt_chunks``), the plan of a pass with its table and its two provider keys,
@@ -308,10 +310,13 @@ def test_the_chunks_of_a_prompt():
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
     """The prompt pass of a model as a plan sees it (``QwenDense.pass_model()``): a provider table of its own, resolved on stated
-    facts in every stack and for every GPU class to the same rows; every block a reference chain but the lookup and
-    the token choice, named as one on its row; the two provider keys a pass added to the closed list; 421 block calls
-    at the published 64 layers, where a decode step has 485; the rows of every call; and the table rendered from the
-    data.  The model's own table and its calls are as they were."""
+    facts in every stack and for every GPU class to the same rows but one; every block has a reference chain but the
+    lookup and the token choice, named as one on its row, and it is the block's last row; the two provider keys a
+    pass added to the closed list; 421 block calls at the published 64 layers, where a decode step has 485; the rows
+    of every call; and the table rendered from the data.  The one row above a chain is the kernel row of the
+    linear-attention block, which serves the provider stacks on compute capability 10.0 (its own tests are
+    ``test_model_samples_prompt_op.py``); everywhere else the plan is the chains' alone.  The model's own table and
+    its calls are as they were."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -369,8 +374,11 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "output_head": "torch_ref.linear",
         "token_choice": "torch.argmax",
     }
-    assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [key] for block, key in keys.items()}
-    for block, (row,) in table.items():
+    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
+    above = {"linear_attention.prompt": [op_key]}
+    assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
+    for block, rows in table.items():
+        row = rows[-1]  # the chain: the last row of its block
         assert (
             row.stacks == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",) and (row.form, row.sites, row.widths) == ((), (), ())
         )
@@ -380,7 +388,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
         else:
             assert row.serves == "up to 8,192 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 8192)
             assert row.serves_run(1, 8192) and row.serves_run(16, 512) and row.serves_run(1, 2) and not row.serves_run(1, 8193) and not row.serves_run(129, 64)
-    assert table["linear_attention.prompt"][0].fallback == "reference chain, the decode step's token by token"
+    assert table["linear_attention.prompt"][-1].fallback == "reference chain, the decode step's token by token"
     assert table["attention.prompt"][0].fallback == "reference chain, its preparation and core token by token"
     new = ("torch_ref.gdn_prompt", "torch_ref.attention_prompt")
     assert all(key in providers.KEYS and providers.ENTRY_NAMES[key] == key for key in new)
@@ -388,15 +396,24 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert not {row.key for rows in configs.PROVIDERS.values() for row in rows} & set(new), "no row of a step names a key of a pass"
     assert torch_ref.GdnPrompt.state_args == torch_ref.AttentionPrompt.state_args == (5,), "the operand of each that is the layer's state"
 
-    # a dry plan in every stack: the same rows and, but for the stack's name, the same table
+    # a dry plan in every stack: the same rows and, but for the stack's name, the same table -- on compute capability 10.0
+    # the provider stacks apart, where the kernel row serves its block; the override of that block gives the chains' plan there
     tables = {}
+    chains = {"linear_attention.prompt": "torch_ref.gdn_prompt"}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
-        for cc, sequences, tokens in (((10, 0), 1, 1024), ((12, 0), 4, 256), ((8, 0), 16, 64), ((10, 0), 3, 7)):
-            resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
+        for cc, sequences, tokens in (((10, 0), 1, 1024), ((12, 0), 4, 256), ((8, 0), 16, 64), ((10, 0), 3, 7), ((10, 3), 4, 256)):
+            on_chains = chains if cc == (10, 0) and stack != "reference" else {}
+            resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, on_chains, model=passes, source=passes.table_source)
             assert {block: row.key for block, row in resolved.rows.items()} == keys and list(resolved) == list(table), (stack, cc)
             assert all(block.provider == "PyTorch" for block in resolved.values())
             assert all([k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"]) for name, block in resolved.items() if _is_chain(name))
-        text = plan(table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, model=passes, source=passes.table_source).table().splitlines()
+            if on_chains:  # ... and without the override the one block is the kernel row's, every other block as it was
+                served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
+                assert {block: row.key for block, row in served.rows.items()} == {**keys, "linear_attention.prompt": op_key}, (stack, cc)
+        text = plan(
+            table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, chains if stack != "reference" else {}, model=passes, source=passes.table_source
+        )
+        text = text.table().splitlines()
         assert (
             text[0]
             == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 4 sequences x 256 tokens per sequence, cc 10.0)"
@@ -413,15 +430,20 @@ def test_the_prompt_plan_its_table_and_its_keys():
     with pytest.raises(NotImplementedError, match="add_norm_quantize"):
         plan(table, passes.regimes, DeviceFacts((10, 0)), 4, 2049, "native", model=passes)
 
-    # the README's table of a pass is rendered from this data, the same in every stack and class
-    rendered = configs.readme_table(passes.calls_text(), "native", table=table, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)")
+    # the README's table of a pass is rendered from this data: the chains' table, the same in every stack and class where no
+    # kernel row serves a full pass (a pass of 64 tokens per sequence: every row of the table holds it)
+    def rendered_for(stack, cc):
+        return configs.readme_table(passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=64)
+
+    rendered = rendered_for("reference", (10, 0))
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
-    assert all(
-        rendered == configs.readme_table(passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)")
-        for stack in configs.EVERY
-        for cc in ((10, 0), (12, 0))
-    )
+    assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the one line of the kernel row
+    for stack in configs.PROVIDER_STACKS:
+        served = rendered_for(stack, (10, 0)).splitlines()
+        differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
+        assert len(served) == 2 + 11 and len(differs) == 1 and f"| 48 | `{op_key}` | " in served[differs[0]], stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
