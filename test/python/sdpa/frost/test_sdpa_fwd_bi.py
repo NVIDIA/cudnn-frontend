@@ -1970,12 +1970,14 @@ def test_nvfp4_kv_scale_slabs_under_warm_stress():
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("page", [64, 2])
 @pytest.mark.parametrize("walk", ["fused", "persistent"])
-def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page):
+@pytest.mark.parametrize("rows", [16, 32], ids=["tile16", "tile32-mtp"])
+def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page, rows, monkeypatch):
     """FP8 K/V on the swap-AB decode placement: its converter warps hand each raw slot back to the TMA warp's refill right
     after widening it (AGENTS.md Rule 11): a TMA refill at page 64, a cp.async refill at page 2. A paged decode over many
     units stores the same O and Stats bytes across warm launches and behind a shared-memory poison, on the fused plan and
     on the persistent walk (whose raw ring runs across segments); the reference is the half rows over the widened K/V on
-    the plan of the same knobs."""
+    the plan of the same knobs. ``tile32-mtp``: four-token steps at a group of 8 on the 32-row tile, whose ring has four raw
+    slots."""
     import warm_stress
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.batch_invariant import PERSIST_CTAS_PER_SM
 
@@ -1985,13 +1987,19 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page):
     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     reqs = _problem(dtype, d, lengths=(700,) * sms, kv_dtype=torch.float8_e4m3fn)
     decode = [(r, 699, 700) for r in range(len(reqs))]
+    if rows == 32:
+        monkeypatch.setitem(globals(), "H_Q", 16)
+        reqs = _problem(dtype, d, lengths=(700,) * sms, kv_dtype=torch.float8_e4m3fn)
+        decode = [(r, 696, 700) for r in range(len(reqs))]
     run = _dense(reqs, decode, d, dtype, page=page)
     split = 0 if walk == "fused" else 2
     plan = next(
         (
             p
             for p in run.plans
-            if run.g.get_plan_name_at_index(p).startswith(SWAP) and run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == split
+            if run.g.get_plan_name_at_index(p).startswith(SWAP)
+            and run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == split
+            and run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.TILE_M) == rows
         ),
         None,
     )
@@ -2003,7 +2011,16 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page):
     run.g.build_plans()
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     half = _dense([(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs], decode, d, dtype, page=64)
-    half.g.select_plan(next(p for p in half.plans if half.g.get_plan_name_at_index(p) == name))
+    # Half K/V has no 32-row tile; the class stores the same rows on the swap-AB plan of the same split.
+    same = (
+        (lambda p: half.g.get_plan_name_at_index(p) == name)
+        if rows == 16
+        else (
+            lambda p: half.g.get_plan_name_at_index(p).startswith(SWAP)
+            and half.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == split
+        )
+    )
+    half.g.select_plan(next(p for p in half.plans if same(p)))
     half.g.build_plans()
     half.ws = torch.empty(max(half.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     for out in ("o", "stats"):
@@ -2014,7 +2031,7 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page):
     # walk's a fixed grid of PERSIST_CTAS_PER_SM CTAs per SM.
     refills = sum(4 * groups * -(-q.shape[0] // 128) for q, _, _ in reqs)
     case = warm_stress.StressCase(
-        name=f"BI FP8 K/V swap-AB raw slots (D256 paged decode, page {page}, {walk})",
+        name=f"BI FP8 K/V swap-AB raw slots (D256 paged decode, {rows}-row tile, page {page}, {walk})",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=groups * len(reqs) if walk == "fused" else PERSIST_CTAS_PER_SM * sms,
