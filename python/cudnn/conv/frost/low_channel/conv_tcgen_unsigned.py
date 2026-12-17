@@ -13,9 +13,9 @@ import cuda.bindings.driver as cuda
 def conv_kernel(
     X: cute.Tensor,
     W: cute.Tensor,
-    B: cute.Tensor,
+    B,
     Y: cute.Tensor,
-    SIDE: cute.Tensor,
+    SIDE,
     TMA_Y: cutlass.GridConstant[cexp.TensorMap],
     N: cutlass.Constexpr[int],
     CI: cutlass.Constexpr[int],
@@ -46,8 +46,11 @@ def conv_kernel(
     else:
         bx_, by_, brow_ = cute.arch.block_idx()
         bx, brow, by = cutlass.Uint32(bx_), cutlass.Uint32(brow_), cutlass.Uint32(by_)
-    xp, wp, bp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), B.iterator.raw_ptr(), Y.iterator.raw_ptr()
-    sp = SIDE.iterator.raw_ptr()
+    xp, wp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), Y.iterator.raw_ptr()
+    if cutlass.const_expr(BIAS):
+        bp = B.iterator.raw_ptr()
+    if cutlass.const_expr(SIDE_SCALE != 0):
+        sp = SIDE.iterator.raw_ptr()
     sm = cutlass.Array(cutlass.Int16, max(128 * MT * NT, (128 * MT + NT) * BK), space=cutlass.AddressSpace.smem, alignment=1024)
     mb = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
     slot = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=4)
@@ -234,7 +237,7 @@ class Conv:
         )
 
     @cute.jit
-    def __call__(self, x: cute.Tensor, w: cute.Tensor, b: cute.Tensor, side: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
+    def __call__(self, x: cute.Tensor, w: cute.Tensor, b, side, y: cute.Tensor, stream: cuda.CUstream):
         if cutlass.const_expr(self.row):
             desc = cexp.create_tensor_map_tiled(
                 global_address=y.iterator.toint(),

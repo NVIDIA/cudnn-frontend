@@ -13,8 +13,8 @@ from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 def lowc_conv(
     X: cute.Tensor,
     W: cute.Tensor,
-    B: cute.Tensor,
-    SIDE: cute.Tensor,
+    B,
+    SIDE,
     Y: cute.Tensor,
     N: cutlass.Constexpr[int],
     HI: cutlass.Constexpr[int],
@@ -47,7 +47,11 @@ def lowc_conv(
     row0 = bx * (16 * WM * TM) + warp_m * 16 + lane // 4
     col0 = by * (8 * WN * TN) + warp_n * 8
     cc = (lane % 4) * 2
-    xp, wp, bp, sp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), B.iterator.raw_ptr(), SIDE.iterator.raw_ptr(), Y.iterator.raw_ptr()
+    xp, wp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), Y.iterator.raw_ptr()
+    if cutlass.const_expr(BIAS):
+        bp = B.iterator.raw_ptr()
+    if cutlass.const_expr(SIDE_SCALE != 0):
+        sp = SIDE.iterator.raw_ptr()
     BM: cutlass.Constexpr = 16 * WM * TM
     BN: cutlass.Constexpr = 8 * WN * TN
     THREADS: cutlass.Constexpr = WM * WN * 32
@@ -178,5 +182,5 @@ class Conv:
         self.threads = wm * wn * 32
 
     @cute.jit
-    def __call__(self, x: cute.Tensor, w: cute.Tensor, b: cute.Tensor, side: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
+    def __call__(self, x: cute.Tensor, w: cute.Tensor, b, side, y: cute.Tensor, stream: cuda.CUstream):
         lowc_conv(x, w, b, side, y, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)
