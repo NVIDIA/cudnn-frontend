@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Determinism of the attention gate + quantize decode step (``cudnn.AttentionGateQuantDecode``), raw bytes throughout: bitwise replay
-into fresh output buffers under side-stream contention, up to the widest served slab (``160 x 32768`` = 2,560 CTAs: several waves on any
-SM100-class part); a fresh entry on fresh identical operands; a launch on a side stream; batch invariance of every row -- alone (a one-row
+into fresh output buffers under side-stream contention, up to the widest slab of a decode step (``160 x 32768`` = 2,560 CTAs: several
+waves on any SM100-class part) and at the row ceiling (``8192 x 6144`` and one row below it); a fresh entry on fresh identical operands; a launch on a side stream; batch invariance of every row -- alone (a one-row
 call) against the same row inside the first 2 .. 160 rows of ONE operand set, inside the reversed batch, after an insertion, a removal
 and a permutation of its neighbours, duplicated inside one call, and with every other row redrawn -- at widths whose rows are whole CTAs
 (2048, 6144) and at widths whose rows share CTAs (1536) and warps (1032), under both served thread counts; the pick function (a pick
@@ -39,7 +39,10 @@ pytestmark = [pytest.mark.L0]
 U8 = torch.uint8
 E4M3 = torch.float8_e4m3fn
 MAX_ROWS = kcfg.MAX_ROWS
-INSIDE = (2, 3, 8, 16, 17, 24, 32, 64, MAX_ROWS)
+#: the tallest slab of the replay, batch-invariance and pick cells, whose every row also runs alone: the row counts of a decode and a
+#: verify step
+STEP_ROWS = 160
+INSIDE = (2, 3, 8, 16, 17, 24, 32, 64, STEP_ROWS)
 # a row is 1 / 3 whole CTAs of 256 threads at widths 2048 / 6144 (2 / 6 of 128); at 1536 rows share CTAs under both thread counts, and
 # at 1032 (129 threads per row) they share warps too -- there "alone" and "inside a batch" differ in what a CTA and a warp hold
 WIDTHS = (2048, 6144, 1032, 1536)
@@ -68,13 +71,13 @@ def take(attn, gate, order):
 
 @pytest.mark.parametrize(
     "rows, width",
-    [pytest.param(rows, width, id=f"rows{rows}-w{width}") for width in (2048, 6144) for rows in (1, 17, MAX_ROWS)]
-    + [pytest.param(MAX_ROWS, kcfg.MAX_WIDTH, id=f"rows{MAX_ROWS}-w{kcfg.MAX_WIDTH}-multiwave")],
+    [pytest.param(rows, width, id=f"rows{rows}-w{width}") for width in (2048, 6144) for rows in (1, 17, STEP_ROWS)]
+    + [pytest.param(STEP_ROWS, kcfg.MAX_WIDTH, id=f"rows{STEP_ROWS}-w{kcfg.MAX_WIDTH}-multiwave")],
 )
 def test_replay(rows, width):
     """Eight executions into fresh output buffers under side-stream contention: every byte matches the first execution; then the
-    independent reference.  The last cell is the widest served slab: 2,560 CTAs of 256 threads, more than one wave on any SM100-class
-    part, so the grid crosses a scheduling boundary."""
+    independent reference.  The last cell is the widest slab of a decode step: 2,560 CTAs of 256 threads, more than one wave on any
+    SM100-class part, so the grid crosses a scheduling boundary."""
     dev = _device_or_skip()
     attn, gate = make_operands(rows, width, dev, seed=200 + rows, kind="adversarial")
     scale = scale_tensor(0.01, dev)
@@ -119,17 +122,17 @@ def test_batch_invariance(width, threads):
     the cell.  There is no split or association to hold fixed across the calls: the kernel has no reduction; what changes between "alone"
     and "inside" is the grid, the row's CTA and (at widths 1032 / 1536) the rows that share its CTA or warp."""
     dev = _device_or_skip()
-    attn, gate = make_operands(MAX_ROWS, width, dev, seed=300 + width, kind="adversarial")
+    attn, gate = make_operands(STEP_ROWS, width, dev, seed=300 + width, kind="adversarial")
     scale = scale_tensor(0.01, dev)
     k = entry.AttentionGateQuantDecode(dev, width, cfg=kcfg.Cfg(THREADS=threads))
     label = f"width {width} THREADS {threads}"
     full = {"out": assert_replays(lambda: run(k, attn, gate, scale), repeats=3)["out"].view(U8)}
-    alone = {"out": torch.cat([codes(k, attn[r : r + 1], gate[r : r + 1], scale)["out"] for r in range(MAX_ROWS)])}
-    assert_bitwise(alone, full, f"{label}: every row alone vs inside {MAX_ROWS} rows")
+    alone = {"out": torch.cat([codes(k, attn[r : r + 1], gate[r : r + 1], scale)["out"] for r in range(STEP_ROWS)])}
+    assert_bitwise(alone, full, f"{label}: every row alone vs inside {STEP_ROWS} rows")
     for inside in INSIDE[:-1]:
         batch = codes(k, attn[:inside], gate[:inside], scale)
         assert_bitwise(batch, {"out": alone["out"][:inside]}, f"{label}: the first {inside} rows as one call vs each row alone")
-    reverse = list(range(MAX_ROWS - 1, -1, -1))
+    reverse = list(range(STEP_ROWS - 1, -1, -1))
     flipped = codes(k, *take(attn, gate, reverse), scale)
     assert_bitwise({"out": flipped["out"].flip(0)}, alone, f"{label}: the reversed batch")
 
@@ -188,7 +191,7 @@ def test_pick_function_moves_no_byte(monkeypatch):
     to the table later cannot make a result depend on the batch."""
     dev = _device_or_skip()
     width = 2048
-    attn, gate = make_operands(MAX_ROWS, width, dev, seed=77, kind="adversarial")
+    attn, gate = make_operands(STEP_ROWS, width, dev, seed=77, kind="adversarial")
     scale = scale_tensor(0.01, dev)
     default = entry.AttentionGateQuantDecode(dev, width)
     assert {default.cfg_for(rows).THREADS for rows in range(1, MAX_ROWS + 1)} <= set(kcfg.SERVED_THREADS)
@@ -198,7 +201,7 @@ def test_pick_function_moves_no_byte(monkeypatch):
         assert_bitwise(codes(arm, attn, gate, scale), want, f"THREADS {threads} vs the default pick")
     monkeypatch.setattr(kcfg, "THREADS_PICKS", ((0, 999, 8 * width, 128), (0, 999, kcfg.ELEMENT_LIMIT, 256)))
     k = entry.AttentionGateQuantDecode(dev, width)
-    assert [k.cfg_for(rows).THREADS for rows in (1, 8, 9, MAX_ROWS)] == [128, 128, 256, 256] and len(k.cfgs) == 2
+    assert [k.cfg_for(rows).THREADS for rows in (1, 8, 9, STEP_ROWS, MAX_ROWS)] == [128, 128, 256, 256, 256] and len(k.cfgs) == 2
     k.compile(attn[:1], gate[:1], scale)
     assert len(k.compiled) == 2, "compile() builds every config the pick table can return"
     import cutlass.cute as cute
@@ -207,9 +210,9 @@ def test_pick_function_moves_no_byte(monkeypatch):
         raise AssertionError("a warm call compiled")
 
     monkeypatch.setattr(cute, "compile", forbidden)
-    for inside in (1, 2, 8, 9, 17, MAX_ROWS):
+    for inside in (1, 2, 8, 9, 17, STEP_ROWS):
         assert_bitwise(codes(k, attn[:inside], gate[:inside], scale), {"out": want["out"][:inside]}, f"row-dependent pick, {inside} rows")
-    alone = {"out": torch.cat([codes(k, attn[r : r + 1], gate[r : r + 1], scale)["out"] for r in range(MAX_ROWS)])}
+    alone = {"out": torch.cat([codes(k, attn[r : r + 1], gate[r : r + 1], scale)["out"] for r in range(STEP_ROWS)])}
     assert_bitwise(alone, want, "row-dependent pick: every row alone (128 threads) vs inside 160 rows (256 threads)")
 
 
@@ -217,25 +220,46 @@ def test_inputs_are_unmodified():
     """``attn``, ``gate`` and ``scale`` hold the bytes they held before the launches (caller-owned and entry-owned output, the release
     arm included: the kernel reads its inputs after the release)."""
     dev = _device_or_skip()
-    attn, gate = make_operands(MAX_ROWS, 2048, dev, seed=88, kind="adversarial")
+    attn, gate = make_operands(STEP_ROWS, 2048, dev, seed=88, kind="adversarial")
     scale = scale_tensor(0.02, dev)
     before = snapshot({"attn": attn, "gate": gate, "scale": scale})
     for k in (entry.AttentionGateQuantDecode(dev, 2048), entry.AttentionGateQuantDecode(dev, 2048, pdl_release=True)):
-        for rows in (1, 17, MAX_ROWS):
+        for rows in (1, 17, STEP_ROWS):
             run(k, attn[:rows], gate[:rows], scale)
             k(attn[:rows], gate[:rows], scale)
     torch.cuda.synchronize()
     assert_bitwise(snapshot({"attn": attn, "gate": gate, "scale": scale}), before, "the inputs after twelve launches")
 
 
-def test_one_sixty_to_one_sixty_one_and_the_empty_call_are_typed_declines():
+@pytest.mark.parametrize("rows", (MAX_ROWS, MAX_ROWS - 1), ids=lambda rows: f"rows{rows}")
+def test_row_ceiling_replays_and_holds_its_rows(rows):
+    """ONE call at the row ceiling and one row below it, width 6144 (24,576 and 24,573 CTAs: many scheduling waves).  Three executions
+    into fresh output buffers under side-stream contention write one set of bytes.  Then the first row, the last row and the rows on
+    both sides of every 1024-row boundary alone (one-row calls), and each run of 160 rows as a call of its own, against the same
+    rows inside the one call.  With the batch-invariance cell (every row alone against every row inside 160 rows) that is every row
+    of the one call against the row alone."""
+    dev = _device_or_skip()
+    width = 6144
+    attn, gate = make_operands(rows, width, dev, seed=700 + rows, kind="adversarial")
+    scale = scale_tensor(0.01, dev)
+    k = entry.AttentionGateQuantDecode(dev, width)
+    full = {"out": assert_replays(lambda: run(k, attn, gate, scale), repeats=3)["out"].view(U8)}
+    edges = sorted({r for edge in range(0, rows + 1, 1024) for r in (edge - 1, edge, edge + 1) if 0 <= r < rows} | {rows - 1})
+    alone = {"out": torch.cat([codes(k, attn[r : r + 1], gate[r : r + 1], scale)["out"] for r in edges])}
+    index = torch.tensor(edges, dtype=torch.long, device=full["out"].device)
+    assert_bitwise(alone, {"out": full["out"][index]}, f"the rows at the 1024-row boundaries alone vs inside {rows} rows")
+    runs = {"out": torch.cat([codes(k, attn[b : b + STEP_ROWS], gate[b : b + STEP_ROWS], scale)["out"] for b in range(0, rows, STEP_ROWS)])}
+    assert_bitwise(runs, full, f"calls of at most {STEP_ROWS} rows vs ONE call of {rows} rows")
+
+
+def test_one_row_past_the_ceiling_and_the_empty_call_are_typed_declines():
     """The row ceiling and the empty call decline by type -- never a launch, never another provider."""
     dev = _device_or_skip()
     k = entry.AttentionGateQuantDecode(dev, 2048)
     attn, gate = make_operands(MAX_ROWS + 1, 2048, dev, seed=25)
     scale = scale_tensor(0.01, dev)
     snapshot(run(k, attn[:MAX_ROWS], gate[:MAX_ROWS], scale))
-    with pytest.raises(NotImplementedError, match="at most 160 rows.*got 161"):
+    with pytest.raises(NotImplementedError, match="at most 8192 rows.*got 8193"):
         run(k, attn, gate, scale)
     with pytest.raises(ValueError, match="at least one row"):
         run(k, attn[:0], gate[:0], scale)

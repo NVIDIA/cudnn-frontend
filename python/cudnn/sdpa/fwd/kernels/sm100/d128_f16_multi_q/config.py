@@ -175,6 +175,11 @@ class CfgD128:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    # The batch-invariant class's 2-Q placement (batch_invariant.py): the absolute chunk in tiles and the merged-O scratch's
+    # slot count (one per SM of the build device); 0 = off.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_OM_SLOTS: int = 0
 
 
 _SM100_MAX_DYN_SMEM = 227 * 1024
@@ -281,6 +286,9 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         raise ValueError("parameters select a different half main implementation")
     if params.thd_varlen and params.split_kv > 1:
         raise ValueError("THD split-KV requires the single-Q implementation")
+    if params.paged_kv and 0 < params.page_size < 8:
+        # K / V load as page-sized TMA boxes; pages of 1 / 2 / 4 keys need a gather stage (single-Q or swap-AB).
+        raise ValueError("multi-Q: page_size below 8 needs a gather stage; got %d" % params.page_size)
     _validate_params("d128", params)
     # The per-key kv_mask and the bias read from GMEM (the -inf softmax body) on the 128-wide tile: no SMEM block, so the geometry is
     # the plain record's.
@@ -374,9 +382,26 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         TMASTG_REGS=CfgD128.TMASTG_REGS if fp8 else 56,
         SCHEDULER_REGS=CfgD128.SCHEDULER_REGS if fp8 else 56,
         OTHER_REGS=CfgD128.OTHER_REGS if fp8 else 56,
+        **_bi_fields(params),
     )
     _validate_cfg_d128(cfg)
     return cfg, _tma_iters(cfg)
+
+
+def _bi_fields(params: TemplateParams) -> dict:
+    if not params.batch_invariant:
+        return {}
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import BI_PREFILL_OPTIMIZED, chunk_tiles
+
+    if params.split_kv != 1 or params.dtype_kv != -1 or params.d_flavor not in (64, 128):
+        raise ValueError("2-Q batch-invariant: D64 / D128 over half K/V, the fused fold")
+    if params.batch_invariant == BI_PREFILL_OPTIMIZED:
+        return dict(BI=1, BI_CHUNK_TILES=0)
+    if params.d_flavor != 128:
+        raise ValueError("2-Q batch-invariant: the decode-optimized class runs D128 only")
+    if params.bi_om_slots <= 0:
+        raise ValueError("2-Q batch-invariant: the decode-optimized class merges its chunks through a slotted merged-O scratch")
+    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(128), BI_OM_SLOTS=int(params.bi_om_slots))
 
 
 @dataclass(frozen=True)
@@ -472,6 +497,10 @@ class CfgD64:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    # The batch-invariant class (CfgD128's fields): D64 runs the prefill-optimized class only.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_OM_SLOTS: int = 0
 
 
 def _validate_cfg_d64(cfg: CfgD64) -> None:
@@ -580,6 +609,7 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         PACK_G=_pack_g(params, CfgD64.TILE_M, partial=False),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **_bi_fields(params),
     )
     _validate_cfg_d64(cfg)
     return cfg, _tma_iters(cfg)
@@ -780,6 +810,8 @@ def _make_cfg_small_d_sm100(params: TemplateParams, *, tile_k: int) -> Tuple[Cfg
     a Capabilities / check_support decline."""
     flavor = f"d{tile_k}"
     tag = f"sm100 {flavor}"
+    if params.paged_kv and 0 < params.page_size < 8:
+        raise ValueError(f"{tag}: page_size below 8 needs a gather stage; got {params.page_size}")
     _validate_params(flavor, params)
     if params.dtype_qkv <= 1:
         raise ValueError(

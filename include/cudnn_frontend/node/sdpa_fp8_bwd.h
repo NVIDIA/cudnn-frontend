@@ -204,6 +204,22 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             "SDPA backward with ragged offsets and a sink token requires cuDNN 9.26.0 or newer "
             "(older versions hit an out-of-bounds read in the compute_dot_do_o pre-pass).");
 
+        // Same backend dSink defect as the 16-bit node (cuDNN 9.26.0 up to 9.30.0, any batch size): a padded Stats is
+        // read at the ragged batch offset of Q/O. Measured for per-tensor FP8; block-scale MXFP8 is not.
+        auto const& dsink_out    = attributes.outputs.find(output_names::DSINK_TOKEN);
+        bool const has_dsink     = (dsink_out != attributes.outputs.end() && dsink_out->second != nullptr);
+        bool const is_ragged_q_o = attributes.inputs.at(input_names::Q)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::O)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::dO)->get_ragged_offset();
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            !is_mxfp8_scaling() && has_dsink && is_ragged_q_o &&
+                !attributes.inputs.at(input_names::Stats)->get_ragged_offset() &&
+                detail::get_backend_version() >= 92600 && detail::get_backend_version() < 93000,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "SDPA FP8 backward with ragged Q/O, a padded Stats and a dSink_token output returns a wrong dSink on cuDNN "
+            "9.26.0 to 9.29.x for every sequence whose ragged offset is nonzero. Upgrade to cuDNN 9.30.0, declare Stats ragged, or "
+            "omit dSink_token and reduce dSink = -sum(exp(sink - Stats) * rowsum(O * dO)) over the valid tokens.");
+
         // validate basic dimension requirements
         if(prop_major >= 10) {
             // MXFP8 with d_qk == d_v == 256 is served by the frontend-only FROST
@@ -342,6 +358,15 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
 
             is_deterministic_algorithm_supported_on_blackwell = true;
         }
+
+        // The graph built below multiplies P by the keep mask on the dV path but never multiplies dO V^T by it, so
+        // a backend that runs it returns dQ and dK as if nothing had been dropped. A probability of 0 is exact.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout_custom || (is_dropout && attributes.dropout_probability.value() != 0.0f),
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with dropout (a dropout probability or a custom dropout mask) is not supported: the "
+            "graph does not apply the dropout mask to dP, so dQ and dK would be wrong. Use FP16/BF16 SDPA backward "
+            "for dropout.");
 
         // if output data type is half or bfloat16 for any of dq, dk, dv, and version is below 9.13 or is not blackwell, return NOT_SUPPORTED
         RETURN_CUDNN_FRONTEND_ERROR_IF(

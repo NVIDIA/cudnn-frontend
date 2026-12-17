@@ -28,6 +28,7 @@ _SUPPORTED_COMPUTE_CAPABILITIES = (
     (9, 0),
     (10, 0),
     (10, 3),
+    (10, 7),
     (11, 0),
     (12, 0),
     (12, 1),
@@ -208,6 +209,7 @@ def test_unsupported_row_strides_fall_back(supported_tensor_environment, monkeyp
 def test_supported_architectures_enter_native_route(monkeypatch, capability):
     monkeypatch.setattr(short_conv, "_is_cuda_tensor", lambda tensor: True)
     monkeypatch.setattr(short_conv, "_device_capability", lambda device: capability)
+    monkeypatch.setattr(short_conv, "cutedsl_target_requirement_error", lambda compute_capability: None)
     monkeypatch.setattr(short_conv, "_is_compiling", lambda: False)
     x, weight, cache = _inputs()
     fallback_calls = []
@@ -222,6 +224,52 @@ def test_supported_architectures_enter_native_route(monkeypatch, capability):
     assert native_calls == [1]
     assert fallback_calls == []
     assert fla_api.short_conv_last_path() == "native"
+
+
+def test_sm107_without_a_dsl_for_its_target_calls_original_once(monkeypatch):
+    monkeypatch.setattr(short_conv, "_is_cuda_tensor", lambda tensor: True)
+    monkeypatch.setattr(short_conv, "_device_capability", lambda device: (10, 7))
+    monkeypatch.setattr(short_conv, "_is_compiling", lambda: False)
+    monkeypatch.setattr(short_conv, "cutedsl_target_requirement_error", lambda compute_capability: "an older compiler")
+    x, weight, cache = _inputs()
+    fallback_calls = []
+    native_calls = []
+    module, _ = _activate_fake_fla(monkeypatch, fallback_calls)
+    _install_native_spy(monkeypatch, native_calls)
+
+    output, returned_cache = module.causal_conv1d_update(x, cache, weight=weight, activation="silu")
+
+    torch.testing.assert_close(output, torch.full_like(x, _FALLBACK_VALUE))
+    assert returned_cache is cache
+    assert fallback_calls == [1]
+    assert native_calls == []
+    assert fla_api.short_conv_last_path() == "fallback:unsupported-arch"
+
+
+def test_sm107_without_an_importable_dsl_calls_original_once(monkeypatch):
+    import cudnn.frost.buffers as buffers
+
+    def dsl_import(name):
+        raise ModuleNotFoundError("No module named 'cutlass'")
+
+    # Only the DSL import is scripted: the adapter's own target requirement and its support checks run as written.
+    monkeypatch.setattr(buffers, "_cutedsl_has_target", dsl_import)
+    monkeypatch.setattr(short_conv, "_is_cuda_tensor", lambda tensor: True)
+    monkeypatch.setattr(short_conv, "_device_capability", lambda device: (10, 7))
+    monkeypatch.setattr(short_conv, "_is_compiling", lambda: False)
+    x, weight, cache = _inputs()
+    fallback_calls = []
+    native_calls = []
+    module, _ = _activate_fake_fla(monkeypatch, fallback_calls)
+    _install_native_spy(monkeypatch, native_calls)
+
+    output, returned_cache = module.causal_conv1d_update(x, cache, weight=weight, activation="silu")
+
+    torch.testing.assert_close(output, torch.full_like(x, _FALLBACK_VALUE))
+    assert returned_cache is cache
+    assert fallback_calls == [1]
+    assert native_calls == []
+    assert fla_api.short_conv_last_path() == "fallback:unsupported-arch"
 
 
 def test_unlisted_arch_calls_original_once_and_preserves_cache_identity(monkeypatch):

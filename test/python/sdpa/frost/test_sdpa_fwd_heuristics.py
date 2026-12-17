@@ -1713,11 +1713,8 @@ def test_explicit_paged_prefill_cga1_domain_and_tile_geometry(dtype, s_q, cc):
     caps = next(s for s in engines.ENGINE_SPECS if s.name == _F16).capabilities
     facts = _facts(dtype=dtype, device_cc=cc, s_q=s_q, h_q=16, h_kv=4, thd=True, padded=True, has_paged_kv=True, page_size=16)
     reason = engines.mismatch(caps, facts, engines.SdpaFwdKnobs(cga=1, split_kv=1, pack_gqa=True))
-    if cc == (10, 0):
-        assert reason is None, reason
-        assert _pack_gqa_tile_q(caps, facts, 128, cga=1, split_kv=1) == 2 * 128
-    else:
-        assert reason is not None
+    assert reason is None, reason
+    assert _pack_gqa_tile_q(caps, facts, 128, cga=1, split_kv=1) == 2 * 128
     assert _pack_gqa_tile_q(caps, facts, 128, cga=1, split_kv=2) == 128
 
 
@@ -1815,6 +1812,35 @@ def _sm100_paged_prefix(d, h_q, h_kv, **over):
     base.update(over)
     base.setdefault("max_total_seq_len_q", base["b"] * base["s_q"])
     return _facts(**base)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 7)])
+def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
+    """A page pool is admitted only when the prepared launch's binder accepts its strides (config_sm100.paged_pool_layout):
+    every row that serves a head-major pool serves the token-major one, and declines by name a pool whose page axis is
+    not outermost (TE's SBHD cache) instead of failing at execute."""
+    from types import SimpleNamespace
+
+    pages, h_kv, page, d = 8, 2, 16, 128
+    strides = {
+        "hnd": (h_kv * page * d, page * d, d, 1),
+        "nhd": (page * h_kv * d, d, h_kv * d, 1),
+        "sbhd": (h_kv * d, d, pages * h_kv * d, 1),  # storage (page_size, n_pages, H, D)
+    }
+
+    def reasons(pool):
+        desc = SimpleNamespace(get_dim=lambda: (pages, h_kv, page, d), get_stride=lambda: strides[pool], get_data_type=lambda: cudnn.data_type.BFLOAT16)
+        sms = 148 if cc == (10, 0) else 208
+        facts = _sm100_paged_prefix(d, 8, h_kv, k_t=desc, v_t=desc, paged_pool_counts=(pages, pages), device_cc=cc, device_sm_count=sms)
+        rows = [s for s in engines.ENGINE_SPECS if s.capabilities.sm_lo <= cc[0] * 10 + cc[1] <= s.capabilities.sm_hi]
+        return {s.name: engines.mismatch(s.capabilities, facts) for s in rows}
+
+    served = sorted(name for name, why in reasons("hnd").items() if why is None)
+    assert served
+    nhd, sbhd = reasons("nhd"), reasons("sbhd")
+    assert not [name for name in served if nhd[name] is not None and "page-pool" in nhd[name]]
+    assert all(sbhd[name] is not None and "page-pool strides" in sbhd[name] for name in served), {name: sbhd[name] for name in served}
 
 
 @pytest.mark.L0

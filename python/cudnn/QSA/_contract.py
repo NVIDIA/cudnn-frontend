@@ -7,9 +7,8 @@ import math
 
 import torch
 
-# (query heads, KV heads) geometries the attention kernels serve: the full 24Q/2KV model and its 12Q/1KV (two-way) and
-# 6Q/1KV (four-way, KV head replicated) tensor-parallel shards.
-HEAD_GEOMETRIES = ((6, 1), (12, 1), (24, 2))
+# Full-model and tensor-parallel geometries for Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+HEAD_GEOMETRIES = ((6, 1), (8, 1), (12, 1), (16, 2), (24, 2))
 DTYPES = (torch.bfloat16, torch.float16)
 
 
@@ -32,7 +31,7 @@ def check_inputs(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, b
     total, hq, dim = q.shape
     hkv = k.shape[1]
     if total < 1 or dim != 256 or (hq, hkv) not in HEAD_GEOMETRIES:
-        raise NotImplementedError("QSA requires T > 0, D = 256, and 6/1, 12/1 or 24/2 query/KV heads")
+        raise NotImplementedError("QSA requires T > 0, D = 256, and 6/1, 8/1, 12/1, 16/2 or 24/2 query/KV heads")
     if q.numel() > 2**31 - 1:
         raise NotImplementedError("QSA requires T * Hq * D <= INT32_MAX")
     if q.dtype not in DTYPES:

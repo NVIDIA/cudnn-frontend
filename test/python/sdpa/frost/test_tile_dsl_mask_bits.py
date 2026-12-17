@@ -28,6 +28,8 @@ import itertools
 import pytest
 import torch
 
+from sdpa.ci_mode import mhas_random_fraction
+
 from cudnn.frost.tile_dsl.constants import MASK_CAUSAL, MASK_PADDED, MASK_SWA
 from cudnn.frost.tile_dsl import mask as mask_mod
 from cudnn.frost.tile_dsl.mask import _NEG_INF_BITS, MASK_BOUND_LIMIT, MASK_WORD_COLS, apply_mask_chunk
@@ -211,6 +213,10 @@ def test_bits_form_masks_the_same_cells_at_word_edges(mask_flags, n_cols):
                 saw_untouched |= bool((ref.view(torch.int32) == S.view(torch.int32)).all(dim=1).any())
     assert saw_fully_masked, "no fully-masked row anywhere in the sweep"
     assert saw_untouched, "no fully-unmasked row anywhere in the sweep"
+
+
+if mhas_random_fraction() < 1:
+    test_bits_form_masks_the_same_cells_at_word_edges = pytest.mark.host_only(100)(test_bits_form_masks_the_same_cells_at_word_edges)
 
 
 def test_bits_form_domain_guard():

@@ -273,6 +273,10 @@ from whatever GPU you have.**
   (`benchmark/placement_gen/near_best_cells.py`) and run `test_placement_near_best.py -m L1`. Hand-written placement tests
   assert machinery (keys, transfers, fallbacks) on synthetic entries. Square causal canonicalizes to bottom-right; use
   unequal Q/KV for top-left. Re-run placement tests on the develop integration when another study lands.
+- A near-best fixture cell is evidence only for the backend it was timed on: it records `backend` and `fe`, and a
+  re-price that re-times a leg updates them. Price a lead on the oldest supported backend (9.24) and the latest one
+  before deleting or widening a rule. Detector: `test_fixture_is_well_formed`; the L1 report counts classes timed on one
+  backend tier only.
 - Default-placement tests under `test/python/sdpa/frost` unset `CUDNN_FRONTEND_ENABLE_FROST_ENGINES` in the test body
   (the autouse fixture sets it); record default and candidate plan identities (`test_sdpa_fwd_placement.py`).
 - The grid reaches the class's extremes and straddles every boundary; draw holdouts off the training lattice; add a key
@@ -281,13 +285,17 @@ from whatever GPU you have.**
   (`gqa_split`); keep older entries for the unchanged regime.
 - With explicit implementation rows, look up their entries before legacy-name fallback, keeping inherited pack/split
   classification (`test_sdpa_fwd_d256_implementation_contract.py`).
+- `backend_lead_engine` is the backend heuristic's first entry, taken before support checks, not the plan that runs. An
+  older backend can rank a fast engine first and then run a slower one. A rule keyed on it also needs the first backend
+  version that runs that engine for the class (`SM100_PAGED_D192X128_FAST_BACKEND_SINCE`). Detector: the `cudnn` leg's
+  `plan=engN` on the oldest supported backend and on the latest.
 
 **Rule S13 — Register redistribution must converge at warpgroup scope.**
 
 - All four warps of a warpgroup execute the same `setmaxnreg`. Put the shared service-role release before branching
   into role warps; keep the original register budget reachable by every releasing warp.
 - Detector: in PTX/SASS, one common `setmaxnreg.dec` / `USETMAXREG.DEALLOC` site before role dispatch; trace the release
-  guard to `tid.x` (counts alone are insufficient). Identify entries by the `cudnn_kernel__kernel_` symbol. Tests:
+  guard to `tid.x` (counts alone are insufficient). Identify entries by the `cudnn_kernel_cutlass__kernel_` symbol. Tests:
   `test_sdpa_fp8_sm107.py::TestNativeHalfRegisterRelease`, `TestServiceRegisterRelease` (SM100/SM107 entries, both D512
   MXFP8 V-half entries with negative controls). Also run replay and sanitizer checks.
 

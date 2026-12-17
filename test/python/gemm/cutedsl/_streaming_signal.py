@@ -4,6 +4,9 @@
 """Shared by the streaming signal tests of the BF16 grouped GEMM kernels: kernel construction, problems, and one
 compile cache, so a kernel built the same way for the same argument layout compiles once per pytest process."""
 
+import os
+
+import pytest
 import torch
 
 ROWS_ALIGNMENT = 256
@@ -165,3 +168,76 @@ MANY_EXPERTS_64 = [(0, 1, 255, 256, 257, 700, 1300)[i % 7] for i in range(64)]
 # their expert, so one opening publishes many batches.
 SMALL_EXPERTS_64 = [(0, 1, 256, 300, 512, 600, 768)[i % 7] for i in range(64)]
 BIG_EXPERT = [256, 5000, 0, 513, 1]
+
+
+TOPOLOGY_CHILD_ENV = "CUDNN_STREAMING_PDL_TOPOLOGY_CHILD"
+# Setup (cold compiles included) and the chain have separate deadlines, so a slow compile is never read as a deadlock.
+SETUP_TIMEOUT_S = 600
+CHAIN_TIMEOUT_S = 60
+# Bounds on reaping a killed child and on the device probe: no wait in this module is unbounded.
+REAP_TIMEOUT_S = 120
+PROBE_TIMEOUT_S = 120
+CHAIN_ENQUEUED = "streaming-pdl-chain-enqueued"
+# The deliberate deadlock arm runs only when this is "1" (never in CI): it hangs a context until the child is killed.
+DEADLOCK_REPRO_ENV = "CUDNN_FE_RUN_PDL_DEADLOCK_REPRO"
+DEVICE_PROBE = "import torch; x = torch.arange(4096, dtype=torch.float32, device='cuda'); assert float((2 * x).sum()) == 4095 * 4096"
+
+
+def topology_in_child(request):
+    """Run the requesting test in a child pytest in its own session; returns (killed, seconds after the chain was enqueued, output).
+    The child gets SETUP_TIMEOUT_S to compile and enqueue the chain and CHAIN_TIMEOUT_S after that to finish; past either
+    it is SIGKILLed with its process group.  This process never touches CUDA here: reaping is bounded, and a second child
+    shows the device usable afterwards."""
+    import importlib.util
+    import signal
+    import subprocess
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+
+    cmd = [sys.executable, "-u", "-m", "pytest", f"{Path(request.node.path).resolve()}::{request.node.name}"]
+    cmd += [*(["-n0"] if importlib.util.find_spec("xdist") else []), "-o", "addopts=", "-p", "no:cacheprovider", "-q", "-s"]
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, **{TOPOLOGY_CHILD_ENV: "1"}), start_new_session=True
+    )
+    lines, enqueued = [], threading.Event()
+
+    def read():
+        for line in proc.stdout:
+            lines.append(line)
+            if CHAIN_ENQUEUED in line:
+                enqueued.set()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + SETUP_TIMEOUT_S
+    while proc.poll() is None and not enqueued.is_set() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    start = time.monotonic()
+    killed = False
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=CHAIN_TIMEOUT_S if enqueued.is_set() else 0)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            killed = True
+            try:
+                proc.wait(timeout=REAP_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                pytest.fail(f"the killed child {proc.pid} was not reaped within {REAP_TIMEOUT_S} s; the device may be wedged")
+    reader.join(timeout=REAP_TIMEOUT_S)
+    seconds = time.monotonic() - start
+    print(f"child {'killed' if killed else 'exited ' + str(proc.returncode)} {seconds:.1f} s after the chain was enqueued")
+    probe = subprocess.Popen([sys.executable, "-c", DEVICE_PROBE], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        _, err = probe.communicate(timeout=PROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        os.killpg(probe.pid, signal.SIGKILL)
+        try:
+            probe.wait(timeout=REAP_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            pass
+        pytest.fail(f"the device probe did not finish within {PROBE_TIMEOUT_S} s after the child; the device may be wedged")
+    assert probe.returncode == 0, f"the device is not usable after the child:\n{err[-4000:]}"
+    return killed, seconds, "".join(lines)

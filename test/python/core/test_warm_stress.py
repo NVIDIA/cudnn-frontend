@@ -315,6 +315,7 @@ def _ptx(body):
     return _PTX_HEAD + body + "\n    ret;\n}\n"
 
 
+@pytest.mark.host_only(80)
 def test_release_dependence_follows_the_address_to_the_loads():
     dependent = _ptx("""
     add.s32 %r20, %r10, %r11;
@@ -333,6 +334,7 @@ def test_release_dependence_follows_the_address_to_the_loads():
     assert sites[0].parameter == "kernel_param_1" and sites[0].loads == 2 and sites[0].loaded_registers == 6
 
 
+@pytest.mark.host_only(80)
 def test_release_dependence_sees_a_dropped_value_a_visible_zero_and_a_guard():
     # one vector left out of the fold (or cancelled by the compiler): fewer loaded registers reach the arrive
     partial = _ptx("""
@@ -365,6 +367,7 @@ def test_release_dependence_sees_a_dropped_value_a_visible_zero_and_a_guard():
     assert len(found) == 1 and not found[0].dependent and found[0].loaded_registers == 0
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("words", [7, 8])
 def test_release_dependence_counts_tmem_words_before_reuse(words):
     registers = ", ".join(f"%r{i}" for i in range(10, 18))

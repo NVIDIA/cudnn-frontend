@@ -131,6 +131,24 @@ def test_fusion_required_attributes(frost_candidate, op, attribute, message):
     assert g._lowered_graph is None and g._is_validated is False
 
 
+def test_quantize_with_a_global_scale_is_declined():
+    """The GEMM epilogue's block-scale quantize has no global scale: a ``block_scale_quantize`` that binds one is
+    declined, where it would otherwise run without it."""
+    from cudnn.gemm.frost.graph_analyzer import probe_gemm_plan
+
+    def graph(global_scale):
+        g, c = _matmul_graph(c_dim=(2, 64, 48))
+        gs = g.tensor(name="gs", dim=[1, 1, 1], stride=[1, 1, 1], data_type=cudnn.data_type.FLOAT) if global_scale else None
+        q, sf = g.block_scale_quantize(input=c, block_size=16, global_scale=gs)
+        q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
+        sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
+        return g
+
+    if not probe_gemm_plan(graph(False)):
+        pytest.skip("cudnn.gemm.frost does not take the matmul + NVFP4 quantize graph on this device")
+    assert not probe_gemm_plan(graph(True))
+
+
 @pytest.mark.parametrize("candidate", ["frost_candidate", "no_candidates"])
 def test_contraction_mismatch_rejected(candidate, request):
     """The native validator reports K mismatch; classic node validation keeps its error type."""

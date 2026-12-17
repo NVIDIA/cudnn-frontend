@@ -18,7 +18,7 @@ PRE-sigmoid gate, ``scale`` the static per-tensor dequantization scale of the co
 that consumer's input.  The gated value is the DIVISION ``attn / (1 + exp(-gate))``: a chain that rounds the product
 ``attn * sigmoid(gate)`` instead writes a code one apart on rare elements, so a reference must spell the division.
 
-Served (declined otherwise, by name): ``rows`` 1 .. 160 (a RUNTIME kernel argument: one compiled kernel serves every row count), ``width``
+Served (declined otherwise, by name): ``rows`` 1 .. 8192 (a RUNTIME kernel argument: one compiled kernel serves every row count), ``width``
 a positive multiple of 8 up to 32768 (fixed at construction), ``attn`` / ``gate`` bf16 and contiguous, ``scale`` one fp32 element (0-d or
 ``[1]``; a positive normal value by contract -- its value is never read on the host, and a zero, subnormal, negative or non-finite scale
 yields saturated, sign-flipped or NaN bytes), ``out`` E4M3 and contiguous, every operand 16-byte aligned (``scale``: 4) and on the entry's
@@ -35,9 +35,10 @@ one: the compile and the launch run under the entry's device and the caller's cu
 is implicit state exactly like the stream).
 
 Output ownership.  With ``out`` the caller owns the storage and gets its own tensor back.  Without it the entry returns a view of ONE
-entry-owned ``[160, width]`` buffer, allocated at the first compile, ``output(rows)`` or call that passes no ``out`` (never on a warm
-path, and never by one that is declined: every decline runs before the allocation; allocate it outside a capture by compiling without
-``out`` first): its bytes are valid until the entry's NEXT call from ANY host thread.  Stream order does not serialize host calls, so
+entry-owned ``[8192, width]`` buffer (the row ceiling; one byte per element: 48 MiB at width 6144), allocated at the first compile,
+``output(rows)`` or call that passes no ``out`` (never on a warm path, and never by one that is declined: every decline runs before the
+allocation; allocate it outside a capture by compiling without ``out`` first): its bytes are valid until the entry's NEXT call from ANY
+host thread.  Stream order does not serialize host calls, so
 two host threads that share one entry -- on one stream or two -- pass their own ``out`` (or build one entry each).
 The buffer's allocation is stream work of torch's current stream of the entry's device at that
 moment (the buffer is not initialized by the entry, but under deterministic algorithms torch fills it, and its block can be a recycled
@@ -60,6 +61,7 @@ from typing import Any, Dict, Optional, Tuple
 from cudnn._torch_stream import device_context  # imports no framework at module level
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.gate_quant_decode_config import MAX_ROWS, Cfg, blocks_for, default_cfg, validate_cfg, validate_rows, validate_width
@@ -279,11 +281,11 @@ class AttentionGateQuantDecode:
     def _with_launch_fields(self, cfg: Cfg) -> Cfg:
         """``cfg`` with the entry's launch knob (a knob left None keeps the config's own field), validated.  The field is part of the
         config, so of the compile key: the released and the plain form are two compiled entries."""
-        return validate_cfg(cfg if self.pdl_release is None else replace(cfg, PDL_RELEASE=self.pdl_release))
+        return cleared(validate_cfg(cfg if self.pdl_release is None else replace(cfg, PDL_RELEASE=self.pdl_release)))
 
     def cfg_for(self, rows: int) -> Cfg:
         """The config a call of ``rows`` rows runs: the caller's, else the pick for ``(rows, width)`` on this part (resolved at
-        construction; a row count outside 1 .. 160 raises its typed decline)."""
+        construction; a row count outside 1 .. 8192 raises its typed decline)."""
         return self.cfg_by_rows[validate_rows(rows) - 1]
 
     def key(self, rows: int) -> tuple:
@@ -320,7 +322,7 @@ class AttentionGateQuantDecode:
         return LaunchShape((blocks_for(rows * self.width, cfg.THREADS), 1, 1), (cfg.THREADS, 1, 1), 0)
 
     def _default_out(self):
-        """The entry-owned output buffer ``[160, width]`` E4M3 (see the module docstring for its lifetime).  Its allocation's
+        """The entry-owned output buffer ``[8192, width]`` E4M3 (see the module docstring for its lifetime).  Its allocation's
         stream work is recorded (:mod:`cudnn.frost.init_order`) BEFORE the buffer is where a launch finds it."""
         if self.out_buffer is None:
             import torch

@@ -40,7 +40,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .base import BaseEngine, PlanConfig, decline_types
+from .base import BaseEngine, PlanConfig, check_engine_support, decline_types
 from .engine_ids import BACKEND_BLOCK_ENGINE_ID, LAST_RESORT_ENGINE_ID
 
 _LOG = logging.getLogger("cudnn.engines.heuristics")
@@ -100,7 +100,7 @@ def default_modes() -> List[Any]:
 def accepts(engine: BaseEngine, graph) -> bool:
     """Whether ``engine`` will serve ``graph``, declines being routing not error."""
     try:
-        engine.check_support(graph)
+        check_engine_support(engine, graph)
     except decline_types() as exc:
         _LOG.debug("engine %s declined the graph: %s", engine.name, exc)
         return False
@@ -114,7 +114,7 @@ def decline_reasons(engines: List[BaseEngine], graph) -> Tuple[Dict[str, str], L
     declined, accepted = {}, []
     for engine in engines:
         try:
-            engine.check_support(graph)
+            check_engine_support(engine, graph)
         except decline_types() as exc:
             declined[engine.name] = str(exc)  # "<engine>: <reason>" already on the FROST engines
         else:

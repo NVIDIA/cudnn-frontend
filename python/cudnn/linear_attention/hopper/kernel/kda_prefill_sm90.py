@@ -128,11 +128,11 @@ def bf16_c_to_a(frag, a_shape):
 # ---------------------------------------------------------------------------
 @cute.kernel
 def prep_kernel(
-    mQ: cute.Tensor,
-    mK: cute.Tensor,
-    mV: cute.Tensor,
-    mG: cute.Tensor,
-    mBeta: cute.Tensor,
+    pQ: cute.Pointer,
+    pK: cute.Pointer,
+    pV: cute.Pointer,
+    pG: cute.Pointer,
+    pBeta: cute.Pointer,
     mCu: cute.Tensor,
     mMW: cute.Tensor,
     mQG: cute.Tensor,
@@ -143,7 +143,6 @@ def prep_kernel(
     tiled_mma: cute.TiledMma,
     scale: cutlass.Constexpr,
     nseq: cutlass.Constexpr,
-    nch: cutlass.Constexpr,
     nheads: cutlass.Constexpr,
     PREP_MODE: cutlass.Constexpr,
 ):
@@ -206,11 +205,11 @@ def prep_kernel(
             nvm1 = cutlass.min(I32(15), s1 - 1 - tok0)
         tb = (tok0 * nheads + hq) * 128 + d
         l16 = cute.make_layout(16, stride=nheads * 128)
-        gKc = cute.make_tensor(mK.iterator + tb, l16)
-        gQc = cute.make_tensor(mQ.iterator + tb, l16)
-        gVc = cute.make_tensor(mV.iterator + tb, l16)
-        gGc = cute.make_tensor(mG.iterator + tb, l16)
-        gBc = cute.make_tensor(mBeta.iterator + tok0 * nheads + hq, cute.make_layout(16, stride=nheads))
+        gKc = cute.make_tensor(pK + tb, l16)
+        gQc = cute.make_tensor(pQ + tb, l16)
+        gVc = cute.make_tensor(pV + tb, l16)
+        gGc = cute.make_tensor(pG + tb, l16)
+        gBc = cute.make_tensor(pBeta + tok0 * nheads + hq, cute.make_layout(16, stride=nheads))
 
         kw = []
         ub = []
@@ -342,7 +341,6 @@ def seg_kernel(
     tAV: cute.Tensor,
     mma_s: cute.TiledMma,
     mma_n: cute.TiledMma,
-    nch: cutlass.Constexpr,
     nheads: cutlass.Constexpr,
     NSEG: cutlass.Constexpr,
     MODE: cutlass.Constexpr,
@@ -816,11 +814,11 @@ def comb_kernel(
 # ---------------------------------------------------------------------------
 @cute.jit
 def kda_launch(
-    mQ: cute.Tensor,
-    mK: cute.Tensor,
-    mV: cute.Tensor,
-    mG: cute.Tensor,
-    mBeta: cute.Tensor,
+    pQ: cute.Pointer,
+    pK: cute.Pointer,
+    pV: cute.Pointer,
+    pG: cute.Pointer,
+    pBeta: cute.Pointer,
     mCu: cute.Tensor,
     mIS: cute.Tensor,
     mMW: cute.Tensor,
@@ -839,8 +837,7 @@ def kda_launch(
     mFS: cute.Tensor,
     nseq: cutlass.Constexpr,
     nheads: cutlass.Constexpr,
-    prep_nch: cutlass.Constexpr,
-    nch: cutlass.Constexpr,
+    single_prep: cutlass.Constexpr,
     nseg: cutlass.Constexpr,
     stream: cudadrv.CUstream,
 ):
@@ -855,13 +852,14 @@ def kda_launch(
         (1, 1, 1),
         tiler_mn=(64, 16),
     )
-    if cutlass.const_expr(nseq == 1 and prep_nch < 512):
+    prep_nch = cute.ceil_div(mO.shape[0], 16) + nseq - 1
+    if cutlass.const_expr(single_prep):
         prep_kernel(
-            mQ,
-            mK,
-            mV,
-            mG,
-            mBeta,
+            pQ,
+            pK,
+            pV,
+            pG,
+            pBeta,
             mCu,
             mMW,
             mQG,
@@ -872,17 +870,16 @@ def kda_launch(
             mma_p,
             scale,
             nseq,
-            nch,
             nheads,
             0,
         ).launch(grid=[nheads, prep_nch], block=[128, 1, 1], stream=stream)
     else:
         prep_kernel(
-            mQ,
-            mK,
-            mV,
-            mG,
-            mBeta,
+            pQ,
+            pK,
+            pV,
+            pG,
+            pBeta,
             mCu,
             mMW,
             mQG,
@@ -893,16 +890,15 @@ def kda_launch(
             mma_p,
             scale,
             nseq,
-            nch,
             nheads,
             1,
         ).launch(grid=[nheads, prep_nch], block=[128, 1, 1], stream=stream)
         prep_kernel(
-            mQ,
-            mK,
-            mV,
-            mG,
-            mBeta,
+            pQ,
+            pK,
+            pV,
+            pG,
+            pBeta,
             mCu,
             mMW,
             mQG,
@@ -913,7 +909,6 @@ def kda_launch(
             mma_p,
             scale,
             nseq,
-            nch,
             nheads,
             2,
         ).launch(grid=[nheads, nseq], block=[128, 1, 1], stream=stream)
@@ -975,7 +970,6 @@ def kda_launch(
             tAV,
             mma_s,
             mma_n,
-            nch,
             nheads,
             nseg,
             3,
@@ -1062,7 +1056,6 @@ def kda_launch(
             tAV,
             mma_s_v,
             mma_n_v,
-            nch,
             nheads,
             nseg,
             2,
@@ -1091,7 +1084,6 @@ def kda_launch(
             tAV,
             mma_s,
             mma_n,
-            nch,
             nheads,
             nseg,
             2,
@@ -1158,7 +1150,14 @@ def _ws(nch, H, N, nseg, device):
             mt.reshape(nop * 128, 128).t(),
             torch.empty((nop, 128, 128), dtype=torch.float32, device=device),
         )
-        w = (w, tuple(from_dlpack(b, assumed_align=16) for b in w))
+        views = tuple(from_dlpack(b, assumed_align=16) for b in w)
+        # Only the PREP slabs grow with the packed total. The last two
+        # slab views transpose the same storage for the column-major TMA loads.
+        for view in views[:6]:
+            view.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1))
+        for view in views[6:8]:
+            view.mark_compact_shape_dynamic(mode=1, stride_order=(1, 0))
+        w = (w, views)
         _WS[key] = w
     return w[1]
 
@@ -1207,14 +1206,18 @@ def run_cute(mQ, mK, mV, mG, mB, mCu, mIS, mO, mFS, T, H, D, N, device, stream_p
     # Already CuTe tensors, converted once per shape (see _ws).
     ws = _ws(nch, H, N, nseg, device)
 
-    # nseg is baked into the compiled kernel and follows the device's SM count.
-    key = (T, H, N, D, nseg)
+    # N is unrolled in PREP; nseg and single_prep select distinct launch programs.
+    single_prep = N == 1 and prep_nch < 512
+    key = (device, H, N, D, nseg, single_prep)
     fn = _CACHE.get(key)
     stream = cudadrv.CUstream(stream_ptr)
 
-    args = (mQ, mK, mV, mG, mB, mCu, mIS, *ws, mO, mFS)
+    # PREP indexes the packed inputs by pointer. The output carries the
+    # runtime token extent used to build the PREP grid on every invocation.
+    mO.mark_layout_dynamic(leading_dim=2)
+    args = (mQ.iterator, mK.iterator, mV.iterator, mG.iterator, mB.iterator, mCu, mIS, *ws, mO, mFS)
     if fn is None:
-        fn = cute.compile(kda_launch, *args, N, H, prep_nch, nch, nseg, stream)
+        fn = cute.compile(kda_launch, *args, N, H, single_prep, nseg, stream)
         _CACHE[key] = fn
     fn(*args, stream)
 

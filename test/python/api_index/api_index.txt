@@ -2,6 +2,7 @@ cudnn
 cudnn.AddNormQuantDecode
 cudnn.AlignedHCABackward
 cudnn.AttentionGateQuantDecode
+cudnn.AttentionGateRowQuantDecode
 cudnn.AttentionPrepareDecode
 cudnn.BSA
 cudnn.BlockScaledTensor
@@ -38,8 +39,10 @@ cudnn.FlexAttentionFwd
 cudnn.Fp8ProjectionDecode
 cudnn.GatedAttentionBlockBwd
 cudnn.GatedAttentionBlockFwd
+cudnn.GatedNormQuantPrefill
 cudnn.GdnDecodeFused
 cudnn.GdnVerifyFused
+cudnn.GdpBlockFused
 cudnn.GemmAmaxSm100
 cudnn.GemmDsreluSm100
 cudnn.GemmProjRopeMxfp8Bf16InSm100
@@ -161,6 +164,7 @@ cudnn.NodeType.SLICE
 cudnn.NodeType.TRANSPOSE
 cudnn.NodeType.name
 cudnn.NodeType.value
+cudnn.NormPairQuantDecode
 cudnn.Nvfp4AttentionQatBackward
 cudnn.RmsNormRhtAmaxSm100
 cudnn.RmsNormSiluPadSm100
@@ -464,7 +468,9 @@ cudnn.engines.BaseEngine.check_support
 cudnn.engines.BaseEngine.engine_id
 cudnn.engines.BaseEngine.execute
 cudnn.engines.BaseEngine.get_behavior_notes
+cudnn.engines.BaseEngine.get_numerical_notes
 cudnn.engines.BaseEngine.get_workspace_size
+cudnn.engines.BaseEngine.honors_sm_count
 cudnn.engines.BaseEngine.knobs_from_public
 cudnn.engines.BaseEngine.knobs_to_public
 cudnn.engines.BaseEngine.name
@@ -484,6 +490,7 @@ cudnn.engines.EngineFamily.heuristics
 cudnn.engines.EngineFamily.id_end
 cudnn.engines.EngineFamily.offered_ids
 cudnn.engines.EngineFamily.owns
+cudnn.engines.EngineFamily.skip_hooks_when_disabled
 cudnn.engines.EngineFamily.validator
 cudnn.engines.ExecutionContext
 cudnn.engines.ExecutionContext.context
@@ -640,6 +647,7 @@ cudnn.gated_attention_block.GatedAttentionBlockFwd.execute
 cudnn.gated_attention_block.GatedAttentionBlockFwd.get_workspace_size
 cudnn.gated_attention_block.GatedAttentionBlockFwd.index_k_raw
 cudnn.gated_attention_block.GatedAttentionBlockFwd.serving_envelope
+cudnn.gated_attention_block.GatedAttentionBlockFwd.stage_views
 cudnn.gated_attention_block.GatedAttentionBlockFwd.update_quant_scales
 cudnn.gated_attention_block.GatedAttentionBlockGeometry
 cudnn.gated_attention_block.GatedAttentionBlockGeometry.attn_scale
@@ -1127,6 +1135,7 @@ cudnn.knob_type.SPLIT_COLS
 cudnn.knob_type.SPLIT_H
 cudnn.knob_type.SPLIT_K
 cudnn.knob_type.SPLIT_KV
+cudnn.knob_type.SPLIT_KV_RUNTIME
 cudnn.knob_type.SPLIT_K_BUF
 cudnn.knob_type.SPLIT_K_SLC
 cudnn.knob_type.SPLIT_P_SLC
@@ -1161,6 +1170,7 @@ cudnn.linear_attention.gated_delta_net_v2
 cudnn.linear_attention.gated_delta_net_v2_summary
 cudnn.linear_attention.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.gated_delta_product
+cudnn.linear_attention.gated_delta_product_open_chunk_size
 cudnn.linear_attention.gated_delta_product_summary
 cudnn.linear_attention.gated_delta_product_summary_bwd
 cudnn.linear_attention.kimi_delta_attention
@@ -1177,6 +1187,7 @@ cudnn.linear_attention.ops.gated_delta_net_v2
 cudnn.linear_attention.ops.gated_delta_net_v2_summary
 cudnn.linear_attention.ops.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.ops.gated_delta_product
+cudnn.linear_attention.ops.gated_delta_product_open_chunk_size
 cudnn.linear_attention.ops.gated_delta_product_summary
 cudnn.linear_attention.ops.gated_delta_product_summary_bwd
 cudnn.linear_attention.ops.kimi_delta_attention
@@ -1201,6 +1212,7 @@ cudnn.moe_ep.MoeEp.apply_topk_in_fc1
 cudnn.moe_ep.MoeEp.autotune_inference
 cudnn.moe_ep.MoeEp.autotune_training_backward
 cudnn.moe_ep.MoeEp.autotune_training_forward
+cudnn.moe_ep.MoeEp.batch_invariant
 cudnn.moe_ep.MoeEp.close
 cudnn.moe_ep.MoeEp.combine_format
 cudnn.moe_ep.MoeEp.config
@@ -1227,6 +1239,7 @@ cudnn.moe_ep.MoeEp.token_padding_size
 cudnn.moe_ep.MoeEp.top_k
 cudnn.moe_ep.MoeEp.training_backward
 cudnn.moe_ep.MoeEp.training_backward_tuning
+cudnn.moe_ep.MoeEp.training_backward_with_wgrad
 cudnn.moe_ep.MoeEp.training_forward
 cudnn.moe_ep.MoeEp.training_forward_tuning
 cudnn.moe_ep.MoeEp.training_symmetric_buffers
@@ -1240,6 +1253,7 @@ cudnn.moe_ep.MoeEpAutotuneResult.evaluated_candidates
 cudnn.moe_ep.MoeEpBackwardWeightStaging
 cudnn.moe_ep.MoeEpBackwardWeights
 cudnn.moe_ep.MoeEpConfig
+cudnn.moe_ep.MoeEpConfig.batch_invariant
 cudnn.moe_ep.MoeEpConfig.training_weight_storage_mode
 cudnn.moe_ep.MoeEpConfig.validation_mode
 cudnn.moe_ep.MoeEpDataPathConfig
@@ -1247,6 +1261,7 @@ cudnn.moe_ep.MoeEpDataPathConfig.apply_topk_in_fc1
 cudnn.moe_ep.MoeEpDataPathConfig.combine_format
 cudnn.moe_ep.MoeEpDataPathConfig.fc1_weight_layout
 cudnn.moe_ep.MoeEpDataPathConfig.gate_up_clamp
+cudnn.moe_ep.MoeEpDataPathConfig.operand_format
 cudnn.moe_ep.MoeEpDataPathConfig.output_format
 cudnn.moe_ep.MoeEpFc1WeightLayout
 cudnn.moe_ep.MoeEpFc1WeightLayout.GATE_THEN_UP
@@ -1308,6 +1323,7 @@ cudnn.moe_ep.MoeEpNativeDiscreteBackwardWeights
 cudnn.moe_ep.MoeEpNativeDiscreteForwardWeights
 cudnn.moe_ep.MoeEpNativeDiscreteWeight
 cudnn.moe_ep.MoeEpNativeDiscreteWeight.device
+cudnn.moe_ep.MoeEpNativeDiscreteWeight.operand_format
 cudnn.moe_ep.MoeEpNativeForwardWeights
 cudnn.moe_ep.MoeEpNativeWeight
 cudnn.moe_ep.MoeEpNativeWeight.device
@@ -1450,6 +1466,7 @@ cudnn.moe_ep.MoeEpTuningConfig.dgrad_optimization
 cudnn.moe_ep.MoeEpTuningConfig.epi_flag_batch
 cudnn.moe_ep.MoeEpTuningConfig.fc2_bulk_store
 cudnn.moe_ep.MoeEpTuningConfig.group_hint
+cudnn.moe_ep.MoeEpTuningConfig.input_dedup_mode
 cudnn.moe_ep.MoeEpTuningConfig.mixed_cga
 cudnn.moe_ep.MoeEpTuningConfig.scheduling
 cudnn.moe_ep.MoeEpTuningConfig.token_back_mode
@@ -1509,6 +1526,7 @@ cudnn.moe_ep.MoeEpWgradLayout.zfill
 cudnn.moe_ep.MoeFormat
 cudnn.moe_ep.MoeFormat.BF16
 cudnn.moe_ep.MoeFormat.MXFP8
+cudnn.moe_ep.MoeFormat.MXFP8_E5M2
 cudnn.moe_ep.MoeFormat.NVFP4
 cudnn.moe_ep.MoeFormat.capitalize
 cudnn.moe_ep.MoeFormat.casefold
@@ -1657,6 +1675,8 @@ cudnn.ops.cutemok_backward
 cudnn.ops.cutemok_forward
 cudnn.ops.cutemok_prepare
 cudnn.ops.cutemok_quantize_weights
+cudnn.ops.deco_attention_forward
+cudnn.ops.deco_attention_prepare_forward
 cudnn.ops.dense_gemm_backward
 cudnn.ops.dense_gemm_forward
 cudnn.ops.dense_indexer_kl_forward
@@ -1695,6 +1715,7 @@ cudnn.ops.dsa_sparse_forward
 cudnn.ops.dsa_sparse_workspace_size
 cudnn.ops.fft_causal_conv1d
 cudnn.ops.gated_delta_net_backward_jax
+cudnn.ops.gated_delta_net_forward
 cudnn.ops.gated_delta_net_forward_jax
 cudnn.ops.gated_delta_net_summary_backward_jax
 cudnn.ops.gated_delta_net_summary_forward_jax
@@ -1723,10 +1744,15 @@ cudnn.ops.hstu_lmsd_backward
 cudnn.ops.hstu_lmsd_backward_jax
 cudnn.ops.hstu_lmsd_forward
 cudnn.ops.hstu_lmsd_forward_jax
+cudnn.ops.kimi_delta_attention_accept_tokens
 cudnn.ops.kimi_delta_attention_backward_jax
+cudnn.ops.kimi_delta_attention_extend_forward
+cudnn.ops.kimi_delta_attention_forward
 cudnn.ops.kimi_delta_attention_forward_jax
+cudnn.ops.kimi_delta_attention_reset_state
 cudnn.ops.kimi_delta_attention_summary_backward_jax
 cudnn.ops.kimi_delta_attention_summary_forward_jax
+cudnn.ops.kimi_delta_attention_verify_forward
 cudnn.ops.kpage_prepare_layout
 cudnn.ops.layer_norm_forward_jax
 cudnn.ops.lm_head_logprob_backward_jax
@@ -1751,6 +1777,8 @@ cudnn.ops.mhc.pre_mix_backward_jax
 cudnn.ops.mhc.pre_mix_forward
 cudnn.ops.mhc.pre_mix_forward_jax
 cudnn.ops.mhc.workspace_size
+cudnn.ops.moe_forward
+cudnn.ops.moe_prepare_weights
 cudnn.ops.mxfp4_quantize_forward
 cudnn.ops.mxfp8_quantize_forward
 cudnn.ops.nsa
@@ -1763,6 +1791,8 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_qdq_forward
+cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
@@ -2069,12 +2099,16 @@ cudnn.sdpa.bwd.sdpa_bwd_wrapper_sm80
 cudnn.sdpa.fwd
 cudnn.sdpa.fwd.SdpaFwdDsl
 cudnn.sdpa.fwd.SdpaFwdDsl.check_support
+cudnn.sdpa.fwd.SdpaFwdDsl.checked_runtime_scale
 cudnn.sdpa.fwd.SdpaFwdDsl.compile
 cudnn.sdpa.fwd.SdpaFwdDsl.execute
 cudnn.sdpa.fwd.SdpaFwdDsl.paged
+cudnn.sdpa.fwd.SdpaFwdDsl.runtime_scale_arg
+cudnn.sdpa.fwd.SdpaFwdDsl.runtime_scale_sign
 cudnn.sdpa.fwd.SdpaFwdDsl.scratch_workspace_bytes
 cudnn.sdpa.fwd.SdpaFwdDslSm100
 cudnn.sdpa.fwd.SdpaFwdDslSm100.check_support
+cudnn.sdpa.fwd.SdpaFwdDslSm100.checked_runtime_scale
 cudnn.sdpa.fwd.SdpaFwdDslSm100.compile
 cudnn.sdpa.fwd.SdpaFwdDslSm100.execute
 cudnn.sdpa.fwd.SdpaFwdDslSm100.paged
@@ -2084,21 +2118,30 @@ cudnn.sdpa.fwd.SdpaFwdDslSm100.scratch_workspace_bytes
 cudnn.sdpa.fwd.SdpaFwdDslSm100.template_params
 cudnn.sdpa.fwd.SdpaFwdDslSm120
 cudnn.sdpa.fwd.SdpaFwdDslSm120.check_support
+cudnn.sdpa.fwd.SdpaFwdDslSm120.checked_runtime_scale
 cudnn.sdpa.fwd.SdpaFwdDslSm120.compile
 cudnn.sdpa.fwd.SdpaFwdDslSm120.execute
 cudnn.sdpa.fwd.SdpaFwdDslSm120.paged
+cudnn.sdpa.fwd.SdpaFwdDslSm120.runtime_scale_arg
+cudnn.sdpa.fwd.SdpaFwdDslSm120.runtime_scale_sign
 cudnn.sdpa.fwd.SdpaFwdDslSm120.scratch_workspace_bytes
 cudnn.sdpa.fwd.SdpaFwdDslSm80
 cudnn.sdpa.fwd.SdpaFwdDslSm80.check_support
+cudnn.sdpa.fwd.SdpaFwdDslSm80.checked_runtime_scale
 cudnn.sdpa.fwd.SdpaFwdDslSm80.compile
 cudnn.sdpa.fwd.SdpaFwdDslSm80.execute
 cudnn.sdpa.fwd.SdpaFwdDslSm80.paged
+cudnn.sdpa.fwd.SdpaFwdDslSm80.runtime_scale_arg
+cudnn.sdpa.fwd.SdpaFwdDslSm80.runtime_scale_sign
 cudnn.sdpa.fwd.SdpaFwdDslSm80.scratch_workspace_bytes
 cudnn.sdpa.fwd.SdpaFwdDslSm90
 cudnn.sdpa.fwd.SdpaFwdDslSm90.check_support
+cudnn.sdpa.fwd.SdpaFwdDslSm90.checked_runtime_scale
 cudnn.sdpa.fwd.SdpaFwdDslSm90.compile
 cudnn.sdpa.fwd.SdpaFwdDslSm90.execute
 cudnn.sdpa.fwd.SdpaFwdDslSm90.paged
+cudnn.sdpa.fwd.SdpaFwdDslSm90.runtime_scale_arg
+cudnn.sdpa.fwd.SdpaFwdDslSm90.runtime_scale_sign
 cudnn.sdpa.fwd.SdpaFwdDslSm90.scratch_workspace_bytes
 cudnn.sdpa.fwd.sdpa_fwd_wrapper_dsl_sm100
 cudnn.sdpa.fwd.sdpa_fwd_wrapper_dsl_sm120
