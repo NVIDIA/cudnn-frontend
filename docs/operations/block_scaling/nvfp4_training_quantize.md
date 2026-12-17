@@ -69,7 +69,8 @@ w = torch.randn((32, 4096, 7168), device="cuda", dtype=torch.bfloat16)
 w_q = cudnn.ops.nvfp4_weight_2d_quantize_forward(w, return_transpose=True)
 ```
 
-Requires CuTeDSL (`nvidia-cutlass-dsl >= 4.8.0`) and an SM100+ GPU.
+Requires CuTeDSL (`nvidia-cutlass-dsl >= 4.8.0`) and an SM100+ GPU. SM107 requires
+a DSL build with the `sm_107a` target and a CUDA 13.4 or newer DSL compiler.
 
 > **Scaling semantics note**: When `encode_scale=None`, `nvfp4_training_quantize_forward`
 > computes a single shared pre-RHT global amax across the input tensor (shared by both
@@ -84,5 +85,7 @@ Requires CuTeDSL (`nvidia-cutlass-dsl >= 4.8.0`) and an SM100+ GPU.
 > draws are deterministic functions of `(group_index, rng_offset, rng_seed)` (with
 > distinct substreams for rowwise and colwise outputs). Keeping `(rng_seed, rng_offset)`
 > fixed guarantees bitwise-reproducible draws across repeated calls and CUDA Graph
-> replays. To obtain fresh independent draws across training steps or microbatches,
-> increment `rng_offset` (or vary `rng_seed`) on each call.
+> replays. This repeatability assumes fixed coordinates. Moving examples within
+> a batch can change the group index and the draws. Advance `rng_offset` or
+> change `rng_seed` on a new launch or capture for fresh draws. Replaying an
+> existing CUDA Graph uses the captured values.
