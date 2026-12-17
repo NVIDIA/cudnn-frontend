@@ -447,6 +447,26 @@ def paged_pool_layout(shape, strides, elem_bytes, hnd, kh, page_size, d):
     return (bs, ss, hs), need
 
 
+def native_thd_pool_strides_ok(shape, strides, elem_bytes) -> bool:
+    """Whether the native THD binder (``pool_geometry`` in python/pygraph/sdpa_thd_binding.cpp) binds a
+    (n_pages, H_kv, page_size, D) pool: head dim contiguous, then the strides nested in storage order with the page
+    axis outermost, each stepped axis 16-byte aligned. Unlike ``paged_pool_layout``, no other axis order is accepted."""
+    pages, kh, page_size, d = (int(x) for x in shape)
+    if strides[3] != 1:
+        return False
+    hnd = strides[1] > strides[2]
+    h, seq = (page_size, kh) if hnd else (kh, page_size)
+    bs, hs, ss = strides[0], strides[2] if hnd else strides[1], strides[1] if hnd else strides[2]
+    if h == 1:
+        hs = d
+    if seq == 1:
+        ss = h * hs
+    if pages == 1:
+        bs = seq * ss
+    align = max(1, 16 // elem_bytes)
+    return hs >= d and ss >= h * hs and bs >= seq * ss and not (hs % align or ss % align or (pages > 1 and bs % align))
+
+
 def cga_tile_m(d_qk: int, cta_mma: Optional[int] = None) -> int:
     """Q rows one cluster covers for a flavor: TILES_Q * TILE_M * CTA_MMA.
 

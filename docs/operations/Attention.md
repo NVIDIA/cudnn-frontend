@@ -536,7 +536,7 @@ scales over ragged K / V are refused.
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
-row and the batch-invariant class (engine 20572; at D256 engine 20574, FP8 K/V with per-tensor descales only) serve
+row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode and 20574, FP8 K/V with per-tensor descales only) serve
 them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md).
 
@@ -1452,7 +1452,7 @@ Returns:
 #### Limitations
 
 - Requires Hopper (SM90) or newer architecture.
-- Dropout is not supported in FP8 backward pass.
+- Dropout is not supported in FP8 backward pass. A dropout probability above 0 or a custom dropout mask makes `sdpa_fp8_backward` and `sdpa_mxfp8_backward` decline with `GRAPH_NOT_SUPPORTED`: the graph applies the keep mask to P for dV but not to dP, so dQ and dK would come out unmasked.
 - Only causal masking is supported.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
 

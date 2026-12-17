@@ -56,7 +56,7 @@ def delayed_write_launch(src: cute.Tensor, dst: cute.Tensor, n: cutlass.Int32, s
     frost_test_delayed_write(src, dst, n, spin_ns).launch(grid=(n_blocks, 1, 1), block=(THREADS, 1, 1), stream=stream)
 
 
-frost_test_delayed_write.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_test_delayed_write.set_name_prefix("cudnn")
 
 
 def _compiled_delayed_write():

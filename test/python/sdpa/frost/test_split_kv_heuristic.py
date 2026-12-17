@@ -1585,8 +1585,9 @@ def _swap_ab_split(facts):
 
 
 def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
-    """Paged per-tensor FP8 D64 decode with S_q x G <= 8 on cc 10.0 / 10.3, window and sink or not, splits with the swap-AB
-    constants; D128, more live rows, THD, a dense cache and another row keep theirs."""
+    """Paged per-tensor FP8 D64 decode with S_q x G within d64_paged_max_rows (32 on cc 10.0 with G dividing 8, else 8),
+    window and sink or not, splits with the swap-AB constants; D128, more live rows, THD, a dense cache and another row keep
+    theirs."""
     from dataclasses import replace
 
     from cudnn.sdpa.fwd import heuristics as H
@@ -1604,13 +1605,17 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
         replace(facts, h_q=8, h_kv=2, s_q=2, causal=True, bottom_right=True),
         replace(facts, h_q=16, h_kv=2),
         replace(facts, h_q=8, h_kv=8),
+        replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True),
+        replace(facts, h_q=16, h_kv=2, s_q=4, causal=True, bottom_right=True),
     )
     for f in inside:
         assert H._split_model_overrides(caps, f, 16, packed(f), 1) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
     outside = (
         replace(facts, d_qk=128, d_v=128),
-        replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True),
+        replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True, device_cc=(10, 3)),
         replace(facts, h_q=32, h_kv=2),
+        replace(facts, h_q=16, h_kv=2, s_q=5, causal=True, bottom_right=True),
+        replace(facts, h_q=6, h_kv=2, s_q=4, causal=True, bottom_right=True),
         replace(facts, thd=True),
         replace(facts, has_paged_kv=False, page_size=0),
     )
@@ -1626,7 +1631,7 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 def test_sm100_fp8_paged_swap_route_stays_in_its_split_domain(device_cc):
     """The automatic paged swap-AB route and its split model share one domain: logical D64 / V64 with the packed S_q x G
-    <= 8. Narrower widths pad to the same tile, and an unpacked GQA candidate can fit eight rows when the packed group does
+    within d64_paged_max_rows. Narrower widths pad to the same tile, and an unpacked GQA candidate can fit eight rows when the packed group does
     not; both keep the multi-Q route, so no swap-AB plan carries a split the model never priced."""
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.fwd import heuristics
@@ -1768,7 +1773,8 @@ def _first_fp8_decode_key(facts):
 
 # Recorded dual-KV / multi-Q decode ladders (study f5k_sm100_fp8_decode_split, train + holdout, B200 and B300): every cell's CUDA-graph
 # replay time in us for each (body, pack_gqa, split_kv, cga, sched_policy) the forced ladder admitted. Bounds sit above the fitted
-# regret (geomean 1.045 / 1.015 on cc 10.0 / 10.3, worst 1.29).
+# regret (geomean 1.045 / 1.015 on cc 10.0 / 10.3, worst 1.29). The cc 10.0 D64 G8 cells with 16 or 32 packed rows also carry their
+# wide swap-AB plan, priced as the previous first plan's recorded time scaled by the two plans' measured B200 ratio.
 _FP8_DECODE_LADDERS = "split_ladders_sm100_fp8_decode.json"
 _FP8_DECODE_GEOMEAN_BOUND = 1.06
 _FP8_DECODE_CELL_BOUND = 1.35
@@ -2121,6 +2127,15 @@ def test_d128_swap_ab_decode_splits_at_least_as_deep_as_its_d256_twin(device_cc)
             # a top-left causal single query sees only the first key: it never splits deeper than the full cache
             top_left = _first_plan(replace(d128[0], causal=True, bottom_right=False))
             assert top_left[2].split_kv <= d128[2].split_kv, f"{cell}: top-left causal split {top_left[2].split_kv} past the full cache's"
+            # a top-left band one key wider sees two keys: it never splits deeper than the top-left causal graph, eager or replayed
+            for replay in (False, True):
+                band = _first_plan(replace(d128[0], causal=False, bottom_right=False, right_band_widening=True, right_bound=1, cuda_graph_replay=replay))
+                assert band[2].split_kv <= top_left[2].split_kv, f"{cell} replay={replay}: top-left band split {band[2].split_kv} past top-left causal's"
+                # a right bound reaching the last key binds nothing: the graph reads the whole cache and splits like it
+                full = _first_plan(replace(d128[0], cuda_graph_replay=replay))
+                for right in (s_kv - 1, s_kv):
+                    wide = _first_plan(replace(band[0], right_bound=right))
+                    assert wide[2].split_kv == full[2].split_kv, f"{cell} replay={replay} right={right}: split {wide[2].split_kv} != full cache's"
 
 
 @pytest.mark.L0

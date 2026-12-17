@@ -1210,5 +1210,5 @@ def run_mxfp8_bwd_epilogue(
     )
 
 
-frost_mxfp8_bwd_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-frost_mxfp8_bwd_epilogue.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_mxfp8_bwd_prologue.set_name_prefix("cudnn")
+frost_mxfp8_bwd_epilogue.set_name_prefix("cudnn")
