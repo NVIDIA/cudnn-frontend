@@ -60,14 +60,15 @@ in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at 
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
 attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
 stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  One block
-has a row above its chain: the recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
-public gated delta-rule operation in its default form (``fe.gated_delta_net+torch_ref.gdn_chains``) where the row was
-run, between the chain's own conv, beta / alpha projection and gated norm; an override of the block
-(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  A second row below it is selected
-by an override alone (``linear_attention.prompt=fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``):
-the conv and the gated norm + quantise around that recurrence are then one call each of their own entries of cuDNN
-Frontend, and the beta / alpha projection, which has no entry, stays the chain's function -- one call for the rows of
-the pass, held byte for byte to the chain's calls token by token in a checked pass.
+has rows above its chain, a linear-attention layer over a whole pass.  On the first, the default of a pass where the
+row was run (``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``), the conv, the
+recurrence and the gated norm + quantise are one call each of their own entries of cuDNN Frontend -- the recurrence is
+the public gated delta-rule operation in its default form -- and the beta / alpha projection, which has no entry,
+stays the chain's function: one call for the rows of the pass, held byte for byte to the chain's calls token by token
+in a checked pass.  On the second (``fe.gated_delta_net+torch_ref.gdn_chains``) the recurrence alone is that call of
+the operation, between the chain's own conv, beta / alpha projection and gated norm: it serves where the first does
+not, and by an override of the block.  An override of the block (``linear_attention.prompt=torch_ref.gdn_prompt``)
+puts the pass back on the chain.
 """
 
 from __future__ import annotations
@@ -882,36 +883,37 @@ PROMPT_PROVIDERS = {
     "add_norm_quantize": [_pass_row("torch_ref.add_norm_quantize")],
     "projection.fp8.in": [_pass_row("torch_ref.linear")],
     "linear_attention.prompt": [
-        # the recurrence of a whole pass in ONE call of cuDNN Frontend's public gated delta-rule operation, in its default
-        # form: the row names no field, so the operation's own ranking serves the call and a later default of it reaches
-        # the sample with no change here (``PLAN`` is the one field a row may name: the operation's ``plan_name``).  The
-        # conv, the beta / alpha projection and the gated norm + quantise around the call are the reference chain's.
-        # The head counts are the published model's; elsewhere the chain below serves
+        # a linear-attention layer of a whole pass on entries of cuDNN Frontend, one call each for the pass: the causal conv with its
+        # history (``cudnn.ops.causal_conv1d``), the recurrence (the public gated delta-rule operation in its default form: the
+        # row names no field, so the operation's own ranking serves the call and a later default of it reaches the sample with no
+        # change here; ``PLAN`` is the one field a row may name, the operation's ``plan_name``) and the gated norm + quantise
+        # (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry and stays the chain's function, one call
+        # for the pass.  The head counts and the conv width are the published model's.  The first row: the default of a pass
+        # where it serves
         ProviderRow(
             ("cc10.0",),  # the class the row has run on: kept as it is until the row is run on another class (the operation's own range is wider)
             (1, None),
             (2, None),
-            "fe.gated_delta_net+torch_ref.gdn_chains",
+            "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
             PROVIDER_STACKS,
             serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more",
-            band="gdn_prompt_op",
+            band="gdn_prompt_entries",
             rows=(2, PASS_ROWS),
-            widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128)),
+            widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128), ("la_conv_width", 4)),
         ),
-        # the same recurrence with the conv and the gated norm + quantise around it on their own entries of cuDNN Frontend, one
-        # call each for the whole pass (``cudnn.ops.causal_conv1d``, ``cudnn.GatedNormQuantPrefill``); the beta / alpha
-        # projection has no entry and stays the chain's function, one call for the pass.  Below the row above: a plan takes the first row that serves, so
-        # this one is reached by an override of the block alone, until it has run as the default of a pass
+        # the recurrence alone in that ONE call of the operation, between the reference chain's conv, beta / alpha projection
+        # and gated norm + quantise.  Below the row above: a plan takes the first row that serves, so this one is reached
+        # where the row above does not serve (another conv width) or by an override of the block
         ProviderRow(
             ("cc10.0",),  # the class the row has run on
             (1, None),
             (2, None),
-            "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
+            "fe.gated_delta_net+torch_ref.gdn_chains",
             PROVIDER_STACKS,
-            serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more, by an override of the block",
-            band="gdn_prompt_entries",
+            serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more, where the row above does not serve",
+            band="gdn_prompt_op",
             rows=(2, PASS_ROWS),
-            widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128), ("la_conv_width", 4)),
+            widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128)),
         ),
         _pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token"),
     ],

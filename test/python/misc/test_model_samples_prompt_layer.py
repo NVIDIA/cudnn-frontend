@@ -13,7 +13,7 @@ the adapter hands it: the conv with one rounding, the recurrence token by token,
 precision with the codes of the static rule.  So these tests hold everything of the row but the entries' own
 arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judge in the band of the row:
 
-* the row: below the row of the recurrence alone, reached by an override of the block; its band, key, factory, kernels;
+* the row: the first row of its block, above the row of the recurrence alone: the default of a pass where it serves; its band, key, factory, kernels;
 * the calls: one call of each entry a layer and pass, the operands in each entry's layout, the history written back;
 * the gate values: one call of the chain's function a layer and pass, counted; in the checks of a pass a line of
   bytes of its own against the chain's calls token by token, seen failing on planted differences;
@@ -231,8 +231,9 @@ def _judged(checks):
 
 # ---------------------------------------------------------------------- the row
 def test_the_row_of_the_entries_and_where_it_serves():
-    """The row stands below the row of the recurrence alone and above the chain: a plan takes the first row that serves,
-    so a pass is on it by an override of the block alone.  It claims what the row above it claims -- compute capability
+    """The row is the first row of its block, above the row of the recurrence alone and the chain: a plan takes the first
+    row that serves, so a pass is on it wherever it serves, and on the row below it there by an override of the block
+    alone.  It claims what the row below it claims -- compute capability
     10.0, the three provider stacks, two tokens per sequence or more at up to ``PASS_ROWS`` rows, the published head
     counts -- and the conv's four taps; its band is ``gdn_prompt_entries``.  Its key is in the closed list with its
     factory and its entry text, which names the part that has no entry; it is no row of a step."""
@@ -242,12 +243,13 @@ def test_the_row_of_the_entries_and_where_it_serves():
     from model_samples.qwen_dense import QwenDense, configs
 
     rows = configs.PROMPT_PROVIDERS[BLOCK]
-    assert [row.key for row in rows] == [RECURRENCE, KEY, CHAIN], "below the row of the recurrence alone, above the chain"
-    above, row, _ = rows
-    assert (row.classes, row.stacks, row.sequences, row.tokens, row.rows) == (above.classes, above.stacks, above.sequences, above.tokens, above.rows)
+    assert [row.key for row in rows] == [KEY, RECURRENCE, CHAIN], "above the row of the recurrence alone, which stands above the chain"
+    row, below, _ = rows
+    assert (row.classes, row.stacks, row.sequences, row.tokens, row.rows) == (below.classes, below.stacks, below.sequences, below.tokens, below.rows)
     assert row.rows == (2, configs.PASS_ROWS), "the row's ceiling is the configuration's, never a number of the row"
-    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, by an override of the block"
-    assert row.widths == (*above.widths, ("la_conv_width", 4)) and row.form == () and row.sites == () and row.batch_invariant == ()
+    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more"
+    assert below.serves == f"{row.serves}, where the row above does not serve"
+    assert row.widths == (*below.widths, ("la_conv_width", 4)) and row.form == () and row.sites == () and row.batch_invariant == ()
     assert row.band == "gdn_prompt_entries" and row.band in tie_out.BANDS and row.fallback == "" and row.measured == ()
     assert KEY in providers.KEYS and providers.factories()[KEY] is fe.GdnPromptEntriesBlock
     assert providers.ENTRY_NAMES[KEY] == (
@@ -274,15 +276,21 @@ def test_the_row_of_the_entries_and_where_it_serves():
         return blocks.select_row(BLOCK, rows, DeviceFacts(cc), sequences, tokens, stack, key, model).key
 
     for stack in configs.PROVIDER_STACKS:
-        assert selected((10, 0), 1, published.chunk(1), stack) == RECURRENCE, "the default of a pass is the row above"
+        assert selected((10, 0), 1, published.chunk(1), stack) == KEY and selected((10, 0), 4, 2, stack) == KEY, "the default of a pass is this row"
         assert selected((10, 0), 1, published.chunk(1), stack, key=KEY) == KEY and selected((10, 0), 4, 2, stack, key=KEY) == KEY
+        assert selected((10, 0), 1, published.chunk(1), stack, key=RECURRENCE) == RECURRENCE, "an override of the block: the row below"
+        assert selected((10, 0), 1, published.chunk(1), stack, key=CHAIN) == CHAIN, "an override of the block: the chain"
+        assert selected((10, 7), 4, 256, stack) == CHAIN, "another GPU class, one the row has not run on: the chain"
         with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0; this device is 10\.7"):
             selected((10, 7), 4, 256, stack, key=KEY)
     with pytest.raises(NotImplementedError, match="serves la_key_heads 16, la_value_heads 48, la_head_dim 128, la_conv_width 4; this model has"):
         selected((10, 0), 4, 256, "native", key=KEY, model=tiny)
-    # the README's table of a pass is the default's: the row above
+    assert (
+        selected((10, 0), 4, 256, "reference") == CHAIN and selected((10, 0), 4, 256, "native", model=tiny) == CHAIN
+    ), "the reference stack, another head count"
+    # the README's table of a pass is the default's: this row
     of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64)
-    assert f"| 48 | `{RECURRENCE}` |" in configs.readme_table(published.calls_text(), "native", (10, 0), **of_pass)
+    assert f"| 48 | `{KEY}` | {providers.ENTRY_NAMES[KEY]} |" in configs.readme_table(published.calls_text(), "native", (10, 0), **of_pass)
 
 
 # ---------------------------------------------------------------------- the calls
@@ -328,7 +336,7 @@ def test_a_pass_is_one_call_of_each_entry_a_layer():
         fed = torch.cat((call["initial_states"], call["x"]), dim=2)[:, :, 1 - g.la_conv_width :].transpose(1, 2)
         assert _same(passes.state.layers[i].conv_storage[1:], fed), f"layer {i}"
     assert _same(passes.state.layers[layers[0]].conv_storage, chain.state.layers[layers[0]].conv_storage)
-    assert configs.PROMPT_PROVIDERS[BLOCK][1].key == KEY, "the table is as it was"
+    assert [row.key for row in configs.PROMPT_PROVIDERS[BLOCK]] == [KEY, RECURRENCE, CHAIN], "the table is as it was"
 
 
 # ---------------------------------------------------------------------- the gate values

@@ -3636,17 +3636,19 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
 ROUTED = ["--prompt-route", "prompt-pass"]  # what makes a run feed its prompt in prompt passes; the default feeds decode steps
 SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequence count the route serves
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
-PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a pass serves: the recurrence of a linear-attention layer
-PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
+PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel rows of a pass serve: a linear-attention layer over the tokens of a pass
+PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in a kernel row of that block: its recurrence
 
 
 def _pass_has_the_kernel_row(lines):
-    """Whether a run's table of a pass names the kernel row: the row of the block ``linear_attention.prompt`` whose entry is
-    the operation.  The GPU class and the stack decide it; a test reads it from the run's own lines.  The table prints
-    the entry of a row, never its provider key, so the entry is what is looked for, at the head of a column."""
+    """Whether a run's table of a pass names a kernel row: a row of the block ``linear_attention.prompt`` whose entry names
+    the operation -- alone between the chain's functions, or with the entries of the conv and the gated norm beside
+    it.  The GPU class and the stack decide it; a test reads it from the run's own lines.  The table prints the entry
+    of a row, never its provider key, so the entry is what is looked for: in the column of the entry, the fourth,
+    and never in the row's last column, where a fallback row may quote the entry it stands in for."""
     for line in lines:
         columns = re.split(r"\s{2,}", line.strip())
-        if columns[0] == PASS_KERNEL_BLOCK and any(column.startswith(PASS_KERNEL_ENTRY) for column in columns[1:]):
+        if columns[0] == PASS_KERNEL_BLOCK and len(columns) > 3 and PASS_KERNEL_ENTRY in columns[3]:
             return True
     return False
 

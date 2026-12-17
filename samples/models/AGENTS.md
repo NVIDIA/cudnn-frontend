@@ -336,6 +336,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       and head counts the row has run on, no more. Call a public entry of cuDNN Frontend in its default form and
       import no engine, planner or kernel module; a row names a field of the entry only for another form (`PLAN` ->
       the operation's `plan_name`). An override that names a block only a pass has selects its row in the passes.
+      A plan takes the first row that serves: a kernel row moves above another -- and so becomes the default of a
+      pass -- in a commit of its own, once the GPU cells of the route, the seeded pass at the largest and at a
+      smaller size and a checkpoint have passed through it; the cells of the row it moves above then select their
+      row by an override, or they skip and cover nothing.
     - Check a pass with a kernel row twice (`tie_out.PassTap`): held, the chain's result going on behind every call
       of the row, for the byte lines and the row's band; and as the run feeds it (`hand-over`). Trace one pass call
       by call (`pass_kernel_check`). The band is the one the entry's own tests hold it to, by name (rule 8), never a
@@ -388,11 +392,13 @@ does not hold is printed as not known and ignored, so a new name for one of them
       route. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest pass -- against its decode
       steps, against eight passes of 1,024 rows, a defect above a size per line, and every refusal beyond 8,192
       rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on the device.
-      The kernel row: `test/python/misc/test_model_samples_prompt_op.py` runs
+      The kernel row of the recurrence alone (the second row of its block; its cells select it by an override of
+      the block): `test/python/misc/test_model_samples_prompt_op.py` runs
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
-      The row that also runs the conv and the gated norm on their entries: `test_model_samples_prompt_layer.py`
+      The row that also runs the conv and the gated norm on their entries (the first row of the block: the default
+      of a pass where it serves): `test_model_samples_prompt_layer.py`
       (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
       GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
       A reference function that such a row calls at another row count than the chain does is held to the chain's

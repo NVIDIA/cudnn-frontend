@@ -7,7 +7,8 @@ linear-attention layer on entries of cuDNN Frontend, ONE call each a layer for t
 the static 8-bit quantisation (``cudnn.GatedNormQuantPrefill``), at the published head pair of the family (16 key
 heads, 48 value heads of 128), on the stack of cuDNN Frontend's entries (``fe-entries``).  The beta / alpha projection
 has no entry and stays the reference chain's function, called once a layer for the rows of the pass.  The row is
-reached by an override of the block; the host tests of the row are
+the first of its block, the default of a pass where it serves; the cells name it by an override of the block all
+the same, so they hold this row wherever it stands in the table.  The host tests of the row are
 ``test/python/misc/test_model_samples_prompt_layer.py``; here the entries themselves run.
 
 Every cell is a small program in a fresh interpreter (the helper of ``test_model_sample_qwen_dense``), on seeded

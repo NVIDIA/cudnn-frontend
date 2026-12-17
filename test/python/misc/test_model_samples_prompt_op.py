@@ -42,6 +42,7 @@ LA, FA = "linear_attention", "full_attention"
 ROUTE = "prompt-pass"
 BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
+ENTRIES = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the row above it: the default of a pass
 CHAIN = "torch_ref.gdn_prompt"
 BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
 
@@ -113,7 +114,8 @@ def _the_operation_is(operation, form=(), unmet=False, gate=None, codes=None):
     from model_samples.qwen_dense import configs
 
     rows, registry = configs.PROMPT_PROVIDERS[BLOCK], providers.factories
-    declared = rows[0]
+    at = next(index for index, row in enumerate(rows) if row.key == KEY)  # the row of the operation, wherever it stands in its block
+    declared = rows[at]
 
     class OnAStandIn(fe.GatedDeltaNetPromptBlock):
         first_use_devices = ("cpu",)
@@ -131,12 +133,12 @@ def _the_operation_is(operation, form=(), unmet=False, gate=None, codes=None):
             out = super().__call__(x, z if gate is None else gate(z), hidden, slot_ids, params, slots, tokens)
             return out if codes is None else type(out)(codes(out.codes.clone()), out.scale)
 
-    rows[0] = dataclasses.replace(declared, classes=("any",), widths=(), form=tuple(form))
+    rows[at] = dataclasses.replace(declared, classes=("any",), widths=(), form=tuple(form))
     providers.factories = lambda: dict(registry(), **{KEY: OnAStandIn})
     try:
         yield OnAStandIn
     finally:
-        rows[0] = declared
+        rows[at] = declared
         providers.factories = registry
 
 
@@ -229,24 +231,31 @@ def _verdicts(checks):
 
 # ---------------------------------------------------------------------- the row
 def test_the_row_of_the_operation_and_where_it_serves():
-    """The first row of a pass's linear-attention block is the operation's: compute capability 10.0 -- the class the row
-    has run on --, the three provider stacks, a pass of two tokens per sequence or more at up to ``PASS_ROWS`` rows, the
-    published head counts, the default form -- no field -- and the band ``gdn_prompt_op``.  Everywhere else the chain
-    below it serves: another GPU class, the other 10.x classes included, the reference stack, another head count; and
-    an override of the block puts a pass back on the chain where the row would serve.  The key is in the closed list
-    with its factory and its entry text; it is no row of a step."""
+    """The second row of a pass's linear-attention block is the operation's between the chain's functions: compute
+    capability 10.0 -- the class the row has run on --, the three provider stacks, a pass of two tokens per sequence or
+    more at up to ``PASS_ROWS`` rows, the published head counts, the default form -- no field -- and the band
+    ``gdn_prompt_op``.  A plan takes the first row that serves: where the row above serves -- the one that also runs
+    the conv and the gated norm on entries -- a pass is on that row, and on this one by an override of the block.
+    Everywhere else the chain below it serves: another GPU class, the other 10.x classes included, the reference
+    stack, another head count; and an override of the block puts a pass back on the chain where the row would serve.
+    The key is in the closed list with its factory and its entry text; it is no row of a step."""
     from model_samples import blocks, providers, tie_out
     from model_samples.blocks import DeviceFacts
     from model_samples.providers import fe, torch_ref
     from model_samples.qwen_dense import QwenDense, configs
 
     rows = configs.PROMPT_PROVIDERS[BLOCK]
-    row, chain = rows[0], rows[-1]  # between them: the row that also runs the conv and the gated norm on entries, reached by an override alone
+    above, row, chain = (
+        rows[0],
+        rows[1],
+        rows[-1],
+    )  # above it: the row that also runs the conv and the gated norm on entries, the default of a pass where it serves
+    assert above.key == ENTRIES
     assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY and len(rows) == 3
     assert row.classes == ("cc10.0",) and row.stacks == configs.PROVIDER_STACKS and "reference" not in row.stacks
     # the row's ceiling is the configuration's, never a number of the row
     assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), (2, configs.PASS_ROWS))
-    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more"
+    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, where the row above does not serve"
     assert row.form == () and row.sites == () and row.batch_invariant == (), "the default form: no field, and no class on which it is batch-invariant"
     assert row.widths == (("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128))
     assert row.band == "gdn_prompt_op" and row.band in tie_out.BANDS and row.fallback == "" and row.measured == () and row.ci is True
@@ -269,7 +278,8 @@ def test_the_row_of_the_operation_and_where_it_serves():
     for stack in configs.PROVIDER_STACKS:
         full = published.chunk  # the tokens per sequence of the longest pass, by the configuration
         for sequences, tokens in ((1, full(1)), (16, full(16)), (4, full(4)), (1, 2), (3, 7)):
-            assert selected((10, 0), sequences, tokens, stack) == KEY, (stack, sequences, tokens)
+            assert selected((10, 0), sequences, tokens, stack, key=KEY) == KEY, (stack, sequences, tokens)
+            assert selected((10, 0), sequences, tokens, stack) == ENTRIES, "the default of a pass is the row above, where that row serves"
         for cc in ((8, 0), (9, 0), (10, 3), (10, 7), (12, 0), (12, 1)):
             assert selected(cc, 4, 256, stack) == CHAIN, "another GPU class, one the row has not run on: the chain"
         assert selected((10, 0), 4, 256, stack, model=tiny) == CHAIN, "another head count: the chain"
@@ -283,8 +293,8 @@ def test_the_row_of_the_operation_and_where_it_serves():
     # the README's table of a pass names the row where it serves a full pass, and the chain where it does not
     calls = published.calls_text()
     of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64)
-    served = configs.readme_table(calls, "native", (10, 0), **of_pass)
-    assert f"| linear-attention layer over the tokens of a pass | 48 | `{KEY}` | {providers.ENTRY_NAMES[KEY]} |" in served
+    served = configs.readme_table(calls, "native", (10, 0), **of_pass)  # ... which is the row above this one: the table is the default's
+    assert f"| linear-attention layer over the tokens of a pass | 48 | `{ENTRIES}` | {providers.ENTRY_NAMES[ENTRIES]} |" in served
     for stack, cc in (("native", (12, 0)), ("native", (10, 7)), ("reference", (10, 0))):
         assert f"| linear-attention layer over the tokens of a pass | 48 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass)
 
@@ -390,7 +400,7 @@ def test_what_the_adapter_declines_and_how_the_operations_declines_are_named(mon
     from model_samples.providers import fe
     from model_samples.qwen_dense import configs
 
-    row = configs.PROMPT_PROVIDERS[BLOCK][0]
+    row = next(row for row in configs.PROMPT_PROVIDERS[BLOCK] if row.key == KEY)
     model = _tiny_model().pass_model()
     facts = DeviceFacts((10, 0), "a stated device", 148, 2**34, 2**34)
 
@@ -1198,7 +1208,8 @@ def test_the_decode_steps_chain_is_its_four_functions_in_order(acc):
     from model_samples.qwen_dense import configs
 
     model = _tiny_model().pass_model()
-    block = GatedDeltaNetPromptBlock(configs.PROMPT_PROVIDERS[BLOCK][0], model, DeviceFacts((10, 0)), {"device": "cpu"})
+    row = next(row for row in configs.PROMPT_PROVIDERS[BLOCK] if row.key == KEY)
+    block = GatedDeltaNetPromptBlock(row, model, DeviceFacts((10, 0)), {"device": "cpu"})
     generator = torch.Generator().manual_seed(11)
     sequences, steps = 3, 4
     x, z, hidden, slot_ids, params, slots, _ = block._scratch(sequences, 1)

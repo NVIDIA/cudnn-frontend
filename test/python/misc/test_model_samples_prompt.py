@@ -374,9 +374,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "output_head": "torch_ref.linear",
         "token_choice": "torch.argmax",
     }
-    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
-    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... and the row an override reaches
-    above = {"linear_attention.prompt": [op_key, entries_key]}
+    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the first kernel row of one block: a pass is on it where it serves
+    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # ... and the kernel row below it, above the chain
+    above = {"linear_attention.prompt": [entries_key, op_key]}
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
     for block, rows in table.items():
         row = rows[-1]  # the chain: the last row of its block
@@ -410,7 +410,19 @@ def test_the_prompt_plan_its_table_and_its_keys():
             assert all([k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"]) for name, block in resolved.items() if _is_chain(name))
             if on_chains:  # ... and without the override the one block is the kernel row's, every other block as it was
                 served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
-                assert {block: row.key for block, row in served.rows.items()} == {**keys, "linear_attention.prompt": op_key}, (stack, cc)
+                assert {block: row.key for block, row in served.rows.items()} == {**keys, "linear_attention.prompt": entries_key}, (stack, cc)
+                below = plan(
+                    table,
+                    passes.regimes,
+                    DeviceFacts(cc),
+                    sequences,
+                    tokens,
+                    stack,
+                    {"linear_attention.prompt": op_key},
+                    model=passes,
+                    source=passes.table_source,
+                )
+                assert {block: row.key for block, row in below.rows.items()} == {**keys, "linear_attention.prompt": op_key}, (stack, cc)
         text = plan(
             table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, chains if stack != "reference" else {}, model=passes, source=passes.table_source
         )
@@ -444,7 +456,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
-        assert len(served) == 2 + 11 and len(differs) == 1 and f"| 48 | `{op_key}` | " in served[differs[0]], stack
+        assert len(served) == 2 + 11 and len(differs) == 1 and f"| 48 | `{entries_key}` | " in served[differs[0]], stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
