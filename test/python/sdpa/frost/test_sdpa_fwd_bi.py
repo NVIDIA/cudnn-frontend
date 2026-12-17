@@ -1538,7 +1538,9 @@ def test_every_advertised_decode_plan_builds(d, kv, h_q, s_q):
     names = [g.get_plan_name_at_index(plan) for plan in _plans(g)]
     assert names
     if _SM == 107 and d == 256 and (h_q // H_KV) % 2:
-        assert not any(name.startswith(f"{BI}_lookahead") and "PACK_GQA=1" in name for name in names), names
+        lookahead = [name for name in names if name.startswith(f"{BI}_lookahead")]
+        assert lookahead, names
+        assert not any("PACK_GQA=1" in name for name in lookahead), lookahead
 
 
 @pytest.mark.L0
