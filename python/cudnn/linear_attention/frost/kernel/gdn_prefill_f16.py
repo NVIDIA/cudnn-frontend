@@ -272,9 +272,9 @@ LEVEL_FORCE = False
 # - group 1: the state input stands in front of the wait for the chunk's gate stage, and a chunk's stored output stage is
 #   handed to the store warp behind the NEXT chunk's state input (an item's last chunk hands its stage over at once).
 # Barriers, counts and buffers are those of the other order.  Its releases of the gate stages and of group 0's
-# accumulator stage take the words loaded from them (consume_then_arrive), so that the place of a load relative to the
-# release behind it does not rest on the compiler.  Built for the factor built in the kernel, one step per token, an
-# initial state, no checkpoint rows and no level plan (build_cfg raises elsewhere).
+# accumulator stage take the words loaded from them (consume_then_arrive) and its scheduler slot is published in front
+# of the load warp's own read, so that no load stands across the release of what it reads.  Built for the factor built
+# in the kernel, one step per token, an initial state, no checkpoint rows and no level plan (build_cfg raises elsewhere).
 
 
 def seed_copy_fills(d_k: int, d_v: int, kq_stage_bytes: int, state_bytes: int, kq_stages: int):
@@ -464,12 +464,13 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
     first: no lane's load of the slot is left unordered against a store to it.  The arrive is delayed, never skipped; a
     ticket at or past ``total_tiles`` names no row and reads no order entry.  A test build without the order
     (``LEVEL_UNORDERED``): the elected lane arrives right behind its store of the slot and the warp reads the slot behind
-    that arrive -- no load of the slot is live across the arrive that hands it to the consumers."""
+    that arrive -- no load of the slot is live across the arrive that hands it to the consumers.  The output-first
+    order (``cfg.output_first``) publishes the same way: the slot is not written again before this warp's next call."""
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = cutlass.Int32(nvvm.atomicrmw("add", mScheduler.iterator, cutlass.Int32(1), mem_order="relaxed", syncscope="gpu"))
         sScheduler[scheduler_state.idx] = fetched if cutlass.const_expr(cfg.level_plan) else num_ctas + fetched
-        if cutlass.const_expr(cfg.level_plan and cfg.level_wait == 0):
+        if cutlass.const_expr((cfg.level_plan and cfg.level_wait == 0) or cfg.output_first):
             bars.mb_scheduler_ready[scheduler_state.idx].arrive()
     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
     next_tile = sScheduler[scheduler_state.idx]
@@ -483,7 +484,7 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
         if elect_one:
             sScheduler[scheduler_state.idx] = next_tile
             bars.mb_scheduler_ready[scheduler_state.idx].arrive()
-    elif cutlass.const_expr(not cfg.level_plan):
+    elif cutlass.const_expr(not cfg.level_plan and not cfg.output_first):
         if elect_one:
             bars.mb_scheduler_ready[scheduler_state.idx].arrive()
     return next_tile, advance(scheduler_state, cfg.scheduler_stages)
