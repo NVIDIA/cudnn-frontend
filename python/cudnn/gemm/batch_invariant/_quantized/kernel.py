@@ -42,7 +42,7 @@ from .operands import (
 )
 from .producer import tma_producer_loop
 from .scheduler import SchedParams, TileScheduler, build_grid
-from .widen import widen_loop, widen_loop_tmem
+from .widen import TMEM_WIDEN_PAIR_MAX_TN, widen_loop, widen_loop_tmem
 
 
 def _rows_staged(layout, tile_m: int, rows: int):
@@ -476,7 +476,9 @@ class BlockGemm:
             )
         sLand = None
         if cutlass.const_expr(self.widened):
-            # the BF16 landing ring: (rows, bk) stages, unicast; 64-byte swizzled for the tensor-memory widen
+            # the BF16 landing ring: (rows, bk) stages, unicast; 64-byte swizzled for the tensor-memory widen. A stage goes back
+            # to the TMA with the MMA's release of its AB stage (shared-memory widen), or with the converter's arrive behind
+            # the tcgen05.st of the values widened from it (tensor-memory widen; Rule 11's store-anchored form, ``widen._store_row``)
             r, bk = self.landing_rows, st.mma_tiler[2]
             sLand = smem.allocate_tensor(
                 element_type=cutlass.BFloat16,
@@ -593,10 +595,11 @@ class BlockGemm:
             )
         if cutlass.const_expr(self.a_tmem):
             if warp_idx >= CONVERT_WARPS[0]:
-                # FP32 stores: TF32 is the MMA's view of FP32 storage, and the widened values are exact in both
-                store_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition(8), tcgen05.Unpack.NONE), cutlass.Float32)
-                # the ring as (lane = row, column = K element, stage), the strides of the MMA's fragment
                 bk = st.mma_tiler[2]
+                # FP32 stores: TF32 is the MMA's view of FP32 storage, and the widened values are exact in both. One
+                # tcgen05.st per stage: a thread's whole row of the k-tile (narrower stores leave the converter behind the MMA)
+                store_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition(bk), tcgen05.Unpack.NONE), cutlass.Float32)
+                # the ring as (lane = row, column = K element, stage), the strides of the MMA's fragment
                 ring = cute.make_tensor(
                     cute.recast_ptr(tA_tmem.iterator, dtype=cutlass.Float32),
                     cute.make_layout((self.landing_rows, bk, st.a_tmem_stages), stride=(1 << 16, 1, bk)),
@@ -613,6 +616,7 @@ class BlockGemm:
                     tiled_store,
                     tidx % 128,
                     chunks=chunk_count,
+                    pair=self.knobs.tile_n <= TMEM_WIDEN_PAIR_MAX_TN,
                 )
         elif cutlass.const_expr(self.widened):
             if warp_idx >= CONVERT_WARPS[0]:

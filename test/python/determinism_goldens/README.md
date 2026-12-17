@@ -1736,6 +1736,29 @@ bytes). On the SM100 DRIVE P2021, cuDNN 9.29, CuTe DSL 4.8.0, `-m "L0 or L1" -k 
 tensor-memory landing-ring warm stress had 0 wrong in 3,000 warm and 3,000 poisoned launches; its
 unsafe control failed 200 of 200. SM103 and SM107 are unverified for this change.
 
+Update 2026-12-17 PT: the converter warps give a landing stage back after the `tcgen05.st` of the
+values widened from it (Rule 11's store-anchored form). In the 2026-12-13 rendering the landing
+arrive came before the first read of the stage's `LDS.128` registers. The release now follows its
+stage's `STTM` in the disassembly of 128x64 (with and without the in-CTA fold) and of 128x128 with
+the in-CTA fold. The converter also widens with integer operations on the BF16 bits and stores a
+thread's row of the k-tile with one `tcgen05.st`. On 64-wide tiles it widens two stages per pass,
+both stores in flight before one wait. Bits are unchanged. Every forced tensor-memory plan matched
+the FP32 activation's bytes: 128x64, 128x128, 128x192 and 128x256, and 128x64 and 128x128 with the
+in-CTA fold where the weight has more than one chunk, at N=512, K in {1048, 1056, 2096, 2128, 8704}
+(odd and partial k-tile counts per tile) and M in {1, 263, 1000, 4096}. New check: a warm-stress
+case of the two-stage pass (`tf32-tmem-pair`: 128x64 at M=4096, N=64, K=4096).
+
+On the SM100 DRIVE P2021 (68 SMs, driver 610.57.04), cuDNN 9.24.0, Torch 2.14.1+cu130, CuTe DSL
+4.9.0, TVM-FFI 0.1.16, parent revision `885fe1a66`, the command above ran **111 passed, 31
+skipped, 1 failed**. The failure, `test_batch_invariant_forward_with_native_cudnn_linear_backward`,
+fails the same way on the parent: cuDNN 9.24 proposes no engine for its backward graph on this
+part. The skips are goldens with no record for this runtime hash, and FlashInfer tests (not
+installed). `-m "L0 or L1" -k "tf32 or widen or tmem"` over `test_matmul_determinism.py`,
+`test_dispatch.py` and `test_tf32_widen_near_best.py` ran **19 passed**. Both tensor-memory
+landing-ring warm stresses (one and two stages per pass) had 0 wrong in 3,000 warm and 3,000
+poisoned launches each; the unsafe control failed 200 of 200. The Lean model build (L1) was
+skipped: no Lean toolchain on the host. SM103 and SM107 are unverified for this change.
+
 ### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
 
 A new class of the dense kernel: an FP32 weight read as TF32 by `tcgen05.mma kind::tf32`

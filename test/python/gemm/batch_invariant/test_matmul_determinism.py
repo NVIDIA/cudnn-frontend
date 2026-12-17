@@ -164,20 +164,33 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
 
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("weight_dtype,widen", [(torch.bfloat16, None), (torch.float32, "kernel"), (torch.float32, "tmem")], ids=["bf16", "tf32", "tf32-tmem"])
-def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight_dtype, widen):
+@pytest.mark.parametrize(
+    "weight_dtype,widen,mnk",
+    [
+        (torch.bfloat16, None, (2048, 2048, 2048)),
+        (torch.float32, "kernel", (2048, 2048, 2048)),
+        (torch.float32, "tmem", (2048, 2048, 2048)),
+        (torch.float32, "tmem", (4096, 64, 4096)),
+    ],
+    ids=["bf16", "tf32", "tf32-tmem", "tf32-tmem-pair"],
+)
+def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight_dtype, widen, mnk):
     """tf32: the converter warps read each landed BF16 stage before the TMA refills it (widened into shared memory, or into
-    tensor memory)."""
+    tensor memory one stage per pass or, on a 64-wide tile, two)."""
     from cudnn.gemm.batch_invariant import _schedule
+    from cudnn.gemm.batch_invariant._quantized.widen import TMEM_WIDEN_PAIR_MAX_TN
     from cudnn.gemm.batch_invariant._schedule import select_schedule
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
-    m, n, k = 2048, 2048, 2048
+    m, n, k = mnk
     widened = weight_dtype == torch.float32
     if widened:
         monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
         monkeypatch.setattr(_schedule, "_place_widen", lambda *shape: widen)
     schedule = select_schedule(m, n, k, "k" if widened else "n", gemm_device.index, in_fmt="tf32" if widened else "bf16", widen_a=widened)
+    pair = widen == "tmem" and n <= TMEM_WIDEN_PAIR_MAX_TN
+    if pair:
+        assert schedule.widen == "tmem" and schedule.knobs.tile_n <= TMEM_WIDEN_PAIR_MAX_TN, schedule
     rng = torch.Generator().manual_seed(83)
     a = torch.randint(-4, 5, (m, k), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)
     # tf32 takes a K-major (N, K) weight
@@ -195,7 +208,7 @@ def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight
     resident_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // (a_bytes * schedule.knobs.cta_tile_mn[0])
     assert_warm_stress(
         StressCase(
-            f"batch_invariant_{'tf32' if widened else 'bf16'}{'_tmem' if widen == 'tmem' else ''}_pipeline",
+            f"batch_invariant_{'tf32' if widened else 'bf16'}{'_tmem' if widen == 'tmem' else ''}{'_pair' if pair else ''}_pipeline",
             lambda: run(out),
             {"out": out},
             thread_blocks=schedule.resident_clusters * cluster_size,
