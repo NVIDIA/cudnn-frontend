@@ -21,7 +21,8 @@ The row of the block and what holds its call:
 * the attention layer of a pass has the block's rows for the stacks, the class, the sequence counts and the tokens the
   block has run at, and the reference chain behind them; the adapter states its eight launches and its entry;
 * the block's twin is the layer's reference chain kept stage by stage: its branch and its cache rows are the chain's;
-* a call is held to its band -- one planted defect per gated item, the printed items never gated;
+* a call is held to its band -- one planted defect per gated item, the printed items never gated; the smallest
+  cosine of one row of a call is printed with its layer, sequence and position, and names a zeroed row;
 * a checked pass of a session whose block a kernel serves is held to its twin on the operands and the state of the
   call, and the ids behind the prompt to the decode steps' (a stand-in kernel: the chain with one rounding moved);
   ids that differ fail the comparison, and the pass goes on with the block's cache, never the twin's; a row the pass
@@ -36,6 +37,7 @@ The row of the block and what holds its call:
 No GPU, no weights on disk, no profiler."""
 
 import contextlib
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -726,6 +728,79 @@ def test_a_call_of_the_block_is_held_to_its_band():
     assert not _judged(call).ok
 
 
+def test_the_smallest_cosine_of_one_row_of_a_call_is_printed_with_its_row():
+    """The gated cosines of the band are taken over all rows of a sequence at once, so one wrong row of a long call stays
+    inside them: the last row of a branch of 2,000 rows, zeroed -- the row the first new token is made from -- leaves
+    the cosine of its sequence above the bar and the call inside its band.  The band prints, under the block's line,
+    the smallest cosine of ONE row of a call against the chain's row, of the gated output and of the branch, each with
+    its layer, sequence and position: the zeroed row is named there, at cosine 0.  The line gates nothing -- no bar is
+    declared for one row -- and a comparison prints it between the block's line and the band."""
+    from model_samples import tie_out
+    from model_samples.weights import quantize_fp8
+
+    place = r"layer (\d+), sequence (\d+), position (\d+)"
+    said = re.compile(
+        rf"rows: the smallest cosine of one row against the chain's row: gated output (\S+) at {place}; branch (\S+) at {place} \(printed, not gated\)"
+    )
+
+    def rows(stats):
+        found = said.fullmatch(stats.rows_line()).groups()
+        return float(found[0]), tuple(int(n) for n in found[1:4]), float(found[4]), tuple(int(n) for n in found[5:])
+
+    # a call inside every bar: both smallest rows are near the chain's, each at a row of the call (4 sequences, positions 62 to 64)
+    held = _judged(_a_call())
+    gated, gated_at, branch, branch_at = rows(held)
+    assert held.ok and 0.999 < gated <= 1 and 0.999 < branch <= 1, held.rows_line()
+    assert all(layer == 0 and sequence in range(4) and position in (62, 63, 64) for layer, sequence, position in (gated_at, branch_at))
+    assert tie_out.BlockStats("bf16_rounding").rows_line() == "", "the line of this band alone"
+    assert "nor does the smallest cosine of one row of the gated output and of the branch, printed under the line" in tie_out.BANDS[BAND]
+
+    # the last row of a long call, zeroed: the cosine of the sequence does not see it, the printed line names it
+    call = _a_call(sequences=1, tokens=2000, position=0)
+    call.out[0][-1] = 0
+    long = _judged(call)
+    assert long.ok and long.cosine > 0.999, "one row of 2,000: inside the gated cosine of its sequence"
+    assert "; branch 0.000000 at layer 0, sequence 0, position 1999 (printed, not gated)" in long.rows_line(), long.rows_line()
+    assert rows(long)[0] > 0.999, "the gated output's rows are untouched"
+    # a row of the gated output, of the third sequence of a call that starts off a page border: named by sequence and position
+    call = _a_call()
+    call.out[1][7] = 0  # 3 tokens a sequence from position 62: row 7 is sequence 2, position 63
+    call.out[2] = quantize_fp8(call.out[1], call.twin.terms.scale).codes
+    short = _judged(call)
+    assert not short.ok and short.gated_cosine < 0.999, "one row of three: the gated cosine of its sequence fails"
+    assert ": gated output 0.000000 at layer 0, sequence 2, position 63; branch " in short.rows_line(), short.rows_line()
+    # over several calls the smallest stays, and a row that is not a number is the smallest of all
+    stats = tie_out.BlockStats(BAND)
+    for layer, change in ((3, None), (5, lambda call: call.out[0].__setitem__(4, 0)), (7, None)):
+        call = _a_call()
+        if change is not None:
+            change(call)
+        tie_out.BlockTap._judge(stats, tuple(call.out), tuple(call.ref), [(call.pool,)], [(call.ref_pool,)], layer, call.twin)
+    assert "; branch 0.000000 at layer 5, sequence 1, position 63 (printed, not gated)" in stats.rows_line(), stats.rows_line()
+    call = _a_call()
+    call.ref[0][2, 0] = float("nan")
+    tie_out.BlockTap._judge(stats, tuple(call.out), tuple(call.ref), [(call.pool,)], [(call.ref_pool,)], 9, call.twin)
+    assert "; branch nan at layer 9, sequence 0, position 64 (printed, not gated)" in stats.rows_line(), stats.rows_line()
+
+    # a comparison prints the line under the block's own and above the band; on a zeroed last row of 400 the block's line still passes
+    model = _tiny_model()
+
+    def last_row_zeroed(branch):
+        branch = branch.clone()
+        branch[-1] = 0
+        return branch
+
+    with _routed_pair(model, 1, 410, last_row_zeroed) as (decode, passes):
+        checks = tie_out.prompt_checks(passes, decode, _prompts(1, 400))
+    at = next(index for index, line in enumerate(checks.lines) if line.startswith("  block of a pass   "))
+    block, printed, band = checks.lines[at : at + 3]
+    assert band == f"    band: {tie_out.BANDS[BAND]}" and band == checks.lines[-1]
+    assert printed.startswith("    rows: the smallest cosine of one row against the chain's row: gated output 1.000000 at layer 1, sequence 0, position ")
+    assert printed.endswith("; branch 0.000000 at layer 1, sequence 0, position 399 (printed, not gated)"), printed
+    assert block.endswith("    PASS") and checks.ok, "printed, not gated: the cosine of the sequence's 400 rows is above the bar"
+    assert float(re.search(r"branch cosine >= ([0-9.]+), ", block).group(1)) < 0.99999, "and it is not the cosine of an untouched branch"
+
+
 # ---------------------------------------------------------------------- a checked pass
 def _a_kernel_of_the_layer(model, spoil=None, marked=None, wrote=None):
     """A stand-in for the block of an attention layer of a pass: the layer's chain under another type that says what the
@@ -841,6 +916,8 @@ def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypat
     same_bytes = "against the chain 0.000% of the key elements (at most 0.00 bf16 units away), 0.000% of the value elements (at most 0.00) and 0.000% of the 8-bit codes another byte"
     assert same_bytes in block and block.endswith("    PASS")
     assert checks.lines[-1] == f"    band: {tie_out.BANDS[BAND]}" and checks.judged == 4, "the parts, the position, the ids and the block"
+    rows = r"    rows: the smallest cosine of one row against the chain's row: gated output 1\.000000 at layer 1, sequence [01], position \d+; "
+    assert re.fullmatch(rows + r"branch 1\.000000 at layer 1, sequence [01], position \d+ \(printed, not gated\)", checks.lines[-2]), checks.lines[-2]
 
     # a block outside its band: its line fails, and with it the comparison
     def turned(branch):

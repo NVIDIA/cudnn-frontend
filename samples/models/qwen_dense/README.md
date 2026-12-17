@@ -2542,6 +2542,13 @@ elements below magnitude 2 did, the largest 0.1016 away, and 1,136 of 15,187 fro
 -- with every cosine at 0.9998 or above. So the number is asserted nowhere in the sample, and a call on another
 layer's scales or norm weights can stay inside the cosine.
 
+Printed under the line and not gated either: the smallest cosine of ONE row of a call -- one position of one sequence
+-- against the chain's row, of the gated output and of the branch, each with the row's layer, sequence and position.
+The two gated cosines are taken over all rows of a sequence at once, so one wrong row of a long call stays inside
+them: a row of zeros among `N` rows of equal norm lowers the cosine by about `1 / (2N)`, which is under the bar's
+margin from about 500 rows on. No bar is declared for one row -- its margin on real weights is not established -- so
+the line names the row and gates nothing.
+
 What no line of the band holds is held where it can be held byte for byte, without a GPU
 (`test/python/misc/test_model_samples_prompt_block.py`, on a block that records its calls): the operands the adapter
 hands the block for a layer are that layer's -- its stored codes, its norm weights, its four scales in effect at the
@@ -2675,11 +2682,13 @@ token`); ids and stored integers are compared by their bytes alone.
 Where a block of a pass runs on a kernel, the comparison gates two lines more. `next token` holds the ids behind the
 prompt and behind each of its parts to the decode steps' -- the tokens the run goes on with. `block of a pass` holds
 every call of that block to its band against its twin, the layer's reference chain on the operands and the state of
-the same call (`tie_out.PassTap`), and prints the band under it:
+the same call (`tie_out.PassTap`), and prints under it the smallest cosine of one row of a call, with its place, and
+the band:
 
 ```
   next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS
   block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999875, gated output cosine >= 0.999989, key row cosine >= ..., value row cosine >= ...; 399,339 gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.015625; ...    PASS
+    rows: the smallest cosine of one row against the chain's row: gated output ... at layer 1, sequence 0, position ...; branch ... at layer 1, sequence 0, position ... (printed, not gated)
     band: against the reference chain of the layer, per call: the branch and the gated attention output of every sequence at a cosine above 0.999; ...
 ```
 

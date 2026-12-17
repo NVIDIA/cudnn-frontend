@@ -293,7 +293,10 @@ ATTENTION_SPACINGS = 1.0
 #: magnitude is below ``BLOCK_SCOPE`` (the one pair of bf16 neighbours across it, ``BLOCK_ACROSS`` apart, counted with the
 #: elements from ``BLOCK_SCOPE`` on).  That is the scope and the bar of the block's own tests against THEIR twin, which
 #: rounds where the block rounds; this sample's chain rounds its keys elsewhere and is not within that bar element by
-#: element (the family README).  The bar is asserted nowhere here
+#: element (the family README).  The bar is asserted nowhere here.  Printed under every line and gating nothing as well:
+#: the smallest cosine of ONE row of a call -- a position of a sequence -- of the gated output and of the branch, with
+#: the row's layer, sequence and position.  The gated cosine is taken over all rows of a sequence at once, so one wrong
+#: row of a long call stays inside it; no bar is declared for one row, whose margin on real weights is not established
 BLOCK_COSINE = 0.999
 BLOCK_ABSOLUTE = 2e-2
 BLOCK_SCOPE = 2.0
@@ -360,7 +363,8 @@ BANDS = {
         f"{BLOCK_COSINE:g}; in the cache, the rows of the call's positions those the block's attention read, bitwise, every key row and every "
         f"value row of them (a position of a key / value head) at a cosine above {BLOCK_COSINE:g} against the chain's row, and every other byte "
         "of the pool untouched; the 8-bit operand of the out-projection the cast of the block's own gated output, bitwise; every value finite.  The "
-        f"distance of a gated element is printed against {BLOCK_ABSOLUTE:g}, below magnitude {BLOCK_SCOPE:g} and from it on, and gates nothing"
+        f"distance of a gated element is printed against {BLOCK_ABSOLUTE:g}, below magnitude {BLOCK_SCOPE:g} and from it on, and gates nothing; "
+        "nor does the smallest cosine of one row of the gated output and of the branch, printed under the line with the row's place"
     ),
 }
 
@@ -421,6 +425,16 @@ def _least(so_far: float, value: float) -> float:
     if math.isnan(so_far) or math.isnan(value):
         return float("nan")
     return min(so_far, value)
+
+
+def _least_row(so_far: Optional[Tuple[float, str]], rows: torch.Tensor, where) -> Tuple[float, str]:
+    """``so_far`` or the smallest of ``rows`` -- one cosine per row of a call -- with ``where(row)``, the words for that row's
+    place: whichever is smaller.  A NaN counts as the smallest, and the first one found stays."""
+    least, at = rows.min(dim=0)  # a NaN among the rows is what torch returns, with its row
+    least = float(least)
+    if so_far is not None and (math.isnan(so_far[0]) or (not math.isnan(least) and least >= so_far[0])):
+        return so_far
+    return least, where(int(at))
 
 
 @dataclass
@@ -487,6 +501,10 @@ class BlockStats:
     gated_cosine: float = 1.0
     key_cosine: float = 1.0
     value_cosine: float = 1.0
+    #: attention_block_extend, printed on a line of its own and never gated (``rows_line``): the smallest cosine of ONE row of a call -- a
+    #: position of a sequence -- against the chain's row, of the gated output and of the branch, each with the place of that row
+    gated_row: Optional[Tuple[float, str]] = None
+    branch_row: Optional[Tuple[float, str]] = None
     inside_over: int = 0
     beyond: int = 0
     beyond_over: int = 0
@@ -498,6 +516,15 @@ class BlockStats:
 
     def worst_cell(self, of: Dict[int, Tuple[float, str]]) -> Tuple[float, str]:
         return min(of.values(), default=(1.0, "no cell"))
+
+    def rows_line(self) -> str:
+        """Of the band ``attention_block_extend``, the line under the block's own: the smallest cosine of one row of a call against
+        the chain's row, of the gated output and of the branch, each with the row's layer, sequence and position.  Printed,
+        never gated: no bar is declared for one row.  ``""`` for every other band."""
+        if self.band != "attention_block_extend":
+            return ""
+        gated, branch = (f"{row[0]:.6f} at {row[1]}" if row is not None else "no row was judged" for row in (self.gated_row, self.branch_row))
+        return f"rows: the smallest cosine of one row against the chain's row: gated output {gated}; branch {branch} (printed, not gated)"
 
     def line(self) -> str:
         loud = "" if self.finite else "; NON-FINITE VALUES"
@@ -714,7 +741,7 @@ class BlockTap:
             _judge_prepare(stats, out, ref, state, ref_state, twin)
             return
         if stats.band == "attention_block_extend":
-            _judge_block_extend(stats, out, ref, state, ref_state, twin)
+            _judge_block_extend(stats, out, ref, state, ref_state, layer, twin)
             return
         if stats.band == "attention_bf16_weights":
             _judge_attention_core(stats, out, ref, twin)
@@ -852,13 +879,14 @@ def _pool_rows(pool: torch.Tensor, terms) -> torch.Tensor:
     return torch.tensor(at, dtype=torch.long, device=pool.device)
 
 
-def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, twin) -> None:
+def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, layer: int, twin) -> None:
     """One call of the gated attention block of a prompt pass against its twin (band ``attention_block_extend``): ``out`` is
     the block's branch, its gated attention output, the code bytes of its 8-bit cast and the key and value rows its
     attention read; ``ref`` the chain's branch, gated output and codes; ``state`` / ``ref_state`` the pool of the
     layer's cache as each left it.  The twin keeps the position, the tokens per sequence and the sequences of the
     call, and the scale of the cast.  The rows of the pool the call's positions name are formed here from host
-    integers, and from no table and no accessor of the cache."""
+    integers, and from no table and no accessor of the cache.  ``layer`` names the call in the printed line of the
+    smallest cosine of one row."""
     from .providers import torch_ref
     from .weights import quantize_fp8
 
@@ -882,6 +910,13 @@ def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, twin) -> 
         rows = slice(sequence * tokens, (sequence + 1) * tokens)
         stats.cosine = min(stats.cosine, cosine(branch[rows], ref_branch[rows]))
         stats.gated_cosine = min(stats.gated_cosine, cosine(gated[rows], ref_gated[rows]))
+
+    # printed alone: the smallest cosine of ONE row of the call with its place -- a sequence's cosine does not see one wrong row of many
+    def where(row: int) -> str:
+        return f"layer {layer}, sequence {row // tokens}, position {terms.position + row % tokens}"
+
+    stats.gated_row = _least_row(stats.gated_row, torch.nn.functional.cosine_similarity(gated.double(), ref_gated.double(), dim=-1), where)
+    stats.branch_row = _least_row(stats.branch_row, torch.nn.functional.cosine_similarity(branch.double(), ref_branch.double(), dim=-1), where)
     got, want = gated.float(), ref_gated.float()
     distance = (got - want).abs()
     across = (
@@ -1895,12 +1930,15 @@ def _ids_line(pairs, what: str, theirs: str) -> Tuple[bool, str]:
 
 def _pass_block_lines(tap: PassTap, whose: str = "") -> Tuple[bool, int, List[str]]:
     """The lines **block of a pass** of a checked prompt: one per block of a pass that a kernel served, every call of it
-    against its twin by the band of its row, and the band under it.  ``whose`` names the passes where a comparison
-    holds those of two sessions.  -> ``(every block inside its band, the lines that gate, the lines)``."""
+    against its twin by the band of its row, and under it what the band prints of single rows (``BlockStats.rows_line``)
+    and the band.  ``whose`` names the passes where a comparison holds those of two sessions.  -> ``(every block inside
+    its band, the lines that gate, the lines)``."""
     ok, lines = True, []
     for name, stats in tap.stats.items():
         calls = f"{stats.calls} call{'s' if stats.calls != 1 else ''}{whose}"
         lines.append(f"  block of a pass   {name} on {tap.blocks[name].entry}, {calls}: {stats.line()}    {_verdict(stats.ok)}")
+        if stats.rows_line():
+            lines.append(f"    {stats.rows_line()}")
         lines.append(f"    band: {BANDS[stats.band]}")
         ok = ok and stats.ok
     return ok, len(tap.stats), lines
