@@ -912,6 +912,15 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
     return rows
 
 
+#: the add + RMSNorm + quantise of a pass on the decode step's entry (``cudnn.AddNormQuantDecode``), in the step's six site forms
+#: and the step's band: one launch per call at the rows of the pass.  The one lifted ceiling of the table: the step's row stops at
+#: the rows of a step (1,024), the entry serves ``PASS_ROWS`` rows a launch, and the row is held at those rows by the GPU cells
+#: of the pass rows.  It keeps the step's early release at every site, behind which the next launch of a pass is the entry of
+#: the in-projection or of the gate / up multiply (each waits before it reads, as in the step), the head's quantise, or a
+#: launch without the dependent-launch attribute -- every launch of a reference chain and of the recurrence's operation,
+#: which start once this kernel has ended
+_NORM_PASS_ROWS = _step_rows("add_norm_quantize", last=PASS_ROWS)
+
 #: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every block has a row that serves every stack and every
 #: GPU class: a reference chain, named as one in the table a run prints.  The two blocks a pass has and a step has not
 #: run the step's chains token by token at the step's own shapes, so what a pass leaves on the reference stack is what
@@ -919,7 +928,7 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
 #: twin and its lines in the checks of a pass (``tie_out.prompt_checks``)
 PROMPT_PROVIDERS = {
     "embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
-    "add_norm_quantize": [_pass_row("torch_ref.add_norm_quantize")],
+    "add_norm_quantize": [*_NORM_PASS_ROWS, _pass_row("torch_ref.add_norm_quantize")],
     "projection.fp8.in": [_pass_row("torch_ref.linear")],
     "linear_attention.prompt": [
         # the recurrence of a whole pass in ONE call of cuDNN Frontend's public gated delta-rule operation, in its default
