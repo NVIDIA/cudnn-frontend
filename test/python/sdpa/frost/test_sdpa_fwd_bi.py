@@ -1518,7 +1518,8 @@ def test_explicit_chunk_split_respects_the_launch_grid(batch, engine, d):
 @pytest.mark.parametrize("h_q, s_q", [(6, 2), (6, 1), (10, 1), (12, 1)], ids=["g3_s2", "g3_s1", "g5_s1", "g6_s1"])
 def test_every_advertised_decode_plan_builds(d, kv, h_q, s_q):
     """Every plan the note advertises for a dense-Q paged decode step builds, whatever the GQA group: a group the
-    placement's 16-row tile cannot pack is offered unpacked only. FP8 K/V at D256 too (the swap-AB converter forms)."""
+    placement's 16-row tile cannot pack is offered unpacked only. FP8 K/V at D256 too (the swap-AB converter forms). On
+    SM107 the D256 lookahead packs only even groups, so it offers an odd group's decode step unpacked plans only."""
     if d != 128 and d not in EXTRA_DIMS + DECODE_PLAN_DIMS:
         pytest.skip(f"head dim {d} is outside this arch's class")
     if kv != "half" and d not in FP8_KV_DIMS:
@@ -1534,7 +1535,10 @@ def test_every_advertised_decode_plan_builds(d, kv, h_q, s_q):
     o, st = _sdpa(g, q, k, v, ql, kl, d, **paging)
     o.set_output(True).set_dim([batch, h_q, s_q, d]).set_stride([h_q * s_q * d, s_q * d, d, 1])
     st.set_output(True).set_dim([batch, h_q, s_q, 1]).set_stride([h_q * s_q, s_q, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
-    assert len(_plans(g)) > 0
+    names = [g.get_plan_name_at_index(plan) for plan in _plans(g)]
+    assert names
+    if _SM == 107 and d == 256 and (h_q // H_KV) % 2:
+        assert not any(name.startswith(f"{BI}_lookahead") and "PACK_GQA=1" in name for name in names), names
 
 
 @pytest.mark.L0
