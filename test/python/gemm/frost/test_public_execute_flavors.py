@@ -338,9 +338,11 @@ def test_block_scale_matmul():
 
 
 @_GPU
-@pytest.mark.parametrize("storage", [torch.int8, torch.uint8, torch.float4_e2m1fn_x2], ids=str)
+@pytest.mark.parametrize("storage", [torch.int8, torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)], ids=str)
 def test_fp4_quantize_output(storage):
     """The pack hands an fp4 output over as its declared dtype; the kernel stores it through an int8 carrier."""
+    if storage is None:
+        pytest.skip("this torch build does not expose float4_e2m1fn_x2")
     block = 16
     g = cudnn.pygraph(io_data_type=BF16, intermediate_data_type=F32, compute_data_type=F32)
     A = g.tensor(name="A", dim=[1, M, K], stride=[M * K, K, 1])
