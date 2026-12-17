@@ -23,6 +23,25 @@ def _require_sm100():
         pytest.skip(f"NVFP4 training quantizers require SM100+, got SM{major}")
 
 
+@pytest.mark.parametrize("has_target, error", [(False, "sm_107a"), (True, "CUDA 13.4")])
+def test_training_quantizer_declines_before_caching_device(monkeypatch, has_target, error):
+    from cudnn.frost import buffers
+    from cudnn.quantize.nvfp4_training import api
+
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(api, "_DEVICE_ARCHS", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 7))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: has_target)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (13, 3))
+    with pytest.raises(NotImplementedError, match=error):
+        api._check_sm100_or_newer(device)
+    assert device.index not in api._DEVICE_ARCHS
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (13, 4))
+    assert api._check_sm100_or_newer(device) == api._DEVICE_ARCHS[device.index] == (10, 7)
+
+
 def _unswizzle_f8_128x4(scale_swizzled: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
     raw = scale_swizzled.view(torch.uint8).reshape(-1)
     groups_pad = ((groups + 3) // 4) * 4
@@ -108,6 +127,31 @@ def test_nvfp4_training_quantize_stochastic_rounding_unbiased():
     out_rne = cudnn.ops.nvfp4_training_quantize_forward(x, enc, stochastic_rounding=False, swizzle_scales=False)
     dq_rne = _dequant_nvfp4(out_rne["packed_tensor"], out_rne["scale_tensor"], out_rne["decode_scale"], swizzled=False)
     assert abs(dq_rne.reshape(64, 4, 16)[:, :, 1:].mean().item() - 1.0) < 1e-4
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_nvfp4_training_quantize_fixed_draw_replay(dual):
+    _require_sm100()
+    from determinism_utils import assert_bitwise, snapshot
+
+    x = torch.full((128, 128), 1.25, dtype=torch.bfloat16, device="cuda")
+    x[:, ::16] = 6.0
+    x[::16, :] = 6.0
+    enc = torch.ones(1, device="cuda")
+
+    def run(offset):
+        out = cudnn.ops.nvfp4_training_quantize_forward(x, enc, stochastic_rounding=True, rng_seed=42, rng_offset=offset, return_colwise=dual)
+        # Inspect packed E2M1 codes as bytes, including signed zeros.
+        return {key: out[key].view(torch.uint8) for key in out.keys() if key != "encode_scale"}
+
+    first = run(7)
+    expected = snapshot(first)
+    for buf in first.values():
+        buf.fill_(0xA5)
+    assert_bitwise(run(7), expected)
+    changed = run(8)
+    for name in ("packed_tensor", "colwise_packed_tensor") if dual else ("packed_tensor",):
+        assert not torch.equal(changed[name], expected[name])
 
 
 def test_nvfp4_training_quantize_dual_row_col_and_rht_orthogonality():
