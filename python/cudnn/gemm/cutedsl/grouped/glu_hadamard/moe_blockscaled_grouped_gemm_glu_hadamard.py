@@ -571,7 +571,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -2661,7 +2661,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 tmem.free(tmem_ptr)
         # END OF KERNEL
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class BlockScaledMoEGroupedGemmGluHadamardCompatKernel(BlockScaledMoEGroupedGemmGluHadamardKernel):

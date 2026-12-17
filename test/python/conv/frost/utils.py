@@ -1,9 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared gates and helpers for the FROST GEMM test suite."""
+"""Shared gates and helpers for the FROST convolution test suite."""
 
 from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,6 +17,14 @@ import cudnn
 
 from cudnn.conv.frost.checks import BLOCK_SCALE_CUTEDSL_MIN_VERSION, DENSE_CUTEDSL_MIN_VERSION
 from cudnn.frost.buffers import cutedsl_requirement_error
+
+DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn, torch.float8_e5m2)
+FE_DTYPES = dict(
+    zip(
+        DTYPES,
+        (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2),
+    )
+)
 
 
 def _active_sm() -> int | None:
@@ -69,3 +83,35 @@ def select_and_build_frost_plan(graph: cudnn.pygraph, plan_name: str) -> None:
     graph.select_plan(plan_names.index(plan_name))
     graph.check_support()
     graph.build_plans()
+
+
+def dump_compiled_ptx(dump_dir: Path, template_module: str, compile_call: str = "compile()") -> str:
+    """Compile a template in a fresh subprocess so CUTE_DSL_KEEP precedes DSL import, and return its PTX."""
+    source = "import cudnn\n" f"assert cudnn.__file__ == {cudnn.__file__!r}\n" f"from {template_module} import compile\n" f"{compile_call}\n"
+    env = dict(os.environ, CUTE_DSL_KEEP="ptx,cubin", CUTE_DSL_DUMP_DIR=str(dump_dir), CUTE_DSL_CACHE_DIR=str(dump_dir / "cache"))
+    result = subprocess.run([sys.executable, "-c", source], env=env, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    renders = list(Path(dump_dir).glob("*.ptx"))
+    assert len(renders) == 1
+    return renders[0].read_text()
+
+
+def make_fake_variant_pack(tensors, *, bad_role: int | None = None, bad_field: str | None = None, dtype: str = "bfloat16"):
+    """Build a mock VariantPack and operand list for host-only plan-binding rejection tests."""
+    operands = []
+    for i, tensor in enumerate(tensors):
+        stride = tuple(tensor.stride)
+        v = SimpleNamespace(shape=tuple(tensor.dim), stride=lambda stride=stride: stride, dtype=dtype, data_ptr=lambda: 16, permute=lambda *a: None)
+        if i == bad_role:
+            if bad_field == "shape":
+                v.shape = (1,)
+            elif bad_field == "stride":
+                v.stride = lambda: (1,) * len(tensor.dim)
+            elif bad_field == "dtype":
+                v.dtype = "float16" if dtype != "float16" else "bfloat16"
+            elif bad_field == "alignment":
+                v.data_ptr = lambda: 17
+        operands.append(v)
+    indices = {t.uid: i for i, t in enumerate(tensors)}
+    pack = SimpleNamespace(index_of=lambda uid: indices[uid], operands=lambda i: operands)
+    return pack, operands, indices

@@ -455,7 +455,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -2312,7 +2312,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
 
         self.streaming_input_exit(scheduler)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

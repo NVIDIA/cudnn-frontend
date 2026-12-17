@@ -80,6 +80,22 @@ def test_exact_owner_and_public_cluster_geometry(cc, dtype):
     assert "physical launch cluster" in engines.mismatch(SPECS[NAME].capabilities, f, replace(knobs, cga=2))
 
 
+@pytest.mark.parametrize("causal", [False, True])
+def test_offered_scheduler_policies_are_ones_the_kernel_compiles(causal):
+    """SCHED_LPT_L2 needs qh_per_kh / seqlen_kv at every scheduler decode, which this kernel does not pass: the row
+    declines that knob by name, and every plan the heuristic lists is admitted (#3597)."""
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT_L2
+
+    f = facts(s_q=1024, s_kv=1024, causal=causal, right_bound=0 if causal else None)
+    knobs = Geometry().canonical_knobs(engines.SdpaFwdKnobs())
+    why = engines.mismatch(SPECS[NAME].capabilities, f, replace(knobs, sched_policy=SCHED_LPT_L2))
+    assert why is not None and "sched_policy" in why
+    for kind in ("A", "FALLBACK"):
+        plans = heuristics.recommend(kind, f, OFFERED)
+        assert plans
+        assert all(engines.mismatch(SPECS[NAME].capabilities, f, p.knobs) is None for p in plans), [p.knobs for p in plans]
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

@@ -74,8 +74,9 @@ class ProviderRow:
     # ``None`` in place of the fields: the row serves no call at that site and hands it on to the next row that serves the run
     sites: Tuple[Tuple[str, Optional[Tuple[Tuple[str, object], ...]]], ...] = ()
     # the layer widths the row's entry serves, where it serves some only: (field of the model's geometry, value) pairs -- a
-    # whole number, or the tuple of whole numbers such a field holds (the sections of a rotary width).  A model that
-    # differs in one of them is not this row's, and the next row of the block is asked
+    # whole number, or the tuple of whole numbers such a field holds (the sections of a rotary width) -- or, for a width
+    # that is the model's own and no layer's, the model's attribute of that name (``width_of``).  A model that differs in
+    # one of them is not this row's, and the next row of the block is asked
     widths: Tuple[Tuple[str, Union[int, Tuple[int, ...]]], ...] = ()
 
     @property
@@ -114,22 +115,29 @@ class ProviderRow:
         return _inside(self.sequences, sequences) and _inside(self.tokens, tokens) and _inside(self.rows, sequences * tokens)
 
     def serves_model(self, model) -> bool:
-        """Whether the row serves ``model``: a row that names layer widths (``widths``) serves a model whose geometry has every
-        one of them -- so not a plan without a model -- and a row that names none serves any."""
-        geometry = getattr(model, "geometry", None)
-        return all(getattr(geometry, name, None) == value for name, value in self.widths)
+        """Whether the row serves ``model``: a row that names widths (``widths``) serves a model that has every one of them
+        (:func:`width_of`) -- so not a plan without a model -- and a row that names none serves any."""
+        return all(width_of(model, name) == value for name, value in self.widths)
 
     def widths_text(self, model=None) -> str:
         """The widths the row names, ``hidden 5120``; with ``model``, what that model has in the ones that differ."""
         if model is None:
             return ", ".join(f"{name} {value}" for name, value in self.widths)
-        geometry = getattr(model, "geometry", None)
-        return ", ".join(f"{name} {getattr(geometry, name, 'none')}" for name, value in self.widths if getattr(geometry, name, None) != value)
+        has = {name: width_of(model, name) for name, _ in self.widths}
+        return ", ".join(f"{name} {'none' if has[name] is None else has[name]}" for name, value in self.widths if has[name] != value)
 
     def classes_text(self) -> str:
         if "any" in self.classes:
             return "any compute capability"
         return "compute capability " + " or ".join(c[2:] for c in self.classes)
+
+
+def width_of(model, name: str):
+    """The width ``name`` of ``model`` as a row's ``widths`` names it: the field of the model's geometry, or -- for a width
+    that is the model's own and no layer's, like the ids a drafter's head is cut to -- the model's attribute of that name;
+    ``None`` where the model has neither (and for a plan without a model)."""
+    value = getattr(getattr(model, "geometry", None), name, None)
+    return getattr(model, name, None) if value is None else value
 
 
 def _inside(bounds: Tuple[int, Optional[int]], value: int) -> bool:
@@ -360,6 +368,11 @@ class Plan(dict):
             else:
                 found += [(scoped(name, site), name, site, row, part) for site, row, part in split]
         return found
+
+    def provider_parts(self) -> list:
+        """The labels of the parts of this plan a provider's kernel serves, in table order: every part that is neither on a
+        fallback row -- a reference chain, a multiply over a copy -- nor a call of PyTorch's own, like the lookup."""
+        return [label for label, _, _, row, block in self.parts() if not row.fallback and block.provider != "PyTorch"]
 
     def recordable(self) -> str:
         """Whether a step of this plan can be recorded once as a launch sequence and replayed for every token: ``""`` where
