@@ -1977,19 +1977,45 @@ wrong = differ(lines, want_short)
 hold("fault: goes on from row 0", "proposals" in wrong and "passes" in wrong, f"a drafter that goes on from row 0 of the step before: these lines differ {{wrong}}")
 lines, parts, _ = faulty("the drafter's rows not moved")
 wrong = differ(lines, want_short)
+# every later step's first pass then stands at the rows of the first verify step, other rows than the session's: the line `passes` (it
+# reads another part of the drafter's cache there) and the line `pool` (it writes there).  A proposal is a token id, the largest logit of
+# a head, and differs only where the changed logits move the largest.  From two draft tokens on, the later passes of a step are set from
+# those rows too, and each goes on from the changed row and the proposal of the pass in front of it; at ONE draft token a step is its
+# first pass alone, over the verify step's own rows, and no pass goes on from what it made: its logits differ, the largest need not
 hold(
     "fault: rows not moved",
-    "proposals" in wrong and "pool" in wrong and not parts["drafter rows of a verify step"],
-    f"the rows of the drafter's first pass not moved on by the kept count: these lines differ {{wrong}}; behind the request they held "
-    f"{{parts['drafter rows of a verify step']}}",
+    "passes" in wrong and "pool" in wrong and (K == 1 or "proposals" in wrong) and not parts["drafter rows of a verify step"],
+    f"the rows of the drafter's first pass not moved on by the kept count: these lines differ {{wrong}}"
+    + (" (one draft token: no pass goes on from a row the first pass made at those rows; the passes differ, a proposal need not)" if K == 1 else "")
+    + f"; behind the request they held {{parts['drafter rows of a verify step']}}",
 )
 lines, parts, _ = faulty("the drafter's row not set")
 wrong = differ(lines, want_short)
+# By host integers, where the one-token rows stand in front of the second pass of step s: `asked`, where the session sets them from the
+# rows of the first pass (where that step's verify step starts), and `unset`, where they stand when nothing sets them -- behind the K
+# passes of the first step, then K - 1 on with every step, the later passes' own adds.  The later passes of a step in which the two
+# differ stand at other rows than the session's: the line `passes`.  A request whose LAST step is not such a step leaves the rows where
+# the session leaves them (`ends`), and its pool is then the session's where every cache row those passes wrote elsewhere was written
+# again behind them (`rewritten`): by the first pass of a later step, which writes the rows of the verify step in front of it, or by
+# the later passes of the last step.  At one draft token no pass reads the rows behind a verify step, and nothing moves them
+asked = [PROMPT + sum(count + 1 for count in short[:step]) for step in range(SHORT)]
+unset = [PROMPT + step * (K - 1) for step in range(SHORT)]
+elsewhere = [step for step in range(1, SHORT) if K > 1 and unset[step] != asked[step]]
+ends = unset[-1] == asked[-1]
+reach = max(asked[-2] + K, asked[-1] + K - 2)  # the last cache row that a pass writes behind the later passes of a step
+rewritten = ends and all(asked[step] <= unset[step] and unset[step] + K - 2 <= reach for step in elsewhere)
 hold(
     "fault: row not set",
-    (("proposals" in wrong and "pool" in wrong) if K > 1 else wrong == []) and not parts["drafter rows of one token"],
+    (("passes" in wrong and "proposals" in wrong and ("pool" in wrong) != rewritten) if K > 1 else wrong == [])
+    and bool(parts["drafter rows of one token"]) == ends,
     f"the drafter's one-token rows not set from the rows of its first pass: these lines differ {{wrong}}"
-    + (" (one draft token: no pass reads them behind a verify step)" if K == 1 else "")
+    + (
+        " (one draft token: no pass reads them behind a verify step)"
+        if K == 1
+        else f" (the rows then move by their passes' own adds alone, {{K - 1}} a step: at other rows than the session's in the steps {{elsewhere}}"
+        + (", at the session's in the last" + (", behind which every cache row written elsewhere was written again" if rewritten else "") if ends else "")
+        + ")"
+    )
     + f"; behind the request they held {{parts['drafter rows of one token']}}",
 )
 lines, parts, _ = faulty("the window copy one token off")
@@ -3984,7 +4010,16 @@ def _draft_mode_asserts(out, data, drafted=5):
     screen = lines[lines.index(f"cuDNN Frontend model sample: decode performance report with {drafted} draft tokens") :]
     screen = screen[: next(index for index, line in enumerate(screen) if line.startswith("[02] "))]
     assert max(len(line) for line in screen) <= 110, max(screen, key=len)
-    assert screen[1].startswith("record class          orientation, not a number of record: reduced model; ")
+    # the record class is a block of the screen: its first line is the label, the class and the first reason; a later reason follows on the line
+    # where it fits the 110 columns, and where it does not the line ends at the semicolon and the reason starts the next one, under the first.  Its
+    # lines joined by one blank are therefore the class and the reasons joined by "; ", wherever the screen broke them: the second reason of a run
+    # that records a step -- what it launched from Python all the same, by a count, or the scheduled tokens it verified -- is longer than the bare
+    # "launched from Python" of a run that records none, and does not fit behind the first
+    assert screen[1].startswith("record class          orientation, not a number of record: reduced model;"), screen[1]
+    block = screen[1 : next(index for index, line in enumerate(screen) if line.startswith("launch path"))]
+    assert all(line.startswith(" " * 22) and line.strip() for line in block[1:]), block
+    record = " ".join(line.strip() for line in block)
+    assert record.startswith("record class          orientation, not a number of record: reduced model; "), record
     said = " ".join(line.strip() for line in screen)
     recorded = any(line.startswith("[02] verify step recorded: ") for line in lines)
     captured = _drafter_passes_recorded(lines)  # a step of the timed requests is two replays: the mode says what it observed, by a count
