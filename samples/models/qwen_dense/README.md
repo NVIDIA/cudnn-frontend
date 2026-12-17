@@ -18,7 +18,7 @@ python samples/models/run.py --sequences 4 --layers 4
 python samples/models/run.py --no-capture                              # the same stack, every block launched from Python
 python samples/models/run.py --stack fe-entries                        # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
 python samples/models/run.py --stack reference                         # every block on the reference: RAN, never PASS
-python samples/models/run.py --prompt-route prompt-pass                 # the prompt in prompt passes (reference chains and one kernel row today), held against decode steps
+python samples/models/run.py --prompt-route prompt-pass                 # the prompt in prompt passes (reference chains and two kernel rows today), held against decode steps
 
 # A checkpoint is your own download: the sample fetches nothing. 22 GB of disk; a GPU of compute capability 10.x with
 # about 28 GiB free on 10.0, 10.3 and 10.7 ("A checkpoint from local disk" has the details).
@@ -2414,8 +2414,8 @@ python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt-route prom
 ```
 
 The default does not change by itself: a run never picks a route by the length of its prompt or by what is installed.
-Every block of a pass but one is a reference chain today -- the recurrence of a linear-attention layer has a kernel
-row on compute capability 10.0, below --, so the route is there to be checked, not to be fast: it states no
+Every block of a pass but two is a reference chain today -- the recurrence of a linear-attention layer and the add +
+RMSNorm + quantise have a kernel row on compute capability 10.0, below --, so the route is there to be checked, not to be fast: it states no
 speed, and a run on it keeps a bf16 copy of every weight a pass multiplies on ("What the route costs" below).
 
 On a provider stack the two routes need not write the same text. A pass leaves behind the prompt the bytes of decode
@@ -2552,6 +2552,36 @@ the more rows a call has, the more. The line therefore prints beside it the larg
 of a call -- for its rows and for its state -- and of one single row, each with its layer and place. They are printed
 and gate nothing: no band is declared for a cell.
 
+**The add + RMSNorm + quantise on the decode step's entry.** A second block of a pass has a kernel row above its
+chain. On compute capability 10.0, in the stacks `native` and `fe-entries`, at the published width (hidden 5120), the
+table of a pass has this line instead:
+
+| block | calls per pass (64 layers) | provider key | entry [form] |
+|---|---|---|---|
+| residual add + RMSNorm + quantise | 129 | `fe.add_norm_quant_decode` | cudnn.AddNormQuantDecode [PDL True, PDL_RELEASE True] + one of 6 forms, by call site |
+
+It is the decode step's row at the rows of a pass (`configs._step_rows`): the same entry, key, band and launch form,
+and the same six forms by call site -- a layer's input norm writes the 8-bit operand of the in-projection, and the
+normed bf16 rows where a linear-attention layer reads them; the norm in front of an MLP writes 4-bit codes; the final
+norm writes bf16 rows. A norm of a pass is ONE launch over every row of the pass, 129 launches a pass at the published
+layers, where the chain is PyTorch's launches. What the row states for itself:
+
+* **Its rows: 2 to 8,192.** The entry serves 8,192 rows a call, the rows of the longest pass; the step's own row ends
+  at 1,024. A part of one token is a decode step and takes the step's row.
+* **Its class: compute capability 10.0**, the one class the row has run on at the rows of a pass. On 10.3, 10.7 and
+  12.x, in the stacks `fe-cublas` and `reference`, and for a model of another width, the chain serves.
+* **Its launch form: the step's**, early release included (`PDL_RELEASE`). In a pass every launch behind a norm is one
+  of PyTorch's -- the first launch of the reference chain of the in-projection, of an attention layer, of the MLP's
+  gate / up or of the head's quantise --, which carries no dependent-launch attribute and starts when the norm's
+  kernel has ended. A row that puts a kernel of cuDNN Frontend behind a norm of a pass has to state, as the step's
+  table does for its pairs, that this kernel waits in front of its first read of the norm's rows.
+
+**The band of that row** is the step's (`add_norm_quant`: the norm at the kernel's rounding points). In a pass two bars
+stand beside it on the block's line (`of a pass: ...`): every row of every bf16 output of a call is held at a cosine
+above 0.999 against the same row of the twin (`tie_out.BLOCK_COSINE`, gated), and the largest distance of an element
+is printed with the count of elements beyond 0.02 (`tie_out.BLOCK_ABSOLUTE`), which gates nothing. The band is the
+tighter statement of the two.
+
 **What the route costs on a provider stack today.** The reference chains of a pass multiply on bf16 copies of the
 weights. The plan of a pass is one of the session's plans, so the load of a session with a pass keeps a bf16 copy of
 every weight a pass multiplies on -- also of those the decode step reads on their stored format alone -- and the memory
@@ -2610,8 +2640,9 @@ prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26
   ...
 ```
 
-Where a kernel row serves a block of the run's passes -- the recurrence of a linear-attention layer, on compute
-capability 10.0 in the provider stacks -- the pass check prints the lines of "A pass with a kernel row" below: the
+Where a kernel row serves a block of the run's passes -- on compute capability 10.0 the recurrence of a
+linear-attention layer in the provider stacks, and the add + RMSNorm + quantise in `native` and `fe-entries` -- the
+pass check prints the lines of "A pass with a kernel row" below: the
 seven lines of a held pass, then `blocks of a pass` and `hand-over`. A line of them that fails is the run's `FAIL` too.
 
 `tie_out.prompt_checks(session, decode, prompts)` is the comparison itself: it holds a session of the route against
@@ -2659,7 +2690,17 @@ token`); ids and stored integers are compared by their bytes alone.
 **A pass with a kernel row.** Where the recurrence runs on the operation, the seven lines above are of a HELD pass: the
 prompt is fed under the hook with the chain's result going on behind every call of the kernel row. The row is still
 called at every layer and judged there, from the chain's own state, and every other call of the pass computes what a
-pass of chains computes -- so the byte lines keep their gate. Three things follow them:
+pass of chains computes -- so the byte lines keep their gate. What goes on is always the chain's result: where the
+twin of a row is not the chain itself -- the twin of the norm's entry is the norm at the kernel's rounding points,
+which writes what the form of the call's site writes -- the chain is called once more from the same state. The
+first line below counts the kernel rows of the run's stack: `2 of 2 kernel rows` on `native` and `fe-entries`, where
+the line of the norm stands above the recurrence's:
+
+```
+    add_norm_quantize         <calls> calls  residual stream equal; ... normed elements, ... of them the other bf16 value around the normalised value; ...; 0 outside; of a pass: the cosine of a row of a bf16 output >= ... (gated above 0.999), the largest distance of an element ..., ... beyond 0.02 (printed, not gated)  [band: add_norm_quant]  PASS
+```
+
+Three things follow the seven lines:
 
 ```
   blocks of a pass  1 of 1 kernel row of the passes inside their bands against the fp64-accumulated reference chain, every call from the chain's own state (the lines above are of that held pass)    PASS
@@ -2728,7 +2769,7 @@ a kernel whose row claims the chain's bytes (the rows of their pass plans), a by
 reason, never `PASS`. A prompt the rule cuts into the same parts for both sessions -- one no longer than a pass of the
 smaller session -- would hold a pass to itself: the comparison refuses it by name, in front of the first call.
 
-A kernel row with a band of its own -- the recurrence on the operation -- is held in this form as in the first: both
+A kernel row with a band of its own -- the recurrence on the operation, the norm on its entry -- is held in this form as in the first: both
 sides are fed under the hook with the chain's result going on, so the seven lines are of held passes and keep their
 gate, and the row is called, and judged in its band, at every layer of every pass of both sizes. Behind the seven
 lines `blocks of a pass` has a line per side, with the block's line under it and the band's text once, and
@@ -2763,12 +2804,13 @@ what serves a pass (`route prompt-pass: 1 pass, 26 tokens; ...`; the file: `prot
 `pass_blocks`) -- words read from the plan of the pass, so they change with the table: block by block, what a kernel
 serves, what a library call over a copy of the weights and what a reference chain. While a block of a pass is on a
 fallback row -- a reference chain, a library call over a copy -- the run is of class `orientation` (`blocks of a prompt
-pass on fallback rows`) and its line ends in `not a time to first token of record`: one kernel row beside chains
-does not make that time a figure of record.
+pass on fallback rows`) and its line ends in `not a time to first token of record`: two kernel rows beside chains
+do not make that time a figure of record.
 
-**What is not here.** A kernel under any block of a pass but the recurrence of a linear-attention layer, and so a time
-to first token of record; that row on another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run
-of the row there. A prompt longer than one pass in one call of the operation. Any time of the operation in a pass: the
+**What is not here.** A kernel under any block of a pass but the recurrence of a linear-attention layer and the add +
+RMSNorm + quantise, and so a time to first token of record; those rows on another GPU class than compute capability
+10.0 -- 10.3 and 10.7 wait for a run of each row there. Any time of the norm's entry at the rows of a pass, and a
+pick between that entry and cuDNN Frontend's norm operation: the row was run for what it computes. A prompt longer than one pass in one call of the operation. Any time of the operation in a pass: the
 row was run for what it computes. A pass in a recorded sequence. The route with draft tokens. A default that follows
 the prompt's length.
 

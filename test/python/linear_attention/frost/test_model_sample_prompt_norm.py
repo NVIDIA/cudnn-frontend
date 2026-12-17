@@ -46,7 +46,6 @@ BLOCK = "add_norm_quantize"
 KEY = "fe.add_norm_quant_decode"
 ENTRY = "cudnn.AddNormQuantDecode"
 BAND = "add_norm_quant"
-RECURRENCE = op.BLOCK  # the other kernel row of a pass on this stack: its own cells are ``test_model_sample_prompt_op.py``
 BYTE_LINES = op.BYTE_LINES
 SMALLER = 1024  # the rows of the smaller passes the longest pass is held to
 LAYERS = 4  # the last four layers of the published order: three linear-attention layers and one attention layer

@@ -259,6 +259,7 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     served = f"| {title} | 129 | `{KEY}` | cudnn.AddNormQuantDecode [PDL True, PDL_RELEASE True] + one of 6 forms, by call site |"
     for stack in row.stacks:
         assert served in configs.readme_table(calls, stack, (10, 0), **of_pass), stack
+    assert served in (MODELS / "qwen_dense" / "README.md").read_text().splitlines(), "the line of the row in the family's README is the rendered one"
     for stack, cc in (("native", (10, 3)), ("native", (10, 7)), ("fe-entries", (12, 0)), ("fe-cublas", (10, 0)), ("reference", (10, 0))):
         assert f"| {title} | 129 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass), (stack, cc)
 

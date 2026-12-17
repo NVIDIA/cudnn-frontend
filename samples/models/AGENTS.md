@@ -392,6 +392,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
+      The norm's row: `test/python/misc/test_model_samples_prompt_norm.py` runs the adapter over a stand-in for the
+      entry -- the kernel's own chain in fp32 -- and holds that a held pass goes on with the chain's result, with one
+      defect per gated thing of the band and the two bars of a row-wise block of a pass;
+      `test/python/linear_attention/frost/test_model_sample_prompt_norm.py` runs the entry itself, at its six forms.
 
 ## Checks, tests and kernels: lessons
 

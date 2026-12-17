@@ -59,11 +59,13 @@ A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per 
 in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
 attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
-stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  One block
-has a row above its chain: the recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
+stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Two blocks
+have a row above their chain.  The recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
 public gated delta-rule operation in its default form (``fe.gated_delta_net+torch_ref.gdn_chains``) where the row was
 run, between the chain's own conv, beta / alpha projection and gated norm; an override of the block
-(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.
+(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  The residual add + RMSNorm +
+quantise is the decode step's kernel row at the rows of a pass (``_step_rows``): ``cudnn.AddNormQuantDecode``, one
+launch per call in the form of the call's site, at 2 to ``PASS_ROWS`` rows where that row was run.
 """
 
 from __future__ import annotations
@@ -915,10 +917,11 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
 #: the add + RMSNorm + quantise of a pass on the decode step's entry (``cudnn.AddNormQuantDecode``), in the step's six site forms
 #: and the step's band: one launch per call at the rows of the pass.  The one lifted ceiling of the table: the step's row stops at
 #: the rows of a step (1,024), the entry serves ``PASS_ROWS`` rows a launch, and the row is held at those rows by the GPU cells
-#: of the pass rows.  It keeps the step's early release at every site, behind which the next launch of a pass is the entry of
-#: the in-projection or of the gate / up multiply (each waits before it reads, as in the step), the head's quantise, or a
-#: launch without the dependent-launch attribute -- every launch of a reference chain and of the recurrence's operation,
-#: which start once this kernel has ended
+#: of the pass rows.  It keeps the step's early release at every site.  Behind a norm of a pass the next launch is the first
+#: of the block the wiring calls next -- the in-projection of a linear-attention layer, the block of an attention layer, the
+#: gate / up multiply, the head's quantise -- and in this table each of them is a reference chain: a launch of PyTorch, which
+#: carries no dependent-launch attribute and starts once this kernel has ended.  A kernel row for one of those blocks has to
+#: state, as the step's rows do for their pairs, that its kernel waits in front of its first read of what the norm wrote
 _NORM_PASS_ROWS = _step_rows("add_norm_quantize", last=PASS_ROWS)
 
 #: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every block has a row that serves every stack and every
