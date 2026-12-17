@@ -267,6 +267,35 @@ largest ratio of one (sequence, value head) of a call, for its rows and for its 
 not gated, since no band is declared for a cell.  The hand-over line of ``prompt_checks`` is another feed and no
 finer band: the pass as the run makes it, the row's own results going on layer after layer, by the rule of the run's
 token line.
+
+``gdn_prompt_entries``, the band of a linear-attention layer of a prompt pass whose conv, recurrence and gated norm +
+quantise each run on an entry of cuDNN Frontend, one call a layer for the whole pass, holds every part to its own
+entry's band, on the operands that entry was handed in the call:
+
+* the conv (``cudnn.ops.causal_conv1d``) sums its four products in fp32 without rounding them and rounds once, where
+  the chain rounds every product to bf16: its bytes are not the chain's, by its arithmetic.  Its rows are held to
+  the band its own tests hold it to for bf16 operands
+  (``test/python/causal_conv1d/cutedsl/test_causal_conv1d_bulk_sm100.py``): every element within ``CONV_OP_ATOL +
+  CONV_OP_RTOL x |reference|`` of the conv with one rounding (``torch_ref.gdn_conv_rows``).  Not a tolerance of this
+  sample: the two move only with those tests.  The history it returns is the chain's, byte for byte;
+* the recurrence (``cudnn.linear_attention.gated_delta_net``) is held to ``GDN_OP_BAND`` as under ``gdn_prompt_op``
+  -- against the chain's recurrence token by token ON THE BLOCK'S OWN CONV ROWS, from the same state: the operation's
+  band is a statement on its own operands, and the conv's distance is not charged to it;
+* the gated norm (``cudnn.GatedNormQuantPrefill``) documents a rounding chain and no tolerance: fp32 arithmetic and
+  ONE rounding to bf16.  Every element of its bf16 rows is held within one bf16 unit of the chain's gated norm of
+  the block's own rows, row by row -- the two bf16 values around the normalised value are that close --, and its
+  codes, byte for byte, to the static rule on the bf16 rows the entry itself wrote (``weights.quantize_fp8``: the
+  reciprocal of the scale formed in fp32, one multiplication), which is the entry's documented last step.  The chain
+  divides by the scale, so its codes of the same rows are a printed share.
+
+What the band tolerates: per part, what that part's own band tolerates.  What it still catches: a value that is not
+finite; a conv element outside the conv's band (a wrong tap order moves most of them); a history that is not the
+chain's; an error in the layout of an operand of the recurrence; a write to a slot of no sequence; a normed element
+beyond one unit; a code that is not the rule's of the entry's rows.  What it cannot see: the ratio of the
+recurrence is an average over a call, as under ``gdn_prompt_op``, and the part-by-part comparison does not hold the
+distance of the whole block from the chain.  The line therefore prints, never gated: the ratios against the chain's
+own rows and state -- the conv's distance included --, the shares of bytes equal to the chain's, and the largest
+ratio of one (sequence, value head) and of one row.
 """
 
 from __future__ import annotations
@@ -311,6 +340,12 @@ ATTENTION_SPACINGS = 1.0
 #: difference over the rms of the reference, for its output and for its final state (``test/python/linear_attention/test_la.py``:
 #: ``FWD_TOL``, ``STATE_TOL``).  Not a tolerance of this sample: it moves only with those tests
 GDN_OP_BAND = 2e-2
+#: the band cuDNN Frontend's causal conv is held to by its own tests for bf16 operands: every element of its output within
+#: ``CONV_OP_ATOL + CONV_OP_RTOL x |reference|`` of a reference that sums the taps without rounding them
+#: (``test/python/causal_conv1d/cutedsl/test_causal_conv1d_bulk_sm100.py``; the history it returns byte for byte).  Not a
+#: tolerance of this sample: the two move only with those tests
+CONV_OP_ATOL = 3e-2
+CONV_OP_RTOL = 3e-2
 #: the bars of an attention layer of a prompt pass on the gated attention block, against the reference chain of the layer
 #: (``attention_block_extend``).  Gated: ``BLOCK_COSINE``, the cosine of a sequence's rows, of the branch and of the gated
 #: attention output -- the bar the block's own tests hold at these widths; it does not move to make a run pass.  The same
@@ -401,6 +436,16 @@ BANDS = {
         "finite; every other slot of the pool, the null slot included, and the conv history bitwise; the 8-bit codes behind the gated norm bitwise those "
         "the chain makes of the block's own rows; printed, not gated: the share of bytes equal to the chain's own codes, and the largest ratio of one "
         "(sequence, value head) and of one row"
+    ),
+    "gdn_prompt_entries": (
+        "every part against the reference chain on the operands its entry was handed, in every call: every element of the conv's rows within "
+        f"{CONV_OP_ATOL:g} + {CONV_OP_RTOL:g} x |reference| of the conv with one rounding (the band the conv's own tests hold it to) and its history bitwise "
+        f"the chain's; the rms of the difference of the rows in front of the gated norm, and of the state in the slots of the call's sequences, under "
+        f"{GDN_OP_BAND:g} of the rms of the chain's recurrence token by token on the block's own conv rows (the band the operation's own tests hold it to); "
+        "every other slot of the pool, the null slot included, bitwise; every element of the gated norm's rows within one bf16 unit, row by row, of the "
+        "chain's gated norm of the block's own rows; the 8-bit codes bitwise those of the static rule on the gated norm's rows the entry wrote; every value "
+        "finite; printed, not gated: the shares of bytes equal to the chain's, the ratios against the chain's own rows and state, and the largest ratio of "
+        "one (sequence, value head) and of one row"
     ),
 }
 
@@ -526,6 +571,18 @@ class BlockStats:
     cell_rows_rms: Tuple[float, str] = (0.0, "")
     cell_state_rms: Tuple[float, str] = (0.0, "")
     row_rms: Tuple[float, str] = (0.0, "")
+    #: gdn_prompt_entries: the conv's elements judged and those of them outside the conv's band; printed and never gated: its bytes equal to
+    #: the conv with one rounding and to the chain's own conv, and its largest distance from the conv with one rounding in bf16 units
+    conv_elements: int = 0
+    conv_outside: int = 0
+    conv_twin_equal: int = 0
+    conv_chain_equal: int = 0
+    conv_units: float = 0.0
+    #: gdn_prompt_entries, printed and never gated: the rms ratios against the chain's OWN rows and state at the worst call (the conv's
+    #: distance included), and the 8-bit codes equal to the chain's codes of the block's own rows (``equal_bytes``: to the chain's own codes)
+    chain_rows_rms: float = 0.0
+    chain_state_rms: float = 0.0
+    own_equal_bytes: int = 0
     cells: Dict[int, _Cells] = field(default_factory=dict)
     cell_bytes: Dict[int, Tuple[float, str]] = field(default_factory=dict)  # layer -> (the smallest share of a cell, which cell)
     cell_state: Dict[int, Tuple[float, str]] = field(default_factory=dict)
@@ -653,6 +710,28 @@ class BlockStats:
                 f"{self.equal_bytes / max(self.total_bytes, 1):.3%} of 8-bit bytes equal to the chain's own codes (printed, not gated); the largest ratio of "
                 f"one (sequence, value head): rows {rows:.2e} ({rows_at or 'no call'}), state {state:.2e} ({state_at or 'no call'}); of one row: {row:.2e} "
                 f"({row_at or 'no call'}) (printed, not gated){loud}"
+            )
+        if self.band == "gdn_prompt_entries":
+            codes = (
+                "the static rule's of the entry's own rows, byte for byte"
+                if not self.not_of_out
+                else f"NOT THE STATIC RULE'S OF THE ENTRY'S OWN ROWS in {self.not_of_out} bytes"
+            )
+            (rows, rows_at), (state, state_at), (row, row_at) = self.cell_rows_rms, self.cell_state_rms, self.row_rms
+            conv, total = max(self.conv_elements, 1), max(self.total_bytes, 1)
+            return (
+                f"conv: {self.conv_outside:,} of {self.conv_elements:,} elements outside the conv's band, {self.conv_twin_equal / conv:.3%} of them the "
+                f"bytes of the conv with one rounding and {self.conv_chain_equal / conv:.3%} the chain's, largest distance {self.conv_units:.2f} bf16 units "
+                f"(printed, not gated); conv history {'equal' if self.conv_equal else 'DIFFERS'}; rows in front of the gated norm: rms ratio "
+                f"{self.rows_rms:.2e} at the worst call; state in the slots of the sequences: rms ratio {self.state_rms:.2e} at the worst call (both "
+                f"against the chain's recurrence on the block's own conv rows); every other slot {'untouched' if self.null_equal else 'WRITTEN'}; gated "
+                f"norm: {self.outside:,} of {self.elements:,} elements beyond one bf16 unit of the chain's gated norm of the block's own rows, "
+                f"{self.other_value:,} another bf16 value than the chain's, largest distance {self.worst_units:.2f} units (printed, not gated); the codes "
+                f"{codes}; {self.own_equal_bytes / total:.3%} of 8-bit bytes equal to the chain's codes of the block's own rows and "
+                f"{self.equal_bytes / total:.3%} to the chain's own codes (printed, not gated); against the chain's own rows: rms ratio "
+                f"{self.chain_rows_rms:.2e}, state {self.chain_state_rms:.2e} (printed, not gated); the largest ratio of one (sequence, value head): rows "
+                f"{rows:.2e} ({rows_at or 'no call'}), state {state:.2e} ({state_at or 'no call'}); of one row: {row:.2e} ({row_at or 'no call'}) "
+                f"(printed, not gated){loud}"
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
@@ -807,6 +886,9 @@ class BlockTap:
             return
         if stats.band == "gdn_prompt_op":
             _judge_prompt_op(stats, out, ref, state, ref_state, twin, layer)
+            return
+        if stats.band == "gdn_prompt_entries":
+            _judge_prompt_entries(stats, out, ref, state, ref_state, twin, layer)
             return
         if stats.band == "gdn_step":
             codes, ref_codes = out[0], ref[0]
@@ -1041,6 +1123,80 @@ def _judge_prompt_op(stats: BlockStats, out, ref, state, ref_state, twin, layer:
     # ``<``: False for a ratio that is not a number
     stats.ok = (
         stats.finite and stats.rows_rms < GDN_OP_BAND and stats.state_rms < GDN_OP_BAND and stats.null_equal and stats.conv_equal and stats.not_of_out == 0
+    )
+
+
+def _judge_prompt_entries(stats: BlockStats, out, ref, state, ref_state, twin, layer: int = 0) -> None:
+    """One call of the linear-attention layer of a prompt pass on three entries of cuDNN Frontend (band
+    ``gdn_prompt_entries``): ``out`` is ``(the rows in front of the gated norm, the 8-bit codes, the conv's rows, the gated
+    norm's bf16 rows)`` of the block, ``ref`` ``(rows, codes)`` of the reference chain, ``state`` / ``ref_state`` what each
+    left in the pool and the history, ``twin`` the chain -- it keeps every part at its entry's rounding points on the
+    operands that entry was handed (``torch_ref.GdnPromptEntries``).  Each part is held to its own entry's band; the
+    figures against the chain's own results, and those of one (sequence, value head) and of one row, are kept for the
+    line and gate nothing."""
+    if getattr(twin, "forced_rows", None) is None or not hasattr(twin, "normed_of"):  # a table that names this band for a block whose twin is another chain
+        raise ValueError(
+            "the band gdn_prompt_entries is judged against the chain that keeps every part at its entry's rounding points: the block's twin keeps none"
+        )
+    from .weights import quantize_fp8
+
+    (rows, codes, conv_rows, normed), (ref_rows, ref_codes) = out, ref
+    (recurrent, conv), (ref_recurrent, ref_conv) = state[0], ref_state[0]
+    slots = twin.slot_ids.long()
+    live = torch.zeros(recurrent.shape[0], dtype=torch.bool, device=recurrent.device)
+    live[slots] = True
+    # the conv: its own tests' band against the conv with one rounding, element by element (False for a value that is not a number)
+    one_rounding = twin.conv_rows.float()
+    stats.conv_elements += conv_rows.numel()
+    stats.conv_outside += int((~((conv_rows.float() - one_rounding).abs() <= CONV_OP_ATOL + CONV_OP_RTOL * one_rounding.abs())).sum())
+    stats.conv_twin_equal += int((conv_rows.view(torch.int16) == twin.conv_rows.view(torch.int16)).sum())
+    stats.conv_chain_equal += int((conv_rows.view(torch.int16) == twin.chain_conv.view(torch.int16)).sum())
+    stats.conv_units = _largest(stats.conv_units, float(bf16_units(conv_rows, twin.conv_rows).amax()))
+    stats.conv_equal = stats.conv_equal and bytes_equal(conv, ref_conv)
+    # the recurrence: the operation's band against the chain's recurrence on the block's own conv rows
+    stats.rows_rms = _largest(stats.rows_rms, rms_ratio(rows, twin.forced_rows))
+    stats.state_rms = _largest(stats.state_rms, rms_ratio(recurrent[slots], twin.forced_state))
+    stats.chain_rows_rms = _largest(stats.chain_rows_rms, rms_ratio(rows, ref_rows))
+    stats.chain_state_rms = _largest(stats.chain_state_rms, rms_ratio(recurrent[live], ref_recurrent[live]))
+    stats.null_equal = stats.null_equal and bytes_equal(recurrent[~live], ref_recurrent[~live])
+    # the gated norm: one bf16 unit, row by row, from the chain's gated norm of the block's own rows; the codes the static rule's of the entry's rows
+    chain_normed = twin.normed_of(rows)
+    units = bf16_units(normed, chain_normed, by_row=True)
+    stats.elements += normed.numel()
+    stats.outside += int((~(units <= 1.0)).sum())  # element by element: outside for a value that is not a number
+    stats.other_value += int((normed.view(torch.int16) != chain_normed.view(torch.int16)).sum())
+    stats.worst_units = _largest(stats.worst_units, float(units.amax()))
+    stats.not_of_out += int((codes != quantize_fp8(normed, twin.params.out_scale_value).codes).sum())
+    stats.total_bytes += codes.numel()
+    stats.own_equal_bytes += int((codes == twin.codes_of(rows)).sum())
+    stats.equal_bytes += int((codes == ref_codes).sum())
+    stats.finite = (
+        stats.finite
+        and bool(torch.isfinite(conv_rows.float()).all())
+        and bool(torch.isfinite(rows.float()).all())
+        and bool(torch.isfinite(recurrent).all())
+        and bool(torch.isfinite(normed.float()).all())
+        and bool(((codes & 0x7F) != 0x7F).all())  # E4M3 has no infinity; these two codes are its NaN
+    )
+    # printed, never gated: one (sequence, value head) of the call -- its rows over the call's tokens, its state -- and one row
+    sequences = int(slots.shape[0])
+    forced = twin.forced_rows
+    worst, (s, h) = _worst_ratio(rows.unflatten(0, (sequences, -1)).transpose(1, 2), forced.unflatten(0, (sequences, -1)).transpose(1, 2), 2)
+    stats.cell_rows_rms = _worse(stats.cell_rows_rms, worst, f"layer {layer}, sequence {s}, value head {h}")
+    worst, (s, h) = _worst_ratio(recurrent[slots], twin.forced_state, 2)
+    stats.cell_state_rms = _worse(stats.cell_state_rms, worst, f"layer {layer}, sequence {s}, value head {h}")
+    worst, (row,) = _worst_ratio(rows, forced, 1)
+    stats.row_rms = _worse(stats.row_rms, worst, f"layer {layer}, row {row}")
+    # ``<``: False for a ratio that is not a number
+    stats.ok = (
+        stats.finite
+        and stats.conv_outside == 0
+        and stats.conv_equal
+        and stats.rows_rms < GDN_OP_BAND
+        and stats.state_rms < GDN_OP_BAND
+        and stats.null_equal
+        and stats.outside == 0
+        and stats.not_of_out == 0
     )
 
 

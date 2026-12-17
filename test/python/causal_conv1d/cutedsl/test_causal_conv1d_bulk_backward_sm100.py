@@ -232,10 +232,14 @@ def test_vec2_cpasync_fast_tanh_extremes_and_exact_cancellation():
         ((2, 4, 8), None, "t64-partial", True),
         ((1, 10, 8), (0, 1, 3, 6, 10), "t64", True),
         ((1, 10, 8), (0, 1, 3, 6, 10), "t64-partial", False),
+        # Zero-length sequences: leading, middle, trailing, and more sequences than tokens.
+        ((1, 10, 8), (0, 0, 1, 1, 3, 3, 10, 10), "t64", True),
+        ((1, 10, 8), (0, 0, 1, 1, 3, 3, 10, 10), "t64-partial", False),
+        ((1, 3, 8), (0, 1, 2, 3, 3, 3), "t64-partial", True),
     ],
 )
 def test_stateful_backward_matches_tail4_recurrence(shape, offsets, schedule, with_bias):
-    """Exercise every positive short-sequence boundary and both dw schedules."""
+    """Exercise every short-sequence boundary, zero-length sequences, and both dw schedules."""
 
     capability = torch.cuda.get_device_capability()
     if not is_functional_arch(capability):
@@ -295,7 +299,8 @@ def test_stateful_backward_matches_tail4_recurrence(shape, offsets, schedule, wi
     torch.testing.assert_close(x.grad.float(), reference_x.grad, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(weight.grad.float(), reference_weight.grad, atol=1e-1, rtol=5e-2)
     torch.testing.assert_close(initial_state.grad.float(), reference_initial_state.grad, atol=5e-2, rtol=5e-2)
-    torch.testing.assert_close(initial_state.grad[..., 0], torch.zeros_like(initial_state.grad[..., 0]), atol=0, rtol=0)
+    # Lane zero is observable only through a zero-length sequence's final state.
+    torch.testing.assert_close(initial_state.grad[..., 0].float(), reference_initial_state.grad[..., 0], atol=0, rtol=0)
     if bias is not None:
         torch.testing.assert_close(bias.grad.float(), reference_bias.grad, atol=1e-1, rtol=5e-2)
 
@@ -391,4 +396,5 @@ def test_initial_state_gradient_without_final_state_output():
     torch.testing.assert_close(x.grad.float(), reference_x.grad, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(weight.grad.float(), reference_weight.grad, atol=1e-1, rtol=5e-2)
     torch.testing.assert_close(initial_state.grad.float(), reference_initial_state.grad, atol=5e-2, rtol=5e-2)
-    torch.testing.assert_close(initial_state.grad[..., 0], torch.zeros_like(initial_state.grad[..., 0]), atol=0, rtol=0)
+    # Lane zero is observable only through a zero-length sequence's final state.
+    torch.testing.assert_close(initial_state.grad[..., 0].float(), reference_initial_state.grad[..., 0], atol=0, rtol=0)

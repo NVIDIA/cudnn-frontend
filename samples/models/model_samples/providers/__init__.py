@@ -48,6 +48,10 @@ ENTRY_NAMES: Dict[str, str] = {
     "fe.gdn_decode_fused": "cudnn.GdnDecodeFused",
     "fe.gdn_verify_fused": "cudnn.GdnVerifyFused",
     "fe.gated_delta_net+torch_ref.gdn_chains": "cudnn.linear_attention.gated_delta_net between torch_ref.gdn_conv, torch_ref.gdn_gates and torch_ref.gdn_norm_quantize",
+    "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": (
+        "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
+        "torch_ref.gdn_gates in front of the recurrence"
+    ),
     "fe.attention_prepare_decode": "cudnn.AttentionPrepareDecode",
     "fe.gated_attention_block_extend": "cudnn.GatedAttentionBlockFwd",
     "fe.attention_gate_quant_decode": "cudnn.AttentionGateQuantDecode",
@@ -297,6 +301,7 @@ def factories() -> Dict[str, Callable]:
         "fe.gdn_decode_fused": fe.GdnDecodeFusedBlock,
         "fe.gdn_verify_fused": fe.GdnVerifyFusedBlock,
         "fe.gated_delta_net+torch_ref.gdn_chains": fe.GatedDeltaNetPromptBlock,
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": fe.GdnPromptEntriesBlock,
         "fe.attention_prepare_decode": fe.AttentionPrepareDecodeBlock,
         "fe.gated_attention_block_extend": fe.GatedAttentionExtendBlock,
         "fe.attention_gate_quant_decode": fe.AttentionGateQuantDecodeBlock,

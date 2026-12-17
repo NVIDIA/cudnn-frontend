@@ -420,6 +420,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
+      The row that also runs the conv and the gated norm on their entries: `test_model_samples_prompt_layer.py`
+      (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
+      GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
       `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of the attention layer: its rows,
       its twin, one planted defect per gated item of its band and per rule of the kernel check; the
       attention-block cells of the GPU test hold the block itself, on the device.

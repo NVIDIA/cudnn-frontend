@@ -377,7 +377,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "token_choice": "torch.argmax",
     }
     op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
-    above = {"linear_attention.prompt": [op_key], "attention.prompt": [block_key, block_key]}
+    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... and the row an override reaches
+    above = {"linear_attention.prompt": [op_key, entries_key], "attention.prompt": [block_key, block_key]}
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
     for block, rows in table.items():
         row = rows[-1]  # the chain: the last row of its block

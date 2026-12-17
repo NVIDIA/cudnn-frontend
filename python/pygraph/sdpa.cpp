@@ -513,13 +513,13 @@ PyGraph::sdpa_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>
         if (!py::isinstance<py::tuple>(dropout)) {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
         py::tuple dropout_tuple = py::cast<py::tuple>(dropout);
         if (dropout_tuple.size() != 3) {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
 
         if (py::isinstance<py::float_>(dropout_tuple[0]) && py::isinstance(dropout_tuple[1], cudnn_tensor_type) &&
@@ -542,7 +542,7 @@ PyGraph::sdpa_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>
         } else {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
     }
 
@@ -960,13 +960,13 @@ PyGraph::sdpa_fp8_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attribu
         if (!py::isinstance<py::tuple>(dropout)) {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
         py::tuple dropout_tuple = py::cast<py::tuple>(dropout);
         if (dropout_tuple.size() != 3) {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
 
         if (py::isinstance<py::float_>(dropout_tuple[0]) && py::isinstance(dropout_tuple[1], cudnn_tensor_type) &&
@@ -986,7 +986,7 @@ PyGraph::sdpa_fp8_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attribu
         } else {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
     }
 
@@ -1136,13 +1136,13 @@ PyGraph::sdpa_mxfp8_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attri
         if (!py::isinstance<py::tuple>(dropout)) {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
         py::tuple dropout_tuple = py::cast<py::tuple>(dropout);
         if (dropout_tuple.size() != 3) {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
 
         if (py::isinstance<py::float_>(dropout_tuple[0]) && py::isinstance(dropout_tuple[1], cudnn_tensor_type) &&
@@ -1162,7 +1162,7 @@ PyGraph::sdpa_mxfp8_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attri
         } else {
             throw std::runtime_error(
                 "dropout must be a tuple of (float probability, a seed tensor"
-                ", and an offset tensor) or (mask tensor, scale tensor)");
+                ", and an offset tensor) or (mask tensor, scale tensor, inverse-scale tensor)");
         }
     }
 
@@ -1347,7 +1347,7 @@ init_pygraph_sdpa_submodule(PyGraphClass& m) {
                     seq_len_kv (Optional[cudnn_tensor]): The sequence length of the key. Accepts shape (b, 1, 1, 1) or 1-D (b,) (promoted automatically).
                     max_total_seq_len_q (Optional[int]): The maximum number of query sequence tokens for all batches, used for workspace allocation,
                     max_total_seq_len_kv (Optional[int]): The maximum number of key/value sequence tokens for all batches, used for workspace allocation,
-                    dropout (Optional[Union[Tuple[(probability: float, seed: cudnn_tensor, offset: cudnn_tensor)], Tuple[mask: cudnn_tensor, scale: cudnn_tensor]]]): Whether to do dropout. Default is None.
+                    dropout (Optional[Union[Tuple[(probability: float, seed: cudnn_tensor, offset: cudnn_tensor)], Tuple[mask: cudnn_tensor, scale: cudnn_tensor, scale_inv: cudnn_tensor]]]): Whether to do dropout. Default is None.
                     rng_dump (Optional[cudnn_tensor]): Debug tensor to dump the Philox RNG dropout mask. Default is None.
                     use_deterministic_algorithm (Optional[bool]): Whether to always use deterministic algorithm. Default is False.
                     compute_data_type (Optional[cudnn.data_type]): The data type for computation. Default is NOT_SET.
@@ -1623,7 +1623,7 @@ init_pygraph_sdpa_submodule(PyGraphClass& m) {
                     left_bound (Optional[int]): Offset to the left of the main diagonal to attend to. Default is None (+Inf).
                     right_bound (Optional[int]): Offset to the right of the main diagonal to attend to. Default is None (+Inf).
                     use_deterministic_algorithm (Optional[bool]): Whether to always use deterministic algorithm. Default is False.
-                    dropout (Optional[Union[Tuple[(probability: float, seed: cudnn_tensor, offset: cudnn_tensor)], Tuple[mask: cudnn_tensor, scale: cudnn_tensor]]]): Whether to do dropout. Default is None.
+                    dropout (Optional[Union[Tuple[(probability: float, seed: cudnn_tensor, offset: cudnn_tensor)], Tuple[mask: cudnn_tensor, scale: cudnn_tensor, scale_inv: cudnn_tensor]]]): Whether to do dropout. Default is None.
                     compute_data_type (Optional[cudnn.data_type]): The data type for computation. Default is NOT_SET.
                     name (Optional[str]): The name of the operation.
                     sink_token (Optional[cudnn_tensor]): Sink token bias for streaming attention. Default is None.
@@ -1708,7 +1708,7 @@ init_pygraph_sdpa_submodule(PyGraphClass& m) {
                           left_bound (Optional[int]): Left bound for sliding window attention. Default is None (no left bound).
                           right_bound (Optional[int]): Right bound for sliding window attention. Default is None (no right bound).
                           use_deterministic_algorithm (Optional[bool]): Whether to always use deterministic algorithm. Default is False.
-                          dropout (Optional[Union[Tuple[(probability: float, seed: cudnn_tensor, offset: cudnn_tensor)], Tuple[mask: cudnn_tensor, scale: cudnn_tensor]]]): Whether to do dropout. Default is None.
+                          dropout (Optional[Union[Tuple[(probability: float, seed: cudnn_tensor, offset: cudnn_tensor)], Tuple[mask: cudnn_tensor, scale: cudnn_tensor, scale_inv: cudnn_tensor]]]): Whether to do dropout. Default is None.
                           compute_data_type (Optional[cudnn.data_type]): The data type for computation. Default is NOT_SET.
                           name (Optional[str]): The name of the operation.
                           sink_token (Optional[cudnn_tensor]): Sink token bias for streaming attention. Shape is (1, h_q, 1, 1), type is float32. Default is None.

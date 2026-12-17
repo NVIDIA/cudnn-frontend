@@ -7,14 +7,15 @@ The forward requests the ``BATCH_INVARIANT`` numerical note and writes O and FP3
 batch-invariant backward: the contract checked here is that every plan the deterministic backward offers
 
 * stores the same dQ / dK / dV (and dSink) bytes on every launch, into fresh or NaN-filled outputs and a poisoned
-  workspace, with other work running on a side stream;
+  workspace, with other work running on a side stream (a backend plan's dSink is the one named exception below);
 * keeps one sequence's dQ / dK / dV bytes when every other sequence's Q / K / V / dO is redrawn (batch isolation; the
   forward's rows for that sequence keep their bytes too, by the class's contract);
 * matches an FP64 reference within tolerance.
 
 Layouts: dense BSHD (equal lengths, causal) and packed THD (ragged lengths, causal, padding mask), at D64 / D128 / D256,
-FP16 and BF16, with and without an attention sink. A cell neither half serves is named by ``_gap`` and skips with that
-reason; any other decline fails.
+FP16 and BF16, with and without an attention sink. A sink cell is offered every FROST plan its no-sink twin is. A cell
+neither half serves is named by ``_gap`` and skips with that reason; any other decline fails. dSink sums over every
+sequence, so batch isolation covers dQ / dK / dV only.
 """
 
 import math
@@ -43,12 +44,17 @@ TARGET = 1
 _BACKEND_DSINK_GAP = "the backend's deterministic backward does not repeat dSink bitwise"
 
 
-def _gap(kind, sink):
-    """Why a cell may have no plan. No FROST backward row takes a sink, so a sink runs on the backend alone."""
-    if kind == "thd" and _SM in (120, 121):
-        return "packed THD on SM120 / SM121: the FROST THD row declines deterministic mode and the backend has no deterministic THD backward there (github.com/NVIDIA/cudnn-frontend/issues/3659)"
-    if kind == "thd" and sink and cudnn.backend_version() < 92600:
-        return "packed THD with a sink: no FROST backward row takes a sink, and the backend's ragged sink backward needs cuDNN 9.26"
+def _gap(kind, sink, provider):
+    """Why ``provider`` may offer no plan for a cell. Any other empty cell fails, unless the other provider serves it and
+    ``provider`` is the backend."""
+    if provider == "frost" and kind == "thd" and _SM == 90:
+        return "packed THD on SM90: sdpa_bwd_sm90 serves dense graphs only"
+    if provider == "frost" and kind == "thd" and _SM == 107:
+        return "packed THD on SM107: the deterministic FROST rows at D64 / D128 / D256 serve dense graphs only"
+    if kind == "thd" and _SM // 10 == 12:
+        return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
+    if provider == "backend" and kind == "thd" and sink and cudnn.backend_version() < 92600:
+        return "packed THD with a sink: the backend's ragged sink backward needs cuDNN 9.26"
     return None
 
 
@@ -145,12 +151,14 @@ def _sink_node(g, vp, sink):
 class _Pair:
     """The batch-invariant forward and the deterministic backward over one batch, sharing every input port."""
 
-    def __init__(self, layout, d, dtype, sink):
+    def __init__(self, layout, d, dtype, sink, provider):
         self.lay, self.d, self.dtype, self.has_sink = layout, d, dtype, sink is not None
         self.scale = 1.0 / math.sqrt(d)
         self.inputs = {}
         self.fwd, self.fwd_ports = self._forward(sink)
-        self.bwd, self.bwd_ports = self._backward(sink)
+        self.bwd, self.bwd_ports, self.bwd_vp, offered = self._backward(sink, build=provider)
+        self.plans = [i for i in offered if self.provider(i) == provider]
+        self.other_provider_plans = len(offered) - len(self.plans)
 
     def _ports(self, g, vp, names):
         offsets, ports = {}, {}
@@ -185,7 +193,8 @@ class _Pair:
         self.fwd_vp = vp
         return g, p
 
-    def _backward(self, sink):
+    def _backward(self, sink, build=None):
+        """The graph, its ports and variant pack, and the plans it supports; those of provider ``build`` are built."""
         g, vp = _graph(self.dtype), {}
         offsets, p = self._ports(g, vp, ("q", "k", "v", "o", "do"))
         p["stats"] = self.lay.declare_stats(g, vp, offsets)
@@ -212,21 +221,29 @@ class _Pair:
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        self.plans = []
+        plans = []
         for i in range(len(g.plans)):
             try:
                 g.select_plan(i)
                 g.check_support()
-                g.build_plans()
+                if build == ("frost" if is_python_engine(g.plans[i].engine_id) else "backend"):
+                    g.build_plans()
             except cudnn.cudnnGraphNotSupportedError:
                 continue
-            self.plans.append(i)
-        self.bwd_vp = vp
-        return g, p
+            plans.append(i)
+        return g, p, vp, plans
 
     def plan_name(self, i):
         name = self.bwd.get_plan_name_at_index(i)
-        return f"{name} ({'frost' if is_python_engine(self.bwd.plans[i].engine_id) else 'backend'})"
+        return f"{name} ({self.provider(i)})"
+
+    def provider(self, i):
+        return "frost" if is_python_engine(self.bwd.plans[i].engine_id) else "backend"
+
+    def frost_engines(self, sink):
+        """The FROST engines whose plans the deterministic backward offers this batch with or without a sink (supported, not built)."""
+        g, _, _, plans = self._backward(sink)
+        return {g.get_plan_name_at_index(i).split("[")[0] for i in plans if is_python_engine(g.plans[i].engine_id)}
 
     def set_inputs(self, seqs):
         """``seqs``: per sequence (q, k, v, do) as [n, h, D] in the I/O dtype."""
@@ -297,29 +314,35 @@ def _err(x, ref, scale):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("provider", ["frost", "backend"])
 @pytest.mark.parametrize("sink", [False, True], ids=["nosink", "sink"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("d", [64, 128, 256])
 @pytest.mark.parametrize("kind", ["dense", "thd"])
-def test_bi_forward_feeds_deterministic_backward(kind, d, dtype, sink):
+def test_bi_forward_feeds_deterministic_backward(kind, d, dtype, sink, provider):
     if d != 128 and d not in bi.EXTRA_DIMS:
         pytest.skip(f"D{d}: the batch-invariant forward class on SM{_SM} does not serve this head dim")
     lens = THD_LENS if kind == "thd" else DENSE_LENS
     lay = _Layout(kind, lens)
     sink_t = torch.linspace(-1.5, 1.5, H_Q, device="cuda") if sink else None
-    label = f"SM{_SM} {kind} D{d} {str(dtype)[6:]} {'sink' if sink else 'nosink'}"
-    gap = _gap(kind, sink)
+    label = f"SM{_SM} {kind} D{d} {str(dtype)[6:]} {'sink' if sink else 'nosink'} {provider}"
+    gap = _gap(kind, sink, provider)
     try:
-        pair = _Pair(lay, d, dtype, sink_t)
+        pair = _Pair(lay, d, dtype, sink_t, provider)
     except cudnn.cudnnGraphNotSupportedError as error:
         if gap:
             pytest.skip(f"gap: {gap}")
         raise AssertionError(f"{label}: not served ({str(error).splitlines()[0][:300]})") from error
     print(f"@@@@ BITRAIN {label}: forward {pair.fwd_name}; backward plans {[pair.plan_name(i) for i in pair.plans]}")
+    if sink and provider == "frost":
+        lost = pair.frost_engines(None) - pair.frost_engines(sink_t)
+        assert not lost, f"{label}: FROST engines that serve the no-sink twin but not the sink graph: {sorted(lost)}"
     if not pair.plans:
         if gap:
             pytest.skip(f"gap: {gap}")
-        raise AssertionError(f"{label}: the deterministic backward offers no buildable plan")
+        if provider == "backend" and pair.other_provider_plans:
+            pytest.skip("the backend offers no deterministic plan for this cell; FROST serves it")
+        raise AssertionError(f"{label}: no buildable {provider} plan ({pair.other_provider_plans} from the other provider)")
 
     seqs = _problem(lens, d, dtype, seed=2026)
     pair.set_inputs(seqs)
@@ -349,15 +372,17 @@ def test_bi_forward_feeds_deterministic_backward(kind, d, dtype, sink):
             err = _err(first["dsink"].view(H_Q), exact_dsink, exact_dsink.abs().max().item())
             assert err < tol, f"{label} plan {name}: dSink relative error {err:.3g} >= {tol}"
 
-        # Repeat: fresh NaN-filled outputs and a poisoned workspace per launch, under side-stream work.
-        grads = assert_replays(lambda: {g: t for g, t in pair.backward(plan).items() if g != "dsink"}, repeats=4)
-        assert_bitwise(grads, {g: t for g, t in first.items() if g != "dsink"}, f"{label} plan {name}")
-        if sink:
+        # Repeat: fresh NaN-filled outputs and a poisoned workspace per launch, under side-stream work. A FROST plan's dSink
+        # repeats with the rest.
+        frost = provider == "frost"
+        kept = lambda out: {g: t for g, t in out.items() if frost or g != "dsink"}
+        grads = assert_replays(lambda: kept(pair.backward(plan)), repeats=4)
+        assert_bitwise(grads, kept(first), f"{label} plan {name}")
+        if sink and not frost:
             again = pair.backward(plan)["dsink"]
             spread = (again - first["dsink"]).abs().max().item()
             if spread or not torch.equal(again, first["dsink"]):
-                # Only a backend plan may move dSink, and only in its last bits.
-                assert not is_python_engine(pair.bwd.plans[plan].engine_id), f"{label} plan {name}: dSink moved by {spread:.3g}"
+                # A backend plan may move dSink only in its last bits.
                 assert spread <= 1e-5 * exact_dsink.abs().max().item(), f"{label} plan {name}: dSink moved by {spread:.3g} between launches"
                 unrepeatable_dsink.add(name)
         assert_bitwise({**pair.inputs, "o": pair.o, "stats": pair.stats}, consumed, f"{label} plan {name}: inputs mutated")
