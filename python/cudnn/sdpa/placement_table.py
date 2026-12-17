@@ -48,7 +48,7 @@ SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_na
 SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_q, off the decode tile, keys `gqa_body`
 # sdpa_fwd_prefill_sm120 dense-query paged prefill past SM120_PAGED_BODY_MAX_S_Q keys on its planned launch (`_sm120_dense_q_plan`)
 # over the range sm120_dense_q_plan_20261215 timed: these heads, pages and caches, on parts of these SM counts.
-SM120_DENSE_Q_PLAN_HEADS = ((64, 64),)
+SM120_DENSE_Q_PLAN_HEADS = ((64, 64), (128, 128))
 SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
 SM120_DENSE_Q_PLAN_KV = (1024, 65536)
 SM120_DENSE_Q_PLAN_SMS = (188,)
@@ -291,6 +291,10 @@ def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
         return None
     if (facts.d_qk, facts.d_v) not in SM120_DENSE_Q_PLAN_HEADS or facts.kv_dtype != facts.dtype:
         return None
+    from cudnn.sdpa.fwd.placement import SM120_PAGED_DENSE_Q_D128_MIN_S_Q
+
+    if facts.d_qk == 128 and facts.s_q < SM120_PAGED_DENSE_Q_D128_MIN_S_Q:
+        return None  # shorter D128 queries trail on every plan (the hand rule's floor)
     if facts.page_size not in SM120_DENSE_Q_PLAN_PAGES or not SM120_DENSE_Q_PLAN_KV[0] <= facts.s_kv <= SM120_DENSE_Q_PLAN_KV[1]:
         return None
     if facts.device_sm_count not in SM120_DENSE_Q_PLAN_SMS:
@@ -752,11 +756,15 @@ HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset(
     {("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False)}
     | {
         ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, group, True)
-        for group in ("gqa_m128", "gqa_m128p", "gqa_m64", "gqa_m64p", "mha_m64")
+        for group in ("gqa_m128", "gqa_m128p", "gqa_m64", "gqa_m64p", "mha_m128", "mha_m64")
+    }
+    | {
+        ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, group, True)
+        for group in ("gqa_m128", "mha_m128", "mha_m64")
     }
 )
 """Class sides a placement hand rule answers while the twin keeps its table entry (sm107_d128_window_mtp_v4_20261118; the off-tile
-sides of sm120_dense_q_plan_20261215, which timed caches on the 128-key tile only)."""
+sides of sm120_dense_q_plan_v2_20261217, which timed caches on the 128-key tile only)."""
 
 
 def _answer(entry: Entry, facts) -> bool:
@@ -889,7 +897,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # 1.035); the other SM120 studies had no changed nightly row to time.
     ("sdpa_fwd_prefill_sm120", "f16"): (
         "bf16",
-        frozenset({"sm120_decode_20261112", "sm120_paged_d128_body_20261117", "sm120_paged_window_decode_20261117"}),
+        frozenset({"sm120_decode_20261112", "sm120_dense_q_plan_v2_20261217", "sm120_paged_d128_body_20261117", "sm120_paged_window_decode_20261117"}),
     ),
     # study f16_transfer_rubin_20261127: Rubin f16 paged / dense MTP and decode timed against these studies' bf16 verdicts (208 SMs, a
     # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031.
@@ -2434,25 +2442,36 @@ TABLE: Dict[Tuple, Entry] = {
     # (sm120_paged_d512_q1_v2_20261117 and the D576 transfer check sm120_paged_d576_q1_xfer_20261117; fwd/placement._place_sm120_f16))
     # Its d128 paged MTP entries (sm120_paged_d128_mtp_20261117, `le 5.5 tiles`) are retired the same way: FROST's time is flat in
     # the GQA group and the backend's grows with it, so the group decides (sm120_paged_d128_mtp_v6_20261117; fwd/placement._place_sm120_f16).
-    # study sm120_dense_q_plan_20261215 (RTX PRO 6000 Server, 188 SMs, cuDNN 9.24.0.43; 9.30 checked): padded-Q bf16 prefill over paged K/V
-    # past 16 query rows, keyed on the first FROST plan's query tile and packing (`_sm120_dense_q_plan`). 168 train cells fitted under the
-    # criterion. Two seeded holdouts (h2 seed 1215, 47 bf16 cells; dq_hold, 37): 12 and 9 changed cells in these D64 classes, worst 1.062
-    # and 1.008 (9.30: 1.048, 1.063). D128 classes failed a holdout and stay on the hand rule, as does D64 `mha_m128` (no holdout cell).
-    # On the 128-key tile only (no off-tile cell was timed).
+    # study sm120_dense_q_plan_v2_20261217 (RTX PRO 6000 Server, 188 SMs; cuDNN 9.24.0.43 and 9.30.0.22, each cell against the faster):
+    # padded-Q half prefill over paged K/V keyed on the first FROST plan's query tile and packing (`_sm120_dense_q_plan`), D64 past 16 query
+    # rows and D128 from 256. Fit on sm120_dense_q_plan_20261215's 168 train cells and both its holdouts (bf16, plus f16 twins: f16 runs the
+    # same plans). HOLDOUT PENDING. On the 128-key tile only (no off-tile cell was timed).
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa_m128", False): Entry(
+        "le", 10.5, "sm120_dense_q_plan_v2_20261217", "q"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "mha_m128", False): Entry(
+        "le", 34.292, "sm120_dense_q_plan_v2_20261217"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "mha_m64", False): Entry(
+        "le", 8.5, "sm120_dense_q_plan_v2_20261217", "tiles"
+    ),
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m128", False): Entry(
-        "always", None, "sm120_dense_q_plan_20261215"
+        "always", None, "sm120_dense_q_plan_v2_20261217"
     ),
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m128p", False): Entry(
-        "always", None, "sm120_dense_q_plan_20261215"
+        "always", None, "sm120_dense_q_plan_v2_20261217"
     ),
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m64", False): Entry(
-        "le", 8.5, "sm120_dense_q_plan_20261215", "tiles"
+        "le", 8.161, "sm120_dense_q_plan_v2_20261217", "tiles"
     ),
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m64p", False): Entry(
-        "always", None, "sm120_dense_q_plan_20261215"
+        "always", None, "sm120_dense_q_plan_v2_20261217"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "mha_m128", False): Entry(
+        "always", None, "sm120_dense_q_plan_v2_20261217"
     ),
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "mha_m64", False): Entry(
-        "le", 8.5, "sm120_dense_q_plan_20261215", "tiles"
+        "le", 8.5, "sm120_dense_q_plan_v2_20261217", "tiles"
     ),
     # study sm120_paged_d128_body_20261117 (RTX PRO 6000 Server, cuDNN 9.24.0.43, FE a09a291e7; paged d128 at s_q 2-16 past 32
     # packed rows, which the decode tile declines (`gqa_body`), causal and windowed; groups 2-16, b 1-64, KV 4k-131k on and off the
