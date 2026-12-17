@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Providers of model blocks: adapters to cuDNN Frontend entries (``fe``), to library kernels (``library``; FlashInfer's
+"""Providers of model blocks: adapters to cuDNN Frontend entries (``fe``), to graphs of cuDNN Frontend the sample builds
+with the public graph API (``fe_graph``), to library kernels (``library``; FlashInfer's
 multiplies on the stored formats and its attention over the paged cache: ``flashinfer_calls``) and the plain-PyTorch
 reference of every block (``torch_ref``).
 
@@ -53,6 +54,7 @@ ENTRY_NAMES: Dict[str, str] = {
     "fe.add_norm_quant_decode": "cudnn.AddNormQuantDecode",
     "fe.norm_pair_quant_decode": "cudnn.NormPairQuantDecode",
     "fe.fp8_projection_decode": "cudnn.Fp8ProjectionDecode",
+    "fe.batch_invariant_matmul_fp8": "cudnn.pygraph matmul x two scalar scales, numerical note BATCH_INVARIANT",
     "fe.swiglu_fp4_decode": "cudnn.SwigluFp4Decode",
     "fe.row_quantize_fp4_decode": "cudnn.RowQuantizeFp4Decode",
     "fe.row_quantize_fp8_decode": "cudnn.RowQuantizeFp8Decode",
@@ -252,7 +254,7 @@ class BlockBase:
 def factories() -> Dict[str, Callable]:
     """Provider key -> ``factory(row, model, facts, options) -> Block``.  Imports the provider modules (and with them PyTorch);
     cuDNN Frontend is imported only when a cuDNN Frontend block is asked whether it serves or is compiled."""
-    from . import fe, flashinfer_calls, library, torch_ref
+    from . import fe, fe_graph, flashinfer_calls, library, torch_ref
 
     return {
         "fe.gdn_decode_fused": fe.GdnDecodeFusedBlock,
@@ -264,6 +266,7 @@ def factories() -> Dict[str, Callable]:
         "fe.add_norm_quant_decode": fe.AddNormQuantDecodeBlock,
         "fe.norm_pair_quant_decode": fe.NormPairQuantDecodeBlock,
         "fe.fp8_projection_decode": fe.Fp8ProjectionDecodeBlock,
+        "fe.batch_invariant_matmul_fp8": fe_graph.MatmulFp8GraphBlock,
         "fe.swiglu_fp4_decode": fe.SwigluFp4DecodeBlock,
         "fe.row_quantize_fp4_decode": fe.RowQuantizeFp4DecodeBlock,
         "fe.row_quantize_fp8_decode": fe.RowQuantizeFp8DecodeBlock,

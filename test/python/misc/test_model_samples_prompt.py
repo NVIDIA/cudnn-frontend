@@ -451,7 +451,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
     }
     op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
     in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
-    above = {"linear_attention.prompt": [op_key], "projection.fp8.in": [in_key], "projection.fp8.out": [out_key]}
+    graph_key = "fe.batch_invariant_matmul_fp8"  # ... with a graph the sample builds above each of the two, at the rows behind them
+    above = {"linear_attention.prompt": [op_key], "projection.fp8.in": [in_key, graph_key], "projection.fp8.out": [out_key, graph_key]}
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
     for block, rows in table.items():
         row = rows[-1]  # the chain: the last row of its block
@@ -480,10 +481,12 @@ def test_the_prompt_plan_its_table_and_its_keys():
     def kernel_rows(stack, rows):
         """Block -> the key of its kernel row, where one serves a pass of ``rows`` rows on ``stack`` and compute capability 10.0."""
         served = {"linear_attention.prompt": op_key}
-        if stack in ("native", "fe-entries") and rows <= 32:
-            served["projection.fp8.in"] = in_key
-        if stack == "native":
-            served["projection.fp8.out"] = out_key
+        if stack in ("native", "fe-entries"):  # the decode step's row at its rows, the graph behind them
+            served["projection.fp8.in"] = in_key if rows < configs.GRAPH_IN_FIRST else graph_key
+            if rows >= configs.GRAPH_OUT_FIRST[stack]:
+                served["projection.fp8.out"] = graph_key
+            elif stack == "native":
+                served["projection.fp8.out"] = out_key
         return served
 
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
@@ -526,13 +529,17 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
     # ... and on compute capability 10.0 the provider stacks' table differs from it in the lines of the kernel rows that serve a
-    # pass of 64 rows: the linear-attention block's and, on the stack of the library, the out-projection's (the in-projection's
-    # row ends at 32 rows: a pass of 64 shows its chain)
+    # pass of 64 rows: the linear-attention block's and, on the two stacks of the graph, the projections' -- the in-projection's
+    # entry row ends at 32 rows, so a pass of 64 shows the graph; the out-projection's line is the graph's from the first row
+    # count of the stack, and in front of it the library's on its stack
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
-        assert len(served) == 2 + 11 and f"| 48 | `{op_key}` | " in served[differs[0]], stack
-        assert [served[index].split("`")[1] for index in differs[1:]] == ([out_key] if stack == "native" else []), stack
+        wanted = [op_key]
+        if stack in configs.GRAPH_OUT_FIRST:
+            wanted = [graph_key, op_key] + ([graph_key] if configs.GRAPH_OUT_FIRST[stack] <= 64 else [out_key] if stack == "native" else [])
+        assert len(served) == 2 + 11 and [served[index].split("`")[1] for index in differs] == wanted, stack
+        assert f"| 48 | `{op_key}` | " in served[differs[wanted.index(op_key)]], stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
