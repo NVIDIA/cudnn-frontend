@@ -1946,8 +1946,9 @@ with the in-CTA fold where the weight has more than one chunk, at N=512, K in {1
 2128, 8704} and M in {1, 263, 1000, 4096}; and 128x32 and 128x64 with 64-wide k-tiles, 128x128
 and 128x192, at N=512, K in {4352, 4608, 8704, 9216} (544-element chunks end on a half stage)
 and M in {1, 63, 128, 263, 512}. New check: a warm-stress case of the two-stage pass
-(`tf32-tmem-pair`: 128x64 at M=4096, N=64, K=4096). `test_batch_invariant_tf32_router_decode`
-accepts the prefill placement past 512 tokens.
+(`tf32-tmem-pair`: 128x64 at M=4096, N=64, K=4096). Past 512 tokens,
+`test_batch_invariant_tf32_router_decode` expects the prefill placement's tensor-memory widen, not
+the cast pass.
 
 On the SM100 DRIVE P2021 (68 SMs, driver 610.57.04), cuDNN 9.24.0, Torch 2.14.1+cu130, CuTe DSL
 4.9.0, TVM-FFI 0.1.16, revision `05b4f3847`, the command above ran **114 passed, 39 skipped, 1

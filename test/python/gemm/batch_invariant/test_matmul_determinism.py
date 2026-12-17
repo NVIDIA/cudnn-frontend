@@ -362,8 +362,8 @@ def test_batch_invariant_tf32_router_decode(gemm_device, k, chunks):
     for m in (1, edge, edge + 1, 128, 256, 384, 512, 513):
         cfg = select_schedule(m, 512, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True)
         assert cfg.chunks == chunks
-        if m <= 512:  # past 512 tokens the prefill placement (``_place_widen``) takes over
-            assert cfg.widen == ("resident" if m <= edge else "tmem")
+        # past 512 tokens the prefill placement (``_place_widen``) takes over, also widening in tensor memory
+        assert cfg.widen == ("resident" if m <= edge else "tmem")
         if cfg.widen == "resident":
             assert cfg.total_clusters == cfg.resident_clusters == 128
         got = build_matmul(x[-m:], w.T, out_dtype=torch.float32)
