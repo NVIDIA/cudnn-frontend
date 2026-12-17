@@ -210,9 +210,9 @@ def output_first_refusal(facts: OutputFirstFacts):
     default order: on compute capability 10.0, for one bf16 sequence of key width 128 that runs as one launch of the
     value-width split (two tiles of half the value columns per head, on an fp32 state table that is the seed and receives
     the final state), at one step per token, with ``OUTPUT_FIRST_ROWS[0]`` to ``OUTPUT_FIRST_ROWS[1]`` token rows.
-    Several sequences measured slower with it, and a chain of pieces spends its time in other kernels; a plan with
-    checkpoint rows, a tail, a context or an open chunk, fp16 operands and key width 64 are not measured and keep the
-    default order."""
+    Several sequences measured slower with it, a chain of pieces spends its time in other kernels, and key width 64
+    measured little or no gain; a plan with checkpoint rows, a tail, a context or an open chunk, and fp16 operands, are
+    not measured.  All of these keep the default order."""
     if tuple(facts.compute_capability) != (10, 0):
         return "capability"
     if facts.num_seqs != 1:
