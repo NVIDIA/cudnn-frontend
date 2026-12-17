@@ -166,3 +166,49 @@ def test_batch_invariant_note_distinguishes_the_graph_cache_key():
     ordinary = graph.key()
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     assert 0 <= graph.key() < 2**64 and graph.key() != ordinary
+
+
+def test_batch_invariant_a_widen_knob_round_trips_and_declines(monkeypatch):
+    """A_WIDEN converts at the engine boundary: every value round-trips through the public vocabulary; an unknown value
+    (public or native), another knob type, or A_WIDEN on a graph whose activation is not widened is declined."""
+    from cudnn.gemm.batch_invariant import _schedule
+    from cudnn.gemm.batch_invariant.engine import BatchInvariantGemmEngine, GemmKnobs
+
+    engine = BatchInvariantGemmEngine()
+    assert engine.knobs_to_public(None) == {} and engine.knobs_from_public({}) is None
+    for value in (0, 1, 2):
+        public = {cudnn.knob_type.A_WIDEN: value}
+        assert engine.knobs_to_public(engine.knobs_from_public(public)) == public
+    for bad in ({cudnn.knob_type.A_WIDEN: 3}, {cudnn.knob_type.TILE_M: 128}):
+        with pytest.raises(NotImplementedError, match="A_WIDEN"):
+            engine.knobs_from_public(bad)
+
+    # a native object bypasses from_public: build_plan declines it before reading the graph, scheduling or compiling
+    def _no_build(graph):
+        raise AssertionError("an unknown native widen mode reached the graph")
+
+    monkeypatch.setattr(engine, "_operation", _no_build)
+    with pytest.raises(NotImplementedError, match="A_WIDEN"):
+        engine.build_plan(None, SimpleNamespace(knobs=GemmKnobs(widen="smem")))
+    part = _schedule.PART_TABLE["sm_100"]
+    monkeypatch.setattr(_schedule, "_hardware", lambda device: (part, part.sm_count, part.l2_bytes, dict(part.capacity)))
+    with pytest.raises(NotImplementedError, match="A_WIDEN"):
+        _schedule.select_schedule(512, 512, 2048, "k", 0, in_fmt="tf32", widen="tmem")
+
+
+@pytest.mark.parametrize("family", ["sm_100", "sm_103"])
+def test_batch_invariant_tmem_widen_places_only_tmem_records(family):
+    """A pinned TMEM widen runs on a record that lands 128 rows per CTA with no multicast cluster, at every M; the cast pass
+    and the smem widen keep their own records."""
+    from cudnn.gemm.batch_invariant import _schedule as S
+    from cudnn.gemm.batch_invariant._knobs import widen_ok, widen_tmem_ok
+
+    part = S.PART_TABLE[family]
+    caps = tuple(sorted(part.capacity))
+    for n, k in ((256, 4096), (2048, 8192)):
+        chunks = S.chunks_for(n, k, "tf32")
+        for m in (1, 100, 512, 4096):
+            tmem = S._schedule_for_profile(m, n, k, "k", "tf32", 1, part, part.sm_count, part.l2_bytes, caps, True, "tmem")
+            assert tmem.widen == "tmem" and widen_tmem_ok(tmem.knobs, k, "k", chunks), (n, k, m, tmem.knobs)
+            smem = S._schedule_for_profile(m, n, k, "k", "tf32", 1, part, part.sm_count, part.l2_bytes, caps, True, "kernel")
+            assert smem.widen == "kernel" and widen_ok(smem.knobs, k, "k", chunks), (n, k, m, smem.knobs)

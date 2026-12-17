@@ -11,6 +11,29 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
+
+
+@dsl_user_op
+def tcgen05_fence_before_thread_sync(*, loc=None, ip=None):
+    llvm.inline_asm(None, [], "tcgen05.fence::before_thread_sync;", "", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def tcgen05_fence_after_thread_sync(*, loc=None, ip=None):
+    llvm.inline_asm(None, [], "tcgen05.fence::after_thread_sync;", "", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+def acquire_tmem_a(a_consumer):
+    """The MMA side of the TMEM A hand-off: wait for the stage, then ``tcgen05.fence::after_thread_sync`` before the
+    ``tcgen05.mma`` that reads it. Each converter thread has completed its ``tcgen05.st`` (``tcgen05.wait::st``) and fenced
+    it before its arrive, so the stage is in tensor memory before the phase flips. The converter and the MMA share a CTA
+    (the TMEM widen runs the 1-CTA instruction only), so the CTA-scoped arrive of ``PipelineAsyncUmma`` is the release."""
+    handle = a_consumer.wait_and_advance()
+    tcgen05_fence_after_thread_sync()
+    return handle
+
 
 #: elements each converter thread widens per row slab: one 8-byte BF16 load, one 16-byte FP32 store (one swizzle unit)
 VEC = 4
@@ -63,6 +86,52 @@ def widen_loop(
             widen_stage(sLand, sA, landed.index, handle.index, rows, a_rows, bk, tid)
             cute.arch.fence_view_async_shared()  # the generic-proxy stores, visible to the MMA's async proxy
             handle.commit()
+        tile_sched.advance_to_next_work()
+        work_tile = tile_sched.get_current_work()
+    a_producer.tail()
+
+
+@cute.jit
+def widen_loop_tmem(
+    k_tile_cnt: cutlass.Int32,
+    tile_sched,
+    land_consumer,
+    a_producer,
+    sLand: cute.Tensor,
+    tA: cute.Tensor,
+    thr_copy,
+    tiled_copy,
+    row,
+    chunks=1,
+):
+    """The TMEM variant of ``widen_loop``: each landed BF16 stage is widened in registers and stored with ``tcgen05.st`` into
+    the TMEM A stage ``a_producer`` hands out, which the MMA reads in place of an smem stage. ``tA``: the TMEM ring as
+    (lane = tile row, column = K element, stage); a thread stores the lane its warp may address, tile row ``row``, its K elements in order."""
+    bk = cute.size(sLand, mode=[1])
+    # the register side of the store: this thread's row, its bk elements in K order (the TMEM side spans the warp's lanes)
+    frag = thr_copy.partition_S(cute.make_identity_tensor((cute.size(tA, mode=[0]), bk))).shape
+    work_tile = tile_sched.initial_work_tile_info()
+    while work_tile.is_valid_tile:
+        for _ in cutlass.range(0, chunks * k_tile_cnt, 1, unroll=1):
+            landed = land_consumer.wait_and_advance()
+            handle = a_producer.acquire_and_advance()
+            dst = thr_copy.partition_D(tA[(None, None, handle.index)])
+            stage = sLand[(None, None, landed.index)]
+            narrow = cute.make_rmem_tensor(frag, cutlass.BFloat16)
+            # the landing stage is 64-byte swizzled: 16-byte chunk j of a row sits at chunk j ^ ((row >> 1) & 3)
+            for j in cutlass.range_constexpr(bk // 8):
+                src = cute.make_tensor((stage.iterator + row * bk + ((j ^ ((row >> 1) & 3)) * 8)).align(16), cute.make_layout(8))
+                dst8 = cute.make_tensor(narrow.iterator + j * 8, cute.make_layout(8))
+                cute.autovec_copy(src, dst8)
+            wide = cute.make_rmem_tensor(frag, Float32)
+            wide.store(narrow.load().to(Float32))
+            landed.release()  # the stage is consumed into registers: the TMA may refill it
+            cute.copy(tiled_copy, wide, dst)
+            cute.arch.fence_view_async_tmem_store()  # the tcgen05.st complete before the MMA is signalled
+            tcgen05_fence_before_thread_sync()
+            # CTA-scoped is enough only because the MMA runs in this CTA. A 2-CTA TMEM widen would need a cluster-scope
+            # release here (on SM100 a GPU-scope membar per arrive, 1.8-3.5x on this loop); widen_tmem_ok excludes it.
+            handle.commit()  # arrives on the leader CTA's barrier
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     a_producer.tail()

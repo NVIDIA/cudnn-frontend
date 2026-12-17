@@ -94,9 +94,9 @@ See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/de
 The same engine takes an FP32 weight, for example an lm_head or router weight, against a
 BF16 or FP32 activation, with FP32 accumulation and a `FLOAT` or `BFLOAT16` output.
 The tensor cores read both operands as TF32: each FP32 value is rounded to 10 mantissa
-bits, to nearest even. A BF16 activation is exact in TF32; it is widened to FP32
-either in shared memory or by a cast into the scratch, chosen by shape. Both give the bits
-an FP32 copy of the activation gives. These plans carry the `DOWN_CONVERT_INPUTS` numerical
+bits, to nearest even. A BF16 activation is exact in TF32; it is widened to FP32 in
+shared memory, in tensor memory, or by a cast into the scratch, chosen by shape. All three
+give the bits an FP32 copy of the activation gives. These plans carry the `DOWN_CONVERT_INPUTS` numerical
 note, so `g.deselect_numeric_notes([cudnn.numerical_note.DOWN_CONVERT_INPUTS])` declines
 them.
 
@@ -112,6 +112,12 @@ The batch-invariance contract is the BF16 one, with K8 TF32 steps. The weight mu
 K-major (the `(N, K)` layout of a linear layer) and the graph takes no bias. Weights of at
 most 2048 columns split K into chunks of at most 1024 elements; the split depends only on
 the weight shape.
+
+Where the activation is widened is a performance knob, `cudnn.knob_type.A_WIDEN`: `0` the
+cast pass, `1` shared memory, `2` tensor memory. An autotuner may pin any value with
+`g.create_execution_plan(engine_id, {cudnn.knob_type.A_WIDEN: v})`; the bits do not
+change. A value the shape cannot run, or `A_WIDEN` on a graph whose activation is not
+widened, is declined.
 
 ### Batch-invariant FP8 and FP4 forward
 

@@ -1099,6 +1099,7 @@ cudnn.knob.stride
 cudnn.knob.type
 cudnn.knob_type
 cudnn.knob_type.ARRAY_SIZE_PER_THREAD
+cudnn.knob_type.A_WIDEN
 cudnn.knob_type.BLOCK_SIZE
 cudnn.knob_type.CHUNK_K
 cudnn.knob_type.CLUSTER_K_REDUCE
