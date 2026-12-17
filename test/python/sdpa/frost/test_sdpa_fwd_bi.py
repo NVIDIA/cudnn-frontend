@@ -12,6 +12,7 @@ K/V under THD or dense Q), batch composition, plan and launch, and stay within t
 
 import math
 import sys
+import types
 
 import pytest
 import torch
@@ -2935,7 +2936,10 @@ def _nvfp4_graph(case):
     # An interleaved view: the right dims, every other byte of a twice-as-wide buffer.
     strided = dict(sf, stride=[2 * s_kv * H_KV * ds, 2 * ds, 2 * H_KV * ds, 2])
     bdsc_k = g.tensor(**{"block_descale_fp32": dict(sf, data_type=f32), "block_descale_k_strided": strided}.get(case, sf))
-    bdsc_v = g.tensor(**{"block_descale_dims": dict(sf, dim=[2, H_KV, s_kv, d // 32]), "block_descale_v_strided": strided}.get(case, sf))
+    backward = dict(sf, stride=[s_kv * H_KV * ds, ds, -H_KV * ds, 1])  # rows step down from the base
+    bdsc_v = g.tensor(
+        **{"block_descale_dims": dict(sf, dim=[2, H_KV, s_kv, d // 32]), "block_descale_v_strided": strided, "block_descale_v_backward": backward}.get(case, sf)
+    )
     host = dict(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=f32, is_pass_by_value=True)
     kw = dict(descale_k=g.tensor(**host), descale_v=g.tensor(**host), block_descale_k=bdsc_k, block_descale_v=bdsc_v)
     if case == "missing_descale_k":
@@ -2963,6 +2967,7 @@ _NVFP4_REFUSALS = {
     "block_descale_dims": "block_descale_v",
     "block_descale_k_strided": "block_descale_k",
     "block_descale_v_strided": "block_descale_v",
+    "block_descale_v_backward": "block_descale_v",
     "swizzle_dense": "block_descale_v_layout",
     "bad_layout": "block_descale_v_layout",
 }
@@ -2980,6 +2985,39 @@ def test_nvfp4_kv_contract_refused(case):
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+class _ClaimsDevice:
+    """A scale buffer described by torch-style metadata whose ``device`` names CUDA device ``index``."""
+
+    def __init__(self, tensor, index):
+        self.storage, self.shape, self.dtype = tensor, tensor.shape, tensor.dtype
+        self.device = types.SimpleNamespace(type="cuda", index=index)
+
+    def data_ptr(self):
+        return self.storage.data_ptr()
+
+    def stride(self):
+        return self.storage.stride()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103 / SM107")
+@pytest.mark.parametrize("side", ["block_descale_k", "block_descale_v"])
+def test_nvfp4_kv_block_scales_on_another_device_refused(side):
+    """A block-scale buffer whose producer names another CUDA device is refused at execute, naming the operand; the
+    native binders take these addresses raw."""
+    reqs = _nvfp4_problem(128, lengths=(70, 3))
+    run = _nvfp4_dense(reqs, _full(reqs), 128)
+    scales = [key for key, buf in run.vp.items() if isinstance(buf, torch.Tensor) and buf.dtype == torch.float8_e4m3fn]
+    assert len(scales) == 2
+    key = scales[side == "block_descale_v"]
+    here = torch.cuda.current_device()
+    run.vp[key] = _ClaimsDevice(run.vp[key], here)
+    run.launch()
+    run.vp[key] = _ClaimsDevice(run.vp[key].storage, here + 1)
+    with pytest.raises(ValueError, match=f"{side} must be on CUDA device {here}"):
+        run.launch()
 
 
 @pytest.mark.L0
@@ -3469,6 +3507,8 @@ def _th_graph(case):
         kw["descale_v"] = g.tensor(**dict(th, dim=[2, H_KV, s_kv, 2], stride=[s_kv * H_KV * 2, 2, H_KV * 2, 1]))
     elif case == "half_scales":
         kw["descale_k"] = g.tensor(**dict(th, data_type=cudnn.data_type.BFLOAT16))
+    elif case == "backward_rows":
+        kw["descale_v"] = g.tensor(**dict(th, stride=[s_kv * H_KV, 1, -H_KV, 1]))
     elif case == "nvfp4_kv":
         e4m3, ds = cudnn.data_type.FP8_E4M3, d // 16
         sf = dict(dim=[2, H_KV, s_kv, ds], stride=[s_kv * H_KV * ds, ds, H_KV * ds, 1], data_type=e4m3)
@@ -3485,6 +3525,7 @@ _TH_REFUSALS = {
     "mixed_granularity": "descale_k / descale_v",
     "bad_dims": "descale_v",
     "half_scales": "descale_k",
+    "backward_rows": "descale_v",
     "nvfp4_kv": "descale_k / descale_v",
 }
 
