@@ -89,6 +89,11 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                 descale_q->get_reordering_type() == TensorReordering_t::F8_128x4);
     }
 
+    bool
+    is_fp8_dropout_sdpa() const override final {
+        return !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
+    }
+
     error_t
     pre_validate_node() const override final {
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Validating SDPAFP8BackwardNode " << attributes.name);
