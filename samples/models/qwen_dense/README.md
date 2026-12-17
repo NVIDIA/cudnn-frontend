@@ -2584,8 +2584,9 @@ projections of an attention layer are inside its own block (`attention.prompt`),
 
 Both rows keep the band of the step's rows, `bf16_rounding` -- every element finite and within one bf16 rounding of
 the twin's, the reference multiply on the same operands -- and a row-wise block of a pass is held to one bar beside
-its band: the cosine of every bf16 output of a call against the twin's above 0.999 (`tie_out.BLOCK_COSINE`). The
-largest distance of an element is printed beside it against 0.02 and gates nothing. The in-projection's row keeps the
+its band (`tie_out.ROW_WISE_BANDS`): every row of every bf16 output of a call at a cosine above 0.999 against the same
+row of the twin's (`tie_out.BLOCK_COSINE`). The largest distance of an element is printed beside it with the count of
+elements beyond 0.02 (`tie_out.BLOCK_ABSOLUTE`) and gates nothing. The in-projection's row keeps the
 launch order of the step -- it waits for the norm in front right before it reads the 8-bit operand and releases its
 successor early --: behind it in a pass stands the first launch of the linear-attention block, a launch of PyTorch's
 own on both of that block's rows, which carries no dependent-launch attribute and starts when the kernel has ended.
@@ -2716,7 +2717,7 @@ pass of chains computes -- so the byte lines keep their gate. Three things follo
   behind them, and the count in front of the lines is of every kernel row of the passes:
 
   ```
-      projection.fp8.out        <calls> calls  largest distance ... bf16 units; ...% of elements differ by one unit; cosine of a bf16 output of a call against its twin's ... at the smallest (above 0.999: gated); largest distance of an element ... (against 0.02: printed, not gated)  [band: bf16_rounding]  PASS
+      projection.fp8.out        <calls> calls  largest distance ... bf16 units; ...% of elements differ by one unit; of a pass: the cosine of a row of a bf16 output >= ... (gated above 0.999), the largest distance of an element ..., ... beyond 0.02 (printed, not gated)  [band: bf16_rounding]  PASS
       band bf16_rounding: finite and within one bf16 rounding
   ```
 * `hand-over`: the same prompt once more, fed as the run feeds it -- the operation's own result going on, layer after

@@ -16,12 +16,14 @@ pass):
 * **accept** -- prompts through ``tie_out.prompt_checks`` against decode steps of the reference stack on the same load:
   the seven lines of the held pass byte for byte (the chain's result goes on behind every kernel row, so the pass is
   one of reference chains); every call of a kernel row inside the band of its row against its twin, element by
-  element, and at a cosine above 0.999 beside it (``blocks of a pass``; the largest distance of an element is printed
-  against 0.02 and gates nothing); the pass as the run makes it against the decode steps (``hand-over``); one traced
-  pass (``kernels, a pass``).  On ``native``: 2 tokens, where both projections are on their rows, and 1,024 tokens,
-  where the out-projection is and the in-projection is on its chain.  On ``fe-entries``: 2 and 32 tokens of one
-  sequence and 8 tokens of four sequences, the first and the last row count of the in-projection's row.  At ``L1``
-  the longest pass the configuration admits (8,192 rows) on ``native`` against passes of 1,024 rows.
+  element, and every row of its output at a cosine above 0.999 against the twin's row beside it (``blocks of a
+  pass``, whose count is the count of kernel rows in the plan of the pass; the largest distance of an element is
+  printed with the count beyond 0.02 and gates nothing); the pass as the run makes it against the decode steps
+  (``hand-over``); one traced pass (``kernels, a pass``).  On ``native``: 2 tokens, where both projections are on
+  their rows, and 1,024 tokens, where the out-projection is and the in-projection is on its chain.  On
+  ``fe-entries``: 2 and 32 tokens of one sequence and 8 tokens of four sequences, the first and the last row count of
+  the in-projection's row.  At ``L1`` the longest pass the configuration admits (8,192 rows) on ``native`` against
+  passes of 1,024 rows.
 * **reject** -- what the rows do not serve, on the device's own facts: a pass of 33 rows of one sequence and of 36 rows of
   four sequences selects the in-projection's chain and runs it (no call of the entry is judged); a merge rule other
   than the entry's is declined by name before the load; a model of another head count than the weight's shape follows
@@ -98,11 +100,17 @@ def sessions(longest, **more):
     return session, common
 
 
+def kernel_rows(plan):
+    # the count of kernel rows in the plan of a pass: every row off its reference chain
+    return sum(row.band != "same" for row in plan.rows.values())
+
+
 def served_or_skip(session, sizes):
     # the rows of the two projections in the plan of every pass the run feeds: resolved here, before the load
     for tokens in sizes:
         plan = session.pass_plan(tokens)
         say(f"[proj] a pass of {{SEQUENCES}} x {{tokens}} tokens: {{IN}} on {{plan.rows[IN].key}}, {{OUT}} on {{plan.rows[OUT].key}}")
+        say(f"[proj] the plan of a pass of {{SEQUENCES}} x {{tokens}} tokens has {{kernel_rows(plan)}} kernel rows")
     for block, key, tokens in WANTED:
         tokens = full if tokens == {longest!r} else tokens
         declared = next(row for row in passes.provider_table[block] if row.key == key)
@@ -165,6 +173,7 @@ smaller = model_samples.Session(model, text, share=session, prefill="prompt-pass
 try:
     say(session.plan_table([smaller]))
     served_or_skip(session, [full])
+    say(f"[proj] the plan of a pass of {{SEQUENCES}} x {{smaller.pass_chunk}} tokens has {{kernel_rows(smaller.pass_plan(smaller.pass_chunk))}} kernel rows")
 except NotImplementedError as error:
     say(f"[proj] SKIP {{error}}")
     raise SystemExit(0)
@@ -279,18 +288,32 @@ def _case(out, sequences, calls):
 
 def _row_holds(body, block, calls):
     """The line of a kernel row of a projection under ``blocks of a pass``: ``calls`` calls inside the band of the row,
-    element by element, and at a cosine above 0.999 beside it; the largest distance of an element is printed.  -> what
-    the record keeps of it."""
+    element by element, and every row of their outputs at a cosine above 0.999 against the twin's row beside it; the
+    largest distance of an element is printed with the count beyond 0.02.  -> what the record keeps of it."""
     judged = [line for line in body if line.split()[:1] == [block] and "[band: " in line]
     assert len(judged) == 1 and judged[0].endswith(f"[band: {BAND}]  PASS"), judged
     assert int(judged[0].split()[1]) == calls, f"one call of {block} a linear-attention layer and part: {judged[0]}"
     units = re.search(r"largest distance ([0-9.]+) bf16 units; ([0-9.]+)% of elements differ by one unit", judged[0])
     assert units and 0.0 <= float(units.group(1)) <= 1.0, f"every element within one bf16 rounding of the twin's: {judged[0]}"
-    bar = re.search(r"; cosine of a bf16 output of a call against its twin's ([0-9.]+) at the smallest \(above 0\.999: gated\); ", judged[0])
-    assert bar and 0.999 < float(bar.group(1)) <= 1.0, f"the cosine bar of a row-wise block of a pass: {judged[0]}"
-    element = re.search(r"largest distance of an element ([0-9.e+-]+) \(against 0\.02: printed, not gated\)", judged[0])
-    assert element, judged[0]
-    return f"{block} {calls} calls: {float(units.group(1)):.2f} bf16 units at most, cosine {float(bar.group(1)):.6f}, an element {float(element.group(1)):.3g} at most (printed)"
+    bar = _bar(judged[0])
+    element = re.search(r", the largest distance of an element ([0-9.e+-]+), ([0-9,]+) beyond 0\.02 \(printed, not gated\)  \[band: ", judged[0])
+    assert element, f"the element distance is printed and gates nothing: {judged[0]}"
+    return f"{block} {calls} calls: {float(units.group(1)):.2f} bf16 units at most, cosine of a row {bar:.9f} at the smallest, an element {float(element.group(1)):.4g} at most (printed)"
+
+
+def _bar(line):
+    """The smallest cosine of a row of a bf16 output of the calls of a line under ``blocks of a pass``, as the line prints it:
+    gated above 0.999."""
+    found = re.search(r"; of a pass: the cosine of a row of a bf16 output >= ([0-9.]+) \(gated above ([0-9.]+)\), the largest distance of an element ", line)
+    assert found and float(found.group(2)) == 0.999 < float(found.group(1)) <= 1.0, f"the cosine bar of a row-wise block of a pass: {line}"
+    return float(found.group(1))
+
+
+def _kernel_rows(out, sequences, tokens):
+    """The count of kernel rows in the plan of a pass of the run, as the run printed it from that plan."""
+    found = re.search(rf"^\[proj\] the plan of a pass of {sequences} x {tokens} tokens has (\d+) kernel rows$", out, re.MULTILINE)
+    assert found, f"the run prints the count of kernel rows of a pass of {sequences} x {tokens} tokens"
+    return int(found.group(1))
 
 
 def _a_pass_holds(out, sequences, tokens, rows):
@@ -303,9 +326,13 @@ def _a_pass_holds(out, sequences, tokens, rows):
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "behind every kernel row the chain's result goes on: a pass of reference chains"
+    count = _kernel_rows(out, sequences, tokens)  # every kernel row of the plan of this pass is judged, and inside its band: no other count passes
+    assert count >= len(rows) and named["blocks of a pass"].startswith(
+        f"  blocks of a pass  {count} of {count} kernel row{'s' if count != 1 else ''} of the passes inside their bands against "
+    ), named["blocks of a pass"]
     assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line.split()[0] for line in body if "[band: " in line and line.startswith("    ")]
-    assert [block for block in judged if block in (IN, OUT)] == list(rows), f"the projections on a kernel row in this pass: {judged}"
+    assert len(judged) == count and [block for block in judged if block in (IN, OUT)] == list(rows), f"the projections on a kernel row in this pass: {judged}"
     kept = [_row_holds(body, block, RECURRENT) for block in rows]
     assert f"    band {BAND}: finite and within one bf16 rounding" in body, "the band's text, once"
     handed = named["hand-over"]
@@ -381,6 +408,10 @@ def test_what_the_rows_of_the_projections_do_not_serve(sequences):
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES)
     judged = [line.split()[0] for line in body if "[band: " in line and line.startswith("    ")]
     assert IN not in judged and OUT not in judged, f"no kernel row of a projection served this pass: {judged}"
+    count = _kernel_rows(out, sequences, over)
+    assert len(judged) == count and named["blocks of a pass"].startswith(
+        f"  blocks of a pass  {count} of {count} kernel row{'s' if count != 1 else ''} of the passes inside their bands against "
+    ), named["blocks of a pass"]
     frost_routing.measured(key, f"{len(held)} lines PASS; a pass of {sequences} x {over} tokens on the in-projection's chain: 7 lines gated, byte-identical")
 
 
@@ -389,8 +420,9 @@ def test_the_longest_prompt_pass_runs_its_out_projection_on_the_library():
     """Stack ``native``, one sequence of as many tokens as one pass admits -- 8,192, read from the sample's configuration --
     against the same prompt in eight passes of 1,024 rows of a second session of the stack
     (``tie_out.pass_size_checks``).  Both sides are fed under the hook with the chain's result going on: the seven
-    lines are gated byte for byte, and the out-projection is judged inside the band of its row, and at the cosine bar,
-    at every layer of the one pass and of the eight.  The in-projection is on its chain at both sizes."""
+    lines are gated byte for byte, and the out-projection is judged inside the band of its row, and every row of its
+    output at the cosine bar, at every layer of the one pass and of the eight.  The in-projection is on its chain at
+    both sizes."""
     key = "model sample qwen_dense prompt pass, the longest pass against smaller passes with the out-projection on the library, 1 sequence, stack native"
     unobserved = "RAN native stack (kernels not observed: "
     fields = _fields("native", 1, [(OUT, LIBRARY_KEY, LONGEST)], smaller_rows=SMALLER)
@@ -414,11 +446,15 @@ def test_the_longest_prompt_pass_runs_its_out_projection_on_the_library():
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
     assert len(of_sides) == 2 and all(line.endswith("    PASS") for line in of_sides), of_sides
+    for line, size in zip(of_sides, (full, SMALLER)):  # every kernel row of the plan of a pass of either size, and no other count
+        rows = _kernel_rows(out, 1, size)
+        assert line.startswith(
+            f"  blocks of a pass  {rows} of {rows} kernel row{'s' if rows != 1 else ''} of the passes of up to {size:,} tokens per sequence inside "
+        ), line
     judged = [line for line in body if line.split()[:1] == [OUT] and "[band: " in line]
     assert len(judged) == 2 and all(line.endswith(f"[band: {BAND}]  PASS") for line in judged), judged
     assert [int(line.split()[1]) for line in judged] == [RECURRENT, RECURRENT * count], "one call of the out-projection a linear-attention layer and pass"
-    bars = [float(value) for value in re.findall(r"against its twin's ([0-9.]+) at the smallest \(above 0\.999: gated\)", "\n".join(judged))]
-    assert len(bars) == 2 and all(0.999 < bar <= 1.0 for bar in bars), judged
+    bars = [_bar(line) for line in judged]
     assert not [line for line in body if line.split()[:1] == [IN] and "[band: " in line], "the in-projection is on its chain at both sizes"
     assert named["hand-over"].endswith("    PASS"), named["hand-over"]
     kernels = [line for line in lines if line.startswith("  kernels, a pass   ")]
@@ -426,6 +462,7 @@ def test_the_longest_prompt_pass_runs_its_out_projection_on_the_library():
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     frost_routing.measured(
         "model sample qwen_dense prompt pass, the out-projection on the library: the longest pass against smaller passes",
-        f"{full:,} tokens against {count} x {SMALLER:,}: cosine {bars[0]:.6f} in the one pass, {bars[1]:.6f} in the smaller ones; hand-over PASS; "
+        f"{full:,} tokens against {count} x {SMALLER:,}: cosine of a row {bars[0]:.9f} at the smallest in the one pass, {bars[1]:.9f} in the smaller ones; "
+        "hand-over PASS; "
         f"kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}",
     )

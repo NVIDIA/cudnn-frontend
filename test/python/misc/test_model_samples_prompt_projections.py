@@ -18,9 +18,10 @@ own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` 
 * the plan of a pass on stated device facts: the adapters, what the run says of its prefill kernels, the kernels the
   kernel check expects at every call, and the library that is not installed -- a decline by name, never the chain;
 * the checks of a pass on the rows: the held pass and its seven byte lines, one line per row with the band's words and
-  the cosine bar beside them; a distance inside the band, and one beyond it; a pass of more rows than the
-  in-projection's row;
-* the cosine bar of a row-wise block on its own: what it gates, what it prints and what it leaves alone;
+  the bars of a row-wise block behind them; a distance inside the band, and one beyond it; a pass of more rows than
+  the in-projection's row;
+* the bars of a row-wise block on their own: the cosine of every row, which is gated, what is printed, and what the
+  bars leave alone;
 * a part of a prompt behind a step's override of the in-projection: the row of the full chunk's plan, where the load
   kept no 8-bit codes for the entry;
 * the README: the lines of the rows are rendered from the table.
@@ -181,7 +182,7 @@ def test_the_rows_of_the_projections_and_where_they_serve():
         same = ("key", "band", "form", "sites", "widths", "stacks", "fallback", "ci")
         assert all(getattr(row, field) == getattr(of_step, field) for field in same), "the step's row, field by field"
         assert row.band == BAND and row.band in tie_out.BANDS and row.fallback == ""
-        assert row.batch_invariant == (), "no class on which the row of a pass is claimed batch-invariant"
+        assert row.batch_invariant == (), "no class on which the row of a pass is stated batch-invariant"
         assert row.classes == ("cc10.0",) and of_step.serves_class((10, 0)), "the class the row has run on at the rows of a pass, no more"
         assert not any(row.serves_class(cc) for cc in ((10, 3), (10, 7), (8, 0), (12, 0)))
         # the range: two tokens per sequence or more, from two rows to the step's own ceiling -- the rows of a pass where the step names none
@@ -283,16 +284,17 @@ def test_the_checks_of_a_pass_with_the_rows():
     """``tie_out.prompt_checks`` on a session whose passes run the rows.  The seven lines are of a held pass: each row is
     called at every linear-attention layer and judged against its twin -- the chain -- on the same operands, the
     chain's result goes on, so every byte line is gated against decode steps of the reference stack and passes.  Under
-    ``blocks of a pass`` each row has one line: the band's words, and beside them the cosine bar and the largest
-    distance of an element.  The row of the linear-attention block, a block the step has not, carries no such bar.  A
-    pass of more rows than the in-projection's row has the out-projection's line alone: the in-projection ran its
-    chain."""
+    ``blocks of a pass`` each row has one line: the band's words, and behind them the bars of a row-wise block -- the
+    smallest cosine of a row, the largest distance of an element.  The row of the linear-attention block is in a band
+    that is not row-wise and carries no such bars.  A pass of more rows than the in-projection's row has the
+    out-projection's line alone: the in-projection ran its chain."""
     from model_samples import tie_out
 
     calls = []
     with _the_rows_run_the_reference_multiply(calls):
         decode, passes = _pair(2, 80)
-        assert RECURRENCE not in passes.model.provider_table and IN in passes.model.provider_table, "which block of a pass is one of the step's"
+        of_recurrence = passes.pass_model.provider_table[RECURRENCE][0].band
+        assert BAND in tie_out.ROW_WISE_BANDS and of_recurrence not in tie_out.ROW_WISE_BANDS, "which band of a pass has the bars of a row-wise block"
         # 2 sequences x 16 tokens: 32 rows, the last row count of the in-projection's row
         checks = tie_out.prompt_checks(passes, decode, _prompts(2, 16, seed=5))
         plan = passes.pass_plans[16]
@@ -308,10 +310,9 @@ def test_the_checks_of_a_pass_with_the_rows():
             judged = _judged(checks, block)
             assert len(judged) == 1 and judged[0].split()[1:3] == ["2", "calls"] and judged[0].endswith(f"[band: {BAND}]  PASS"), judged
             assert (
-                "largest distance 0.00 bf16 units; 0.0% of elements differ by one unit; cosine of a bf16 output of a call against its twin's 1.000000"
-                in judged[0]
+                "largest distance 0.00 bf16 units; 0.0% of elements differ by one unit; of a pass: the cosine of a row of a bf16 output >= 1.000000000 "
+                "(gated above 0.999), the largest distance of an element 0, 0 beyond 0.02 (printed, not gated)  [band: " in judged[0]
             )
-            assert " at the smallest (above 0.999: gated); largest distance of an element 0 (against 0.02: printed, not gated)  [band: " in judged[0]
         assert f"    band {BAND}: {tie_out.BANDS[BAND]}" in checks.lines
         assert "the ids behind 1 of 1 parts equal; " in _line(checks, "hand-over")
         assert (passes.state.position, decode.state.position, passes.pass_tap) == (0, 0, None), "both sessions reset, the hook taken off"
@@ -356,8 +357,8 @@ def test_a_distance_inside_the_band_passes_and_one_beyond_it_fails_the_line_of_t
     assert inside.judged == 7 and [verdicts[name] for name in ("parts", "position", *BYTE_LINES, "blocks of a pass")] == ["PASS"] * 8, inside.text()
     judged = _judged(inside, block)[0]
     assert judged.endswith(f"[band: {BAND}]  PASS") and "largest distance 1.00 bf16 units; " in judged and "0.0% of elements differ by one unit" not in judged
-    cosine = float(judged.split("against its twin's ", 1)[1].split(" ", 1)[0])
-    assert tie_out.BLOCK_COSINE < cosine <= 1.0 and "largest distance of an element 0 (against" not in judged, judged
+    cosine = float(judged.split("the cosine of a row of a bf16 output >= ", 1)[1].split(" ", 1)[0])
+    assert tie_out.BLOCK_COSINE < cosine <= 1.0 and "the largest distance of an element 0, " not in judged, judged
     assert "largest distance 0.00 bf16 units; " in _judged(inside, other)[0]
 
     with _the_rows_run_the_reference_multiply(spoil=lambda at, out: _a_row_half_larger(at, out) if at == key else out):
@@ -368,62 +369,79 @@ def test_a_distance_inside_the_band_passes_and_one_beyond_it_fails_the_line_of_t
     assert _judged(beyond, block)[0].endswith(f"[band: {BAND}]  FAIL") and _judged(beyond, other)[0].endswith(f"[band: {BAND}]  PASS")
 
 
-def test_the_cosine_bar_of_a_row_wise_block_of_a_pass():
-    """The bar on its own (``tie_out._judge_cosine``): every bf16 output of a call against the twin's, over the whole output,
-    in fp64.  Above 0.999 it leaves the verdict of the band alone and never mends one; at or below it, for an output
-    of another shape, for an output of zeros against one that is not and for a value that is no number it fails the
-    row.  Two outputs of zeros are equal.  An output that is not bf16 -- the codes of a quantise -- is no operand of
-    it.  The largest distance of an element is kept for the line and gates nothing, however large."""
+def test_the_bars_of_a_row_wise_block_of_a_pass():
+    """The bars on their own (``tie_out._judge_rows``): every row of every bf16 output of a call against the same row of
+    the twin's, in fp64.  The smallest cosine of a row is gated above 0.999: where it holds it leaves the verdict of
+    the band alone and never mends one; one row turned beyond it fails the block at every row count of a pass -- where
+    the cosine over the whole output of the call stays above the bar --, as do a row of the opposite sign, a row of
+    zeros against one that is not and a value that is no number, which stays the block's figure.  A row that is the
+    twin's byte for byte is at 1, a row of zeros included.  An output that is not bf16 -- the codes of a quantise --
+    and an output of another shape are no rows of the bars.  The largest distance of an element is printed with the
+    count of the elements beyond 0.02 and gates nothing, however large."""
     from model_samples import tie_out
+
+    assert (tie_out.BLOCK_COSINE, tie_out.BLOCK_ABSOLUTE) == (0.999, 2e-2) and BAND in tie_out.ROW_WISE_BANDS
 
     def judged(out, ref, ok=True):
         stats = tie_out.BlockStats(BAND, ok=ok)
-        tie_out._judge_cosine(stats, out, ref)
+        tie_out._judge_rows(stats, out, ref)
         return stats
 
+    def turned(out, row, by):  # ``row`` of ``out`` turned to a cosine of ``by`` against itself, inside the plane it spans with the row in front
+        a, b = out[row].double(), out[row - 1].double()
+        b = b - (a @ b) / (a @ a) * a
+        other = out.clone()
+        other[row] = (by * a + (1.0 - by * by) ** 0.5 * (a.norm() / b.norm()) * b).to(torch.bfloat16)
+        return other
+
     generator = torch.Generator().manual_seed(3)
-    ref = torch.randn(8, 24, generator=generator).to(torch.bfloat16)
+    ref = torch.randn(8, 96, generator=generator).to(torch.bfloat16)
     same = judged([ref.clone()], [ref])
-    assert same.ok and same.cosine == pytest.approx(1.0, abs=1e-12) and same.element == 0.0
-    assert not judged([ref.clone()], [ref], ok=False).ok, "the bar never mends the verdict of the band"
-    # a distance of an element far above 0.02 at a cosine above the bar: printed, the row passes
+    assert same.ok and (same.row_outputs, same.row_cosine, same.row_distance, same.row_beyond) == (1, 1.0, 0.0, 0)
+    assert not judged([ref.clone()], [ref], ok=False).ok, "the bars never mend the verdict of the band"
+    assert "of a pass" not in tie_out.BlockStats(BAND).line(), "a call of a decode step: no bar of a pass"
+    # a distance of an element far above 0.02 at a cosine above the bar: printed and counted, the block passes
     far = ref.clone()
     far[0, 0] += 0.25
     printed = judged([far], [ref])
-    assert (
-        printed.ok
-        and tie_out.BLOCK_COSINE < printed.cosine < 1.0
-        and printed.element == pytest.approx(0.25, abs=1e-2)
-        and printed.element > tie_out.BLOCK_ELEMENT
-    )
+    assert printed.ok and tie_out.BLOCK_COSINE < printed.row_cosine < 1.0
+    assert printed.row_distance == pytest.approx(0.25, abs=1e-2) and printed.row_distance > tie_out.BLOCK_ABSOLUTE and printed.row_beyond == 1
     assert printed.line().endswith(
-        f"; cosine of a bf16 output of a call against its twin's {printed.cosine:.6f} at the smallest (above 0.999: gated); largest distance of an element "
-        f"{printed.element:.3g} (against 0.02: printed, not gated)"
+        f"; of a pass: the cosine of a row of a bf16 output >= {printed.row_cosine:.9f} (gated above 0.999), the largest distance of an element "
+        f"{printed.row_distance:.4g}, 1 beyond 0.02 (printed, not gated)"
     )
-    # below the bar: an output turned by a tenth of its norm, the opposite sign, another shape, zeros against values, no number
-    turned = (
-        ref.double() + 0.1 * ref.double().norm() * torch.nn.functional.normalize(torch.randn(8, 24, generator=generator).double().flatten(), dim=0).view(8, 24)
-    ).to(torch.bfloat16)
-    low = judged([turned], [ref])
-    assert not low.ok and 0.9 < low.cosine < tie_out.BLOCK_COSINE
-    assert not judged([-ref], [ref]).ok and judged([-ref], [ref]).cosine == pytest.approx(-1.0, abs=1e-12)
-    assert not judged([ref[:, :12]], [ref]).ok and math.isnan(judged([ref[:, :12]], [ref]).cosine)
-    assert not judged([torch.zeros_like(ref)], [ref]).ok and judged([torch.zeros_like(ref)], [ref]).cosine == 0.0
+    # ONE row turned, at the row counts of a pass: inside the bar it passes, beyond it the block fails -- while the cosine over
+    # the whole output of the call, which gates nothing, stays above the bar
+    for rows in (32, 1024, 8192):
+        wide = torch.randn(rows, 96, generator=generator).to(torch.bfloat16)
+        inside, beyond = judged([turned(wide, rows - 1, 0.9997)], [wide]), judged([turned(wide, rows - 1, 0.99)], [wide])
+        assert inside.ok and tie_out.BLOCK_COSINE < inside.row_cosine < 0.99985 and inside.row_distance > 0, (rows, inside.line())
+        assert not beyond.ok and 0.98 < beyond.row_cosine < tie_out.BLOCK_COSINE, (rows, beyond.line())
+        whole = torch.nn.functional.cosine_similarity(turned(wide, rows - 1, 0.99).double().flatten(), wide.double().flatten(), dim=0)
+        assert float(whole) > tie_out.BLOCK_COSINE, f"{rows} rows: over the whole output the same fault is at {float(whole):.6f}"
+    # the opposite sign; a row of zeros against one that is not, which has no angle; a value that is no number
+    assert not judged([-ref], [ref]).ok and judged([-ref], [ref]).row_cosine == pytest.approx(-1.0, abs=1e-12)
+    emptied = ref.clone()
+    emptied[2] = 0
+    assert not judged([emptied], [ref]).ok and math.isnan(judged([emptied], [ref]).row_cosine)
+    assert judged([emptied.clone()], [emptied]).ok and judged([emptied.clone()], [emptied]).row_cosine == 1.0, "a row of zeros that is the twin's"
     nan = ref.clone()
     nan[1, 1] = float("nan")
-    assert not judged([nan], [ref]).ok and not judged([nan], [ref]).cosine > tie_out.BLOCK_COSINE
-    zeros = judged([torch.zeros_like(ref)], [torch.zeros_like(ref)])
-    assert zeros.ok and zeros.cosine == 1.0
-    # several outputs of a call, and several calls of a row: the smallest cosine is the row's
-    both = judged([ref.clone(), turned], [ref, ref])
-    assert not both.ok and both.cosine == pytest.approx(low.cosine)
+    kept = judged([nan], [ref])
+    assert not kept.ok and math.isnan(kept.row_cosine)
+    tie_out._judge_rows(kept, [ref.clone()], [ref])
+    assert not kept.ok and math.isnan(kept.row_cosine) and kept.row_outputs == 2, "a later call that holds does not print over a cosine that was no number"
+    # several outputs of a call, and several calls of a block: the smallest cosine of a row is the block's
+    low = judged([turned(ref, 5, 0.99)], [ref])
+    both = judged([ref.clone(), turned(ref, 5, 0.99)], [ref, ref])
+    assert not both.ok and both.row_cosine == pytest.approx(low.row_cosine) and both.row_outputs == 2
     later = judged([ref.clone()], [ref])
-    tie_out._judge_cosine(later, [turned], [ref])
-    assert not later.ok and later.cosine == pytest.approx(low.cosine)
-    # an output that is not bf16 is none of the bar's: no cosine, the line as the band words it
+    tie_out._judge_rows(later, [turned(ref, 5, 0.99)], [ref])
+    assert not later.ok and later.row_cosine == pytest.approx(low.row_cosine)
+    # no rows of the bars: an output that is not bf16, and an output of another shape than the twin's
     codes = judged([torch.zeros(4, 4, dtype=torch.uint8)], [torch.ones(4, 4, dtype=torch.uint8)])
-    assert codes.ok and codes.cosine is None and codes.line() == codes._band_line() and "cosine" not in codes.line()
-    assert (tie_out.BLOCK_COSINE, tie_out.BLOCK_ELEMENT) == (0.999, 2e-2)
+    assert codes.ok and codes.row_outputs == 0 and codes.line() == codes._band_line() and "cosine" not in codes.line()
+    assert judged([ref[:, :12].clone()], [ref]).row_outputs == 0
 
 
 # ---------------------------------------------------------------------- a part behind a step's override
