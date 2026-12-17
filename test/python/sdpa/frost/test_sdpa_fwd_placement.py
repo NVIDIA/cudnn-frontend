@@ -1029,7 +1029,7 @@ def _sm120_dense_q(**over):
 def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
     """SM120 dense-query paged prefill keys on the first FROST plan's query tile and packing (`heuristics.planned_launch`), so
     a different plan re-keys the graph; outside the shipped range (heads, pages, caches, the timed part's SM count, padded Q, D128 below
-    its query floor) it keeps the shape's class. f16 runs the bf16 plan and takes the bf16 verdict."""
+    its query floor) it keeps the shape's class. f16 runs the bf16 plan and borrows the verdict of the classes its transfer study timed."""
     from cudnn.sdpa import placement_table as pt
 
     for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(h_q=40, h_kv=8, b=4), dict(d_qk=128, d_v=128)):
@@ -1047,15 +1047,18 @@ def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
         dict(window_left=1023),
     ):
         assert not re.fullmatch(r"(gqa|mha)_m\d+p?", pt.class_key(_SM120, _sm120_dense_q(**over))[8] or ""), over
-    half, answered = cudnn.data_type.HALF, 0
-    for over in (dict(), dict(h_kv=32), dict(d_qk=128, d_v=128, s_q=1024), dict(d_qk=128, d_v=128, h_kv=32, s_q=512)):
+    half, borrowed = cudnn.data_type.HALF, 0
+    lent = pt.DTYPE_TRANSFERS[(_SM120, "f16")][1]
+    for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(d_qk=128, d_v=128, s_q=1024), dict(d_qk=128, d_v=128, b=8, s_q=512)):
         bf, f16 = _sm120_dense_q(**over), _sm120_dense_q(dtype=half, kv_dtype=half, **over)
         assert heuristics.planned_launch(f16)[1:] == heuristics.planned_launch(bf)[1:], over
         kb, kf = pt.class_key(_SM120, bf), pt.class_key(_SM120, f16)
         assert kf[2] == "f16" and kf[:2] + kf[3:] == kb[:2] + kb[3:], over
-        assert pt.lookup(_SM120, f16) == pt.lookup(_SM120, bf), over
-        answered += pt.lookup(_SM120, bf) is not None
-    assert answered, "no f16 case reached a table entry"
+        entry = pt.matched_entry(_SM120, bf)
+        lends = entry is not None and entry.study in lent
+        assert pt.lookup(_SM120, f16) == (pt.lookup(_SM120, bf) if lends else None), over
+        borrowed += lends
+    assert borrowed, "no f16 case borrowed a bf16 entry"
     first = heuristics.recommend
     for tile_m, pack in ((64, False), (128, False), (128, True)):
         flip = lambda kind, facts, offered, t=tile_m, p=pack: [
