@@ -316,12 +316,15 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "gdn_decode_fused",
         "gdn_verify_fused",
         "gate_quant",
+        "gate_row_quant",
         "add_norm_quant",
+        "norm_pair_quant",
         "fp8_projection",
         "swiglu_fp4",
         "attention_prepare",
         "row_quantize_fp4",
         "row_quantize_fp8",
+        "row_argmax",
         "embedding_gather",
         "fi_mm_fp4",
         "cublaslt_fp8_gemm",
@@ -333,10 +336,13 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
     assert kernel("nvjet_sm103_qqtst_64x8_64x16_2x1_v_bz_splitK_TNT") == "cublaslt_fp8_gemm" and kernel(NVJET) == "cublas", "8-bit operands alone"
     assert named.index("cublaslt_fp8_gemm") < named.index("cublas") and census.FAMILY_OF["cublaslt_fp8_gemm"] == "cublas"
     ours = ("gdn_decode_fused", "gdn_verify_fused", "gate_quant", "add_norm_quant", "fp8_projection", "swiglu_fp4", "row_quantize_fp4", "row_quantize_fp8")
-    for kernel_id in ours:
+    for kernel_id in (*ours, "row_argmax"):
         assert named.index(kernel_id) < named.index("cudnn_fe"), f"{kernel_id}: in front of the catch-all"
     # the two row quantisers are two kernels: the per-row 8-bit one, by the head of its symbol, is never the 4-bit one's member
     assert kernel("cudnn_kernel_cutlass_frost_row_quantize_fp8_CfgWIDTH17408_PDLFalse_0") == "row_quantize_fp8"
+    # the row argmax by the head of its symbol, whatever form and table kind stand behind it; a kernel of the package no pattern names is no member
+    assert kernel("cudnn_kernel_cutlass_frost_row_argmax_CfgWIDTH65536_int32_0") == kernel("cudnn_kernel_cutlass_frost_row_argmax_x_0") == "row_argmax"
+    assert kernel("cudnn_kernel_cutlass_frost_row_arg_0") == "cudnn_fe"
     with pytest.raises(ValueError, match="an exact kernel states its launches per call"):
         census.Kernel("k", "PyTorch", "exact")
     with pytest.raises(ValueError, match="only an exact kernel states"):
@@ -2544,9 +2550,10 @@ def test_without_a_profiler_the_run_is_reported_and_never_a_pass(monkeypatch, ca
     session.reset(fresh=True)
     session.new_report()
     capsys.readouterr()
-    ok, judged, _ = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
+    ok, judged, _, missing = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
     out = capsys.readouterr().err
     assert ok and judged == 6 and session.traced.status == census.NOT_OBSERVED and session.traced.unobserved == "needs a recorded step on a CUDA device"
+    assert missing == session.traced.unobserved, "the function hands back the reason of its checks, for the run's last line"
     assert "the tokens); the kernels of the traced steps against the plan" in out, "the line before the checks says that the kernels are checked too"
     assert "  kernels           not observed: needs a recorded step on a CUDA device    NOT OBSERVED" in out
     # whether the kernels are checked is the session's decision, read in one place: a session that does not check them prints no line
@@ -2554,8 +2561,8 @@ def test_without_a_profiler_the_run_is_reported_and_never_a_pass(monkeypatch, ca
     session.reset(fresh=True)
     session.new_report()
     capsys.readouterr()
-    ok, judged, _ = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
-    assert ok and "  kernels  " not in capsys.readouterr().err, "without the flag the run prints no kernel line"
+    ok, judged, _, missing = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
+    assert ok and not missing and "  kernels  " not in capsys.readouterr().err, "without the flag the run prints no kernel line and hands back no reason"
 
 
 def test_the_traced_pass_hands_over_its_launch_records(monkeypatch, tmp_path):
@@ -3669,6 +3676,37 @@ def test_the_fused_steps_adapter_states_the_fill_of_its_reader_tickets():
     assert BlockBase.recording_only(None, 1) == () and plan.at("token_choice", "")[1].recording_only(4) == ()
 
 
+def test_the_fused_verify_steps_adapter_states_the_fill_of_its_reader_tickets():
+    """``GdnVerifyFusedBlock.recording_only``: what a recording of a verify step holds for the fused step beside its launch
+    per call, read from the entry the adapter built.  The entry sizes its reader tickets by its requests -- the
+    sequences of the step, not its rows --, so the statement of a step of several tokens per sequence is the one fill
+    of its sequences x the geometry's stride; the calls of a step share it.  An entry without such tickets states
+    nothing."""
+    from types import SimpleNamespace
+
+    from model_samples import census
+    from model_samples.blocks import DeviceFacts, plan as resolve
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense
+
+    model = QwenDense.reduced(4)  # three layers of linear attention
+    facts = DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
+    plan = resolve(model.provider_table, model.regimes, facts, 1, 4, "native", None, model=model, options={"device": "cpu", "max_model_len": DEFAULT_LENGTH})
+    block = plan.at("linear_attention.step", "")[1]
+    assert isinstance(block, fe.GdnVerifyFusedBlock)
+    entry = block._build("cpu")
+    what = "the fill of the reader tickets of cudnn.GdnVerifyFused"
+    fill = census.RecordingOnly(what, fe.TICKET_FILL, ("cudnn.GdnVerifyFused", id(entry.reader_tickets), 512), 1)
+    assert block.recording_only(4) == (fill,), "one sequence of four tokens: one request"
+    assert block.recording_only(12)[0].scratch[2] == 3 * 512, "twelve rows of three sequences"
+    sites = census.expected(plan, model)
+    stated = [index for index, site in enumerate(sites) if site.recording]
+    assert [sites[index].name for index in stated] == [f"linear_attention.step (layer {layer})" for layer in range(3)]
+    assert census.recording_only(sites) == [(stated[0], fill)], "the calls of a step share the one fill"
+    older = SimpleNamespace(_build=lambda device: SimpleNamespace(geometry=entry.geometry), options={}, entry="cudnn.GdnVerifyFused", _step_of=block._step_of)
+    assert type(block).recording_only(older, 4) == ()
+
+
 def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check():
     """``census.recorded_step`` with the sites of the step.  A launch that a row states only a recording holds -- the fill of
     the fused step's reader tickets -- is part of the sequence a replayed step is held to: a kernel of the stated name,
@@ -4124,7 +4162,7 @@ def test_the_first_use_of_an_entry_is_part_of_the_plan(monkeypatch):
         planned()
     assert str(skipped.value) == layer, "the entry's own words"
     monkeypatch.setattr(importlib.util, "find_spec", found)
-    planned(cc=(10, 3))  # on another class the row is not the entry's: nothing of it is built, and nothing declines
+    planned(cc=(10, 1))  # on a class the row does not name (10.1 stands for one) the row is not the entry's: nothing of it is built, and nothing declines
     projection_decline[0] = ""
 
     # (1) compute capability 10.7 with the CUDA 12 flavour of the CuTe DSL: the gate entry's own sentence, as a SKIP of the plan
@@ -4630,8 +4668,8 @@ def test_the_call_sites_of_a_decode_step_and_the_forms_a_row_names_for_them(monk
         ("PDL", True),
         ("PDL_RELEASE", True),
     ), "the kernel is stated whole: nothing of it is the entry's pick"
-    assert row.classes == ("cc10.0",) and row.rows == (1, 32) and row.sequences == (1, 32) and row.band == "bf16_rounding"
-    assert set(row.stacks) == {"native", "fe-entries"} and row.batch_invariant == ("cc10.0",) and not row.fallback and row.ci
+    assert row.classes == ("cc10.0", "cc10.3", "cc10.7") and row.rows == (1, 32) and row.sequences == (1, 32) and row.band == "bf16_rounding"
+    assert set(row.stacks) == {"native", "fe-entries"} and row.batch_invariant == ("cc10.0", "cc10.3", "cc10.7") and not row.fallback and row.ci
     assert row.site_form("full_attention.qkv") == (*row.form, ("OUT_FEATURES", 14336), ("IN_FEATURES", 5120))
     assert (
         configs.PROVIDERS["projection.fp8.in"][1].key == "cublas.bf16_dequantized"
@@ -4871,7 +4909,9 @@ def test_the_norm_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         with pytest.raises(ValueError) as wrong:
             block(*arguments)
         assert str(wrong.value) == f"provider row fe.add_norm_quant_decode: {sentence}", sentence
-    with pytest.raises(ValueError, match="cudnn.AddNormQuantDecode writes static 8-bit or 4-bit codes; this block is asked for 'int8'"):
+    with pytest.raises(
+        ValueError, match=r"cudnn.AddNormQuantDecode writes 8-bit codes \(a static scale, or one per row\) or 4-bit codes; this block is asked for 'int8'"
+    ):
         block(x, residual, weight, Quant("int8", 1.0), "mlp")
     with pytest.raises(ValueError, match=r"^provider row fe.add_norm_quant_decode: no form for the call site 'mlp.gate'"):
         block(x, residual, weight, four, "mlp.gate")
@@ -5500,8 +5540,13 @@ def test_the_projection_entrys_adapter_over_a_stand_in_entry(monkeypatch):
             assert form["ROWS"] == rows and form["TOKEN_TILE"] == (8 if rows <= 8 else 16 if rows <= 16 else 32), "the token tile follows the rows"
         assert tuple(real.launch_facts(1, site).shape) == PROJECTION_SHAPE[dict(fields)["OUT_FEATURES"]], site
         assert real.launch_facts(1, site).symbols == (), "nothing is compiled on the host"
-        with pytest.raises(NotImplementedError, match=r"serves at most 32 rows per call"):
-            entry.form_for(33)
+        # past the row's range the entry runs its token-grid rendering (not specialised on a row count), which this row does not
+        # claim; past the entry's own ceiling it declines by name
+        grid_form = entry.form_for(33)
+        assert grid_form["ROWS"] == 0 and grid_form["TOKEN_TILE"] == 32 and grid_form["HOLD_TMEM"] is True
+        assert entry.form_for(8192) == grid_form, "one rendering for every row count above one token tile"
+        with pytest.raises(NotImplementedError, match=r"serves at most 8192 rows per call"):
+            entry.form_for(8193)
     other = replace(row, form=tuple(("SPLIT_K", 4) if name == "SPLIT_K" else (name, value) for name, value in row.form))
     with pytest.raises(ValueError) as declined:
         fe.Fp8ProjectionDecodeBlock(other, model, facts, {"device": "cpu"})._build("cpu", "linear_attention.qkvz")
@@ -5651,7 +5696,7 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
         full.memory_bytes(1, 90),
         full.memory_bytes(1, 90, ("projection.fp8.in",)),
         full.memory_bytes(1, 90, ("projection.fp8.in",), ("projection.fp8.in",)),
-        full.memory_bytes(1, 90, KEPT, KEPT),  # what the plan of the stack ``native`` keeps on compute capability 10.0
+        full.memory_bytes(1, 90, KEPT, KEPT),  # what the plan of the stack ``native`` keeps on compute capability 10.0, 10.3 and 10.7
         full.memory_bytes(1, 90, ("mlp.gate_up",), ("mlp.gate_up",)),  # ... and on the other 10.x classes
     ]
     assert (
@@ -5679,7 +5724,7 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
     native = full.bytes_per_step(1, 58, stored=KEPT)
     assert native["stored"] == read["stored"] + fused and copied["copies"] - native["copies"] == read["stored"] + 2 * 64 * 34816 * 5120 - fused
     # the stack native with its library rows keeps the weight of every multiply on its stored codes on compute capability 10.0,
-    # and all but the in-projections on the other 10.x classes: what its plan asks for, what it holds, what a step reads
+    # 10.3 and 10.7, and all but the in-projections on the other 10.x classes: what its plan asks for, what it holds, what a step reads
     others = FIVE[1:]
     # ... with the one workspace the library's attention is handed
     asked = [full.memory_bytes(1, 90, kept, kept) + flashinfer_calls.WORKSPACE_BYTES for kept in (FIVE, others)]
@@ -6355,31 +6400,51 @@ def test_every_multiply_on_its_stored_format_through_a_session(monkeypatch):
 
 
 def test_the_projection_row_on_other_classes_and_row_counts():
-    """The row of the FP8 projection entry serves compute capability 10.0 and up to 32 rows.  On every other class, and
-    above 32 rows, the block stays on its multiply over a copy and the plan prints the fallback reason; the entry is not
-    selected onto a class or a row count its row does not claim; a block selected back onto the copy is on its fallback
-    row; and a row that names another form of the entry is served in that form."""
+    """The row of the FP8 projection entry serves the classes its form has run on -- compute capability 10.0, 10.3 and
+    10.7 -- and up to 32 rows.  On every other class, and above 32 rows, the block stays on its multiply over a copy and the plan
+    prints the fallback reason; the entry is not selected onto a class or a row count its row does not claim; a block
+    selected back onto the copy is on its fallback row; and a row that names another form of the entry is served in that
+    form."""
     from dataclasses import replace
 
     from model_samples import census
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
 
-    for cc, sms in (((10, 3), 152), ((10, 7), 212), ((12, 0), 170)):
-        planned, model = _stack_plan(2, cc=cc, sms=sms)
-        assert planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", cc
-        line = next(line for line in planned.table().splitlines() if line.split()[0] == "projection.fp8.in")
-        assert line.endswith("fallback: bf16 copy of 8-bit weights") and "torch.matmul over a bf16 copy" in line, line
-        with pytest.raises(NotImplementedError, match=rf"^cudnn.Fp8ProjectionDecode serves compute capability 10.0; this device is {cc[0]}.{cc[1]}$"):
-            _stack_plan(2, cc=cc, sms=sms, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
-    for sequences, key in ((32, "fe.fp8_projection_decode"), (33, "cublas.bf16_dequantized")):
-        planned, model = _stack_plan(2, sequences=sequences)
-        assert planned.rows["projection.fp8.in"].key == key, sequences
-    with pytest.raises(
-        NotImplementedError,
-        match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32, weights 16384 x 5120 and 14336 x 5120; this run has 33 sequences x 1 tokens per sequence$",
-    ):
-        _stack_plan(2, sequences=33, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+    # a class the row does not name -- a 10.x class its form has not run on (no such part is known today: 10.1 stands for one, and the
+    # plan answers for it all the same) and 12.x: the copy, and no --provider puts the entry there
+    for cc, sms in (((10, 1), 148), ((12, 0), 170)):
+        for stack in ("native", "fe-entries"):
+            planned, model = _stack_plan(2, stack, cc=cc, sms=sms)
+            assert planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", (cc, stack)
+            line = next(line for line in planned.table().splitlines() if line.split()[0] == "projection.fp8.in")
+            assert line.endswith("fallback: bf16 copy of 8-bit weights") and "torch.matmul over a bf16 copy" in line, line
+            with pytest.raises(
+                NotImplementedError, match=rf"^cudnn.Fp8ProjectionDecode serves compute capability 10.0 or 10.3 or 10.7; this device is {cc[0]}.{cc[1]}$"
+            ):
+                _stack_plan(2, stack, cc=cc, sms=sms, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+    # the classes the row names -- compute capability 10.0, 10.3 and 10.7: the entry up to 32 rows and the copy from 33, which no --provider changes
+    for cc, sms in (((10, 0), 148), ((10, 3), 152), ((10, 7), 212)):
+        for stack in ("native", "fe-entries"):
+            for sequences, key in ((1, "fe.fp8_projection_decode"), (32, "fe.fp8_projection_decode"), (33, "cublas.bf16_dequantized")):
+                planned, model = _stack_plan(2, stack, cc=cc, sms=sms, sequences=sequences)
+                assert planned.rows["projection.fp8.in"].key == key, (cc, stack, sequences)
+                assert bool(planned.rows["projection.fp8.in"].fallback) == (sequences == 33), (cc, stack, sequences)
+            line = next(line for line in _stack_plan(2, stack, cc=cc, sms=sms)[0].table().splitlines() if line.split()[0] == "projection.fp8.in")
+            assert "cudnn.Fp8ProjectionDecode" in line and "fallback" not in line, line
+            with pytest.raises(
+                NotImplementedError,
+                match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32, weights 16384 x 5120 and 14336 x 5120; this run has 33 sequences x 1 tokens per sequence$",
+            ):
+                _stack_plan(2, stack, cc=cc, sms=sms, sequences=33, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+        # with the block on its entry no block of the stack native is on a fallback row, and the step can be recorded
+        assert (
+            _stack_plan(2, cc=cc, sms=sms)[0].recordable() == ""
+            and "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=cc, sms=sms, sequences=33)[0].recordable()
+        )
+    assert (
+        "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=(10, 1), sms=148)[0].recordable()
+    ), "a class the row does not name: launched from Python"
     # on the class and at 1 row: the entry's row; selected back onto the copy with --provider: the fallback row with its reason, two exact launches fewer
     planned, model = _stack_plan(2)
     assert planned.rows["projection.fp8.in"].key == "fe.fp8_projection_decode" and not planned.rows["projection.fp8.in"].fallback
@@ -6748,8 +6813,11 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
             assert all(form[name] == value for name, value in at.form), (at.rows, count)
             assert tuple(real.launch_facts(count).shape) == (SWIGLU_SHAPE if count <= 32 else ((1, 1, 148), (192, 1, 1), 230400)), count
         assert real.launch_facts(at.rows[0]).symbols == (), "nothing is compiled on the host"
-        with pytest.raises(NotImplementedError, match=r"serves at most 64 rows per call"):
-            entry.form_for(65)
+        # past one token tile every instance runs a grid of 64-token tiles, which no row of the table claims; past the entry's own
+        # ceiling it declines by name
+        assert entry.form_for(65)["TOKEN_TILE"] == 64 and entry.form_for(8192) == entry.form_for(65)
+        with pytest.raises(NotImplementedError, match=r"serves at most 8192 rows per call"):
+            entry.form_for(8193)
     first = fe.SwigluFp4DecodeBlock(rows[0], model, facts, options)._build("cpu")
     assert first.form_for(8)["TOKEN_TILE"] == 8 and first.form_for(9)["TOKEN_TILE"] == 16, "the first row's instance past its row's range: another kernel"
     narrow = QwenDense(replace(model.geometry, hidden=4096), ("another hidden width",))
@@ -7101,12 +7169,16 @@ def test_the_gate_up_rows_on_other_classes_row_counts_and_widths():
         33,
         64,
     ), "--provider: the row of the run's rows"
-    # the other 10.x classes: the rows are the entry's; the in-projection, whose row serves compute capability 10.0 alone, is on its
-    # multiply over a copy there, and the plan counts it so
+    # the other 10.x classes: the rows are the entry's.  On compute capability 10.3 and 10.7, which the in-projection's row names too, the
+    # step is the one of 10.0; on a 10.x class it does not name (10.1 stands for one) the in-projection is on its multiply over a copy
+    # and the plan counts it so
     for cc, sms in (((10, 3), 152), ((10, 7), 212)):
         planned, model = _stack_plan(64, cc=cc, sms=sms)
-        assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", cc
-        assert census.table(planned).splitlines()[-1].startswith("  per step: 420 launches on 11 exact rows"), "the 484 less the 64 in-projections"
+        assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "fe.fp8_projection_decode", cc
+        assert census.table(planned).splitlines()[-1].startswith("  per step: 484 launches on 12 exact rows"), "the step of compute capability 10.0"
+    planned, model = _stack_plan(64, cc=(10, 1), sms=148)
+    assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized"
+    assert census.table(planned).splitlines()[-1].startswith("  per step: 420 launches on 11 exact rows"), "the 484 less the 64 in-projections"
     # compute capability 12.x: the multiply over a copy, with its reason; --provider cannot put the entry there
     planned, model = _stack_plan(2, cc=(12, 0), sms=170)
     assert planned.rows["mlp.gate_up"].key == fallback
@@ -7676,11 +7748,98 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     capsys.readouterr()
     try:
         spec.loader.exec_module(module)
-        code = module.main(_draft(_stacked(["--force-tokens", "24", *arguments])))
+        count = [] if "--perf" in arguments else ["--force-tokens", "24"]  # the performance mode's count is its own
+        code = module.main(_draft(_stacked([*count, *arguments])))
     finally:
         sys.path[:] = paths
     captured = capsys.readouterr()
     return code, captured.err.splitlines(), captured.out
+
+
+def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, capsys, tmp_path):
+    """``main()`` with ``--perf`` and draft tokens on ``native``, on the stand-in providers and the stand-in profiler, to
+    its last line: ``[02] PASS``.  The mode says what it will run before the load; the checked request is the ordinary
+    request without a traced pass, and its checks leave the kernels to the mode; the kernel check is printed once,
+    behind the traced request; the report says that every step is launched from Python and calls itself
+    ``orientation``; the seeded model prints no rate; the file has the mode's schema.  A launch more between two exact
+    rows of the traced steps fails the run and prints no rate; without a profiler the run is ``RAN``, never ``PASS``."""
+    from model_samples import observe
+
+    monkeypatch.setattr(observe, "TOOL", "a-driver-tool-this-machine-does-not-have")  # the observation asks nothing of the machine the test runs on
+    monkeypatch.chdir(tmp_path)
+    three = '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}'
+    mode = ["--stack", "native", "--speculative-config", three, "--perf", "--perf-steps", "10", "--perf-requests", "2", "--perf-warmup", "4"]
+    code, lines, out = _speculative_run(monkeypatch, capsys, mode)
+    assert (code, lines[-1], out) == (0, "[02] PASS", ""), lines[-6:]
+    said = next(index for index, line in enumerate(lines) if line.startswith("[02] performance mode with 3 draft tokens: one checked request and its checks, "))
+    table = next(index for index, line in enumerate(lines) if line.startswith("served by (decided before the load"))
+    load = next(index for index, line in enumerate(lines) if line.startswith("[02] stage "))
+    assert said < table < load and lines[said].endswith("; every step is launched from Python"), "a rule and counts, before the load"
+    decoding = next(line for line in lines if line.startswith("[02] decoding: "))
+    assert "then 11 new tokens in steps of 3 draft passes and one verify step; the checks follow, then the performance mode" in decoding
+    checked = next(line for line in lines if line.startswith("[02] checks on every step: "))
+    assert "the kernels of the traced steps" not in checked and "a traced pass" not in decoding, "the kernel check and the traced pass are the mode's"
+    begun = lines.index(
+        "[02] performance mode: a warm-up request, 2 timed requests of 11 new tokens, then a traced request and the kernel check on its first steps; "
+        "the report follows"
+    )
+    (kernels,) = _kernel_lines(lines)
+    report = lines.index("cuDNN Frontend model sample: decode performance report with 3 draft tokens")
+    assert begun < lines.index("  " + kernels) < report and kernels.endswith("    PASS") and "23 on exact rows, in the wiring order" in kernels
+    assert lines[report + 1] == "record class          orientation, not a number of record: reduced model; fallback rows present;"
+    assert lines[report + 2].startswith("                      launched from Python; other processes not observed; ")
+    assert lines[report + 3].startswith("launch path           every step is launched from Python -- ")
+    for line in (
+        "GPU         stated device, compute capability 10.0, 148 SMs",
+        "            other compute processes: not observed (nvidia-smi not found)",
+        "protocol    warm-up 5 new tokens | timed 11 new tokens x 2 requests, end token ignored",
+        "            launched from Python, not captured",
+        "checks      the checked request, against decode steps of the same tokens and against the reference: PASS",
+        "            timed requests give the checked request's tokens and kept counts: PASS",
+        "            kernels, traced steps: PASS",
+        "decode rate           not printed for a reduced model: its acceptance is scheduled, not measured",
+        "                      new tokens per step: 2.50 (1.50 of 3 drafted tokens kept, scheduled)",
+        "plain decode          not run by this mode: --perf without draft tokens reports it, in a run of its own",
+    ):
+        assert line in lines[report:], line
+    assert all(len(line) <= 110 for line in lines[report : lines.index("[02] PASS") - 3]), "the screen of the mode"
+    assert not any(
+        line.startswith(("text path ", "first token ", "steps (", "traced pass ", "rate ")) for line in lines
+    ), "the mode's report, not the ordinary one"
+    (written,) = list(tmp_path.glob("report-*.json"))
+    data = json.loads(written.read_text())
+    assert data["schema"] == "model-sample-performance-draft/1" and data["environment"]["stack"] == "native" and data["checks"]["kernels"] == "PASS"
+    assert data["record"]["class"] == "orientation" and "launched from Python" in data["record"]["reasons"] and not data["record"]["performance_claim_eligible"]
+    assert (data["protocol"]["draft_tokens"], data["protocol"]["acceptance"], data["protocol"]["traced_steps"]) == (3, "scheduled", 4)
+    assert len(data["model"]["drafter_served_by"]) == 13 and data["model"]["drafter_served_by"]["draft.silu_mul"] == "torch_ref.silu_mul"
+    assert data["statistics"]["decode_rate"]["value"] is None and str(tmp_path) not in written.read_text()
+
+    # one launch more in front of the in-projection of the verify step, between two exact rows of the traced steps: the run fails, no rate
+    code, lines, out = _speculative_run(monkeypatch, capsys, [*mode, "--perf-report", "extra.json"], projection_defect="extra")
+    assert (code, lines[-1], out) == (1, "[02] FAIL", ""), lines[-6:]
+    assert _kernel_lines(lines)[0].endswith("    FAIL") and any(line.startswith("            kernels, traced steps: FAIL (") for line in lines)
+    assert "decode rate           not printed: the kernels of the traced steps are not the plan's" in lines
+    assert "a check did not hold" in json.loads((tmp_path / "extra.json").read_text())["record"]["reasons"]
+    # the profiler out: the kernels were not observed, and the run says so in its last line and on its screen -- never PASS
+    reason = "the profiler failed (no tracing library)"
+    code, lines, out = _speculative_run(monkeypatch, capsys, [*mode, "--perf-report", "blind.json"], profiler=reason)
+    assert (code, lines[-1], out) == (0, f"[02] RAN native stack (kernels not observed: {reason})", "") and "[02] PASS" not in lines
+    assert f"            kernels, traced steps: NOT OBSERVED ({reason})" in lines
+    assert "kernels not observed" in json.loads((tmp_path / "blind.json").read_text())["record"]["reasons"]
+    # a report file that exists is never written over: one ERROR line before the load, and the file is as it was
+    kept = (tmp_path / "blind.json").read_text()
+    code, lines, out = _speculative_run(monkeypatch, capsys, [*mode, "--perf-report", "blind.json"])
+    assert code == 1 and lines[-1] == "[02] ERROR --perf-report blind.json: the file exists, and a report file is never written over", lines[-3:]
+    assert (tmp_path / "blind.json").read_text() == kept and not any(line.startswith("[02] stage ") for line in lines)
+    # a count below what the seeded schedule needs is not raised by the mode: one ERROR line before the plan, which names the flag
+    # that was typed and the count to type -- the count behind a request's first new token, one fewer than the new tokens
+    short = [*("6" if word == "10" else word for word in mode), "--perf-report", "short.json"]
+    code, lines, out = _speculative_run(monkeypatch, capsys, short)
+    assert code == 1 and lines[-1] == (
+        "[02] ERROR --perf-steps 6: the seeded run schedules its steps to keep 0 to 3 drafted tokens in turn and needs 8 new tokens to keep "
+        "every count once: --perf-steps 7 or more, the count behind a request's first new token"
+    ), lines[-3:]
+    assert not (tmp_path / "short.json").exists() and not any(line.startswith(("[02] stage ", "served by ")) for line in lines)
 
 
 def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
@@ -7700,8 +7859,14 @@ def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
         "--speculative-config",
         '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}',
     ]
+    import importlib
+
+    package = importlib.import_module("model_samples")
+    monkeypatch.delitem(sys.modules, "model_samples.perf_draft", raising=False)  # another test of this module imported it:
+    monkeypatch.delattr(package, "perf_draft", raising=False)  # neither the module nor the package's name for it is there before the run
     code, lines, out = _speculative_run(monkeypatch, capsys, three)
     assert (code, lines[-1], out) == (0, "[02] PASS", ""), lines[-6:]
+    assert "model_samples.perf_draft" not in sys.modules and not hasattr(package, "perf_draft"), "an ordinary run does not import the mode's module"
     (kernels,) = _kernel_lines(lines)
     # ... 13 of them the cuDNN Frontend rows' and the lookup's, five the library rows': two down multiplies, the attention layer's
     # out-projection, the attention core, the head
@@ -7915,7 +8080,8 @@ def test_the_library_rows_through_a_session_and_what_fails_them(monkeypatch):
 def test_the_library_rows_under_the_passes_of_a_speculative_step(monkeypatch):
     """The rows of FlashInfer in a step of speculative decoding on ``native``: a session with a drafter on the CPU, the real
     adapters over the stand-in of the library.  The library's rows serve the prompt's decode steps and the verify step as
-    they serve a session without a drafter, and the passes of the drafter call none of them.  The sites of a traced step
+    they serve a session without a drafter, and the passes of this drafter call none of them: the library's two rows of
+    the drafter's table name the published widths, and the drafter of the tiny geometry has others.  The sites of a traced step
     are the passes' and then the model's, and a line of the check is its own site's: the kernel the library launched is
     named on the rows of the MODEL's sites, behind the passes, whichever class or grid the library chose there, and the
     lookup of the passes on its own row; the same call after a tuning of the operation fails the check by its form."""
@@ -7940,11 +8106,16 @@ def test_the_library_rows_under_the_passes_of_a_speculative_step(monkeypatch):
     # every plan of the session made its first use before the load, and the library was called at the rows of both kinds of step
     assert session.plan.first_used and session.prefill_plan.first_used and session.draft_plan.first_used
     assert {call[:3] for call in LIBRARY_CALLS} == {("mm_fp4", "cute-dsl", 1), ("mm_fp4", "cute-dsl", 6), ("bmm_fp8", "auto", 1), ("bmm_fp8", "auto", 6)}
-    assert all(row.key.startswith(("torch_ref.", "torch.")) for row in session.draft_plan.rows.values()), "no row of the drafter's table is a library's"
-    # the three tables: the library's rows in the verify plan and in the prompt's decode plan, a chain in every row of the drafter's but its lookup
+    assert all(row.key.startswith(("torch_ref.", "torch.")) for row in session.draft_plan.rows.values()), "no row of this drafter's plan is a library's"
+    assert {rows[0].key for rows in configs.DRAFTER_PROVIDERS.values() if rows[0].key.startswith("flashinfer.")} == {
+        "flashinfer.decode_attention",
+        "flashinfer.mm_fp4_head",
+    }, "the two rows of the table that are: for a drafter of the published widths"
+    # the three tables: the library's rows in the verify plan and in the prompt's decode plan; in the drafter's a chain in ten rows and
+    # PyTorch's own launches in three (the lookup, SiLU x up, the token choice)
     tables = session._tables()
     assert tables.count("  by provider: cuDNN FE 7 | FlashInfer 4 | PyTorch 2 | unverified in CI: 4\n") == 2
-    assert tables.count("  by provider: fallbacks 12 (PyTorch chains 12) | PyTorch 1\n") == 1 and tables.count("served by (") == 3
+    assert tables.count("  by provider: fallbacks 10 (PyTorch chains 10) | PyTorch 3\n") == 1 and tables.count("served by (") == 3
     # a step of this session reads every weight of a multiply on its stored codes: the model's own bytes, no copy among them
     moved = session.report().bytes
     assert moved["copies"] == moved["weights"] and 0 < moved["stored"] < moved["weights"], moved
@@ -9491,7 +9662,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 49 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 58 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):

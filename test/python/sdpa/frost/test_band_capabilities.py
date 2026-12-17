@@ -24,6 +24,7 @@ from typing import Optional
 import cudnn
 import pytest
 
+from cudnn.frost.tile_dsl.constants import MASK_BOUND_LIMIT
 from cudnn.sdpa import band
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.bwd import engines as bwd_engines
@@ -713,6 +714,24 @@ def test_negative_right_bound_is_still_refused_by_the_forward_probe():
             # claim decides, so a row that serves widening still serves -1 (the
             # analyzer rejects the value before any engine runs).
             assert reason == (None if caps.right_band_widening else band.feature_reason(band.LABEL_RIGHT_FINITE)), spec.name
+
+
+def test_forward_probe_declines_band_bounds_past_the_mask_arithmetic():
+    # The kernels add band bounds to Int32 token coordinates; the probe refuses a bound that could wrap rather than
+    # letting the trace raise at plan build. The largest legal bounds stay admitted.
+    for kind, spec in _rows():
+        if kind != "fwd":
+            continue
+        caps = spec.capabilities
+        if caps.right_band_widening:
+            assert _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_right(MASK_BOUND_LIMIT - 1))) is None, spec.name
+            reason = _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_right(MASK_BOUND_LIMIT)))
+            assert reason is not None and "diagonal_band_right_bound" in reason, (spec.name, reason)
+        if declares(caps, right=band.RIGHT_CAUSAL, left_window=True):
+            sample = legal_facts(kind, caps, s_kv=128, **band_window(MASK_BOUND_LIMIT - 1, causal=True))
+            assert probe_matches(kind, caps, sample, None), (spec.name, _probe(kind)(caps, sample))
+            reason = _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_window(MASK_BOUND_LIMIT, causal=True)))
+            assert reason is not None and "diagonal_band_left_bound" in reason, (spec.name, reason)
 
 
 # ---------------------------------------------------------------------------

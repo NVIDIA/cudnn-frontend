@@ -32,7 +32,8 @@ cell places a row -- alone, in a batch, permuted, inserted -- the row brings its
   a part with less shared memory lowers the row to, and the pick's early-release twin -- the two release orders are compared at
   every row count of those classes (the per-row scale form ships the late release only: it has no such twin, and its classes with
   more than one K slice take the 64-row weight tile only: they have no other-tile arm);
-* the operands hold their bytes after the launches; 32 -> 33 rows is the typed decline, never another provider;
+* the operands hold their bytes after the launches; 8,192 -> 8,193 rows is the typed decline, never another provider;
+* a call of more than 32 rows (a grid of 32-row token tiles in one launch) replays bitwise and writes the bytes its rows write alone;
 * goldens: one small case per byte class and token tile (rows 3 / 12 / 20), compared only after the replay and the reference passed.
   Record a missing set into a NEW directory with ``CUDNN_DETERMINISM_RECORD``; a golden belongs to the one runtime that recorded it.
 
@@ -74,7 +75,7 @@ from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_conf
 pytestmark = [pytest.mark.L0, pytest.mark.no_workspace_shim]
 
 Form = kcfg.Form
-MAX_ROWS = kcfg.MAX_ROWS
+MAX_ROWS = kcfg.ONE_TILE_ROWS  # the rows of ONE token tile: every count up to it is a rendering of its own (the cells below walk them)
 ALL_ROWS = tuple(range(1, MAX_ROWS + 1))
 GOLDEN_ROWS = (3, 12, 20)  # one row count per token tile (8 / 16 / 32)
 
@@ -339,17 +340,41 @@ def test_inputs_are_not_modified(numerics):
     assert_bitwise(snapshot(ops), before, f"{did(numerics)}: the operands after six launches")
 
 
-def test_thirty_two_to_thirty_three_rows_is_the_typed_decline():
+def test_past_the_served_rows_is_the_typed_decline():
     """The row ceiling is a ``NotImplementedError`` at the launch and at the plan-time compile -- never another kernel or provider."""
     dev = device_or_skip()
     numerics = CLASSES[2]
+    g = numerics.GEOM
     k = _entry(dev, numerics)
-    ops = make_operands(numerics.GEOM, MAX_ROWS + 1, dev, seed=33)
+    ops = make_operands(g, MAX_ROWS + 1, dev, seed=33)
     snapshot(run(k, ops, ops["activation"][:MAX_ROWS]))
-    with pytest.raises(NotImplementedError, match="at most 32 rows"):
-        run(k, ops)
-    with pytest.raises(NotImplementedError, match="at most 32 rows"):
-        k.compile(MAX_ROWS + 1)
+    past = dict(ops, activation=torch.zeros(kcfg.MAX_ROWS + 1, g.IN_FEATURES, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn))
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+        run(k, past)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+        k.compile(kcfg.MAX_ROWS + 1)
+
+
+GRID_ROWS = (33, 100, 257)
+
+
+@pytest.mark.parametrize("numerics", CLASSES, ids=did)
+def test_a_token_grid_replays_and_keeps_each_rows_bytes(numerics):
+    """More than 32 rows in ONE call (a grid of 32-row token tiles): three executions write the same bytes, and they are the bytes
+    of the same rows launched alone -- at 33 rows (the second tile holds one row), 100 and 257; a row keeps them in the reversed
+    batch, where it sits in another tile at another column.  The fp64 reference under the class's bound holds at every count."""
+    dev = device_or_skip()
+    ops = make_operands(numerics, max(GRID_ROWS), dev, seed=700, kind="wide")
+    k = _entry(dev, numerics)
+    alone = torch.cat([snapshot(run(k, take_rows(ops, slice(t, t + 1))))["out"] for t in range(max(GRID_ROWS))])
+    for rows in GRID_ROWS:
+        head = take_rows(ops, slice(0, rows))
+        actual = assert_replays(lambda: run(k, head), repeats=3)
+        _in_bound(actual["out"], head, head["activation"], numerics, f"{did(numerics)} token grid rows {rows}")
+        assert_bitwise(actual, {"out": alone[:rows]}, f"{did(numerics)}: {rows} rows in one call against each row alone")
+        assert k.cfg_for(rows) is k.grid_cfg and k.cfg_for(rows).ROWS == kcfg.GRID_ROWS
+    perm = torch.arange(max(GRID_ROWS) - 1, -1, -1, device=dev)
+    assert_bitwise(snapshot(run(k, take_rows(ops, perm))), {"out": alone[perm.cpu()]}, f"{did(numerics)}: the reversed batch of {max(GRID_ROWS)} rows")
 
 
 @pytest.mark.parametrize("rows", GOLDEN_ROWS, ids=rid)
