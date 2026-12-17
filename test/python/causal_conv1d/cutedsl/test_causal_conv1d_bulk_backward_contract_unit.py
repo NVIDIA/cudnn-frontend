@@ -333,7 +333,7 @@ def test_unknown_schedule_fails_at_construction(schedule):
         api_class(x, torch.zeros(8, 4, dtype=x.dtype), x, schedule=schedule)
 
 
-def test_packed_requires_one_row_and_no_more_sequences_than_tokens(monkeypatch):
+def test_packed_requires_one_row_and_bounds_tiles_by_tokens(monkeypatch):
     backward, _, api_class, _ = _load_backward()
     monkeypatch.setattr(backward, "cutedsl_state", lambda: (True, None))
 
@@ -347,15 +347,10 @@ def test_packed_requires_one_row_and_no_more_sequences_than_tokens(monkeypatch):
     with pytest.raises(ValueError, match="Packed X must have B=1"):
         api.check_support()
 
-    x = x[:1]
-    api = api_class(
-        x,
-        torch.zeros(8, 4, dtype=x.dtype),
-        torch.zeros_like(x),
-        torch.empty(4, dtype=torch.int32),
-    )
-    with pytest.raises(ValueError, match="cannot exceed total_T"):
-        api.check_support()
+    # More sequences than tokens: at most one tile per token is ever needed.
+    api, *_ = _support_checked_api(monkeypatch, tokens=2, num_sequences=3)
+    assert api.packed_tile_capacity == 2
+    assert api.packed_tile_capacity_for(5) == 2
 
 
 def test_backward_rejects_wrong_packed_metadata_dtype(monkeypatch):
@@ -375,6 +370,19 @@ def test_backward_rejects_wrong_packed_metadata_dtype(monkeypatch):
 def test_backward_uses_the_shared_architecture_allowlist(monkeypatch):
     with pytest.raises(RuntimeError, match="does not support compute capability"):
         _support_checked_api(monkeypatch, capability=(10, 1))
+
+
+def test_backward_serves_sm107_only_with_a_dsl_for_its_target(monkeypatch):
+    backward, *_ = _load_backward()
+
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda compute_capability: None)
+    api, *_ = _support_checked_api(monkeypatch, capability=(10, 7))
+    assert api.kernel_variant == _support_checked_api(monkeypatch, capability=(10, 3))[0].kernel_variant
+
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda compute_capability: "an older compiler" if compute_capability == (10, 7) else None)
+    with pytest.raises(RuntimeError, match="causal_conv1d_bulk backward: an older compiler"):
+        _support_checked_api(monkeypatch, capability=(10, 7))
+    _support_checked_api(monkeypatch, capability=(10, 3))
 
 
 @pytest.mark.parametrize("case", ["rank", "shape", "dtype", "stride", "alignment"])

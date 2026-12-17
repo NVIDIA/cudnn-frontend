@@ -22,6 +22,11 @@ virtual Y, the graph's intermediate dtype) before it is quantized. A virtual qua
 pointwise ``identity`` whose output is FP32, FP16 or BF16: the kernel writes that output, Y converted to its dtype,
 under the rules of Y.
 
+The scale may be zero-centered: a pointwise add of the weight and a one-element pass-by-value scalar of value 1 (a
+``tensor_scalar``, or a host FP32 tensor bound at execute; every execute checks the value of a ``RUNTIME_PARAM`` or a
+host tensor), in either operand order, whose virtual output of dtype FP32, FP16 or BF16 is the rmsnorm scale. The engine then reads the weight and scales by its
+sum with 1, rounded to that dtype (``_spec``), under every epilogue above.
+
 With the rmsnorm node's ``enable_pdl`` the kernel launches with programmatic dependent launch: it may start while
 the preceding kernel on the stream finishes, waits for that kernel's writes before it reads an operand, and lets the
 next kernel start once its rows are written. The bits are those of the same graph without it. Under
@@ -52,7 +57,8 @@ from dataclasses import dataclass
 from math import prod
 from typing import Dict, Optional
 
-from cudnn import behavior_note, data_type, numerical_note, tensor_reordering
+from cudnn import behavior_note, data_type, numerical_note, scalar_type, tensor_reordering
+from cudnn._device import pointer_device
 from cudnn.datatypes import _dlpack_code_bits
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import device as devices
@@ -113,7 +119,9 @@ class _RmsNorm:
     with programmatic dependent launch. ``fp32_sum`` normalizes the FP32 sum of the residual add, which
     ``operands["sum"]`` stores rounded. ``sf_linear`` is the tensor of the scale bytes in the linear layout when the
     graph writes both layouts. The row operand Y of a quantized graph is Y itself or, with ``copy_dtype``, the output of
-    an identity of the virtual Y in that dtype.
+    an identity of the virtual Y in that dtype. With ``zero_centered``, a dtype tag, ``scale`` is the weight ``w`` of a
+    scale ``1 + w`` rounded to that dtype, and ``one`` the scalar the graph adds to it when an execute may set it (a
+    ``RUNTIME_PARAM`` or a host tensor; a ``COMPILE_TIME_CONST`` is 1).
     """
 
     operands: Dict[str, object]
@@ -135,6 +143,8 @@ class _RmsNorm:
     fp32_sum: bool = False
     sf_linear: Optional[object] = None
     copy_dtype: str = ""
+    zero_centered: str = ""
+    one: Optional[object] = None
 
     @property
     def residual(self) -> bool:
@@ -202,8 +212,8 @@ def _match(graph) -> _RmsNorm:
         raise NotImplementedError(f"{NAME} serves RMSNorm forward only")
     if facts.compute_dtype not in (None, data_type.FLOAT):
         raise NotImplementedError(f"{NAME} computes in FP32")
-    if facts.adaptive or facts.extended_affine or facts.zero_centered_gamma:
-        raise NotImplementedError(f"{NAME} requires a per-channel scale without adaptive or zero-centered affine")
+    if facts.adaptive:
+        raise NotImplementedError(f"{NAME} requires a per-channel scale, not an adaptive one")
     if facts.bias_t is not None:
         raise NotImplementedError(f"{NAME} does not support a bias")
     if facts.scale_t is None:
@@ -218,6 +228,7 @@ def _match(graph) -> _RmsNorm:
     reason = ga.rowwise_axes_mismatch(facts) or ga.quantize_coverage_mismatch(facts)
     if reason:
         raise NotImplementedError(f"{NAME}: {reason}")
+    zero_centered = _match_zero_centered(facts)
     operands = {"X": facts.x_t, "Y": facts.y_t}
     fp32_sum = facts.x_addends != () and _match_residual_add(facts, operands)
     quantized = _match_quantization(facts, operands)
@@ -284,7 +295,26 @@ def _match(graph) -> _RmsNorm:
 
     # ``CUDNN_FRONTEND_DISABLE_PDL=1`` launches every graph-API plan plainly, this one included.
     pdl = facts.enable_pdl and graph_pdl_default()
-    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra, pdl=pdl, fp32_sum=fp32_sum)
+    return _RmsNorm(
+        operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra, pdl=pdl, fp32_sum=fp32_sum, **zero_centered
+    )
+
+
+def _match_zero_centered(facts) -> dict:
+    """The ``_RmsNorm`` fields of a zero-centered scale (the dtype ``1 + w`` is rounded to, and the scalar added to the
+    weight when an execute may set it), empty without one. The analyzer admits a declared value of 1 only, so only a
+    ``COMPILE_TIME_CONST`` folds; a ``RUNTIME_PARAM`` or a host tensor is read, and checked, at every execute."""
+    if not facts.zero_centered_gamma:
+        return {}
+    dtype = _DTYPES.get(facts.scale_add_dtype)
+    if dtype is None:
+        raise NotImplementedError(f"{NAME} rounds a zero-centered scale 1 + w to FP32, FP16 or BF16, got {facts.scale_add_dtype}")
+    one = facts.scale_one_t
+    if one.scalar_type == scalar_type.COMPILE_TIME_CONST:
+        return dict(zero_centered=dtype)
+    if _DTYPES.get(one.get_data_type()) != "fp32":
+        raise NotImplementedError(f"{NAME} requires the offset of a zero-centered scale read at execute to be an FP32 scalar")
+    return dict(zero_centered=dtype, one=one)
 
 
 @dataclass(frozen=True)
@@ -608,13 +638,16 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         self.kernels = kernels
         self.overrides = overrides
         self.device = device
-        self.cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum)
+        self.cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum, op.zero_centered)
         self.part = part
         self.sm_count = sm_count
+        from ._schedule import compiled_ctas
+
+        self._ctas = {knobs: compiled_ctas(compiled, knobs, self.cls, device) for knobs, compiled in kernels.items()}
         self.w_bytes = ELEMENT_BYTES[op.w_dtype] * op.hidden
         bits = {"Y": 8 * ELEMENT_BYTES[op.y_dtype], "Q": op.quant.element_bits if op.quant is not None else 0}
         self.element_bits = {what: bits.get(what, 8 * ELEMENT_BYTES[op.in_dtype]) for what in op.operands}
-        tensors = (*op.operands.values(), op.scale, op.rstd, op.eps, op.factor, op.sf, op.sf_linear)
+        tensors = (*op.operands.values(), op.scale, op.rstd, op.eps, op.factor, op.sf, op.sf_linear, op.one)
         self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in tensors if t is not None}
         self._launches = {}
         self._geometries = {}
@@ -649,7 +682,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         key = tuple(layouts.items())
         launch = self._launches.get(key)
         if launch is None:
-            from ._schedule import schedule_for
+            from ._schedule import grid_for, schedule_for
             from .kernel import launch_grid
 
             rows = layouts["X"].rows
@@ -658,7 +691,9 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             sf_bytes = _scale_span(rows, self.op.hidden, self.op.quant, self.op.sf_layout) if self.op.sf is not None else 0
             sf_linear_bytes = sf_numel(rows, self.op.hidden, self.op.quant.block, "linear") if self.op.sf_linear is not None else 0
             compiled = self.kernels[schedule.knobs]
-            launch = _Launch(compiled, launch_grid(compiled.config, rows, schedule.grid), spans, 4 * rows, sf_bytes, sf_linear_bytes)
+            # The persistent grid also fits the compiled kernel's occupancy, which the schedule only estimates.
+            grid = grid_for(schedule.knobs, self.cls, rows, self.part, self.sm_count, self._ctas[schedule.knobs])
+            launch = _Launch(compiled, launch_grid(compiled.config, rows, grid), spans, 4 * rows, sf_bytes, sf_linear_bytes)
             if len(self._launches) >= self.MAX_LAUNCHES:
                 self._launches.clear()
             self._launches[key] = launch
@@ -712,7 +747,8 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         op = self.op
         if not self.overrides:
             raise ValueError(f"{NAME}: shape overrides require a graph built with is_override_shape_enabled=True")
-        for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon"), (op.factor, "scale of the quantized Y")):
+        scalars = ((op.scale, "scale"), (op.eps, "epsilon"), (op.factor, "scale of the quantized Y"), (op.one, "offset of the zero-centered scale"))
+        for tensor, what in scalars:
             if tensor is not None and pack.index_of(tensor) in pack.overridden:
                 raise ValueError(f"{NAME}: the {what} takes no shape override")
         # Every other override must reach an operand the plan reads its rows from; a bound tensor the plan does not
@@ -784,14 +820,31 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             raise ValueError(f"{NAME}: tensor UID {tensor.uid} must match its declared dtype")
         return ptr, ptr + nbytes
 
-    def _epsilon(self, pack) -> float:
-        index = pack.index_of(self.op.eps)
+    def _host_scalar(self, pack, tensor, what: str) -> float:
+        index = pack.index_of(tensor)
         ptr = pack.native.pointer(index)
         kind, _ = pack.observed_device(index)
-        wrong_dtype = index not in pack.graph_described and pack.native.dtype(index) != self._dtypes[self.op.eps.uid]
+        wrong_dtype = index not in pack.graph_described and pack.native.dtype(index) != self._dtypes[tensor.uid]
         if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4 or wrong_dtype:
-            raise ValueError(f"{NAME}: epsilon must be a host FP32 scalar")
+            raise ValueError(f"{NAME}: {what} must be a host FP32 scalar")
+        # A binding that names no device (a bare address, or a buffer without device metadata) is read only if the
+        # runtime places it in host memory: a host read of device memory ends the process.
+        if kind == -1 and pointer_device(ptr) >= 0:
+            raise ValueError(f"{NAME}: {what} must be a host FP32 scalar")
         return ctypes.c_float.from_address(ptr).value
+
+    def _check_offset(self, pack) -> None:
+        """The offset of a zero-centered scale read at execute is 1, the value the class adds to the weight: the bound
+        value, or the declared value of a ``RUNTIME_PARAM`` the execute leaves unbound (1, the only one the analyzer
+        admits). A bound buffer is a binding even when it is empty."""
+        one = self.op.one
+        if one is None:
+            return
+        index = pack.index_of_uid.get(one.uid)
+        if one.pass_by_value is not None and (index is None or not pack.native.is_filled(index)):
+            return
+        if self._host_scalar(pack, one, "the offset of the zero-centered scale") != 1.0:
+            raise ValueError(f"{NAME}: a zero-centered scale requires an offset of 1")
 
     def _check_overlaps(self, spans: Dict[str, tuple], layouts: Dict[str, RowLayout]) -> None:
         """Outputs are disjoint from each other and from the scales (the RMSNorm scale, and the scale of a quantized Y);
@@ -817,6 +870,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         if pack.device != self.device:
             raise ValueError(f"{NAME}: plan was built for device {self.device}, attempted execute on device {pack.device}")
         op = self.op
+        self._check_offset(pack)
         layouts = self._geometry(pack)
         launch = self.declared if layouts is op.layouts else self._launch(layouts)
         spans = {what: self._device_buffer(pack, tensor, launch.bytes[what], align) for what, tensor, align in self._row_operands}
@@ -848,7 +902,18 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         x = layouts["X"]
         y = layouts["Y"] if op.store_y else x
         y_ptr = spans["Y"][0] if op.store_y else 0
-        args = (spans["X"][0], spans["scale"][0], y_ptr, rstd, x.rows, x.token_stride, y.token_stride, self._epsilon(pack), launch.grid, stream)
+        args = (
+            spans["X"][0],
+            spans["scale"][0],
+            y_ptr,
+            rstd,
+            x.rows,
+            x.token_stride,
+            y.token_stride,
+            self._host_scalar(pack, op.eps, "epsilon"),
+            launch.grid,
+            stream,
+        )
         if op.residual:
             r, h = layouts["residual"], layouts["sum"]
             launch.compiled.execute(
@@ -888,7 +953,9 @@ class BatchInvariantRmsNormEngine(BaseEngine):
             raise NotImplementedError(reason)
         from ._schedule import select_schedule
 
-        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant, fp32_sum=op.fp32_sum, pdl=op.pdl)
+        select_schedule(
+            op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant, fp32_sum=op.fp32_sum, pdl=op.pdl, zero_centered=op.zero_centered
+        )
         return op
 
     def build_plan(self, graph, plan, ctx=None):
@@ -900,7 +967,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
         from ._schedule import part_for, schedule_for
         from .kernel import compile_config, make_config
 
-        cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum)
+        cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum, op.zero_centered)
         part, sm_count = part_for(device, cls)
         schedule = schedule_for(cls, op.rows, part, sm_count, pdl=op.pdl)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))

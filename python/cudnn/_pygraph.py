@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
-from ._device import device_info, ensure_current_context, execution_context, execution_context_matches
+from ._device import device_info, ensure_current_context, execution_context, execution_context_matches, pointer_device
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
@@ -171,6 +171,51 @@ def _observed_span(data) -> Optional[int]:
     if n == 0:
         return 0
     return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
+
+
+_UNKNOWN_DEVICE = (-1, -1)
+
+
+_CUDA_DEVICE_TYPES = ("cuda", 2)  # torch's name, the DLPack kDLCUDA code
+_HOST_DEVICE_TYPES = ("cpu", 1)  # torch's name, the DLPack kDLCPU code
+
+
+def _producer_device(data, ptr: int) -> Tuple[int, int]:
+    """The DLPack ``(device_type, device_id)`` a caller's buffer at ``ptr`` reports, ``(-1, -1)`` when it says nothing:
+    its ``device`` when that names CUDA with an ordinal, or the host, else its ``__dlpack_device__()``. A producer
+    with only a ``__cuda_array_interface__``, or a ``device`` naming CUDA without an ordinal, holds CUDA storage on the
+    device the runtime records for ``ptr``. Only a buffer that names the host is host storage: any other device
+    spelling defers to the protocols."""
+    device = getattr(data, "device", None)
+    kind = getattr(device, "type", None)
+    if kind in _CUDA_DEVICE_TYPES:
+        index = getattr(device, "index", None)
+        if isinstance(index, numbers.Integral) and not isinstance(index, bool):
+            return 2, int(index)
+    elif kind in _HOST_DEVICE_TYPES:
+        return 1, 0
+    dlpack_device = getattr(data, "__dlpack_device__", None)
+    if callable(dlpack_device):
+        device_type, device_id = dlpack_device()
+        return int(device_type), int(device_id)
+    if kind in _CUDA_DEVICE_TYPES:
+        return 2, pointer_device(ptr)
+    if getattr(data, "__cuda_array_interface__", None) is not None:
+        return 2, pointer_device(ptr)
+    return _UNKNOWN_DEVICE
+
+
+def _shortcut_device(data, ptr: int) -> Tuple[int, int]:
+    """The device of a buffer whose geometry a shortcut read without its DLPack capsule: :func:`_producer_device`, else
+    the device its capsule records, else ``(-1, -1)``."""
+    device = _producer_device(data, ptr)
+    if device == _UNKNOWN_DEVICE and callable(getattr(data, "__dlpack__", None)):
+        from .frost.buffers import _dlpack_geometry
+
+        geometry = _dlpack_geometry(data)
+        if geometry is not None:
+            device = (geometry.device_type, geometry.device_id)
+    return device
 
 
 def _producer_itemsize(data, declared_data_type) -> int:
@@ -2739,28 +2784,36 @@ class pygraph:
                 raise ValueError("The graph has no operand layout for ordered execution")
             if self._unrecorded_scalar_uids:
                 self._reject_unrecorded_scalar_keys(tensor_uids)
-            result = self._lowered_graph._execute_ordered(
-                schema,
-                tensor_dict,
-                tensor_uids,
-                self._data_bindings,
-                workspace,
-                override_uids,
-                override_shapes,
-                override_strides,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-            )
+            try:
+                result = self._lowered_graph._execute_ordered(
+                    schema,
+                    tensor_dict,
+                    tensor_uids,
+                    self._data_bindings,
+                    workspace,
+                    override_uids,
+                    override_shapes,
+                    override_strides,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             if result is None:
                 return
             variant_pack = self._finish_ordered(schema, result, workspace, override_uids)
-            self._lowered_graph._execute_ordered_pack(
-                variant_pack.native,
-                variant_pack.workspace,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-                variant_pack.workspace_bytes,
-            )
+            try:
+                self._lowered_graph._execute_ordered_pack(
+                    variant_pack.native,
+                    variant_pack.workspace,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                    variant_pack.workspace_bytes,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             return
 
         # C++ turns a uid map into sorted pointers anyway (graph_interface.h,
@@ -2769,22 +2822,43 @@ class pygraph:
         # dict build here, one map copy in pybind, and one hash lookup per
         # operand there.
         if variant_pack is not None:
-            self._lowered_graph._execute_with_raw_ptrs(
-                variant_pack.address,
-                len(variant_pack),
-                variant_pack.workspace,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-                variant_pack.workspace_bytes,
-            )
+            try:
+                self._lowered_graph._execute_with_raw_ptrs(
+                    variant_pack.address,
+                    len(variant_pack),
+                    variant_pack.workspace,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                    variant_pack.workspace_bytes,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             return
 
         var_pack, _ = self._native_var_pack(uid_to_data, None)
         ws_ptr, ws_bytes = self._workspace_extent(workspace)
-        if cpp_index is not None:
-            self._lowered_graph._execute_plan_at_index(var_pack, ws_ptr, cpp_index, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
-            return
-        self._lowered_graph._execute(var_pack, ws_ptr, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+        try:
+            if cpp_index is not None:
+                self._lowered_graph._execute_plan_at_index(var_pack, ws_ptr, cpp_index, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+            else:
+                self._lowered_graph._execute(var_pack, ws_ptr, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+        except RuntimeError as e:
+            self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+            raise
+
+    def _raise_backend_scale_refusal(self, error, uid_to_data, tensor_dict, tensor_uids):
+        """Raise the ValueError a FROST plan raises when ``error`` is the backend rejecting the bound runtime attn_scale
+        at execute; return otherwise, and the caller re-raises ``error``."""
+        from .sdpa.graph_analyzer import backend_scale_refusal
+
+        bound = uid_to_data
+        if bound is None:
+            bound = dict(self._data_bindings)
+            bound.update(zip(tensor_uids, tensor_dict))
+        refusal = backend_scale_refusal(self, bound, error)
+        if refusal is not None:
+            raise refusal from error
 
     def _variant_pack_uids(self) -> Optional[List[int]]:
         """The graph's caller-filled variant_pack, ASCENDING by uid.
@@ -2852,14 +2926,12 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
-            ptr, tensor = self._describe(data, order[i])
+            ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
             span = _observed_span(data)
+            if span is None and type(data) is not int and 0 in tuple(tensor.dim):
+                span = 0  # the producer's own geometry (its DLPack capsule) holds no element
             if span is not None:
                 span *= _producer_itemsize(data, tensor.data_type)
-            dev = getattr(data, "device", None)
-            dev_type, dev_id = (-1, -1)
-            if dev is not None and getattr(dev, "type", None) is not None:
-                dev_type, dev_id = (2, int(dev.index or 0)) if dev.type == "cuda" else (1, 0)
             native.set_operand(
                 i,
                 ptr,
@@ -2876,7 +2948,7 @@ class pygraph:
     def _workspace_extent_fallback(self, workspace):
         if type(workspace) is int:
             return workspace, None  # A raw address carries no observed capacity.
-        workspace_ptr, workspace_tensor = self._describe(workspace, -1)
+        workspace_ptr, workspace_tensor, _ = self._describe(workspace, -1)
         if not _is_dense(workspace_tensor.dim, workspace_tensor.stride):
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
@@ -3023,7 +3095,9 @@ class pygraph:
         return layout
 
     def _describe(self, data: Any, uid: int):
-        """``(pointer, Tensor)`` for one caller buffer.
+        """``(pointer, Tensor, device)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
+        the buffer reports (:func:`_producer_device`), else the one its DLPack capsule records; ``(-1, -1)`` for a bare
+        address or a buffer that says nothing.
 
         The Tensor carries the buffer's OWN dim/stride/data_type, which need
         not match what the graph declared. ``_normalize`` then re-describes a
@@ -3050,17 +3124,18 @@ class pygraph:
         if type(data) is int:  # bare device address
             declared = self._tensor_by_uid.get(uid)
             if declared is None or not declared.dim:
-                return data, Tensor(uid=uid)
+                return data, Tensor(uid=uid), _UNKNOWN_DEVICE
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
             storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type)
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
         if dim is not None and hasattr(data, "data_ptr") and callable(getattr(data, "stride", None)):
-            return data.data_ptr(), describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype))
+            ptr = data.data_ptr()
+            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, ptr)
 
         # cupy / numba: pointer from .data.ptr, strides from .strides in BYTES
         ptr = getattr(getattr(data, "data", None), "ptr", None)
@@ -3068,7 +3143,7 @@ class pygraph:
             itemsize = data.dtype.itemsize
             strides = getattr(data, "strides", None)
             stride = tuple(s // itemsize for s in strides) if strides else _row_major_stride(dim)
-            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype))
+            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr))
 
         # jax and bare DLPack producers: one capsule read, which is also the
         # only reader that gets cupy's byte strides right without knowing it is
@@ -3082,10 +3157,16 @@ class pygraph:
 
         geometry = _dlpack_geometry(data)
         if geometry is None:  # neither __dlpack__ nor __cuda_array_interface__
-            return self._device_pointer(data), Tensor(uid=uid, dim=tuple(dim) if dim is not None else [])
-        ptr, dims, strides, name, _device = geometry
+            ptr = self._device_pointer(data)
+            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr)
+        ptr, dims, strides = geometry.ptr, geometry.shape, geometry.strides
+        # A producer with only __dlpack__ says where it lives in the capsule this read consumed.
+        device = _producer_device(data, ptr)
+        if device == _UNKNOWN_DEVICE:
+            device = (geometry.device_type, geometry.device_id)
         # data_type is None for a dtype with no cuDNN enum (fp4 and friends)
-        return ptr, describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(name))
+        tensor = describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(geometry.dtype))
+        return ptr, tensor, device
 
     @staticmethod
     def _device_pointer(data: Any) -> int:
