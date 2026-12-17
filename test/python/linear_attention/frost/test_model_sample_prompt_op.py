@@ -142,6 +142,10 @@ for calls in CASES:
         position += tokens
     rows = sorted({{name for size in sizes for name, row in session.pass_plan(size).rows.items() if row.band != "same"}})
     say(f"[op] case rows: the plans of its passes have {{len(rows)}} kernel rows ({{', '.join(rows)}})")
+    # ... and the blocks of its first pass -- the one the case traces -- that are operations with an engine of their own: what the kernel line counts
+    first = next(iter(loop.prompt_chunks(0, calls[0], session.pass_chunk, session.pass_model.page)))[1]
+    engines = sorted(name for name, block in session.pass_plan(first).items() if any(kernel.relation == "engine" for kernel in block.kernels)) if first > 1 else []
+    say(f"[op] case engines: the plan of its first pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
     say(f"[op] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
@@ -187,6 +191,11 @@ try:
     say(session.plan_table([smaller]))
     of_pass = session.pass_plan(session.pass_chunk)
     say(census.table(of_pass))
+    # the kernel rows of the plans of both sizes, and the blocks of the one pass with an engine of their own: what the lines below are held to
+    for plan, size in ((of_pass, full), (smaller.pass_plan(smaller.pass_chunk), smaller.pass_chunk)):
+        say(f"[op] the plan of a pass of {{SEQUENCES}} x {{size}} tokens has {{sum(row.band != 'same' for row in plan.rows.values())}} kernel rows")
+    engines = sorted(name for name, block in of_pass.items() if any(kernel.relation == "engine" for kernel in block.kernels))
+    say(f"[op] the plan of a pass of {{SEQUENCES}} x {{full}} tokens has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
 except NotImplementedError as error:
     say(f"[op] SKIP {{error}}")
     raise SystemExit(0)
@@ -285,7 +294,16 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {recurrent} of {recurrent} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
+        # the calls the line counts: one a linear-attention layer for the operation and for every other block of the traced pass with an
+        # engine of its own -- a projection on the graph the sample builds --, as the run read them from the plan of that pass
+        engines = re.search(
+            r"^\[op\] case engines: the plan of its first pass has (\d+) blocks with an engine of their own \((.*)\)$", "\n".join(body), re.MULTILINE
+        )
+        assert engines and BLOCK in engines.group(2).split(
+            ", "
+        ), "the run prints the blocks of the traced pass with an engine of their own, the operation among them"
+        counted = recurrent * int(engines.group(1))
+        assert f"; {counted} of {counted} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
         launched = [line for line in body if line.startswith(f"    {BLOCK} (layer") and f": {ENTRY} launched " in line]
         assert launched and all(line.endswith(" of cuDNN Frontend a call (printed, not gated)") for line in launched), launched
     return (
@@ -373,9 +391,13 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
+    # every kernel row of the plan of a pass of either size -- the operation's and, beside it, the rows of the two projections where the
+    # plan has them --, as the run counted them from those plans: no other count
+    planned = {size: re.search(rf"^\[op\] the plan of a pass of 1 x {size} tokens has (\d+) kernel rows$", out, re.MULTILINE) for size in (full, SMALLER)}
+    assert all(planned.values()), "the run prints the count of kernel rows of the plans of both sizes"
     assert [line.split(" inside their bands ")[0] for line in of_sides] == [
-        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {full:,} tokens per sequence",
-        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {SMALLER:,} tokens per sequence",
+        f"  blocks of a pass  {int(found.group(1))} of {int(found.group(1))} kernel row{'s' if int(found.group(1)) != 1 else ''} of the passes of up to {size:,} tokens per sequence"
+        for size, found in planned.items()
     ], of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
@@ -392,9 +414,12 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels (1 x {full} tokens)" in kernels[0], kernels[
-            0
-        ]
+        engines = re.search(rf"^\[op\] the plan of a pass of 1 x {full} tokens has (\d+) blocks with an engine of their own \((.*)\)$", out, re.MULTILINE)
+        assert engines and BLOCK in engines.group(2).split(
+            ", "
+        ), "the run prints the blocks of the one pass with an engine of their own, the operation among them"
+        counted = RECURRENT * int(engines.group(1))
+        assert f"; {counted} of {counted} calls of an operation with an engine of its own launched its kernels (1 x {full} tokens)" in kernels[0], kernels[0]
     frost_routing.measured(
         "model sample qwen_dense prompt pass on the operation, 1 sequence: the longest pass against smaller passes",
         f"{full:,} tokens against {count} x {SMALLER:,}: rms ratios {ratios[0][0]:.2e} (rows), {ratios[0][1]:.2e} (state) in the one pass, {ratios[1][0]:.2e} "
