@@ -4,14 +4,6 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
-### NVFP4 training quantization with fixed draws
-
-From `test/python`, run `pytest -m L0 quantize/cutedsl/test_nvfp4_training_quantize.py -k fixed_draw_replay`.
-Two 128×128 BF16 cases cover rowwise and dual outputs. They snapshot payloads,
-block scales and the decode scale, poison the first outputs, compare fresh
-results bytewise and vary the offset as a control. SM100, SM103 and SM107
-remain unverified. Reordering examples changes the Philox group indices.
-
 ### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
 
 `sdpa_bwd_sm100_d128_mxfp8` (20637) now takes a pass-by-value FP32 `attn_scale` as a launch argument of its prep, dK/dV
@@ -101,6 +93,14 @@ from `test/python`. The EP1 cases compare inline and deferred activation, probab
 and weight gradients bytewise with fixed Philox draws. The 16,384-token case
 routes 16,257 tokens to one expert, spanning multiple tail groups. SM100, SM103
 and SM107 GPU results remain unverified. The test keeps routing fixed.
+
+### NVFP4 training quantization with fixed draws
+
+From `test/python`, run `pytest -m L0 quantize/cutedsl/test_nvfp4_training_quantize.py -k fixed_draw_replay`.
+Two 128×128 BF16 cases cover rowwise and dual outputs. They snapshot payloads,
+block scales and the decode scale, poison the first outputs, compare fresh
+results bytewise and vary the offset as a control. SM100, SM103 and SM107
+remain unverified. Reordering examples changes the Philox group indices.
 
 ### Batch-invariant MX and NVFP4 quantizers: cached global scale, native masked MX, and NVFP4 4over6 classes (2026-12-13 PT)
 
