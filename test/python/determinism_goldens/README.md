@@ -14948,6 +14948,32 @@ From `test/python`:
 python -m pytest sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py -m "L0 or L1"
 ```
 
+## FP8 backward with a custom dropout mask — 2026-12-15 (PT)
+
+`pygraph.sdpa_fp8_backward` with a custom dropout mask is served on cc 10.0 / 10.3 / 10.7 by the backend FP8 backward under
+`use_deterministic_algorithm` (eng5, and eng17 on cc 10.7). `test_fp8_bwd_dropout.py::test_fp8_bwd_custom_dropout_replay_and_batch_invariance`
+covers D128, H=2, S=256, p=0.5 and three sequences with independent data and masks:
+
+- 8 executions of the B=3 problem into fresh outputs under concurrent GPU work, with byte-identical dQ / dK / dV and amax;
+- each sequence alone (B=1) against its slice of the B=3 problem, and the B=3 problem reordered, byte-identical for dQ / dK / dV.
+
+amax is a whole-batch maximum, so it is compared across replays only. O and Stats are computed per sequence, so their bytes do
+not depend on the neighbours. The same test checks each B=3 gradient against an fp32 masked reference (rms relative error below
+0.06). No golden was added.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0 | L0+L1 5 passed |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0 | L0+L1 5 passed |
+| Rubin (cc 10.7) | torch 2.14.1+cu130, cuDNN 9.30.0 | L0+L1 5 passed |
+| H100 (cc 9.0) | torch 2.14.1+cu130, cuDNN 9.30.0 | custom and generated masks decline; determinism case skipped |
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest sdpa/test_fp8_bwd_dropout.py -m "L0 or L1" -rs
+```
+
 ## FROST norm SM107 enablement — 2026-11-13
 
 The graph engines now admit cc 10.7 through `norm_fprop_sm100` and
