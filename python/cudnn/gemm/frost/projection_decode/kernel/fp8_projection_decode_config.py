@@ -21,6 +21,13 @@ TWO KINDS OF KNOBS, kept in two types so that one can never reach the other:
 
 ``Cfg`` is one compiled rendering: a ``Numerics``, a ``Form`` resolved for one row count, the launch knobs and the part's readings.
 
+TWO KINDS OF RENDERINGS, by the row count.  Up to ``ONE_TILE_ROWS`` rows a call is ONE token tile and its rendering is specialised on
+the row count (``Cfg.ROWS`` = that count).  A call of more rows, up to ``MAX_ROWS``, is a GRID OF TOKEN TILES: ``ceil(rows / 32)``
+tiles of 32 rows along grid y, every one the same thread blocks as a 32-row call.  All such row counts share ONE rendering
+(``Cfg.ROWS == GRID_ROWS``) whose row count is a launch argument, so the length of a prompt is never a compile key.  That rendering
+runs the 32-row token tile and releases the tensor memory late -- its grid always takes more than one wave -- whatever the form says
+for the one-tile renderings (:func:`resolve_form`); :func:`validate_cfg` declines any other token-grid rendering by name.
+
 TWO KINDS OF SERVED CLASSES, by how their pick was obtained.  The classes of ``ONE_WAVE_CLASSES`` have a measured table and the rule
 that goes with it: the ring is lowered until the grid fits one wave on the part.  Every other served class runs its table row AS WRITTEN
 -- the row was not measured with this entry, the ring is lowered only until a CTA fits the part's per-CTA shared memory, and the grid may
@@ -51,8 +58,10 @@ MMAS_PER_K_TILE = K_TILE // MMA_K  # the kernel asserts this at trace: it sets t
 THREADS_PER_CTA = 256  # warp 0 weight loader, warp 1 activation loader, warp 2 MMA, warp 3 idle, warps 4-7 epilogue
 EPILOGUE_THREADS = 128
 MMA_WARP_LANES = 32
-MAX_ROWS = 32  # the served row ceiling: one token tile per CTA
-TOKEN_TILES = (8, 16, 32)  # rows <= 8 / <= 16 / <= 32
+TOKEN_TILES = (8, 16, 32)  # rows <= 8 / <= 16 / <= 32; a call of more rows is a grid of 32-row token tiles
+ONE_TILE_ROWS = TOKEN_TILES[-1]  # the rows ONE token tile holds: up to here a rendering is specialised on its row count
+MAX_ROWS = 8192  # the served row ceiling: the largest row count the token grid is validated at (256 token tiles)
+GRID_ROWS = 0  # ``Cfg.ROWS`` of the token-grid rendering: its row count is a launch argument, not a trace-time constant
 WEIGHT_TILES = (64, 128)  # MMA_M: weight rows per CTA
 SPLITS = (1, 2, 4)
 TMEM_COLS_PER_SM = 512
@@ -194,7 +203,10 @@ class Form:
     right after its accumulator read and that read's ``tcgen05.wait`` (the deallocation then overlaps the reduction); True = it holds the
     columns until every register read from them is consumed and releases them as the last instruction of its role, which moves the
     deallocation behind the output store (the CTA ends that much later).  The per-channel-row scale form takes ``HOLD_TMEM=True`` only,
-    and at a split above one the 64-row weight tile only."""
+    and at a split above one the 64-row weight tile only.
+
+    ``TOKEN_TILE`` and ``HOLD_TMEM`` say how the ONE-TILE renderings run (calls of up to 32 rows).  The token-grid rendering of a
+    call of more rows always runs the 32-row tile and always releases late; it takes the form's other fields as written."""
 
     MMA_M: int = 64
     STAGES: int = 7
@@ -205,15 +217,24 @@ class Form:
 
 
 def token_tile_for(rows: int, floor: int = 0) -> int:
-    """The token tile of a row count (the smallest of 8 / 16 / 32 holding it, not below ``floor``): ``ValueError`` for a count below one,
-    ``NotImplementedError`` past the served ceiling."""
+    """The token tile of a row count: the smallest of 8 / 16 / 32 holding it, not below ``floor``; the 32-row tile for a call of more
+    than ``ONE_TILE_ROWS`` rows (a grid of token tiles).  ``ValueError`` for a count below one, ``NotImplementedError`` past the
+    served ceiling."""
     if not _is_int(rows) or rows < 1:
         raise ValueError(f"{NAME}: rows must be a positive int, got {rows!r}")
     if rows > MAX_ROWS:
-        raise NotImplementedError(f"{NAME} serves at most {MAX_ROWS} rows per call (decode-time row counts); got {rows}")
+        raise NotImplementedError(f"{NAME} serves at most {MAX_ROWS} rows per call; got {rows}")
     if floor not in (0, *TOKEN_TILES):
         raise ValueError(f"{NAME}: Form.TOKEN_TILE must be 0 (by the row count) or one of {TOKEN_TILES}, got {floor!r}")
+    if rows > ONE_TILE_ROWS:
+        return ONE_TILE_ROWS
     return max(floor, next(t for t in TOKEN_TILES if rows <= t))
+
+
+def token_tiles_for(rows: int, floor: int = 0) -> int:
+    """How many token tiles a call of ``rows`` rows is: one up to ``ONE_TILE_ROWS`` rows, ``ceil(rows / 32)`` above.  The declines of
+    :func:`token_tile_for`."""
+    return -(-rows // token_tile_for(rows, floor))
 
 
 def tmem_cols_for(token_tile: int) -> int:
@@ -250,7 +271,10 @@ class Cfg:
     """One compiled rendering: the numerics, the form resolved for ``ROWS``, the launch knobs (``PDL``: the launch carries the
     programmatic-stream-serialization attribute and the activation loader waits for the predecessor -- in the per-channel-row scale
     form the epilogue threads wait too, above their read of the scale vectors; ``PDL_RELEASE``: the weight loader releases the
-    successor after its last issue) and the part's readings.  Hashable: it is the host entry's compile key."""
+    successor after its last issue) and the part's readings.  Hashable: it is the host entry's compile key.
+
+    ``ROWS``: the row count a one-tile rendering is specialised on (1 .. ``ONE_TILE_ROWS``), or ``GRID_ROWS`` for the token-grid
+    rendering, which serves every row count above ``ONE_TILE_ROWS`` (the count is a launch argument there)."""
 
     GEOM: Geometry
     SPLIT_K: int
@@ -273,6 +297,11 @@ class Cfg:
         return Numerics(self.GEOM, self.SPLIT_K, self.SCALE_FORM)
 
     @property
+    def TOKEN_GRID(self) -> bool:
+        """Whether this is the token-grid rendering: the one whose row count is a launch argument."""
+        return self.ROWS == GRID_ROWS
+
+    @property
     def FORM(self) -> Form:
         return Form(self.MMA_M, self.STAGES, self.TMEM_COLS, self.TOKEN_TILE, self.PREWAIT_WEIGHTS, self.HOLD_TMEM)
 
@@ -291,7 +320,7 @@ class Cfg:
 
     @property
     def CTAS(self) -> int:
-        """Grid: one cluster of ``SPLIT_K`` CTAs per ``MMA_M`` weight rows."""
+        """Grid of ONE token tile: one cluster of ``SPLIT_K`` CTAs per ``MMA_M`` weight rows (:func:`grid_for` for a row count)."""
         return (self.N // self.MMA_M) * self.SPLIT_K
 
     @property
@@ -333,6 +362,7 @@ class Cfg:
 
     @property
     def WAVES(self) -> int:
+        """Waves ONE token tile takes on the part (what the one-wave rule of the pick counts)."""
         return -(-self.CTAS // (self.SM_COUNT * max(self.RUNNING, 1)))
 
     @property
@@ -341,8 +371,8 @@ class Cfg:
         r<ROWS>_m<MMA_M>g<STAGES>t<TOKEN_TILE>c<TMEM_COLS>_w<PREWAIT_WEIGHTS>h<HOLD_TMEM>p<PDL>q<PDL_RELEASE>``, with ``v1`` appended in
         the per-channel-row scale form and nothing in the per-tensor form -- every field the rendered kernel depends on (the part's
         readings are not among them), at most 41 characters in the per-tensor form and 43 in the per-channel-row form, so two
-        renderings that differ in one of them never share a symbol.  Empty for a class of ``SHAPE_SYMBOL_CLASSES``, whose symbol names
-        the weight's shape only."""
+        renderings that differ in one of them never share a symbol.  ``r0`` is the token-grid rendering (``GRID_ROWS``).  Empty for a
+        class of ``SHAPE_SYMBOL_CLASSES``, whose symbol names the weight's shape only."""
         if self.NUMERICS in SHAPE_SYMBOL_CLASSES:
             return ""
         flags = f"w{int(self.PREWAIT_WEIGHTS)}h{int(self.HOLD_TMEM)}p{int(self.PDL)}q{int(self.PDL_RELEASE)}"
@@ -350,10 +380,17 @@ class Cfg:
         return f"n{self.N}k{self.K}s{self.SPLIT_K}r{self.ROWS}_m{self.MMA_M}g{self.STAGES}t{self.TOKEN_TILE}c{self.TMEM_COLS}_{flags}"
 
     def describe(self) -> str:
+        rows = f"a grid of {self.TOKEN_TILE}-row token tiles" if self.TOKEN_GRID else f"rows {self.ROWS}"
         return (
-            f"{self.GEOM.describe()}, split_k {self.SPLIT_K}, rows {self.ROWS}: weight tile {self.MMA_M}, {self.STAGES} stages, token tile "
+            f"{self.GEOM.describe()}, split_k {self.SPLIT_K}, {rows}: weight tile {self.MMA_M}, {self.STAGES} stages, token tile "
             f"{self.TOKEN_TILE}, {self.TMEM_COLS} tensor-memory columns"
         )
+
+
+def grid_for(cfg: Cfg, rows: int) -> Tuple[int, int, int]:
+    """The launch grid of ``rows`` rows under a rendering: one cluster of ``SPLIT_K`` thread blocks along y per ``MMA_M`` weight rows
+    along x and per token tile -- ``(OUT_FEATURES / MMA_M, SPLIT_K x token tiles, 1)``, the token tiles ``ceil(rows / TOKEN_TILE)``."""
+    return (cfg.N // cfg.MMA_M, cfg.SPLIT_K * -(-rows // cfg.TOKEN_TILE), 1)
 
 
 def served_scale_forms(geometry: Geometry) -> Tuple[str, ...]:
@@ -440,8 +477,11 @@ def validate_cfg(cfg: Cfg) -> None:
         raise ValueError(f"{NAME}: in features must be a multiple of {K_TILE}, got {cfg.K}")
     if cfg.SPLIT_K not in SPLITS or cfg.GEOM.K_TILES % cfg.SPLIT_K:
         raise ValueError(f"{NAME}: split_k must be one of {SPLITS} and cut the {cfg.GEOM.K_TILES} K tiles evenly, got {cfg.SPLIT_K!r}")
-    if not _is_int(cfg.ROWS) or not 1 <= cfg.ROWS <= MAX_ROWS:
-        raise ValueError(f"{NAME}: rows must be 1 .. {MAX_ROWS}, got {cfg.ROWS!r}")
+    if not _is_int(cfg.ROWS) or not (cfg.ROWS == GRID_ROWS or 1 <= cfg.ROWS <= ONE_TILE_ROWS):
+        raise ValueError(
+            f"{NAME}: the rows of a rendering must be 1 .. {ONE_TILE_ROWS} (one token tile) or {GRID_ROWS} (the token grid, whose row count is "
+            f"a launch argument), got {cfg.ROWS!r}"
+        )
     if cfg.MMA_M not in WEIGHT_TILES or cfg.N % cfg.MMA_M:
         raise ValueError(f"{NAME}: MMA_M must be one of {WEIGHT_TILES} and divide the {cfg.N} out features, got {cfg.MMA_M!r}")
     if cfg.TOKEN_TILE not in TOKEN_TILES or cfg.TOKEN_TILE < cfg.ROWS:
@@ -452,6 +492,8 @@ def validate_cfg(cfg: Cfg) -> None:
         raise ValueError(f"{NAME}: {cfg.STAGES} stages exceed the {cfg.K_TILES_PER_SLICE} K tiles of one slice of K {cfg.K} at split_k {cfg.SPLIT_K}")
     if cfg.TMEM_COLS not in TMEM_COLS_CHOICES or cfg.TMEM_COLS < cfg.TOKEN_TILE:
         raise ValueError(f"{NAME}: TMEM_COLS must be one of {TMEM_COLS_CHOICES} and hold the token tile's {cfg.TOKEN_TILE} columns, got {cfg.TMEM_COLS!r}")
+    if cfg.ROWS == GRID_ROWS and cfg.TOKEN_TILE != ONE_TILE_ROWS:
+        raise ValueError(f"{NAME}: the token-grid rendering runs the {ONE_TILE_ROWS}-row token tile, got TOKEN_TILE={cfg.TOKEN_TILE!r}")
     if cfg.VALUES_PER_THREAD % REMOTE_STORE_VALUES:
         raise ValueError(
             f"{NAME}: a ({cfg.MMA_M}, {cfg.TOKEN_TILE}) tile gives {cfg.VALUES_PER_THREAD} values per epilogue thread; the cluster reduction "
@@ -462,6 +504,12 @@ def validate_cfg(cfg: Cfg) -> None:
             raise ValueError(f"{NAME}: {name} must be a bool, got {getattr(cfg, name)!r}")
     if cfg.SCALE_FORM not in SCALE_FORMS:
         raise ValueError(f"{NAME}: scale_form must be one of {SCALE_FORMS}, got {cfg.SCALE_FORM!r}")
+    if cfg.ROWS == GRID_ROWS and cfg.HOLD_TMEM is not True:
+        raise ValueError(
+            f"{NAME}: the token-grid rendering releases the tensor memory late (its grid takes more than one wave, so columns a thread block "
+            f"deallocates go to another thread block of the same launch while the first one's accumulator registers may be unread otherwise); "
+            f"got HOLD_TMEM={cfg.HOLD_TMEM!r}"
+        )
     if cfg.SCALE_FORM == SCALE_PER_CHANNEL_ROW and not cfg.HOLD_TMEM:
         raise ValueError(
             f"{NAME}: scale_form={SCALE_PER_CHANNEL_ROW!r} releases the tensor memory late (the accumulator registers stay unread across the "
@@ -511,18 +559,25 @@ PICKS: Dict[Numerics, Tuple[Tuple[int, int, int, int], ...]] = {
 
 
 def resolve_form(numerics: Numerics, rows: int, form: Form, readings: Dict[str, int], pdl: bool = False, pdl_release: bool = False) -> Cfg:
-    """``form`` as the rendering of ``rows`` on a part (the token tile and the tensor-memory columns resolved), NOT validated."""
+    """``form`` as the rendering of ``rows`` on a part (the token tile and the tensor-memory columns resolved), NOT validated.  Above
+    ``ONE_TILE_ROWS`` rows it is the token-grid rendering -- ``ROWS = GRID_ROWS``, the 32-row tile, the late tensor-memory release --
+    and the same one for every such row count.
+
+    ``form.HOLD_TMEM`` reaches the rendering AS GIVEN, never converted, so that :func:`validate_cfg` declines a value that is not a
+    ``bool`` at every row count; the token grid replaces a ``bool`` of either value by its own late release and nothing else."""
     token_tile = token_tile_for(rows, form.TOKEN_TILE)
+    token_grid = rows > ONE_TILE_ROWS
+    hold_tmem = True if token_grid and isinstance(form.HOLD_TMEM, bool) else form.HOLD_TMEM
     return Cfg(
         GEOM=numerics.GEOM,
         SPLIT_K=numerics.SPLIT_K,
-        ROWS=rows,
+        ROWS=GRID_ROWS if token_grid else rows,
         MMA_M=form.MMA_M,
         STAGES=form.STAGES,
         TOKEN_TILE=token_tile,
         TMEM_COLS=form.TMEM_COLS if form.TMEM_COLS else tmem_cols_for(token_tile),
         PREWAIT_WEIGHTS=form.PREWAIT_WEIGHTS,
-        HOLD_TMEM=form.HOLD_TMEM,
+        HOLD_TMEM=hold_tmem,
         PDL=pdl,
         PDL_RELEASE=pdl_release,
         SCALE_FORM=numerics.SCALE_FORM,
@@ -540,14 +595,20 @@ def pick(numerics: Numerics, rows: int, sm_count: int, smem_per_sm: int, smem_op
        RUNNING``) -- a deeper ring never pays for a second wave -- and a grid that fits one wave at no depth keeps one stage.  Every
        other class: the stages are lowered only until a CTA fits the part's per-CTA shared memory; the grid may take more than one
        wave.  Either way a part whose opt-in cannot hold a one-stage CTA is a ``NotImplementedError`` (a part fact);
-    4. a class of ``HOLD_TMEM_CLASSES`` releases the tensor memory late."""
+    4. a class of ``HOLD_TMEM_CLASSES`` releases the tensor memory late.
+
+    More than ``ONE_TILE_ROWS`` rows (a grid of token tiles, not measured with this entry): the row of ``PICKS`` that holds 32 rows,
+    run as written at EVERY class -- no depth fits such a grid into one wave, so rule 3's lowering to one wave does not apply -- and
+    the late tensor-memory release at every class."""
     token_tile_for(rows)
     readings = part_readings(smem_per_sm, smem_optin, sm_count)
     if numerics not in PICKS:
         raise NotImplementedError(f"{NAME} has no measured form for {numerics.describe()}")
-    mma_m, stages = next((m, s) for lo, hi, m, s in PICKS[numerics] if lo <= rows <= hi)
+    token_grid = rows > ONE_TILE_ROWS
+    band_rows = min(rows, ONE_TILE_ROWS)
+    mma_m, stages = next((m, s) for lo, hi, m, s in PICKS[numerics] if lo <= band_rows <= hi)
     stages = min(stages, numerics.GEOM.K_TILES // numerics.SPLIT_K)
-    one_wave = numerics in ONE_WAVE_CLASSES
+    one_wave = numerics in ONE_WAVE_CLASSES and not token_grid
     while True:
         cfg = resolve_form(numerics, rows, Form(MMA_M=mma_m, STAGES=stages), readings)
         if cfg.SMEM_BYTES <= smem_optin and (cfg.WAVES == 1 or not one_wave):
@@ -560,4 +621,4 @@ def pick(numerics: Numerics, rows: int, sm_count: int, smem_per_sm: int, smem_op
                 )
             break
         stages -= 1
-    return Form(MMA_M=cfg.MMA_M, STAGES=cfg.STAGES, TMEM_COLS=cfg.TMEM_COLS, HOLD_TMEM=numerics in HOLD_TMEM_CLASSES)
+    return Form(MMA_M=cfg.MMA_M, STAGES=cfg.STAGES, TMEM_COLS=cfg.TMEM_COLS, HOLD_TMEM=numerics in HOLD_TMEM_CLASSES or token_grid)
