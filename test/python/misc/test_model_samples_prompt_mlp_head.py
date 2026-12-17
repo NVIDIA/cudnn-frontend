@@ -25,6 +25,7 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
 
 No GPU, no weights on disk, no profiler."""
 
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -563,16 +564,14 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
     tie_out._judge_rows(zeros, (torch.zeros(2, 8, dtype=torch.bfloat16),), (torch.zeros(2, 8, dtype=torch.bfloat16),))
     assert zeros.ok and zeros.row_cosine == 1.0, "two rows of zeros are equal"
     tie_out._judge_rows(zeros, (torch.zeros(2, 8, dtype=torch.bfloat16),), (torch.ones(2, 8, dtype=torch.bfloat16),))
-    assert not zeros.ok and zeros.row_cosine != zeros.row_cosine, "a row of zeros against one that is not has no angle"
+    assert not zeros.ok and math.isnan(zeros.row_cosine), "a row of zeros against one that is not has no angle"
     tie_out._judge_rows(zeros, (rows,), (rows.clone(),))
     assert (
-        not zeros.ok and zeros.row_cosine != zeros.row_cosine and zeros.row_outputs == 3
+        not zeros.ok and math.isnan(zeros.row_cosine) and zeros.row_outputs == 3
     ), "a later call that holds does not print over a cosine that was not a number"
     both = tie_out.BlockStats("bf16_rounding")
     tie_out._judge_rows(both, (torch.zeros(2, 8, dtype=torch.bfloat16), rows), (torch.ones(2, 8, dtype=torch.bfloat16), rows.clone()))
-    assert (
-        not both.ok and both.row_cosine != both.row_cosine
-    ), "two bf16 outputs of one call: the second, which holds, does not pass the first, which is not a number"
+    assert not both.ok and math.isnan(both.row_cosine), "two bf16 outputs of one call: the second, which holds, does not pass the first, which is not a number"
     codes = tie_out.BlockStats("row_quantize_fp4")
     tie_out._judge_rows(codes, (torch.zeros(2, 8, dtype=torch.uint8),), (torch.ones(2, 8, dtype=torch.uint8),))
     assert (codes.row_outputs, codes.ok) == (0, True) and "gated above" not in codes.line()
@@ -646,12 +645,12 @@ def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
         alone = tie_out.BlockStats(band)  # the rows alone, without the band: the bar itself fails them
         tie_out._judge_rows(alone, tie_out._code_rows(Entry(fault)(*operands).tensors()), dequantised)
         assert alone.row_outputs == 1 and not alone.ok, fault
-        assert alone.row_cosine == stats.row_cosine or (alone.row_cosine != alone.row_cosine and stats.row_cosine != stats.row_cosine), fault
+        assert alone.row_cosine == stats.row_cosine or (math.isnan(alone.row_cosine) and math.isnan(stats.row_cosine)), fault
         figures[fault] = stats
     assert abs(figures["two rows exchanged"].row_cosine) < 0.5, "two rows of drawn values have no direction in common"
     assert figures["one row with every sign turned"].row_cosine == pytest.approx(-1.0)
     lost = figures["a block scale that is no finite value"]
-    assert lost.row_cosine != lost.row_cosine and "the cosine of a dequantised row >= nan (gated above 0.999)" in lost.line()
+    assert math.isnan(lost.row_cosine) and "the cosine of a dequantised row >= nan (gated above 0.999)" in lost.line()
     # what is no pair of packed codes and block scales gives no rows: the band of the row has failed such a call
     assert tie_out._code_rows((torch.zeros(2, 8, dtype=torch.bfloat16),)) == () and tie_out._code_rows(()) == ()
     assert tie_out._code_rows((torch.zeros(2, 8, dtype=torch.uint8), torch.zeros(2, 2, dtype=torch.uint8))) == (), "8 bytes of codes are 16 elements: one block"
