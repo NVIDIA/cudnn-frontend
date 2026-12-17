@@ -348,6 +348,10 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         is_deterministic_bprop_only_correct_config        = false;
         bool const is_mxfp8 = is_mxfp8_scaling();
         bool const is_supported_dims = (d_qk <= 192) && (d_v <= 128);
+        // On a ragged layout with an FP16 / BF16 dQ the heuristics' configs leave dQ multiplied by scale_dP (cuDNN 9.24
+        // to 9.30); dK, dV and an FP8 dQ are correct.
+        bool const heuristics_return_wrong_dq =
+            is_ragged && (dq_data_type == DataType_t::HALF || dq_data_type == DataType_t::BFLOAT16);
         if ((prop_major == 10) && (attributes.is_deterministic_algorithm || is_mxfp8 || is_supported_dims)) {
             RETURN_CUDNN_FRONTEND_ERROR_IF((detail::get_backend_version() < 91900),
                                            error_code_t::GRAPH_NOT_SUPPORTED,
@@ -358,18 +362,16 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                                            "FP8 deterministic algorithm (required for MXFP8 and d_qk=192/d_v=128) is not supported on Blackwell when dropout is enabled");
 
             // The deterministic config does not compile with a custom dropout mask (cuDNN 9.29, 9.30), so only the
-            // heuristics' configs serve one, and on a ragged layout they return a wrong dQ (cuDNN 9.19 to 9.30).
-            RETURN_CUDNN_FRONTEND_ERROR_IF(is_dropout_custom && (attributes.is_deterministic_algorithm || is_ragged),
+            // heuristics' configs serve one.
+            RETURN_CUDNN_FRONTEND_ERROR_IF(is_dropout_custom && (attributes.is_deterministic_algorithm || heuristics_return_wrong_dq),
                                            error_code_t::GRAPH_NOT_SUPPORTED,
-                                           "FP8 SDPA backward with a custom dropout mask on Blackwell is served only by non-deterministic configs, which do not support a ragged layout");
+                                           "FP8 SDPA backward with a custom dropout mask on Blackwell is served only by non-deterministic configs, which return a wrong FP16/BF16 dQ on a ragged layout");
 
             if (attributes.is_deterministic_algorithm) {
                 is_deterministic_algorithm_supported_on_blackwell = true;
             } else if (!is_dropout_custom) {
                 is_deterministic_bprop_candidate_on_blackwell = true;
-                // On a ragged layout the heuristics' configs return a wrong dQ, so the deterministic config is the only
-                // one admitted there.
-                is_deterministic_bprop_only_correct_config = is_ragged;
+                is_deterministic_bprop_only_correct_config = heuristics_return_wrong_dq;
                 if (is_mxfp8) {
                     getLogger() << "[cudnn_frontend] INFO: MXFP8 SDPA backward detected on Blackwell - "
                                 << "auto-routing to deterministic algorithm (non-deterministic not supported for MXFP8)"
@@ -378,10 +380,11 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                     // The heuristics' own per-tensor configs are faster here: D64 on cc 10.0 / 10.3, and GQA D128 on
                     // cc 10.0.
                     is_deterministic_bprop_ranked_behind =
-                        !is_ragged && (sm_version <= 103) && ((d_qk <= 64) || ((sm_version == 100) && (h_q != h_k)));
+                        !heuristics_return_wrong_dq && (sm_version <= 103) &&
+                        ((d_qk <= 64) || ((sm_version == 100) && (h_q != h_k)));
                     getLogger() << "[cudnn_frontend] INFO: FP8 SDPA backward with d_qk=" << d_qk << ", d_v=" << d_v
                                 << " detected on Blackwell - auto-routing to deterministic algorithm"
-                                << (is_ragged ? " as the only correct config on a ragged layout"
+                                << (heuristics_return_wrong_dq ? " as the only correct config for a ragged half dQ"
                                               : (is_deterministic_bprop_ranked_behind ? " behind the heuristics' configs"
                                                                                       : " ahead of the heuristics' configs"))
                                 << std::endl;
