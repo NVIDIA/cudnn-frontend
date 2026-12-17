@@ -435,6 +435,8 @@ graph.sdpa(
 
 - **Diagonal Band Left Bound** (`diagonal_band_left_bound`): Specifies that attention scores at or before column `row_idx - left_bound` are masked with negative infinity. This enables sliding window attention. Note that `0` is not "no left bound": it masks every key at or before the diagonal, so with `diagonal_band_right_bound=0` every key is masked and the rows follow the empty-row convention (`O = 0`, see the `kv_mask` section). Omit the attribute to disable left masking.
 
+- **Band bound limit (FROST forward engines)**: the FROST forward engines add band bounds to 32-bit token coordinates, so they decline `diagonal_band_right_bound >= 2**30` and `diagonal_band_left_bound > 2**30` at admission, on every architecture ([support](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/README.md#forward-band-bound-limit)). The cuDNN backend engines and the FROST backward engines are not affected.
+
 - **Common masking patterns**:
   - Causal mask (top-left): `diagonal_alignment=TOP_LEFT`, `right_bound=0`
   - Causal mask (bottom-right): `diagonal_alignment=BOTTOM_RIGHT`, `right_bound=0`
@@ -527,7 +529,7 @@ significant bits, so the widening into the 16-bit MMA is exact.
 Per-(token, KV head) scales follow FlashInfer's `e4m3kv_th` term. The score of key k is multiplied by its K scale
 before the mask and the maximum. Its probability is multiplied by its V scale before the cast to the PV operand. The
 row sum uses the unscaled probabilities. Block scales and per-key scales serve dense K / V under dense or padded Q, and
-paged K / V under dense, padded or THD Q. On SM90, SM100 and SM103, per-key scales also serve ragged (non-paged THD) K / V under
+paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales also serve ragged (non-paged THD) K / V under
 THD Q: each scale tensor carries its K / V tensor's ragged offset tensor (the same tensor, addressing the same token rows),
 so a sequence's scales start at its K / V token origin. The K / V buffers must bind at their declared token stride. Block
 scales over ragged K / V are refused.
@@ -536,9 +538,10 @@ scales over ragged K / V are refused.
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
-row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode and 20574, FP8 K/V with per-tensor descales only) serve
-them; see the
-[SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md).
+row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode and 20574, FP8 K/V with per-tensor
+descales only; on SM107 engines 20577 and 20584 with the same limits) serve them; see the
+[SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
+[SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
 
 #### Per-row key mask (`key_mask`, batch-invariant class only)
 
@@ -552,9 +555,15 @@ of key ranges. A query with no visible key follows the empty-row convention (`O 
 The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
 causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
 batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573 and 20578) serves it over dense or padded queries,
-engine 20572 at D64 / D128 also over THD (ragged) queries, and any other graph that binds it is unsupported rather than
+engine 20572 at D64 / D128 also over THD (ragged) queries; on SM107 engine 20577 serves it at D64 / D128 over dense, padded or
+THD queries, and any other graph that binds it is unsupported rather than
 silently unmasked. Under THD queries the mask keeps its padded $(B, 1, S_q, W)$ form, with $S_q$ the declared maximum query
 length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a request's length are never read.
+
+A key set that reaches keys after its query (no causal edge) together with a sliding window is the band with
+`diagonal_alignment=BOTTOM_RIGHT`, the window as `diagonal_band_left_bound` and a `diagonal_band_right_bound` past every key:
+the bottom-right anchor puts the window at each query's own position, a bottom-right anchor needs a right bound, and one past
+every key masks nothing; it must stay below $2^{30}$ (see the band bound limit above).
 
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
@@ -1265,6 +1274,7 @@ The current FP8 support is a subset of the options supported in FP16 and BF16 su
 - Head dimension must be a multiple of 16.
 - Masking support is limited compared to FP16/BF16; FP8 supports causal, padding and bias masks.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
+- **Known issue (cuDNN 9.21 through 9.30 and later until a fix is recorded; dropout, cc 9.0)**: no backend plan computes per-tensor FP8 SDPA with dropout correctly on SM90, forward or backward, and none raises. In the forward, the engine 9 (or engine 2) plan at `TILE_N` 3, often the heuristics' first, writes shared memory out of bounds and the launch fails with an illegal address; the `TILE_N` 2 plan returns O without the dropout mask applied. The backward (engine 6) returns wrong dQ / dK / dV. A dropout node with probability 0 still lowers the RNG in the backward, which is equally wrong. The frontend declines these graphs, a dropout probability of 0 included, with `GRAPH_NOT_SUPPORTED` in plan creation, in explicit engine pins and in `check_support`; with a device-properties descriptor (deviceless AoT) the descriptor's target SM decides. A restored serialized plan skips these checks: discard SM90 FP8 dropout plans serialized with an earlier frontend and rebuild them. Use FP16/BF16 SDPA for dropout on SM90, or build the FP8 graph without a dropout node.
 
 #### Tensors
 
@@ -1452,7 +1462,7 @@ Returns:
 #### Limitations
 
 - Requires Hopper (SM90) or newer architecture.
-- Dropout is not supported in FP8 backward pass.
+- Dropout in FP8 backward needs per-tensor scaling (`sdpa_fp8_backward`), a custom dropout mask (with its scale and inverse scale), and SM100, SM103 or SM107. A dropout probability above 0, a custom mask on any other architecture, or any dropout in `sdpa_mxfp8_backward` declines with `GRAPH_NOT_SUPPORTED`.
 - Only causal masking is supported.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
 

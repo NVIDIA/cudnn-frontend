@@ -5,6 +5,8 @@
 
 from dataclasses import dataclass
 
+from .contract import packs_whole_group
+
 
 from typing import Optional, Tuple
 
@@ -366,7 +368,13 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         QH_PER_KH=int(params.qh_per_kh),
         # Partial PackGQA is wired in the f16/bf16 d128 kernel; the fp8 / mxfp8
         # siblings pack HEADS_PER_TILE = QH_PER_KH and keep the full-ratio contract.
-        PACK_G=_pack_g(params, CfgD128.TILE_M, partial=not fp8),
+        PACK_G=_pack_g(
+            params,
+            CfgD128.TILE_M,
+            partial=not fp8,
+            requires_divisible=fp8
+            or not packs_whole_group(int(params.qh_per_kh), thd=bool(params.thd_varlen), paged=bool(params.paged_kv), split_kv=int(params.split_kv)),
+        ),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         # f16 / bf16 register split: 8 more per lane to the MMA / TMA / scheduler warpgroup, taken from the two
