@@ -1931,28 +1931,36 @@ bytes). On the SM100 DRIVE P2021, cuDNN 9.29, CuTe DSL 4.8.0, `-m "L0 or L1" -k 
 tensor-memory landing-ring warm stress had 0 wrong in 3,000 warm and 3,000 poisoned launches; its
 unsafe control failed 200 of 200. SM103 and SM107 are unverified for this change.
 
-Update 2026-12-17 PT: the converter warps give a landing stage back after the `tcgen05.st` of the
-values widened from it (Rule 11's store-anchored form). In the 2026-12-13 rendering the landing
-arrive came before the first read of the stage's `LDS.128` registers. The release now follows its
-stage's `STTM` in the disassembly of 128x64 (with and without the in-CTA fold) and of 128x128 with
-the in-CTA fold. The converter also widens with integer operations on the BF16 bits and stores a
-thread's row of the k-tile with one `tcgen05.st`. On 64-wide tiles it widens two stages per pass,
-both stores in flight before one wait. Bits are unchanged. Every forced tensor-memory plan matched
-the FP32 activation's bytes: 128x64, 128x128, 128x192 and 128x256, and 128x64 and 128x128 with the
-in-CTA fold where the weight has more than one chunk, at N=512, K in {1048, 1056, 2096, 2128, 8704}
-(odd and partial k-tile counts per tile) and M in {1, 263, 1000, 4096}. New check: a warm-stress
-case of the two-stage pass (`tf32-tmem-pair`: 128x64 at M=4096, N=64, K=4096).
+Update 2026-12-17 PT: merged with develop's SM103 router-decode tensor-memory widen (#3739) into one
+tensor-memory widen: develop's A producer warp beside the B producer, now also for the in-CTA chunk
+fold, and #3557's prefill placement beside develop's SM103 decode placement. The converter warps
+give a landing stage back after the `tcgen05.st` of the values widened from it (Rule 11's
+store-anchored form); in the 2026-12-13 rendering the landing arrive came before the first read of
+the stage's `LDS.128` registers. They widen with integer operations on the BF16 bits and, on
+64-wide tiles with 32-wide k-tiles, widen two stages per pass. The narrow epilogue tile of a wide
+tensor-memory tile is kept for the workspace split only. Bits are unchanged. The release follows
+its stage's `STTM` in the disassembly of 128x64 (with and without the in-CTA fold), 128x128 with
+the in-CTA fold, and 128x32 and 128x64 with 64-wide k-tiles. Every forced tensor-memory plan
+matched the FP32 activation's bytes: 128x64, 128x128, 128x192 and 128x256, and 128x64 and 128x128
+with the in-CTA fold where the weight has more than one chunk, at N=512, K in {1048, 1056, 2096,
+2128, 8704} and M in {1, 263, 1000, 4096}; and 128x32 and 128x64 with 64-wide k-tiles, 128x128
+and 128x192, at N=512, K in {4352, 4608, 8704, 9216} (544-element chunks end on a half stage)
+and M in {1, 63, 128, 263, 512}. New check: a warm-stress case of the two-stage pass
+(`tf32-tmem-pair`: 128x64 at M=4096, N=64, K=4096). `test_batch_invariant_tf32_router_decode`
+accepts the prefill placement past 512 tokens.
 
 On the SM100 DRIVE P2021 (68 SMs, driver 610.57.04), cuDNN 9.24.0, Torch 2.14.1+cu130, CuTe DSL
-4.9.0, TVM-FFI 0.1.16, parent revision `885fe1a66`, the command above ran **111 passed, 31
-skipped, 1 failed**. The failure, `test_batch_invariant_forward_with_native_cudnn_linear_backward`,
-fails the same way on the parent: cuDNN 9.24 proposes no engine for its backward graph on this
-part. The skips are goldens with no record for this runtime hash, and FlashInfer tests (not
-installed). `-m "L0 or L1" -k "tf32 or widen or tmem"` over `test_matmul_determinism.py`,
-`test_dispatch.py` and `test_tf32_widen_near_best.py` ran **19 passed**. Both tensor-memory
+4.9.0, TVM-FFI 0.1.16, revision `05b4f3847`, the command above ran **114 passed, 39 skipped, 1
+failed**. The failure, `test_batch_invariant_forward_with_native_cudnn_linear_backward`, fails the
+same way before this change: cuDNN 9.24 proposes no engine for its backward graph on this part. The
+skips are goldens with no record for this runtime hash (16), FlashInfer tests (15, not installed)
+and the SM103 router placements (8). `-m "L0 or L1" -k "tf32 or widen or tmem"` over
+`test_matmul_determinism.py`, `test_dispatch.py`, `test_tf32_widen_near_best.py` and
+`test_matmul_pdl.py` ran **22 passed, 8 skipped** (the SM103 placements). Both tensor-memory
 landing-ring warm stresses (one and two stages per pass) had 0 wrong in 3,000 warm and 3,000
 poisoned launches each; the unsafe control failed 200 of 200. The Lean model build (L1) was
-skipped: no Lean toolchain on the host. SM103 and SM107 are unverified for this change.
+skipped: no Lean toolchain on the host. SM103 (where develop's decode placement runs this
+converter) and SM107 are unverified for this change.
 
 ### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
 
