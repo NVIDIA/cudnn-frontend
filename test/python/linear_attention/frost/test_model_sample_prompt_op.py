@@ -241,10 +241,12 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
-    # the operation at every layer and part, against the chain from the chain's own state
-    assert named["blocks of a pass"].startswith(
-        "  blocks of a pass  1 of 1 kernel row of the passes inside their bands against the fp64-accumulated reference chain, "
-    )
+    # the operation at every layer and part, against the chain from the chain's own state -- and beside its row that of the
+    # in-projection, where a part is a pass of at most 32 rows on compute capability 10.0: every kernel row of the passes inside its band
+    assert re.match(
+        r"  blocks of a pass  (\d+) of \1 kernel rows? of the passes inside their bands against the fp64-accumulated reference chain, ",
+        named["blocks of a pass"],
+    ), named["blocks of a pass"]
     assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     count = len(parts.split(" + ")) if " x " not in parts else int(parts.split(" x ")[0])

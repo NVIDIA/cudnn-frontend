@@ -3638,6 +3638,8 @@ SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequenc
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a pass serves: the recurrence of a linear-attention layer
 PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
+PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a pass that the library serves on the sample's stack: the out-projection of a linear-attention layer
+PASS_OUT_ENTRY = "flashinfer.gemm.bmm_fp8"  # ... and the call the run's table of a pass names in the row of that block
 
 
 def _pass_has_the_kernel_row(lines):
@@ -3649,6 +3651,29 @@ def _pass_has_the_kernel_row(lines):
         if columns[0] == PASS_KERNEL_BLOCK and any(column.startswith(PASS_KERNEL_ENTRY) for column in columns[1:]):
             return True
     return False
+
+
+def _pass_has_the_library_row(lines):
+    """Whether a table of a pass among a run's lines names the library's 8-bit multiply in the row of the out-projection.  The
+    table of a step names it too, in every run of the sample's stack: a table of a pass is the one whose first line
+    states the tokens per sequence of the pass, and its rows are read up to the next table."""
+    inside = False
+    for line in lines:
+        if line.startswith("served by ("):
+            inside = " tokens per sequence, cc " in line
+        elif inside:
+            columns = re.split(r"\s{2,}", line.strip())
+            if columns[0] == PASS_OUT_BLOCK and any(column.startswith(PASS_OUT_ENTRY) for column in columns[1:]):
+                return True
+    return False
+
+
+def _pass_providers(with_row, with_library=False):
+    """The line under the table of a full pass, by what the table names: the kernel row of the recurrence, and beside it the
+    library's row of the out-projection (the in-projection of a full pass is on its chain: its row ends at 32 rows)."""
+    if with_row and with_library:
+        return "cuDNN FE + PyTorch 1 | FlashInfer 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2 | unverified in CI: 1"
+    return "cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" if with_row else "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
 
 
 def _routed_run(arguments, stack, key=None):
@@ -3702,9 +3727,11 @@ def _routed_asserts(lines, counts, stack, layers=2):
     ), first
     with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
     assert not (with_row and stack == "reference"), "the reference stack has no kernel row"
-    by_provider = "cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" if with_row else "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
+    with_library = _pass_has_the_library_row(lines)  # ... and so is the library's row of the out-projection: on the sample's stack, where the row serves
+    assert not (with_library and stack != "native"), "the library's row of a pass is the sample's stack's alone"
+    by_provider = _pass_providers(with_row, with_library)
     chains = sum(line.strip() == f"by provider: {by_provider}" for line in lines)
-    assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel row"
+    assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel rows"
     again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the row in the passes the run's checks feed again
     assert len(again) == (len(counts) if with_row else 0) and all(line.endswith("    PASS") for line in again), again
     said = [line for line in lines if line.startswith("[00] pass check: ")]
@@ -3745,7 +3772,9 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     expect under it; it is not found on another class or on the reference stack, where the chain serves.  The table
     prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
     the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
-    entry, and the row of another block, are no row of the recurrence."""
+    entry, and the row of another block, are no row of the recurrence.  The library's row of the out-projection is read
+    the same way, from a table of a pass alone -- the table of a step names the same call -- and stands under the table
+    of a full pass on the sample's stack, with one provider more on the line under it."""
     paths = list(sys.path)
     sys.path.insert(0, str(MODELS))
     try:
@@ -3754,18 +3783,24 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
 
         view = QwenDense.reduced().pass_model()
 
-        def table(cc, stack):
+        def table(cc, stack, tokens=SEEDED_PROMPT):
             facts = blocks.DeviceFacts(cc, "stated device", 152, 2**36, 2**36)
-            return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, SEEDED_PROMPT, stack, model=view).table().splitlines()
+            return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, tokens, stack, model=view).table().splitlines()
 
         with_row = table((10, 0), "native")
+        full = {stack: table((10, 0), stack, view.chunk(1)) for stack in ("native", "fe-entries", "fe-cublas")}
         chains = [table((10, 3), "native"), table((12, 0), "native"), table((10, 0), "reference")]
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
     assert _pass_has_the_kernel_row(with_row), with_row
-    assert "  by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" in with_row, with_row
+    # under the table of a full pass, which a run prints: the library's row of the out-projection on the sample's stack, and nowhere else
+    for stack, with_library in (("native", True), ("fe-entries", False), ("fe-cublas", False)):
+        assert _pass_has_the_kernel_row(full[stack]) and _pass_has_the_library_row(full[stack]) == with_library, full[stack]
+        assert f"  by provider: {_pass_providers(True, with_library)}" in full[stack], full[stack]
+    step = ["served by (decided before the load; stack native, 1 sequence, cc 10.0)", f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY}  any  none"]
+    assert not _pass_has_the_library_row(step) and not _pass_has_the_library_row(chains[0]), "the row of a step, and the chain of another class"
     for lines in chains:
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
     quoting = (
@@ -3916,10 +3951,11 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
     blocks = prompt["pass_blocks"]  # the blocks of a pass by what serves them, read from the plan of the pass: none on a copy, and on a kernel ...
-    assert blocks["copies"] == [] and blocks["kernels"] in ([], [PASS_KERNEL_BLOCK]), blocks  # ... the recurrence alone, where this GPU has its row
+    # ... the recurrence, and on the sample's stack the out-projection beside it, where this GPU has their rows
+    assert blocks["copies"] == [] and blocks["kernels"] in ([], [PASS_KERNEL_BLOCK], [PASS_KERNEL_BLOCK, PASS_OUT_BLOCK]), blocks
     served = "every block of a pass is a reference chain: no prefill kernel"
     if blocks["kernels"]:
-        served = f"of a pass a kernel serves {PASS_KERNEL_BLOCK}; a reference chain serves {', '.join(blocks['chains'])}"
+        served = f"of a pass a kernel serves {', '.join(blocks['kernels'])}; a reference chain serves {', '.join(blocks['chains'])}"
     assert said.startswith("time to first token   reduced model: ") and said.endswith(
         f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; {served}; not a time to first token of record)"
     ), said
