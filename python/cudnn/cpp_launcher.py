@@ -687,14 +687,18 @@ class _Capture:
         raise _Decline(f"a kernel argument {cls.__name__}")
 
     def tensor(self, t, place):
+        from cudnn import _pybind_module
+
         if t.device.dlpack_device_type() != 2:
             raise _Decline("a kernel argument on the host")
         d = t.dtype
         layout = {"as": "tensor", "dim": list(t.shape), "stride": list(t.strides), "dtype": [int(d.type_code), int(d.bits), int(d.lanes)]}
-        if 0 in tuple(t.shape) or t.data_ptr() == 0:
+        # TVM-FFI tensors expose DLPack, but older supported versions have no data_ptr().
+        address = _pybind_module._get_data_ptr(t)
+        if 0 in tuple(t.shape) or address == 0:
             return {"where": -1, "offset": 0, **layout}
         size = (1 + sum((n - 1) * s for n, s in zip(t.shape, t.strides))) * ((d.bits * d.lanes + 7) // 8)
-        where, offset = place(t.data_ptr(), size)
+        where, offset = place(address, size)
         if where is None:
             raise _Decline("a kernel argument tensor the call was neither passed nor allocated")
         return {"where": where, "offset": offset, **layout}

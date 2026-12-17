@@ -94,6 +94,33 @@ def test_recording_runs_the_launches():
     assert type(recording).__name__ == "_Recording"
 
 
+@pytest.mark.parametrize("offset", [0, 32])
+def test_tvm_tensor_arguments_replay_on_fresh_allocations(offset):
+    import tvm_ffi
+    from cuda.bindings import driver as cuda
+
+    from cudnn.cpp_launcher import cpp_launched, launch
+
+    calls = []
+
+    @cpp_launched
+    def api(x):
+        calls.append(None)
+        out = torch.zeros_like(x)
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        launch(scale_add(), tvm_ffi.from_dlpack(x), tvm_ffi.from_dlpack(out), 0.5, x.numel(), stream)
+        return out
+
+    backing = [torch.randn(1024 + offset, device="cuda") for _ in range(4)]
+    for storage in backing:
+        x = storage[offset:]
+        out = api(x)
+        torch.testing.assert_close(out, 0.5 * x, rtol=0, atol=0)
+    assert len(calls) == 2
+    (recording,) = api.recordings.values()
+    assert type(recording).__name__ == "_Recording"
+
+
 def test_a_kernel_with_many_arguments_is_recorded():
     """A recording carries however many arguments a kernel takes; a fused FROST launch takes more than a hundred."""
     import tvm_ffi
