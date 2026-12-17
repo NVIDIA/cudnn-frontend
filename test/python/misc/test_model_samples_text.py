@@ -1357,7 +1357,7 @@ def test_the_text_is_written_between_the_steps_of_the_loop_and_every_other_line_
     monkeypatch.setattr(sample, "_say", say)
     capsys.readouterr()
     forced = StopRule(text.eos_ids, max_new_tokens=256, force_tokens=6)
-    ok, judged, produced = sample._decode(
+    ok, judged, produced, _ = sample._decode(
         session, text, forced, prompts, tie_out, check=False, checked_steps=16, sink=serving_options.TextSink(stream=_Recorder(events))
     )
     captured = capsys.readouterr()
