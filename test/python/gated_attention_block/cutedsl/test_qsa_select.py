@@ -574,27 +574,40 @@ def test_qsa_select_constant_weight_matches_explicit_w_and_reads_a_strided_slab(
 
 
 @needs_dsl_floor
-@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 falls back to the scalar warp-MMA scorer when kbar is not 16-byte aligned")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, _E4M3])
-@pytest.mark.parametrize("shift", ["one_element", "four_bytes"])
-def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_matches_reference(dtype, shift):
-    """A contiguous kbar off a 16-byte boundary falls back cleanly on SM90 and matches the fp64 reference."""
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 scorer dispatch between WGMMA and warp-MMA fallback")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, _E4M3])
+def test_qsa_select_sm90_scorer_dispatch_matches_reference(dtype):
+    """SM90 unaligned kbar fallback and the max_seqlen_q 15/16 dispatch boundary match the fp64 reference."""
     device = torch.device("cuda")
+    # max_seqlen_q = 15 (aligned warp-MMA fallback) vs 16 (WGMMA) on the same leading sequence
+    qi_b, kbar_b, cu_b = _inputs([15, 16], 4, device, seed=19)
+    qi_b, kbar_b = qi_b.to(dtype), kbar_b.to(dtype)
+    short_out = qsa_select_forward(qi_b[:15], kbar_b[:1], cu_b[:2], top_k=1)
+    batched_out = qsa_select_forward(qi_b, kbar_b, cu_b, top_k=1)
+    torch.cuda.synchronize()
+    ref_short = _qsa_reference(qi_b[:15], kbar_b[:1], cu_b[:2], None, QSA_BLOCK_SIZE, _D**-0.5)
+    ref_batched = _qsa_reference(qi_b, kbar_b, cu_b, None, QSA_BLOCK_SIZE, _D**-0.5)
+    _assert_selection(short_out["block_ids"], short_out["scores"], ref_short, 1, tie_tol=1e-4)
+    _assert_selection(batched_out["block_ids"], batched_out["scores"], ref_batched, 1, tie_tol=_e4m3_tol() if dtype == _E4M3 else 1e-4)
+
+    # unaligned kbar falls back to warp-MMA even when max_seqlen_q >= 16
+    if dtype == torch.float16:
+        return
     lengths, n_blocks = [900, 333], 240
     qi, kbar, cu = _inputs(lengths, n_blocks, device, seed=17)
     qi, kbar = qi.to(dtype), kbar.to(dtype)
-    pad = 1 if shift == "one_element" else 4 // kbar.element_size()
-    storage = torch.empty(kbar.numel() + pad, dtype=dtype, device=device)
-    shifted = storage[pad:].view(kbar.shape)
-    shifted.copy_(kbar)
-    assert shifted.is_contiguous() and shifted.data_ptr() % 16 != 0
-
     aligned = qsa_select_forward(qi, kbar, cu, top_k=64)
-    unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
-    torch.cuda.synchronize()
     ref = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
+    for shift in ("one_element", "four_bytes"):
+        pad = 1 if shift == "one_element" else 4 // kbar.element_size()
+        storage = torch.empty(kbar.numel() + pad, dtype=dtype, device=device)
+        shifted = storage[pad:].view(kbar.shape)
+        shifted.copy_(kbar)
+        assert shifted.is_contiguous() and shifted.data_ptr() % 16 != 0
+        unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
+        torch.cuda.synchronize()
+        _assert_selection(unaligned["block_ids"], unaligned["scores"], ref, 64, tie_tol=1e-4)
     _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=_e4m3_tol() if dtype == _E4M3 else 1e-4)
-    _assert_selection(unaligned["block_ids"], unaligned["scores"], ref, 64, tie_tol=1e-4)
 
 
 @needs_dsl_floor
