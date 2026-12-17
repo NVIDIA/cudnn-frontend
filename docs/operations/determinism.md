@@ -283,6 +283,10 @@ arbitrary user callbacks.
 | `BlockScaledMoEGroupedGemmGluBiasKernel` (SM100; Rubin twin `BlockScaledMoEGroupedGemmGluKernel` on SM107; both also through `grouped_gemm_glu_wrapper_sm100`), SwiGLU, `use_dynamic_sched=True` with `streaming_signal_capacity` (host or `device_layout` expert layout, optional PDL trigger; stock or `compact_sfa_sf_warp` SFA), dense weights, (2, 1) cluster | fprop | MXFP8 A/B (E4M3, E8M0 block scales), on SM107 also NVFP4 A/B (E2M1, E4M3 block scales); BF16 C/D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations; bytes equal the stock dynamic scheduler's for every producer release order); SM103: Unverified | Unverified |
 | dGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (`deterministic=True`; Rubin twin `BlockScaledMoEGroupedGemmDgluKernel` on SM107; all also through `grouped_gemm_dglu_wrapper_sm100`), dSwiGLU, `use_dynamic_sched=True` with `streaming_signal_capacity` (optional PDL entry trigger; MXFP8: stock or `compact_sfa_sf_warp` SFA), dense weights, (2, 1) cluster | bprop | BF16 A/B/C/D, or MXFP8 A/B (E4M3, E8M0 block scales) with BF16 C and BF16 or E4M3 D; FP32 dprob | Unsupported | SM100: Supported for D and the dprob slots (tested configurations; bytes equal the stock dynamic scheduler's for every producer release order); with `use_pdl` through the wrapper dprob is atomic (`deterministic=True` is rejected there): D is still byte-equal, dprob Unsupported; SM103: Unverified | Unverified pending a Rubin run (D and, with `deterministic=True`, the dprob slots bitwise against stock in the tests) |
 | Grouped GEMM wrappers (unfused, GLU, dGLU, quant, wgrad) with int64 `padded_offsets` / `offsets_tensor` | fprop, bprop | BF16; MXFP8 E4M3/E8M0 | Unsupported | As with int32 offsets: replay and byte equality with the int32 call verified on SM103 (tested configurations); SM100 unverified | Unverified |
+| `pygraph.matmul` over `block_scale_dequantize` operands with linear scale tensors (FROST general block-scale kernel; plain, gated pair, FP8 block-128 output) | fprop | FP8 E4M3 operands, FP32 scales in 1x128 / 128x128 blocks; BF16 output, or FP8 E4M3 output with one FP32 scale per 128 columns | Unsupported for this kernel | Unverified (SM100 repeatability tested; batch invariance and SM103 unverified) | Unverified |
+| `pygraph.moe_grouped_matmul`, NONE, over linear-scale operands (FROST general grouped kernels, token-by-weight and `SWAP_AB=1`; plain, gated pair, FP8 block-128 output) | fprop | FP8 E4M3 operands, FP32 scales in 1x128 / 128x128 blocks; BF16 output, or FP8 E4M3 output with one FP32 scale per 128 columns | Unsupported for these kernels | Unverified (SM100 repeatability and isolated-row cases tested; general batch invariance and SM103 unverified) | Unverified |
+| `pygraph.moe_grouped_matmul`, GATHER, over linear-scale operands (FROST general grouped kernels, both orientations; plain, gated pair, FP8 block-128 output) | fprop | FP8 E4M3 operands, FP32 scales in 1x128 / 128x128 blocks; BF16 output, or FP8 E4M3 output with one FP32 scale per 128 columns | Unsupported for these kernels | Unverified (SM100 repeatability tested; batch invariance and SM103 unverified) | Unverified |
+| `pygraph.moe_grouped_matmul`, SCATTER and COMBINE, over linear-scale operands (FROST general grouped kernels) | fprop | FP8 E4M3 operands, FP32 scales; BF16 (SCATTER) or FP32, BF16 or FP16 (COMBINE) output | Unsupported for these kernels | Unverified; COMBINE adds a token's routed rows with atomic adds, in no fixed order | Unverified |
 
 SM120 / SM121: `pygraph.sdpa` with numerical note `BATCH_INVARIANT` is supported on the RTX PRO 6000 (cc 12.0) for the tested configurations, FP16 or BF16 at D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); cc 12.1 (GB10) is unverified. `pygraph.sdpa_backward` with `use_deterministic_algorithm` on the FROST SM120 FP16/BF16 fused body repeats bitwise on the RTX PRO 6000 for the tested configurations, a negative `attn_scale` included, with batch isolation verified at the negative scale ([SM120 fused backward with a negative attn_scale](../../test/python/determinism_goldens/README.md#sm120-fp16bf16-fused-backward-with-a-negative-attn_scale-2026-12-14-pt)). The other rows were not run on SM120 / SM121.
 
@@ -290,6 +294,50 @@ On SM89 (GeForce RTX 4090), the FP16 width-four `cudnn.ops.causal_conv1d_update`
 passed replay, batch-isolation, and golden checks for both output and state.
 On SM90 (GH200) the same checks pass, and the golden records equal the SM89
 ones byte for byte.
+
+The general block-scale GEMM rows cover the FROST kernels that apply linear
+scale tensors to the accumulator, for example FP8 E4M3 data with one FP32
+scale per 1x128 activation block and per 128x128 weight block: the dense
+kernel and the four grouped ones. On SM100 (compute capability 10.0), fixed
+inputs replay to the same bytes for the dense kernel and for NONE and GATHER
+in both orientations, with BF16 output, with a gated pair and with FP8
+block-128 output. The grouped kernels write those bytes on every replay of a
+captured CUDA graph as well, back to back and between other launches of the
+plan through the same workspace. A routed row of a NONE graph keeps its bytes
+alone and among other rows of its group. Reordered, duplicated and removed groups,
+row isolation under GATHER, SCATTER and COMBINE, SM103 and SM107 are
+unverified. Warm launches of a shape that rewrites every scheduler slot
+inside one launch kept writing the reference bytes; these kernels run one
+thread block per SM, so that result bounds a failure rate for the tested
+shape and is not a qualification. See the
+[coverage record](../../test/python/determinism_goldens/README.md#general-linear-scale-gemm-kernels--sm100-2026-11-19).
+
+Since that record, a gated pair evaluates its SiLU with one MUFU operation
+(`tanh.approx`), which changes the values of a fused FC1's outputs; MoE
+Grouped Matmul ("FROST linear-scale operands") gives the error. Some FP8
+block-128 blocks that hold a NaN, blocks whose largest magnitude is below
+`448 * 2^-126`, and weight-by-token plans with token scale blocks of several
+rows also write other values than before. The replay, row-isolation, warm
+stress, CUDA graph replay and cross-cluster byte checks passed again on
+SM100, and a GATHER gated pair into FP8 block-128 with several tiles per
+thread block writes the same codes and scales on clusters of one, two and
+four tiles. The engine's default plan for these graphs depends on the routed
+rows per group, and for the dense kernel on M (its split-K slice count and
+tile width, which change the FP32 summation order): batch invariance across
+those switch points stays unverified. A COMBINE with a BF16 or FP16 output
+adds each weighted contribution atomically in the output precision. See the
+[2026-11-24 record](../../test/python/determinism_goldens/README.md#general-linear-scale-gemm-kernels-review-fixes--sm100-2026-11-24).
+
+A 256-column tile of the dense kernel and of the token-by-weight grouped
+kernel (NONE, SCATTER, COMBINE) now keeps its running sum in registers and
+rounds each window's scaled partial into it once, where it rounded the
+product and the sum separately before: the FP32 sums differ in their last
+bits, which changed 0.004-0.006% of the BF16 values on the tested inputs, by
+at most `1.7e-3` of the output's largest magnitude. 128-column tiles compile
+to the instructions they had. The replay, row-isolation, warm stress and CUDA
+graph replay checks of the 256-column tile passed on SM100; SM103 and SM107
+are unverified. See the
+[2026-12-08 record](../../test/python/determinism_goldens/README.md#general-linear-scale-gemm-kernels-256-column-tiles-without-a-main-stage--sm100-2026-12-08).
 
 Exact D256 FP16/BF16 on SM100/SM103 has separate lookahead and swap-AB
 engine entries. The public engine/knob record fixes the main body and Q tile;

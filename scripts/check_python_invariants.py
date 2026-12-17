@@ -113,6 +113,14 @@ _MOE = ("sm100_moe_grouped_matmul_fwd.py", "sm100_moe_grouped_matmul_fwd_gather_
 _MOE_SWAP = ("sm100_moe_grouped_matmul_fwd_swap_ab.py", "sm100_moe_grouped_matmul_fwd_gather_mode_swap_ab.py")
 _MOE_BS = ("sm100_moe_grouped_block_scale_matmul_fwd.py", "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py")
 _MOE_BS_SWAP = ("sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py", "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode_swap_ab.py")
+# The general block-scale templates: their promotion warps fill the main accumulator, and the block-scale template
+# they derive from drains it verbatim.
+_GENERAL_BS = ("sm100_general_block_scale_matmul.py",)
+_GENERAL_MOE_BS = ("sm100_general_moe_grouped_block_scale_matmul_fwd.py", "sm100_general_moe_grouped_block_scale_matmul_fwd_gather_mode.py")
+_GENERAL_MOE_BS_SWAP = (
+    "sm100_general_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
+    "sm100_general_moe_grouped_block_scale_matmul_fwd_gather_mode_swap_ab.py",
+)
 # sm120 uses warp-scoped MMA and shares no epilogue region with the tcgen05 templates; its group is only declared.
 _SM120 = (
     "sm120_matmul.py",
@@ -124,14 +132,19 @@ _SM120 = (
 )
 # SETUP depends on the drain layout; DRAIN also splits MoE (no TMA store, store bounded by the routed group) and swap-AB.
 EPILOGUE_GROUPS = {
-    "SETUP": {"plain": _PLAIN, "moe": _MOE + _MOE_SWAP, "block_scale": _BS + _MOE_BS + _MOE_BS_SWAP, "sm120": _SM120},
+    "SETUP": {
+        "plain": _PLAIN,
+        "moe": _MOE + _MOE_SWAP,
+        "block_scale": _BS + _MOE_BS + _MOE_BS_SWAP + _GENERAL_BS + _GENERAL_MOE_BS + _GENERAL_MOE_BS_SWAP,
+        "sm120": _SM120,
+    },
     "DRAIN": {
         "plain": _PLAIN,
-        "block_scale": _BS,
+        "block_scale": _BS + _GENERAL_BS,
         "moe": _MOE,
-        "moe_block_scale": _MOE_BS,
+        "moe_block_scale": _MOE_BS + _GENERAL_MOE_BS,
         "moe_swap_ab": _MOE_SWAP,
-        "moe_block_scale_swap_ab": _MOE_BS_SWAP,
+        "moe_block_scale_swap_ab": _MOE_BS_SWAP + _GENERAL_MOE_BS_SWAP,
         "sm120": _SM120,
     },
 }

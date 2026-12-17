@@ -267,7 +267,11 @@ CompiledPlan.execute(graph, uid_to_data, ctx)          (the hot path)
   the pack; `pack.operands(indices)` turns positions into `OperandBuffer`s --
   one caller buffer described (pointer, shape, stride, dtype), non-owning, and
   itself a DLPack producer. An engine resolves positions once at first execute
-  and asks for buffers per call.
+  and asks for buffers per call. `frost_gemm`'s SM100 grouped plans also
+  replay a checked launch: a call whose bound buffers repeat an earlier call's
+  signature (type, shape, strides, dtype, device, address modulo 256,
+  aliasing) runs only the recorded views, output fills and launch
+  (`gemm/frost/launch_cache.py`).
 
 `python/cudnn/gemm/frost/engine.py` is the worked example, deliberately thin:
 `check_support` delegates to `probe_supported` and
@@ -992,6 +996,291 @@ changing ring depth or adding distinct operands. The regression in
 `test_block_scale_smem_layout_sm107.py` checks the source order and the
 independent root model; source comments link this section instead of repeating
 the encoding details.
+
+
+## SM100 general block scale
+
+The block-scaled MMA kinds read only 1x16 / 1x32 scale factors in the swizzled
+F8_128x4 layout. A non-MoE block-scale graph whose real scale tensors are all
+linear (reorder NONE) classifies as `GraphType.GENERAL_BLOCK_SCALE_MATMUL` and
+renders `sm100_general_block_scale_matmul.py`, which applies the scales to the
+accumulator instead. Examples are DeepSeek FP8 with 1x128 activation and
+128x128 weight scales, per-tensor or per-channel scales, and any scale dtype.
+F8_128x4 graphs keep the native templates.
+
+The template is `sm100_block_scale_matmul.py` with the scale-factor path and
+the MMA replaced; the A/B loads, the scheduler and the epilogue are unchanged.
+The epilogue parity test holds the drain to the block-scale group.
+
+- **Promotion window.** Every scale is constant over `promotion_k`, the gcd of
+  the scaled sides' K blocks. It must be a multiple of the 32-byte MMA
+  instruction's K: 32 elements for 8-bit data, 16 for 16-bit data. A window may
+  lie inside one K tile or span several. A split-K range also closes a window,
+  and each split then scales its own part of the block, which is the same sum.
+- **MMA warp.** It issues the plain `tcgen05.mma` per window into a partial TMEM
+  accumulator. Each window starts with `enable_input_d = False` and ends with a
+  `tcgen05.commit` to `partial_full`.
+- **Promotion warps (8..15).** Two warpgroups. A thread owns one TMEM lane (a
+  row, as an epilogue thread does) and its warpgroup's half of the accumulator
+  columns, so a window costs a warp half of the TMEM reads and of the
+  arithmetic: the promotion of a window has to finish within the MMA of the
+  next one, or it holds the MMA back. Each thread takes the window's scales,
+  waits for the partial and `tcgen05.ld`s it in 32-column chunks.
+- **Running sum.** When a thread's share is at most 64 columns and needs at
+  most 8 scale products per window, the sum stays in its registers: a window is
+  one `tcgen05.ld` per chunk and `fma.rn.f32x2` per column pair
+  (`sum += partial * scale_a[row] * scale_b[col]`), and the thread stores the
+  sum to the main accumulator once, after the tile's last window. A 256-column
+  tile of the dense and the plain grouped templates keeps its 128-column share
+  in registers too (`acc_in_partial`, below). Otherwise (a 256-column tile of
+  the other templates or under split K, a 256-row CTA, a B scale per column)
+  the sum stays in the main accumulator: every window also loads the main and
+  stores `main + partial * scale`, the first window of a tile overwriting.
+  Either way the thread releases the partial after the window and arrives on
+  `acc_full` after the tile's last one.
+- **Main accumulator in the partial ring (`acc_in_partial`).** Two 256-column
+  accumulators fill TMEM, so a 256-column tile (one MMA row block, one GEMM per
+  pass, no wide quantize, no split K) of the templates that declare
+  `KernelTemplate.supports_acc_in_partial` (dense, plain grouped) keeps no main
+  stage: two partial buffers, which the windows alternate across tiles. The
+  promotion threads store a tile's sum into the buffer of its last window and
+  the epilogue drains it there (each computes that buffer from the windows a
+  tile has), while the MMA runs the next tile's first window into the other
+  buffer. The MMA waits on `acc_empty` before the next tile's second window,
+  which refills that buffer, or before its first when it has only one: the
+  promotion stores the next sum only after its tile's last window, so the
+  epilogue has taken the previous `acc_full` phase by then. The sum raises the
+  promotion warps to 184 registers; the register budget below shows the rest.
+- **Registers.** The launch passes `min_blocks_per_mp=1`. Without it the
+  assembler cannot tell the register count at entry, ignores `setmaxnreg`, and
+  holds every warp to the entry count (128 for 512 threads): the running sum
+  then fails to assemble or spills to the stack, which is about 40x slower.
+  `cuobjdump -sass` of the cubin (`CUTE_DSL_KEEP=cubin`) shows no `LDL` / `STL`
+  when it fits.
+- **TMEM budget.** TMEM holds main stages for the epilogue plus partial stages:
+  two main stages when four accumulators fit, else one, and up to four partial
+  stages in what is left. A 128-column accumulator runs (2, 2); a 256-column
+  one runs two partial buffers and no main stage under `acc_in_partial`, and
+  (1, 1) otherwise, where its MMA and promotion alternate.
+- **Scale loads.** The next window's global scale loads are issued while the
+  current window is promoted. One B scale is loaded per run of
+  `gcd(block_n, columns per thread)` columns, since a thread's columns start at
+  a multiple of their count.
+- **Scale reads.** The promotion warps index each scale tensor through its own
+  strides, so any layout of shape `[B, ceil(rows / block), ceil(cols /
+  block)]` works. `B` is the count the graph declares, 1 (one matrix for every
+  batch entry) or L, and the kernel is compiled for it (`sfa_batch_broadcast`
+  / `sfb_batch_broadcast`): a call binds that count.
+- **Partial last block.** Rows, columns and whole windows past M, N or K read
+  no scale and are scaled by zero.
+- **Gates.** `kernel_registry.general_block_scale_reject` holds the data pairs
+  and scale dtypes. uint8 scales are excluded because the DSL widens a loaded
+  `Uint8` scalar as signed. `sm100/compiler.py::_general_block_scale_plan`
+  rejects swapAB, a 64-byte MMA K and `cta_tile_k_bytes != 128`. A multi-GEMM
+  graph is served when it is a gated pair (`kernel_registry.general_glu_pair`:
+  two GEMMs over the same tokens, run as two passes of every tile); any other
+  is rejected.
+- **Extents.** M and K bind at launch. N binds at launch too, as a multiple of
+  the element count of the vector the epilogue stores (the compiled N carries
+  that divisibility, as in the native template): a plan compiled from N = 256
+  with bf16 output stores 16 elements at a time, so N = 208 runs and N = 200
+  is refused at the launch; a graph that declares N = 200 compiles the
+  narrower vector.
+  Coverage lives in `gemm/frost/test_general_block_scale_matmul.py`.
+
+### Grouped (MoE) general block scale
+
+A grouped block-scale graph with linear scales classifies as
+`GraphType.GENERAL_MOE_BLOCK_SCALE` (or `..._SWAP_AB` under a `MoeSwapAbSpec`
+plan) and renders one of four templates, each the native grouped template of
+the same name with the scale-factor path and the MMA replaced as above:
+
+| Template | Source | Warps |
+|---|---|---|
+| `sm100_general_moe_grouped_block_scale_matmul_fwd.py` | `..._moe_grouped_block_scale_matmul_fwd.py` | 16 |
+| `..._fwd_swap_ab.py` | `..._fwd_swap_ab.py` | 16 |
+| `..._fwd_gather_mode.py` | `..._fwd_gather_mode.py` | 20 |
+| `..._fwd_gather_mode_swap_ab.py` | `..._fwd_gather_mode_swap_ab.py` | 20 |
+
+A GATHER graph whose only scale is a native-dtype token scale keeps the native
+template (its packed token-SF layout); every other linear-scale grouped graph
+takes a general one.
+
+- **Scale tensors.** They arrive in operand kernel order: the token side as
+  `(rows, k, l)`, the weight side as `(n, k, l)` with one batch entry per
+  expert, read at the tile's expert. GATHER reads the token scale of a row
+  through `token_index`, as it reads the row. The launcher checks each bound
+  scale buffer against `[B, ceil(rows / block), ceil(K / block)]` of its
+  operand (`compiler.py::_general_moe_scale_reject`). `B` is the count the
+  graph declared, which the kernel is compiled for: one matrix per expert
+  (read at the tile's expert), or one that every expert shares (read at
+  matrix 0; not declarable under GATHER). The other count is refused: a kernel
+  compiled per expert would read past a single matrix, and one compiled for a
+  shared matrix would ignore the others. Both weights of a gated pair bind
+  the declared count.
+- **Promotion warps.** The plain templates add warps 8..15, as the dense one.
+  The async GATHER templates keep their 20 warps: the SF-copy and SF-pack
+  warps (8..11, 16..19) have no scale factors to move and become the two
+  promotion warpgroups; warps 12..15 still copy tokens. The scheduler ring
+  counts the promotion warps among its consumers, since they need the tile's
+  expert and group bounds.
+- **Column scales.** A scale that is the same for every lane of a tile -- the
+  weight scale along the columns, and under swapAB the token scale of each
+  column -- is not loaded by every thread.
+  - *Few column runs per thread (at most 8).* Each lane loads one slot of a
+    (column run, window) grid, several windows per load, and the warp
+    distributes it with `shfl.sync`. A grid period is loaded one period ahead
+    of its use, and a thread shuffles all of its runs out while it waits for
+    the MMA.
+  - *Many runs (`promo_scale_table`: a swapped tile of 32 token columns or
+    more).* One warp of each promotion warpgroup loads the window's runs
+    (lane = run, a window ahead) and writes them to a shared-memory table,
+    one per (warpgroup, partial stage), after the partial is full -- which is
+    when no warp reads the stage's previous table any more. It then arrives
+    on the table's barrier; the group's other warps wait on it and read the
+    scales in 16-byte loads as they fold column pairs. Shuffles and per-thread
+    global loads cost a 128-column tile about a fifth of its time.
+  - Under swapAB the weight scale is uniform over a thread's rows as well (a
+    128-row MMA block lies in one scale block), so the loader multiplies it
+    into the grid slot or table entry and a column costs no multiply.
+  - Under swapAB a tile's token columns start at its group's first routed
+    row, which is a multiple of `first_token_offset`'s `alignment_value` only,
+    and under GATHER each column is any token row. A token scale block of
+    several rows is therefore shared by a run of
+    `gcd(block rows, columns per thread, alignment_value)` columns, and by no
+    two columns under GATHER (`sfb_group_cols`). A longer run gave the rows
+    of the next block the scale of its first column where a group started
+    inside a block (relative error 0.3-1.3; one scale per token row, as in
+    DeepSeek FP8, was never affected):
+    `test_a_swapped_token_scale_of_several_rows_is_shared_only_within_the_offset_alignment`
+    and the `token_blocks_of_*` numerics cases.
+  A scale that differs per lane (the token scale of a row, unswapped) is
+  loaded by its lane, one window ahead.
+- **Scheduler.** The scheduler warp of cluster rank 0 claims tiles from one
+  64-bit word of the caller's workspace, the launch epoch above the count. The
+  host draws the epoch at random in [2^30, 2^31), never the previous draw
+  (`compiler._next_sched_epoch`): the word may hold another plan's tensor map,
+  whose first word is a device address with an upper half below 2^25, or
+  small integers, and a sequential epoch once took up such a count and claimed
+  nothing (`test_general_grouped_counter_takes_no_count_another_use_left`). A
+  word of another epoch starts the count over (`_sched_open`), and the
+  cluster that draws a launch's last claim returns the word to zero
+  (`_sched_close`). A thread block that is its own cluster claims directly; a
+  cluster of several hands rank 0's claims to its members through the
+  broadcast mailbox (table below). The warp copies `first_token_offset` into
+  shared memory once per thread block (`sched_fto_entries`, the graph's G + 1
+  entries) and searches the copy, when the offsets take at most 8 KB, fit in
+  what the A/B stages leave and do not move the kernel to a larger
+  shared-memory carveout (`_smem_carveout_crossed`); otherwise it searches
+  global memory. A plan with the copy refuses a call that routes more groups
+  than it holds (`_CompiledMoeBase._check_sched_groups`) before any output
+  fill. Like every role that touches global memory, the scheduler warp waits
+  for its programmatic predecessor (`griddepcontrol.wait`) first: a routing
+  kernel may release its dependents before it writes the offsets
+  (`test_general_grouped_routing_is_read_behind_a_programmatic_predecessor`).
+- **Token rows.** The fwd and fwd_swap_ab templates load token rows through
+  the host's map of the whole token tensor, at the group's first row plus the
+  tile's; only
+  the TMA-store output maps are rewritten per group, and the workspace slot of
+  each token map stays unused. A box past the group's last row reads the next
+  group's rows, the rows after the last offset, or zero fill past the tensor.
+  Every drain, reduction and quantize store therefore bounds its rows
+  (swapped: columns) by `group_end`: a token scale zeroes such a row in the
+  promotion, but an unscaled token operand leaves its product with this
+  group's weights (`test_general_grouped_unrouted_token_rows_reach_no_output`;
+  `test_general_grouped_token_loads_stop_at_the_end_of_the_token_tensor`
+  places the token tensor in front of unmapped memory). The GATHER templates
+  copy their token rows through `token_index` with `cp.async`.
+- **COMBINE output fill.** A COMBINE call zeroes its output with
+  `sm100/combine_zero.py` (the plan's `combine_zero`) instead of a memset when
+  the output is one region of whole 16-byte vectors, 16-byte aligned at every
+  row (`CombineZero.takes`). The fill is a programmatic launch of at most 8
+  thread blocks per SM whose blocks release their dependents at entry and wait
+  (`griddepcontrol.wait`) before their first store, so the grouped GEMM's
+  thread blocks can be resident while it waits. This is correct only because
+  every role of these templates waits for its programmatic predecessor before
+  it touches global memory: a role that reads the routing, the scales or the
+  workspace, or writes the output, ahead of its wait races with the fill
+  (`test_general_grouped_combine_output_is_zeroed_behind_a_programmatic_predecessor`).
+  A plan that cannot build the fill, the other grouped templates and the
+  sm120 tree keep the memset.
+- **Register budget.** `sm100/compiler.py::_general_block_scale_plan` sizes
+  the promotion warps from what the CTA has left. The plain templates run 512
+  threads on the 128-register entry pool: the epilogue warpgroup takes 168,
+  each promotion warpgroup 152, and the control warpgroup (MMA, TMA,
+  scheduler) exactly the rest in the grouped templates, 40
+  (`_GENERAL_BS_GROUPED_CTL_REGS`; at 24 the scheduler warp spilled its claim
+  loop), and 24 in the dense one. A warpgroup that asks for more than the pool
+  holds waits in `setmaxnreg.inc` forever, so raising one count means lowering
+  another (`test_general_grouped_plan_fills_the_register_pool`). Each warpgroup moves
+  its count with one `setmaxnreg` that its four warps execute, outside the
+  role branches. Under `acc_in_partial` (`_GENERAL_BS_WIDE_*`) each promotion
+  warpgroup takes 184, the epilogue lowers itself to 120 (dense) or 112
+  (grouped) and the control warpgroup keeps 24 (dense) or the rest, 32
+  (grouped). An epilogue count below the entry count takes `setmaxnreg.dec`:
+  an `.inc` to fewer registers than a warp holds is an illegal instruction.
+  At these counts the promotion warps spill a few values that they reload
+  once per tile, outside the window loop, and the 2-CTA grouped control
+  warpgroup a few of its scheduler's. The GATHER pool is 640
+  threads at the 96-register entry count. The control warpgroup lowers itself
+  to 48 (`gather_ctl_reg_count`; at the sources' 64 the promotion warps of a
+  2-CTA plan spilled to the stack), the token-copy warps keep their source's
+  96 / 112 / 128, the epilogue takes 112 and the promotion warps the rest
+  (112 typically). A thread loads 32 accumulator columns at a time when that
+  fits next to its running sum and 16 otherwise. Check a new configuration
+  with `cuobjdump -sass`: the count the plan promises must be free in the
+  pool, or `setmaxnreg` waits forever.
+- **A/B stages.** A grouped template streams every expert's weights from
+  global memory once, so a tile's time is the load time. When the graph's K
+  spans 32 K tiles or more the plan keeps at most 8 stages: deeper rings were
+  slower on B200 (see `_GENERAL_BS_MOE_MAX_AB_STAGES`).
+- **Tiles.** The token side of a swapped plan is the MMA N, any multiple of
+  16 up to 128 token columns per tile. The fastest tile is the narrowest one
+  that takes an expert's routed rows in one pass over its weights: 16 or 32
+  columns for a few rows per expert, 80 or 96 for 65 to 96, and the unswapped
+  128x128 tile for a few hundred. A 2-CTA unswapped plan needs more than 128
+  rows per expert to pay for its second CTA. The engine's default picks are
+  listed under "Default tiles" in `docs/operations/MoeGroupedMatmul.md`;
+  `gemm/frost/planning.py` holds the rules with their measurements.
+- **Modes and fusions.** NONE and GATHER select the templates above; SCATTER
+  and COMBINE, a ReLU epilogue, fp32 output and N-major weights run through
+  the plain and swapped templates unchanged from their sources. A gated pair
+  (the dual gate / up SwiGLU GEMM, under NONE or GATHER) and an FP8 output
+  with one fp32 scale per 128 columns run in all four:
+  `docs/operations/MoeGroupedMatmul.md` has the recipe,
+  `gemm/frost/test_general_block_scale_gated_fp8.py` the coverage.
+- **Releasing what was read (`python/cudnn/AGENTS.md` Rule 11).** The shared
+  memory a warp reads with ordinary loads and then hands back to its writer:
+
+  | Buffer | Written by | Read by | Released by |
+  |---|---|---|---|
+  | `sched_storage` (a slot of the two-slot scheduler ring) | the scheduler warp, once every consumer credited the slot | the loader, the MMA warp, the epilogue and promotion warps; under GATHER also the relay and token-copy warps | `consume_then_arrive` on `sched_empty`, elected lane, over every word the warp read |
+  | `sched_bcast_slot` (the claimed tile index, one mailbox per thread block of a cluster of several; a thread block that is its own cluster claims directly and has none) | the scheduler warp of cluster rank 0, through `mapa` | every thread block's scheduler warp | plain and swapped: `consume_then_arrive_on_peer` on rank 0's `sched_bcast_empty` (`release.cta`, the read-then-credit form of `barrier.mbar_arrive_on_peer`; a default `mbarrier_arrive` on the `mapa` address is a cluster-scope release, which cost a COMBINE kernel with a short K up to a fifth of its time). GATHER (a cluster of several thread blocks): a reduction on rank 0's `bcast_ack_count`, which the helper has no form for, behind a store of the index every lane read (into the first word of the retained token-descriptor storage, which nothing reads) |
+  | `promo_scale_tbl` (`promo_scale_table`) | one warp of the promotion warpgroup, once the stage's next window is full | the warpgroup's four warps, as they fold | `consume_then_arrive` (2-CTA: `..._on_peer`) on `partial_empty` over the window's table words: every promotion warp's release is what lets the next window fill. Measured on gated FP8 FC1 kernels with 32-column swapped tiles: under 0.5% of the kernel for most shapes, up to 4% for two of them |
+  | `wq_colmax` (a quantize block across the lanes, swapped templates) | each epilogue warp, its own columns | all four epilogue warps, behind the epilogue's thread-block barrier | the next drain's barrier, which has no address to compute: every maximum a lane loads reaches a global store of its drain (the scale, or the data it scales) in front of that barrier, and the two buffers alternate so a warp's next write goes to the other one |
+
+  The kernel takes the release-zero of `tile_dsl.consume` as its last
+  argument and the host passes the literal 0. The dense template reads its
+  scheduler through the launch-control response and keeps the source's
+  `fence.proxy.async.shared::cta` between that read and its release. Tensor
+  memory (the partial a promotion thread folds, the accumulator the epilogue
+  drains) is released behind `tcgen05.wait::ld`, as in the source templates.
+  Under a wide quantize, a gated pair's first-pass stage, which the first
+  sweep reads for the last time, is released behind that sweep's
+  `tcgen05.st` of the values computed from every word it loaded and the
+  `tcgen05.wait::st` of those stores, so each loaded register is read in
+  front of the release (all five templates;
+  `test_a_gated_wide_quantize_releases_the_first_pass_stage_after_the_first_sweep`).
+  `test_general_grouped_templates_release_every_word_they_read` holds the
+  source to this table, `..._release_addresses_depend_on_the_words_read` the
+  generated PTX, and the warm-stress cells run a shape that rewrites every
+  slot inside one launch.
+- **Not served.** Multi-GEMM chains other than a gated pair, token tiles of 8
+  columns (an M=128 MMA needs N % 16 == 0), and what the dense plan rejects
+  (a 64-byte MMA K, `cta_tile_k_bytes != 128`, `mma_tile_m != 128`).
+  Coverage lives in
+  `gemm/frost/test_general_moe_grouped_block_scale_matmul_fwd.py`; the
+  epilogue parity test holds the drain of each to its source's group.
 
 
 ## Releasing a shared-memory stage: `tile_dsl.consume`

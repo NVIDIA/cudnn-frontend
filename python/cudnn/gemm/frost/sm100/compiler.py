@@ -60,7 +60,7 @@ from ..dtypes import (
     dense_output_layout,
     tensor_alignment,
 )
-from .epilogue_codegen import EpilogueSnippets, generate, k_pad_axes, tma_out_ready_marker, tma_out_value
+from .epilogue_codegen import EpilogueSnippets, generate, k_pad_axes, swap_combine_lanes_applies, tma_out_ready_marker, tma_out_value
 from ..fusion_ir import (
     ZERO_PRESERVING_OPS,
     FusionChain,
@@ -69,6 +69,7 @@ from ..fusion_ir import (
     gemm_index,
     is_gemm_source,
     segmented_row_scale_capacity_rows,
+    wide_quant,
 )
 from ..recipe import (
     CONST,
@@ -89,6 +90,7 @@ from ..graph_analyzer import (
 )
 from ..arch_family import current_arch
 from ..tile_config import DEFAULT_CONFIG, TileConfig, _sm_count
+from .. import launch_cache
 
 from ..compiler import (
     _fallback_cache_dir,
@@ -144,6 +146,7 @@ from ..compiler import (
     _register_legacy_device_view_adapter,
     _moe_carve_workspace,
     _moe_launch_tail,
+    _swap_ab_frame_note,
 )
 
 _TVM_FFI_OK = importlib.util.find_spec("tvm_ffi") is not None
@@ -544,6 +547,35 @@ def _l2_swizzle_budget_bytes() -> int:
     return l2_swizzle_budget_bytes()
 
 
+# A grouped COMBINE adds every routed row into its token's output row: a read-modify-write in L2 that the weight stream
+# evicts.  The general templates keep the output rows resident by two L2 policies, chosen per launch by its sizes:
+#   * the weight tiles load evict_first -- every group's while the output (tokens x N x output bytes) fits in L2, else
+#     only those of a group one M (token) tile covers, which read theirs once -- unless the weights the launch can read
+#     (experts it can route to x N x K) fit in L2 as well, where nothing needs their room.  Against evict_normal the
+#     layer (GATHER FC1 then COMBINE FC2, 5 models, 128x128 1x1) took 0.95-0.98x at 512 tokens, 0.93-0.99x at 2048 and
+#     0.95-1.00x at 4096; the swapped 128x16 tile 0.994-0.996x at 8 tokens, 0.98-0.99x at 64 and 0.97-0.98x at 128.  Groups
+#     of several M tiles re-read their weight tiles: evict_first on those took the layer to 0.97-0.99x at 2048-4096 tokens
+#     while the output fits (N = 2048 to 4096) and to 1.01-1.03x past it (N = 4096 and 7168 at 4096 tokens).  At 1 token
+#     (8-13 MB of weights) evict_first took the 128x16 layer to 1.003-1.007x and a back-to-back COMBINE to 1.09-1.27x;
+#   * the bulk reductions run evict_last while the output takes more than half the L2: 0.96-0.98x the layer at 4096
+#     tokens for N = 2048, 0.997-0.998x for N = 4096 to 7168, at 2048 tokens 0.98x (N = 4096, 32 MB).  At 512 tokens
+#     (4-14 MB) the evict_last lines left after the kernel slowed the next one: 1.00-1.01x.
+# Measured on a 68-SM SM100 part (33 MB L2), fp32 output.
+_COMBINE_L2_POLICY_CONSTANTS = ("combine_first_every_group_bytes", "combine_first_min_weight_bytes", "combine_evict_last_bytes")
+
+
+def _combine_l2_policy_bytes(chain: FusionChain) -> tuple[int, int, int]:
+    """``(every_group_output_bytes, min_weight_bytes, evict_last_output_bytes)`` of a general grouped COMBINE: the output
+    size up to which every group's weight tiles load evict_first, the weight size past which a launch's weight tiles load
+    evict_first at all, and the output size past which its reductions run evict_last (see above)."""
+    if not (chain.has_moe and chain.moe.mode == "combine"):
+        return 0, 1 << 62, 1 << 62
+    from cudnn.frost.device import l2_cache_bytes, resolve_device
+
+    l2 = int(l2_cache_bytes(resolve_device(None)))
+    return l2, l2, l2 // 2
+
+
 def _async_moe_gather_smem_bytes(cfg: TileConfig, chain: FusionChain, ab_stages: int, acc_stages: int, use_tma: bool) -> int:
     """Mirror the plain async-GATHER templates' per-CTA allocation order."""
     size = 0
@@ -727,6 +759,8 @@ def _render_tile_constants(
     lines.append(f"tile_swizzle_n = {1 if fallback_cluster is not None else 0}")
     lines.append(f"swizzle_l2_budget_bytes = {_l2_swizzle_budget_bytes()}")
     lines.append(f"num_gemms = {chain.num_gemms}")
+    # The GEMMs one K step issues, which the A collector chains: all of them here (see the general renderer).
+    lines.append(f"mma_num_gemms = {chain.num_gemms}")
     lines.append(f"num_a_operands = {chain.num_a_operands}")
     lines.append(f"num_b_operands = {chain.num_b_operands}")
     lines.append(f"gemm_a_idx = {tuple(a for a, _ in chain.gemm_operands)}")
@@ -1427,6 +1461,8 @@ def _render_block_scale_tile_constants(
         f"acc_stage_stride = {acc_stage_stride}",
         f"acc_overlap_subtiles = {acc_overlap_subtiles}",
         f"num_gemms = {num_gemms}",
+        # The GEMMs one K step issues, which the A collector chains: all of them here (see the general renderer).
+        f"mma_num_gemms = {num_gemms}",
         f"num_a_operands = {na}",
         f"num_b_operands = {nb}",
         f"num_sfa_operands = {real_na}",
@@ -1588,6 +1624,630 @@ def _render_block_scale_tile_constants(
     if chain.has_moe:
         lines.append(f"grid_num_clusters = {_grid_num_clusters(cfg)}")
         lines.append(f"offset_cutlass_dtype = {DTYPE_TO_CUTLASS[chain.moe.offset_dtype]}")
+    lines.extend(_mixed_cga_constants(cfg, fallback_cluster))
+    lines.extend(_quant_device_imports(chain))
+    return "\n".join(lines)
+
+
+# fp32 TMEM columns per promotion load: one tcgen05.ld.32x32b.x32, one register per column.
+_GENERAL_BS_PROMO_COLS = 32
+# Warpgroups of promotion warps: each one promotes its share of the accumulator columns.
+_GENERAL_BS_PROMO_GROUPS = 2
+# A promotion thread keeps its running sum in registers when its share has at most this many accumulator columns
+# and the sum, the load in flight and the scale products it holds leave this many registers for everything else.
+_GENERAL_BS_REG_SUM_MAX_COLS = 64
+_GENERAL_BS_PROMO_SPARE_REGS = 28
+# The dense template keeps a register sum next to at most this many scale products per window; a grouped thread
+# with more column runs than this takes them from its warpgroup's scale table.
+_GENERAL_BS_REG_SUM_MAX_SCALES = 8
+# Columns per promotion load when a 32-column one does not fit in the thread's registers next to its sum.
+_GENERAL_BS_NARROW_PROMO_COLS = 16
+# A/B stages of a grouped template whose (graph) K spans this many K tiles or more. Every tile streams its own
+# expert weights from global memory, and with long tiles more loads in flight than this were slower on B200 (a
+# 128x16 swapped tile over 32 experts of 4096 rows: K=7168 152 us at 6..8 stages against 156..159 us at 9..11,
+# K=4096 92 against 95 us); short tiles (K=2048, 3072) ran the same or a little faster with every stage that fits.
+_GENERAL_BS_MOE_MAX_AB_STAGES = 8
+_GENERAL_BS_MOE_LONG_K_TILES = 32
+# Partial accumulators beyond this many only add TMEM the MMA never gets far enough ahead to use.
+_GENERAL_BS_MAX_PARTIAL_STAGES = 4
+# Registers a thread raises itself to (setmaxnreg). The 16-warp templates run 512 threads on a 128-register entry
+# pool, 64K registers in all: the epilogue warpgroup takes 168, each promotion warpgroup 152 and the control warpgroup
+# (MMA, TMA, scheduler) lowers itself to the rest or less. The dense template's keeps 24; the grouped templates'
+# takes the whole rest, 40, where at 24 their scheduler warp spilled its claim loop to the stack. A warpgroup that
+# asks for more than the pool holds waits in setmaxnreg.inc forever, so a change to one count changes this sum.
+_GENERAL_BS_REG_POOL = 65536
+_GENERAL_BS_PROMO_REGS = 152
+_GENERAL_BS_EPI_REGS = 168
+_GENERAL_BS_DENSE_CTL_REGS = 24
+_GENERAL_BS_GROUPED_CTL_REGS = _GENERAL_BS_REG_POOL // (4 * 32) - _GENERAL_BS_EPI_REGS - 2 * _GENERAL_BS_PROMO_REGS
+# A wide accumulator, more than a third of TMEM (a 256-column tile): two of them fill it. In the dense and the plain
+# grouped templates (KernelTemplate.supports_acc_in_partial) TMEM then holds two partial buffers and no main stage
+# (acc_in_partial). The MMA alternates the windows between the buffers; a promotion thread keeps its running sum, up to
+# 128 columns, in registers and stores it after the tile's last window into the buffer that window filled, where the
+# epilogue drains it while the MMA runs the next tile's first window into the other buffer. The sum raises the
+# promotion warps to 184 registers a thread; the epilogue lowers itself to 120 (dense) or 112 (grouped), which leaves
+# the control warpgroup its 24 (dense) or 32 (grouped, the rest of the pool).
+_GENERAL_BS_WIDE_SUM_MAX_COLS = 128
+_GENERAL_BS_WIDE_PROMO_REGS = 184
+_GENERAL_BS_WIDE_DENSE_EPI_REGS = 120
+_GENERAL_BS_WIDE_GROUPED_EPI_REGS = 112
+_GENERAL_BS_WIDE_GROUPED_CTL_REGS = _GENERAL_BS_REG_POOL // (4 * 32) - _GENERAL_BS_WIDE_GROUPED_EPI_REGS - 2 * _GENERAL_BS_WIDE_PROMO_REGS
+# The grouped scheduler warp copies the routing offsets (num_groups + 1 of them) into shared memory once per thread
+# block and searches them there, instead of a dependent global load per 32 groups. A plan whose offsets take more
+# than this many bytes searches them in global memory, and so does one whose A/B stages leave no room for the copy or
+# that the copy would move to a larger shared-memory carveout (_smem_carveout_crossed).
+_GENERAL_BS_SCHED_FTO_SMEM_MAX_BYTES = 8192
+# The async GATHER pipelines run 640 threads on a 96-register entry pool. The control warpgroup lowers itself to
+# 48 per thread (the sources' 64 left the promotion warps of a 2-CTA plan spilling to the stack) and the token-copy
+# warps keep 96 or more: the epilogue and promotion warps share the rest.
+_GENERAL_BS_GATHER_CTL_REGS = 48
+_GENERAL_BS_GATHER_POOL = 640 * 96 - 4 * 32 * _GENERAL_BS_GATHER_CTL_REGS
+_GENERAL_BS_GATHER_EPI_REGS = 112
+# Columns per drain chunk of a gated pair's lanes quantize under that epilogue budget (_epi_n_for_chain).
+_GENERAL_BS_GATHER_GLU_EPI_N = 32
+
+
+def _is_general_block_scale(chain: FusionChain) -> bool:
+    """The chain's scales are linear: the promotion warps of a general template apply them (dense or grouped)."""
+    from ..kernel_registry import GENERAL_BLOCK_SCALE_GRAPH_TYPES, classify_graph_type
+
+    return classify_graph_type(chain) in GENERAL_BLOCK_SCALE_GRAPH_TYPES
+
+
+def _glu_silu_tanh(chain: FusionChain) -> bool:
+    """Whether the epilogue evaluates SiLU as x * (1/2 + tanh.approx(x / 2) / 2), one MUFU op per value, instead of
+    x * rcp.approx(1 + ex2.approx(-x log2 e)), two (``epilogue_codegen._emit_op`` has the error of each): a gated pair of
+    the general templates only (kernel_registry.general_glu_pair). Its drain runs while the MMA warp waits for the
+    pair's main accumulator stages, so its MUFU work is on the pair's critical path. Every other template, and a
+    general template's single GEMM, keep the two-op form and its numerics.
+
+    Measured on a 68-SM SM100 part, same-session A/B of a GATHER FC1 into FP8 block-128: 0.964 / 0.962 / 0.982 / 0.986 /
+    0.991 of the two-op form's time at 4096 tokens on 128x128 1x2 tiles (qwen3_30b, qwen35_35b, qwen3_235b,
+    qwen3_coder_480b, dsv3), 0.994-1.001 at 64 and 512 tokens. 0.003-0.005% of the FP8 codes changed and the scales by
+    at most 7e-6 (relative); the error against an fp32 reference did not change in its first five digits. A bf16 output
+    changes more of its codes, 8-14% on the gated test shapes: 0.07-0.13% of the values above 1% of the output's RMS,
+    and a quarter to a third of the values below it, where a gate below -1 makes the relative error large (a gate of
+    -16 or less gives 0). Its error against an fp32 reference did not change either."""
+    from ..kernel_registry import general_glu_pair
+
+    return _is_general_block_scale(chain) and general_glu_pair(chain)
+
+
+def _swap_combine_lanes(chain: FusionChain, cfg: TileConfig) -> bool:
+    """Whether a swapped COMBINE drains with lane-parallel route loads (epilogue_codegen._SWAP_COMBINE_LANES_ROWS; the
+    general swapped template loads the routes).  The general templates' drain has no acc overlap, so its column offsets
+    are trace-time values.  A graph that declares at most one routed row per expert drains about one column per tile:
+    there the lane loads replace the column's own loads one for one, and with them the layer took 1.00-1.01x the time at
+    1-8 tokens (5 models).  On tiles of more columns they took the swapped COMBINE to 0.60-0.78x the time at 512 tokens
+    (128x16, 128x32 and the 256x32 pair; 2 models)."""
+    if not (_is_general_block_scale(chain) and isinstance(chain.moe, MoeSwapAbSpec)):
+        return False
+    rows_per_expert = -(-chain.matmul.N // max(chain.moe.num_groups, 1))  # the swapped chain's N is the routed rows
+    return (
+        cfg.swap_ab
+        and rows_per_expert > 1
+        and not _use_swap_bulk_combine(chain, cfg)
+        and not cfg.workspace_split_k
+        and swap_combine_lanes_applies(chain, _tma_slots_for(chain, cfg))
+    )
+
+
+def _sched_fto_entries(chain: FusionChain) -> int:
+    """The routing offsets a general grouped template's scheduler may copy into shared memory: the plan's
+    num_groups + 1, or 0 when they take more than ``_GENERAL_BS_SCHED_FTO_SMEM_MAX_BYTES`` and it searches them in global
+    memory. The plan (``_general_block_scale_plan``) takes the copy only where shared memory has room for it."""
+    if chain.moe is None:
+        return 0
+    entries = chain.moe.num_groups + 1
+    return entries if entries * DTYPE_BYTES[chain.moe.offset_dtype] <= _GENERAL_BS_SCHED_FTO_SMEM_MAX_BYTES else 0
+
+
+# The shared-memory carveouts of an SM100 SM (KB): a kernel runs with the smallest one that holds its thread block's
+# shared memory and the 1 KB the system reserves per block, and the rest of the SM's 256 KB is its L1. A GATHER kernel
+# whose 2 KB of routing offsets moved it from the 196 KB carveout to 228 KB ran 5% slower (qwen3_next_80b FC1, 4096
+# tokens, 128x128 tiles in 1x2 clusters); with the copy in its COMBINE FC2 alone, the FC2 in the larger carveout behind
+# that FC1 in the smaller, the layer ran 2.3% slower.
+_SM100_SMEM_CARVEOUTS_KB = (0, 8, 16, 32, 64, 100, 132, 164, 196, 228)
+
+
+def _smem_carveout_crossed(footprint: int, extra: int, fixed_reserve: int) -> bool:
+    """Whether ``extra`` more bytes may move a kernel to a larger carveout. ``footprint`` is the plan's shared memory
+    with ``fixed_reserve`` for the header, of which the kernel may use as little as its 1 KB reserved array: the kernel's
+    own count lies in ``[footprint - fixed_reserve + 1024, footprint]``."""
+    low = footprint - fixed_reserve + 1024
+    return any(low <= kb * 1024 - 1024 < footprint + extra for kb in _SM100_SMEM_CARVEOUTS_KB)
+
+
+def _general_block_scale_plan(chain: FusionChain, cfg: TileConfig) -> dict:
+    """TMEM, SMEM and MMA plan of the general block-scale templates; NotImplementedError when one cannot run."""
+    from ..kernel_registry import GENERAL_BLOCK_SCALE_GRAPH_TYPES, general_block_scale_mma_inst_k, general_block_scale_reject, select_template
+    from ..tile_config import CtaPairTileConfig, smem_ab_budget_bytes, smem_ab_stages
+
+    reason = general_block_scale_reject(chain)
+    if reason is not None:
+        raise NotImplementedError(reason)
+    if not isinstance(cfg, CtaPairTileConfig) or cfg.pipeline != "sm100":
+        raise NotImplementedError(f"general block scale runs the sm100 pipeline; config {cfg.name!r} is {cfg.pipeline}")
+    # A grouped chain is swapped as a whole (MoeSwapAbSpec), scales included; a dense plan's swap_ab is not.
+    if cfg.swap_ab and not isinstance(chain.moe, MoeSwapAbSpec):
+        raise NotImplementedError("general block scale reads its scale tensors in graph order; swapAB plans are not supported")
+    if cfg.mma_tile_k_bytes != 32:
+        raise NotImplementedError(f"general block scale issues 32-byte K instructions; config {cfg.name!r} has mma_tile_k_bytes={cfg.mma_tile_k_bytes}")
+    # Every warpgroup of a general template moves its registers (setmaxnreg) whatever the drain, which the qualified
+    # swap-bulk COMBINE of the weight-by-token templates does not allow (it keeps the launch's count).
+    if _use_swap_bulk_combine(chain, cfg):
+        raise NotImplementedError(f"general block scale has no qualified swap-bulk COMBINE drain; config {cfg.name!r} selects it")
+    # One 128-B swizzled SMEM row per K tile, as in the block-scale template.
+    if cfg.cta_tile_k_bytes != 128:
+        raise NotImplementedError(f"general block scale needs cta_tile_k_bytes == 128; config {cfg.name!r} has {cfg.cta_tile_k_bytes}")
+    # A promotion thread owns one TMEM lane, so every MMA must fill all 128 lanes of its CTA.
+    if cfg.mma_tile_m != 128:
+        raise NotImplementedError(f"general block scale needs 128 MMA rows per CTA; config {cfg.name!r} has mma_tile_m={cfg.mma_tile_m}")
+    if cfg.mma_tile_n % 16 or cfg.cta_tile_n % 16:
+        raise NotImplementedError(f"an M=128 tcgen05.mma needs N % 16 == 0; config {cfg.name!r} has mma_tile_n={cfg.mma_tile_n}, cta_tile_n={cfg.cta_tile_n}")
+    tmpl = select_template(chain, cfg)
+    if tmpl.graph_type not in GENERAL_BLOCK_SCALE_GRAPH_TYPES:
+        raise NotImplementedError(f"{tmpl.file} does not serve general block scales")
+
+    mm, bs = chain.matmul, chain.block_scale
+    cta_group = cfg.cta_group
+    cta_m, cta_n = cfg.cta_tile_m, cfg.cta_tile_n
+    elem_bits = DTYPE_BITS[mm.a_dtype]
+    cta_k = cfg.cta_tile_k_bytes * 8 // elem_bits
+    inst_k = general_block_scale_mma_inst_k(mm.a_dtype)
+    promotion_k = bs.promotion_k
+    if promotion_k % inst_k:
+        raise NotImplementedError(f"the promotion window {promotion_k} is not a multiple of the {inst_k}-element MMA instruction K")
+
+    def _desc_params(is_mn_major, mn_extent, name, cta_k_bytes, inst_k_bytes):
+        if not is_mn_major:
+            return 16, 8 * min(cta_k_bytes, 128), inst_k_bytes, 1
+        group = cta_k_bytes // (elem_bits // 8)
+        if mn_extent < group or mn_extent % group:
+            raise NotImplementedError(
+                f"config {cfg.name!r} cannot use {name}-major input: SMEM extent {mn_extent} is not a multiple of the {group}-element swizzle group"
+            )
+        return cta_k_bytes * group, 8 * group * (elem_bits // 8), inst_k_bytes * group, group
+
+    k_bytes = cfg.cta_tile_k_bytes
+    a_desc = _desc_params(mm.a_major == "m", cta_m, "M", k_bytes, cfg.mma_tile_k_bytes)
+    b_desc = _desc_params(mm.b_major == "n", cta_n // cta_group, "N", k_bytes, cfg.mma_tile_k_bytes)
+
+    # TMEM: main accumulator stages (drained by the epilogue) and partial accumulators (one per window).
+    total_tmem = _tmem_cols_for_arch()
+    epi_cols_per_mma_m = _epi_tile_cols(cfg)
+    acc_cols = cfg.mma_size_m * epi_cols_per_mma_m
+    slots = total_tmem // acc_cols
+    if slots < 2:
+        raise NotImplementedError(
+            f"general block scale {cfg.name!r}: a main and a partial accumulator need {2 * acc_cols} TMEM columns, but only {total_tmem} exist"
+        )
+    # Two main stages let the MMA open the next tile while the epilogue drains this one; the rest hold windows.
+    # (One main and three partial stages measured the same on a 128-column accumulator.)
+    acc_stages = 2 if slots >= 4 else 1
+    partial_stages = min(_GENERAL_BS_MAX_PARTIAL_STAGES, slots - acc_stages)
+    # Two GEMMs of a gated activation run as two passes of every tile, and a wide quantize drains a tile in two sweeps
+    # (both gated below).
+    from ..kernel_registry import general_glu_pair
+
+    glu_pair = general_glu_pair(chain)
+    wq = wide_quant(chain)
+    # A wide accumulator keeps its main accumulator in the partial ring (see _GENERAL_BS_WIDE_SUM_MAX_COLS) where the
+    # template implements that, for one MMA row block, one GEMM per tile pass, no wide quantize and no split K, once
+    # its running sum fits in the promotion threads' registers (below).
+    acc_in_partial = (
+        slots == 2
+        and tmpl.supports_acc_in_partial
+        and cfg.mma_size_m == 1
+        and not glu_pair
+        and wq is None
+        and cfg.split_k_slices == 1
+        and not cfg.cluster_k_reduce
+    )
+
+    # Promotion: each warpgroup's threads own promo_cols accumulator columns of their lane, which are promo_n_cols
+    # tile columns in each of promo_mi_count MMA row blocks.
+    promo_groups = _GENERAL_BS_PROMO_GROUPS
+    if acc_cols % promo_groups:
+        raise NotImplementedError(f"general block scale {cfg.name!r}: {acc_cols} accumulator columns do not split over {promo_groups} promotion warpgroups")
+    promo_cols = acc_cols // promo_groups
+    promo_n_cols = min(promo_cols, epi_cols_per_mma_m)
+    if promo_cols % promo_n_cols or epi_cols_per_mma_m % promo_n_cols or promo_n_cols % 2:
+        raise NotImplementedError(
+            f"general block scale {cfg.name!r}: a promotion warpgroup's {promo_cols} accumulator columns are not whole, even runs of the {epi_cols_per_mma_m} tile columns"
+        )
+    promo_mi_count = promo_cols // promo_n_cols
+    # A thread's tile columns start at a multiple of promo_n_cols, so runs of gcd(block_n, promo_n_cols) share a B scale.
+    b_block = bs.b_scale_block
+    sfb_group_cols = math.gcd(b_block[2], promo_n_cols) if b_block is not None else promo_n_cols
+    # Under swap B is the token operand. A tile's columns start at its group's first routed row, which is a multiple
+    # of first_token_offset's alignment_value only, and under GATHER each column is gathered from any token row. So a
+    # token scale block of several rows is shared by runs no longer than that alignment, or (GATHER) by no two columns:
+    # a longer run would take the scale of its first column for rows of the next block.
+    if b_block is not None and b_block[2] > 1 and isinstance(chain.moe, MoeSwapAbSpec):
+        sfb_group_cols = 1 if tmpl.async_gather else math.gcd(sfb_group_cols, chain.moe.offset_multiple)
+    sfb_groups = promo_n_cols // sfb_group_cols
+
+    # Registers. The dense and the plain grouped templates run 16 warps; the async GATHER ones their source's 20,
+    # whose token-copy warps size themselves by the token rows a lane caches (16-byte chunks).
+    promo_regs, epi_regs, copy_regs = _GENERAL_BS_PROMO_REGS, _GENERAL_BS_EPI_REGS, 0
+    ctl_regs = _GENERAL_BS_DENSE_CTL_REGS if chain.moe is None else _GENERAL_BS_GROUPED_CTL_REGS
+    if tmpl.async_gather:
+        swapped = isinstance(chain.moe, MoeSwapAbSpec)
+        token_rows = (cta_n // cta_group) if swapped else cta_m
+        copy_regs = (128 if swapped else 112) if token_rows * cfg.cta_tile_k_bytes // (128 * 16) > 8 else 96
+        ctl_regs = _GENERAL_BS_GATHER_CTL_REGS
+        epi_regs = _GENERAL_BS_GATHER_EPI_REGS
+        promo_regs = (_GENERAL_BS_GATHER_POOL - 4 * 32 * copy_regs - 4 * 32 * epi_regs) // (8 * 32) // 8 * 8
+    all_scales = promo_mi_count * sfb_groups
+    # A grouped thread with many column runs reads their scales from a shared-memory table that the first warp of
+    # its warpgroup writes per window, instead of loading (or shuffling) them itself.
+    promo_scale_table = chain.moe is not None and b_block is not None and sfb_groups > _GENERAL_BS_REG_SUM_MAX_SCALES
+
+    def _promo_registers(regs: int, max_sum_cols: int) -> tuple[int, bool, bool]:
+        """(columns per TMEM load, scales ahead, sum in registers) of a promotion thread raised to ``regs``."""
+        # A promotion thread holds its running sum, the columns of the TMEM load in flight (narrower when the wide load
+        # does not fit next to the sum) and the scale products of the column runs it is folding.
+        chunk_cols = math.gcd(promo_n_cols, _GENERAL_BS_PROMO_COLS)
+        if promo_cols + chunk_cols + 4 * promo_mi_count + _GENERAL_BS_PROMO_SPARE_REGS > regs:
+            chunk_cols = math.gcd(promo_n_cols, _GENERAL_BS_NARROW_PROMO_COLS)
+        held = promo_cols + chunk_cols + _GENERAL_BS_PROMO_SPARE_REGS
+        if chain.moe is None:
+            # The dense template builds every run's product ahead of the MMA.
+            return chunk_cols, True, promo_cols <= max_sum_cols and sfb_groups <= _GENERAL_BS_REG_SUM_MAX_SCALES and held + all_scales <= regs
+        if promo_scale_table:
+            # A column pair's scales come from the warpgroup's table as the pair is folded: one 16-byte load in flight.
+            return chunk_cols, False, promo_cols <= max_sum_cols and held + 4 * promo_mi_count <= regs
+        # A thread with few runs shuffles every run's scale out of its warp's grid while it waits for the MMA when
+        # its registers hold them all, and otherwise a column pair's as it folds the pair.
+        ahead = held + all_scales <= regs
+        live_scales = all_scales if ahead else 2 * promo_mi_count
+        return chunk_cols, ahead, promo_cols <= max_sum_cols and held + live_scales <= regs
+
+    if acc_in_partial:
+        promo_chunk_cols, promo_scales_ahead, promo_in_registers = _promo_registers(_GENERAL_BS_WIDE_PROMO_REGS, _GENERAL_BS_WIDE_SUM_MAX_COLS)
+        # A sum that does not fit leaves the accumulator on the TMEM sum below (one main and one partial stage).
+        acc_in_partial = promo_in_registers
+    if acc_in_partial:
+        acc_stages, partial_stages = 1, 2
+        promo_regs = _GENERAL_BS_WIDE_PROMO_REGS
+        if chain.moe is None:
+            epi_regs, ctl_regs = _GENERAL_BS_WIDE_DENSE_EPI_REGS, _GENERAL_BS_DENSE_CTL_REGS
+        else:
+            epi_regs, ctl_regs = _GENERAL_BS_WIDE_GROUPED_EPI_REGS, _GENERAL_BS_WIDE_GROUPED_CTL_REGS
+    else:
+        promo_chunk_cols, promo_scales_ahead, promo_in_registers = _promo_registers(promo_regs, _GENERAL_BS_REG_SUM_MAX_COLS)
+
+    # A wide quantize (FP8 block-128 output) is drained in two sweeps of the tile, whose block must be the tile's.
+    wq_lanes = wq is not None and wq.axis == 1
+    if wq is not None:
+        _check_wide_quant_supported(chain, cfg)
+        if cta_group != 1 or cfg.mma_size_m != 1:
+            raise NotImplementedError(
+                f"a wide block quantize runs on 1-CTA tiles of one MMA row block; config {cfg.name!r} has cta_group={cta_group}, mma_size_m={cfg.mma_size_m}"
+            )
+        if cfg.split_k_slices != 1 or cfg.cluster_k_reduce:
+            raise NotImplementedError("a wide block quantize does not split K")
+        tile_block = cta_m if wq_lanes else epi_cols_per_mma_m
+        if tile_block != wq.block_size:
+            raise NotImplementedError(
+                f"a wide block quantize needs a tile of exactly one block along the quantized axis: config {cfg.name!r} has {tile_block} "
+                f"{'rows' if wq_lanes else 'columns'} per tile for block_size={wq.block_size}"
+            )
+        # Both sweeps take a drain chunk (epi_n columns, then halves for the tail) as whole store vectors: a chunk
+        # narrower than a vector would compile to a sweep that skips its columns.
+        epi_n, vsize = _epi_n_for_chain(cfg, chain), _epi_chunk_elems(chain, cfg, _use_tma_store_epi(chain, cfg))
+        if epi_n % vsize or epi_cols_per_mma_m % vsize:
+            raise NotImplementedError(
+                f"a wide block quantize drains whole {vsize}-value vectors; config {cfg.name!r} drains {epi_cols_per_mma_m} columns in chunks of {epi_n}"
+            )
+
+    # SMEM: the A/B rings of the block-scale template, without scale-factor rings.
+    use_tma_store_epi = _use_tma_store_epi(chain, cfg)
+    epi_reserved = _smem_d_bytes(cfg, chain) if use_tma_store_epi else _combine_smem_bytes(chain, cfg)
+    if wq_lanes:
+        # The four epilogue warps' maxima of every tile column (fp32), in two buffers.
+        epi_reserved += align_up(2 * 4 * 4 * epi_cols_per_mma_m, 1024)
+    ab_reserved = epi_reserved + _cluster_split_k_smem_bytes(chain, cfg)
+    ring_stage_bytes = [cta_m * k_bytes, (cta_n // cta_group) * k_bytes]
+    fixed_reserve = tmpl.smem_fixed_reserve
+    if tmpl.async_gather:
+        # As the source pipeline: tensor-map scratch grows with the token operands and the TMA outputs.
+        token_descs = chain.num_b_operands if isinstance(chain.moe, MoeSwapAbSpec) else chain.num_a_operands
+        fixed_reserve = max(fixed_reserve, align_up(2048 + 128 * (token_descs + len(_tma_slots_for(chain, cfg))), 1024))
+    if promo_scale_table:
+        # A scale table (32 fp32 runs per lane load) and its barrier per (promotion warpgroup, partial stage).
+        fixed_reserve += align_up(promo_groups * partial_stages * (4 * 32 * -(-sfb_groups // 32) + 8), 1024)
+    stages = smem_ab_stages(sum(ring_stage_bytes), smem_fixed_reserve=fixed_reserve, extra_smem_bytes=ab_reserved)
+    if chain.moe is not None and mm.K >= _GENERAL_BS_MOE_LONG_K_TILES * cta_k:
+        stages = min(stages, _GENERAL_BS_MOE_MAX_AB_STAGES)
+    budget = smem_ab_budget_bytes(fixed_reserve)
+    while stages:
+        ring_bytes = 0
+        for stage_bytes in ring_stage_bytes:
+            ring_bytes = align_up(ring_bytes, 1024) + stage_bytes * stages
+        if use_tma_store_epi:
+            ring_bytes = align_up(ring_bytes, 1024)
+        if ring_bytes + ab_reserved <= budget:
+            break
+        stages -= 1
+    if stages < 1:
+        raise NotImplementedError(f"general block scale {cfg.name!r}: no AB stage fits in SMEM including buffer alignment padding")
+    budget_stages = stages
+    # The scheduler's copy of the routing offsets takes shared memory the A/B stages leave, unless it would move the
+    # kernel to a larger carveout (_smem_carveout_crossed).
+    sched_fto_entries = _sched_fto_entries(chain)
+    if sched_fto_entries:
+        fto_bytes = align_up(sched_fto_entries * DTYPE_BYTES[chain.moe.offset_dtype], 128)
+        footprint = fixed_reserve + ring_bytes + ab_reserved
+        if ring_bytes + ab_reserved + fto_bytes > budget or _smem_carveout_crossed(footprint, fto_bytes, fixed_reserve):
+            sched_fto_entries = 0
+        else:
+            fixed_reserve += fto_bytes
+
+    def _roots(n):
+        return _block_scale_smem_desc_roots(header_bytes=fixed_reserve, rings=[("A[0]", ring_stage_bytes[0] * n), ("B[0]", ring_stage_bytes[1] * n)])
+
+    roots = _roots(stages)
+    while stages > 1 and max(roots.values()) >= _TCGEN05_DESC_BUILD_ADDR_LIMIT:
+        stages -= 1
+        roots = _roots(stages)
+    _check_block_scale_desc_roots(cfg, stages, roots)
+
+    # Two GEMMs of a gated activation, as two passes of every tile: the first pass waits in its main accumulator
+    # stage for the second (kernel_registry.general_glu_pair).
+    if glu_pair:
+        if cta_group != 1:
+            raise NotImplementedError(f"general block scale pairs two GEMMs on 1-CTA MMA tiles; config {cfg.name!r} pairs CTAs")
+        if acc_stages != 2:
+            raise NotImplementedError(
+                f"general block scale {cfg.name!r}: two paired GEMMs need a main accumulator stage each, but {acc_cols} columns leave {acc_stages}"
+            )
+        if cfg.split_k_slices != 1 or cfg.cluster_k_reduce:
+            raise NotImplementedError("general block scale does not split K under a paired gated activation")
+
+    return dict(
+        glu_pair=glu_pair,
+        wide_quant=wq is not None,
+        wide_quant_lanes=wq_lanes,
+        cta_k=cta_k,
+        inst_k=inst_k,
+        num_k_insts=cta_k // inst_k,
+        insts_per_window=promotion_k // inst_k,
+        a_desc=a_desc,
+        b_desc=b_desc,
+        acc_cols=acc_cols,
+        epi_cols_per_mma_m=epi_cols_per_mma_m,
+        acc_stages=acc_stages,
+        partial_stages=partial_stages,
+        acc_in_partial=acc_in_partial,
+        promo_groups=promo_groups,
+        promo_cols=promo_cols,
+        promo_n_cols=promo_n_cols,
+        promo_mi_count=promo_mi_count,
+        promo_in_registers=promo_in_registers,
+        promo_scales_ahead=promo_scales_ahead,
+        promo_scale_table=promo_scale_table,
+        sfb_group_cols=sfb_group_cols,
+        sfb_groups=sfb_groups,
+        promo_chunk_cols=promo_chunk_cols,
+        promo_regs=promo_regs,
+        epi_regs=epi_regs,
+        ctl_regs=ctl_regs,
+        gather_copy_regs=copy_regs,
+        sched_fto_entries=sched_fto_entries,
+        ab_stages=stages,
+        budget_stages=budget_stages,
+        desc_roots=roots,
+        num_tmem_alloc_cols=total_tmem,
+    )
+
+
+def _render_general_block_scale_tile_constants(cfg: TileConfig, chain: FusionChain, tmpl) -> str:
+    """Tile and resource constants of the general block-scale template."""
+    _check_own_family(tmpl)
+    cfg = replace(cfg, warps_per_cta=tmpl.warps_per_cta)
+    plan = _general_block_scale_plan(chain, cfg)
+    mm, bs = chain.matmul, chain.block_scale
+    use_tma_store_epi = _use_tma_store_epi(chain, cfg)
+    fallback_cluster = _mixed_cga_fallback(cfg, tmpl.file)
+    cta_group = cfg.cta_group
+    cta_m, cta_n, cta_k = cfg.cta_tile_m, cfg.cta_tile_n, plan["cta_k"]
+    k_bytes = cfg.cta_tile_k_bytes
+    elem_bits = DTYPE_BITS[mm.a_dtype]
+    a_mcast_slices, b_mcast_slices, ab_empty_full_mask = _mcast_slice_plan(chain, cfg)
+    a_lbo, a_sbo, a_k_step, a_group = plan["a_desc"]
+    b_lbo, b_sbo, b_k_step, b_group = plan["b_desc"]
+    swizzle = {128: ("s128b", "SWIZZLE_128B"), 64: ("s64b", "SWIZZLE_64B"), 32: ("s32b", "SWIZZLE_32B")}[k_bytes]
+    acc_stages, acc_cols = plan["acc_stages"], plan["acc_cols"]
+    epi_store_dt = _epi_store_dtype(chain, cfg)
+    out_dt = chain.output_dtype
+    a_block, b_block = bs.a_scale_block, bs.b_scale_block
+    chunk = plan["promo_chunk_cols"]
+    mma_acc = "cutlass.Int32" if mm.a_dtype == "int8" else "cutlass.Float32"
+    promo_regs, epi_regs = plan["promo_regs"], plan["epi_regs"]
+    glu_pair, swapped = plan["glu_pair"], isinstance(chain.moe, MoeSwapAbSpec)
+    gather_lines = []
+    if tmpl.async_gather:
+        side = "b" if isinstance(chain.moe, MoeSwapAbSpec) else "a"
+        gather_lines = [
+            f"{side}_gather_copy_bytes = 16",
+            f"{side}_gather_swizzle_bits = {int(math.log2(min(k_bytes, 128) // 16))}",
+            f"gather_ctl_reg_count = {_GENERAL_BS_GATHER_CTL_REGS}",
+        ]
+    lines = [
+        f"# General block-scale config: {cfg.name} data={mm.a_dtype}x{mm.b_dtype} "
+        f"scale A={bs.sf_dtype_a if bs.a_scaled else None}{a_block} B={bs.sf_dtype_b if bs.b_scaled else None}{b_block}",
+        f"cta_group = {cta_group}",
+        f"cta_tile_mnk = ({cta_m}, {cta_n // cta_group}, {cta_k})",
+        f"mma_size_m = {cfg.mma_size_m}",
+        f"mma_size_n = {cfg.mma_size_n}",
+        f"mma_size_k = {cfg.mma_size_k}",
+        f"cgrp_tile_mnk = ({cta_m * cfg.cga_size_m}, {cta_n * cfg.cga_size_n}, {cta_k * cfg.cga_size_k})",
+        f"cgrp_tile_m = {cta_m * cfg.cga_size_m}",
+        f"cgrp_tile_n = {cta_n * cfg.cga_size_n}",
+        f"epi_tile_mn = {(cfg.epi_tile_m, _epi_n_for_chain(cfg, chain))}",
+        f"threads_per_cta = {tmpl.warps_per_cta * 32}",
+        f"cluster_shape_mnk = {cfg.cluster_shape}",
+        f"cluster_k_reduce = {cfg.cluster_k_reduce}",
+        f"cluster_reduce_elems = {_cluster_split_k_chunk_elems(chain, cfg) if cfg.cluster_k_reduce else 0}",
+        f"matmul_a_batch = {mm.a_batch}",
+        f"matmul_b_batch = {mm.b_batch}",
+        f"ab_stages = {plan['ab_stages']}",
+        f"# tcgen05 SMEM descriptor roots (bytes; each must stay < {_TCGEN05_DESC_BUILD_ADDR_LIMIT}): "
+        + " ".join(f"{name}={off}" for name, off in plan["desc_roots"].items()),
+        *(
+            [f"# ab_stages trimmed from {plan['budget_stages']} so every Tcgen05SmemDesc.build() root stays in range"]
+            if plan["ab_stages"] != plan["budget_stages"]
+            else []
+        ),
+        f"acc_stages = {acc_stages}",
+        "use_acc_overlap = False",
+        f"acc_stage_stride = {acc_cols}",
+        "acc_overlap_subtiles = 0",
+        # The MMA and promotion warps run ONE GEMM per tile pass (mma_num_gemms). Under glu_pair every tile runs twice,
+        # the second weight operand first (one SMEM ring, two tensor maps), and the epilogue drains the two main
+        # accumulator stages together as num_gemms = 2 GEMMs: GEMM g sits acc_gemm_stride * g columns from the stage of
+        # the pass being drained (the first GEMM's), so the second GEMM is one stage back.
+        f"num_gemms = {2 if glu_pair else 1}",
+        "mma_num_gemms = 1",
+        f"num_a_operands = {2 if glu_pair and swapped else 1}",
+        f"num_b_operands = {2 if glu_pair and not swapped else 1}",
+        "num_a_rings = 1",
+        "num_b_rings = 1",
+        "gemm_a_idx = (0,)",
+        "gemm_b_idx = (0,)",
+        f"acc_region_cols = {acc_cols}",
+        f"acc_gemm_stride = {-acc_cols if glu_pair else acc_stages * acc_cols}",
+        f"glu_pair = {glu_pair}",
+        f"glu_passes = {2 if glu_pair else 1}",
+        # A wide quantize block (fusion_ir.wide_quant) is the tile's columns of a row, or -- wide_quant_lanes -- its lanes
+        # of a column, which the four epilogue warps share.
+        f"wide_quant = {plan['wide_quant']}",
+        f"wide_quant_lanes = {plan['wide_quant_lanes']}",
+        f"tile_swizzle_n = {1 if fallback_cluster is not None else 0}",
+        f"swizzle_l2_budget_bytes = {_l2_swizzle_budget_bytes()}",
+        *(f"{name} = {value}" for name, value in zip(_COMBINE_L2_POLICY_CONSTANTS, _combine_l2_policy_bytes(chain))),
+        f"swap_combine_lanes = {_swap_combine_lanes(chain, cfg)}",
+        f"multicast_a = {cfg.multicast_a}",
+        f"multicast_b = {cfg.multicast_b}",
+        f"a_mcast_slices = {a_mcast_slices}",
+        f"a_tma_box_m = {_a_tma_box_m(cfg, a_mcast_slices)}",
+        f"b_mcast_slices = {b_mcast_slices}",
+        f"ab_empty_full_mask = {ab_empty_full_mask}",
+        "",
+        "# operand SMEM",
+        f"a_dtype = {DTYPE_TO_CUTLASS[mm.a_dtype]}",
+        f"b_dtype = {DTYPE_TO_CUTLASS[mm.b_dtype]}",
+        "a_smem_dtype = a_dtype",
+        "b_smem_dtype = b_dtype",
+        f"ab_max_data_bits = {elem_bits}",
+        "a_fake_dtype = a_dtype",
+        "b_fake_dtype = b_dtype",
+        f"a_packed_per_row = {cta_k}",
+        f"b_packed_per_row = {cta_k}",
+        f"sA_packed_elems = {cta_m * cta_k}",
+        f"sB_packed_elems = {(cta_n // cta_group) * cta_k}",
+        f"sA_tma_bytes = {cta_m * k_bytes}",
+        f"sB_tma_bytes = {(cta_n // cta_group) * k_bytes}",
+        "a_tma_desc_dtype = a_dtype",
+        "b_tma_desc_dtype = b_dtype",
+        "a_tma_format = None",
+        "b_tma_format = None",
+        f"a_tma_swizzle = _tma.TensorMapSwizzle.{swizzle[0]}",
+        f"b_tma_swizzle = _tma.TensorMapSwizzle.{swizzle[0]}",
+        f"a_smem_swizzle = cutlass.experimental.primitives.Tcgen05SmemSwizzle.{swizzle[1]}",
+        f"b_smem_swizzle = cutlass.experimental.primitives.Tcgen05SmemSwizzle.{swizzle[1]}",
+        f"a_smem_desc_leading_byte_offset = {a_lbo}",
+        f"a_smem_desc_stride_byte_offset = {a_sbo}",
+        f"a_smem_k_step_bytes = {a_k_step}",
+        f"a_tma_group_elems = {a_group}",
+        f"b_smem_desc_leading_byte_offset = {b_lbo}",
+        f"b_smem_desc_stride_byte_offset = {b_sbo}",
+        f"b_smem_k_step_bytes = {b_k_step}",
+        f"b_tma_group_elems = {b_group}",
+        f"a_is_m_major = {mm.a_major == 'm'}",
+        f"b_is_n_major = {mm.b_major == 'n'}",
+        f"mma_a_major = {1 if mm.a_major == 'm' else 0}",
+        f"mma_b_major = {1 if mm.b_major == 'n' else 0}",
+        f"a_smem_m_step_bytes = {(cta_m // cfg.mma_size_m) * k_bytes}",
+        "",
+        "# output",
+        f"cd_dtype = {DTYPE_TO_CUTLASS[out_dt]}",
+        f"epi_store_dtype = {DTYPE_TO_CUTLASS[epi_store_dt]}",
+        f"vec_bytes_epi = {_epi_vec_bytes(chain, cfg)}",
+        f"split_k_slices = {cfg.split_k_slices}",
+        *([f"splitk_reduce_elems = {_splitk_reduce_elems(chain)}"] if cfg.workspace_split_k else []),
+        f"frost_compile_options = {_frost_compile_options()!r}",
+        f"n_tma_outputs = {1 if (cfg.workspace_split_k and use_tma_store_epi) else len(_tma_slots_for(chain, cfg))}",
+        f"moe_aligned_offsets = {_moe_aligned_offsets(chain, cfg)}",
+        f"moe_token_alignment = {_pow2_floor(math.gcd(chain.moe.offset_multiple, chain.matmul.N)) if isinstance(chain.moe, MoeSwapAbSpec) else 1}",
+        f"epi_slot_widen = {_epi_slot_widen(chain, cfg)}",
+        f"epi_stage_rows = {_epi_stage_rows(cfg)}",
+        f"epi_chunk_elems = {_epi_chunk_elems(chain, cfg, use_tma_store_epi)}",
+        *_epi_swizzle_lines(cfg, epi_store_dt, chain),
+        f"epi_cols_per_mma_m = {plan['epi_cols_per_mma_m']}",
+        # The epilogue drains the fp32 main accumulator whatever the MMA accumulates.
+        "mma_c_dtype = cutlass.Float32",
+        f"num_tmem_alloc_cols = {plan['num_tmem_alloc_cols']}",
+        f"tmem_alloc_exclusive = {plan['num_tmem_alloc_cols'] > _MAX_NON_EXCLUSIVE_TMEM_COLS}",
+        f"b_collector_ok = {_b_collector_ok(cfg)}",
+        "",
+        f"# plain MMA: {plan['num_k_insts']} instructions of K={plan['inst_k']} per K tile",
+        f"mma_kind = {DTYPE_TO_MMA_KIND[mm.a_dtype]}",
+        f"mma_a_dtype = {DTYPE_TO_CUTLASS[mm.a_dtype]}",
+        f"mma_b_dtype = {DTYPE_TO_CUTLASS[mm.b_dtype]}",
+        f"mma_acc_dtype = {mma_acc}",
+        f"mma_m_dim = {cfg.mma_tile_m * cta_group}",
+        f"mma_n_dim = {cfg.mma_tile_n}",
+        f"num_k_insts = {plan['num_k_insts']}",
+        f"mma_inst_k_elems = {plan['inst_k']}",
+        "",
+        f"# promotion: every scale is constant over {bs.promotion_k} K elements = {plan['insts_per_window']} MMA instruction(s)",
+        f"insts_per_window = {plan['insts_per_window']}",
+        f"partial_stages = {plan['partial_stages']}",
+        # acc_in_partial: no main stage; a tile's sum lies in the partial buffer of its last window (_GENERAL_BS_WIDE_*).
+        f"acc_in_partial = {plan['acc_in_partial']}",
+        f"partial_col_base = {0 if plan['acc_in_partial'] else acc_stages * acc_cols}",
+        f"num_promo_groups = {plan['promo_groups']}",
+        f"promo_cols = {plan['promo_cols']}",
+        f"promo_mi_count = {plan['promo_mi_count']}",
+        f"promo_n_cols = {plan['promo_n_cols']}",
+        f"promo_in_registers = {plan['promo_in_registers']}",
+        f"promo_scales_ahead = {plan['promo_scales_ahead']}",
+        f"promo_scale_table = {plan['promo_scale_table']}",
+        f"promo_chunk_cols = {chunk}",
+        f"promo_chunks = {plan['promo_n_cols'] // chunk}",
+        f"promo_reg_count = {promo_regs}",
+        f"epi_reg_count = {epi_regs}",
+        *([] if tmpl.async_gather else [f"ctl_reg_count = {plan['ctl_regs']}"]),
+        f"sfa_present = {a_block is not None}",
+        f"sfb_present = {b_block is not None}",
+    ]
+    if a_block is not None:
+        lines += [
+            f"sfa_dtype = {DTYPE_TO_CUTLASS[bs.sf_dtype_a]}",
+            f"sfa_block_m = {a_block[1]}",
+            f"sfa_block_k = {a_block[2]}",
+            f"sfa_batch_broadcast = {bs.sfa_dim is not None and bs.sfa_dim[0] == 1}",
+        ]
+    if b_block is not None:
+        lines += [
+            f"sfb_dtype = {DTYPE_TO_CUTLASS[bs.sf_dtype_b]}",
+            f"sfb_block_k = {b_block[1]}",
+            f"sfb_block_n = {b_block[2]}",
+            f"sfb_batch_broadcast = {bs.sfb_dim is not None and bs.sfb_dim[0] == 1}",
+        ]
+    sfb_group_cols = plan["sfb_group_cols"]
+    lines += [
+        f"sfb_group_cols = {sfb_group_cols}",
+        f"sfb_groups = {plan['sfb_groups']}",
+    ]
+    if chain.has_moe:
+        lines.append(f"grid_num_clusters = {_grid_num_clusters(cfg)}")
+        lines.append(f"offset_cutlass_dtype = {DTYPE_TO_CUTLASS[chain.moe.offset_dtype]}")
+        lines.append(f"sched_fto_entries = {plan['sched_fto_entries']}")
+    lines.extend(gather_lines)
     lines.extend(_mixed_cga_constants(cfg, fallback_cluster))
     lines.extend(_quant_device_imports(chain))
     return "\n".join(lines)
@@ -1803,6 +2463,13 @@ def _render_block_scale_template(
         src = _resolve_blocks(src, "SPLITK_ONLY", splitk)
     elif splitk:
         raise NotImplementedError(f"split_k_slices={config.split_k_slices}: template {tmpl.file} has no split-K support")
+    # A wide quantize drains a tile in two sweeps of its own, in place of the shared drain region (general templates).
+    wide = wide_quant(chain) is not None
+    if "@@WIDE_QUANT_ONLY:BEGIN@@" in src:
+        src = _resolve_blocks(src, "WIDE_QUANT_ONLY", wide)
+        src = _resolve_blocks(src, "SHARED_DRAIN_ONLY", not wide)
+    elif wide:
+        raise NotImplementedError(f"template {tmpl.file} has no wide block quantize drain")
     # Under split-K `snippets` is kernel 1's partials store; kernel 2 renders the graph's epilogue.
     plumb = _splitk_reduce_snippets(chain, config) if splitk else snippets
 
@@ -1812,10 +2479,12 @@ def _render_block_scale_template(
     host_aux_pass = _aux_call_block(aux_tensors)
     compile_aux_fakes = _aux_fake_block(aux_tensors, dynamic_strides=True, align_reqs=_aux_align_reqs(chain, vec_bytes=_out_vec_bytes(chain, config, use_tma)))
     compile_aux_pass = _aux_call_block(aux_tensors, prefix="fake_")
-    tile_constants = _render_block_scale_tile_constants(config, chain, tmpl)
+    general = _is_general_block_scale(chain)
+    tile_constants = (_render_general_block_scale_tile_constants if general else _render_block_scale_tile_constants)(config, chain, tmpl)
     tile_constants += f"\nmoe_gather = {chain.has_moe and chain.moe.mode == 'gather'}\nmoe_scatter = {chain.has_moe and chain.moe.mode == 'scatter'}\nmoe_top_k = {chain.moe.top_k if chain.has_moe else 1}"
     tile_constants += f"\nmoe_combine = {chain.has_moe and chain.moe.mode == 'combine'}"
     tile_constants += f"\nmoe_combine_bulk_enabled = {_use_bulk_combine(chain, config)}"
+    tile_constants += f"\nmoe_combine_staging_pad_bytes = {_COMBINE_STAGING_PAD_BYTES}"
     tile_constants += f"\nmoe_combine_fixed_descriptors = {_use_fixed_combine_descriptors(chain, config)}"
     tile_constants += f"\nmoe_combine_swap_bulk_enabled = {_use_swap_bulk_combine(chain, config)}"
     if plumb.tap_constants:
@@ -1844,23 +2513,26 @@ def _render_block_scale_template(
     na, nb = chain.num_a_operands, chain.num_b_operands
     bs = chain.block_scale
     assert bs is not None
-    nsa = 0 if bs.fake_dequant_a else na
-    nsb = 0 if bs.fake_dequant_b else nb
+    # A fake (raw FP8) or unscaled side reads no scale tensor.
+    nsa = na if bs.a_scaled else 0
+    nsb = nb if bs.b_scaled else 0
     _G = "cutlass.GridConstant[_tma.TensorMap]"
-    kernel_ab_desc_params = (
-        ",\n".join(
-            [f"tma_a_desc_{i}: {_G}" for i in range(na)]
-            + [f"tma_b_desc_{j}: {_G}" for j in range(nb)]
-            + [f"tma_sfa_desc_{i}: {_G}" for i in range(nsa)]
-            + [f"tma_sfb_desc_{j}: {_G}" for j in range(nsb)]
+    if general:
+        # The promotion warps index the scale tensors themselves: no tensor maps.
+        sf_kernel_params = [f"mSFA_{i}: cute.Tensor" for i in range(nsa)] + [f"mSFB_{j}: cute.Tensor" for j in range(nsb)]
+        sf_lists = "sfa_tensors = [" + ", ".join(f"mSFA_{i}" for i in range(nsa)) + "]\nsfb_tensors = [" + ", ".join(f"mSFB_{j}" for j in range(nsb)) + "]"
+        sf_kernel_pass = [f"_sfa_operands[{i}]" for i in range(nsa)] + [f"_sfb_operands[{j}]" for j in range(nsb)]
+    else:
+        sf_kernel_params = [f"tma_sfa_desc_{i}: {_G}" for i in range(nsa)] + [f"tma_sfb_desc_{j}: {_G}" for j in range(nsb)]
+        sf_lists = (
+            "tma_sfa_descs = [" + ", ".join(f"tma_sfa_desc_{i}" for i in range(nsa)) + "]\n"
+            "tma_sfb_descs = [" + ", ".join(f"tma_sfb_desc_{j}" for j in range(nsb)) + "]"
         )
-        + ","
-    )
+        sf_kernel_pass = [f"tma_sfa_desc_list[{i}]" for i in range(nsa)] + [f"tma_sfb_desc_list[{j}]" for j in range(nsb)]
+    kernel_ab_desc_params = ",\n".join([f"tma_a_desc_{i}: {_G}" for i in range(na)] + [f"tma_b_desc_{j}: {_G}" for j in range(nb)] + sf_kernel_params) + ","
     ab_desc_lists = (
         "tma_a_descs = [" + ", ".join(f"tma_a_desc_{i}" for i in range(na)) + "]\n"
-        "tma_b_descs = [" + ", ".join(f"tma_b_desc_{j}" for j in range(nb)) + "]\n"
-        "tma_sfa_descs = [" + ", ".join(f"tma_sfa_desc_{i}" for i in range(nsa)) + "]\n"
-        "tma_sfb_descs = [" + ", ".join(f"tma_sfb_desc_{j}" for j in range(nsb)) + "]"
+        "tma_b_descs = [" + ", ".join(f"tma_b_desc_{j}" for j in range(nb)) + "]\n" + sf_lists
     )
     host_ab_params = (
         ",\n".join(
@@ -1877,15 +2549,7 @@ def _render_block_scale_template(
         "_sfa_operands = [" + ", ".join(f"sfa_{i}" for i in range(nsa)) + "]\n"
         "_sfb_operands = [" + ", ".join(f"sfb_{j}" for j in range(nsb)) + "]"
     )
-    host_kernel_desc_pass = (
-        ",\n".join(
-            [f"tma_a_desc_list[{i}]" for i in range(na)]
-            + [f"tma_b_desc_list[{j}]" for j in range(nb)]
-            + [f"tma_sfa_desc_list[{i}]" for i in range(nsa)]
-            + [f"tma_sfb_desc_list[{j}]" for j in range(nsb)]
-        )
-        + ","
-    )
+    host_kernel_desc_pass = ",\n".join([f"tma_a_desc_list[{i}]" for i in range(na)] + [f"tma_b_desc_list[{j}]" for j in range(nb)] + sf_kernel_pass) + ","
     compile_ab_fakes = "\n".join(
         [f"fake_a_{i} = _make_fake_a()" for i in range(na)]
         + [f"fake_b_{j} = _make_fake_b()" for j in range(nb)]
@@ -1994,6 +2658,11 @@ def _render_block_scale_template(
         )
     if "@@INJECT_STG_VEC_BINDINGS@@" in src:
         replacements["INJECT_STG_VEC_BINDINGS"] = stg_vec_bindings
+    for marker, text in (("INJECT_WQ_VALUES", snippets.wq_values), ("INJECT_WQ_SCALE", snippets.wq_scale), ("INJECT_WQ_STORE", snippets.wq_store)):
+        if f"@@{marker}@@" in src:
+            replacements[marker] = text
+        elif wide_quant(chain) is not None:
+            raise RuntimeError(f"block-scale template {tmpl.file} missing marker @@{marker}@@")
     if "@@INJECT_KERNEL_TMA_C_PARAMS@@" in src:
         replacements.update(_tma_c_plumbing(chain, tma_slots, splitk=splitk))
     if "@@INJECT_TMA_STORE_SEQUENCE@@" in src:
@@ -2007,11 +2676,18 @@ def _render_block_scale_template(
                 "INJECT_MOE_KERNEL_MA_PARAMS": moe_kernel_ma_params,
                 "INJECT_MOE_MA_LIST": moe_ma_list,
                 "INJECT_MOE_HOST_MA_PASS": moe_host_ma_pass,
-                "INJECT_MOE_KERNEL_MSFA_PARAMS": moe_kernel_msfa_params,
-                "INJECT_MOE_MSFA_LIST": moe_msfa_list,
-                "INJECT_MOE_HOST_MSFA_PASS": moe_host_msfa_pass,
             }
         )
+        # The general grouped templates take the scale tensors with the operand descriptors (sfa_tensors /
+        # sfb_tensors); only the block-scaled MMA pipelines patch a scale-factor descriptor per group.
+        if not general:
+            replacements.update(
+                {
+                    "INJECT_MOE_KERNEL_MSFA_PARAMS": moe_kernel_msfa_params,
+                    "INJECT_MOE_MSFA_LIST": moe_msfa_list,
+                    "INJECT_MOE_HOST_MSFA_PASS": moe_host_msfa_pass,
+                }
+            )
 
     if _use_bulk_combine(chain, config):
         # The template stages COMBINE fragments and reduces each complete row.
@@ -2019,6 +2695,11 @@ def _render_block_scale_template(
 
     if "@@INJECT_SWAP_COMBINE_LAUNCH@@" in src:
         replacements["INJECT_SWAP_COMBINE_LAUNCH"] = "min_blocks_per_mp=1," if _use_swap_bulk_combine(chain, config) else ""
+    if wide:
+        # The shared drain's hooks went with it: the wide-quantize drain has its own (INJECT_WQ_*).
+        for marker in ("INJECT_AUX_VIEWS", "INJECT_EPILOGUE"):
+            if f"@@{marker}@@" not in src:
+                replacements.pop(marker, None)
     src = _replace_marker_lines(src, replacements, template_kind="block-scale template")
 
     tag = re.sub(r"[^A-Za-z0-9_]", "_", f"{_template_stem(tmpl.file)}_{config.geometry_name}{_store_mode_tag(store_modes)}")
@@ -2069,8 +2750,11 @@ def _reshape_aux_to_fake(t: object, ref: TensorRef) -> object:
     return t.reshape(shape)
 
 
-def _initialize_combine_output(chain: FusionChain, outputs, stream=None) -> None:
-    """Zero COMBINE's final output on the launch stream after runtime checks."""
+def _initialize_combine_output(chain: FusionChain, outputs, stream=None, zero_kernel=None) -> None:
+    """Zero COMBINE's final output on the launch stream after runtime checks.
+
+    ``zero_kernel`` is the plan's programmatic fill (``combine_zero.CombineZero``, built for the general grouped
+    templates only): it zeroes an output that is one region it takes, and a memset zeroes any other."""
     if chain.moe.mode != "combine":
         return
     output = outputs[0]  # COMBINE accepts exactly one final output.
@@ -2081,7 +2765,41 @@ def _initialize_combine_output(chain: FusionChain, outputs, stream=None) -> None
     plan = buffers.strided_fill_plan(shape, strides)
     if plan is None:
         raise ValueError("MoE COMBINE output must have non-overlapping positive strides")
-    buffers.apply_zero_fill_plan(output.data_ptr(), plan, DTYPE_BYTES[chain.outputs[0].dtype], stream)
+    elem_bytes = DTYPE_BYTES[chain.outputs[0].dtype]
+    # A replayed call (launch_cache) issues the fill recorded here: the fill kernel's region and the memset's are
+    # functions of the output's shape, strides and address residue, which its signature holds.
+    record = launch_cache.active_record()
+    if zero_kernel is not None and len(plan) == 1:
+        offset, pitch, width, height = plan[0]
+        base = output.data_ptr() + offset * elem_bytes
+        if zero_kernel.takes(base, pitch * elem_bytes, width * elem_bytes, height):
+            if record is not None:
+                record.fills.append((output.data_ptr(), plan, "kernel", elem_bytes))
+            zero_kernel(base, pitch * elem_bytes, width * elem_bytes, height, _as_custream(stream))
+            return
+    if record is not None:
+        record.fills.append((output.data_ptr(), plan, "zero", elem_bytes))
+    buffers.apply_zero_fill_plan(output.data_ptr(), plan, elem_bytes, stream)
+
+
+def _combine_zero_kernel(chain: FusionChain) -> "Callable | None":
+    """The programmatic fill a general grouped COMBINE plan zeroes its output with (``combine_zero``), or None for the
+    memset: every other plan's, and one whose fill cannot be built here."""
+    if not (chain.has_moe and chain.moe.mode == "combine" and _is_general_block_scale(chain)):
+        return None
+    from cudnn.frost.compiled_cache import CompileRefused
+    from cudnn.frost.device import multiprocessor_count
+
+    from . import combine_zero
+
+    try:
+        return combine_zero.build(_frost_compile_options(), multiprocessor_count(_plan_device()))
+    except CompileRefused:
+        # A build that may not compile (compiled_cache.refuse_compiles) and has no compiled fill zeroes with the memset.
+        return None
+    except Exception as exc:  # noqa: BLE001 -- the memset zeroes the output just as well, only later
+        _LOG.warning("cudnn.frost gemm: the COMBINE output fill kernel could not be built (%s); the plan zeroes its output with a memset", exc)
+        return None
 
 
 class CompiledFusedGemm(_CompiledFusedGemm[TileConfig, GemmBinding]):
@@ -2089,6 +2807,12 @@ class CompiledFusedGemm(_CompiledFusedGemm[TileConfig, GemmBinding]):
 
     _compiler = sys.modules[__name__]
     _validate_whole_scale_blocks = True
+
+    @property
+    def _validate_runtime_quant(self) -> bool:
+        """A wide quantize runs at its compiled extents only (``_check_runtime_quant``); the other quantize
+        epilogues of this family are not checked per call."""
+        return wide_quant(self.chain) is not None
 
 
 def _mma_a_dtype(chain: FusionChain) -> str:
@@ -2286,6 +3010,23 @@ def _epi_n(cfg, out_dt: str) -> int:
     return min(_EPI_ROW_BYTES_MAX * 8 // DTYPE_BITS[out_dt], cap, _pow2_floor(cols, cap=cols))
 
 
+# A tcgen05.ld of 128 fp32 columns per lane needs more than 128 registers (ptxas asks for 146), and ptxas holds every
+# instruction of a kernel of more than 384 threads (one thread block per SM) to 65536 / threads registers, whatever
+# setmaxnreg grants its warp.
+_WIDE_LDTM_MAX_THREADS = 384
+
+
+def _template_threads(chain: FusionChain, cfg) -> int:
+    """Threads per CTA of the template that renders ``(chain, cfg)``; the config's count when no template does."""
+    from ..kernel_registry import select_template
+
+    try:
+        warps = select_template(chain, cfg).warps_per_cta
+    except ValueError:
+        warps = None
+    return 32 * (warps or cfg.warps_per_cta)
+
+
 def _epi_n_for_chain(cfg, chain: FusionChain) -> int:
     """Chain-aware drain width."""
     from ..kernel_registry import _use_async_gather
@@ -2308,15 +3049,26 @@ def _epi_n_for_chain(cfg, chain: FusionChain) -> int:
         return 128
     if _use_bulk_combine(chain, cfg):
         cols = _epi_tile_cols(cfg)
-        return min(256 // DTYPE_BYTES[chain.output_dtype], cols & -cols)
+        width = min(256 // DTYPE_BYTES[chain.output_dtype], cols & -cols)
+        if _template_threads(chain, cfg) > _WIDE_LDTM_MAX_THREADS:
+            # 256 bytes of a 16-bit output are 128 columns, one TMEM load too wide for a template of more threads (the
+            # general one runs 512).
+            width = min(width, _EPI_N_MAX)
+        return width
     if not any(q.axis == 1 for q in chain.quants):
         return _epi_n(cfg, _epi_store_dtype(chain, cfg))
     cols = _epi_tile_cols(cfg)
-    return min(
+    width = min(
         _EPI_ROW_BYTES_MAX * 8 // DTYPE_BITS[chain.output_dtype],
         _EPI_N_MAX,
         _pow2_floor(cols, cap=cols),
     )
+    if _use_async_gather(chain, cfg) and _is_general_block_scale(chain) and chain.is_multi_gemm:
+        # A gated pair's quantize sweep holds a chunk of both GEMMs before the SwiGLU: 2 x 64 fp32 values per lane
+        # spill under the async GATHER epilogue's register budget (STACK 8016 B on a 128-column swapped tile; 216 B at
+        # 32 columns), so the chunk stays at 32 columns.
+        width = min(width, _GENERAL_BS_GATHER_GLU_EPI_N)
+    return width
 
 
 def _epi_swizzle_lines(cfg, out_dt: str, chain: FusionChain | None = None) -> list[str]:
@@ -2364,13 +3116,22 @@ def _use_bulk_combine(chain: FusionChain, cfg: TileConfig) -> bool:
     )
 
 
+# The bulk COMBINE drain stages one tile row per epilogue thread, stored in 16-byte vectors and read back by a bulk
+# reduction.  Rows of a multiple of 128 bytes all start in the same bank, so the eight rows one 16-byte store phase
+# covers conflict eight ways; padding each row by 16 bytes starts consecutive rows four banks apart.  With the general
+# templates' L2 policies (_combine_l2_policy_bytes) the padding took the fp32 COMBINE (128x128 1x1) to 0.73-0.95x the
+# time of unpadded rows at 4096 tokens (the layer 0.86-0.98x) and 0.78-0.99x at 512 (5 models, a 68-SM SM100 part).
+# The templates lay the rows out with tile_helpers.MoeCombineStaging.
+_COMBINE_STAGING_PAD_BYTES = 16
+
+
 def _combine_smem_bytes(chain: FusionChain, cfg: TileConfig) -> int:
     """Reserve the weighted staging tile and its alignment padding."""
     if _use_swap_bulk_combine(chain, cfg):
         return 128 * cfg.cta_tile_m * DTYPE_BYTES[chain.output_dtype] + 16
     if not _use_bulk_combine(chain, cfg):
         return 0
-    return _EPI_STAGE_ROWS * _epi_tile_cols(cfg) * DTYPE_BYTES[chain.output_dtype] + 16
+    return _EPI_STAGE_ROWS * (_epi_tile_cols(cfg) * DTYPE_BYTES[chain.output_dtype] + _COMBINE_STAGING_PAD_BYTES) + 16
 
 
 def _use_swap_bulk_combine(chain: FusionChain, cfg: TileConfig) -> bool:
@@ -2515,7 +3276,7 @@ def _store_modes(
 ) -> tuple[str, ...]:
     """One store mode per output, in `chain.outputs` slot order."""
     outs = chain.outputs
-    if _FORCE_STG_EPI:
+    if _FORCE_STG_EPI or wide_quant(chain) is not None:
         return ("stg",) * len(outs)
     # For splitK, reduce kernel always use STG
     if cfg.workspace_split_k:
@@ -2544,6 +3305,72 @@ def _use_tma_store_epi(
     return "tma" in _store_modes(chain, cfg)
 
 
+_WIDE_QUANT_BLOCK = 128
+
+
+def _check_wide_quant_supported(chain: FusionChain, config: TileConfig) -> None:
+    """Gate a wide quantize (:func:`~..fusion_ir.wide_quant`): an fp32 scale per block of 128 output columns of a row.
+
+    Only the general block-scale templates drain a tile in the two sweeps it needs, and only for a chain whose one
+    output is the quantized data (plus its scale), without auxiliary inputs: the first sweep evaluates every lane
+    and column of the tile, valid or not."""
+    quant = wide_quant(chain)
+    if not _is_general_block_scale(chain):
+        raise NotImplementedError("an fp32 block quantize scale (FP8 block-128 output) is produced by the general block-scale templates only")
+    if len(chain.quants) != 1 or len(chain.output_specs) != 1 or chain.output_specs[0].quant_idx != 0 or chain.reductions:
+        raise NotImplementedError("a wide block quantize must be the graph's only output (its data and its scale)")
+    if chain.aux_tensors:
+        raise NotImplementedError("a wide block quantize does not take auxiliary epilogue inputs")
+    if quant.block_size != _WIDE_QUANT_BLOCK:
+        raise NotImplementedError(f"an fp32 block quantize scale covers {_WIDE_QUANT_BLOCK} values; got block_size={quant.block_size}")
+    if chain.output_specs[0].dtype != "fp8_e4m3":
+        raise NotImplementedError(f"a wide block quantize produces FP8 E4M3 data; got {chain.output_specs[0].dtype}")
+    swapped = isinstance(chain.moe, MoeSwapAbSpec)
+    # The graph quantizes along its output columns: the kernel frame's N, or its M (the lanes) once swapped.
+    if (quant.axis == 1) != swapped:
+        raise NotImplementedError("a wide block quantize runs along the output columns (the last axis)")
+    if chain.has_moe and chain.moe.mode not in ("none", "gather"):
+        raise NotImplementedError(f"a wide block quantize runs under MoE NONE or GATHER; the graph uses {chain.moe.mode.upper()}")
+    if config.workspace_split_k or config.cluster_k_reduce:
+        raise NotImplementedError("a wide block quantize does not split K")
+    expected = (
+        (chain.matmul.batch, chain.matmul.M // quant.block_size, chain.matmul.N)
+        if swapped
+        else (chain.matmul.batch, chain.matmul.M, chain.matmul.N // quant.block_size)
+    )
+    if quant.scale_dim is not None and tuple(quant.scale_dim) != expected:
+        raise NotImplementedError(f"block_scale_quantize requires scale_dim={expected}; got {quant.scale_dim}")
+
+
+def _check_runtime_quant(chain: FusionChain, cfg: TileConfig, m: int, n: int) -> None:
+    """Refuse a call of a wide-quantize plan (:func:`~..fusion_ir.wide_quant`) at a kernel-frame (m, n) other than
+    the compiled (M, N).
+
+    The scale output's shape is the graph's [B, M, N / 128] whatever the call's extents, while the epilogue indexes
+    it by the call's N and strides: another N writes scales past that tensor (or row r's blocks over row r + 1's)
+    and leaves the scale of a partial last block unwritten. An empty call writes nothing: it is left to the launch
+    path, which skips it (``_zero_extent_problem``). The launchers check this before any output is written (the dense
+    one through :func:`_runtime_quant_reason`); the weight-by-token one, a swap-AB plan's, then re-runs the
+    compile-time quant gates at the call's extents for the other quantize kinds."""
+    quant = wide_quant(chain)
+    if quant is None or not (m and n) or (int(m), int(n)) == (chain.matmul.M, chain.matmul.N):
+        return
+    raise ValueError(
+        f"cudnn.frost gemm: this plan quantizes its output to FP8 with one fp32 scale per {quant.block_size} output "
+        f"columns, and its scale tensor keeps the graph's extents: it runs only at the kernel-frame (M, N) = "
+        f"({chain.matmul.M}, {chain.matmul.N}) it was built for, not ({m}, {n}) -- build a plan for this shape"
+    )
+
+
+def _runtime_quant_reason(chain: FusionChain, cfg: TileConfig, m: int, n: int) -> "str | None":
+    """:func:`_check_runtime_quant`'s refusal, as a reason, or None."""
+    try:
+        _check_runtime_quant(chain, cfg, m, n)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _check_block_quant_supported(
     chain: FusionChain,
     vec_bytes_epi: int,
@@ -2553,6 +3380,10 @@ def _check_block_quant_supported(
         return
     if chain.has_mainloop_fusion:
         raise NotImplementedError("block_scale_quantize epilogue is not supported with mainloop fusion")
+    if wide_quant(chain) is not None:
+        # One block per tile, quantized in two sweeps: none of the per-vector block rules below apply.
+        _check_wide_quant_supported(chain, config)
+        return
     elem_bytes = DTYPE_BYTES[chain.output_dtype]
     vsize = vec_bytes_epi // elem_bytes
     cols_per_acc_stage = _epi_tile_cols(config)
@@ -2768,7 +3599,7 @@ def _graph_shapes_fixed(graph) -> bool:
     return not any(options.get(key, False) for key in ("is_dynamic_shape_enabled", "is_override_shape_enabled"))
 
 
-def _baseline_config(chain: FusionChain, *, dynamic_shapes: bool = False, knobs=None) -> TileConfig:
+def _baseline_config(chain: FusionChain, *, dynamic_shapes: bool = False, knobs=None, shapes_fixed: bool = False) -> TileConfig:
     if knobs is not None:
         try:
             config = knobs.to_config()
@@ -2780,6 +3611,14 @@ def _baseline_config(chain: FusionChain, *, dynamic_shapes: bool = False, knobs=
     from ..kernel_registry import preferred_strategy
     from ..tile_config import select_config
 
+    if _is_general_block_scale(chain):
+        # At most 128 accumulator columns; the CTA group, the cluster and the dense split-K by planning's general block-scale rules.
+        from ..planning import current_device_properties, general_block_scale_baseline
+
+        # Whether the chain may split K at all (two slices without a cluster K reduction: the reasons are the chain's).
+        split_k = not (chain.has_moe or dynamic_shapes) and _splitk_reject_reason(chain, replace(DEFAULT_CONFIG, split_k_slices=2)) is None
+        baseline = general_block_scale_baseline(chain, current_device_properties(), split_k=split_k, shapes_fixed=shapes_fixed and not dynamic_shapes)
+        return preferred_strategy(chain, baseline)
     tile_m = chain.matmul.M
     if chain.moe is not None:
         tile_m = (chain.matmul.M + chain.moe.num_groups - 1) // chain.moe.num_groups
@@ -2807,7 +3646,7 @@ def _baseline_config(chain: FusionChain, *, dynamic_shapes: bool = False, knobs=
 
 def plan_config(chain: FusionChain, *, dynamic_shapes: bool = False, knobs=None, shapes_fixed: bool = False) -> TileConfig:
     """Choose one strategy, or replay the exact supplied knobs."""
-    config = _baseline_config(chain, dynamic_shapes=dynamic_shapes, knobs=knobs)
+    config = _baseline_config(chain, dynamic_shapes=dynamic_shapes, knobs=knobs, shapes_fixed=shapes_fixed)
     if knobs is not None or dynamic_shapes:
         return config
     from ..planning import select_strategy
@@ -2817,7 +3656,7 @@ def plan_config(chain: FusionChain, *, dynamic_shapes: bool = False, knobs=None,
 
 def plan_configs(chain: FusionChain, *, dynamic_shapes: bool = False, shapes_fixed: bool = False) -> list[TileConfig]:
     """Choose a bounded list with the single-plan recommendation first."""
-    config = _baseline_config(chain, dynamic_shapes=dynamic_shapes)
+    config = _baseline_config(chain, dynamic_shapes=dynamic_shapes, shapes_fixed=shapes_fixed)
     if dynamic_shapes:
         return [config]
     from ..planning import select_strategies
@@ -2904,16 +3743,42 @@ def _precheck_block_scale(
     _check_own_family(select_template(chain, config))
 
 
-def _precheck_moe_block_scale(
+def _precheck_general_block_scale(
     chain: FusionChain,
     config: TileConfig,
 ) -> None:
     from ..kernel_registry import GraphType, mma_arch_reject, select_template
 
+    reason = mma_arch_reject(chain, GraphType.GENERAL_BLOCK_SCALE_MATMUL, config.pipeline)
+    if reason is not None:
+        raise NotImplementedError(reason)
+    _check_input_alignment(chain)
+    for red in chain.reductions:
+        if red.compute_dtype != "fp32" or red.dtype != "fp32":
+            raise NotImplementedError("block-scale reduction supports only fp32 compute/output")
+    tmpl = select_template(chain, config)
+    _check_own_family(tmpl)
+    reason = tmpl.active_reject(config)
+    if reason is not None:
+        raise NotImplementedError(reason)
+    _check_dtype_config_compat(chain, config)
+    _general_block_scale_plan(chain, config)
+    _compute_output_vec_bytes(chain)
+    _check_block_quant_supported(chain, _epi_vec_bytes(chain, config), config)
+
+
+def _precheck_moe_block_scale(
+    chain: FusionChain,
+    config: TileConfig,
+) -> None:
+    from ..kernel_registry import GraphType, classify_graph_type, mma_arch_reject, select_template
+
     _check_executable(chain)
-    # Ahead of mma_arch_reject, whose GATHER token-SF check would name a floor(K / block_size) shape.
-    _check_whole_scale_blocks(chain)
-    reason = mma_arch_reject(chain, GraphType.MOE_BLOCK_SCALE, config.pipeline)
+    general = _is_general_block_scale(chain)
+    if not general:
+        # Ahead of mma_arch_reject, whose GATHER token-SF check would name a floor(K / block_size) shape.
+        _check_whole_scale_blocks(chain)
+    reason = mma_arch_reject(chain, classify_graph_type(chain) if general else GraphType.MOE_BLOCK_SCALE, config.pipeline)
     if reason is not None:
         raise NotImplementedError(reason)
     token_major = chain.matmul.b_major if isinstance(chain.moe, MoeSwapAbSpec) else chain.matmul.a_major
@@ -2939,6 +3804,8 @@ def precheck_path(
     """Every gate the matching ``_jit_*`` path runs before it renders anything."""
     if chain.has_moe and chain.has_block_scale:
         _precheck_moe_block_scale(chain, config)
+    elif chain.has_block_scale and _is_general_block_scale(chain):
+        _precheck_general_block_scale(chain, config)
     elif chain.has_block_scale:
         _precheck_block_scale(chain, config)
     elif chain.has_moe:
@@ -2977,7 +3844,9 @@ def _analyze_graph(graph: cudnn.pygraph) -> "tuple[FusionChain, GemmBinding | No
 
     state = _state_from_graph(graph)
     chain, binding = _analyze_state(state)
-    _check_block_scale_sign(state)
+    # The general template multiplies the accumulator by each scale's signed value.
+    if not (chain.has_block_scale and _is_general_block_scale(chain)):
+        _check_block_scale_sign(state)
     return chain, binding
 
 
@@ -2991,13 +3860,18 @@ def probe_supported(graph: cudnn.pygraph, config: "TileConfig | None" = None) ->
 
 
 def probe_cutedsl() -> None:
-    """The cutedsl floor gate shared by check_support and the family heuristics."""
+    """The cutedsl gate shared by check_support and the family heuristics: the version floor, then the target of the
+    GPU the plan is built for (Rule 7: a DSL build at the floor can lack a part's target, such as sm_107a on cc 10.7)."""
     installed, version = buffers.cutedsl_state()
     if not installed:
         raise NotImplementedError("frost_gemm requires the cutedsl extra (nvidia-cutlass-dsl)")
     if buffers.cutedsl_too_old(version):
         want = ".".join(str(v) for v in buffers.CUTEDSL_MIN_VERSION)
         raise NotImplementedError(f"frost_gemm requires nvidia-cutlass-dsl >= {want}; found {version[1]}")
+    arch = _current_arch()
+    reason = buffers.cutedsl_arch_requirement_error(None if arch is None else divmod(arch, 10))
+    if reason is not None:
+        raise NotImplementedError(f"frost_gemm cannot compile for this GPU: {reason}")
 
 
 # Epilogue ops the shared emitter computes in Int32 (relu and leaky_relu convert
@@ -3155,10 +4029,35 @@ def _check_block_scale_supported(chain: FusionChain, template_pipeline: str) -> 
 # One 128-byte TMA tensormap slot per CTA per distinct A operand.
 
 
+def _zero_extent_problem(m: int, n: int, k: int, block_size: "int | None" = None, source_rows: "int | None" = None) -> bool:
+    """True when a grouped call has nothing to compute; raise when it has work the kernel cannot encode.
+
+    The template hosts encode their TMA descriptors from the call's extents, and ``cuTensorMapEncodeTiled``
+    rejects a zero dimension, which the DSL turns into a process abort rather than an exception: no zero extent may
+    reach a launch. With M or N zero (an expert-parallel rank that received no rows) the reduction seeds and the
+    COMBINE zero-fill are the whole result: the caller writes them and skips the launch. K = 0 and a GATHER from a
+    token buffer without rows still have outputs to write, so they are refused before anything is written.
+
+    ``block_size`` is no floor on K here, unlike sm120's: a linear-scale (general) chain addresses a partial last
+    scale block, and the other block-scale chains of this family refuse a K that ends inside one on every call
+    (``_validate_whole_scale_blocks``)."""
+    if not (m and n):
+        return True
+    if k == 0:
+        raise ValueError("cudnn.frost gemm: K=0 is a zero K extent, which the kernel's TMA descriptors cannot encode; a call with nonzero M and N needs K >= 1")
+    if source_rows == 0:
+        raise ValueError("cudnn.frost gemm: MoE token_index routes rows into a token buffer that has none; GATHER reads every routed row from that buffer")
+    return False
+
+
 class CompiledMoeGemm(_CompiledMoeGemm[TileConfig, GemmBinding]):
     """Execute a compiled grouped GEMM."""
 
     _compiler = sys.modules[__name__]
+    _check_zero_extents = True
+    # Every check of this family's grouped call reads the plan and the bound buffers' signatures (launch_cache). The
+    # tvm-ffi launch takes the views themselves; the legacy one wraps them, which a launch entry does not record.
+    _replay_calls = _TVM_FFI_OK
 
 
 def _launch_moe_swap_ab(
@@ -3169,14 +4068,27 @@ def _launch_moe_swap_ab(
     e = int(weights[0].shape[0])
     offsets = _offset_vector(offsets)
     g = _moe_num_groups(offsets, e)
-    if chain.quants and (m, n) != (chain.matmul.M, chain.matmul.N):
+    # An empty call writes no quantized output: it reaches the skip below (_zero_extent_problem) unchecked.
+    if chain.quants and m and n and (m, n) != (chain.matmul.M, chain.matmul.N):
+        # A wide quantize runs at its compiled extents only; the other quantize kinds re-run their gates at the call's.
+        try:
+            _check_runtime_quant(chain, cfg, m, n)
+        except ValueError as exc:
+            raise ValueError(f"{exc} {_swap_ab_frame_note(m, n)}") from exc
         runtime_chain = replace(chain, matmul=replace(chain.matmul, M=m, N=n))
         try:
             _check_block_quant_supported(runtime_chain, _epi_vec_bytes(chain, cfg), cfg)
         except NotImplementedError as exc:
             raise ValueError(str(exc)) from exc
-    if n % math.gcd(_epi_vec_bytes(chain, cfg) // DTYPE_BYTES[chain.output_dtype], chain.moe.offset_multiple, chain.matmul.N):
-        raise ValueError("MoE weight-by-token runtime S violates the compiled STG chunk alignment")
+    vec_elems = _epi_vec_bytes(chain, cfg) // DTYPE_BYTES[chain.output_dtype]
+    chunk = math.gcd(vec_elems, chain.moe.offset_multiple, chain.matmul.N)
+    if n % chunk:
+        raise ValueError(
+            f"MoE weight-by-token runtime S violates the compiled STG chunk alignment: the token count {n} must be a multiple "
+            f"of {chunk}, the greatest common divisor of the graph's token count ({chain.matmul.N}), the epilogue vector "
+            f"({vec_elems} elements) and the alignment_value of first_token_offset ({chain.moe.offset_multiple}): declare an "
+            "alignment_value that divides every token count the plan runs"
+        )
     for quant in chain.quants:
         if (m if quant.axis == 1 else n) % quant.block_size:
             raise ValueError("MoE weight-by-token quantization axis must contain whole runtime blocks")
@@ -3220,10 +4132,14 @@ def _launch_moe_swap_ab(
     c = [_wrap_raw_tensor(buf) if spec.is_reduction or spec.is_quant_scale else wrap(buf, _LEADING_DIM_C) for spec, buf in zip(chain.outputs, c)]
     sf = [wrap(buf.permute(1, 2, 0), _LEADING_DIM_AUX) for buf in weight_sf + token_sf]
     aux = [wrap(_reshape_aux_to_fake(buf, ref), _LEADING_DIM_AUX) for ref, buf in zip(chain.aux_tensors, aux)]
+    compiled._check_sched_groups(g)
     slots = compiled._grid_ctas * compiled._desc_slots_per_cta
     workspace = compiled._make_workspace(slots + _MOE_SCHED_COUNTER_SLOTS, workspace)
+    empty = _zero_extent_problem(m, n, k, None, tokens[0].shape[1])
     _initialize_reduction_outputs(chain, outputs, stream)
-    _initialize_combine_output(chain, outputs, stream)
+    _initialize_combine_output(chain, outputs, stream, compiled.combine_zero)
+    if empty:
+        return None
     return compiled._launch_moe(problem, offsets, workspace, (*a, *b, *sf), c, aux, stream, token_index, token_ks, top_k_scores)
 
 
@@ -3292,6 +4208,8 @@ def _compile_fused_gemm(chain: FusionChain, config: TileConfig, *, binding=None)
         packed_lanes=_epi_packed_lanes(config),
         workspace_split_k=config.workspace_split_k,
     )
+    if _glu_silu_tanh(chain):
+        generate_kwargs["silu_tanh"] = True
     snippets = generate(chain, **generate_kwargs)
     render = _render_block_scale_template if chain.has_block_scale else _render_template
     src = render(chain, snippets, config)
@@ -3323,7 +4241,10 @@ def _jit_block_scale(
     binding: "GemmBinding | None" = None,
 ) -> CompiledFusedGemm:
     """JIT path for block-scaled (FP4 / FP8 + per-block SF) matmul."""
-    _precheck_block_scale(chain, config)
+    if _is_general_block_scale(chain):
+        _precheck_general_block_scale(chain, config)
+    else:
+        _precheck_block_scale(chain, config)
     return _compile_fused_gemm(chain, config, binding=binding)
 
 
@@ -3332,6 +4253,14 @@ class CompiledMoeBlockScaleGemm(_CompiledMoeBlockScaleGemm[TileConfig, GemmBindi
 
     _compiler = sys.modules[__name__]
     _validate_whole_scale_blocks = True
+    _check_zero_extents = True
+    _replay_calls = _TVM_FFI_OK  # as CompiledMoeGemm's
+
+    @property
+    def _validate_runtime_quant(self) -> bool:
+        """A wide quantize runs at its compiled extents only (``_check_runtime_quant``); the other quantize
+        epilogues of this family are not checked per call."""
+        return wide_quant(self.chain) is not None
 
 
 def _jit_moe_block_scale(
@@ -3357,6 +4286,10 @@ def _jit_moe_block_scale(
         tma_slots=frozenset(i for i, m in enumerate(store_modes) if m == "tma"),
         packed_lanes=_epi_packed_lanes(config),
     )
+    if _swap_combine_lanes(chain, config):
+        generate_kwargs["swap_combine_lanes"] = True
+    if _glu_silu_tanh(chain):
+        generate_kwargs["silu_tanh"] = True
     snippets = generate(chain, **generate_kwargs)
     src = _render_block_scale_template(chain, snippets, config)
     mod = _import_kernel(src)
@@ -3365,6 +4298,11 @@ def _jit_moe_block_scale(
     cluster_m, cluster_n = config.cga_size_m, config.cga_size_n
     grid_ctas = _grid_num_clusters(config) * cluster_m * cluster_n
     token_operands = chain.num_b_operands if isinstance(chain.moe, MoeSwapAbSpec) else chain.num_a_operands
+    sched_groups_max = 0
+    if _is_general_block_scale(chain):
+        # The rendering's copy of the routing offsets holds the graph's num_groups + 1 (sched_fto_entries).
+        fto_entries = _general_block_scale_plan(chain, replace(config, warps_per_cta=_tmpl.warps_per_cta))["sched_fto_entries"]
+        sched_groups_max = max(fto_entries - 1, 0)
     return CompiledMoeBlockScaleGemm(
         chain=chain,
         config=config,
@@ -3376,9 +4314,23 @@ def _jit_moe_block_scale(
         _grid_ctas=grid_ctas,
         binding=binding,
         vec_bytes_epi=_epi_chunk_bytes(chain, config, use_tma),
+        # One descriptor per token operand, one per token scale factor the block-scaled MMA pipelines load
+        # (the general templates read their scales without a descriptor), one per TMA output.
         _desc_slots_per_cta=token_operands
-        + (0 if (chain.block_scale.fake_dequant_b if isinstance(chain.moe, MoeSwapAbSpec) else chain.block_scale.fake_dequant_a) else token_operands)
+        + (
+            0
+            if _is_general_block_scale(chain)
+            or (chain.block_scale.fake_dequant_b if isinstance(chain.moe, MoeSwapAbSpec) else chain.block_scale.fake_dequant_a)
+            else token_operands
+        )
         + len([m for m in store_modes if m == "tma"]),
         store_modes=store_modes,
         use_tma_store=use_tma,
+        # The general grouped templates open their scheduler counter themselves (_sched_open), and the plan may give
+        # their scheduler a copy of the routing offsets in shared memory, sized for the graph's groups.
+        sched_epoch=_is_general_block_scale(chain),
+        sched_groups_max=sched_groups_max,
+        # Every role of a general grouped template waits for its programmatic predecessor before it touches global
+        # memory: a COMBINE call zeroes its output with a programmatic launch ahead of the kernel, not a memset.
+        combine_zero=_combine_zero_kernel(chain),
     )

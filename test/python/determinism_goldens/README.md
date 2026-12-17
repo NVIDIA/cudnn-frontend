@@ -4,6 +4,230 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### General linear-scale GEMM kernels: 256-column tiles without a main stage — SM100, 2026-12-08
+
+A 256-column tile of the dense general kernel and of the token-by-weight
+grouped one (NONE, SCATTER and COMBINE) keeps no main accumulator stage any
+more (`acc_in_partial`, on the change that follows source `376041b2`): its
+promotion threads hold the running sum in registers, one `fma.rn.f32x2` per
+column pair and window, and store it after the tile's last window into the
+partial buffer that window filled, where the epilogue drains it. Forward
+only, and still no golden.
+
+What changed numerically: the TMEM sum it replaces multiplied each window's
+partial by its scales and added the product to the main accumulator in two
+roundings (`FMUL` and `FADD` in the assembly); the register sum rounds once.
+On fixed random FP8 inputs with FP32 1x128 / 128x128 scales, 0.006% of the
+dense kernel's BF16 values (one and two CTAs, K = 1408 and 2048) and 0.004%
+of a grouped NONE output's changed, by at most `1.7e-3` of the output's
+largest magnitude: one BF16 code for values near the largest, up to 116 codes
+for values near zero, where the FP32 sums cancel; no sign changed. A
+COMBINE's FP32 sums differ in their last bits, as they do between its own
+launches (atomic adds). The other plans are unchanged: the
+assembly of six 128-column plans (dense 1x1, 1x2 and the 2-CTA pair; grouped
+NONE 1x1 and the pair, COMBINE 1x1) is the instruction sequence of the
+previous source, one of them up to the names of two uniform registers. Split
+K, a 256-row CTA, a B scale per column, the GATHER and weight-by-token
+kernels, a gated pair and a wide quantize keep the TMEM sum.
+
+Byte checks added for this record:
+
+| Suite (`gemm/frost/`) | Byte checks |
+|---|---|
+| `test_general_block_scale_matmul.py` | a 256-column tile on one CTA and on a CTA pair at one, three (the last window partly past K), three and four windows a tile, eight tiles per thread block: two launches each equal an exact integer reference (`test_general_block_scale_wide_accumulator_alternates_its_buffers_across_tiles`, eight cells); replay and row isolation of the 256-column tile; warm stress of the 256-column tile (7 refills per launch, against the exact reference) |
+| `test_general_moe_grouped_block_scale_matmul_fwd.py` | replay and row isolation of a 256-column NONE tile; warm stress, two 256-column cells (one and three windows a tile, 13 refills per launch, against the exact reference); CUDA graph replays, two cells (one CTA at one window a tile, the CTA pair at three) |
+
+Each of the three warm-stress cells read **0 mismatches in 3000 warm and 3000
+poisoned launches**; the helper's control failed 200 of 200 launches. The
+cells run one thread block per SM, below the control's three, so a zero
+bounds the rate for the tested shape only.
+
+Run on an SM100 GPU of compute capability 10.0 with 68 SMs, PyTorch
+2.14.1+cu130, cuDNN backend 92400 and CuTe DSL 4.8.0 compiling with CUDA
+13.4; the `gemm/frost` conftest overlays `python/cudnn` of the checkout.
+Results, one process per suite: `test_general_block_scale_matmul.py` **83
+passed**; `test_general_moe_grouped_block_scale_matmul_fwd.py` **275
+passed**; `test_general_block_scale_gated_fp8.py` **140 passed**;
+`test_general_block_scale_contracts.py` **110 passed**;
+`test_general_block_scale_selection.py` **109 passed**;
+`test_template_epilogue_parity.py` **44 passed, 2 skipped** (sm120 is a
+family of one); `test_moe_launch_cache.py` **48 passed**; no failures. SM103
+and SM107 were not available and are unverified.
+
+```bash
+cd test/python
+for suite in test_general_block_scale_matmul test_general_moe_grouped_block_scale_matmul_fwd test_general_block_scale_gated_fp8 \
+             test_general_block_scale_contracts test_general_block_scale_selection test_template_epilogue_parity test_moe_launch_cache; do
+    python -m pytest "gemm/frost/$suite.py" -m L0 -q -rs
+done
+```
+
+Not covered, as before: a group reordered, duplicated or removed; row
+isolation under GATHER; SCATTER, and COMBINE repeatability for general
+inputs; batch invariance across the default plan's switch points.
+
+### General linear-scale GEMM kernels: review fixes — SM100, 2026-11-24
+
+The five general block-scale templates of the record below changed in three
+rounds of fixes after a review on 2026-11-20, on the change that follows
+source `866108a9`. Forward only, and still no golden: the byte checks compare
+launches with each other, with an exact integer reference, or with cold
+launches.
+
+What changed numerically, and why:
+
+- **Gated pair SiLU.** A gated pair (dense, and grouped NONE and GATHER in
+  both orientations) evaluates SiLU as `x * (1/2 + tanh.approx(x/2) / 2)`, one
+  MUFU operation per value instead of `ex2.approx` and `rcp.approx`: its
+  drain runs while the MMA waits for the pair's accumulator stages, and a
+  GATHER FC1 into FP8 block-128 took 0.962-0.991 of its previous time at 4096
+  tokens. Against the previous form, 0.003-0.005% of the FP8 codes changed
+  and the scales by at most `7e-6` relative; a BF16 output changed 8-14% of
+  its codes on the gated test shapes. The independent check,
+  `test_a_gated_pair_silu_stays_within_a_tanh_approx_of_the_exact_one`,
+  compares the pair's FP32 output with `x * sigmoid(x)` computed in fp64 over
+  exact gate values in [-28, 28]: the error stays within `2^-12 * |x|`
+  (measured at most `3.4e-6 * |x|`; the previous form `8.2e-8 * |x|`). A
+  single GEMM keeps the previous form.
+- **FP8 block-128 quantize.** A block's maximum ignores NaN values element by
+  element, and a nonzero scale is raised to `2^-126`, so `rcp.approx.ftz`
+  never meets a subnormal. Bytes change only for token-by-weight blocks that
+  hold a NaN (their finite values are scaled by the finite maximum), for
+  weight-by-token blocks of NaN only (scale 0 instead of NaN), and for blocks
+  whose maximum is below `448 * 2^-126`.
+- **Weight-by-token token scales of several rows.** A run of token columns
+  took the scale of its first column for the rows of the next scale block
+  where a group started inside a block (relative error 0.3-1.3). Runs now
+  stay within the `alignment_value` of `first_token_offset`, and are single
+  columns under GATHER. One scale per token row, as in DeepSeek FP8, was not
+  affected.
+
+The fix rounds compared the other changes against the previous source and
+found the bytes of ordinary data unchanged (retained, not rerun here): the
+scheduler (random launch epochs, direct claims in one-block clusters, the
+routing offsets in shared memory, the scheduler's wait for its programmatic
+predecessor), token loads through the whole-tensor map, the promotion's
+Int32 scale addressing, the gated first-pass release after the first sweep,
+the COMBINE output fill kernel and launch replay by buffer signature. COMBINE
+outputs differ only in the order of their FP32 atomic adds.
+
+Byte checks run for this record, beside the table of the 2026-11-19 record:
+
+| Suite (`gemm/frost/`) | Byte checks |
+|---|---|
+| `test_general_block_scale_matmul.py` | replay (`test_general_block_scale_repeats_bitwise`); row isolation; warm stress of the launch-control slot on 1x1 and 1x4 clusters (7 refills per launch, against an exact reference) |
+| `test_general_moe_grouped_block_scale_matmul_fwd.py` | replay and row isolation; warm stress, five cells; CUDA graph replays (`test_general_grouped_graph_replays_write_every_tile`); launches behind a programmatic predecessor that writes the routing late, eager and replayed; a counter word left by another plan; unrouted token rows holding NaN codes reach no output; the COMBINE output fill behind a late writer (integer data and power-of-two scales, exact in any atomic order) |
+| `test_general_block_scale_gated_fp8.py` | replay and row isolation of the pair; warm stress of the swapped gated FP8 plan, NONE and GATHER, against cold launches; CUDA graph replays; clusters of two and four tiles along the lanes; a GATHER pair into FP8 block-128 on 128x128 tiles with several tiles per thread block, clusters 1x1, 1x2 and 1x4, each against the FP32 reference (`test_a_gated_fp8_pair_of_several_tiles_per_thread_block_writes_the_bytes_of_every_cluster`); the fp64 SiLU check |
+| `test_moe_launch_cache.py` | a replayed call writes the bytes of the full path (COMBINE: its sums to rounding), eager and captured in a CUDA graph |
+
+Each of the nine warm-stress cells read **0 mismatches in 3000 warm and 3000
+poisoned launches**; the helper's control failed 200 of 200 launches on this
+GPU. The cells run one thread block per SM, below the control's three, so a
+zero bounds the rate for the tested shape only, and the gated FP8 cells
+compare with cold launches, not with an independent reference.
+
+Run on an SM100 GPU of compute capability 10.0 with 68 SMs, driver
+610.57.04, PyTorch 2.14.1+cu130, cuDNN backend 92400 and CuTe DSL 4.8.0
+compiling with CUDA 13.4, with empty kernel and compiled caches, under a
+shared GPU lock (other processes could use the GPU at the same time). The
+`gemm/frost` conftest overlays `python/cudnn` of the checkout; the run
+confirmed that the test processes imported the GEMM compiler, the launch
+cache and the compiled cache from the checkout. Results, one process per
+suite: `test_general_block_scale_gated_fp8.py` **140 passed**;
+`test_general_moe_grouped_block_scale_matmul_fwd.py` **251 passed**;
+`test_general_block_scale_matmul.py` **63 passed**; `test_moe_launch_cache.py`
+**48 passed**; no failures and no skips. SM103 and SM107 were not available
+and are unverified.
+
+```bash
+cd test/python
+for suite in test_general_block_scale_gated_fp8 test_general_moe_grouped_block_scale_matmul_fwd test_general_block_scale_matmul test_moe_launch_cache; do
+    python -m pytest "gemm/frost/$suite.py" -m L0 -q -rs
+done
+```
+
+Retained from the default-plan work of the fix rounds (benchmark harness, not
+a suite): the fused FC1's FP8 codes and scales and single NONE / GATHER BF16
+outputs were byte-identical across every timed tile (16-, 32- and 64-wide
+weight-by-token tiles; 128x128 in 1x1, 1x2 and 1x4 clusters), and COMBINE
+FP32 outputs differed only by the order of their atomic adds.
+
+Not covered, as before: a group reordered, duplicated or removed; row
+isolation under GATHER; SCATTER, and COMBINE repeatability for general
+inputs; batch invariance across the default plan's switch points (the routed
+rows per group, and M for the dense kernel).
+
+### General linear-scale GEMM kernels — SM100, 2026-11-19
+
+The FROST general block-scale kernels apply linear scale tensors to the
+accumulator: `sm100_general_block_scale_matmul.py` (dense) and the four
+`sm100_general_moe_grouped_block_scale_matmul_fwd*.py` templates (NONE and
+GATHER, token-by-weight and `SWAP_AB=1`). They serve FP8 E4M3 operands with
+FP32 scales in 1x128 and 128x128 blocks, a gated pair (two GEMMs over the same
+tokens) and an FP8 output with one FP32 scale per 128 columns. Forward only;
+no backward path exists. No golden was recorded: the byte checks below compare
+launches with each other, with an exact integer reference, or with cold
+launches.
+
+| Suite (`gemm/frost/`) | Byte checks |
+|---|---|
+| `test_general_block_scale_matmul.py` | replay of the dense kernel (320 x 384 x 1024) |
+| `test_general_moe_grouped_block_scale_matmul_fwd.py` | replay: NONE token-by-weight, NONE `SWAP_AB=1`, GATHER. Row isolation, both orientations: four routed rows alone and among the other rows of their group. Warm stress, five cells (both orientations of NONE and GATHER, and a swapped tile with the promotion scale table): 1024 groups of 16 rows, N = K = 128, small-integer operands and power-of-two scales, so every byte has an exact reference. CUDA graph replays, seven cells (NONE token-by-weight on one-tile and paired 2-CTA clusters and with fewer tiles than clusters, NONE `SWAP_AB=1` with the scale table, GATHER on one-tile and paired clusters, GATHER `SWAP_AB=1`): 256 groups of 16 rows, N = 256, K = 128, against the same exact reference after every step -- three back-to-back replays of one graph, an eager launch, two replays of a second graph of the plan, alternating replays, and two replays behind a workspace refilled with random bytes, all through one workspace and each into a poisoned output |
+| `test_general_block_scale_gated_fp8.py` | replay of the gated pair, BF16 and FP8 block-128 output: dense, NONE in both orientations, GATHER. Row isolation of the pair in both orientations and both outputs. Launches on a workspace of arbitrary bytes that another plan also uses. Warm stress of the swapped gated FP8 plan, NONE and GATHER, against its cold launches (codes and scales). CUDA graph replays of the swapped gated FP8 plan, NONE and GATHER: five replays and an eager launch, codes and scales poisoned before each, against the eager launch's bytes. Swapped clusters of two and of four tiles along the output columns, NONE and GATHER: N = 384 and N = 640 (tiles of the last cluster past N) and N = 512 (whole clusters) write the codes and scales of the plan with one-tile clusters |
+
+Not covered: a group reordered, duplicated or removed; row isolation under
+GATHER; SCATTER and COMBINE (COMBINE adds a token's routed rows with atomic
+adds); fresh allocations with concurrent GPU work in the replay cases; the
+dense kernel with a batch of several matrices.
+
+The warm-stress shapes give a thread block about 15 tiles (30 passes for the
+pair) through its two-slot scheduler ring, so every slot is rewritten about 13
+times inside one launch; the swapped FP8 pair also alternates its two buffers
+of column maxima. The helper's control (the unsafe twin of its test ring)
+failed 200 of 200 launches on this GPU. Each of the seven cells read **0
+mismatches in 3000 warm and 3000 poisoned launches**, a per-launch rate below
+0.1% at 95% confidence for that shape. The kernels run one thread block per
+SM, below the control's three: the bound is weak, and the five grouped cells
+read zero as well against the templates as they were before their releases
+went through `tile_dsl.consume`. What separates the two is the generated code: against
+the earlier templates, `test_general_grouped_templates_release_every_word_they_read`
+(source) and `test_general_grouped_release_addresses_depend_on_the_words_read`
+(PTX, seven renderings) fail, and they pass now. The PTX test finds, per
+rendering, one arrive per release of a slot, of the broadcast mailbox and of
+the scale table whose address is computed from the loaded registers through
+the kernel's release-zero argument; the GATHER mailbox, acknowledged by a
+reduction, is checked for the store of the index in front of it.
+
+Against source `0550cd04`, all nine graph-replay cells failed at the second
+back-to-back replay of one graph, which wrote no tile: the replay ran with the
+scheduler epoch drawn at capture and found the counter its previous replay had
+left, every claim already counted. The eager launch and the first replay
+passed: a launch that follows one with another epoch starts the count over,
+which is why repeated eager launches did not show it. The grouped kernels now
+return the counter to zero after a launch's last claim. The four
+partial-cluster cells, and the gated FP8 numerics of N = 384 on two-tile
+clusters, failed too: the tiles past N stored scales of block N / 128 and up,
+which in the [tokens, N / 128] scale tensor are the next token's (at N = 384
+the first row past the routed ones, a NaN sentinel, read 0.0). The four
+whole-cluster controls passed before and after.
+
+Run on an SM100 GPU of compute capability 10.0 with 68 SMs, driver 610.57.04,
+PyTorch 2.14.1+cu130, cuDNN backend 92400 and CuTe DSL 4.8.0 compiling with
+CUDA 13.4, on the change that follows source `0550cd04`. The frost test
+conftest loads `python/cudnn` of the checkout, which the run confirmed.
+Results, one process per suite: `test_general_block_scale_matmul.py` **57
+passed**; `test_general_moe_grouped_block_scale_matmul_fwd.py` **93 passed**;
+`test_general_block_scale_gated_fp8.py` **97 passed**; no failures and no
+skips. `test_template_epilogue_parity.py` passed 44 with its two
+single-family skips. SM103 and SM107 were not available and are unverified.
+
+```bash
+cd test/python
+for suite in test_general_block_scale_matmul test_general_moe_grouped_block_scale_matmul_fwd test_general_block_scale_gated_fp8; do
+    python -m pytest "gemm/frost/$suite.py" -m L0 -q -rs
+done
+```
+
 ### Fused GDP block (2026-12-14)
 
 `linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters

@@ -115,6 +115,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 - `python/cudnn/frost/template_loader.py` loads templates by absolute path (`spec_from_file_location`). To find the template a test compiles, log `path` at the top of `load_template`; do not infer it from `_pick_flavor`.
 - `linear_attention/conftest.py` prepends its own checkout's `python/cudnn` to `cudnn.__path__`, so `cudnn.__file__` does not prove which LA modules load. For original-versus-candidate (RED/GREEN) runs, use a separate test tree per source tree, copy only the identical test changes into the baseline worktree, and check the concrete operation module's `__file__` (and source hashes for benchmark records) after conftest setup.
+- The FROST compiled cache keys an entry on the source of every directory on `cudnn.__path__` (`compiled_cache._cudnn_source_roots`), so a conftest overlay such as `gemm/frost/conftest.py` is an environment of its own. Where the digest covers only the directory of `cudnn.__file__`, a RED/GREEN or A/B of a module the templates import but do not inline (`gemm/frost/tile_helpers.py`) reloads the other tree state's kernel from a shared `CUDNN_FRONTEND_COMPILED_CACHE` and passes falsely: give each tree state its own cache directory. Detector: `core/frost/test_compiled_cache.py::test_source_digest_covers_every_directory_of_the_package`.
 - Read repository docs relative to the test checkout, not `cudnn.__file__`: CI can load a wheel (no Markdown files) while conftests overlay source (`gemm/frost/test_block_scale_smem_layout_sm107.py`).
 - **Subprocesses.** Children inherit neither pytest's `sys.path` nor editable-finder changes.
   - Add the test helper root (`test/python`) and the module's own directory to the child's `sys.path`; check the child from a temporary working directory without that root on `PYTHONPATH`. The delayed-MMA FP8 dual-KV probe needs `test/python` and `sdpa/frost`.
@@ -242,6 +243,8 @@ to dQ can release the P/dS stage before its producer commits. A split
 can also advance a dQ- or dKV-only barrier with no waiter. Numerical
 checks can pass in both cases.
 
+Two compute-sanitizer reports on the SM100 general grouped GEMM kernels are not kernel faults; check a new report of either kind against them before chasing it. Memcheck reports `Invalid __global__ atomic of size 2 bytes ... misaligned` on the 2-CTA swapped COMBINE tiles with a BF16 or FP16 output: the 16-bit add lowers to a 32-bit CAS loop on an address aligned by construction (FP32 outputs and 1-CTA tiles are clean). Racecheck reports `invalid __shared__ write ... in a block that might have already exited` for the scheduler warp's mailbox writes in clusters of several 1-CTA blocks: every peer reads the closing claim behind its full barrier before it exits, an order across CTAs that racecheck does not follow.
+
 ## Determinism and batch invariance
 
 - The shared comparator checks bytes, names, shapes and dtypes. Clone each result before the next launch. Keep these suites in L0, including stress cases.
@@ -353,3 +356,9 @@ checks can pass in both cases.
 - Automatic handle caches isolate device and thread (`core/graph/test_wrapper_graph.py`, `test_auto_handle_cleanup_uses_creation_device`, `test_auto_handle_cleanup_retries_failed_handle`). Indexed execution keeps each caller's plan (`core/test_dispatch.py::test_indexed_execution_keeps_each_callers_plan`, `core/graph/test_execute_overload.py`).
 - A stream wait on a never-recorded event is a no-op. Delayed-consumer probes assert the completion event is still pending; use a bounded byte consumer for recycled-storage negative controls.
 - CuTe DSL 4.7.0/4.7.1 can leak an init lock on cold concurrent first calls: initialize serially, then test concurrent frames (`test_native_thd_concurrent_streams_use_independent_frames`).
+
+### FROST grouped GEMM launch replay and layer timing
+
+- An SM100 grouped GEMM plan replays the recorded launch of a repeated buffer signature from the signature's third call on (`gemm/frost/launch_cache.py`; contract in [python/cudnn/AGENTS.md](../python/cudnn/AGENTS.md)). A monkeypatched launch-path function (`_initialize_combine_output`, a `_check_*`, a launcher) runs on the first two calls of a signature only, so an A/B that swaps one times the recorded path; `_launchable` and `combine_zero` are read on every call. Turn replay off with `monkeypatch.setattr(type(plan._compiled), "_replay_calls", False, raising=False)` (deleting the attribute loses the class's own value), and count full-path calls by wrapping `_call_variant_pack` (`_full_path_calls` in `gemm/frost/test_moe_launch_cache.py`).
+- Time a MoE kernel choice inside the layer (FC1, then FC2), not alone: a COMBINE looped back to back measures L2 reuse a model never has, and FC1 alone at one token is bimodal per batch through programmatic-dependent-launch overlap.
+- No stress test confirms the proxy fence of a deferred `cp.async` handoff: without the fence a release fails only while it closely follows the copies. The PTX pin `test_general_gather_relay_fences_each_copied_stage_for_the_mma` is the guard.

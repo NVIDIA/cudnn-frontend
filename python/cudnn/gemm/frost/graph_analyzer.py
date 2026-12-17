@@ -460,6 +460,9 @@ def _node_to_recorded_op(node: Any) -> "_RecordedOp | None":
         scale = node.outputs["scale"]
         block_size = node.params.get("block_size")
         if isinstance(block_size, (list, tuple)):
+            # [1, b] spells a block of b along the row, as block_scale_dequantize does.
+            if len(block_size) == 2 and int(block_size[0]) == 1:
+                block_size = block_size[1:]
             if len(block_size) != 1:
                 raise NotImplementedError(f"block_scale_quantize expects a scalar block_size in cudnn.gemm.frost; got {block_size!r}")
             block_size_i = int(block_size[0])
@@ -1122,9 +1125,15 @@ def _block_scale_combo(cap):
     )
 
 
-def _block_scale_spec(a0, b0, meta):
-    """Construct the shared block-scale operand specification."""
+def _block_scale_spec(a0, b0, meta, a_caps=(), b_caps=()):
+    """Construct the shared block-scale operand specification.
+
+    ``a0`` / ``b0`` are GEMM 0's operands; ``a_caps`` / ``b_caps`` every distinct A / B operand in slot order, whose
+    scale tensors' dims the spec records (``sfa_dims`` / ``sfb_dims``)."""
     from .fusion_ir import BlockScaleSpec
+
+    def _scale_dims(caps):
+        return tuple(meta[cap["sf_id"]].dim if cap["sf_id"] is not None else None for cap in caps)
 
     return BlockScaleSpec(
         a_dtype=a0["data_dtype"],
@@ -1145,6 +1154,8 @@ def _block_scale_spec(a0, b0, meta):
         dequant_out_b=b0["deq_out"],
         fake_dequant_a=a0["fake_dequant"],
         fake_dequant_b=b0["fake_dequant"],
+        sfa_dims=_scale_dims(a_caps),
+        sfb_dims=_scale_dims(b_caps),
     )
 
 
@@ -1395,8 +1406,13 @@ def _build_multi_moe_chain(
         a0 = a_caps[a_ids[gemm_operands[0][0]]]
         b0 = b_caps[b_ids[gemm_operands[0][1]]]
 
+        # The block-scaled MMA pipelines gather a linear token scale in a packed layout. A graph whose scales are
+        # all linear runs the general templates instead (kernel_registry._moe_general_block_scale), which read a
+        # scale through its own strides: no layout to check.
+        weight_linear = any(cap["sf_id"] is not None and cap["sf_reorder"] is None for cap in b_caps.values())
         for cap in a_caps.values():
-            if moe_ops[0].moe_mode == "gather" and cap["sf_id"] is not None and cap["sf_reorder"] is None:
+            packed_token_sf = cap["sf_id"] is not None and not weight_linear and meta[cap["sf_id"]].dtype in ("fp8_e8m0", "fp8_e4m3")
+            if moe_ops[0].moe_mode == "gather" and cap["sf_id"] is not None and cap["sf_reorder"] is None and packed_token_sf:
                 from .kernel_registry import linear_token_sf_reject
 
                 sf = meta[cap["sf_id"]]
@@ -1413,7 +1429,7 @@ def _build_multi_moe_chain(
         for cap in b_caps.values():
             if _block_scale_combo(cap) != _block_scale_combo(b0):
                 raise ValueError("all weight operands of a block-scale multi-MoE must share the same SF combo")
-        block_scale_spec = _block_scale_spec(a0, b0, meta)
+        block_scale_spec = _block_scale_spec(a0, b0, meta, [a_caps[i] for i in a_ids], [b_caps[i] for i in b_ids])
     mm_compute = moe_ops[0].compute_dtype if moe_ops[0].compute_dtype is not None else compute_dtype
     gemm_out_dtypes = tuple(_resolve_out_dtype(mm.output, mm.output_tensor, io_dtype, intermediate_dtype, meta) for mm in moe_ops)
     if combine:
@@ -2262,7 +2278,7 @@ def _build_multi_gemm_chain(
         for cap in b_caps.values():
             if _block_scale_combo(cap) != _block_scale_combo(b0):
                 raise ValueError("all B operands of a block-scale multi-GEMM must share the same SF combo")
-        block_scale_spec = _block_scale_spec(a0, b0, meta)
+        block_scale_spec = _block_scale_spec(a0, b0, meta, [a_caps[i] for i in a_ids], [b_caps[i] for i in b_ids])
     mm_compute = matmuls[0].compute_dtype if matmuls[0].compute_dtype is not None else compute_dtype
     gemm_out_dtypes = tuple(_resolve_out_dtype(mm.output, mm.output_tensor, io_dtype, intermediate_dtype, meta) for mm in matmuls)
     matmul_out_dim = (batch, M, N)
