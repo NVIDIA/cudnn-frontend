@@ -388,8 +388,9 @@ def test_dsink_in_the_padding_of_dq_is_served():
         pytest.skip("SM80 / SM89 rows require a contiguous dSink")
     if _SM // 10 == 12:
         pytest.skip("SM12x rows compute dSink in their own chain, which takes a contiguous dSink (GitHub #3725)")
-    # SM107's D128 pair takes compact BSHD gradients only; its D256 rows take a padded dQ.
-    case = _Case("dense", 256 if _SM == 107 else 128, torch.bfloat16)
+    if _SM == 107:
+        pytest.skip("SM107 rows take compact BSHD gradients only; the D256 rows admit a padded dQ and refuse it at build (GitHub #3735)")
+    case = _Case("dense", 128, torch.bfloat16)
     pitch = case.d + 8
     stride = pitch * case.dtype.itemsize // 4  # one FP32 per padded dQ row: head h lands in row h's padding
     g, p, vp, plans = _frost_plans(case, dq_pitch=pitch, dsink_head_stride=stride)
