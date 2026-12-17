@@ -517,6 +517,9 @@ class KernelTemplate:
     supports_multi_gemm: bool = True
     supports_cluster_k_reduce: bool = False
     async_gather: bool = False
+    # A general template whose wide accumulator (two fill TMEM) may keep its main accumulator in the partial ring:
+    # sm100/compiler.py::_general_block_scale_plan ``acc_in_partial``.
+    supports_acc_in_partial: bool = False
 
     @property
     def block_scale(self) -> bool:
@@ -989,6 +992,7 @@ def _mm(
     template_cls: "type[KernelTemplate] | None" = None,
     supports_cluster_k_reduce: bool = False,
     async_gather: bool = False,
+    supports_acc_in_partial: bool = False,
 ) -> KernelTemplate:
     """Describe a tcgen05 template and its supported geometry and strategy axes."""
     pipeline = _pipeline_from_file(file)
@@ -1011,6 +1015,7 @@ def _mm(
         supports_multi_gemm=supports_multi_gemm,
         supports_cluster_k_reduce=supports_cluster_k_reduce,
         async_gather=async_gather,
+        supports_acc_in_partial=supports_acc_in_partial,
     )
 
 
@@ -1029,6 +1034,7 @@ TEMPLATES: tuple[KernelTemplate, ...] = (
         warps_per_cta=16,
         # Two GEMMs of a gated activation only, as two passes of every tile (general_glu_pair).
         supports_multi_gemm=True,
+        supports_acc_in_partial=True,
     ),
     _mm(
         "sm100_moe_grouped_matmul_fwd.py",
@@ -1058,6 +1064,7 @@ TEMPLATES: tuple[KernelTemplate, ...] = (
         warps_per_cta=16,
         # Two GEMMs of a gated activation only, as two passes of every tile (general_glu_pair).
         supports_multi_gemm=True,
+        supports_acc_in_partial=True,
     ),
     _mm(
         "sm100_general_moe_grouped_block_scale_matmul_fwd_gather_mode.py",

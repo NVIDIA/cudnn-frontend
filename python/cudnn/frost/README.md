@@ -1025,12 +1025,27 @@ The epilogue parity test holds the drain to the block-scale group.
   most 8 scale products per window, the sum stays in its registers: a window is
   one `tcgen05.ld` per chunk and `fma.rn.f32x2` per column pair
   (`sum += partial * scale_a[row] * scale_b[col]`), and the thread stores the
-  sum to the main accumulator once, after the tile's last window. Otherwise
-  (a 256-column tile, a 256-row CTA, a B scale per column) the sum stays in the
-  main accumulator: every window also loads the main and stores `main +
-  partial * scale`, the first window of a tile overwriting. Either way the
-  thread releases the partial after the window and arrives on `acc_full` after
-  the tile's last one.
+  sum to the main accumulator once, after the tile's last window. A 256-column
+  tile of the dense and the plain grouped templates keeps its 128-column share
+  in registers too (`acc_in_partial`, below). Otherwise (a 256-column tile of
+  the other templates or under split K, a 256-row CTA, a B scale per column)
+  the sum stays in the main accumulator: every window also loads the main and
+  stores `main + partial * scale`, the first window of a tile overwriting.
+  Either way the thread releases the partial after the window and arrives on
+  `acc_full` after the tile's last one.
+- **Main accumulator in the partial ring (`acc_in_partial`).** Two 256-column
+  accumulators fill TMEM, so a 256-column tile (one MMA row block, one GEMM per
+  pass, no wide quantize, no split K) of the templates that declare
+  `KernelTemplate.supports_acc_in_partial` (dense, plain grouped) keeps no main
+  stage: two partial buffers, which the windows alternate across tiles. The
+  promotion threads store a tile's sum into the buffer of its last window and
+  the epilogue drains it there (each computes that buffer from the windows a
+  tile has), while the MMA runs the next tile's first window into the other
+  buffer. The MMA waits on `acc_empty` before the next tile's second window,
+  which refills that buffer, or before its first when it has only one: the
+  promotion stores the next sum only after its tile's last window, so the
+  epilogue has taken the previous `acc_full` phase by then. The sum raises the
+  promotion warps to 184 registers; the register budget below shows the rest.
 - **Registers.** The launch passes `min_blocks_per_mp=1`. Without it the
   assembler cannot tell the register count at entry, ignores `setmaxnreg`, and
   holds every warp to the entry count (128 for 512 threads): the running sum
@@ -1040,7 +1055,8 @@ The epilogue parity test holds the drain to the block-scale group.
 - **TMEM budget.** TMEM holds main stages for the epilogue plus partial stages:
   two main stages when four accumulators fit, else one, and up to four partial
   stages in what is left. A 128-column accumulator runs (2, 2); a 256-column
-  one runs (1, 1), so its MMA and promotion alternate.
+  one runs two partial buffers and no main stage under `acc_in_partial`, and
+  (1, 1) otherwise, where its MMA and promotion alternate.
 - **Scale loads.** The next window's global scale loads are issued while the
   current window is promoted. One B scale is loaded per run of
   `gcd(block_n, columns per thread)` columns, since a thread's columns start at
@@ -1193,7 +1209,14 @@ takes a general one.
   holds waits in `setmaxnreg.inc` forever, so raising one count means lowering
   another (`test_general_grouped_plan_fills_the_register_pool`). Each warpgroup moves
   its count with one `setmaxnreg` that its four warps execute, outside the
-  role branches. The GATHER pool is 640
+  role branches. Under `acc_in_partial` (`_GENERAL_BS_WIDE_*`) each promotion
+  warpgroup takes 184, the epilogue lowers itself to 120 (dense) or 112
+  (grouped) and the control warpgroup keeps 24 (dense) or the rest, 32
+  (grouped). An epilogue count below the entry count takes `setmaxnreg.dec`:
+  an `.inc` to fewer registers than a warp holds is an illegal instruction.
+  At these counts the promotion warps spill a few values that they reload
+  once per tile, outside the window loop, and the 2-CTA grouped control
+  warpgroup a few of its scheduler's. The GATHER pool is 640
   threads at the 96-register entry count. The control warpgroup lowers itself
   to 48 (`gather_ctl_reg_count`; at the sources' 64 the promotion warps of a
   2-CTA plan spilled to the stack), the token-copy warps keep their source's

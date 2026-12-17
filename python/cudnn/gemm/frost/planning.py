@@ -401,7 +401,12 @@ def _sm120_small_m_fp8_config(chain: FusionChain, baseline: TileConfig, device: 
 # scales, applied to the accumulator by promotion warps) are planned by the rules below.  No cost profile claims these chains
 # (`_block_scale_supported` admits only the block-scaled MMA kinds), and `select_config`'s geometry is wrong for them in three ways:
 #   * a 256-column accumulator leaves one partial TMEM stage and moves the promotion into TMEM, so MMA, promotion and drain run in
-#     series: 1.8-2.9x the time of a 128-column tile on every measured shape (dense and grouped);
+#     series: 1.8-2.9x the time of a 128-column tile on every measured shape (dense and grouped).  The dense and the plain grouped
+#     templates now keep its sum in registers instead, with two partial buffers and no main stage (compiler acc_in_partial); against
+#     the best 128-column plan (1x1, 1x2, the dense 2-CTA pair) that took: dense 0.73-0.90x at M = 512-8192 (8 shapes, N of
+#     2048-24576), 0.97-1.19x at M = 128-256; grouped NONE 0.74-0.96x at 256 or more rows per expert, 0.98-1.08x at 205 or
+#     fewer (5 models, 512-8192 tokens); COMBINE 1.13-1.65x, whose long drain the MMA waits for in the one stage.  Not yet a
+#     default pick;
 #   * a CTA pair pads every expert of a grouped template to 256 rows (2-CTA / 1-CTA 1.02-1.5x; it never won a measured grouped
 #     cell).  Re-measured once the promotion warps' per-window scale addressing was strength-reduced (an Int32 K block, one scale
 #     line per tile): the 2x1 pair took 1.10-1.22x the time of the default plan of one NONE GEMM on either layer shape, and

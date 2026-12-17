@@ -216,18 +216,49 @@ def test_general_plan_rejects_swap_ab_and_k64():
         C._general_block_scale_plan(chain, by_name("CONFIG_sm100_128x128x128_128x128x64_cluster1x1_1ctamma"))
 
 
+_TILE_256 = "CONFIG_sm100_128x256x128_128x256x32_cluster1x1_1ctamma"
+_PAIR_256 = "CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma"
+
+
 @pytest.mark.parametrize(
-    "config,stages",
+    "config,split_k,block_b,stages,in_partial",
     [
-        (_TILE_128, (2, 2)),
-        ("CONFIG_sm100_128x256x128_128x256x32_cluster1x1_1ctamma", (1, 1)),
-        ("CONFIG_sm100_128x64x128_128x64x32_cluster1x1_1ctamma", (2, 4)),
+        (_TILE_128, 1, (128, 128), (2, 2), False),
+        ("CONFIG_sm100_128x64x128_128x64x32_cluster1x1_1ctamma", 1, (128, 128), (2, 4), False),
+        # Two 256-column accumulators fill TMEM: two partial buffers, the main accumulator in the one of a tile's last window.
+        (_TILE_256, 1, (128, 128), (1, 2), True),
+        (_PAIR_256, 1, (128, 128), (1, 2), True),
+        # ... unless the sum stays in TMEM: split K, or a B scale per column (too many scale products for a register sum).
+        (_TILE_256, 2, (128, 128), (1, 1), False),
+        (_TILE_256, 1, (128, 1), (1, 1), False),
+        # Two MMA row blocks of 128 columns make a 256-column accumulator too; its sum stays in TMEM.
+        ("CONFIG_sm100_256x128x128_128x128x32_cluster1x1_1ctamma", 1, (128, 128), (1, 1), False),
     ],
 )
-def test_general_plan_splits_tmem_between_main_and_partial_accumulators(config, stages):
-    plan = C._general_block_scale_plan(analyze(_graph(256, 512, 512)), by_name(config))
+def test_general_plan_splits_tmem_between_main_and_partial_accumulators(config, split_k, block_b, stages, in_partial):
+    chain, cfg = analyze(_graph(256, 512, 512, block_b=block_b)), dataclasses.replace(by_name(config), split_k_slices=split_k)
+    plan = C._general_block_scale_plan(chain, cfg)
     assert (plan["acc_stages"], plan["partial_stages"]) == stages
-    assert (plan["acc_stages"] + plan["partial_stages"]) * plan["acc_cols"] <= plan["num_tmem_alloc_cols"]
+    assert plan["acc_in_partial"] is in_partial
+    main_stages = 0 if in_partial else plan["acc_stages"]
+    assert (main_stages + plan["partial_stages"]) * plan["acc_cols"] <= plan["num_tmem_alloc_cols"]
+    constants = C._render_general_block_scale_tile_constants(cfg, chain, select_template(chain, cfg))
+    assert f"\nacc_in_partial = {in_partial}\n" in constants
+    assert f"\npartial_col_base = {main_stages * plan['acc_cols']}\n" in constants
+
+
+@pytest.mark.parametrize("config", [_TILE_128, _TILE_256, _PAIR_256])
+def test_general_plan_fills_the_register_pool(config):
+    """The control warpgroup (24 a thread in the dense template), the epilogue and the two promotion warpgroups take
+    the 64K registers of 512 threads at most: a 256-column accumulator's register sum raises the promotion warps to 184,
+    and the epilogue lowers itself (setmaxnreg.dec) to 120 to leave them room."""
+    plan = C._general_block_scale_plan(analyze(_graph(256, 512, 512)), by_name(config))
+    assert plan["ctl_regs"] == 24
+    assert 4 * 32 * (plan["ctl_regs"] + plan["epi_regs"] + 2 * plan["promo_regs"]) <= 65536
+    wide = config != _TILE_128
+    assert (plan["promo_regs"], plan["epi_regs"]) == ((184, 120) if wide else (152, 168))
+    # A thread's 128-column sum leaves room for 16-column TMEM loads, a 64-column one for 32-column loads.
+    assert plan["promo_chunk_cols"] == (16 if wide else 32)
 
 
 @pytest.mark.parametrize(
@@ -238,8 +269,10 @@ def test_general_plan_splits_tmem_between_main_and_partial_accumulators(config, 
         ("CONFIG_sm100_128x64x128_128x64x32_cluster1x1_1ctamma", (128, 128), (32, 1, 32), True),
         # Two MMA row blocks: one per warpgroup.
         ("CONFIG_sm100_256x128x128_128x128x32_cluster1x1_1ctamma", (128, 128), (128, 1, 128), False),
-        # 128 columns per thread do not fit in registers next to the loads: the sum stays in TMEM.
-        ("CONFIG_sm100_128x256x128_128x256x32_cluster1x1_1ctamma", (128, 128), (128, 1, 128), False),
+        # A 256-column accumulator: 128 columns per thread, in registers raised for them (acc_in_partial) ...
+        (_TILE_256, (128, 128), (128, 1, 128), True),
+        # ... but not next to a scale product per column.
+        (_TILE_256, (128, 1), (128, 1, 128), False),
         # A scale per column: too many scale products per window to keep beside a register sum.
         (_TILE_128, (128, 1), (64, 1, 64), False),
         (_TILE_128, (128, 16), (64, 1, 64), True),
@@ -392,6 +425,7 @@ def test_general_block_scale_int8_data():
     "config,shape",
     [
         ("CONFIG_sm100_128x256x128_128x256x32_cluster1x1_1ctamma", (256, 512, 512)),
+        ("CONFIG_sm100_128x256x128_128x256x32_cluster1x2_1ctamma", (256, 1024, 512)),
         ("CONFIG_sm100_128x64x128_128x64x32_cluster1x1_1ctamma", (256, 256, 512)),
         ("CONFIG_sm100_128x128x128_128x128x32_cluster2x1_2ctamma", (512, 256, 512)),
         ("CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma", (512, 512, 512)),
@@ -411,13 +445,15 @@ def test_general_block_scale_split_k(split_k, K, block_a, block_b):
 
 
 @requires_sm100
-def test_general_block_scale_repeats_bitwise():
-    first, second = _run(320, 384, 1024, repeat=2)
+@pytest.mark.parametrize("config", [_TILE_128, _TILE_256], ids=["tile128", "acc_in_partial"])
+def test_general_block_scale_repeats_bitwise(config):
+    first, second = _run(320, 384, 1024, config=config, repeat=2)
     assert torch.equal(first.view(torch.int16), second.view(torch.int16))
 
 
 @requires_sm100
-def test_general_block_scale_rows_do_not_depend_on_their_neighbors():
+@pytest.mark.parametrize("config", [_TILE_128, _TILE_256], ids=["tile128", "acc_in_partial"])
+def test_general_block_scale_rows_do_not_depend_on_their_neighbors(config):
     """Under one plan without split-K, rows computed alone equal the same rows inside a larger M bit for bit."""
     torch.manual_seed(5)
     N, K = 256, 1024
@@ -428,7 +464,7 @@ def test_general_block_scale_rows_do_not_depend_on_their_neighbors():
         M = rows.stop - rows.start
         g = _graph(M, N, K)
         _, binding = analyze_with_binding(g)
-        plan = Plan(g, config=by_name(_TILE_128))
+        plan = Plan(g, config=by_name(config))
         out = torch.full((1, M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
         plan(
             {
@@ -453,13 +489,10 @@ def test_general_block_scale_rows_do_not_depend_on_their_neighbors():
 # (python/cudnn/AGENTS.md Rule 11). A launch of several tiles per thread block rewrites the slot several times.
 
 
-def _stress_case(config):
-    """A launch of 8 tiles per SM with an integer-valued reference of every output byte: small-integer operands and
-    power-of-two scales make every product and partial sum exact in fp32 in any order, and the bf16 output that sum
-    rounded once. A CLC launch's grid is its tiles; the thread blocks that run are the ones resident at once (one per
-    SM), each taking the tiles of the ones it cancels."""
-    sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    M, N, K = 2 * 128 * sm_count, 512, 256
+def _exact_case(config, M, N, K):
+    """A plan of the 1x128 / 128x128 graph with an integer-valued reference of every output byte: small-integer operands
+    and power-of-two scales make every product and partial sum exact in fp32 in any order, and the bf16 output that sum
+    rounded once. Returns the plan, its pack, the output and the reference."""
     g = _graph(M, N, K)
     _, binding = analyze_with_binding(g)
     plan = Plan(g, config=by_name(config))
@@ -467,8 +500,8 @@ def _stress_case(config):
     gen = torch.Generator(device="cuda").manual_seed(13)
     a = torch.randint(-3, 4, (1, M, K), device="cuda", generator=gen).float()
     b = torch.randint(-3, 4, (1, N, K), device="cuda", generator=gen).float()
-    sa = torch.exp2(torch.randint(-1, 2, (1, M, K // 128), device="cuda", generator=gen).float())
-    sb_nk = torch.exp2(torch.randint(-1, 2, (1, N // 128, K // 128), device="cuda", generator=gen).float())
+    sa = torch.exp2(torch.randint(-1, 2, (1, M, ceil_div(K, 128)), device="cuda", generator=gen).float())
+    sb_nk = torch.exp2(torch.randint(-1, 2, (1, ceil_div(N, 128), ceil_div(K, 128)), device="cuda", generator=gen).float())
     out = torch.empty(1, M, N, device="cuda", dtype=torch.bfloat16)
     pack = {
         binding.a_operands[0]: a.to(torch.float8_e4m3fn),
@@ -478,7 +511,36 @@ def _stress_case(config):
         binding.outputs[0]: out,
     }
     reference = ((a.double() * _expand(sa, (1, 128), (M, K))) @ (b.double() * _expand(sb_nk, (128, 128), (N, K))).transpose(1, 2)).float().to(torch.bfloat16)
-    tiles = (M // 128) * (N // 128)
+    return plan, pack, out, reference
+
+
+@requires_sm100
+@pytest.mark.parametrize("K", [128, 320, 384, 512], ids=["one_window", "odd_windows_partial_last", "odd_windows", "even_windows"])
+@pytest.mark.parametrize("config", [_TILE_256, _PAIR_256], ids=["1cta", "2cta"])
+def test_general_block_scale_wide_accumulator_alternates_its_buffers_across_tiles(config, K):
+    """A 256-column accumulator keeps no main stage (acc_in_partial): a tile's sum lies in the partial buffer of its last
+    window, and the next tile's first window takes the other buffer. With an even count of windows a tile the sum stays
+    in one buffer, with an odd count it alternates between them, and a tile of one window waits for the previous tile's
+    drain before it. Eight tiles per thread block, every output byte against an integer-valued reference, twice."""
+    sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    plan, pack, out, reference = _exact_case(config, 2 * 128 * sm_count, 1024, K)
+    assert C._general_block_scale_plan(plan.chain, plan._compiled.config)["acc_in_partial"]
+    for launch in range(2):
+        out.fill_(float("nan"))
+        plan(pack)
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), reference.view(torch.int16)), f"launch {launch + 1}"
+
+
+def _stress_case(config):
+    """A launch of at least 8 tiles per SM with an integer-valued reference of every output byte (_exact_case). A CLC
+    launch's grid is its tiles; the thread blocks that run are the ones resident at once (one per SM), each taking the
+    tiles of the ones it cancels."""
+    sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    tile_n = by_name(config).cta_tile_n
+    M, N, K = 2 * 128 * sm_count, 4 * tile_n, 256
+    plan, pack, out, reference = _exact_case(config, M, N, K)
+    tiles = (M // 128) * (N // tile_n)
     return warm_stress.StressCase(
         name=f"general dense block scale {config}",
         launch=lambda: plan(pack),
@@ -492,13 +554,17 @@ def _stress_case(config):
 @requires_sm100
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("config", [_TILE_128, "CONFIG_sm100_128x128x128_128x128x32_cluster1x4_1ctamma"], ids=["cluster1x1", "cluster1x4"])
+@pytest.mark.parametrize(
+    "config",
+    [_TILE_128, "CONFIG_sm100_128x128x128_128x128x32_cluster1x4_1ctamma", _TILE_256],
+    ids=["cluster1x1", "cluster1x4", "acc_in_partial"],
+)
 def test_general_block_scale_warm_launches_keep_writing_the_reference_bytes(config):
     """Warm launches, back to back and behind a launch that overwrites every SM's shared memory, write the bytes of an
     independent reference: the run-time detector of a CLC response read after its slot went back to the next query,
-    with one thread block and with clusters of four (the response multicast to each, released to the leader). A rate
-    bound at one thread block per SM, which the report flags (see the grouped cells in
-    test_general_moe_grouped_block_scale_matmul_fwd.py)."""
+    with one thread block and with clusters of four (the response multicast to each, released to the leader), and of a
+    256-column tile's sum drained from a partial buffer the next tile refills (acc_in_partial). A rate bound at one
+    thread block per SM, which the report flags (see the grouped cells in test_general_moe_grouped_block_scale_matmul_fwd.py)."""
     warm_stress.build_launchers(torch.device("cuda"))
     stress = _stress_case(config)
     assert stress.refills_per_launch >= 4, "the shape rewrites every thread block's CLC response slot inside one launch"

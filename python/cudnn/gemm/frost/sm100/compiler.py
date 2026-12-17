@@ -1658,6 +1658,18 @@ _GENERAL_BS_PROMO_REGS = 152
 _GENERAL_BS_EPI_REGS = 168
 _GENERAL_BS_DENSE_CTL_REGS = 24
 _GENERAL_BS_GROUPED_CTL_REGS = _GENERAL_BS_REG_POOL // (4 * 32) - _GENERAL_BS_EPI_REGS - 2 * _GENERAL_BS_PROMO_REGS
+# A wide accumulator, more than a third of TMEM (a 256-column tile): two of them fill it. In the dense and the plain
+# grouped templates (KernelTemplate.supports_acc_in_partial) TMEM then holds two partial buffers and no main stage
+# (acc_in_partial). The MMA alternates the windows between the buffers; a promotion thread keeps its running sum, up to
+# 128 columns, in registers and stores it after the tile's last window into the buffer that window filled, where the
+# epilogue drains it while the MMA runs the next tile's first window into the other buffer. The sum raises the
+# promotion warps to 184 registers a thread; the epilogue lowers itself to 120 (dense) or 112 (grouped), which leaves
+# the control warpgroup its 24 (dense) or 32 (grouped, the rest of the pool).
+_GENERAL_BS_WIDE_SUM_MAX_COLS = 128
+_GENERAL_BS_WIDE_PROMO_REGS = 184
+_GENERAL_BS_WIDE_DENSE_EPI_REGS = 120
+_GENERAL_BS_WIDE_GROUPED_EPI_REGS = 112
+_GENERAL_BS_WIDE_GROUPED_CTL_REGS = _GENERAL_BS_REG_POOL // (4 * 32) - _GENERAL_BS_WIDE_GROUPED_EPI_REGS - 2 * _GENERAL_BS_WIDE_PROMO_REGS
 # The grouped scheduler warp copies the routing offsets (num_groups + 1 of them) into shared memory once per thread
 # block and searches them there, instead of a dependent global load per 32 groups. A plan whose offsets take more
 # than this many bytes searches them in global memory, and so does one whose A/B stages leave no room for the copy or
@@ -1812,6 +1824,24 @@ def _general_block_scale_plan(chain: FusionChain, cfg: TileConfig) -> dict:
     # (One main and three partial stages measured the same on a 128-column accumulator.)
     acc_stages = 2 if slots >= 4 else 1
     partial_stages = min(_GENERAL_BS_MAX_PARTIAL_STAGES, slots - acc_stages)
+    # Two GEMMs of a gated activation run as two passes of every tile, and a wide quantize drains a tile in two sweeps
+    # (both gated below).
+    from ..kernel_registry import general_glu_pair
+
+    glu_pair = general_glu_pair(chain)
+    wq = wide_quant(chain)
+    # A wide accumulator keeps its main accumulator in the partial ring (see _GENERAL_BS_WIDE_SUM_MAX_COLS) where the
+    # template implements that, for one MMA row block, one GEMM per tile pass, no wide quantize and no split K, once
+    # its running sum fits in the promotion threads' registers (below).
+    acc_in_partial = (
+        slots == 2
+        and tmpl.supports_acc_in_partial
+        and cfg.mma_size_m == 1
+        and not glu_pair
+        and wq is None
+        and cfg.split_k_slices == 1
+        and not cfg.cluster_k_reduce
+    )
 
     # Promotion: each warpgroup's threads own promo_cols accumulator columns of their lane, which are promo_n_cols
     # tile columns in each of promo_mi_count MMA row blocks.
@@ -1847,33 +1877,46 @@ def _general_block_scale_plan(chain: FusionChain, cfg: TileConfig) -> dict:
         ctl_regs = _GENERAL_BS_GATHER_CTL_REGS
         epi_regs = _GENERAL_BS_GATHER_EPI_REGS
         promo_regs = (_GENERAL_BS_GATHER_POOL - 4 * 32 * copy_regs - 4 * 32 * epi_regs) // (8 * 32) // 8 * 8
-    # A promotion thread holds its running sum, the columns of the TMEM load in flight (narrower when the wide load
-    # does not fit next to the sum) and the scale products of the column runs it is folding.
-    promo_chunk_cols = math.gcd(promo_n_cols, _GENERAL_BS_PROMO_COLS)
-    if promo_cols + promo_chunk_cols + 4 * promo_mi_count + _GENERAL_BS_PROMO_SPARE_REGS > promo_regs:
-        promo_chunk_cols = math.gcd(promo_n_cols, _GENERAL_BS_NARROW_PROMO_COLS)
     all_scales = promo_mi_count * sfb_groups
     # A grouped thread with many column runs reads their scales from a shared-memory table that the first warp of
     # its warpgroup writes per window, instead of loading (or shuffling) them itself.
     promo_scale_table = chain.moe is not None and b_block is not None and sfb_groups > _GENERAL_BS_REG_SUM_MAX_SCALES
-    held = promo_cols + promo_chunk_cols + _GENERAL_BS_PROMO_SPARE_REGS
-    if chain.moe is None:
-        # The dense template builds every run's product ahead of the MMA.
-        promo_scales_ahead = True
-        promo_in_registers = promo_cols <= _GENERAL_BS_REG_SUM_MAX_COLS and sfb_groups <= _GENERAL_BS_REG_SUM_MAX_SCALES and held + all_scales <= promo_regs
-    elif promo_scale_table:
-        # A column pair's scales come from the warpgroup's table as the pair is folded: one 16-byte load in flight.
-        promo_scales_ahead = False
-        promo_in_registers = promo_cols <= _GENERAL_BS_REG_SUM_MAX_COLS and held + 4 * promo_mi_count <= promo_regs
-    else:
+
+    def _promo_registers(regs: int, max_sum_cols: int) -> tuple[int, bool, bool]:
+        """(columns per TMEM load, scales ahead, sum in registers) of a promotion thread raised to ``regs``."""
+        # A promotion thread holds its running sum, the columns of the TMEM load in flight (narrower when the wide load
+        # does not fit next to the sum) and the scale products of the column runs it is folding.
+        chunk_cols = math.gcd(promo_n_cols, _GENERAL_BS_PROMO_COLS)
+        if promo_cols + chunk_cols + 4 * promo_mi_count + _GENERAL_BS_PROMO_SPARE_REGS > regs:
+            chunk_cols = math.gcd(promo_n_cols, _GENERAL_BS_NARROW_PROMO_COLS)
+        held = promo_cols + chunk_cols + _GENERAL_BS_PROMO_SPARE_REGS
+        if chain.moe is None:
+            # The dense template builds every run's product ahead of the MMA.
+            return chunk_cols, True, promo_cols <= max_sum_cols and sfb_groups <= _GENERAL_BS_REG_SUM_MAX_SCALES and held + all_scales <= regs
+        if promo_scale_table:
+            # A column pair's scales come from the warpgroup's table as the pair is folded: one 16-byte load in flight.
+            return chunk_cols, False, promo_cols <= max_sum_cols and held + 4 * promo_mi_count <= regs
         # A thread with few runs shuffles every run's scale out of its warp's grid while it waits for the MMA when
         # its registers hold them all, and otherwise a column pair's as it folds the pair.
-        promo_scales_ahead = held + all_scales <= promo_regs
-        live_scales = all_scales if promo_scales_ahead else 2 * promo_mi_count
-        promo_in_registers = promo_cols <= _GENERAL_BS_REG_SUM_MAX_COLS and held + live_scales <= promo_regs
+        ahead = held + all_scales <= regs
+        live_scales = all_scales if ahead else 2 * promo_mi_count
+        return chunk_cols, ahead, promo_cols <= max_sum_cols and held + live_scales <= regs
+
+    if acc_in_partial:
+        promo_chunk_cols, promo_scales_ahead, promo_in_registers = _promo_registers(_GENERAL_BS_WIDE_PROMO_REGS, _GENERAL_BS_WIDE_SUM_MAX_COLS)
+        # A sum that does not fit leaves the accumulator on the TMEM sum below (one main and one partial stage).
+        acc_in_partial = promo_in_registers
+    if acc_in_partial:
+        acc_stages, partial_stages = 1, 2
+        promo_regs = _GENERAL_BS_WIDE_PROMO_REGS
+        if chain.moe is None:
+            epi_regs, ctl_regs = _GENERAL_BS_WIDE_DENSE_EPI_REGS, _GENERAL_BS_DENSE_CTL_REGS
+        else:
+            epi_regs, ctl_regs = _GENERAL_BS_WIDE_GROUPED_EPI_REGS, _GENERAL_BS_WIDE_GROUPED_CTL_REGS
+    else:
+        promo_chunk_cols, promo_scales_ahead, promo_in_registers = _promo_registers(promo_regs, _GENERAL_BS_REG_SUM_MAX_COLS)
 
     # A wide quantize (FP8 block-128 output) is drained in two sweeps of the tile, whose block must be the tile's.
-    wq = wide_quant(chain)
     wq_lanes = wq is not None and wq.axis == 1
     if wq is not None:
         _check_wide_quant_supported(chain, cfg)
@@ -1951,9 +1994,6 @@ def _general_block_scale_plan(chain: FusionChain, cfg: TileConfig) -> dict:
 
     # Two GEMMs of a gated activation, as two passes of every tile: the first pass waits in its main accumulator
     # stage for the second (kernel_registry.general_glu_pair).
-    from ..kernel_registry import general_glu_pair
-
-    glu_pair = general_glu_pair(chain)
     if glu_pair:
         if cta_group != 1:
             raise NotImplementedError(f"general block scale pairs two GEMMs on 1-CTA MMA tiles; config {cfg.name!r} pairs CTAs")
@@ -1978,6 +2018,7 @@ def _general_block_scale_plan(chain: FusionChain, cfg: TileConfig) -> dict:
         epi_cols_per_mma_m=epi_cols_per_mma_m,
         acc_stages=acc_stages,
         partial_stages=partial_stages,
+        acc_in_partial=acc_in_partial,
         promo_groups=promo_groups,
         promo_cols=promo_cols,
         promo_n_cols=promo_n_cols,
@@ -2163,7 +2204,9 @@ def _render_general_block_scale_tile_constants(cfg: TileConfig, chain: FusionCha
         f"# promotion: every scale is constant over {bs.promotion_k} K elements = {plan['insts_per_window']} MMA instruction(s)",
         f"insts_per_window = {plan['insts_per_window']}",
         f"partial_stages = {plan['partial_stages']}",
-        f"partial_col_base = {acc_stages * acc_cols}",
+        # acc_in_partial: no main stage; a tile's sum lies in the partial buffer of its last window (_GENERAL_BS_WIDE_*).
+        f"acc_in_partial = {plan['acc_in_partial']}",
+        f"partial_col_base = {0 if plan['acc_in_partial'] else acc_stages * acc_cols}",
         f"num_promo_groups = {plan['promo_groups']}",
         f"promo_cols = {plan['promo_cols']}",
         f"promo_mi_count = {plan['promo_mi_count']}",

@@ -174,6 +174,17 @@ those switch points stays unverified. A COMBINE with a BF16 or FP16 output
 adds each weighted contribution atomically in the output precision. See the
 [2026-11-24 record](../../test/python/determinism_goldens/README.md#general-linear-scale-gemm-kernels-review-fixes--sm100-2026-11-24).
 
+A 256-column tile of the dense kernel and of the token-by-weight grouped
+kernel (NONE, SCATTER, COMBINE) now keeps its running sum in registers and
+rounds each window's scaled partial into it once, where it rounded the
+product and the sum separately before: the FP32 sums differ in their last
+bits, which changed 0.004-0.006% of the BF16 values on the tested inputs, by
+at most `1.7e-3` of the output's largest magnitude. 128-column tiles compile
+to the instructions they had. The replay, row-isolation, warm stress and CUDA
+graph replay checks of the 256-column tile passed on SM100; SM103 and SM107
+are unverified. See the
+[2026-12-08 record](../../test/python/determinism_goldens/README.md#general-linear-scale-gemm-kernels-256-column-tiles-without-a-main-stage--sm100-2026-12-08).
+
 Exact D256 FP16/BF16 on SM100/SM103 has separate lookahead and swap-AB
 engine entries. The public engine/knob record fixes the main body and Q tile;
 this alone does not guarantee batch invariance across all legal configurations.

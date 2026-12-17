@@ -12,7 +12,9 @@ K extent over which every scale is constant) at a time, and two warpgroups of pr
 that the epilogue drains. The token and weight loads, the group scheduler and the epilogue are the source
 template's. A promotion thread owns one TMEM lane and its warpgroup's half of the accumulator columns; the
 running sum stays in its registers when that share fits (``promo_in_registers``) and in the main accumulator
-otherwise."""
+otherwise. An accumulator of which two fill TMEM (256 columns) keeps no main stage when its sum fits in registers
+(``acc_in_partial``): the promotion warps store a tile's sum into the partial buffer of its last window, where the
+epilogue drains it, as in the dense template."""
 
 from __future__ import annotations
 
@@ -1183,15 +1185,21 @@ def _kernel(
                     if acc_stage == 0 and tile_iter != 0:
                         acc_empty_phase_bit = acc_empty_phase_bit ^ 1
 
-                    while not nvvm.mbarrier_try_wait_parity(
-                        acc_empty_mbar_ptr.subview(acc_stage),
-                        acc_empty_phase_bit,
-                        time_limit=10_000_000,
-                    ):
-                        pass
+                    if cutlass.const_expr(not acc_in_partial):
+                        while not nvvm.mbarrier_try_wait_parity(
+                            acc_empty_mbar_ptr.subview(acc_stage),
+                            acc_empty_phase_bit,
+                            time_limit=10_000_000,
+                        ):
+                            pass
 
                     last_inst = num_k_tiles * num_k_insts - 1
                     scale_d = cutlass.Boolean(False)
+                    if cutlass.const_expr(acc_in_partial):
+                        # The window that waits for the epilogue: the tile's second one, or its first when it is the only one.
+                        acc_wait_inst = cutlass.Int32(insts_per_window)
+                        if last_inst < acc_wait_inst:
+                            acc_wait_inst = cutlass.Int32(0)
                     for k_tile_idx in range(num_k_tiles):
                         stage = ab_iter % ab_stages
                         if stage == 0 and ab_iter != 0:
@@ -1220,6 +1228,17 @@ def _kernel(
                                     time_limit=10_000_000,
                                 ):
                                     pass
+                                if cutlass.const_expr(acc_in_partial):
+                                    # The previous tile's sum waits for the epilogue in the buffer of that tile's last
+                                    # window, which this tile's second window refills (its first takes the other buffer):
+                                    # wait for the drain before that window, or before the first when the tile has one.
+                                    if inst == acc_wait_inst:
+                                        while not nvvm.mbarrier_try_wait_parity(
+                                            acc_empty_mbar_ptr.subview(acc_stage),
+                                            acc_empty_phase_bit,
+                                            time_limit=10_000_000,
+                                        ):
+                                            pass
                                 nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
                                 scale_d = cutlass.Boolean(False)
                             partial_col = base_col_id_root + partial_col_base + partial_slot * acc_region_cols
@@ -1256,6 +1275,16 @@ def _kernel(
                                 group=_CTA_GROUP,
                             )
                         ab_iter += 1
+
+                    if cutlass.const_expr(acc_in_partial):
+                        # A tile without a window (K = 0) still waits for the previous tile's drain, as every tile does once.
+                        if last_inst < 0:
+                            while not nvvm.mbarrier_try_wait_parity(
+                                acc_empty_mbar_ptr.subview(acc_stage),
+                                acc_empty_phase_bit,
+                                time_limit=10_000_000,
+                            ):
+                                pass
 
                     # The promotion warps arrive on acc_full once the tile's last window is folded in.
                     tile_iter += 1
@@ -1354,15 +1383,22 @@ def _kernel(
                         if acc_stage == 0 and tile_iter != 0:
                             acc_empty_phase_bit = acc_empty_phase_bit ^ 1
 
-                        while not nvvm.mbarrier_try_wait_parity(
-                            acc_empty_mbar_ptr.subview(acc_stage),
-                            acc_empty_phase_bit,
-                            time_limit=10_000_000,
-                        ):
-                            pass
+                        if cutlass.const_expr(not acc_in_partial):
+                            while not nvvm.mbarrier_try_wait_parity(
+                                acc_empty_mbar_ptr.subview(acc_stage),
+                                acc_empty_phase_bit,
+                                time_limit=10_000_000,
+                            ):
+                                pass
 
                         last_inst = num_k_tiles * num_k_insts - 1
                         scale_d = cutlass.Boolean(False)
+                        if cutlass.const_expr(acc_in_partial):
+                            # The window that waits for the epilogue: the tile's second one, or its first when it is the only
+                            # one (as in the 1-CTA branch above).
+                            acc_wait_inst = cutlass.Int32(insts_per_window)
+                            if last_inst < acc_wait_inst:
+                                acc_wait_inst = cutlass.Int32(0)
                         for k_tile_idx in range(num_k_tiles):
                             stage = ab_iter % ab_stages
                             if stage == 0 and ab_iter != 0:
@@ -1391,6 +1427,16 @@ def _kernel(
                                         time_limit=10_000_000,
                                     ):
                                         pass
+                                    if cutlass.const_expr(acc_in_partial):
+                                        # The previous tile's sum lies in the buffer this window refills: wait for both
+                                        # CTAs' drains of it (acc_empty counts the pair's epilogue warps).
+                                        if inst == acc_wait_inst:
+                                            while not nvvm.mbarrier_try_wait_parity(
+                                                acc_empty_mbar_ptr.subview(acc_stage),
+                                                acc_empty_phase_bit,
+                                                time_limit=10_000_000,
+                                            ):
+                                                pass
                                     nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
                                     scale_d = cutlass.Boolean(False)
                                 partial_col = base_col_id_root + partial_col_base + partial_slot * acc_region_cols
@@ -1428,6 +1474,16 @@ def _kernel(
                                     group=_CTA_GROUP,
                                 )
                             ab_iter += 1
+
+                        if cutlass.const_expr(acc_in_partial):
+                            # A tile without a window (K = 0) still waits for the previous tile's drain, as every tile does once.
+                            if last_inst < 0:
+                                while not nvvm.mbarrier_try_wait_parity(
+                                    acc_empty_mbar_ptr.subview(acc_stage),
+                                    acc_empty_phase_bit,
+                                    time_limit=10_000_000,
+                                ):
+                                    pass
 
                         # The promotion warps arrive on acc_full once the tile's last window is folded in.
                         tile_iter += 1
@@ -1500,11 +1556,22 @@ def _kernel(
                 )
 
     if warp_idx < num_epilogue_warps:
-        nvvm.setmaxregister(epi_reg_count, nvvm.SetMaxRegisterAction.INCREASE)
+        # Above the entry count (65536 registers over the CTA's threads) the epilogue raises itself; under acc_in_partial it
+        # lowers itself, to leave the promotion warps their running sums.
+        if cutlass.const_expr(epi_reg_count < 65536 // threads_per_cta):
+            nvvm.setmaxregister(epi_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
+        else:
+            nvvm.setmaxregister(epi_reg_count, nvvm.SetMaxRegisterAction.INCREASE)
         nvvm.barrier_cta_sync(barrier_id=TMEM_ALLOC_BARRIER_ID, thread_count=tmem_alloc_bar_count)
         tmem_raw_addr = tmem_ptr_i32.load()
         base_col_id_root = tmem_raw_addr & 0xFFFF
         base_row_id = tmem_raw_addr >> 16
+        if cutlass.const_expr(acc_in_partial):
+            # The partial ring's first column, the windows of every tile and the windows so far, modulo the ring: a tile's
+            # sum lies in the buffer of its last window (see the drain below).
+            tmem_col_root = base_col_id_root
+            tile_windows = cutlass.Int32((num_k_tiles * num_k_insts + insts_per_window - 1) // insts_per_window)
+            epi_windows = cutlass.Int32(0)
 
         if cutlass.const_expr(USE_PDL):
             nvvm.griddepcontrol("wait")
@@ -1598,6 +1665,11 @@ def _kernel(
                     epi_drain = cutlass.Int32(0)
             if epi_drain != 0:
                 coord_m_tile = group_begin + tile_m * cgrp_tile_mnk[0] + m_rank * cta_tile_mnk[0]
+                if cutlass.const_expr(acc_in_partial):
+                    # The promotion warps stored this tile's sum into the partial buffer of its last window: the drain
+                    # below reads its one stage from base_col_id_root on.
+                    base_col_id_root = tmem_col_root + ((epi_windows + tile_windows + partial_stages - 1) % partial_stages) * acc_region_cols
+                    epi_windows = (epi_windows + tile_windows) % partial_stages
                 # @@TMA_STORE_ONLY:BEGIN@@
                 if warp_idx == 0 and cutlass.const_expr(not moe_aligned_offsets and not moe_scatter):
                     if group_end != previous_group_end:
@@ -2206,6 +2278,12 @@ def _kernel(
 
                 if cutlass.const_expr(promo_in_registers):
                     # The MMA warp committed this tile's windows only after the epilogue drained the stage's previous tile.
+                    if cutlass.const_expr(acc_in_partial):
+                        # No main stage: the sum goes to the partial buffer of the tile's last window, which this thread
+                        # has read (the wait above) and the MMA warp refills only once the epilogue has drained it. The
+                        # MMA warp waited for the previous tile's drain before this tile's second window, or before its
+                        # first when it has one, so this tile's acc_full phase follows that drain.
+                        acc_col = base_col_id_root + partial_col_base + ((partial_iter + partial_stages - 1) % partial_stages) * acc_region_cols + promo_col0
                     for mi in cutlass.range_constexpr(promo_mi_count):
                         for ch in cutlass.range_constexpr(promo_chunks):
                             col_off = mi * epi_cols_per_mma_m + ch * promo_chunk_cols

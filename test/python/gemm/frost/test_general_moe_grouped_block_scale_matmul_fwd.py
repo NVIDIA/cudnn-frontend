@@ -366,6 +366,36 @@ def test_general_grouped_plan_fills_the_register_pool(swap, config):
     assert "\nctl_reg_count = 40\n" in C._render_general_block_scale_tile_constants(cfg, chain, select_template(chain, cfg))
 
 
+@pytest.mark.parametrize("config", [_config(128, 256), _config(128, 256, "2x1", 2)], ids=["fwd", "fwd_2cta"])
+@pytest.mark.parametrize("combine", [None, 2], ids=["none", "combine"])
+def test_general_grouped_wide_accumulator_keeps_its_sum_in_registers(config, combine):
+    """A 256-column accumulator of the token-by-weight pipeline keeps no main stage (acc_in_partial): two partial buffers,
+    a 128-column register sum per promotion thread (184 registers), the epilogue lowered to 112 and the control
+    warpgroup to the rest of the pool, 32."""
+    chain, cfg = analyze(_graph(8, 512, 512, 512, 8, combine=combine)[0]), by_name(config)
+    plan = C._general_block_scale_plan(chain, cfg)
+    assert (plan["acc_in_partial"], plan["acc_stages"], plan["partial_stages"], plan["promo_in_registers"]) == (True, 1, 2, True)
+    assert (plan["promo_regs"], plan["epi_regs"], plan["ctl_regs"]) == (184, 112, 32)
+    assert 4 * 32 * (plan["ctl_regs"] + plan["epi_regs"] + 2 * plan["promo_regs"]) == 65536
+    constants = C._render_general_block_scale_tile_constants(cfg, chain, select_template(chain, cfg))
+    assert all(f"\n{line}\n" in constants for line in ("acc_in_partial = True", "partial_col_base = 0", "ctl_reg_count = 32", "epi_reg_count = 112"))
+
+
+@pytest.mark.parametrize("gather,swap", [(True, False), (False, True), (True, True)], ids=["gather", "swap", "gather_swap"])
+def test_general_grouped_wide_accumulator_stays_in_tmem_where_the_template_keeps_a_main_stage(gather, swap):
+    """The GATHER and weight-by-token templates keep the TMEM sum of a 256-column accumulator (one main and one partial
+    stage) and their register budgets: only the dense and the plain grouped templates implement acc_in_partial."""
+    chain = analyze(_graph(8, 300 if gather else 512, 512, 512, 8, gather_rows=512 if gather else None)[0])
+    cfg = by_name(_config(128, 256))
+    if swap:
+        chain, cfg = swap_ab_graph(chain), dataclasses.replace(cfg, swap_ab=True)
+    assert select_template(chain, cfg).file == _TEMPLATES[(gather, swap)]
+    plan = C._general_block_scale_plan(chain, cfg)
+    assert (plan["acc_in_partial"], plan["acc_stages"], plan["partial_stages"]) == (False, 1, 1)
+    assert plan["promo_regs"] != C._GENERAL_BS_WIDE_PROMO_REGS
+    assert "\nacc_in_partial = False\n" in C._render_general_block_scale_tile_constants(cfg, chain, select_template(chain, cfg))
+
+
 def test_general_grouped_plan_caps_the_stages_of_long_k_tiles():
     def stages(K):
         chain = swap_ab_graph(analyze(_graph(8, 512, 256, K, 8)[0]))
@@ -483,9 +513,22 @@ _CASES = {
     "swap_n96": dict(swap=True, config=_config(128, 96)),
     "gather_swap_n80": dict(S=300, gather_rows=512, swap=True, config=_config(128, 80)),
     "gather_swap_n64": dict(S=300, gather_rows=512, swap=True, config=_config(128, 64)),
-    # other tiles of the token-by-weight pipelines; a 256-column accumulator keeps its sum in TMEM
+    # other tiles of the token-by-weight pipelines
     "fwd_n64": dict(config=_config(128, 64)),
+    # a 256-column accumulator keeps no main stage (acc_in_partial): its sum is drained from the partial buffer of its
+    # tile's last window. Even, odd and single windows a tile, partial tiles, the CTA pair, COMBINE and a fused ReLU.
     "fwd_n256": dict(config=_config(128, 256), N=512),
+    "fwd_n256_odd_windows": dict(config=_config(128, 256), N=512, K=384),
+    "fwd_n256_one_window": dict(config=_config(128, 256), N=512, K=128),
+    "fwd_n256_partial_tiles": dict(E=4, S=300, N=200, K=448, config=_config(128, 256)),
+    "fwd_n256_2cta": dict(config=_config(128, 256, "2x1", 2), N=512),
+    "fwd_n256_cluster1x2": dict(config=_config(128, 256, "1x2"), N=1024),
+    "fwd_n256_2cta_odd_windows": dict(config=_config(128, 256, "2x1", 2), N=512, K=640, E=3, S=1000),
+    "combine_n256": dict(combine=2, config=_config(128, 256), N=512, tol=1e-5),
+    "combine_n256_bf16": dict(combine=2, combine_out="bf16", config=_config(128, 256), N=512, K=384, tol=1e-2),
+    "combine_n256_2cta": dict(E=4, S=1000, N=384, K=448, combine=2, config=_config(128, 256, "2x1", 2), tol=1e-5),
+    "scatter_n256": dict(scatter=2, config=_config(128, 256), N=512),
+    "relu_n256": dict(relu=True, config=_config(128, 256), N=512),
     "gather_n64": dict(S=64, gather_rows=1024, E=16, N=384, K=896, config=_config(128, 64)),
     # extents that end inside a tile and inside a scale block
     "partial_tiles": dict(E=4, S=300, N=200, K=448),
@@ -577,7 +620,11 @@ def test_general_grouped_combine_l2_policies_keep_the_numerics(monkeypatch, boun
 
 
 @requires_sm100
-@pytest.mark.parametrize("kw", [dict(), dict(swap=True, config=_config(128, 32)), dict(S=300, gather_rows=512)], ids=["fwd", "swap", "gather"])
+@pytest.mark.parametrize(
+    "kw",
+    [dict(), dict(swap=True, config=_config(128, 32)), dict(S=300, gather_rows=512), dict(config=_config(128, 256), N=512)],
+    ids=["fwd", "swap", "gather", "fwd_n256"],
+)
 def test_general_grouped_block_scale_repeats_bitwise(kw):
     _, first, _, _ = _run(**kw)
     _, second, _, _ = _run(**kw)
@@ -585,10 +632,9 @@ def test_general_grouped_block_scale_repeats_bitwise(kw):
 
 
 @requires_sm100
-@pytest.mark.parametrize("swap", [False, True], ids=["fwd", "swap"])
-def test_general_grouped_block_scale_rows_do_not_depend_on_their_group_neighbors(swap):
+@pytest.mark.parametrize("swap,config", [(False, _TILE_128), (True, _config(128, 32)), (False, _config(128, 256))], ids=["fwd", "swap", "fwd_n256"])
+def test_general_grouped_block_scale_rows_do_not_depend_on_their_group_neighbors(swap, config):
     """A routed row's result is the same bits whatever else shares its group and tile."""
-    config = _config(128, 32) if swap else _TILE_128
     E, S, N, K = 4, 256, 256, 512
     _, full, _, _ = _run(E=E, S=S, N=N, K=K, swap=swap, config=config, offsets=[0, 100, 100, 180, 256])
     # the same tokens, routed as one group per token run of 4 rows inside expert 0's first group
@@ -841,13 +887,13 @@ def _exact_case(*, swap=False, gather=False, config=_TILE_128, E=8, G=1024, rows
     return plan, pack, out, reference
 
 
-def _stress_case(name, *, swap=False, gather=False, config=_TILE_128):
+def _stress_case(name, *, swap=False, gather=False, config=_TILE_128, N=128, K=128):
     """A launch whose thread blocks each take many tiles, with an integer-valued reference of every output byte.
 
     1024 groups of 16 rows over 8 experts: 1024 tiles for the launch's thread blocks, so every scheduler slot is
     rewritten several times inside one launch."""
     G, rows_per_group = 1024, 16
-    plan, pack, out, reference = _exact_case(swap=swap, gather=gather, config=config, G=G, rows_per_group=rows_per_group)
+    plan, pack, out, reference = _exact_case(swap=swap, gather=gather, config=config, G=G, rows_per_group=rows_per_group, N=N, K=K)
     workspace = torch.empty(plan.workspace_bytes, dtype=torch.uint8, device="cuda")
     cfg = plan._compiled.config
     blocks = C._grid_num_clusters(cfg) * cfg.cga_size_m * cfg.cga_size_n
@@ -870,6 +916,10 @@ _STRESS = {
     "swap_table": dict(swap=True, config=_config(128, 32)),
     "gather": dict(gather=True),
     "gather_swap": dict(gather=True, swap=True, config=_config(128, 16)),
+    # a 256-column tile's sum drained from the partial buffer that the next tile refills (acc_in_partial), at one and
+    # at three windows a tile
+    "fwd_n256": dict(config=_config(128, 256), N=256),
+    "fwd_n256_odd_windows": dict(config=_config(128, 256), N=256, K=384),
 }
 
 
@@ -903,6 +953,9 @@ _GRAPH_REPLAYS = {
     "gather": dict(gather=True),
     "gather_2cta": dict(gather=True, config=_config(128, 128, "2x1", 2)),
     "gather_swap": dict(gather=True, swap=True, config=_config(128, 16)),
+    # a 256-column tile's sum in the partial buffer of its last window (acc_in_partial)
+    "fwd_n256": dict(config=_config(128, 256)),
+    "fwd_n256_2cta_odd_windows": dict(config=_config(128, 256, "2x1", 2), K=384),
 }
 
 
