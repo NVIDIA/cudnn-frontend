@@ -969,6 +969,7 @@ def _bsa_attn_fwd_sm120(
     q2k_block_nums: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
+    kv_splits: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Launch a native SM120 sparse forward kernel on BHSD tensors."""
     assert sparse_block_size in (SM120_FWD_BLOCK_SIZE, SM120_BLK128_FWD_BLOCK_SIZE)
@@ -1023,12 +1024,13 @@ def _bsa_attn_fwd_sm120(
     use_fa4_blk128 = (
         sparse_block_size == SM120_BLK128_FWD_BLOCK_SIZE and not has_block_nums and not has_block_sizes and seqlen_k % SM120_BLK128_FWD_BLOCK_SIZE == 0
     )
-    if use_fa4_blk128:
+    if use_fa4_blk128 or kv_splits != 1:
         from cudnn.frost.buffers import cutedsl_requirement_error
 
-        requirement_error = cutedsl_requirement_error("SM120 FA4-style blk128 forward")
+        requirement_error = cutedsl_requirement_error("SM120 FA4-style blk128 forward" if use_fa4_blk128 else "SM120 blk64 cluster split-KV")
         if requirement_error is not None:
             raise RuntimeError(requirement_error)
+    if use_fa4_blk128:
         from cudnn.block_sparse_attention.csrc.fwd.sm120_blk128.bsa_fwd_sm120_fa4 import (
             BlockSparseAttnForwardSm120Blk128Fa4,
         )
@@ -1076,10 +1078,12 @@ def _bsa_attn_fwd_sm120(
         has_block_sizes=has_block_sizes,
         has_block_nums=has_block_nums,
         block_sizes_mode=block_sizes_mode,
+        **({"kv_splits": kv_splits} if kv_splits != 1 else {}),
     )
 
     compile_key = (
         f"sm120_blk{sparse_block_size}_{'fa4' if use_fa4_blk128 else 'general'}",
+        kv_splits,
         _get_device_arch(),
         q.dtype,
         head_dim,
@@ -2789,6 +2793,7 @@ def bsa_attn_fwd(
             q2k_block_nums=block_nums_sm120,
             softmax_scale=softmax_scale,
             out=out_bhsd,
+            kv_splits=kv_splits,
         )
         if lse is not None:
             lse.copy_(lse_sm120)

@@ -9,6 +9,7 @@ import torch
 
 import cudnn
 from cudnn._tupledict import TupleDict
+from cudnn.quantize.batch_invariant.nvfp4_spec import Recipe
 from determinism_utils import assert_bitwise
 from quant_reference import make_input
 
@@ -20,6 +21,14 @@ FUNCTIONS = {
     "nvfp4": (lambda x, **kw: cudnn.ops.nvfp4_quantize_forward(x, 0.37, "128x4", **kw), ("fp4", "sf")),
     "nvfp4_per_token": (
         lambda x, **kw: cudnn.ops.nvfp4_quantize_forward(x, 1.0 / (448.0 * 6.0), "128x4", per_token=True, **kw),
+        ("fp4", "sf", "per_token_scale"),
+    ),
+    "nvfp4_4over6": (
+        lambda x, **kw: cudnn.ops.nvfp4_quantize_forward(x, 0.37, "128x4", nvfp4_4over6=Recipe("mae"), **kw),
+        ("fp4", "sf"),
+    ),
+    "nvfp4_4over6_per_token": (
+        lambda x, **kw: cudnn.ops.nvfp4_quantize_forward(x, 1.0 / (256.0 * 6.0), "128x4", per_token=True, nvfp4_4over6=Recipe("mse", 256), **kw),
         ("fp4", "sf", "per_token_scale"),
     ),
 }

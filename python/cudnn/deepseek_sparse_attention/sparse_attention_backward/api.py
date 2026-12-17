@@ -26,7 +26,6 @@ from . import _interface_sm100 as _iface_sm100
 from . import _interface_sm100_d576 as _iface_d576
 from ._sm90_relay import (
     SM90_DEFAULT_DETERMINISTIC_RELAY_CLUSTER_SIZE,
-    sm90_conflict_rank_relay_phases,
     sm90_deterministic_relay_accumulator_elements,
     sm90_deterministic_relay_indexing_error,
     sm90_deterministic_relay_requirement_error,
@@ -70,6 +69,9 @@ class SparseAttentionBackward(APIBase):
     ):
         """Capture the sample tensor contract and execution policy.
 
+        On SM100-family D512 and D576 plans, ``sample_dkv`` may select
+        an FP32 output. Omitting it selects the KV dtype.
+
         ``q_cluster_mode='adaptive_pair'`` opts H16/H32 Dqk576 into the
         graph-safe adjacent-query sharing plan; the default keeps the existing
         backend unchanged. H16 ``topk_max <= 256`` and H32 ``topk_max <= 128``
@@ -90,15 +92,13 @@ class SparseAttentionBackward(APIBase):
         two-CTA kernels, and is compiled into the plan:
 
         - ``'records'`` (default): conflict-rank storage. SM90 uses four dense
-          planes: ranks zero to three use separate planes and larger ranks
-          deterministically chain through plane zero. A prepared SM90 plan
-          divides each 128-query wave into cooperative power-of-two phases with
-          at most one CTA per device SM; this device choice is fixed before
-          execution and CUDA Graph capture. SM100 records plans put
-          rank ``k`` in dense plane ``k`` while it fits and use slot-private
-          overflow records otherwise; records and planes are combined in a
-          fixed order. Shapes whose conflict-rank workspace would exceed the
-          ``'shards'`` layout use that layout instead. H128 two-CTA plans use
+          planes: the queries that select each KV row, ranked in query
+          order, chain round-robin over the planes with a query's head tiles
+          on one plane, and one launch claims queries in order. SM100 records
+          plans put rank ``k`` in dense plane ``k`` while it fits and use
+          slot-private overflow records otherwise; records and planes are
+          combined in a fixed order. Shapes whose conflict-rank workspace would
+          exceed the ``'shards'`` layout use that layout instead. H128 two-CTA plans use
           their own conflict-rank storage where its workspace fits their
           private-plane layout, and that layout elsewhere.
         - ``'chain'``: the chain relay (every head block of a wave in one
@@ -124,6 +124,7 @@ class SparseAttentionBackward(APIBase):
         self.cli_target_head_count = cli_target_head_count
         self.q_desc = self._make_tensor_desc(sample_q, name="sample_q")
         self.kv_desc = self._make_tensor_desc(sample_kv, name="sample_kv")
+        self._dkv_dtype = self.kv_desc.dtype if sample_dkv is None else sample_dkv.dtype
         self.out_desc = self._make_tensor_desc(sample_out, name="sample_out")
         self.dout_desc = self._make_tensor_desc(sample_dout, name="sample_dout")
         self.lse_desc = self._make_tensor_desc(sample_lse, name="sample_lse")
@@ -137,7 +138,6 @@ class SparseAttentionBackward(APIBase):
         self.deterministic_relay_cluster_size = _checked_deterministic_relay_cluster_size(deterministic_relay_cluster_size)
         self._sm90_deterministic_relay_cluster_size = SM90_DEFAULT_DETERMINISTIC_RELAY_CLUSTER_SIZE
         self._sm90_physical_relay_cluster_size = 1
-        self._sm90_conflict_rank_phases = None
         self.deterministic_dkv_mode = deterministic_dkv_mode
         self._dkv_mode = deterministic_dkv_mode
         self._backend = None
@@ -372,6 +372,11 @@ class SparseAttentionBackward(APIBase):
         if major == 10:
             mode_error = _iface_sm100.deterministic_dkv_mode_error(self._dkv_mode, self.deterministic, self._backend)
             self._value_error_if(mode_error is not None, mode_error)
+        if self._dkv_dtype != self.kv_desc.dtype:
+            self._value_error_if(
+                major != 10 or self._dkv_dtype != torch.float32,
+                "FP32 dkv output requires SM100-family D512 or D576; otherwise dkv must match the KV dtype",
+            )
         if self.deterministic and self._backend == "generic_m64":
             # Resolve the shape-dependent policy during support checking so a
             # relay-only DSL requirement fails before compilation. Ordinary
@@ -428,9 +433,6 @@ class SparseAttentionBackward(APIBase):
                 self._sm90_deterministic_relay_cluster_size,
                 self.q_desc.device,
             )
-        elif major == 9 and self.deterministic and self._dkv_mode == "records" and self._sm90_conflict_rank_phases is None:
-            sm_count = torch.cuda.get_device_properties(self.q_desc.device).multi_processor_count
-            self._sm90_conflict_rank_phases = sm90_conflict_rank_relay_phases(sm_count)
         self._is_supported = True
         return True
 
@@ -459,6 +461,7 @@ class SparseAttentionBackward(APIBase):
                         dim,
                         self.topk_idxs_desc.shape[1],
                         self.topk_length_desc is not None,
+                        self._dkv_dtype,
                     )
                 self._compiled_kernel = self._qcluster_plan
                 return
@@ -482,6 +485,10 @@ class SparseAttentionBackward(APIBase):
                     self._wide_addressing,
                     rank_rounds,
                     _iface_d576._odo_precompute(*rank_args),
+                    self._dkv_dtype,
+                    _iface_d576._logical_dkv(
+                        self.q_desc.shape[0], self.kv_desc.shape[0], self.q_desc.shape[1], self.topk_idxs_desc.shape[1], self.deterministic, self._dkv_dtype
+                    ),
                 )
             return
         if self.deterministic and self._device_major == 10:
@@ -523,6 +530,7 @@ class SparseAttentionBackward(APIBase):
                     rank_wave=rank_wave,
                     rank_mode=rank_mode,
                     dkv_layout=dkv_layout,
+                    fp32_dkv=self._dkv_dtype == torch.float32,
                 )
             return
         if self._device_major == 10:
@@ -540,6 +548,10 @@ class SparseAttentionBackward(APIBase):
                     self.topk_length_desc is not None,
                     self._backend_block_tile,
                     self._wide_addressing,
+                    fp32_dkv=self._dkv_dtype == torch.float32,
+                    direct_dkv=_iface_sm100._direct_d512_dkv(
+                        self.q_desc.shape[0], self.kv_desc.shape[0], self._backend, self.topk_idxs_desc.shape[1], False, self._dkv_dtype == torch.float32
+                    ),
                 )
             return
         # SM90 owns concrete-tensor caches and retains first-execute JIT.
@@ -564,13 +576,16 @@ class SparseAttentionBackward(APIBase):
         device (the cluster pairs each wave round launches), so query it for
         the device that executes the plan: a size from a device with fewer SMs
         can be too small, and ``execute()`` then rejects the workspace. On
-        SM90, conflict-rank storage uses four FP32 planes followed by two
-        128-bit selection bitmaps per KV row and query wave. An explicit
-        logical cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
-        2 FP32 planes respectively, followed by packed relay-mask rows. The
-        returned size is authoritative for this plan; ``execute()`` accepts a
-        larger contiguous uint8 buffer on the plan device but never allocates
-        one.
+        SM90, conflict-rank storage uses four FP32 planes followed by, per KV
+        row, a 128-bit selection bitmap and a 32-bit selector count per query
+        wave, a total count, and sixteen 32-bit tickets. An explicit logical
+        cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
+        2 FP32 planes respectively, followed by packed relay-mask rows. Both
+        SM90 deterministic layouts add one int32 per top-k slot for each
+        query's rows in ascending order. The ordinary two-CTA plan with direct
+        FP32 deposits needs only the LSE/OdO statistics workspace. The returned
+        size is authoritative for this plan. ``execute()`` accepts a larger
+        contiguous uint8 buffer on the plan device but never allocates one.
         """
         self._ensure_support_checked()
         major, _ = device_capability(self.q_desc.device)
@@ -592,6 +607,7 @@ class SparseAttentionBackward(APIBase):
                 deterministic=self.deterministic,
                 deterministic_relay_cluster_size=self._sm90_deterministic_relay_cluster_size,
                 deterministic_dkv_mode=self._dkv_mode,
+                max_topk=self.topk_idxs_desc.shape[1],
             )
         launch_pairs = None
         if self.deterministic and self._backend in _iface_d576.BACKENDS:
@@ -599,6 +615,10 @@ class SparseAttentionBackward(APIBase):
             launch_pairs = _iface_d576._deterministic_compact_slots(
                 torch.cuda.get_device_properties(self.q_desc.device).multi_processor_count,
                 _iface_d576._rank_shard_rounds(total_s_kv, self.topk_idxs_desc.shape[1], self.deterministic, self.q_desc.shape[1], self._dkv_mode),
+            )
+        if self._backend in _iface_d576.BACKENDS:
+            return _iface_d576._workspace_bytes(
+                total_s_q, total_s_kv, self.deterministic, num_heads, self.topk_idxs_desc.shape[1], launch_pairs, self._dkv_mode, self._dkv_dtype
             )
         return _iface_sm100.flash_attn_bwd_sm100_workspace_size(
             total_s_q,
@@ -611,6 +631,7 @@ class SparseAttentionBackward(APIBase):
             max_topk=self.topk_idxs_desc.shape[1],
             launch_pairs=launch_pairs,
             dkv_mode=self._dkv_mode,
+            fp32_dkv=self._dkv_dtype == torch.float32,
         )
 
     def _deterministic_dkv_route(self) -> Optional[str]:
@@ -665,6 +686,9 @@ class SparseAttentionBackward(APIBase):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Dispatch one validated execution to the active GPU architecture.
 
+        On SM100-family D512 and D576 plans, ``dkv`` must match the dtype selected by
+        ``sample_dkv`` (the KV dtype by default).
+
         Every backend requires ``dq``, ``dkv``, ``d_sink`` and (when
         ``scratch_workspace_bytes()`` is non-zero) ``workspace`` to be
         caller-provided; execute never allocates. ``d_sink`` is keyword-only so
@@ -693,6 +717,8 @@ class SparseAttentionBackward(APIBase):
             if self._compiled_kernel is None:
                 raise RuntimeError("call compile() before execute()")
             self._validate_compiled_inputs(q, kv, out, dout, lse, attn_sink, topk_idxs, topk_length)
+            if dkv.dtype != self._dkv_dtype:
+                raise ValueError(f"dkv dtype must match the compiled plan: expected {self._dkv_dtype}, got {dkv.dtype}")
         if self._backend in _iface_d576.BACKENDS:
             return _iface_d576._execute_d576_2cta(
                 self._compiled_kernel,
@@ -713,6 +739,7 @@ class SparseAttentionBackward(APIBase):
                 current_stream,
                 deterministic=self.deterministic,
                 dkv_mode=self._dkv_mode,
+                dkv_dtype=self._dkv_dtype,
             )
         if self._qcluster_plan is not None:
             scale = 1.0 / math.sqrt(self.q_desc.shape[2]) if scale is None else scale
@@ -761,7 +788,6 @@ class SparseAttentionBackward(APIBase):
                     cli_target=cli_target,
                     cli_target_head_count=(self.cli_target_head_count if self.return_cli_target else 0),
                     physical_relay_cluster_size=self._sm90_physical_relay_cluster_size,
-                    conflict_rank_phases=self._sm90_conflict_rank_phases,
                 )
             return _iface_sm100.flash_attn_bwd_sm100(
                 q,
@@ -813,6 +839,10 @@ def sparse_attention_backward_wrapper(
 ) -> TupleDict:
     """High-level wrapper. Returns ``{'dq', 'dkv', 'd_sink'}``.
 
+    On SM100-family D512 and D576 plans, pass an FP32 ``dkv`` buffer
+    shaped like KV to retain the FP32 accumulator at writeback. With no buffer
+    the result has the KV dtype.
+
     Dispatches to SM90 or SM100 from the input device and tensor metadata. The
     returned ``d_sink`` is computed from ``attn_sink`` and ``dout``. Set
     ``deterministic=True`` for bitwise-reproducible
@@ -839,11 +869,9 @@ def sparse_attention_backward_wrapper(
     SM90 or SM100 generic-M64 large-context plan to a 4-, 8-, 16-, 32-, or
     64-CTA logical relay. SM90 uses the widest launchable C16/C8/C4 physical
     cluster and ordered phases when necessary. ``None`` selects conflict-rank
-    records on SM90 and the automatic policy on SM100. An SM90 records plan
-    divides each 128-query wave into cooperative power-of-two phases with at
-    most one CTA per device SM. These plan-time choices change the required
-    workspace or launch schedule and remain fixed across every execution and
-    CUDA Graph replay of the cached plan.
+    records on SM90 and the automatic policy on SM100. These plan-time
+    choices change the required workspace or launch schedule and remain fixed
+    across every execution and CUDA Graph replay of the cached plan.
     """
     if return_cli_target and cli_target_head_count is None:
         cli_target_head_count = q.shape[1]
@@ -888,6 +916,8 @@ def sparse_attention_backward_wrapper(
         q_cluster_mode,
         deterministic_relay_cluster_size,
     )
+    if dkv is not None and dkv.dtype != kv.dtype:
+        key += (dkv.dtype,)
     if deterministic_dkv_mode != "records":
         key += (deterministic_dkv_mode,)
     if return_cli_target:
@@ -902,6 +932,7 @@ def sparse_attention_backward_wrapper(
             sample_lse=lse,
             sample_attn_sink=attn_sink,
             sample_topk_idxs=topk_idxs,
+            sample_dkv=dkv,
             sample_topk_length=topk_length,
             softmax_scale=softmax_scale,
             block_tile=block_tile,

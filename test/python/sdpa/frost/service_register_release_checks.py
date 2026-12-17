@@ -16,7 +16,7 @@ from frost_test_utils import arch_known_to_the_dsl
 
 def _service_entries(ptx):
     """Select the template's named _kernel (optionally prefixed by its engine name), excluding reset/unscale helpers."""
-    return [entry for entry in re.split(r"\.visible\s+\.entry\s+", ptx)[1:] if re.match(r"cudnn_(?:sdpa_fwd_\w+_)?kernel__kernel_", entry)]
+    return [entry for entry in re.split(r"\.visible\s+\.entry\s+", ptx)[1:] if re.match(r"cudnn_(?:sdpa_fwd_\w+_)?kernel_cutlass__kernel_", entry)]
 
 
 def _assert_service_guard(entry, first_warp, n_warps):
@@ -192,6 +192,7 @@ def check_service_release(tmp_path, filename, params, *, negative=""):
     print(proc.stdout)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("filename,params", release_cases("sm100"))
 def test_sm100_service_register_release(tmp_path, filename, params):
     check_service_release(tmp_path, filename, params)
@@ -203,6 +204,7 @@ def test_sm100_service_register_release(tmp_path, filename, params):
             check_service_release(tmp_path, filename, params, negative=f"missing_release_{half}")
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("filename,params", release_cases("sm107"))
 def test_sm107_service_register_release(tmp_path, filename, params):
     check_service_release(tmp_path, filename, params)

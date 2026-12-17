@@ -141,6 +141,12 @@ def warmup_forward_host(
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
     l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
+    factor_cfg: cutlass.Constexpr = None,
+    factor: Optional[cute.Tensor] = None,
+    factor_words: Optional[cute.Tensor] = None,
+    factor_rows: Optional[cute.Tensor] = None,
+    factor_row_count: Optional[cute.Tensor] = None,
+    seq_plan: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_tinv_cfg: cutlass.Constexpr = None,
@@ -313,7 +319,7 @@ def warmup_forward_host(
         work_items,
         scheduler,
         checkpoint_every_n,
-        None,
+        factor,
         workspace,
         stream,
         tiles_per_head,
@@ -332,7 +338,26 @@ def warmup_forward_host(
         level_order=level_order,
         level_group=prefill_cfg.level_group,
         level_pool_rows=seed_indices if cutlass.const_expr(prefill_cfg.level_plan) else None,
+        seq_plan=seq_plan,
     )
+    if cutlass.const_expr(factor_cfg is not None):
+        gdn_tinv_f16.host(
+            factor_cfg,
+            True,
+            k,
+            factor_words,
+            gate,
+            a_log,
+            dt_bias,
+            beta,
+            cu_seqlens,
+            factor,
+            factor_rows,
+            factor_row_count,
+            stream,
+            seq_plan,
+            tail_enable if cutlass.const_expr(seq_plan is not None) else None,
+        )
     gdn_prefill_f16.host(
         prefill_cfg,
         q,
@@ -341,7 +366,7 @@ def warmup_forward_host(
         gate,
         a_log,
         dt_bias,
-        beta,
+        None if cutlass.const_expr(factor_cfg is not None) else beta,
         o,
         cu_seqlens,
         state_in,
@@ -349,7 +374,7 @@ def warmup_forward_host(
         state_out,
         seed_indices,
         final_indices,
-        None,
+        factor,
         work_items,
         work_count,
         scheduler,
@@ -358,6 +383,7 @@ def warmup_forward_host(
         workspace,
         stream,
         level_order,
+        seq_plan,
     )
     if cutlass.const_expr(tail_summary_cfg is not None):
         gdn_chain_forward_f16.chain_forward_host(
@@ -604,17 +630,32 @@ def build_warmup_forward(
     level_group=1,
     level_order=None,
     compile_host=None,
+    call_invariant_rows=False,
+    factor_buffers=(None,) * 4,
+    seq_plan=None,
+    output_first=False,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, the split-K geometry, the d_v split, state and checkpoint
-    presence, device, ``level_plan``) the warmup or uncut forward launch over the buffers of one plan.  The placeholders repeat the marks
+    presence, device, ``level_plan``, ``call_invariant_rows``, ``seq_plan`` presence, ``output_first``) the warmup or uncut forward launch over the
+    buffers of one plan.
+    The placeholders repeat the marks
     of the standalone split-table and prefill builds so every kernel compiles as it does there.  ``l2norm_eps`` (the q/k
     normalize's additive epsilon) is a launch argument, absent from the key.  ``level_plan``: the uncut prologue writes the
     levelled work-item table for ``num_sm`` CTAs, in groups of ``level_group`` tiles, and its order entries into
     ``level_order`` -- or the uncut table where the batch's lengths or pool rows cannot take the levelled one -- and the
-    prefill runs it (``gdn_prefill_f16.LEVEL_PLAN``); ``scheduler`` then carries a level word per CTA behind the ticket
-    words."""
+    prefill runs it; ``scheduler`` then carries a level word per CTA behind the ticket
+    words.  ``call_invariant_rows``: the prefill's call-invariant rows (``gdn_prefill_f16.build_cfg``), on an uncut plan
+    without a tail; the chunk factor then comes from the chunk-factor pass (``gdn_tinv_f16.py``, launched here between the
+    prologue and the prefill) through ``factor_buffers``, the plan's ``(tinv, tinv_words, tinv_rows, tinv_row_count)``.
+    ``seq_plan``: the int64 ``[N, SEQ_PLAN_FIELDS]`` sequence plan (``common/thd.py``) of a ``call_invariant_rows`` plan;
+    ``cu_seqlens`` then only counts each sequence's tokens and ``gate`` / ``beta`` are packed by it.  ``output_first``: the
+    prefill's output-first order (``gdn_prefill_f16.build_cfg``), which the plan chooses (``engine.output_first_refusal``)."""
     DK = q.shape[2]
     DV = v.shape[-1]
+    if call_invariant_rows and (split or tail is not None or ragged_pieces or level_plan):
+        raise ValueError("call_invariant_rows runs one uncut item per sequence and head: no split-K table, tail, chain group or level plan")
+    if seq_plan is not None and not call_invariant_rows:
+        raise ValueError("a sequence plan needs call_invariant_rows: the chunk factor of every other build reads its rows at cu_seqlens")
     if level_plan and (item_limit_word is not None or tail_enable is not None):
         # the levelled table is written by two CTAs of the prologue: both take the item number from its argument
         raise ValueError("a level plan has no tail: its prologue takes no item-limit word and no tail-enable word")
@@ -644,7 +685,7 @@ def build_warmup_forward(
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(beta.dtype) if beta is not None else "none",
@@ -652,7 +693,6 @@ def build_warmup_forward(
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(cu_seqlens.dtype),
         str(state_src.dtype) if state_src is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -697,12 +737,20 @@ def build_warmup_forward(
             if ragged_pieces
             else None
         ),
-        # build_cfg reads the prefill kernel's build switches: they select the compiled code.
-        bool(gdn_prefill_f16.STATE_IO_COALESCED),
-        bool(gdn_prefill_f16.TILE_HANDOVER_EARLY),
-        bool(gdn_prefill_f16.STATE_SEED_COPY),
-        gdn_prefill_f16.level_build_key(bool(level_plan), level_group),
+        bool(call_invariant_rows),
+        (
+            (
+                True,
+                int(level_group),
+                gdn_prefill_f16.LEVEL_TEST and (gdn_prefill_f16.LEVEL_UNORDERED, tuple(gdn_prefill_f16.LEVEL_STRESS), gdn_prefill_f16.LEVEL_RELOAD_COUNT),
+            )
+            if level_plan
+            else False
+        ),
+        seq_plan is not None,
+        bool(output_first),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_forward_cache:
         prefill_cfg = gdn_prefill_f16.build_cfg(
             io_dtype,
@@ -719,7 +767,7 @@ def build_warmup_forward(
             safe_gate=safe_gate,
             beta_sigmoid=use_beta_sigmoid,
             allow_neg_eigval=allow_neg_eigval,
-            tinv_source="compute",
+            tinv_source="gmem" if call_invariant_rows else "compute",
             d_k=DK,
             d_v=DV // tiles_per_head,
             expand_num=expand_num,
@@ -729,7 +777,32 @@ def build_warmup_forward(
             beta_slots=beta_slots,
             level_plan=bool(level_plan),
             level_group=level_group,
+            call_invariant_rows=bool(call_invariant_rows),
+            output_first=bool(output_first),
         )
+        factor_cfg = None
+        factor_placeholders = [None] * 4
+        if call_invariant_rows:
+            factor_cfg = gdn_tinv_f16.build_cfg(
+                io_dtype,
+                num_sm=num_sm,
+                log_gate=log_gate,
+                safe_gate=safe_gate,
+                beta_sigmoid=use_beta_sigmoid,
+                allow_neg_eigval=allow_neg_eigval,
+                d_k=DK,
+                expand_num=expand_num,
+                k_slots=k_slots,
+                beta_slots=beta_slots,
+                call_invariant_rows=True,
+            )
+            factor, factor_words, factor_rows, factor_row_count = factor_buffers
+            factor_placeholders = [
+                from_dlpack(factor, assumed_align=128).mark_layout_dynamic(leading_dim=3),
+                from_dlpack(factor_words, assumed_align=128).mark_layout_dynamic(),
+                from_dlpack(factor_rows, assumed_align=16).mark_layout_dynamic(leading_dim=1),
+                from_dlpack(factor_row_count, assumed_align=4).mark_layout_dynamic(),
+            ]
 
         gate_table_placeholder = None
         dt_bias_table_placeholder = None
@@ -1000,11 +1073,14 @@ def build_warmup_forward(
             from_dlpack(l2norm_inv_q, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_q is not None else None,
             from_dlpack(l2norm_inv_k, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_k is not None else None,
             float(l2norm_eps),
+            factor_cfg,
+            *factor_placeholders,
+            from_dlpack(seq_plan, assumed_align=16).mark_layout_dynamic(leading_dim=1) if seq_plan is not None else None,
             *tail_constexprs,
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_warmup_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1054,6 +1130,8 @@ def run_warmup_forward(
     ragged_buffers=(),
     l2norm_eps=l2norm.L2_NORM_EPS,
     level_order=None,
+    factor_buffers=(None,) * 4,
+    seq_plan=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue and prefill launches.  The
     plan validated the contract at build, so nothing here raises."""
@@ -1104,6 +1182,8 @@ def run_warmup_forward(
         level_order,
         *lead_buffers,
         float(l2norm_eps),
+        *factor_buffers,
+        seq_plan,
         *tail_scalars,
         *tail_buffers,
         *((*ragged_scalars, *ragged_buffers, ragged_enable) if ragged_buffers else ()),
@@ -1491,7 +1571,7 @@ def build_warmup_summary(
     beta_slots = family_slots(beta, expand_num, 2)
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(k.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -1501,7 +1581,6 @@ def build_warmup_summary(
         str(state_in.dtype) if state_in is not None else "none",
         str(state_out.dtype),
         str(transition.dtype) if transition is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1526,6 +1605,7 @@ def build_warmup_summary(
         l2norm_k_expand_num,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_summary_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
             io_dtype,
@@ -1700,7 +1780,7 @@ def build_warmup_summary(
             float(l2norm_eps),
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", key)),
+            cache_key=repr((__name__, "summary", disk_key)),
             symbol="frost_la_gdn_warmup_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

@@ -658,3 +658,40 @@ def test_gradient_overlap_uses_declared_graph_addresses(engine, shift, flat):
     # host cannot accept a different layout, even if storage is sufficient.
     with pytest.raises(ValueError, match="runtime geometry"):
         spec.native.execute(_pack(spec, changed), indices, _WORKSPACE, 17, (spec.roles.index("dk"),))
+
+
+@pytest.mark.parametrize("native_binding", [False, True])
+@pytest.mark.parametrize("token_stride", [16, 32])
+@pytest.mark.parametrize("pair", [("dq", "dk"), ("dk", "dv")])
+@pytest.mark.parametrize("bucketed", ["all", "first"])
+def test_bucketed_gradients_are_checked_pairwise_on_every_row(native_binding, token_stride, pair, bucketed):
+    """THD gradients bound below their declared capacity (``min_span``): pairs are compared by their bound extents and
+    declared runs, on a row outside the native list. With one bucketed gradient, its full-span peers are compared too."""
+    spec, _, facts, _, frames = _fixture("sm100", features=False)
+    shape, strides, live = (1, 8, 2, 8), (8 * token_stride, token_stride, 8, 1), 3
+    span, bound = 1 + 7 * token_stride + 15, 1 + (live - 1) * token_stride + 15
+    ops = list(spec.operands)
+    first, second = pair
+    for role in ("dq", "dk", "dv"):
+        i = spec.roles.index(role)
+        tight = bucketed == "all" or role == first
+        ops[i] = replace(ops[i], shape=shape, strides=strides, span=span, min_span=1 if tight else -1)
+        rows = live if tight else 8
+        facts[role] = facts[role]._replace(shape=(rows, 2, 8), strides=(token_stride, 8, 1), span=bound if tight else span)
+    spec = replace(spec, name="sdpa_bwd_sm100_d128", operands=tuple(ops), native_binding=native_binding)
+    itemsize = ops[spec.roles.index(first)].itemsize
+
+    def bind(offset_bytes):
+        current = dict(facts)
+        current[second] = facts[second]._replace(ptr=facts[first].ptr + offset_bytes)
+        return prep.bind(spec, current, _WORKSPACE, 17)
+
+    # Right after the first gradient's bound rows, inside its declared capacity: legal for a bucketed caller.
+    bind((bound * itemsize + 15) // 16 * 16)
+    for shift in (0, 16, (bound - 16) * itemsize // 16 * 16):
+        with pytest.raises(ValueError, match=first + " overlaps " + second):
+            bind(shift)
+    if token_stride == 32:
+        # Interleaved [T, 2, H, D] rows: disjoint although the extents overlap.
+        bind(16 * itemsize)
+    assert not frames

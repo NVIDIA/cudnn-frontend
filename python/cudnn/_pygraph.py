@@ -20,7 +20,8 @@ Example (pass torch tensors directly):
 """
 
 import atexit
-from contextlib import nullcontext
+import contextvars
+from contextlib import ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass
 import logging
@@ -32,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
-from ._device import device_info, ensure_current_context, execution_context, execution_context_matches
+from ._device import device_info, ensure_current_context, execution_context, execution_context_matches, pointer_device
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
@@ -70,14 +71,36 @@ def _default_backend_handle() -> int:
     return to_backend_handle(_default_handle(ambient_device()))
 
 
-def _device_scope(handle: Any):
-    """Scope device facts and JIT builds to ``handle``'s GPU; no scope without a handle."""
-    device = getattr(handle, "device", None)
-    if device is None:
-        return nullcontext()
-    from .frost.device import build_device
+# Set inside _device_scope, so a nested planning step (each facts lookup) reuses the scope instead of re-querying the driver.
+_IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
 
-    return build_device(device.ordinal)
+
+def _device_scope(handle: Any, stream: Any = None):
+    """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
+    to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
+    from ._device import execution_partition
+    from .frost.device import build_device, build_partition, current_device
+
+    device = getattr(handle, "device", None)
+    scope = ExitStack()
+    try:  # a failed setup must not leave its half-entered scope (or the flag) behind for the next graph
+        if device is not None:
+            scope.enter_context(build_device(device.ordinal))
+        try:
+            ordinal = device.ordinal if device is not None else current_device()
+        except (NotImplementedError, RuntimeError):  # no visible device: nothing to partition
+            ordinal = None
+        if ordinal is not None:
+            if stream is None:
+                stream = getattr(handle, "stream", None)
+            if stream is None:
+                stream = _current_stream(ordinal)
+            scope.enter_context(build_partition(execution_partition(stream, ordinal)))
+        scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
+    except BaseException:
+        scope.close()
+        raise
+    return scope
 
 
 def _destroy_default_handles() -> None:
@@ -91,7 +114,7 @@ def _destroy_default_handles() -> None:
 atexit.register(_destroy_default_handles)
 
 
-_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive"})
+_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive", "enable_pdl", "batch_invariant"})
 # Integer python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal.
 _PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block"})
 
@@ -148,6 +171,51 @@ def _observed_span(data) -> Optional[int]:
     if n == 0:
         return 0
     return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
+
+
+_UNKNOWN_DEVICE = (-1, -1)
+
+
+_CUDA_DEVICE_TYPES = ("cuda", 2)  # torch's name, the DLPack kDLCUDA code
+_HOST_DEVICE_TYPES = ("cpu", 1)  # torch's name, the DLPack kDLCPU code
+
+
+def _producer_device(data, ptr: int) -> Tuple[int, int]:
+    """The DLPack ``(device_type, device_id)`` a caller's buffer at ``ptr`` reports, ``(-1, -1)`` when it says nothing:
+    its ``device`` when that names CUDA with an ordinal, or the host, else its ``__dlpack_device__()``. A producer
+    with only a ``__cuda_array_interface__``, or a ``device`` naming CUDA without an ordinal, holds CUDA storage on the
+    device the runtime records for ``ptr``. Only a buffer that names the host is host storage: any other device
+    spelling defers to the protocols."""
+    device = getattr(data, "device", None)
+    kind = getattr(device, "type", None)
+    if kind in _CUDA_DEVICE_TYPES:
+        index = getattr(device, "index", None)
+        if isinstance(index, numbers.Integral) and not isinstance(index, bool):
+            return 2, int(index)
+    elif kind in _HOST_DEVICE_TYPES:
+        return 1, 0
+    dlpack_device = getattr(data, "__dlpack_device__", None)
+    if callable(dlpack_device):
+        device_type, device_id = dlpack_device()
+        return int(device_type), int(device_id)
+    if kind in _CUDA_DEVICE_TYPES:
+        return 2, pointer_device(ptr)
+    if getattr(data, "__cuda_array_interface__", None) is not None:
+        return 2, pointer_device(ptr)
+    return _UNKNOWN_DEVICE
+
+
+def _shortcut_device(data, ptr: int) -> Tuple[int, int]:
+    """The device of a buffer whose geometry a shortcut read without its DLPack capsule: :func:`_producer_device`, else
+    the device its capsule records, else ``(-1, -1)``."""
+    device = _producer_device(data, ptr)
+    if device == _UNKNOWN_DEVICE and callable(getattr(data, "__dlpack__", None)):
+        from .frost.buffers import _dlpack_geometry
+
+        geometry = _dlpack_geometry(data)
+        if geometry is not None:
+            device = (geometry.device_type, geometry.device_id)
+    return device
 
 
 def _producer_itemsize(data, declared_data_type) -> int:
@@ -375,7 +443,7 @@ class pygraph:
         self._reserved_uids: set = set()  # user-specified uids _alloc_uid must skip
         self._ambiguous_names: set = set()  # duplicate labels: excluded from the name index
         self._candidates: Optional[List["BaseEngine"]] = None  # manifest matches + registered
-        self._facts: Dict[Any, Any] = {}  # analyzer callable -> its record; see _facts_for()
+        self._facts: Dict[Any, Any] = {}  # analyzer (and SM partition) -> its record; see _facts_for()
         self._backend_declined: Optional[Exception] = None  # why the backend has no entries
         self._backend_entries: Optional[List[Any]] = None  # backend_plan_entries(), once
         self._backend_mode_spans: List[Any] = []  # (mode, lo, hi) over the C++ plan list
@@ -1024,8 +1092,10 @@ class pygraph:
         usage, and auto-marking it would make its uid required in the variant
         pack.
         """
-        if not self._requires_batch_invariant and any(node.node_type == NodeType.MATMUL and node.params.get("enable_pdl") for node in self._nodes):
-            raise cudnn_graph_not_supported("matmul enable_pdl requires the BATCH_INVARIANT numerical note")
+        if not self._requires_batch_invariant:
+            for node in self._nodes:
+                if node.node_type in (NodeType.MATMUL, NodeType.RMSNORM) and node.params.get("enable_pdl"):
+                    raise cudnn_graph_not_supported(f"{node.node_type.name.lower()} enable_pdl requires the BATCH_INVARIANT numerical note")
         try:
             for node in self._nodes:
                 node.infer_properties(self._context)
@@ -1071,6 +1141,8 @@ class pygraph:
                                     out_t.stride = _row_major_stride(out_t.dim)
                 if node.node_type == NodeType.RMSNORM and not self._frozen:
                     _infer_rmsnorm_strides(node)
+                if node.node_type == NodeType.BLOCK_SCALE_QUANTIZE:
+                    _infer_block_quant_strides(node)
                 node.validate()
         except ValueError:
             # Inference can reject shapes before the family validator runs
@@ -1297,7 +1369,8 @@ class pygraph:
             why = []
             if self._backend_declined is not None:
                 why.append(f"the backend declined: {self._backend_declined}")
-            declined, accepted = decline_reasons(self._candidate_engines(), self)
+            with self._planning_scope():  # the device the ranking judged, not the ambient one
+                declined, accepted = decline_reasons(self._candidate_engines(), self)
             if declined:
                 why.append("python engines declined: " + "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items()))
             if accepted:
@@ -1312,7 +1385,7 @@ class pygraph:
         (an execute-supplied handle)."""
         from .frost.device import build_scope_device
 
-        if self._handle is None or build_scope_device() is not None:
+        if build_scope_device() is not None or _IN_DEVICE_SCOPE.get():
             return nullcontext()
         return _device_scope(self._handle)
 
@@ -1377,20 +1450,31 @@ class pygraph:
                 self._facts_for(analyzer)
 
     def _facts_for(self, analyzer):
-        """The record ``analyzer`` produced for this graph, computing it once.
+        """The record ``analyzer`` produced for this graph, computing it once per SM partition.
 
         Keyed by the analyzer itself so the ranking and the engine reach ONE
         record with no name to keep in sync -- two extractions of a graph is
-        how a feature vector drifts from what the kernel does.
+        how a feature vector drifts from what the kernel does. Always computed
+        in the planning scope, and keyed by its green-context partition: a
+        caller that reaches the facts first (``key()`` lowering runs the backend
+        guards) must not fix the SM count the ranking sees.
         """
-        if not self._frozen:
-            # Still mutable (a direct engine probe before planning): answer, but
-            # do not remember. Memoizing a graph that can still change is what
-            # made facts go stale across two validate() calls.
-            return analyzer(self)
-        if analyzer not in self._facts:
-            self._facts[analyzer] = analyzer(self)
-        return self._facts[analyzer]
+        from .frost.device import build_scope_partition, current_device
+
+        with self._planning_scope():
+            if not self._frozen:
+                # Still mutable (a direct engine probe before planning): answer, but
+                # do not remember. Memoizing a graph that can still change is what
+                # made facts go stale across two validate() calls.
+                return analyzer(self)
+            try:
+                partition = build_scope_partition(current_device())
+            except (NotImplementedError, RuntimeError):  # no visible device
+                partition = None
+            key = analyzer if partition is None else (analyzer, int(partition.context), partition.sm_count)
+            if key not in self._facts:
+                self._facts[key] = analyzer(self)
+            return self._facts[key]
 
     def _unlowerable_node(self) -> Optional[Node]:
         """The first node with no C++ lowering, or None when the whole graph has one.
@@ -1810,7 +1894,7 @@ class pygraph:
             return ()
         if kind == "behavior":
             return tuple(eng.get_behavior_notes(self, cfg) or ())
-        return tuple(getattr(eng, f"{kind}_notes", ()) or ())
+        return tuple(eng.get_numerical_notes(self, cfg) or ())
 
     def _resolve_stream(self, handle: Any, device: Optional[int] = None) -> int:
         """The stream every engine launches on: a supplied handle's (classic set_stream
@@ -2087,12 +2171,12 @@ class pygraph:
         what makes "backend first, python next" actually reachable; if nothing
         builds, the walk raises with every failure listed.
         """
-        from .engines.base import decline_types
+        from .engines.base import check_engine_support, decline_types
 
         eng = self.selected_engine
         if eng is not None:
             with self._planning_scope():
-                eng.check_support(self)
+                check_engine_support(eng, self)
             return
         if self._plans and self._plans[self._plan_index].cpp_index is None:
             self._materialize_backend_plan(self._plan_index)  # else C++ is asked about a plan it has never seen
@@ -2241,11 +2325,14 @@ class pygraph:
         ambient device."""
         from .frost import compiled_cache
 
+        from .engines.base import refuse_unhonored_carveout
+
         handle = ctx.handle if ctx is not None else self._handle
-        with _device_scope(handle):
-            device = self._python_plan_device(handle)
-            if ctx is None:
-                ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
+        device = self._python_plan_device(handle)
+        if ctx is None:
+            ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
+        with _device_scope(handle, ctx.stream):
+            refuse_unhonored_carveout(eng, self)  # a pinned or deserialized entry skipped the ranking's check
             with compiled_cache.record_entries() as entries:
                 plan = eng.build_plan(self, self._plans[index], ctx)
         self._compiled_plans[index] = plan
@@ -2697,28 +2784,36 @@ class pygraph:
                 raise ValueError("The graph has no operand layout for ordered execution")
             if self._unrecorded_scalar_uids:
                 self._reject_unrecorded_scalar_keys(tensor_uids)
-            result = self._lowered_graph._execute_ordered(
-                schema,
-                tensor_dict,
-                tensor_uids,
-                self._data_bindings,
-                workspace,
-                override_uids,
-                override_shapes,
-                override_strides,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-            )
+            try:
+                result = self._lowered_graph._execute_ordered(
+                    schema,
+                    tensor_dict,
+                    tensor_uids,
+                    self._data_bindings,
+                    workspace,
+                    override_uids,
+                    override_shapes,
+                    override_strides,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             if result is None:
                 return
             variant_pack = self._finish_ordered(schema, result, workspace, override_uids)
-            self._lowered_graph._execute_ordered_pack(
-                variant_pack.native,
-                variant_pack.workspace,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-                variant_pack.workspace_bytes,
-            )
+            try:
+                self._lowered_graph._execute_ordered_pack(
+                    variant_pack.native,
+                    variant_pack.workspace,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                    variant_pack.workspace_bytes,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             return
 
         # C++ turns a uid map into sorted pointers anyway (graph_interface.h,
@@ -2727,22 +2822,43 @@ class pygraph:
         # dict build here, one map copy in pybind, and one hash lookup per
         # operand there.
         if variant_pack is not None:
-            self._lowered_graph._execute_with_raw_ptrs(
-                variant_pack.address,
-                len(variant_pack),
-                variant_pack.workspace,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-                variant_pack.workspace_bytes,
-            )
+            try:
+                self._lowered_graph._execute_with_raw_ptrs(
+                    variant_pack.address,
+                    len(variant_pack),
+                    variant_pack.workspace,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                    variant_pack.workspace_bytes,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             return
 
         var_pack, _ = self._native_var_pack(uid_to_data, None)
         ws_ptr, ws_bytes = self._workspace_extent(workspace)
-        if cpp_index is not None:
-            self._lowered_graph._execute_plan_at_index(var_pack, ws_ptr, cpp_index, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
-            return
-        self._lowered_graph._execute(var_pack, ws_ptr, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+        try:
+            if cpp_index is not None:
+                self._lowered_graph._execute_plan_at_index(var_pack, ws_ptr, cpp_index, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+            else:
+                self._lowered_graph._execute(var_pack, ws_ptr, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+        except RuntimeError as e:
+            self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+            raise
+
+    def _raise_backend_scale_refusal(self, error, uid_to_data, tensor_dict, tensor_uids):
+        """Raise the ValueError a FROST plan raises when ``error`` is the backend rejecting the bound runtime attn_scale
+        at execute; return otherwise, and the caller re-raises ``error``."""
+        from .sdpa.graph_analyzer import backend_scale_refusal
+
+        bound = uid_to_data
+        if bound is None:
+            bound = dict(self._data_bindings)
+            bound.update(zip(tensor_uids, tensor_dict))
+        refusal = backend_scale_refusal(self, bound, error)
+        if refusal is not None:
+            raise refusal from error
 
     def _variant_pack_uids(self) -> Optional[List[int]]:
         """The graph's caller-filled variant_pack, ASCENDING by uid.
@@ -2810,14 +2926,12 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
-            ptr, tensor = self._describe(data, order[i])
+            ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
             span = _observed_span(data)
+            if span is None and type(data) is not int and 0 in tuple(tensor.dim):
+                span = 0  # the producer's own geometry (its DLPack capsule) holds no element
             if span is not None:
                 span *= _producer_itemsize(data, tensor.data_type)
-            dev = getattr(data, "device", None)
-            dev_type, dev_id = (-1, -1)
-            if dev is not None and getattr(dev, "type", None) is not None:
-                dev_type, dev_id = (2, int(dev.index or 0)) if dev.type == "cuda" else (1, 0)
             native.set_operand(
                 i,
                 ptr,
@@ -2834,7 +2948,7 @@ class pygraph:
     def _workspace_extent_fallback(self, workspace):
         if type(workspace) is int:
             return workspace, None  # A raw address carries no observed capacity.
-        workspace_ptr, workspace_tensor = self._describe(workspace, -1)
+        workspace_ptr, workspace_tensor, _ = self._describe(workspace, -1)
         if not _is_dense(workspace_tensor.dim, workspace_tensor.stride):
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
@@ -2981,7 +3095,9 @@ class pygraph:
         return layout
 
     def _describe(self, data: Any, uid: int):
-        """``(pointer, Tensor)`` for one caller buffer.
+        """``(pointer, Tensor, device)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
+        the buffer reports (:func:`_producer_device`), else the one its DLPack capsule records; ``(-1, -1)`` for a bare
+        address or a buffer that says nothing.
 
         The Tensor carries the buffer's OWN dim/stride/data_type, which need
         not match what the graph declared. ``_normalize`` then re-describes a
@@ -3008,17 +3124,18 @@ class pygraph:
         if type(data) is int:  # bare device address
             declared = self._tensor_by_uid.get(uid)
             if declared is None or not declared.dim:
-                return data, Tensor(uid=uid)
+                return data, Tensor(uid=uid), _UNKNOWN_DEVICE
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
             storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type)
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
         if dim is not None and hasattr(data, "data_ptr") and callable(getattr(data, "stride", None)):
-            return data.data_ptr(), describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype))
+            ptr = data.data_ptr()
+            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, ptr)
 
         # cupy / numba: pointer from .data.ptr, strides from .strides in BYTES
         ptr = getattr(getattr(data, "data", None), "ptr", None)
@@ -3026,7 +3143,7 @@ class pygraph:
             itemsize = data.dtype.itemsize
             strides = getattr(data, "strides", None)
             stride = tuple(s // itemsize for s in strides) if strides else _row_major_stride(dim)
-            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype))
+            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr))
 
         # jax and bare DLPack producers: one capsule read, which is also the
         # only reader that gets cupy's byte strides right without knowing it is
@@ -3040,10 +3157,16 @@ class pygraph:
 
         geometry = _dlpack_geometry(data)
         if geometry is None:  # neither __dlpack__ nor __cuda_array_interface__
-            return self._device_pointer(data), Tensor(uid=uid, dim=tuple(dim) if dim is not None else [])
-        ptr, dims, strides, name, _device = geometry
+            ptr = self._device_pointer(data)
+            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr)
+        ptr, dims, strides = geometry.ptr, geometry.shape, geometry.strides
+        # A producer with only __dlpack__ says where it lives in the capsule this read consumed.
+        device = _producer_device(data, ptr)
+        if device == _UNKNOWN_DEVICE:
+            device = (geometry.device_type, geometry.device_id)
         # data_type is None for a dtype with no cuDNN enum (fp4 and friends)
-        return ptr, describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(name))
+        tensor = describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(geometry.dtype))
+        return ptr, tensor, device
 
     @staticmethod
     def _device_pointer(data: Any) -> int:
@@ -3755,6 +3878,33 @@ def _block_quant_scale_dims(node):
     return d
 
 
+def _infer_block_quant_strides(node):
+    # Match BlockScaleQuantizeNode's physical-axis rotation. Logical dimensions
+    # stay unchanged; transpose also rotates non-singleton batch dimensions.
+    x = node.inputs["input"]
+    axis = node.params.get("axis")
+    if axis == -1:
+        axis = len(x.dim) - 1
+    if axis is not None and not 0 <= axis < len(x.dim):
+        return
+    x_stride = x.stride or _row_major_stride(x.dim)
+    order = sorted(range(len(x.dim)), key=lambda i: (x_stride[i], x.dim[i] != 1))
+    transpose = bool(node.params.get("transpose", False))
+    if transpose and axis is not None:
+        pivot = order.index(axis)
+        order = order[pivot:] + order[:pivot]
+    for port, t in node.outputs.items():
+        if t is None or t.stride_assigned or len(t.dim) != len(x.dim):
+            continue
+        if port == "Y" and not transpose:
+            t.stride = list(x_stride)
+            continue
+        stride, size = [0] * len(t.dim), 1
+        for i in order:
+            stride[i], size = size, size * t.dim[i]
+        t.stride = stride
+
+
 def _adaptive_norm_stats(node):
     dims = node.inputs["input"].dim
     scale = node.inputs.get("scale")
@@ -3813,8 +3963,9 @@ _STRUCTURED_OPS = {
     "rmsnorm": dict(
         node_type=NodeType.RMSNORM,
         inputs=("input", "scale", "bias", "epsilon"),
-        attrs=("norm_forward_phase", "adaptive"),
-        python_only_attrs=("adaptive",),
+        # enable_pdl: programmatic dependent launch of the batch-invariant forward (a launch request, same bits).
+        attrs=("norm_forward_phase", "adaptive", "enable_pdl"),
+        python_only_attrs=("adaptive", "enable_pdl"),
         outputs=("Y", "inv_var"),
         maybe={"inv_var": _training_phase},
         infer={"Y": _like("input"), "inv_var": _rmsnorm_stats},
@@ -3935,6 +4086,8 @@ _STRUCTURED_OPS = {
     "block_scale_quantize": dict(
         node_type=NodeType.BLOCK_SCALE_QUANTIZE,
         inputs=("input", "group_offset"),
+        keyword_inputs=("global_scale",),
+        python_only_in_kwargs=("global_scale",),
         attrs=("block_size", "axis", "transpose"),
         outputs=("Y", "scale"),
         infer={"Y": _like("input"), "scale": _block_quant_scale_dims},
@@ -4115,6 +4268,7 @@ _STRUCTURED_OPS = {
             "output_pre_gate",
             "batch_invariant",
             "overwrite_initial_state",
+            "output_context",
         ),
         outputs=("O", "final_state", "state_checkpoints", "O_pre", "composed_initial_state"),
         maybe={
@@ -4161,6 +4315,8 @@ _STRUCTURED_OPS = {
             "dt_max",
             "batch_invariant",
             "overwrite_initial_state",
+            "input_context",
+            "context_from_forward",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dA", "d_initial_state", "d_dt_bias", "dD", "dZ"),
         maybe={
@@ -4216,6 +4372,8 @@ _STRUCTURED_OPS = {
             "state_indices",
             "preceding_state_update",
             "preceding_transition",
+            "open_chunk",
+            "positions",
         ),
         attrs=(
             "num_householder",
@@ -4233,6 +4391,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "output_context",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={
@@ -4282,6 +4441,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "context_from_forward",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dBeta", "d_initial_state", "d_a_log", "d_dt_bias"),
         maybe={
@@ -4766,8 +4926,8 @@ def _install_structured_builders() -> None:
             for ak in attr_kws:
                 v = kwargs.pop(ak, None)
                 if v is not None:
-                    if ak == "adaptive" and not isinstance(v, bool):
-                        raise TypeError(f"{op}(): adaptive must be a bool")
+                    if ak in ("adaptive", "enable_pdl") and not isinstance(v, bool):
+                        raise TypeError(f"{op}(): {ak} must be a bool")
                     node.params[ak] = v
             if kwargs:
                 raise TypeError(f"{op}() got unexpected arguments {sorted(kwargs)}; tensor ports are {input_ports}, attrs are {attr_kws}")
@@ -4914,8 +5074,10 @@ _CAPTURED_OPS = {
         # rather than a tuning knob.  `attn_scale_prefolded` (bool, default False)
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
-        # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded"),
+        # counts as unset.  Served by the cc 10.7 python engines only.  `batch_invariant`
+        # (True | "decode_optimized" | "prefill_optimized") picks the batch-invariant
+        # class and requests the BATCH_INVARIANT note; False counts as unset.
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout", "batch_invariant"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4924,7 +5086,18 @@ _CAPTURED_OPS = {
         # O = 0 and Stats = -inf, the FROST empty-row contract).  The Q/K/V dtype or
         # FLOAT: an ADDITIVE per-key vector added to the scaled scores (the models'
         # finite -1e9 fold as a value; S_kv % 8 == 0, 16-byte strides).
-        python_only_in_kwargs=("kv_mask",),
+        # ``descale_k`` / ``descale_v``: per-tensor dequantization factors of FP8 K / V
+        # (pass-by-value FLOAT (1, 1, 1, 1) scalars): the scores use
+        # attn_scale * descale_k and O is multiplied by descale_v before its one
+        # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
+        # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
+        # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
+        # walk in whole 128-key tiles; THD (ragged) queries keep this padded form, S_q their declared maximum.  Python
+        # engines only (the SM100 batch-invariant class).
+        # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
+        # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
+        # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,
@@ -5121,6 +5294,9 @@ def _install_captured_builders() -> None:
                 self._register_tensor(o)
                 rets.append(o)
             self._nodes.append(node)
+            if "batch_invariant" in spec.get("python_only_attrs", ()) and _python_only_attr_is_set("batch_invariant", node.params.get("batch_invariant")):
+                if not self._requires_batch_invariant:
+                    self.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
             return list(rets)  # always full arity; classic returns a LIST
 
         builder.__name__ = op

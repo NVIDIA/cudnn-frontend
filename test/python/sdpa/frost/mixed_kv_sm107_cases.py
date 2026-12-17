@@ -10,6 +10,7 @@ import torch
 
 import mixed_kv_cases as checks
 from frost_test_utils import _SM
+from sdpa.ci_mode import use_cpu_reference
 from test_utils import torch_fork_set_rng
 
 _native = pytest.mark.skipif(_SM != 107, reason="native SM107 mixed half-Q/FP8-KV")
@@ -213,7 +214,7 @@ def d64_thd_origins(qdtype, kvdtype, cga, paged):
             window_left=32,
             sink=0.25,
             kv_dtype_name=kvdtype,
-            cpu_reference=True,
+            cpu_reference=use_cpu_reference(),
         )
     else:
         thd_checks.test_independent_thd_origins_rebind_and_capture(
@@ -398,6 +399,7 @@ def d512_standalone(qdtype, kvdtype, splits, monkeypatch, cudnn_handle):
 @pytest.mark.parametrize("layout,q_tokens", [("dense", 1), ("paged", 1), ("dense", 16), ("paged", 16)])
 @torch_fork_set_rng(seed=40146)
 def d512_mqa(qdtype, kvdtype, layout, q_tokens, monkeypatch, cudnn_handle):
+    cpu_reference = use_cpu_reference()
     checks.check_dense_paged_rebind_capture(
         qdtype,
         kvdtype,
@@ -409,7 +411,8 @@ def d512_mqa(qdtype, kvdtype, layout, q_tokens, monkeypatch, cudnn_handle):
         cudnn_handle,
         engine_name="sdpa_fwd_sm107_d512_2x2",
         pack=True,
-        cpu_reference=True,
+        cpu_reference=cpu_reference,
+        broadcast_single_key=not cpu_reference,
         head_dim=512,
         q_tokens=q_tokens,
         heads=(128, 1),

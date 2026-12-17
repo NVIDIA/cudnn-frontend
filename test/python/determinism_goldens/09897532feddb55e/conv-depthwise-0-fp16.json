@@ -1,0 +1,51 @@
+{
+  "inputs": {
+    "w": {
+      "dtype": "torch.float16",
+      "sha256": "fde32dc7eef5bb694bd0b9040e7f0270831b4d2892b71cfb27e7abb784846702",
+      "shape": [
+        32,
+        1,
+        3,
+        3
+      ]
+    },
+    "x": {
+      "dtype": "torch.float16",
+      "sha256": "cb6e9d8401729b65d73e8ba0b81e1d7b3e67de5d965842797d422e1930f55ec4",
+      "shape": [
+        2,
+        32,
+        9,
+        11
+      ]
+    }
+  },
+  "outputs": {
+    "y": {
+      "dtype": "torch.float16",
+      "sha256": "a1e76310dca629a3f4c52df37e89cbbcc259c4b34658d0cb9e1c490f843014b6",
+      "shape": [
+        2,
+        32,
+        9,
+        11
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.2",
+    "cuda_driver": 13050,
+    "cudnn": 92900,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA GB300",
+    "sm": [
+      10,
+      3
+    ],
+    "sm_count": 152,
+    "torch": "2.16.0.dev20261118+cu132",
+    "tvm_ffi": "0.1.15.post2"
+  },
+  "schema": 1
+}

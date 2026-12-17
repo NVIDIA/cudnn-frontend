@@ -47,6 +47,7 @@ from .engine_ids import (
     KDA_ID_BASE,
     FROST_CONV_FPROP_ID_BASE,
     FROST_CONV_WGRAD_ID_BASE,
+    FROST_CONV_DGRAD_ID_BASE,
     MAMBA2_ID_BASE,
 )
 
@@ -138,6 +139,10 @@ class EngineFamily:
     # resolved defaults on explicit replay. The opaque BACKEND_HEURISTIC_ENGINE_ID sentinel may also be declined
     # when its unfiltered fallback cannot be made safe. This is a measured defect, never ranking policy.
     backend_plan_guard: Optional[Tuple[str, str]] = None
+    # Skip analyzer/proposal imports and graph analysis when no slot can be offered.
+    # Declare only when engines do not need cached facts while disabled and backend
+    # guards do not consume those facts. Other families retain their existing hooks.
+    skip_hooks_when_disabled: bool = False
 
     @property
     def id_end(self) -> int:
@@ -202,6 +207,7 @@ _ANCHOR_NODE_TO_FAMILY = {
     "MOE_GROUPED_MATMUL": "frost_gemm",
     "CONV_FPROP": "frost_conv_fprop",
     "CONV_WGRAD": "frost_conv_wgrad",
+    "CONV_DGRAD": "frost_conv_dgrad",
     "SDPA": "frost_sdpa_fwd",
     "SDPA_FP8": "frost_sdpa_fwd",
     "SDPA_MXFP8": "frost_sdpa_fwd",
@@ -291,7 +297,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "gdp",
         "cudnn.linear_attention",
         "GdpEngines",
-        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1)},
+        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1), "gdp_step_frost": EngineSlot(2)},
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
     ),
     EngineFamily(
@@ -342,6 +348,9 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm90_d64_one_wg": EngineSlot(39),
             "sdpa_fwd_sm90_f16_three_wg": EngineSlot(40),
             "sdpa_fwd_sm90_d128_multi_q": EngineSlot(41),
+            "sdpa_fwd_sm90_d192x128_multi_q": EngineSlot(79),
+            # Per-tensor FP8 Q/K/V on the D128 multi-Q body (dense uniform lengths).
+            "sdpa_fwd_sm90_d128_fp8": EngineSlot(82),
             "sdpa_fwd_prefill_sm120_mxfp8": EngineSlot(18),
             "sdpa_fwd_sm100_d256_lookahead": EngineSlot(19),
             "sdpa_fwd_sm100_d256_swap_ab": EngineSlot(20),
@@ -399,6 +408,11 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm100_bi_lookahead": EngineSlot(74, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi": EngineSlot(77, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm100_bi_quad": EngineSlot(78, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm120_bi": EngineSlot(80, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_multi_q": EngineSlot(83, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_lookahead": EngineSlot(84, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_swap": EngineSlot(85, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_quad": EngineSlot(86, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),
@@ -464,9 +478,10 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "frost_conv_fprop",
         "cudnn.conv.frost.fprop_engine",
         "FrostConvFpropEngines",
-        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True)},
+        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True), "conv_small_dense": EngineSlot(2, opt_in=True)},
         analyzer=("cudnn.conv.frost.fprop_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.fprop_heuristics", "propose"),
+        skip_hooks_when_disabled=True,
     ),
     EngineFamily(
         FROST_CONV_WGRAD_ID_BASE,
@@ -476,6 +491,15 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         slots={"frost_conv_wgrad": EngineSlot(0, opt_in=True)},
         analyzer=("cudnn.conv.frost.wgrad_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.wgrad_heuristics", "propose"),
+    ),
+    EngineFamily(
+        FROST_CONV_DGRAD_ID_BASE,
+        "frost_conv_dgrad",
+        "cudnn.conv.frost.dgrad_engine",
+        "FrostConvDgradEngines",
+        slots={"frost_conv_dgrad": EngineSlot(0, opt_in=True)},
+        analyzer=("cudnn.conv.frost.dgrad_heuristics", "analyze_facts"),
+        heuristics=("cudnn.conv.frost.dgrad_heuristics", "propose"),
     ),
     EngineFamily(
         FROST_NORM_FWD_ID_BASE,
@@ -490,6 +514,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
@@ -499,6 +524,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         slots={"norm_bprop_sm100": EngineSlot(0), "norm_bprop_sm90": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
 )
 
@@ -551,6 +577,11 @@ def _resolve(family: EngineFamily, ref: Optional[Tuple[str, str]], what: str):
         return None
 
 
+def _skip_disabled_hooks(family: EngineFamily) -> bool:
+    # Resolvers have no graph: an unlocked_by attribute could still offer a slot.
+    return family.skip_hooks_when_disabled and not family.offered_ids() and not any(slot.unlocked_by for slot in family.slots.values())
+
+
 def resolve_heuristics(family: EngineFamily):
     """The family's proposal callable, or None when it declares none.
 
@@ -559,7 +590,14 @@ def resolve_heuristics(family: EngineFamily):
     block goes (ours first when absent). Mode blocks, the delegating entry and
     dedup happen once for every family in ``engines/heuristics._assemble``.
     """
+    if _skip_disabled_hooks(family):
+        return None
     return _resolve(family, family.heuristics, "heuristics")
+
+
+def _no_facts(graph):
+    """Keep declared analyzers callable without reading a disabled family's graph."""
+    return None
 
 
 def resolve_analyzer(family: EngineFamily):
@@ -568,6 +606,8 @@ def resolve_analyzer(family: EngineFamily):
     Planning resolves it and attaches the record to the frozen graph; the
     family's heuristics and engines then read that same record back.
     """
+    if _skip_disabled_hooks(family):
+        return _no_facts
     return _resolve(family, family.analyzer, "analyzer")
 
 

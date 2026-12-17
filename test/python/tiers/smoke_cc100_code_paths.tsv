@@ -39,7 +39,8 @@ sdpa/frost/test_sdpa_fwd_d512_2x2_sm100.py::test_two_by_two_mask_family[swa]	d51
 sdpa/frost/test_sdpa_fwd_d512_2x2_sm100.py::test_two_by_two_pack_gqa[g128_role_split]	d512 2x2 | pack GQA
 sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_decode_kernel_paged_mixed_lengths[16-NHD]	decode tile d128 | paged
 sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_decode_kernel_pack_gqa_groups[G128]	decode tile | pack GQA groups
-sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_graph_decode_selects_the_decode_tile[HND]	decode tile via graph
+sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_graph_decode_selects_the_decode_tile[HND-eager]	decode tile via graph, eager
+sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_graph_decode_selects_the_decode_tile[HND-replay]	decode tile via graph, replay (split + combine)
 sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_decode_kernel_sliding_window[200]	decode tile | SWA
 sdpa/frost/test_sdpa_fwd_paged_sm100.py::test_paged_graph_matches_reference[d128-16-NHD]	paged f16 d128
 sdpa/frost/test_sdpa_fwd_paged_sm100.py::test_paged_graph_matches_reference[d192x128-16-HND]	paged f16 d192x128 HND

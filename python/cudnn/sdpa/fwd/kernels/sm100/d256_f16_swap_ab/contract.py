@@ -22,6 +22,21 @@ CLUSTER_REDUCE_WIDTH_STEP = 32
 CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0),)
 
 
+# Where sixteen live D128 columns beat the single-Q tile: on cc 10.3 one-KV-head launches lost 4-7 %.
+D128_LIVE16_CCS = ((10, 0),)
+
+
+def d128_live_columns(s_q: int, group: int, device_cc) -> int:
+    """The D128 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads, or 0 where it does not serve them: up
+    to eight rows on two four-warp softmax groups; nine to sixteen on one, on ``D128_LIVE16_CCS`` and for a group that divides
+    the 16-row tile. Other groups past eight rows keep the single-Q tile, which packs them whole
+    (``engines.pack_gqa_requires_divisible``)."""
+    rows = s_q * group
+    if 0 < rows <= 8:
+        return 8
+    return 16 if rows <= 16 and 16 % group == 0 and tuple(device_cc) in D128_LIVE16_CCS else 0
+
+
 def cluster_reduce_decline(
     *, device_cc, d_shape, tile, split_kv, q_rows=None, d_v=None, thd=False, has_sink=False, stats_log2=False, gated=False, o_matches_qkv=True, use_pdl=False
 ):
@@ -63,8 +78,8 @@ def mismatch(facts, knobs):
         return "D256 swap-AB requires positive heads and an integral Q/KV head ratio"
     group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
     if padded_shape(facts) == (128, 128):
-        if not facts.has_paged_kv or tile != 16 or not 0 < facts.s_q * group <= 8:
-            return "D128 half swap-AB requires paged KV, TILE_M=16 and at most eight live Q columns"
+        if not facts.has_paged_kv or tile != 16 or not d128_live_columns(facts.s_q, group, facts.device_cc):
+            return "D128 half swap-AB requires paged KV, TILE_M=16 and at most eight live Q columns (sixteen on cc 10.0 for a group dividing the tile)"
         if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
             return "D128 half swap-AB has no bias, KV-mask or score-output stores"
     if group > tile:

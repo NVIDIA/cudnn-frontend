@@ -1036,6 +1036,15 @@ TEST_CASE("Context serialization", "[context][serialize]") {
     REQUIRE(status.get_message().find("enforce_precompiled") != std::string::npos);
 
     REQUIRE(graph.validate().is_good());
+
+    // disable_cooperative is written only when set, so other graphs keep their JSON and key().
+    REQUIRE_FALSE(j["context"].contains("disable_cooperative"));
+    graph.set_disable_cooperative(true);
+    json j_disable_cooperative = graph;
+    REQUIRE(j_disable_cooperative["context"]["disable_cooperative"] == true);
+    fe::graph::Graph disable_cooperative_deserialized;
+    REQUIRE(disable_cooperative_deserialized.deserialize(j_disable_cooperative).is_good());
+    REQUIRE(json(disable_cooperative_deserialized) == j_disable_cooperative);
 }
 
 TEST_CASE("Conv fprop attributes", "[conv_fprop][serialize]") {
@@ -2319,4 +2328,25 @@ TEST_CASE("Graph::serialize rejects unbuilt candidate; get_name_at_index rejects
     }
 
     cudnnDestroy(handle);
+}
+
+TEST_CASE("Backend plan JSON normalization changes only GPUProfile.cudaDeviceId", "[serialize][determinism]") {
+    namespace psd = cudnn_frontend::graph::plan_serialization_detail;
+    std::string const before =
+        R"({"a":{"cudaDeviceId":5,"GPUProfile":{"cudaDeviceId":9}},"s":"\"GPUProfile\":{\"cudaDeviceId\":7}",)"
+        R"("GPUProfile" : { "x":[1,{"cudaDeviceId":3}], "cudaDeviceId" : 12 , "y":2.50 },"cudaDeviceId":4,"z":[1e3,null]})";
+    std::string const after =
+        R"({"a":{"cudaDeviceId":5,"GPUProfile":{"cudaDeviceId":9}},"s":"\"GPUProfile\":{\"cudaDeviceId\":7}",)"
+        R"("GPUProfile" : { "x":[1,{"cudaDeviceId":3}], "cudaDeviceId" : 0 , "y":2.50 },"cudaDeviceId":4,"z":[1e3,null]})";
+    CHECK(psd::normalize_backend_plan_json(before) == after);
+    CHECK(psd::normalize_backend_plan_json(after) == after);
+
+    for (std::string const unchanged : {R"({"a":1})",
+                                        R"({"GPUProfile":{"b":1},"cudaDeviceId":4})",
+                                        R"({"GPUProfile":3,"c":{"cudaDeviceId":4}})",
+                                        R"({"GPUProfile":{"cudaDeviceId":"x"}})",
+                                        R"({"GPUProfile":{"cudaDeviceId")",
+                                        ""}) {
+        CHECK(psd::normalize_backend_plan_json(unchanged) == unchanged);
+    }
 }

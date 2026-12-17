@@ -33,8 +33,9 @@ from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body
 from . import kda_bprop_f16, kda_bprop_summary_f16, kda_prefill_f16, kda_recompute_f16, kda_summary_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 
 @cute.kernel

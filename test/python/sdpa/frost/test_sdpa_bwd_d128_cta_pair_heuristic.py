@@ -78,6 +78,7 @@ def _select(mode, s_max, form, **over):
 
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
+@pytest.mark.host_only(80)
 def test_cta_pair_config_is_the_truth():
     """Every number the heuristic reads is ONE named constant of the contract module (G10 config-as-truth): the typed domain and its
     default, the S threshold (a multiple of the pair's kv unit and of the q tile), the measured part, the cluster width = the pair body's
@@ -761,7 +762,7 @@ def _kernels(api, case, workspace):
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    return [n for n in names if n.startswith("cudnn_kernel_")]
+    return [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
 
 
 def test_cta_pair_on_declines_by_name_off_the_measured_part():

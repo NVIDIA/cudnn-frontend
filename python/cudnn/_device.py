@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 from contextlib import contextmanager
+from typing import NamedTuple
 
 from . import _pybind_module
 
@@ -263,6 +264,100 @@ class DeviceInfo:
 
     def __repr__(self) -> str:
         return f"DeviceInfo(cuda:{self.ordinal})"
+
+
+# Green contexts and cuCtxGetDevResource first ship in the CUDA 12.4 driver.
+_GREEN_CONTEXT_DRIVER_VERSION = 12040
+
+
+@functools.lru_cache(maxsize=None)
+def _has_green_contexts() -> bool:
+    """The bindings expose cuCtxGetDevResource and the loaded driver is new enough to serve it."""
+    drv = _driver()
+    if drv is None or not hasattr(drv, "cuCtxGetDevResource"):
+        return False
+    err, version = drv.cuDriverGetVersion()
+    return int(err) == 0 and int(version) >= _GREEN_CONTEXT_DRIVER_VERSION
+
+
+class ExecutionPartition(NamedTuple):
+    """The SMs work launched in ``context`` may use on ``device``: a green context's partition, or the
+    whole device. ``context`` is the ``CUcontext`` (None for the whole device)."""
+
+    device: int
+    context: object
+    sm_count: int
+
+    @property
+    def is_whole_device(self) -> bool:
+        return self.sm_count >= device_info(self.device).sm_count
+
+
+def execution_partition(stream, device: int) -> ExecutionPartition:
+    """The partition work launched on ``stream`` runs in: a real stream's own context, else the calling
+    thread's current context when it is on ``device``. Not cached: a destroyed green context's handle
+    can be reused by one with other SMs, and this is a plan-time query."""
+    device = int(device)
+    whole = ExecutionPartition(device, None, device_info(device).sm_count)
+    drv = _driver()
+    if drv is None or not _has_green_contexts():
+        return whole
+    stream = 0 if stream is None else int(stream)
+    if stream not in _default_streams():
+        err, ctx = drv.cuStreamGetCtx(stream)
+    else:
+        err, ctx = drv.cuCtxGetCurrent()
+        if int(err) == 0 and int(ctx) and int(_ck(*drv.cuCtxGetDevice())) != device:
+            return whole
+    if int(err) != 0 or not int(ctx):
+        return whole
+    try:
+        err, resource = drv.cuCtxGetDevResource(ctx, drv.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM)
+    except RuntimeError:  # the bindings know the entry point but the loaded driver lacks it
+        return whole
+    if int(err) != 0:
+        return whole
+    count = int(resource.sm.smCount)
+    return whole if count >= whole.sm_count else ExecutionPartition(device, ctx, count)
+
+
+def kernel_occupancy(binary: bytes, device: int, block_threads: int, dynamic_shared_bytes: int) -> int:
+    """CTAs of ``block_threads`` threads and ``dynamic_shared_bytes`` of dynamic shared memory that one SM of ``device``
+    holds at once, by the driver's occupancy query, of the kernels in a device image (cubin): the fewest of any of them.
+    The image is loaded as a library in the device's primary context and unloaded after.
+
+    Raises ``RuntimeError`` when the driver cannot load the image or answer."""
+    drv = _driver()
+    if drv is None:
+        raise RuntimeError("cudnn: no CUDA device is visible")
+    with execution_context(None, int(device)):
+        library = _ck(*drv.cuLibraryLoadData(binary, None, None, 0, None, None, 0))
+        try:
+            kernels = _ck(*drv.cuLibraryEnumerateKernels(_ck(*drv.cuLibraryGetKernelCount(library)), library))
+            ctas = []
+            for kernel in kernels:
+                function = _ck(*drv.cuKernelGetFunction(kernel))
+                _ck(*drv.cuFuncSetAttribute(function, drv.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic_shared_bytes))
+                ctas.append(int(_ck(*drv.cuOccupancyMaxActiveBlocksPerMultiprocessor(function, block_threads, dynamic_shared_bytes))))
+            return min(ctas)
+        finally:
+            _ck(*drv.cuLibraryUnload(library))
+
+
+def pointer_device(ptr: int) -> int:
+    """The ordinal of the GPU whose device or managed memory ``ptr`` addresses; -1 for host memory, pinned or pageable,
+    and for a null pointer. Asks the CUDA runtime's pointer attributes: older driver bindings report ordinal 0 for every
+    pointer. Raises ``RuntimeError`` when the runtime cannot classify ``ptr``."""
+    if not ptr:
+        return -1
+    from cuda.bindings import runtime as cudart
+
+    err, attrs = cudart.cudaPointerGetAttributes(ptr)
+    if err != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudnn: the CUDA runtime cannot classify pointer {ptr:#x}: {err}")
+    if attrs.type in (cudart.cudaMemoryType.cudaMemoryTypeDevice, cudart.cudaMemoryType.cudaMemoryTypeManaged):
+        return int(attrs.device)
+    return -1
 
 
 @functools.lru_cache(maxsize=None)

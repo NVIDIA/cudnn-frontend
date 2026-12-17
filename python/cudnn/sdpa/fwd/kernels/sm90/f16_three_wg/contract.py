@@ -68,6 +68,42 @@ class Geometry:
         return config, None if config == expected else f"expected {expected}"
 
 
+def _same_tensor(a, b):
+    return a is b or (a.get_uid() == b.get_uid() != 0)
+
+
+def _score_mismatch(facts, knobs):
+    """Why a THD graph's score_max / score_sum_exp cannot ride this body, or None.
+
+    The kernel stores them beside Stats through Stats' own packed addressing, so the present Stats-like ports must share
+    one declared layout and one ragged-offset tensor. Sink, bias, PackGQA, split-KV and paged KV are not wired with them."""
+    if not facts.thd:
+        return "score_max / score_sum_exp need THD (ragged) graphs on this body"
+    for present, feature in (
+        (facts.has_paged_kv, "paged KV"),
+        (facts.has_sink, "a sink token"),
+        (facts.has_bias, "an additive bias"),
+        (knobs is not None and bool(knobs.pack_gqa), "PackGQA"),
+        (knobs is not None and (knobs.split_kv or 1) > 1, "split-KV"),
+    ):
+        if present:
+            return f"score_max / score_sum_exp are not wired with {feature} on this body"
+    ports = [t for t in (facts.stats_t, facts.score_max_t, facts.score_sum_exp_t) if t is not None]
+    ref = ports[0]
+    for port in ports:
+        if getattr(port, "ragged_offset", None) is None:
+            return "score_max / score_sum_exp need ragged offsets on every Stats-like port (packed Stats)"
+        if port.get_data_type() != data_type.FLOAT:
+            return "score_max / score_sum_exp must be FP32"
+        if tuple(port.get_dim()) != tuple(ref.get_dim()) or tuple(port.get_stride()) != tuple(ref.get_stride()):
+            return "score_max / score_sum_exp must share Stats' declared dims and strides"
+        if int(port.get_ragged_offset_multiplier() or 1) != int(ref.get_ragged_offset_multiplier() or 1) or not _same_tensor(
+            port.ragged_offset, ref.ragged_offset
+        ):
+            return "score_max / score_sum_exp must share Stats' ragged-offset tensor"
+    return None
+
+
 def mismatch(facts, knobs):
     if not in_domain(facts):
         return "requires SM90 FP16/BF16 forward and paged KV, a sink or a window at exact D64"
@@ -79,6 +115,10 @@ def mismatch(facts, knobs):
         if not facts.has_paged_kv or (tuned and not facts.thd):
             if facts.thd or facts.has_bias or not (facts.h_q > facts.h_kv and 0 < facts.s_q <= min(DECODE_SHAPED_MAX_S_Q, facts.s_kv)):
                 return "D64 three-WG decode requires short dense GQA queries within the KV length and no bias"
+    if facts.has_score_max or facts.has_score_sum_exp:
+        reason = _score_mismatch(facts, knobs)
+        if reason is not None:
+            return reason
     if knobs is not None:
         if knobs.tile_m not in (None, 64) or knobs.tile_n not in (None, 64):
             return "SM90 sdpa_fwd_sm90_f16_three_wg requires TILE_M=TILE_N=64"

@@ -15,6 +15,14 @@ from typing import Any
 _OPTIONAL_DEPENDENCY_INSTALL_HINT = "Install with 'pip install nvidia-cudnn-frontend[cutedsl]'"
 
 _LAZY_EXPORTS = {
+    "moe_prepare_weights": ("cudnn.moe.batch_invariant.api", "moe_prepare_weights"),
+    "moe_forward": ("cudnn.moe.batch_invariant.api", "moe_forward"),
+    "gated_delta_net_forward": ("cudnn.linear_attention.batch_invariant.gdn.api", "gated_delta_net_forward"),
+    "kimi_delta_attention_forward": ("cudnn.linear_attention.batch_invariant.kda.api", "kimi_delta_attention_forward"),
+    "kimi_delta_attention_extend_forward": ("cudnn.linear_attention.batch_invariant.kda.api", "kimi_delta_attention_extend_forward"),
+    "kimi_delta_attention_verify_forward": ("cudnn.linear_attention.batch_invariant.kda.api", "kimi_delta_attention_verify_forward"),
+    "kimi_delta_attention_accept_tokens": ("cudnn.linear_attention.batch_invariant.kda.api", "kimi_delta_attention_accept_tokens"),
+    "kimi_delta_attention_reset_state": ("cudnn.linear_attention.batch_invariant.kda.api", "kimi_delta_attention_reset_state"),
     "sdpa_forward_jax": ("cudnn.sdpa.jax_api", "sdpa_forward_jax"),
     "sdpa_backward_jax": ("cudnn.sdpa.jax_api", "sdpa_backward_jax"),
     "dense_indexer_kl_forward": ("cudnn.simplified_sparse_attention.api", "dense_indexer_kl_forward"),
@@ -28,6 +36,8 @@ _LAZY_EXPORTS = {
     "grouped_gemm_forward": ("cudnn.gemm.cutedsl.grouped.unfused.api", "grouped_gemm_forward"),
     "dense_gemm_backward": ("cudnn.gemm.cake.dense", "dense_gemm_backward"),
     "gemm_glu_forward": ("cudnn.gemm.cutedsl.dense.swiglu.api", "gemm_glu_forward"),
+    "deco_attention_prepare_forward": ("cudnn.deco_attention.api", "deco_attention_prepare_forward"),
+    "deco_attention_forward": ("cudnn.deco_attention.api", "deco_attention_forward"),
     "gemm_glu_forward_jax": ("cudnn.gemm.cutedsl.dense.swiglu.jax_api", "gemm_glu_forward_jax"),
     "grouped_gemm_dglu_backward": ("cudnn.gemm.cutedsl.grouped.dglu.api", "grouped_gemm_dglu_backward"),
     "grouped_gemm_wgrad_backward": ("cudnn.gemm.cutedsl.grouped.wgrad.api", "grouped_gemm_wgrad_backward"),
@@ -80,6 +90,8 @@ _LAZY_EXPORTS = {
     "mxfp8_quantize_forward": ("cudnn.quantize.batch_invariant", "mxfp8_quantize_forward"),
     "mxfp4_quantize_forward": ("cudnn.quantize.batch_invariant", "mxfp4_quantize_forward"),
     "nvfp4_quantize_forward": ("cudnn.quantize.batch_invariant", "nvfp4_quantize_forward"),
+    "nvfp4_qdq_forward": ("cudnn.quantize.nvfp4_qdq", "nvfp4_qdq_forward"),
+    "nvfp4_qdq_grouped_forward": ("cudnn.quantize.nvfp4_qdq", "nvfp4_qdq_grouped_forward"),
     "block_sparse_attention_forward": ("cudnn.block_sparse_attention", "block_sparse_attention_forward"),
     "block_sparse_attention_backward": ("cudnn.block_sparse_attention", "block_sparse_attention_backward"),
     "block_sparse_attention_fp8_forward": ("cudnn.block_sparse_attention", "block_sparse_attention_fp8_forward"),

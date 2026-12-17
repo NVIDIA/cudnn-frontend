@@ -15,15 +15,21 @@ Every declaration of the `BIKernels.*` modules is checked:
   `Lean.ofReduceBool` as well: the axiom that `Lean.reduceBool c = true` implies `c = true`, i.e. it trusts the
   compiled evaluator (Lean's code generator and interpreter) for the evaluation of these closed Boolean terms.
 
-The quantization cases (`BIKernels.QuantCases`) and every module they import use kernel `decide`, so `decidedTheorems`
-is empty: a `native_decide` added to any of them fails this check until it is named there. -/
+The quantization cases (`BIKernels.QuantCases`) and every module they import use kernel `decide`, except the 24 NVFP4
+4over6 error-term list theorems in `decidedTheorems` below: a `native_decide` added anywhere else fails this check until
+it is named there. -/
 open Lean
 
 def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 def decidedAxiom : Name := ``Lean.ofReduceBool
-/-- The named `native_decide` theorems. The quantization modules and their dependencies decide every case with kernel
-`decide`, so the list is empty and the policy here is Lean's standard axioms only. -/
-def decidedTheorems : List Name := []
+/-- The named `native_decide` theorems: the NVFP4 4over6 error-term lists (16 strings of up to 7 KB per theorem). -/
+def decidedTheorems : List Name :=
+  [``BIK.q46_16_nvfp4_quant_4over6_mae_t4, ``BIK.q46_16_nvfp4_quant_4over6_mae_t6, ``BIK.q46_16_nvfp4_quant_4over6_mse_t4, ``BIK.q46_16_nvfp4_quant_4over6_mse_t6,
+   ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e448_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e448_t6, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e256_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e256_t6,
+   ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e448_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e448_t6, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e256_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e256_t6,
+   ``BIK.q46_48_nvfp4_quant_4over6_mae_t4, ``BIK.q46_48_nvfp4_quant_4over6_mae_t6, ``BIK.q46_48_nvfp4_quant_4over6_mse_t4, ``BIK.q46_48_nvfp4_quant_4over6_mse_t6,
+   ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e448_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e448_t6, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e256_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e256_t6,
+   ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e448_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e448_t6, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e256_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e256_t6]
 def moduleOf (env : Environment) (n : Name) : Option Name :=
   match env.getModuleIdxFor? n with
   | some idx => env.header.moduleNames[idx.toNat]?

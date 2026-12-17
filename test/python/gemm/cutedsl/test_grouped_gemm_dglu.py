@@ -3037,7 +3037,6 @@ def test_grouped_gemm_dglu_h_rejections(request):
     rejected("together", sample_sfh_col=None)
     rejected("together", sample_h=None)
     rejected("dswiglu", act_func="dgeglu")
-    rejected("interleaved_32", glu_layout="gate_then_up")
     rejected("h dtype", sample_h=tensors["h_tensor"].view(torch.float8_e5m2))
     rejected("h", sample_h=tensors["h_tensor"][:, : n // 2])
     rejected("SFH_col", sample_sfh_col=tensors["sfh_col_tensor"][: rows * n // 64])

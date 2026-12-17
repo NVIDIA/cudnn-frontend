@@ -1088,6 +1088,16 @@ def test_reject_thd_on_the_quantized_rows(monkeypatch):
         assert not c.padded and not c.cu_seq_len, name
 
 
+def test_fp8_thd_declines_a_non_positive_scale():
+    """The FP8 THD chain launches with the positive-scale validator, so the row declines a constant scale <= 0 on a THD
+    graph (and its runtime-scale plans, probed at -1, refuse such a value before launch)."""
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+    check = next(s for s in ENGINE_SPECS if s.name == "sdpa_bwd_sm107_fp8").capabilities.declaration_check
+    for scale in (0.0, -0.125, -1.0):
+        assert "positive attn_scale" in (check(SimpleNamespace(thd=True, scale=scale), None) or ""), scale
+
+
 @_requires_cuda_device
 def test_reject_thd_dense_stats(monkeypatch):
     """A ragged graph with a DENSE per-batch Stats tensor: legal cuDNN, and its stride reads as head-major while its storage
@@ -1411,6 +1421,7 @@ def test_stage3_thd_band_arithmetic(tk):
         assert _stage3_thd_needs_zero_fill(causal, window, gran, trim=True, cgrp_tile_m=512) == bool(causal or window is not None)
 
 
+@pytest.mark.host_only(80)
 def test_stage3_thd_arm_is_gated_and_the_records_carry_no_constant_shift():
     """Source + rendering pins for the THD trim: the template keys every line of it on ``_THD_TRIM`` (THD with a trimmed mode), the
     dense and the untrimmed-THD renderings keep their statements, the epilogue's store select follows the per-tile K range, and

@@ -182,20 +182,6 @@ def _kv_tile_bounds(q_block, cta_in_pair, seqlen_q, seqlen_kv, n_kv):
     return b.left, b.unmasked_lo, b.unmasked_hi, b.right
 
 
-def _residual_depth(n_iters, stages: int):
-    """Unconsumed producer arrives on a pre-armed ring at end of tile.
-
-    A consumer started with ``PipelineState.start(phase=1)`` gets its first
-    ``stages`` waits for free, so over ``n_iters`` iterations it consumes only
-    ``max(0, n_iters - stages)`` of the ``n_iters`` arrives the producer made.
-    The residual is therefore ``min(n_iters, stages)`` -- NOT ``stages``.
-
-    Draining a fixed ``stages`` deep hangs whenever ``n_iters < stages``: the
-    extra waits sit on ring slots that were never armed for this tile.
-    """
-    return cutlass.Int32(arith.select((n_iters < cutlass.Int32(stages)).ir_value(), n_iters.ir_value(), cutlass.Int32(stages).ir_value()))
-
-
 def _require(cond, msg):
     """Geometry sanity check; raises instead of assert (asserts vanish under -O)."""
     if not cond:
@@ -724,10 +710,11 @@ def _tmaldg_warp_group(
     # --- cross-CTA drains, OUTSIDE the persistent loop --------------------
     # Both rings are fired by a cross-CTA MMA_COMMIT, so the last iteration's
     # commit is still in flight when this warp exits.  Staying resident until it
-    # lands is what stops the teardown fault.
+    # lands is what stops the teardown fault.  Walk the whole ring: the ring
+    # state carries across tiles, so the last STAGES_KV releases can belong to
+    # earlier tiles; slots never used pass at their pre-armed parity.
     if cutlass.const_expr(CFG.CTA_MMA > 1):
-        _ring_residual = _residual_depth(kv_right - kv_left, CFG.STAGES_KV)
-        for _ in cutlass.range(cutlass.Int32(0), _ring_residual, 1, unroll=1):
+        for _ in cutlass.range_constexpr(CFG.STAGES_KV):
             _wait_c(bars.mb_tma_ring_empty[ring_state.idx], ring_state.phase, dbg, DBG_BAR_RING_EMPTY)
             ring_state = advance(ring_state, CFG.STAGES_KV)
         # One operand load per tile, so exactly one residual arrive.
@@ -859,9 +846,10 @@ def _mma_warp_leader(bars, sched, sOperand, sRing, tmem_ptr_i32, meta_t, n_batch
             tile_no = tile_no + cutlass.Int32(1)
         nvvm.bar_warp_sync(cute.arch.FULL_MASK)
 
+    # Whole-ring walk, as for the TMA ring: the follower's compute lanes release
+    # these slots cross-CTA, and the last STAGES_ACC releases can span tiles.
     if cutlass.const_expr(CFG.CTA_MMA > 1):
-        _acc_residual = _residual_depth(kv_right - kv_left, CFG.STAGES_ACC)
-        for _ in cutlass.range(cutlass.Int32(0), _acc_residual, 1, unroll=1):
+        for _ in cutlass.range_constexpr(CFG.STAGES_ACC):
             _wait_c(bars.mb_acc_empty[acc_state.idx], acc_state.phase, dbg, DBG_BAR_ACC_EMPTY)
             acc_state = advance(acc_state, CFG.STAGES_ACC)
 
@@ -1647,7 +1635,7 @@ def _kernel(
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # ---------------------------------------------------------------------------
@@ -1703,7 +1691,7 @@ def _clamp_thd_input_descs_kernel(
             _clamp_thd_input_descs(base_q_desc, base_do_desc, base_k_desc, base_v_desc, desc_words, meta_t, n_batch, n_clusters)
 
 
-_clamp_thd_input_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_clamp_thd_input_descs_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1786,7 +1774,7 @@ def _seq_thd_input_descs_kernel(
         )
 
 
-_seq_thd_input_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_seq_thd_input_descs_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

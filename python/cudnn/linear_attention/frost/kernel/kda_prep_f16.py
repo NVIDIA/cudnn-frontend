@@ -79,8 +79,9 @@ from ..common.steep_decay import (
     steep_tile_mask,
 )
 from .kda_prep_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
 L2_NORM_EPS: float = 1.0e-6
@@ -312,7 +313,7 @@ def compute_warp_group(
                 if chunk_start + lane_idx < batch_seqlen:
                     beta_value = mBeta[batch_start + chunk_start + lane_idx, head_idx].to(cutlass.Float32)
                     if cutlass.const_expr(cfg.beta_sigmoid):
-                        beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                        beta_value = sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)
 
         bars.mb_raw_ready[raw_stage].wait(raw_parity)
 
@@ -371,6 +372,9 @@ def compute_warp_group(
             steep_last_ptr,
         )
 
+        # FP32 exchange stores reuse the raw gate tile with a different lane permutation.
+        if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
+            nvvm.bar_warp_sync(cute.arch.FULL_MASK)
         for row_off in cutlass.range_constexpr(store_rows):
             if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
                 row = store_row_base + cutlass.Int32(row_off)

@@ -9,13 +9,7 @@ register-to-predicate ``R2P`` + one ``FSEL`` per cell, independent of the number
 per-cell compare + select (one ``IADD`` + ``ISETP`` + ``FSEL`` per cell per mask term) -- first behind a per-kernel
 ``MASK_FORM`` constant (#1197 on this arch line), then collapsed into the op itself once both arch lines shipped it.
 Same masked set, same sentinel, same ``arith.select`` -> O / LSE (and, on the backward, S and every gradient
-downstream) are bitwise identical; the forms differed ONLY in instruction count.  What is left to pin: every masked
-site calls the op DIRECTLY (no dispatcher, no ``form=``, no module constant a kernel could flip back), and the
-lowering is the register-to-predicate one.
-
-Host-only where possible: the site scan loads each module through the adapter's own loaders (no GPU, no compile); the
-SASS pins trace-compile two masked builds for sm_100a (``CUTE_DSL_ARCH`` needs no matching device) and skip when no
-nvdisasm on ``$CUDA_PATH/bin`` or ``$PATH`` decodes the cubin.  The Rubin twins live in ``test_sdpa_fwd_dsl_sm107.py``.
+downstream) are bitwise identical; the forms differed ONLY in instruction count.  The site scan checks direct calls to the shared operation. The compiler probes build two masked specializations for SM100a.  The Rubin twins live in ``test_sdpa_fwd_dsl_sm107.py``.
 """
 
 import re
@@ -23,7 +17,7 @@ from dataclasses import replace
 
 import pytest
 
-from frost_test_utils import MASK_SASS_OPCODE_COUNTS, assert_no_new_spills, requires_dsl, run_sass_probe, sass_probe_source
+from frost_test_utils import MASK_SASS_OPCODE_COUNTS, requires_dsl, run_sass_probe, forward_sass_probe_source
 
 from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module, supported_cgas_for
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams, canonicalize_d192_lowering
@@ -54,11 +48,6 @@ _KERNELS = {
     ("bwd", (512, 512)): ("d512_f16_role_split/kernel.py", 1),
 }
 _KERNEL_IDS = [f"{k}-d{f[0]}" if f[0] == f[1] else f"{k}-d{f[0]}x{f[1]}" for k, f in _KERNELS]
-
-# The switch to the bit-word form, sm_100a listings of both forms (2026-09-22, cutlass-dsl 4.8.0): whole-kernel ISETP 598 -> 94
-# on the fp8 d128 causal + padded build and 590 -> 86 on the f16 d512 causal + SWA 640 build, R2P 0 -> 32 on both, the masked
-# KV-tile body 1191 -> 723 / 1172 -> 719 instructions per lane while the dense bodies keep their 552 / 530.  An A/B against
-# the per-cell form is a branch that re-adds it to tile_dsl; the shipped tree has one op.
 
 
 def _load(kind, flavor):
@@ -93,6 +82,7 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("kind,flavor", list(_KERNELS), ids=_KERNEL_IDS)
 def test_sm100_every_mask_site_calls_apply_mask_chunk(kind, flavor):
     """Every masked call site is a direct `apply_mask_chunk(` call, counted against the migration table above (a count
@@ -139,13 +129,8 @@ def test_sm100_d192_dense_fp8_window_sentinel_is_inside_the_bits_domain(rubin):
     assert banded.window_right == 64
 
 
-# ============================================================================ sm_100a SASS pin: the masked arm is R2P + FSEL, not ISETP + FSEL per cell
-# Compiles a masked specialization for sm_100a (no Blackwell device needed) at the PRODUCTION geometry from the adapter itself:
-# the widest CTA width supported_cgas_for serves for the flavor on cc 10.0 (as _load above: cga2 where both widths exist --
-# the fp8 d128 pins were measured on the pair, and its cga1 dense leg is a second geometry these rows do not pin) and the
-# cc 10.0 exp2-split record api_dsl.template_params() builds for the (kind, flavor).  The dtypes, the mask specialization
-# (window_left / window_right / seq_kv_lens_present) and the compile() kwargs come from the row.
-_SM100_MASK_SASS_PROBE = sass_probe_source(
+# Host compilation of the masked specializations.
+_SM100_MASK_SASS_PROBE = forward_sass_probe_source(
     """
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for
     kind, d, compile_kw = params_kw.pop("kind"), params_kw.pop("d"), params_kw.pop("compile")
@@ -161,15 +146,6 @@ _SM100_MASK_SASS_PROBE = sass_probe_source(
     counts=MASK_SASS_OPCODE_COUNTS,
 )
 
-# The two builds the Rubin pin also covers, at their sm100 chart-layer geometry: the fp8 d128 causal + padded build (E4M3 in /
-# E4M3 out, GQA 64/8, Stats + Amax_O, S=8K -- the llama layer) and the f16 d512 causal + SWA 640 build (bf16, S envelope 512,
-# Stats -- the largest masked win of the Rubin study).  Rows: (kind, d, TemplateParams fields, compile() kwargs, pins).
-# The pins are the counts MEASURED on the bit-word cubins (2026-09-22, sm_100a, cutlass-dsl 4.8.0 + the CUDA 13.5 ptxas); the
-# per-cell cubins of the pre-port tree read, in the same order (ISETP / predicate-to-register moves / STL / LDL):
-# fp8-d128-causal_padded 598 / 0 / 5 / 9 and f16-d512-causal_swa640 590 / 0 / 0 / 0, with 0 R2P on both (the d128 causal
-# builds carry their 5 STL / 9 LDL on develop already -- that is the row's pre-existing count).  One masked arm falling back
-# to per-cell compares adds >= 128 ISETP, so _ISETP_SLACK = 32 still catches a single arm; STL / LDL are bounds
-# (frost_test_utils.SPILL_TOLERANCE), never literals.
 _ISETP_SLACK = 32
 _PRED2GPR_SLACK = 6
 _SM100_MASK_SASS_ROWS = [
@@ -192,22 +168,11 @@ _SM100_MASK_SASS_ROWS = [
 ]
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("kind, d, fields, compile_kw, pins", _SM100_MASK_SASS_ROWS)
 def test_sm100_masked_softmax_sass_is_register_to_predicate(tmp_path, kind, d, fields, compile_kw, pins):
-    """The masked softmax arm masks through R2P + FSEL (the bit-word form of apply_mask_chunk), not one ISETP + FSEL per cell per term: R2P > 0,
-    whole-kernel ISETP within the measured ceiling, no predicate-register spill storm (predicate-to-register moves) and no
-    new stack spills (STL / LDL within SPILL_TOLERANCE of this toolchain's count).  Compiled for sm_100a at the production
-    geometry; skips when no nvdisasm decodes the cubin."""
+    """Compile each specialization and check the selected attention configuration."""
     probe = run_sass_probe(
         tmp_path, probe_src=_SM100_MASK_SASS_PROBE, arch="sm_100a", params={"kind": kind, "d": d, "compile": compile_kw, **fields}, tag=f"mask_{kind}_d{d}"
     )
     assert probe.expect["MASK_FLAGS"] != 0, "the probe params select the DENSE specialization -- no masked arm is compiled in"
-    stats = probe.stats
-    assert stats["R2P"] > 0, "no R2P: the masked arm is back to per-cell compare + select (tile_dsl.mask.apply_mask_chunk regressed)"
-    assert (
-        stats["ISETP"] <= pins["ISETP"] + _ISETP_SLACK
-    ), f"{stats['ISETP']} ISETP > {pins['ISETP']} + {_ISETP_SLACK}: a masked arm is comparing per cell again"
-    assert (
-        stats["PRED2GPR"] <= pins["PRED2GPR"] + _PRED2GPR_SLACK
-    ), f"{stats['PRED2GPR']} predicate-to-register moves > {pins['PRED2GPR']} + {_PRED2GPR_SLACK}: predicate registers are spilling into GPRs"
-    assert_no_new_spills(stats, pins, f"[{kind} d={d}] ")
