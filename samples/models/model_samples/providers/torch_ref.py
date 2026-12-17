@@ -7,7 +7,9 @@
 The functions keep the quantisation rules and every intermediate cast of the kernels on the stored formats (a norm output,
 a SiLU, a gate, the conv taps and the core output of the linear-attention step are each rounded to bf16 where those round them), and they
 accumulate every multiply and every reduction in ``acc`` -- fp64 by default.  fp64 is deliberate: an fp32 reference changes with
-the matmul precision mode of the environment, and a small accumulation error can cross a bf16 rounding midpoint.
+the matmul precision mode of the environment, and a small accumulation error can cross a bf16 rounding midpoint.  The
+linear-attention step rounds each of its values to bf16 ONCE from that precision (:func:`round_bf16`): a cast of an fp64
+tensor rounds twice, and takes the even bf16 neighbour of a value near a midpoint whichever side the value stands on.
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -41,6 +43,29 @@ from ..weights import (
 from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype
 
 BF16 = torch.bfloat16
+
+
+def round_bf16(t: torch.Tensor) -> torch.Tensor:
+    """A value held in the reference's accumulation precision, rounded to bf16 ONCE: to the nearest bf16 value, a tie to
+    the even one.
+
+    A cast of an fp64 tensor to bf16 rounds twice, to fp32 and then to bf16.  A value within half an fp32 unit of the
+    midpoint of two bf16 values becomes that midpoint in fp32, and the second rounding then takes the even neighbour,
+    whichever side of the midpoint the value stood on.  Here the fp32 value in between is formed by rounding to odd: where
+    the value is not an fp32 value, the one of the two fp32 values around it whose last bit is odd.  That value is on the
+    same side of every bf16 midpoint as the fp64 value, and it is a midpoint or a bf16 value only where the fp64 value is
+    one, so the single rounding to nearest-even that follows decides as the fp64 value does -- for subnormal values and
+    at the overflow threshold as well.  A NaN stays a NaN.  A tensor of any other dtype is cast as it is: an fp32 value
+    takes one rounding to bf16 already."""
+    if t.dtype != torch.float64:
+        return t.to(BF16)
+    nearest = t.float()
+    bits = nearest.view(torch.int32)  # sign and magnitude: the pattern of an fp32 value grows by one from a value to the next larger magnitude
+    back = nearest.double()
+    between = (back != t) & ~torch.isnan(t)  # not an fp32 value: the cast took one of the two around it
+    toward = torch.where(back.abs() < t.abs(), bits + 1, bits - 1)  # the other of the two
+    odd = torch.where(between & ((bits & 1) == 0), toward, bits)
+    return odd.view(torch.float32).to(BF16)
 
 
 def quantize(y: torch.Tensor, quant):
@@ -531,7 +556,7 @@ def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
     conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
-    c = F.silu(conv).to(BF16).to(acc)
+    c = round_bf16(F.silu(conv)).to(acc)
     history = slots.conv_storage
     for tap in range(history.shape[1] - 1):
         history[idx, tap] = history[idx, tap + 1]
@@ -561,7 +586,7 @@ def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -
 def gdn_gates(hidden, p, acc) -> torch.Tensor:
     """The beta / alpha projection of the normed hidden rows: ``[rows, 2 V]`` in ``acc``, the beta logits first, every value
     rounded to bf16."""
-    return (hidden.to(acc) @ p.ba_weight.to(acc).T).to(BF16).to(acc)
+    return round_bf16(hidden.to(acc) @ p.ba_weight.to(acc).T).to(acc)
 
 
 def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:
@@ -582,7 +607,7 @@ def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:
     inner = (v - torch.einsum("bhij,bhj->bhi", S, k)) * beta[:, :, None]
     S = S + inner[:, :, :, None] * k[:, :, None, :]
     slots.state[idx] = S.float()
-    return torch.einsum("bhij,bhj->bhi", S, q).float().to(BF16)
+    return round_bf16(torch.einsum("bhij,bhj->bhi", S, q))
 
 
 def gdn_norm_quantize(o, z, p, eps: float, acc) -> ScaledTensor:
@@ -592,7 +617,7 @@ def gdn_norm_quantize(o, z, p, eps: float, acc) -> ScaledTensor:
     o = o.to(acc)
     inv = torch.rsqrt(o.square().mean(-1, keepdim=True) + eps)
     gate = z.to(acc)
-    out = (((o * inv) * p.norm_weight.to(acc)) * (gate / (1 + torch.exp(-gate)))).to(BF16)
+    out = round_bf16(((o * inv) * p.norm_weight.to(acc)) * (gate / (1 + torch.exp(-gate))))
     codes = _e4m3(out.float() / p.out_scale.float())
     return ScaledTensor(codes.reshape(o.shape[0], p.value_heads * p.head_dim), p.out_scale_value)
 
