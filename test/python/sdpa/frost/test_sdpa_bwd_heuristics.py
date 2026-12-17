@@ -298,7 +298,8 @@ def test_sm100_quantized_bodies_are_offered_by_default_and_bounded_outside_their
     def order(**over):
         plans = heuristics.propose("A", _facts(**{**base, **over}), _OFFERED)
         assert [p.engine_id for p in plans if tag(p) == "frost"], ("no quantized body admits the graph", over)
-        return [tag(p) for p in plans]
+        tags = [tag(p) for p in plans]
+        return [t for i, t in enumerate(tags) if i == 0 or t != tags[i - 1]]  # a row's bodies list together
 
     lead, trail = ["frost"], ["backend", "last_resort", "frost"]
     in_box = (dict(h_kv=1), dict(), dict(h_kv=1, causal=False), dict(d_qk=64, d_v=64, window_left=127))
