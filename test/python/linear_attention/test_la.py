@@ -5773,9 +5773,17 @@ def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend
     assert not bool((whole[0] == TRAIN_FILL).all()), "the full buffer was not written under overrides"
     assert bool((whole[1] == TRAIN_FILL).all()), "the full buffer's execute wrote behind it"
     whole.fill_(TRAIN_FILL)
-    with pytest.raises(ValueError, match="train_states storage holds"):
-        execute(whole[0, :1])
+    dlpack_only = lambda t: SimpleNamespace(__dlpack__=t.__dlpack__, __dlpack_device__=t.__dlpack_device__)  # noqa: E731
+    cai_only = lambda t: SimpleNamespace(__cuda_array_interface__=t.__cuda_array_interface__)  # noqa: E731
+    for view in (whole[0, :1], whole[0, :1].reshape(-1)):
+        for producer in (lambda t: t, dlpack_only, cai_only):
+            with pytest.raises(ValueError, match="train_states storage holds"):
+                execute(producer(view))
     assert bool((whole == TRAIN_FILL).all()), "a refused execute wrote behind the producer"
+    for producer in (dlpack_only, cai_only):
+        execute(producer(whole[0]))
+        assert not bool((whole[0] == TRAIN_FILL).all()) and bool((whole[1] == TRAIN_FILL).all())
+        whole.fill_(TRAIN_FILL)
     with pytest.raises(ValueError, match="train_states must be on cuda"):
         execute(torch.full(shape, TRAIN_FILL))
 

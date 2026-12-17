@@ -173,6 +173,16 @@ def _observed_span(data) -> Optional[int]:
     return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
 
 
+def _described_span(tensor) -> Optional[int]:
+    """Element span of the geometry a producer's protocol reported; None when it gave no strides or no nameable dtype."""
+    dim, stride = tuple(tensor.dim), tuple(tensor.stride)
+    if 0 in dim:
+        return 0
+    if tensor.data_type is None or len(stride) != len(dim):
+        return None
+    return 1 + sum((int(size) - 1) * int(step) for size, step in zip(dim, stride))
+
+
 _UNKNOWN_DEVICE = (-1, -1)
 
 
@@ -2928,8 +2938,8 @@ class pygraph:
                 from_graph.append(i)
             ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
             span = _observed_span(data)
-            if span is None and type(data) is not int and 0 in tuple(tensor.dim):
-                span = 0  # the producer's own geometry (its DLPack capsule) holds no element
+            if span is None and type(data) is not int:
+                span = _described_span(tensor)  # the producer's own geometry (its DLPack capsule or array interface)
             if span is not None:
                 span *= _producer_itemsize(data, tensor.data_type)
             native.set_operand(
