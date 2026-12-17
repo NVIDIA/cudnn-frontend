@@ -310,7 +310,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             error_code_t::GRAPH_NOT_SUPPORTED,
             "Bottom right causal mask does not support s_q > s_kv. Please virtually slice the Q tensor and pass it as s_q == s_kv");
 
-        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.has_causal_mask_bottom_right() && (is_bias || is_dropout),
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.has_causal_mask_bottom_right() && (is_bias || is_dropout || is_dropout_custom),
             error_code_t::GRAPH_NOT_SUPPORTED,
             "Bottom right causal mask is only supported with is_bias=False, is_dropout=False.");
 

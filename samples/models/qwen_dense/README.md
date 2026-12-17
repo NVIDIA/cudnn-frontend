@@ -2518,10 +2518,10 @@ call of the layer in a pass:
 | call of a linear-attention layer | served by | why |
 |---|---|---|
 | recurrence | `cudnn.linear_attention.gated_delta_net`, one call a layer and pass | the public operation takes the rows of a pass and the pool as they are |
-| causal conv + SiLU, with its history | reference chain (`torch_ref.gdn_conv`), token by token | cuDNN Frontend's causal-conv operation takes contiguous, aligned rows and a history buffer of its own, where the layer hands a view of the in-projection's rows and keeps three taps a slot; its rounding points against the chain's are not stated, so it would need a twin and a band |
+| causal conv + SiLU, with its history | reference chain (`torch_ref.gdn_conv`), token by token | on this row the chain. cuDNN Frontend's causal-conv operation takes contiguous, aligned rows and a history buffer of its own and rounds once where the chain rounds every tap's product: the row below this one ("The conv and the gated norm on their entries") calls it, with a twin and a band of its own |
 | beta / alpha projection | reference chain (`torch_ref.gdn_gates`) | no entry of cuDNN Frontend serves it apart from the fused step |
-| gated RMSNorm + 8-bit quantise | reference chain (`torch_ref.gdn_norm_quantize`) | `cudnn.GatedNormQuantPrefill` serves the step at 1 to 16,384 rows a call; no row of a pass names it yet: a row of it needs a twin and a band of its own |
-| 8-bit in-projection, out-projection (blocks of their own) | the decode step's rows at the rows of a pass, where they serve; else the reference chain (`torch_ref.linear`) | the next paragraph |
+| gated RMSNorm + 8-bit quantise | reference chain (`torch_ref.gdn_norm_quantize`) | on this row the chain. `cudnn.GatedNormQuantPrefill` serves the step at 1 to 16,384 rows a call: the row below this one calls it, with a twin and a band of its own |
+| 8-bit in-projection, out-projection (blocks of their own) | the decode step's rows at the rows of a pass, where they serve; else the reference chain (`torch_ref.linear`) | the paragraph "The two projections of a linear-attention layer on the decode step's rows" below |
 
 So one row of the table stands for an operation between chains, and its key says so: `torch_ref.gdn_chains` in the
 key stands for the three functions of the chain in the table above and is no function of `torch_ref` itself.
@@ -2551,6 +2551,45 @@ that is not judged element by element. One value head of one sequence, or one ro
 the more rows a call has, the more. The line therefore prints beside it the largest ratio of one (sequence, value head)
 of a call -- for its rows and for its state -- and of one single row, each with its layer and place. They are printed
 and gate nothing: no band is declared for a cell.
+
+**The conv and the gated norm on their entries.** A second kernel row stands below that row and above the chain. A
+plan takes the first row that serves, so a pass runs on it by an override of the block alone
+(`--provider linear_attention.prompt=fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates`,
+or `overrides=` of a session), on compute capability 10.0, in the three provider stacks, at the published head counts
+and the conv's four taps. On that row three of the four parts of the layer are ONE call each for every token of every
+sequence of the pass:
+
+| call of a linear-attention layer | served by | how it is called |
+|---|---|---|
+| causal conv + SiLU, with its history | `cudnn.ops.causal_conv1d`, one call a layer and pass | `causal_conv1d(x, weight, None, "silu", initial_states=<the history of the sequences' slots>, return_final_states=True)`: `x` is `[sequences, channels, tokens]` over one contiguous copy of the pass's conv rows, the history `[sequences, channels, 3]`; what the operation returns as the history behind the call is written back into the slots |
+| beta / alpha projection (the gate values) | reference chain (`torch_ref.gdn_gates`), token by token | no entry of cuDNN Frontend serves it apart from the fused step: it stays reference code |
+| recurrence | `cudnn.linear_attention.gated_delta_net`, one call a layer and pass | as on the row above |
+| gated RMSNorm + 8-bit quantise | `cudnn.GatedNormQuantPrefill(device, 48, eps, bf16=True, quant="e4m3_static")`, one call a layer and pass | `entry(o, z, norm_weight, out_scale, codes, out)`: `o` the rows the recurrence returned, `z` the gate rows as the in-projection left them, the norm weight as stored, the scale as one fp32 element; `codes` and the bf16 rows `out` are buffers of the call |
+
+The band of the row (`gdn_prompt_entries`) holds every part to its own entry's band, on the operands that entry was
+handed in the same call, so no part is charged with the distance of the part in front of it:
+
+* **the conv** sums its four products in fp32 and rounds once, where the chain rounds every product to bf16: its
+  bytes are not the chain's, by its arithmetic. Every element is held within `3e-2 + 3e-2 x |reference|` of the conv
+  with one rounding (`torch_ref.gdn_conv_rows`), the band the operation's own tests hold it to for bf16 operands
+  (`test/python/causal_conv1d/cutedsl/test_causal_conv1d_bulk_sm100.py`); the history it returns is the chain's, byte
+  for byte. The line prints the share of its bytes that are those of the conv with one rounding, and the chain's.
+* **the recurrence** is held to the operation's band as on the row above, against the chain's recurrence token by
+  token on the BLOCK'S conv rows; every other slot of the pool byte for byte.
+* **the gated norm** documents a rounding chain and no tolerance -- fp32 arithmetic and one rounding to bf16 --, so
+  every element of its bf16 rows is held within one bf16 unit, row by row, of the chain's gated norm of the block's
+  own rows: the two bf16 values around the normalised value are that close. Its codes are held byte for byte to the
+  static rule on the bf16 rows the entry wrote (`weights.quantize_fp8`: the reciprocal of the scale formed in fp32 and
+  one multiplication, the entry's documented last step). The chain divides by the scale, so its codes of the same
+  rows are a printed share.
+
+Printed beside them and gated nowhere: the rms ratios against the chain's OWN rows and state, the conv's distance
+included; the shares of code bytes equal to the chain's; the largest ratio of one (sequence, value head) and of one
+row. The seven byte lines of a held pass and the hand-over line are those of the row above: the twin returns the
+chain's own result and leaves the chain's state and history, so a held pass goes on as a pass of reference chains.
+In the kernel check of a traced pass every call of the block launches at least one kernel of the conv and of the
+recurrence -- named and counted, never pinned -- and exactly one of the gated norm's entry. The row has run on
+compute capability 10.0; 10.3 and 10.7 are in the entries' own ranges and the row is widened when it has run there.
 
 **The two projections of a linear-attention layer on the decode step's rows.** The in-projection and the
 out-projection of a linear-attention layer are blocks the decode step has too, and in a pass each has the step's own

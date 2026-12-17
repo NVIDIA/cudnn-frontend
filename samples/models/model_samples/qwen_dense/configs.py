@@ -63,7 +63,10 @@ stack, and the table says so on that row; the decode steps behind a pass run on 
 have a row above their chain.  The recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
 public gated delta-rule operation in its default form (``fe.gated_delta_net+torch_ref.gdn_chains``) where the row was
 run, between the chain's own conv, beta / alpha projection and gated norm; an override of the block
-(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  The two projections of a
+(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  A second row below it is selected
+by an override alone (``linear_attention.prompt=fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``):
+the conv and the gated norm + quantise around that recurrence are then one call each of their own entries of cuDNN
+Frontend, and the beta / alpha projection, which has no entry, stays the chain's.  The two projections of a
 linear-attention layer run on the decode step's own rows at the rows of a pass (``_step_rows``): the out-projection on the
 library's 8-bit multiply (``flashinfer.bmm_fp8``, stack ``native``, 2 to ``PASS_ROWS`` rows), the in-projection on
 ``cudnn.Fp8ProjectionDecode`` (``fe.fp8_projection_decode``, 2 to 32 rows -- a pass of more rows keeps its chain).
@@ -955,6 +958,21 @@ PROMPT_PROVIDERS = {
             band="gdn_prompt_op",
             rows=(2, PASS_ROWS),
             widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128)),
+        ),
+        # the same recurrence with the conv and the gated norm + quantise around it on their own entries of cuDNN Frontend, one
+        # call each for the whole pass (``cudnn.ops.causal_conv1d``, ``cudnn.GatedNormQuantPrefill``); the beta / alpha
+        # projection has no entry and stays the chain's.  Below the row above: a plan takes the first row that serves, so
+        # this one is reached by an override of the block alone, until it has run as the default of a pass
+        ProviderRow(
+            ("cc10.0",),  # the class the row has run on
+            (1, None),
+            (2, None),
+            "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
+            PROVIDER_STACKS,
+            serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more, by an override of the block",
+            band="gdn_prompt_entries",
+            rows=(2, PASS_ROWS),
+            widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128), ("la_conv_width", 4)),
         ),
         _pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token"),
     ],

@@ -538,7 +538,7 @@ def run_gdn2_fwd(
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
     ) + (bool(output_context),)
     if cache_key not in fprop_cache:
-        fprop_cache[cache_key] = build_fprop_graph(
+        built = build_fprop_graph(
             total,
             N,
             H,
@@ -572,7 +572,8 @@ def run_gdn2_fwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
         )
-        select_plan(fprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        fprop_cache[cache_key] = built
 
     graph, t = fprop_cache[cache_key]
 
@@ -1164,7 +1165,7 @@ def run_gdn2_bwd(
         checkpoint_after_block=bool(checkpoint_after_block),
     ) + (has_context, has_context and bool(context_from_forward))
     if cache_key not in bprop_cache:
-        bprop_cache[cache_key] = build_bprop_graph(
+        built = build_bprop_graph(
             total,
             N,
             H,
@@ -1198,7 +1199,8 @@ def run_gdn2_bwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             context_from_forward=has_context and bool(context_from_forward),
         )
-        select_plan(bprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        bprop_cache[cache_key] = built
 
     graph, t = bprop_cache[cache_key]
 
@@ -1970,7 +1972,7 @@ def run_gdn2_summary(
         w_shape=tuple(w.shape),
     )
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_gdn2_summary_graph(
+        built = build_gdn2_summary_graph(
             total,
             N,
             HK,
@@ -1994,7 +1996,8 @@ def run_gdn2_summary(
             a_log_dtype=torch_dtype_to_cudnn(a_log.dtype) if a_log is not None else None,
             dt_bias_dtype=torch_dtype_to_cudnn(dt_bias.dtype) if dt_bias is not None else None,
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 
@@ -2274,7 +2277,7 @@ def run_gdn2_summary_bwd(
         q_shape=tuple(q.shape),
     ) + (bool(output_context), int(checkpoint_every_n_tokens))
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_gdn2_summary_bwd_graph(
+        built = build_gdn2_summary_bwd_graph(
             total,
             N,
             HQ,
@@ -2302,7 +2305,8 @@ def run_gdn2_summary_bwd(
             output_context=bool(output_context),
             checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 
