@@ -10,7 +10,8 @@ the logsumexp Stats, so only the backward is under test. Skipping M on the dQ/dK
 
 A custom mask must be served on SM100, SM103 and SM107 (cuDNN 9.19+, which the FP8 backward there requires). There
 the custom-mask backward is also checked for byte replay and batch invariance under use_deterministic_algorithm.
-MXFP8 shares the graph but has no masked reference here, so its custom-mask backward must decline.
+MXFP8 shares the graph but has no masked reference here, so its custom-mask backward must decline, as must a custom
+mask with bottom-right causal masking. A decline elsewhere must come from the dropout check itself.
 """
 
 import pytest
@@ -35,6 +36,19 @@ def _layout(b):
 
 def _must_serve(mask_source):
     return mask_source == "custom" and torch.cuda.get_device_capability() in ((10, 0), (10, 3), (10, 7)) and cudnn.backend_version() >= 91900
+
+
+def _dropout_decline(mask_source):
+    """The dropout check's own message, where it is the check that declines: cuDNN 9.1+ other than 9.10.0, which
+    decline FP8 backward earlier, and a custom mask off the SM100/SM103/SM107 rows it is served on."""
+    version = cudnn.backend_version()
+    if version < 90100 or version == 91000:
+        return None
+    if mask_source == "generated":
+        return "dropout probability is not supported"
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        return "custom dropout mask is supported only"
+    return None
 
 
 def _graph(io_type):
@@ -103,7 +117,7 @@ def _reference(data, P):
     return torch.cat(o), torch.cat(stats), {name: torch.cat(x) for name, x in grads.items()}
 
 
-def _bwd_graph(b, P, mask_source, deterministic=False):
+def _bwd_graph(b, P, mask_source, deterministic=False, bottom_right=False):
     """Builds the FP8 backward graph for batch b; returns a function that runs it on given data into fresh outputs."""
     dim, stride = _layout(b)
     g, handle, bindings, tensor = _graph(DT.FP8_E4M3)
@@ -124,7 +138,7 @@ def _bwd_graph(b, P, mask_source, deterministic=False):
         scalar("dsq", 1.0), scalar("dsk", 1.0), scalar("dsv", 1.0), scalar("dso", 1.0), scalar("dsdo", 1.0),
         scalar("dss", 1 / s_scale), scalar("dsdp", 1 / GRAD_SCALE),
         scalar("ss", s_scale), scalar("sdq", GRAD_SCALE), scalar("sdk", GRAD_SCALE), scalar("sdv", GRAD_SCALE), scalar("sdp", GRAD_SCALE),
-        attn_scale=D**-0.5, dropout=dropout, use_deterministic_algorithm=deterministic,
+        attn_scale=D**-0.5, dropout=dropout, use_deterministic_algorithm=deterministic, use_causal_mask_bottom_right=bottom_right,
     )  # fmt: skip
     outs = {"dq": dq, "dk": dk, "dv": dv}
     for t in outs.values():
@@ -162,6 +176,8 @@ def _check(mask_source, P):
         run = _bwd_graph(1, P, mask_source)
     except cudnn.cudnnGraphNotSupportedError as e:
         assert not _must_serve(mask_source), f"FP8 backward with a {mask_source} dropout mask declined: {e}"
+        expected = _dropout_decline(mask_source)
+        assert expected is None or expected in str(e), f"declined by another check than the dropout one: {e}"
         return
     if mask_source == "generated":
         data["mask"] = _dumped_mask(data["q"], data["k"], data["v"], P)
@@ -220,3 +236,11 @@ def test_mxfp8_bwd_custom_dropout_declines():
     g = generate_graph_bwd(1, H, H, H, S, S, D, D, D**-0.5, False, with_dropout_mask=True)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="per-tensor FP8"):
         _build(g)
+
+
+@pytest.mark.L0
+def test_fp8_bwd_custom_dropout_with_bottom_right_causal_declines():
+    if not _must_serve("custom"):
+        pytest.skip("reaches the bottom-right check with a custom mask on SM100/SM103/SM107 with cuDNN 9.19+")
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="Bottom right causal mask is only supported with is_bias=False"):
+        _bwd_graph(1, 0.5, "custom", bottom_right=True)
