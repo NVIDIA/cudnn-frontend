@@ -5,9 +5,9 @@
 
 ``cudnn_api`` records an op's public name and stability level and wraps each
 call in an NVTX range named for the public API. ``kernel_range`` marks a kernel
-launch inside it. Both use an NVTX binding the process already has (PyTorch's,
-else the ``nvtx`` package) and do nothing without one. This module imports no
-framework.
+launch inside it. Both use the ``nvtx`` package when it is installed, else
+PyTorch's binding when PyTorch is already loaded, and do nothing without one.
+This module imports no framework.
 
 Ranges are on when an NVTX tool is attached (``NVTX_INJECTION64_PATH`` is set,
 as Nsight Systems does); ``CUDNN_FRONTEND_NVTX=1`` or ``0`` overrides that.
@@ -38,11 +38,6 @@ def api_info(obj):
     return getattr(obj, "__cudnn_api__", None)
 
 
-def kernel_range_name(label):
-    """Return the NVTX name of a kernel launch, or None when ranges are off."""
-    return KERNEL_PREFIX + label if enabled else None
-
-
 def bind():
     # A later torch import can supply a binding; otherwise probe only once.
     global push, pop, probed_torch
@@ -51,16 +46,17 @@ def bind():
         return False
     probed_torch = has_torch
     try:
-        if has_torch:
-            from torch._C import _nvtx
+        import nvtx
 
-            push, pop = _nvtx.rangePushA, _nvtx.rangePop
-        else:
-            import nvtx
-
-            push, pop = nvtx.push_range, nvtx.pop_range
+        push, pop = nvtx.push_range, nvtx.pop_range
     except ImportError:
-        return False
+        if not has_torch:
+            return False
+        try:
+            from torch._C import _nvtx
+        except ImportError:
+            return False
+        push, pop = _nvtx.rangePushA, _nvtx.rangePop
     return True
 
 

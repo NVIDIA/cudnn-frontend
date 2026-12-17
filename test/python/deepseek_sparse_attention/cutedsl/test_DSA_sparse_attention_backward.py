@@ -4521,11 +4521,17 @@ def test_DSA_sparse_attention_backward_wrapper_h96_d576(has_topk_length, request
     )
 
 
-@pytest.mark.L0
-@pytest.mark.parametrize("has_topk_length", [False, True], ids=["sentinel-padding", "lengths"])
+@pytest.mark.parametrize(
+    "has_topk_length,unsplit",
+    [
+        pytest.param(False, False, marks=pytest.mark.L0, id="sentinel-padding"),
+        pytest.param(True, False, marks=pytest.mark.L0, id="lengths"),
+        pytest.param(True, True, marks=pytest.mark.L1, id="unsplit-refill"),
+    ],
+)
 @torch_fork_set_rng(seed=960)
-def test_DSA_sparse_attention_backward_sm100_h96_native_boundaries(has_topk_length, monkeypatch):
-    """Cover empty, partial, and multi-tile rows in the native H96 backend."""
+def test_DSA_sparse_attention_backward_sm100_h96_native_boundaries(has_topk_length, unsplit, monkeypatch):
+    """Run under Racecheck to detect shared Top-K index hazards even when gradients match."""
     _require_sm100()
     if torch.cuda.get_device_capability() not in _TWO_CTA_CAPABILITIES:
         pytest.skip("H96 two-CTA requires compute capability 10.0 or 10.3")
@@ -4535,16 +4541,20 @@ def test_DSA_sparse_attention_backward_sm100_h96_native_boundaries(has_topk_leng
         pytest.skip("Environment not supported: cudnn[cutedsl] not installed")
 
     device = torch.device("cuda")
-    s_q, s_kv, topk_width = 4, 129, 512
+    # Outnumber the two-SM clusters without making every row do a full walk.
+    row_lengths = [0, 1, 65, 129]
+    if unsplit:
+        row_lengths += [512] + [0] * 124
+    s_q, s_kv, topk_width = len(row_lengths), max(row_lengths), 512
     num_heads, head_dim = 96, 576
     softmax_scale = 1.0 / math.sqrt(head_dim)
-    lengths = torch.tensor([0, 1, 65, 129], dtype=torch.int32, device=device)
+    lengths = torch.tensor(row_lengths, dtype=torch.int32, device=device)
 
     q = torch.randn(s_q, num_heads, head_dim, dtype=torch.bfloat16, device=device) / 10
     kv = torch.randn(s_kv, head_dim, dtype=torch.bfloat16, device=device) / 10
     attn_sink = torch.linspace(-2.0, 2.0, num_heads, dtype=torch.float32, device=device)
     topk_idxs = torch.full((s_q, topk_width), -1, dtype=torch.int32, device=device)
-    for row, length in enumerate(lengths.tolist()):
+    for row, length in enumerate(row_lengths):
         if length:
             topk_idxs[row, :length] = torch.randperm(s_kv, device=device)[:length].to(torch.int32)
     topk_length = lengths if has_topk_length else None
@@ -4592,6 +4602,50 @@ def test_DSA_sparse_attention_backward_sm100_h96_native_boundaries(has_topk_leng
         rtol=5e-2,
     )
     _assert_prepared_sm100_backend(prepared_calls, "h96_d576_2cta_m64")
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_DSA_sparse_attention_backward_sm100_h96_index_refill():
+    """Distinct KV values per tile expose stale indices in the ordinary unsplit gather."""
+    _require_sm100_family()
+    from cuda.bindings import driver as cuda
+    from cudnn import DSA
+    from warm_stress import StressCase, assert_warm_stress, stress_validation
+
+    rows, heads, topk = 160, 96, 512
+    q = torch.zeros((rows, heads, 576), device="cuda", dtype=torch.bfloat16)
+    kv = q.new_tensor([1, -1, 2, -2, 4, -4, 8, -8]).repeat_interleave(64)[:, None].expand(topk, 576).contiguous()
+    indices = torch.arange(topk, device=q.device, dtype=torch.int32).expand(rows, topk).contiguous()
+    out = q.new_zeros((rows, heads, 512))
+    lse = torch.full((rows, heads), math.log(topk), dtype=torch.float32, device=q.device)
+    sink = lse.new_full((heads,), -math.inf)
+    inputs = (q, kv, out, torch.ones_like(out), lse, sink, indices)
+    plan = DSA.SparseAttentionBackward(*inputs, softmax_scale=1 / 512)
+    assert plan.check_support()
+    assert plan._backend == "h96_d576_2cta_m64"
+    plan.compile()
+    workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
+    dq, dkv, d_sink = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(sink)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def launch():
+        plan.execute(*inputs, dq, dkv, softmax_scale=1 / 512, workspace=workspace, current_stream=stream, d_sink=d_sink)
+
+    # Uniform probabilities and zero mean give dQ = mean(K²). Only dV contributes
+    # to dKV, with identical powers of two so atomic addition is exact.
+    expected_dkv = torch.zeros_like(kv)
+    expected_dkv[:, :512] = rows * heads / topk
+    case = StressCase(
+        name="D576 H96 Top-K index refill",
+        launch=launch,
+        outputs={"dq": dq, "dkv": dkv, "d_sink": d_sink},
+        reference={"dq": torch.full_like(q, (1 + 4 + 16 + 64) / 4), "dkv": expected_dkv, "d_sink": torch.zeros_like(sink)},
+        thread_blocks=2 * rows,
+        refills_per_launch=topk // 64 - 3,
+    )
+    assert_warm_stress(case, validation=stress_validation(cluster=2))
 
 
 @pytest.mark.parametrize(

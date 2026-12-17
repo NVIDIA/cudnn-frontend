@@ -181,8 +181,8 @@ arbitrary user callbacks.
 | `CSA.csa_compressor_backward_wrapper` (`deterministic=True`) | bprop | BF16 dKV/dScore; FP32 dAPE | Unverified | Supported | Unverified |
 | `CSA.csa_compressor_backward_wrapper` (default atomic dAPE) | bprop | BF16 dKV/dScore; FP32 dAPE | Not guaranteed | Not guaranteed | Not guaranteed |
 | `DSA.sparse_attention_backward_wrapper(return_cli_target=True)` teacher output | bprop auxiliary | FP32 target; FP16/BF16 inputs | Unverified (tests added) | Unsupported | Unsupported |
-| `DSA.sparse_attention_forward_wrapper` | fprop | FP16, BF16 | Unverified | Supported | Supported |
-| `DSA.sparse_attention_backward_wrapper` | bprop | FP16 | Unverified | Replay only | Supported |
+| `DSA.sparse_attention_forward_wrapper` H64, H96 and H128 | fprop | FP16, BF16 | Unverified | Supported | Supported |
+| `DSA.sparse_attention_backward_wrapper` | bprop | FP16 | Unverified | Replay only | Supported except H96 D576 (Replay only) |
 | `DSA.sparse_attention_backward_wrapper` | bprop | BF16 | Unverified | Replay only | Replay only |
 | `DSA.indexer_forward_wrapper` | fprop | BF16 Q/K; BF16 or FP32 weights | Unverified | Supported | Supported |
 | `DSA.indexer_forward_wrapper` | fprop | MXFP8 E4M3 Q/K; E8M0 scales; BF16 weights | Unsupported | Supported | Supported |
@@ -682,7 +682,9 @@ for replay, batch-invariance, and stress-test results.
   have not been requalified on SM103 or SM107; earlier architecture coverage
   remains recorded separately in the test report.
 - `gated_delta_net` on SM90: `gdn_hopper_cuda` is the default engine, for BF16
-  Q/K/V with K=V=128 and an FP32 gate, beta and state. It accepts
+  Q/K/V with K=V=128 and an FP32 gate, beta and state; a forward with grouped
+  value heads writes the same bytes as the same call with `q` / `k` repeated per
+  value head. It accepts
   `batch_invariant=True`, and its bytes are the same with or without it: the
   forward runs one unsplit chain per (sequence, head), and the backward's
   per-(sequence, head) arithmetic does not depend on the batch. Other SM90 GDN
@@ -1141,6 +1143,9 @@ for replay, batch-invariance, and stress-test results.
   rows by ranges of the batch's KV extent, which also changes dQ. SM107 plans
   keep the shard and relay layouts: `'records'` runs as `'shards'` and
   `'chain'` is rejected.
+  For H96 and H128 D576 on SM100/SM103, use `deterministic=True` for
+  repeatable gradients. The default backward path uses unordered atomic
+  additions for dKV.
   SM100-family D512 and D576 plans can also write FP32 dKV.
   The output dtype preserves the selected accumulation order.
 - QSA backward (`qsa_backward`, `qsa_indexed_backward`): set
@@ -1679,7 +1684,7 @@ changes. Measured on B200 (cc 10.0) and B300 (cc 10.3). The four golden cases wr
 bytes on both; other cross-runtime bit identity is unverified. Other GPUs are not served.
 
 A pass-by-value `attn_scale` is a launch argument of all three kernels. One plan
-serves every scale in (0, 2^12], and for each value it writes the bytes the plan
+serves every scale in [2^-64, 2^12], and for each value it writes the bytes the plan
 built with that constant writes, amax included
 ([record](../../test/python/determinism_goldens/README.md#sm100sm103-d128-mxfp8-backward-runtime-attn_scale-2026-12-15-pt)).
 
