@@ -628,6 +628,8 @@ class GroupedGemmGluBf16API(APIBase):
 
         if linear_offset is None:
             linear_offset = 1.0 if self.act_func == "geglu" else 0.0
+        if self._is_sm90 and (geglu_alpha, glu_clamp_max, glu_clamp_min) != (1.702, 7.0, -7.0):
+            raise ValueError("geglu_alpha, glu_clamp_max and glu_clamp_min are fixed at 1.702, 7.0 and -7.0 on SM90")
         situ_beta1_val = self.situ_beta1 if situ_beta1 is None else float(situ_beta1)
         if self.act_func == "situglu":
             if not math.isfinite(situ_beta1_val) or situ_beta1_val <= 0.0:

@@ -1746,6 +1746,7 @@ def grouped_gemm_glu_wrapper_sm100(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
     """Dispatch grouped GEMM GLU with metadata caching.
 
@@ -1841,6 +1842,7 @@ def grouped_gemm_glu_forward(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
     """MoE grouped GEMM fused with a GLU (SwiGLU / GeGLU) epilogue, on SM90 or SM100-class (tcgen05) GPUs.
 
@@ -1929,6 +1931,7 @@ def _check_sm90_glu_arguments(args: dict) -> None:
         "use_pdl",
         "launch_pdl_dependents_at_entry",
         "compact_sfa_sf_warp",
+        "producer_is_pdl_primary",
     ):
         if args[name] not in (None, False):
             raise ValueError(f"{name} is not supported on SM90")
