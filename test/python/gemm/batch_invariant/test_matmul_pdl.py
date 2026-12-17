@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import cudnn
-from pdl_hazards import dump_ptx, pdl_lint, wait_or_exit
+from pdl_hazards import _GLOBAL, _bodies, dump_ptx, pdl_lint, wait_or_exit
 
 pytestmark = pytest.mark.L0
 
@@ -146,6 +146,17 @@ torch.cuda.synchronize()
 """
 
 
+def _assert_early_fold_release(dump):
+    folds = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if dump.launches.get(name) and "_fold_" in name}
+    assert len(folds) == 1, dump.launches
+    name, lines = next(iter(folds.items()))
+    wait = next((i for i, line in enumerate(lines) if "griddepcontrol.wait" in line), -1)
+    release = next((i for i, line in enumerate(lines) if "griddepcontrol.launch_dependents" in line), -1)
+    # The unscaled TF32 fold reads only the workspace partials.
+    load = next((i for i, line in enumerate(lines) if "ld." in line and _GLOBAL.search(line)), -1)
+    assert 0 <= wait < release < load, f"{name}: expected wait < launch_dependents < first partial load, got {wait}, {release}, {load}"
+
+
 def test_ptx_waits_before_global_access_and_never_spins_after_release(gemm_device, tmp_path):
     from cudnn.frost.pdl import graph_pdl_default
 
@@ -165,3 +176,5 @@ def test_ptx_waits_before_global_access_and_never_spins_after_release(gemm_devic
         if enabled:
             findings = pdl_lint(dump)
             assert not findings, "\n".join(findings)
+            if fmt != "bf16":
+                _assert_early_fold_release(dump)
