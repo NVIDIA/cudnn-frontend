@@ -4399,6 +4399,33 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
         }
     }
 
+    // A node's last-resort config (INode::fallback_heuristics_query) goes BEHIND the heuristics' configs: a
+    // deterministic FP8 SDPA backward the caller did not ask for is used only when the backend offers nothing else.
+    std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>> fallback{-1, {}};
+    for (auto &sub_node : sub_nodes) {
+        if (fallback = sub_node->fallback_heuristics_query(); fallback.first != -1) {
+            break;
+        }
+    }
+    auto const enqueue_fallback = [&]() -> error_t {
+        if (fallback.first == -1) {
+            return {error_code_t::OK, ""};
+        }
+        int64_t const plan_count_before = get_execution_plan_count();
+        auto fallback_status            = create_execution_plan(fallback.first, fallback.second);
+        if (fallback_status.is_good()) {
+            CUDNN_FE_LOG_LABEL_ENDL("INFO: Appended fallback engine ID " << fallback.first
+                                                                         << " behind the heuristics' configs.");
+            return {error_code_t::OK, ""};
+        }
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            get_execution_plan_count() != plan_count_before, fallback_status.get_code(), fallback_status.get_message());
+        CUDNN_FE_LOG_LABEL_ENDL("WARN: The backend does not serve the fallback engine ID "
+                                << fallback.first << " for this graph on this device (" << fallback_status.get_message()
+                                << ").");
+        return {error_code_t::OK, ""};
+    };
+
     // Separate OPENSOURCE from cuDNN modes
     bool has_opensource = false;
     std::vector<HeurMode_t> cudnn_modes;
@@ -4450,6 +4477,15 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
                                     << heuristics_status.get_message() << "); the preferred engine stands alone.");
             return {error_code_t::OK, ""};
         }
+        if (heuristics_status.is_bad() && fallback.first != -1) {
+            int64_t const plan_count_before = get_execution_plan_count();
+            CHECK_CUDNN_FRONTEND_ERROR(enqueue_fallback());
+            if (get_execution_plan_count() != plan_count_before) {
+                CUDNN_FE_LOG_LABEL_ENDL("INFO: The heuristics query returned no configs ("
+                                        << heuristics_status.get_message() << "); the fallback engine stands alone.");
+                return {error_code_t::OK, ""};
+            }
+        }
         CHECK_CUDNN_FRONTEND_ERROR(heuristics_status);
 
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Extracting engine configs.");
@@ -4466,6 +4502,8 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
 
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Querying engine config properties.");
         CHECK_CUDNN_FRONTEND_ERROR(plans.query_properties());
+
+        CHECK_CUDNN_FRONTEND_ERROR(enqueue_fallback());
     }
 
     CUDNN_FE_LOG_BANNER("  HEURISTICS QUERY ALL OK  ");

@@ -491,6 +491,13 @@ class INode {
         return {-1, {}};
     }
 
+    // A backend engine config this node accepts only as a last resort: appended BEHIND the heuristics' configs, and
+    // the plan list alone when the heuristics have none (-1 = none). Same rarity rules as override_heuristics_query.
+    virtual std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>>
+    fallback_heuristics_query() const {
+        return {-1, {}};
+    }
+
     // An SDPA forward with one query row (decode); Graph::create_execution_plans reads it.
     virtual bool
     is_single_row_sdpa_forward() const {
