@@ -271,6 +271,14 @@ does not hold is printed as not known and ignored, so a new name for one of them
       counted and the count is a check: a writer that writes every time repairs a wrong tail and hides it.
     - The step launched from Python reads none of those buffers and runs none of those launches. It is the reference:
       a tail run by both arms is wrong in both and passes.
+    - The drafter's passes of a step are recorded as sequences of their own beside the verify step, where the
+      drafter's plans say so too: one for a step behind a verify step, one for the first step behind a prompt. They
+      read the tensors of the recorded verify step and write its window, so they hold that step, are replayed beside
+      it alone (a host test in front of the launch) and are released with it. The row a pass goes on from is a
+      gather by the rows the verify step wrote; the passes stand on cursors of the drafter's cache, which the same
+      one writer hands over, counted. Forced tokens are copied over the window the passes wrote: one request of
+      every gate verifies the drafter's own proposals. A check reads the rows of a replayed pass from the tensors
+      the recorded pass returned; a tap of the drafter's blocks launches the passes from Python.
     - A replayed step returns the ids buffer its next lookup reads, and the session copies into that buffer any
       other tensor it is handed. What a caller hands back is then fed by construction, however it was changed.
       Never skip that copy on the word that a tensor is unchanged -- that it is the one a step returned, or that
@@ -286,6 +294,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
     - In the performance mode the requests of a run that records its step are replays; its traced request stays
       launched from Python (the kernel check and the per-kernel table need the call log) and a second traced request
       replays the first steps, whose GPU busy the `step` line prints. No launch overhead is formed for a replayed step.
+      With draft tokens the mode states what the steps of its timed requests launched from Python by a count the
+      session keeps, and calls its launch path captured only where that count is 0.
     - A recorded step that does not compute what the steps launched from Python compute is a failed check, never a
       fall-back. A count of what a recorded sequence holds is printed as observed only where the installation
       states the sequence, and is then held against the plan; a report sets no GPU-busy figure against a period and

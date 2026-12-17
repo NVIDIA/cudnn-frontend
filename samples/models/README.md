@@ -239,7 +239,7 @@ mode observes it, and an operator may declare a lock applied outside.
 | header | the model (the reductions of the default run, or the checkpoint's directory name, shard count, size and manifest hash), the GPU, the sequence counts, the stack; the `cudnn` version, editable checkout or wheel, a source hash, the installed distribution; the reference's accumulation precision |
 | `served by` | per block: calls per step, provider, entry, the rows the entry serves, and the entry's published record (the GPU class and rows of a published measurement of that entry, `none`, or the reason a row is a fallback: not a measurement of this run or this GPU); the declared regime; then the memory the run needs against what is free, in GiB (2^30 bytes) -- and, where the run keeps a weight on its stored format alone, the part of that need which is the checks' (the reference's bf16 copy of one such weight at a time). Decided and printed before anything is loaded |
 | `stage` | seconds of import, describe (a checkpoint's tokenizer, chat template and shard headers; no weights), plan, read (or draw), merge, dequantise, lay out (a stored weight brought into the row order its kernel multiplies on) and checksum (of every weight the run keeps on its stored format alone) where the stack has such weights, compile and first launch of each compiled form, warm-up, and capture: the decode step recorded as a launch sequence, where the run records it |
-| `step recorded` or `launched from Python` | exactly one of the two, behind the `stage` line of every session: that the decode step is recorded once and replayed for every token, with what the recorded sequence holds -- the CUDA runtime's count where the installation states the sequence, held against the plan kernel by kernel; else the plan's count, worded so; in either form with the count and the name of what only a recording holds (a launch by which an entry initialises scratch it keeps per recording: the same step launched from Python has no such launch) -- or that every step is launched from Python, and why: a functional-validation stack, `--no-capture`, a block of the plan on a fallback row, a step whose kept count is its caller's, a recording the installation declined. A run with draft tokens says in that one line that its verify step and the decode step of its prompt are recorded, with what each sequence holds, and what it launches from Python all the same: the drafter's passes, with their count of block calls |
+| `step recorded` or `launched from Python` | exactly one of the two, behind the `stage` line of every session: that the decode step is recorded once and replayed for every token, with what the recorded sequence holds -- the CUDA runtime's count where the installation states the sequence, held against the plan kernel by kernel; else the plan's count, worded so; in either form with the count and the name of what only a recording holds (a launch by which an entry initialises scratch it keeps per recording: the same step launched from Python has no such launch) -- or that every step is launched from Python, and why: a functional-validation stack, `--no-capture`, a block of the plan on a fallback row, a step whose kept count is its caller's, a recording the installation declined. A run with draft tokens says in that one line that its verify step and the decode step of its prompt are recorded, with what each sequence holds; that the drafter's passes are recorded too -- two sequences, of a step behind a verify step and of the first step behind a prompt -- or that they are launched from Python, with their count of block calls and why; and what it launches from Python all the same: one pass of the drafter in front of every prompt token but the first |
 | `greedy decoding`, a request body's line, `first token:` (with a checkpoint, before anything is loaded) | the decoding rule beside the sampling settings the checkpoint's own `generation_config.json` names, which are not applied; for a request body, every field of it and what the sample does with it; and what the prompt costs before the first new token: one decode step per prompt token, as a count -- or, with `--prompt-route prompt-pass`, the parts every prompt is fed in (per sequence count, where the counts of a run feed other parts) and what serves the blocks of a pass, as the plan of the pass has it (`every block of a pass is a reference chain: no prefill kernel`). The family README has the three ("A request body and its options") |
 | `decoding`, `checks on`, `pass check:` | lines that say what comes next, printed before the phases in which a run prints nothing on standard error: the prompt and the decode loop, the checks and, on route `prompt-pass`, the pass check. The first names the route of the prompt (`through the decode step`, or `in prompt passes (<parts>)`) and says where the text goes: with a checkpoint to standard output, piece by piece as it is generated (or once after the report with `--no-stream`, or to the file of `--text-out`); a seeded run writes its text nowhere |
 | `text path` | render = chat messages to prompt text; tokenize = prompt text to ids, also per prompt token; ids to GPU = the copy of the prompt's ids to the device; text out = ids to text per produced token, inside the loop, with the write of the piece where the text is written as it is generated. With a checkpoint, the first call of the process and the same call repeated |
@@ -504,29 +504,34 @@ not counted, so the new tokens per step of a short request are fewer than the ke
 token is from the request handed to the session to the first new token on the host --
 the prompt's decode steps, each but the first behind one pass of the drafter.
 
-**What a run calls itself.** Every step of the mode with draft tokens is launched from Python -- it records none: the drafter's passes and
-the verify step are not one recorded launch sequence, so the time between two host reads holds the interpreter's
-path between the launches. The run says so three times -- in the line it prints before the load, on the screen's
-`launch path` line, and as the reason `launched from Python` of its record class -- and its record class is
-`orientation` until such a step is recorded and replayed; the file holds `"performance_claim_eligible": false`. The
-other reasons are the plain mode's (a fallback row in a plan of the run, a check that did not hold, kernels that
-were not observed, another process on the GPU, the clocks). A check that does not hold prints no rate and ends the
+**What a run calls itself.** The mode states what it observed, by a count: the block calls its session launched
+from Python between the host read of a timed request's first new token and its last host read
+(`protocol.from_python` of the file). Where the session records its verify step and its drafter's passes a step is
+two replays and that count is 0: the `launch path` line says so, the file holds `"launch_path": "captured"`, and the
+record class is `controlled` where every other condition was observed too -- the timed requests verify the
+drafter's own proposals, the one writer outside the recordings wrote in front of the first two steps of a request
+alone, and the plain mode's conditions (no fallback row in a plan of the run, the checks, the kernels observed, no
+other process on the GPU, the clocks). Where a block call of a step was launched from Python -- the drafter's
+passes on a plan that cannot be recorded, every step of a session that records none -- the time between two host
+reads holds the interpreter's path between those launches: the run says so on the screen's `launch path` line and
+as a reason of its record class, with the count, and the class is `orientation`. The file holds
+`"performance_claim_eligible": false` in either case: a number of record is the median of several controlled runs. A check that does not hold prints no rate and ends the
 run in `[02] FAIL`; kernels that could not be observed end it in
 `[02] RAN <stack> stack (kernels not observed: <reason>)`.
 
 ```text
 cuDNN Frontend model sample: decode performance report with 5 draft tokens
-record class          orientation, not a number of record: launched from Python; ...
-launch path           every step is launched from Python -- the drafter's passes and the verify step are not
-                      one recorded launch sequence -- so the time between two host reads holds the
-                      interpreter's path between the launches: no figure of this report is a controlled figure
+record class          ...
+launch path           every step of the timed requests is two replays -- the drafter's passes and the verify
+                      step, one recorded launch sequence each -- and no block call of a step was launched from
+                      Python: the time between two host reads holds two launches and one host read
 scope       the loop of speculative decoding of one process: no request queue, no scheduler, no network
 model       ..., 64 layers | 1 sequence | greedy verification of the drafted tokens
 drafter     qwen_dense drafter, 18 block calls a pass; draft vocabulary ...
 GPU         ..., compute capability ..., ... SMs | other compute processes: ...
             clocks observed: ... | host load ... on ... cores
 protocol    warm-up ... new tokens | timed 257 new tokens x 3 requests, end token ignored
-            launched from Python, not captured
+            both parts of a step replayed, no block call from Python
 checks      the checked request, against decode steps of the same tokens and against the reference: PASS
             timed requests give the checked request's tokens and kept counts: PASS
             kernels, traced steps: PASS
@@ -542,6 +547,13 @@ plain decode          not run by this mode: --perf without draft tokens reports 
 report file           report-<UTC time>.json (every number, its definition, the protocol, the environment)
 text out              the 257 new tokens of the checked request: goes to stdout after this report
 ```
+
+The screen above is the form of a run whose session recorded its verify step and its drafter's passes. Its `record
+class` line is the run's own, and the rate carries `(orientation)` wherever that class is not `controlled`. Where the
+drafter's passes are launched from Python the `launch path` line reads `... block calls of the steps of the timed
+requests were launched from Python (...)`, and where no step is recorded `every step is launched from Python -- ...`;
+both end `no figure of this report is a controlled figure`, and the last part of the `protocol` lines is then
+`launched from Python, not captured`.
 
 The text of the checked request is written once, behind the report: nothing reaches standard output (or
 `--text-out`) before the checks and the report. The `plain decode` line says what the report does not hold: the
