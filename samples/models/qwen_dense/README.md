@@ -2690,7 +2690,9 @@ pass of chains computes -- so the byte lines keep their gate. Three things follo
   the operation does not fail the check. What the pass itself launches behind its last block call -- the copy of
   the last row of every sequence into the state, a kernel of PyTorch's at several sequences -- is held to PyTorch's
   families and counted on the first line. Where the records cannot be had or cut, nothing was observed, and the
-  line says why. The traced pass has 32,768 rows x layers at most (`tie_out.TRACED_PASS_ROW_LAYERS`): the chains of
+  line says why; a run of the program whose other checks hold then ends in
+  `[00] RAN <stack> stack (kernels not observed: <reason>)`, never in `PASS`, also where its traced steps hold.
+  The traced pass has 32,768 rows x layers at most (`tie_out.TRACED_PASS_ROW_LAYERS`): the chains of
   a pass launch token by token and the profiler keeps a record of every launch. Of a longer part the first tokens
   are traced, as a pass of their own from position 0, and the line names both counts (`1 x 512 tokens, the first of
   the 8,192 of the part: ...` at the published 64 layers); the wiring the check holds is the same at every size.
