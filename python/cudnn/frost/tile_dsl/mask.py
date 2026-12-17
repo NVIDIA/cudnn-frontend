@@ -9,7 +9,7 @@ import cutlass.cute as cute
 from cutlass._mlir.dialects import arith
 from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 
-from .constants import MASK_CAUSAL, MASK_NONE, MASK_PADDED, MASK_SWA  # noqa: F401
+from .constants import MASK_BOUND_LIMIT, MASK_CAUSAL, MASK_NONE, MASK_PADDED, MASK_SWA  # noqa: F401
 
 _NEG_INF_BITS = -3.4028235e38
 
@@ -66,8 +66,8 @@ MASK_WORD_COLS = 32  # columns per keep-word = bits per register
 # With every absolute row / column index below 2**28 (a TMA coordinate keeps S far under that) a
 # window bound below this limit cannot wrap it; a bound at or past it can, and a wrapped `lo` makes
 # the op mask EVERYTHING where the per-cell formula masks nothing.  Enforced at trace time on the
-# Python-int bounds (no instruction); pinned by `test_bits_form_domain_guard`.
-MASK_BOUND_LIMIT = 1 << 30
+# Python-int bounds (no instruction); pinned by `test_bits_form_domain_guard`. MASK_BOUND_LIMIT (constants.py)
+# is that limit.
 _INT32_MAX = 2**31 - 1
 
 

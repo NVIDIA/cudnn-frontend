@@ -201,6 +201,13 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
     }
 
     bool
+    is_fp8_dropout_sdpa() const override final {
+        auto const fp8 =
+            attributes.mma_core_mode == DataType_t::FP8_E4M3 || attributes.mma_core_mode == DataType_t::FP8_E5M2;
+        return fp8 && !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
+    }
+
+    bool
     band_masks_nothing() const {
         return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1 && !attributes.left_bound.has_value() &&
                attributes.diagonal_alignment == DiagonalAlignment_t::BOTTOM_RIGHT &&

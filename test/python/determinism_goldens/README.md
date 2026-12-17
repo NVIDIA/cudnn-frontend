@@ -4,6 +4,122 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Batch-invariant forward paired with the deterministic backward (2026-12-15 PT)
+
+`sdpa/frost/test_sdpa_bi_fwd_det_bwd.py::test_bi_forward_feeds_deterministic_backward` (L0, 24 cells) builds
+`pygraph.sdpa` with the `BATCH_INVARIANT` note and feeds its O and FP32 Stats to `pygraph.sdpa_backward` with
+`use_deterministic_algorithm=True`. Cells: dense BSHD (3 x 640 tokens) and packed THD (700, 257, 1, 130 tokens, element
+ragged offsets, token-major Stats), causal, 8/2 heads, FP16 and BF16, D64 / D128 / D256, with and without a sink. For
+every plan the backward offers:
+
+- an FP64 autograd reference per sequence (error over the batch-wide gradient scale; dSink over its own scale);
+- `assert_replays` (four launches under side-stream work, NaN-filled outputs, a 0xFF workspace) on dQ / dK / dV, equal
+  to the first launch;
+- inputs (Q, K, V, dO, O, Stats) unchanged;
+- batch isolation: sequence 1's forward O / Stats and dQ / dK / dV bytes are unchanged when every other sequence's
+  Q / K / V / dO is redrawn.
+
+With a sink, a backend plan whose dSink moves between launches (within a relative 1e-5) makes the cell xfail; a FROST
+plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, and packed THD skips on SM120 / SM121, where no plan exists.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H200 (SM90, 700 W) | cuDNN 9.30.0.26, CuTe DSL 4.8.0, torch 2.14.1+cu130, FE develop `2d08de8353` + this test | `pytest -m L0 -rxs sdpa/frost/test_sdpa_bi_fwd_det_bwd.py` | 12 passed, 12 xfailed (dSink on engines 6 / 7) |
+| H200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
+| B200 (SM100, 1000 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| B200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
+| B300 (SM103, 1100 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed |
+| GB10 (SM121, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` | D64 / D128 dense: 4 passed, 4 xfailed; the 8 THD cells had no plan (now skipped as a named gap) |
+| GB300 (SM103, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| VR NVL72 (SM107, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 8 passed, 8 xfailed (dSink on engines 17 / 7), 8 skipped (D256: not in the SM107 class) |
+
+Plans exercised: SM90 `sdpa_bwd_sm90` (dense, no sink) and backend engines 6 and 7; SM100 / SM103
+`sdpa_bwd_sm100_d128_pair` (dense D64 / D128, no sink), `sdpa_bwd_sm100_d256` (dense and THD at all three widths, no
+sink) and backend engines 5 and 7.
+
+Not covered: goldens, general batch invariance of the backward
+(not promised), empty sequences, paged K/V, windows and FP8.
+
+### Fused GDP block (2026-12-14)
+
+`linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
+and state pool, K=128, V=64, three Householder steps). Every device case starts from slot buffers filled with arbitrary
+bytes. `test_prefill_equals_chunked_prefill_equals_decode` (6 and 24 heads): a 150-token sequence in one call against
+the same rows cut at 70 and 139, cut on the 64-token block boundaries, as a 101-token call followed by one token per
+call, and as one token per call from the first. `test_a_packed_call_returns_each_sequence_solo_bytes_and_continues_from_its_slots`:
+three sequences of 80, 200 and 37 tokens in one call against each sequence alone, then two of them continued from their
+slots in a second packed call. `test_int64_index_operands_give_the_same_bytes`.
+`test_two_token_calls_and_an_empty_sequence_keep_the_bytes`. `test_the_rows_a_prep_thread_walks_change_no_byte` (6 and
+24 heads): nine sequences of 1 to 600 tokens at positions 0 to 40 with the prep blocks' run length forced to 1, 2, 3,
+5, 8 and 32, every operand of the recurrence compared. `test_the_entry_equals_its_stages_run_apart_and_its_slots_serve_the_op`:
+the entry against its kernels and `gated_delta_product(..., call_invariant=True, open_chunk=...)` launched one by one on
+the same slots. `test_the_block_matches_a_torch_model_of_its_stages`: against an FP32 torch model of the convolution,
+gates and norm around the op's recurrence, within tolerance. `test_the_slot_guards_reach_the_output` (a wrong position,
+a slot outside the pool, a slot named twice: NaN rows for that sequence alone).
+`test_offsets_that_do_not_partition_the_rows_refuse_the_call_and_write_no_slot` (13 `cu_seqlens` on slots in use, as a
+prefill and as a one-token call: rows left to no sequence, offsets far outside the rows, offsets whose difference wraps,
+ranges that are disjoint but not sorted, ranges that overlap, int64 offsets sorted only as 32-bit values; every row
+NaN, no byte of the three slot buffers changed, both sequences continued exactly by the next call) and `test_one_unsorted_offset_among_many_refuses_the_call` (100
+sequences).
+`test_a_declined_call_writes_no_slot` (at a later position and at position 0 on a state row that is not zero),
+`test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature`,
+`test_a_warm_call_reads_no_device_value_on_the_host` (synchronization made an error) and
+`test_a_captured_decode_call_replays` (a CUDA-graph capture of a one-token call replayed at later positions). The other
+cases are host checks of the typed declines. No golden is recorded for this entry.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+| R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+
+The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward of a call on
+slots (unsupported), a sequence past 8192 tokens over a slot.
+
+Stateless call, declines and the saved record (2026-12-16), the same file, 166 cases: `test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots`
+(6 and 24 heads): a 400-token sequence without slot operands against the prefill of a slot and against one-token calls,
+a packed call of nine sequences of 1 to 400 tokens with int64 offsets and a call with an empty sequence against each
+sequence alone, and no byte of a slot buffer written. `test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused`
+(every row NaN). `test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_gradients` (8 heads, the
+first call of that head count): the bytes with grad enabled are the bytes without, also through an `out` that is a
+view, and the gradients are those of the fp32 torch model seeded at the kernels' output, within 0.1 % of the largest
+entry (the default recurrence's backward does not repeat its bytes); a second derivative, an `out` that requires grad
+and the backward of a refused call are declined; `test_a_first_call_without_grad_takes_operands_that_require_grad`
+(a slot call and a stateless call). Added with them: `test_a_pool_without_a_slot_is_declined`,
+`test_an_operand_with_the_lazy_negative_bit_is_declined` (every operand) and
+`test_a_warmed_call_declines_a_lazy_negative_view`, `test_a_strongly_negative_gate_input_keeps_its_decay` (the gate
+against torch at `a + dt_bias` of -18, -17, -12 and -3; the gate's bytes changed where `1 + e^x` rounds to one),
+`test_the_gate_keeps_the_source_rounding_above_the_cancelled_tail` (-16, -16.625, -16.75, -17 against the fp32
+`log(1 + e^x)` and `e^x` forms), `test_a_slot_call_tells_a_graph_that_saved_its_buffers` (a first and a replayed call),
+`test_the_dsl_gate_names_a_compiler_that_cannot_target_the_part`. The saved record
+(`saved=`, a caller-owned `GdpBlockSaved`): `test_a_stateless_call_writes_its_intermediate_rows_into_the_saved_record`
+(6 and 24 heads; ten packed sequences of 0 to 200 tokens, 24 calls on records filled with other bytes: `out` keeps the
+bytes of the call without a record, the record's `core` is the recurrence run on the record's rows, its other fields are
+those of the stages run apart on slots, the signature is replayed by the launcher, every field's version moves, also on
+a call with grad, under `no_grad` with a field that requires grad and in inference mode),
+`test_a_replayed_stateless_call_declines_a_saved_record_it_cannot_write`, and host checks of every field's typed
+declines (`test_a_saved_record_is_declined_by_field`, 47 cases). Version bumps:
+`test_a_saved_field_may_share_a_version_counter_with_an_input_of_a_call_with_grad` (`x`, `saved.q` and `saved.core` as
+views of one tensor, the backward runs) and `test_a_call_declined_in_front_of_its_first_launch_bumps_no_version` (a
+record of the wrong size, a slot call without `open_chunk`, a state of the wrong shape: no version moves and an earlier
+graph on the record stays valid; a failure behind the first launch moves them).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 166 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 165 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 166 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 165 passed, 1 skipped |
+| R100 (SM107, 216 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 166 passed |
+| R100 (SM107, 216 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 165 passed, 1 skipped |
+
+These runs loaded this change's Python sources over a 1.36.0 package built from `develop`. Not covered: a replay or
+batch-invariance statement for the gradients, a stateless call of more than 4096 sequences.
+
 ### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
 
 `sdpa_bwd_sm100_d128_mxfp8` (20637) now takes a pass-by-value FP32 `attn_scale` as a launch argument of its prep, dK/dV
@@ -651,6 +767,28 @@ Not covered here: SM103; packed THD pairs of the 20607 envelope; backward dense
 stride orders other than BSHD-physical storage; an additive (non-boolean)
 KV-mask vector; the one-CTA D192/V128 plan with a bias; cross-runtime byte
 identity. There is no dBias.
+
+### SM100 paged D64 FP8 swap-AB with 16 and 32 MMA columns (2026-12-15 PT)
+
+On cc 10.0, paged per-tensor FP8 D64 decode with 9 to 32 packed rows (G dividing eight) runs one sixteen-column group, all
+live, or two groups in a 32-column MMA tile. The existing goldens `q3-g8-d64` (now the 32-column tile) and `q4-g4-d64` (now
+sixteen live columns) were compared against their committed records in `dbadc732d36612a5`. Their recording runtime (driver API
+13020) no longer exists. The same device now reports 13050, so both IDs were recorded there with develop and with the change
+and compared field by field.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| NVIDIA Graphics Device (cc 10.0, 148 SMs, driver API 13050) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTeDSL 4.8.0, TVM-FFI 0.1.14.post1 | Both IDs: input, O, Stats and Amax hashes identical across the committed record, develop and the change; both record runs pass the FP64 reference. Wide-tile checks: 9 passed |
+
+- **Checked:** `test_wide_d64_swap_ab_replay_batch` (three cases), the D64 Q3 warm refill (592 CTAs, five-slot ring, 256 warm +
+  256 poisoned launches, 0 wrong) and the D128 and dense swap-AB warm-refill controls.
+- **Not run:** the recording runtime itself (driver API 13020); cc 10.3 keeps eight columns. No golden record changed.
+
+```bash
+cd test/python
+CUDNN_DETERMINISM_RECORD=<dir> pytest -m "L0 or L1 or L2" -rA sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "test_golden and (d64-q3-g8 or d64-q4-g4)"
+pytest -m "L0 or L1 or L2" -rA sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "warm_refill or wide_d64"
+```
 
 ### SM100 paged D128 FP8 swap-AB with sixteen live columns (2026-12-09 PT)
 
@@ -3645,7 +3783,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestQSAIndexedQueriesBehindKeys` | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | output, FP32 output, LSE | dQ, dK, dV |
 | CSA compressor focused cases | `CSA.csa_compressor_forward_wrapper`, `CSA.csa_compressor_backward_wrapper` | BF16 pooled output, including exact-zero capacity rows | BF16 dKV/dScore, FP32 dAPE |
 | `TestDSA` | `sparse_attention_forward_wrapper`, `sparse_attention_backward_wrapper` | output, max logits, LSE, optional indexer LSE | dQ, dKV, dSink |
-| `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE (H128 D576: reference inputs) | dQ, dKV, dSink |
+| `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE | dQ, dKV, dSink |
 | `TestDSAIndexerForward` | `indexer_forward_wrapper` | dense scores | — |
 | `TestDSAIndexerBackward` | `indexer_backward_wrapper`, `dense_indexer_backward_wrapper` | — | dIndexerQ, dWeights, dIndexerK, mutated score buffers |
 | `TestDSAIndexerFP8` | `indexer_forward_wrapper` | FP32 scores; SM90 FP32 LSE | — (no backward API for FP8/MXFP8/NVFP4 inputs) |
@@ -8556,27 +8694,28 @@ out_fp32, LSE and deterministic dQ/dK/dV bytes before and after the change. On `
 fail, because K/V longer than Q is rejected, and so do the new K/V row checks of `test_indexed_contract_rejection`.
 SM100 is unverified. SM107 rejects K/V longer than Q.
 
-### DSA: 101 cases
+### DSA: 123 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_determinism.py`:
-56 `TestDSA` cases and 45 `TestDSADeterministicDKV` cases.
+78 `TestDSA` cases and 45 `TestDSADeterministicDKV` cases.
 Each `TestDSA` case checks all returned forward tensors. Backward uses deterministic
 execution and checks dQ, the shared K/V latent gradient dKV, and dSink.
-The three `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
-`(64,576,64)`, and `(128,512,128)`; `(96,576,64)` and `(128,576,64)` run
-forward only. SM100 H96 forward launches the H64 kernel on heads [0, 64) and
-[32, 96), and H128 D576 forward on [0, 64) and [64, 128); their backward is
-not in this suite. The 576-wide path uses all QK dimensions
-but only the first 512 KV dimensions for values.
+The five `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
+`(64,576,64)`, `(96,512,64)`, `(96,576,64)`, and `(128,512,128)`.
+H96 and H128 use a single two-CTA forward kernel with a dynamic head count.
+`(128,576,64)` runs forward only in this table. The H128 D576 deterministic
+dKV cases below consume the public forward output and LSE. Only the first
+512 KV dimensions contribute to values.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_replay` | L0 | fprop/bprop × FP16/BF16 × three layouts, and fprop × FP16/BF16 × H96 and H128 D576; eight executions, input mutation check, numerical reference | 16 |
-| `test_batch_invariance` | L0 | Same sixteen combinations; each sequence alone, packed, reversed, and duplicated | 16 |
+| `test_replay` | L0 | fprop/bprop × FP16/BF16 × five layouts, plus FP16/BF16 H128 D576 forward. Eight executions, input mutation check and numerical reference | 22 |
+| `test_batch_invariance` | L0 | Same 22 combinations with each sequence alone, packed, reversed and duplicated | 22 |
 | `test_selection` | L0 | fprop/bprop × ragged lengths, invalid indices, empty rows, Top-K 65 tail, indexer prefix 512; replay, reference, batch checks | 10 |
 | `test_query_boundary` | L0 | fprop/bprop × H64 with 128/129/257 queries and H128 with 74/75 queries; four replays then batch checks | 10 |
 | `test_neighbor_isolation` | L0 | fprop/bprop; change neighboring Q/KV values and Top-K selection while keeping the target fixed | 2 |
-| `test_golden` | L0 | fprop/bprop; query lengths 3, 2; Top-K 16; three executions, reference, saved hashes | 2 |
+| `test_two_cta_prefix` | L0 | H96/H128 × FP16/BF16 with D512 (prefix 2048) and D576 (prefix 512), one extra token, indexer LSE replay, reference and batch checks | 8 |
+| `test_golden` | L0 | H64 D512 fprop/bprop plus H96 D512 and H128 D576 fprop, query lengths 3 and 2, Top-K 16, three executions, reference and saved hashes | 4 |
 
 Packing shifts valid Top-K indices by the sequence's KV offset. Negative and
 out-of-bounds indices stay invalid; they must not name a neighboring KV row.
@@ -8644,9 +8783,8 @@ out-of-range indices. Duplicate selections repeat a quarter of every row's slots
 and make every query select its sequence's KV row 0 Top-K / 32 times; they
 replay the larger sequence alone, so that row is shared by every query of a
 wave. Duplicates are inside the contract of every conflict-rank layout; no
-shard case uses them. H128 D576 has no public forward kernel: its sequences
-carry reference forward results as fixed backward inputs, so these cases
-compare no forward results.
+shard case uses them. Every layout checks the public forward outputs before
+comparing the corresponding backward results.
 
 Known gaps, stated rather than tolerated:
 
@@ -8676,6 +8814,238 @@ Known gaps, stated rather than tolerated:
   `test_DSA_sparse_attention_backward.py` cover several of these paths.
 - These layouts have no golden records; their bits depend on the plan, and
   for D576 on the SM count.
+
+#### H96 and H128 single-launch forward on SM107 (2026-12-16)
+
+Tested `f341a33e7` on SM107 (208 SMs), driver 620.70.10 (API 13050),
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL 4.8.0
+and TVM FFI 0.1.14. Run from `test/python` with the checkout on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest "$dsa/test_DSA_determinism.py" -m L0 -v -rs --disable-warnings
+python -m pytest "$dsa/test_DSA_sparse_attention_forward.py" "$dsa/test_DSA_sparse_attention_backward.py" \
+  -m 'L0 or L1' -k 'd576_refill or h96_index_refill or singleton_output or head128_long_prefix' -v -rs --disable-warnings
+```
+
+The strict L0 run collected 123 cases. **73 passed, 50 skipped, 0 failed**
+in 39.78 s. SM107 uses shard storage, so 45 SM100/SM103 conflict-rank
+cases skipped. The five existing backward skips cover H128 D512 BF16
+batch invariance and H64 Q129/Q257 and H128 Q74/Q75 query boundaries.
+H96 and H128 passed FP16 and BF16 forward replay, reference and batch
+checks at D512 and D576, including all eight indexer prefix cases.
+
+The four BF16 golden records for `6a1e57dc6b07e546` passed replay and
+independent reference checks before recording in a separate directory.
+Every input and output hash matched the B200 and B300 records listed
+below. A separate strict run verified all four records.
+
+The second run passed 11 cases in 19.50 s. Only the SM100/SM103 H96
+two-CTA backward index refill skipped. H64, H96 and H128 passed both
+single-query output cache orders. All six long-prefix cases matched
+H96 to the first 96 H128 heads byte for byte. At 215 queries and Top-K
+512, H96 and H128 D576 each matched cold launches across 3,000 warm and
+3,000 poisoned launches. The two-CTA control reproduced 200/200 times.
+
+A separate diagnostic used the suite's `sequences`, `pack`, `run` and
+`piece` helpers for the five skipped BF16 D512 shapes plus H96/H128
+D576 Top-K 64 in FP16 and BF16. All nine shapes passed the reference
+and four fixed-layout replays. The first 17 queries ran alone, packed
+with the remaining queries in each order and duplicated, with only
+the target's upstream gradient active. Forward, dQ and dSink bytes
+agreed throughout. The maximum number of differing dKV bytes for
+the first sequence across those packings was as follows.
+
+| Shape | Total queries | Differing dKV bytes |
+| --- | --- | ---: |
+| H96 D576 BF16 | 20 | 2 |
+| H96 D576 FP16 | 20 | 21 |
+| H128 D576 BF16 and FP16 | 20 | 0 |
+| H128 D512 BF16 | 20 | 0 |
+| H128 D512 BF16 | 74 and 75 | 11 |
+| H64 D512 BF16 | 129 and 257 | 2 |
+
+The H96 D576 differences appeared when reversing the two sequences.
+The L0 batch check for this shape compares dKV to the numerical
+reference and checks the invariant outputs byte for byte. All existing
+skips remain in place.
+
+#### H96 and H128 single-launch forward on SM100 (2026-12-16)
+
+Tested `64541b0c2` on NVIDIA B200 (SM100, 148 SMs), driver 620.70.10
+(API 13050), PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26,
+CuTe DSL 4.8.0 and TVM FFI 0.1.14. Run from `test/python` with the checkout
+on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest "$dsa/test_DSA_determinism.py" -m L0 -v -rs --disable-warnings
+python -m pytest "$dsa/test_DSA_sparse_attention_forward.py" "$dsa/test_DSA_sparse_attention_backward.py" \
+  -m 'L0 or L1' -k 'd576_refill or h96_index_refill or singleton_output' -v -rs --disable-warnings
+```
+
+The strict L0 run collected 123 cases. **118 passed, 5 skipped, 0 failed**
+in 199.61 s. All 45 deterministic dKV layout cases passed. All eight FP16
+and BF16 prefix cases passed replay, numerical reference and batch checks
+for H96 and H128 at D512 and D576. The five existing backward skips cover
+H128 D512 BF16 batch invariance and the H64 Q129/Q257 and H128 Q74/Q75
+query boundaries.
+
+The four BF16 goldens for runtime `dc394e91a3a77a98` passed replay and
+independent reference checks before recording in a separate directory.
+All input and output hashes match the B300 records for H64 D512 forward
+and backward (`7a727a3958771fbc`) and H96 D512 and H128 D576 forward
+(`0372e77c1e6eeedd`). The strict run verified all four records.
+
+The second run passed all six cases in 23.80 s. H64, H96 and H128 each
+accepted single-query outputs in both cache orders. H96 and H128 D576
+forward and the H96 D576 backward index refill each had zero differences
+across 3,000 warm and 3,000 poisoned launches. The backward case also
+matched the exact gradient reference. The two-CTA control reproduced
+200/200 times.
+
+A separate diagnostic used the suite's `sequences`, `pack`, `run` and
+`piece` helpers to check all outputs on the five skipped shapes and H96
+D576 at Top-K 64. For each shape, four fixed-layout replays agreed. The
+first 17 queries ran alone and with the remaining queries, in both orders
+and duplicated, with only the target's upstream gradient active. All
+forward and dQ bytes agreed. The largest differing byte counts for that
+target across the three packings were as follows.
+
+| Shape | Total queries | dKV | dSink |
+| --- | ---: | ---: | ---: |
+| H96 D576 BF16 | 20 | 2 | 0 |
+| H96 D576 FP16 | 20 | 21 | 0 |
+| H128 D512 BF16 | 20 | 8 | 87 |
+| H128 D512 BF16 | 74 | 8 | 87 |
+| H128 D512 BF16 | 75 | 9 | 0 |
+| H64 D512 BF16 | 129 | 2 | 0 |
+| H64 D512 BF16 | 257 | 0 | 0 |
+
+The single Q257 observation leaves its existing skip in place. The
+backward guarantee remains repeatability for a fixed batch layout.
+
+#### H96 and H128 single-launch forward on SM103 (2026-12-16)
+
+Source based on `0b13307c0`, B300 SXM6 AC (148 SMs), driver 620.70.10,
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL
+4.8.0, TVM FFI 0.1.14. SM100 and SM107 were unavailable. Run from
+`test/python` with the checkout on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py $dsa/test_DSA_determinism.py $dsa/test_DSA_training.py -m 'L0 or L1 or L2' \
+  -k 'sparse_attention_forward or (golden and (h96 or h128)) or (native_training and (96 or 128)) or (h128 and d576 and not two_cta_prefix)'
+CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_determinism.py -m L0 \
+  -k 'h96 or two_cta_prefix'
+compute-sanitizer --tool racecheck --error-exitcode 89 --kernel-name kns=dsa_fwd_sm100_head128 \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py -m L2 \
+  -k 'executes_all_frozen_instances and (H96 or H128) and indexer0'
+PYTORCH_NO_CUDA_MEMORY_CACHING=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False compute-sanitizer --tool memcheck --error-exitcode 88 --kernel-name kns=dsa_fwd_sm100_head128 \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py -m L1 \
+  -k 'head128_long_prefix'
+# With the CUDA 12.9 CuTe DSL compiler
+CUTE_DSL_NO_CACHE=1 \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py $dsa/test_DSA_determinism.py -m 'L0 or L1 or L2' \
+  -k 'two_cta_prefix or (h96 and not bprop and not golden) or (matches_gather_reference and (96 or 128)) or head128_long_prefix or (executes_all_frozen_instances and H128)'
+```
+
+The CUDA 13.4 forward, training and determinism run passed 147 cases.
+The H96 D512 BF16 golden records the two-CTA reduction order after
+replay and independent reference checks. Both H96 and H128 D576 used
+155 queries and Top-K 512. For each head count, all four outputs
+matched cold launches across 3,000 warm and 3,000 poisoned launches.
+The two-CTA control reproduced 200/200 times. Racecheck passed all
+four D512/D576 cases with zero hazards.
+Memcheck passed all six long-prefix cases with zero errors using uncached
+allocations. The default PyTorch expandable allocator triggered a Fabric
+handle error on its initial `cuMemCreate` probe. The CUDA 12.9 compiler
+run on the same PyTorch CUDA 13.4 build passed 49 cases.
+
+The first H96 and prefix run had 22 passes and two H96 D576 backward
+batch-invariance failures. Reversing sequences of lengths 17 and 3
+changed 2 of 111,744 dKV bytes for BF16 and 21 for FP16 on both the
+two-H64 baseline and the single-launch kernel. The FP16 byte differences
+were not identical. The forward outputs, dQ and dSink matched byte for
+byte in every ordering. H96 D576 checks dKV replay and compares every
+packing to the numerical reference. It makes no dKV batch-invariance claim.
+The final H96 and two-CTA prefix run passed 25 cases, including the
+strict H96 D512 golden check.
+
+#### H128 D576 single-launch forward on SM103 (2026-12-16)
+
+Source based on `dfb1538c2`, B300 SXM6 AC (148 SMs), driver 620.70.10,
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL
+4.8.0, TVM FFI 0.1.14. Run from `test/python` with the checkout on
+`PYTHONPATH`. SM100 and SM107 were unavailable.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+dsa=deepseek_sparse_attention/cutedsl
+python -m pytest -q -rs --disable-warnings "$dsa/test_DSA_determinism.py" -m L0 -k 'h128 and d576 and not golden'
+python -m pytest -q -rs --disable-warnings "$dsa/test_DSA_sparse_attention_forward.py" \
+  "$dsa/test_DSA_determinism.py::TestDSA::test_golden[h128-d576-fprop]" "$dsa/test_DSA_training.py" \
+  -m 'L0 or L1 or L2' -k 'sparse_attention_forward or golden or (native_training and 128 and 576)'
+```
+
+Before moving cluster initialization ahead of TMEM allocation, 14 determinism
+cases and 131 forward, training and golden cases passed with CUDA 13.4. The new
+`0372e77c1e6eeedd/dsa-h128-d576-fprop.json` records the two-CTA reduction
+order after replay and independent reference checks. Its hashes are
+separate from the H64 baselines. The BF16 Q/K tail stress case used
+155 queries and Top-K 512. All four outputs matched cold launches across
+3,000 warm and 3,000 shared-memory poison launches. The two-CTA control
+reproduced 200/200 times.
+
+Racecheck reported a barrier hazard at TMEM allocation on both the original
+D512 kernel and the D576 specialization. The following runs check the shared
+initialization order after moving the existing cluster wait before allocation.
+
+```sh
+fwd="$dsa/test_DSA_sparse_attention_forward.py"
+det="$dsa/test_DSA_determinism.py"
+python -m pytest -q -rs --disable-warnings "$fwd" "$det" "$dsa/test_DSA_training.py" -m 'L0 or L1 or L2' \
+  -k 'head128 or (h128 and (d576 or not bprop)) or (matches_gather_reference and 128) or (native_training and 128 and 576) or (indexer_lse and 128) or (128 and threshold_rescale)'
+compute-sanitizer --tool racecheck --error-exitcode 89 --kernel-name kns=dsa_fwd_sm100_head128 \
+  python -m pytest -q -rs --disable-warnings "$fwd" -m L2 -k 'executes_all_frozen_instances and H128 and indexer0'
+# With the CuTe DSL CUDA 12.9 compiler on the same PyTorch CUDA 13.4 build
+CUTE_DSL_NO_CACHE=1 python -m pytest -q -rs --disable-warnings "$fwd" "$det" -m 'L0 or L1 or L2' \
+  -k '(h128 and d576 and not bprop and not golden) or (matches_gather_reference and 128) or head128_long_prefix or (executes_all_frozen_instances and H128)'
+```
+
+The CUDA 13.4 run passed 52 cases including the strict golden check.
+Racecheck passed both H128 cases (D512 and D576) with zero hazards.
+The CUDA 12.9 compiler run passed 27 cases. Both compiler runs repeated
+the 3,000 warm and 3,000 poisoned launches with zero byte differences.
+
+#### D576 index reuse on SM103 (2026-12-16)
+
+SM103 (80 visible SMs), driver 615.71.10, CUDA 13.4, cuDNN 9.26,
+PyTorch 2.14.0a0, CuTe DSL 4.8.0 (CUDA 13.4), Compute Sanitizer 2026.3.
+Run from `test/python` with `CUDNN_TEST_NO_ISOLATION=1` and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+
+```sh
+suite=deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py
+compute-sanitizer --tool racecheck --error-exitcode 89 python -m pytest -o addopts= -q "$suite::test_DSA_sparse_attention_backward_sm100_h96_native_boundaries"
+python -m pytest -q "$suite::test_DSA_sparse_attention_backward_sm100_h96_index_refill"
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -q -m L0 deepseek_sparse_attention/cutedsl/test_DSA_determinism.py -k h128-d576
+```
+
+Racecheck passed all three H96 cases with zero hazards. The unsplit H96
+stress passed one case with an exact reference for dQ, dKV and dSink,
+3,000 warm launches and 3,000 launches after overwriting shared memory.
+The two-CTA control failed 200/200 times. The input makes atomic additions
+exact, so this does not establish general replay for ordinary dKV.
+The H128 D576 L0 subset passed 12 cases. SM100 was unavailable for this run.
 
 ### SM90 DSA conflict-rank backward: H20 and H200 validation, 2026-11-17
 

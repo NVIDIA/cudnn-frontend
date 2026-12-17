@@ -27,6 +27,7 @@ from cudnn.api_base import APIBase, TensorDesc, TupleDict, ws_align
 from cudnn._device import ensure_current_context as _ensure_current_context
 from cudnn.frost.buffers import cutedsl_arch_requirement_error
 from cudnn.frost.template_loader import load_template
+from cudnn.sdpa.graph_analyzer import positive_scale_refusal
 from cudnn.frost.tile_dsl.constants import (
     DTYPE_BF16,
     DTYPE_E4M3,
@@ -1198,8 +1199,11 @@ class SdpaFwdDsl(APIBase):
 
         ``swap_ab`` (APPENDED): explicit per-tensor FP8 implementation for
         SM100 D64 paged or SM100/SM103/SM107 D128 dense decode. 0 = existing
-        prefill, 1 = swap-AB decode with eight live query columns per token
-        unit. Dense D128 requires CGA1 and one unit. None preserves the existing
+        prefill, 1 = swap-AB decode. A token unit has eight live query columns,
+        except paged D64 on cc 10.0 with a group dividing eight: one sixteen-column
+        group, all live, for 9-16 packed rows, and two (a 32-column MMA tile) for
+        17-32 rows unless TILE_M is 16 (``contract.d64_columns``). Dense D128
+        requires CGA1 and one unit. None preserves the existing
         selection. Unsupported requests fail at support checking; the graph
         exposes this performance choice as the existing SWAP_AB knob.
 
@@ -2069,10 +2073,7 @@ class SdpaFwdDsl(APIBase):
         """An execute-time attn_scale this plan serves, in natural units; ValueError otherwise."""
         scale = float(scale)
         if not self.runtime_scale_sign and not scale > 0:
-            raise ValueError(
-                f"runtime attn_scale = {scale}: this plan needs a positive attn_scale (its kernel compiles the scale's sign); "
-                "bind attn_scale as a constant or choose another plan"
-            )
+            raise positive_scale_refusal(scale, "its kernel compiles the scale's sign")
         return scale
 
     def runtime_scale_arg(self, scale: float) -> float:
@@ -4928,9 +4929,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
 
         # D64 uses the same 128-element physical envelope: TMA zero-fills
-        # the extra columns, with no staging copy. Up to four eight-column
-        # token units cover short MTP queries without running both 128-row
-        # prefill sub-tiles. D128 keeps its existing one-unit envelope.
+        # the extra columns, with no staging copy. Short MTP queries run
+        # swap-AB token units (d64_columns) instead of both 128-row prefill
+        # sub-tiles. D128 keeps its existing one-unit envelope.
         explicit_fp8_decode = self.swap_ab == 1 and self._fp8_swap_ab_leg()
         fp8_d64_decode = explicit_fp8_decode and self.flavor == (64, 64)
         if explicit_fp8_decode and (not self.paged or self._device_cc == (10, 7)):
@@ -4967,8 +4968,14 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            live = 8 if fp8_d64_decode else d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
-            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
+            q_tile, live = 16, d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
+            if fp8_d64_decode:
+                from .kernels.sm100.d128_fp8_swap_ab.contract import d64_columns
+
+                q_tile, live = d64_columns(decode_rows, decode_pack, self._device_cc, self.tile_m)
+            params = Sm100DecodeTemplateParams(
+                **vars(replace(params, decode_q_tile=q_tile, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live
+            )
         return params
 
     def compile(self) -> None:

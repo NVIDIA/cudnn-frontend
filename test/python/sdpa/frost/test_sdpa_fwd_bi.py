@@ -111,17 +111,22 @@ def _descales(g, vp, descale):
     return kw
 
 
-def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, bi_class=None, **paging):
-    """``bi_class``: the op's batch-invariant class (sdpa's ``batch_invariant``); None leaves it to the note."""
+def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, bi_class=None, right_bound=None, **paging):
+    """``bi_class``: the op's batch-invariant class (sdpa's ``batch_invariant``); None leaves it to the note. ``right_bound``:
+    the band's right bound on a bottom-right anchor, in place of ``causal``; a bound past every key leaves a non-causal row
+    whose left bound ``window`` is anchored at its own position."""
     if bi_class is not None:
         paging["batch_invariant"] = bi_class
+    if right_bound is None:
+        paging["use_causal_mask_bottom_right"] = causal
+    else:
+        paging.update(diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT, diagonal_band_right_bound=right_bound)
     return g.sdpa(
         q=q,
         k=k,
         v=v,
         generate_stats=True,
         attn_scale=1.0 / math.sqrt(_dims(d)[0]),
-        use_causal_mask_bottom_right=causal,
         use_padding_mask=True,
         seq_len_q=ql,
         seq_len_kv=kl,
@@ -376,6 +381,7 @@ def _dense(
     capacity=1,
     causal=True,
     bi_class=None,
+    right_bound=None,
 ):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
@@ -413,7 +419,9 @@ def _dense(
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, **paging)
+    o, st = _sdpa(
+        g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, right_bound=right_bound, **paging
+    )
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -779,6 +787,25 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
         split_seen |= wide.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
         _assert_rows_equal(reference, wide.launch(plan), f"capacity 8, plan {wide.g.get_plan_name_at_index(plan)}")
     assert split_seen or not HAS_SPLIT
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("page", [8, 32, 64, 256])
+def test_swap_ab_last_tile_dead_rows_every_plan(page):
+    """The swap-AB placement zeroes the last 128-key tile's dead V rows only through the partial page's end (later pages
+    load as TMA-OOB zeros; a page of a whole tile or more keeps every dead row). The pool past each length is NaN, and the
+    lengths leave 1, a page -1, a page +1 and 127 live keys in the last tile: every plan keeps the fused rows."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    decode = [(0, 895 + t, 896 + t) for t in sorted({1, page - 1, page + 1, 127} & set(range(1, 128)))]
+    base = _dense(reqs, decode, d, dtype, page=page)
+    if not any("_bi_swap" in base.g.get_plan_name_at_index(plan) for plan in base.plans):
+        pytest.skip("no swap-AB decode plan on this arch")
+    reference = base.launch()
+    exact = _reference(reqs, d)
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"page {page}, plan {base.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
@@ -1469,9 +1496,9 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("chunks", [32, 33])
-def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
-    """The ordered fixup folds up to 32 chunks within a warp and more with the block scan: a one-request decode over 32
-    and over 33 chunks stores the fused plan's bytes under every split plan."""
+def test_split_fixup_across_fold_segments(d, chunks):
+    """The ordered fixup folds 32-chunk segments: a one-request decode over one and over two segments (32 and 33 chunks)
+    stores the fused plan's bytes under every split plan."""
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=(chunks * 512,))
     run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
@@ -1479,6 +1506,30 @@ def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
     fused = [p for p in run.plans if p not in split]
     assert split and fused, run.plans
     reference = run.launch(fused[0])
+    for plan in split:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("chunks, overflow", [(65, 1), (97, 33)], ids=["first-buffer", "second-buffer"])
+def test_split_fixup_never_folds_a_stale_overflowed_partial(chunks, overflow):
+    """The ordered fixup's two register buffers alternate 32-chunk segments, so a last segment of one chunk (65 or 97
+    chunks) reuses registers that still hold an earlier segment's partials. With Q = K = 0 and V = 2^126 in column 0 of
+    chunk ``overflow``, that chunk's partial O overflows to +inf: every split plan stores the fused plan's bytes (+inf in
+    column 0), not the NaN of inf * 0 from a stale slot past the last live one."""
+    dtype, d = torch.bfloat16, 64
+    n = chunks * 512
+    q = torch.zeros(n, H_Q, d, dtype=dtype, device="cuda")
+    k = torch.zeros(n, H_KV, d, dtype=dtype, device="cuda")
+    v = torch.zeros(n, H_KV, d, dtype=dtype, device="cuda")
+    v[overflow * 512 : (overflow + 1) * 512, :, 0] = 2.0**126
+    run = _dense([(q, k, v)], [(0, n - 1, n)], d, dtype, page=64)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) > 0]
+    fused = [p for p in run.plans if p not in split]
+    assert split and fused, run.plans
+    reference = run.launch(fused[0])
+    assert torch.isinf(reference[(0, n - 1)][0].float()[..., 0]).all(), "the fused plan's column 0 overflows to +inf"
     for plan in split:
         _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
 
@@ -1566,6 +1617,35 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
         **extra,
     )
     warm_stress.assert_warm_stress(case, validation=validation)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB persistent walk is the SM100 / SM103 class's")
+@pytest.mark.parametrize("d, kv_dtype", [(128, None), (256, None), (256, torch.float8_e4m3fn)], ids=["d128", "d256", "d256-e4m3_kv"])
+def test_swap_ab_walk_rows_match_fused_over_unbalanced_lengths(d, kv_dtype):
+    """The persistent walk's CTAs find their shares of the launch's chunks by scanning the requests 32 at a time, so over
+    more than 32 requests whose lengths differ by orders of magnitude, most ending in a partial chunk, a share starts in a
+    later block of requests and mid-way through a request's chunks. Every row stores the fused plan's bits."""
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.batch_invariant import PERSIST_CTAS_PER_SM
+
+    if kv_dtype is not None and d not in FP8_KV_DIMS:
+        pytest.skip("the swap-AB placement takes FP8 K/V at D256")
+    dtype = torch.bfloat16
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    lengths = (6100, 1, 513, 64, 2049, 1500, 777, 4097, 129, 3000) * 12
+    # More chunks than the walk has CTAs, so its shares cut inside requests.
+    assert H_KV * sum(-(-n // 512) for n in lengths) > PERSIST_CTAS_PER_SM * sms
+    reqs = _problem(dtype, d, lengths=lengths, kv_dtype=kv_dtype)
+    run = _dense(reqs, [(r, n - 1, n) for r, n in enumerate(lengths)], d, dtype, page=64)
+    swap = {}
+    for plan in run.plans:
+        name = run.g.get_plan_name_at_index(plan)
+        knobs = run.g.get_engine_and_knobs_at_index(plan)[1]
+        if name.startswith(SWAP) and knobs.get(cudnn.knob_type.PACK_GQA, 0):
+            swap.setdefault(knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0), plan)
+    assert {0, 2} <= set(swap), [run.g.get_plan_name_at_index(p) for p in run.plans]
+    fused = run.launch(swap[0])
+    _assert_rows_equal(fused, run.launch(swap[2]), f"persistent walk against {run.g.get_plan_name_at_index(swap[0])}")
 
 
 @pytest.mark.L0
@@ -2344,6 +2424,96 @@ def test_key_mask_with_a_sliding_window(d):
         run = _dense(reqs, segments, d, dtype, sink=sink, window=window, page=page, nan_before_window=page is not None, key_mask=_tree_key_mask)
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+# A right bound past every key: the window's left edge on a bottom-right anchor, with no causal edge.
+_PAST_EVERY_KEY = 1 << 29
+
+
+def _causal_tree_key_mask(n, r):
+    """The tree key set inside the causal edge: a row's set does not depend on how many keys follow it."""
+    p, k = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
+    return _tree_key_mask(n, r) & (k <= p)
+
+
+def _image_span_key_mask(n, r):
+    """Causal rows plus a bidirectional span (an image): tokens 100 .. 355 see each other, later keys included."""
+    p, k = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
+    keep = k <= p
+    keep[100:356, 100:356] = True
+    return keep
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 64, 256])
+@pytest.mark.parametrize("mask", ["causal_tree", "image_span"])
+def test_key_set_with_a_window_under_a_wide_band(d, mask):
+    """An explicit key set ANDed with a sliding window (FlashInfer's custom mask with ``window_left``), spelled as a
+    non-causal band: a bottom-right anchor, the window as the left bound and a right bound past every key. An all-keys mask
+    stores the unmasked band's bits; every row stores, under every plan and phase whose rows see the same key set (pages
+    wholly before the window filled with NaN, requests reversed), the reference rows' bits, which are within the usual
+    tolerance of FP64 over mask AND window, a sink included. A row's set under the image span reaches keys after it, so its
+    phases keep every request's full key range; the causal tree's sets do not depend on the keys after a row, so it also
+    runs chunked prefill and decode at earlier positions. D256 serves key_mask on the swap-AB placement only (decode and
+    verify rows over pages)."""
+    dtype, window = torch.bfloat16, 200
+    key_mask = {"causal_tree": _causal_tree_key_mask, "image_span": _image_span_key_mask}[mask]
+    lengths = _lengths_for(d)
+    if d == 256 and mask == "image_span":
+        # D256 checks decode and verify rows only: request 1 ends inside the span, so its verify row 354 sees key 355
+        lengths = (lengths[0], 356) + tuple(lengths[2:])
+    reqs = _problem(dtype, d, lengths)
+    n0, n1, n2 = lengths[:3]
+    sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
+    band = dict(window=window, right_bound=_PAST_EVERY_KEY)
+    # every segment ends at its request's length, so each row sees its whole request
+    tails = [(0, n0 - 1, n0), (1, n1 - 1, n1), (2, n2 - 1, n2), (3, 0, 1)]
+    verify = [(0, n0 - 5, n0), (1, n1 - 2, n1), (2, n2 - 6, n2)]
+    earlier = [(0, p, p + 1) for p in (0, 199, 511, 512)] + [(1, 300, 301), (2, 37, 38)] if mask == "causal_tree" else []
+    if d == 256:
+        reference = _dense(reqs, tails + verify + earlier, d, dtype, sink=sink, page=64, key_mask=key_mask, **band).launch()
+    else:
+        for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", tails, 16)):
+            unmasked = _dense(reqs, segments, d, dtype, page=page, **band).launch()
+            run = _dense(reqs, segments, d, dtype, page=page, nan_before_window=page is not None, key_mask=_all_keys_mask, **band)
+            for plan in run.plans:
+                _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask under the wide band, {label}, plan {run.g.get_plan_name_at_index(plan)}")
+        reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, key_mask=key_mask, **band).launch()
+    if mask == "image_span":
+        # a causal upper bound must fail the reference check: some reference row sees a key after itself
+        assert any(key_mask(lengths[r], r)[row, row + 1 :].any().item() for r, row in reference), "no reference row sees a later key"
+    exact = _reference(reqs, d, sink=sink, window=window, key_mask=key_mask, causal=False)
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    phases = {
+        "paged decode, NaN before the window": (tails, 16),
+        "paged decode, reversed": (tails[::-1], 64),
+        "paged verify, NaN before the window": (verify, 16),
+    }
+    if d != 256:
+        phases["prefill over paged K/V, NaN before the window"] = (_full(reqs), 16)
+    if mask == "causal_tree":
+        phases["paged decode at earlier positions"] = (earlier, 16)
+        if d != 256:
+            phases["chunked prefill"] = ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None)
+    for label, (segments, page) in phases.items():
+        run = _dense(reqs, segments, d, dtype, sink=sink, page=page, nan_before_window=page is not None, key_mask=key_mask, **band)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+def test_band_bound_past_the_mask_arithmetic_is_declined():
+    """A right bound at 2**30 or a left bound past it is refused at admission, naming the parameter."""
+    reqs = _problem(torch.bfloat16, 128)
+    for band, name in (
+        (dict(window=200, right_bound=1 << 30), "diagonal_band_right_bound"),
+        (dict(window=(1 << 30) + 1, right_bound=0), "diagonal_band_left_bound"),
+    ):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=name):
+            _dense(reqs, _full(reqs), 128, torch.bfloat16, key_mask=_causal_tree_key_mask, **band)
 
 
 @pytest.mark.L0
@@ -3215,6 +3385,44 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 
     runs(chain, same)
     runs(replayed(chain), same)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("d, n", [(256, 16), (256, 97), (64, 40)])
+def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n):
+    """The ascending fixup folds each row through its last live slot (L > 0); a later slot's O may never have been stored.
+    Rows with empty slots inside their live chunks (stored zero O), dead slots after them and no live slot at all, over one to
+    four 32-slot segments, store the same O and Stats bytes whether those dead slots hold NaN or zeros, and finite O."""
+    from cudnn.frost.compiled_cache import positional_entry
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+    B, H, SQ = 1, 4, 1
+    gen = torch.Generator(device="cpu").manual_seed(7 + n)
+    o_part = torch.randn(B * n, SQ, H, d, generator=gen) * 8
+    ms = torch.randn(B * n, H, SQ, generator=gen) * 4
+    ell = torch.rand(B * n, H, SQ, generator=gen) * 50 + 1
+    after = torch.zeros(B * n, SQ, H, d, dtype=torch.bool)
+    for h, live in enumerate((n, n - 9, 1, 0)):
+        for k in range(n):
+            if k >= live or k % 7 == 3:
+                ms[k, h, 0], ell[k, h, 0] = -float("inf"), 0.0
+                o_part[k, 0, h] = 0.0
+                after[k, 0, h] = k >= live
+    ml = torch.cat([ms.reshape(-1), ell.reshape(-1)]).cuda()
+    fn = positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=d, has_lse=True, ascending=True))
+    outs = []
+    for dead in (0.0, float("nan")):
+        slab = o_part.masked_fill(after, dead).cuda()
+        o_out = torch.full((B, SQ, H, d), float("nan"), dtype=torch.bfloat16, device="cuda")
+        lse_out = torch.full((B, H, SQ), float("nan"), device="cuda")
+        stream = torch.cuda.current_stream().cuda_stream
+        fn(slab.data_ptr(), ml.data_ptr(), o_out.data_ptr(), lse_out.data_ptr(), (B, H, SQ, d), n, o_out.stride(), lse_out.stride(), stream, None)
+        torch.cuda.synchronize()
+        assert torch.isfinite(o_out.float()).all(), f"dead slots holding {dead}: a never-stored slot reached O"
+        outs.append((o_out.view(torch.int16), lse_out.view(torch.int32)))
+    assert torch.equal(outs[0][0], outs[1][0]), "O bytes depend on a dead slot after the last live one"
+    assert torch.equal(outs[0][1], outs[1][1]), "Stats bytes depend on a dead slot after the last live one"
 
 
 _SWAP_PDL_PROBE = """

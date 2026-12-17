@@ -1540,11 +1540,16 @@ def _bi_mma_warp_group(
 @cute.jit
 def _bi_zero_v_tail(v_slot_base, row_lo):
     """Zero key rows ``[row_lo, TILE_N)`` of one V slot: whole 128 B rows of every 64-column subtile (the swizzle only
-    permutes granules inside a row), then make the generic-proxy stores visible to the MMA."""
+    permutes granules inside a row), then make the generic-proxy stores visible to the MMA. A box-loaded paged tile stops at
+    the partial page's end: the rows past it are pages past the batch's last live page, which load as TMA-OOB zeros. This
+    one warp's loop sits on the last PV MMA's path, so its cost is linear in the rows it stores."""
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
     zero = cutlass.Int32(0)
     row_granules = CFG.V_SWZ_BYTES // 16
-    rows = cutlass.Int32(TILE_N) - row_lo
+    row_hi = cutlass.Int32(TILE_N)
+    if cutlass.const_expr(PAGED_KV and not GATHER and PAGE_SIZE < TILE_N and TILE_N % PAGE_SIZE == 0):
+        row_hi = (row_lo + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE) * cutlass.Int32(PAGE_SIZE)
+    rows = row_hi - row_lo
     per_sub = rows * cutlass.Int32(row_granules)
     for g in cutlass.range(lane, per_sub * cutlass.Int32(TILE_O // GRANU_ELEMS), 32, unroll=1):
         sub = g // per_sub
@@ -1676,12 +1681,18 @@ def _bi_epilogue(
 
 
 @cute.jit
-def _bi_seg_chunks(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, seqlen_q, seqlen_kv):
-    """Live absolute chunks of a batch's units (one token unit, no window: chunks [0, n))."""
+def _bi_seg_tiles(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, seqlen_q, seqlen_kv):
+    """Live KV tiles of a batch's units (one token unit, no window: tiles [0, n))."""
     _lo, hi, _k, _q, _l = _bi_unit_bounds(
         seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, cutlass.Int32(0), seqlen_q, seqlen_kv, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(SPLIT_KV)
     )
-    return (hi + cutlass.Int32(BI_CT - 1)) // cutlass.Int32(BI_CT)
+    return hi
+
+
+@cute.jit
+def _bi_seg_chunks(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, seqlen_q, seqlen_kv):
+    """Live absolute chunks of a batch's units (one token unit, no window: chunks [0, n))."""
+    return (_bi_seg_tiles(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, seqlen_q, seqlen_kv) + cutlass.Int32(BI_CT - 1)) // cutlass.Int32(BI_CT)
 
 
 @cute.jit
@@ -1695,21 +1706,57 @@ def _bi_seg_advance(seq_kv_lens_tensor, seq_q_lens_addr, seqlen_q, seqlen_kv, n_
 
 
 @cute.jit
+def _bi_seg_lane_tiles(seq_kv_lens_tensor, seq_q_lens_addr, b, seqlen_q, seqlen_kv, n_batch):
+    """Live KV tiles of batch ``b`` (0 past the last batch, whose lengths are never read past)."""
+    t = _bi_seg_tiles(seq_kv_lens_tensor, seq_q_lens_addr, cute.math.min(b, n_batch - cutlass.Int32(1)), seqlen_q, seqlen_kv)
+    return _select_i32(b < n_batch, t, cutlass.Int32(0))
+
+
+@cute.jit
 def _bi_seg_begin(seq_kv_lens_tensor, seq_q_lens_addr, seqlen_q, seqlen_kv, n_batch, n_groups):
-    """This CTA's contiguous share [start, end) of the launch's live items, and the cursor at ``start``. Every role computes
-    it identically from the same lengths."""
+    """This CTA's contiguous share [start, end) of the launch's live items, and the cursor at ``start``. CTA k takes items
+    [floor(k N / n), floor((k + 1) N / n)) of the launch's N live items. Every role computes it identically from the same
+    lengths, each with a whole converged warp: its lanes read 32 batches per step and prefix-sum them by shuffles, so a
+    role reads ceil(B / 32) lengths in turn instead of walking the batches one by one. One loop body serves both passes (the
+    first counts N, the second finds the batch holding ``start``): every role inlines it, and a larger body stalls each
+    CTA's start on instruction fetch."""
+    lane = cutlass.Int32(cute.arch.lane_idx())
+    n_blk = (n_batch + cutlass.Int32(31)) // cutlass.Int32(32)
+    n_cta = cutlass.Int64(cute.arch.grid_dim()[0])
+    cta = cutlass.Int64(cute.arch.block_idx()[0])
     total = cutlass.Int32(0)
-    for b in cutlass.range(0, n_batch, 1, unroll=4):
-        total = total + n_groups * _bi_seg_chunks(seq_kv_lens_tensor, seq_q_lens_addr, b, seqlen_q, seqlen_kv)
-    n_cta = cutlass.Int32(cute.arch.grid_dim()[0])
-    cta = cutlass.Int32(cute.arch.block_idx()[0])
-    start = cutlass.Int32((cutlass.Int64(cta) * cutlass.Int64(total)) // cutlass.Int64(n_cta))
-    end = cutlass.Int32((cutlass.Int64(cta + cutlass.Int32(1)) * cutlass.Int64(total)) // cutlass.Int64(n_cta))
-    n_b0 = _bi_seg_chunks(seq_kv_lens_tensor, seq_q_lens_addr, cutlass.Int32(0), seqlen_q, seqlen_kv)
-    item, b, cum, n_b = _bi_seg_advance(
-        seq_kv_lens_tensor, seq_q_lens_addr, seqlen_q, seqlen_kv, n_batch, n_groups, start, cutlass.Int32(0), cutlass.Int32(0), n_b0
-    )
-    return item, end, b, cum, n_b
+    start = cutlass.Int32(0)
+    end = cutlass.Int32(0)
+    b = cutlass.Int32(0)
+    cum = cutlass.Int32(0)
+    n_b = cutlass.Int32(0)
+    cum_i = cutlass.Int32(0)
+    for step in cutlass.range(0, n_blk + n_blk, 1, unroll=1):
+        find = step >= n_blk
+        if step == n_blk:
+            start = cutlass.Int32((cta * cutlass.Int64(total)) // n_cta)
+            end = cutlass.Int32(((cta + cutlass.Int64(1)) * cutlass.Int64(total)) // n_cta)
+        base = (step - _select_i32(find, n_blk, cutlass.Int32(0))) * cutlass.Int32(32)
+        c = (_bi_seg_lane_tiles(seq_kv_lens_tensor, seq_q_lens_addr, base + lane, seqlen_q, seqlen_kv, n_batch) + cutlass.Int32(BI_CT - 1)) // cutlass.Int32(
+            BI_CT
+        )
+        it = n_groups * c
+        ii = it
+        for offset in (1, 2, 4, 8, 16):
+            ii = _select_i32(lane >= cutlass.Int32(offset), ii + cute.arch.shuffle_sync_up(ii, offset), ii)
+        blk = cute.arch.shuffle_sync(ii, 31)
+        # Prefixes do not decrease across the lanes, so the batch holding ``start`` sits at the lane count of those ending
+        # at or before it.
+        src = cute.math.min(cute.arch.popc(cute.arch.vote_ballot_sync(cum_i + ii <= start)), cutlass.Int32(31))
+        h_cum = cute.arch.shuffle_sync(cum_i + ii - it, src)
+        h_c = cute.arch.shuffle_sync(c, src)
+        hit = find & (start >= cum_i) & (start < cum_i + blk)
+        b = _select_i32(hit, base + src, b)
+        cum = _select_i32(hit, h_cum, cum)
+        n_b = _select_i32(hit, h_c, n_b)
+        total = total + _select_i32(find, cutlass.Int32(0), blk)
+        cum_i = cum_i + _select_i32(find, blk, cutlass.Int32(0))
+    return start, end, b, cum, n_b
 
 
 @cute.jit
