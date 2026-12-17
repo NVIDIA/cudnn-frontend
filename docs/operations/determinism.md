@@ -148,6 +148,10 @@ arbitrary user callbacks.
 | `conv_depthwise` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
 | `conv_small_dense` graph engine | fprop | FP16, BF16 | Supported (tested MMA configurations) | SM100: Supported (tested configurations); SM103: Unverified | Supported (tested configurations) |
 | `conv_small_dense` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
+
+
+| `conv_low_channel` graph engine | fprop | FP16, BF16 | Unsupported | SM100: Supported for fixed configurations; SM103: Unverified | Supported for fixed configurations |
+| `conv_low_channel` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
 | `gated_delta_product` (GDP) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `use_qk_l2norm_in_kernel`, at the default `qk_l2norm_eps` and at a custom one | fprop, bprop | BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `call_invariant=True` (`gdp_step_frost`: `batch_invariant=True`, three Householder steps, K=128, V=64) | fprop; bprop is declined | BF16 | Unsupported | Supported; a prefix of a sequence also returns the whole sequence's bytes for its tokens. A sequence past 8192 tokens is cut at fixed positions of its own (8192, then every 2048 tokens up to 32768, then every 8192), with the same statement | Unverified |
@@ -758,6 +762,24 @@ for replay, batch-invariance, and stress-test results.
   until that lane passes.
   The engine's geometry, compiler, alignment and workspace requirements apply.
   Backward/dgrad/wgrad are unsupported; fallback plans are outside this contract.
+
+
+- Low-channel convolution: pin `conv_low_channel` (FROST convolution slot 3)
+  through the graph plan API. There is no separate determinism switch.
+  Channels-last FP16/BF16 forward cross-correlation supports optional channel
+  bias followed by optional ReLU, with FP32 accumulation and intermediates.
+  The engine's geometry, alignment and runtime requirements still apply.
+  Replay is checked for every admitted configuration; batch invariance and
+  changed-neighbor isolation cover every kernel module. Refilled tcgen05
+  stages also pass warm stress on SM100 and SM107. These statuses apply to
+  fixed configurations, not byte equality between different reduction paths
+  or whole-graph backend/FROST routing. L0 tests cover all four fitted
+  configurations and default knobs of the pinned engine, including row-local
+  partial tiles and both tcgen05 refill paths; broader sweeps remain L1.
+  Automatic ranking uses per-sample geometry. The expanded leading/default batch
+  matrix passes on SM100 and SM107 for the tested configurations.
+  SM103 is unverified locally and always trails automatic backend routing;
+  residual addition, dgrad and wgrad are unsupported by this engine.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
