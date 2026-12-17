@@ -23,9 +23,9 @@ def _score_grid_y(device, max_q, heads, batch):
     return max(1, -(-target // max(1, token_tiles)))
 
 
-def _use_wgmma_score(max_q, batch):
-    # WGMMA grid_y covers batch <= 65535; very short decode calls (max_q < 16) use the warp-MMA path.
-    return batch <= 65535 and max_q >= _WGMMA_MIN_Q
+def _use_wgmma_score(max_q, batch, k):
+    # WGMMA TMA requires 16-byte-aligned kbar, grid_y covers batch <= 65535, and short decode (max_q < 16) uses warp-MMA.
+    return batch <= 65535 and max_q >= _WGMMA_MIN_Q and k.data_ptr() % 16 == 0
 
 
 def _q_is_16b_aligned(q):
@@ -110,8 +110,8 @@ def select(
             dtype = {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16, torch.float8_e4m3fn: cutlass.Float8E4M3FN}[q.dtype]
             wdtype = None if weights is None else (cutlass.BFloat16 if weights.dtype == torch.bfloat16 else cutlass.Float32)
             launch_stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
-            if _use_wgmma_score(max_q, batch):
-                compile_score_wgmma(heads, dtype, wdtype, pos is not None, _q_is_16b_aligned(q), k.data_ptr() % 16 == 0)(
+            if _use_wgmma_score(max_q, batch, k):
+                compile_score_wgmma(heads, dtype, wdtype, pos is not None, _q_is_16b_aligned(q))(
                     q,
                     k,
                     weights,

@@ -567,11 +567,11 @@ def test_qsa_select_constant_weight_matches_explicit_w_and_reads_a_strided_slab(
 
 
 @needs_dsl_floor
-@pytest.mark.skipif(_cc() != (9, 0), reason="the SM90 scorer reads kbar without TMA, so any element alignment is admitted")
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 falls back to the scalar warp-MMA scorer when kbar is not 16-byte aligned")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, _E4M3])
 @pytest.mark.parametrize("shift", ["one_element", "four_bytes"])
-def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_is_bitwise_the_aligned_selection(dtype, shift):
-    """A contiguous kbar that does not start on a 16-byte boundary selects bitwise what the aligned copy selects."""
+def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_matches_reference(dtype, shift):
+    """A contiguous kbar off a 16-byte boundary falls back cleanly on SM90 and matches the fp64 reference."""
     device = torch.device("cuda")
     lengths, n_blocks = [900, 333], 240
     qi, kbar, cu = _inputs(lengths, n_blocks, device, seed=17)
@@ -585,14 +585,9 @@ def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_is_bitwise_the_aligned_sele
     aligned = qsa_select_forward(qi, kbar, cu, top_k=64)
     unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
     torch.cuda.synchronize()
-    # Slot order is unspecified: pair each score with its block id before comparing bytes.
-    for out in (aligned, unaligned):
-        out["block_ids"], order = torch.sort(out["block_ids"], dim=-1)
-        out["scores"] = torch.gather(out["scores"], -1, order)
-    assert torch.equal(aligned["block_ids"], unaligned["block_ids"])
-    assert torch.equal(aligned["scores"].view(torch.int32), unaligned["scores"].view(torch.int32))
     ref = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=1e-3)
+    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=1e-4)
+    _assert_selection(unaligned["block_ids"], unaligned["scores"], ref, 64, tie_tol=1e-4)
 
 
 @needs_dsl_floor
