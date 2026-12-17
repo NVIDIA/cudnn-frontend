@@ -11,6 +11,8 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
 * where each row serves: per stack, GPU class, row count and sequence count, and where the chain below it does;
 * the head of a pass is planned at the rows it is called with -- one per sequence -- by the four readers of the count
   (the row and the entry's own check, the first use, the compile, the census), and a plan of a step is as it was;
+* a short part behind a step's override of the gate / up block runs on the row of the full chunk's plan, the chain,
+  where the load kept no stored codes for the entry;
 * stack ``native`` without the library declines, by name: it does not fall to a chain;
 * both kinds of 4-bit operand a pass hands the library's multiply, and the launch that brings a chain's block scales
   into its layout in the census of such a call and in the planned kernel table of the run;
@@ -275,6 +277,73 @@ def test_the_load_compiles_the_head_of_a_pass_at_one_row_per_sequence(monkeypatc
     assert chunk == 512 and of_pass.block_tokens == {block: 1 for block in HEAD} and session.plan.block_tokens == {}
     assert _counts(asked, "compile", of_pass) == {block: {(2, 1 if block in HEAD else chunk)} for block in of_pass.rows}
     assert _counts(asked, "compile", session.plan) == {block: {(2, 1)} for block in session.plan.rows}
+
+
+# ---------------------------------------------------------------------- a short part behind a step's override
+def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_the_full_chunk(monkeypatch):
+    """A step's override of the gate / up block (``--provider mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize``)
+    selects no row of a pass, and it takes the block's 4-bit codes out of what the load keeps: the step is on the chain
+    by the override and the full chunk by its rows, so no plan the load is planned with multiplies on the weight in
+    the entry's row order (``stored_weights``, ``stored_layouts``).  The table still has the entry's rows for a pass of
+    2 to 64 rows.  A short prompt -- or the short last part of a long one --, planned at its first pass behind the
+    load, runs the block on the row of the full chunk's plan, the chain: called on what such a load holds, a bf16 copy
+    and no stored codes, it computes, where the entry would stop at the weight, and the forms the session checks
+    before a step hold with the plan of that part among its plans.  Without the override the load keeps the codes and
+    the part is on the entry; a part planned before the load is a plan of the load, which then keeps them too; a part
+    of more than 64 rows is on the chain by its rows.  Stated device facts, no load."""
+    from model_samples import Session, TextIO, blocks
+    from model_samples.providers import Quant
+    from model_samples.qwen_dense import QwenDense
+    from model_samples.weights import BlockScaledTensor, dequantize, quantize_nvfp4
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
+
+    def planned(stack, overrides):
+        session = Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides)
+        session.plan_table()
+        return session
+
+    def loaded(stack, overrides):
+        session = planned(stack, overrides)  # ... and what its load keeps: the forms and the layouts its plans name
+        session.weights = SimpleNamespace(stored=session.stored_weights(), uncopied=session.uncopied_weights(), laid_out=tuple(session.stored_layouts()))
+        return session
+
+    # a call of the block on what such a load holds of the weight: the 4-bit operand, a bf16 copy without stored codes, the 4-bit output
+    torch.manual_seed(11)
+    width = 64
+    copy = dequantize(quantize_nvfp4(torch.randn(128, width) * width**-0.5, 6.5 * width**-0.5 / (448 * 6)))
+    operands = (quantize_nvfp4(torch.randn(26, width), 8.0 / (448 * 6)), copy, Quant("nvfp4", 32.0 / (448 * 6)))
+    assert getattr(copy, "stored", None) is None
+
+    for stack in ("fe-entries", "native"):
+        plain = loaded(stack, {})
+        assert block in plain.weights.stored and block in plain.weights.laid_out, f"{stack}: without the override the load keeps the entry's form"
+        assert plain.pass_plan(26).rows[block].key == entry and plain.pass_plans[plain.pass_chunk].rows[block].key == chain, stack
+        moved = loaded(stack, {block: chain})
+        full_chunk = moved.pass_plans[moved.pass_chunk]
+        assert moved.pass_chunk == 8192 and (moved.plan.rows[block].key, full_chunk.rows[block].key) == (
+            chain,
+            chain,
+        ), "the step by the override, the full chunk by its rows"
+        assert block not in moved.weights.stored and block not in moved.stored_layouts(), "no plan of the load multiplies on the entry's form of the weight"
+        part = moved.pass_plan(26)
+        codes = part[block](*operands)  # behind the load: the entry stops here, at a weight with no stored 4-bit codes
+        assert isinstance(codes, BlockScaledTensor) and tuple(codes.shape) == (26, 64), "the chain's call: 26 rows of 4-bit codes"
+        assert part.rows[block].key == chain and not getattr(
+            part[block], "stored_weights", False
+        ), f"{stack}: the part runs the block on the row of the full chunk's plan"
+        assert part.overridden == () and moved.pass_plans[26] is part, "the stack's own choice, kept as the plan of that part"
+        moved._check_forms()  # every form a block of the session's plans reads is one the load kept: the plan of the part among them
+        assert [moved.pass_plan(tokens).rows[block].key for tokens in (2, 64, 65)] == [chain] * 3, "every part of the entry's rows, and one above them"
+        early = planned(stack, {block: chain})
+        assert early.pass_plan(26).rows[block].key == entry, "a part planned before the load is a plan of the load"
+        assert block in early.stored_weights() and block in early.stored_layouts(), "... which then keeps the entry's form, in the entry's row order"
+    assert loaded("fe-entries", {block: chain}).stored_layouts() == {}, "the stack of the entries alone: no weight is kept in a row order of its own"
 
 
 # ---------------------------------------------------------------------- the library's rows

@@ -2655,7 +2655,11 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   reference chain**: the entry reads the weight once per token tile, and no measurement picks it there. Its operand
   is the quantised row of the norm in front of the MLP, a reference chain in a pass today: the block scales come row
   by row, and the block brings them into its layout by launches of PyTorch's, which the kernel check of a pass names
-  beside the entry's kernel. Behind that norm's kernel, as in a decode step, the call is the entry's one launch.
+  beside the entry's kernel. Behind that norm's kernel, as in a decode step, the call is the entry's one launch. An
+  override of the step's block (`--provider mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize`) selects no row
+  of a pass. The step is then on the chain by the override and the full chunk by its rows, no plan the load is
+  planned with reads the 4-bit codes of that weight in the entry's row order, and the load keeps none: a part of 2 to
+  64 rows runs the block on the row of the full chunk's plan, the chain, and not on the entry (`Session.pass_plan`).
 * **MLP down.** The library's 4-bit multiply at every row count of a pass, 2 to 8,192. Behind the entry it reads the
   entry's operand as it is, the decode step's pair. Behind the chain the block scales come row by row, and the block
   brings them into its layout by a launch of PyTorch's: the kernel check of a pass names that launch beside the
