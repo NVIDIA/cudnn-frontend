@@ -146,11 +146,11 @@ def test_capabilities_match_what_is_implemented():
         "rng_dump",
         "score_max",
         "score_sum_exp",
-        "dynamic_scale",
         "unfuse_fma",
         "seq_q_trim",
     ):
         assert not getattr(c, never), never
+    assert c.dynamic_scale
 
 
 def test_adapter_is_the_rubin_chain_over_the_2x2_body():

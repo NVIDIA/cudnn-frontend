@@ -89,6 +89,11 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                 descale_q->get_reordering_type() == TensorReordering_t::F8_128x4);
     }
 
+    bool
+    is_fp8_dropout_sdpa() const override final {
+        return !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
+    }
+
     error_t
     pre_validate_node() const override final {
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Validating SDPAFP8BackwardNode " << attributes.name);
@@ -358,6 +363,15 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
 
             is_deterministic_algorithm_supported_on_blackwell = true;
         }
+
+        // The graph built below multiplies P by the keep mask on the dV path but never multiplies dO V^T by it, so
+        // a backend that runs it returns dQ and dK as if nothing had been dropped. A probability of 0 is exact.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout_custom || (is_dropout && attributes.dropout_probability.value() != 0.0f),
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with dropout (a dropout probability or a custom dropout mask) is not supported: the "
+            "graph does not apply the dropout mask to dP, so dQ and dK would be wrong. Use FP16/BF16 SDPA backward "
+            "for dropout.");
 
         // if output data type is half or bfloat16 for any of dq, dk, dv, and version is below 9.13 or is not blackwell, return NOT_SUPPORTED
         RETURN_CUDNN_FRONTEND_ERROR_IF(

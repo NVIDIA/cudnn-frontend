@@ -110,9 +110,11 @@ the state or weight meanings. The current public implementation rejects 3D
 
 ## Current native implementation
 
-- GPU: compute capabilities 8.0, 8.6, 8.7, 8.9, 9.0, 10.0, 10.3, 11.0,
+- GPU: compute capabilities 8.0, 8.6, 8.7, 8.9, 9.0, 10.0, 10.3, 10.7, 11.0,
   12.0, and 12.1; the portable one-row schedule is used on every admitted
-  target
+  target. Compute capability 10.7 compiles for its own target and needs a CuTe
+  DSL build that names it and binds a CUDA 13.4 or newer compiler; without one
+  the call is rejected before any kernel is built
 - performance-characterized GPU: B200 SM100
 - `x`: FP16 or BF16 `[N, D]` with strides `(ld, 1)`; compact `ld == D` accepts every
   channel count, and padded `ld > D` requires `ld % 8 == 0`
@@ -137,7 +139,7 @@ sufficient for this operation. The optional FLA 0.5.2 adapter treats the
 resulting `ImportError` as a typed decline and executes FLA's original path.
 
 BF16 runtime correctness was validated on A100 SM80, L40S SM89, H200 SM90, B200
-SM100, an SM103 board, and RTX 5080 SM120. SM86, SM87, SM110,
+SM100, an SM103 board, an SM107 board, and RTX 5080 SM120. SM86, SM87, SM110,
 and SM121 have compile-only validation. The SM110 path is functional support,
 not a training-performance claim. FP16 runtime correctness and deterministic
 state updates were validated on GeForce RTX 4090 SM89.

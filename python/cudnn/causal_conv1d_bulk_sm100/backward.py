@@ -44,6 +44,7 @@ from cutlass.cute.runtime import make_fake_stream
 from cudnn._causal_conv1d_arch import (
     F32X2_COMPUTE_CAPABILITIES,
     FUNCTIONAL_COMPUTE_CAPABILITIES,
+    cutedsl_target_requirement_error,
     is_functional_arch,
 )
 from cudnn.api_base import APIBase, TensorDesc
@@ -466,6 +467,8 @@ class CausalConv1dBulkBwdPrototype(APIBase):
             f"{compute_capability[0]}.{compute_capability[1]}; supported capabilities are "
             f"{sorted(FUNCTIONAL_COMPUTE_CAPABILITIES)}",
         )
+        target_error = cutedsl_target_requirement_error(compute_capability)
+        self._runtime_error_if(target_error is not None, f"causal_conv1d_bulk backward: {target_error}")
         self._value_error_if(
             total_tokens * n_channels > _INT32_MAX,
             "The scalar backward schedule requires X, dY, and dX to contain at most " f"{_INT32_MAX} elements",

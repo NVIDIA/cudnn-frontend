@@ -21,6 +21,7 @@ from cuda.bindings import driver as cuda
 from cutlass.cute.runtime import make_fake_stream
 
 from cudnn._causal_conv1d_arch import (
+    cutedsl_target_requirement_error,
     is_supported_causal_conv1d_update_compute_capability,
     supported_causal_conv1d_update_compute_capabilities_text,
 )
@@ -349,6 +350,8 @@ class _CausalConv1dUpdatePlan(APIBase):
             f"{supported_causal_conv1d_update_compute_capabilities_text()}, "
             f"found {compute_capability[0]}.{compute_capability[1]}",
         )
+        target_error = cutedsl_target_requirement_error(compute_capability)
+        self._runtime_error_if(target_error is not None, f"causal_conv1d_update: {target_error}")
 
         self.n_rows = n_rows
         self.n_channels = n_channels

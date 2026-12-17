@@ -13,7 +13,7 @@ import math
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.prepared import _native_pack_from_facts, facts_of_roles
-from cudnn.sdpa.graph_analyzer import read_runtime_scale
+from cudnn.sdpa.graph_analyzer import attn_scale_positive_in_fp32, positive_scale_refusal, read_runtime_scale
 
 ROLES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_q", "seq_kv", "sink", "dsink", "bias", "dbias")
 ATTRIBUTES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_len_q", "seq_len_kv", "sink_token", "dsink", "bias", "dbias")
@@ -293,10 +293,12 @@ def execute(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None
 
 
 class PreparedBwdLaunch:
-    def __init__(self, spec, binding, *, runtime_scale=False):
+    def __init__(self, spec, binding, *, runtime_scale=False, scale_refusal=None):
         self.spec = spec
         # A runtime attn_scale: read from the pack at every execute and handed to the binder in natural units.
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale else None
+        # Why this plan refuses a runtime scale <= 0 (None = served): the row's constant-scale admission at -1.
+        self._scale_refusal = scale_refusal
         self._scale_index = None
         # A role listed in ``BwdLaunchSpec.standalone_only_roles`` is ABSENT on the graph path (framed as None by ``bind``):
         # the sm107 half row's ``delta`` slot (``prepared_sm107.EXTERNAL_DELTA_ROLE``), which no graph declares.  Every
@@ -324,6 +326,8 @@ class PreparedBwdLaunch:
             if self._scale_uid is not None:
                 self._scale_index = pack.index_of(self._scale_uid)
         scale = None if self._scale_uid is None else read_runtime_scale(pack, self._scale_index)
+        if scale is not None and self._scale_refusal is not None and not attn_scale_positive_in_fp32(scale):
+            raise positive_scale_refusal(scale, self._scale_refusal)
         if self._native is not None:
             if self._native_indices is None:
                 indices = dict(zip(self._roles, self._indices))

@@ -241,3 +241,53 @@ def test_public_rejects_invalid_activation_and_autograd():
     grad_x = x.requires_grad_()
     with pytest.raises(RuntimeError, match="inference-only"):
         causal_conv1d_update(grad_x, state, weight)
+
+
+def _support_checked_plan(monkeypatch, capability, target_error):
+    """Run the plan's support check on host tensors as if they were on a device of this capability."""
+
+    try:
+        import cudnn.causal_conv1d_update_sm100.api as api_module
+    except (ImportError, OSError) as error:
+        pytest.skip(f"CuTe DSL dependencies unavailable: {error}")
+
+    asked = []
+
+    def requirement(compute_capability):
+        asked.append(compute_capability)
+        return target_error
+
+    x = torch.zeros(2, 8, dtype=torch.bfloat16)
+    weight = torch.zeros(8, 4, dtype=torch.bfloat16)
+    state = torch.zeros(3, 8, 4, dtype=torch.bfloat16)
+    plan = api_module._CausalConv1dUpdatePlan(x, weight, state, torch.empty_like(x), activation="silu")
+    monkeypatch.setattr(plan, "_require_cuda", lambda desc, name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(api_module, "cutedsl_target_requirement_error", requirement)
+    return plan, asked
+
+
+def test_plan_serves_sm107_with_a_dsl_for_its_target(monkeypatch):
+    plan, asked = _support_checked_plan(monkeypatch, (10, 7), None)
+
+    assert plan.check_support()
+    assert asked == [(10, 7)]
+    assert (plan.n_rows, plan.n_channels, plan.n_slots, plan.state_len) == (2, 8, 3, 4)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "SM107 requires a CuTe DSL build supporting sm_107a; found nvidia-cutlass-dsl 4.8.0 without that target",
+        "SM107 requires a CuTe DSL compiler with CUDA 13.4 or newer; found CUDA 12.9.",
+    ],
+)
+def test_plan_declines_sm107_when_the_dsl_cannot_compile_its_target(monkeypatch, missing):
+    plan, asked = _support_checked_plan(monkeypatch, (10, 7), missing)
+
+    with pytest.raises(RuntimeError) as declined:
+        plan.check_support()
+    assert str(declined.value).endswith(f"causal_conv1d_update: {missing}")
+    assert asked == [(10, 7)]
+    assert plan.n_rows is None
