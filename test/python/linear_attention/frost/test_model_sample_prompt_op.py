@@ -41,9 +41,10 @@ and what counts the rows of a pass counts both (``_kernel_rows``, read from the 
 ids of the pass as the run makes it are held to the other side's on the line ``next token``, one more gated line;
 and the traced pass holds the block's kernels of a call in the order of its row with nothing between them.  One pass of
 these cells is not on the block there: the hand-over's pass on the state of a session of verify steps.  The block
-writes the cache of the session that planned it, through that state's page table; a state of verify steps has none
-(the route is not built for a session with draft tokens), so the attention layer of that pass runs on its reference
-chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``.
+writes the cache of the session that planned it, through that state's page table, and a state has the table where a
+block of its own session's plans reads it: on this stack no block of a session of verify steps does.  The attention
+layer of that pass runs on its reference chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``;
+on the sample's stack, where such a state has the table, they hold a step of several tokens behind a pass on the block.
 
 The cells run where the row serves: the run reads that from the sample's own table -- the GPU class, the stack and the
 head counts the row claims -- and with the CuTe DSL the operation's engine needs.  Elsewhere they skip by the run's own
@@ -546,10 +547,11 @@ recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
 
 def routed(plan, name):
     # the pass of ``plan`` on the state of the verify session -- token 0 of its slots --, then the reference's tokens through the
-    # fused decode step and ONE fused verify step, all on what the pass left.  That state is laid out for verify steps and has no
-    # page table.  A block of ``plan`` that reads one -- the gated attention block, where a row of it serves the attention layer --
-    # writes the cache of the session that planned it and is not handed this state: its layer runs on the reference chain here,
-    # and the line says so.  The decode steps behind a pass on that block are those of the run above
+    # fused decode step and ONE fused verify step, all on what the pass left.  That state is laid out for the plans of the verify
+    # session, and on this stack no block of them reads a page table: the state has none.  A block of ``plan`` that reads one -- the
+    # gated attention block, where a row of it serves the attention layer -- writes the cache of the session that planned it and is
+    # not handed this state: its layer runs on the reference chain here, and the line says so.  The decode steps behind a pass on
+    # that block are those of the run above
     serving = dict(plan)
     for block in [block for _, block, _, _, part in plan.parts() if getattr(part, "attended_tables", False)]:
         serving[block] = chains[block]
@@ -599,8 +601,8 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     checks, which judge the row in the pass they feed again and trace that pass on its own.  The hand-over: the same
     pass on a state of six tokens per sequence, three decode steps and one verify step of six tokens behind it,
     against the reference route fed the same tokens.  Where the gated attention block serves the attention layer of
-    the run's pass, that layer of the hand-over's pass is on its reference chain: the state of a session of verify
-    steps has no page table for the block (the run's line says so, and the line is held)."""
+    the run's pass, that layer of the hand-over's pass is on its reference chain: on this stack the state of a session
+    of verify steps has no page table for the block (the run's line says so, and the line is held)."""
     sequences, tokens, run, steps, window = 1, 65, 12, 3, 6
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
     fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"))
