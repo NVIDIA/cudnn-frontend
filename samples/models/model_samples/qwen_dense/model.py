@@ -251,11 +251,21 @@ class PromptPass:
     provider_table = configs.PROMPT_PROVIDERS
     regimes = configs.REGIMES
     table_source = "model_samples/qwen_dense/configs.py"
-    max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence
+    max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
     page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
 
-    def __init__(self, model: "QwenDense"):
+    def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
+        """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page
+        of the attention cache to the family's ``configs.PASS_ROWS``, which it is where the word is left out.  A
+        smaller number gives smaller chunks by the same rule; any other is a ``ValueError``."""
         self.model, self.geometry, self.name = model, model.geometry, model.name
+        if pass_rows is not None:
+            if isinstance(pass_rows, bool) or not isinstance(pass_rows, int) or not self.page <= pass_rows <= configs.PASS_ROWS:
+                raise ValueError(
+                    f"a prompt pass has {configs.PASS_ROWS:,} rows at most and one page of {self.page} positions at least: pass_rows is a whole number "
+                    f"from {self.page} to {configs.PASS_ROWS:,}; got {pass_rows!r}"
+                )
+            self.max_rows = pass_rows
 
     @property
     def norm_eps(self) -> float:
@@ -467,9 +477,10 @@ class QwenDense:
     def calls_text(self) -> Dict[str, str]:
         return {block: " / ".join(str(c) for c in count) for block, count in self.calls().items()}
 
-    def pass_model(self) -> PromptPass:
-        """The prompt pass of this model as a plan resolves it: its table, calls, call sites and rows (:class:`PromptPass`)."""
-        return PromptPass(self)
+    def pass_model(self, pass_rows: Optional[int] = None) -> PromptPass:
+        """The prompt pass of this model as a plan resolves it: its table, calls, call sites and rows (:class:`PromptPass`);
+        ``pass_rows``: the rows of a pass at most where a session feeds in smaller passes than the family's."""
+        return PromptPass(self, pass_rows)
 
     def prompt_record_bytes(self, sequences: int, rows: int) -> int:
         """What the record of a prompt that is fed in passes holds for ``rows`` parts, in bytes: per part and sequence the
@@ -482,14 +493,19 @@ class QwenDense:
         The terms are those of the widest reference multiply (``torch_ref.linear``), which holds a chunk of
         ``REFERENCE_CHUNK`` weight rows in the accumulation dtype (8 bytes an element) beside its operand, its sums and
         its result: the MLP's down -- at the published widths its whole weight is one chunk -- or the gate / up,
-        whichever is more.  Beside the multiply a pass holds its row sets: ten of the hidden width in bf16 (the
-        branch, the residual stream, the normed rows and their codes of the layer and of its MLP) and the MLP's
-        operand as the gate / up left it."""
+        whichever is more.  A multiply is counted at the larger of its two moments: in its loop, one weight chunk and
+        that chunk's product beside the operand and the sums; at its last line, the sums, their scaled copy and the
+        bf16 result beside the operand.  At the published widths the down's weight chunk is the most up to about
+        1,700 rows, the last line of the gate / up above.  Beside the multiply a pass holds its row sets: ten of the
+        hidden width in bf16 (the branch, the residual stream, the normed rows and their codes of the layer and of
+        its MLP) and the MLP's operand as the gate / up left it."""
         g, rows = self.geometry, sequences * tokens
-        chunk = min(REFERENCE_CHUNK, 2 * g.mlp)  # the gate / up: the operand in two forms, the sums of a chunk, the result and its scaled copy
+        chunk = min(REFERENCE_CHUNK, 2 * g.mlp)  # the gate / up in its loop: the operand in two forms, the sums, a weight chunk and its product
         gate_up = 8 * chunk * g.hidden + 8 * rows * chunk + 16 * rows * g.mlp + 10 * rows * g.hidden
-        chunk = min(REFERENCE_CHUNK, g.hidden)  # the down: the same terms on the other side of the MLP
+        gate_up = max(gate_up, 10 * rows * g.hidden + 36 * rows * g.mlp)  # ... and at its last line: the sums, their scaled copy, the bf16 result
+        chunk = min(REFERENCE_CHUNK, g.hidden)  # the down: the same two moments on the other side of the MLP
         down = 8 * chunk * g.mlp + 8 * rows * chunk + 8 * rows * g.hidden + 10 * rows * g.mlp
+        down = max(down, 10 * rows * g.mlp + 18 * rows * g.hidden)
         held = 20 * rows * g.hidden + 5 * rows * g.mlp
         return int(1.1 * (max(gate_up, down) + held))
 
@@ -713,7 +729,12 @@ class QwenDense:
         and by 22 MiB at 4 and at 8 sequences of the published model, and by 2 MiB at 1, 4 and 8 sequences of the
         two-layer model with its reduced vocabulary -- this arithmetic at each of the six.  Its reach ends there: at
         more sequences the activations of a step pass 1 MiB as well and are not counted, and a run prints what its
-        recordings took beside what its plan counted."""
+        recordings took beside what its plan counted.
+
+        A session with a drafter records two steps and counts each by this arithmetic: its verify step at the rows of
+        that step, ``sequences`` x tokens, and its prompt's decode step at its sequences.  At one sequence and six
+        tokens that is 22 MiB + 2 MiB for the published model and 2 MiB + 2 MiB for the two-layer model, and what the
+        two recordings of such a run took on compute capability 10.0; a run prints what each took beside the count."""
         mib = 1 << 20
         logits = 2 * self.geometry.vocab * sequences
         large = 0 if logits < mib else max(20 * mib, -(-logits // (2 * mib)) * 2 * mib)
@@ -1037,7 +1058,8 @@ class QwenDense:
         rows = state.sequences * tokens
         if rows > configs.PASS_ROWS:
             raise ValueError(
-                f"a prompt pass has {configs.PASS_ROWS:,} rows at most; {state.sequences} sequences x {tokens} tokens per sequence are {rows:,} (feed the prompt in chunks)"
+                f"a prompt pass has {configs.PASS_ROWS:,} rows at most; {state.sequences} sequence{'s' if state.sequences > 1 else ''} x {tokens} tokens "
+                f"per sequence are {rows:,} (feed the prompt in chunks)"
             )
         if ids.dim() != 1 or int(ids.shape[0]) != rows:
             raise ValueError(

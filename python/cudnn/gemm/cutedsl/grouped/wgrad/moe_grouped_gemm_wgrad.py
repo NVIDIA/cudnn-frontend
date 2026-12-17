@@ -761,7 +761,7 @@ class MoEGroupedGemmWgradBF16Kernel:
                 counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # kernel (GPU device kernel)
@@ -1355,4 +1355,4 @@ class MoEGroupedGemmWgradBF16Kernel:
         if cutlass.const_expr(self._wait_at_exit):
             cute.arch.griddepcontrol_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

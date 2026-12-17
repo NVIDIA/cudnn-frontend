@@ -12,10 +12,14 @@ from deepseek_sparse_attention.cutedsl.dsa_reference import check_ref_dsa_sparse
 
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 ALLOWED_INF = {"max_logits": -torch.inf, "lse": torch.inf, "lse_indexer": torch.inf}
-SHAPES = {"h64-d512-k64": (64, 512, 64), "h64-d576-k64": (64, 576, 64), "h128-d512-k128": (128, 512, 128)}
-# SM100 H96 forward runs the H64 kernel on heads [0, 64) and [32, 96), and H128 D576 on [0, 64) and
-# [64, 128); this suite pins them forward only.
-FPROP_ONLY_SHAPES = {"h96-d576-k64": (96, 576, 64), "h128-d576-k64": (128, 576, 64)}
+SHAPES = {
+    "h64-d512-k64": (64, 512, 64),
+    "h64-d576-k64": (64, 576, 64),
+    "h96-d512-k64": (96, 512, 64),
+    "h96-d576-k64": (96, 576, 64),
+    "h128-d512-k128": (128, 512, 128),
+}
+FPROP_ONLY_SHAPES = {"h128-d576-k64": (128, 576, 64)}
 
 
 def layout_cases():
@@ -86,34 +90,25 @@ def pack(samples, gradient_target=None):
 
 
 def run(inputs, backward, indexer_topk=0, *, dkv_mode="records", workspace_fill=None):
-    """Run the public wrappers; ``workspace_fill`` passes a caller workspace filled with that byte.
-
-    Inputs that carry ``out`` and ``lse`` (H128 D576, which the public forward does not support) run the
-    backward wrapper only, on those fixed reference forward results.
-    """
+    """Run the public wrappers with an optional byte fill for the backward workspace."""
     local = {name: value.clone() for name, value in inputs.items()}
     before = snapshot(local, allowed_inf=ALLOWED_INF)
     dout = local.pop("dout")
-    fixed = {name: local.pop(name) for name in ("out", "lse") if name in local}
-    if fixed:
-        assert backward and indexer_topk == 0, "reference forward inputs serve backward-only runs"
-        out, lse, result = fixed["out"], fixed["lse"], {}
-    else:
-        output = DSA.sparse_attention_forward_wrapper(**local, indexer_topk=indexer_topk)
-        assert tuple(output.keys()) == ("out", "max_logits", "lse", "lse_indexer")
-        assert (output["lse_indexer"] is None) == (indexer_topk == 0)
-        result = {name: value for name, value in zip(output.keys(), output) if value is not None}
-        idx = local["topk_idxs"]
-        valid = (idx >= 0) & (idx < local["kv"].shape[0])
-        if "topk_length" in local:
-            valid &= torch.arange(idx.shape[1], device=idx.device)[None] < local["topk_length"][:, None]
-        empty = ~valid.any(dim=1)
-        for name, sentinel in ALLOWED_INF.items():
-            if name in result:
-                empty_stat = ~valid[:, :indexer_topk].any(dim=1) if name == "lse_indexer" else empty
-                assert torch.equal(result[name] == sentinel, empty_stat[:, None].expand_as(result[name])), f"{name}: wrong empty-row sentinel"
-        assert torch.count_nonzero(result["out"][empty]).item() == 0, "empty row produced a nonzero output"
-        out, lse = output["out"], output["lse"]
+    output = DSA.sparse_attention_forward_wrapper(**local, indexer_topk=indexer_topk)
+    assert tuple(output.keys()) == ("out", "max_logits", "lse", "lse_indexer")
+    assert (output["lse_indexer"] is None) == (indexer_topk == 0)
+    result = {name: value for name, value in zip(output.keys(), output) if value is not None}
+    idx = local["topk_idxs"]
+    valid = (idx >= 0) & (idx < local["kv"].shape[0])
+    if "topk_length" in local:
+        valid &= torch.arange(idx.shape[1], device=idx.device)[None] < local["topk_length"][:, None]
+    empty = ~valid.any(dim=1)
+    for name, sentinel in ALLOWED_INF.items():
+        if name in result:
+            empty_stat = ~valid[:, :indexer_topk].any(dim=1) if name == "lse_indexer" else empty
+            assert torch.equal(result[name] == sentinel, empty_stat[:, None].expand_as(result[name])), f"{name}: wrong empty-row sentinel"
+    assert torch.count_nonzero(result["out"][empty]).item() == 0, "empty row produced a nonzero output"
+    out, lse = output["out"], output["lse"]
     if backward:
         workspace = None
         if workspace_fill is not None:
@@ -124,7 +119,7 @@ def run(inputs, backward, indexer_topk=0, *, dkv_mode="records", workspace_fill=
         )
         assert tuple(grads.keys()) == ("dq", "dkv", "d_sink")
         result.update(zip(grads.keys(), grads))
-    assert_bitwise({**local, "dout": dout, **fixed}, before, "kernel inputs changed")
+    assert_bitwise({**local, "dout": dout}, before, "kernel inputs changed")
     return snapshot(result, allowed_inf=ALLOWED_INF)
 
 
@@ -147,15 +142,12 @@ def backward_plan(local, out, dout, lse, dkv_mode):
 
 
 def check_reference(inputs, actual, backward, indexer_topk=0):
-    local = {name: value for name, value in inputs.items() if name not in ("dout", "out", "lse")}
-    if "out" in inputs:
-        actual = {**actual, "out": inputs["out"], "lse": inputs["lse"]}
-    else:
-        expected = ref_sparse_attention_forward(**local, indexer_topk=indexer_topk, return_full=True)
-        for name, value in zip(("out", "max_logits", "lse", "lse_indexer"), expected):
-            if value is not None:
-                atol, rtol = (8e-4, 3.01 / 128) if name == "out" else (1e-6, 2.01 / 65536)
-                torch.testing.assert_close(actual[name].float(), value.float(), atol=atol, rtol=rtol)
+    local = {name: value for name, value in inputs.items() if name != "dout"}
+    expected = ref_sparse_attention_forward(**local, indexer_topk=indexer_topk, return_full=True)
+    for name, value in zip(("out", "max_logits", "lse", "lse_indexer"), expected):
+        if value is not None:
+            atol, rtol = (8e-4, 3.01 / 128) if name == "out" else (1e-6, 2.01 / 65536)
+            torch.testing.assert_close(actual[name].float(), value.float(), atol=atol, rtol=rtol)
     if backward:
         check_ref_dsa_sparse_attention_backward(
             **local,
@@ -184,14 +176,20 @@ def piece(result, samples, index):
     return selected
 
 
-def check_batch(samples, backward, indexer_topk=0, targets=None):
+def check_batch(samples, backward, indexer_topk=0, targets=None, *, invariant_names=None):
     for target in range(len(samples)) if targets is None else targets:
         # Isolate the target's loss because d_sink is shared across sequences.
         expected = run(pack([samples[target]]), backward, indexer_topk)
+        if invariant_names is not None:
+            expected = {name: expected[name] for name in invariant_names}
         for order in (tuple(range(len(samples))), tuple(reversed(range(len(samples)))), (target, target)):
             selected = [samples[index] for index in order]
             position = order.index(target)
-            actual = run(pack(selected, gradient_target=position if backward else None), backward, indexer_topk)
+            inputs = pack(selected, gradient_target=position if backward else None)
+            actual = run(inputs, backward, indexer_topk)
+            if invariant_names is not None:
+                check_reference(inputs, actual, backward, indexer_topk)
+                actual = {name: actual[name] for name in invariant_names}
             assert_bitwise(piece(actual, selected, position), expected, f"batch {order}, sequence {target}")
 
 
@@ -251,7 +249,7 @@ def layout_sequences(layout, selection="full", seed=20261106):
 
     ``ragged`` adds per-query lengths with empty rows and negative and out-of-range indices. ``duplicates``
     repeats a quarter of every row's slots and makes every query select its sequence's KV row 0 Top-K / 32
-    times, a row shared by every query of the wave. H128 D576 sequences carry reference forward results.
+    times, a row shared by every query of the wave.
     """
     heads, dim, topk, dtype, lengths, kv_lengths, _, _ = DKV_LAYOUTS[layout]
     samples = []
@@ -275,10 +273,6 @@ def layout_sequences(layout, selection="full", seed=20261106):
             idx[:, 1::4] = idx[:, 0::4][:, : idx[:, 1::4].shape[1]]
             idx[:, 2::32] = 0
         sample = {name: value.cuda() for name, value in sample.items()}
-        if (heads, dim) == (128, 576):
-            sample["out"], sample["lse"] = ref_sparse_attention_forward(
-                sample["q"], sample["kv"], sample["attn_sink"], sample["topk_idxs"], topk_length=sample.get("topk_length")
-            )
         samples.append(sample)
     return samples
 
@@ -293,8 +287,8 @@ def dkv_route(inputs, dkv_mode):
 
     q, kv, idx = inputs["q"], inputs["kv"], inputs["topk_idxs"]
     total_q, heads, dim = q.shape
-    out = inputs.get("out", torch.empty(total_q, heads, 512, dtype=q.dtype, device=q.device))
-    lse = inputs.get("lse", torch.empty(total_q, heads, device=q.device))
+    out = torch.empty(total_q, heads, 512, dtype=q.dtype, device=q.device)
+    lse = torch.empty(total_q, heads, device=q.device)
     plan = backward_plan(inputs, out, torch.empty_like(out), lse, dkv_mode)
     backend = plan._backend
     if backend == "generic_m64":
@@ -331,7 +325,10 @@ class TestDSA:
     def test_batch_invariance(self, backward, dtype, heads, dim, topk):
         if backward and dtype == torch.bfloat16 and (heads, dim, topk) == (128, 512, 128):
             pytest.skip("skip until fix: DSA H128 BF16 dKV changes with batch layout (PR #2266)")
-        check_batch(sequences(heads=heads, dim=dim, topk=topk, dtype=dtype), backward)
+        # H96 D576 dKV depends on the batch order. Check every gradient against
+        # the reference for each packing and keep byte comparisons for the invariant results.
+        names = GENERIC_BATCH_INVARIANT_RESULTS if backward and (heads, dim) == (96, 576) else None
+        check_batch(sequences(heads=heads, dim=dim, topk=topk, dtype=dtype), backward, invariant_names=names)
 
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     @pytest.mark.parametrize("selection", ["ragged", "invalid", "empty", "tail65", "prefix512"])
@@ -355,6 +352,18 @@ class TestDSA:
         assert_replays(lambda: run(pack(samples), backward), repeats=4, allowed_inf=ALLOWED_INF)
         check_batch(samples, backward, targets=(0,))
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    @pytest.mark.parametrize(
+        "heads,dim,prefix", [(96, 512, 2048), (96, 576, 512), (128, 512, 2048), (128, 576, 512)], ids=["h96-d512", "h96-d576", "h128-d512", "h128-d576"]
+    )
+    def test_two_cta_prefix(self, dtype, heads, dim, prefix):
+        """Exercise indexer LSE across K ring refills and a partial final tile."""
+        samples = sequences((5, 3), heads=heads, dim=dim, topk=prefix + 1, dtype=dtype)
+        inputs = pack(samples)
+        actual = assert_replays(lambda: run(inputs, False, prefix), allowed_inf=ALLOWED_INF)
+        check_reference(inputs, actual, False, prefix)
+        check_batch(samples, False, prefix)
+
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     def test_neighbor_isolation(self, backward):
         samples = sequences()
@@ -363,12 +372,16 @@ class TestDSA:
         actual = piece(run(pack(changed, gradient_target=0 if backward else None), backward), changed, 0)
         assert_bitwise(actual, expected, "changed neighbor, fixed target loss")
 
-    @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
-    def test_golden(self, backward):
-        inputs = pack(sequences((3, 2), topk=16))
+    @pytest.mark.parametrize(
+        "backward,heads,dim,name",
+        [(False, 64, 512, "fprop"), (True, 64, 512, "bprop"), (False, 96, 512, "h96-d512-fprop"), (False, 128, 576, "h128-d576-fprop")],
+        ids=["fprop", "bprop", "h96-d512-fprop", "h128-d576-fprop"],
+    )
+    def test_golden(self, backward, heads, dim, name):
+        inputs = pack(sequences((3, 2), heads=heads, dim=dim, topk=16))
         actual = assert_replays(lambda: run(inputs, backward), repeats=3, allowed_inf=ALLOWED_INF)
         check_reference(inputs, actual, backward)
-        assert_golden(f"dsa-{'bprop' if backward else 'fprop'}", inputs, actual, allowed_inf=ALLOWED_INF)
+        assert_golden(f"dsa-{name}", inputs, actual, allowed_inf=ALLOWED_INF)
 
 
 class TestDSADeterministicDKV:
@@ -401,9 +414,8 @@ class TestDSADeterministicDKV:
     walk direction between waves. Two further dQ gaps are not exercised here: records plans add a query's
     dQ in two partials once the batch's KV extent selects split pairs, and chain plans order a query's
     tiles by the rows it shares with every active query of its wave. Records plans without split pairs,
-    shard plans and H128 plans without sorting compute the same dQ whichever dKV storage they select. H128
-    D576 has no public forward kernel: its cases take out and LSE from the reference forward as fixed
-    inputs. SM107 plans keep the shard layouts (``TestDSA``).
+    shard plans and H128 plans without sorting compute the same dQ whichever dKV storage they select.
+    SM107 plans keep the shard layouts (``TestDSA``).
     """
 
     @pytest.fixture(autouse=True)
@@ -443,7 +455,7 @@ class TestDSADeterministicDKV:
             alone = pack([samples[target]])
             assert dkv_route(alone, mode).split("/")[:2] == layout_name, f"sequence {target} alone selects another layout"
             full = run(alone, True, dkv_mode=mode)
-            expected = {name: full[name] for name in names if name in full}
+            expected = {name: full[name] for name in names}
             for order in ((0, 1), (1, 0), (target, target)):
                 selected = [samples[index] for index in order]
                 position = order.index(target)
@@ -454,9 +466,8 @@ class TestDSADeterministicDKV:
 
     @pytest.mark.parametrize("pair", list(DKV_MODE_PAIRS), ids=[f"{pair}-bprop" for pair in DKV_MODE_PAIRS])
     def test_independent_of_dkv_storage(self, pair):
-        layout, mode, other, compared = DKV_MODE_PAIRS[pair]
+        layout, mode, other, names = DKV_MODE_PAIRS[pair]
         inputs = pack(layout_sequences(layout, "ragged"))
         assert dkv_route(inputs, mode) != dkv_route(inputs, other)
         expected, actual = run(inputs, True, dkv_mode=mode), run(inputs, True, dkv_mode=other)
-        names = [name for name in compared if name in expected]
         assert_bitwise({name: actual[name] for name in names}, {name: expected[name] for name in names}, f"{mode} vs {other}")
