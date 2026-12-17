@@ -3651,6 +3651,19 @@ def _pass_has_the_kernel_row(lines):
     return False
 
 
+#: under a table of a pass whose blocks are reference chains alone, and the count a table with the kernel row of the recurrence names
+PASS_OF_CHAINS = "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
+PASS_KERNEL_PROVIDER = "cuDNN FE + PyTorch 1"
+
+
+def _passes_by_provider(lines, with_row):
+    """The ``by provider`` lines under a run's tables of a pass: with the kernel row of the recurrence, the lines that count
+    it -- whatever other kernel rows of a pass the GPU class and the stack have beside it, which the table names and
+    this reader does not count --, and without it the line of a pass of reference chains alone."""
+    counted = [line.strip()[len("by provider: ") :].split(" | ") for line in lines if line.strip().startswith("by provider: ")]
+    return [parts for parts in counted if (PASS_KERNEL_PROVIDER in parts if with_row else parts == PASS_OF_CHAINS.split(" | "))]
+
+
 def _routed_run(arguments, stack, key=None):
     """The program on route ``prompt-pass`` in a fresh interpreter: ``(exit code, the run's lines, its last tagged line)``.
     Skips by the run's own ``SKIP`` line; a seeded run writes nothing to standard output."""
@@ -3702,9 +3715,8 @@ def _routed_asserts(lines, counts, stack, layers=2):
     ), first
     with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
     assert not (with_row and stack == "reference"), "the reference stack has no kernel row"
-    by_provider = "cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" if with_row else "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
-    chains = sum(line.strip() == f"by provider: {by_provider}" for line in lines)
-    assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel row"
+    chains = len(_passes_by_provider(lines, with_row))
+    assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but its kernel rows"
     again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the row in the passes the run's checks feed again
     assert len(again) == (len(counts) if with_row else 0) and all(line.endswith("    PASS") for line in again), again
     said = [line for line in lines if line.startswith("[00] pass check: ")]
@@ -3765,9 +3777,10 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
     assert _pass_has_the_kernel_row(with_row), with_row
-    assert "  by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" in with_row, with_row
+    assert len(_passes_by_provider(with_row, True)) == 1 and not _passes_by_provider(with_row, False), with_row
     for lines in chains:
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
+        assert len(_passes_by_provider(lines, False)) == 1 and not _passes_by_provider(lines, True), lines
     quoting = (
         f"  hand-over         the results of {PASS_KERNEL_ENTRY} going on    PASS",
         f"  attention.prompt  1  PyTorch  {PASS_KERNEL_ENTRY}  any  none",

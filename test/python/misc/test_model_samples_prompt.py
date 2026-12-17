@@ -448,7 +448,25 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "token_choice": "torch.argmax",
     }
     op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
-    above = {"linear_attention.prompt": [op_key]}
+    # ... and the decode step's kernel rows of the MLP and the head, above theirs (``test_model_samples_prompt_mlp_head.py``)
+    above = {
+        "linear_attention.prompt": [op_key],
+        "mlp.gate_up": ["fe.swiglu_fp4_decode"] * len(configs.GATE_UP_TILES),
+        "mlp.down": ["flashinfer.mm_fp4"],
+        "output_head.quantize": ["fe.row_quantize_fp4_decode"],
+        "output_head": ["flashinfer.mm_fp4_head"],
+    }
+
+    def kernel_rows(stack, sequences, tokens):
+        """The blocks of a pass on a kernel row on compute capability 10.0, by the stack and by the rows of the pass."""
+        served = {"linear_attention.prompt": op_key}
+        if stack in ("native", "fe-entries"):
+            served.update({"mlp.gate_up": "fe.swiglu_fp4_decode"} if sequences * tokens <= configs.GATE_UP_TILES[-1][1] else {})
+            served.update({"output_head.quantize": "fe.row_quantize_fp4_decode"} if sequences == 1 else {})
+        if stack == "native":
+            served.update({"mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
+        return served
+
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
     for block, rows in table.items():
         row = rows[-1]  # the chain: the last row of its block
@@ -470,9 +488,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert torch_ref.GdnPrompt.state_args == torch_ref.AttentionPrompt.state_args == (5,), "the operand of each that is the layer's state"
 
     # a dry plan in every stack: the same rows and, but for the stack's name, the same table -- on compute capability 10.0
-    # the provider stacks apart, where the kernel row serves its block; the override of that block gives the chains' plan there
+    # the provider stacks apart, where kernel rows serve their blocks; the overrides of those blocks give the chains' plan there
     tables = {}
-    chains = {"linear_attention.prompt": "torch_ref.gdn_prompt"}
+    chains = {block: keys[block] for block in above}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
         for cc, sequences, tokens in (((10, 0), 1, 1024), ((12, 0), 4, 256), ((8, 0), 16, 64), ((10, 0), 3, 7), ((10, 3), 4, 256)):
             on_chains = chains if cc == (10, 0) and stack != "reference" else {}
@@ -480,9 +498,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
             assert {block: row.key for block, row in resolved.rows.items()} == keys and list(resolved) == list(table), (stack, cc)
             assert all(block.provider == "PyTorch" for block in resolved.values())
             assert all([k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"]) for name, block in resolved.items() if _is_chain(name))
-            if on_chains:  # ... and without the override the one block is the kernel row's, every other block as it was
+            if on_chains:  # ... and without the overrides those blocks are their kernel rows', every other block as it was
                 served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
-                assert {block: row.key for block, row in served.rows.items()} == {**keys, "linear_attention.prompt": op_key}, (stack, cc)
+                assert {block: row.key for block, row in served.rows.items()} == {**keys, **kernel_rows(stack, sequences, tokens)}, (stack, cc)
         text = plan(
             table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, chains if stack != "reference" else {}, model=passes, source=passes.table_source
         )
@@ -512,11 +530,12 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
-    # ... and on compute capability 10.0 the provider stacks' table differs from it in the one line of the kernel row
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the lines of the kernel rows of the stack
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
-        assert len(served) == 2 + 11 and len(differs) == 1 and f"| 48 | `{op_key}` | " in served[differs[0]], stack
+        assert len(served) == 2 + 11 and len(differs) == len(kernel_rows(stack, 1, 64)) and f"| 48 | `{op_key}` | " in served[differs[0]], stack
+        assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in kernel_rows(stack, 1, 64).values()), stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
@@ -1426,12 +1445,13 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
     routed, plain = sessions["native", ROUTE], sessions["native", "decode-step"]
     assert routed._pass_bytes(1) == 3 * full.prompt_record_bytes(4, 4) + full.pass_bytes(4, 256)
     assert routed._pass_bytes(2) - routed._pass_bytes(1) == full.prompt_record_bytes(4, 4), "a second reference stack: one record more"
-    assert (
-        plain.uncopied_weights() and not routed.uncopied_weights()
-    ), "the load of a session with a pass keeps a bf16 copy of every weight a pass multiplies on"
+    # ... but the two the library multiplies on in the step AND in every pass: the down multiply's and the head's stay on their stored format
+    assert set(routed.uncopied_weights()) == {"mlp.down", "output_head"} < set(plain.uncopied_weights()), "a bf16 copy of every weight a chain of a pass reads"
     copies = full.memory_bytes(4, 600, **routed._kept(), **routed._paged()) - full.memory_bytes(4, 600, **plain._kept(), **plain._paged())
     assert needs["native", ROUTE] - needs["native", "decode-step"] == routed._pass_bytes(1) + copies
-    assert 51 < copies / (1 << 30) < 52, "the published model: the copies of 64 layers and the head, until a pass multiplies on the stored formats"
+    assert (
+        38 < copies / (1 << 30) < 40
+    ), "the published model: the copies the chains of a pass still read (51 to 52 GiB with the down multiply's and the head's)"
 
 
 @pytest.mark.L0

@@ -63,7 +63,12 @@ stack, and the table says so on that row; the decode steps behind a pass run on 
 has a row above its chain: the recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
 public gated delta-rule operation in its default form (``fe.gated_delta_net+torch_ref.gdn_chains``) where the row was
 run, between the chain's own conv, beta / alpha projection and gated norm; an override of the block
-(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.
+(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  Four more blocks have the decode
+step's own kernel rows above their chains on compute capability 10.0 (``_step_rows``): the gate / up entry at 2 to 64
+rows of a pass and the head's quantise entry for one sequence (``native``, ``fe-entries``), and the library's 4-bit
+multiply for the down projection at every row count of a pass and for the head (``native``).  The head of a pass runs
+on the last row of every sequence: a plan of a pass resolves its blocks at one row per sequence
+(``model.PromptPass.tokens_of``).
 """
 
 from __future__ import annotations
