@@ -1378,6 +1378,14 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             "9.26.0 to 9.29.x for every sequence whose ragged offset is nonzero. Upgrade to cuDNN 9.30.0, declare Stats ragged, or "
             "omit dSink_token and reduce dSink = -sum(exp(sink - Stats) * rowsum(O * dO)) over the valid tokens.");
 
+        // Before cuDNN 9.30.0 the backend's dSink reduction adds in hardware order under every engine, so a
+        // deterministic request with a dSink output would repeat dQ/dK/dV but not dSink.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            has_dsink && attributes.is_deterministic_algorithm && detail::get_backend_version() < 93000,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "Deterministic SDPA backward with a dSink_token output requires cuDNN 9.30.0 or newer: older versions "
+            "reduce dSink in a nondeterministic order. Upgrade cuDNN or omit dSink_token.");
+
         CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
         int32_t const sm_version = context.get_sm_version();
         int32_t const prop_major = sm_version / 10;

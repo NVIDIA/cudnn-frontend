@@ -296,3 +296,31 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
         torch.cuda.synchronize()
         for n, t in canary.items():
             assert bool((t == 7.0).all()), f"{g.get_plan_name_at_index(i)}: {n} written before the refusal"
+
+
+@pytest.mark.L0
+def test_backend_deterministic_dsink_repeats_or_is_declined():
+    """Before cuDNN 9.30.0 the backend reduces dSink in hardware order, so the node declines a deterministic dSink and
+    only FROST plans remain; from 9.30.0 every backend plan that builds repeats dSink bitwise."""
+    case = _Case("dense", 128, torch.bfloat16)
+    try:
+        g, p, vp = case.graph()
+    except cudnn.cudnnGraphNotSupportedError:
+        pytest.skip(f"SM{_SM}: no plan for a deterministic sink backward")
+    backend = [i for i in range(len(g.plans)) if not is_python_engine(g.plans[i].engine_id)]
+    if cudnn.backend_version() < 93000:
+        assert not backend, [g.get_plan_name_at_index(i) for i in backend]
+        return
+    built = 0
+    for i in backend:
+        g.select_plan(i)
+        try:
+            g.check_support()
+            g.build_plans()
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        built += 1
+        first = snapshot(case.run(g, p, vp))
+        assert_bitwise(assert_replays(lambda: case.run(g, p, vp), repeats=8), first, f"SM{_SM} {g.get_plan_name_at_index(i)}")
+    if not built:
+        pytest.skip(f"SM{_SM}: the backend builds no deterministic sink backward plan")
