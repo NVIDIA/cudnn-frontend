@@ -392,6 +392,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
+      The rows of the two projections: `test/python/misc/test_model_samples_prompt_projections.py` holds the rows
+      against the step's, their ranges by rows, the cosine bar of a row-wise block and a distance on either side of
+      the band; `test/python/linear_attention/frost/test_model_sample_prompt_projections.py` runs the kernels.
 
 ## Checks, tests and kernels: lessons
 
