@@ -4614,8 +4614,8 @@ def test_gdp_call_invariant_state_pool_matches_functional(backend):
 @pytest.mark.parametrize("seq_lens", [[400] * 24, [8256, 17, 192]], ids=["packed", "long-sequence"])
 def test_gdp_call_invariant_call_above_one_piece(backend, seq_lens):
     """A ``call_invariant`` call of more than ``LENGTH_RULE_PIECE_TOKENS`` tokens runs on ``gdp_step_frost`` as one
-    call: every sequence returns the bytes it returns alone, and a sequence longer than the piece the bytes of two
-    calls cut at a block boundary."""
+    call: every sequence returns the bytes it returns alone, and a sequence that ends inside its second piece the bytes
+    of two calls cut at the schedule's first boundary."""
     from cudnn.linear_attention.frost.common.piece_chain import LENGTH_RULE_PIECE_TOKENS
 
     case = step_case(seq_lens=seq_lens, H=2)
@@ -4631,6 +4631,57 @@ def test_gdp_call_invariant_call_above_one_piece(backend, seq_lens):
             o_alone, row = step_fwd(case, row, call_invariant=True, window=(lo + a, lo + e))
             assert_bitwise(f"sequence {b} tokens {a}..{e}", o_alone, o[lo + a : lo + e])
         assert_bitwise(f"sequence {b} final state", row, final_state[b : b + 1])
+
+
+def test_gdp_call_invariant_anchored_schedule():
+    """The anchored schedule of ``call_invariant``: a boundary at token 8192, then every 2048 tokens up to 32768, then
+    every 8192; a run of tokens takes one slot, one per boundary inside it, and an empty slot behind a boundary it ends
+    on past the first."""
+    from cudnn.linear_attention.frost.common.piece_chain import anchor_boundary, anchor_capacity, anchor_slots
+
+    assert [anchor_boundary(p) for p in (0, 8191, 8192, 10239, 32767, 32768, 40959)] == [8192, 8192, 10240, 10240, 32768, 40960, 40960]
+    assert [anchor_slots(0, n) for n in (0, 1, 8192, 8193, 10240, 10241, 16384, 41000)] == [1, 1, 1, 2, 3, 3, 6, 15]
+    assert [anchor_slots(*run) for run in ((8192, 2048), (6000, 2192), (16384, 100), (32768, 8192))] == [2, 1, 1, 2]
+    for lens in ([41000], [8193, 64, 8192], [10240] * 5, [1] * 9):
+        assert sum(anchor_slots(0, n) for n in lens) <= anchor_capacity(num_seqs=len(lens), total_tokens=sum(lens))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("seq_lens", [[10400, 300], [12288], [8193, 64, 8192]], ids=["two-boundaries", "ends-on-a-boundary", "one-token-past"])
+def test_gdp_call_invariant_sequence_past_the_first_boundary(backend, seq_lens):
+    """A sequence of more than 8192 tokens runs by the anchored schedule.  In a packed call every sequence returns the
+    bytes it returns alone; its first 8192 tokens are those of a call over them alone; the tokens from there to the next
+    boundary are those of a call that starts from that call's final state; the whole matches the reference; and the
+    pool form returns the functional form's bytes."""
+    from cudnn.linear_attention.frost.common.piece_chain import ANCHOR_HI, anchor_boundary
+
+    case = step_case(seq_lens=seq_lens, H=2)
+    state = random_state(case)
+    o, final_state = step_fwd(case, state, call_invariant=True)
+    assert gdp_forward_engines() == [STEP_PLAN]
+    want = reference(case, initial_state=state)
+    assert_rms_close("o", o, want[0], FWD_TOL[case.dtype])
+    assert_rms_close("final_state", final_state, want[1], STATE_TOL[case.dtype])
+    starts = [sum(seq_lens[:b]) for b in range(len(seq_lens))]
+    for b, (lo, length) in enumerate(zip(starts, seq_lens)):
+        o_alone, row = step_fwd(case, state[b : b + 1], call_invariant=True, window=(lo, lo + length))
+        assert_bitwise(f"sequence {b} alone", o_alone, o[lo : lo + length])
+        assert_bitwise(f"sequence {b} final state alone", row, final_state[b : b + 1])
+        if length > ANCHOR_HI:
+            o_first, row = step_fwd(case, state[b : b + 1], call_invariant=True, window=(lo, lo + ANCHOR_HI))
+            assert_bitwise(f"sequence {b} first piece", o_first, o[lo : lo + ANCHOR_HI])
+            end = min(length, anchor_boundary(ANCHOR_HI))
+            o_second, _ = step_fwd(case, row, call_invariant=True, window=(lo + ANCHOR_HI, lo + end))
+            assert_bitwise(f"sequence {b} second piece", o_second, o[lo + ANCHOR_HI : lo + end])
+    indices = torch.arange(len(seq_lens), dtype=torch.int32, device="cuda").flip(0) + 1
+    pool = torch.zeros(len(seq_lens) + 2, case.HO, case.V, case.K, device="cuda")
+    pool[indices.long()] = state
+    o_pool, _ = step_fwd(case, pool, call_invariant=True, state_indices=indices)
+    assert_bitwise("pool o", o_pool, o)
+    assert_bitwise("pool rows", pool[indices.long()], final_state)
+    o_again, final_again = step_fwd(case, state, call_invariant=True)
+    assert_bitwise("second call o", o_again, o)
+    assert_bitwise("second call final_state", final_again, final_state)
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

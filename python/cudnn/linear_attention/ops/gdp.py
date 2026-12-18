@@ -1807,7 +1807,9 @@ def gated_delta_product(
             the call around the token is: a prefix of a sequence returns the bytes the whole sequence returns for
             those tokens.  The bytes differ from the default's.  Served by the ``gdp_step_frost`` plan: forward only,
             ``batch_invariant=True``, ``num_householder = 3``, ``K = 128``, ``V = 64``,
-            no checkpoints, no context-parallel summaries and no context; anything else is declined.
+            no checkpoints, no context-parallel summaries and no context; anything else is declined.  A sequence
+            past 8192 tokens is cut at fixed token positions (8192, then every 2048 tokens up to 32768, then every
+            8192) and its pieces run side by side; the schedule is part of the bytes, the same alone and in any batch.
         open_chunk: with ``call_invariant``, the caller-owned uint8 buffer ``[N_pool, size]``
             (:func:`gated_delta_product_open_chunk_size`) that makes a sequence resumable at any token.  Row
             ``state_indices[i]`` of it and of the fp32 ``initial_state`` pool are sequence ``i``'s slot: the pool row is

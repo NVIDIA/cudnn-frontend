@@ -156,6 +156,7 @@ def chain_forward_host(
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
     l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
+    anchored: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
         launch_state_chain(
@@ -280,8 +281,15 @@ def chain_forward_host(
         batch_base=batch_base,
         tail_enable=tail_enable,
         summary_skip=1,
+        anchored=anchored,
     )
     gdn_tinv_f16.host(tinv_cfg, False, k, tinv_words, gate, a_log, dt_bias, beta, cu_pieces, tinv, tinv_rows, tinv_row_count, stream)
+    # anchored: a sequence's seed is its first slot's start state, which chain H of that slot continues
+    summary_seed = None
+    summary_seed_indices = None
+    if cutlass.const_expr(anchored and has_seed):
+        summary_seed = seed
+        summary_seed_indices = seed_indices
     gdn_summary_f16.host(
         summary_cfg,
         k,
@@ -291,7 +299,7 @@ def chain_forward_host(
         dt_bias,
         cu_pieces,
         tinv,
-        None,
+        summary_seed,
         None,
         state_h_summary,
         state_m_summary,
@@ -300,6 +308,7 @@ def chain_forward_host(
         scheduler_summary,
         summary_words,
         stream,
+        summary_seed_indices,
     )
     launch_state_chain(
         heads_out,
@@ -326,6 +335,8 @@ def chain_forward_host(
         stream,
         mTailEnable=tail_enable,
         first_head_lo=first_head_lo,
+        seed_start=anchored and has_seed,
+        mSummaryRows=summary_rows if cutlass.const_expr(anchored) else None,
     )
     gdn_prefill_f16.host(
         prefill_cfg,
@@ -375,6 +386,8 @@ def build_configs(
     v_slots,
     beta_slots,
     skip_first_m=False,
+    call_invariant_rows=False,
+    summary_seed=None,
 ):
     tinv_cfg = gdn_tinv_f16.build_cfg(
         io_dtype,
@@ -387,12 +400,16 @@ def build_configs(
         expand_num=expand_num,
         k_slots=k_slots,
         beta_slots=beta_slots,
+        call_invariant_rows=bool(call_invariant_rows),
     )
     summary_cfg = gdn_summary_f16.build_cfg(
         io_dtype,
         summary_dtype,
         max_active_clusters=num_sm,
-        use_initial_state=False,
+        use_initial_state=summary_seed is not None,
+        state_table=bool(summary_seed),
+        seq_seeds=bool(summary_seed),
+        seq_slots=summary_seed is not None,
         log_gate=log_gate,
         safe_gate=safe_gate,
         d_k=d_k,
@@ -420,6 +437,7 @@ def build_configs(
         k_slots=k_slots,
         v_slots=v_slots,
         beta_slots=beta_slots,
+        call_invariant_rows=bool(call_invariant_rows),
     )
     return tinv_cfg, summary_cfg, prefill_cfg
 
@@ -484,11 +502,15 @@ def build_chain_forward(
     l2norm_skip_k=False,
     l2norm_eps=l2norm.L2_NORM_EPS,
     compile_host=None,
+    anchored=False,
+    call_invariant_rows=False,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, checkpoint and final-state presence, seed dtype,
     chain rows, device) the chain forward launch over the buffers of one plan; ``pieces``, ``heads_out`` and ``num_seqs`` are
     launch arguments, and so is ``l2norm_eps`` (the q/k normalize's additive epsilon, absent from the key).  The placeholders
-    repeat the marks of the standalone modules' builds so every kernel compiles as it does there."""
+    repeat the marks of the standalone modules' builds so every kernel compiles as it does there.  ``anchored``: the piece
+    table of the anchored schedule (``piece_chain.anchor_slots``); ``call_invariant_rows``: the chunk factor and the
+    prefill of the call-invariant rows (``gdn_prefill_f16.build_cfg``)."""
     _HQ, DK = q.shape[1], q.shape[2]
     DV = v.shape[-1]
     HO = gate.shape[1]
@@ -550,6 +572,8 @@ def build_chain_forward(
         l2norm_k_slots,
         l2norm_k_expand_num,
         bool(l2norm_skip_k),
+        bool(anchored),
+        bool(call_invariant_rows),
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
@@ -572,7 +596,10 @@ def build_chain_forward(
             k_slots=k_slots,
             v_slots=v_slots,
             beta_slots=beta_slots,
-            skip_first_m=not has_seed and composed is None,
+            skip_first_m=anchored or (not has_seed and composed is None),
+            call_invariant_rows=call_invariant_rows,
+            # anchored: chain H starts from each sequence's seed (a zero state without one), the state the first slot's prefill starts from
+            summary_seed=has_seed if anchored else None,
         )
 
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
@@ -676,6 +703,7 @@ def build_chain_forward(
             from_dlpack(l2norm_inv_q, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_q is not None else None,
             from_dlpack(l2norm_inv_k, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_k is not None else None,
             float(l2norm_eps),
+            bool(anchored),
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",

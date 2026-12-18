@@ -149,7 +149,10 @@ class CompiledGdn:
     (one item per sequence and head), ``warmup`` (decay-warmup split-K), ``dv_split`` (two uncut items per sequence and head,
     each owning half of d_v) or ``chain`` (per-piece H and M from the fused summary, an fp32 state chain seeding every piece,
     the prefill over the pieces as independent sequences).  The chunk factor T comes from the T pass in chain
-    plans and in ``call_invariant`` plans, which stay uncut at every batch.  A ``call_invariant`` GDP node with the
+    plans and in ``call_invariant`` plans.  A ``call_invariant`` plan runs uncut items while its call holds at most
+    ``ANCHOR_HI`` tokens and otherwise the chain over the anchored piece table (``piece_chain.anchor_slots``: fixed token
+    positions of a sequence, so the bytes do not depend on the batch), with chain H of a sequence's first slot continuing
+    its initial state.  A ``call_invariant`` GDP node with the
     ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
     ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device.
     A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
@@ -160,7 +163,11 @@ class CompiledGdn:
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import (
+            ANCHOR_HI,
             DV_SPLIT_TILES,
+            anchor_capacity,
+            anchor_slots,
+            anchor_summary_capacity,
             chain_group_pays,
             chain_pays,
             chain_rows_per_cta,
@@ -268,9 +275,11 @@ class CompiledGdn:
         # chain_pays reads the chain against a plan without the chain group, so a chain whose plan below would carry one stays.
         if self.pieces and chain_by_cost and not chain_group and not chain_pays(pieces=self.pieces, num_seqs=B, total_tokens=self.q_rows, split=dv_split):
             self.pieces = 0
+        self.open_chunk = "open_chunk" in node.inputs
+        # call_invariant: one uncut item per sequence and head while no sequence can pass the anchored schedule's first boundary
+        self.anchored = self.call_invariant and not self.open_chunk and self.q_rows > ANCHOR_HI
         if self.call_invariant:
-            # one uncut item per sequence and head at any batch: a chain of pieces has other bytes
-            self.pieces = 0
+            self.pieces = anchor_slots(0, self.q_rows) if self.anchored else 0
         self.chain = self.pieces > 0
         self.dv_split = not self.chain and dv_split
         self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
@@ -295,8 +304,8 @@ class CompiledGdn:
                 self.tail = None
         # The levelled table (level_plan_refusal); everything else keeps the plan above.  Where the levelled table is taken it
         # runs the whole batch: it ranks above the tail, which is dropped there.
-        if self.call_invariant and (self.chain or self.dv_split or self.split or self.tail is not None or self.ragged_pieces):
-            raise ValueError(f"{self.plan_name}: call_invariant runs one uncut item per sequence and head (batch_invariant, no chain of pieces)")
+        if self.call_invariant and (self.chain != self.anchored or self.dv_split or self.split or self.tail is not None or self.ragged_pieces):
+            raise ValueError(f"{self.plan_name}: call_invariant runs uncut items or the anchored chain of pieces (batch_invariant, no other scheme)")
         self.level_group = HO // HK if HK and HO % HK == 0 else 1
         scheme = "chain" if self.chain else "dv_split" if self.dv_split else "warmup" if self.split else "uncut"
         state_in_place = bool(
@@ -354,8 +363,9 @@ class CompiledGdn:
         self.uncut_launch = None
         self.length_rule = self.chain and self.batch_invariant
         self.num_pieces = piece_capacity(num_seqs=B, pieces=self.pieces, total_tokens=self.q_rows, batch_invariant=self.batch_invariant) if self.chain else B
+        if self.anchored:
+            self.num_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows)
         self.tinv_pass = self.chain or self.call_invariant
-        self.open_chunk = "open_chunk" in node.inputs
         self.heads_k, self.heads_v = HK, int(v.dim[-2])
         # tokens a forward of an open_chunk plan may hold: each sequence's open block and the call's own tokens
         factor_tokens = self.q_rows + 64 * B if self.open_chunk else self.q_rows
@@ -428,10 +438,12 @@ class CompiledGdn:
                 ("main_count", off_piece_table + table.main_count, "int32", (1,)),
                 ("summary_count", off_piece_table + table.summary_count, "int32", (1,)),
                 ("work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("state_h", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
             ]
+            # the anchored table summarizes no sequence's last slot: H and M hold a row per summarized slot
+            summaries = anchor_summary_capacity(total_tokens=self.q_rows) if self.anchored else self.num_pieces
+            regions.append(("state_h", layout.add(summaries * HO * V * K * 4), "float32", (summaries, HO, V, K)))
             if not self.output_piece_transitions:
-                regions.append(("state_m", layout.add(self.num_pieces * HO * K * K * 4), "float32", (self.num_pieces, HO, K, K)))
+                regions.append(("state_m", layout.add(summaries * HO * K * K * 4), "float32", (summaries, HO, K, K)))
             if not self.output_piece_states:
                 regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
         else:
@@ -1116,6 +1128,8 @@ class CompiledGdn:
                 device=self.device,
                 num_sm=self.num_sm,
                 stream=stream,
+                anchored=self.anchored,
+                call_invariant_rows=self.call_invariant,
             )
         self.run_chain_forward(
             self.chain_launch,

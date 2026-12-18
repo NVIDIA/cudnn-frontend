@@ -118,6 +118,8 @@ def frost_gdn_chain_prologue(
     tail_enable: Optional[cute.Tensor] = None,
     m_count: Optional[cute.Tensor] = None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    anchored: cutlass.Constexpr[bool] = False,
+    positions: Optional[cute.Tensor] = None,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -149,6 +151,8 @@ def frost_gdn_chain_prologue(
             summary_rows,
             summary_skip,
             CHAIN_MIN_PIECES if cutlass.const_expr(tail and length_rule) else 2,
+            anchored,
+            positions,
         )
         if tidx == cutlass.Int32(0):
             main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)
@@ -232,6 +236,7 @@ def frost_gdn_chain_prologue(
                 mSlotRows=main_rows,
                 first_head_lo=head_floor,
                 first_slot=int(summary_skip < 0),
+                table_slot=anchored,
             )
         if cutlass.const_expr(series_items is not None):
             gen_interval_items(
@@ -548,6 +553,8 @@ def chain_prologue(
     tail_enable=None,
     m_count=None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    anchored: cutlass.Constexpr[bool] = False,
+    positions=None,
 ) -> None:
     swizzle_128b = tma.TensorMapSwizzle.s128b
     head_floor = cutlass.Int32(0)
@@ -752,6 +759,8 @@ def chain_prologue(
         tail_enable,
         m_count,
         summary_skip,
+        anchored,
+        positions,
     ).launch(grid=(1, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 

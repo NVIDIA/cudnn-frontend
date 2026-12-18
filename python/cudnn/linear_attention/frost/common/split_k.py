@@ -1066,12 +1066,14 @@ def write_item(
     item_base=None,
     first_slot: cutlass.Constexpr[int] = 0,
     mSeqPlan=None,
+    table_slot: cutlass.Constexpr[bool] = False,
 ):
     """Final-table row ``dst`` from source item ``src``: the walk's staged row, (``gen``) the
     synthesized uncut item ``(0, nc, 0, nc)``, or (``chain``) the piece item regenerated from
     ``mCuSeqlens`` (then the piece-wise ``cu_pieces``), ``mRowBase`` and ``mSlotRows``.  ``mSeqPlan`` (the sequence plan of
     ``common/thd.py``): an uncut item stores its final state only where the plan's ``SEQ_PLAN_STORE`` word is nonzero and
-    the sequence ends on a block boundary."""
+    the sequence ends on a block boundary.  ``table_slot``: a piece item's ``final_dst`` word holds its slot in this
+    table (``src // n_heads_out``), for a consumer that stores by it."""
     if cutlass.const_expr(chain):
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
             b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src, expand_num, first_head_lo, first_slot
@@ -1084,7 +1086,7 @@ def write_item(
         mWorkItems[dst, 5] = num_chunks
         mWorkItems[dst, 6] = row_start
         mWorkItems[dst, 7] = row_end
-        mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
+        mWorkItems[dst, WORK_ITEM_FINAL_DST] = src // n_heads_out if cutlass.const_expr(table_slot) else final_dst
         mWorkItems[dst, WORK_ITEM_DSTATE_DST] = dstate_dst
     elif cutlass.const_expr(gen):
         item = src
@@ -1183,6 +1185,7 @@ def order_body(
     item_base=None,
     first_slot: cutlass.Constexpr[int] = 0,
     mSeqPlan: cute.Tensor | None = None,
+    table_slot: cutlass.Constexpr[bool] = False,
 ):
     """Bitonic-sort the staged items by ``compute_end - compute_start``,
     longest first, into ``work_items``; with ``gen`` synthesize the uncut item
@@ -1231,6 +1234,7 @@ def order_body(
                 item_base,
                 first_slot,
                 mSeqPlan,
+                table_slot,
             )
             i = i + cutlass.Int32(n_threads)
     else:
@@ -1291,6 +1295,7 @@ def order_body(
                     item_base,
                     first_slot,
                     mSeqPlan,
+                    table_slot,
                 )
                 i2 = i2 + cutlass.Int32(n_threads)
         else:
@@ -1341,6 +1346,7 @@ def order_body(
                         item_base,
                         first_slot,
                         mSeqPlan,
+                        table_slot,
                     )
 
 
