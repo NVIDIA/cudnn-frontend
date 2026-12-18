@@ -5468,13 +5468,19 @@ def test_gdp_open_chunk_window_routes_agree(backend, monkeypatch, H):
     case = step_case(seq_lens=lengths, H=H)
     state = random_state(case)
     whole = slot_run(case, state, [lengths])
+    from cudnn.linear_attention.frost.kernel import gdp_window_step_f16 as loop_kernels
+
+    stepped = []
+    run_window_step = loop_kernels.run_window_step
+    monkeypatch.setattr(loop_kernels, "run_window_step", lambda *args, **kw: (stepped.append(1), run_window_step(*args, **kw))[1])
     for route, bound in (("loop", 1 << 20), ("replay", 0)):
         monkeypatch.setattr(gdp_slot, "WINDOW_STEP_TOKENS", bound)
         clear_caches()
+        del stepped[:]
         for accepts in (["first"] * 3, ["random"] * 3, ["all", "first", "random"]):
             got = window_feed(case, state, [15, 0, 40], [7, 3, 5], accepts)
             assert_slot_bitwise(f"{route} route, {accepts}", got, whole)
-    clear_caches()
+        assert bool(stepped) == (route == "loop"), f"the {route} route ran the token loop {len(stepped)} times"
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
