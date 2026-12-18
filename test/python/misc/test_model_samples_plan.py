@@ -843,11 +843,12 @@ print("TABLE", "cudnn.GdnDecodeFused" in table)
     assert "ADDED []" in done.stdout and "TABLE True" in done.stdout, done.stdout + done.stderr
 
 
-def _tiny_model():
+def _tiny_model(layers=None):
+    """The tiny geometry: one layer of each kind; ``layers``: that many layers, the last ones of the published order."""
     from model_samples.qwen_dense import Geometry, QwenDense
 
     geometry = Geometry(
-        layer_kinds=("linear_attention", "full_attention"),
+        layer_kinds=("linear_attention", "full_attention") if layers is None else Geometry().layer_kinds[-layers:],
         hidden=64,
         vocab=272,
         mlp=96,
@@ -1094,6 +1095,166 @@ def test_a_model_without_a_declared_band_reports_its_token_line_and_fails_only_o
 
 
 @pytest.mark.cpu_only_test
+def test_the_logits_band_is_a_gate_as_deep_as_it_is_validated():
+    """The seeded model's band of 4 bf16 units is validated up to ``configs.LOGITS_BAND_VALIDATED_LAYERS`` layers.
+    ``tie_out.logits_band`` hands a line of the token check the band and, for a deeper model, the clause that says the
+    distance is reported.  The number is the same at every depth; a model that declares no band has none at any depth,
+    and a family that names no depth holds its band at every depth."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense, configs
+
+    assert (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS) == (4.0, 8), "the band is not widened; the depth it is validated at"
+    assert (QwenDense.logits_band_units, QwenDense.logits_band_layers) == (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS)
+    for layers in (1, 2, 4, 8):
+        assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, ""), f"{layers} layers: a gate"
+    for layers in (9, 16, 17, 32, 48, 64):
+        clause = f"a gate up to 8 layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
+        assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, clause), f"{layers} layers: the same number, reported"
+    assert tie_out.logits_band(QwenDense())[1].startswith("a gate up to 8 layers: at 64 layers "), "the published geometry"
+    for layers in (2, 8, 9, 16, 17, 64):  # what ``QwenDense.describe`` makes of a checkpoint: no band, at any depth
+        model = QwenDense.reduced(layers)
+        model.logits_band_units = configs.CHECKPOINT_LOGITS_BAND_UNITS
+        assert tie_out.logits_band(model) == (None, ""), f"{layers} layers: the reported line of a model without a band, as it was"
+    no_depth = SimpleNamespace(logits_band_units=2, geometry=SimpleNamespace(layer_kinds=("linear_attention",) * 99))
+    assert tie_out.logits_band(no_depth) == (2.0, ""), "a family that names no validated depth holds its band at every depth"
+    # the family README names that depth where it describes the flag and the two lines that hold the band
+    page = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    for sentence in (
+        f"The logits band of the seeded model (4 bf16 units of the largest reference logit) is a gate up to {depth} layers, the depth it is validated at.",
+        f"is a gate here up to {depth} layers (`configs.py`: `LOGITS_BAND_VALIDATED_LAYERS`), the depth it is validated at",
+        f"With more than {depth} seeded layers (`--layers`) the line therefore prints the distance beside the band, held to nothing, and ends in `REPORTED`",
+        f"The band is a gate up to {depth} seeded layers, the depth it is validated at (`configs.py`: `LOGITS_BAND_VALIDATED_LAYERS`)",
+    ):
+        assert sentence in page, sentence
+
+
+@pytest.mark.cpu_only_test
+def test_a_token_check_of_a_deeper_model_reports_the_distance_and_fails_on_a_wrong_token():
+    """Above the validated depth ``token_check`` is handed the reason (``logits_band``).  The distance is then printed beside
+    the band and judged against nothing; the tokens stay gated by the band's margin rule, and so do finite logits.
+    Without the reason the same logits fail the band."""
+    from model_samples import tie_out
+    from model_samples.sampling import greedy
+
+    reason = "a gate up to 8 layers: at 9 layers the distance is reported and the greedy tokens stay gated"
+    logits = torch.tensor([[[64.0, 1.0, 0.0, -3.0]], [[2.0, 70.0, 69.5, 0.0]]], dtype=torch.bfloat16)  # 2 steps of 1 sequence
+    ids = torch.stack([greedy(step) for step in logits])
+
+    def moved(by, step=0, at=1):
+        out = logits.clone()
+        out[step, 0, at] += by
+        return out
+
+    # the largest logit is 70: one bf16 unit there is 0.5, the band is 1; three units are outside it
+    held, text = tie_out.token_check(moved(1.5), logits, ids, ids, 2.0)
+    assert not held and text.endswith("largest logit distance 1.5 = 3.00 bf16 units of the largest logit  [band: 2 units = 1, declared]"), text
+    held, text = tie_out.token_check(moved(1.5), logits, ids, ids, 2.0, reason)
+    assert held and "1 of 1 decidable greedy tokens equal to the reference; 1 near-ties" in text, text
+    assert text.endswith(f"largest logit distance 1.5 = 3.00 bf16 units of the largest logit  [band: 2 units = 1, declared; {reason}]"), text
+    assert tie_out.token_check(moved(40.0), logits, ids, ids, 2.0, reason)[0], "a distance of any finite size: reported, with every decidable token equal"
+    other = ids.clone()
+    other[1, 0] = 2
+    assert tie_out.token_check(logits, logits, other, ids, 2.0, reason)[0], "another token at a near-tie is counted, not failed"
+    other[0, 0] = 3
+    held, text = tie_out.token_check(logits, logits, other, ids, 2.0, reason)
+    assert not held and "0 of 1 decidable greedy tokens equal to the reference" in text and "largest logit distance 0 = 0.00 bf16 units" in text, text
+    for unusable in (moved(float("nan"), step=1, at=3), moved(float("inf"))):
+        held, text = tie_out.token_check(unusable, logits, ids, ids, 2.0, reason)
+        assert not held and "NON-FINITE LOGITS" in text, text
+    held, text = tie_out.token_check(logits, moved(float("nan")), ids, ids, 2.0, reason)
+    assert not held and "NON-FINITE LOGITS" in text, "a reference that is not finite fails the line too"
+    # a model without a band is given no reason: its reported line is what it was
+    held, text = tie_out.token_check(moved(40.0), logits, ids, ids, None)
+    assert held and text.endswith("[no band is declared for this model: reported, gated on finite logits]") and "decidable" not in text, text
+
+
+@pytest.mark.cpu_only_test
+def test_the_margin_rule_of_a_deeper_model_is_the_rule_of_the_validated_depth():
+    """Above the validated depth the greedy tokens stay gated by the margin rule the band has up to it: a step decides its
+    token where the reference's margin exceeds ``LOGITS_FACTOR`` times the band, and no wider multiple.  With the band and
+    the reason of a seeded model one layer deeper than the band is validated at (``tie_out.logits_band``), another token
+    at a step whose margin is three times the band, or just above twice the band, fails the check as it does at that
+    depth; at twice the band and below, the step is a near-tie at both depths, counted and not failed."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.sampling import greedy
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    assert tie_out.LOGITS_FACTOR == 2.0, "the multiple of the band above which a margin decides a token"
+    for layers in (depth, depth + 1):
+        band_units, reported = tie_out.logits_band(QwenDense.reduced(layers))
+        assert band_units == configs.LOGITS_BAND_UNITS and bool(reported) == (layers > depth), (layers, band_units, reported)
+        # the largest logit is 70: one bf16 unit there is 0.5, the band of 4 units is 2, and a margin above 4 decides the token
+        for gap, decided in ((6.0, True), (4.5, True), (4.0, False), (3.0, False)):
+            logits = torch.tensor([[[70.0, 70.0 - gap, 0.0, -3.0]]], dtype=torch.bfloat16)  # 1 step of 1 sequence
+            ids = torch.stack([greedy(step) for step in logits])
+            held, text = tie_out.token_check(logits, logits, (ids + 1) % 4, ids, band_units, reported)  # the runner-up in place of the greedy token
+            counted = f"0 of {int(decided)} decidable greedy tokens equal to the reference; {int(not decided)} near-ties"
+            assert held == (not decided) and counted in text, f"{layers} layers, a margin of {gap}: {text}"
+            assert "largest logit distance 0 = 0.00 bf16 units of the largest logit  [band: 4 units = 2, declared" in text, text
+
+
+@pytest.mark.cpu_only_test
+def test_the_token_line_of_a_run_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above():
+    """A run of the tiny widths whose down projection returns, in every layer, every element one bf16 value further from zero:
+    inside the band of its block, so the block lines pass, and many units from the reference at the logits, every greedy
+    token equal.  With as many layers as the band is validated at, the ``tokens`` line fails and so does the run; with
+    one layer more the line prints the distance beside the band as REPORTED -- never PASS -- and the run holds.  A wrong
+    token fails the line and the run above that depth too, and a model without a band is reported as it was."""
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated"
+
+    def one_value_off(product, weight):
+        if weight.data.shape == (64, 96):  # the down projection: the bf16 bit pattern one further, of either sign
+            product = (product.clone().view(torch.int16) + 1).view(torch.bfloat16)
+        return product
+
+    def another_token(product, weight):
+        if weight.data.shape == (272, 64):  # the output head: every logit one id further
+            product = product.roll(1, dims=-1)
+        return product
+
+    def failing(checks):
+        return [line.split()[0] for line in checks.lines if line.endswith("FAIL")]
+
+    def units(line):
+        return float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
+
+    for layers in (depth, depth + 1):
+        clean = _checked_run(1, layers=layers)
+        assert clean.ok and "largest logit distance 0 = 0.00 bf16 units" in _line(clean, "tokens"), clean.text()
+        assert _line(clean, "tokens").endswith("declared]    PASS" if layers == depth else f"declared; {reason}]    REPORTED"), clean.text()
+
+    at = _checked_run(1, multiply_defect=one_value_off, layers=depth)
+    line = _line(at, "tokens")
+    assert not at.ok and failing(at) == ["tokens"], at.text()
+    assert "7 of 7 decidable greedy tokens equal to the reference; 0 near-ties" in line and units(line) > 2 * configs.LOGITS_BAND_UNITS, line
+    assert line.endswith("  [band: 4 units = 0.125, declared]    FAIL"), line
+
+    above = _checked_run(1, multiply_defect=one_value_off, layers=depth + 1)
+    line = _line(above, "tokens")
+    assert above.ok and failing(above) == [], above.text()
+    assert "7 of 7 decidable greedy tokens equal to the reference; 0 near-ties" in line and units(line) > 2 * configs.LOGITS_BAND_UNITS, line
+    assert line.endswith(f"  [band: 4 units = 0.125, declared; {reason}]    REPORTED") and "PASS" not in line, line
+
+    wrong = _checked_run(1, multiply_defect=another_token, layers=depth + 1)
+    line = _line(wrong, "tokens")
+    assert not wrong.ok and "tokens" in failing(wrong) and line.endswith(f"declared; {reason}]    FAIL"), wrong.text()
+    equal, decidable = (int(count) for count in line.split("stack's; ", 1)[1].split(" decidable", 1)[0].split(" of "))
+    assert equal < decidable, f"a token that is not the reference's where its margin decides it: {line}"
+
+    unbanded = _checked_run(1, multiply_defect=one_value_off, band=None, layers=depth + 1)
+    line = _line(unbanded, "tokens")
+    assert unbanded.ok and line.endswith("[no band is declared for this model: reported, gated on finite logits]    REPORTED"), unbanded.text()
+    assert "decidable" not in line and "a gate up to" not in line, line
+
+
+@pytest.mark.cpu_only_test
 def test_the_traced_pass_tells_a_failure_of_the_profiler_from_a_failure_of_a_step(monkeypatch):
     """Where the profiler cannot start or stop, the report says why and the run goes on.  An error raised by a step under
     the profiler is the step's: it leaves the traced pass as it is, and is never printed as a missing trace."""
@@ -1142,11 +1303,12 @@ def test_the_traced_pass_tells_a_failure_of_the_profiler_from_a_failure_of_a_ste
     assert timing.trace_steps(out_of_memory, 1) == (None, "this PyTorch build records no kernel activity")
 
 
-def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declared"):
+def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declared", layers=None):
     """One decode of the tiny geometry on the CPU through the ``fe-cublas`` rows and the sample's checks of it.  Every provider
     of that stack is replaced by a stand-in that runs the reference's own arithmetic under another type -- the tie-out then
     judges it with the row's band, and a clean run is exact on any host -- plus a deliberate defect.  ``band`` replaces the
-    model's declared logits band (``None``: a model that declares none)."""
+    model's declared logits band (``None``: a model that declares none).  ``layers``: the tiny widths with that many
+    layers (``_tiny_model``)."""
     import model_samples
     from model_samples import blocks, tie_out
     from model_samples.providers import factories, torch_ref
@@ -1167,7 +1329,7 @@ def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declar
         pass
 
     stand_ins = {"fe.gdn_decode_fused": Step, "cublas.bf16_dequantized": Multiply, "cublas.bf16_dequantized+torch_ref.silu_mul_quantize": GateUp}
-    model = _tiny_model()
+    model = _tiny_model(layers)
     if band != "declared":
         model.logits_band_units = band
     text = model_samples.TextIO.synthetic(model.geometry.vocab)
