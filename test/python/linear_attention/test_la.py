@@ -4717,14 +4717,15 @@ def test_gdp_call_invariant_sequence_past_the_first_boundary(backend, seq_lens, 
     state = random_state(case)
     o, final_state = step_fwd(case, state, call_invariant=True)
     assert gdp_forward_engines() == [STEP_PLAN]
-    assert plans[-1] == form(sum(seq_lens), len(seq_lens), case.HO), "the packed call's plan form"
+    assert plans == [form(sum(seq_lens), len(seq_lens), case.HO)], "the packed call's plan form"
     want = reference(case, initial_state=state)
     assert_rms_close("o", o, want[0], FWD_TOL[case.dtype])
     assert_rms_close("final_state", final_state, want[1], STATE_TOL[case.dtype])
     starts = [sum(seq_lens[:b]) for b in range(len(seq_lens))]
     for b, (lo, length) in enumerate(zip(starts, seq_lens)):
+        ran = len(plans)
         o_alone, row = step_fwd(case, state[b : b + 1], call_invariant=True, window=(lo, lo + length))
-        assert plans[-1] == form(length, 1, case.HO), f"sequence {b} alone: plan form"
+        assert plans[ran:] == [form(length, 1, case.HO)], f"sequence {b} alone: plan form"
         assert_bitwise(f"sequence {b} alone", o_alone, o[lo : lo + length])
         assert_bitwise(f"sequence {b} final state alone", row, final_state[b : b + 1])
         if length > ANCHOR_HI:
@@ -5057,8 +5058,10 @@ def test_gdp_open_chunk_long_rows_under_a_plan_without_the_step(backend):
 def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backend, monkeypatch):
     """The graph of a long-sequence plan executed itself, without the op's checks, refuses by name and before a kernel
     runs: ``open_chunk`` rows of the default size under a plan for rows of the long size, a pool with a row less, an
-    output with fewer rows than a stateless call past 8192 tokens, and a shape override that changes a shape.  A
-    producer that states no byte count (a DLPack capsule) is refused by its shape."""
+    output with fewer rows than a stateless call past 8192 tokens, an operand of a narrower element type, and every
+    shape override (one could name the plan's shape over a smaller buffer).  A producer that states no byte count (a
+    DLPack capsule) is refused by its shape.  An uncut plan takes an override of its own shape and refuses one that
+    changes a shape or spaces rows apart."""
     import types
 
     import cudnn
@@ -5083,24 +5086,45 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
         execute_recorded(held, [(o_slots, o_slots[:8000])])
     assert bool((small == SLOT_FILL).all()) and torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1])
 
+    narrow = next(tensor for tensor in held["pack"].values() if tensor.dtype == torch.int64 and tuple(tensor.shape) == (1,))
+    with pytest.raises(ValueError, match="positions must have its declared element type"):
+        execute_recorded(held, [(narrow, narrow.int())])
+    with pytest.raises(ValueError, match="_state must have its declared element type"):
+        execute_recorded(held, [(pool, pool.bfloat16())])
+    assert bool((small == SLOT_FILL).all()) and torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1])
+
     original = cudnn.pygraph
     monkeypatch.setattr(cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
     other = step_case(seq_lens=[8313], H=2)
     o = step_fwd(other, random_state(other), call_invariant=True)[0]
-    with pytest.raises(ValueError, match="O is"):
-        execute_recorded(held, [(o, o[:8000])])
-    (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
-    uid = getattr(port, "uid", port)
-    again = torch.empty_like(o)
-    execute_recorded(held, [(o, again)], override_uids=[uid], override_shapes=[list(o.shape)], override_strides=[list(o.stride())])
-    assert_bitwise("an override of the plan's own shape", again, o)
-    more = torch.empty(8400, *o.shape[1:], dtype=o.dtype, device="cuda")
-    with pytest.raises(ValueError, match="shape override"):
-        execute_recorded(held, [(o, more)], override_uids=[uid], override_shapes=[list(more.shape)], override_strides=[list(more.stride())])
-    wide = torch.empty(o.shape[0], 2 * o.shape[1], o.shape[2], dtype=o.dtype, device="cuda")
-    with pytest.raises(ValueError, match="shape override"):
-        execute_recorded(held, [(o, wide)], override_uids=[uid], override_shapes=[list(o.shape)], override_strides=[list(wide.stride())])
-    gdp.fprop_cache.pop(next(key for key, (graph, _) in gdp.fprop_cache.items() if graph is held["graph"]))
+    try:
+        with pytest.raises(ValueError, match="O is"):
+            execute_recorded(held, [(o, o[:8000])])
+        (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
+        own = dict(override_uids=[getattr(port, "uid", port)], override_shapes=[list(o.shape)], override_strides=[list(o.stride())])
+        few = torch.ones(8000, *o.shape[1:], dtype=o.dtype, device="cuda")
+        for bound in (torch.empty_like(o), few):
+            with pytest.raises(ValueError, match="takes no shape override"):
+                execute_recorded(held, [(o, bound)], **own)
+        assert bool((few == 1).all())
+    finally:
+        gdp.fprop_cache.pop(next(key for key, (graph, _) in gdp.fprop_cache.items() if graph is held["graph"]))
+    uncut = step_case(seq_lens=[713], H=2)
+    o = step_fwd(uncut, random_state(uncut), call_invariant=True)[0]
+    try:
+        (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
+        uid = getattr(port, "uid", port)
+        again = torch.empty_like(o)
+        execute_recorded(held, [(o, again)], override_uids=[uid], override_shapes=[list(o.shape)], override_strides=[list(o.stride())])
+        assert_bitwise("an override of an uncut plan's own shape", again, o)
+        more = torch.empty(800, *o.shape[1:], dtype=o.dtype, device="cuda")
+        with pytest.raises(ValueError, match="shape override"):
+            execute_recorded(held, [(o, more)], override_uids=[uid], override_shapes=[list(more.shape)], override_strides=[list(more.stride())])
+        wide = torch.empty(o.shape[0], 2 * o.shape[1], o.shape[2], dtype=o.dtype, device="cuda")
+        with pytest.raises(ValueError, match="shape override"):
+            execute_recorded(held, [(o, wide)], override_uids=[uid], override_shapes=[list(o.shape)], override_strides=[list(wide.stride())])
+    finally:
+        gdp.fprop_cache.pop(next(key for key, (graph, _) in gdp.fprop_cache.items() if graph is held["graph"]))
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -5118,24 +5142,36 @@ def test_gdp_call_invariant_token_major_rows_past_the_first_boundary(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-def test_gdp_call_invariant_offsets_that_do_not_partition_a_long_call(backend):
-    """``cu_seqlens`` that fall or pass the call's rows, in a call past 8192 tokens: the stateless call builds no piece
-    (its tables stay inside their capacity), a call on slots refuses every sequence of falling offsets with NaN rows,
-    and the next call returns its bytes."""
+def test_gdp_call_invariant_offsets_that_do_not_partition_a_long_call(backend, monkeypatch):
+    """``cu_seqlens`` that fall or leave the call's rows (int64 offsets that wrap in 32 bits among them), in a call past
+    8192 tokens: the stateless call builds no piece and writes no row of the output, a call on slots refuses every
+    sequence (NaN rows for each whose own range lies in the call), and the next call returns its bytes."""
+    held = recorded_graph(monkeypatch)
     case = step_case(seq_lens=[9000, 300, 300], H=2)
     state = random_state(case)
     want = step_fwd(case, state, call_invariant=True)
     q, k, v, g, beta = thd_tensors(case)
     kw = dict(batch_invariant=True, call_invariant=True)
-    for bad in ([0, 9600, 0, 9600], [0, 9000, 4000, 9600], [0, 9000, 9300, 10**6], [-5, 9000, 9300, 9600], [0, 9000, 9300, 2**32 + 9600]):
+    patterns = (
+        [0, 9600, 0, 9600],
+        [0, 9000, 4000, 9600],
+        [0, 9000, 9300, 10**6],
+        [-5, 9000, 9300, 9600],
+        [0, 9000, 9300, 2**32 + 9600],
+        [0, 9000, 2**32 + 4000, 2**32 + 9600],
+    )
+    for bad in patterns:
         cu = torch.tensor(bad, dtype=torch.int64 if max(bad) > 2**31 else torch.int32, device="cuda")
-        op("gdp")(q, k, v, g, beta, cu, case.n, initial_state=state, output_final_state=True, **kw)
-        torch.cuda.synchronize()
-        if any(a > b for a, b in zip(bad, bad[1:])):
-            pool, chunk = new_slots(case, 3, long=True)
-            slots = dict(initial_state=pool, state_indices=torch.arange(3, dtype=torch.int32, device="cuda"), open_chunk=chunk)
-            o = op("gdp")(q, k, v, g, beta, cu, case.n, positions=torch.zeros(3, dtype=torch.int64, device="cuda"), **slots, **kw)[0]
-            assert torch.isnan(o.float()).all(), f"cu_seqlens {bad} over slots"
+        o = op("gdp")(q, k, v, g, beta, cu, case.n, initial_state=state, output_final_state=True, **kw)[0]
+        kept = torch.ones_like(o)
+        execute_recorded(held, [(o, kept)])
+        assert bool((kept == 1).all()), f"cu_seqlens {bad}: no row of the output is written"
+        pool, chunk = new_slots(case, 3, long=True)
+        slots = dict(initial_state=pool, state_indices=torch.arange(3, dtype=torch.int32, device="cuda"), open_chunk=chunk)
+        o = op("gdp")(q, k, v, g, beta, cu, case.n, positions=torch.zeros(3, dtype=torch.int64, device="cuda"), **slots, **kw)[0]
+        for first, end in zip(bad, bad[1:]):  # rows of a range that leaves the call are not written
+            if 0 <= first <= end <= 9600:
+                assert torch.isnan(o[first:end].float()).all(), f"cu_seqlens {bad} over slots: rows {first}..{end}"
     again = step_fwd(case, state, call_invariant=True)
     assert_bitwise("the next call's o", again[0], want[0])
     assert_bitwise("the next call's final state", again[1], want[1])
