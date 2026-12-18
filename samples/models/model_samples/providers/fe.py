@@ -1543,6 +1543,10 @@ class _RowScaledBlock(EntryBlock):
         if self.facts.total_bytes and "device" in self.options:  # the first use follows the memory sentence
             self._check_claim(self._build(self.options["device"]), sequences * tokens)
 
+    def _unmet(self) -> bool:
+        """Beyond the part's target: what the entries' pages ask of the compiler on compute capability 10.7."""
+        return super()._unmet() or self._unmet_compiler_on_cc107()
+
     def _build(self, device, site: str = ""):  # one form per row: the call site is not read
         import torch
 
@@ -2302,15 +2306,22 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
                 self._check_claim(self._build(self.options["device"], site), sequences * tokens)
 
     def _unmet(self) -> bool:
-        """Beyond the part's target: the entry's page asks for a CuTe DSL that has the layer its kernel is written on."""
+        """Beyond the part's target: the entry's page asks for a CuTe DSL that has the layer its kernel is written on and,
+        on compute capability 10.7, one whose compiler is CUDA 13.4 or later.  A CuTe DSL that does not say which compiler
+        it bound is not unmet by that: the entry declines nothing on a value it could not read, and neither does this."""
         if super()._unmet():
             return True
         import importlib.util
 
         try:
-            return importlib.util.find_spec("cutlass.cute.experimental") is None
+            if importlib.util.find_spec("cutlass.cute.experimental") is None:
+                return True
         except (ImportError, ValueError):
             return True
+        try:
+            return self._unmet_compiler_on_cc107()
+        except Exception:  # noqa: BLE001 -- whatever keeps the value from being read: no statement about the compiler
+            return False
 
     def _build(self, device, site: str = ""):
         import torch
