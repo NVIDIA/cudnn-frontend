@@ -59,6 +59,7 @@ IO_BYTES = 2
 GATE_BYTES = 4
 INVALID_POSITION = -1
 MAX_SEQUENCES = 4096  # sequences of one slot call
+WINDOW_STEP_TOKENS = 8  # a window call of at most this many tokens per sequence, on average, steps them; a longer one replays
 DTYPE_CODES = {"bfloat16": 1, "float16": 2, "float32": 3}
 FORMAT_VERSION = 3
 FORMAT_STEP = 1 << 52  # set by a plan that keeps the step regions

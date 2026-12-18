@@ -103,9 +103,9 @@ Two bounds decide how far a window call may step back, and both are the caller's
 
 A window call that starts further back than either bound allows, one whose count does not lead from the slot's last call to its position, and a call without `num_accepted_tokens` behind tokens the slot holds are refused on the device like a position that does not match: NaN rows for that sequence, the slot refused until a call at position 0. A window call may hold any number of tokens (a prefill from the kept position is one), and a sequence it brings no token keeps its slot as it is, drafts included, when its position and count are ones the slot would accept (they are checked all the same; at position 0 the slot restarts). Calls with and without `num_accepted_tokens` mix on one slot; a three-row `conv_state` serves window calls that drop nothing.
 
-A window call replays the open block from the state at its start, so its cost grows with the tokens the block holds; it is not the one-token step, whatever its shape. It can be captured in a CUDA graph and replayed with other positions, counts and rows.
+A window call of at most 8 tokens per sequence on average (decided from the call's shape: its tokens against 8 times its sequences) steps its tokens one by one from the position it names, with the one-token step's kernel; the head of a sequence that steps back across a 64-row chunk of the block (behind tokens 21 or 42) first rebuilds that chunk from the slot's rows. A longer window call replays the open block from the state at its start, so its cost grows with the tokens the block holds. Both give the same bytes. A window call can be captured in a CUDA graph and replayed with other positions, counts and rows.
 
-A draft does not change the bytes of the tokens in front of it, with one exception: a non-finite value among a draft's k, v, beta or gate inputs makes the rows of the same call NaN whose three recurrence rows share a 64-row chunk with the draft's (the replay solves a chunk as a whole), the kept ones included. Nothing of it stays in the slot: the call that drops the draft returns the exact rows.
+A draft does not change the bytes of the tokens in front of it, with one exception, in a window call that replays (more than 8 tokens per sequence on average): a non-finite value among a draft's k, v, beta or gate inputs makes the rows of the same call NaN whose three recurrence rows share a 64-row chunk with the draft's (the replay solves a chunk as a whole), the kept ones included. Nothing of it stays in the slot: the call that drops the draft returns the exact rows.
 
 ## Stateless call (training)
 
@@ -183,7 +183,7 @@ A call on slots launches three stages on torch's current stream of the entry's d
 2. the recurrence, the slot forward of `gated_delta_product` served by `gdp_step_frost`;
 3. `post`, again one launch of two kinds of thread blocks: the norm blocks, which write `out`, and the state blocks, which store each sequence's last convolution input rows in its slot, as many as the slot holds (a one-token call writes one row and moves none).
 
-In a window call `pre` also passes each sequence's count on to the recurrence, as 0 (which the recurrence refuses) where the call starts further behind the slot's count than `conv_state` holds inputs for, and the recurrence runs its replay of the open block followed by the fill of the one-token step's rows, also when every sequence holds one token.
+In a window call `pre` also passes each sequence's count on to the recurrence, as 0 (which the recurrence refuses) where the call starts further behind the slot's count than `conv_state` holds inputs for, and the recurrence runs either its token loop (a verdict launch and the step kernel over each sequence's window: four launches in all) or its replay of the open block followed by the fill of the one-token step's rows.
 
 The six operand tensors between the stages (seven in a window call, with the counts `pre` passes on) and the recurrence's own output and workspace are allocated per call through torch.
 

@@ -33,8 +33,8 @@ those tokens are kept, the first included, and starts at the window's position p
 there, so the kept tokens' bytes are those of any other cut of the sequence.  Drafts stay droppable while their
 64-token block is open (:func:`cudnn.linear_attention.gated_delta_product_window_limit`) and while ``conv_state``
 holds their inputs (``num_spec_tokens`` of them); a call that starts further back, or whose count does not lead to
-its position, is refused like a position that does not match.  A window call replays the open block and is not a
-one-token step, whatever its shape.
+its position, is refused like a position that does not match.  A window call of few tokens steps them one by one from its
+position; a longer one replays the open block (same bytes).
 
 A call on slots launches ``pre`` (the prep and restart thread blocks), the recurrence (the op's slot forward, which allocates
 its output and workspace through torch as it always does) and ``post`` (the norm and convolution-state thread blocks),

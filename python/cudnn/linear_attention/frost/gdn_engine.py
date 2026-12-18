@@ -563,7 +563,7 @@ class CompiledGdn:
             regions.append(("tinv_rows", layout.add(rows * 16), "int32", (rows, 4)))
             regions.append(("tinv_row_count", layout.add(4), "int32", (1,)))
         if self.open_chunk:
-            from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, slot_tables
+            from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, WINDOW_STEP_TOKENS, slot_tables
             from .common.thd import SEQ_PLAN_FIELDS
             from .kernel.gdp_open_chunk_f16 import MAX_SEQS, PHASES
 
@@ -628,8 +628,11 @@ class CompiledGdn:
             # the one-token step and the fill behind a longer call: bf16 rows, plain gates, one head count
             self.step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
             self.step_call = self.step_served and tokens == B and not self.window  # a window call replays, whatever its shape
+            # a short window call steps its tokens from the position it names; a long one replays the open block
+            self.window_step = self.step_served and self.window and tokens <= WINDOW_STEP_TOKENS * B
             self.step_launch = None
             self.fill_launch = None
+            self.window_launch = None
         if self.use_qk_l2norm and not self.output_normalized_rows:
             regions.append(("q_n", layout.add(self.q_rows * HQ * K * 2), self.io_name, (self.q_rows, HQ, K)))
             if not self.has_k_normalized:
@@ -915,7 +918,8 @@ class CompiledGdn:
         self, q, k, v, g, beta, cu, pool, o, final_state, a_log, dt_bias, state_indices, open_chunk, positions, region, stream, accepted=None
     ) -> None:
         """The slot form of the ``call_invariant`` forward.  A call of one token per sequence by its shape is the step of
-        ``kernel/gdp_step_f16.py``; any other call, and every window call (``accepted``), is ``enter``, the forwards of the
+        ``kernel/gdp_step_f16.py``; a window call (``accepted``) of few tokens is that step run over each sequence's window
+        (``kernel/gdp_window_step_f16.py``); any other call is ``enter``, the forwards of the
         phases its shape allows (each over the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the
         step regions to the new position."""
         from .common.gdp_slot import FORMAT_STEP, format_word
@@ -955,6 +959,14 @@ class CompiledGdn:
                 stream=stream,
             )
             build = dict(log_gate=self.log_gate, heads=self.n_heads_out, device=self.device, stream=stream)
+            if self.window_step:
+                from .kernel import gdp_window_step_f16 as window_kernels
+
+                loop = dict(step, accepted=accepted, good=region["oc_good"])
+                if self.window_launch is None:
+                    self.window_launch = window_kernels.build_window_step(loop, **build)
+                window_kernels.run_window_step(self.window_launch, loop, **step_launch)
+                return
             if self.step_call:
                 if self.step_launch is None:
                     self.step_launch = step_kernels.build_step(step, fill=False, **build)
