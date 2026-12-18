@@ -2917,13 +2917,16 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 record`: kernel rows beside chains do not make that time a figure of record.
 
 **What is not here.** A kernel under every block of a pass, and so a time to first token of record. The kernel rows
-of a pass are those of a linear-attention layer: its recurrence; its conv and its gated norm on their entries, by an
-override of the block; its out-projection on the stack `native`; its in-projection in a pass of up to 32 rows. The
-add + RMSNorm + quantise, both halves of the MLP, the block of an attention layer, the output head, the gate values
-of a linear-attention layer and its in-projection in a pass of more than 32 rows are reference chains. Those rows on
-another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run of each row there. A prompt longer
-than one pass in one call of the operation. Any time of a kernel row in a pass: the rows were run for what they
-compute. A pass in a recorded sequence. The route with draft tokens. A default that follows the prompt's length.
+of a pass are those of a linear-attention layer -- its recurrence; its conv and its gated norm on their entries, by an
+override of the block; its out-projection on the stack `native`; its in-projection in a pass of up to 32 rows -- and
+those of the MLP and the head: the MLP's gate / up in a pass of up to 64 rows, its down multiply on the stack
+`native`, the quantise of the head's operand at one sequence, the head's multiply on the stack `native`. The
+add + RMSNorm + quantise, the block of an attention layer, the gate values of a linear-attention layer, its
+in-projection in a pass of more than 32 rows, the MLP's gate / up in a pass of more than 64 rows and the quantise of
+the head's operand at two sequences or more are reference chains. Those rows on another GPU class than compute
+capability 10.0 -- 10.3 and 10.7 wait for a run of each row there. A prompt longer than one pass in one call of the
+operation. Any time of a kernel row in a pass: the rows were run for what they compute. A pass in a recorded
+sequence. The route with draft tokens. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 
