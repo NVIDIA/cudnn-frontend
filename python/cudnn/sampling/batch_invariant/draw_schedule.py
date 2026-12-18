@@ -73,22 +73,14 @@ def _rule(N: int, M: int, elem_bytes: int, sm: int) -> LSEConfig:
     """The cached body of :func:`draw_config` (its arguments as plain ints)."""
     space = all_valid_configs(N, elem_bytes)
     if not space:
-        raise ValueError(
-            f"no configuration of the class covers a vocabulary of {N} with {elem_bytes}-byte elements"
-        )
+        raise ValueError(f"no configuration of the class covers a vocabulary of {N} with {elem_bytes}-byte elements")
     members = set(space)
     # the row class's two-pass pick WITHOUT its lse-only rules: a member of the shared space, unmoved by changes of those
     two_pass = _one_row(shared_default_config(N, M, elem_bytes, sm, row_output=False))
     if sm > M:
         cand = two_pass
-        while (
-            cand.stage == "regs"
-            and cand.elems_per_thread(N) > REGS_SHARE_MAX
-            and cand.threads_per_row < 1024
-        ):
-            nxt = LSEConfig(
-                cand.threads_per_row * 2, 1, cand.vec_elems, "regs", cand.cluster
-            )
+        while cand.stage == "regs" and cand.elems_per_thread(N) > REGS_SHARE_MAX and cand.threads_per_row < 1024:
+            nxt = LSEConfig(cand.threads_per_row * 2, 1, cand.vec_elems, "regs", cand.cluster)
             if nxt not in members:
                 break
             cand = nxt
@@ -103,9 +95,7 @@ def _rule(N: int, M: int, elem_bytes: int, sm: int) -> LSEConfig:
             T //= 2
         vec = min(DRAW_VEC_MAX, max_vec_elems(N, elem_bytes))
         cand = LSEConfig(T, 1, vec, "reread", 1)
-        while (
-            cand.threads_per_row < 1024 and cand.elems_per_thread(N) > REREAD_SHARE_MAX
-        ):
+        while cand.threads_per_row < 1024 and cand.elems_per_thread(N) > REREAD_SHARE_MAX:
             nxt = LSEConfig(cand.threads_per_row * 2, 1, vec, "reread", 1)
             if not nxt.is_valid(N):
                 break

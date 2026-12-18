@@ -207,17 +207,13 @@ def u64_or(a: Int64, b: Int64, *, loc=None, ip=None) -> Int64:
 @dsl_user_op
 def u64_lo32(a: Int64, *, loc=None, ip=None) -> Int32:
     """``cvt.u32.u64``: the low 32 bits of a 64-bit word."""
-    return Int32(
-        _asm1(T.i32(), "cvt.u32.u64 $0, $1;", "=r,l", Int64(a).ir_value(loc=loc, ip=ip))
-    )
+    return Int32(_asm1(T.i32(), "cvt.u32.u64 $0, $1;", "=r,l", Int64(a).ir_value(loc=loc, ip=ip)))
 
 
 @dsl_user_op
 def u32_to_u64(a: Int32, *, loc=None, ip=None) -> Int64:
     """``cvt.u64.u32``: a 32-bit word widened to 64 bits."""
-    return Int64(
-        _asm1(T.i64(), "cvt.u64.u32 $0, $1;", "=l,r", Int32(a).ir_value(loc=loc, ip=ip))
-    )
+    return Int64(_asm1(T.i64(), "cvt.u64.u32 $0, $1;", "=l,r", Int32(a).ir_value(loc=loc, ip=ip)))
 
 
 @dsl_user_op
@@ -308,9 +304,7 @@ def philox_block(n_lo: Int32, n_hi: Int32, k0: Int32, k1: Int32):
 @cute.jit
 def uniform32(w: Int32) -> Float32:
     """``add(mul(cvt.rn.f32.u32(w), 2^-32), 2^-33)``: ``curand_uniform``'s conversion."""
-    return CuteF32.add(
-        CuteF32.mul(cvt_f32_u32(w), Float32(TWO_POW_M32)), Float32(TWO_POW_M33)
-    )
+    return CuteF32.add(CuteF32.mul(cvt_f32_u32(w), Float32(TWO_POW_M32)), Float32(TWO_POW_M33))
 
 
 @cute.jit
@@ -382,15 +376,9 @@ def get_stream_words_kernel():
         sb, sd = cute.sym_int(32), cute.sym_int(32)
         seeds = cute.runtime.make_fake_tensor(Int64, (sb,), (1,), assumed_align=8)
         offs = cute.runtime.make_fake_tensor(Int64, (sb,), (1,), assumed_align=8)
-        wds = cute.runtime.make_fake_tensor(
-            Int32, (sb, sd, 4), (cute.sym_int64(), 4, 1), assumed_align=16
-        )
-        u32 = cute.runtime.make_fake_tensor(
-            Float32, (sb, sd), (cute.sym_int64(), 1), assumed_align=4
-        )
-        u64 = cute.runtime.make_fake_tensor(
-            Float64, (sb, sd), (cute.sym_int64(), 1), assumed_align=8
-        )
+        wds = cute.runtime.make_fake_tensor(Int32, (sb, sd, 4), (cute.sym_int64(), 4, 1), assumed_align=16)
+        u32 = cute.runtime.make_fake_tensor(Float32, (sb, sd), (cute.sym_int64(), 1), assumed_align=4)
+        u64 = cute.runtime.make_fake_tensor(Float64, (sb, sd), (cute.sym_int64(), 1), assumed_align=8)
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
             StreamWordsKernel(),

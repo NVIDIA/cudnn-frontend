@@ -47,9 +47,7 @@ def tail_smem_bytes() -> int:
 
 def alloc_tail(smem):
     """The broadcast slot."""
-    return smem.allocate_tensor(
-        Int32, cute.make_layout((TAIL_WORDS,)), byte_alignment=16
-    )
+    return smem.allocate_tensor(Int32, cute.make_layout((TAIL_WORDS,)), byte_alignment=16)
 
 
 def _add(a: Float32, b: Float32) -> Float32:
@@ -103,22 +101,14 @@ def list_tail(
         b1 = cand[_select(i1 < n_all, i1, Int32(CAP))]
         g0 = cpos[_select(i0 < n_all, i0, Int32(CAP))]
         g1 = cpos[_select(i1 < n_all, i1, Int32(CAP))]
-        p0 = (
-            (i0 < n_all) & (b0 >= floor_bits) & (b0 > Int32(0))
-        )  # positive: the count tail's list may hold zero weights
+        p0 = (i0 < n_all) & (b0 >= floor_bits) & (b0 > Int32(0))  # positive: the count tail's list may hold zero weights
         p1 = (i1 < n_all) & (b1 >= floor_bits) & (b1 > Int32(0))
         # the packed sort key: the tree address ((lane << kp_log) | block) << 3 | e, then the list index (6 bits)
-        a0 = ((((g0 >> 3) & Int32(LANES - 1)) << kp_log) | (g0 >> 8)) << 3 | (
-            g0 & Int32(7)
-        )
-        a1 = ((((g1 >> 3) & Int32(LANES - 1)) << kp_log) | (g1 >> 8)) << 3 | (
-            g1 & Int32(7)
-        )
+        a0 = ((((g0 >> 3) & Int32(LANES - 1)) << kp_log) | (g0 >> 8)) << 3 | (g0 & Int32(7))
+        a1 = ((((g1 >> 3) & Int32(LANES - 1)) << kp_log) | (g1 >> 8)) << 3 | (g1 & Int32(7))
         k0 = _select(p0, (a0 << 6) | i0, Int32(SENTINEL) | i0)
         k1 = _select(p1, (a1 << 6) | i1, Int32(SENTINEL) | i1)
-        m = _popc(cute.arch.vote_ballot_sync(p0)) + _popc(
-            cute.arch.vote_ballot_sync(p1)
-        )
+        m = _popc(cute.arch.vote_ballot_sync(p0)) + _popc(cute.arch.vote_ballot_sync(p1))
         # the bitonic sort of the 64 keys, ascending: the partner of index i is i ^ j; the lower index keeps the minimum when
         # (i & k) == 0; j == 32 pairs a lane's two registers, the other steps pair lanes of one register (xor shuffles)
         for k in cutlass.range_constexpr(1, 7):  # k = 2 .. 64
@@ -311,9 +301,7 @@ def gather_lists(
             base_p = _map_shared_rank(cpos.iterator, Int32(sid))
             for s in cutlass.range_constexpr(-(-CAP // nthreads)):
                 j = tid + Int32(s * nthreads)
-                ok = (
-                    (j < cnt_s) & (j < Int32(CAP))
-                )  # a peer's count beyond the capacity (the dense cases): its list holds CAP
+                ok = (j < cnt_s) & (j < Int32(CAP))  # a peer's count beyond the capacity (the dense cases): its list holds CAP
                 v = _ld_shared_cluster_i32(base_c + _select(ok, j, Int32(0)) * 4)
                 g = _ld_shared_cluster_i32(base_p + _select(ok, j, Int32(0)) * 4)
                 dst = off + j

@@ -87,9 +87,7 @@ class Filters:
             ("p", self.top_p is not None),
             ("m", self.min_p is not None),
         )
-        return "".join(t for t, flag in on if flag) + (
-            "" if self.order == "top_k_first" else "_joint"
-        )
+        return "".join(t for t, flag in on if flag) + ("" if self.order == "top_k_first" else "_joint")
 
 
 def f32_pattern(x: float) -> int:
@@ -113,9 +111,7 @@ def fixed_weight(w: float, scale: float) -> int:
     return int(v) if v != float("inf") else (1 << 63) - 1
 
 
-UNREACHABLE = (
-    1 << 63
-)  # the target of ``p >= 1``: beyond any mass, so every positive weight is kept
+UNREACHABLE = 1 << 63  # the target of ``p >= 1``: beyond any mass, so every positive weight is kept
 
 
 def fixed_target(p: float) -> int:
@@ -132,9 +128,7 @@ def mass_term(N: int, keep: Sequence[bool], alg=None) -> Term:
     from .sterm import TermAlgebra
 
     a = alg or TermAlgebra()
-    return sum_reduction(
-        N, lambda fp, i: fp.x(0, i) if keep[i] else fp.const(0.0)
-    ).canonical(a)
+    return sum_reduction(N, lambda fp, i: fp.x(0, i) if keep[i] else fp.const(0.0)).canonical(a)
 
 
 def renorm_term(N: int, keep: Sequence[bool], j: int, alg=None) -> Term:
@@ -173,11 +167,7 @@ def spec_fingerprint(
     from .draw_spec import DrawSpec
     from .sterm import fingerprint_dag
 
-    tree = fingerprint_dag(
-        DrawSpec(
-            int(N), bool(from_logits), in_fmt, temperature=bool(temperature)
-        ).total(0)
-    )
+    tree = fingerprint_dag(DrawSpec(int(N), bool(from_logits), in_fmt, temperature=bool(temperature)).total(0))
     parts = [
         CLASS,
         filters.name,

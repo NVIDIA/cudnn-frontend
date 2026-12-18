@@ -129,14 +129,12 @@ class DrawSupportKernel:
         assert early_finish in ("", "mass", "all")
         # the score form (``log_probs`` under the sampler's filters): the exact form's selection and kept mass, then the
         # given token's log-probabilities instead of a draw -- logits only, the kept-set value always, no stream, no gather
-        assert not score or (from_logits and not has_indices), (
-            "the score form takes logits (the kept-set log-probability is its output) and gathers no source rows"
-        )
+        assert not score or (
+            from_logits and not has_indices
+        ), "the score form takes logits (the kept-set log-probability is its output) and gathers no source rows"
         self.score = score
         self.has_indices, self.temp_rows = has_indices, temp_rows
-        self.return_kept_logprob = (
-            return_kept_logprob or score
-        )  # the score form's output is the kept-set value
+        self.return_kept_logprob = return_kept_logprob or score  # the score form's output is the kept-set value
         self.early_finish, self.study = early_finish, ""
         self.dtype, self.N, self.Kp, self.cfg = dtype, N, Kp, cfg
         self.from_logits, self.filters, self.return_logprob = (
@@ -161,44 +159,26 @@ class DrawSupportKernel:
         self.vec = cfg.vec_elems
         self.num_threads = cfg.num_threads
         self.n_entries = max(
-            (
-                len(self.plan_sum.keys_at(i))
-                for i, s in enumerate(self.plan_sum.steps)
-                if s.level == "warp"
-            ),
+            (len(self.plan_sum.keys_at(i)) for i, s in enumerate(self.plan_sum.steps) if s.level == "warp"),
             default=0,
         )
         self.n_entries_cta = max(
-            (
-                len(self.plan_sum.keys_at(i))
-                for i, s in enumerate(self.plan_sum.steps)
-                if s.level == "cta"
-            ),
+            (len(self.plan_sum.keys_at(i)) for i, s in enumerate(self.plan_sum.steps) if s.level == "cta"),
             default=0,
         )
         self.elem_bytes = dtype.width // 8
         self.kind = _kind(dtype)
         self.n_passes = n_passes_for(self.kind, from_logits)
         # the count selection's list mode: the rule's choice, or forced either way (a placement the suite pins)
-        self.count_list = (
-            count_list_default(
-                self.n_passes, cfg.blocks_per_cta(N) * BLOCK * self.elem_bytes
-            )
-            if count_list is None
-            else bool(count_list)
-        )
+        self.count_list = count_list_default(self.n_passes, cfg.blocks_per_cta(N) * BLOCK * self.elem_bytes) if count_list is None else bool(count_list)
         _, tile, _, _, _, _ = _smem_layout(self)
-        assert tile <= SMEM_BUDGET, (
-            "the CTA's share of the row must fit the staging budget (use a cluster)"
-        )
+        assert tile <= SMEM_BUDGET, "the CTA's share of the row must fit the staging budget (use a cluster)"
         if cfg.stage == "smem":
             assert cfg.smem_stage_ok(N, self.elem_bytes)
 
     def _tv_layout(self, vec):
         """The thread-value layout of a tiled copy over one row with ``vec`` elements per thread."""
-        return cute.make_layout(
-            ((LANES, 1), (vec, V // vec, 1)), stride=((V, 1), (1, vec, V))
-        )
+        return cute.make_layout(((LANES, 1), (vec, V // vec, 1)), stride=((V, 1), (1, vec, V)))
 
     def _smem_bytes(self) -> int:
         """The dynamic shared memory: the exchange buffers (the peers' floats, their two integers, the reducer's), the
@@ -211,20 +191,8 @@ class DrawSupportKernel:
             b += self.n_entries_cta * LANES * 4 + 2 * LANES * 4 + LANES * 4
         _, tile, hist, mslot, mred, cand = _smem_layout(self)
         if not (self.use_k or self.use_p):
-            cand += (
-                (CAP + 1) * 4 + 2 * 4 + 32
-            )  # a min-p-only set: the list tail's list and box
-        return (
-            b
-            + tile
-            + hist
-            + mslot
-            + mred
-            + cand
-            + (CAP + 1) * 4
-            + tail_smem_bytes()
-            + 256
-        )
+            cand += (CAP + 1) * 4 + 2 * 4 + 32  # a min-p-only set: the list tail's list and box
+        return b + tile + hist + mslot + mred + cand + (CAP + 1) * 4 + tail_smem_bytes() + 256
 
     @cute.jit
     def __call__(
@@ -362,35 +330,21 @@ class DrawSupportKernel:
                 cute.make_layout((1, self.n_entries, W, LANES)),
                 byte_alignment=16,
             )
-            ibuf = smem.allocate_tensor(
-                Int32, cute.make_layout((1, 2, W, LANES)), byte_alignment=16
-            )
-            rbuf = smem.allocate_tensor(
-                Int32, cute.make_layout((W, LANES)), byte_alignment=16
-            )
+            ibuf = smem.allocate_tensor(Int32, cute.make_layout((1, 2, W, LANES)), byte_alignment=16)
+            rbuf = smem.allocate_tensor(Int32, cute.make_layout((W, LANES)), byte_alignment=16)
         if cutlass.const_expr(C > 1):
             cbuf = smem.allocate_tensor(
                 Float32,
                 cute.make_layout((1, self.n_entries_cta, LANES)),
                 byte_alignment=16,
             )
-            icbuf = smem.allocate_tensor(
-                Int32, cute.make_layout((1, 2, LANES)), byte_alignment=16
-            )
-            rcbuf = smem.allocate_tensor(
-                Int32, cute.make_layout((LANES,)), byte_alignment=16
-            )
+            icbuf = smem.allocate_tensor(Int32, cute.make_layout((1, 2, LANES)), byte_alignment=16)
+            rcbuf = smem.allocate_tensor(Int32, cute.make_layout((LANES,)), byte_alignment=16)
         hist, mslot, mred, gcnt, gmass, cand, cbox, lst, lpos = _alloc_hist(self, smem)
         if cutlass.const_expr(cand is None):  # a min-p-only set
-            cand = smem.allocate_tensor(
-                Int32, cute.make_layout((CAP + 1,)), byte_alignment=16
-            )
-            cbox = smem.allocate_tensor(
-                Int32, cute.make_layout((2,)), byte_alignment=16
-            )
-        cpos = smem.allocate_tensor(
-            Int32, cute.make_layout((CAP + 1,)), byte_alignment=16
-        )  # the kept candidates' positions
+            cand = smem.allocate_tensor(Int32, cute.make_layout((CAP + 1,)), byte_alignment=16)
+            cbox = smem.allocate_tensor(Int32, cute.make_layout((2,)), byte_alignment=16)
+        cpos = smem.allocate_tensor(Int32, cute.make_layout((CAP + 1,)), byte_alignment=16)  # the kept candidates' positions
         tout = alloc_tail(smem)
 
         in_bits = self.vec * mX.element_type.width
@@ -402,9 +356,7 @@ class DrawSupportKernel:
                 mX.element_type,
                 num_bits_per_copy=in_bits,
             )
-            thr_async = cute.make_tiled_copy(atom_async, tv_layout, tiler_mn).get_slice(
-                t
-            )
+            thr_async = cute.make_tiled_copy(atom_async, tv_layout, tiler_mn).get_slice(t)
         idX = cute.make_identity_tensor(mX.shape)
         if cutlass.const_expr(self.temp_rows):
             c = scale(fp, mTemp[row_c])
@@ -481,9 +433,7 @@ class DrawSupportKernel:
         # shortcut the top-p base is the top-k kept mass (the masked tree below) -- and by the drawn token's
         # full-distribution log-probability
         S = Float32(1.0)
-        if cutlass.const_expr(
-            (self.use_p and not _kept_shortcut(self)) or self.return_logprob
-        ):
+        if cutlass.const_expr((self.use_p and not _kept_shortcut(self)) or self.return_logprob):
             state, start = canon.init_state(self.plan_sum, fp, leaf)
             S = canon.run(self.plan_sum, state, start, peers, fp)
 
@@ -503,12 +453,8 @@ class DrawSupportKernel:
         thr_bits = Int32(0)
         n_list = Int32(-1)  # the count tail's list count when the kept set is on it
         kk = Int32(0)
-        n_all = Int32(
-            CAP + 1
-        )  # the tail's list count: the top-k kept set (filtered from the count tail's list)
-        neg_k = Boolean(
-            False
-        )  # the top-k pass admits no negative weight / NaN: its candidate count then falls short of N
+        n_all = Int32(CAP + 1)  # the tail's list count: the top-k kept set (filtered from the count tail's list)
+        neg_k = Boolean(False)  # the top-k pass admits no negative weight / NaN: its candidate count then falls short of N
         if cutlass.const_expr(self.use_k):
             kk = mK[row_c]
             # k <= 0: nothing kept (INF_BITS; the dense tail over an all-masked row, whose flagged leaves still report a
@@ -517,9 +463,7 @@ class DrawSupportKernel:
             # selection
             thr_bits = _select(kk <= Int32(0), Int32(INF_BITS), Int32(0))
             if (kk > Int32(0)) & (kk < N):
-                thr_bits, n_list, tot_c0 = _topk_threshold(
-                    self, rx, tid, t, kk, peers, red
-                )
+                thr_bits, n_list, tot_c0 = _topk_threshold(self, rx, tid, t, kk, peers, red)
                 neg_k = tot_c0 != N
                 # the kept set leaves the count tail's list NOW: the list aliases the mass slots that a top-p selection
                 # over the row clears (the joint order; a shortcut whose kept set exceeds the list) -- the tail's floor
@@ -539,9 +483,7 @@ class DrawSupportKernel:
                     )
                 else:
                     if cutlass.const_expr(_kept_shortcut(self)):
-                        n_all = _kept_compact(
-                            self, rx, tid, t, w, c_rank, thr_bits, peers, cpos
-                        )
+                        n_all = _kept_compact(self, rx, tid, t, w, c_rank, thr_bits, peers, cpos)
         fits = Boolean(False)
         if cutlass.const_expr(self.use_p):
             base = Int32(0)
@@ -576,9 +518,7 @@ class DrawSupportKernel:
                 if fits:
                     tot_m, min_pos = _list_totals(cand, n_all, t, scale_fix)
                     tot_c = n_all
-                    sel_p = _select_small(
-                        cand, n_all, t, w, Int32(0), target, scale_fix, True
-                    )
+                    sel_p = _select_small(cand, n_all, t, w, Int32(0), target, scale_fix, True)
                 else:
                     sel_p, tot_c, tot_m, min_pos, _nl = _radix_select(
                         self,
@@ -610,9 +550,7 @@ class DrawSupportKernel:
             use_radix = (tot_m >= target) & (tot_c > Int32(0)) & (pv < Float32(1.0))
             fallback = _select(min_pos == Int32(INT_MAX), Int32(INF_BITS), min_pos)
             thr_bits = _imax(thr_bits, _select(use_radix, sel_p, fallback))
-            thr_bits = _select(
-                scale_fix < Float32(float("inf")), thr_bits, Int32(INF_BITS)
-            )
+            thr_bits = _select(scale_fix < Float32(float("inf")), thr_bits, Int32(INF_BITS))
         if cutlass.const_expr(self.use_m):
             thr_bits = _imax(thr_bits, _f32_bits(fp.mul(wmax, mMinP[row_c])))
         if cutlass.const_expr(not _kept_shortcut(self)):
@@ -622,9 +560,7 @@ class DrawSupportKernel:
                 # top-k bound says the kept set fits the list (k <= CAP), the dense sweeps otherwise
                 if (n_list < Int32(0)) & ((kk > Int32(0)) & (kk < N)):
                     if kk <= Int32(CAP):
-                        n_all = _kept_compact(
-                            self, rx, tid, t, w, c_rank, thr_bits, peers, cpos
-                        )
+                        n_all = _kept_compact(self, rx, tid, t, w, c_rank, thr_bits, peers, cpos)
                     else:
                         n_all = Int32(CAP + 1)
             # without a top-k bound (top-p alone, min-p alone) the kept set's size is unknown before a sweep and at the
@@ -649,23 +585,17 @@ class DrawSupportKernel:
                 kp_log,
             )
         else:
-            mass, first_tok, last_tok = _dense_tail(
-                self, loader, leaf, peers, thr_bits, u, t, w, c_rank
-            )
+            mass, first_tok, last_tok = _dense_tail(self, loader, leaf, peers, thr_bits, u, t, w, c_rank)
         loader.frags.clear()
         # the input domain (a negative weight or a NaN in the row): NaN mass, which fails every validity test below -- the
         # list tail's rows know it from the top-k pass (its candidate count), the dense tail's from its own masked tree
         mass = _select(neg_k, Float32(NAN), mass)
         if cutlass.const_expr(self.score):
-            token, valid, mass, lp, lpk = _score_token(
-                self, mX, mIds, row_c, src_c, N, S, mass, thr_bits, nm, c, fp
-            )
+            token, valid, mass, lp, lpk = _score_token(self, mX, mIds, row_c, src_c, N, S, mass, thr_bits, nm, c, fp)
         else:
             tok = _select(first_tok >= Int32(0), first_tok, last_tok)
             s_ok = (mass > Float32(0.0)) & (mass < Float32(float("inf")))
-            valid = (
-                s_ok & (tok >= Int32(0)) & src_ok
-            )  # an index outside the source rows: an invalid output row
+            valid = s_ok & (tok >= Int32(0)) & src_ok  # an index outside the source rows: an invalid output row
             token = _select(valid, tok, Int32(-1))
             lp = Float32(NAN)
             lpk = Float32(NAN)
@@ -676,16 +606,12 @@ class DrawSupportKernel:
                 if cutlass.const_expr(self.return_logprob):
                     lp = _select(valid, logp(fp, zt, fp.neg(lg2(fp, S))), Float32(NAN))
                 if cutlass.const_expr(self.return_kept_logprob):
-                    lpk = _select(
-                        valid, logp(fp, zt, fp.neg(lg2(fp, mass))), Float32(NAN)
-                    )
+                    lpk = _select(valid, logp(fp, zt, fp.neg(lg2(fp, mass))), Float32(NAN))
         if t == 0:
             if w == 0:
                 if c_rank == 0:
                     if row_ok:
-                        if cutlass.const_expr(
-                            not self.score
-                        ):  # the score form draws nothing
+                        if cutlass.const_expr(not self.score):  # the score form draws nothing
                             mTok[row] = token
                         mValid[row] = _select(valid, Int32(1), Int32(0))
                         mMass[row] = mass
@@ -702,9 +628,7 @@ def _topk_threshold(k, rx, tid, lane, kk, peers, red):
     its list) and pass 0's cluster-wide candidate count -- ``N`` unless the row holds a negative weight or a NaN
     (``_radix_sweep``'s value test admits neither): three scalars, so the kernel's row-uniform branch around the selection
     carries no tuple."""
-    r = _radix_select(
-        k, rx, tid, lane, False, kk, Int64(0), Float32(0.0), Int32(0), peers, red
-    )
+    r = _radix_select(k, rx, tid, lane, False, kk, Int64(0), Float32(0.0), Int32(0), peers, red)
     return r[0], r[4], r[1]
 
 
@@ -822,9 +746,7 @@ def _dense_tail(k, loader, leaf, peers, thr_bits, u, t, w, c_rank):
     last = Int32(-1)
     if not k.score:
         thr_u = fp.mul(u, mass)
-        first, last = _crossing_pass(
-            k, loader, masked_leaf, peers, totals, thr_u, t, w, c_rank
-        )
+        first, last = _crossing_pass(k, loader, masked_leaf, peers, totals, thr_u, t, w, c_rank)
         first, last = peers.int_reduce(first, last)
     return (
         mass,
@@ -1061,9 +983,7 @@ def _spec(
         def vector(dt, align):
             # every per-row vector has its own size symbol: the FFI entry then checks ndim / dtype only, so the unused
             # ones may be small dummies
-            return cute.runtime.make_fake_tensor(
-                dt, (cute.sym_int(32),), (1,), assumed_align=align
-            )
+            return cute.runtime.make_fake_tensor(dt, (cute.sym_int(32),), (1,), assumed_align=align)
 
         args = (
             x,

@@ -62,9 +62,7 @@ def outer_prefix(block_nodes, lane_nodes, Kp: int) -> torch.Tensor:
     for b in range(kb):
         bit = ((blocks >> b) & 1).bool().expand(LANES, Kp)
         grp = (blocks >> b) - 1  # the group just below, valid where the bit is set
-        node = block_nodes[b][
-            lanes.expand(LANES, Kp), grp.clamp(min=0).expand(LANES, Kp)
-        ]
+        node = block_nodes[b][lanes.expand(LANES, Kp), grp.clamp(min=0).expand(LANES, Kp)]
         acc = torch.add(acc, torch.where(bit, node, torch.zeros_like(node)))
     for k in range(5):
         bit = ((lanes >> k) & 1).bool().expand(LANES, Kp)
@@ -91,9 +89,7 @@ def draw_row(w: torch.Tensor, N: int, u: float) -> Tuple[int, bool, float, float
     w_tree[:N] = w
     w_tree = w_tree.view(Kp, LANES, V).permute(1, 0, 2).reshape(-1)
     incl = torch.add(outer.reshape(-1, 1).expand(LANES * Kp, V).reshape(-1), f_tree)
-    cross = (
-        (incl >= t) & p_tree & (w_tree > 0)
-    )  # the positivity is part of the rule (draw_spec.SELECT_RULE)
+    cross = (incl >= t) & p_tree & (w_tree > 0)  # the positivity is part of the rule (draw_spec.SELECT_RULE)
     idx = torch.nonzero(cross).reshape(-1)
     if idx.numel():
         a = int(idx[0])
@@ -122,13 +118,9 @@ def draw_reference(
     M, N = x.shape
     rows = list(range(M)) if rows is None else list(rows)
     xf = x.to(torch.float32)
-    cs = (
-        _scales(temperature, len(rows)) if from_logits else None
-    )  # per output row, as the kernel reads it
+    cs = _scales(temperature, len(rows)) if from_logits else None  # per output row, as the kernel reads it
     out: Dict[str, list] = {k: [] for k in ("samples", "valid", "u", "S", "t")}
-    for i, r in enumerate(
-        rows
-    ):  # output i reads source row r with output i's key (and temperature)
+    for i, r in enumerate(rows):  # output i reads source row r with output i's key (and temperature)
         if not 0 <= r < M:
             for k, v in (
                 ("samples", -1),

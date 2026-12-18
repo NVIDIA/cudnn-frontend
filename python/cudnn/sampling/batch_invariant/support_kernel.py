@@ -74,9 +74,7 @@ PASS_SHIFTS = (
 PASS_WIDTHS = (8, 8, 8, 7)
 INF_BITS = 0x7F800000
 I64_MASK = (1 << 32) - 1
-MASS_BITS = (
-    FIX_BITS + 1
-)  # a row's fixed-point masses sum below 2^45 (the tree sum's rounding slack included)
+MASS_BITS = FIX_BITS + 1  # a row's fixed-point masses sum below 2^45 (the tree sum's rounding slack included)
 RM = 4  # lane-spread replicas of every bin for the mass chunks (same-address adds serialise)
 WPT = 4  # 32-bit words a thread reads per sweep iteration
 #: The early finish: the candidates of the selected bin the compaction list holds (two per lane of a warp).
@@ -84,9 +82,7 @@ CAP = 64
 #: The count selection's list mode: the selected bin's candidates after the first pass that fit the gathered list.
 CAP_L = 1024
 #: The list mode pays from this staged share on, and only for the four-pass kernels (measured 2026-11-13).
-EARLY_AFTER = (
-    2  # the passes before the early finish decides (the prefix then has 16 bits)
-)
+EARLY_AFTER = 2  # the passes before the early finish decides (the prefix then has 16 bits)
 
 
 # ---- device helpers (bit moves, shared-memory integer adds, cluster reads) ------------------------------------------
@@ -110,11 +106,7 @@ def _neg_or_nan(we) -> Boolean:
     """``we < 0`` or NaN in ONE compare (``setp.ltu.f32``, the unordered less-than): a weight outside the class -- the sign bit
     with a non-zero magnitude (``-0.0`` is a zero: ``-0.0 < 0`` is false), or a NaN of either sign (a logits input's ``ex2`` is
     never negative, so there it is the NaN test); ``+inf`` is not flagged (its row sum is, as before)."""
-    return Boolean(
-        arith.cmpf(
-            arith.CmpFPredicate.ULT, Float32(we).ir_value(), Float32(0.0).ir_value()
-        )
-    )
+    return Boolean(arith.cmpf(arith.CmpFPredicate.ULT, Float32(we).ir_value(), Float32(0.0).ir_value()))
 
 
 @dsl_user_op
@@ -294,9 +286,7 @@ class _IntReducer:
     """Exact integer reductions (min / add) of one value per thread over the lanes, the CTA's warps and the cluster's
     CTAs."""
 
-    def __init__(
-        self, W, C, warp_id, lane_id, ibuf=None, icbuf=None, ibuf64=None, icbuf64=None
-    ):
+    def __init__(self, W, C, warp_id, lane_id, ibuf=None, icbuf=None, ibuf64=None, icbuf64=None):
         self.W, self.C, self.warp_id, self.lane_id = W, C, warp_id, lane_id
         self.ibuf, self.icbuf, self.ibuf64, self.icbuf64 = ibuf, icbuf, ibuf64, icbuf64
         self.n_cluster = 0
@@ -305,9 +295,7 @@ class _IntReducer:
         """The exact 64-bit integer sum of one value per thread (lanes by shuffles of the halves, then the 64-bit
         buffers)."""
         for mask in (1, 2, 4, 8, 16):
-            lo = cute.arch.shuffle_sync_bfly(
-                (v & Int64(I64_MASK)).to(Int32), offset=mask
-            )
+            lo = cute.arch.shuffle_sync_bfly((v & Int64(I64_MASK)).to(Int32), offset=mask)
             hi = cute.arch.shuffle_sync_bfly((v >> 32).to(Int32), offset=mask)
             v = v + ((hi.to(Int64) << 32) | (lo.to(Int64) & Int64(I64_MASK)))
         if self.W > 1:
@@ -328,13 +316,9 @@ class _IntReducer:
             self.n_cluster += 1
             peers.n_cluster_exchanges += 1
             off = self.lane_id * 8
-            acc = _ld_shared_cluster_i64(
-                _map_shared_rank(self.icbuf64.iterator, Int32(0)) + off
-            )
+            acc = _ld_shared_cluster_i64(_map_shared_rank(self.icbuf64.iterator, Int32(0)) + off)
             for sid in range(1, self.C):
-                acc = acc + _ld_shared_cluster_i64(
-                    _map_shared_rank(self.icbuf64.iterator, Int32(sid)) + off
-                )
+                acc = acc + _ld_shared_cluster_i64(_map_shared_rank(self.icbuf64.iterator, Int32(sid)) + off)
             v = acc
         return v
 
@@ -359,19 +343,13 @@ class _IntReducer:
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
             self.n_cluster += 1
-            peers.n_cluster_exchanges += (
-                1  # so that ``peers.finish()`` holds the CTA for the peers' reads
-            )
+            peers.n_cluster_exchanges += 1  # so that ``peers.finish()`` holds the CTA for the peers' reads
             off = self.lane_id * 4
-            acc = _ld_shared_cluster_i32(
-                _map_shared_rank(self.icbuf.iterator, Int32(0)) + off
-            )
+            acc = _ld_shared_cluster_i32(_map_shared_rank(self.icbuf.iterator, Int32(0)) + off)
             for sid in range(1, self.C):
                 acc = comb(
                     acc,
-                    _ld_shared_cluster_i32(
-                        _map_shared_rank(self.icbuf.iterator, Int32(sid)) + off
-                    ),
+                    _ld_shared_cluster_i32(_map_shared_rank(self.icbuf.iterator, Int32(sid)) + off),
                 )
             v = acc
         return v
@@ -468,13 +446,9 @@ def _smem_layout(k):
     if k.C > 1:
         hist += 2 * BINS * 4
         mred += 2 * BINS * 8 if k.use_p else 0
-    cand = (
-        (CAP + 1) * 4 + 2 * 4 if (k.use_k or k.use_p) else 0
-    )  # the compaction list and its counter box
+    cand = (CAP + 1) * 4 + 2 * 4 if (k.use_k or k.use_p) else 0  # the compaction list and its counter box
     if k.use_k and not k.use_p:
-        cand += (
-            2 * (CAP_L + 1) * 4
-        )  # the count selection's gathered list and its positions (they alias the mass slots otherwise)
+        cand += 2 * (CAP_L + 1) * 4  # the count selection's gathered list and its positions (they alias the mass slots otherwise)
     return n_share, tile, hist, mslot, mred, cand
 
 
@@ -486,16 +460,10 @@ def _alloc_hist(k, smem):
     its positions (``CAP_L`` + a dummy slot each; inside the mass slots when there are any)."""
     hist = mslot = mred = gcnt = gmass = cand = cbox = lst = lpos = None
     if k.use_k or k.use_p:
-        hist = smem.allocate_tensor(
-            Int32, cute.make_layout((2 * (BINS + 1),)), byte_alignment=16
-        )
+        hist = smem.allocate_tensor(Int32, cute.make_layout((2 * (BINS + 1),)), byte_alignment=16)
         if k.C > 1:
-            gcnt = smem.allocate_tensor(
-                Int32, cute.make_layout((2 * BINS,)), byte_alignment=16
-            )
-        cand = smem.allocate_tensor(
-            Int32, cute.make_layout((CAP + 1,)), byte_alignment=16
-        )
+            gcnt = smem.allocate_tensor(Int32, cute.make_layout((2 * BINS,)), byte_alignment=16)
+        cand = smem.allocate_tensor(Int32, cute.make_layout((CAP + 1,)), byte_alignment=16)
         cbox = smem.allocate_tensor(Int32, cute.make_layout((2,)), byte_alignment=16)
     if k.use_p:
         mslot = smem.allocate_tensor(
@@ -503,30 +471,20 @@ def _alloc_hist(k, smem):
             cute.make_layout(((BINS * RM + LANES) * k.n_chunks,)),
             byte_alignment=16,
         )
-        mred = smem.allocate_tensor(
-            Int64, cute.make_layout((2 * BINS,)), byte_alignment=16
-        )
+        mred = smem.allocate_tensor(Int64, cute.make_layout((2 * BINS,)), byte_alignment=16)
         if k.C > 1:
-            gmass = smem.allocate_tensor(
-                Int64, cute.make_layout((2 * BINS,)), byte_alignment=16
-            )
+            gmass = smem.allocate_tensor(Int64, cute.make_layout((2 * BINS,)), byte_alignment=16)
         # the count selection's gathered list and its positions alias the mass slots (never live together: the count selection
         # completes before the mass selection clears its slots, and a cluster barrier ends the gather)
-        assert (BINS * RM + LANES) * k.n_chunks >= 2 * (CAP_L + 1), (
-            "the mass slots hold the list and its positions"
-        )
+        assert (BINS * RM + LANES) * k.n_chunks >= 2 * (CAP_L + 1), "the mass slots hold the list and its positions"
         lst = cute.make_tensor(mslot.iterator, cute.make_layout((CAP_L + 1,)))
         lpos = cute.domain_offset(
             (CAP_L + 1,),
             cute.make_tensor(mslot.iterator, cute.make_layout((2 * (CAP_L + 1),))),
         )
     elif k.use_k:
-        lst = smem.allocate_tensor(
-            Int32, cute.make_layout((CAP_L + 1,)), byte_alignment=16
-        )
-        lpos = smem.allocate_tensor(
-            Int32, cute.make_layout((CAP_L + 1,)), byte_alignment=16
-        )
+        lst = smem.allocate_tensor(Int32, cute.make_layout((CAP_L + 1,)), byte_alignment=16)
+        lpos = smem.allocate_tensor(Int32, cute.make_layout((CAP_L + 1,)), byte_alignment=16)
     return hist, mslot, mred, gcnt, gmass, cand, cbox, lst, lpos
 
 
@@ -534,9 +492,7 @@ def _clear(tensor, start: int, size: int, tid, zero, n: int):
     """Zero ``size`` entries of a shared tensor from ``start`` (a static range), ``n`` threads at a time."""
     for i in range(-(-size // n)):
         idx = tid + i * n
-        idx = _select(
-            idx < Int32(size), idx, Int32(size - 1)
-        )  # the tail: the last entry zeroed again, harmless
+        idx = _select(idx < Int32(size), idx, Int32(size - 1))  # the tail: the last entry zeroed again, harmless
         tensor[Int32(start) + idx] = zero
 
 
@@ -546,11 +502,7 @@ def _staged_weight(wv, h: int, kind: int, from_logits: bool, nm, c):
     if kind == 0:
         x = _bitcast_i32_to_f32(wv)
     elif kind == 1:
-        x = (
-            _bitcast_i32_to_f32(wv << 16)
-            if h == 0
-            else _bitcast_i32_to_f32(wv & Int32(-65536))
-        )
+        x = _bitcast_i32_to_f32(wv << 16) if h == 0 else _bitcast_i32_to_f32(wv & Int32(-65536))
     else:
         x = _f16_lo(wv) if h == 0 else _f16_hi(wv)
     if from_logits:
@@ -609,9 +561,7 @@ def _radix_sweep(
             wv = words[idxc]
             for h in cutlass.range_constexpr(epw):
                 we = _staged_weight(wv, h, kind, from_logits, nm, c)
-                bits = _f32_bits(
-                    we
-                )  # a candidate's pattern (non-negative: the value test admits no other)
+                bits = _f32_bits(we)  # a candidate's pattern (non-negative: the value test admits no other)
                 g = col0 + idxc * epw + h
                 ok = valid & (g < N) & (we >= base_f)
                 if cutlass.const_expr(p > 0):
@@ -624,9 +574,7 @@ def _radix_sweep(
                     q = _cvt_rzi_s64_f32(CuteF32.mul(we, scale_fix))
                     slot = m_base + ((digit * RM + rep) * n_chunks) * 4
                     for ch in cutlass.range_constexpr(n_chunks):
-                        part = (
-                            (q >> (ch * chunk_bits)) & Int64((1 << chunk_bits) - 1)
-                        ).to(Int32)
+                        part = ((q >> (ch * chunk_bits)) & Int64((1 << chunk_bits) - 1)).to(Int32)
                         _red_add_u32(
                             _select(ok, slot + ch * 4, dummy_m + ch * 4),
                             _select(ok, part, Int32(0)),
@@ -639,9 +587,7 @@ def _radix_sweep(
 def _reduce_mass(mslot, mred, buf, tid, n: int, n_chunks: int, chunk_bits: int):
     """Every bin's chunk replicas summed into the 64-bit mass the scans read (an integer sum; order immaterial)."""
     for i in range(max(1, BINS // n)):
-        bin_ = (tid + i * n) & Int32(
-            BINS - 1
-        )  # more threads than bins: the same value written twice, harmless
+        bin_ = (tid + i * n) & Int32(BINS - 1)  # more threads than bins: the same value written twice, harmless
         tot = Int64(0)
         for ch in range(n_chunks):
             parts = [mslot[(bin_ * RM + r) * n_chunks + ch] for r in range(RM)]
@@ -714,31 +660,17 @@ def _scan_bins(hist, mred, gcnt, gmass, buf, lane, by_mass: bool, rem_k, rem_m, 
     return anyhit, sel, ab_c, ab_m, tot_c, tot_m, sel_c
 
 
-def _cluster_reduce(
-    hist, mred, gcnt, gmass, buf, tid, by_mass: bool, C: int, n: int, c_rank
-):
+def _cluster_reduce(hist, mred, gcnt, gmass, buf, tid, by_mass: bool, C: int, n: int, c_rank):
     """The cluster-wide bins in ONE round trip: every CTA publishes its bins (the barrier: release / acquire) and every thread
     sums its bins over the ``C`` peers' shared memories through ``mapa`` + ``ld.shared::cluster`` (``C`` remote loads per bin,
     256 bins over the CTA's threads) into its own ``gcnt`` / ``gmass`` of this buffer; the scans then read local shared memory.
     (Until 2026-11-17 an owner-sum round and a gather round: two round trips per pass; the sums are the same integers.)"""
     cute.arch.cluster_arrive()
     cute.arch.cluster_wait()
-    hb = [
-        _map_shared_rank(hist.iterator, Int32(sid)) + Int32(buf * (BINS + 1) * 4)
-        for sid in range(C)
-    ]
-    mb = (
-        [
-            _map_shared_rank(mred.iterator, Int32(sid)) + Int32(buf * BINS * 8)
-            for sid in range(C)
-        ]
-        if by_mass
-        else None
-    )
+    hb = [_map_shared_rank(hist.iterator, Int32(sid)) + Int32(buf * (BINS + 1) * 4) for sid in range(C)]
+    mb = [_map_shared_rank(mred.iterator, Int32(sid)) + Int32(buf * BINS * 8) for sid in range(C)] if by_mass else None
     for i in range(max(1, BINS // n)):
-        b = (tid + i * n) & Int32(
-            BINS - 1
-        )  # more threads than bins: a bin summed twice, the same value
+        b = (tid + i * n) & Int32(BINS - 1)  # more threads than bins: a bin summed twice, the same value
         parts = [_ld_shared_cluster_i32(hb[sid] + b * 4) for sid in range(C)]
         acc = parts[0]
         for sid in range(1, C):
@@ -831,9 +763,7 @@ def _pass(
         dbg[0][dbg[1], 48 + p] = hist[Int32(buf * (BINS + 1)) + Int32(127)]
         dbg[0][dbg[1], 52 + p] = hist[Int32(buf * (BINS + 1)) + Int32(254)]
         dbg[0][dbg[1], 56 + p] = hist[Int32(buf * (BINS + 1)) + Int32(0)]
-    anyhit, sel, ab_c, ab_m, tot_c, tot_m, sel_c = _scan_bins(
-        hist, mred, gcnt, gmass, buf, lane, by_mass, rem_k, rem_m, C
-    )
+    anyhit, sel, ab_c, ab_m, tot_c, tot_m, sel_c = _scan_bins(hist, mred, gcnt, gmass, buf, lane, by_mass, rem_k, rem_m, C)
     if dbg is not None:
         dbg[0][dbg[1], p * 8 + 0] = tot_c
         dbg[0][dbg[1], p * 8 + 1] = sel
@@ -887,9 +817,7 @@ def _compact_sweep(
     lane_lt = (Int32(1) << lane) - Int32(1)
     lead = lane == Int32(0)
     dummy = cnt_addr + Int32(4)
-    if cutlass.const_expr(
-        by_mass
-    ):  # the value test (_radix_sweep's note): negatives and NaN out; a mass selection: zeros out
+    if cutlass.const_expr(by_mass):  # the value test (_radix_sweep's note): negatives and NaN out; a mass selection: zeros out
         base_f = _bitcast_i32_to_f32(_imax(base_bits, Int32(1)))
     else:
         base_f = _bitcast_i32_to_f32(base_bits)
@@ -907,13 +835,7 @@ def _compact_sweep(
                 we = _staged_weight(wv, h, kind, from_logits, nm, c)
                 bits = _f32_bits(we)
                 g = col0 + idxc * epw + h
-                ok = (
-                    valid
-                    & (g < N)
-                    & (we >= base_f)
-                    & (bits < hi_bits)
-                    & ((bits >> shift) == prefix)
-                )
+                ok = valid & (g < N) & (we >= base_f) & (bits < hi_bits) & ((bits >> shift) == prefix)
                 bl.append(bits)
                 gl.append(g)
                 okl.append(ok)
@@ -921,12 +843,8 @@ def _compact_sweep(
         tot = _popc(bal[0])
         for j in cutlass.range_constexpr(1, WPT * epw):
             tot = tot + _popc(bal[j])
-        if (
-            tot > Int32(0)
-        ):  # warp-uniform, rarely taken: the stores do not order the next iteration's loads
-            old = _atom_add_u32(
-                _select(lead, cnt_addr, dummy), _select(lead, tot, Int32(0))
-            )
+        if tot > Int32(0):  # warp-uniform, rarely taken: the stores do not order the next iteration's loads
+            old = _atom_add_u32(_select(lead, cnt_addr, dummy), _select(lead, tot, Int32(0)))
             run = cute.arch.shuffle_sync(old, offset=0)
             for j in cutlass.range_constexpr(WPT * epw):
                 slot = run + _popc(bal[j] & lane_lt)
@@ -1045,9 +963,7 @@ def _select_small(
     v1 = i1 < n_all
     p0 = cand[_select(v0, i0, Int32(CAP))]
     p1 = cand[_select(v1, i1, Int32(CAP))]
-    k0 = _select(
-        v0, Int32(INT_MAX) - p0, Int32(INT_MAX)
-    )  # ascending keys = descending patterns; a non-candidate sorts last
+    k0 = _select(v0, Int32(INT_MAX) - p0, Int32(INT_MAX))  # ascending keys = descending patterns; a non-candidate sorts last
     k1 = _select(v1, Int32(INT_MAX) - p1, Int32(INT_MAX))
     k0, k1 = _bitonic64_desc(k0, k1, lane)
     s0 = Int32(INT_MAX) - k0  # the pattern at sorted index lane (0 past the candidates)
@@ -1354,12 +1270,8 @@ def _list_totals(cand, n_all, lane, scale_fix):
     v1 = i1 < n_all
     p0 = cand[_select(v0, i0, Int32(CAP))]
     p1 = cand[_select(v1, i1, Int32(CAP))]
-    q0 = _select(
-        v0, _cvt_rzi_s64_f32(CuteF32.mul(_bitcast_i32_to_f32(p0), scale_fix)), Int64(0)
-    )
-    q1 = _select(
-        v1, _cvt_rzi_s64_f32(CuteF32.mul(_bitcast_i32_to_f32(p1), scale_fix)), Int64(0)
-    )
+    q0 = _select(v0, _cvt_rzi_s64_f32(CuteF32.mul(_bitcast_i32_to_f32(p0), scale_fix)), Int64(0))
+    q1 = _select(v1, _cvt_rzi_s64_f32(CuteF32.mul(_bitcast_i32_to_f32(p1), scale_fix)), Int64(0))
     tot = q0 + q1
     mn = _imin(_select(v0, p0, Int32(INT_MAX)), _select(v1, p1, Int32(INT_MAX)))
     for mask in (1, 2, 4, 8, 16):
@@ -1371,9 +1283,7 @@ def _list_totals(cand, n_all, lane, scale_fix):
 
 
 # ---- the count selection's list mode -------------------------------------------------------------------------------
-def _list_pass(
-    p: int, lst, n_all, tid, lane, prefix, rem_k, hist, hbase, nthreads: int
-):
+def _list_pass(p: int, lst, n_all, tid, lane, prefix, rem_k, hist, hbase, nthreads: int):
     """One count pass over the gathered list (CTA-local: every CTA holds the same list, so every CTA finds the same
     digit): clear, the list's candidates of the prefix counted per digit, the scan. Returns ``(prefix, rem_k)``."""
     shift, width = PASS_SHIFTS[p], PASS_WIDTHS[p]
@@ -1391,9 +1301,7 @@ def _list_pass(
         digit = (bits >> shift) & dmask
         _red_inc_u32(_select(ok, cnt_base + digit * 4, dummy))
     cute.arch.barrier()
-    anyhit, sel, ab_c, _, _, _, _ = _scan_bins(
-        hist, hist, hist, hist, buf, lane, False, rem_k, Int64(0), 1
-    )
+    anyhit, sel, ab_c, _, _, _, _ = _scan_bins(hist, hist, hist, hist, buf, lane, False, rem_k, Int64(0), 1)
     prefix = (prefix << width) | _select(anyhit, sel, Int32(0))
     rem_k = _select(anyhit, rem_k - ab_c, rem_k)
     return prefix, rem_k
@@ -1485,9 +1393,7 @@ def _count_tail(
             cute.arch.cluster_wait()
             off = n_all
             for sid in cutlass.range_constexpr(C):
-                cnt_s = _ld_shared_cluster_i32(
-                    _map_shared_rank(cbox.iterator, Int32(sid))
-                )
+                cnt_s = _ld_shared_cluster_i32(_map_shared_rank(cbox.iterator, Int32(sid)))
                 cnt_s = _select(Int32(sid) == c_rank, Int32(0), cnt_s)
                 base_s = _map_shared_rank(lst.iterator, Int32(sid))
                 base_p = _map_shared_rank(lpos.iterator, Int32(sid))
@@ -1522,9 +1428,7 @@ def _count_tail(
             pre = prefix
             rk = rem_k
             for p in cutlass.range_constexpr(1, n_pass):
-                pre, rk = _list_pass(
-                    p, lst, n_all, tid, lane, pre, rk, hist, hbase, nthreads
-                )
+                pre, rk = _list_pass(p, lst, n_all, tid, lane, pre, rk, hist, hbase, nthreads)
             pattern = pre << PASS_SHIFTS[n_pass - 1]
     else:
         pre = prefix
@@ -1597,9 +1501,7 @@ def _list_filter(
         g = lpos[jc]
         ok = ok & (b >= thr_bits) & (b > Int32(0))
         ballot = cute.arch.vote_ballot_sync(ok)
-        old = _atom_add_u32(
-            _select(lead, box, box + Int32(4)), _select(lead, _popc(ballot), Int32(0))
-        )
+        old = _atom_add_u32(_select(lead, box, box + Int32(4)), _select(lead, _popc(ballot), Int32(0)))
         base = cute.arch.shuffle_sync(old, offset=0)
         slot = base + _popc(ballot & lane_lt)
         slot = _select(ok & (slot < Int32(CAP)), slot, Int32(CAP))
@@ -1686,9 +1588,7 @@ def _radix_select(
             dbg,
         )
         small = sel_c <= Int32(CAP_L)
-        all_fit = (sel_c + (goal_k - rem_k)) <= Int32(
-            CAP_L
-        )  # the bin's candidates plus every candidate above it
+        all_fit = (sel_c + (goal_k - rem_k)) <= Int32(CAP_L)  # the bin's candidates plus every candidate above it
         prefix, n_list = _count_tail(
             small,
             all_fit,
@@ -1765,9 +1665,7 @@ def _radix_select(
             if by_mass:
                 min_pos = mp
     if use_ef:
-        small = sel_c <= Int32(
-            CAP
-        )  # cluster-uniform: every CTA scanned the same reduced bins
+        small = sel_c <= Int32(CAP)  # cluster-uniform: every CTA scanned the same reduced bins
         # the early finish's list is the count selection's (it aliases the mass slots, free after the passes), never the tail's
         # `cand`: a top-p selection over the row runs AFTER the kept set was filtered into `cand` / `cpos` (the joint order)
         ef_list = rx.lst if rx.lst is not None else rx.cand

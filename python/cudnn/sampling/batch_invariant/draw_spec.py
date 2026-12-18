@@ -40,9 +40,7 @@ CLASS = "sample.icdf.v1"
 #: The selection rule, named in the fingerprint (a change of the rule is a change of the class): the first present
 #: element in tree order with a positive weight whose inclusive prefix reaches the threshold, else the last present
 #: element with a positive weight; a row whose sum is not a positive finite number is invalid.
-SELECT_RULE = (
-    "first-present-positive-crossing;else-last-present-positive;invalid-unless-0<S<inf"
-)
+SELECT_RULE = "first-present-positive-crossing;else-last-present-positive;invalid-unless-0<S<inf"
 
 
 def tree_address(lane: int, block: int, elem: int, Kp: int) -> int:
@@ -96,11 +94,7 @@ class DrawSpec:
         self.N, self.from_logits, self.in_fmt = N, from_logits, in_fmt
         self.alg = alg or TermAlgebra()
         self.Kp = padded_blocks(N)
-        self.lse = (
-            LSESpec(N, in_fmt=in_fmt, temperature=temperature, alg=self.alg)
-            if from_logits
-            else None
-        )
+        self.lse = LSESpec(N, in_fmt=in_fmt, temperature=temperature, alg=self.alg) if from_logits else None
         self._nm: dict = {}  # the negated row maximum, one term per row
 
     def weight(self, row: int, i: int) -> Optional[Term]:
@@ -112,9 +106,7 @@ class DrawSpec:
         if self.from_logits:
             assert self.lse is not None
             nm = self._nm.get(row)
-            if (
-                nm is None
-            ):  # built once per row: rebuilt per element, the term was quadratic in N (a day at 152064)
+            if nm is None:  # built once per row: rebuilt per element, the term was quadratic in N (a day at 152064)
                 nm = self._nm[row] = a.neg(self.lse.m(row))
             return weight(a, shifted(a, a.x(row, i), nm, self.lse.c()))
         return a.x(row, i)
@@ -138,30 +130,19 @@ class DrawSpec:
         vals = [v for v in self.slot_fold(row, lane, block) if v is not None]
         return vals[-1] if vals else None
 
-    def node(
-        self, row: int, kind: str, level: int, group: int, lane: int = 0
-    ) -> Optional[Term]:
+    def node(self, row: int, kind: str, level: int, group: int, lane: int = 0) -> Optional[Term]:
         """The canonical sub-tree node (absent leaves dropped, as ``canon._pairwise`` does)."""
         a = self.alg
 
         def pair(vals):
             vals = list(vals)
             while len(vals) > 1:
-                vals = [
-                    (y if x is None else x if y is None else a.add(x, y))
-                    for x, y in zip(vals[0::2], vals[1::2], strict=True)
-                ]
+                vals = [(y if x is None else x if y is None else a.add(x, y)) for x, y in zip(vals[0::2], vals[1::2], strict=True)]
             return vals[0]
 
         if kind == "block":
-            return pair(
-                self.slot_total(row, lane, b)
-                for b in range(group << level, (group + 1) << level)
-            )
-        return pair(
-            self.node(row, "block", self.Kp.bit_length() - 1, 0, ln)
-            for ln in range(group << level, (group + 1) << level)
-        )
+            return pair(self.slot_total(row, lane, b) for b in range(group << level, (group + 1) << level))
+        return pair(self.node(row, "block", self.Kp.bit_length() - 1, 0, ln) for ln in range(group << level, (group + 1) << level))
 
     def outer(self, row: int, lane: int, block: int) -> Term:
         """The ``outer`` prefix of slot ``(lane, block)``: the ``add`` chain from ``+0`` over its left-sibling
@@ -184,18 +165,14 @@ class DrawSpec:
 
     def total(self, row: int) -> Term:
         """The total ``S``: the canonical sum tree over the row's weights (``spec.sum_reduction``)."""
-        return sum_reduction(self.N, lambda fp, i: self.weight(row, i)).canonical(
-            self.alg
-        )
+        return sum_reduction(self.N, lambda fp, i: self.weight(row, i)).canonical(self.alg)
 
     def threshold(self, row: int) -> Term:
         """The threshold ``t = mul(u, S)`` with the uniform as the symbol ``u``."""
         return self.alg.mul(self.alg.sym("u"), self.total(row))
 
 
-def spec_fingerprint(
-    N: int, from_logits: bool = False, in_fmt: str = "f32", temperature: bool = False
-) -> str:
+def spec_fingerprint(N: int, from_logits: bool = False, in_fmt: str = "f32", temperature: bool = False) -> str:
     """The draw's specification identifier for vocabulary ``N``: the total, the threshold, and the inclusive prefixes of
     the first element, the last element and the first element of lane 1 (a lane-bit node) of row 0 (``sterm.fingerprint_dag``,
     linear in the term DAG), with the selection rule (``SELECT_RULE``) and the stream's identity (``stream.STREAM_NAME`` and

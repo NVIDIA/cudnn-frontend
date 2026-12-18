@@ -136,52 +136,29 @@ def test_fingerprints_are_pinned():
     class with two weight forms behind the two entries; the input dtype enters nothing (exact widenings)."""
     assert D.spec_fingerprint(300) == "sample-icdf-99fad83ed63e5247"
     assert D.spec_fingerprint(1000) == "sample-icdf-f2947e7df54776f2"
-    assert D.spec_fingerprint(
-        300, from_logits=True, in_fmt="bf16"
-    ) != D.spec_fingerprint(300)
+    assert D.spec_fingerprint(300, from_logits=True, in_fmt="bf16") != D.spec_fingerprint(300)
     assert bi.class_name("sampling_from_probs") == "sample.icdf.v1"
     assert bi.class_name("sampling_from_logits") == "sample.icdf.v1"
-    assert (
-        bi.fingerprint("sampling_from_probs", N=300, dtype="bf16")
-        == "sample-icdf-99fad83ed63e5247"
-    )
-    assert bi.fingerprint("sampling_from_probs", N=300, dtype=torch.float32) == (
-        bi.fingerprint("sampling_from_probs", N=300, dtype=torch.bfloat16)
-    )
-    assert bi.fingerprint("sampling_from_probs", N=1000, dtype="f16") == (
-        "sample-icdf-f2947e7df54776f2"
-    )
+    assert bi.fingerprint("sampling_from_probs", N=300, dtype="bf16") == "sample-icdf-99fad83ed63e5247"
+    assert bi.fingerprint("sampling_from_probs", N=300, dtype=torch.float32) == (bi.fingerprint("sampling_from_probs", N=300, dtype=torch.bfloat16))
+    assert bi.fingerprint("sampling_from_probs", N=1000, dtype="f16") == ("sample-icdf-f2947e7df54776f2")
     fl = bi.fingerprint("sampling_from_logits", N=300, dtype="bf16")
     assert fl.startswith("sample-icdf-") and fl != D.spec_fingerprint(300)
     assert fl == D.spec_fingerprint(300, from_logits=True, in_fmt="bf16")
     # the logits form with a temperature in the scale (the public entry's `temperature`): another receipt per vocabulary
     flT = bi.fingerprint("sampling_from_logits", N=300, dtype="bf16", temperature=True)
     assert flT == "sample-icdf-14716b3a5bf29c2c" and flT != fl
-    assert flT == D.spec_fingerprint(
-        300, from_logits=True, in_fmt="bf16", temperature=True
-    )
-    assert (
-        bi.fingerprint("sampling_from_logits", N=300, dtype="bf16", temperature=False)
-        == fl
-    )
+    assert flT == D.spec_fingerprint(300, from_logits=True, in_fmt="bf16", temperature=True)
+    assert bi.fingerprint("sampling_from_logits", N=300, dtype="bf16", temperature=False) == fl
     assert D.spec_fingerprint(301) != D.spec_fingerprint(300)
-    assert (
-        D.SELECT_RULE
-        == "first-present-positive-crossing;else-last-present-positive;invalid-unless-0<S<inf"
-    )
-    assert (
-        D.spec_fingerprint(300, from_logits=True, in_fmt="bf16")
-        == "sample-icdf-9833eeb37db7ac22"
-    )
+    assert D.SELECT_RULE == "first-present-positive-crossing;else-last-present-positive;invalid-unless-0<S<inf"
+    assert D.spec_fingerprint(300, from_logits=True, in_fmt="bf16") == "sample-icdf-9833eeb37db7ac22"
     with pytest.raises(TypeError):
         bi.fingerprint("sampling_from_probs", N=300)
     with pytest.raises(ValueError):
         bi.fingerprint("sampling_from_probs", N=300, dtype="f64")
     assert S.STREAM_NAME == "stream.philox4x32-10.splitmix-key.v1"
-    assert (
-        S.stream_fingerprint().startswith("stream-")
-        and len(S.stream_fingerprint()) == 23
-    )
+    assert S.stream_fingerprint().startswith("stream-") and len(S.stream_fingerprint()) == 23
 
 
 @pytest.mark.parametrize("N", [8, 40, 300, 1000, 4097])
@@ -195,10 +172,7 @@ def test_symbolic_prefix_equals_the_exact_model(N):
     pl = p.double().tolist()
     folds, present, totals = DR.slot_folds(p, N)
     outer = DR.outer_prefix(*DR.node_tables(totals), sp.Kp)
-    probe = sorted(
-        {0, 1, 7, 8, 255, 256, 257, 8 * 32, 8 * 32 + 9, 8 * 33, N // 2, N - 2, N - 1}
-        & set(range(N))
-    )
+    probe = sorted({0, 1, 7, 8, 255, 256, 257, 8 * 32, 8 * 32 + 9, 8 * 33, N // 2, N - 2, N - 1} & set(range(N)))
     for i in probe:
         ref = term.evaluate(sp.prefix_incl(0, i), lambda r, j: pl[j], {}, {})
         slot, e = divmod(i, 8)
@@ -226,19 +200,13 @@ def test_stream_known_answers_and_conversions():
     assert S.mix64(0) == 0xE220A8397B1DCDAF
     assert S.mix64(S.SPLITMIX_GOLDEN) == 0x6E789E6AA1B965F4
     assert S.mix64((2 * S.SPLITMIX_GOLDEN) & S.MASK64) == 0x06C45D188009454F
-    ks = {
-        S.request_key(s, o)
-        for s in (0, 1, 42, 2**63 + 7)
-        for o in (0, 1, 2, 3, 1000, 2**40)
-    }
+    ks = {S.request_key(s, o) for s in (0, 1, 42, 2**63 + 7) for o in (0, 1, 2, 3, 1000, 2**40)}
     assert len(ks) == 24
     a, b = S.words(42, 5, 0), S.words(42, 6, 0)
     assert all(x != y for x, y in zip(a, b, strict=True))
     for i in range(16):
         assert S.word(7, 11, i) == S.block(7, 11, i // 4)[i % 4]
-    assert S.block(7, 11, 2**32) == S.philox4x32_10(
-        (0, 1, 0, 0), S.key_words(S.request_key(7, 11))
-    )
+    assert S.block(7, 11, 2**32) == S.philox4x32_10((0, 1, 0, 0), S.key_words(S.request_key(7, 11)))
     from flashinfer.batch_invariant.fp_interface import exact as fp32
 
     for w in (
@@ -345,13 +313,9 @@ def test_zero_weight_slot_heads_are_never_drawn():
         tok, ok, Ssum, thr = DR.draw_row(w, N, u)
         assert ok and float(w[tok]) > 0.0 and tok != head, (N, tok)
         a0 = D.address_of_index(head, Kp)
-        assert float(incl[a0 - 1]) < thr <= float(incl[a0]), (
-            "the pinned key no longer hits the gap"
-        )
+        assert float(incl[a0 - 1]) < thr <= float(incl[a0]), "the pinned key no longer hits the gap"
         heads = torch.arange(1, 32 * Kp) * 8
-        heads = heads[
-            p_tree[heads] & (w_tree[heads] == 0) & (incl[heads] > incl[heads - 1])
-        ]
+        heads = heads[p_tree[heads] & (w_tree[heads] == 0) & (incl[heads] > incl[heads - 1])]
         assert len(heads) > 20, len(heads)
         probed = 0
         for a in heads.tolist():
@@ -411,9 +375,7 @@ def test_dispatcher_picks_are_members_of_the_space():
         from flashinfer.batch_invariant.sampling.draw_kernel import STAGE_ABOVE_ELEMS
 
         assert STAGE_ABOVE_ELEMS == DS.REGS_SHARE_MAX
-    except (
-        ImportError
-    ):  # no CuTe DSL in this environment: the kernel module is not importable
+    except ImportError:  # no CuTe DSL in this environment: the kernel module is not importable
         pass
     for N in (8, 64, 1000, 4097, 32000, 32768, 128256, 152064, 65537, 262145):
         for eb in (2, 4):
@@ -436,16 +398,8 @@ def test_dispatcher_picks_are_members_of_the_space():
                         sm,
                         cfg.describe(),
                     )
-                    if (
-                        cfg.stage == "regs"
-                        and cfg.elems_per_thread(N) > DS.REGS_SHARE_MAX
-                    ):
-                        light = [
-                            c
-                            for c in space
-                            if c.cluster == cfg.cluster
-                            and c.elems_per_thread(N) <= DS.REGS_SHARE_MAX
-                        ]
+                    if cfg.stage == "regs" and cfg.elems_per_thread(N) > DS.REGS_SHARE_MAX:
+                        light = [c for c in space if c.cluster == cfg.cluster and c.elems_per_thread(N) <= DS.REGS_SHARE_MAX]
                         assert not light, (
                             N,
                             eb,
@@ -465,13 +419,9 @@ def test_unsupported_inputs_raise_before_any_kernel():
     x = torch.rand(4, 64, dtype=torch.bfloat16)
     s = torch.zeros(4, dtype=torch.int64)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="sample.icdf"):
-        flashinfer.sampling.sampling_from_probs(
-            x, seed=s, offset=s, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_probs(x, seed=s, offset=s, batch_invariant=True)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="sample.icdf"):
-        flashinfer.sampling.sampling_from_logits(
-            x, seed=s, offset=s, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_logits(x, seed=s, offset=s, batch_invariant=True)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="sample.icdf"):
         sampling_from_probs_batch_invariant(x.double(), seed=s, offset=s)
     with pytest.raises(ValueError, match="log-probability"):
@@ -503,12 +453,8 @@ IR_CASES = [
 ]
 
 
-@pytest.mark.parametrize(
-    "dtype,N,cfg,from_logits,trow,idx,lp", IR_CASES, ids=lambda v: str(v)
-)
-def test_draw_ir_uses_only_declared_forms(
-    tmp_path, dtype, N, cfg, from_logits, trow, idx, lp
-):
+@pytest.mark.parametrize("dtype,N,cfg,from_logits,trow,idx,lp", IR_CASES, ids=lambda v: str(v))
+def test_draw_ir_uses_only_declared_forms(tmp_path, dtype, N, cfg, from_logits, trow, idx, lp):
     """Compile one kernel per code path with no GPU visible and check the PTX: `.rn` arithmetic only, `ex2.approx`
     iff logits and `lg2.approx` iff the token's log-probability, no division except the per-row temperature's (the draw
     never divides), the stream's `cvt.rn.f32.u32` and Philox multiplies, the cluster forms only in cluster members,
@@ -522,21 +468,13 @@ def test_draw_ir_uses_only_declared_forms(
     _, ptx = compile_device_free(tmp_path, code)
     bad = bad_ptx_ops(ptx)
     assert not bad, f"PTX contains non-admitted floating-point forms: {bad}"
-    assert "ftz" not in ptx.replace("ex2.approx.ftz.f32", "").replace(
-        "lg2.approx.ftz.f32", ""
-    )
-    assert ("ex2.approx.ftz.f32" in ptx) == from_logits and (
-        "lg2.approx.ftz.f32" in ptx
-    ) == lp
-    assert ptx.count("div.rn.f32") == (
-        1 if trow else 0
-    )  # LOG2E / T_row only: the draw never divides
+    assert "ftz" not in ptx.replace("ex2.approx.ftz.f32", "").replace("lg2.approx.ftz.f32", "")
+    assert ("ex2.approx.ftz.f32" in ptx) == from_logits and ("lg2.approx.ftz.f32" in ptx) == lp
+    assert ptx.count("div.rn.f32") == (1 if trow else 0)  # LOG2E / T_row only: the draw never divides
     assert "griddepcontrol.wait" in ptx and "griddepcontrol.launch_dependents" in ptx
     assert "cvt.rn.f32.u32" in ptx and ("mul.wide.u32" in ptx or "mul.hi.u32" in ptx)
     Cc = cfg[4] if len(cfg) > 4 else 1
-    assert ("barrier.cluster" in ptx) == (Cc > 1) and (
-        "ld.shared::cluster.b32" in ptx
-    ) == (Cc > 1)
+    assert ("barrier.cluster" in ptx) == (Cc > 1) and ("ld.shared::cluster.b32" in ptx) == (Cc > 1)
 
 
 # ----------------------------------------------------------------------------------------------- on the device
@@ -632,11 +570,7 @@ def _suite_specs(sm):
 def _precompile_draw_kernels(request):
     """Precompile the device tests' kernels on device-free workers once per session: a no-op without a supported device,
     under ``BI_DRAW_NO_PRECOMPILE=1``, and when no device test is selected."""
-    if (
-        not _supported
-        or os.environ.get("BI_DRAW_NO_PRECOMPILE") == "1"
-        or not device_tests_selected(request.session, needs_device.kwargs["reason"])
-    ):
+    if not _supported or os.environ.get("BI_DRAW_NO_PRECOMPILE") == "1" or not device_tests_selected(request.session, needs_device.kwargs["reason"]):
         yield
         return
     precompile(
@@ -655,9 +589,7 @@ def test_stream_words_match_the_specification():
     from flashinfer.batch_invariant.sampling.stream_kernel import stream_words
 
     rng = random.Random(1)
-    seeds = [0, 1, 42, 2**63 - 1, -1, -(2**63)] + [
-        rng.getrandbits(64) - 2**63 for _ in range(58)
-    ]
+    seeds = [0, 1, 42, 2**63 - 1, -1, -(2**63)] + [rng.getrandbits(64) - 2**63 for _ in range(58)]
     offsets = [0, 1, 2, 3, 1000, 2**40] + [rng.getrandbits(63) for _ in range(58)]
     draws = 37
     s = torch.tensor(seeds, dtype=torch.int64, device="cuda")
@@ -678,9 +610,7 @@ def test_stream_words_match_the_specification():
         4,
     )
     assert torch.equal(w2[0], w2[2]) and torch.equal(u2[0], u2[2])
-    w1, _, _ = stream_words(
-        torch.tensor([5], device="cuda"), torch.tensor([1], device="cuda"), 4
-    )
+    w1, _, _ = stream_words(torch.tensor([5], device="cuda"), torch.tensor([1], device="cuda"), 4)
     assert torch.equal(w1[0], w2[0]) and not torch.equal(w2[1], w2[0])
     for _ in range(3):
         w3, u3, _ = stream_words(s, o, draws)
@@ -701,13 +631,9 @@ def test_probs_match_exact_model_across_configs(dtype, N):
         got = probs_draw(p, s, o, config=cfg)
         assert torch.equal(got["samples"].cpu().long(), ref["samples"]), cfg.describe()
         assert torch.equal(got["valid"].cpu(), ref["valid"]), cfg.describe()
-    tok, ok = flashinfer.sampling.sampling_from_probs(
-        p, seed=s, offset=o, return_valid=True, batch_invariant=True
-    )
+    tok, ok = flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, return_valid=True, batch_invariant=True)
     assert tok.dtype == torch.int32 and ok.dtype == torch.bool
-    assert torch.equal(tok.cpu().long(), ref["samples"]) and torch.equal(
-        ok.cpu(), ref["valid"]
-    )
+    assert torch.equal(tok.cpu().long(), ref["samples"]) and torch.equal(ok.cpu(), ref["valid"])
 
 
 @needs_device
@@ -721,22 +647,16 @@ def test_logits_match_exact_model_and_logprob(dtype, N):
     x = logits(M, N, dtype)
     s, o = keys(M, 3)
     temps = torch.rand(M, device="cuda") + 0.5
-    ref = DR.draw_reference(
-        x, s.tolist(), o.tolist(), from_logits=True, temperature=temps
-    )
+    ref = DR.draw_reference(x, s.tolist(), o.tolist(), from_logits=True, temperature=temps)
     assert bool(ref["valid"].all())
     for cfg in _configs(N, dtype.itemsize):
         got = logits_draw(x, s, o, temperature=temps, return_logprob=True, config=cfg)
         assert torch.equal(got["samples"].cpu().long(), ref["samples"]), cfg.describe()
         assert torch.equal(got["valid"].cpu(), ref["valid"]), cfg.describe()
         lp_ref = flashinfer.sampling.log_probs(x, got["samples"].long(), temps)
-        assert same(got["logp"], lp_ref), (
-            "the drawn token's log-prob is log_probs of it"
-        )
+        assert same(got["logp"], lp_ref), "the drawn token's log-prob is log_probs of it"
     ref0 = DR.draw_reference(x, s.tolist(), o.tolist(), from_logits=True)
-    tok = flashinfer.sampling.sampling_from_logits(
-        x, seed=s, offset=o, batch_invariant=True
-    )
+    tok = flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True)
     assert tok.dtype == torch.int32 and torch.equal(tok.cpu().long(), ref0["samples"])
     # the public entry's temperature (per row, and a scalar) and return_logprob: the generic entry's draw at the
     # dispatcher's pick, the log-probability log_probs' at the token (the trainer's value, full distribution)
@@ -752,9 +672,7 @@ def test_logits_match_exact_model_and_logprob(dtype, N):
     assert torch.equal(tok_t, got["samples"]) and same(lp_t, got["logp"])
     assert same(lp_t, flashinfer.sampling.log_probs(x, tok_t.long(), temps))
     assert torch.equal(tok_t.cpu().long(), ref["samples"])
-    tok_s = flashinfer.sampling.sampling_from_logits(
-        x, seed=s, offset=o, batch_invariant=True, temperature=0.37
-    )
+    tok_s = flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True, temperature=0.37)
     assert torch.equal(tok_s, logits_draw(x, s, o, temperature=0.37)["samples"])
 
 
@@ -767,19 +685,13 @@ def test_big_vocabulary():
     ref = DR.draw_reference(x, s.tolist(), o.tolist(), from_logits=True)
     for cfg in _configs(N_BIG, 2, 3) + [None]:
         got = logits_draw(x, s, o, return_logprob=True, config=cfg)
-        assert torch.equal(got["samples"].cpu().long(), ref["samples"]) and bool(
-            got["valid"].all()
-        )
-        assert same(
-            got["logp"], flashinfer.sampling.log_probs(x, got["samples"].long())
-        )
+        assert torch.equal(got["samples"].cpu().long(), ref["samples"]) and bool(got["valid"].all())
+        assert same(got["logp"], flashinfer.sampling.log_probs(x, got["samples"].long()))
     xb = logits(512, N_BIG, torch.bfloat16, seed=2)
     xb[100] = x[0]
     sb, ob = keys(512, 6)
     sb[100], ob[100] = s[0], o[0]
-    big = flashinfer.sampling.sampling_from_logits(
-        xb, seed=sb, offset=ob, batch_invariant=True
-    )
+    big = flashinfer.sampling.sampling_from_logits(xb, seed=sb, offset=ob, batch_invariant=True)
     assert int(big[100]) == int(ref["samples"][0])
 
 
@@ -809,8 +721,7 @@ def test_batch_invariance_the_way_the_operator_was_probed():
         d = fn(x, seed=seed, offset=off, deterministic=True)
         dp = fn(x[perm], seed=seed[perm], offset=off[perm], deterministic=True)
         print(
-            f"[probe] {fn.__name__}: default path moves {int((dp != d[perm]).sum())} of {M} tokens under the permutation; "
-            f"the flag moves 0",
+            f"[probe] {fn.__name__}: default path moves {int((dp != d[perm]).sum())} of {M} tokens under the permutation; " f"the flag moves 0",
             flush=True,
         )
 
@@ -822,9 +733,7 @@ def test_batch_invariance_and_key_not_slot():
     N, M = 4096, 64
     p = weights(M, N, torch.float32)
     s, o = keys(M, 9)
-    full = flashinfer.sampling.sampling_from_probs(
-        p, seed=s, offset=o, batch_invariant=True
-    )
+    full = flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, batch_invariant=True)
     for i in (0, 17, 63):
         one = flashinfer.sampling.sampling_from_probs(
             p[i : i + 1].clone(),
@@ -834,15 +743,11 @@ def test_batch_invariance_and_key_not_slot():
         )
         assert torch.equal(one, full[i : i + 1])
     perm = torch.randperm(M, generator=torch.Generator().manual_seed(1)).cuda()
-    got = flashinfer.sampling.sampling_from_probs(
-        p[perm].contiguous(), seed=s[perm], offset=o[perm], batch_invariant=True
-    )
+    got = flashinfer.sampling.sampling_from_probs(p[perm].contiguous(), seed=s[perm], offset=o[perm], batch_invariant=True)
     assert torch.equal(got, full[perm])
     for k in (1, 3, 16):
         idx = torch.randperm(M, generator=torch.Generator().manual_seed(k))[:k].cuda()
-        got = flashinfer.sampling.sampling_from_probs(
-            p[idx].contiguous(), seed=s[idx], offset=o[idx], batch_invariant=True
-        )
+        got = flashinfer.sampling.sampling_from_probs(p[idx].contiguous(), seed=s[idx], offset=o[idx], batch_invariant=True)
         assert torch.equal(got, full[idx]), k
     same_key = flashinfer.sampling.sampling_from_probs(
         p[17].repeat(4, 1),
@@ -882,9 +787,7 @@ def test_generator_only_call_shape_and_key_forms():
         g2 = torch.Generator(device="cuda").manual_seed(11)
         seed, offset = flashinfer.sampling.get_seed_and_offset(inc, g2, dev)
         ref = DR.draw_reference(one, [seed], [offset], from_logits=fl)
-        assert torch.equal(tok.cpu().long(), ref["samples"]) and bool(
-            ref["valid"].all()
-        )
+        assert torch.equal(tok.cpu().long(), ref["samples"]) and bool(ref["valid"].all())
         assert torch.equal(fn(one, seed=seed, offset=offset, batch_invariant=True), tok)
         assert torch.equal(
             fn(
@@ -897,9 +800,7 @@ def test_generator_only_call_shape_and_key_forms():
         )
         g3 = torch.Generator(device="cuda").manual_seed(11)
         assert torch.equal(fn(one, seed=5, generator=g3, batch_invariant=True), tok)
-        tok2 = fn(
-            one, generator=g, batch_invariant=True
-        )  # the generator advanced: another pair
+        tok2 = fn(one, generator=g, batch_invariant=True)  # the generator advanced: another pair
         seed2, offset2 = flashinfer.sampling.get_seed_and_offset(inc, g2, dev)
         assert (seed2, offset2) != (seed, offset)
         ref2 = DR.draw_reference(one, [seed2], [offset2], from_logits=fl)
@@ -916,27 +817,19 @@ def test_generator_only_call_shape_and_key_forms():
         ):
             with pytest.raises(ValueError, match="one key per output row"):
                 fn(inp, batch_invariant=True, **kw)
-        assert torch.equal(g_bad.get_state(), state), (
-            "a refused call must not advance the generator"
-        )
+        assert torch.equal(g_bad.get_state(), state), "a refused call must not advance the generator"
         s = torch.full((M,), 3, dtype=torch.int64, device="cuda")
         o = torch.arange(M, device="cuda")
         got = fn(inp, seed=s, offset=o, batch_invariant=True)
         ref = DR.draw_reference(inp, s.tolist(), o.tolist(), from_logits=fl)
         assert torch.equal(got.cpu().long(), ref["samples"])
-    same = (
-        p[1:2].expand(M, N).contiguous()
-    )  # identical rows with their own keys draw several tokens
-    drawn = flashinfer.sampling.sampling_from_probs(
-        same, seed=s, offset=o, batch_invariant=True
-    )
+    same = p[1:2].expand(M, N).contiguous()  # identical rows with their own keys draw several tokens
+    drawn = flashinfer.sampling.sampling_from_probs(same, seed=s, offset=o, batch_invariant=True)
     assert len(set(drawn.tolist())) > 1
     big = 2**63 + 5
     su = torch.full((M,), big, dtype=torch.uint64, device="cuda")
     ou = torch.full((M,), 2**64 - 3, dtype=torch.uint64, device="cuda")
-    tok = flashinfer.sampling.sampling_from_probs(
-        p, seed=su, offset=ou, batch_invariant=True
-    )
+    tok = flashinfer.sampling.sampling_from_probs(p, seed=su, offset=ou, batch_invariant=True)
     ref = DR.draw_reference(p, [big] * M, [2**64 - 3] * M)
     assert torch.equal(tok.cpu().long(), ref["samples"])
     with pytest.raises(ValueError, match="length"):
@@ -947,9 +840,7 @@ def test_generator_only_call_shape_and_key_forms():
             batch_invariant=True,
         )
     with pytest.raises(ValueError, match="both"):
-        flashinfer.sampling.sampling_from_probs(
-            p, seed=su, offset=3, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_probs(p, seed=su, offset=3, batch_invariant=True)
 
 
 @needs_device
@@ -960,51 +851,33 @@ def test_index_gather():
     p = weights(5, N, torch.float32)
     ids = torch.tensor([4, 0, 2, 2, 1, 3], device="cuda")
     s, o = keys(6, 11)
-    tok = flashinfer.sampling.sampling_from_probs(
-        p, indices=ids, seed=s, offset=o, batch_invariant=True
-    )
+    tok = flashinfer.sampling.sampling_from_probs(p, indices=ids, seed=s, offset=o, batch_invariant=True)
     ref = DR.draw_reference(p[ids], s.tolist(), o.tolist())
     assert tok.dtype == torch.int64 and torch.equal(tok.cpu(), ref["samples"])
-    tok32 = flashinfer.sampling.sampling_from_probs(
-        p, indices=ids.to(torch.int32), seed=s, offset=o, batch_invariant=True
-    )
+    tok32 = flashinfer.sampling.sampling_from_probs(p, indices=ids.to(torch.int32), seed=s, offset=o, batch_invariant=True)
     assert tok32.dtype == torch.int32 and torch.equal(tok32.long(), tok)
     x = logits(5, N, torch.bfloat16)
     temps = torch.rand(6, device="cuda") + 0.5
     got = logits_draw(x, s, o, temperature=temps, indices=ids, return_logprob=True)
-    ref = DR.draw_reference(
-        x[ids], s.tolist(), o.tolist(), from_logits=True, temperature=temps
-    )
+    ref = DR.draw_reference(x[ids], s.tolist(), o.tolist(), from_logits=True, temperature=temps)
     assert torch.equal(got["samples"].cpu().long(), ref["samples"])
-    assert same(
-        got["logp"], flashinfer.sampling.log_probs(x[ids], got["samples"].long(), temps)
-    )
+    assert same(got["logp"], flashinfer.sampling.log_probs(x[ids], got["samples"].long(), temps))
     assert torch.equal(
-        flashinfer.sampling.sampling_from_logits(
-            x, indices=ids, seed=s, offset=o, batch_invariant=True
-        ).cpu(),
+        flashinfer.sampling.sampling_from_logits(x, indices=ids, seed=s, offset=o, batch_invariant=True).cpu(),
         DR.draw_reference(x[ids], s.tolist(), o.tolist(), from_logits=True)["samples"],
     )
     # an index outside the source rows: an invalid output row (token -1, valid False), never row 0's draw
-    bad = torch.tensor(
-        [4, -1, 2, 5, 1, 3], device="cuda"
-    )  # -1 and 5 lie outside the 5 source rows
-    tok, ok = flashinfer.sampling.sampling_from_probs(
-        p, indices=bad, seed=s, offset=o, return_valid=True, batch_invariant=True
-    )
+    bad = torch.tensor([4, -1, 2, 5, 1, 3], device="cuda")  # -1 and 5 lie outside the 5 source rows
+    tok, ok = flashinfer.sampling.sampling_from_probs(p, indices=bad, seed=s, offset=o, return_valid=True, batch_invariant=True)
     ref = DR.draw_reference(p, s.tolist(), o.tolist(), rows=bad.tolist())
     assert ok.tolist() == [True, False, True, False, True, True]
-    assert torch.equal(tok.cpu(), ref["samples"]) and torch.equal(
-        ok.cpu(), ref["valid"]
-    )
+    assert torch.equal(tok.cpu(), ref["samples"]) and torch.equal(ok.cpu(), ref["valid"])
     got = logits_draw(x, s, o, temperature=temps, indices=bad, return_logprob=True)
     assert got["valid"].tolist() == [True, False, True, False, True, True]
     assert int(got["samples"][1]) == -1 and int(got["samples"][3]) == -1
     assert bool(torch.isnan(got["logp"][[1, 3]]).all())
     # a gather from an empty source: every index lies outside the source rows (no launch, nothing is read)
-    tok, ok = flashinfer.sampling.sampling_from_probs(
-        p[:0], indices=ids, seed=s, offset=o, return_valid=True, batch_invariant=True
-    )
+    tok, ok = flashinfer.sampling.sampling_from_probs(p[:0], indices=ids, seed=s, offset=o, return_valid=True, batch_invariant=True)
     assert tok.tolist() == [-1] * 6 and not bool(ok.any())
     got = logits_draw(x[:0], s, o, temperature=temps, indices=ids, return_logprob=True)
     assert got["samples"].tolist() == [-1] * 6 and bool(torch.isnan(got["logp"]).all())
@@ -1021,47 +894,25 @@ def test_invalid_rows_check_nan_and_validity():
     p[3, 7] = float("nan")
     p[4, 9] = float("inf")
     s, o = keys(5, 13)
-    tok, ok = flashinfer.sampling.sampling_from_probs(
-        p, seed=s, offset=o, return_valid=True, batch_invariant=True
-    )
+    tok, ok = flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, return_valid=True, batch_invariant=True)
     assert ok.tolist() == [True, False, True, False, False]
     assert tok[1] == -1 and tok[3] == -1 and tok[4] == -1
     ref = DR.draw_reference(p, s.tolist(), o.tolist())
-    assert torch.equal(tok.cpu().long(), ref["samples"]) and torch.equal(
-        ok.cpu(), ref["valid"]
-    )
+    assert torch.equal(tok.cpu().long(), ref["samples"]) and torch.equal(ok.cpu(), ref["valid"])
     with pytest.raises(ValueError, match="NaN"):
-        flashinfer.sampling.sampling_from_probs(
-            p, seed=s, offset=o, check_nan=True, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, check_nan=True, batch_invariant=True)
     x = torch.randn(4, 300, device="cuda")
     x[1] = float("-inf")
     x[2, 5] = float("nan")
-    tok = flashinfer.sampling.sampling_from_logits(
-        x, seed=s[:4], offset=o[:4], batch_invariant=True
-    )
-    assert (
-        tok[1] == -1
-        and tok[2] == -1
-        and 0 <= int(tok[0]) < 300
-        and 0 <= int(tok[3]) < 300
-    )
+    tok = flashinfer.sampling.sampling_from_logits(x, seed=s[:4], offset=o[:4], batch_invariant=True)
+    assert tok[1] == -1 and tok[2] == -1 and 0 <= int(tok[0]) < 300 and 0 <= int(tok[3]) < 300
     got = logits_draw(x, s[:4], o[:4], return_logprob=True)
     assert got["valid"].tolist() == [True, False, False, True]
     assert torch.isnan(got["logp"][1]) and torch.isnan(got["logp"][2])
     with pytest.raises(ValueError, match="NaN"):
-        flashinfer.sampling.sampling_from_logits(
-            x, seed=s[:4], offset=o[:4], check_nan=True, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_logits(x, seed=s[:4], offset=o[:4], check_nan=True, batch_invariant=True)
     x[1, 0] = 0.0  # a masked row with one live element draws it
-    assert (
-        int(
-            flashinfer.sampling.sampling_from_logits(
-                x[1:2], seed=s[:1], offset=o[:1], batch_invariant=True
-            )[0]
-        )
-        == 0
-    )
+    assert int(flashinfer.sampling.sampling_from_logits(x[1:2], seed=s[:1], offset=o[:1], batch_invariant=True)[0]) == 0
 
 
 @needs_device
@@ -1076,24 +927,16 @@ def test_masked_rows_never_draw_a_masked_token():
     o = torch.arange(D_, device="cuda")
     for N, seed, head in MASKED_HEAD_CASES:
         w = _masked_row(N).cuda()
-        tok = flashinfer.sampling.sampling_from_probs(
-            w.view(1, N), seed=seed, offset=0, batch_invariant=True
-        )
+        tok = flashinfer.sampling.sampling_from_probs(w.view(1, N), seed=seed, offset=0, batch_invariant=True)
         ref = DR.draw_reference(w.view(1, N), [seed], [0])
         assert int(tok[0]) == int(ref["samples"][0]) and int(tok[0]) != head
         assert float(w[tok[0]]) > 0
-        tok = flashinfer.sampling.sampling_from_probs(
-            w.view(1, N), indices=idx, seed=s, offset=o, batch_invariant=True
-        )
+        tok = flashinfer.sampling.sampling_from_probs(w.view(1, N), indices=idx, seed=s, offset=o, batch_invariant=True)
         assert bool((w[tok] > 0).all()), int((w[tok] == 0).sum())
-        ref = DR.draw_reference(
-            w.view(1, N), s[:64].tolist(), o[:64].tolist(), rows=[0] * 64
-        )
+        ref = DR.draw_reference(w.view(1, N), s[:64].tolist(), o[:64].tolist(), rows=[0] * 64)
         assert torch.equal(tok[:64].cpu(), ref["samples"])
         x = torch.where(w > 0, w.log(), torch.full_like(w, float("-inf")))
-        tok = flashinfer.sampling.sampling_from_logits(
-            x.view(1, N), indices=idx, seed=s, offset=o, batch_invariant=True
-        )
+        tok = flashinfer.sampling.sampling_from_logits(x.view(1, N), indices=idx, seed=s, offset=o, batch_invariant=True)
         assert bool(torch.isfinite(x[tok]).all())
     live = torch.randperm(N_BIG, generator=torch.Generator().manual_seed(3))[:40]
     w = torch.zeros(N_BIG)
@@ -1116,9 +959,7 @@ def test_vocabulary_beyond_the_share_bound_is_unsupported():
     with tens of GB): the entry raises the typed error before any kernel."""
     x = torch.rand(1, 2**21 + 256, device="cuda")
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="elements per thread"):
-        flashinfer.sampling.sampling_from_probs(
-            x, seed=1, offset=2, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_probs(x, seed=1, offset=2, batch_invariant=True)
     # an explicit configuration beyond the space's load bound is refused before any compile (8192 loads per thread)
     with pytest.raises(ValueError, match="loads per thread"):
         probs_draw(
@@ -1144,9 +985,7 @@ def test_distribution_follows_the_weights():
         (flashinfer.sampling.sampling_from_probs, p),
         (flashinfer.sampling.sampling_from_logits, p.log()),
     ):
-        tok = fn(
-            x.view(1, N), indices=idx, seed=seeds, offset=offs, batch_invariant=True
-        )
+        tok = fn(x.view(1, N), indices=idx, seed=seeds, offset=offs, batch_invariant=True)
         counts = torch.bincount(tok.long(), minlength=N).double()
         chi2 = float(((counts - expect) ** 2 / expect).sum())
         assert chi2 < 100.0 and int(counts.argmax()) == 3, chi2
@@ -1182,47 +1021,29 @@ def test_determinism_graph_replay_and_pdl():
     p = weights(M, N, torch.bfloat16)
     x = logits(M, N, torch.bfloat16)
     s, o = keys(M, 7)
-    ref_p = flashinfer.sampling.sampling_from_probs(
-        p, seed=s, offset=o, batch_invariant=True
-    )
-    ref_x = flashinfer.sampling.sampling_from_logits(
-        x, seed=s, offset=o, batch_invariant=True
-    )
+    ref_p = flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, batch_invariant=True)
+    ref_x = flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True)
     for _ in range(3):
         assert torch.equal(
-            flashinfer.sampling.sampling_from_probs(
-                p, seed=s, offset=o, batch_invariant=True
-            ),
+            flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, batch_invariant=True),
             ref_p,
         )
         assert torch.equal(
-            flashinfer.sampling.sampling_from_logits(
-                x, seed=s, offset=o, batch_invariant=True
-            ),
+            flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True),
             ref_x,
         )
     for pdl in (False, True):
         assert torch.equal(draw(p, s, o, enable_pdl=pdl)["samples"], ref_p)
-        assert torch.equal(
-            draw(x, s, o, from_logits=True, enable_pdl=pdl)["samples"], ref_x
-        )
+        assert torch.equal(draw(x, s, o, from_logits=True, enable_pdl=pdl)["samples"], ref_x)
     st = torch.cuda.Stream()
     with torch.cuda.stream(st):
-        tp = flashinfer.sampling.sampling_from_probs(
-            p, seed=s, offset=o, batch_invariant=True
-        )
-        tx = flashinfer.sampling.sampling_from_logits(
-            x, seed=s, offset=o, batch_invariant=True
-        )
+        tp = flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, batch_invariant=True)
+        tx = flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True)
         torch.cuda.current_stream().synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, stream=st):
-            tp = flashinfer.sampling.sampling_from_probs(
-                p, seed=s, offset=o, batch_invariant=True
-            )
-            tx = flashinfer.sampling.sampling_from_logits(
-                x, seed=s, offset=o, batch_invariant=True
-            )
+            tp = flashinfer.sampling.sampling_from_probs(p, seed=s, offset=o, batch_invariant=True)
+            tx = flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True)
     torch.cuda.synchronize()
     tp.fill_(-7)
     tx.fill_(-7)
@@ -1262,44 +1083,24 @@ def test_preallocated_outputs(monkeypatch):
     )  # logprob_out implies return_logprob
     assert t2 is ob and l2 is lb and torch.equal(ob, ref_t) and same(lb, ref_lp)
     w = torch.softmax(x.float(), dim=-1)
-    ref_w = flashinfer.sampling.sampling_from_probs(
-        w, seed=s, offset=o, batch_invariant=True
-    )
+    ref_w = flashinfer.sampling.sampling_from_probs(w, seed=s, offset=o, batch_invariant=True)
     ob2 = torch.empty(M, dtype=torch.int32, device="cuda")
-    assert (
-        flashinfer.sampling.sampling_from_probs(
-            w, seed=s, offset=o, batch_invariant=True, out=ob2
-        )
-        is ob2
-    )
+    assert flashinfer.sampling.sampling_from_probs(w, seed=s, offset=o, batch_invariant=True, out=ob2) is ob2
     assert torch.equal(ob2, ref_w)
     sm = device_sm_count(torch.device("cuda"))
-    if (
-        DS.draw_config(N, M, 2, sm).rows_per_cta == 1
-    ):  # the gather needs one row per CTA
+    if DS.draw_config(N, M, 2, sm).rows_per_cta == 1:  # the gather needs one row per CTA
         idx = torch.tensor([0, 2, 2, 4, 1], device="cuda")
-        ref_i = flashinfer.sampling.sampling_from_logits(
-            x, indices=idx, seed=s, offset=o, batch_invariant=True
-        )
+        ref_i = flashinfer.sampling.sampling_from_logits(x, indices=idx, seed=s, offset=o, batch_invariant=True)
         assert ref_i.dtype == torch.int64
         o64 = torch.empty(M, dtype=torch.int64, device="cuda")
-        assert (
-            flashinfer.sampling.sampling_from_logits(
-                x, indices=idx, seed=s, offset=o, batch_invariant=True, out=o64
-            )
-            is o64
-        )
+        assert flashinfer.sampling.sampling_from_logits(x, indices=idx, seed=s, offset=o, batch_invariant=True, out=o64) is o64
         assert torch.equal(o64, ref_i)
         o32 = torch.empty(M, dtype=torch.int32, device="cuda")
-        r = flashinfer.sampling.sampling_from_logits(
-            x, indices=idx, seed=s, offset=o, batch_invariant=True, out=o32
-        )
+        r = flashinfer.sampling.sampling_from_logits(x, indices=idx, seed=s, offset=o, batch_invariant=True, out=o32)
         assert r is o32 and torch.equal(o32.long(), ref_i)
     # the contract: refused, never copied; the default path refuses the buffers
     with pytest.raises(ValueError, match="dtype"):
-        flashinfer.sampling.sampling_from_logits(
-            x, seed=s, offset=o, batch_invariant=True, out=lb
-        )
+        flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True, out=lb)
     with pytest.raises(ValueError, match="shape"):
         flashinfer.sampling.sampling_from_logits(
             x,
@@ -1309,9 +1110,7 @@ def test_preallocated_outputs(monkeypatch):
             out=torch.empty(M + 1, dtype=torch.int32, device="cuda"),
         )
     with pytest.raises(ValueError, match="log-probability"):
-        draw(
-            w, s, o, logprob_out=lb
-        )  # a log-probability buffer on weights: the value is defined for logits
+        draw(w, s, o, logprob_out=lb)  # a log-probability buffer on weights: the value is defined for logits
     with pytest.raises(ValueError, match="batch_invariant=True"):
         flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, out=ob)
     with pytest.raises(ValueError, match="batch_invariant=True"):
@@ -1335,9 +1134,7 @@ def test_preallocated_outputs(monkeypatch):
             logprob_out=lb,
         )
     with pytest.raises(ValueError, match="overlap"):  # a key tensor's storage
-        flashinfer.sampling.sampling_from_logits(
-            x, seed=s, offset=o, batch_invariant=True, out=o.view(torch.int32)[:M]
-        )
+        flashinfer.sampling.sampling_from_logits(x, seed=s, offset=o, batch_invariant=True, out=o.view(torch.int32)[:M])
     if DS.draw_config(N, M, 2, sm).rows_per_cta == 1:
         # an int64 samples buffer (the gather's dtype contract) overlapping the log-probability buffer
         idx = torch.tensor([0, 2, 2, 4, 1], device="cuda")
@@ -1363,44 +1160,30 @@ def test_preallocated_outputs(monkeypatch):
     monkeypatch.setattr(bi_support, "_scratch_keep", [])
     xs = logits(512, N, torch.bfloat16, seed=3)
     ss, os_ = keys(512, 31)
-    flashinfer.sampling.sampling_from_logits(
-        xs, seed=ss, offset=os_, batch_invariant=True
-    )
+    flashinfer.sampling.sampling_from_logits(xs, seed=ss, offset=os_, batch_invariant=True)
     captured = bi_support.scratch(xs.device, torch.int32, 512).data_ptr()
     tb2 = torch.empty(512, dtype=torch.int32, device="cuda")
     st2 = torch.cuda.Stream()
     with torch.cuda.stream(st2):
-        flashinfer.sampling.sampling_from_logits(
-            xs, seed=ss, offset=os_, batch_invariant=True, out=tb2
-        )
+        flashinfer.sampling.sampling_from_logits(xs, seed=ss, offset=os_, batch_invariant=True, out=tb2)
         torch.cuda.current_stream().synchronize()
         g2 = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g2, stream=st2):
-            flashinfer.sampling.sampling_from_logits(
-                xs, seed=ss, offset=os_, batch_invariant=True, out=tb2
-            )
+            flashinfer.sampling.sampling_from_logits(xs, seed=ss, offset=os_, batch_invariant=True, out=tb2)
     torch.cuda.synchronize()
     cur = bi_support.scratch(xs.device, torch.int32, 1)
     assert cur.data_ptr() == captured  # the cache still serves the captured buffer
-    xl = logits(
-        cur.numel() + 1, N, torch.bfloat16, seed=4
-    )  # one row more than the cache holds: it grows
+    xl = logits(cur.numel() + 1, N, torch.bfloat16, seed=4)  # one row more than the cache holds: it grows
     sl, ol = keys(cur.numel() + 1, 32)
-    flashinfer.sampling.sampling_from_logits(
-        xl, seed=sl, offset=ol, batch_invariant=True
-    )
+    flashinfer.sampling.sampling_from_logits(xl, seed=sl, offset=ol, batch_invariant=True)
     grown = bi_support.scratch(xs.device, torch.int32, 1)
     assert grown.data_ptr() != captured and grown.numel() >= 2 * cur.numel()
-    assert any(t.data_ptr() == captured for t in bi_support._scratch_keep), (
-        "the buffer the graph captured was released"
-    )
+    assert any(t.data_ptr() == captured for t in bi_support._scratch_keep), "the buffer the graph captured was released"
     g2.replay()
     torch.cuda.synchronize()
     assert torch.equal(
         tb2,
-        flashinfer.sampling.sampling_from_logits(
-            xs, seed=ss, offset=os_, batch_invariant=True
-        ),
+        flashinfer.sampling.sampling_from_logits(xs, seed=ss, offset=os_, batch_invariant=True),
     )
     # a capture the cache cannot serve takes its buffer from the graph's private pool: neither cached nor retained (the
     # pool holds it for the graph's lifetime and returns it when the graph is freed; retaining it kept 2 MiB of pool per
@@ -1410,13 +1193,9 @@ def test_preallocated_outputs(monkeypatch):
     tb3 = torch.empty(512, dtype=torch.int32, device="cuda")
     g3 = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g3):
-        flashinfer.sampling.sampling_from_logits(
-            xs, seed=ss, offset=os_, batch_invariant=True, out=tb3
-        )
+        flashinfer.sampling.sampling_from_logits(xs, seed=ss, offset=os_, batch_invariant=True, out=tb3)
     assert len(bi_support._scratch_keep) == n_keep, "a capture-time buffer was retained"
-    assert (xs.device, torch.int32) not in bi_support._scratch, (
-        "a capture-time buffer was cached"
-    )
+    assert (xs.device, torch.int32) not in bi_support._scratch, "a capture-time buffer was cached"
     g3.replay()
     torch.cuda.synchronize()
     assert torch.equal(tb3, tb2)
@@ -1484,9 +1263,7 @@ def test_default_path_is_the_operator_kernel(monkeypatch):
     seed = torch.full((M,), 1234, dtype=torch.int64, device="cuda")
     off = torch.full((M,), 7, dtype=torch.int64, device="cuda")
     mod = flashinfer.sampling.get_sampling_module()
-    a, v = flashinfer.sampling.sampling_from_probs(
-        probs, seed=seed, offset=off, return_valid=True
-    )
+    a, v = flashinfer.sampling.sampling_from_probs(probs, seed=seed, offset=off, return_valid=True)
     b, w = mod.sampling_from_probs(probs, None, True, None, seed, off, True)
     assert torch.equal(a, b) and torch.equal(v, w)
     assert torch.equal(
@@ -1498,13 +1275,9 @@ def test_default_path_is_the_operator_kernel(monkeypatch):
         with pytest.raises(ValueError, match="batch_invariant=True"):
             flashinfer.sampling.sampling_from_logits(lg, seed=seed, offset=off, **kw)
     with pytest.raises(AssertionError, match="without the flag"):
-        flashinfer.sampling.sampling_from_probs(
-            probs, seed=seed, offset=off, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_probs(probs, seed=seed, offset=off, batch_invariant=True)
     with pytest.raises(AssertionError, match="without the flag"):
-        flashinfer.sampling.sampling_from_logits(
-            lg, seed=seed, offset=off, batch_invariant=True
-        )
+        flashinfer.sampling.sampling_from_logits(lg, seed=seed, offset=off, batch_invariant=True)
 
 
 @needs_device
@@ -1514,48 +1287,27 @@ def test_shapes_views_and_empty_batches():
     N = 4096
     s, o = keys(6, 8)
     x3 = weights(6, N, torch.bfloat16).view(2, 3, N)
-    t3, v3 = flashinfer.sampling.sampling_from_probs(
-        x3, seed=s, offset=o, return_valid=True, batch_invariant=True
-    )
-    assert (
-        t3.shape == (2, 3)
-        and t3.dtype == torch.int32
-        and v3.shape == (2, 3)
-        and v3.dtype == torch.bool
-    )
+    t3, v3 = flashinfer.sampling.sampling_from_probs(x3, seed=s, offset=o, return_valid=True, batch_invariant=True)
+    assert t3.shape == (2, 3) and t3.dtype == torch.int32 and v3.shape == (2, 3) and v3.dtype == torch.bool
     assert torch.equal(
         t3.view(6),
-        flashinfer.sampling.sampling_from_probs(
-            x3.view(6, N), seed=s, offset=o, batch_invariant=True
-        ),
+        flashinfer.sampling.sampling_from_probs(x3.view(6, N), seed=s, offset=o, batch_invariant=True),
     )
     assert torch.equal(
-        flashinfer.sampling.sampling_from_logits(
-            x3, seed=s, offset=o, batch_invariant=True
-        ).view(6),
-        flashinfer.sampling.sampling_from_logits(
-            x3.view(6, N), seed=s, offset=o, batch_invariant=True
-        ),
+        flashinfer.sampling.sampling_from_logits(x3, seed=s, offset=o, batch_invariant=True).view(6),
+        flashinfer.sampling.sampling_from_logits(x3.view(6, N), seed=s, offset=o, batch_invariant=True),
     )
     wide = weights(6, 2 * N, torch.bfloat16, seed=1)
     for v in (wide[:, :N], wide[:, ::2]):
         assert torch.equal(
-            flashinfer.sampling.sampling_from_probs(
-                v, seed=s, offset=o, batch_invariant=True
-            ),
-            flashinfer.sampling.sampling_from_probs(
-                v.contiguous(), seed=s, offset=o, batch_invariant=True
-            ),
+            flashinfer.sampling.sampling_from_probs(v, seed=s, offset=o, batch_invariant=True),
+            flashinfer.sampling.sampling_from_probs(v.contiguous(), seed=s, offset=o, batch_invariant=True),
         )
     x0 = torch.empty(0, N, device="cuda", dtype=torch.bfloat16)
     e = torch.empty(0, dtype=torch.int64, device="cuda")
-    t0, v0 = flashinfer.sampling.sampling_from_probs(
-        x0, seed=e, offset=e, return_valid=True, batch_invariant=True
-    )
+    t0, v0 = flashinfer.sampling.sampling_from_probs(x0, seed=e, offset=e, return_valid=True, batch_invariant=True)
     assert t0.shape == (0,) and v0.shape == (0,)
-    assert flashinfer.sampling.sampling_from_logits(
-        x0, seed=e, offset=e, batch_invariant=True
-    ).shape == (0,)
+    assert flashinfer.sampling.sampling_from_logits(x0, seed=e, offset=e, batch_invariant=True).shape == (0,)
     for dt in (torch.float64, torch.int32):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="sample.icdf"):
             flashinfer.sampling.sampling_from_probs(
@@ -1564,9 +1316,5 @@ def test_shapes_views_and_empty_batches():
                 offset=o[:2],
                 batch_invariant=True,
             )
-    with pytest.raises(
-        ValueError, match="vector width"
-    ):  # N = 4100: a 4-element alignment, an 8-element vector
-        probs_draw(
-            weights(2, 4100, torch.bfloat16), s[:2], o[:2], config=C.LSEConfig(32, 1, 8)
-        )
+    with pytest.raises(ValueError, match="vector width"):  # N = 4100: a 4-element alignment, an 8-element vector
+        probs_draw(weights(2, 4100, torch.bfloat16), s[:2], o[:2], config=C.LSEConfig(32, 1, 8))

@@ -54,9 +54,7 @@ def top_p_threshold(w: torch.Tensor, p: float, S: float) -> float:
         # every positive weight, directly (the kernel: the target is unreachable, the fallback the smallest positive)
         pos = pats[pats > 0]
         return float("inf") if pos.numel() == 0 else _as_f32(int(pos.min()))
-    q = torch.tensor(
-        [fixed_weight(float(x), scale) for x in w.tolist()], dtype=torch.int64
-    )
+    q = torch.tensor([fixed_weight(float(x), scale) for x in w.tolist()], dtype=torch.int64)
     order = torch.argsort(pats, descending=True, stable=True)
     target = fixed_target(p)
     cum, thr = 0, None
@@ -84,9 +82,7 @@ def _combine(thr: float, t: float) -> float:
     return t if t > thr else thr
 
 
-def support_row(
-    w: torch.Tensor, N: int, f: Filters, w_max: Optional[float] = None
-) -> Dict[str, object]:
+def support_row(w: torch.Tensor, N: int, f: Filters, w_max: Optional[float] = None) -> Dict[str, object]:
     """One row: ``{"mask" bool (N,), "threshold" f32 (the effective threshold: the largest of the applied filters', so
     that ``mask == (w >= threshold)``), "count" int, "mass" f32 (the masked canonical tree), "S" f32}`` for f32 weights
     ``w``."""
@@ -213,37 +209,23 @@ def support_reference(
                 torch.tensor(cs[i], dtype=torch.float32),
             )
             w = ex2_device(z)
-            res = support_row(
-                w, N, filters[i], w_max=1.0
-            )  # e_max = EX2(+0) = 1 by the shift
+            res = support_row(w, N, filters[i], w_max=1.0)  # e_max = EX2(+0) = 1 by the shift
             mass = float(res["mass"])  # type: ignore[arg-type]
-            lg2m = (
-                float(lg2_device(torch.tensor([mass], dtype=torch.float32))[0])
-                if mass > 0
-                else float("nan")
-            )
+            lg2m = float(lg2_device(torch.tensor([mass], dtype=torch.float32))[0]) if mass > 0 else float("nan")
             lp = torch.mul(
                 torch.add(z, torch.tensor(fp32.neg(lg2m), dtype=torch.float32)),
                 torch.tensor(LN2_F32, dtype=torch.float32),
             )
             keep = res["mask"]
-            out["logprobs"].append(
-                torch.where(keep, lp, torch.full_like(lp, float("nan")))
-            )
-            out["masked_logits"].append(
-                torch.where(keep, x[r], torch.full_like(x[r], float("-inf")))
-            )
+            out["logprobs"].append(torch.where(keep, lp, torch.full_like(lp, float("nan"))))
+            out["masked_logits"].append(torch.where(keep, x[r], torch.full_like(x[r], float("-inf"))))
         else:
             w = xf[r]
             res = support_row(w, N, filters[i])
         # the renormalised probabilities: lse.row's prob chain, cvt(mul(w, div(1, mass))), +0 outside the kept set
         mass = float(res["mass"])  # type: ignore[arg-type]
-        inv = torch.tensor(
-            fp32.div(1.0, mass) if mass > 0 else float("inf"), dtype=torch.float32
-        )
-        pr = torch.where(res["mask"], torch.mul(w, inv), torch.zeros_like(w)).to(
-            x.dtype
-        )  # type: ignore[arg-type]
+        inv = torch.tensor(fp32.div(1.0, mass) if mass > 0 else float("inf"), dtype=torch.float32)
+        pr = torch.where(res["mask"], torch.mul(w, inv), torch.zeros_like(w)).to(x.dtype)  # type: ignore[arg-type]
         out["probs"].append(pr)
         for k in ("mask", "threshold", "count", "mass", "S"):
             out[k].append(res[k])

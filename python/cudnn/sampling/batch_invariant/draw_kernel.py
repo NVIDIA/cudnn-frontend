@@ -122,9 +122,7 @@ class _DrawLoader(_RowLoader):
         for kk in range(self.k.kpw):
             pred, fx = self.block(kk)
             kg = self.k_global(kk)
-            dT = self.thr_x.partition_D(
-                cute.local_tile(smem_x, self.tiler_mn, (0, kg - cta_base))
-            )
+            dT = self.thr_x.partition_D(cute.local_tile(smem_x, self.tiler_mn, (0, kg - cta_base)))
             cute.autovec_copy(fx, dT)
         self.frags.clear()
         self._staged = True
@@ -142,19 +140,13 @@ class _DrawLoader(_RowLoader):
                 if not self._staged:
                     self._stage_all()
                 pred = _predicate(self.thr_async.partition_S(cX), self.M, self.N)
-                gT = self.thr_async.partition_S(
-                    cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
-                )
-                dT = self.thr_async.partition_D(
-                    cute.local_tile(self.smem_x, self.tiler_mn, (0, kg - self.cta_base))
-                )
+                gT = self.thr_async.partition_S(cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg)))
+                dT = self.thr_async.partition_D(cute.local_tile(self.smem_x, self.tiler_mn, (0, kg - self.cta_base)))
                 fx = cute.make_fragment_like(gT)
                 cute.autovec_copy(dT, fx)
             else:
                 pred = _predicate(self.thr_x.partition_S(cX), self.M, self.N)
-                gX = self.thr_x.partition_S(
-                    cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
-                )
+                gX = self.thr_x.partition_S(cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg)))
                 fx = cute.make_fragment_like(gX)
                 fx.fill(self.mX.element_type(self.pad))
                 cute.copy(self.atom_x, gX, fx, pred=pred)
@@ -236,10 +228,7 @@ class _DrawPeers(_CutePeers):
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
             self.n_cluster_exchanges += 1
-            bases = [
-                _map_shared_rank(self.icbuf.iterator, Int32(sid))
-                for sid in range(self.C)
-            ]
+            bases = [_map_shared_rank(self.icbuf.iterator, Int32(sid)) for sid in range(self.C)]
             off0 = cute.crd2idx((self.group, 0, self.lane_id), self.icbuf.layout) * 4
             off1 = cute.crd2idx((self.group, 1, self.lane_id), self.icbuf.layout) * 4
             for b in bases:
@@ -275,9 +264,7 @@ class DrawRowKernel:
         decision and the smem budget."""
         N = Kp * BLOCK
         cfg.validate(N)
-        assert not has_indices or cfg.rows_per_cta == 1, (
-            "an index gather needs one row per CTA"
-        )
+        assert not has_indices or cfg.rows_per_cta == 1, "an index gather needs one row per CTA"
         assert not return_logprob or from_logits
         self.dtype, self.N, self.Kp, self.cfg = dtype, N, Kp, cfg
         self.from_logits, self.temp_rows = from_logits, temp_rows
@@ -293,19 +280,11 @@ class DrawRowKernel:
         self.vec = cfg.vec_elems
         self.num_threads = cfg.num_threads
         self.n_entries = max(
-            (
-                len(self.plan_sum.keys_at(i))
-                for i, s in enumerate(self.plan_sum.steps)
-                if s.level == "warp"
-            ),
+            (len(self.plan_sum.keys_at(i)) for i, s in enumerate(self.plan_sum.steps) if s.level == "warp"),
             default=0,
         )
         self.n_entries_cta = max(
-            (
-                len(self.plan_sum.keys_at(i))
-                for i, s in enumerate(self.plan_sum.steps)
-                if s.level == "cta"
-            ),
+            (len(self.plan_sum.keys_at(i)) for i, s in enumerate(self.plan_sum.steps) if s.level == "cta"),
             default=0,
         )
         self.elem_bytes = dtype.width // 8
@@ -314,11 +293,7 @@ class DrawRowKernel:
         tile = self.rows * cfg.blocks_per_cta(N) * BLOCK * self.elem_bytes
         # the share lives in shared memory: cp.async for the staged config, the register path for a long
         # register-resident share
-        self.stage_tile = cfg.stage == "smem" or (
-            cfg.stage == "regs"
-            and cfg.elems_per_thread(N) > STAGE_ABOVE_ELEMS
-            and tile <= SMEM_BUDGET
-        )
+        self.stage_tile = cfg.stage == "smem" or (cfg.stage == "regs" and cfg.elems_per_thread(N) > STAGE_ABOVE_ELEMS and tile <= SMEM_BUDGET)
         self.tile_bytes = tile if self.stage_tile else 0
 
     def _tv_layout(self, vec):
@@ -332,9 +307,7 @@ class DrawRowKernel:
     def _smem_bytes(self) -> int:
         """The dynamic shared memory: the exchange and integer buffers, and the staged tile when used."""
         b = self.rows * self.n_entries * self.W * LANES * 4 if self.W > 1 else 0
-        b += (
-            self.rows * 2 * self.W * LANES * 4 if self.W > 1 else 0
-        )  # the integer reduce
+        b += self.rows * 2 * self.W * LANES * 4 if self.W > 1 else 0  # the integer reduce
         if self.C > 1:
             b += self.rows * self.n_entries_cta * LANES * 4 + self.rows * 2 * LANES * 4
         if self.stage_tile:
@@ -451,9 +424,7 @@ class DrawRowKernel:
         if cutlass.const_expr(self.stage_tile):
             smem_x = smem.allocate_tensor(
                 mX.element_type,
-                cute.make_ordered_layout(
-                    (rows, self.cfg.blocks_per_cta(self.N) * BLOCK), order=(1, 0)
-                ),
+                cute.make_ordered_layout((rows, self.cfg.blocks_per_cta(self.N) * BLOCK), order=(1, 0)),
                 byte_alignment=16,
             )
         if cutlass.const_expr(W > 1):
@@ -462,18 +433,14 @@ class DrawRowKernel:
                 cute.make_layout((rows, self.n_entries, W, LANES)),
                 byte_alignment=16,
             )
-            ibuf = smem.allocate_tensor(
-                Int32, cute.make_layout((rows, 2, W, LANES)), byte_alignment=16
-            )
+            ibuf = smem.allocate_tensor(Int32, cute.make_layout((rows, 2, W, LANES)), byte_alignment=16)
         if cutlass.const_expr(C > 1):
             cbuf = smem.allocate_tensor(
                 Float32,
                 cute.make_layout((rows, self.n_entries_cta, LANES)),
                 byte_alignment=16,
             )
-            icbuf = smem.allocate_tensor(
-                Int32, cute.make_layout((rows, 2, LANES)), byte_alignment=16
-            )
+            icbuf = smem.allocate_tensor(Int32, cute.make_layout((rows, 2, LANES)), byte_alignment=16)
 
         in_bits = self.vec * mX.element_type.width
         thr_x, atom_x = _tiled_copy(mX, in_bits, tv_layout, tiler_mn, vtid)
@@ -484,9 +451,7 @@ class DrawRowKernel:
                 mX.element_type,
                 num_bits_per_copy=in_bits,
             )
-            thr_async = cute.make_tiled_copy(atom_async, tv_layout, tiler_mn).get_slice(
-                vtid
-            )
+            thr_async = cute.make_tiled_copy(atom_async, tv_layout, tiler_mn).get_slice(vtid)
         idX = cute.make_identity_tensor(mX.shape)
 
         if cutlass.const_expr(self.temp_rows):
@@ -517,9 +482,7 @@ class DrawRowKernel:
         if cutlass.const_expr(self.stage_tile and self.cfg.stage != "smem"):
             loader.stage_from_regs(smem_x, cta_base)
             cute.arch.barrier()
-        peers = _DrawPeers(
-            xbuf, row_in_cta, w, lane_idx, cbuf, c_rank, ibuf, icbuf, W, C
-        )
+        peers = _DrawPeers(xbuf, row_in_cta, w, lane_idx, cbuf, c_rank, ibuf, icbuf, W, C)
 
         # ===== the weights' tree: (max pass,) sum pass with the peers recording ======================================
         nm = Float32(0.0)
@@ -547,17 +510,13 @@ class DrawRowKernel:
         thr = fp.mul(u, S)
 
         # ===== the prefix nodes and the crossing pass (plain Python at trace time: static loops) ========================
-        first, last = _crossing_pass(
-            self, loader, leaf, peers, totals, thr, t, w, c_rank
-        )
+        first, last = _crossing_pass(self, loader, leaf, peers, totals, thr, t, w, c_rank)
         first, last = peers.int_reduce(first, last)
 
         # ===== the row's answer ==========================================================================================
         a = _select(first == Int32(INT_MAX), last, first)
         s_ok = (Float32(0.0) < S) & (Float32(float("inf")) > S)
-        valid = (
-            s_ok & (a >= Int32(0)) & src_ok
-        )  # an index outside the source rows: an invalid output row, not row 0's draw
+        valid = s_ok & (a >= Int32(0)) & src_ok  # an index outside the source rows: an invalid output row, not row 0's draw
         slot = a >> 3
         lane_a = slot >> (self.Kp.bit_length() - 1)
         block_a = slot & Int32(self.Kp - 1)
@@ -588,10 +547,7 @@ def _block_totals(plan, state, kpw):
     ri = plan.reg_index("block")
     if ri is None:
         return [state[tuple(None for _ in range(plan.n_reg))]]
-    return [
-        state[tuple(kk if i == ri else None for i in range(plan.n_reg))]
-        for kk in range(kpw)
-    ]
+    return [state[tuple(kk if i == ri else None for i in range(plan.n_reg))] for kk in range(kpw)]
 
 
 def _crossing_pass(k, loader, leaf, peers, totals, thr, lane, w, c_rank):
@@ -619,23 +575,17 @@ def _crossing_pass(k, loader, leaf, peers, totals, thr, lane, w, c_rank):
         if W > 1:
             for kbit in range(W.bit_length() - 1):
                 g = (w >> kbit) - 1
-                node = (
-                    _pick(wnodes[kbit], g) if len(wnodes[kbit]) > 1 else wnodes[kbit][0]
-                )
+                node = _pick(wnodes[kbit], g) if len(wnodes[kbit]) > 1 else wnodes[kbit][0]
                 acc = fp.add(acc, _select(((w >> kbit) & 1) == 1, node, zero))
         if C > 1:
             for kbit in range(C.bit_length() - 1):
                 g = (c_rank >> kbit) - 1
-                node = (
-                    _pick(cnodes[kbit], g) if len(cnodes[kbit]) > 1 else cnodes[kbit][0]
-                )
+                node = _pick(cnodes[kbit], g) if len(cnodes[kbit]) > 1 else cnodes[kbit][0]
                 acc = fp.add(acc, _select(((c_rank >> kbit) & 1) == 1, node, zero))
         for kbit in range(5):
             acc = fp.add(
                 acc,
-                _select(
-                    ((lane >> kbit) & 1) == 1, peers.lane_partners[1 << kbit], zero
-                ),
+                _select(((lane >> kbit) & 1) == 1, peers.lane_partners[1 << kbit], zero),
             )
         outer = acc
         kg = loader.k_global(kk)
@@ -643,11 +593,7 @@ def _crossing_pass(k, loader, leaf, peers, totals, thr, lane, w, c_rank):
         base = ((lane << kp_log) + kg) << 3
         running = zero
         for e in range(V):
-            key_e = (
-                tuple(kk if i == ri else e for i in range(plan.n_reg))
-                if ri is not None
-                else (e,)
-            )
+            key_e = tuple(kk if i == ri else e for i in range(plan.n_reg)) if ri is not None else (e,)
             we = leaf(key_e)
             running = fp.add(running, we)
             f = fp.add(outer, running)
@@ -677,9 +623,7 @@ def kernel_name(
     )
 
 
-def _key(
-    dtype_str, N, cfg, from_logits, temp_rows, has_indices, return_logprob, enable_pdl
-):
+def _key(dtype_str, N, cfg, from_logits, temp_rows, has_indices, return_logprob, enable_pdl):
     """The compile key of the kernel serving ``N``: the Kp bucket, the config, the input kind, the temperature form, the
     gather, the log-probability output (PDL is a runtime launch argument: ``enable_pdl`` is accepted and ignored)."""
     from .schedule import padded_blocks
@@ -754,9 +698,7 @@ def precompile(
     )
 
 
-def _spec(
-    dtype_str, Kp, cfg, from_logits, temp_rows, has_indices, return_logprob, enable_pdl
-):
+def _spec(dtype_str, Kp, cfg, from_logits, temp_rows, has_indices, return_logprob, enable_pdl):
     """The cache object's name and the compile function of one Kp bucket and specialisation."""
     from ..fp_interface.cute import get_cutlass_dtype
 
@@ -773,9 +715,7 @@ def _spec(
     )
 
     def compile_fn():
-        obj = DrawRowKernel(
-            dtype, Kp, cfg, from_logits, temp_rows, has_indices, return_logprob
-        )
+        obj = DrawRowKernel(dtype, Kp, cfg, from_logits, temp_rows, has_indices, return_logprob)
         sym_m, sym_n = cute.sym_int(64), cute.sym_int(32)
         x = cute.runtime.make_fake_tensor(
             dtype,
@@ -787,9 +727,7 @@ def _spec(
         def vector(dt, align):
             # every per-row vector has its own size symbol: the FFI entry then checks ndim / dtype only, so the unused
             # ones may be small dummies
-            return cute.runtime.make_fake_tensor(
-                dt, (cute.sym_int(32),), (1,), assumed_align=align
-            )
+            return cute.runtime.make_fake_tensor(dt, (cute.sym_int(32),), (1,), assumed_align=align)
 
         args = (
             x,

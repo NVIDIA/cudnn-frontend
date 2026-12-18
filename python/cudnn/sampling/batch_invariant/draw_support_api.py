@@ -89,29 +89,17 @@ def _row_param(
     if value is None:
         return None, False
     if isinstance(value, torch.Tensor):
-        if (
-            value.dtype == dtype
-            and value.device == device
-            and value.dim() == 1
-            and value.shape[0] == M
-            and value.is_contiguous()
-        ):
+        if value.dtype == dtype and value.device == device and value.dim() == 1 and value.shape[0] == M and value.is_contiguous():
             return value, True  # already the kernel's form: no copy, no view
         t = value.to(device=device)
-        if (
-            dtype == torch.int32
-            and t.dtype != torch.int32
-            and not t.dtype.is_floating_point
-            and hi is not None
-        ):
+        if dtype == torch.int32 and t.dtype != torch.int32 and not t.dtype.is_floating_point and hi is not None:
             t = t.clamp(0, hi)
         t = t.to(dtype=dtype).reshape(-1)
         if t.numel() == 1 and M != 1:
             t = t.expand(M)
         if t.shape != (M,):
             raise ValueError(
-                f"{name} must be a scalar or a tensor of one value, of shape ({M},) or of the input's leading shape "
-                f"{lead}; got {tuple(value.shape)}"
+                f"{name} must be a scalar or a tensor of one value, of shape ({M},) or of the input's leading shape " f"{lead}; got {tuple(value.shape)}"
             )
         return t.contiguous(), True
     v: Union[int, float]
@@ -139,10 +127,7 @@ def _source_row_param(value, indices, idx, Msrc: int, name: str):
         return value
     t = value.reshape(-1).to(idx.device)
     if t.numel() != Msrc:
-        raise ValueError(
-            f"{name}: with indices a per-row tensor has one entry per source row ({Msrc}, the operator's rule); got "
-            f"{t.numel()}"
-        )
+        raise ValueError(f"{name}: with indices a per-row tensor has one entry per source row ({Msrc}, the operator's rule); got " f"{t.numel()}")
     if Msrc == 0:
         return torch.zeros(idx.numel(), dtype=t.dtype, device=t.device)
     return t[idx.clamp(0, Msrc - 1)]
@@ -198,9 +183,7 @@ def draw_support(
     if order not in ORDERS:
         raise ValueError(f"order={order!r}: one of {ORDERS}")
     if top_k is None and top_p is None and min_p is None:
-        raise ValueError(
-            "at least one of top_k / top_p / min_p (the plain draw is sampling_from_probs / sampling_from_logits)"
-        )
+        raise ValueError("at least one of top_k / top_p / min_p (the plain draw is sampling_from_probs / sampling_from_logits)")
     if logprob_out is not None:
         return_logprob = True
     if kept_logprob_out is not None:
@@ -208,9 +191,7 @@ def draw_support(
     if (return_logprob or return_kept_logprob) and not from_logits:
         raise ValueError("the drawn token's log-probability is defined for logits")
     if early_finish not in ("", "mass", "all"):
-        raise ValueError(
-            f"early_finish must be '', 'mass' or 'all', got {early_finish!r}"
-        )
+        raise ValueError(f"early_finish must be '', 'mass' or 'all', got {early_finish!r}")
     try:
         x2 = _rows(x, N, name)
     except ValueError:
@@ -219,9 +200,7 @@ def draw_support(
     dev = x.device
     if indices is not None:
         if indices.dtype not in (torch.int32, torch.int64):
-            raise unsupported(
-                CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices"
-            )
+            raise unsupported(CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices")
         lead: Tuple[int, ...] = tuple(indices.shape)
         idx = indices.to(device=dev, dtype=torch.int64).reshape(-1).contiguous()
         M = idx.numel()
@@ -230,9 +209,7 @@ def draw_support(
         idx = _dummy(dev, torch.int64)
         M = Msrc
     seeds, offs = _row_keys(seed, offset, M, dev)
-    top_k_in, top_p_in, min_p_in = (
-        v if isinstance(v, torch.Tensor) else None for v in (top_k, top_p, min_p)
-    )
+    top_k_in, top_p_in, min_p_in = (v if isinstance(v, torch.Tensor) else None for v in (top_k, top_p, min_p))
     # a per-row filter tensor is one entry per SOURCE row when indices is given (the operator's rule, #5340)
     top_k = _source_row_param(top_k, indices, idx, Msrc, "top_k")
     top_p = _source_row_param(top_p, indices, idx, Msrc, "top_p")
@@ -246,53 +223,33 @@ def draw_support(
     if config is None:
         try:
             config = support_config(N, M, elem_bytes, sm_count or device_sm_count(dev))
-        except (
-            ValueError
-        ) as e:  # no member of the space stages this row within the budget
-            raise unsupported(
-                CLASS, f"a vocabulary of {N} with {elem_bytes}-byte elements", str(e)
-            ) from None
+        except ValueError as e:  # no member of the space stages this row within the budget
+            raise unsupported(CLASS, f"a vocabulary of {N} with {elem_bytes}-byte elements", str(e)) from None
     else:
         config.validate(N, elem_bytes)
         if config.rows_per_cta != 1:
             raise ValueError("the truncated draw needs a config with one row per CTA")
         if config.blocks_per_cta(N) * BLOCK * elem_bytes > SMEM_BUDGET:
-            raise ValueError(
-                "the CTA's share of the row exceeds the staging budget: use a config with more CTAs per row"
-            )
+            raise ValueError("the CTA's share of the row exceeds the staging budget: use a config with more CTAs per row")
         if config.vec_elems > max_vec_elems(N, elem_bytes):
             raise ValueError("config vector width exceeds the row alignment")
     x2 = _aligned_rows(x2, config.vec_elems * elem_bytes)
     ob = out_buffer(out, "out", lead, torch.int32, x, 4)
-    tok = (
-        ob.view(-1) if ob is not None else torch.empty(M, dtype=torch.int32, device=dev)
-    )
+    tok = ob.view(-1) if ob is not None else torch.empty(M, dtype=torch.int32, device=dev)
     # the kernel's validity word is never read (validity is the token's sign: an invalid row draws -1) and the kept mass
     # only when asked for: the two go to a per-device scratch otherwise, and the call allocates nothing it does not return
     # (a Python-scalar filter is broadcast into a per-row tensor each call; per-row tensors avoid even that)
     valid = scratch(dev, torch.int32, M)
-    mass = (
-        torch.empty(M, dtype=torch.float32, device=dev)
-        if return_mass
-        else scratch(dev, torch.float32, M)
-    )
+    mass = torch.empty(M, dtype=torch.float32, device=dev) if return_mass else scratch(dev, torch.float32, M)
     lb = kb = None
     lp = _dummy(dev, torch.float32)
     if return_logprob:
         lb = out_buffer(logprob_out, "logprob_out", lead, torch.float32, x, 4)
-        lp = (
-            lb.view(-1)
-            if lb is not None
-            else torch.empty(M, dtype=torch.float32, device=dev)
-        )
+        lp = lb.view(-1) if lb is not None else torch.empty(M, dtype=torch.float32, device=dev)
     lpk = _dummy(dev, torch.float32)
     if return_kept_logprob:
         kb = out_buffer(kept_logprob_out, "kept_logprob_out", lead, torch.float32, x, 4)
-        lpk = (
-            kb.view(-1)
-            if kb is not None
-            else torch.empty(M, dtype=torch.float32, device=dev)
-        )
+        lpk = kb.view(-1) if kb is not None else torch.empty(M, dtype=torch.float32, device=dev)
     check_no_overlap(
         [("out", ob), ("logprob_out", lb), ("kept_logprob_out", kb)],
         [
@@ -403,28 +360,20 @@ def kept_log_probs(
     if order not in ORDERS:
         raise ValueError(f"order={order!r}: one of {ORDERS}")
     if top_k is None and top_p is None and min_p is None:
-        raise ValueError(
-            "at least one of top_k / top_p / min_p (the plain log-probability is log_probs without them)"
-        )
+        raise ValueError("at least one of top_k / top_p / min_p (the plain log-probability is log_probs without them)")
     if logprob_out is not None:
         return_logprob = True
     try:
         x2 = _rows(logits, N, "logits")
     except ValueError:
-        x2 = logits.reshape(
-            -1, N
-        ).contiguous()  # a strided view: copied first, a placement
+        x2 = logits.reshape(-1, N).contiguous()  # a strided view: copied first, a placement
     M = x2.shape[0]
     dev = logits.device
     lead: Tuple[int, ...] = tuple(logits.shape[:-1])
     if token_ids.dtype not in (torch.int32, torch.int64):
-        raise unsupported(
-            CLASS, f"token_ids of dtype {token_ids.dtype}", "int32 or int64 ids"
-        )
+        raise unsupported(CLASS, f"token_ids of dtype {token_ids.dtype}", "int32 or int64 ids")
     if tuple(token_ids.shape) != lead:
-        raise ValueError(
-            f"one token id per row under a filter (shape {lead}); got {tuple(token_ids.shape)}"
-        )
+        raise ValueError(f"one token id per row under a filter (shape {lead}); got {tuple(token_ids.shape)}")
     ids = token_ids.to(device=dev, dtype=torch.int64).reshape(-1).contiguous()
     k_t, use_k = _row_param(top_k, M, lead, dev, torch.int32, "top_k", hi=N)
     p_t, use_p = _row_param(top_p, M, lead, dev, torch.float32, "top_p")
@@ -435,38 +384,24 @@ def kept_log_probs(
     if config is None:
         try:
             config = support_config(N, M, elem_bytes, sm_count or device_sm_count(dev))
-        except (
-            ValueError
-        ) as e:  # no member of the space stages this row within the budget
-            raise unsupported(
-                CLASS, f"a vocabulary of {N} with {elem_bytes}-byte elements", str(e)
-            ) from None
+        except ValueError as e:  # no member of the space stages this row within the budget
+            raise unsupported(CLASS, f"a vocabulary of {N} with {elem_bytes}-byte elements", str(e)) from None
     else:
         config.validate(N, elem_bytes)
         if config.rows_per_cta != 1:
             raise ValueError("the support's score needs a config with one row per CTA")
         if config.blocks_per_cta(N) * BLOCK * elem_bytes > SMEM_BUDGET:
-            raise ValueError(
-                "the CTA's share of the row exceeds the staging budget: use a config with more CTAs per row"
-            )
+            raise ValueError("the CTA's share of the row exceeds the staging budget: use a config with more CTAs per row")
         if config.vec_elems > max_vec_elems(N, elem_bytes):
             raise ValueError("config vector width exceeds the row alignment")
     x2 = _aligned_rows(x2, config.vec_elems * elem_bytes)
     kb = out_buffer(out, "out", lead, torch.float32, logits, 4)
-    lpk = (
-        kb.view(-1)
-        if kb is not None
-        else torch.empty(M, dtype=torch.float32, device=dev)
-    )
+    lpk = kb.view(-1) if kb is not None else torch.empty(M, dtype=torch.float32, device=dev)
     lb = None
     lp = _dummy(dev, torch.float32)
     if return_logprob:
         lb = out_buffer(logprob_out, "logprob_out", lead, torch.float32, logits, 4)
-        lp = (
-            lb.view(-1)
-            if lb is not None
-            else torch.empty(M, dtype=torch.float32, device=dev)
-        )
+        lp = lb.view(-1) if lb is not None else torch.empty(M, dtype=torch.float32, device=dev)
     # the membership word and the kept mass are not returned: the per-device scratch (dead writes)
     kept = scratch(dev, torch.int32, M)
     mass = scratch(dev, torch.float32, M)
@@ -513,9 +448,7 @@ def kept_log_probs(
             p_t if use_p else _dummy(dev, torch.float32),
             m_t if use_m else _dummy(dev, torch.float32),
             temp_t if temp_t is not None else _dummy(dev, torch.float32),
-            _dummy(
-                dev, torch.int32
-            ),  # tokens: nothing is drawn (the store is compiled out)
+            _dummy(dev, torch.int32),  # tokens: nothing is drawn (the store is compiled out)
             kept,
             lp,
             lpk,
@@ -562,20 +495,13 @@ def _entry(
     N = _check_input(x, name)
     if indices is not None:
         if indices.dtype not in (torch.int32, torch.int64):
-            raise unsupported(
-                CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices"
-            )
+            raise unsupported(CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices")
         M = int(indices.numel())
     else:
         M = int(x.numel() // N) if N else 0
     seeds, offs = _resolve_keys(seed, offset, generator, M * per_row, M, x.device)
     out64 = None
-    if (
-        out is not None
-        and indices is not None
-        and indices.dtype == torch.int64
-        and out.dtype == torch.int64
-    ):
+    if out is not None and indices is not None and indices.dtype == torch.int64 and out.dtype == torch.int64:
         # the operator's contract gives int64 samples with int64 indices: the kernel's int32 tokens are cast into the
         # caller's int64 buffer (an int32 buffer is written directly)
         out64, out = (
@@ -597,11 +523,7 @@ def _entry(
                     "temperature",
                     temperature if isinstance(temperature, torch.Tensor) else None,
                 ),
-                *(
-                    (name, filters.get(name))
-                    for name in ("top_k", "top_p", "min_p")
-                    if isinstance(filters.get(name), torch.Tensor)
-                ),
+                *((name, filters.get(name)) for name in ("top_k", "top_p", "min_p") if isinstance(filters.get(name), torch.Tensor)),
             ],
         )
     if logprob_out is not None:
@@ -631,9 +553,7 @@ def _entry(
     if out64 is not None:
         samples = out64.copy_(samples)
     elif out is None and indices is not None and indices.dtype != samples.dtype:
-        samples = samples.to(
-            indices.dtype
-        )  # the operator's contract: the output takes the indices' dtype
+        samples = samples.to(indices.dtype)  # the operator's contract: the output takes the indices' dtype
     outs = [samples]
     if return_logprob:
         outs.append(res["logp"])

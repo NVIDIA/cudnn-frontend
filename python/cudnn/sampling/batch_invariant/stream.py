@@ -61,9 +61,7 @@ def request_key(seed: int, offset: int) -> int:
     return mix64((seed & MASK64) ^ mix64(offset & MASK64))
 
 
-def philox4x32_10(
-    counter: Tuple[int, int, int, int], key: Tuple[int, int]
-) -> Tuple[int, int, int, int]:
+def philox4x32_10(counter: Tuple[int, int, int, int], key: Tuple[int, int]) -> Tuple[int, int, int, int]:
     """One Philox4x32-10 block: the four output words of ``counter`` under ``key`` (Random123's round function)."""
     c0, c1, c2, c3 = (c & MASK32 for c in counter)
     k0, k1 = key[0] & MASK32, key[1] & MASK32
@@ -87,9 +85,7 @@ def key_words(key64: int) -> Tuple[int, int]:
 def block(seed: int, offset: int, n: int) -> Tuple[int, int, int, int]:
     """The four words of block ``n`` of the request's stream (``curand_init(K, 0, 0)`` + skipahead ``4 n``)."""
     assert 0 <= n < 1 << 64
-    return philox4x32_10(
-        (n & MASK32, (n >> 32) & MASK32, 0, 0), key_words(request_key(seed, offset))
-    )
+    return philox4x32_10((n & MASK32, (n >> 32) & MASK32, 0, 0), key_words(request_key(seed, offset)))
 
 
 def word(seed: int, offset: int, i: int) -> int:
@@ -117,9 +113,7 @@ def uniform32(w: int) -> float:
 def uniform64(w1: int, w2: int) -> float:
     """The fp64 lane: ``z`` = the top 52 bits of ``(w2 << 32) | w1``, ``(2 z + 1) * 2^-53`` (exact; in (0, 1))."""
     z = (((w2 & MASK32) << 32) | (w1 & MASK32)) >> 12
-    return (
-        float(2 * z + 1) * TWO_POW_M53
-    )  # exact: 2z+1 < 2^53 and the scale is a power of two
+    return float(2 * z + 1) * TWO_POW_M53  # exact: 2z+1 < 2^53 and the scale is a power of two
 
 
 def uniforms(seed: int, offset: int, draw: int) -> Tuple[float, float]:
@@ -160,11 +154,6 @@ def stream_fingerprint() -> str:
     return "stream-" + hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
 
-def reference_words(
-    seeds: List[int], offsets: List[int], draws: int
-) -> List[List[Tuple[int, int, int, int]]]:
+def reference_words(seeds: List[int], offsets: List[int], draws: int) -> List[List[Tuple[int, int, int, int]]]:
     """``[row][draw] -> block``: the CPU model for a batch (the GPU conformance test's oracle)."""
-    return [
-        [block(s, o, d) for d in range(draws)]
-        for s, o in zip(seeds, offsets, strict=True)
-    ]
+    return [[block(s, o, d) for d in range(draws)] for s, o in zip(seeds, offsets, strict=True)]

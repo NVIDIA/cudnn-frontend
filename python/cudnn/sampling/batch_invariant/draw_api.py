@@ -89,13 +89,7 @@ def _row_keys(seed, offset, M: int, device) -> Tuple[torch.Tensor, torch.Tensor]
 
     def one(v, name):
         if isinstance(v, torch.Tensor):
-            if (
-                v.dtype == torch.int64
-                and v.device == device
-                and v.dim() == 1
-                and v.shape[0] == M
-                and v.is_contiguous()
-            ):
+            if v.dtype == torch.int64 and v.device == device and v.dim() == 1 and v.shape[0] == M and v.is_contiguous():
                 return (
                     v,
                     M == 1,
@@ -110,9 +104,7 @@ def _row_keys(seed, offset, M: int, device) -> Tuple[torch.Tensor, torch.Tensor]
             if shared and M != 1:
                 t = t.expand(M)
             if t.shape != (M,):
-                raise ValueError(
-                    f"{name} tensor length must be 1 or {M} (one value per output row); got {tuple(v.shape)}"
-                )
+                raise ValueError(f"{name} tensor length must be 1 or {M} (one value per output row); got {tuple(v.shape)}")
             return t.contiguous(), shared
         return torch.full((M,), _signed64(v), dtype=torch.int64, device=device), True
 
@@ -130,9 +122,7 @@ def _resolve_keys(seed, offset, generator, increment: int, M: int, device):
     from ...sampling import _validate_and_convert_seed_offset, get_seed_and_offset
 
     if seed is None or offset is None:
-        if (
-            M > 1
-        ):  # the generator's pair would key every row alike: refused before the generator's state is advanced
+        if M > 1:  # the generator's pair would key every row alike: refused before the generator's state is advanced
             raise _shared_key_error(M)
         seed, offset = get_seed_and_offset(increment, generator, device)
     _validate_and_convert_seed_offset(seed, offset, device, M)
@@ -182,9 +172,7 @@ def draw(
     dev = x.device
     if indices is not None:
         if indices.dtype not in (torch.int32, torch.int64):
-            raise unsupported(
-                CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices"
-            )
+            raise unsupported(CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices")
         lead: Tuple[int, ...] = tuple(indices.shape)
         idx = indices.to(device=dev, dtype=torch.int64).reshape(-1).contiguous()
         M = idx.numel()
@@ -198,9 +186,7 @@ def draw(
     if config is None:
         try:
             config = draw_config(N, M, elem_bytes, sm_count or device_sm_count(dev))
-        except (
-            ValueError
-        ) as e:  # no member within the share bound: a row beyond VOCAB_COVERED
+        except ValueError as e:  # no member within the share bound: a row beyond VOCAB_COVERED
             raise unsupported(
                 CLASS,
                 str(e),
@@ -220,19 +206,13 @@ def draw(
         raise ValueError("config vector width exceeds the row alignment")
     x2 = _aligned_rows(x2, config.vec_elems * elem_bytes)
     ob = out_buffer(out, "out", lead, torch.int32, x, 4)
-    tok = (
-        ob.view(-1) if ob is not None else torch.empty(M, dtype=torch.int32, device=dev)
-    )
+    tok = ob.view(-1) if ob is not None else torch.empty(M, dtype=torch.int32, device=dev)
     # the kernel's validity word is never read: validity is the token's sign (an invalid row draws -1), so the word
     # goes to a per-device scratch and the call allocates nothing it does not return
     valid = scratch(dev, torch.int32, M)
     if return_logprob:
         lb = out_buffer(logprob_out, "logprob_out", lead, torch.float32, x, 4)
-        lp = (
-            lb.view(-1)
-            if lb is not None
-            else torch.empty(M, dtype=torch.float32, device=dev)
-        )
+        lp = lb.view(-1) if lb is not None else torch.empty(M, dtype=torch.float32, device=dev)
     else:
         lb, lp = None, _dummy(dev, torch.float32)
     check_no_overlap(
@@ -273,9 +253,7 @@ def draw(
             N,
             int(bool(enable_pdl)),
         )
-    elif (
-        M > 0
-    ):  # a gather from an empty source: every index lies outside the source rows, nothing is read
+    elif M > 0:  # a gather from an empty source: every index lies outside the source rows, nothing is read
         tok.fill_(-1)
         if return_logprob:
             lp.fill_(float("nan"))
@@ -311,21 +289,14 @@ def _entry(
     N = _check_input(x, name)
     if indices is not None:
         if indices.dtype not in (torch.int32, torch.int64):
-            raise unsupported(
-                CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices"
-            )
+            raise unsupported(CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices")
         M = int(indices.numel())
     else:
         M = int(x.numel() // N) if N else 0
     increment = M * N if from_logits else M  # the operator's own reservation per entry
     seeds, offs = _resolve_keys(seed, offset, generator, increment, M, x.device)
     out64 = None
-    if (
-        out is not None
-        and indices is not None
-        and indices.dtype == torch.int64
-        and out.dtype == torch.int64
-    ):
+    if out is not None and indices is not None and indices.dtype == torch.int64 and out.dtype == torch.int64:
         # the operator's contract gives int64 samples with int64 indices: the kernel's int32 tokens are cast into the
         # caller's int64 buffer (an int32 buffer is written directly)
         out64, out = (
@@ -366,9 +337,7 @@ def _entry(
     if out64 is not None:
         samples = out64.copy_(samples)
     elif out is None and indices is not None and indices.dtype != samples.dtype:
-        samples = samples.to(
-            indices.dtype
-        )  # the operator's contract: the output takes the indices' dtype
+        samples = samples.to(indices.dtype)  # the operator's contract: the output takes the indices' dtype
     outs = [samples]
     if return_logprob:
         outs.append(res["logp"])

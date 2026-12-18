@@ -81,16 +81,12 @@ def _rule(N: int, M: int, elem_bytes: int, sm: int) -> LSEConfig:
     C = 1
     while cmax > C and row_bytes // C > target:
         C *= 2
-    while (
-        C < MAX_CLUSTER and row_bytes // C > SMEM_BUDGET
-    ):  # the staging budget binds last
+    while C < MAX_CLUSTER and row_bytes // C > SMEM_BUDGET:  # the staging budget binds last
         C *= 2
     while C > 1 and Kp % C:
         C //= 2
     share = row_bytes // C
-    if (
-        share > SMEM_BUDGET
-    ):  # no member stages this row: the budget binds at the largest cluster
+    if share > SMEM_BUDGET:  # no member stages this row: the budget binds at the largest cluster
         raise ValueError(
             f"no configuration of support.row.v1 stages a {row_bytes}-byte row within the {SMEM_BUDGET}-byte budget at "
             f"a cluster of {MAX_CLUSTER} CTAs ({share} bytes per CTA)"
@@ -104,8 +100,6 @@ def _rule(N: int, M: int, elem_bytes: int, sm: int) -> LSEConfig:
     while T > LANES and (Kp // C) % (T // LANES):
         T //= 2
     vec = max_vec_elems(N, elem_bytes)
-    cfg = LSEConfig(
-        T, 1, vec, "regs", C
-    )  # the kernel stages the share itself (stage_from_regs)
+    cfg = LSEConfig(T, 1, vec, "regs", C)  # the kernel stages the share itself (stage_from_regs)
     cfg.validate(N, elem_bytes)
     return cfg

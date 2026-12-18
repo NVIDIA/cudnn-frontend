@@ -31,9 +31,7 @@ PDL = True
 
 def device_supported(archs: Iterable[Tuple[int, int]]) -> bool:
     """Whether a CUDA device of one of the class's architectures is present."""
-    return torch.cuda.is_available() and bi.is_supported_device(
-        torch.device("cuda"), archs
-    )
+    return torch.cuda.is_available() and bi.is_supported_device(torch.device("cuda"), archs)
 
 
 def device_marker(archs: Iterable[Tuple[int, int]]):
@@ -87,11 +85,7 @@ def weights(M, N, dtype, seed=0):
 def device_tests_selected(session, reason: str) -> bool:
     """Whether a collected test carries the device ``skipif`` marker with ``reason`` (otherwise the precompile has
     nothing to do: a ``-k`` run of the device-free tests on a GPU host compiles no kernel)."""
-    return any(
-        m.name == "skipif" and m.kwargs.get("reason") == reason
-        for item in session.items
-        for m in item.iter_markers()
-    )
+    return any(m.name == "skipif" and m.kwargs.get("reason") == reason for item in session.items for m in item.iter_markers())
 
 
 def precompile(
@@ -117,9 +111,7 @@ def precompile(
     # device's architecture with its suffix: ``sm107a``), never the lowest target of a multi-architecture list
     arch = _get_compile_arch()
     specs = list(dict.fromkeys(specs))
-    random.Random(0).shuffle(
-        specs
-    )  # spread the heavy (cluster) kernels over the workers
+    random.Random(0).shuffle(specs)  # spread the heavy (cluster) kernels over the workers
     workers = int(os.environ.get(workers_env, min(8, os.cpu_count() or 1)))
     if workers <= 0 or not specs:
         print(f"{label} precompile pool off: the tests compile in-process", flush=True)
@@ -163,9 +155,7 @@ def precompile(
     module_dir = jit_env.FLASHINFER_JIT_DIR / f"{module}_{arch}_cute_dsl"
     n_cached = len(list(module_dir.glob("*.o"))) if module_dir.exists() else 0
     print(f"{label} {n_cached} kernels in {module_dir}", flush=True)
-    assert n_cached >= len(specs) // 2, (
-        "the workers did not fill this process's module cache"
-    )
+    assert n_cached >= len(specs) // 2, "the workers did not fill this process's module cache"
 
 
 # ------------------------------------------------------------------------------------------------ the IR pins
@@ -178,9 +168,7 @@ PTX_FP_ALLOWED = re.compile(
     r"|max\.(f32|bf16|f16)|min\.f32|abs\.f32|neg\.f32|mov\.(b32|f32)|selp\.f32|setp\.[a-z]+\.(f32|bf16|f16)"
     r"|ex2\.approx\.ftz\.f32|lg2\.approx\.ftz\.f32)$"
 )
-PTX_FP_LIKE = re.compile(
-    r"^(fma|add|sub|mul|div|sqrt|rsqrt|rcp|ex2|lg2|cvt|max|min|abs|neg|selp|setp|fns|mad|sin|cos|tanh)\."
-)
+PTX_FP_LIKE = re.compile(r"^(fma|add|sub|mul|div|sqrt|rsqrt|rcp|ex2|lg2|cvt|max|min|abs|neg|selp|setp|fns|mad|sin|cos|tanh)\.")
 
 
 # The IR / PTX dumps are requested on the DSL's option object inside this process, not through CUTE_DSL_KEEP* environment
@@ -223,16 +211,9 @@ def compile_device_free(tmp_path, code: str, timeout: int = 1800) -> Tuple[str, 
     mlir = glob.glob(str(tmp_path / "*.mlir"))
     assert mlir, "no MLIR dumped"
     ir = Path(mlir[0]).read_text()
-    assert not re.search(r"arith\.(addf|mulf|divf|subf|fmaf)\b", ir), (
-        "arith float op present"
-    )
+    assert not re.search(r"arith\.(addf|mulf|divf|subf|fmaf)\b", ir), "arith float op present"
     assert not re.search(r"\bmath\.", ir), "math-dialect op present"
-    assert (
-        "fastmath<" not in ir
-        and "rsqrt" not in ir
-        and "div.approx" not in ir
-        and "rcp.approx" not in ir
-    )
+    assert "fastmath<" not in ir and "rsqrt" not in ir and "div.approx" not in ir and "rcp.approx" not in ir
     ptxs = glob.glob(str(tmp_path / "*.ptx"))
     assert ptxs, "no PTX dumped"
     ptx = Path(ptxs[0]).read_text()
@@ -307,16 +288,11 @@ def _int_result(op: str) -> bool:
     return False
 
 
-def bad_ptx_ops(
-    ptx: str, extra_allowed: Callable[[str], bool] = lambda o: False
-) -> List[str]:
+def bad_ptx_ops(ptx: str, extra_allowed: Callable[[str], bool] = lambda o: False) -> List[str]:
     """The fp-like opcodes outside the admitted forms (integer-RESULT forms, ``cvt.rzi`` and wide / lo / hi multiplies
     are admitted everywhere; ``extra_allowed`` admits a suite's own declared forms)."""
     return sorted(
         o
         for o in ptx_fp_ops(ptx)
-        if not PTX_FP_ALLOWED.match(o)
-        and not _int_result(o)
-        and not re.match(r"^(cvt\.rzi|mul\.(wide|lo|hi))", o)
-        and not extra_allowed(o)
+        if not PTX_FP_ALLOWED.match(o) and not _int_result(o) and not re.match(r"^(cvt\.rzi|mul\.(wide|lo|hi))", o) and not extra_allowed(o)
     )
