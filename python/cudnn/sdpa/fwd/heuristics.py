@@ -3952,7 +3952,10 @@ def sm100_paged_tail_split_domain(caps: Capabilities, facts) -> bool:
         and facts.s_kv >= 2 * facts.s_q
         and bool(facts.device_sm_count)
         and facts.k_t is not None
-        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+        and (
+            facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+            or (facts.device_cc == (10, 3) and (facts.d_qk, facts.d_v) == (128, 128))
+        )
     )
 
 
@@ -4147,7 +4150,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and ((SM100_PAGED_D128_SHORT_MIN_Q if caps.sm_lo == 100 else SM100_PAGED_D128_WIDE_MIN_Q) if wide else 64) <= facts.s_q <= 1024
         and 2048 <= facts.s_kv <= (SM100_PAGED_D128_WIDE_MAX_KV if wide else SM107_PAGED_PREFIX_SPLIT_MAX_KV if caps.sm_lo == 107 else 32768)
         and facts.k_t is not None
-        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+        and (facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1] or facts.device_cc == (10, 3))
     )
     if not (d128 or _sm107_paged_d64_split_domain(caps, facts)):
         return 1, False

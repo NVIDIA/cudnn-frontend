@@ -4819,7 +4819,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # not the kernel's: the tile has no gate seams and compiles ungated.
             epilogue_gate=self.gate_desc is not None and not self._gate_in_combine(),
             thd_batch_one=(
-                self.packed_thd_split
+                (self.packed_thd_split and self._device_cc != (10, 3))
                 or (
                     self.thd
                     and not self.thd_decode_leg
@@ -5165,6 +5165,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self.use_pdl, "use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False"
             )
             ps = self._paged_pool_stride(self.k_desc) if self.paged else None
+            accepted_thd_split = _parameter_names(self._k_mod.compile_thd_split)
             return dict(
                 has_lse=self.lse_desc is not None,
                 lse_kind="head" if self.thd_stats_head_major else "token",
@@ -5172,7 +5173,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 **(
                     {"paged_v_hnd": self.paged and self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
                     if self.flavor == SM100_NATIVE_D576_SHAPE
-                    else {}
+                    else (
+                        {"v_paged_hnd": self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
+                        if (self.paged and "v_paged_hnd" in accepted_thd_split)
+                        else {}
+                    )
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
                 **({"thd_origin_specs": self._thd_origin_specs} if getattr(self, "_thd_origin_specs", None) is not None else {}),
@@ -5937,7 +5942,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 # tiles of tokens; twice the capacity keeps the floor of 2 for any step.
                 pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
                 rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
-                rows = max(2 * capacity, rule_tokens)
+                rows = min(DEVICE_SPLIT_MAX * capacity, max(2 * capacity, rule_tokens))
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
