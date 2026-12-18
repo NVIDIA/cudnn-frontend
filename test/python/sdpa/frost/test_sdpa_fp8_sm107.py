@@ -902,6 +902,102 @@ def test_sm107_mxfp8_thd_check_support_declines_typed(monkeypatch):
     assert _mxfp8_api(gate=True).check_support()
 
 
+def test_sm107_standalone_adapter_lowers_the_owner_geometry(monkeypatch):
+    """The standalone wrapper lowers what the graph owners record (rule 8b'), on a fake cc 10.7 device: MXFP8 D64 (20565)
+    defaults to and accepts only two CTAs and admits the pre-folded scale; per-tensor FP8 paged D192/V128 (20561) runs the
+    D128-family body at its D192 flavor, two CTAs only."""
+    import dataclasses
+
+    import torch
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, _sm100_kernel_choice, supported_cgas_for
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.config import make_cfg_d192_paged
+    from test_sdpa_fwd_dsl_sm107 import _desc, _fake_cc
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+
+    assert supported_cgas_for((64, 64), fp8=True, device_cc=(10, 7), pertensor=False) == (2,)
+    for prefolded in (False, True):
+        api = _mxfp8_api(64, softmax_scale_prefolded=prefolded)
+        assert api.check_support()
+        assert api.template_params().cta_mma == 2
+    with pytest.raises(ValueError, match="cga"):
+        _mxfp8_api(64, cga=1).check_support()
+
+    e4m3 = torch.float8_e4m3fn
+    pool = _desc((64, 2, 16, 192), e4m3, "k")
+
+    def paged(cga):
+        return SdpaFwdDslSm100(
+            _desc((2, 8, 4, 192), e4m3, "q"),
+            pool,
+            dataclasses.replace(pool, shape=(64, 2, 16, 128), stride=(16 * 2 * 128, 128, 2 * 128, 1), name="v"),
+            _desc((2, 8, 4, 128), torch.bfloat16, "o"),
+            None,
+            is_causal=True,
+            causal_bottom_right=True,
+            seq_kv_lens_present=True,
+            paged_page_size=16,
+            paged_max_seq_len_kv=512,
+            pertensor_fp8=True,
+            dtype_o=torch.bfloat16,
+            cga=cga,
+        )
+
+    for cga in (None, 2):
+        api = paged(cga)
+        assert api.check_support()
+        filename, params, _ = _sm100_kernel_choice((192, 128), api.template_params(), fp8=True, pertensor=True, rubin=True)
+        assert filename == "sm107/d128_fp8_multi_q/kernel.py"
+        assert (params.d_flavor, params.cta_mma, params.paged_kv) == (192, 2, True)
+        cfg, _ = make_cfg_d192_paged(params)
+        assert (cfg.TILE_K, cfg.TILE_O) == (192, 128)
+    with pytest.raises(ValueError, match="cga"):
+        paged(1).check_support()
+
+
+def test_sm107_standalone_adapter_compiles_the_owner_body():
+    """compile() on cc 10.7, with no graph selection injected, builds the bodies the owners lower: MXFP8 D64 at two CTAs with the
+    pre-folded scale traced, and per-tensor FP8 paged D192/V128 on the D128-family file at its D192 flavor."""
+    import dataclasses
+
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the SM107 bodies compile on cc 10.7 only")
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from test_sdpa_fwd_dsl_sm107 import _desc
+
+    api = _mxfp8_api(64, softmax_scale_prefolded=True)
+    assert api.check_support()
+    api.compile()
+    assert api._k_mod.__file__.endswith("sm107/d128_mxfp8_multi_q/kernel.py"), api._k_mod.__file__
+    assert (api._k_mod.CFG.TILE_K, api._k_mod.CFG.CTA_MMA, api._k_mod.SCALE_PREFOLDED) == (64, 2, 1)
+
+    e4m3 = torch.float8_e4m3fn
+    pool = _desc((64, 2, 16, 192), e4m3, "k")
+    api = SdpaFwdDslSm100(
+        _desc((2, 8, 4, 192), e4m3, "q"),
+        pool,
+        dataclasses.replace(pool, shape=(64, 2, 16, 128), stride=(16 * 2 * 128, 128, 2 * 128, 1), name="v"),
+        _desc((2, 8, 4, 128), torch.bfloat16, "o"),
+        None,
+        is_causal=True,
+        causal_bottom_right=True,
+        seq_kv_lens_present=True,
+        paged_page_size=16,
+        paged_max_seq_len_kv=512,
+        pertensor_fp8=True,
+        dtype_o=torch.bfloat16,
+    )
+    assert api.check_support()
+    api.compile()
+    assert api._k_mod.__file__.endswith("sm107/d128_fp8_multi_q/kernel.py"), api._k_mod.__file__
+    assert (api._k_mod.CFG.TILE_K, api._k_mod.CFG.TILE_O, api._k_mod.CFG.CTA_MMA, api._k_mod.CFG.PAGED_KV) == (192, 128, 2, 1)
+
+
 def test_fp8_envelope_mismatch_rules():
     """Honest eligibility for the fp8 envelope: mismatch() admits dense d80 on
     the d128 rows of both arch lines, enforces d % 16, and keeps THD

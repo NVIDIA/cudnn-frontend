@@ -822,6 +822,8 @@ def supported_cgas_for(flavor: tuple[int, int], *, fp8: bool, device_cc: tuple[i
     # under a narrow band). cga2 still builds, so both are offered.
     if device_cc == (10, 7) and fp8 and pertensor and flavor == (64, 64):
         return (1, 2)  # Native Rubin P.V descriptors include the 32-byte cga2 V swizzle.
+    if device_cc == (10, 7) and fp8 and flavor == (64, 64):
+        return (2,)  # The sm107 MXFP8 body's D64 flavor: the 20565 row's only width.
     if flavor == (64, 64):
         # The quantized d64 legs run cga1 only: at cga2 the halved V slab would
         # need a 32-byte swizzle the FP8 kernels' P.V descriptors do not model.
@@ -971,6 +973,12 @@ def _sm100_kernel_choice(flavor: tuple[int, int], params: Sm100TemplateParams, f
         # version-0 descriptor window) -- the dense twin of the single-CTA THD leg above (issue #1472).  THD_VARLEN at cga1
         # is the two-slab paged prefill (above) or the single-Q split (above); never this body.
         return _SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_decode"
+    if rubin and fp8 and pertensor and flavor == (192, 128) and params.paged_kv:
+        # The graph path's sm107/d192_fp8_multi_q/contract.paged_geometry: the D128-family body carries the page-table loader.
+        from .kernels.sm107.d192_fp8_multi_q import contract as d192_fp8
+
+        geometry = d192_fp8.paged_geometry(params.cta_mma)
+        return geometry.kernel_file, geometry.configure_params(params), f"sdpa_fwd_sm107_fp8_{tag}_paged"
     if rubin and fp8 and pertensor and flavor in ((64, 64), (128, 128)) and getattr(params, "decode_q_tile", 0):
         # This shared body has a dense TMA loader and fits the version-0 SMEM
         # descriptor window. Compile it for the actual Rubin target.
@@ -2577,6 +2585,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1, cga=self.cga
         )
 
+    def _rubin_mxfp8_d64(self) -> bool:
+        return self._device_cc == (10, 7) and self._fp8 and not self._pertensor and self.flavor == (64, 64)
+
     def _rubin_native_d512_leg(self) -> bool:
         return supports_native_d512_dense_pack_split(self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, cga=self.cga)
 
@@ -3454,6 +3465,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # d192 path would then clear check_support() and die inside compile().
         if self._device_cc == (10, 7) and self.flavor == (192, 128) and not self._fp8 and not self.thd:
             supported_cgas = (2,)
+        if self._device_cc == (10, 7) and self.flavor == (192, 128) and self._fp8 and self._pertensor and self.paged:
+            supported_cgas = (2,)  # The paged D128-family body at its D192 flavor (sm107/d192_fp8_multi_q/contract.paged_geometry).
         if selected_kernel is not None:
             # This adapter parameter names the MMA group. Wide explicit
             # engines expose the physical cluster and lower its fixed pair.
@@ -3850,8 +3863,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "softmax_scale_prefolded is not served on per-tensor FP8 (the kernel folds descale_q * descale_k into the softmax scale); MXFP8 block scales or an in-kernel scale serve that case",
         )
         self._value_error_if(
-            self.softmax_scale_prefolded and not (self._device_cc == (10, 7) and self.flavor in _SM107_PREFOLDED_FLAVORS),
-            "softmax_scale_prefolded is served on cc10.7 for MXFP8 and f16/bf16 inputs (d128, d192x128, d256, d512) only",
+            self.softmax_scale_prefolded and not (self._device_cc == (10, 7) and (self.flavor in _SM107_PREFOLDED_FLAVORS or self._rubin_mxfp8_d64())),
+            "softmax_scale_prefolded is served on cc10.7 for MXFP8 and f16/bf16 inputs (d128, d192x128, d256, d512) and MXFP8 d64 only",
         )
         self._value_error_if(
             self.softmax_scale_prefolded and self._scale_softmax_requested,
@@ -4739,9 +4752,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 else (
                     (
                         1
-                        if (self._fp8 and self.flavor == (256, 256))
-                        or self.flavor in ((32, 32), (64, 64))
-                        or (self._device_cc == (10, 7) and self.flavor in _SM107_F16_SMALL_D_SHAPES)
+                        if (
+                            (self._fp8 and self.flavor == (256, 256))
+                            or self.flavor in ((32, 32), (64, 64))
+                            or (self._device_cc == (10, 7) and self.flavor in _SM107_F16_SMALL_D_SHAPES)
+                        )
+                        and not self._rubin_mxfp8_d64()
                         else 2
                     )
                     if self.cga is None
