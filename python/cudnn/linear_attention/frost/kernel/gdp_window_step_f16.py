@@ -222,7 +222,9 @@ def frost_gdp_window_step(
                 nvvm.barrier_cta_sync()
                 c0 = I32(0)
                 while c0 * I32(64) < rows_held:
-                    fill_chunk(log_gate, heads, tidx, head, c0, rows_held, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes, sK, sT, sY, sU)
+                    fill_chunk(
+                        log_gate, heads, tidx, head, c0, rows_held, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes, sK, sT, sY, sU
+                    )
                     nvvm.barrier_cta_sync()
                     c0 = c0 + I32(1)
     else:
@@ -358,7 +360,10 @@ def build_window_step(buffers, *, log_gate, heads, device, stream):
     disk_key = (bool(log_gate), int(heads), tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in WINDOW_BUFFERS))
     key = (*disk_key, int(device))
     if key not in window_cache:
-        placed = [from_dlpack(buffers[name], assumed_align=16 if name in ALIGNED else int(buffers[name].element_size())).mark_layout_dynamic() for name in WINDOW_BUFFERS]
+        placed = [
+            from_dlpack(buffers[name], assumed_align=16 if name in ALIGNED else int(buffers[name].element_size())).mark_layout_dynamic()
+            for name in WINDOW_BUFFERS
+        ]
         window_cache[key] = compile_cached(
             window_host,
             bool(log_gate),
