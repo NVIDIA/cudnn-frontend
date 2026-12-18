@@ -62,7 +62,7 @@ class _DprobFoldKernel:
             if index < total:
                 mSlots[index] = cutlass.Float32(0.0)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 # One compiled fold per device index: its 1-D layouts are dynamic, so it serves every shape.

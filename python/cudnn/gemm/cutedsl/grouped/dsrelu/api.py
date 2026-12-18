@@ -504,7 +504,8 @@ def grouped_gemm_dsrelu_wrapper_sm100(
     ``generate_dbias`` must be omitted; ``d_col_tensor``, ``dbias_tensor``, ``amax_tensor`` and the
     scale-factor outputs are ``None``. The BF16 kernel's descriptor and scheduler scratch
     (``GroupedGemmDsreluSm100.scratch_workspace_bytes()``) is allocated per call on the launch
-    stream. The BF16 backend takes torch tensors only; JAX arrays are served by the block-scaled
+    stream. BF16 operands must be torch tensors with no lazy negative bit set. Call
+    ``resolve_neg()`` on negative views before use. JAX arrays are served by the block-scaled
     backend.
 
     Args:

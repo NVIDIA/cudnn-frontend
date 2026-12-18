@@ -703,6 +703,24 @@ def test_dsrelu_bf16_accepts_use_dsrelu_reuse(monkeypatch):
 
 
 @pytest.mark.L0
+def test_dsrelu_bf16_wrapper_rejects_negative_views_on_cache_hit():
+    from cudnn import grouped_gemm_dsrelu_wrapper_sm100
+
+    problem = make_problem([256], 256, 256, identity=True)
+    a = problem["a"].fill_(1)
+    prob = torch.ones((256, 1, 1), device="cuda", dtype=torch.float32)
+    inputs = dict(a_tensor=a, b_tensor=problem["b"], c_tensor=torch.ones_like(a), padded_offsets=problem["offsets"], prob_tensor=prob)
+    grouped_gemm_dsrelu_wrapper_sm100(**inputs, deterministic=True)
+    for name, tensor in inputs.items():
+        with pytest.raises(ValueError, match=name):
+            grouped_gemm_dsrelu_wrapper_sm100(**{**inputs, name: torch._neg_view(tensor)}, deterministic=True)
+
+    out = grouped_gemm_dsrelu_wrapper_sm100(**{**inputs, "a_tensor": torch._neg_view(a).resolve_neg()}, deterministic=True)
+    assert_values_equal("d_row", out["d_row_tensor"], torch.full_like(a, -2))
+    assert_values_equal("dprob", out["dprob_tensor"], torch.full_like(prob, -256))
+
+
+@pytest.mark.L0
 def test_dsrelu_bf16_wrapper_reuses_one_plan_across_runtime_values(monkeypatch):
     """Cache-miss regression: M, the offset values and the weight pointers are runtime values of one
     plan. Four calls that change all three (empty experts included) compile once and keep one cache
@@ -874,6 +892,7 @@ def test_dsrelu_bf16_workspace_rejected_before_launch(discrete, monkeypatch):
         other = DeviceView(aligned.data_ptr(), (nbytes,), "uint8", index + 1)  # an ordinal that does not exist
     cases = [
         (None, f"requires a {nbytes}-byte workspace"),
+        (torch._neg_view(aligned), "workspace"),
         (aligned[: nbytes - 64], f"needs a {nbytes}-byte workspace, got {nbytes - 64} bytes"),
         (storage[base + 64 : base + 64 + nbytes], "must be 128-byte aligned"),
         (storage[base : base + 2 * nbytes : 2], "must be contiguous"),
@@ -951,7 +970,9 @@ def test_dsrelu_bf16_workspace_alias_rejected_before_launch(discrete, operand, m
     assert [kind for kind, _ in launches] == ["kernel", "fold"]
     with pytest.raises(ValueError, match="workspace must not overlap " + operand):
         execute(overlapping)
-    assert len(launches) == 2, "an aliased workspace reached the launch"
+    with pytest.raises(ValueError, match=operand):
+        execute(torch._neg_view(disjoint))
+    assert len(launches) == 2, "a rejected binding reached the launch"
 
 
 def _mxfp8_dsrelu_problem(request):

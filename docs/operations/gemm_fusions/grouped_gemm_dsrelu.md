@@ -488,6 +488,9 @@ kernel; atomic mode needs neither. The BF16 wrapper allocates its outputs, the z
 
 ### BF16 arguments
 
+The kernel reads and writes storage directly. The wrapper and `execute()` reject PyTorch
+negative views (`tensor.is_neg()`). Call `tensor.resolve_neg()` before passing such a view.
+
 | Argument | BF16 meaning | Default |
 | --- | --- | --- |
 | `a_tensor` / `sample_a` | `(valid_m, D, 1)` BF16, `k`-major: the gradient of the FC2 output | required |

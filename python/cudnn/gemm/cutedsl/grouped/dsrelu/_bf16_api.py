@@ -502,10 +502,6 @@ class GroupedGemmDsreluBf16API(Bf16SreluLaunchMixin, APIBase):
         if prob_tensor is None or dprob_tensor is None:
             raise ValueError("prob_tensor and dprob_tensor are required")
 
-        operands = (a_tensor, c_tensor, d_row_tensor, padded_offsets, prob_tensor, dprob_tensor, b_tensor, b_ptrs, d_srelu_tensor, dprob_workspace_tensor)
-        validate_once(self._validated_signatures, self.validate_live_operands, operands)
-
-        # Per call: data pointers change even when the metadata does not.
         for tensor, name in (
             (a_tensor, "a_tensor"),
             (c_tensor, "c_tensor"),
@@ -517,10 +513,11 @@ class GroupedGemmDsreluBf16API(Bf16SreluLaunchMixin, APIBase):
             (dprob_workspace_tensor, "dprob_workspace_tensor"),
             (b_tensor, "b_tensor"),
         ):
-            if tensor is not None and get_data_ptr(tensor) % 16 != 0:
-                raise ValueError(f"{name} data pointer must be 16-byte aligned")
-        if b_ptrs is not None and get_data_ptr(b_ptrs) % 8 != 0:
-            raise ValueError("b_ptrs data pointer must be 8-byte aligned")
+            self._check_live_binding(tensor, name)
+        self._check_live_binding(b_ptrs, "b_ptrs", 8)
+        self._check_live_binding(workspace, "workspace", None)
+        operands = (a_tensor, c_tensor, d_row_tensor, padded_offsets, prob_tensor, dprob_tensor, b_tensor, b_ptrs, d_srelu_tensor, dprob_workspace_tensor)
+        validate_once(self._validated_signatures, self.validate_live_operands, operands)
 
         # The caller-owned scratch contract (R2) holds whatever M is, so it is checked before the
         # empty-input return.

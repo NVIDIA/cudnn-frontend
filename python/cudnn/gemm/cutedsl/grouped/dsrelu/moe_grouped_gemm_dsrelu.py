@@ -489,7 +489,7 @@ class MoEGroupedGemmDsreluBf16Kernel:
                 sched_counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # Rows (cluster tiles) per raster band: None picks it per compiled GEMM (resolve_raster_group) and 0 keeps short side
     # first everywhere. Tests and experiments override it.
@@ -1542,7 +1542,7 @@ class MoEGroupedGemmDsreluBf16Kernel:
             #
             c_pipeline.producer_tail(c_pipeline_producer_state)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,
