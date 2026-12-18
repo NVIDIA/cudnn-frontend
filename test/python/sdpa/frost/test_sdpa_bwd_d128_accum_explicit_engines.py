@@ -15,6 +15,7 @@ pytestmark = pytest.mark.L0
 OWNERS = {ACCUMULATION_OWNER: 20630, TWO_CTA_OWNER: 20631}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("sq,sk", [(128, 256), (4096, 8192), (8192, 8192), (16384, 8192)])
@@ -37,6 +38,7 @@ def test_grouped_default_order_and_explicit_alternative(monkeypatch, cc, thd, sq
         assert [p.engine_id for p in heuristics.recommend("A", facts, {name: eid})] == [eid]
 
 
+@pytest.mark.cpu_only_test
 def test_cluster_decline_does_not_change_explicit_body(monkeypatch):
     from cudnn.sdpa.bwd import prepared_sm100_d128_grouped_2cta as pair
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.host import SdpaBwdDslSm100D128Accumulation

@@ -2996,10 +2996,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not getattr(_pybind_module._SdpaDenseBinder, "supports_nvfp4_kv", False),
                 "half-Q/NVFP4-KV requires the matching native cuDNN Frontend extension",
             )
-            nvfp4_flavors = ((64, 64), (128, 128)) if self.batch_invariant else ((128, 128),)
+            nvfp4_flavors = ((64, 64), (128, 128), (256, 256)) if self.batch_invariant else ((128, 128),)
             self._not_implemented_error_if(
-                major != 10 or (self._device_cc == (10, 7) and not self.batch_invariant) or (int(d_qk), int(d_v)) not in nvfp4_flavors,
-                "half-Q/NVFP4-KV requires SM100/SM103 D128, or D64 / D128 in the SM100 / SM107 batch-invariant class",
+                major != 10
+                or (self._device_cc == (10, 7) and (not self.batch_invariant or (int(d_qk), int(d_v)) == (256, 256)))
+                or (int(d_qk), int(d_v)) not in nvfp4_flavors,
+                "half-Q/NVFP4-KV requires SM100/SM103 D128, or D64 / D128 in the SM100 / SM107 batch-invariant class (D256 on SM100 / SM103)",
             )
             self._not_implemented_error_if(
                 (self.thd or self.cu_seq_kv_lens) and not self.paged,

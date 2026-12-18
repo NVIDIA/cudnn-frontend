@@ -106,6 +106,7 @@ def test_every_offered_plan_serves_padded_thd(fill):
     assert not wrong, wrong
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_origin_table_extends_the_nine_rows():
     """The MXFP8 row's thirteen origin ports keep the nine shared rows first and in order (every nine-row artifact's origins tensor,
     frame and roles are unchanged), then its four extra payloads; the offsets bound on them are read only when asked for."""
@@ -131,6 +132,7 @@ def test_mxfp8_origin_table_extends_the_nine_rows():
     assert [mult for _, _, mult in thirteen.values()] == list(range(1, 14))
 
 
+@pytest.mark.cpu_only_test
 def test_launch_validation_sizes_the_offset_slots_by_the_table():
     from cudnn.sdpa.bwd.d128_thd_contract import validate_launch
 
@@ -143,6 +145,7 @@ def test_launch_validation_sizes_the_offset_slots_by_the_table():
         validate_launch(*frame(9), 1 << 40, 1 << 16, 1.0, n_offsets=13)
 
 
+@pytest.mark.cpu_only_test
 def test_launch_validation_accepts_disjoint_interleaved_gradient_rows():
     """dK / dV as the halves of one ``[T, 2, H, D]`` record share an extent but no byte; any real overlap is still refused."""
     from cudnn.sdpa.bwd.d128_thd_contract import validate_launch

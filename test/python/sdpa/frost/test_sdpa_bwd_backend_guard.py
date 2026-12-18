@@ -19,6 +19,7 @@ def _facts(**overrides):
     return replace(facts, **overrides)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "version,excluded",
     [
@@ -48,6 +49,7 @@ def test_ragged_backward_guard_version_bounds(monkeypatch, version, excluded, dt
         assert "fixed in cuDNN 9.25.1" in result[6]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -74,6 +76,7 @@ def test_ragged_backward_guard_preserves_other_domains(monkeypatch, overrides, v
     assert guard.backend_engine_guard(None, _facts(**overrides)) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_ragged_backward_guard_manifest_and_missing_facts():
     family = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_bwd")
     assert manifest.resolve_backend_engine_guard(family) is guard.backend_engine_guard
@@ -109,6 +112,7 @@ def _graph(dtype=cudnn.data_type.BFLOAT16, *, ragged_q=True, ragged_kv=True):
     return g
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("ragged_q,ragged_kv", [(True, True), (False, False), (True, False), (False, True)])
 def test_mixed_ragged_layout_is_provider_support_not_invalid(monkeypatch, ragged_q, ragged_kv):
     from cudnn.sdpa.fwd import engines as fwd
@@ -131,6 +135,7 @@ def test_mixed_ragged_layout_is_provider_support_not_invalid(monkeypatch, ragged
             assert "all dense or all ragged" in fwd.mismatch(spec.capabilities, replace(facts, is_backward=False))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("ragged_kv", [True, False], ids=["ragged-kv", "dense-kv"])
 @pytest.mark.parametrize("knobs", [{}, {cudnn.knob_type.STREAM_K: 1}])
 @pytest.mark.parametrize("version", [91600, 91801, 92302, 92400, 92500])

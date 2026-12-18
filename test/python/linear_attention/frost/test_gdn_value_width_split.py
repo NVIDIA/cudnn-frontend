@@ -104,24 +104,27 @@ def build_plan(
     cadence=0,
     summary=False,
     context=False,
+    half=False,
+    key_dim=WIDTH,
 ):
-    """The plan object the FROST engine builds for one GDN node (GDP with ``householders`` > 1), or for one GDN summary node."""
+    """The plan object the FROST engine builds for one GDN node (GDP with ``householders`` > 1), or for one GDN summary node.
+    ``half``: fp16 operands in place of bf16 ones.  ``key_dim``: the key width."""
     total, heads_out = sum(lengths), max(heads, value_heads)
-    bf16, fp32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
+    bf16, fp32 = cudnn.data_type.HALF if half else cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
     graph = cudnn.pygraph()
     ports = dict(
-        k=graph.tensor([total * householders, heads, WIDTH], data_type=bf16, name="k"),
+        k=graph.tensor([total * householders, heads, key_dim], data_type=bf16, name="k"),
         v=graph.tensor([total * householders, value_heads, value_dim], data_type=bf16, name="v"),
         g=graph.tensor([total, heads_out], data_type=fp32, name="g"),
         beta=graph.tensor([total * householders, heads_out], data_type=fp32, name="beta"),
         cu_seqlens=graph.tensor([len(lengths) + 1], data_type=cudnn.data_type.INT32, name="cu_seqlens"),
-        initial_state=graph.tensor([len(lengths), heads_out, value_dim, WIDTH], data_type=fp32, name="initial_state"),
+        initial_state=graph.tensor([len(lengths), heads_out, value_dim, key_dim], data_type=fp32, name="initial_state"),
     )
     if summary:
         for output in graph.gdn_summary(**ports, output_transition=True, name="gdn_summary"):
             output.set_data_type(fp32)
         return gdn_engine.build_gdn_summary(graph)
-    ports["q"] = graph.tensor([total, heads, WIDTH], data_type=bf16, name="q")
+    ports["q"] = graph.tensor([total, heads, key_dim], data_type=bf16, name="q")
     attrs = dict(scale=0.125, output_final_state=True, batch_invariant=batch_invariant, overwrite_initial_state=in_place or None)
     attrs["output_context"] = context or None
     if cadence:

@@ -34,12 +34,14 @@ class TestRaggedBackwardMetadata:
     test_offset_units_and_declared_totals = staticmethod(_ragged)
 
 
+@pytest.mark.cpu_only_test
 class TestServiceRegisterRelease:
     from service_register_release_checks import test_sm107_service_register_release as _release
 
     test_service_register_release = staticmethod(_release)
 
 
+@pytest.mark.cpu_only_test
 class TestNativeHalfRegisterRelease:
     """Cross-compile the half kernel through the selected SM107 CI entry."""
 
@@ -242,6 +244,7 @@ def _load(rubin, **params):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_module_bakes_rubin_geometry():
     mod = _load(rubin=True)
     assert "sm107" in mod.__name__
@@ -251,6 +254,7 @@ def test_sm107_module_bakes_rubin_geometry():
     assert mod.NUM_KPHASES_PV == 2  # TILE_N / 64 — in lockstep with the idesc
 
 
+@pytest.mark.cpu_only_test
 def test_sm100_module_unchanged():
     mod = _load(rubin=False)
     assert "sm100" in mod.__name__
@@ -259,6 +263,7 @@ def test_sm100_module_unchanged():
     assert mod.NUM_KPHASES_PV == 4
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_per_tensor_fp8_native_shapes():
     """Blackwell and Rubin share the D64 through D512 flavors. Blackwell also serves absorbed MLA."""
     shared = frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
@@ -267,6 +272,7 @@ def test_sm107_per_tensor_fp8_native_shapes():
         assert _sm100_fp8_shapes(pertensor=True, device_cc=cc) == shared | {(576, 512)}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cga", [1, 2])
 @pytest.mark.parametrize("dtype", [0, 1])
 def test_sm107_fp8_d64_loader_binds_native_geometry(cga, dtype):
@@ -279,6 +285,7 @@ def test_sm107_fp8_d64_loader_binds_native_geometry(cga, dtype):
     assert module.CFG.CTA_MMA == cga
 
 
+@pytest.mark.cpu_only_test
 def test_per_tensor_fp8_rows_split_per_arch_line():
     """The per-tensor FP8 rows are split at the Rubin boundary — each row
     declares exactly what its own lowering carries, with no knob x arch
@@ -339,6 +346,7 @@ def test_per_tensor_fp8_rows_split_per_arch_line():
     assert sm100.thd and sm107.thd and sm100.cu_seq_len and sm107.cu_seq_len
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_row_ranks_lpt_first_for_a_few_wave_causal_grid():
     """A causal per-tensor FP8 graph ranks [LPT, LPT_L2, NATURAL] on the SM100
     row: the L2-budget rule leads with LPT_L2 only from 8 MiB of K+V per head
@@ -392,6 +400,7 @@ def test_sm107_row_ranks_lpt_first_for_a_few_wave_causal_grid():
     assert _load(rubin=True, sched_policy=SCHED_LPT_L2).CFG.SCHEDULER_POLICY == SCHED_LPT_L2
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_half_declines_by_row_domain():
     """The sdpa(softmax_precision=HALF) op attribute is a graph FACT: the sm100
     row declines it through its capability domain; the sm107 row admits it.
@@ -430,6 +439,7 @@ def test_softmax_half_declines_by_row_domain():
     assert "SM100-106" in engines.mismatch(caps[engines.engine_name(fp8=True)], facts((10, 7)), None)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rubin", [True, False], ids=["sm107", "sm100"])
 def test_fp8_thd_leg_loads(rubin):
     """The write_thd_meta THD leg (issue #552) is baked into BOTH fp8 d128
@@ -443,6 +453,7 @@ def test_fp8_thd_leg_loads(rubin):
     assert mod.CGA_TILE_M == mod.CFG.TILES_Q * mod.CFG.TILE_M * mod.CFG.CTA_MMA
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_leg_loads():
     """The FROST THD contract is baked into the Rubin d256 MXFP8 body: a THD specialization template-loads with the
     flag folded in, the metadata overload set, the persistent claim-counter grid declared (THD_PERSISTENT -- the
@@ -474,6 +485,7 @@ def test_mxfp8_thd_leg_loads():
             load(flavor, cta_mma=cta_mma)
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_f16_module_derivation():
     """softmax_precision=HALF folds to the SM107 sibling's f16x2 exponent
     path (SOFTMAX_F16=1); the SM100 module refuses the flag outright."""
@@ -500,6 +512,7 @@ def test_softmax_f16_module_derivation():
         )
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_f16_rejects_half_inputs():
     """Config-validator backstop: f16/bf16 inputs never run the f16x2
     softmax (their softmax is the f32 pipeline already)."""
@@ -510,6 +523,7 @@ def test_softmax_f16_rejects_half_inputs():
         make_cfg_d128(TemplateParams(dtype_qkv=_FP16, softmax_f16=True))
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_precision_is_never_a_heuristic_axis():
     """HALF is numerics-changing, so it is not a tuning axis at all: the
     heuristics' knob vocabulary has no softmax field, and the only way to get
@@ -756,6 +770,7 @@ def test_fp8_d128_masked_leading_tile_bottom_right_padded_keeps_rows_with_later_
     _check_fp8_d128_leading_tile(out, lse, ref_o, ref_lse, tag=f"d128 fp8 bottom-right padded leading tile half_softmax={half_softmax}")
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_rows_serve_dense_envelope():
     """BOTH per-tensor FP8 rows (sm100 and sm107) serve the dense head-dim
     ENVELOPE of their kernel flavors (TMA zero-padding — exact in FP8;
@@ -811,6 +826,7 @@ def _fp8_facts(**kw):
     return ga.SdpaGraphFacts(**base)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_thd_shapes_match_the_row():
     """The Rubin MXFP8 row's THD shape set is ONE object with the standalone adapter's Rubin THD gate and
     the config constant (rule 8b'), the config's flavor-name twin spells the same shapes, and mismatch()
@@ -902,6 +918,7 @@ def test_sm107_mxfp8_thd_check_support_declines_typed(monkeypatch):
     assert _mxfp8_api(gate=True).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_envelope_mismatch_rules():
     """Honest eligibility for the fp8 envelope: mismatch() admits dense d80 on
     the d128 rows of both arch lines, enforces d % 16, and keeps THD
@@ -984,6 +1001,7 @@ def test_fp8_envelope_mismatch_rules():
 # --- KV split on Rubin -------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("pertensor", [True, False], ids=["fp8", "mxfp8"])
 def test_sm107_quantized_d512_o_store_levers(pertensor):
     """The quantized d512 kernels stream their O TMA store per published chunk and pipeline the epilogue's TMEM readout behind
@@ -1005,6 +1023,7 @@ def test_sm107_quantized_d512_o_store_levers(pertensor):
     assert "O_EPI_LD_BATCH_FP32 = 64" in code and re.search(r"max\(\s*1,\s*O_EPI_LD_BATCH_FP32 // O_EPI_BLOCK_SIZE\s*\)", code)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_split_is_wired_only_for_supported_flavors():
     """Config and engine admission agree on the flavors with FP32 partials."""
     from cudnn.sdpa.fwd import config_sm107 as cfg
@@ -1093,6 +1112,7 @@ def test_sm107_d192_split_masked_tails(mask, sq, skv):
         torch.testing.assert_close(lse.double(), scores.logsumexp(-1) * math.log2(math.e), atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_block_scaled_o_is_wired_only_for_the_d128_kernels():
     """config_sm107 admits a block-scaled O (DTYPE_O 4 = NVFP4 / 5 = MXFP8 output)
     for the two Rubin kernels that carry the epilogue, prefill_d128_fp8 and
@@ -1380,6 +1400,7 @@ def _load_d256(**params):
     return _load_sm100_kernel_module(_D256, TemplateParams(**tp), fp8=True, pertensor=True, rubin=True)
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_d256_gate_module_is_a_separate_specialization():
     """The gate is a module-cache key on the FP8 d256 kernel too: gate-on is a
     DIFFERENT module (digest included) with CFG.EPILOGUE_GATE == 1 and the bf16
@@ -1990,6 +2011,7 @@ class TestPreparedQuantizedGate:
     test_batch_override = staticmethod(_prepared_quantized_gate_checks.test_quantized_gate_bounded_batch_override)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rubin", [False, True])
 def test_fp8_d256_compile_cli_uses_prepared_entry(rubin, monkeypatch):
     import sys
@@ -2087,6 +2109,7 @@ def test_sm107_fp8_split_standalone_pack_domain(d, pack, accepted):
 # (in this module, which the cc 10.7 CI lane collects; the helpers come from test_sdpa_fwd_dsl_sm107)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_d256_mxfp8_dense_legs_run_the_two_cta_pair():
     """d256 MXFP8 on cc 10.7 serves both CTA widths and runs the 2-CTA pair on the dense unsplit legs, where it measured
@@ -2850,7 +2873,7 @@ def test_coalesced_split_replay_batch_golden(dtype_name, group):
 import sdpa_bwd_fp8_d192_sm107 as _d192_bwd_checks
 
 ds_knob = _d192_bwd_checks.ds_knob
-test_stage3_tile_rule_fp8_d192 = _d192_bwd_checks.test_stage3_tile_rule_fp8_d192
+test_stage3_tile_rule_fp8_d192 = pytest.mark.cpu_only_test(_d192_bwd_checks.test_stage3_tile_rule_fp8_d192)
 
 
 @requires_rubin

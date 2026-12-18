@@ -10,7 +10,7 @@ import pytest
 from cudnn.sdpa.fwd import prepared
 from test_sdpa_native_bwd_binding import _fixture
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 # The dense python frame (``bind_dense`` / ``bind_dense_split``) is production code for exactly the plans the native binder has

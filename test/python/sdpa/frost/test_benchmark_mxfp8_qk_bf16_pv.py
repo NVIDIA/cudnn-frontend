@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.cpu_only_test
+
 
 def _load_benchmark_module():
     path = Path(__file__).parents[4] / "benchmark/attention_training/benchmark_mxfp8_qk_bf16_pv.py"

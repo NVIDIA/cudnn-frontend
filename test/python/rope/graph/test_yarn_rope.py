@@ -68,6 +68,7 @@ def test_yarn_inv_freq_matches_mcore_reference():
         torch.testing.assert_close(ours, ref, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_yarn_mscale_dsv3():
     """DSv3 config: factor=40, mscale_factor=1.0 -> 0.1*log(40)+1 ~= 1.3689."""
@@ -75,6 +76,7 @@ def test_yarn_mscale_dsv3():
     assert abs(m - (0.1 * math.log(40) + 1.0)) < 1e-12
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_yarn_mscale_inactive_when_factor_le_1():
     assert yarn_get_mscale(1.0) == 1.0

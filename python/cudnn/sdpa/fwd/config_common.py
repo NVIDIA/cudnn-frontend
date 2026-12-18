@@ -453,8 +453,8 @@ def _validate_params(
     if k.dtype_qkv not in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"{flavor}: DTYPE_QKV must be E4M3/E5M2/BF16/FP16 (0..3); got {k.dtype_qkv}")
     fp8 = k.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
-    # The batch-invariant D256 lookahead pair widens FP8 K/V (not NVFP4) in its load warp.
-    lookahead_fp8_kv = flavor == "d256" and k.batch_invariant and k.cta_mma == 2 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
+    # The batch-invariant D256 lookahead pair widens FP8 and NVFP4 K/V in its load and store warps.
+    lookahead_fp8_kv = flavor == "d256" and k.batch_invariant and k.cta_mma == 2 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)
     mixed_kv_flavor = flavor == "d128" or (flavor == "d64" and k.batch_invariant and k.cta_mma == 1) or lookahead_fp8_kv
     if k.dtype_kv != -1 and not (mixed_kv_flavor and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)):
         raise ValueError(
@@ -488,7 +488,7 @@ def _validate_params(
     if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):
         raise ValueError(
             f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V), 2-Q (D128; D64 in the prefill-optimized class; half K/V) and "
-            "lookahead (D256, half or FP8 K/V) bodies"
+            "lookahead (D256, half, FP8 or NVFP4 K/V) bodies"
         )
     if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):
         raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over half K/V")
