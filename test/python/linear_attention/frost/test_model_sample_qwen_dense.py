@@ -91,7 +91,8 @@ the drafter's plans of ``fe-entries`` on drawn operands, at 1 row and at the row
 those four blocks in the band of its row.
 An L1 cell runs the performance mode with draft tokens (``--draft-tokens 5 --perf``) on the sample's stack in a fresh
 interpreter: the mode's report in its reduced-model form with its three checks, and its file.  It is L1 because the
-mode with draft tokens has been run on compute capability 10.0 alone: a default-level cell runs on every GPU class.
+mode with draft tokens has been run on compute capability 10.0, 10.3 and 10.7 alone: a default-level cell runs on
+every GPU class.
 
 The attention preparation's cell runs 80 plain steps of the stack ``fe-entries`` at two sequences, across the first page
 boundary of the attention cache, and holds the pool its entry wrote against a plain cache that the entry's twin fills
