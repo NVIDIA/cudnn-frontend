@@ -12,6 +12,8 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.nvgpu.tcgen05 import OperandSource
 from cutlass._mlir.dialects import nvvm
 
+from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fp32_to_fp16
+
 HADAMARD_SIZE = 16
 TMEM_ROW_STRIDE = 1 << 16
 M_PER_CLUSTER = 256
@@ -218,11 +220,9 @@ def hadamard_transpose_out_amax(tmem_ptr, tidx, amax_fp32):
 
     import cutlass._mlir.dialects.math as _math
 
+    # FP32 running max; the caller rounds it to BF16 once (see hadamard_fwht_amax).
     for i in cutlass.range_constexpr(cute.size(rmem_dst)):
-        # The consumer quantizes the transformed values after rounding them to BF16
-        # (the RHT runs as a BF16 MMA there), so take the amax of the rounded values.
-        rounded = rmem_dst[i].to(cutlass.BFloat16).to(cutlass.Float32)
-        abs_val = cutlass.Float32(_math.absf(rounded.ir_value()))
+        abs_val = cutlass.Float32(_math.absf(rmem_dst[i].ir_value()))
         amax_fp32 = cute.arch.fmax(amax_fp32, abs_val)
     return amax_fp32
 
@@ -273,52 +273,66 @@ def hadamard_tmem_round(
     return hadamard_transpose_out_amax(tmem_acc_ptr, tidx, amax_fp32)
 
 
-@cute.jit
-def hadamard_smem_transpose_fwht_amax(sD, d_buffer, feature_offset: cutlass.Constexpr, tidx, amax_fp32, sign_mask: cutlass.Constexpr = 0):
-    token_block = tidx // HADAMARD_SIZE
-    feature = (tidx % HADAMARD_SIZE) + feature_offset
-    token_base = token_block * HADAMARD_SIZE
+# Both halves' sign bits of a 16-bit pair, as an Int32.
+_SIGN_BITS_X2 = 0x80008000 - (1 << 32)
 
-    rmem_vals = cute.make_rmem_tensor((HADAMARD_SIZE,), cutlass.Float32)
+
+@cute.jit
+def hadamard_smem_load_pairs(sD_pairs, d_buffer, tidx):
+    """The 16 words of one 16-token block of two adjacent D columns, as loaded from ``sD_pairs`` (a list, in token order).
+
+    ``sD_pairs`` is the 16-bit, N-major D stage buffer viewed as 32-bit words (token, column pair, buffer), with the
+    buffer's swizzle on its pointer. Thread ``tidx`` of the 128 RHT threads takes token block ``tidx // 16`` and columns
+    ``2 * (tidx % 16)`` and ``2 * (tidx % 16) + 1``, so one pass covers a 128 x 32 subtile. Word ``i`` holds token ``i`` of
+    the even column in its low half. The caller passes the list to the release of the stage (``tile_dsl.consume``), so
+    it must hold the loaded values.
+    """
+    token_base = (tidx // HADAMARD_SIZE) * HADAMARD_SIZE
+    pair = tidx % HADAMARD_SIZE
+    return [sD_pairs[(token_base + i, pair, d_buffer)] for i in range(HADAMARD_SIZE)]
+
+
+@cute.jit
+def hadamard_fwht_amax_pairs(words, amax_fp32, d_dtype: cutlass.Constexpr, sign_mask: cutlass.Constexpr = 0):
+    """Running FP32 max of |H x| over the unnormalized 16-point Walsh-Hadamard transforms of the two columns in ``words``.
+
+    ``words`` comes from :func:`hadamard_smem_load_pairs`; the two transforms run side by side in packed FP32 pairs, each
+    add and subtract the same round-to-nearest operation as its scalar form. The transform reads the BF16 values the
+    consumer's RHT reads (it runs as a BF16 MMA), so FP16 D is rounded to BF16 first.
+
+    The consumer quantizes the transformed values after rounding them to BF16, so the amax it needs is that of the rounded
+    values. The caller rounds this max to BF16 once, which is the same number: round-to-nearest is monotone and odd, and
+    keeps NaN. It also applies the 1/4 normalization, which is exact and commutes with the rounding.
+    """
+    lo = cute.make_rmem_tensor((HADAMARD_SIZE,), cutlass.Float32)
+    hi = cute.make_rmem_tensor((HADAMARD_SIZE,), cutlass.Float32)
     for i in cutlass.range_constexpr(HADAMARD_SIZE):
-        rmem_vals[i] = sD[(token_base + i, feature, d_buffer)].to(cutlass.BFloat16).to(cutlass.Float32)
+        word = words[i]
+        if cutlass.const_expr(d_dtype != cutlass.BFloat16):
+            word_lo, word_hi = f16x2_to_f32(word, dtype=d_dtype)
+            word = fp32_to_fp16(word_lo, word_hi, dtype=cutlass.BFloat16)
         # Randomized Hadamard transform: ``sign_mask`` bit ``i`` negates input element ``i``
         # of each 16-token block (the convention of the consumer's RHT quantization).
         if cutlass.const_expr(((sign_mask >> i) & 1) == 1):
-            rmem_vals[i] = -rmem_vals[i]
+            word = word ^ cutlass.Int32(_SIGN_BITS_X2)
+        lo[i], hi[i] = f16x2_to_f32(word, dtype=cutlass.BFloat16)
 
-    for base in cutlass.range_constexpr(0, HADAMARD_SIZE, 2):
-        x = rmem_vals[base]
-        y = rmem_vals[base + 1]
-        rmem_vals[base] = x + y
-        rmem_vals[base + 1] = x - y
-    for base in cutlass.range_constexpr(0, HADAMARD_SIZE, 4):
-        for i in cutlass.range_constexpr(2):
-            x = rmem_vals[base + i]
-            y = rmem_vals[base + i + 2]
-            rmem_vals[base + i] = x + y
-            rmem_vals[base + i + 2] = x - y
-    for base in cutlass.range_constexpr(0, HADAMARD_SIZE, 8):
-        for i in cutlass.range_constexpr(4):
-            x = rmem_vals[base + i]
-            y = rmem_vals[base + i + 4]
-            rmem_vals[base + i] = x + y
-            rmem_vals[base + i + 4] = x - y
-    for i in cutlass.range_constexpr(8):
-        x = rmem_vals[i]
-        y = rmem_vals[i + 8]
-        rmem_vals[i] = x + y
-        rmem_vals[i + 8] = x - y
+    for stride in cutlass.range_constexpr(4):
+        span = 1 << stride
+        for base in cutlass.range_constexpr(0, HADAMARD_SIZE, 2 * span):
+            for j in cutlass.range_constexpr(span):
+                a = base + j
+                b = a + span
+                sum_lo, sum_hi = cute.arch.add_packed_f32x2((lo[a], hi[a]), (lo[b], hi[b]), rnd="rn")
+                diff_lo, diff_hi = cute.arch.sub_packed_f32x2((lo[a], hi[a]), (lo[b], hi[b]))
+                lo[a], hi[a] = sum_lo, sum_hi
+                lo[b], hi[b] = diff_lo, diff_hi
 
     import cutlass._mlir.dialects.math as _math
 
     for i in cutlass.range_constexpr(HADAMARD_SIZE):
-        # The consumer quantizes the transformed values after rounding them to BF16 (its
-        # RHT runs as a BF16 MMA), so take the amax of the rounded values. The 1/4
-        # normalization applied by the caller is exact and commutes with the rounding.
-        rounded = rmem_vals[i].to(cutlass.BFloat16).to(cutlass.Float32)
-        abs_val = cutlass.Float32(_math.absf(rounded.ir_value()))
-        amax_fp32 = cute.arch.fmax(amax_fp32, abs_val)
+        amax_fp32 = cute.arch.fmax(amax_fp32, cutlass.Float32(_math.absf(lo[i].ir_value())))
+        amax_fp32 = cute.arch.fmax(amax_fp32, cutlass.Float32(_math.absf(hi[i].ir_value())))
     return amax_fp32
 
 

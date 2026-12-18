@@ -40,6 +40,8 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.typing import Float32, Int32, AddressSpace
 from cudnn.api_base import is_sm107_device
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
+from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
+from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fp32_to_fp16
 from ..canonical import kernel_facing_b, kernel_facing_mx, kernel_facing_prob
 from ..glu_layout import validate_glu_layout, interleaved_glu_view, paired_glu_sfb_view
 from ..moe_persistent_scheduler import (
@@ -55,8 +57,9 @@ from ..moe_utils import (
     tensormap_ptr_for_copy,
 )
 from .hadamard_utils import (
+    hadamard_fwht_amax_pairs,
     hadamard_setup,
-    hadamard_smem_transpose_fwht_amax,
+    hadamard_smem_load_pairs,
     hadamard_tmem_round,
     HADAMARD_SIZE,
 )
@@ -180,8 +183,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
 
         # Always use pingpong epilogue for Hadamard
         self.epilogue_pingpong = True
-        # Always delay TMA store acquire sync for Hadamard
-        self.delay_tma_store_acquire_sync = True
 
         self.cta_group = tcgen05.CtaGroup.TWO if use_2cta_instrs else tcgen05.CtaGroup.ONE
 
@@ -884,14 +885,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 ]
             if cutlass.const_expr(self.use_tmem_post_rht_amax):
                 sHadamard: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, HADAMARD_SIZE * HADAMARD_SIZE], 16]
-            sAmax: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Float32, self.num_epilog_warps],
-                1,
-            ]
-            sPostRhtAmax: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Float32, self.num_epilog_warps],
-                1,
-            ]
 
         self.shared_storage = SharedStorage
 
@@ -934,6 +927,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             linear_offset,
             situ_beta1,
             situ_beta2,
+            cutlass.Int32(0),
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -977,6 +971,37 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
 
     @cute.jit
+    def convert_fragment(self, src_fp32, dst, dtype: cutlass.Constexpr):
+        """``dst = src.to(dtype)`` for two compact register fragments of one shape (element ``i`` is storage element ``i``).
+
+        BF16 and FP16 go two elements per ``cvt.rn.{bf16,f16}x2.f32``: the same round-to-nearest-even bits at half the converts.
+        """
+        if cutlass.const_expr(dtype in (cutlass.BFloat16, cutlass.Float16)):
+            dst_words = cute.recast_tensor(dst, cutlass.Int32)
+            for i in cutlass.range_constexpr(cute.size(dst_words)):
+                dst_words[i] = fp32_to_fp16(src_fp32[2 * i], src_fp32[2 * i + 1], dtype=dtype)
+        else:
+            dst.store(src_fp32.load().to(dtype))
+
+    @cute.jit
+    def widen_fragment(self, src, dst_fp32, dtype: cutlass.Constexpr):
+        """``dst = src`` widened to FP32 (exact); the inverse of :meth:`convert_fragment`, a bit move for BF16."""
+        if cutlass.const_expr(dtype in (cutlass.BFloat16, cutlass.Float16)):
+            src_words = cute.recast_tensor(src, cutlass.Int32)
+            for i in cutlass.range_constexpr(cute.size(src_words)):
+                dst_fp32[2 * i], dst_fp32[2 * i + 1] = f16x2_to_f32(src_words[i], dtype=dtype)
+        else:
+            dst_fp32.store(src.load().to(self.acc_dtype))
+
+    @cute.jit
+    def round_amax(self, amax_fp32, dtype: cutlass.Constexpr):
+        """``amax`` rounded to a 16-bit ``dtype`` and widened back; other dtypes keep the FP32 amax."""
+        rounded = amax_fp32
+        if cutlass.const_expr(dtype in (cutlass.BFloat16, cutlass.Float16)):
+            rounded, _ = f16x2_to_f32(fp32_to_fp16(amax_fp32, amax_fp32, dtype=dtype), dtype=dtype)
+        return rounded
+
+    @cute.jit
     def amax_reduction_per_thread(self, vec_fp32, amax_fp32):
         vec_fp32_ssa = vec_fp32.load()
         import cutlass._mlir.dialects.math as _math
@@ -987,88 +1012,17 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         return cute.arch.fmax(amax_fp32, subtile_amax)
 
     @cute.jit
-    def amax_reduction_per_warp_and_cta(self, amax_fp32, warp_idx, amax_smem, amax_gmem):
-        warp_amax = warp_amax_with_nan(amax_fp32)
+    def amax_reduction_per_warp(self, amax_fp32, amax_gmem, scale: cutlass.Constexpr = 1.0):
+        """Fold this warp's amax, times ``scale`` (an exact power of two), into ``amax_gmem`` with one atomic max.
+
+        Every warp issues its own atomic, so the warps of a tile never wait for each other. The integer atomic max orders
+        non-negative floats only: the max with +0 keeps a NaN warp amax out of it.
+        """
+        warp_amax = cute.arch.fmax(cutlass.Float32(0.0), warp_amax_with_nan(amax_fp32))
+        if cutlass.const_expr(scale != 1.0):
+            warp_amax = warp_amax * cutlass.Float32(scale)
         if cute.arch.lane_idx() == 0:
-            amax_smem[warp_idx & 0x3] = cutlass.Float32(warp_amax)
-        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
-        if warp_idx == self.epilog_act_warp_id[0] and cute.arch.lane_idx() == 0:
-            block_amax = cutlass.Float32(0.0)
-            for i in cutlass.range(self.num_epilog_warps):
-                block_amax = cute.arch.fmax(block_amax, amax_smem[i])
-            _ = atomic_max_float32(ptr=amax_gmem, value=block_amax)
-
-    @cute.jit
-    def post_rht_amax_reduction_per_warp_and_cta(self, amax_fp32, warp_idx, amax_smem, amax_gmem):
-        warp_amax = warp_amax_with_nan(amax_fp32)
-        if cute.arch.lane_idx() == 0:
-            amax_smem[warp_idx & 0x3] = cutlass.Float32(warp_amax)
-        named_barrier_sync_unaligned(self.epilog_sync_barrier_group1.barrier_id, self.epilog_sync_barrier_group1.num_threads)
-        if warp_idx == self.epilog_rht_store_warp_id[0] and cute.arch.lane_idx() == 0:
-            block_amax = cutlass.Float32(0.0)
-            for i in cutlass.range(self.num_epilog_warps):
-                block_amax = cute.arch.fmax(block_amax, amax_smem[i])
-            block_amax = block_amax * cutlass.Float32(0.25)
-            _ = atomic_max_float32(ptr=amax_gmem, value=block_amax)
-
-    @cute.jit
-    def store_c(
-        self,
-        tiled_copy_r2s,
-        tma_atom_c,
-        warp_idx,
-        tTR_rAcc,
-        tTR_rAcc_up,
-        tRS_rC,
-        tRS_sC,
-        bSG_gC,
-        bSG_sC,
-        c_pipeline,
-        prev_subtile_idx,
-        real_subtile_idx,
-    ):
-        c_buffer = prev_subtile_idx % self.num_c_stage
-        tRS_rC.store(tTR_rAcc.load().to(self.c_dtype))
-        cute.copy(tiled_copy_r2s, tRS_rC[(None, None, 0)], tRS_sC[(None, None, 0, c_buffer)])
-        tRS_rC.store(tTR_rAcc_up.load().to(self.c_dtype))
-        cute.copy(tiled_copy_r2s, tRS_rC[(None, None, 0)], tRS_sC[(None, None, 1, c_buffer)])
-        cute.arch.fence_proxy("async.shared", space="cta")
-        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
-        if warp_idx == self.epilog_act_warp_id[0]:
-            cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, real_subtile_idx)])
-            c_pipeline.producer_commit()
-            if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
-                c_pipeline.producer_acquire()
-        if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
-            named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
-
-    @cute.jit
-    def store_c_unary(
-        self,
-        tiled_copy_r2s,
-        tma_atom_c,
-        warp_idx,
-        tTR_rAcc,
-        tRS_rC,
-        tRS_sC,
-        bSG_gC,
-        bSG_sC,
-        c_pipeline,
-        prev_subtile_idx,
-        real_subtile_idx,
-    ):
-        c_buffer = prev_subtile_idx % self.num_c_stage
-        tRS_rC.store(tTR_rAcc.load().to(self.c_dtype))
-        cute.copy(tiled_copy_r2s, tRS_rC[(None, None, 0)], tRS_sC[(None, None, 0, c_buffer)])
-        cute.arch.fence_proxy("async.shared", space="cta")
-        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
-        if warp_idx == self.epilog_act_warp_id[0]:
-            cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, real_subtile_idx)])
-            c_pipeline.producer_commit()
-            if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
-                c_pipeline.producer_acquire()
-        if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
-            named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
+            _ = atomic_max_float32(ptr=amax_gmem, value=warp_amax)
 
     @cute.jit
     def geglu_act(self, tCompute, acc_vec_up, acc_vec_gate, mProb, linear_offset=1.0):
@@ -1181,12 +1135,11 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
 
     @cute.jit
     def srelu_act(self, tCompute, acc_vec, mProb):
-        # Backward and activation recomputation consume the saved C, which is
-        # stored in c_dtype. Evaluate the activation from that same rounded value
-        # so the dsrelu kernel's d_srelu regeneration is bit-identical to D,
-        # while retaining FP32 activation arithmetic. This mirrors the plain
-        # grouped SReLU kernel (moe_blockscaled_grouped_gemm_srelu_quant.py).
-        acc_vec = acc_vec.to(self.c_dtype).to(self.acc_dtype)
+        # ``acc_vec`` is the pre-activation as stored in C (rounded to c_dtype, widened back to FP32).
+        # Backward and activation recomputation consume the saved C, so evaluating the activation from
+        # that same rounded value keeps the dsrelu kernel's d_srelu regeneration bit-identical to D,
+        # while retaining FP32 activation arithmetic. This mirrors the plain grouped SReLU kernel
+        # (moe_blockscaled_grouped_gemm_srelu_quant.py).
         if cutlass.const_expr(self.tanh_clamp_scale is not None):
             # Soft-clamped squared ReLU: out = (s * tanh(relu(x) / s))^2 * w, computed as
             # t^2 * prob_scale with t = tanh(relu(x) / s) and prob_scale = s^2 * w. This is
@@ -1313,10 +1266,12 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         use_tmem_post_rht_amax,
     ):
         num_acc_stage = 1 if mma_tiler_mnk[1] == 256 else 2
-        num_c_stage = 1
-        num_d_stage = 1
+        # One pingpong stage per C/D buffer pair: the ACT warps fill one stage while the RHT warps
+        # store and free the other.
+        num_c_stage = 2
+        num_d_stage = 2
         num_tile_stage = 2
-        num_pingpong_stage = mma_tiler_mnk[1] // epi_tile_c[1]
+        num_pingpong_stage = 2
 
         a_smem_layout_one = sm100_utils.make_smem_layout_a(tiled_mma, mma_tiler_mnk, a_dtype, 1)
         b_smem_layout_one = sm100_utils.make_smem_layout_b(tiled_mma, mma_tiler_mnk, b_dtype, 1)
@@ -1337,8 +1292,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         c_bytes = cute.size_in_bytes(c_dtype, c_smem_layout_one) * num_c_stage
         d_bytes = cute.size_in_bytes(d_dtype, d_smem_layout_one) * num_d_stage
         hadamard_bytes = (cutlass.BFloat16.width // 8) * HADAMARD_SIZE * HADAMARD_SIZE if use_tmem_post_rht_amax else 0
-        # sAmax and sPostRhtAmax for the 4 ACT/RHT epilogue warps.
-        amax_bytes = 2 * 4 * 4  # two sets of 4 Float32 values
 
         if bias_dtype is not None:
             num_bias_stage = 2
@@ -1347,7 +1300,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             num_bias_stage = 0
             bias_bytes = 0
 
-        epi_bytes = c_bytes + d_bytes + amax_bytes + bias_bytes
+        epi_bytes = c_bytes + d_bytes + bias_bytes
         epi_bytes += hadamard_bytes
 
         num_ab_stage = (num_smem_capacity // occupancy - (mbar_helpers_bytes + epi_bytes + sinfo_bytes)) // ab_bytes_per_stage
@@ -1395,8 +1348,14 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         linear_offset: cutlass.Float32 = 0.0,
         situ_beta1: cutlass.Float32 = 4.0,
         situ_beta2: cutlass.Float32 = 25.0,
+        release_zero_arg: cutlass.Int32 = None,
     ):
-        """GPU device kernel: MoE persistent GEMM + GLU + Hadamard (pingpong epilogue)."""
+        """GPU device kernel: MoE persistent GEMM + GLU + Hadamard (pingpong epilogue).
+
+        ``release_zero_arg`` is the literal 0 the host passes for ``tile_dsl.consume`` (python/cudnn/AGENTS.md
+        Rule 11); its only use is ``release_zero``.
+        """
+        rz = release_zero(release_zero_arg)
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
         cta_rank = cute.arch.block_in_cluster_idx()[0]
@@ -1559,13 +1518,15 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         # SMEM tensors
         sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
         sD = storage.sD.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
+        # sD as 32-bit words (two adjacent columns each), for the post-RHT amax. Built from the storage so the pointer keeps
+        # the swizzle: cute.recast_tensor(sD, ...) and cute.recast_ptr(sD.iterator, dtype=...) return an unswizzled view.
+        sD_pairs = storage.sD.get_tensor(
+            cute.recast_layout(32, self.d_dtype.width, d_smem_layout_staged.outer), swizzle=d_smem_layout_staged.inner, dtype=cutlass.Int32
+        )
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
         sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
-        amax_layout = cute.make_layout((self.num_epilog_warps,))
-        sAmax = storage.sAmax.get_tensor(amax_layout)
-        sPostRhtAmax = storage.sPostRhtAmax.get_tensor(amax_layout)
 
         # sInfo from SchedulerStorage
         info_layout = cute.make_layout((4, self.num_tile_stage), stride=(1, 4))
@@ -2024,6 +1985,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
 
             tTR_rC = cute.make_rmem_tensor(tTR_rAcc_gate.shape, self.c_dtype)
             tiled_copy_r2s, tRS_rC, tRS_sC = self.epilog_smem_copy_and_partition(tiled_copy_t2r, tTR_rC, epi_tidx, sC)
+            if cutlass.const_expr(self.act_func != "srelu"):
+                tTR_rC_up = cute.make_rmem_tensor(tTR_rAcc_gate.shape, self.c_dtype)
+                tRS_rC_up = tiled_copy_r2s.retile(tTR_rC_up)
 
             tTR_rD = cute.make_rmem_tensor(tTR_rAcc_gate.shape, self.d_dtype)
             tiled_copy_r2s_d, tRS_rD, tRS_sD = self.epilog_smem_copy_and_partition(tiled_copy_t2r, tTR_rD, epi_tidx, sD)
@@ -2042,25 +2006,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             # Pingpong producer state
             #
             pingpong_act_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_pingpong_stage)
-
-            # Threads/warps participating in TMA store pipeline for C
-            c_producer_group = pipeline.CooperativeGroup(
-                pipeline.Agent.Thread,
-                self.threads_per_warp * len(self.epilog_act_warp_id),
-            )
-            c_pipeline = pipeline.PipelineTmaStore.create(
-                num_stages=self.num_c_stage,
-                producer_group=c_producer_group,
-            )
-
-            d_producer_group = pipeline.CooperativeGroup(
-                pipeline.Agent.Thread,
-                self.threads_per_warp * len(self.epilog_act_warp_id),
-            )
-            d_pipeline = pipeline.PipelineTmaStore.create(
-                num_stages=self.num_d_stage,
-                producer_group=d_producer_group,
-            )
 
             tile_info_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_tile_stage)
 
@@ -2081,8 +2026,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
-            num_prev_subtiles = cutlass.Int32(0)
-            num_prev_d_subtiles = cutlass.Int32(0)
             while is_valid_tile:
                 # sInfo format: (expert_idx, tile_m_idx, tile_n_idx, k_tile_cnt)
                 epi_work_tile_info = MoEWorkTileInfo(
@@ -2112,27 +2055,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                         sBias_subtiles = cute.flat_divide(sBias_stage, cute.make_layout(self.epi_tile[1]))
                     else:
                         sBias_subtiles = cute.flat_divide(sBias_stage, cute.make_layout(2 * self.epi_tile[1]))
-
-                #
-                # Get per-expert C tensor inside tile loop
-                #
-                real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
-                gC_mnl = cute.local_tile(real_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
-                thr_mma_epi_loop = tiled_mma.get_slice(mma_tile_coord_v)
-                tCgC = thr_mma_epi_loop.partition_C(gC_mnl)
-                _, bSG_sC, bSG_gC_partitioned = self.epilog_gmem_copy_and_partition(epi_tidx, tma_atom_c, tCgC, self.epi_tile_c, sC)
-                bSG_gC = bSG_gC_partitioned[(None, None, None, *mma_tile_coord_mnl)]
-                bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
-
-                #
-                # Get per-expert D tensor inside tile loop
-                #
-                real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
-                gD_mnl_loop = cute.local_tile(real_d, cute.slice_(self.mma_tiler_d, (None, None, 0)), (None, None, None))
-                tCgD = thr_mma_epi_loop.partition_C(gD_mnl_loop)
-                _, bSG_sD, bSG_gD_partitioned = self.epilog_gmem_copy_and_partition(epi_tidx, tma_atom_d, tCgD, epi_tile, sD)
-                bSG_gD = bSG_gD_partitioned[(None, None, None, *mma_tile_coord_mnl)]
-                bSG_gD = cute.group_modes(bSG_gD, 1, cute.rank(bSG_gD))
 
                 #
                 # Get per-expert prob tensor inside tile loop
@@ -2285,38 +2207,14 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                                     tTR_rAcc_up[i] = tTR_rAcc_up[i] * cutlass.Float32(alpha_val)
 
                     #
-                    # Store pre-activation output to C tensor for residual/backward.
+                    # Pre-activation output C (for residual/backward), held in registers until the stage is acquired.
                     #
-                    if cutlass.const_expr(self.act_func == "srelu"):
-                        self.store_c_unary(
-                            tiled_copy_r2s,
-                            tma_atom_c,
-                            warp_idx,
-                            tTR_rAcc_gate,
-                            tRS_rC,
-                            tRS_sC,
-                            bSG_gC,
-                            bSG_sC,
-                            c_pipeline,
-                            num_prev_subtiles,
-                            real_subtile_idx,
-                        )
+                    self.convert_fragment(tTR_rAcc_gate, tTR_rC, self.c_dtype)
+                    if cutlass.const_expr(self.act_func != "srelu"):
+                        self.convert_fragment(tTR_rAcc_up, tTR_rC_up, self.c_dtype)
                     else:
-                        self.store_c(
-                            tiled_copy_r2s,
-                            tma_atom_c,
-                            warp_idx,
-                            tTR_rAcc_gate,
-                            tTR_rAcc_up,
-                            tRS_rC,
-                            tRS_sC,
-                            bSG_gC,
-                            bSG_sC,
-                            c_pipeline,
-                            num_prev_subtiles,
-                            real_subtile_idx,
-                        )
-                    num_prev_subtiles = num_prev_subtiles + 1
+                        # The activation reads the pre-activation as stored in C (see srelu_act).
+                        self.widen_fragment(tTR_rC, tTR_rAcc_gate, self.c_dtype)
                     # C stores consume both accumulator fragments before their
                     # overlapping TMEM columns can be reused by the next MMA.
                     if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up"):
@@ -2356,66 +2254,38 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                         self.situglu_act(tCompute, acc_vec_up, acc_vec_gate, mProb, situ_beta1, situ_beta2)
 
                     if cutlass.const_expr(self.generate_amax):
-                        # The amax describes D as it is stored in d_dtype, not the FP32 values
-                        # in registers: round-to-nearest can lift the largest element above
-                        # the FP32 maximum, and it would then saturate when D is quantized
-                        # with this amax.
-                        if cutlass.const_expr(self.d_dtype in (cutlass.BFloat16, cutlass.Float16)):
-                            tComputeD = cute.make_rmem_tensor(tCompute.shape, self.acc_dtype)
-                            tComputeD.store(tCompute.load().to(self.d_dtype).to(self.acc_dtype))
-                            thread_tile_amax = self.amax_reduction_per_thread(tComputeD, thread_tile_amax)
-                        else:
-                            thread_tile_amax = self.amax_reduction_per_thread(tCompute, thread_tile_amax)
+                        # FP32 here; rounded to d_dtype once per tile below.
+                        thread_tile_amax = self.amax_reduction_per_thread(tCompute, thread_tile_amax)
 
                     #
-                    # Store post-activation output to D.
+                    # Post-activation output D.
                     #
-                    acc_vec = tiled_copy_r2s_d.retile(tCompute).load()
-                    tRS_rD.store(acc_vec.to(self.d_dtype))
-                    d_buffer = num_prev_d_subtiles % self.num_d_stage
-                    cute.copy(
-                        tiled_copy_r2s_d,
-                        tRS_rD,
-                        tRS_sD[(None, None, None, d_buffer)],
-                    )
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
-                    if warp_idx == self.epilog_act_warp_id[0]:
-                        cute.copy(
-                            tma_atom_d,
-                            bSG_sD[(None, d_buffer)],
-                            bSG_gD[(None, real_subtile_idx)],
-                        )
-                        d_pipeline.producer_commit()
+                    self.convert_fragment(tCompute, tTR_rD, self.d_dtype)
 
                     #
-                    # Signal the RHT epilogue warps that the post-activation D tile is in SMEM.
+                    # Hand C and D to the RHT warps in one shared-memory stage. They issue both TMA stores,
+                    # take the post-RHT amax of D, and free the stage once the stores have read it, so the
+                    # ACT warps never wait on a store or on the RHT warps unless every stage is in flight.
                     #
                     pingpong_pipeline.producer_acquire(pingpong_act_producer_state)
+                    epi_buffer = pingpong_act_producer_state.index
+                    cute.copy(tiled_copy_r2s, tRS_rC[(None, None, 0)], tRS_sC[(None, None, 0, epi_buffer)])
+                    if cutlass.const_expr(self.act_func != "srelu"):
+                        cute.copy(tiled_copy_r2s, tRS_rC_up[(None, None, 0)], tRS_sC[(None, None, 1, epi_buffer)])
+                    cute.copy(tiled_copy_r2s_d, tRS_rD, tRS_sD[(None, None, None, epi_buffer)])
+                    # Generic-proxy writes, read next by the RHT warps' TMA stores (async proxy).
+                    cute.arch.fence_proxy("async.shared", space="cta")
                     pingpong_pipeline.producer_commit(pingpong_act_producer_state)
                     pingpong_act_producer_state.advance()
 
-                    num_prev_d_subtiles = num_prev_d_subtiles + 1
-
-                    #
-                    # Delayed TMA store acquire + group sync (always enabled)
-                    #
-                    if cutlass.const_expr(self.delay_tma_store_acquire_sync):
-                        if warp_idx == self.epilog_act_warp_id[0]:
-                            d_pipeline.producer_acquire()
-                            c_pipeline.producer_acquire()
-                        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
-
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
-
-                #
-                # Full epilogue barrier (ACT + RHT must both arrive)
-                #
                 if cutlass.const_expr(self.generate_amax):
+                    # The amax describes D as it is stored in d_dtype, not the FP32 values in registers:
+                    # round-to-nearest can lift the largest element above the FP32 maximum, and it would
+                    # then saturate when D is quantized with this amax. Rounding the FP32 max once equals
+                    # the max of the rounded elements: round-to-nearest is monotone and odd, and keeps NaN.
+                    thread_tile_amax = self.round_amax(thread_tile_amax, self.d_dtype)
                     gAmax = mAmax_tensor[(expert_idx, None)].iterator.llvm_ptr  # First element
-                    self.amax_reduction_per_warp_and_cta(thread_tile_amax, warp_idx, sAmax, gAmax)
-
-                named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                    self.amax_reduction_per_warp(thread_tile_amax, gAmax)
 
                 #
                 # Async arrive accumulator buffer empty
@@ -2437,16 +2307,16 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 tile_info_consumer_state.advance()
 
             #
+            # The RHT warps run behind: wait for them (their last stages, and with the TMEM post-RHT amax
+            # their tensor memory) before tensor memory is freed.
+            #
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+            #
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
             named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
             tmem.free(tmem_ptr)
-            #
-            # Wait for C store / pingpong complete
-            #
-            c_pipeline.producer_tail()
-            d_pipeline.producer_tail()
             pingpong_pipeline.producer_tail(pingpong_act_producer_state)
 
         # ---------------------------------------------------------------
@@ -2497,7 +2367,16 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             pingpong_rht_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_pingpong_stage)
 
             #
-            # Create per-expert extension (for D tensor inside tile loop)
+            # The first RHT warp issues the C and D TMA stores of every stage and waits for them to read
+            # it before its lanes free the stage.
+            #
+            is_store_warp = warp_idx == self.epilog_rht_store_warp_id[0]
+            store_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.threads_per_warp)
+            store_pipeline = pipeline.PipelineTmaStore.create(num_stages=1, producer_group=store_producer_group)
+            thr_mma_epi_store = tiled_mma.get_slice(mma_tile_coord_v)
+
+            #
+            # Create per-expert extension (for C/D tensors inside tile loop)
             #
             epi_ext = self._make_extension(workspace_ptr)
 
@@ -2513,23 +2392,17 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
+            #
+            # Accumulator stage index of the current tile: with overlapping accumulators the ACT warps walk
+            # every other tile's subtiles in reverse, and the store coordinates follow their order.
+            #
+            acc_stage_index = cutlass.Int32(0)
+            reverse_subtile = cutlass.Boolean(True) if cutlass.const_expr(self.overlapping_accum) else cutlass.Boolean(False)
             if cutlass.const_expr(self.use_tmem_post_rht_amax):
-                #
-                # Accumulator stage index (for overlapping_accum)
-                #
-                if cutlass.const_expr(self.overlapping_accum):
-                    acc_stage_index = 0
-                    reverse_subtile = cutlass.Boolean(True) if acc_stage_index == 0 else cutlass.Boolean(False)
-                else:
-                    acc_stage_index = 0
-                    reverse_subtile = cutlass.Boolean(False)
-
-                num_prev_subtiles = cutlass.Int32(0)
                 # Loop-carried Hadamard round state, shared by the leader's empty-barrier wait and every
                 # thread's full-barrier wait. Its phase starts at 0 so the first MMA waits for the
                 # round-0 operand arrivals. Advanced once per hadamard_tmem_round().
                 hadamard_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
-            num_prev_d_subtiles = cutlass.Int32(0)
             while is_valid_tile:
                 # sInfo format: (expert_idx, tile_m_idx, tile_n_idx, k_tile_cnt)
                 epi_work_tile_info = MoEWorkTileInfo(
@@ -2545,6 +2418,22 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 )
                 expert_idx = epi_work_tile_info.expert_idx
                 epi_ext.update_expert_info(padded_offsets, epi_work_tile_info.expert_idx)
+
+                #
+                # Per-expert C and D destinations of this tile
+                #
+                real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
+                gC_mnl = cute.local_tile(real_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
+                tCgC = thr_mma_epi_store.partition_C(gC_mnl)
+                _, bSG_sC, bSG_gC_partitioned = self.epilog_gmem_copy_and_partition(epi_tidx, tma_atom_c, tCgC, self.epi_tile_c, sC)
+                bSG_gC = bSG_gC_partitioned[(None, None, None, *mma_tile_coord_mnl)]
+                bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
+                real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
+                gD_mnl_loop = cute.local_tile(real_d, cute.slice_(self.mma_tiler_d, (None, None, 0)), (None, None, None))
+                tCgD = thr_mma_epi_store.partition_C(gD_mnl_loop)
+                _, bSG_sD, bSG_gD_partitioned = self.epilog_gmem_copy_and_partition(epi_tidx, tma_atom_d, tCgD, epi_tile, sD)
+                bSG_gD = bSG_gD_partitioned[(None, None, None, *mma_tile_coord_mnl)]
+                bSG_gD = cute.group_modes(bSG_gD, 1, cute.rank(bSG_gD))
 
                 if cutlass.const_expr(self.generate_post_rht_amax):
                     thread_tile_post_rht_amax = cutlass.Float32(0.0)
@@ -2566,20 +2455,38 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     subtile_cnt = self.cta_tile_shape_mnk[1] // cute.size(self.epi_tile[1])
                 subtile_step = 1 if cutlass.const_expr(self.act_func == "srelu") else 2
                 for subtile_idx in cutlass.range(0, subtile_cnt, subtile_step, unroll=1):
+                    real_subtile_idx = subtile_idx if cutlass.const_expr(self.act_func == "srelu") else subtile_idx // 2
+                    if cutlass.const_expr(self.overlapping_accum):
+                        if reverse_subtile:
+                            real_subtile_idx = self.cta_tile_shape_mnk[1] // self.epi_tile_n_required - 1 - real_subtile_idx
+
                     #
-                    # Wait for ACT warps to finish writing the post-activation D tile to SMEM.
+                    # Wait for the ACT warps to fill the stage with C and D.
                     #
                     pingpong_pipeline.consumer_wait(pingpong_rht_consumer_state)
+                    epi_buffer = pingpong_rht_consumer_state.index
+                    if is_store_warp:
+                        cute.copy(tma_atom_c, bSG_sC[(None, epi_buffer)], bSG_gC[(None, real_subtile_idx)])
+                        cute.copy(tma_atom_d, bSG_sD[(None, epi_buffer)], bSG_gD[(None, real_subtile_idx)])
+                        store_pipeline.producer_commit()
 
-                    if cutlass.const_expr(self.generate_post_rht_amax):
-                        d_buffer = num_prev_d_subtiles % self.num_d_stage
-                        if cutlass.const_expr(self.use_tmem_post_rht_amax):
+                    if cutlass.const_expr(self.generate_post_rht_amax and not self.use_tmem_post_rht_amax):
+                        column_pairs = hadamard_smem_load_pairs(sD_pairs, epi_buffer, epi_tidx)
+                        thread_tile_post_rht_amax = hadamard_fwht_amax_pairs(column_pairs, thread_tile_post_rht_amax, self.d_dtype, self.rht_sign_mask)
+                        if is_store_warp:
+                            store_pipeline.producer_acquire()  # the stores have read the stage
+                        # Free the stage only behind a read of every value this lane loaded from it (Rule 11).
+                        consume_then_arrive(pingpong_pipeline.sync_object_empty.get_barrier(epi_buffer), column_pairs, rz)
+                    else:
+                        if cutlass.const_expr(self.generate_post_rht_amax):
                             hadamard_tmem_a_ptr = self.query_hadamard_tmem_a_ptr(subtile_idx, reverse_subtile, tmem_ptr)
                             hadamard_tmem_out_ptr = self.query_hadamard_tmem_acc_ptr(subtile_idx, reverse_subtile, tmem_ptr)
                             for feature_offset in cutlass.range_constexpr(0, 2 * HADAMARD_SIZE, HADAMARD_SIZE):
+                                # Each round's tcgen05.wait::st completes the tensor-memory store of the
+                                # loaded values before the stage is freed below.
                                 thread_tile_post_rht_amax = hadamard_tmem_round(
                                     sD,
-                                    d_buffer,
+                                    epi_buffer,
                                     feature_offset,
                                     tiled_hmma,
                                     hadamard_tmem_a_ptr,
@@ -2591,55 +2498,26 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                                     thread_tile_post_rht_amax,
                                 )
                                 hadamard_state.advance()
-                        else:
-                            thread_tile_post_rht_amax = hadamard_smem_transpose_fwht_amax(
-                                sD,
-                                d_buffer,
-                                0,
-                                epi_tidx,
-                                thread_tile_post_rht_amax,
-                                self.rht_sign_mask,
-                            )
-                            thread_tile_post_rht_amax = hadamard_smem_transpose_fwht_amax(
-                                sD,
-                                d_buffer,
-                                HADAMARD_SIZE,
-                                epi_tidx,
-                                thread_tile_post_rht_amax,
-                                self.rht_sign_mask,
-                            )
-
-                    #
-                    # Release pingpong consumer slot
-                    #
-                    pingpong_pipeline.consumer_release(pingpong_rht_consumer_state)
+                        if is_store_warp:
+                            store_pipeline.producer_acquire()  # the stores have read the stage
+                        pingpong_pipeline.consumer_release(pingpong_rht_consumer_state)
                     pingpong_rht_consumer_state.advance()
-                    num_prev_d_subtiles = num_prev_d_subtiles + 1
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
-                #
-                # Full epilogue barrier (ACT + RHT must both arrive)
-                #
                 if cutlass.const_expr(self.generate_post_rht_amax):
+                    # Both post-RHT amax paths keep an FP32 max of the transformed values; the consumer
+                    # quantizes them rounded to BF16, and rounding the max once equals the max of the
+                    # rounded values (round-to-nearest is monotone and odd, and keeps NaN).
+                    thread_tile_post_rht_amax = self.round_amax(thread_tile_post_rht_amax, cutlass.BFloat16)
                     gPostRhtAmax = mPostRhtAmax_tensor[(expert_idx, None)].iterator.llvm_ptr
-                    self.post_rht_amax_reduction_per_warp_and_cta(
-                        thread_tile_post_rht_amax,
-                        warp_idx,
-                        sPostRhtAmax,
-                        gPostRhtAmax,
-                    )
+                    # The 1/4 normalization of the 16-point transform (exact).
+                    self.amax_reduction_per_warp(thread_tile_post_rht_amax, gPostRhtAmax, scale=0.25)
 
-                named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
-
-                if cutlass.const_expr(self.use_tmem_post_rht_amax):
-                    #
-                    # Update overlapping_accum stage index for next tile
-                    #
-                    if cutlass.const_expr(self.overlapping_accum):
-                        acc_stage_index = acc_stage_index ^ 1
-                        reverse_subtile = cutlass.Boolean(True) if acc_stage_index == 0 else cutlass.Boolean(False)
-                    else:
-                        acc_stage_index = 0
+                #
+                # Update overlapping_accum stage index for next tile
+                #
+                if cutlass.const_expr(self.overlapping_accum):
+                    acc_stage_index = acc_stage_index ^ cutlass.Int32(1)
+                    reverse_subtile = acc_stage_index == cutlass.Int32(0)
 
                 #
                 # Advance to next tile
@@ -2652,6 +2530,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
+            if is_store_warp:
+                store_pipeline.producer_tail()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             if cutlass.const_expr(self.use_tmem_post_rht_amax):
                 #
                 # Dealloc the tensor memory buffer
