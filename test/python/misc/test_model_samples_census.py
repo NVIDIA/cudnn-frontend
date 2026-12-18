@@ -3322,6 +3322,7 @@ def _bf16_of_fp64_by_integers(t):
     return (pattern | (sign << 15)).to(torch.int16).view(torch.bfloat16)
 
 
+@pytest.mark.cpu_only_test
 def test_the_reference_rounds_an_fp64_value_to_bf16_once():
     """``torch_ref.round_bf16`` takes an fp64 value to the nearest bf16 value, a tie to the even one, in ONE rounding.  A cast
     of an fp64 tensor rounds twice -- to fp32, then to bf16 -- and a value within half an fp32 unit of the midpoint of two
@@ -3393,6 +3394,7 @@ def test_the_reference_rounds_an_fp64_value_to_bf16_once():
     assert once(single).dtype == torch.bfloat16 and torch.equal(once(single), single.to(torch.bfloat16)) and torch.equal(once(single), once(single.double()))
 
 
+@pytest.mark.cpu_only_test
 def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_once(monkeypatch):
     """The four bf16 roundings of the reference's linear-attention step -- the SiLU of the conv, the gate logits, the rows in
     front of the gated norm, the gated norm -- each go from the accumulation precision to bf16 in one rounding
@@ -3452,6 +3454,7 @@ def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_on
     assert all(torch.equal(a, b) for a, b in zip(step(torch.float64), plain)), "the step's codes and state: those of the integer rounding at its four points"
 
 
+@pytest.mark.cpu_only_test
 def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_norm_once(monkeypatch):
     """The twin of a prompt pass on its entries forms two of the step's values for a whole pass: the SiLU of the conv
     (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each goes
