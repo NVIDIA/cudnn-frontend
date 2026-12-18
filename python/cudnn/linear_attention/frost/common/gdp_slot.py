@@ -9,6 +9,9 @@ boundary of the sequence.  A slot therefore keeps the fp32 state at the sequence
 pool row) and, in one row of the uint8 ``open_chunk`` buffer, the inputs of the tokens behind that boundary (at most 63)
 and what a one-token call needs of the open 64-row chunk.  A call of several tokens replays the open tokens together with
 its own from the boundary state; a call of one token per sequence continues the open chunk (``kernel/gdp_step_f16.py``).
+A window call (``num_accepted_tokens``) starts ``num_accepted_tokens`` tokens behind the row's window word and drops
+the tokens the slot holds behind that position (:func:`window_limit` bounds the drafts that stay droppable); a sequence
+it brings no token keeps its slot as it is (at position 0 it restarts).
 
 One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output heads (:func:`slot_tables`)::
 
@@ -19,6 +22,13 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
     beta  [64, 3, HO]       4 bytes per value reserved; the call's beta dtype
     g     [64, HO]          4 bytes per value reserved; the call's g dtype
     step  [HO, STEP_BYTES]  per head, the open chunk of the one-token step (``STEP_*`` offsets)
+    int64 window     the first token of the slot's last window call: the next window call starts behind it by the
+                     count of tokens it keeps
+    int64 held       the count that call left the slot at; the window word counts while the slot still holds it (a
+                     call without counts that brings tokens moves the slot on, and then a window call starts at the
+                     count the slot holds, with a count of 1).  A call without counts that brings tokens to
+                     position 0 writes the window word invalid, so the count it reaches cannot revive the pair
+    48 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
 
@@ -34,7 +44,8 @@ Token ``t`` of the open block is row ``t`` of each table.  A head's step region:
 
 With ``o`` open tokens the open chunk is ``3 o // 64`` and holds ``3 o % 64`` rows.  Live are the tables' rows of the open
 tokens, ``state_bf``, ``state`` behind the block's first chunk and the open chunk's rows of ``factor``, ``y`` and ``u_bf``;
-what lies behind them is not specified and never read (:func:`live_bytes`).
+what lies behind them is not specified and never read (:func:`live_bytes`).  The live bytes are those one call over the
+sequence leaves, however it was cut into calls; the window word is not among them.
 """
 
 from typing import NamedTuple
@@ -42,12 +53,14 @@ from typing import NamedTuple
 BLOCK_TOKENS = 64
 STEPS, KEY_DIM, VALUE_DIM = 3, 128, 64
 HEADER_BYTES = 16
+TAIL_BYTES = 64  # the window and held words and reserved bytes behind the step regions
 IO_BYTES = 2
 GATE_BYTES = 4
 INVALID_POSITION = -1
 MAX_SEQUENCES = 4096  # sequences of one slot call
+WINDOW_STEP_TOKENS = 8  # a window call of at most this many tokens per sequence, on average, steps them; a longer one replays
 DTYPE_CODES = {"bfloat16": 1, "float16": 2, "float32": 3}
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 FORMAT_STEP = 1 << 52  # set by a plan that keeps the step regions
 CHUNK_ROWS = 64
 STEP_POSITION = 0
@@ -70,6 +83,7 @@ class SlotTables(NamedTuple):
     beta: int
     g: int
     step: int
+    window: int
     size: int
 
 
@@ -79,7 +93,66 @@ def slot_tables(heads_k: int, heads_v: int, heads_o: int) -> SlotTables:
     beta = v + BLOCK_TOKENS * STEPS * heads_v * VALUE_DIM * IO_BYTES
     g = beta + BLOCK_TOKENS * STEPS * heads_o * GATE_BYTES
     step = g + BLOCK_TOKENS * heads_o * GATE_BYTES
-    return SlotTables(k, v, beta, g, step, step + heads_o * STEP_BYTES)
+    window = step + heads_o * STEP_BYTES
+    return SlotTables(k, v, beta, g, step, window, window + TAIL_BYTES)
+
+
+def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, heads_o: int):
+    """Why the declared slot operands are not a slot call's of ``sequences`` sequences, or ``None``.  ``ports`` maps a
+    port to its ``(dtype name, dims)``: the kernels index ``positions`` and ``num_accepted_tokens`` by sequence and write
+    a row of ``open_chunk`` through its last byte for every row of the state pool."""
+    size = slot_tables(heads_k, heads_v, heads_o).size
+    pool = ports.get("initial_state")
+    pool_rows = pool[1][0] if pool is not None and pool[1] else 0
+    dtype, dims = ports.get("open_chunk", (None, ()))
+    if dtype != "UINT8" or tuple(dims) != (pool_rows, size) or pool_rows < 1:
+        return f"open_chunk must be uint8 [N_pool, open_chunk_size] = [{pool_rows}, {size}] (one row per state pool row), got {dtype} {list(dims)}"
+    for port, wants in (("positions", ("INT32", "INT64")), ("state_indices", ("INT32", "INT64")), ("num_accepted_tokens", ("INT32",))):
+        if port not in ports:
+            continue
+        dtype, dims = ports[port]
+        if dtype not in wants or tuple(dims) != (sequences,):
+            return f"{port} must be {' or '.join(w.lower() for w in wants)} [N] = [{sequences}] (one per sequence of cu_seqlens), got {dtype} {list(dims)}"
+    return None
+
+
+def slot_binding_refusal(open_chunk, address: int, pool, per_sequence, sequences: int, size: int):
+    """Why the bound slot operands are not the ones the plan was built for, or ``None``: a buffer smaller than its
+    declaration keeps its own extents, and rows closer than their size would share bytes."""
+    shape, stride = open_chunk.shape, open_chunk.stride()
+    rows = int(pool.shape[0])
+    if len(shape) != 2 or int(shape[0]) != rows or int(shape[1]) != size or int(stride[1]) != 1 or int(stride[0]) < size or int(stride[0]) % 16 or address % 16:
+        return (
+            f"open_chunk must be bound as [N_pool, open_chunk_size] = [{rows}, {size}] rows of unit stride, 16-byte aligned and "
+            f"not overlapping, got {[int(extent) for extent in shape]} with strides {[int(step) for step in stride]} at address % 16 = {address % 16}"
+        )
+    for port, buffer in per_sequence:
+        if len(buffer.shape) != 1 or int(buffer.shape[0]) != sequences:
+            return f"{port} must be bound as [N] = [{sequences}] (one per sequence), got {[int(extent) for extent in buffer.shape]}"
+    return None
+
+
+ITEM_BYTES = {"UINT8": 1, "INT8": 1, "HALF": 2, "BFLOAT16": 2, "INT32": 4, "FLOAT": 4, "INT64": 8}
+
+
+def byte_span(address: int, buffer, item: int):
+    """The ``[lo, hi)`` bytes a bound buffer of ``item``-byte elements addresses (strides in elements, none negative)."""
+    reach = 0
+    for extent, step in zip(buffer.shape, buffer.stride()):
+        if int(extent) == 0:
+            return address, address
+        reach += (int(extent) - 1) * int(step)
+    return address, address + (reach + 1) * item
+
+
+def slot_overlap_refusal(written, read):
+    """Why a slot call cannot run on these buffers, or ``None``: the kernels write the slot rows and the state pool
+    while they read every other operand.  Entries are ``(port, (lo, hi))``."""
+    for i, (name, (lo, hi)) in enumerate(written):
+        for other, (other_lo, other_hi) in written[i + 1 :] + read:
+            if lo < other_hi and other_lo < hi:
+                return f"{name} is written by the slot kernels and must not share bytes with {other}"
+    return None
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:
@@ -106,7 +179,7 @@ def live_bytes(position: int, heads_k: int, heads_v: int, heads_o: int, step: bo
     tables = slot_tables(heads_k, heads_v, heads_o)
     held = position % BLOCK_TOKENS
     rows = held * STEPS
-    spans = [(0, HEADER_BYTES)]
+    spans = [(0, HEADER_BYTES)]  # the window word behind the tables tells of the last call, not of the sequence
     spans.append((tables.k, rows * heads_k * KEY_DIM * IO_BYTES))
     spans.append((tables.v, rows * heads_v * VALUE_DIM * IO_BYTES))
     spans.append((tables.beta, rows * heads_o * beta_bytes))
@@ -122,3 +195,10 @@ def live_bytes(position: int, heads_k: int, heads_v: int, heads_o: int, step: bo
             for offset, width in ((STEP_FACTOR, CHUNK_ROWS * IO_BYTES), (STEP_Y, VALUE_DIM * IO_BYTES), (STEP_U_BF, VALUE_DIM * IO_BYTES)):
                 spans.append((base + offset, fill * width))
     return [span for span in spans if span[1]]
+
+
+def window_limit(position: int) -> int:
+    """The most tokens a window call at ``position`` may hold for every token behind its first to stay droppable: none of
+    them may close the sequence's 64-token block (the first token is committed and may)."""
+    held = position % BLOCK_TOKENS
+    return BLOCK_TOKENS if held == BLOCK_TOKENS - 1 else BLOCK_TOKENS - 1 - held

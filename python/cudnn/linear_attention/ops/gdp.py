@@ -33,7 +33,7 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
-from .gdp_open_chunk import check_open_chunk, device_positions, open_chunk_size
+from .gdp_open_chunk import check_accepted, check_open_chunk, device_positions, open_chunk_size, window_limit
 
 # ---------------------------------------------------------------------------
 # Module-level state
@@ -104,6 +104,7 @@ def make_fprop_cache_key(
     call_invariant=False,
     open_chunk_shape=None,
     positions_dtype=None,
+    window=False,
 ):
     return (
         "gdp_fprop",
@@ -146,6 +147,7 @@ def make_fprop_cache_key(
         bool(call_invariant),
         open_chunk_shape,
         positions_dtype,
+        bool(window),
     )
 
 
@@ -305,6 +307,7 @@ def build_fprop_graph(
     call_invariant=False,
     open_chunk_shape=None,
     positions_dtype=None,
+    window=False,
 ):
     graph = cudnn.pygraph()
     HO = max(H, HV)
@@ -326,6 +329,8 @@ def build_fprop_graph(
     if open_chunk_shape is not None:
         pool_ports["open_chunk"] = graph.tensor(list(open_chunk_shape), data_type=cudnn.data_type.UINT8, name="open_chunk")
         pool_ports["positions"] = graph.tensor([N], data_type=positions_dtype, name="positions")
+        if window:
+            pool_ports["num_accepted_tokens"] = graph.tensor([N], data_type=cudnn.data_type.INT32, name="num_accepted_tokens")
     composed_ports = {}
     if composed_rows is not None:
         composed_ports = dict(
@@ -382,6 +387,7 @@ def build_fprop_graph(
         state_indices=state_indices_t,
         open_chunk=pool_ports.get("open_chunk"),
         positions=pool_ports.get("positions"),
+        num_accepted_tokens=pool_ports.get("num_accepted_tokens"),
         a_log=a_log_t,
         dt_bias=dt_bias_t,
         O=O_t,
@@ -432,6 +438,7 @@ def run_gdp_fwd(
     open_chunk: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
+    num_accepted_tokens: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -534,11 +541,16 @@ def run_gdp_fwd(
         ("dt_bias", dt_bias),
         ("open_chunk", open_chunk),
         ("positions", positions),
+        ("num_accepted_tokens", num_accepted_tokens),
     ):
+        if tensor is not None and not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"gated_delta_product: {tensor_name} must be a torch.Tensor, got {type(tensor).__name__}")
         if tensor is not None and tensor.device != device:
             raise ValueError(f"gated_delta_product: {tensor_name} must be on q's device ({device}); got {tensor.device}")
+    if num_accepted_tokens is not None:
+        check_accepted(num_accepted_tokens, open_chunk, state_indices)
     if open_chunk is not None:
-        others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias))
+        others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias), ("num_accepted_tokens", num_accepted_tokens))
         check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others)
     state0 = initial_state if initial_state is not None else None
     state_out_dtype = state0.dtype if state0 is not None else torch.float32
@@ -608,6 +620,7 @@ def run_gdp_fwd(
         call_invariant=bool(call_invariant),
         open_chunk_shape=tuple(open_chunk.shape) if open_chunk is not None else None,
         positions_dtype=positions.dtype if open_chunk is not None else None,
+        window=num_accepted_tokens is not None,
     ) + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), has_context, bool(output_context))
     if cache_key not in fprop_cache:
         built = build_fprop_graph(
@@ -650,6 +663,7 @@ def run_gdp_fwd(
             call_invariant=bool(call_invariant),
             open_chunk_shape=tuple(open_chunk.shape) if open_chunk is not None else None,
             positions_dtype=torch_dtype_to_cudnn(positions.dtype) if open_chunk is not None else None,
+            window=num_accepted_tokens is not None,
         )
         select_plan(built[0], plan_name)
         fprop_cache[cache_key] = built
@@ -682,6 +696,8 @@ def run_gdp_fwd(
     if open_chunk is not None:
         variant_pack[t["open_chunk"]] = open_chunk
         variant_pack[t["positions"]] = positions
+        if num_accepted_tokens is not None:
+            variant_pack[t["num_accepted_tokens"]] = num_accepted_tokens
     if composed_rows:
         variant_pack[t["preceding_state_update"]] = preceding_state_update
         variant_pack[t["preceding_transition"]] = preceding_transition
@@ -803,6 +819,7 @@ def gdp_fwd_overwrite_state(
     call_invariant: bool = False,
     open_chunk: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
+    num_accepted_tokens: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GDP forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
@@ -839,6 +856,7 @@ def gdp_fwd_overwrite_state(
         call_invariant=call_invariant,
         open_chunk=open_chunk,
         positions=positions,
+        num_accepted_tokens=num_accepted_tokens,
     )
     return o, state_checkpoints
 
@@ -946,6 +964,7 @@ def gdp_fwd_overwrite_state_fake(
     call_invariant=False,
     open_chunk=None,
     positions=None,
+    num_accepted_tokens=None,
 ):
     o, _, state_checkpoints, _, _ = gdp_fwd_fake(
         q=q,
@@ -1675,6 +1694,14 @@ def gated_delta_product_open_chunk_size(num_heads: int, num_v_heads: Optional[in
     return open_chunk_size(num_heads, num_v_heads, num_k_heads)
 
 
+def gated_delta_product_window_limit(positions):
+    """The most tokens a window call of :func:`gated_delta_product` (``num_accepted_tokens``) may hold at each of
+    ``positions`` for every token behind its first to stay droppable: ``63 - positions % 64``, and 64 where the first
+    token is the last of a 64-token block.  A tensor gives a tensor of its dtype and device (no value is read on the
+    host), an int an int, a sequence a list."""
+    return window_limit(positions)
+
+
 def gated_delta_product(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1708,6 +1735,7 @@ def gated_delta_product(
     call_invariant: bool = False,
     open_chunk: Optional[torch.Tensor] = None,
     positions=None,
+    num_accepted_tokens: Optional[torch.Tensor] = None,
 ):
     """Gated DeltaProduct (GDP) linear attention.
 
@@ -1833,6 +1861,21 @@ def gated_delta_product(
             negative or would take the sequence past 8192 tokens, a ``state_indices`` entry outside the pool, and two
             sequences of one call that name one slot (both of them) are refused the same way.  The state row of an
             invalid slot is unspecified.
+        num_accepted_tokens: with ``open_chunk``, makes the call a window call of speculative decoding: an int32
+            ``[N]`` tensor on the device, as in the fused GDN verify step.  A window call brings each sequence its
+            next token and drafts behind it, and the slot's next window call names in ``num_accepted_tokens[i]`` how
+            many of those tokens are kept, the first included (at least 1), so its ``positions[i]`` is the window's
+            position plus that count.  Behind a call without ``num_accepted_tokens`` (a prefill, a decode step) the
+            count is 1 and the position the count the slot holds: 1 serves any call that starts at the count the
+            slot holds, where nothing is dropped.  The call drops the tokens the slot holds behind
+            ``positions[i]`` and runs its own from there, with the bytes one call over the kept sequence gives; it
+            may hold any number of tokens, and a sequence it brings none (with a position and count the slot would
+            accept) keeps its slot as it is, drafts included; at position 0 it restarts the slot.
+            A call without ``num_accepted_tokens`` then continues at the count the slot holds.  Tokens are droppable
+            while the slot's 64-token block is open: :func:`gated_delta_product_window_limit` is the most tokens a
+            window may hold for every draft to stay so.  A count that does not lead to the position, a position
+            behind the tokens the slot holds or in front of its last block boundary is refused as a position
+            mismatch is (NaN rows, the slot invalid).
 
     ``preceding_state_update`` / ``preceding_transition`` (context parallelism) and the fourth output
     ``composed_initial_state`` they add follow :func:`gated_delta_net` as well, and so do ``context`` (the forward
@@ -1851,6 +1894,8 @@ def gated_delta_product(
         raise ValueError("gated_delta_product: positions are the token counts of open_chunk slots, so open_chunk is required")
     if open_chunk is not None and state_indices is None:
         raise ValueError("gated_delta_product: open_chunk requires the state pool (initial_state with state_indices)")
+    if num_accepted_tokens is not None:
+        check_accepted(num_accepted_tokens, open_chunk, state_indices)
     if overwrite_initial_state or state_indices is not None:
         if initial_state is None:
             raise ValueError("gated_delta_product: overwrite_initial_state requires initial_state")
@@ -1891,6 +1936,7 @@ def gated_delta_product(
             call_invariant=bool(call_invariant),
             open_chunk=open_chunk,
             positions=positions if open_chunk is not None else None,
+            num_accepted_tokens=num_accepted_tokens,
         )
         if open_chunk is not None:
             return o, initial_state
