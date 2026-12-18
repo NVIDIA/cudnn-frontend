@@ -19,6 +19,8 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
 * ONE pass of 8,192 rows with ONE call of the drafter of 8,191 rows against 8,192 decode steps and 8,191 passes of the
   drafter at one row, and the same prompt in passes of 1,024 rows;
 * what the session calls for a prompt, in order, and on which plan;
+* what a session WITHOUT a drafter runs in front of a pass: nothing -- no tensor is made between the entry of the
+  route's loop and the first block call of the pass, where the kernel check of a traced pass would count a launch;
 * a wrong loop for each thing the drafter is handed: it fails the line of the drafter's cache, and the model's lines
   stay as they were;
 * what the route refuses of a session with draft tokens, by name: no drafter, a block of a plan of the prompt that is
@@ -343,6 +345,61 @@ def test_the_table_of_a_session_with_a_drafter_on_the_route_says_what_its_prompt
     for said in (loop.PROMPT_ROWS, loop.DRAFTER_ROWS.format(calls=18)):
         assert decode.count(said) == 1 and said not in routed
     assert built.routed.drafter.write_calls() == 6 and built.routed.drafter.calls_per_pass() == 18
+
+
+# ---------------------------------------------------------------------- a session without a drafter
+@pytest.mark.parametrize("sequences", [2, 4, 16])
+def test_a_session_without_a_drafter_makes_no_tensor_in_front_of_a_pass(sequences, monkeypatch):
+    """A session WITHOUT a drafter feeds a part of two tokens or more as one prompt pass and nothing in front of it.  The
+    kernel check of a traced pass (``tie_out.pass_kernel_check``) feeds one part through ``Session._feed_parts`` under
+    the profiler and holds every launch to the block call it stands in front of: the first is the embedding, whose
+    row declares one kernel.  At two sequences or more the first token of every sequence of a chunk is a view that is
+    not one block of memory, and a copy of it is a launch on a device -- made in front of the pass, a launch the
+    embedding's row does not declare.  Only a session with a drafter has a use for that row of ids (the drafter's
+    pass in front of a part).  So between the entry of the loop and the first block call of the pass every tensor
+    operation hands back a view of what it was handed: held here by the operations themselves, on the host, with the
+    part fed as the kernel check feeds it -- and the detector is run against the copy it is for."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from model_samples import Session, TextIO
+
+    class Made(TorchDispatchMode):
+        """Every tensor an operation hands back that stands in no memory it was handed, while ``open``."""
+
+        def __init__(self):
+            super().__init__()
+            self.open, self.made = True, []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if self.open:
+                handed = {t.untyped_storage().data_ptr() for t in (*args, *(kwargs or {}).values()) if isinstance(t, torch.Tensor)}
+                results = out if isinstance(out, (tuple, list)) else (out,)
+                self.made += [tuple(t.shape) for t in results if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in handed]
+            return out
+
+    model = _model()
+    session = Session(model, TextIO.synthetic(model.geometry.vocab), sequences=sequences, stack="reference", device="cpu", capacity=80, prefill=ROUTE)
+    session.load()
+    prompt = torch.randint(0, model.geometry.vocab, (sequences, 70), generator=torch.Generator().manual_seed(7), dtype=torch.int32)
+    tokens = 64
+    ids = prompt[:, :tokens].contiguous()  # the first part of a prompt, as the kernel check hands it over
+    session.pass_plan(tokens)  # the first use of the plan of this size comes before the traced window
+    seen, called, pass_call = Made(), [], session._pass_call
+
+    def first_call_closes(name, layer, *operands):
+        seen.open = False
+        called.append(name)
+        return pass_call(name, layer, *operands)
+
+    monkeypatch.setattr(session, "_pass_call", first_call_closes)
+    with seen:
+        session._feed_parts(ids, [(0, tokens)], python=True)
+    assert called[0] == "embedding" and session.state.position == tokens and session.prompt_record.parts == [(0, tokens)], "the part ran as one pass"
+    assert seen.made == [], f"{sequences} sequences: in front of the first block call of the pass the loop made tensors of the shapes {seen.made}"
+    with Made() as control:  # what the detector is for: the first token of every sequence is no view of one block of memory
+        ids[:, 0].contiguous()
+    assert control.made == [(sequences,)], control.made
 
 
 # ---------------------------------------------------------------------- a wrong loop for each thing the drafter is handed

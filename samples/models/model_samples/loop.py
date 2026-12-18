@@ -2054,14 +2054,15 @@ class Session:
         start, next_ids = parts[0][0], None
         for position, tokens in parts:
             chunk = ids[:, position - start : position - start + tokens]
-            first = chunk[:, 0].contiguous()
             if tokens > 1:
-                self._fill(first)  # with a drafter: in front of the pass, which writes its own last row where this pass reads the row before
+                if self.drafter is not None:  # in front of the pass, which writes its own last row where this pass reads the row before
+                    self._fill(chunk[:, 0].contiguous())
                 next_ids = self._pass(chunk.reshape(-1), tokens)
             elif self.drafter is not None:  # the decode step of the prompt: the session's own plan is its verify step's
+                first = chunk[:, 0].contiguous()
                 next_ids = self._feed(first) if python or not self._prompt_replays() else self._feed_replayed(first)
             else:
-                next_ids = self._prompt_step(first, python)
+                next_ids = self._prompt_step(chunk[:, 0].contiguous(), python)
             self.prompt_record.parts.append((position, tokens))
         return next_ids
 
