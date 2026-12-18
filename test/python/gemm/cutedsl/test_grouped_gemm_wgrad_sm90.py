@@ -250,6 +250,15 @@ def test_sm90_wgrad_rejects_scale_factors():
         run_wrapper(problem, sfa_tensor=scales, sfb_tensor=scales)
 
 
+@pytest.mark.parametrize("operand", ["a_tensor", "b_tensor"])
+def test_sm90_wgrad_rejects_negative_view_warm(operand):
+    # A negative view reads as its unresolved values; it is rejected on the cold call and on the memoized one.
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 256), m=256, n=256)
+    run_wrapper(problem)
+    with pytest.raises(ValueError, match="negative view"):
+        run_wrapper(problem, **{operand: torch._neg_view(problem[operand[0]])})
+
+
 @pytest.mark.parametrize(
     "overrides,match",
     [
