@@ -60,12 +60,13 @@ def _swizzled_mlp_tile_coord_i32(
     row_blocks: Int32,
     col_blocks: Int32,
     task_idx: Int32,
+    group_width: cutlass.Constexpr = MLP_SUPERGROUP_SIZE,
 ) -> tuple[Int32, Int32]:
     """Task index -> (row block, column block) of a ``row_blocks`` x ``col_blocks`` tile grid: row-major
-    inside supergroups of MLP_SUPERGROUP_SIZE columns, the row order reversed in every other supergroup
+    inside supergroups of group_width columns, the row order reversed in every other supergroup
     (ThunderKittens' swizzle); columns past the last full supergroup form one row-major section."""
 
-    supergroup_size = Int32(MLP_SUPERGROUP_SIZE)
+    supergroup_size = Int32(group_width)
     supergroup_numel = row_blocks * supergroup_size
     supergroup_idx = task_idx // supergroup_numel
     supersection_cols = (col_blocks // supergroup_size) * supergroup_size

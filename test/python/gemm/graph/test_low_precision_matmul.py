@@ -389,10 +389,11 @@ def float4_e2m1fn_x2_to_float32(fp4_tensor):
     return f32_tensor
 
 
-@pytest.mark.skipif(get_cc() < 100, reason="requires Blackwell or newer arch")
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 def test_low_precision_fp4_matmul(cudnn_handle):
+    if get_cc() < 100:
+        pytest.skip("requires Blackwell or newer arch")
     if not hasattr(torch, "float4_e2m1fn_x2"):
         pytest.skip("Current torch version does not support float4_e2m1fn_x2")
 

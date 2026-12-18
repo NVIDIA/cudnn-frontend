@@ -25,6 +25,7 @@ def test_decline_before_import(monkeypatch, scenario, reason, entry):
     assert_decline_before_import(FAMILY, monkeypatch, scenario, reason, entry)
 
 
+@pytest.mark.cpu_only_test
 def test_depthwise_is_explicit_opt_in(monkeypatch):
     assert_explicit_opt_in(FAMILY, monkeypatch)
 

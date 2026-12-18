@@ -16,6 +16,7 @@ from frost_test_utils import requires_bwd_engine_row, requires_dsl
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7), (12, 0)])
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("profile", ["dense", "negative_scale", "window", "deterministic", "grouped", "thd"])

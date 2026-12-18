@@ -21,6 +21,7 @@ NAMES = ("x", "cu_seqlens", "conv_weight", "A_log", "dt_bias", "norm_weight")
 SLOT_NAMES = ("state", "open_chunk", "conv_state", "state_indices", "positions", "out")
 
 
+@pytest.mark.cpu_only_test
 def test_widths_per_head_count():
     assert (entry.row_channels(24), entry.conv_channels(24), entry.out_channels(24)) == (18528, 16896, 1536)
     assert (entry.row_channels(6), entry.conv_channels(6), entry.out_channels(6)) == (4632, 4224, 384)
@@ -28,6 +29,7 @@ def test_widths_per_head_count():
     assert (block.row_channels, block.conv_channels, block.out_channels) == (61760, 56320, 5120)
 
 
+@pytest.mark.cpu_only_test
 def test_the_promise_is_stated_and_has_no_other_mode():
     block = entry.GdpBlockFused("cpu", 6)
     assert block.batch_invariant is True and block.call_invariant is True
@@ -38,12 +40,14 @@ def test_the_promise_is_stated_and_has_no_other_mode():
             entry.GdpBlockFused("cpu", 6, **{name: 1})
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("heads", (0, 1, 7, 82, 128, -6))
 def test_declines_an_unserved_head_count_by_name(heads):
     with pytest.raises(NotImplementedError, match="even head count"):
         entry.GdpBlockFused("cpu", heads)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("heads", (6.0, "6", None, True))
 def test_declines_a_head_count_that_is_not_an_int(heads):
     with pytest.raises(ValueError, match="heads must be an int"):
@@ -80,6 +84,7 @@ def host_check(positional, keyword, heads=6, **kw):
     return entry.check_binding(heads, *(positional[n] for n in NAMES), *(keyword[n] for n in SLOT_NAMES), **kw)
 
 
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks():
     positional, keyword = operands(lens=(5, 1, 9))
     assert host_check(positional, keyword, device="cpu") == (15, 3)
@@ -127,6 +132,7 @@ def mutations():
     }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("case", sorted(mutations()))
 def test_typed_declines_name_the_operand(case):
     name, change, error = mutations()[case]
@@ -137,6 +143,7 @@ def test_typed_declines_name_the_operand(case):
         host_check(positional, keyword)
 
 
+@pytest.mark.cpu_only_test
 def test_a_pool_without_a_slot_is_declined():
     from cudnn.linear_attention import gated_delta_product_open_chunk_size
     from cudnn.linear_attention.ops.gdp_open_chunk import check_open_chunk
@@ -151,6 +158,7 @@ def test_a_pool_without_a_slot_is_declined():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", NAMES + SLOT_NAMES)
 def test_an_operand_with_the_lazy_negative_bit_is_declined(name):
     """A view whose values are the negation of its stored bytes (``Tensor.is_neg()``): the kernels would read the bytes."""
@@ -167,6 +175,7 @@ def test_an_operand_with_the_lazy_negative_bit_is_declined(name):
             entry.GdpBlockFused("cpu", 6)(*(both[n] for n in NAMES), out=both["out"])
 
 
+@pytest.mark.cpu_only_test
 def test_the_dsl_gate_names_a_compiler_that_cannot_target_the_part(monkeypatch):
     from cudnn.frost import buffers
 
@@ -178,6 +187,7 @@ def test_the_dsl_gate_names_a_compiler_that_cannot_target_the_part(monkeypatch):
     assert "CUDA 13.4" in entry._dsl_error((10, 7)) and entry._dsl_error((10, 0)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_conv_state_slots_must_not_share_rows():
     positional, keyword = operands(slots=4)
     conv = entry.conv_channels(6)
@@ -187,6 +197,7 @@ def test_conv_state_slots_must_not_share_rows():
         host_check(positional, {**keyword, "conv_state": shared})
 
 
+@pytest.mark.cpu_only_test
 def test_a_written_buffer_must_not_overlap_another_operand():
     positional, keyword = operands()
     row, width = entry.row_channels(6), 6 * V
@@ -204,6 +215,7 @@ def test_a_written_buffer_must_not_overlap_another_operand():
         host_check(positional, keyword)
 
 
+@pytest.mark.cpu_only_test
 def test_an_operand_that_requires_grad_is_declined():
     positional, keyword = operands()
     positional["norm_weight"].requires_grad_()
@@ -235,6 +247,7 @@ def saved_record(heads, tokens, device="cpu", fill=None):
     return entry.GdpBlockSaved(**rows)
 
 
+@pytest.mark.cpu_only_test
 def test_the_saved_record_names_its_buffers():
     block = entry.GdpBlockFused("cpu", 6)
     shapes = block.saved_shapes(5)
@@ -288,6 +301,7 @@ def saved_mutations():
     return cases
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("case", sorted(saved_mutations()))
 def test_a_saved_record_is_declined_by_field(case):
     change, error, message = saved_mutations()[case]
@@ -315,6 +329,7 @@ def test_a_saved_record_is_declined_by_field(case):
         block.compile(*(positional[n] for n in NAMES), **call)
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_on_slots_declines_a_saved_record():
     positional, keyword = operands()
     with pytest.raises(NotImplementedError, match="saved is written by a stateless call only"):
@@ -789,6 +804,7 @@ def test_a_first_call_without_grad_takes_operands_that_require_grad(slots):
     assert not got.requires_grad and bits_equal(got, want)
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_with_some_slot_operands_is_declined():
     positional, keyword = operands()
     block = entry.GdpBlockFused("cpu", 6)

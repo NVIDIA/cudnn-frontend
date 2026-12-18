@@ -34,7 +34,7 @@ from cudnn.frost.tile_dsl.constants import MASK_CAUSAL, MASK_PADDED, MASK_SWA
 from cudnn.frost.tile_dsl import mask as mask_mod
 from cudnn.frost.tile_dsl.mask import _NEG_INF_BITS, MASK_BOUND_LIMIT, MASK_WORD_COLS, apply_mask_chunk
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _ALL_ONES = (1 << 32) - 1
 _SENTINELS = [_NEG_INF_BITS, float("-inf")]

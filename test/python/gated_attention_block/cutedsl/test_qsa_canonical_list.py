@@ -79,12 +79,14 @@ def _run(ids, counts, *, out=None, lens=True, top_k=None):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("top_k", [0, 2, 3, 6, 513, 516, 1024])
 def test_check_top_k_rejects_off_the_granule_grid_and_past_the_row(top_k):
     with pytest.raises(ValueError, match=f"multiple of {TOP_K_GRANULE} in \\[{TOP_K_MIN}, {TOP_K_MAX}\\]"):
         check_top_k(top_k)
 
 
+@pytest.mark.cpu_only_test
 def test_check_top_k_accepts_every_multiple_of_four_and_the_shape_rule_holds_whole_warps():
     for k in range(TOP_K_MIN, TOP_K_MAX + 1, TOP_K_GRANULE):
         check_top_k(k)
@@ -95,6 +97,7 @@ def test_check_top_k_accepts_every_multiple_of_four_and_the_shape_rule_holds_who
     assert moved_bytes(2048, 512) == 2 * 2048 * 512 * 4 + 2 * 2048 * 4
 
 
+@pytest.mark.cpu_only_test
 def test_the_row_width_is_the_blocks_top_k():
     """``TOP_K_MAX`` (the network's 512-slot width) IS the block's ``QSA_TOP_K`` -- a coupling the kernel states by comment only; pinned
     here so a change of either constant fails by name (``check_top_k`` would otherwise refuse the block's ``top_k`` loudly, never silently)."""

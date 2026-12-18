@@ -16,7 +16,7 @@ import torch.nn.functional as F
 import cudnn.fla as fla_api
 import cudnn.fla.gated_mlp as gated_mlp
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 class _FakeSwiGLULinear(torch.nn.Module):

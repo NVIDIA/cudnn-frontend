@@ -9,7 +9,7 @@ import pytest
 from cudnn.linear_attention.cake.kda_det_engine import check_contract
 from linear_attention.cake.test_gdn_cake_contract import facts
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize(

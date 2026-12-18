@@ -2024,6 +2024,8 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         scale_softmax=facts.scale,
         tile_m=requested.tile_m if requested is not None else None,
         tile_n=requested.tile_n if requested is not None else None,
+        # An explicit body engine fixes its body; the row and its siblings derive it from the declaration.
+        **({"implementation": spec.capabilities.implementation} if api_type == _SM100_D128_FP8 and spec.capabilities.implementation else {}),
         # Derived like the f16 lowering's (a padded graph carries both length tensors; THD routes its lengths through the
         # setup metadata, not the compiled-in padding mask).  Unreachable while the row's `Capabilities.padded` is False --
         # eligibility declines a padded graph before lowering -- and the adapter's typed decline backstops the arm no body
@@ -2546,6 +2548,19 @@ def _sm107_d512_spec() -> EngineSpec:
 
 
 def _sm100_d128_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    """The row's declaration bounds. Determinism unspecified is no constraint: a dense GQA / MQA graph outside the
+    accumulation envelope is admitted when the kernel pair serves it, as it would under a deterministic request."""
+    reason = _sm100_d128_body_mismatch(facts, version)
+    if reason is None or facts.deterministic or facts.thd or facts.h_q == facts.h_kv:
+        return reason
+    if _sm100_d128_body_mismatch(replace(facts, deterministic=True), version) is not None:
+        return reason
+    from .d128_selection import PAIR_OWNER, legal_implementations
+
+    return None if legal_implementations(facts, version, grouped_accumulation=False) == (PAIR_OWNER,) else reason
+
+
+def _sm100_d128_body_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     """Pure declaration bounds shared with the dense, THD and grouped adapters."""
     grouped = facts.h_q != facts.h_kv
     if facts.deterministic and facts.thd:
@@ -2661,7 +2676,10 @@ def _sm100_d128_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Opt
 def _sm100_d128_implementations(facts):
     from .d128_selection import legal_implementations
 
-    return legal_implementations(facts, cutedsl_state()[1])
+    version = cutedsl_state()[1]
+    grouped_dense = facts.h_q != facts.h_kv and not facts.thd and not facts.deterministic
+    accumulation = not grouped_dense or _sm100_d128_body_mismatch(facts, version) is None
+    return legal_implementations(facts, version, grouped_accumulation=accumulation)
 
 
 def _sm100_d128_spec() -> EngineSpec:
@@ -2841,12 +2859,21 @@ def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) ->
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
     on_pair = _sm100_q.d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic)
-    if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF and not on_pair:
+    pair_serves = _sm100_q.d128_fp8_pair_serves_window(facts.window_left, facts.s_q, facts.s_kv)
+    if not on_pair and not _sm100_d128_fp8_accumulation_serves(facts) and not pair_serves:
         return "FP16 gradients are not served on the grouped d64 route"
-    # The pair's dQ consumer waits for a first K stage even when a query tile's window holds no key.
-    if on_pair and facts.window_left is not None and facts.s_q > facts.s_kv + facts.window_left:
+    if on_pair and not pair_serves:
         return "the fp8 pair serves a sliding window while every query row keeps a key (S_q <= S_kv + left offset)"
     return None
+
+
+def _sm100_d128_fp8_accumulation_serves(facts: "ga.SdpaGraphFacts") -> bool:
+    """The accumulation body's grouped D64 route stores no FP16 gradients."""
+    return not (facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF)
+
+
+def _sm100_d128_fp8_implementations(facts: "ga.SdpaGraphFacts"):
+    return _sm100_q.select_d128_fp8(facts, _sm100_d128_fp8_accumulation_serves(facts))
 
 
 def _sm100_d128_fp8_spec() -> EngineSpec:
@@ -2871,7 +2898,7 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
             layouts=frozenset({"bshd"}),
             deterministic=True,  # the pair only: the accumulation body declines it
             declaration_check=_sm100_d128_fp8_declaration_mismatch,
-            select_implementation=_sm100_q.select_d128_fp8,
+            select_implementation=_sm100_d128_fp8_implementations,
             delegated=frozenset({_sm100_q.D128_FP8_PAIR, _sm100_q.D128_FP8_ACCUMULATION}),
         ),
         lower=partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8),
