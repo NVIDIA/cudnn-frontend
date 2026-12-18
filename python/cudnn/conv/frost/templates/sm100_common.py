@@ -28,7 +28,8 @@ _TENSOR_ALIGN_BITS = _TENSOR_ALIGN_BYTES * _BITS_PER_BYTE
 _TMEM_COLS = 512
 _MIN_AB_STAGES = 2
 _MAX_AB_STAGES = 6
-_NUM_C_STAGES = 2
+_MIN_C_STAGES = 2
+_MAX_C_STAGES = 4
 
 # Pipeline stage counts, warp roles, and synchronization constants
 _NUM_ACC_STAGES = 2
@@ -289,14 +290,15 @@ def _smem_bytes(
     epi_datapath: _EpiDatapath,
     c_dtype: Type[Numeric],
     num_ab_stages: int,
+    num_c_stages: int = _MIN_C_STAGES,
 ) -> int:
     a_stage_bytes = a_layout if isinstance(a_layout, int) else a_layout.stage_bytes
     b_stage_bytes = b_layout if isinstance(b_layout, int) else b_layout.stage_bytes
-    c_bytes = _NUM_C_STAGES * epi_datapath.c_tile_rows * epi_datapath.subtile_n * c_dtype.width // _BITS_PER_BYTE
+    c_bytes = num_c_stages * epi_datapath.c_tile_rows * epi_datapath.subtile_n * c_dtype.width // _BITS_PER_BYTE
     return _SMEM_ALIGNMENT + _align_up(num_ab_stages * a_stage_bytes) + _align_up(num_ab_stages * b_stage_bytes) + _align_up(c_bytes)
 
 
-def _select_ab_stages(
+def _select_pipeline_stages(
     a_layout: MNMajorOperandLayout | int,
     b_layout: MNMajorOperandLayout | int,
     epi_datapath: _EpiDatapath,
@@ -305,11 +307,22 @@ def _select_ab_stages(
     stages: int | None = None,
     *,
     op_name: str = "frost_conv_wgrad",
-) -> int:
+) -> tuple[int, int]:
+    """Select maximal AB stages, then widen C staging to 4 if leftover SMEM allows.
+
+    AB pipelining always takes priority (with ``_MIN_C_STAGES`` reserved). Any
+    remaining shared memory upgrades C staging to ``_MAX_C_STAGES`` (power-of-two
+    so the epilogue ring index stays a bitmask) without sacrificing an AB stage.
+    """
     if stages is not None and (type(stages) is not int or stages not in range(_MIN_AB_STAGES, _MAX_AB_STAGES + 1)):
         raise ValueError(f"{op_name}: stages must be in [{_MIN_AB_STAGES}, {_MAX_AB_STAGES}], got {stages}")
     cap = _MAX_AB_STAGES if stages is None else stages
+    ab_stages = None
     for candidate in range(cap, _MIN_AB_STAGES - 1, -1):
-        if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, candidate) <= smem_capacity_bytes:
-            return candidate
-    raise ValueError(f"{op_name}: operand stages do not fit in shared memory")
+        if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, candidate, _MIN_C_STAGES) <= smem_capacity_bytes:
+            ab_stages = candidate
+            break
+    if ab_stages is None:
+        raise ValueError(f"{op_name}: operand stages do not fit in shared memory")
+    c_stages = _MAX_C_STAGES if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, ab_stages, _MAX_C_STAGES) <= smem_capacity_bytes else _MIN_C_STAGES
+    return ab_stages, c_stages

@@ -90,7 +90,6 @@ from .sm100_common import (
     _MMA_WARP_ID,
     _NON_EPI_REG_COUNT,
     _NUM_ACC_STAGES,
-    _NUM_C_STAGES,
     _NUM_EPI_WARPS,
     _NUM_WARPS,
     _SMEM_ALIGNMENT,
@@ -107,8 +106,8 @@ from .sm100_common import (
     _c_smem_swizzle,
     _check_tile_config,
     _mma_kind_for_dtype,
-    _select_ab_stages,
     _select_epi_datapath,
+    _select_pipeline_stages,
     _to_tensor_map_swizzle,
 )
 
@@ -136,6 +135,7 @@ def _kernel(
     epi_datapath: cutlass.Constexpr[_EpiDatapath],
     epilogue_op: cutlass.Constexpr[Callable[[Any], Any]],
     ab_stages: cutlass.Constexpr[int],
+    c_stages: cutlass.Constexpr[int],
     padding: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
     stride: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
     dilation: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
@@ -190,9 +190,8 @@ def _kernel(
     # starts on a swizzle boundary.
     smem_a = cutlass.Array(cutlass.Int8, ab_stages * a_layout.stage_bytes, space=cutlass.AddressSpace.smem, alignment=_SMEM_ALIGNMENT)
     smem_b = cutlass.Array(cutlass.Int8, ab_stages * b_layout.stage_bytes, space=cutlass.AddressSpace.smem, alignment=_SMEM_ALIGNMENT)
-    # Epilogue staging: two fragments, alternating, so a bulk store can still be
-    # reading one while the next fragment is written.
-    smem_c = cutlass.Array(c_dtype, _NUM_C_STAGES * c_stage_elements, space=cutlass.AddressSpace.smem, alignment=_SMEM_ALIGNMENT)
+    # Epilogue staging ring: c_stages fragments so bulk stores overlap the next writes.
+    smem_c = cutlass.Array(c_dtype, c_stages * c_stage_elements, space=cutlass.AddressSpace.smem, alignment=_SMEM_ALIGNMENT)
     if warp_idx == _ALLOCATOR_WARP_ID:
         if prims.elect_sync():
             # mbarrier_init is elect-safe: one lane per CTA initializes.
@@ -459,9 +458,9 @@ def _kernel(
                 epi_regs = epilogue_op(acc_regs)
                 # Ensure this warp's previous bulk read from this staging slot
                 # has completed before any lane of the warp overwrites it.
-                prims.cp_async_bulk_wait_group(_NUM_C_STAGES - 1, read=True)
+                prims.cp_async_bulk_wait_group(c_stages - 1, read=True)
                 cute.arch.sync_warp()
-                # This fragment's staging slot: two of them, swapped per subtile.
+                # This fragment's staging slot in the c_stages ring.
                 # Every datapath writes its contiguous per-lane vector with the
                 # same swizzle the host dW descriptor uses.
                 smem_c_stage = smem_c.subview(c_stage_idx * c_stage_elements)
@@ -489,7 +488,7 @@ def _kernel(
                 # the next staging write guarantees the previous fragment's SMEM
                 # reads are done before reuse.
                 prims.cp_async_bulk_commit_group()
-                c_stage_idx ^= 1  # swap staging fragments for the next subtile
+                c_stage_idx = (c_stage_idx + 1) & (c_stages - 1)
             acc_stage_idx += 1
             if acc_stage_idx == _NUM_ACC_STAGES:
                 acc_stage_idx = 0
@@ -550,7 +549,7 @@ class _WgradKernel:
         # store kind and the epilogue warp split. The device SMEM sizing and the
         # host dW descriptor both read it, so they cannot drift.
         self.epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-        self.ab_stages = _select_ab_stages(
+        self.ab_stages, self.c_stages = _select_pipeline_stages(
             self.a_layout,
             self.b_layout,
             self.epi_datapath,
@@ -645,6 +644,7 @@ class _WgradKernel:
             epi_datapath,
             self.epilogue,
             self.ab_stages,
+            self.c_stages,
             padding,
             stride,
             dilation,
@@ -680,7 +680,7 @@ def compile(
         minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
     )
     epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-    ab_stages = _select_ab_stages(a_layout, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages)
+    ab_stages, _ = _select_pipeline_stages(a_layout, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages)
     return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages)
 
 
