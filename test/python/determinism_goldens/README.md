@@ -2039,6 +2039,18 @@ poisoned launches each; the unsafe control failed 200 of 200. The Lean model bui
 skipped: no Lean toolchain on the host. SM103 (where develop's decode placement runs this
 converter) and SM107 are unverified for this change.
 
+Update 2026-12-18 PT: merged with develop at `f56a12702`. The kernel is unchanged; the changes
+are in the checks around it. The generated Lean cases now hold the records of every widen the
+`A_WIDEN` knob pins (30 more records), and a new L0 check pins each mode on the grid and finds its
+plan among them (before the generator change it failed on 12 pinned plans). The near-best test
+prices a pick against the fastest leg the kernel still admits (`_schedule.tf32_admits`), and the
+sweep's pinned legs skip the SM103 router decode placement. On the same SM100 host and runtime,
+revision `700c11b74`, the L0 command above ran **115 passed, 39 skipped, 1 failed**: the same
+backward-graph failure and the same skips (16 goldens, 15 FlashInfer, 8 SM103 placements). The
+TF32 set ran **22 passed, 8 skipped**, and `-m "L0 and cpu_only_test"` over `gemm/batch_invariant`
+and `core/test_knob_vocabulary.py` with no visible GPU ran **24 passed**. The Lean model build
+(L1) was not run. SM103 and SM107 remain unverified.
+
 ### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
 
 A new class of the dense kernel: an FP32 weight read as TF32 by `tcgen05.mma kind::tf32`
