@@ -699,9 +699,13 @@ def _host_wgmma(
     batch = I32(k.shape[0])
     key_splits = I32(1)
     if cutlass.const_expr(pos is not None):
-        # Aim for one wave. Cap the split count at one CTA per two tiles of kbar capacity.
+        # Limit the grid to one CTA per two key tiles of kbar capacity.
+        split_cap = I32(k.shape[1]) // (2 * _TILE_K)
         splits_per_tile = sm_count // batch // cute.math.max(I32(1), q_tiles)
-        key_splits = cute.math.max(I32(1), cute.math.min(splits_per_tile, I32(k.shape[1]) // (2 * _TILE_K)))
+        key_splits = cute.math.max(I32(1), cute.math.min(splits_per_tile, split_cap))
+        # If two splits spill into a second wave, three can use that wave more fully.
+        if (splits_per_tile == 1) & (q_tiles <= (2 * sm_count) // (3 * batch)) & (split_cap >= 3):
+            key_splits = I32(3)
     grid = (q_tiles, batch, key_splits)
     block = ((NUM_CWG + 1) * _WG_THREADS, 1, 1)
     slab_cols = cutlass.const_expr(128 if k.element_type == cutlass.Float8E4M3FN else 64)
