@@ -734,7 +734,9 @@ class QwenDense:
         A session with a drafter records two steps and counts each by this arithmetic: its verify step at the rows of
         that step, ``sequences`` x tokens, and its prompt's decode step at its sequences.  At one sequence and six
         tokens that is 22 MiB + 2 MiB for the published model and 2 MiB + 2 MiB for the two-layer model, and what the
-        two recordings of such a run took on compute capability 10.0; a run prints what each took beside the count."""
+        two recordings of such a run took on compute capability 10.0; a run prints what each took beside the count.
+        Where it records its drafter's passes too, their two sequences are counted by the drafter's arithmetic
+        (``QwenDenseDrafter.recorded_passes_bytes``)."""
         mib = 1 << 20
         logits = 2 * self.geometry.vocab * sequences
         large = 0 if logits < mib else max(20 * mib, -(-logits // (2 * mib)) * 2 * mib)

@@ -2744,11 +2744,16 @@ class _StandInGraph:
     tensors the first pass returned (a replay writes where the recorded pass allocated) and takes the host's side of
     it back, which a replay never moves.  So a replay computes the step from the ids buffer and the cursor's rows, at
     fixed addresses, as a recorded sequence does.  ``session`` is set by the test; ``refuse`` makes the next pass raise
-    behind its last launch; ``stated`` is what ``nodes()`` answers; every graph that was built is in ``built``."""
+    behind its last launch; ``stated`` is what ``nodes()`` answers; every graph that was built is in ``built``.
+
+    As a build that keeps the recorded sequence, the stand-in makes the launchable form of a sequence where it is asked
+    to (``instantiate``) and, where it was not, at the first replay: ``launchable`` is what the test said was running
+    then (``inside``), ``None`` until then."""
 
     session = None
     refuse = None
     stated = None
+    inside = "outside every request"
     built: list = []
 
     @staticmethod
@@ -2757,14 +2762,19 @@ class _StandInGraph:
 
     def __init__(self, device):
         self.device, self.body, self.out, self.replays, self.released = device, None, None, 0, False
+        self.launchable = None
         type(self).built.append(self)
 
     @staticmethod
     def fixed(state) -> tuple:
         """``(cursors, tensors)``: the cursors of ``state`` -- its step's and, on a state of several tokens per sequence,
-        its prompt's -- and every tensor a recorded step of it reads or writes at a fixed address beside the state's own:
-        the cursors' ids and rows, the kept-count row, the kept rows, the pair."""
-        tables = (state.table, state.table.single)
+        its prompt's, and those of its drafter's cache where the passes of a drafter are recorded -- and every tensor a
+        recorded step of it reads or writes at a fixed address beside the state's own: the cursors' ids and rows, the
+        kept-count row, the kept rows, the pair."""
+        tables = [state.table, state.table.single]
+        draft = getattr(state.draft, "table", None)
+        if draft is not None:
+            tables += [draft, draft.single]
         cursors = [table.cursor for table in tables if table is not None and table.cursor is not None]
         held = [t for cursor in cursors for t in (cursor.ids, cursor.positions, cursor.slots, cursor.lengths)]
         if state.pair is not None:
@@ -2791,12 +2801,18 @@ class _StandInGraph:
         self.body, self.out = body, tuple(torch.zeros_like(t) for t in out)  # what a recorded pass returns holds nothing yet
         return self.out
 
+    def instantiate(self):
+        if self.launchable is None:
+            self.launchable = type(self).inside
+
     def replay(self):
         assert not self.released, "a released sequence is not replayed"
+        self.instantiate()  # a sequence that was not made launchable where it was recorded is, in front of its first launch
         self.replays += 1  # the launch is issued, whatever the pass then does
         session = type(self).session
         state = session.state
         host = (state.position, state.hidden, state.greedy, state.verify_steps, session._calls)
+        python, rows = session.python_calls, session._draft_rows  # a replay launches no block from Python
         accounts = [cursor.position for cursor in self.on]
         for cursor in self.on:
             cursor.on = True
@@ -2810,6 +2826,7 @@ class _StandInGraph:
             if self.slots_on:
                 state.slots.on = False
             state.position, state.hidden, state.greedy, state.verify_steps, session._calls = host
+            session.python_calls, session._draft_rows = python, rows
         for kept, new in zip(self.out, out):
             kept.copy_(new)
 
@@ -2821,7 +2838,7 @@ class _StandInGraph:
 
 
 @contextlib.contextmanager
-def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False, **more):
+def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False, passes=False, **more):
     """Inside: a session of the tiny model on the CPU whose step is recorded and replayed through ``_StandInGraph``: the
     reference stack with every block said to be held by a recorded sequence, and an attention preparation that asks
     for a paged cache with its tables and READS them the way an adapter to a kernel does -- the rows ``at`` and
@@ -2834,7 +2851,12 @@ def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False
 
     ``follow``: the two stand-ins compute with what they READ and hold nothing -- the position of the rows, the count of
     the row -- as a kernel does.  For the planted faults: a wrong row then moves the bytes of the step, where the
-    default raises at the first wrong row."""
+    default raises at the first wrong row.  ``follow="all"``: so does the attention preparation of the drafter's
+    passes, on the rows of the drafter's cache; its lengths are still held to the rows it read.
+
+    ``passes``: whether the drafter's plans say that a recorded sequence can hold their calls.  ``False`` leaves one
+    block of the drafter's one-row plan saying no, the form in which the verify step is recorded and the drafter's
+    passes are launched from Python: a plan on a fallback row, an installation that declines the capture."""
     import model_samples
     from model_samples import loop, providers
     from model_samples.qwen_dense import QwenDenseDrafter
@@ -2860,6 +2882,13 @@ def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False
             _, lengths = cache.attended(position)
             if follow and cache.table is session.state.table:  # a verify step of the session: at the position its rows name
                 return chain(self, qkv, cache, int(positions[0, 0]), params)
+            drafts = getattr(session.state.draft, "table", None)
+            if (
+                follow == "all" and drafts is not None and (cache.table is drafts or cache.table is drafts.single)
+            ):  # a pass of the drafter, as a kernel reads it
+                at = int(positions[0, 0])
+                assert lengths.tolist() == [at + cache.tokens] * cache.sequences, f"the lengths of the drafter's rows at {at}: {lengths.tolist()}"
+                return chain(self, qkv, cache, at, params)
             # a step's rows stand sequence by sequence; a window of the cache (a check runs some sequences alone) keeps its own slots
             rows = [(cache.first + i, t) for i in range(cache.sequences) for t in range(cache.tokens)]
             assert positions.tolist() == [[position + t for _, t in rows]] * 3, f"the position rows at {position}: {positions.tolist()}"
@@ -2878,8 +2907,14 @@ def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False
 
         stand_in.__call__, recurrent.__call__ = reads_the_rows, reads_the_count
         session.plan_table()
-        session.load()
-        yield session, Graph
+        if not passes and session.draft_plan is not None:
+            session.draft_plan["draft.silu_mul"].captures = False
+        try:
+            session.load()
+            yield session, Graph
+        finally:
+            if not passes and session.draft_plan is not None:
+                del session.draft_plan["draft.silu_mul"].captures
 
 
 def _prompts(session, length, seed=2):
@@ -3270,26 +3305,34 @@ def _stream(monkeypatch, prompt, new):
     return [ids[0] for ids in chosen]
 
 
-def _speculated(session, prompt, stream, schedule, between=None):
+def _speculated(session, prompt, stream, schedule, between=None, unforced=False):
     """A prompt and one step of speculative decoding per entry of ``schedule`` -- how many drafted tokens the step is drafted
     to keep --, as a run's loop makes them: ``speculate`` on forced drafts, the ONE host read of the pair, the greedy
     rule on the host, ``accept``.  ``between(index)`` runs in front of step ``index``.  Returns what a test compares,
     by line: the pairs as the host read them, the kept counts, the tokens, the record (windows, chosen ids, logits, the
     drafter's proposals), the prompt's record, what the state stands on, the drafter's whole pool, the last
     final-norm rows.  The drafts of a step follow the tokens the walk has produced, as far as the plain stream
-    reaches: a walk that was moved back (a restored snapshot) drafts from the stream's end."""
+    reaches: a walk that was moved back (a restored snapshot) drafts from the stream's end.
+
+    A session of several sequences is fed the prompt and the drafts in every sequence: one count for the set.
+    ``unforced``: the steps verify what the drafter proposed -- the window as the passes left it -- and keep what the
+    greedy rule keeps of it; ``schedule`` then says how many steps."""
     from model_samples import sampling, tie_out
 
-    k, vocab = session.draft_tokens, session.model.geometry.vocab
-    produced = list(session.read(session.prefill([prompt])))
+    k, vocab, rows = session.draft_tokens, session.model.geometry.vocab, session.sequences
+    produced = list(session.read(session.prefill([prompt] * rows)))[:1]
+    session.python_behind_prompt = session.python_calls  # the block calls launched from Python up to the first step
     pairs, counts = [], []
     for index, length in enumerate(schedule):
         if between is not None:
             between(index)
-        drafts = tie_out.forced_drafts(stream[min(len(produced), len(stream) - k - 1) :], length, k, vocab)
-        pair = session.read(session.speculate(torch.tensor([drafts], dtype=torch.int32)))
-        ((window, greedy),) = pair
-        counts.append(sampling.accepted(window, greedy))
+        force = None
+        if not unforced:
+            drafts = tie_out.forced_drafts(stream[min(len(produced), len(stream) - k - 1) :], length, k, vocab)
+            force = torch.tensor([drafts] * rows, dtype=torch.int32)
+        pair = session.read(session.speculate(force))
+        window, greedy = pair[0]
+        counts.append(sampling.accepted([window for window, _ in pair], [chosen for _, chosen in pair]))
         session.accept(counts[-1])
         produced += greedy[: counts[-1] + 1]
         pairs.append(pair)
@@ -3322,18 +3365,20 @@ def _differ(mine, theirs) -> set:
     return {name for name in mine if not equal(mine[name], theirs[name])}
 
 
-def _walk(monkeypatch, k, schedule, capture, between=None, requests=1, **more):
+def _walk(monkeypatch, k, schedule, capture, between=None, requests=1, unforced=False, other=False, **more):
     """One walk of ``schedule`` at ``k`` draft tokens behind the prompt of ``PROMPT`` tokens -> ``(lines, session facts)``.
     ``requests``: the walk is made that many times on ONE state, a reset in place between two; the lines and the facts
-    are the last request's.  ``between(session, request, index)`` runs in front of step ``index`` of a request."""
+    are the last request's.  ``between(session, request, index)`` runs in front of step ``index`` of a request.
+    ``unforced``: as ``_speculated``.  ``other``: every request behind the first is on a prompt of its own."""
     new = 1 + sum(count + 1 for count in schedule) + k + 1
-    prompt = _prompts_of(PROMPT)
-    stream = _stream(monkeypatch, prompt, new)
+    prompts = [_prompts_of(PROMPT, seed=2 + (request if other else 0)) for request in range(requests)]
+    streams = [_stream(monkeypatch, prompt, new) for prompt in prompts[: requests if other else 1]] * (1 if other else requests)
     with _recording(monkeypatch, capacity=PROMPT + new + k + 2, capture=capture, draft_tokens=k, drafter=True, **more) as (session, graphs):
         for request in range(requests):
             if request:
                 session.reset(fresh=False)
-            lines = _speculated(session, prompt, stream, schedule, None if between is None else (lambda index: between(session, request, index)))
+            step = None if between is None else (lambda index: between(session, request, index))
+            lines = _speculated(session, prompts[request], streams[request], schedule, step, unforced)
         session.read_tail()
         facts = dict(
             handed=list(session.handed),
@@ -3344,6 +3389,9 @@ def _walk(monkeypatch, k, schedule, capture, between=None, requests=1, **more):
             position=session.state.position,
             reasons=(session.python_reason, session.prompt_reason),
             pairs=[[list(row) for row in pair[0]] for pair in session.pairs_read],
+            drafted=session.drafted,
+            draft_reason=session.draft_reason,
+            python=(session.python_behind_prompt, session.python_calls),
         )
     return lines, facts
 
@@ -3637,6 +3685,388 @@ def test_a_hand_over_that_writes_every_time_hides_a_wrong_keep_and_fails_its_cou
     assert not facts["parts"]["position rows"], "behind the request the rows stand one too far"
 
 
+# ---------------------------------------------------------------------- the drafter's passes as recorded sequences
+#: what the one writer outside a recording writes in a request whose drafter's passes are replays too: in front of the
+#: first step the verify step's two, the drafter's one-token rows and the two inputs of its first pass; in front of the
+#: second the rows of the drafter's first pass at the rows of a verify step; behind it nothing
+DRAFTED_STEPS = FIRST_STEP + [
+    ("draft", 0, "drafter rows of one token"),
+    ("draft", 0, "first row and first id"),
+    ("draft", 1, "drafter rows of a verify step"),
+]
+
+
+def _drafted_walk(monkeypatch, k, schedule, **more):
+    """``_walk`` of a session that records its drafter's passes beside its verify step."""
+    return _walk(monkeypatch, k, schedule, capture=True, passes=True, **more)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 2, 3, 4, 5])
+def test_a_request_whose_drafter_passes_are_replays_is_the_request_launched_from_python(monkeypatch, k):
+    """A session with a drafter whose plans say that a recorded sequence can hold their calls records the drafter's
+    passes too -- those of a step behind a verify step and those of the first step behind a prompt -- against the same
+    session launched from Python, on the host through a stand-in sequence, at every draft-token count that is
+    recorded: the prompt of 58 tokens and 64 steps on forced drafts by the schedule of ``tie_out.kept_schedule``,
+    across the end of the first page.  Equal byte for byte in every line of the walk, the drafter's proposals and its
+    whole pool among them.
+
+    A step is then two replays and launches NO block from Python: the count of block calls launched from Python does
+    not move between the first step and the last.  Per request the passes of a first step are replayed once and
+    those of a step behind a verify step in every other step; neither reason is set.  The rows a pass reads stand
+    where the host's integers stand in every pass (the stand-in holds them), and behind the request the two cursors
+    of the drafter's cache are held to arithmetic from host integers with the verify step's (``read_tail``).  The one
+    writer outside a recording wrote in front of the first two steps and nothing behind them."""
+    from model_samples import tie_out
+
+    schedule = tie_out.kept_schedule(k, 64)
+    want, eager = _walk(monkeypatch, k, schedule, capture=False)
+    assert want["kept"] == schedule and not eager["drafted"] and eager["python"][1] > eager["python"][0]
+    got, facts = _drafted_walk(monkeypatch, k, schedule)
+    assert _differ(got, want) == set()
+    assert facts["mixed"] and facts["drafted"] and facts["reasons"] == ("", "") and facts["draft_reason"] == ""
+    assert facts["replays"] == [64, PROMPT, 63, 1], "the verify step, the prompt's step, the passes of a step, the passes of a first step"
+    assert facts["python"][1] == facts["python"][0], "no block call of a step was launched from Python"
+    assert facts["tail"] == (True, True, facts["position"]) and all(facts["parts"].values()) and len(facts["parts"]) == 7
+    assert facts["handed"] == DRAFTED_STEPS
+    # the form in which the drafter's plan says no: the same lines, and every pass of every step launched from Python
+    mixed, said = _walk(monkeypatch, k, schedule, capture=True)
+    assert _differ(mixed, want) == set() and said["mixed"] and not said["drafted"] and said["replays"] == [64, PROMPT]
+    assert said["python"][1] - said["python"][0] == 64 * k * 18 and said["draft_reason"].startswith("draft.silu_mul is served by ")
+    assert said["draft_reason"].endswith(", which a recorded launch sequence cannot hold") and said["handed"] == FIRST_STEP
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 3, 5])
+def test_the_rows_of_a_recorded_drafter_pass_stand_where_the_hosts_integers_stand(monkeypatch, k):
+    """The cursors of the drafter's cache over two requests on ONE state (a session with a drafter serves one sequence):
+    every pass of every replay is handed the rows of the position the host's integers name -- the position, slot and
+    length rows, which the stand-in holds at each read, and which a step launched from Python selects from the tables
+    by a host integer.  The second request is handed over at its first two steps as the first, with the prompt's
+    rows and the kept count the first request left; the walk is the walk launched from Python in every line."""
+    walk = [0, k, 1, 0, k, k, 0, 1] if k > 1 else [0, 1, 0, 1]  # ends on a kept count other than 0
+    want, _ = _walk(monkeypatch, k, walk, capture=False, requests=2)
+    got, facts = _drafted_walk(monkeypatch, k, walk, requests=2)
+    assert _differ(got, want) == set() and facts["drafted"]
+    assert facts["replays"] == [2 * len(walk), 2 * PROMPT, 2 * (len(walk) - 1), 2]
+    assert all(facts["parts"].values()) and len(facts["parts"]) == 7
+    assert facts["handed"] == [("prompt", 0, "position rows"), FIRST_STEP[0], ("verify", 0, "kept count"), FIRST_STEP[1], *DRAFTED_STEPS[2:]]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 3, 5])
+def test_an_unforced_request_holds_the_window_the_recorded_passes_wrote(monkeypatch, k):
+    """A request that verifies what the drafter proposed (no forced drafts): the last launch of the recorded passes
+    copies the proposals into the window of the verify step, and no copy from Python stands behind it.  The windows,
+    the pairs and the logits of every step are those of the request launched from Python, with every other line."""
+    steps = [k] * 16
+    want, _ = _walk(monkeypatch, k, steps, capture=False, unforced=True)
+    got, facts = _drafted_walk(monkeypatch, k, steps, unforced=True)
+    assert _differ(got, want) == set() and facts["drafted"] and facts["replays"] == [16, PROMPT, 15, 1]
+    assert [window[1:] for window in got["windows"].tolist()] == got["proposals"].flatten(1).tolist(), "the window holds the drafter's own proposals"
+
+
+def _plant_drafter(monkeypatch, fault):
+    """Plant one wrong loop in what the recorded passes of a drafter and their hand-over do: nothing a step launched from
+    Python runs."""
+    from model_samples import loop, state
+
+    session = loop.Session
+
+    def table(single):
+        tables = loop.LaunchGraph.session.state.draft.table  # of the session the stand-in sequences belong to
+        return tables.single if single else tables
+
+    advance = state.Cursor.advance
+    if fault == "the drafter goes on from row 0":
+        monkeypatch.setattr(session, "_kept_row", lambda self, rows: rows.index_select(0, self.state.kept_base))
+    elif fault == "the drafter's rows not moved":
+        monkeypatch.setattr(state.Cursor, "advance", lambda self, by=None: None if by is not None and self.table is table(False) else advance(self, by))
+    elif fault == "the drafter's row not set":
+        monkeypatch.setattr(session, "_row_from", lambda self, wide, row: None)
+    elif fault == "the drafter's row not moved behind a pass":
+        monkeypatch.setattr(state.Cursor, "advance", lambda self, by=None: None if by is None and self.table is table(True) else advance(self, by))
+    elif fault == "the drafter's row one length too long":
+        row_from = session._row_from
+        monkeypatch.setattr(session, "_row_from", lambda self, wide, row: (row_from(self, wide, row), row.lengths.add_(1)) and None)
+    elif fault == "the drafter's rows moved once more behind the passes":
+        into = session._into_window
+
+        def moved(self, drafts):
+            cursor = table(False).cursor
+            if cursor.on:  # the passes of a step behind a verify step: the rows of their first pass, behind the row that was set from them
+                advance(cursor, torch.ones((), dtype=torch.int64))
+            return into(self, drafts)
+
+        monkeypatch.setattr(session, "_into_window", moved)
+    elif fault == "the window copy one token off":
+        monkeypatch.setattr(session, "_into_window", _one_off)
+    elif fault in ("the drafter's rows not handed over", "pass-0 inputs not handed over", "the inputs of a first step not handed over"):
+        hand_over = session._hand_over_draft
+
+        def skips(self, made):
+            state_, verify = self.state, made.verify
+            if fault == "the drafter's rows not handed over" and made.wide is not None:
+                made.wide.position = state_.position - (state_.accepted + 1)  # the account alone
+            if fault == "pass-0 inputs not handed over" and made.wide is not None:
+                state_.hidden, state_.greedy = verify.hidden, verify.next_ids  # the writer then finds nothing to write: the rows of the last replay
+            if fault == "the inputs of a first step not handed over" and made.wide is None and self.handed_before:
+                made.row.set(state_.position - 1)
+                return
+            hand_over(self, made)
+
+        session.handed_before = False
+        monkeypatch.setattr(session, "_hand_over_draft", skips)
+    elif fault == "a hand-over of the drafter that writes in front of every replay":
+        hand_over = session._hand_over_draft
+
+        def always(self, made):
+            for cursor in (made.wide, made.row):
+                if cursor is not None:
+                    cursor.position = -1
+            hand_over(self, made)
+
+        monkeypatch.setattr(session, "_hand_over_draft", always)
+    else:
+        raise AssertionError(fault)
+
+
+def _one_off(session, drafts):
+    proposals = torch.stack(drafts, dim=1)
+    session.recorded.cursor.ids.view(session.sequences, session.tokens)[:, 1:].copy_(proposals.roll(1, dims=1))
+    return proposals
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "fault, fails, tail",
+    [
+        ("the drafter goes on from row 0", {"proposals", "pool"}, set()),
+        ("the drafter's rows not moved", {"proposals", "pool"}, {"drafter rows of a verify step"}),
+        ("the drafter's row not set", {"proposals", "pool"}, {"drafter rows of one token"}),
+        ("the drafter's row not moved behind a pass", {"proposals", "pool"}, {"drafter rows of one token"}),
+        ("the drafter's rows not handed over", {"proposals", "pool"}, {"drafter rows of a verify step"}),
+    ],
+)
+def test_a_planted_fault_of_the_recorded_drafter_passes_fails_its_own_line(monkeypatch, fault, fails, tail):
+    """Five wrong loops of the recorded passes of a drafter, each planted in what the recorded pass or its hand-over runs
+    and a step launched from Python does not, against the same walk launched from Python -- with stand-ins that
+    compute with the rows they READ, as a kernel does.  A drafter that goes on from row 0 of the step before where
+    tokens were kept, rows that are not moved on by the kept count, a one-token row that is not set from them or not
+    moved behind a pass, and rows that are not handed over in front of the second step: each fails the drafter's
+    PROPOSALS and its POOL, and none fails a line of the verify step, whose drafts are forced.  Behind the request the
+    rows of the two cursors, held to arithmetic from host integers, name what each fault left wrong.  Without a
+    fault the walk is equal in every line."""
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False, follow="all")
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    assert _differ(got, want) == set() and all(facts["parts"].values()) and facts["drafted"], "the walk without a fault"
+    _plant_drafter(monkeypatch, fault)
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    differ = _differ(got, want)
+    assert fails <= differ, f"{fault}: the lines that differ are {sorted(differ)}"
+    assert not differ & {"pair", "kept", "tokens", "windows", "ids", "logits", "standing", "prompt"}, f"{fault}: {sorted(differ)}"
+    assert {name for name, held in facts["parts"].items() if not held} >= tail, facts["parts"]
+    assert facts["tail"][:2] != (True, True) or not tail
+
+
+@pytest.mark.cpu_only_test
+def test_a_drafter_row_with_a_wrong_length_is_refused_where_it_is_read(monkeypatch):
+    """The lengths row of the drafter's one-token rows -- one position per sequence where the wide pass holds its tokens:
+    a row one too long is read by the first pass behind it, and the stand-in, which holds the lengths to the rows it
+    read as a kernel's bounds do, refuses it there."""
+    _plant_drafter(monkeypatch, "the drafter's row one length too long")
+    with pytest.raises(AssertionError, match="the lengths of the drafter's rows at"):
+        _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+
+
+@pytest.mark.cpu_only_test
+def test_a_window_copy_one_token_off_fails_the_unforced_request_alone(monkeypatch):
+    """Why one request is not forced: the last launch of the recorded passes writes the window.  With that copy one token
+    off, a request on forced drafts is equal in every line -- the forced tokens are copied over the window -- and the
+    request that verifies the drafter's own proposals fails its WINDOWS, and what follows from them."""
+    steps = [3] * 12
+    forced, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False)
+    want, _ = _walk(monkeypatch, 3, steps, capture=False, unforced=True)
+    _plant_drafter(monkeypatch, "the window copy one token off")
+    got, _ = _drafted_walk(monkeypatch, 3, FAULT_WALK)
+    assert _differ(got, forced) == set(), "forced drafts hide the window the passes wrote"
+    got, _ = _drafted_walk(monkeypatch, 3, steps, unforced=True)
+    assert {"windows", "pair", "logits"} <= _differ(got, want)
+
+
+#: what the writer writes for the drafter where a replay of its passes does not follow one, behind the first two steps
+DRAFT_HAND_OVERS = {
+    # the steps 5 to 8 launched from Python (a tap): the passes of step 9 read the rows the step from Python left
+    "steps launched from Python": (
+        dict(between=_taps(5, 8)),
+        [("draft", 9, "drafter rows of a verify step"), ("draft", 9, "pass-0 inputs")],
+        "pass-0 inputs not handed over",
+    ),
+    # a snapshot in front of step 6, restored in front of step 10: the state stands on the snapshot's own copies
+    "a restored snapshot": (
+        dict(between=_moved_back(10, 6)),
+        [("draft", 10, "drafter rows of a verify step"), ("draft", 10, "pass-0 inputs")],
+        "pass-0 inputs not handed over",
+    ),
+    # two requests on ONE state, the second on ANOTHER prompt: the two inputs of a first step are those of this prompt
+    "a reset in place": (dict(requests=2, other=True), [], "the inputs of a first step not handed over"),
+}
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("behind", sorted(DRAFT_HAND_OVERS))
+def test_the_recorded_drafter_passes_are_handed_what_a_step_from_python_left(monkeypatch, behind):
+    """What the recorded passes of a drafter read at fixed addresses has ONE writer outside a recording
+    (``Session._hand_over_draft``).  Behind steps launched from Python and behind a restored snapshot the state does
+    not stand on the tensors of the recorded verify step, and the first pass is handed that step's final-norm rows
+    and chosen ids (``pass-0 inputs``) with its rows; behind a reset in place, on another prompt, the first pass of
+    the first step is handed this prompt's last row and first token, which no account of the host can tell from the
+    last prompt's.  The replayed walk is the walk launched from Python in every line and the writer wrote exactly
+    that, counted.  With that one write skipped (a planted fault) the drafter's PROPOSALS differ."""
+    more, handed, fault = DRAFT_HAND_OVERS[behind]
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False, follow="all", **more)
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all", **more)
+    assert _differ(got, want) == set() and all(facts["parts"].values())
+    drafted = [entry for entry in facts["handed"] if entry[0] == "draft"]
+    assert drafted == DRAFTED_STEPS[2:] + handed, drafted
+    _plant_drafter(monkeypatch, fault)
+    if behind == "a reset in place":
+        from model_samples import loop
+
+        monkeypatch.setattr(loop.Session, "handed_before", True)  # the first request of the planted walk writes too: one skip is enough
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all", **more)
+    assert "proposals" in _differ(got, want), sorted(_differ(got, want))
+
+
+@pytest.mark.cpu_only_test
+def test_a_drafter_hand_over_that_writes_every_time_hides_a_wrong_move_and_fails_its_count(monkeypatch):
+    """Why the writes for the drafter are counted too.  Rows of the first pass that the passes' own launches move one
+    position too far fail the drafter's PROPOSALS in the step behind.  A writer that set the drafter's rows in front
+    of every replay repairs them -- the walk is then equal in every line -- and the count of its writes is the line
+    that fails: one a step where the session's own writer writes in front of the first two.  Behind the request the
+    rows stand one too far."""
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False, follow="all")
+    _plant_drafter(monkeypatch, "the drafter's rows moved once more behind the passes")
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    assert {"proposals", "pool"} <= _differ(got, want) and not facts["parts"]["drafter rows of a verify step"]
+    _plant_drafter(monkeypatch, "a hand-over of the drafter that writes in front of every replay")
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    assert _differ(got, want) == set(), "the wrong move is repaired in front of every replay: no line of the walk sees it"
+    drafted = [entry for entry in facts["handed"] if entry[0] == "draft"]
+    assert len(drafted) == len(FAULT_WALK) + 1 and drafted != DRAFTED_STEPS[2:]
+    assert not facts["parts"]["drafter rows of a verify step"], "behind the request the rows stand one too far"
+
+
+@pytest.mark.cpu_only_test
+def test_the_block_calls_of_the_recorded_passes_are_those_of_the_wiring(monkeypatch):
+    """The recorded passes make the block calls of ``wiring.draft``, in its order, with its operands' rows: the calls of
+    every step of a walk whose passes are replays -- as the stand-in sequence runs them -- against the calls of the
+    same walk launched from Python, name by name, pass by pass, row count by row count."""
+    from model_samples import loop
+    from model_samples.qwen_dense import wiring
+
+    calls, draft_call = [], loop.Session._draft_call
+
+    def logged(self, name, index, *operands):
+        calls.append((name, index, int(operands[0].shape[0]) if isinstance(operands[0], torch.Tensor) else None))
+        return draft_call(self, name, index, *operands)
+
+    def from_the_first_step(session, request, index):
+        if index == 0:
+            calls.clear()
+
+    monkeypatch.setattr(loop.Session, "_draft_call", logged)
+    _walk(monkeypatch, 3, FAULT_WALK, capture=False, between=from_the_first_step)
+    python = list(calls)
+    _, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, between=from_the_first_step)
+    assert facts["drafted"] and calls == python and len(python) == len(FAULT_WALK) * 3 * 18
+    assert [name for name, index, _ in python[:18]] == [name for name, _ in wiring.DRAFT_BODY + wiring.DRAFT_HEAD]
+
+
+@pytest.mark.cpu_only_test
+def test_the_recorded_drafter_passes_go_with_the_verify_step_they_read(monkeypatch):
+    """The recorded passes read the tensors of the recorded verify step they were recorded against and write its window:
+    they hold that step, are replayed beside it alone -- a replay against another recorded verify step, or on another
+    state, is a ``ValueError`` in front of the launch and launches nothing -- and are released with it."""
+    with _recording(monkeypatch, capacity=40, draft_tokens=3, drafter=True, passes=True) as (session, graphs):
+        verify, drafted, first = session.recorded, session.recorded_draft, session.recorded_draft_first
+        assert drafted.verify is verify and first.verify is verify and drafted.state is session.state
+        assert (drafted.kind, first.kind, drafted.passes, drafted.calls, first.calls) == ("draft", "draft_first", 3, 54, 54)
+        assert drafted.tail == (3, 12) and first.tail == (2, 9), "3k + 6 and 3k + 2 launches beside the blocks' at three draft tokens"
+        assert set(session.pool_of) == {"verify", "prompt", "draft", "draft_first"}
+        built = list(graphs.built)
+        with pytest.raises(ValueError, match="recorded verify step is another one"):
+            drafted.replay(session.state, object())
+        with pytest.raises(ValueError, match="state is another one"):
+            first.replay(object(), verify)
+        assert [graph.replays for graph in built] == [0, 0, 0, 0] and drafted.replays == first.replays == 0
+        session.reset(fresh=True)  # the state goes: every recorded sequence of it is released, the passes with the verify step
+        assert all(graph.released for graph in built) and session.recorded is None
+        assert session.recorded_draft is None and session.recorded_draft_first is None
+        session.read(session.prefill(_prompts(session, 6)))
+        session.speculate()
+        assert session.recorded_draft is not None and session.recorded_draft.verify is session.recorded and len(graphs.built) == 8
+
+
+@pytest.mark.cpu_only_test
+def test_a_closed_session_holds_nothing_of_the_passes_its_last_step_replayed(monkeypatch):
+    """What the last step replayed for its drafter's passes is the recorded sequence itself, with the tensors its pass
+    returned -- the final-norm rows, the logits, the proposals -- and the recorded verify step it reads.  It is
+    released with the sequences: behind ``close`` the session answers ``draft_passes`` with ``None`` at once, before
+    any reset, where a kept reference would hold tensors of a released sequence's pool."""
+    from model_samples import sampling
+
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, graphs):
+        session.read(session.prefill([_prompts_of(4)]))
+        for _ in range(2):
+            ((window, greedy),) = session.read(session.speculate())
+            session.accept(sampling.accepted(window, greedy))
+        rows, logits = session.draft_passes
+        assert session.drafted and len(rows) == len(logits) == 2, "the passes of the last step were a replay: their rows and logits, pass by pass"
+        session.close()
+        assert all(graph.released for graph in graphs.built) and session.recorded is None and session.recorded_draft is None
+        assert session.draft_passes is None, "what the last step replayed goes with the sequences, before any reset"
+
+
+@pytest.mark.cpu_only_test
+def test_a_declined_capture_of_the_drafter_passes_leaves_them_launched_from_python(monkeypatch):
+    """An installation that declines the capture of the drafter's passes: the verify step and the prompt's step stay
+    recorded, both sequences of the passes are released, the passes are launched from Python with the sentence that
+    says so -- its own reason, beside the verify step's empty one -- and the walk is the walk launched from Python."""
+    from model_samples import loop
+
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False)
+    record, made = _StandInGraph.record, []
+
+    def declines_the_third(self, body):
+        made.append(self)
+        if len(made) == 3:
+            raise RuntimeError("the capture ended with an error.  More words")
+        return record(self, body)
+
+    monkeypatch.setattr(_StandInGraph, "record", declines_the_third)
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK)
+    assert _differ(got, want) == set() and facts["mixed"] and not facts["drafted"] and facts["reasons"] == ("", "")
+    assert facts["draft_reason"] == "the capture of the drafter's passes was declined on this installation (the capture ended with an error)"
+    assert facts["replays"] == [len(FAULT_WALK), PROMPT, 0] and made[2].released and facts["handed"] == FIRST_STEP
+    assert loop.DRAFT_KINDS == {"draft": "the drafter's passes", "draft_first": "the drafter's passes of a first step"}
+
+
+@pytest.mark.cpu_only_test
+def test_a_capacity_below_the_second_warm_up_step_leaves_the_passes_launched_from_python(monkeypatch):
+    """The load runs the drafter's first pass at the rows of a verify step before it records it: a second warm-up step,
+    which needs the positions of a prompt token and two steps.  A session built for fewer records its verify step and
+    says why its drafter's passes are launched from Python; one position more and they are recorded."""
+    with _recording(monkeypatch, capacity=5, draft_tokens=3, drafter=True, passes=True) as (session, _):
+        assert session.recorded is not None and session.recorded_draft is None and session.python_reason == ""
+        assert session.draft_reason == (
+            "the drafter's first pass runs at the rows of a verify step before it is recorded, in a second warm-up step, which needs 6 positions; "
+            "this session was built for 5"
+        )
+    with _recording(monkeypatch, capacity=6, draft_tokens=3, drafter=True, passes=True) as (session, _):
+        assert session.draft_reason == "" and session.recorded_draft is not None and session.recorded_draft_first is not None
+
+
 @pytest.mark.cpu_only_test
 def test_a_replayed_verify_step_holds_the_count_it_is_told_to_the_pair_the_session_read(monkeypatch):
     """Behind a replayed verify step the kept count is the device's already.  ``Session.accept`` is the host's record of
@@ -3754,7 +4184,11 @@ def test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it
         verify = r"verify step recorded: by the plan \d+ launches of its blocks, then the token choice, 2 copies of the pair the host reads and "
         verify += r"12 launches that form the kept count and move the step on by it" + unstated + "replayed once per step; "
         fed = r"prompt step recorded: by the plan \d+ launches of its blocks, then the token choice, 1 copy of the chosen ids and 3 position updates"
-        assert re.fullmatch(verify + fed + unstated + "replayed once per prompt token; " + re.escape(python), line), line
+        why = "; the drafter's passes are not recorded: " + session.draft_reason  # the plan of this session's drafter says no (``_recording``)
+        assert session.draft_reason.startswith("draft.silu_mul is served by ") and session.draft_reason.endswith(
+            ", which a recorded launch sequence cannot hold"
+        )
+        assert re.fullmatch(verify + fed + unstated + "replayed once per prompt token; " + re.escape(python + why), line), line
         stated = {"launches": 40, "held": 19, "lookup": 1, "recording_only": 0, "token_choice": 2, "copies": 2, "updates": 12}
         session.recorded.launches = stated
         assert session.recorded.text() == (
@@ -3827,6 +4261,252 @@ def test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it
         assert not session.mixed and not session.replays and session.read_tail() is None
         steps = next(text for text in session.report().text().splitlines() if text.startswith("steps (3) "))
         assert steps.endswith(f" | {session._report.calls_per_step} block calls per step")
+
+
+@pytest.mark.cpu_only_test
+def test_a_run_whose_drafter_passes_were_replays_says_what_each_sequence_holds(monkeypatch):
+    """What a session that replays its drafter's passes beside its verify step prints: the ONE line behind the load --
+    what each of its four recorded sequences holds, and the one part that stays launched from Python, with its count --;
+    the report's steps line, which names both replays and the block calls of a step launched from Python (none); and
+    the lines of the recorded step under the checks: the tail with the rows of the drafter's cache, and what the
+    writer outside the recordings wrote -- in front of the first two steps, a write behind them failing the line."""
+    from model_samples import perf_draft, sampling, tie_out
+
+    sample = _sample_script(monkeypatch)
+    schedule, prompt = [0, 2, 1], _prompts_of(6)
+    new = 1 + sum(count + 1 for count in schedule) + 3
+    stream = _stream(monkeypatch, prompt, new)
+    unstated = r" \(this installation does not state what the recorded sequence holds\); "
+    blocks = r"by the plan \d+ launches of its blocks on kernel rows, then PyTorch's own for the other blocks, "
+    steady = r"drafter's passes recorded \(2 passes of 18 block calls\): " + blocks
+    steady += r"3 of the loop's own \(the row of the kept token, the proposals side by side, their copy into the window\) and 9 position updates"
+    first = r"drafter's passes of a first step recorded \(2 passes of 18 block calls\): " + blocks
+    first += r"2 of the loop's own \(the proposals side by side, their copy into the window\) and 6 position updates"
+    python = (
+        "launched from Python: one pass of the drafter of 15 block calls in front of every prompt token but the first, and no block call of a step "
+        "(--no-capture launches every block of every step from Python)"
+    )
+    with _recording(monkeypatch, capacity=6 + new + 4, draft_tokens=2, drafter=True, passes=True) as (session, _):
+        line = sample._draft_launch_line(session, "native")
+        assert line.startswith("verify step recorded: ") and "replayed once per step; prompt step recorded: " in line
+        ends = steady + unstated + "replayed once per step, in front of the verify step; " + first + unstated
+        ends += "replayed once per request, in front of its first verify step; " + re.escape(python)
+        assert re.search("replayed once per prompt token; " + ends + "$", line), line
+        session.recorded_draft.launches = {"launches": 70, "held": 40, "lookup": 2, "own": 16}
+        assert session.recorded_draft.text() == (
+            "drafter's passes recorded (2 passes of 18 block calls): 70 launches, as the CUDA runtime states the recorded sequence -- 40 of the plan's "
+            "block launches held kernel by kernel, 2 of its lookups, 16 of PyTorch's own for the other blocks, 3 of the loop's own (the row of the kept "
+            "token, the proposals side by side, their copy into the window) and 9 position updates -- replayed once per step, in front of the verify step"
+        )
+        session.recorded_draft.launches = None
+        _speculated(session, prompt, stream, schedule)
+        position = session.state.position
+        session.read_tail()
+        held, said = tie_out.recorded_speculative(session)
+        pair = (
+            "  recorded step     the 3 verify steps were replays of the recorded verify step, each behind ONE replay of the drafter's recorded passes: "
+            "the pair the host read of every step is the window the step was fed and the ids it chose    PASS"
+        )
+        tail = (
+            "                    behind the request the window's token 0, the kept-count row, the kept rows and the position rows, and the rows of the "
+            f"drafter's cache where its passes left them, stood at position {position}    PASS"
+        )
+        wrote = (
+            "                    in front of the replays the session wrote position rows (verify step 0), window token 0 (verify step 0), drafter rows "
+            "of one token (draft step 0), first row and first id (draft step 0), drafter rows of a verify step (draft step 1)"
+        )
+        assert held and said[:3] == [pair, tail, wrote + ", and nothing behind the second step    PASS"]
+        steps = next(text for text in session.report().text().splitlines() if text.startswith("steps (3) "))
+        assert steps.endswith(
+            " | the drafter's passes as one replay of their recorded sequence, then the verify step as one replay of the recorded verify step, "
+            "and one host read per step (0 block calls launched from Python)"
+        )
+        session.handed.append(("draft", 2, "drafter rows of a verify step"))  # a write behind the second step fails the line
+        late = wrote + ", drafter rows of a verify step (draft step 2); behind the second step: drafter rows of a verify step in front of draft step 2    FAIL"
+        assert tie_out.recorded_speculative(session) == (False, [*said[:2], late, said[3]])
+        session.handed.pop()
+        session.tail_parts["drafter rows of one token"] = False
+        off = f"                    behind the request, at position {position}, these did NOT hold what the request left: drafter rows of one token    FAIL"
+        assert tie_out.recorded_speculative(session) == (False, [said[0], off, *said[2:]])
+        # the performance mode's request on this session: what its steps launched from Python, by the session's count, and its launch path
+        session.reset(fresh=False, recorded=False)
+        made = perf_draft.request(session, prompt, 8, sampling.accepted)
+        assert (made.from_python, made.late) == (0, 0) and len(made.kept) >= 2 and session.drafted
+        assert perf_draft.launch_path(session, [made], forced=False) == ("captured", perf_draft.CAPTURED, [])
+        scheduled = perf_draft.CAPTURED + ", and the copy of the scheduled tokens into the window, launched from Python between the two replays"
+        assert perf_draft.launch_path(session, [made], forced=True) == ("captured", scheduled, [perf_draft.FORCED])
+        made.late = 2
+        assert perf_draft.launch_path(session, [made], forced=False)[2] == [
+            "the writer outside the recordings wrote behind the second step of a timed request (2 writes)"
+        ]
+    # the form in which the drafter's plan says no: the count of the passes' block calls, and the reason, in the mode's sentence
+    with _recording(monkeypatch, capacity=6 + new + 4, draft_tokens=2, drafter=True) as (session, _):
+        session.reset(fresh=False, recorded=False)
+        made = perf_draft.request(session, prompt, 8, sampling.accepted)
+        assert made.from_python == len(made.kept) * 36 and made.late == 0 and session.mixed and not session.drafted
+        path, note, reasons = perf_draft.launch_path(session, [made, made], forced=False)
+        calls = 2 * made.from_python
+        assert path == "python" and reasons == [f"launched from Python: {calls} block calls of the steps of the timed requests"]
+        assert note == (
+            f"{calls} block calls of the steps of the timed requests were launched from Python ({session.draft_reason}); the verify step is one replay.  "
+            "The time between two host reads holds the interpreter's path between those launches: no figure of this report is a controlled figure"
+        )
+    # ... and a session that records no step: the whole step, in the sentence the mode has always printed
+    with _recording(monkeypatch, capacity=6 + new + 4, capture=False, draft_tokens=2, drafter=True) as (session, _):
+        made = perf_draft.request(session, prompt, 8, sampling.accepted)
+        assert made.from_python == len(made.kept) * session._report.calls_per_step
+        assert perf_draft.launch_path(session, [made], forced=False) == ("python", perf_draft.FROM_PYTHON, ["launched from Python"])
+
+
+def _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=1, warmup=1, steps=4):
+    """The performance mode with draft tokens on a session that records its drafter's passes, as the program hands it
+    over: behind the checked request and behind the checks of that request, which leave a fresh state and no recorded
+    sequence.  One timed request; the counts are the shortest the mode takes.  Returns ``(the report's data, seen,
+    sequences)``: ``seen`` holds, per request in the run's order, ``(kind, steps, the replays of the four sequences
+    behind it, the pairs the session holds for the checks behind it)``, and ``sequences`` the stand-ins of the mode's
+    four recorded sequences, in the order the session records them -- the verify step, the prompt's step, the passes
+    of a step behind a verify step, the passes of a first step.  While a request runs the stand-ins are told its kind
+    (``inside``)."""
+    from model_samples import Environment, perf, perf_draft, sampling
+
+    prompt, seen, live = _prompts_of(6), [], []
+    with _recording(monkeypatch, capacity=6 + steps + 1 + drafted + 2, draft_tokens=drafted, drafter=True, passes=True) as (session, graphs):
+        real = perf_draft.request
+
+        def request(*args, **more):
+            kind = args[5] if len(args) > 5 else more.get("kind", "timed")
+            graphs.inside = kind
+            try:
+                made = real(*args, **more)
+            finally:
+                graphs.inside = _StandInGraph.inside
+            live[:] = [graph for graph in graphs.built if not graph.released]
+            seen.append((kind, len(made.kept), [graph.replays for graph in live], len(session.pairs_read)))
+            return made
+
+        monkeypatch.setattr(perf_draft, "request", request)
+        checked = request(session, prompt, steps + 1, sampling.accepted, None, "checked")
+        session.reset(fresh=True)  # what the checks of the checked request leave: every recorded sequence went with its state
+        outcome = perf_draft.run(
+            session,
+            prompt,
+            (checked.ids, checked.kept),
+            perf.Protocol(warmup, steps, 1),
+            sampling.accepted,
+            lambda *lines, **more: None,
+            name="a-checkpoint",
+            facts=_facts(),
+            environment=Environment("1.36.0", "1.36.0", True, "0123456789ab", "2.13.0", "4.8.0"),
+            report=str(tmp_path / "report.json"),
+            held=True,
+            judged=0,
+            traced_steps=2,
+            source="the seeded prompt",
+        )
+        session.close()
+    return outcome.data, seen, live
+
+
+@pytest.mark.cpu_only_test
+def test_a_short_warm_up_leaves_no_recorded_sequence_to_be_made_launchable_inside_a_timed_request(monkeypatch, tmp_path):
+    """The mode at its shortest counts: 1 draft token, a warm-up request of one new token behind the first, one timed
+    request of four.  The warm-up request is then ONE step, the first behind its prompt: it replays the prompt's step,
+    the verify step and the passes of a first step, and never the passes of a step behind a verify step -- their
+    first replay is the second step of the timed request.  A build that keeps a recorded sequence makes its launchable
+    form at the first replay unless it is asked before, which is work inside the request that replays first.  The
+    session asks for both sequences of the drafter's passes where it records them, so each of the mode's four
+    sequences is launchable before the first timed request starts."""
+    data, seen, sequences = _mode_on_recorded_passes(monkeypatch, tmp_path)
+    assert [made[0] for made in seen] == ["checked", "warm-up", "timed", "traced"]
+    assert data["protocol"]["launch_path"] == "captured" and data["checks"]["timed_requests"] == "PASS", "the timed request was replays, of the checked tokens"
+    _, steps, (verify, prompt, steady, first), _ = seen[1]
+    assert (steps, verify, prompt, steady, first) == (1, 1, 6, 0, 1), "the warm-up request never replays the passes of a step behind a verify step"
+    _, steps, (_, _, steady, first), _ = seen[2]
+    assert steps >= 2 and (steady, first) == (steps - 1, 2), "the timed request does, from its second step on"
+    assert [graph.launchable for graph in sequences] == ["warm-up"] * 4, "no recorded sequence is made launchable inside a timed request"
+
+
+@pytest.mark.cpu_only_test
+def test_a_launch_sequence_asks_pytorch_for_its_launchable_form_once_where_the_build_keeps_it(monkeypatch):
+    """``LaunchGraph.instantiate`` on PyTorch's own class.  The case above runs on ``_StandInGraph``, which stands in for
+    the whole of ``LaunchGraph``: it holds where the session asks, and cannot see whether the class then asks PyTorch
+    for anything.  Here ``torch.cuda.CUDAGraph`` is a stub that lists what it is asked, and the capture context and the
+    two stream calls around a recording are stand-ins that need no device.  On a build that keeps the recorded sequence
+    (its graph takes ``keep_graph=True``), ``instantiate()`` behind ``record()`` asks the graph for its launchable form
+    once, and the first replay finds it made; on a build that does not keep it the form exists where the capture ended,
+    and the graph is asked for nothing."""
+    from model_samples import loop
+
+    for keeps in (True, False):
+        asked = []
+
+        class Graph:  # in the place of torch.cuda.CUDAGraph: a build that keeps no sequence does not know the keyword
+            def __init__(self, **options):
+                if options and not keeps:
+                    raise TypeError(f"CUDAGraph.__new__() got an unexpected keyword argument '{next(iter(options))}'")
+                self.options = options
+
+            def capture_begin(self):
+                asked.append("capture begins")
+
+            def capture_end(self):
+                asked.append("capture ends")
+
+            def instantiate(self):
+                asked.append("instantiate")
+
+            def replay(self):
+                asked.append("replay")
+
+        @contextlib.contextmanager
+        def capture(graph):  # in the place of torch.cuda.graph: the launches inside are recorded on ``graph``
+            graph.capture_begin()
+            yield
+            graph.capture_end()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "CUDAGraph", Graph)
+            patch.setattr(torch.cuda, "graph", capture)
+            patch.setattr(torch.cuda, "current_stream", lambda device=None: "the stream that was current")
+            patch.setattr(torch.cuda, "set_stream", lambda stream: asked.append("stream put back"))
+            graph = loop.LaunchGraph(torch.device("cuda:0"))
+            assert graph.kept is keeps and graph.graph.options == ({"keep_graph": True} if keeps else {})
+            assert graph.record(lambda: "what the pass returned") == "what the pass returned"
+            assert asked == ["capture begins", "capture ends"], "a recording alone asks for no launchable form"
+            graph.instantiate()
+            assert asked[2:] == (
+                ["instantiate"] if keeps else []
+            ), "asked once behind the recording where the build keeps the sequence, never where it does not"
+            graph.replay()
+            assert asked[2:] == (["instantiate", "replay"] if keeps else ["replay"]), "the first replay finds the form made and asks for nothing more"
+
+
+@pytest.mark.cpu_only_test
+def test_a_request_that_keeps_nothing_for_the_checks_keeps_no_history_of_the_pairs_the_host_read(monkeypatch, tmp_path):
+    """The pairs the host read of the replayed verify steps of a request (``Session.pairs_read``) are what the checks of
+    that request read (``tie_out.recorded_speculative``).  A request whose steps keep nothing for the checks -- the
+    warm-up request and the timed requests of the performance mode, ``reset(recorded=False)`` -- holds none of them:
+    nothing but the step runs inside a timed request.  The checked request and the traced request, which record, hold
+    the pair of every step.  The pair of the step that waits for its count stays with the session in either form:
+    ``accept`` holds the count it is told to it."""
+    from model_samples import sampling
+
+    data, seen, _ = _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=2, warmup=2, steps=7)
+    assert data["protocol"]["launch_path"] == "captured" and data["checks"]["timed_requests"] == "PASS", "every request was replays, of the checked tokens"
+    held = {kind: (steps, pairs) for kind, steps, _, pairs in seen}
+    assert set(held) == {"checked", "warm-up", "timed", "traced"} and all(steps >= 1 for steps, _ in held.values())
+    assert held["warm-up"][1] == 0 and held["timed"][1] == 0, "a request that keeps nothing for the checks holds no pair behind it"
+    assert held["checked"][0] == held["checked"][1] and held["traced"][0] == held["traced"][1], "a request that records holds the pair of every step"
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, _):
+        session.reset(fresh=False, recorded=False)
+        session.read(session.prefill([_prompts_of(4)]))
+        ((window, greedy),) = session.read(session.speculate())
+        kept = sampling.accepted(window, greedy)
+        with pytest.raises(ValueError, match=f"which kept {kept} drafted token{'' if kept == 1 else 's'} by the greedy rule and moved on by that count"):
+            session.accept((kept + 1) % 3)
+        session.accept(kept)
+        assert session.pairs_read == [] and session.state.position == 5 + kept and session.drafted
+        session.close()
 
 
 def test_only_a_step_whose_kept_count_is_its_own_and_whose_plan_says_so_is_recorded(monkeypatch):
@@ -4359,6 +5039,27 @@ def test_the_memory_sentence_counts_what_a_recorded_step_keeps(monkeypatch):
         session.plan_table()
         needs.append(asked[0])
     assert needs[1] - needs[0] == full.recorded_step_bytes(4) == 22 * mib
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 3, 4, 5])
+def test_the_memory_sentence_counts_what_the_recorded_passes_of_a_drafter_keep(monkeypatch, k):
+    """A session that records its drafter's passes keeps four recorded sequences, each with a pool of its own, and its
+    run prints what each took beside what the plan counted.  The count holds all four: the verify step and the
+    prompt's step by the model's arithmetic, and the two sequences of the passes by the drafter's -- those of a step
+    behind a verify step at the rows of that step, those of a first step at one row per sequence
+    (``QwenDenseDrafter.recorded_passes_bytes``: one block of 2 MiB, two from five rows of the first pass on).  A
+    session whose passes are launched from Python counts its two steps alone."""
+    mib = 1 << 20
+    with _recording(monkeypatch, capacity=24, draft_tokens=k, drafter=True, passes=True) as (session, _):
+        steps = session.model.recorded_step_bytes(k + 1) + session.model.recorded_step_bytes(1)
+        assert set(session.pool_of) == {"verify", "prompt", "draft", "draft_first"} and steps == 4 * mib
+        assert session._recorded_bytes() == steps + (2 if k < 4 else 4) * mib + 2 * mib, "the two sequences of the passes are counted with the two steps"
+        assert [session.drafter.recorded_passes_bytes(rows) // mib for rows in (1, 2, 3, 4, 5, 6)] == [2, 2, 2, 2, 4, 4]
+        session.close()
+    with _recording(monkeypatch, capacity=24, draft_tokens=k, drafter=True) as (session, _):
+        assert session.draft_reason and set(session.pool_of) == {"verify", "prompt"} and session._recorded_bytes() == 4 * mib
+        session.close()
 
 
 @pytest.mark.cpu_only_test

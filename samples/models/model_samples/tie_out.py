@@ -321,7 +321,7 @@ import torch
 
 from . import census
 from .blocks import GIB, call_site, scoped
-from .loop import PROMPT_PASS, REFERENCE, Session, off_reference, parts_text
+from .loop import DRAFT_ROW, DRAFT_ROWS, PROMPT_PASS, REFERENCE, Session, off_reference, parts_text
 from .sampling import accepted, margin
 from .timing import trace_steps
 from .weights import OnDemand
@@ -2746,7 +2746,9 @@ def recorded_speculative(session: Session) -> Tuple[bool, List[str]]:
       kept-count row, the kept rows, the position rows -- each against arithmetic from host integers.  Behind a last
       step launched from Python those buffers hold what the last replay left: the line is then REPORTED;
     * what the one writer outside a recording wrote (``Session.handed``): in front of the first step of the request
-      and of its prompt, and nothing behind -- a writer that wrote in front of every replay would repair a wrong tail;
+      and of its prompt, and nothing behind -- a writer that wrote in front of every replay would repair a wrong tail.
+      Where the drafter's passes were replays too (``Session.drafted``) the rows of their first pass at the rows of a
+      verify step are written in front of the SECOND step, the first that has such a pass, and nothing behind it;
     * and the window's token 0 at EVERY step, which the tail reads behind the last one alone: by the pairs the host
       read, token 0 of a window is the greedy id of the row the step in front kept by the greedy rule (of the prompt's
       last step, for the first window, where the prompt's record holds it).  Integers of reads the run made already:
@@ -2762,16 +2764,20 @@ def recorded_speculative(session: Session) -> Tuple[bool, List[str]]:
     pair_ok = len(pairs) == record.count and not wrong
     steps = "every step" if held == record.count else f"the first {held} steps"
     first = f" (first at step {wrong[0]})" if wrong else ("" if pair_ok else f" (the session read {len(pairs)} pairs)")
+    passes = "each behind ONE replay of the drafter's recorded passes" if session.drafted else "behind passes of the drafter launched from Python"
     lines = [
-        f"  recorded step     the {record.count} verify steps were replays of the recorded verify step, behind passes of the drafter launched from "
-        f"Python: the pair the host read of {steps} is the window the step was fed and the ids it chose    {_verdict(pair_ok)}{first}"
+        f"  recorded step     the {record.count} verify steps were replays of the recorded verify step, {passes}"
+        f": the pair the host read of {steps} is the window the step was fed and the ids it chose    {_verdict(pair_ok)}{first}"
     ]
     parts = session.tail_parts
     if session.tail is None or parts is None:
         tail_ok, text = False, "the step's own last launches were not read behind the request (Session.read_tail)"
     else:
         tail_ok, off = all(parts.values()), [name for name, ok in parts.items() if not ok]
-        text = f"behind the request the window's token 0, the kept-count row, the kept rows and the position rows stood at position {session.tail[2]}"
+        drafter = ", and the rows of the drafter's cache where its passes left them," if DRAFT_ROW in parts else ""
+        text = (
+            f"behind the request the window's token 0, the kept-count row, the kept rows and the position rows{drafter} " f"stood at position {session.tail[2]}"
+        )
         if off:
             text = f"behind the request, at position {session.tail[2]}, these did NOT hold what the request left: {', '.join(off)}"
         elif session.tail[0] is None:  # nothing of the verify step was judged: its buffers hold what the last replay left
@@ -2781,11 +2787,11 @@ def recorded_speculative(session: Session) -> Tuple[bool, List[str]]:
             )
     reported = session.tail is not None and parts is not None and tail_ok and session.tail[0] is None
     lines.append(f"                    {text}    {'REPORTED' if reported else _verdict(tail_ok)}")
-    late = [f"{what} in front of {kind} step {step}" for kind, step, what in session.handed if step > 0]
+    second = ("draft", 1, DRAFT_ROWS)  # the first pass at the rows of a verify step: the second step is the first that has one
+    late = [f"{what} in front of {kind} step {step}" for kind, step, what in session.handed if step > 0 and (kind, step, what) != second]
     wrote = ", ".join(f"{what} ({kind} step {step})" for kind, step, what in session.handed) or "nothing"
-    text = f"in front of the replays the session wrote {wrote}" + (
-        f"; behind the first step: {', '.join(late)}" if late else ", and nothing behind the first step"
-    )
+    behind = "the second step" if second in session.handed else "the first step"
+    text = f"in front of the replays the session wrote {wrote}" + (f"; behind {behind}: {', '.join(late)}" if late else f", and nothing behind {behind}")
     lines.append(f"                    {text}    {_verdict(not late)}")
     # the window's token 0 of every step, by the pairs the host read: the greedy id of the row the step in front kept
     fed = session.prompt_record

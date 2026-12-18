@@ -595,6 +595,19 @@ class QwenDenseDrafter:
             held += sum(max(capacity - each + 1, 0) * (-(-sequences // 4) * 4) * 4 for each in counts)
         return held
 
+    def recorded_passes_bytes(self, rows: int) -> int:
+        """What the passes of ONE step keep for themselves where they are recorded as a launch sequence, in bytes: the
+        tensors of the recorded passes stay in a pool of the sequence's own for as long as it lives, in whole blocks of
+        PyTorch's allocator, as those of a recorded step do (``QwenDense.recorded_step_bytes``).  ``rows``: the rows of
+        the sequence's first pass -- those of a verify step for the passes of a step behind one, one per sequence for
+        the passes of a first step.  One block of 2 MiB up to four rows, two from five rows on.
+
+        An allowance from runs, not a bound: on compute capability 10.0, at one sequence, PyTorch's reservation grew by
+        2 MiB for the passes of a first step, and for the passes of a step behind a verify step by 2 MiB at 1, 2 and 3
+        draft tokens (two to four rows) and by 4 MiB at 4 and 5 (five and six rows).  Its reach ends there, and a run
+        prints what each recording took beside what its plan counted."""
+        return (2 if rows < 5 else 4) << 20
+
     def working_bytes(self) -> int:
         """What a pass on reference blocks needs on the device beyond what is held, in bytes: an allowance, not a bound.  A
         reference multiply converts a chunk of ``REFERENCE_CHUNK`` weight rows to fp64, 8 bytes per element, and

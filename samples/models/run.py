@@ -145,18 +145,19 @@ and the token choice, which are PyTorch's own launches there too.  The run's che
 on kernels against the reference on a line of their own, and its last line before the verdict names them.  An
 ordinary run with draft tokens prints no rate, and ``--dump-census`` is refused beside it; ``--no-capture`` is
 accepted, and launches every step from Python.  ``--perf`` beside it is the performance mode at that count of draft
-tokens (``model_samples/perf_draft.py``): the decode rate of the loop, in a report that says every step is launched
-from Python -- the mode records no step -- and calls no figure a controlled one.
+tokens (``model_samples/perf_draft.py``): the decode rate of the loop, in a report that states what the steps of its
+timed requests launched from Python, by a count, and calls a figure a controlled one only where that count is 0 and
+every other condition was observed.
 
 The stack of the model's blocks is ``native`` unless ``--stack`` names another, as in a plain run: the verify step and
 the prompt's decode steps on kernels of cuDNN Frontend and of FlashInfer.  A package that stack calls that is not
 installed stops the run before anything is loaded (``[02] ERROR``, one line that names the package, exit code 1); the
-other stacks are for functional validation and are taken by ``--stack`` alone.  On ``native`` such a run records two
-launch sequences and replays them: its verify step, once per step, and the decode step of its prompt, once per prompt
-token.  The drafter's passes are not recorded: they are launched from Python in front of every replay, and a run says
-so in one line with their count.
-On the other stacks, with ``--no-capture``, in the performance mode and at more than 5 draft tokens every step is
-launched from Python.
+other stacks are for functional validation and are taken by ``--stack`` alone.  On ``native`` such a run records its
+launch sequences and replays them: its verify step, once per step, the decode step of its prompt, once per prompt
+token, and -- where every block of the drafter's plans is on a row a recorded sequence can hold -- the drafter's
+passes of a step, once per step, in front of the verify step.  Where the passes are not recorded they are launched
+from Python in front of every replay, and a run says so in one line with their count and why.
+On the other stacks, with ``--no-capture`` and at more than 5 draft tokens every step is launched from Python.
 
 Without a checkpoint it is the reduced seeded model with its seeded drafter.  Seeded weights draft nothing a model
 accepts, so the run schedules: a plain session decodes the token stream first, and the drafted tokens of every step are
@@ -1121,9 +1122,10 @@ def _draft_run(args) -> int:
     of_model = {block: key for block, key in overrides.items() if block in model.provider_table}
     plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **{**common, "overrides": of_model})
     recorded = max(DRAFT_CHECKED_PROMPT_STEPS, DRAFT_TRACED_STEPS) if real else None
-    # the sample's stack records the verify step and the prompt's decode step of the session with the drafter; its passes are launched from Python.
-    # The performance mode with draft tokens records no step: every step of it is launched from Python, which is what its report says
-    capture = args.stack == SAMPLE_STACK and not args.no_capture and not args.perf
+    # the sample's stack records the verify step and the prompt's decode step of the session with the drafter, and its drafter's passes where
+    # the drafter's plans can be recorded; else those passes are launched from Python, and the line behind the load says why.  The performance
+    # mode with draft tokens runs on the same session: its report states what its timed requests launched from Python, by a count
+    capture = args.stack == SAMPLE_STACK and not args.no_capture
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, capture=capture, **common)
     if args.stack != "reference":  # said before a phase that prints nothing, outside its timed interval
         _say(
@@ -1165,7 +1167,9 @@ def _draft_run(args) -> int:
     protocol = observer = None
     if args.perf:  # before the load: what the mode will run, a rule and counts; the GPU and the host before the load -- nothing is set
         protocol = perf_draft.Protocol(args.perf_warmup, args.perf_steps, args.perf_requests)
-        _say(f"{DRAFT_TAG} {perf_draft.line(protocol, drafted, int(sets[0][0].numel()))}")
+        # what the session decided before its load: no step recorded (None), its verify step alone (False), its drafter's passes too (True)
+        steps = None if not capture or session.recordable() else not session.draft_recordable()
+        _say(f"{DRAFT_TAG} {perf_draft.line(protocol, drafted, int(sets[0][0].numel()), steps)}")
         observer = perf_draft.Observer(device, args.perf_clock_lock)
         observer.read("before the load")
     _say()
@@ -1256,6 +1260,8 @@ def _draft_run(args) -> int:
         took = f"{pools.get('verify', 0) / mib:,.0f} MiB for the verify step"
         if both:
             took += f" and {pools['prompt'] / mib:,.0f} MiB for the prompt's decode step"
+        if "draft" in pools:  # ... and the drafter's passes: two sequences, which hold the rows and the logits of every pass
+            took += f", {pools['draft'] / mib:,.0f} MiB for the drafter's passes and {pools.get('draft_first', 0) / mib:,.0f} MiB for those of a first step"
         _say(
             f"{DRAFT_TAG} recorded {'steps, memory in pools of their own' if both else 'step, memory in a pool of its own'}: {took} "
             f"(PyTorch's reservation behind a recording less in front of it; the plan counted {session._recorded_bytes() / mib:,.0f} MiB)"
