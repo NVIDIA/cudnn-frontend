@@ -53,7 +53,7 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 SCRIPT = MODELS / "run.py"  # the sample's program
@@ -663,14 +663,27 @@ def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monk
         more = next(index for index in range(at + 1, len(screen)) if not screen[index].startswith(" "))
         return " ".join(line.strip() for line in screen[at:more])
 
-    # one block of a pass on a kernel row, every other on its chain: the sentence names both, and the time stays no figure of record
+    # one block of a pass on a kernel row, every other on its chain: the sentence names both, and the time stays no figure of record.
+    # The block is on that row in the pass of 26 tokens that feeds the prompt, and on its chain in a full chunk -- a row for a range of
+    # row counts: the file and the screen say what served the pass that ran, where the plan of a full chunk says the chain of every block
     one = {"kernels": chains[:1], "copies": [], "chains": chains[1:]}
+    served_by, planned = loop.served_by, {}
+
+    def of_the_part(plan):
+        return one if plan is planned.get(26) else served_by(plan)
+
+    def pass_plan(self, tokens, of_session=loop.Session.pass_plan):
+        planned[tokens] = of_session(self, tokens)
+        return planned[tokens]
+
     with monkeypatch.context() as patched:
-        patched.setattr(loop.Session, "pass_blocks", lambda self: one)
+        patched.setattr(loop, "served_by", of_the_part)
+        patched.setattr(loop.Session, "pass_plan", pass_plan)
         code = sample.main([*arguments, "--perf-report", "one_kernel.json"])
     shown = capsys.readouterr().err.splitlines()
     assert code == 0 and shown[-1] == "[00] PASS", "\n".join(shown[-12:])
     mixed = json.loads((tmp_path / "one_kernel.json").read_text())
+    assert 26 in planned and mixed["protocol"]["prompt"]["parts"] == "26 tokens", "the prompt was fed in one pass of 26 tokens, on the plan of that part"
     assert mixed["protocol"]["prompt"]["pass_blocks"] == one and mixed["record"]["reasons"][-1] == perf.PASS_FALLBACK_ROWS, mixed["record"]
     named = f"of a pass a kernel serves {chains[0]}; a reference chain serves {', '.join(chains[1:])}"
     caveat = "; not a time to first token of record)"

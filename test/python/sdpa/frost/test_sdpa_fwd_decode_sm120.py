@@ -214,6 +214,7 @@ def _spec(name: str = _SM120_ROW):
 # --- config and eligibility (no GPU) ------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_decode_stage_widths_and_ring_fit():
     from cudnn.sdpa.fwd.config_sm120 import (
@@ -239,6 +240,7 @@ def test_decode_stage_widths_and_ring_fit():
     assert not any(m in (16, 32) for m, _ in tile_domain(288, 128, fp8=False))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_each_sm120_template_validates_its_own_q_tiles():
     """validate_params backs every SM120 template: a prefill template is built for the sequence Q tiles and the
@@ -254,6 +256,7 @@ def test_each_sm120_template_validates_its_own_q_tiles():
         validate_params(TemplateParams(q_tile=64, kv_tile=64), decode_tile=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "facts_over,knobs_over,reason",
@@ -290,6 +293,7 @@ def test_sm120_tile_requests_the_kernels_cannot_serve_are_ineligible(facts_over,
     assert mismatch(_spec(sm120_half_owner(facts.d_qk, facts.d_v, knobs.tile_m)).capabilities, facts, knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_knob_admission_for_the_decode_tile():
     """The half row admits the decode tile at its stage width, packed (G = 6 included) or not, split and with a
@@ -335,6 +339,7 @@ _HEURISTIC_SHAPES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("over", _HEURISTIC_SHAPES)
 def test_heuristics_propose_admissible_sm120_plans(over):
@@ -356,6 +361,7 @@ def test_heuristics_propose_admissible_sm120_plans(over):
             assert facts.h_q // facts.h_kv <= knobs.tile_m, knobs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
@@ -380,6 +386,7 @@ def test_sm120_fallback_builds_a_kernel_table_tile(over):
         assert (plan.knobs.tile_m, plan.knobs.tile_n) in tile_domain(facts.d_qk, facts.d_v, fp8=fp8), plan.knobs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("over", [dict(), dict(h_q=64, h_kv=8, d_qk=64, d_v=64, has_sink=True), dict(s_q=3, h_q=24, h_kv=4, d_qk=256, d_v=256)])
 @pytest.mark.parametrize("chosen", [1, 4])
@@ -413,6 +420,7 @@ def test_decode_tile_plans_carry_the_split_choice(monkeypatch, over, chosen):
     assert {k.split_kv for k in decode} <= {chosen, 1}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
@@ -444,6 +452,7 @@ def test_each_decode_tile_set_is_split_for_its_own_launch(monkeypatch, over):
         assert k.split_kv in (by_units(units=units), 1), (k, units)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over,lead",
@@ -476,6 +485,7 @@ def test_sm120_decode_shaped_graphs_lead_on_the_decode_tile(over, lead):
     assert all(k.tile_m >= 64 for k in heuristics._knob_sets(_spec(), thd))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("h_q, h_kv, s_q", [(16, 1, 3), (32, 2, 4), (64, 4, 3), (24, 1, 2), (20, 1, 8), (32, 2, 6)])
 def test_sm120_paged_d256_mtp_past_32_rows_takes_the_decode_tile(h_q, h_kv, s_q):
@@ -492,6 +502,7 @@ def test_sm120_paged_d256_mtp_past_32_rows_takes_the_decode_tile(h_q, h_kv, s_q)
     assert heuristics._sm120_decode_tile_m(_spec().capabilities, _facts(**dict(paged, h_q=64, h_kv=1, s_q=1))) == 0  # 64 rows: G > 32
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_paged_d64_verify_takes_the_decode_tile():
     """Paged d64 verify rows past 32 packed rows (muse_spark at s_q 8) run the decode tile over several Q tiles, 0.37 of the backend
@@ -506,6 +517,7 @@ def test_sm120_paged_d64_verify_takes_the_decode_tile():
     assert heuristics._sm120_decode_tile_m(caps, _facts(**dict(paged, d_qk=128, d_v=128))) == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_decode_split_model_anchors():
     """The decode tile's split model, unmocked: a launch that fills the machine stays unsplit, a lone KV stream over
@@ -532,6 +544,7 @@ def test_sm120_decode_split_model_anchors():
     assert (lead_set.tile_m, lead_set.pack_gqa, lead_set.split_kv) == (16, True, split), lead_set
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_prefill_split_counts_the_windowed_kv_range():
     """Study sm120_swa_split_20261117: the SM120 prefill kernels clip the KV loop to the window, so the split model counts the

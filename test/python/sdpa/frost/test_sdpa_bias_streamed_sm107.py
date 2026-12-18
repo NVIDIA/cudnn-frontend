@@ -76,6 +76,7 @@ def _s13_rubin(monkeypatch):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_ring_depth_and_mode_pick_are_derived():
     """One arithmetic for the row, the heuristics, the adapter and the factory: the ring depth is what the carveout leaves beside the
     operands in whole tiles of the item form, capped at 3 and 0 below 2; the pick is resident inside the resident budget, streamed above
@@ -115,6 +116,7 @@ def test_ring_depth_and_mode_pick_are_derived():
     assert c.bias_smem_tiles(c._CfgSm107()) == 0
 
 
+@pytest.mark.cpu_only_test
 def test_the_n_chunk_pick_keeps_the_one_batch_entry_item_where_both_forms_stream():
     """The measured guard: at S_q % 256 == 0 the one-batch-entry item wherever a form of it fits at the width (+8.6 % over the pair's RESIDENT
     block at d32 S 768, +6..7 % over the pair's ring at 1024 / 2048 / 4096); the pair stays where S_q is not a multiple of 256 (384, 896) and at
@@ -131,6 +133,7 @@ def test_the_n_chunk_pick_keeps_the_one_batch_entry_item_where_both_forms_stream
     assert c.sm107_n_chunk_pick(1, 256, 4, 256, 212, 1, s_kv=128, d_flavor=64) == 0, "d64 S_kv 128: the one-batch-entry block fits (the resident-block guard)"
 
 
+@pytest.mark.cpu_only_test
 def test_the_auto_width_takes_the_streamed_fallback_at_the_narrowest_width_whose_ring_fits():
     from cudnn.sdpa.fwd import config_sm107 as c
 
@@ -163,6 +166,7 @@ _CELLS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _CELLS, ids=[c[0] for c in _CELLS])
 def test_row_serves_the_streamed_ring_and_declines_where_no_form_fits(name, fkw, kkw, accept):
     from cudnn.sdpa.fwd import engines
@@ -177,6 +181,7 @@ def test_row_serves_the_streamed_ring_and_declines_where_no_form_fits(name, fkw,
         assert "no bias form fits" in why and "resident bias block" in why and "streamed ring" in why, (name, why)
 
 
+@pytest.mark.cpu_only_test
 def test_heuristics_take_the_streamed_width():
     """The width pick agrees with the row's eligibility (rule 8b'): a per-batch bias at the 64-wide tile above 256 lands on cga2
     (the only width with a ring for the 256-row item), the pair item stays cga1 at any S_kv, a per-batch bias at the 32-wide tile
@@ -194,6 +199,7 @@ def test_heuristics_take_the_streamed_width():
         assert {p.knobs.cga for p in plans if p.engine_id in {offered[row] for row in _s13._ROWS}} == want, (fkw, [p.knobs for p in plans])
 
 
+@pytest.mark.cpu_only_test
 def test_config_factory_derives_the_ring_and_raises_on_each_coupling():
     """Every ring field follows the tile, the cga and the item form; each coupling moved alone raises with the failure it would produce
     (frost-kernels s5 "bind the couplings"; the SMEM term names the ring)."""
@@ -319,6 +325,7 @@ def test_adapter_check_support_is_the_rows_twin(_s13_rubin, kw, accept, mode, st
         assert params.n_chunk == 0, "the one-batch-entry item streams its 256-row tiles"
 
 
+@pytest.mark.cpu_only_test
 def test_template_params_cfg_and_bars_are_appended():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -378,6 +385,7 @@ def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", list(_RESIDENT_RECORD_ARMS))
 def test_resident_renderings_have_no_ring(tmp_path, arm):
@@ -386,6 +394,7 @@ def test_resident_renderings_have_no_ring(tmp_path, arm):
     assert probe.expect["BIAS_MODE"] == 1 and probe.expect["STAGES_BIAS"] == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, cta, extra, base_extra, stages",

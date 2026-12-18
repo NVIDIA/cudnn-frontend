@@ -39,8 +39,12 @@ import torch
 
 from cuda.bindings import driver as cuda_driver
 
-if not torch.cuda.is_available():
-    pytest.skip("CUDA device required", allow_module_level=True)
+
+@pytest.fixture(autouse=True)
+def _require_cuda_for_streams(request):
+    if request.node.get_closest_marker("cpu_only_test") is None and not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+
 
 # Bounded device-side spin used to make a mis-ordered launch observable, at the
 # same order as the engine-level case in sdpa/frost/test_sdpa_stream_ordering.py.
@@ -507,6 +511,7 @@ def test_native_dense_engine_follows_the_bound_handle_stream():
         cudnn.destroy_handle(handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_engine_lane_wraps_the_adapter_entry_in_the_stream_context():

@@ -31,7 +31,7 @@ from cudnn.sdpa.bwd import engines as bwd_engines
 from cudnn.sdpa.fwd import engines as fwd_engines
 
 # The default pytest.ini addopts is `-m L0`; mark the whole module so it runs.
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.fixture(autouse=True)
@@ -695,6 +695,19 @@ def test_right_bound_modes_follow_the_declared_claim():
             assert model_reason == probe_reason, (spec.name, facts, model_reason, probe_reason)
             expected = None if declares(caps, right=right) else label
             assert probe_reason == expected, (spec.name, facts, probe_reason)
+
+
+@pytest.mark.parametrize("thd", [False, True], ids=["dense", "thd"])
+@pytest.mark.parametrize("name", ["sdpa_fwd_sm90_d128_multi_q", "sdpa_fwd_sm90_d128_fp8"])
+def test_sm90_multi_q_band_by_layout(name, thd):
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == name)
+    for sample in (band_causal_bottom_right(), band_right(1), band_window(0), band_window(3, causal=True, bottom_right=True)):
+        facts = legal_facts("fwd", caps, thd=thd, padded=thd, s_kv=256, **sample)
+        windowed = facts.right_band_widening or facts.window_left is not None
+        supported = not windowed or (thd and not caps.is_fp8)
+        reason = caps.band_for(facts).decline(facts.band)
+        assert (reason is None) == supported, sample
+        assert fwd_engines.mismatch(caps, facts) == reason, sample
 
 
 def test_negative_right_bound_is_still_refused_by_the_forward_probe():

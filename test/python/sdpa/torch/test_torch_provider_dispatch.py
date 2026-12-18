@@ -17,7 +17,7 @@ from torch.nn.attention import SDPBackend
 
 from cudnn.torch import sdpa_provider as provider
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 _IDS = itertools.count()
 _OPS = ("_varlen_attn", "_varlen_attn_out", "_varlen_attn_backward")
 _FLASH = SDPBackend.FLASH_ATTENTION.value

@@ -302,8 +302,9 @@ def test_d128_thd_per_sequence(dtype, bi, mask):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d,dv", [(64, 64), (128, 128), (192, 128), (256, 256)])
 @torch_fork_set_rng(seed=1741)
-def test_d128_thd_graph_engine_pin(dtype):
+def test_d128_thd_graph_engine_pin(dtype, d, dv):
     """A graph-API THD declaration (ragged offsets, per-sequence lengths, bottom-right causal) pinned to the public D128
     engine at TILE_M = 128 builds and matches an FP64 reference per sequence; unpinned, the same graph's first plan is
     not that engine (THD placement on it is pin-only)."""
@@ -311,13 +312,13 @@ def test_d128_thd_graph_engine_pin(dtype):
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
-    h_q, h_kv, d = 4, 2, 128
+    h_q, h_kv = 4, 2
     b, s_q, s_kv = len(_THD_Q), max(_THD_Q), max(_THD_KV)
     io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
     cu = {n: torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device="cuda") for n, lens in (("q", _THD_Q), ("kv", _THD_KV))}
     q = torch.randn(int(cu["q"][-1]), h_q, d, dtype=dtype, device="cuda")
-    k, v = (torch.randn(int(cu["kv"][-1]), h_kv, d, dtype=dtype, device="cuda") for _ in range(2))
-    o = torch.full_like(q, float("nan"))
+    k, v = (torch.randn(int(cu["kv"][-1]), h_kv, width, dtype=dtype, device="cuda") for width in (d, dv))
+    o = q.new_full((q.shape[0], h_q, dv), float("nan"))
     stats = torch.full((q.shape[0], h_q, 1), float("nan"), dtype=torch.float32, device="cuda")
     d128_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
 
@@ -332,8 +333,9 @@ def test_d128_thd_graph_engine_pin(dtype):
 
         nodes = {}
         for name, heads, seq, which in (("q", h_q, s_q, "q"), ("k", h_kv, s_kv, "kv"), ("v", h_kv, s_kv, "kv")):
-            nodes[name] = g.tensor(dim=[b, heads, seq, d], stride=[seq * heads * d, d, heads * d, 1], data_type=io)
-            ragged(nodes[name], heads * d, which)
+            width = dv if name == "v" else d
+            nodes[name] = g.tensor(dim=[b, heads, seq, width], stride=[seq * heads * width, width, heads * width, 1], data_type=io)
+            ragged(nodes[name], heads * width, which)
         vp.update({nodes["q"]: q, nodes["k"]: k, nodes["v"]: v})
         lens = {}
         for name, values in (("q", _THD_Q), ("kv", _THD_KV)):
@@ -350,15 +352,15 @@ def test_d128_thd_graph_engine_pin(dtype):
             seq_len_kv=lens["kv"],
             use_causal_mask_bottom_right=True,
         )
-        out.set_output(True).set_dim([b, h_q, s_q, d]).set_stride([s_q * h_q * d, d, h_q * d, 1])
-        ragged(out, h_q * d, "q")
+        out.set_output(True).set_dim([b, h_q, s_q, dv]).set_stride([s_q * h_q * dv, dv, h_q * dv, 1])
+        ragged(out, h_q * dv, "q")
         st.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim([b, h_q, s_q, 1]).set_stride([s_q * h_q, 1, h_q, 1])
         ragged(st, h_q, "q")
         vp.update({out: o, st: stats})
         g.validate()
         g.build_operation_graph()
         if pin:
-            g.create_execution_plan(d128_id, SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1))
+            g.create_execution_plan(d128_id, SdpaFwdKnobs(tile_m=128, cga=1, pack_gqa=False, split_kv=1))
             g.select_plan(len(g.plans) - 1)
         else:
             g.create_execution_plans([cudnn.heur_mode.A])
@@ -381,3 +383,99 @@ def test_d128_thd_graph_engine_pin(dtype):
         expected = torch.softmax(scores, -1) @ vs.repeat_interleave(h_q // h_kv, 0)
         torch.testing.assert_close(o[rows].permute(1, 0, 2).double(), expected, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(stats[rows, :, 0].t().double(), torch.logsumexp(scores, -1), atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d", [64, 128, 256])
+@torch_fork_set_rng(seed=1743)
+def test_d128_thd_override_replay(dtype, d):
+    """Rebind a large declaration across waves, then replay a captured launch with changed device lengths."""
+    import cudnn
+    from test_sdpa_prepared_thd import _buffers, _pack, _reference, _thd_graph, _Tripwire
+
+    hq, hk = 8, 2
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    g, tensors = _thd_graph(
+        4096, 65536, 65536, hq, hk, d, dtype=io, ragged_batch_stride=hq * d, override_enabled=True, explicit_engine="sdpa_fwd_sm90_d128_multi_q"
+    )
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    uids = [tensors[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
+
+    def bind(b, ql, kl):
+        buf = _buffers(b, ql, kl, hq, hk, d, seed=b, dtype=dtype)
+        buf["o"].fill_(float("nan"))
+        buf["lse"].fill_(float("nan"))
+        vp = _pack(tensors, buf)
+        shapes = [[b, hq, ql, d], [b, hk, kl, d], [b, hk, kl, d], [b, hq, ql, d], [b, hq, ql, 1]] + [[b + 1, 1, 1, 1]] * 5
+        strides = [[s * h * w, w, h * w, 1] for _, h, s, w in shapes]
+        return buf, lambda: g.execute(vp, ws, override_uids=uids, override_shapes=shapes, override_strides=strides)
+
+    def check(buf, b, ql, kl):
+        ref, lse = _reference(buf, b, ql, kl, hq, hk, d)
+        torch.testing.assert_close(buf["o"].float(), ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(buf["lse"], lse, atol=1e-3, rtol=1e-3)
+
+    with _Tripwire():
+        large, run = bind(13, 257, 265)
+        run()
+        check(large, 13, 257, 265)
+        expected = [large[n].clone() for n in ("o", "lse")]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        small, other = bind(1, 17, 65)
+        other()
+        check(small, 1, 17, 65)
+        q, kv = large["cu_q"].clone(), large["cu_kv"].clone()
+        large["cu_q"].zero_()
+        for name in ("o", "lse"):
+            large[name].fill_(7)
+        graph.replay()
+        assert (large["o"] == 7).all() and (large["lse"] == 7).all()
+        large["cu_q"].copy_(q)
+        large["cu_kv"].zero_()
+        graph.replay()
+        assert (large["o"] == 0).all() and torch.isneginf(large["lse"]).all()
+        large["cu_kv"].copy_(kv)
+        graph.replay()
+        for name, ref in zip(("o", "lse"), expected):
+            assert torch.equal(large[name].view(torch.uint8), ref.view(torch.uint8))
+        graph.reset()
+        big, invalid = bind(4097, 1, 1)
+        big["o"].fill_(7)
+        with pytest.raises(ValueError, match="prepared for"):
+            invalid()
+        assert (big["o"] == 7).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_sm90_thd_hn_override_replay(dtype):
+    from test_sdpa_prepared_thd import _check_hn_capture
+
+    _check_hn_capture(dtype, False, 128, "sdpa_fwd_sm90_d128_multi_q", "sm90")
+
+
+def test_sm90_thd_hn_unit_pitch_override():
+    """A single packed token has unit H and S strides. Rebinding head pitch must leave padding untouched."""
+    import cudnn
+    from test_sdpa_prepared_thd import _buffers, _pack, _reference, _thd_graph
+
+    g, tensors = _thd_graph(
+        1, 2, 64, 2, 2, 128, override_enabled=True, stats_head_stride=1, explicit_engine="sdpa_fwd_sm90_d128_multi_q", max_total_seq_len_q=1
+    )
+    assert cudnn.behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE in g.get_behavior_notes()
+    workspace = torch.empty(g.get_workspace_size(), device="cuda", dtype=torch.uint8)
+    buf = _buffers(1, 1, 64, 2, 2, 128)
+    buf["off_lse"] = buf["cu_q"]
+    storage = torch.full((2, 4), -12345.0, device="cuda")
+    buf["lse"] = storage
+    g.execute(
+        _pack(tensors, buf),
+        workspace,
+        override_uids=[tensors["stats"].get_uid()],
+        override_shapes=[[1, 2, 1, 1]],
+        override_strides=[[8, 4, 1, 1]],
+    )
+    _, expected = _reference(buf, 1, 1, 64, 2, 2, 128)
+    torch.testing.assert_close(storage[:, :1].T, expected, atol=1e-3, rtol=1e-3)
+    assert (storage[:, 1:] == -12345.0).all()
