@@ -1,0 +1,103 @@
+{
+ "_source": "Per-expert token counts (unpadded M) of the 8 local experts of one rank, taken from a real MoE routing trace. Padding to m_aligned happens in the benchmark.",
+ "_stats": {
+  "note": "over all observed rank loads of that trace, not only the named vectors below",
+  "M_total": {
+   "min": 49530,
+   "p50": 82084,
+   "max": 114459,
+   "mean": 81920
+  },
+  "per_expert_M": {
+   "min": 9,
+   "p10": 6226,
+   "p50": 9931,
+   "p90": 14680,
+   "p99": 22354,
+   "max": 34671,
+   "mean": 10240
+  }
+ },
+ "vectors": {
+  "uniform_mean": [
+   10240,
+   10240,
+   10240,
+   10240,
+   10240,
+   10240,
+   10240,
+   10240
+  ],
+  "min_total": [
+   12791,
+   2264,
+   4100,
+   5602,
+   3546,
+   8877,
+   5795,
+   6555
+  ],
+  "p25_total": [
+   7443,
+   9919,
+   3230,
+   11882,
+   9592,
+   9671,
+   7926,
+   13930
+  ],
+  "median_total": [
+   9293,
+   9479,
+   14284,
+   12646,
+   7727,
+   7837,
+   10542,
+   10276
+  ],
+  "p75_total": [
+   12429,
+   13112,
+   13288,
+   7005,
+   7478,
+   14346,
+   10271,
+   12092
+  ],
+  "max_total": [
+   10590,
+   8808,
+   21651,
+   9527,
+   9006,
+   11716,
+   14925,
+   28236
+  ],
+  "most_skewed": [
+   8374,
+   4636,
+   7821,
+   9284,
+   34671,
+   14415,
+   9884,
+   11101
+  ],
+  "tiny_expert": [
+   9902,
+   10062,
+   5974,
+   10612,
+   8806,
+   2741,
+   9,
+   5950
+  ]
+ }
+}
