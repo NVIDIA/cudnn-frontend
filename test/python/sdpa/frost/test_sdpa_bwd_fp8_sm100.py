@@ -382,3 +382,28 @@ def test_unspecified_pair_replays_the_deterministic_bytes(monkeypatch, hkv, left
     }
     for name in ("dQ", "dK", "dV"):
         assert torch.equal(runs[False].outs[0][name].view(torch.uint8), runs[True].outs[0][name].view(torch.uint8)), name
+
+
+@requires_pair
+@requires_accumulation
+@pytest.mark.parametrize(
+    "engine,hkv,grad_dtype,deterministic",
+    [
+        ("sdpa_bwd_sm100_d128_fp8_pair", 1, torch.float16, True),
+        ("sdpa_bwd_sm100_d128_fp8_pair", 1, torch.float16, False),
+        ("sdpa_bwd_sm100_d128_fp8_pair", None, torch.float8_e4m3fn, True),
+        ("sdpa_bwd_sm100_d128_fp8_accumulation", 1, torch.bfloat16, False),
+        ("sdpa_bwd_sm100_d128_fp8_accumulation", None, torch.bfloat16, False),
+    ],
+    ids=["pair-gqa-fp16-det", "pair-gqa-fp16", "pair-mha-e4m3-det", "accumulation-gqa-bf16", "accumulation-mha-bf16"],
+)
+def test_window_wider_than_the_sequence_binds_nothing(monkeypatch, engine, hkv, grad_dtype, deterministic):
+    """A left bound near 2**31 masks no score at S = 64, as a bound of 64 does: the gradients match the reference and the
+    bound-64 bytes (an unclamped window wrapped the dK / dV key range and left them zero)."""
+    monkeypatch.setattr(_rubin, "_ENGINE", engine)
+    monkeypatch.setattr(_rubin, "_D", 64)
+    runs = {}
+    for left in (64, 2**31 - 200):
+        runs[left] = _rubin._run_fp8(b=1, hq=4, hkv=hkv, sq=64, skv=64, causal=True, left=left, grad_dtype=grad_dtype, deterministic=deterministic).check()
+    for name in ("dQ", "dK", "dV"):
+        assert torch.equal(runs[64].outs[0][name].view(torch.uint8), runs[2**31 - 200].outs[0][name].view(torch.uint8)), name
