@@ -727,8 +727,8 @@ D256 low-bit tests that iterate every plan (`test_nvfp4_kv_phases_agree[256]`, `
 | --- | --- | --- | --- |
 | SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "nvfp4_kv_scale_slabs or d256_lookahead_split or every_plan_matches or split_fixup or fp8_kv_raw_slots"` | 15 passed |
 | SM100 (148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "256 and (nvfp4 or fp8 or lookahead or e4m3 or low_bit or token_head)"` | 11 passed, 1 skipped |
-| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py` | pending |
-| B300 (SM103, 148 SMs) | same | same | pending |
+| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "256 or split or walk or every_plan"` | 66 passed, 4 skipped |
+| B300 (SM103, 148 SMs) | same | same, before the launch-grid admission test was added | 61 passed, 4 skipped |
 
 Not covered: the split under THD Q (declined: THD runs the fused fold), SM107 (its class has no D256 placement),
 per-(token, KV head) scales at D256.
