@@ -105,6 +105,8 @@ A window call that starts further back than either bound allows, one whose count
 
 A window call replays the open block from the state at its start, so its cost grows with the tokens the block holds; it is not the one-token step, whatever its shape. It can be captured in a CUDA graph and replayed with other positions, counts and rows.
 
+A draft does not change the bytes of the tokens in front of it, with one exception: a non-finite value among a draft's k, v, beta or gate inputs makes the rows of the same call NaN whose three recurrence rows share a 64-row chunk with the draft's (the replay solves a chunk as a whole), the kept ones included. Nothing of it stays in the slot: the call that drops the draft returns the exact rows.
+
 ## Stateless call (training)
 
 Without the five slot operands the call is stateless: every sequence of the call is whole and starts from a zero state, nothing is kept between calls, and `out` may be left out (the call allocates it). A token's bytes are those of the calls on slots, so a trainer that recomputes a sampled sequence gets the bytes the prefill and decode calls returned for it.
