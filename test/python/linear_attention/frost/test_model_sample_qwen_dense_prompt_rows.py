@@ -13,6 +13,14 @@ weights, two layers:
   decode steps of its tokens (the prompt-pass cells of ``test_model_sample_qwen_dense``), so the eight passes are, and
   the one pass is held to them.  The measured peak of the pass is inside the allowance the memory sentence counts for
   it, and what is refused beyond 8,192 rows is refused on the device as on the host.
+* **the reference stack, with a drafter** -- a session with draft tokens and a drafter feeds the same prompt as one pass
+  with ONE call of its drafter of 8,191 rows behind it, a second one on the load in eight passes of 1,024 rows, each
+  with its call of 1,023 rows (``tie_out.drafted_prompt_checks`` with a session on the route on both sides): the
+  model's state, the last row, the first new token, the drafter's cache behind the prompt and the windows, the greedy
+  ids, the kept counts and the drafter's proposals of the steps of speculative decoding behind it, byte for byte and
+  id for id on the device.  Passes of up to 1,024 rows with a drafter are held to the decode steps of their tokens
+  on the host (``test/python/misc/test_model_samples_prompt_drafts.py``, which also runs this cell's comparison on
+  the CPU at tiny widths); no cell holds them to decode steps on a device.
 * **the sample's stack** -- the same prompt as one pass, twelve decode steps on the kernels of the stack behind it under
   the run's own checks, and the pass against the eight smaller ones.  Where every block of a pass is a reference
   chain on this stack too, all seven lines are gated byte for byte.  Where a kernel row serves a block of a pass (on
@@ -262,6 +270,108 @@ def _refusals(out):
     assert any("it serves 1 to 128 sequences; got sequences=129" in line for line in lines)
 
 
+DRAFTED_LINES = (
+    "parts",
+    "position",
+    "model state",
+    "last rows",
+    "first new token",
+    "drafter cache, prompt",
+    "windows",
+    "greedy ids",
+    "kept counts",
+    "draft proposals",
+    "drafter cache, end",
+    "acceptance",
+)
+
+DRAFTED_PROGRAM = """
+import faulthandler, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import tie_out
+from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+TOKENS, DRAFTED, NEW, SMALLER_ROWS = {tokens}, {drafted}, {new}, {smaller_rows}
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def hold(name, held, text):
+    say(f"[rows] {{name}}: {{text}}    {{'PASS' if held else 'FAIL'}}")
+    return bool(held)
+
+
+def calls_of(drafter):
+    # what a drafter is called for behind the passes of its session from here on: (position, rows)
+    written, write = [], drafter.write
+
+    def counted(call, weights, cache, hidden, ids, position):
+        written.append((position, hidden.shape[0]))
+        return write(call, weights, cache, hidden, ids, position)
+
+    drafter.write = counted
+    return written
+
+
+model = QwenDense.reduced()
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+prompt = torch.randint(0, model.geometry.vocab, (TOKENS,), generator=torch.Generator().manual_seed(0), dtype=torch.int32)
+common = dict(sequences=1, stack="reference", device="cuda:0", capacity=TOKENS + NEW + DRAFTED, prefill="prompt-pass")
+# a plain session, whose tokens behind the prompt the drafted tokens of a step are scheduled from, and two with a seeded drafter each on
+# its load: one feeds the prompt as ONE pass, the other in passes of SMALLER_ROWS rows at most
+plain = model_samples.Session(model, text, **common)
+drafts = dict(share=plain, draft_tokens=DRAFTED)
+session = model_samples.Session(model, text, drafter=QwenDenseDrafter.seeded(model), **drafts, **common)
+smaller = model_samples.Session(model, text, drafter=QwenDenseDrafter.seeded(model), pass_rows=SMALLER_ROWS, **drafts, **common)
+try:
+    say(plain.plan_table([session, smaller]))
+except NotImplementedError as error:
+    say(f"[rows] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[rows] {{model_samples.check_environment().header()}}")
+plain.load()
+session.load()
+smaller.load()
+passed = hold("rows of a pass", session.pass_chunk == TOKENS and smaller.pass_chunk == SMALLER_ROWS, f"up to {{session.pass_chunk}} and up to {{smaller.pass_chunk}} tokens per sequence")
+# the tokens a plain run produces behind the prompt, the first new token first
+ids = plain.prefill([prompt])
+stream = plain.read(ids)
+for _ in range(NEW + DRAFTED - 2):
+    ids = plain.step(ids)
+    stream += plain.read(ids)
+written, written_smaller = calls_of(session.drafter), calls_of(smaller.drafter)
+checks = tie_out.drafted_prompt_checks(session, smaller, [prompt], NEW, stream)
+say(checks.text())
+passed = passed and checks.ok and checks.judged == 12
+one = written == [(0, TOKENS - 1)] and written_smaller == [(position, SMALLER_ROWS - 1) for position in range(0, TOKENS, SMALLER_ROWS)]
+text_ = f"{{len(written)}} of {{' + '.join(str(rows) for _, rows in written)}} rows behind the larger passes, {{len(written_smaller)}} behind the smaller, of {{sorted(set(rows for _, rows in written_smaller))}} rows"
+passed = hold("calls of the drafter", one, text_) and passed
+say("[rows] PASS" if passed else "[rows] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+def _drafted_pass(tokens, drafted=3, new=12, smaller_rows=1024):
+    """Two sessions with a drafter on the reference stack, on one load, in a fresh interpreter (``DRAFTED_PROGRAM``): one feeds
+    its prompt of ``tokens`` tokens as one pass, the other in passes of ``smaller_rows`` rows, and each runs ``new`` new
+    tokens behind it at ``drafted`` draft tokens a step.  The run's lines."""
+    key = f"model sample qwen_dense draft tokens behind a prompt pass of 8,192 rows, 1 x {tokens} tokens, stack reference"
+    fields = dict(tokens=tokens, drafted=drafted, new=new, smaller_rows=smaller_rows)
+    out = area._program(
+        DRAFTED_PROGRAM, "[rows]", key, "run with draft tokens behind a prompt pass of 8,192 rows", "RAN reference stack (kernels not observed: ", **fields
+    )
+    print(out)  # the run's lines, in the test's captured output
+    return out
+
+
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_every_cell_of_this_module_takes_the_gpu_alone(request):
@@ -301,6 +411,47 @@ def test_one_pass_of_8192_rows_on_the_reference_stack_leaves_the_bytes_of_eight_
     key = "model sample qwen_dense prompt pass of 8,192 rows, 1 x 8192 tokens, stack reference"
     frost_routing.measured(f"{key}: memory", memory[0].split(": ", 1)[1])
     frost_routing.measured(f"{key}: seconds", seconds[0].split(": ", 1)[1])
+
+
+@pytest.mark.L0
+def test_draft_tokens_behind_one_pass_of_8192_rows_on_the_reference_stack_are_those_behind_eight_passes_of_1024_rows():
+    """One sequence of 8,192 tokens on the reference stack, on the GPU, in a session with three draft tokens a step and a
+    seeded drafter: the prompt is ONE pass of 8,192 rows and ONE call of the drafter of 8,191 rows behind it; in a
+    second such session on the same load, eight passes of 1,024 rows, each behind the drafter's pass over the position
+    in front of it and in front of its call of 1,023 rows.  Behind the prompt both run twelve new tokens in five steps
+    of speculative decoding, scheduled to keep 0, 1, 2, 3 and 0 drafted tokens.  What the one pass and its one call
+    leave and do is what the eight leave and do, byte for byte and id for id, line by line: the parts, the position,
+    what every layer stands on, the final-norm row of the last prompt token, the first new token, the drafter's cache
+    behind the prompt with the zeros from the last prompt position on, the windows, the greedy ids, the kept counts
+    and the drafter's proposals of every step, the drafter's cache at the end, and the counts the steps kept.  The
+    comparison sees what depends on the rows of a pass and of the call behind it; an error both sizes share is held
+    by the comparison against decode steps, which runs on the host."""
+    out = _drafted_pass(8192)
+    lines = out.splitlines()
+    header = (
+        "draft tokens behind prompt passes against draft tokens behind smaller prompt passes (1 sequence, a prompt of 8,192 tokens fed as 8,192 tokens "
+        "against 8 x 1,024 tokens; 3 draft tokens a step, 12 new tokens in 5 steps scheduled to keep 0, 1, .. in turn; 2 layers)"
+    )
+    assert header in lines, [line for line in lines if line.startswith("draft tokens behind prompt passes ")]
+    start = lines.index(header)
+    said = {line[2:26].strip(): line for line in lines[start + 1 : start + 14]}
+    assert list(said) == [*DRAFTED_LINES, "block calls"], list(said)
+    for name in DRAFTED_LINES:
+        assert said[name].endswith("    PASS"), said[name]
+    assert said["block calls"].endswith("    REPORTED"), said["block calls"]
+    for name in ("model state", "last rows", "first new token", "drafter cache, prompt", "drafter cache, end"):
+        assert "byte-identical" in said[name], said[name]
+    assert "at up to 8,192 and up to 1,024 tokens per sequence a pass, from host integers" in said["parts"]
+    assert "stands at 8,192 on token 0 of its state, the smaller passes' at 8,192 on token 0" in said["position"]
+    assert "every position from 8,191 on holds the zeros of a reset cache" in said["drafter cache, prompt"]
+    assert "the 3 proposals of the drafter of 5 of 5 steps equal to those behind the smaller passes" in said["draft proposals"]
+    assert "kept the counts they were scheduled to keep (0, 1, 2, 3, 0); every count from 0 to 3 was kept at least once" in said["acceptance"]
+    assert "[rows] rows of a pass: up to 8192 and up to 1024 tokens per sequence    PASS" in out
+    assert "[rows] calls of the drafter: 1 of 8191 rows behind the larger passes, 8 behind the smaller, of [1023] rows    PASS" in out
+    frost_routing.measured(
+        "model sample qwen_dense draft tokens behind a prompt pass of 8,192 rows, 1 x 8192 tokens, stack reference: the pass and its call against smaller passes",
+        "; ".join(f"{name} {line.rsplit('    ', 1)[-1]}" for name, line in said.items()),
+    )
 
 
 @pytest.mark.L0

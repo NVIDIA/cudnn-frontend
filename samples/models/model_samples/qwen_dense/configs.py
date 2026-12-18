@@ -1132,6 +1132,21 @@ FIRST_LAUNCH_RESERVE = {"cc12.x": 3 * GIB}
 #: logit.  It is declared for the reduced seeded model (measured by this sample: 1.0 unit with two layers, 1.2 with four, 1.4
 #: with eight); a real checkpoint declares its own
 LOGITS_BAND_UNITS = 4.0
+#: the deepest reduced seeded model for which that band is a gate: the layer count it is validated at.  The distance of two
+#: correct stacks grows with the depth -- every layer's quantisers carry the rounding of the layers in front on -- and the
+#: band is held only as deep as correct stacks were measured inside it.  Measured by this sample on compute capability 10.0
+#: (the GB200 class), functional runs, one sequence, against the fp64-accumulated reference.  With 8 layers the largest
+#: reading is 2.57 units: behind a prompt pass on its kernel rows 2.57 with a prompt of 16 tokens and 2.41 with one of 1,024;
+#: the same tokens through decode steps, at the largest step, 1.30 and 1.50 for a provider stack and 1.05 and 1.38 for the
+#: reference stack with IEEE fp32 accumulation (4 layers: 0.89 behind the pass, 1.05 and 1.00 over the 16 steps).  With 16
+#: layers the short runs were inside the band as well, 3.50 units at most (a provider stack's 16 decode steps), but a run of 1,024 decode steps of the provider
+#: stack read 4.28 units against the band of 4, every greedy token equal, and the fp32-accumulated reference 4.00: the band
+#: would fail a correct run of that length, so 16 layers are reported, not gated.  With 32 layers the provider stack's
+#: decode steps were 4.40 units away over 16 steps, and with 48 and 64 layers all three readings of the 16-token prompt
+#: were outside the band (5.03 to 6.11 units), every greedy token equal.  Above this depth the number stays what it is and
+#: is not held: a line of the token check prints the distance as REPORTED beside the band, and keeps its gate on the greedy
+#: tokens (``tie_out.logits_band``, ``tie_out.token_check``)
+LOGITS_BAND_VALIDATED_LAYERS = 8
 #: the logits band for a checkpoint read from local disk (the published depth, trained weights): none.  The token line of
 #: such a run is REPORTED and gated on finite logits only (``tie_out.token_check`` with ``band_units=None``).
 #: The model quantises its MLP inputs to 4 bits per element and its projection inputs to 8, so a difference of one bf16

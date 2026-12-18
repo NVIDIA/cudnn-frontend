@@ -115,6 +115,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - Declare a band before the run, never from the run's own measurement; the family declares its logits band
      (`logits_band_units` in `configs.py`). Where no band passes two correct stacks and fails a wrong one, declare `None`:
      the line prints `REPORTED`, gated on finite values only. A line that cannot fail on a finite value never prints `PASS`.
+   - A logits band is a gate as deep as the family validated it: the layer count stands beside the band, with what was
+     measured (`logits_band_layers`). For a deeper model the line prints the distance beside the band as `REPORTED` and
+     keeps its gate on the greedy tokens. A band is not widened for depth, and none that scales with the depth is added.
    - A byte-for-byte line asks for finite values too, in front of its `PASS`: the same NaN on both sides is equal bytes. A
      tensor one side does not hold fails the line that compares it; it does not stop the comparison.
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's
@@ -425,6 +428,22 @@ does not hold is printed as not known and ignored, so a new name for one of them
       of one prompt differ, with the passes it is said of. While a block of a pass is on a fallback row -- a
       reference chain, a library call over a copy -- a time on the route is no figure of record, and the run says
       so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
+    - A session with a drafter feeds its prompt on the route part by part: in front of every part the drafter's
+      pass over the position in front of it (`Session._fill`) -- in front of the prompt pass, which writes its own
+      last row into the buffer that row stands in --, behind a pass ONE call of the drafter over the positions of
+      the part but the last (`QwenDenseDrafter.write`: the calls of a draft pass up to its cache write,
+      `wiring.draft_write`, `DRAFT_WRITE`) on the final-norm rows the pass hands back
+      (`prompt_pass(every_row=True)`), and a part of one token as the decode step of the prompt on the prompt's
+      decode plan. It is served where every plan the prompt runs is reference chains alone -- read from the plans --
+      and the drafter's cache is one buffer per sequence, and is `RouteRefused` by name elsewhere. Its check is
+      `tie_out.drafted_prompt_checks`, whose other side feeds through decode steps: there every prompt position is
+      written by `wiring.draft_pass`, on the route the positions of a part but the last by `wiring.draft_write`,
+      which is written out beside `draft_pass` and not factored out of it (a shared prefix would be wrong alike on
+      both routes); the pass in front of a part and the passes of a step are `draft_pass` on both. A pass with a
+      drafter above 1,024 rows is held to passes of that size by the same check with a second session on the route
+      on its other side (`Session(pass_rows=)`): on the host beside the one direct cell, on a GPU at one sequence.
+      The program refuses the flag beside draft tokens until a run holds that comparison in its own verdict.
+      Detector: `test/python/misc/test_model_samples_prompt_drafts.py`.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
@@ -501,6 +520,10 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   test assumes one name sequence per step for a plan with chains.
 - Read the profiler's exported trace event by event (it grows with launches). A copy inside a launch graph captured
   before the first profiler pass may appear as a kernel record: count a copy by either spelling.
+- Ask the id of a kernel name once (`census.canonical` keeps one answer per name): a traced pass repeats a few dozen
+  names over hundreds of thousands of launch records, and its check asks the id of a record up to four times. Hold
+  the cost of a check by a count of its work, never by a time. Detector:
+  `test_the_kernel_check_of_a_traced_pass_searches_the_patterns_once_a_kernel_name` (`test_model_samples_prompt_op.py`).
 - Write the call log after the call, from the object called. Fail an entry row that names no form field.
 - A new adapter adds its kernel's pattern in front of the generic cuDNN Frontend pattern; a host test holds every exactly
   judged kernel id to a pattern of its own. A pattern names every kernel its operator launches over the row counts a stack
