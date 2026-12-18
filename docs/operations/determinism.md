@@ -131,7 +131,7 @@ arbitrary user callbacks.
 | FROST adaptive LN/RMSNorm followed by `block_scale_quantize` | MXFP8 fprop/bprop; NVFP4 fprop inference | BF16 input; FP32 staging; E4M3/E5M2 + E8M0, or E2M1 + E4M3 | Unsupported | SM100: Supported (tested configurations); SM103: Unverified | Unverified |
 | `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | Supported | Supported |
 | `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
-| `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified configurations below | Unsupported | Unsupported |
+| `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified forward configurations below and tested finite unfloored steep-decay backward configurations | Unsupported | Unsupported |
 | `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | H and M repeatability and batch invariance verified on SM100 with `batch_invariant=True`, K=128, V=64. SM103 unverified | Unverified |
 | `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
 | KDA reverse summary, G-only request on SM90 | reverse state G only | BF16 ordinary-backward scan, FP32 output | Supported | Unsupported | Unsupported |
@@ -505,7 +505,14 @@ The SM90 CUDA KDA qualification uses `batch_invariant=True`, K=V=128, equal
 head counts, FP32 log gates/beta/state, and fixed upstream gradients. It covers
 full and partial 64-token chunks, empty documents inside nonempty packs,
 sequence isolation/reordering/duplication, changed neighbors, fresh-buffer
-replay, and concurrent work. This row applies only to the pinned CUDA provider;
+replay, and concurrent work. The forward suite also covers unfloored log gates
+of -16 and -91, including ragged packing, nonzero initial state and replay.
+The backward suite additionally covers finite steep gates at tile and chunk
+boundaries, mixed channels, nonzero initial/final-state gradients, replay and
+batch invariance. Public autograd is qualified for these finite-gate
+configurations with BF16 Q/K/V, FP32 gates/beta/state and K=V=128. Non-finite
+gate gradients, including -inf backward, are not qualified. No graph-admission
+or runtime-rejection path is added. This row applies only to the pinned CUDA provider;
 FP16 and grouped-head backward are outside its contract. BF16 P was replaced
 by FP32 P in the backward state-gradient addition, so its output hashes change.
 Packing P into MMA tiles and prefetching it asynchronously preserve those

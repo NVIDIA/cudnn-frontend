@@ -95,6 +95,10 @@ constexpr int kLdU = kDim + 8;  // 136 bf16
 // rotates the groups across all 32 banks and the direct store is conflict-free.
 constexpr int kQgG   = kDim + 8;  // 136 bf16 per 8-channel group
 constexpr int kQgLbo = 2 * kQgG;  // 272 B
+// Per-channel inverse decay is unsafe before BF16 actually overflows: leave a
+// binade for reciprocal rounding, as in the FROST steep-decay classifier.
+constexpr float kSteepLog2Prefix  = -120.0f;
+constexpr float kBf16InverseLimit = 1.7014118346e38f;  // 2^127
 
 #define DEV __device__ __forceinline__
 
@@ -403,12 +407,11 @@ cp_wait() {
 // kernel reads 4 B of gate per token where the per-channel form reads 512 B.
 //
 // The scalar build also changes HOW the chunk factors are formed. The
-// per-channel kernel factors the decay as W = k*A and U = beta*k/A with
-// A_t = exp(sum_{i<=t} g_i), which is exact only while 1/A fits a bf16: fine for
-// KDA, whose gate is floored at -5 per token (16 * 5 = 80 nats), and an
-// overflow for GDN, whose gate is unbounded (-A*softplus(.) with A up to 16 is
-// routine). A scalar gate commutes with the key contraction, so here the Gram
-// products are taken on the RAW operands and the decay is applied to the 16x16
+// per-channel kernel normally factors the decay as W = k*A and U = beta*k/A
+// with A_t = exp(sum_{i<=t} g_i). Tiles whose inverse operand approaches the
+// BF16 range limit instead form M/Z and the state suffix by direct products of
+// per-token decay factors. The scalar gate commutes with the key contraction,
+// so this build always takes its Gram products on the RAW operands and applies
 // results as exp(c_r - c_j), r >= j -- every exponent is <= 0 and the worst
 // case is an underflow to an exactly-negligible term:
 //     M[r][j]  = beta_j (k_r . k_j) exp(c_r - c_j)            (j <  r)
@@ -736,6 +739,7 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
         }
 #endif
         float c0 = 0.0f, c1 = 0.0f;
+        bool local_steep = false;
         if (oc) {
             // Upper-octet threads re-read the lower octet's eight g pairs to build
             // their own prefix.  That is strictly cheaper than exchanging it through
@@ -805,14 +809,47 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
             (void)b;
             *reinterpret_cast<uint32_t*>(&sm.u[t * kLdA + dd0]) = *reinterpret_cast<const uint32_t*>(&kc);
 #else
-            *reinterpret_cast<uint32_t*>(&sm.u[t * kLdA + dd0]) = pack2(b * kx0 / d0, b * kx1 / d1);
+            const float u0 = b * kx0 / d0, u1 = b * kx1 / d1;
+            local_steep |=
+                !isfinite(u0) || !isfinite(u1) || fabsf(u0) > kBf16InverseLimit || fabsf(u1) > kBf16InverseLimit;
+            *reinterpret_cast<uint32_t*>(&sm.u[t * kLdA + dd0]) = pack2(u0, u1);
 #endif
         }
         if (oc) {
             rec.av[dd0]     = d0;
             rec.av[dd0 + 1] = d1;
+#if !KDA_FUSED_SCALAR_GATE
+            local_steep |= c0 * kLog2E < kSteepLog2Prefix || c1 * kLog2E < kSteepLog2Prefix;
+#endif
         }
+#if KDA_FUSED_SCALAR_GATE
         __syncthreads();
+        const bool steep_tile = false;
+#else
+        // The upper octet sees the total prefix; both octets see their own
+        // inverse operands. One CTA vote therefore also covers unnormalised keys.
+        const bool steep_tile = __syncthreads_or(local_steep ? 1 : 0) != 0;
+        if (steep_tile) {
+            // The prefix exponentials in W and Q decay are already published.
+            // Replace the gate logs by per-token factors so every remaining
+            // interval is a non-expanding product, never a prefix difference.
+            for (int idx = tid; idx < kChunk * kDim; idx += 128) R.g[idx] = exp2f(R.g[idx] * kLog2E);
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int t   = t0 + i;
+                float suffix0 = 1.0f, suffix1 = 1.0f;
+                for (int j = t + 1; j < kChunk; ++j) {
+                    suffix0 *= R.g[j * kDim + dd0];
+                    suffix1 *= R.g[j * kDim + dd0 + 1];
+                }
+                const __nv_bfloat162 k2_ = *reinterpret_cast<const __nv_bfloat162*>(&R.k[t * kDim + dd0]);
+                *reinterpret_cast<uint32_t*>(&sm.u[t * kLdA + dd0]) =
+                    pack2(bet[i] * __bfloat162float(k2_.x) * suffix0, bet[i] * __bfloat162float(k2_.y) * suffix1);
+            }
+            __syncthreads();
+        }
+#endif
         // GMMA republish.  Both destinations are walked so that the two bf16 a
         // lane moves are adjacent in the GMMA tile -- channel-adjacent for q',
         // token-adjacent for beta*k/A -- so every transfer is a 4 B load/store
@@ -915,6 +952,43 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
                     *reinterpret_cast<uint32_t*>(&rec.z[(e >> 1) * 128 + tq * 8 + 2 * tg]) = pack2(v0, v1);
                 }
             }
+            if (steep_tile) {
+                // Finish the factored stores before overwriting them; the direct
+                // contraction deliberately has no data dependence on the MMA.
+                __syncwarp();
+                // The factored MMA may contain 0 * inf. Overwrite every M/Z
+                // entry with the direct per-channel contraction. The interval
+                // [source, destination] multiplies token factors only, so its
+                // exponent never becomes positive and later mild gates survive
+                // an earlier large spike.
+                for (int p = lane; p < kChunk * kChunk; p += 32) {
+                    const int row = p >> 4, col = p & 15;
+                    float sum = 0.0f;
+                    if (warp == 0) {
+                        if (col < row) {
+                            for (int d = 0; d < kDim; ++d) {
+                                float decay = 1.0f;
+                                for (int j = col + 1; j <= row; ++j) decay *= R.g[j * kDim + d];
+                                sum += __bfloat162float(R.k[row * kDim + d]) * __bfloat162float(R.k[col * kDim + d]) *
+                                       decay;
+                            }
+                        }
+                        sm.prod[row * kPS + col] = sum * R.beta[col];
+                    } else {
+                        if (col <= row) {
+                            for (int d = 0; d < kDim; ++d) {
+                                float decay = 1.0f;
+                                for (int j = col + 1; j <= row; ++j) decay *= R.g[j * kDim + d];
+                                sum += __bfloat162float(R.q[row * kDim + d]) * __bfloat162float(R.k[col * kDim + d]) *
+                                       decay;
+                            }
+                        }
+                        rec.z[(col >> 3) * 128 + row * 8 + (col & 7)] =
+                            __float2bfloat16_rn(sum * R.beta[col] * q_scale);
+                    }
+                }
+                if (warp == 0) __syncwarp();
+            }
         } else {
             // Same shared-memory aliasing chain as the gate scan: the publish is a
             // uint32 store into the record and the next iteration's operands come out
@@ -959,8 +1033,13 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
                 *reinterpret_cast<uint32_t*>(&rec.kg[(dd >> 6) * 1024 + (i >> 3) * 512 + (dd & 63) * 8 + (i & 7)]) =
                     pack2(u0, u1);
 #else
-                *reinterpret_cast<uint32_t*>(&rec.kg[(dd >> 6) * 1024 + (i >> 3) * 512 + (dd & 63) * 8 + (i & 7)]) =
-                    pack2(u0 * a, u1 * a);
+                uint32_t* kg =
+                    reinterpret_cast<uint32_t*>(&rec.kg[(dd >> 6) * 1024 + (i >> 3) * 512 + (dd & 63) * 8 + (i & 7)]);
+                if (steep_tile) {
+                    *kg = pack2(u0, u1);  // sm.u already carries the bounded suffix decay
+                } else {
+                    *kg = pack2(u0 * a, u1 * a);
+                }
 #endif
             }
         }
