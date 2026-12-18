@@ -124,7 +124,7 @@ class FastForwardPackX:
                     (amax * cutlass.Float32(512.0)) * (eff_enc * rcp6),
                     encode * (amax * rcp6),
                 )
-                rounded = cute.math.min(scaled_max, cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
+                rounded = cutlass.Float32(cute.math.min(scaled_max, cutlass.Float32(448))).to(cutlass.Float8E4M3FN)
                 scale = rounded.to(cutlass.Float32)
                 inv = cutlass.Float32(0)
                 if scale != cutlass.Float32(0):

@@ -207,14 +207,14 @@ class QuantImpl:
                     (amax * cutlass.Float32(512.0)) * (norm_const * cutlass.Float32(1.0 / 512.0)) * rcp_limit,
                     amax * rcp_limit * norm_const,
                 )
-                sfc_e4m3 = cute.math.min(sfc_fp32, cutlass.Float32(448.0)).to(cutlass.Float8E4M3FN)
+                sfc_e4m3 = cutlass.Float32(cute.math.min(sfc_fp32, cutlass.Float32(448.0))).to(cutlass.Float8E4M3FN)
                 sfc_rt = cutlass.Float32(sfc_e4m3)
                 eff_norm = cutlass.select_(split_norm, norm_const * cutlass.Float32(1.0 / 512.0), norm_const)
                 pre_scale = cutlass.select_(split_norm, cutlass.Float32(512.0), cutlass.Float32(1.0))
                 acc_scale = eff_norm * cute.arch.rcp_approx(sfc_rt)
             else:
                 sfc_fp32 = amax * rcp_limit
-                sfc_e4m3 = cute.math.min(sfc_fp32, cutlass.Float32(448.0)).to(cutlass.Float8E4M3FN)
+                sfc_e4m3 = cutlass.Float32(cute.math.min(sfc_fp32, cutlass.Float32(448.0))).to(cutlass.Float8E4M3FN)
                 sfc_rt = cutlass.Float32(sfc_e4m3)
                 acc_scale = cute.arch.rcp_approx(sfc_rt)
             acc_scale = cute.arch.fmin(acc_scale, Fp32Max)
