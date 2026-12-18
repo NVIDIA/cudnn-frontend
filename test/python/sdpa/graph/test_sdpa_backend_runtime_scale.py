@@ -11,6 +11,7 @@ import torch
 import cudnn
 import cudnn.sdpa.graph_analyzer as ga
 from cudnn.engines.engine_ids import is_python_engine
+from sdpa.fp16 import SCALE_FOLDING_ENGINES
 
 B, H, S, D = 1, 2, 128, 64
 # The text plans.h gives a backend execute refusing the scale.
@@ -134,7 +135,7 @@ def test_every_backend_plan_serves_or_refuses_a_nonpositive_runtime_scale(value)
     logits = (q.float() @ k.float().transpose(-1, -2)) * value
     logits = logits.masked_fill(torch.ones(S, S, dtype=torch.bool, device="cuda").triu(1), float("-inf"))
     ref = logits.softmax(-1) @ v.float()
-    wrong = []
+    refused, wrong = [], []
     for index in backend:
         o.fill_(float("nan"))
         try:
@@ -142,9 +143,14 @@ def test_every_backend_plan_serves_or_refuses_a_nonpositive_runtime_scale(value)
         except ValueError as e:
             assert "needs a positive attn_scale" in str(e), f"plan {index}: {e}"
             assert str(e.__cause__).startswith(ga.BACKEND_SCALE_REFUSAL_PREFIX), f"plan {index}: {e.__cause__}"
+            refused.append(index)
             continue
         torch.cuda.synchronize()
         err = (o.float() - ref).abs().max().item()
         if not (torch.isfinite(o).all() and err <= 0.02 * ref.abs().max().item() + 2e-3):
             wrong.append((index, g.get_engine_and_knobs_at_index(index)[0], torch.isnan(o).any().item(), err))
+    # TEMPORARY: backend builds without the refusal, 9.30.0 and 9.31 ones included, still mis-serve this scale on the
+    # scale-folding engines: NaN, or on SM107 finite wrong values for a negative scale. Any other engine that mis-serves fails.
+    if wrong and not refused and all(w[1] in SCALE_FOLDING_ENGINES for w in wrong):
+        pytest.xfail(f"this backend predates the refusal: plans {wrong} mis-serve attn_scale = {value}")
     assert not wrong, f"plans mis-serve attn_scale = {value} (index, engine, NaN, max error): {wrong}"
