@@ -7,6 +7,13 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import testing
 
+from ..epilogue_contract import (
+    BACKWARD_EPILOGUE_ATTRS as _BACKWARD_EPILOGUE_ATTRS,
+    SUPPORTED_BACKWARD_EPILOGUES,
+    SUPPORTED_UNARY_EPILOGUES,
+    UNARY_EPILOGUE_ATTRS as _UNARY_EPILOGUE_ATTRS,
+)
+
 _LOG2E = 1.4426950408889634
 _HALF_LOG2E = 0.7213475204444817
 _TWO_LOG2E = 2.8853900817779268
@@ -109,12 +116,6 @@ _UNARY_EPILOGUE_OPS_WITHOUT_ATTRS = {
     "tanh": _tanh,
 }
 
-_UNARY_EPILOGUE_ATTRS = {
-    "relu": frozenset(("negative_slope", "lower_clip", "upper_clip")),
-    "leaky_relu": frozenset(("negative_slope",)),
-    "swish": frozenset(("swish_beta",)),
-}
-
 
 def _make_relu_epilogue(**kwargs):
     negative_slope = kwargs.get("negative_slope")
@@ -161,7 +162,10 @@ _UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
     "swish": _make_swish_epilogue,
 }
 
-SUPPORTED_UNARY_EPILOGUES = frozenset(_UNARY_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS)
+if frozenset(_UNARY_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS) != SUPPORTED_UNARY_EPILOGUES or frozenset(
+    _UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS
+) != frozenset(_UNARY_EPILOGUE_ATTRS):
+    raise RuntimeError("templates.epilogue unary epilogue callables must match epilogue_contract")
 
 
 def _resolve_epilogue_op(
@@ -285,19 +289,16 @@ _BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS = {
     "tanh_backward": _tanh_backward,
 }
 
-_BACKWARD_EPILOGUE_ATTRS = {
-    "relu_backward": frozenset(("negative_slope", "lower_clip", "upper_clip")),
-    "leaky_relu_backward": frozenset(("negative_slope",)),
-    "swish_backward": frozenset(("swish_beta",)),
-}
-
 _BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
     "relu_backward": _make_relu_backward_epilogue,
     "leaky_relu_backward": _make_leaky_relu_backward_epilogue,
     "swish_backward": _make_swish_backward_epilogue,
 }
 
-SUPPORTED_BACKWARD_EPILOGUES = frozenset(_BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS)
+if frozenset(_BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS) != SUPPORTED_BACKWARD_EPILOGUES or frozenset(
+    _BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS
+) != frozenset(_BACKWARD_EPILOGUE_ATTRS):
+    raise RuntimeError("templates.epilogue backward epilogue callables must match epilogue_contract")
 
 
 def get_backward_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):

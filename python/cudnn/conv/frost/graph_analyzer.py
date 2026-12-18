@@ -17,22 +17,9 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from cudnn import pygraph, GraphContext, Node, NodeType, Tensor
 
+from .epilogue_contract import SUPPORTED_BACKWARD_EPILOGUES, SUPPORTED_UNARY_EPILOGUES
 
-# It is required that fprop-/wgrad-/dgrad-heuristics.py, which import this file,
-# should not import cutlass even indirectly because it is heavyweight. However
-# epilogue.py depends on cutlass (to implement epilogue functions), so we wrap
-# the constants exported from epilogue.py in getter functions to avoid importing
-# cutlass in global scope.
-def _supported_unary_epilogues() -> frozenset[str]:
-    from .templates.epilogue import SUPPORTED_UNARY_EPILOGUES
-
-    return SUPPORTED_UNARY_EPILOGUES
-
-
-def _supported_backward_epilogues() -> frozenset[str]:
-    from .templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES
-
-    return SUPPORTED_BACKWARD_EPILOGUES
+_DGRAD_EPILOGUES = SUPPORTED_UNARY_EPILOGUES | SUPPORTED_BACKWARD_EPILOGUES
 
 
 @dataclass(frozen=True)
@@ -124,7 +111,7 @@ def _match_grad_epilogue(graph: pygraph, conv_output: Tensor, supported: frozens
     mode, attrs, epilogue_node, output = match
     inputs = epilogue_node.inputs
     aux = None
-    if mode in _supported_backward_epilogues():
+    if mode in SUPPORTED_BACKWARD_EPILOGUES:
         if inputs.keys() != {"IN_0", "IN_1"}:
             raise NotImplementedError(f"{owner} backward epilogue requires two inputs (loss on IN_0 and input on IN_1)")
         if inputs["IN_0"] is not conv_output:
@@ -145,9 +132,7 @@ def _match_grad_epilogue(graph: pygraph, conv_output: Tensor, supported: frozens
 def _match_grad_conv(graph: pygraph, node_type: NodeType, input_ports: tuple[str, str], output_port: str, owner: str):
     """Match one gradient convolution and its optional pointwise epilogue."""
     in0, in1, output, conv_node = _match_grad_conv_node(graph, node_type, input_ports, output_port, owner)
-    supported = _supported_unary_epilogues()
-    if node_type == NodeType.CONV_DGRAD:
-        supported |= _supported_backward_epilogues()
+    supported = _DGRAD_EPILOGUES if node_type == NodeType.CONV_DGRAD else SUPPORTED_UNARY_EPILOGUES
     mode, attrs, epilogue_node, aux = "identity", (), None, None
     if match := _match_grad_epilogue(graph, output, supported, output_port, owner):
         mode, attrs, epilogue_node, output, aux = match
@@ -238,7 +223,7 @@ def _match_block_scale_dequantize(graph: pygraph, output_tensor: Tensor) -> Opti
     return input, scaling_factor, block_scale_dequantize_node
 
 
-def _match_pointwise_epilogue_node(graph: pygraph, tensor: Tensor, supported_epilogues) -> Optional[tuple]:
+def _match_pointwise_epilogue_node(graph: pygraph, tensor: Tensor, supported_epilogues=SUPPORTED_UNARY_EPILOGUES) -> Optional[tuple]:
     """Match an optional POINTWISE type epilogue node after a tensor."""
     epilogue_nodes = [n for n in graph.nodes if n.node_type == NodeType.POINTWISE and tensor in n.inputs.values()]
     if len(epilogue_nodes) == 0:
@@ -358,7 +343,7 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
         image, weight = quantized_image, quantized_weight
 
     epilogue, epilogue_attrs, epilogue_node = "identity", tuple(), None
-    if match := _match_pointwise_epilogue_node(graph, graph_output, _supported_unary_epilogues()):
+    if match := _match_pointwise_epilogue_node(graph, graph_output):
         epilogue, epilogue_attrs, epilogue_node, graph_output = match
         matched_nodes.add(epilogue_node)
 
@@ -402,6 +387,8 @@ __all__ = [
     "DgradGraph",
     "FpropGraph",
     "OutputQuantizeData",
+    "SUPPORTED_BACKWARD_EPILOGUES",
+    "SUPPORTED_UNARY_EPILOGUES",
     "WgradGraph",
     "analyze_dgrad",
     "analyze_fprop",
