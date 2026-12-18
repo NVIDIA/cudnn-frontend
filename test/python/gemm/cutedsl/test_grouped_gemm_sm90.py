@@ -426,6 +426,9 @@ def test_sm90_rejects_negative_view_warm():
     for name in ("a", "weights", "prob", "alpha"):
         with pytest.raises(ValueError, match="negative view"):
             run(dict(problem, **{name: torch._neg_view(problem[name])}))
+    # Offsets that read as the originals, with the storage negated: the kernel would read the storage.
+    with pytest.raises(ValueError, match="negative view"):
+        run(dict(problem, offsets=torch._neg_view(-problem["offsets"])))
 
 
 def test_sm90_legacy_names_match_forward():

@@ -688,6 +688,8 @@ class GroupedGemmGluBf16API(APIBase):
         ):
             if tensor is not None:
                 self._validate_data_alignment(tensor, name)
+        if is_torch_tensor(padded_offsets) and padded_offsets.is_neg():
+            raise ValueError("padded_offsets is a negative view; call resolve_neg() first")
         if get_data_ptr(padded_offsets) % self._offsets_align != 0:
             raise ValueError(f"padded_offsets data pointer must be {self._offsets_align}-byte aligned")
         if not self.streaming_options.get("device_layout"):

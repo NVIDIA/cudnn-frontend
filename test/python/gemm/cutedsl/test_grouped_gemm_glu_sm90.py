@@ -248,6 +248,9 @@ def test_sm90_glu_rejects_negative_view_warm():
     for name in ("a", "weights"):
         with pytest.raises(ValueError, match="negative view"):
             run_glu(dict(problem, **{name: torch._neg_view(problem[name])}))
+    # Offsets that read as the originals, with the storage negated: the kernel would read the storage.
+    with pytest.raises(ValueError, match="negative view"):
+        run_glu(dict(problem, offsets=torch._neg_view(-problem["offsets"])))
 
 
 def test_sm90_glu_streaming_signal_workspace_tensor_rejected():
@@ -263,6 +266,7 @@ def test_sm90_glu_outputs_allocated_on_launch_stream():
 
     problem = make_problem((256, 256), n=256, k=256)
     launch = torch.cuda.Stream()
+    launch.wait_stream(torch.cuda.current_stream())
     seen = []
     real = torch.empty_strided
 
