@@ -10,11 +10,13 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `acf36d4861c9f34c2517786db1cc02d1b5236e8d`.
+  `de7e459dfb34fd865473942e13f6508f8d27a3bd`.
+  This is the official upstream `main` baseline. Select a commit on the
+  first-parent history of upstream `main` for each synchronization.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
 - **Last synced**: 2026-12-17.
-- **Vendored subset**: the exact export closure produced for
+- **Vendored subset**: the export closure after the pre-export changes below for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
   `RubinTrainingWgrad`, `RubinTrainingCombineWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
   `BlackwellTrainingBwdDgluMegaMoE`, including the materialized source copy
@@ -28,7 +30,52 @@ documented in the parent backend `README.md`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
-The export command, run from the upstream repository root, is:
+## Changes required before export
+
+The unmodified baseline lacks the named Combine–WGrad entry. Exporting
+the remaining five entries also fails the standalone dependency check.
+The [pre-export patch](../../../../../scripts/moe_ep/pre_export.patch)
+contains the following changes relative to the baseline. It includes
+`tests/test_training_export.py` for the host checks. These changes are
+applied in the upstream source tree before computing the export closure.
+Post-export differences are listed separately below.
+
+- **Rubin Combine–WGrad.** Register `RubinTrainingCombineWgrad` in
+  `export_src.py`. Under `sources/kernel_src/rubin/training/mega/combine_wgrad/`,
+  add `entry.py` for the TVM FFI signature, runtime token count, rank and
+  eight peer offsets. Use the shared `combine_reduce.CombineBuffers`.
+  Pass the dW1 A layout through `kernel.py` and `wgrad_role.py` to both
+  dW1 descriptors. Default to K and accept MN for FE row-major inputs.
+  FE launch code alone cannot register a missing entry or override a
+  fixed descriptor. Retire these changes once the main export supplies
+  equivalent semantics. Check both layouts and the fused EP1–8 paths.
+- **SM dispatch device query.** In
+  `sources/communication/nvlink_domain/sm_dispatch/plan.py`, replace the
+  torch import with `cuCtxGetDevice`. Query the calling thread's device
+  and use one locality domain if the context is unavailable. The exporter
+  follows this dependency even for warp dispatch, before FE can select
+  its execution mode. Retire this change when upstream exports without
+  torch and handles a nonzero device and a missing context correctly.
+
+### Reproduce the raw export
+
+From the FE repository root, use a complete local upstream clone with
+`origin/main` refreshed from the upstream repository. Choose a new or
+empty destination outside the vendored tree. With the CuTeDSL test
+dependencies installed, run:
+
+```bash
+python scripts/moe_ep/export_kernels.py /path/to/cutedsl_megamoe /path/to/raw --test
+```
+
+The [helper](../../../../../scripts/moe_ep/export_kernels.py) verifies
+first-parent membership, applies the patch in a temporary clone and
+checks the resulting Git tree
+`7a10febd660621a9da1bcffedb28aad2d5fb5829`. This tree ID is a check
+on the patched files. Only the main baseline needs to be available.
+The optional `--test` runs the host regression for the six exported names,
+K and MN layouts, and both device-query cases. The helper then runs
+the following command in the patched checkout:
 
 ```bash
 python export_src.py \
@@ -37,6 +84,8 @@ python export_src.py \
     BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE \
   --dst_dir <empty-directory>
 ```
+
+## Exported dependencies
 
 The WGrad closure adds `helpers/cute_py_helpers.py`,
 `kernel_src/schedulers/wgrad_mapping.py`,
@@ -87,8 +136,8 @@ Blackwell backward retains the waits already present in its upstream caller.
 
 ## Policy
 
-- Vendored Python source bodies track the corresponding upstream paths at the
-  synchronized commit.
+- Vendored Python source bodies track the raw export from the recorded
+  main baseline plus the documented pre-export changes.
 - Repository-required copyright and BSD-3-Clause SPDX headers may be added
   where the upstream snapshot did not carry them.
 - Local kernel fixes should go upstream first and then be synchronized here.
@@ -162,8 +211,10 @@ Blackwell training MegaMoE closure.
 
 ## Synchronization procedure
 
-1. Export the six kernels listed above at the target upstream commit into an
-   empty directory.
+1. Verify the new main baseline and review each pre-export change for
+   upstream equivalents. Update the patch, `BASELINE` and `PATCHED_TREE`
+   together. Reproduce the raw export in an empty directory and compare
+   its paths and contents with the previous snapshot.
 2. Reapply the local differences that still meet the criteria above to the
    affected files, and carry over the wording-only changes to comments,
    docstrings and error messages from the previously vendored tree.
@@ -177,7 +228,9 @@ Blackwell training MegaMoE closure.
    and pool capacity checks in
    `test/python/moe_ep/test_megamoe_vendor_contracts.py`. Update those checks
    if an upstream fix changes the supported contract.
-5. Update the upstream commit, file counts and tree SHA256 in this file.
+5. Update the main SHA, patch description, patched tree ID, synchronization
+   date, consumers, file counts and final Python tree SHA256 in this file.
+   Record any upstream verification that remains outstanding.
 
 Public `nvidia-cutlass-dsl` 4.8.0 and 4.8.1 do not provide
 `PipelineUmmaAsync.create(defer_init=...)`. Upstream's forward fused FC1/FC2
