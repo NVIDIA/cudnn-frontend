@@ -1538,7 +1538,7 @@ def gdp_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
     initial_state = ctx.initial_state
 
     if dO is None:
-        dO = torch.zeros(q.shape[0], max(q.shape[1], v.shape[1]), v.shape[2], dtype=q.dtype, device=q.device)
+        dO = torch.zeros(q.shape[0], max(q.shape[1], v.shape[-2]), v.shape[-1], dtype=q.dtype, device=q.device)
     dstate_in = dFinal if (dFinal is not None and dFinal.numel() > 0) else None
     dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias = (bwd or torch.ops.cudnn.gated_delta_product_bwd)(
         dO,
