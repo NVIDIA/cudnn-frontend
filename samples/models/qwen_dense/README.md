@@ -2690,7 +2690,7 @@ table once each, at several sequences the rows of the state's tables -- and the 
 eight kernels, so the kernel check of a pass counts them to the call. The block is called in
 the form its row names (`thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention`: the
 adapter passes exactly these) and declared for the exact shape of a call (`sequences x tokens` rows, no pad row) on
-the session's own pool and page table, once per shape. The full chunk's declaration is made and compiled while the run
+the session's own pool and page table, once per shape and launch stream. The full chunk's declaration is made and compiled while the run
 is planned, before the load, in the layout the session's state will have -- the pages of its capacity, the page-table
 row of the run's maximum length -- so the first pass of a full chunk calls the declaration its plan made; the load
 launches it once where a full chunk fits the pages a sequence owns. The declaration of any other chunk size is made at
@@ -2699,6 +2699,12 @@ the block's four per-tensor scalars, written in front of a call whose scales are
 model with several attention layers shares one declaration among them. At one sequence the cos / sin rows and the
 slots are views of the state's tables; at four they are copied sequence by sequence into buffers of the declaration,
 one launch each.
+
+A declaration holds what its launches write -- its workspace, those buffers, the scales of the layer it was last called
+for -- so the process keeps one per launch stream: PyTorch's current stream on the device where the block is declared
+and called. The sessions of one stream share a declaration, and the stream runs their calls in the order they were
+issued, one after another; sessions on two streams, which nothing orders, have a declaration each. A pass on another
+stream than the one its run was planned on declares the block again at its first call.
 
 The block is not the layer's reference chain at other rounding points alone -- its attention runs over the chunk at
 once -- so its call is held to a **band** against the chain kept stage by stage (`tie_out`, band

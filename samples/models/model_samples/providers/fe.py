@@ -1472,8 +1472,11 @@ class AttentionPrepareDecodeBlock(EntryBlock):
 
 
 #: the declarations of ``cudnn.GatedAttentionBlockFwd`` of the process, one per (device ordinal, form, widths, sequences,
-#: tokens per sequence, layout of the pool and of the page table): each with the workspace, the constant row starts and
-#: the buffers of the operands the adapter forms per call.  A declaration compiles once, and every session shares it
+#: tokens per sequence, layout of the pool and of the page table, launch stream): each with the workspace, the constant
+#: row starts and the buffers of the operands the adapter forms per call.  A declaration compiles once, and every
+#: session that launches on its stream shares it.  It holds what its launches write -- the workspace, the buffers, the
+#: scales of the layer it was last called for -- so it is ONE stream's: a stream runs the launches of its sessions in
+#: the order they were issued, and nothing orders the launches of two streams
 _BLOCKS: dict = {}
 
 
@@ -1489,6 +1492,15 @@ def _ordinal(device) -> tuple:
     return device.type, index
 
 
+def _stream(device):
+    """The stream a call on ``device`` launches on, as the key of a cache of the process: the handle of PyTorch's current
+    stream of the calling thread on that device; ``None`` off CUDA, where nothing is launched."""
+    import torch
+
+    device = torch.device(device)
+    return torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+
+
 class GatedAttentionExtendBlock(EntryBlock):
     """``cudnn.GatedAttentionBlockFwd`` in its EXTEND form with 8-bit projections and bf16 attention: an attention layer of
     a prompt pass in ONE call, from the 8-bit operand of its in-projection to its branch ``[rows, hidden]`` bf16 -- the
@@ -1499,12 +1511,18 @@ class GatedAttentionExtendBlock(EntryBlock):
     decode step's preparation and attention read them next.
 
     The block is called in the form its row names (``BLOCK_ARGUMENTS``) and declared for the exact shape of a call --
-    ``sequences x tokens`` rows, no pad row -- on the session's own pool and page table, once per shape and layout
-    (``_BLOCKS``); a plan makes the declaration and compiles it before the load, on scratch operands in the layout
-    the session's state will have: the pages of its capacity and the page-table row of the run's maximum length
-    (``first_use``, ``_layout``), so the first pass finds the declaration its plan made.  The scales of a layer are
-    the block's four per-tensor scalars, written before every call (``update_quant_scales``: three fills on the
-    launch stream).
+    ``sequences x tokens`` rows, no pad row -- on the session's own pool and page table, once per shape, layout and
+    launch stream (``_BLOCKS``); a plan makes the declaration and compiles it before the load, on scratch operands in
+    the layout the session's state will have: the pages of its capacity and the page-table row of the run's maximum
+    length (``first_use``, ``_layout``), so the first pass finds the declaration its plan made.  The scales of a
+    layer are the block's four per-tensor scalars, written before every call (``update_quant_scales``: three fills on
+    the launch stream).
+
+    A declaration is mutable -- its workspace, at several sequences the buffers of a call's rows, the scales it holds
+    -- so sessions share one only on ONE launch stream, PyTorch's current stream where the block is declared and
+    called (``_stream``): there a call's writes and its launches run in the order the calls were issued, one after
+    another.  Sessions on two streams have a declaration each, and a pass on another stream than its plan's declares
+    its own at its first call.
 
     What the adapter hands the block beside the tensors of the call: the in-projection in the block's band order,
     which the load keeps for it (``stored_operands``), and the out-projection's stored codes; per layer the two norm
@@ -1648,8 +1666,9 @@ class GatedAttentionExtendBlock(EntryBlock):
         return pages, PageTable.width(self.cache_page, pages, int(self.options.get("max_model_len") or capacity))
 
     def _declared(self, device, sequences: int, tokens: int, k_pool, v_pool, blocks, scales: tuple):
-        """The declaration for ``sequences x tokens`` rows on a pool and a page table of this layout, compiled; built at
-        its first use.  ``scales`` are those of the layer that asks first: every call writes its own."""
+        """The declaration for ``sequences x tokens`` rows on a pool and a page table of this layout, for the stream the
+        caller launches on, compiled; built at its first use.  ``scales`` are those of the layer that asks first: every
+        call writes its own."""
         import torch
 
         g = self.model.geometry
@@ -1662,6 +1681,7 @@ class GatedAttentionExtendBlock(EntryBlock):
             tokens,
             (tuple(k_pool.shape), tuple(k_pool.stride()), tuple(v_pool.stride())),
             (tuple(blocks.shape), tuple(blocks.stride())),
+            _stream(device),
         )
         made = _BLOCKS.get(key)
         if made is not None:

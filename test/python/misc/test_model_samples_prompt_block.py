@@ -1984,6 +1984,57 @@ def test_the_declaration_a_plan_makes_is_the_one_the_first_pass_calls(monkeypatc
         assert passes.pass_chunk > passes.state.pages * page and made.block.compiled == 1 and made.block.calls == []
 
 
+@pytest.mark.cpu_only_test
+def test_the_sessions_of_two_launch_streams_never_share_a_declaration(monkeypatch):
+    """A declaration of the block holds what its launches write: its workspace, at several sequences the buffers of the
+    rows of a call, and the scales of the layer it was last called for.  The declarations of a process are therefore
+    kept by launch stream too -- PyTorch's current stream on the device where the block is declared and called, none
+    off CUDA.  Two sessions of one geometry on two streams, which nothing orders, have a declaration each for every
+    shape, with nothing mutable in common, and each is called on its own; on ONE stream the sessions share the
+    declaration its first plan made, compiled once.  Held on a block that records its calls, the stream named by
+    this test."""
+    from model_samples.providers import fe
+
+    asked = []
+
+    def current_stream(device=None):
+        asked.append(device)
+        return SimpleNamespace(cuda_stream=0x5EED)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    assert fe._stream("cpu") is None and fe._stream(torch.device("cpu")) is None and not asked, "off CUDA nothing is launched: no stream is asked for"
+    assert fe._stream("cuda:1") == 0x5EED and asked == [torch.device("cuda", 1)], "the current stream of that device, by its handle"
+
+    now = SimpleNamespace(stream=11)
+    monkeypatch.setattr(fe, "_stream", lambda device: now.stream)
+    model, sequences, capacity, seen = _tiny_model(), 2, 140, []
+    with _adapter_pair(monkeypatch, model, sequences, capacity, seen) as (_, first, declarations):
+        chunk = first.pass_chunk
+        assert [(key[3:5], key[-1]) for key in declarations] == [((sequences, chunk), 11)], "planned and loaded on one stream"
+        now.stream = 22
+        _, second = _pair(model, sequences, capacity)  # the same geometry, planned and loaded on another stream
+        assert [(key[3:5], key[-1]) for key in declarations] == [((sequences, chunk), 11), ((sequences, chunk), 22)]
+        assert len({key[:-1] for key in declarations}) == 1, "one device, form, shape and layout: the stream alone tells the two apart"
+        now.stream = 11
+        first.prefill(_prompts(sequences, 40))
+        now.stream = 22
+        second.prefill(_prompts(sequences, 40, seed=2))
+        assert [(key[3:5], key[-1]) for key in declarations][2:] == [((sequences, 40), 11), ((sequences, 40), 22)]
+        full_first, full_second, on_first, on_second = declarations.values()
+        assert [one.declared for one in seen] == [on_first.block, on_second.block], "each session was served by the declaration of its stream"
+        assert [len(made.block.calls) for made in declarations.values()] == [0, 0, 1, 1] and all(made.block.compiled == 1 for made in declarations.values())
+        for mine, theirs in ((full_first, full_second), (on_first, on_second)):
+            assert mine.block is not theirs.block and mine.workspace is not theirs.workspace
+            assert all(a is not b and a.data_ptr() != b.data_ptr() for a, b in zip((mine.cos, mine.sin, mine.slots), (theirs.cos, theirs.sin, theirs.slots)))
+        assert on_first.scales is not None and on_second.scales is not None, "each holds the scales its own call wrote"
+        # one stream: a third session finds the declarations of the first, and a call of it is theirs
+        now.stream = 11
+        _, third = _pair(model, sequences, capacity)
+        third.prefill(_prompts(sequences, 40, seed=3))
+        assert len(declarations) == 4 and seen[-1].declared is on_first.block and len(on_first.block.calls) == 2 and len(on_second.block.calls) == 1
+        assert all(made.block.compiled == 1 for made in declarations.values()), "found, never declared anew"
+
+
 # ---------------------------------------------------------------------- the kernels of a prompt's passes
 #: the eight launches of one call of the block, as a trace of a pass on compute capability 10.0 names them (the head of each name)
 BLOCK_LAUNCHES = (
