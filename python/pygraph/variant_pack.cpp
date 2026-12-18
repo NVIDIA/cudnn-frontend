@@ -216,6 +216,27 @@ span_of(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
     return span;
 }
 
+// Slots from the base to one past the highest addressed slot (a zero or negative stride adds none; empty strides are
+// compact); false when the count does not fit in int64.
+bool
+forward_span_of(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride, int64_t &span) {
+    const int64_t limit = std::numeric_limits<int64_t>::max();
+    for (int64_t extent : shape)
+        if (extent == 0) return span = 0, true;
+    span = 1;
+    for (size_t d = 0; d < shape.size(); d++) {
+        const int64_t steps = shape[d] - 1;
+        if (stride.empty()) {
+            if (span > limit / shape[d]) return false;
+            span *= shape[d];
+        } else if (stride[d] > 0 && steps > 0) {
+            if (steps > (limit - span) / stride[d]) return false;
+            span += steps * stride[d];
+        }
+    }
+    return true;
+}
+
 int64_t
 numel_of(const std::vector<int64_t> &shape) {
     int64_t n = 1;
@@ -813,12 +834,12 @@ class VariantPackNative {
         }
         operand.filled = true;
         {
-            // A zero-element producer spans nothing: the affine formula assumes a nonempty index domain.
-            const int64_t elems    = numel_of(operand.shape) == 0 ? 0
-                                     : operand.stride.empty()     ? numel_of(operand.shape)
-                                                                  : span_of(operand.shape, operand.stride);
-            const int64_t bytes    = (static_cast<int64_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
-            operand.observed_bytes = elems * bytes;
+            // A span that does not fit is no evidence of capacity: report none.
+            int64_t elems       = 0;
+            const int64_t bytes = (static_cast<int64_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
+            const bool fits     = forward_span_of(operand.shape, operand.stride, elems) && bytes > 0 &&
+                              elems <= std::numeric_limits<int64_t>::max() / bytes;
+            operand.observed_bytes = fits ? elems * bytes : 0;
         }
         operand.observed_device_type = static_cast<int32_t>(t.device.device_type);
         operand.observed_device_id   = t.device.device_id;
