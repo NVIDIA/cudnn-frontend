@@ -98,6 +98,7 @@ def test_nontrailing_norm_axes_use_backend(cudnn_handle, monkeypatch, backward, 
         cudnn.set_stream(handle=cudnn_handle, stream=saved_stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("variant", ["layer", "rms"])
 @pytest.mark.parametrize(

@@ -450,7 +450,7 @@ def test_the_bars_of_a_row_wise_block_of_a_pass():
     step's check of the same band prints none."""
     from model_samples import tie_out
 
-    assert (tie_out.BLOCK_COSINE, tie_out.BLOCK_ABSOLUTE, tie_out.ROW_WISE_BANDS) == (0.999, 2e-2, (BAND,))
+    assert (tie_out.BLOCK_COSINE, tie_out.BLOCK_ABSOLUTE) == (0.999, 2e-2) and BAND in tie_out.ROW_WISE_BANDS
     generator = torch.Generator().manual_seed(11)
     ref = torch.randn((6, 64), generator=generator).to(torch.bfloat16)
     ref[2] = 0

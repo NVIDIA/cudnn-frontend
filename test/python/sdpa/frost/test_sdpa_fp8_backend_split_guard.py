@@ -39,6 +39,7 @@ def _facts(**changes):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("version,blocked", [(92302, False), (92400, True), (92401, True), (92500, True), (92501, True), (92600, False), (93000, False)])
 @pytest.mark.parametrize("engine", [3, 10])
 def test_native_fp8_split_version_boundary(monkeypatch, version, blocked, engine):
@@ -50,6 +51,7 @@ def test_native_fp8_split_version_boundary(monkeypatch, version, blocked, engine
     assert guard.backend_plan_guard(None, _facts(), engine, {cudnn.knob_type.STREAM_K: 0}) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "changes",
     [
@@ -70,6 +72,7 @@ def test_native_fp8_split_other_domains(monkeypatch, changes):
         assert guard.backend_plan_guard(None, facts, engine, {cudnn.knob_type.STREAM_K: 1}) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("out_dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2])
 def test_native_fp8_split_preserves_unrelated_engines(monkeypatch, cc, out_dtype):
@@ -111,6 +114,7 @@ def _fake_planning(monkeypatch, records):
     return graph
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mode", [cudnn.heur_mode.A, cudnn.heur_mode.OPENSOURCE])
 def test_plan_filter_keeps_same_engine_sibling_and_backend_order(monkeypatch, mode):
     records = [(3, {cudnn.knob_type.STREAM_K: 1}), (3, {cudnn.knob_type.STREAM_K: 0}), (8, {})]
@@ -121,6 +125,7 @@ def test_plan_filter_keeps_same_engine_sibling_and_backend_order(monkeypatch, mo
     assert all(entry.engine_id != BACKEND_HEURISTIC_ENGINE_ID for entry in entries)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("records", [[], [(3, {cudnn.knob_type.STREAM_K: 1})]])
 def test_opaque_delegate_does_not_restore_excluded_plan(monkeypatch, records):
     graph = _fake_planning(monkeypatch, records)
@@ -129,6 +134,7 @@ def test_opaque_delegate_does_not_restore_excluded_plan(monkeypatch, records):
     assert "opaque backend fallback" in str(graph._backend_declined)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("knobs", [{}, {cudnn.knob_type.TILE_M: 3}, {cudnn.knob_type.STREAM_K: 1}])
 def test_explicit_and_resolved_default_knobs_are_guarded(monkeypatch, knobs):
     graph = _fake_planning(monkeypatch, [])
@@ -144,6 +150,7 @@ def test_explicit_and_resolved_default_knobs_are_guarded(monkeypatch, knobs):
     assert graph.plans[-1].knobs == {cudnn.knob_type.STREAM_K: 0}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "cfg",
     [
@@ -161,6 +168,7 @@ def test_custom_plan_cannot_restore_a_guarded_configuration(monkeypatch, cfg):
         graph._build_plan_at(0)
 
 
+@pytest.mark.cpu_only_test
 def test_explicit_plan_without_family_guard_needs_no_config_query(monkeypatch):
     graph = _fake_planning(monkeypatch, [])
     monkeypatch.setattr(graph, "_backend_plan_guard", lambda: None)
@@ -199,6 +207,7 @@ def _graph(*, raw=False, d=128, d_v=None, sq=128, skv=8192, input_dtype=None, ou
     return graph, tensors
 
 
+@pytest.mark.cpu_only_test
 def test_native_fp8_plan_guard_is_registered_and_reads_graph_facts(monkeypatch):
     monkeypatch.setattr(cudnn, "backend_version", lambda: 92400)
     monkeypatch.setattr(graph_analyzer, "_device_cc", lambda: (10, 0))

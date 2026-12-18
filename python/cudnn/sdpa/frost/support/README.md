@@ -15,7 +15,7 @@ features.** It means this new reference has not yet been checked for that scope.
 |---|---|---|
 | SM80 (cc 8.0; cc 8.6 within the shared-memory budget; cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities and the cc 8.6 / 8.9 shared-memory budget documented; full backward feature reference pending |
 | SM89 (cc 8.9) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities and inherited feature scope documented; forward served by the SM80 rows |
-| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward and the FP16/BF16 D64/D128/D192-V128/D256 backward chain documented |
+| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward including pinned multi-Q THD overrides and the FP16/BF16 D64/D128/D192-V128/D256 backward chain documented |
 | SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two and D264–D512 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
 | SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
 | SM120 / SM121 (cc 12.0, 12.1) | [SM120 support](sm120.md) | Forward and backward implementation identities documented; full backward feature reference pending |
@@ -51,6 +51,28 @@ declares a bucketed capacity. Head-major Stats keeps its capacity-sized head str
 port against the workspace, and a gradient against the other gradients, by the storage it was bound with; the
 launch-time checks cover its first element only. Detectors: `test_sdpa_bwd_thd_capacity.py` and
 `test_bucketed_gradients_are_checked_pairwise_on_every_row` in `test_sdpa_native_bwd_binding.py`.
+
+## Attention sinks in the backward
+
+A backward row with `Capabilities.dsink_pass` serves `sink_token` and `dSink_token` with its unchanged chain: Stats from
+a sink forward already include the sink, so its dQ / dK / dV are those of the sink graph. The lowering builds the row
+without the sink ports and appends fixed-order launches on the same stream ([pass](../../bwd/dsink_pass.py),
+[kernels](../../bwd/kernels/dsink_pass.py)): per-warp FP32 partials of `exp(sink - Stats) * rowsum(dO * O)` over
+64-token chunks (dense: `B * S_q` tokens; THD: the packed live tokens, after a one-warp prefix scan of the Q lengths),
+then one warp per head folds them in index order. dSink therefore repeats bitwise on every launch; it sums over every
+sequence, so it is not batch-isolated. The pass reads O and dO once more and adds `16 * H_q * ceil(T / 64)` bytes
+(plus `4 * (B + 1)` under THD) after the row's workspace, `T` being `B * S_q` or the declared Q token total. Dense ports
+use their declared strides; THD ports are addressed at their bound ragged offsets, so gaps between sequences are not
+read.
+
+Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633** and **20610** on every
+sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies) under `use_deterministic_algorithm` only
+(`"deterministic"`): without it their chain keeps its own dSink, one atomic per batch and head. The SM120 rows compute
+dSink in their own fixed-order chain. Detectors:
+[test_sdpa_bwd_dsink_repeat.py](../../../../../test/python/sdpa/frost/test_sdpa_bwd_dsink_repeat.py) (every FROST
+deterministic sink plan: FP64 dSink and bitwise replay, THD with gaps) and the sink cells of
+[test_sdpa_bi_fwd_det_bwd.py](../../../../../test/python/sdpa/frost/test_sdpa_bi_fwd_det_bwd.py) (a sink graph keeps
+every FROST engine its no-sink twin is offered).
 
 ## A runtime attn_scale the plan cannot serve
 

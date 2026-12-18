@@ -267,13 +267,14 @@ def _a_pass_holds(out, sequences, calls, layers, kernel_rows):
 @pytest.mark.L0
 def test_a_prompt_pass_of_one_sequence_runs_its_norms_on_the_decode_entry():
     """One sequence, a prompt of 2 tokens -- the smallest pass -- and one of 1,024: each one pass of four layers, nine calls of
-    the entry at five of its six sites, beside the recurrence on its operation (two kernel rows)."""
+    the entry at five of its six sites, beside the recurrence on its operation (two kernel rows) -- and, in the pass of 2
+    rows, beside the in-projection on the decode step's row, which a pass of up to 32 rows has (three)."""
     cases = [[2], [1024]]
     out = _passes(1, cases)
     assert f"the row of {BLOCK}: {KEY}, band {BAND}, form (('PDL', True), ('PDL_RELEASE', True))" in out, "the step's row, in the step's launch form"
     frost_routing.measured(
         "model sample qwen_dense prompt pass, the norms on the decode entry, 1 sequence: the passes",
-        "; ".join(_a_pass_holds(out, 1, calls, LAYERS, 2) for calls in cases),
+        "; ".join(_a_pass_holds(out, 1, calls, LAYERS, 3 if calls == [2] else 2) for calls in cases),
     )
 
 

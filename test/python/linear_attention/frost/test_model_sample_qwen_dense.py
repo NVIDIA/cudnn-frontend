@@ -255,6 +255,7 @@ def _a_run_with(among_four: str, *others: str) -> str:
 ANOTHER_CHECK = "  tokens            a line of another check of the run    REPORTED"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_gate_that_a_run_stops_naming_is_not_judged_on_compute_capability_10_0(monkeypatch):
     """The named gates, without a GPU: the helper is called on lines in the form the sample prints, with the class of the
@@ -288,6 +289,7 @@ def test_a_gate_that_a_run_stops_naming_is_not_judged_on_compute_capability_10_0
     assert not _judged_among_four("  batch invariance  not applicable at 1 sequence\n[00] PASS\n", "mlp.gate_up"), "a run without a line among 4"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "cc, gate, verdict",
@@ -2380,6 +2382,7 @@ DRAFTER_ON_CHAINS = (
 NOT_THE_SAMPLES = ("a line on standard error in front of the run: a library's, at import", "a line on standard error behind the run: a library's, at exit")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_header_of_a_run_is_found_behind_a_line_a_library_printed_first():
     """A run's lines are read from standard error, and standard error is not the sample's alone: a library may print a
@@ -2396,6 +2399,7 @@ def test_the_header_of_a_run_is_found_behind_a_line_a_library_printed_first():
         _header(warning, "[02] ")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last():
     """The other end of a run's lines.  A cell that holds the line in front of the verdict counts from the verdict -- the
@@ -2414,6 +2418,7 @@ def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last(
             _in_front_of_the_verdict(nothing_in_front, "[02] ")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_run_in_this_process_leaves_nothing_of_itself_behind(capsys):
     """A host case, no GPU, with the collector switched off so that nothing but the helper frees a cycle.  What a run
@@ -2646,6 +2651,7 @@ def test_the_reference_chains_on_a_paged_cache_give_the_plain_caches_bytes_and_l
     frost_routing.measured("model sample: the reference chains on a paged attention cache, the kernels of the traced steps", observed[0].strip())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_cell_of_the_paged_cache_runs_where_the_family_serves_the_gpu_and_on_compute_capability_8_0(sample, monkeypatch):
     """Where the cell of the paged cache runs, without a GPU: the cell is called on stated compute capabilities, with a
@@ -3214,6 +3220,7 @@ def test_the_speculative_default_run_is_the_native_stack_with_its_verify_step_re
     assert hashes[0] == hashes[1], "the tokens of the run whose verify steps were replays are those of the run launched from Python"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_cell_of_the_native_draft_run_asks_a_recorded_step_of_the_classes_whose_rows_record(sample, monkeypatch, capsys):
     """Which classes the cell above asks a recorded verify step of, without a GPU: on stated device facts.  A run with 5
@@ -3638,6 +3645,9 @@ SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequenc
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a pass serves: the recurrence of a linear-attention layer
 PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
+PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a pass that the library serves on the sample's stack: the out-projection of a linear-attention layer
+PASS_OUT_ENTRY = "flashinfer.gemm.bmm_fp8"  # ... and the call the run's table of a pass names in the row of that block
+PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows, on its chain in a full pass
 PASS_NORM_BLOCK = "add_norm_quantize"  # a block of a pass that a decode step's entry serves at the rows of a pass, where its stack has the row
 #: block -> the entry a run's table of a pass names where a kernel row serves the block, in the order of the table
 PASS_KERNEL_ROWS = {PASS_NORM_BLOCK: "cudnn.AddNormQuantDecode", PASS_KERNEL_BLOCK: PASS_KERNEL_ENTRY}
@@ -3679,6 +3689,37 @@ def _pass_kernel_rows(lines):
         else:
             table.append(line)
     return tuple(block for block in PASS_KERNEL_ROWS if block in named)
+
+
+def _pass_has_the_library_row(lines):
+    """Whether a table of a pass among a run's lines names the library's 8-bit multiply in the row of the out-projection.  The
+    table of a step names it too, in every run of the sample's stack: a table of a pass is the one whose first line
+    states the tokens per sequence of the pass, and its rows are read up to the next table."""
+    inside = False
+    for line in lines:
+        if line.startswith("served by ("):
+            inside = " tokens per sequence, cc " in line
+        elif inside:
+            columns = re.split(r"\s{2,}", line.strip())
+            if columns[0] == PASS_OUT_BLOCK and any(column.startswith(PASS_OUT_ENTRY) for column in columns[1:]):
+                return True
+    return False
+
+
+def _pass_providers(on_rows, with_library=False):
+    """The line under the table of a full pass, by what the table names: the kernel rows of the norm and of the recurrence (``PASS_BY_PROVIDER``), and beside them the
+    library's row of the out-projection (the in-projection of a full pass is on its chain: its row ends at 32 rows)."""
+    if with_library:  # the sample's stack, where the norm's row stands beside the recurrence's: one provider more on the line, and its note
+        assert on_rows == (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK), f"no line is stated for the library's row of a pass beside the kernel rows {on_rows}"
+        return "cuDNN FE 1 | cuDNN FE + PyTorch 1 | FlashInfer 1 | fallbacks 6 (PyTorch chains 6) | PyTorch 2 | unverified in CI: 1"
+    return PASS_BY_PROVIDER[on_rows]
+
+
+def _pass_judged_rows(on_rows, with_library, stack, rows):
+    """The count of kernel rows a pass of ``rows`` rows is judged in: those of the run's table of a full pass -- ``on_rows``, and the library's row of the
+    out-projection -- and, in a pass of up to 32 rows on a stack that has the in-projection's row, that row too: the table of a full pass, which a run
+    prints, names the chain of that block.  The class of that row is the one of the recurrence's row (compute capability 10.0)."""
+    return len(on_rows) + bool(with_library) + (PASS_KERNEL_BLOCK in on_rows and stack in ("native", "fe-entries") and rows <= 32)
 
 
 def _routed_run(arguments, stack, key=None):
@@ -3736,12 +3777,15 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert (PASS_KERNEL_BLOCK in on_rows) == _pass_has_the_kernel_row(lines) and not (
         with_row and stack == "reference"
     ), "the reference stack has no kernel row"
-    by_provider = PASS_BY_PROVIDER[on_rows]
+    with_library = _pass_has_the_library_row(lines)  # ... and so is the library's row of the out-projection: on the sample's stack, where the row serves
+    assert not (with_library and stack != "native"), "the library's row of a pass is the sample's stack's alone"
+    by_provider = _pass_providers(on_rows, with_library)
     chains = sum(line.strip() == f"by provider: {by_provider}" for line in lines)
     assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel rows"
     again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the rows in the passes the run's checks feed again
-    every = f": {len(on_rows)} of {len(on_rows)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
-    assert len(again) == (len(counts) if with_row else 0) and all(line.endswith(every) for line in again), again  # the count of the run's own table
+    in_pass = {count: _pass_judged_rows(on_rows, with_library, stack, count * tokens) for count in counts}  # the kernel rows of the pass that fed the prompt
+    every = [f": {n} of {n} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS" for n in in_pass.values()]
+    assert len(again) == (len(counts) if with_row else 0) and all(line.endswith(end) for line, end in zip(again, every)), again  # the count of that pass's plan
     said = [line for line in lines if line.startswith("[00] pass check: ")]
     assert said == [
         f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of {tokens} tokens)"
@@ -3762,8 +3806,9 @@ def _routed_asserts(lines, counts, stack, layers=2):
         of_row = [line for line in lines[start + 8 : end] if line.startswith(("  blocks of a pass  ", "  hand-over  "))]
         if with_row:  # the kernel row: judged in the band of its block in the held pass, and the pass as the run makes it handed over
             assert [line[2:20].strip() for line in of_row] == ["blocks of a pass", "hand-over"] and all(line.endswith("    PASS") for line in of_row), of_row
-            judged = f"  blocks of a pass  {len(on_rows)} of {len(on_rows)} kernel row{'s' if len(on_rows) != 1 else ''} of the passes inside their bands "
-            assert of_row[0].startswith(judged), f"every kernel row of the run's own table of a pass is judged: {of_row[0]}"
+            n = in_pass[sequences]  # the kernel rows of the plan of this pass: the table's, and the in-projection's in a pass of up to 32 rows
+            judged = f"  blocks of a pass  {n} of {n} kernel row{'s' if n != 1 else ''} of the passes inside their bands "
+            assert of_row[0].startswith(judged), f"every kernel row of the plan of the pass that fed the prompt is judged: {of_row[0]}"
         else:
             assert of_row == [], "a pass of reference chains alone has no kernel row to judge"
         held.append(compared)
@@ -3774,6 +3819,7 @@ def _routed_asserts(lines, counts, stack, layers=2):
     return held
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     """The cells of the route read from a run's own table of a pass whether the recurrence of a pass is on its kernel row, and
@@ -3783,7 +3829,9 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     class or on the reference stack, where the chain serves.  The table
     prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
     the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
-    entry, and the row of another block, are no row of the recurrence."""
+    entry, and the row of another block, are no row of the recurrence.  The library's row of the out-projection is read
+    the same way, from a table of a pass alone -- the table of a step names the same call -- and stands under the table
+    of a full pass on the sample's stack, with one provider more on the line under it."""
     paths = list(sys.path)
     sys.path.insert(0, str(MODELS))
     try:
@@ -3792,20 +3840,42 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
 
         view = QwenDense.reduced().pass_model()
 
-        def table(cc, stack):
+        def table(cc, stack, tokens=SEEDED_PROMPT):
             facts = blocks.DeviceFacts(cc, "stated device", 152, 2**36, 2**36)
-            return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, SEEDED_PROMPT, stack, model=view).table().splitlines()
+            return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, tokens, stack, model=view).table().splitlines()
 
         with_row, one_row = table((10, 0), "native"), table((10, 0), "fe-cublas")
+        full = {stack: table((10, 0), stack, view.chunk(1)) for stack in ("native", "fe-entries", "fe-cublas")}
+
+        def judged(stack, sequences):  # the kernel rows of the plan of a pass of the seeded prompt: its rows with a band of their own
+            facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
+            served = blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, sequences, SEEDED_PROMPT, stack, model=view)
+            return sum(row.band != "same" for row in served.rows.values())
+
+        plans = {(stack, sequences): judged(stack, sequences) for stack in (*full, "reference") for sequences in (1, 4, 16)}
         chains = [table((10, 3), "native"), table((12, 0), "native"), table((10, 0), "reference")]
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
+    assert _pass_has_the_kernel_row(with_row), with_row
     # the stack of the norm's row has both kernel rows of a pass; a provider stack without it the recurrence's alone
     for lines, rows in ((with_row, (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK)), (one_row, (PASS_KERNEL_BLOCK,))):
         assert _pass_has_the_kernel_row(lines) and _pass_kernel_rows(lines) == rows, lines
-        assert f"  by provider: {PASS_BY_PROVIDER[rows]}" in lines, lines
+    # under the table of a full pass, which a run prints: the library's row of the out-projection on the sample's stack, and nowhere else
+    for stack, with_library in (("native", True), ("fe-entries", False), ("fe-cublas", False)):
+        assert _pass_has_the_kernel_row(full[stack]) and _pass_has_the_library_row(full[stack]) == with_library, full[stack]
+        rows = (PASS_KERNEL_BLOCK,) if stack == "fe-cublas" else (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK)  # ... and the norm's row in the stacks of that row
+        assert _pass_kernel_rows(full[stack]) == rows and f"  by provider: {_pass_providers(rows, with_library)}" in full[stack], full[stack]
+    # the count the cells hold a run's lines to is the count of the plan of the pass that fed the prompt, at every sequence count of the cells: a pass of
+    # the seeded prompt at one sequence has the in-projection's row, which the table of a full pass does not name
+    for (stack, sequences), count in plans.items():
+        of_full = full.get(stack, chains[2])
+        rows = _pass_judged_rows(_pass_kernel_rows(of_full), _pass_has_the_library_row(of_full), stack, sequences * SEEDED_PROMPT)
+        assert rows == count, (stack, sequences, rows, count)
+    assert [plans[stack, 1] for stack in (*full, "reference")] == [4, 3, 1, 0] and [plans[stack, 4] for stack in (*full, "reference")] == [3, 2, 1, 0]
+    step = ["served by (decided before the load; stack native, 1 sequence, cc 10.0)", f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY}  any  none"]
+    assert not _pass_has_the_library_row(step) and not _pass_has_the_library_row(chains[0]), "the row of a step, and the chain of another class"
     for lines in chains:
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
         assert _pass_kernel_rows(lines) == () and f"  by provider: {PASS_BY_PROVIDER[()]}" in lines, lines
@@ -3963,8 +4033,15 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     data = json.loads(report.read_text())
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
-    blocks = prompt["pass_blocks"]  # the blocks of a pass by what serves them, read from the plan of the pass: none on a copy, and on a kernel ...
-    assert blocks["copies"] == [] and tuple(blocks["kernels"]) in PASS_BY_PROVIDER, blocks  # ... the blocks with a kernel row, where this GPU has them
+    blocks = prompt["pass_blocks"]  # the blocks of the pass that fed the prompt by what served them, read from the plan of that pass: none on a copy, ...
+    # ... on a kernel the recurrence, and on the sample's stack the norm and both projections beside it where this GPU has their rows -- the in-projection too,
+    # on its entry at the 26 rows of this pass: the table of a full pass, printed before the load, names its chain
+    assert blocks["copies"] == [] and blocks["kernels"] in (
+        [],
+        [PASS_KERNEL_BLOCK],
+        [PASS_NORM_BLOCK, PASS_IN_BLOCK, PASS_KERNEL_BLOCK, PASS_OUT_BLOCK],
+    ), blocks
+    assert (PASS_IN_BLOCK in blocks["chains"]) != (PASS_IN_BLOCK in blocks["kernels"]), "one pass fed the prompt: the block stands in one list, as it is"
     served = "every block of a pass is a reference chain: no prefill kernel"
     if blocks["kernels"]:
         served = f"of a pass a kernel serves {', '.join(blocks['kernels'])}; a reference chain serves {', '.join(blocks['chains'])}"

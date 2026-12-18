@@ -7,7 +7,10 @@
 The functions keep the quantisation rules and every intermediate cast of the kernels on the stored formats (a norm output,
 a SiLU, a gate, the conv taps and the core output of the linear-attention step are each rounded to bf16 where those round them), and they
 accumulate every multiply and every reduction in ``acc`` -- fp64 by default.  fp64 is deliberate: an fp32 reference changes with
-the matmul precision mode of the environment, and a small accumulation error can cross a bf16 rounding midpoint.
+the matmul precision mode of the environment, and a small accumulation error can cross a bf16 rounding midpoint.  The
+linear-attention step rounds each of its values to bf16 ONCE from that precision (:func:`round_bf16`), and so does the
+twin of a prompt pass on its entries for its conv and its gated norm: a cast of an fp64 tensor rounds twice, and takes
+the even bf16 neighbour of a value near a midpoint whichever side the value stands on.
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -41,6 +44,29 @@ from ..weights import (
 from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype
 
 BF16 = torch.bfloat16
+
+
+def round_bf16(t: torch.Tensor) -> torch.Tensor:
+    """A value held in the reference's accumulation precision, rounded to bf16 ONCE: to the nearest bf16 value, a tie to
+    the even one.
+
+    A cast of an fp64 tensor to bf16 rounds twice, to fp32 and then to bf16.  A value within half an fp32 unit of the
+    midpoint of two bf16 values becomes that midpoint in fp32, and the second rounding then takes the even neighbour,
+    whichever side of the midpoint the value stood on.  Here the fp32 value in between is formed by rounding to odd: where
+    the value is not an fp32 value, the one of the two fp32 values around it whose last bit is odd.  That value is on the
+    same side of every bf16 midpoint as the fp64 value, and it is a midpoint or a bf16 value only where the fp64 value is
+    one, so the single rounding to nearest-even that follows decides as the fp64 value does -- for subnormal values and
+    at the overflow threshold as well.  A NaN stays a NaN.  A tensor of any other dtype is cast as it is: an fp32 value
+    takes one rounding to bf16 already."""
+    if t.dtype != torch.float64:
+        return t.to(BF16)
+    nearest = t.float()
+    bits = nearest.view(torch.int32)  # sign and magnitude: the pattern of an fp32 value grows by one from a value to the next larger magnitude
+    back = nearest.double()
+    between = (back != t) & ~torch.isnan(t)  # not an fp32 value: the cast took one of the two around it
+    toward = torch.where(back.abs() < t.abs(), bits + 1, bits - 1)  # the other of the two
+    odd = torch.where(between & ((bits & 1) == 0), toward, bits)
+    return odd.view(torch.float32).to(BF16)
 
 
 def quantize(y: torch.Tensor, quant):
@@ -531,7 +557,7 @@ def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
     conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
-    c = F.silu(conv).to(BF16).to(acc)
+    c = round_bf16(F.silu(conv)).to(acc)
     history = slots.conv_storage
     for tap in range(history.shape[1] - 1):
         history[idx, tap] = history[idx, tap + 1]
@@ -539,10 +565,29 @@ def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
     return c
 
 
+def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -> torch.Tensor:
+    """The causal conv of every token of a pass at once: ``x`` ``[rows, channels]`` bf16, sequence by sequence, and
+    ``history`` ``[sequences, channels, taps]``, the columns in front of the pass -> ``[rows, channels]`` bf16.  Every
+    tap's product of two bf16 values is exact in ``acc``; they are summed there without a rounding, then SiLU and ONE
+    rounding to bf16: the rounding points of a kernel that sums the products in fp32 and rounds once
+    (``cudnn.ops.causal_conv1d``), where the chain rounds every product to bf16 first (:func:`gdn_conv`).
+    ``tap_rounding`` adds that rounding of every product: the chain's own values, for a line that prints how many of
+    a kernel's bytes are the chain's.  Reads the history and moves nothing."""
+    line = torch.cat((history, x.unflatten(0, (-1, tokens)).transpose(1, 2)), dim=2)  # [sequences, channels, taps + tokens]
+    cw = p.conv_weight.to(acc)
+    total = None
+    for tap in range(cw.shape[1]):  # token t reads the columns t .. t + taps of the line: its history, then its own row
+        product = line[:, :, tap : tap + tokens].to(acc) * cw[:, tap, None]
+        if tap_rounding:
+            product = product.to(BF16).to(acc)
+        total = product if total is None else total.add_(product)
+    return round_bf16(F.silu(total)).transpose(1, 2).flatten(0, 1)
+
+
 def gdn_gates(hidden, p, acc) -> torch.Tensor:
     """The beta / alpha projection of the normed hidden rows: ``[rows, 2 V]`` in ``acc``, the beta logits first, every value
     rounded to bf16."""
-    return (hidden.to(acc) @ p.ba_weight.to(acc).T).to(BF16).to(acc)
+    return round_bf16(hidden.to(acc) @ p.ba_weight.to(acc).T).to(acc)
 
 
 def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:
@@ -563,7 +608,7 @@ def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:
     inner = (v - torch.einsum("bhij,bhj->bhi", S, k)) * beta[:, :, None]
     S = S + inner[:, :, :, None] * k[:, :, None, :]
     slots.state[idx] = S.float()
-    return torch.einsum("bhij,bhj->bhi", S, q).float().to(BF16)
+    return round_bf16(torch.einsum("bhij,bhj->bhi", S, q))
 
 
 def gdn_norm_quantize(o, z, p, eps: float, acc) -> ScaledTensor:
@@ -573,7 +618,7 @@ def gdn_norm_quantize(o, z, p, eps: float, acc) -> ScaledTensor:
     o = o.to(acc)
     inv = torch.rsqrt(o.square().mean(-1, keepdim=True) + eps)
     gate = z.to(acc)
-    out = (((o * inv) * p.norm_weight.to(acc)) * (gate / (1 + torch.exp(-gate)))).to(BF16)
+    out = round_bf16(((o * inv) * p.norm_weight.to(acc)) * (gate / (1 + torch.exp(-gate))))
     codes = _e4m3(out.float() / p.out_scale.float())
     return ScaledTensor(codes.reshape(o.shape[0], p.value_heads * p.head_dim), p.out_scale_value)
 
@@ -1074,6 +1119,63 @@ class GdnPromptRecurrence(_Reference):
         own gated norm and quantisation (:func:`gdn_norm_quantize`), which is row-wise.  What a block that runs that
         chain behind a kernel of the recurrence must return, byte for byte."""
         return gdn_norm_quantize(rows, self.gate, self.params, self.eps, self.acc).codes
+
+
+class GdnPromptEntries(GdnPromptRecurrence):
+    """The twin of an adapter that runs three parts of the linear-attention layer of a prompt pass on entries of cuDNN
+    Frontend, one call each for the whole pass: the causal conv (``cudnn.ops.causal_conv1d``), the recurrence
+    (``cudnn.linear_attention.gated_delta_net``) and the gated norm + quantise (``cudnn.GatedNormQuantPrefill``).  It
+    returns the bytes of the reference chain and leaves the chain's state and history, as the twin above, and keeps
+    of the last call what each part is judged with (``tie_out``: ``gdn_prompt_entries``), every part from the operands
+    its entry was handed:
+
+    * ``conv_rows`` -- the conv of the pass at the conv entry's rounding points (:func:`gdn_conv_rows`), and
+      ``chain_conv``, the chain's own conv rows (a printed share);
+    * ``forced_rows`` / ``forced_state`` -- the chain's recurrence, token by token from the state the call started
+      from, on the conv rows the BLOCK made in the same call (``block.conv``): the rows in front of the gated norm and
+      the state of the call's sequences.  The band of the recurrence is that operation's own, on its own operands;
+    * ``normed_of(rows)`` -- the chain's gated norm of handed rows before the quantisation, bf16.
+
+    ``block`` is the adapter this twin was made for; without one the conv rows fed are this twin's own."""
+
+    entry = "torch_ref.gdn_prompt with every part at its entry's rounding points"
+    conv_rows = None
+    chain_conv = None
+    forced_rows = None
+    forced_state = None
+
+    def __init__(self, row, model, facts, options, block=None):
+        super().__init__(row, model, facts, options)
+        self.block = block
+
+    def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
+        idx = slot_ids.long()
+        history = slots.conv[idx]  # advanced indexing: a copy, taken before the chain moves the history on
+        self.conv_rows = gdn_conv_rows(x, history, params, tokens, self.acc)
+        self.chain_conv = gdn_conv_rows(x, history, params, tokens, self.acc, tap_rounding=True)
+        fed = getattr(self.block, "conv", None)
+        self.forced_rows, self.forced_state = self._recurrence(self.conv_rows if fed is None else fed, hidden, idx, params, slots, tokens)
+        return super().__call__(x, z, hidden, slot_ids, params, slots, tokens)
+
+    def _recurrence(self, c, hidden, idx, p, slots, tokens: int):
+        """The chain's recurrence on the conv rows ``c`` ``[rows, channels]``, token by token at the decode step's shapes
+        from the state the slots ``idx`` hold, on a pool of its own -> ``(rows [rows, V, D] bf16, state [sequences, V, D,
+        D])``.  The pool of the call is read and left as it is."""
+        sequences = int(idx.shape[0])
+        work = RecurrentSlots(torch.cat((torch.zeros_like(slots.state[:1]), slots.state[idx])), torch.zeros_like(slots.conv_storage[:1]))
+        ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=c.device)
+        cs, hs = c.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
+        rows = [gdn_recurrence(cs[:, t].to(self.acc), gdn_gates(hs[:, t], p, self.acc), ids, p, work, self.acc) for t in range(tokens)]
+        return torch.stack(rows, dim=1).flatten(0, 1), work.state[1:]
+
+    def normed_of(self, rows) -> torch.Tensor:
+        """The chain's gated norm of ``rows`` ``[rows, V, D]`` with the last call's gate rows and parameters, rounded to
+        bf16 and not yet quantised: ``[rows, V * D]`` (the first half of :func:`gdn_norm_quantize`)."""
+        p = self.params
+        o = rows.to(self.acc)
+        inv = torch.rsqrt(o.square().mean(-1, keepdim=True) + self.eps)
+        gate = self.gate.to(self.acc).reshape(o.shape)
+        return round_bf16(((o * inv) * p.norm_weight.to(self.acc)) * (gate / (1 + torch.exp(-gate)))).flatten(1)
 
 
 class AttentionPrompt(_Reference):

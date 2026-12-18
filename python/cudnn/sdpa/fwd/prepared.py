@@ -782,9 +782,13 @@ class KvBlockScales:
         out = []
         for name, i, strides, span, ragged, kv_i in zip(self._names, self._index, self._strides, self._spans, self._ragged, self._kv_index):
             ptr = pack.native.pointer(i)
-            kind, _ = pack.observed_device(i)
+            kind, ordinal = pack.observed_device(i)
             if not ptr or kind == 1:
                 raise ValueError(f"cudnn.sdpa: {name} must be a device buffer")
+            # The native binders take these addresses raw, outside the device check of their Q / K / V roles; an address
+            # with no producer device (kind -1) stays accepted.
+            if kind == 2 and ordinal != pack.device:
+                raise ValueError(f"cudnn.sdpa: {name} must be on CUDA device {pack.device}; it is on CUDA device {ordinal}")
             have = pack.observed_bytes(i)
             if 0 <= have < span:
                 raise ValueError(f"cudnn.sdpa: {name} spans {have} bytes; its declared geometry needs {span}")
@@ -1316,6 +1320,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_o_scale=bool(getattr(api, "o_scale", False)),
                 # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
                 use_pdl=bool(getattr(api, "use_pdl", False)),
+                max_splits=s.split,
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
