@@ -253,6 +253,20 @@ def test_gated_swiglu_logits_decode_and_prefill_invariance(recipe):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("recipe", BF16_ACTIVATIONS)
+def test_bf16_routing_logits_storage_offset(recipe):
+    x, w1, w2, _, _ = make_inputs(identity=True)
+    weights = prepare(recipe, w1, w2, identity=True)
+    fn = forward(recipe)
+    # A contiguous BF16 view can start two bytes past a word boundary.
+    for n in (3, 65):  # fused route + plan, then standalone routing
+        logits = x.new_empty(n * 4 + 1)[1:].view(n, 4)
+        logits.copy_(x[:n, :4])
+        expected = fn(x[:n], weights, routing_logits=logits.clone(), top_k=2)
+        assert_bitwise(fn(x[:n], weights, routing_logits=logits, top_k=2), expected, f"{recipe} with {n} tokens")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("recipe", BF16_ACTIVATIONS)
 def test_bf16_shard_unfinalized(recipe):
     x, w1, w2, ids, scales = make_inputs(identity=True)
     fn = forward(recipe)

@@ -50,7 +50,7 @@ def moe_prepare_weights(
     recipe is bf16, fp8_per_tensor, nvfp4, mxfp4, mxfp4_mxfp8 or mxfp4_bf16 (weight then activation).
     For mxfp4_bf16 supply floating weights (converted to BF16 per expert) or packed uint8 weights with the last dimension halved
     and block_scales=(fc1_scales, fc2_scales), uint8 UE8M0 with one byte per 32 elements along K.
-    H and I must be multiples of 128. Gated FC1 stores up rows first, then gate rows.
+    H and I must be multiples of 128 and at most 65536 for floating weights. Gated FC1 stores up rows first, then gate rows.
     FP8 requires hidden_states_scale_global and intermediate_scale_global, both encoding multipliers.
     NVFP4 accepts global_scales=(fc1_scales, fc2_scales), intermediate="per_token" or "static", and
     intermediate_scales for the static recipe. FP4 weights may be packed onto an explicit CUDA device.

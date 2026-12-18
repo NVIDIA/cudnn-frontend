@@ -38,7 +38,7 @@ y = result["output"]
 
 Use `recipe="mxfp4_bf16"` to keep both expert matrices in MXFP4. Each grouped GEMM decodes its weight tiles to BF16 as it consumes them. With the same routing and activation, the numerical reference is the `bf16` recipe on the **decoded** weights. Quantizing an original BF16 checkpoint can change its values.
 
-For BF16 or other floating-point weights, omit `block_scales`. Preparation converts each expert's weights to BF16 before quantizing them to MXFP4 on the target CUDA device. Using the tensors from the example above, run the forward pass with a row-major, 16-byte-aligned BF16 input on the prepared weights' device.
+For BF16 or other floating-point weights, omit `block_scales`. Preparation converts each expert's weights to BF16 before quantizing them to MXFP4 on the target CUDA device. The quantizer accepts at most 65,536 BF16 elements per row, so both `H` and `I` must fit this limit when preparing floating-point weights. Using the tensors from the example above, run the forward pass with a row-major, 16-byte-aligned BF16 input on the prepared weights' device.
 
 ```python
 weights = cudnn.ops.moe_prepare_weights(

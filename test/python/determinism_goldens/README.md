@@ -1711,11 +1711,13 @@ The 137-token identity-expert case has four experts, top-2 routing and hidden an
 The MXFP4 encoding preserves these power-of-two weights exactly. An independent sum in slot order checks the
 BF16 output. The recorded output hash also matches the BF16 identity-expert golden. No prior records changed.
 
-On SM100 (68 SMs, cuDNN 9.29.0, PyTorch 2.15.0+cu132), the 11 W4A16 cases without FlashInfer passed in each
+On SM100 (68 SMs, cuDNN 9.29.0, PyTorch 2.15.0+cu132), the 12 W4A16 cases without FlashInfer passed in each
 combination of CuTe DSL 4.8.0 and 4.8.1 with CUDA 12.9 and 13.4 compilers. Each used a separate process and
 empty object cache. All four input and output hash sets matched. The CUDA 12.9 compiler exercises the conversion
 through FP16 and the CUDA 13.4 compiler exercises direct conversion. The warm refill test compares the grouped GEMM
 with an independent FP64 calculation. The checkpoint case exercises every finite UE8M0 scale byte.
+The routing case compares BF16 logits at a two-byte storage offset with an aligned copy at three and 65 tokens,
+covering the fused and standalone routing kernels.
 Physical SM103 and SM107 execution remains unverified. This recipe exposes forward only.
 
 To reproduce the strict check on the recorded runtime, run from `test/python`.
