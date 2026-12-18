@@ -4,7 +4,8 @@
 """Generate ``lean/BIGemm/Cases.lean``: the batch-invariant GEMM schedule's records, checked against the Lean model.
 
 For every part family, operand format and weight shape of a small grid, at several batch sizes, the file lists the plan the
-schedule selects and every record the kernel admits for the class it selects (``_schedule.candidates_for``), projected
+schedule selects and every record the kernel admits for the class it selects (``_schedule.candidates_for``; for a BF16
+activation, under the placement's widen and each widen the A_WIDEN knob pins), projected
 on what reaches the arithmetic: instruction format, chunk count, in-CTA fold, in-cluster fold and k-tile. ``lake build``
 decides ``PlanOK`` on every entry with kernel ``decide``, the hypothesis of ``Kernel.rowOut_eq_classFold``: the format and
 chunk count are ``Schedule.classOf`` (which takes no batch size), and the record runs the class's padded step count. The
@@ -34,6 +35,8 @@ def _modules():
 
 def _schedules():
     """Every grid point with the schedule's result: ``(shape, m, (plan_tuple, records) or None)``; None where it declines."""
+    from cudnn.gemm.batch_invariant.engine import _WIDENS
+
     _formats, _heuristic, _schedule = _modules()
     for family in FAMILIES:
         part = _heuristic.PART_TABLE[family]
@@ -50,21 +53,27 @@ def _schedules():
                                 except NotImplementedError:
                                     yield shape, m, None
                                     continue
-                                records = [g.knobs] + _schedule.candidates_for(m, n, k, b_major, g.fmt, g.chunks, part.sm_count, g.widen)
+                                # an A_WIDEN knob pins any widen of a BF16 activation, so each mode's records are reachable
+                                widens = dict.fromkeys((g.widen, *(_WIDENS.values() if widen else ())))
+                                records = [g.knobs] + [r for w in widens for r in _schedule.candidates_for(m, n, k, b_major, g.fmt, g.chunks, part.sm_count, w)]
                                 yield shape, m, (g, records)
 
 
-def plans():
-    """``(N, K, plan)`` triples, sorted and deduplicated; ``plan`` is the tuple of ``BIGemm.Plan``'s fields."""
+def case(n, k, in_fmt, family, g, r):
+    """The record ``r`` of the plan ``g`` as an ``(N, K, plan)`` triple; ``plan`` is the tuple of ``BIGemm.Plan``'s fields."""
     _formats, _, _ = _modules()
+    kt = r.k_block or 1024 // _formats.ELEM_BITS_OF[g.fmt]
+    return (n, k, (in_fmt, family, g.fmt, g.chunks, r.cta_chunks, r.cluster_k, kt))
+
+
+def plans():
+    """``(N, K, plan)`` triples (``case``), sorted and deduplicated."""
     out = set()
     for (family, in_fmt, _, _, n, k), _, result in _schedules():
         if result is None:
             continue
         g, records = result
-        for r in records:
-            kt = r.k_block or 1024 // _formats.ELEM_BITS_OF[g.fmt]
-            out.add((n, k, (in_fmt, family, g.fmt, g.chunks, r.cta_chunks, r.cluster_k, kt)))
+        out.update(case(n, k, in_fmt, family, g, r) for r in records)
     return sorted(out)
 
 
