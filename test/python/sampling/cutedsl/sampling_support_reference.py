@@ -1,12 +1,17 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Exact CPU model of ``support.row.v1`` (``support_spec.py``): per row the weights, ``S`` (the canonical tree), the
-thresholds by radix selection over bit patterns (an exact integer procedure, here written as a sort over patterns: the
-result -- the k-th largest pattern / the largest pattern whose upward-closed mass reaches the target -- is the same
-mathematical object the kernel's histogram passes find), the kept mask, the kept mass (the masked canonical tree), the
-renormalised probabilities and, for logits, the renormalised log-probabilities and the masked logits.
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/support_reference.py (e9d1911de3dc).
 
-Outside every kernel cache closure (no kernel module imports it)."""
+"""Exact CPU model of ``support.row.v1`` (``cudnn.sampling.batch_invariant.support_spec``): per row the weights, ``S``
+(the canonical tree), the thresholds by radix selection over bit patterns (an exact integer procedure, here written as a
+sort over patterns: the result -- the k-th largest pattern / the largest pattern whose upward-closed mass reaches the
+target -- is the same mathematical object the kernel's histogram passes find), the kept mask, the kept mass (the masked
+canonical tree), the renormalised probabilities and, for logits, the renormalised log-probabilities and the masked logits.
+
+A test-side model: no product module imports it. The device tables (``ex2_device`` / ``lg2_device``) come through
+``sampling_reference``, which imports the CuTe DSL on their first use, so importing this module needs no DSL."""
 
 from __future__ import annotations
 
@@ -14,11 +19,10 @@ from typing import Dict, Optional, Sequence
 
 import torch
 
-from ..fp_interface import exact as fp32
-from .mufu_device import ex2_device, lg2_device
-from .reference import _scales, row_max, row_sum
-from .spec import LN2_F32
-from .support_spec import Filters, fixed_scale, fixed_target, fixed_weight
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
+from sampling_reference import _scales, ex2_device, lg2_device, row_max, row_sum
+from cudnn.sampling.batch_invariant.spec import LN2_F32
+from cudnn.sampling.batch_invariant.support_spec import Filters, fixed_scale, fixed_target, fixed_weight
 
 
 def _patterns(w: torch.Tensor) -> torch.Tensor:

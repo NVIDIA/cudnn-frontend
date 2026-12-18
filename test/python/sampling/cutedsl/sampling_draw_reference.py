@@ -1,11 +1,16 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Exact CPU model of ``sample.icdf.v1`` (``draw_spec.py``): per row the weights, the canonical sum ``S``, the stream's
-uniform and the threshold ``t = mul(u, S)``, the node table of the sum tree (torch f32 adds, one rounding each), the
-inclusive prefixes in tree order and the first positive-weight crossing. Fully on the CPU for the probability input; the logits input
-takes its weights from ``lse.row``'s chain (``reference.py``: the device ``ex2`` tables).
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/draw_reference.py (e9d1911de3dc).
 
-Outside every kernel cache closure (no kernel module imports it)."""
+"""Exact CPU model of ``sample.icdf.v1`` (``cudnn.sampling.batch_invariant.draw_spec``): per row the weights, the canonical
+sum ``S``, the stream's uniform and the threshold ``t = mul(u, S)``, the node table of the sum tree (torch f32 adds, one
+rounding each), the inclusive prefixes in tree order and the first positive-weight crossing. Fully on the CPU for the
+probability input; the logits input takes its weights from ``lse.row``'s chain (``sampling_reference.py``: the device
+``ex2`` tables).
+
+A test-side model: no product module imports it."""
 
 from __future__ import annotations
 
@@ -14,11 +19,11 @@ from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 
-from ..fp_interface import exact as fp32
-from . import stream
-from .draw_spec import LANES, V, index_of_address
-from .reference import _scales, ex2_device, row_max, row_sum
-from .schedule import BLOCK, padded_blocks
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
+from cudnn.sampling.batch_invariant import stream
+from cudnn.sampling.batch_invariant.draw_spec import LANES, V, index_of_address
+from sampling_reference import _scales, ex2_device, row_max, row_sum
+from cudnn.sampling.batch_invariant.schedule import BLOCK, padded_blocks
 
 
 def slot_folds(w: torch.Tensor, N: int):
@@ -173,9 +178,9 @@ def draw_support_reference(
     ``logprobs`` is the drawn token's log-probability under the full distribution (``lse.row``'s at the token, over ``S``:
     ``mul(add(z, neg(lg2(S))), LN2)``) and ``kept_logprobs`` the one renormalised over the kept set (over ``mass``); NaN
     when invalid -- each over ``rows`` (every row by default)."""
-    from .mufu_device import lg2_device
-    from .spec import LN2_F32
-    from .support_reference import support_row
+    from sampling_reference import lg2_device
+    from cudnn.sampling.batch_invariant.spec import LN2_F32
+    from sampling_support_reference import support_row
 
     x = x.detach().cpu()
     M, N = x.shape

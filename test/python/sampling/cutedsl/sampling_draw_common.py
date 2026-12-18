@@ -1,26 +1,26 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared helpers of the batch-invariant sampling suites (``test_batch_invariant_sampling_draw.py``,
-``test_batch_invariant_sampling_draw_support.py``): the device gate, the adversarial inputs, the session precompile of the
-device tests' kernels on device-free workers, and the device-free compile with the PTX admission check of the IR pins."""
+#
+# Adapted from FlashInfer's tests/utils/batch_invariant_sampling_common.py (e9d1911de3dc).
+
+"""Shared helpers of the batch-invariant draw suites (``test_batch_invariant_sampling_draw.py``,
+``test_batch_invariant_sampling_draw_support.py``): the adversarial inputs, and the device-free compile with the PTX
+admission check of the IR pins. The device tests take the directory's ``sampling_device`` fixture (``conftest.py``), the
+gate of every batch-invariant sampling class."""
 
 from __future__ import annotations
 
 import glob
 import os
-import random
 import re
 import subprocess
 import sys
-import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Iterable, List, Sequence, Tuple
+from typing import Callable, List, Tuple
 
 import pytest
 import torch
-
-from flashinfer import batch_invariant as bi
 
 #: The SM counts the dispatchers are exercised at: B200 / B300 (SM100 / SM103), Rubin (SM107) parts.
 SM_COUNTS = [148, 152, 204, 224]
@@ -29,17 +29,34 @@ DS = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 PDL = True
 
 
-def device_supported(archs: Iterable[Tuple[int, int]]) -> bool:
-    """Whether a CUDA device of one of the class's architectures is present."""
-    return torch.cuda.is_available() and bi.is_supported_device(torch.device("cuda"), archs)
+def sm_split_cells(resolver: Callable, eb: int, ns, ms) -> List[Tuple[int, int]]:
+    """The ``(N, M)`` cells of the grid ``ns`` x ``ms`` at which the SM counts of ``SM_COUNTS`` split the live dispatcher's
+    pick (``resolver(N, M, eb, sm)``), the first row count per vocabulary; skips the test when no cell of the grid splits."""
+    cells = []
+    for N in ns:
+        for M in ms:
+            if len({resolver(N, M, eb, sm) for sm in SM_COUNTS}) > 1:
+                cells.append((N, M))
+                break
+    if not cells:
+        pytest.skip("no cell of the grid splits the dispatcher's pick by the SM count")
+    return cells
 
 
-def device_marker(archs: Iterable[Tuple[int, int]]):
-    """The ``skipif`` marker of a class's device tests (its reason also identifies the device tests to the precompile)."""
-    return pytest.mark.skipif(
-        not device_supported(archs),
-        reason="needs a CUDA device of SM100 / SM103 / SM107 with the CuTe DSL",
-    )
+def require_dsl(what: str = "batch-invariant sampling") -> None:
+    """Skip a compile-only test when the CuTe DSL is absent or below the floor these kernels are qualified on."""
+    from cudnn.frost.buffers import cutedsl_requirement_error
+    from cudnn.quantize.batch_invariant.api import CUTEDSL_FLOOR
+
+    error = cutedsl_requirement_error(what, floor=CUTEDSL_FLOOR, require_installed=True)
+    if error is not None:
+        pytest.skip(error)
+
+
+def public_name(op: str) -> str:
+    """The ``cudnn.ops.sampling`` function of FlashInfer's op ``op``: ``<op>_forward`` without the family's name
+    (``top_k_sampling_from_probs`` -> ``top_k_from_probs_forward``; ``log_probs`` -> ``log_probs_forward``)."""
+    return f"{op}_forward".replace("sampling_from_", "from_")
 
 
 # ------------------------------------------------------------------------------------------------ inputs
@@ -81,83 +98,6 @@ def weights(M, N, dtype, seed=0):
     return p.cuda()
 
 
-# ------------------------------------------------------------------------------------------------ the precompile
-def device_tests_selected(session, reason: str) -> bool:
-    """Whether a collected test carries the device ``skipif`` marker with ``reason`` (otherwise the precompile has
-    nothing to do: a ``-k`` run of the device-free tests on a GPU host compiles no kernel)."""
-    return any(m.name == "skipif" and m.kwargs.get("reason") == reason for item in session.items for m in item.iter_markers())
-
-
-def precompile(
-    specs: Sequence,
-    worker_code: str,
-    module: str,
-    label: str,
-    workers_env: str = "BI_SAMPLING_PRECOMPILE_WORKERS",
-) -> None:
-    """Compile ``specs`` on worker processes (``sys.executable -c worker_code <chunk>``; the worker prints ``BAD [...]``
-    with the failures) that inherit this process's environment unchanged -- the same visible device, the same
-    ``CUTE_DSL_ARCH`` / ``FLASHINFER_CUDA_ARCH_LIST`` -- so they compile what this process would, into its module directory,
-    and a CI that validates the compiler environment of every process sees no change; asserts no failure and a filled
-    module cache (``<module>_sm<cc>_cute_dsl``). ``<workers_env>`` sets the pool size (default 8; 0 disables the pool and
-    the tests compile in-process); ``BI_SAMPLING_PRECOMPILE_DEVICE_FREE=1`` (a development host with many cores and no
-    such validation) compiles with no device visible and the device's architecture passed explicitly instead."""
-    from flashinfer.compilation_context import CompilationContext
-    from flashinfer.jit import env as jit_env
-    from flashinfer.jit.cute_dsl_core import _get_compile_arch
-
-    archs = sorted(CompilationContext().TARGET_CUDA_ARCHS)
-    # the module directory's segment is the JIT's own compile target (``CUTE_DSL_ARCH`` when set, else the current
-    # device's architecture with its suffix: ``sm107a``), never the lowest target of a multi-architecture list
-    arch = _get_compile_arch()
-    specs = list(dict.fromkeys(specs))
-    random.Random(0).shuffle(specs)  # spread the heavy (cluster) kernels over the workers
-    workers = int(os.environ.get(workers_env, min(8, os.cpu_count() or 1)))
-    if workers <= 0 or not specs:
-        print(f"{label} precompile pool off: the tests compile in-process", flush=True)
-        return
-    workers = max(1, min(workers, len(specs)))
-    env = dict(os.environ)
-    if os.environ.get("BI_SAMPLING_PRECOMPILE_DEVICE_FREE") == "1":
-        # no device in the workers: the device's architecture explicitly, so the module directory
-        # (FLASHINFER_CUDA_ARCH_LIST decides the workspace's segment, CUTE_DSL_ARCH the kernel target) is the one this
-        # process loads from
-        env.update(
-            CUDA_VISIBLE_DEVICES="",
-            CUTE_DSL_ARCH=os.environ.get("CUTE_DSL_ARCH") or f"sm_{arch[2:]}",
-            FLASHINFER_CUDA_ARCH_LIST=" ".join(f"{a}.{b}" for a, b in archs),
-        )
-    chunks = [specs[i::workers] for i in range(workers)]
-
-    def run(chunk):
-        r = subprocess.run(
-            [sys.executable, "-c", worker_code, repr(chunk)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=7200,
-        )
-        if r.returncode != 0:
-            return [(("worker",), r.stderr[-1500:])]
-        tail = [ln for ln in r.stdout.splitlines() if ln.startswith("BAD ")]
-        import ast
-
-        return ast.literal_eval(tail[-1][4:]) if tail else [(("worker",), "no report")]
-
-    t0 = time.time()
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        bad = [b for res in ex.map(run, chunks) for b in res]
-    print(
-        f"{label} precompiled {len(specs)} kernels on {workers} workers in {time.time() - t0:.0f} s",
-        flush=True,
-    )
-    assert not bad, bad[:3]
-    module_dir = jit_env.FLASHINFER_JIT_DIR / f"{module}_{arch}_cute_dsl"
-    n_cached = len(list(module_dir.glob("*.o"))) if module_dir.exists() else 0
-    print(f"{label} {n_cached} kernels in {module_dir}", flush=True)
-    assert n_cached >= len(specs) // 2, "the workers did not fill this process's module cache"
-
-
 # ------------------------------------------------------------------------------------------------ the IR pins
 #: The admitted PTX forms: the `.rn` arithmetic incl. the mixed-precision forms, the exact conversions and selects, the
 #: two declared MUFU instructions, `max.f32`; integer forms are not fp-like.
@@ -170,51 +110,72 @@ PTX_FP_ALLOWED = re.compile(
 )
 PTX_FP_LIKE = re.compile(r"^(fma|add|sub|mul|div|sqrt|rsqrt|rcp|ex2|lg2|cvt|max|min|abs|neg|selp|setp|fns|mad|sin|cos|tanh)\.")
 
+#: The part the IR pins compile for (the tests are ``host_only(100)``): the SM100 target, whatever device is visible.
+PTX_ARCH = "sm_100a"
 
-# The IR / PTX dumps are requested on the DSL's option object inside this process, not through CUTE_DSL_KEEP* environment
-# variables: a CI that validates the compiler environment of every process against the one recorded at test start
-# counts those as compiler switches (the DSL resolves its options from the environment once, into plain attributes of
-# its singleton; the dumps are written before the cache is consulted, so they never affect what is compiled).
-_IR_DUMP_PRELUDE = (
-    "import os\n"
-    "from cutlass.cutlass_dsl.cutlass import CuTeDSL\n"
-    "_dsl = CuTeDSL()\n"
-    "_dsl.envar.keep_ir = True\n"  # the raw IR before any pass (what CUTE_DSL_KEEP=ir-debug requests)
-    "_dsl.envar.keep_ptx = True\n"  # the PTX (what CUTE_DSL_KEEP=ptx requests)
-    "_dsl.envar.dump_dir = os.getcwd()\n"
-)
+# The child compiles one kernel through its module's ``get_compiled_kernel`` (the shipping compile path). The target is
+# fixed before the DSL is imported: ``CUTE_DSL_ARCH`` names it, and every compute capability the frontend's compile path
+# reads names the SM100 part, so ``compile_options(device)`` passes ``--gpu-arch=sm_100a`` whatever device is visible.
+# ``compile_for_device`` passes the device ordinal to an entry that takes one. A faulthandler deadline (argv[1] seconds)
+# dumps the child's stack before the parent's timeout.
+_COMPILE_PRELUDE = """
+import faulthandler
+import inspect
+import sys
+
+import torch
+
+import cudnn.frost.device as _frost_device
+
+faulthandler.dump_traceback_later(float(sys.argv[1]), exit=True)
+_frost_device.compute_capability = lambda device: (10, 0)
 
 
-def compile_device_free(tmp_path, code: str, timeout: int = 1800) -> Tuple[str, str]:
-    """Run ``code`` (one kernel's compile) in a subprocess with the IR kept in ``tmp_path``; returns the MLIR and the PTX,
-    after the generic checks: no ``arith`` float op or ``math`` dialect op, no fast-math, no approximate division or
-    reciprocal anywhere. The subprocess inherits this process's environment plus FlashInfer's module cache off (so the DSL
-    compiles and the dumps exist); the dumps are requested on the DSL's option object inside the subprocess
-    (``_IR_DUMP_PRELUDE``), not through ``CUTE_DSL_KEEP*``, and with a device visible the compile targets that device as
-    this process would -- a CI that validates the compiler environment of every process sees no change; without a device
-    the compile is device-free with the target from ``BI_TEST_ARCH`` (default ``sm_100a``)."""
-    env = dict(os.environ, FLASHINFER_CUTE_DSL_DISABLE_CACHE="1")
-    if not torch.cuda.is_available():
-        env.update(
-            CUDA_VISIBLE_DEVICES="",
-            CUTE_DSL_ARCH=os.environ.get("BI_TEST_ARCH", "sm_100a"),
-        )
-    r = subprocess.run(
-        [sys.executable, "-c", _IR_DUMP_PRELUDE + code],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+def compile_for_device(fn, *args, **kwargs):
+    if "device" in inspect.signature(fn).parameters:
+        kwargs.setdefault("device", torch.cuda.current_device())
+    return fn(*args, **kwargs)
+
+"""
+
+
+def compile_device_free(tmp_path, code: str, timeout: int = 1200) -> Tuple[str, str]:
+    """Run ``code`` (one kernel's compile, through ``compile_for_device``) in a fresh subprocess with the raw IR and the PTX
+    kept in ``tmp_path`` (``CUTE_DSL_KEEP=ir-debug,ptx``, ``CUTE_DSL_DUMP_DIR``) and the frontend's compiled cache off, so
+    the DSL compiles and the dumps exist; nothing is launched. Returns the MLIR and the PTX, after the generic checks: no
+    ``arith`` float op or ``math`` dialect op, no fast-math, no approximate division or reciprocal anywhere. The child
+    imports the same ``cudnn`` as this process (its package root first on ``PYTHONPATH``)."""
+    import cudnn
+
+    pkg_parent = str(Path(cudnn.__file__).resolve().parents[1])
+    env = dict(
+        os.environ,
+        CUTE_DSL_ARCH=PTX_ARCH,
+        CUTE_DSL_KEEP="ir-debug,ptx",
+        CUTE_DSL_DUMP_DIR=str(tmp_path),
+        CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
+        PYTHONPATH=os.pathsep.join(p for p in (pkg_parent, os.environ.get("PYTHONPATH", "")) if p),
     )
-    assert r.returncode == 0, r.stderr[-4000:]
-    mlir = glob.glob(str(tmp_path / "*.mlir"))
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c", _COMPILE_PRELUDE + code, str(max(timeout - 60, 1))],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"the compile did not finish in {timeout} s\nstdout: {str(exc.stdout)[-2000:]}\nstderr: {str(exc.stderr)[-4000:]}")
+    else:
+        assert r.returncode == 0, r.stderr[-4000:]
+    mlir = sorted(glob.glob(str(tmp_path / "*.mlir")))
     assert mlir, "no MLIR dumped"
     ir = Path(mlir[0]).read_text()
     assert not re.search(r"arith\.(addf|mulf|divf|subf|fmaf)\b", ir), "arith float op present"
     assert not re.search(r"\bmath\.", ir), "math-dialect op present"
     assert "fastmath<" not in ir and "rsqrt" not in ir and "div.approx" not in ir and "rcp.approx" not in ir
-    ptxs = glob.glob(str(tmp_path / "*.ptx"))
+    ptxs = sorted(glob.glob(str(tmp_path / "*.ptx")))
     assert ptxs, "no PTX dumped"
     ptx = Path(ptxs[0]).read_text()
     assert not re.search(r"rcp\.|div\.approx|div\.full|sqrt\.", ptx)
