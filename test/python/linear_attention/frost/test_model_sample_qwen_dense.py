@@ -4250,6 +4250,7 @@ BLOCK_CELLS = (
 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_cells_of_the_attention_block_run_where_a_row_of_the_block_serves_the_gpu(sample, monkeypatch):
     """Where the cells of the gated attention block run, without a GPU: every cell is called on stated compute capabilities,
@@ -4310,6 +4311,7 @@ def _block_host_module():
     return module
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_cell_of_the_attention_block_fails_on_a_cache_row_changed_behind_a_pass_of_a_run(monkeypatch):
     """What the block's cells ask of the runs of their program (``_block_cache_rows``), without a GPU.  The calls the program
@@ -4388,6 +4390,7 @@ def test_a_cell_of_the_attention_block_fails_on_a_cache_row_changed_behind_a_pas
         _block_cache_rows([*against.lines, *own.lines, behind_the_run], *of_the_cell)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_cell_that_does_not_count_the_whole_of_a_run_still_holds_the_line_cache_rows_and_keeps_the_checks(monkeypatch):
     """What the runner of a program does with the checks of the program's runs (``_program``), without a GPU, on a stand-in
@@ -4505,6 +4508,7 @@ def _in_the_checks(starts, change, at=None):
     return lambda index, run: [each for line in run for each in (change(line) if at in (None, index) and line.startswith(starts) else [line])]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_cell_of_four_sequences_holds_the_blocks_line_of_every_run_by_name(sample, monkeypatch):
     """What the cell of four sequences holds of the runs of its program beside ``cache rows``, without a GPU: the cell itself,
@@ -4570,6 +4574,7 @@ def test_the_cell_of_four_sequences_holds_the_blocks_line_of_every_run_by_name(s
     assert kept["the block in the passes the runs' own checks feed again"].count("branch cosine >= ") == len(prompts), kept
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_lines_of_a_cell_of_the_attention_block_hold_the_line_cache_rows_of_every_run():
     """What every cell of the block reads of its program's lines (``_block_lines``) holds the line ``cache rows`` of every run

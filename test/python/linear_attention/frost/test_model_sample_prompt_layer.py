@@ -312,6 +312,7 @@ def _made_up_run(sequences, calls, other):
     return "\n".join(lines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_gated_lines_of_an_accept_cell_follow_the_runs_own_table_of_a_pass():
     """What an accept cell asks of a case (``_a_pass_holds``), without a GPU, on made-up lines of a run, at one sequence and one

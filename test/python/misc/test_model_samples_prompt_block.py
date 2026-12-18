@@ -125,6 +125,7 @@ def _served_by(**stand_ins):
 
 
 # ---------------------------------------------------------------------- the band order
+@pytest.mark.cpu_only_test
 def test_the_band_order_is_the_blocks_own_and_states_its_way_back():
     """The band order of an attention layer's merged in-projection is what the block's helper returns for the code bytes
     (``cudnn.gated_attention_block.qkvg_from_vllm``): the same bytes row by row, the same one scale.  The weight states
@@ -164,6 +165,7 @@ def test_the_band_order_is_the_blocks_own_and_states_its_way_back():
         fe.attention_band_order(merged.codes, model)
 
 
+@pytest.mark.cpu_only_test
 def test_the_readers_of_in_projection_rows_follow_the_order_the_rows_carry():
     """Rows a multiply wrote on a weight in band order carry that order (``weights.BandOrderRows``), and a slice of them
     does.  ``providers.attention_rows`` hands a reader the same four operands -- plain views, nothing copied -- from such
@@ -221,6 +223,7 @@ def test_the_readers_of_in_projection_rows_follow_the_order_the_rows_carry():
 
 
 # ---------------------------------------------------------------------- the load
+@pytest.mark.cpu_only_test
 def test_a_load_keeps_the_band_order_for_one_call_site():
     """``load(layouts=)`` takes a layout for the weights of one call site (``<block> at <call site>``): the in-projection of
     every attention layer is then kept in that layout -- the one stored form of it -- while the in-projection of a
@@ -368,6 +371,7 @@ def _on_kernels(decode):
     return decode
 
 
+@pytest.mark.cpu_only_test
 def test_a_block_of_a_whole_layer_asks_for_the_stored_weights_it_is_handed():
     """A block whose call takes the weights of a whole layer names the stored weights it multiplies on, by call site, each
     with its layout (``Block.stored_operands``).  The load of the run then keeps those weights on their stored format
@@ -402,6 +406,7 @@ def test_a_block_of_a_whole_layer_asks_for_the_stored_weights_it_is_handed():
     assert mine[0].ids == mine[1].ids, "and the pass leaves what the decode steps leave"
 
 
+@pytest.mark.cpu_only_test
 def test_two_row_orders_of_one_weight_are_a_wrong_table():
     """A load keeps one stored form of a weight.  Where a block of a whole layer asks for the band order of an in-projection
     and the block of that weight in another plan of the run multiplies on the checkpoint's row order alone -- it says
@@ -458,6 +463,7 @@ BAND = "attention_block_extend"
 HELD, OUTSIDE = f"  [band: {BAND}]  PASS", f"  [band: {BAND}]  FAIL"
 
 
+@pytest.mark.cpu_only_test
 def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_run():
     """The attention layer of a prompt pass has two rows of ``cudnn.GatedAttentionBlockFwd`` in front of its reference chain:
     one sequence at 2 tokens to the rows of a pass and four sequences at 2 to a quarter of them each (``PASS_ROWS`` of
@@ -548,6 +554,7 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     assert twin.entry == "torch_ref.attention_prompt with its stages" and twin.terms is None
 
 
+@pytest.mark.cpu_only_test
 def test_the_twin_of_the_block_is_the_layers_chain_kept_stage_by_stage():
     """The twin the block is judged with is the reference chain of the layer with what it forms on the way: its branch and
     what it leaves in the cache are the chain's, byte for byte, and it keeps the gated attention output before its
@@ -623,6 +630,7 @@ def _judged(call):
     return stats
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_of_the_block_is_held_to_its_band():
     """The band of the block against the layer's chain, item by item (``attention_block_extend``).  A call inside every bar
     passes, and its line says what was gated and what was printed.  Each gated item fails alone: the cosine of a
@@ -755,6 +763,7 @@ def test_a_call_of_the_block_is_held_to_its_band():
     assert not _judged(call).ok
 
 
+@pytest.mark.cpu_only_test
 def test_the_smallest_cosine_of_one_row_of_a_call_is_printed_with_its_row():
     """The gated cosines of the band are taken over all rows of a sequence at once, so one wrong row of a long call stays
     inside them: the last row of a branch of 2,000 rows, zeroed -- the row the first new token is made from -- leaves
@@ -905,6 +914,7 @@ def _routed_pair(model, sequences, capacity, spoil=None, marked=None, wrote=None
         table["attention.prompt"] = rows
 
 
+@pytest.mark.cpu_only_test
 def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypatch):
     """A comparison of the two routes hands every call of a pass to a hook of its own (``Session.pass_tap``).  A block that
     is the reference chain runs as it is; a block on a kernel row runs, then its twin from the same state, and is
@@ -1013,6 +1023,7 @@ def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypat
     assert all(line.endswith("    PASS") for line in checks.lines[1:])
 
 
+@pytest.mark.cpu_only_test
 def test_a_checked_pass_on_a_kernel_still_holds_the_bytes_of_its_cache_that_no_rounding_moves(monkeypatch):
     """The held pass of a comparison goes on with the chain's results, so against decode steps on reference chains the line
     of the attention cache is gated byte for byte: a pass that writes a row behind the prompt -- inside the other
@@ -1094,6 +1105,7 @@ def test_a_checked_pass_on_a_kernel_still_holds_the_bytes_of_its_cache_that_no_r
         assert not checks.ok and lines["attention cache"] == wanted, (kernels, lines["attention cache"])
 
 
+@pytest.mark.cpu_only_test
 def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_them_once(monkeypatch):
     """The rows a judged call wrote are held byte for byte at the end of the prompt, also where the call left a byte as it
     found it: a call writes zero bytes over the zeros of the reset state, and such a byte, moved behind the pass,
@@ -1221,6 +1233,7 @@ def _a_checked_run(model, monkeypatch, calls, moved=None, behind=40, steps=3, se
     return checks, _named(checks), made
 
 
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_run_hold_every_byte_of_the_cache_rows_its_passes_wrote(monkeypatch):
     """The checks of a run feed its passes again with the block's own results going on, as the run's do, and judge every call
     of the block at its call.  The rows a judged call wrote into the pool are kept once and read again behind the
@@ -1285,6 +1298,7 @@ def _key_rows_one_position_on(pool, at, width):  # an index that is off by one: 
     pool[at[:, 0], :, at[:, 1], :width] = pool[at[:, 0], :, at[:, 1], :width].roll(1, 0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "wrote, which",
     [
@@ -1328,6 +1342,7 @@ def test_a_checked_pass_holds_the_cache_rows_its_block_wrote_to_the_chains_rows(
     assert lines["next token"].endswith("    PASS"), "the stand-in's outputs are the chain's: no id moves"
 
 
+@pytest.mark.cpu_only_test
 def test_the_comparison_of_two_pass_sizes_holds_the_cache_rows_of_a_side_to_the_chains_rows():
     """The same row under the comparison of two pass sizes (``tie_out.pass_size_checks``), where both sides run the block: a
     key row of zeros that the larger pass made, wrote and read fails the line of its side; the line of the smaller
@@ -1349,6 +1364,7 @@ def test_the_comparison_of_two_pass_sizes_holds_the_cache_rows_of_a_side_to_the_
     assert " 4 calls  " in blocks[1] and ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in blocks[1]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "stage, which",
     [
@@ -1395,6 +1411,7 @@ def test_a_checked_pass_fails_a_block_whose_chain_holds_a_value_that_is_not_a_nu
 
 
 # ---------------------------------------------------------------------- what the adapter hands the block
+@pytest.mark.cpu_only_test
 def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_block_keep(monkeypatch):
     """The held pass of a comparison goes on with the chain's results, so the lines of the recurrent state and of the
     history are gated byte for byte in EVERY layer -- in front of the first block a kernel serves and behind it.  A
@@ -1515,6 +1532,7 @@ def _routed_sizes(model, capacity, rows, smaller_rows, spoil=None, served=True, 
         table["attention.prompt"] = kept
 
 
+@pytest.mark.cpu_only_test
 def test_a_pass_on_a_kernel_is_held_to_smaller_passes_by_its_ids_and_by_the_line_of_its_block(monkeypatch):
     """The comparison of two pass sizes (``tie_out.pass_size_checks``) with the attention layer of every pass on a kernel,
     on both sides.  Both sides are held passes -- the chain's results go on -- so the seven lines keep their gate,
@@ -1697,6 +1715,7 @@ def _adapter_pair(monkeypatch, model, sequences, capacity, seen, **session):
         table["attention.prompt"] = rows
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sequences", [1, 2])
 def test_the_adapter_hands_the_block_the_rows_and_the_parameters_of_the_layer_it_is_called_for(monkeypatch, sequences):
     """What the adapter hands ``cudnn.GatedAttentionBlockFwd``, held without a GPU on a block that records its calls: a model
@@ -1783,6 +1802,7 @@ def test_the_adapter_hands_the_block_the_rows_and_the_parameters_of_the_layer_it
         assert all(key[0] == ("cpu", None) and key[1] == configs.BLOCK_FORM for key in declarations)
 
 
+@pytest.mark.cpu_only_test
 def test_the_form_of_the_block_is_the_rows_and_its_declarations_are_kept_by_device_ordinal(monkeypatch):
     """The row of the block names the form the block is called in, under the block's own names, and the adapter passes
     exactly those: a row that names another field, leaves one to the block's default, names another page than the
@@ -1829,6 +1849,7 @@ def test_the_form_of_the_block_is_the_rows_and_its_declarations_are_kept_by_devi
     assert fe._ordinal("cuda:0") == ("cuda", 0) and fe._ordinal("cpu") == ("cpu", None)
 
 
+@pytest.mark.cpu_only_test
 def test_the_declaration_a_plan_makes_is_the_one_the_first_pass_calls(monkeypatch):
     """A plan declares the block for the full chunk on scratch operands in the layout the session's state will have: the
     pages of the session's CAPACITY and the page-table row of the run's MAXIMUM LENGTH.  With a maximum length that
@@ -1900,6 +1921,7 @@ BLOCK_KERNEL_MODULES = (
 )
 
 
+@pytest.mark.cpu_only_test
 def test_the_census_names_the_blocks_own_kernels_as_their_modules_name_them():
     """The block states no kernel symbols, so the census holds each of its stages by the head of its kernel's name, and
     the kernel check of a pass runs only on a GPU the block serves.  This holds the heads on any host.  A symbol starts
@@ -1967,6 +1989,7 @@ def _traced(sites, change=None):
     return records
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_attention_layer():
     """The kernel check of a prompt pass holds the launch records of every block call to the row of its block
     (``census.TracedPass``).  On compute capability 10.0 a pass of 65 rows over the published layers has three kernel
