@@ -5375,6 +5375,23 @@ def _block_counts(stack, counts):
             del sys.modules[name]
 
 
+def _attention_layers(layers):
+    """The attention layers of the reduced seeded model of ``layers`` layers, read from the family's model as a run of
+    ``--layers`` builds it (``QwenDense.reduced``).  The gated attention block is called once per attention layer of
+    a pass, so this is the count the line of its kernel row prints.  The helper layer is on the path for the read
+    alone and leaves with it."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples.qwen_dense import QwenDense
+
+        return QwenDense.reduced(layers).geometry.layer_kinds.count("full_attention")
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+
+
 def _projection_rows(stack, sequences, tokens, cc=None):
     """The projections of a linear-attention layer that are on a kernel row in a pass of ``sequences`` x ``tokens`` rows of
     ``stack``, in the order of a pass, read from the family's table as a plan reads it -- the class, the stack, the rows
@@ -5410,14 +5427,15 @@ PASS_ROW_LINE = re.compile(
 )  # the line of one kernel row under a ``blocks`` line: name, calls, band, verdict
 
 
-def _pass_check_lines(lines, start, with_row, on_the_block, projections=()):
+def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), attention_layers=1):
     """The lines of one pass check by name, from the line ``start`` that names the comparison, held to what the plan of the
     pass says.  On every plan the seven lines, every one gated and ``PASS``, the byte lines byte-identical: a pass
     with a kernel row is a held pass -- the chain's results go on behind every judged call -- so none of its byte
     lines is reported.  Every block on a reference chain: no line of a kernel row follows.  The recurrence of a
     linear-attention layer on its operation (``with_row``), the attention layer on the gated attention block
     (``on_the_block``): ``blocks of a pass`` counts the kernel rows of the plan, each with a line of its own inside
-    its band -- the block's one call with its four cosines --, and ``hand-over`` holds the pass as the run makes it;
+    its band -- the block's calls with their four cosines, as many as the run's model has attention layers
+    (``attention_layers``, as ``_attention_layers`` reads them) --, and ``hand-over`` holds the pass as the run makes it;
     where the block serves, ``next token`` holds the ids of that feed to those of the decode steps.  The projections
     of a linear-attention layer on a kernel row at the rows of this pass (``projections``, as ``_projection_rows`` reads
     them) are kernel rows of the plan too, each with a line of its own inside the band of the decode step's row.
@@ -5451,9 +5469,9 @@ def _pass_check_lines(lines, start, with_row, on_the_block, projections=()):
     )
     bands = [band for name, band in of_bands if name in served]
     assert sorted((name, band, verdict) for name, _, band, verdict in judged) == sorted((name, band, "PASS") for name, band in zip(served, bands)), judged
-    if on_the_block:  # the kernel row of the attention layer: one call per attention layer of these models, the ids of the feed that goes on with it
+    if on_the_block:  # the kernel row of the attention layers: one call per attention layer of the run's model, the ids of the feed that goes on with it
         block = next(line for line in under if line.startswith("    attention.prompt "))
-        assert PASS_ROW_LINE.match(block).group(2) == "1", block
+        assert PASS_ROW_LINE.match(block).group(2) == str(attention_layers), block
         cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", block)]  # the branch, the gated output, the key rows, the value rows
         assert len(cosines) == 4 and min(cosines) > 0.999, block
         chosen = "  next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS"
@@ -5527,7 +5545,7 @@ def _routed_asserts(lines, counts, stack, layers=2):
         assert lines[start - 1] == f"pass check (the whole prompt of {tokens} tokens; the passes of stack {stack} against decode steps of the reference stack)"
         projections = _projection_rows(stack, sequences, tokens)  # the projections of a linear-attention layer on a kernel row at the rows of this pass
         assert (PASS_OUT_BLOCK in projections) == with_library, "the library's row serves every row count: the run's table of a pass names it"
-        held.append(_pass_check_lines(lines, start, with_row, sequences in on_the_block, projections))
+        held.append(_pass_check_lines(lines, start, with_row, sequences in on_the_block, projections, _attention_layers(layers)))
     if stack != "reference":  # the checks of the run's steps: behind the prompt, fed again by the route -- and they say what they do not hold
         checks = [line for line in lines if line.startswith("checks (")]
         assert len(checks) == len(counts) and all(line.endswith(f"behind a prompt of {tokens} tokens fed as {tokens} tokens)") for line in checks), checks
