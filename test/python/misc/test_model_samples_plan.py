@@ -3733,7 +3733,7 @@ def _plant_drafter(monkeypatch, fault):
 
         monkeypatch.setattr(session, "_into_window", moved)
     elif fault == "the window copy one token off":
-        monkeypatch.setattr(session, "_into_window", lambda self, drafts: _one_off(self, drafts))
+        monkeypatch.setattr(session, "_into_window", _one_off)
     elif fault in ("the drafter's rows not handed over", "pass-0 inputs not handed over", "the inputs of a first step not handed over"):
         hand_over = session._hand_over_draft
 
