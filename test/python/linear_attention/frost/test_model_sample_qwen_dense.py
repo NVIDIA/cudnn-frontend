@@ -3903,8 +3903,8 @@ def _checks_text(out):
 
 
 def _block_rows_fed_again(out, prompts, attention_layers=1):
-    """What a cell that does not count the whole of its runs' own checks (``_block_pass``) holds of them by name, beside their
-    line ``cache rows``: the block in the passes those checks feed again, where the block's own results go on -- the
+    """What the cell of four sequences holds of its runs' own checks by name, beside their line ``cache rows`` and their
+    verdict as a whole: the block in the passes those checks feed again, where the block's own results go on -- the
     comparison judges the block on its held pass, where the chain's go on.  Per run, one a prompt: ONE line ``blocks``
     of the prompt's passes, which ends ``PASS``, and under it ONE line of ``attention.prompt``, inside the band of its
     row and ending ``PASS``, of a call per attention layer and pass of the prompt -- the passes are those the run's
@@ -4086,24 +4086,17 @@ def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_n
     for the kernels: the block's eight launches of the traced pass are held alone, in order and with no kernel
     between them.
 
-    Of the runs' own checks this cell holds the line ``cache rows``, as every cell of the block does, and not their
-    verdict as a whole: behind the prompt of 64 tokens the six decode steps of four sequences miss the band of the
-    decode step's state (``gdn_step``) in one cell of the state, with and without the block in the pass -- the
-    reference chain of that step rounds one value of its conv twice, the kernel once.  That line is the decode
-    step's and the reference's to settle, in a change of its own; until then the cell prints the checks whole and
-    names in the routing record every line of them that ends ``FAIL``.  The prompts, the seeds, the steps and the
-    band are as they were.
+    The cell counts the verdict of the whole of its runs' own checks, as every cell of the block does: a line of them
+    that ends ``FAIL`` fails it, the band of the decode step's state (``gdn_step``) behind the prompt of 64 tokens
+    among them.
 
-    What the verdict of those checks held of the block, the cell holds by name: the block's line in the passes the
-    checks feed again, where the block's own results go on, inside its band in every run
-    (``_block_rows_fed_again``)."""
+    Of those checks it also holds by name the block's line in the passes they feed again, where the block's own
+    results go on, inside its band in every run (``_block_rows_fed_again``)."""
     from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
 
     _needs_the_block("native")
     prompts = [[65], [configs.PASS_ROWS // 4], [30, 100], [64], [2]]
-    out = _block_pass("native", 4, prompts, whole_run=False)
-    text, failed = _checks_text(out)
-    print(text)  # the cell's record keeps the checks of its runs, whatever the lines below say
+    out = _block_pass("native", 4, prompts)
     served = _block_lines(out, 4, prompts, "native")
     again = _block_rows_fed_again(out, prompts)
     frost_routing.measured(
@@ -4113,10 +4106,6 @@ def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_n
     frost_routing.measured(
         "model sample qwen_dense prompt pass on the gated attention block, 4 sequences, stack native: the block in the passes the runs' own checks feed again",
         "; ".join(_block_said(line) for line in again),
-    )
-    frost_routing.measured(
-        "model sample qwen_dense prompt pass on the gated attention block, 4 sequences, stack native: lines of the runs' own checks that end FAIL, not counted by this cell",
-        "; ".join(failed) or "none",
     )
 
 
@@ -4514,12 +4503,13 @@ def test_the_cell_of_four_sequences_holds_the_blocks_line_of_every_run_by_name(s
     """What the cell of four sequences holds of the runs of its program beside ``cache rows``, without a GPU: the cell itself,
     on a stated compute capability of 10.0 with the library of the sample's stack stated as installed, over a stand-in
     for the fresh interpreter whose lines are made up (``_made_up_block_run``).  The checks of a run feed its passes
-    again with the block's own results going on and judge the block there, on a line of its own; the cell does not
-    count the verdict of those checks as a whole, so it holds that line by name, run by run
-    (``_block_rows_fed_again``).  With a band line of the decode steps on ``FAIL`` behind the prompt of 64 tokens the
-    cell holds, and names that line in the routing record.  It fails -- by that line of the block -- where, in the
-    checks of ONE run, the line fails, with the line above it or alone; is absent; stands twice; is of another band;
-    counts another number of calls; or has a cosine at the bar; and where the line above it fails or is absent."""
+    again with the block's own results going on and judge the block there, on a line of its own; the cell holds that
+    line by name, run by run (``_block_rows_fed_again``).  The holder of that line fails -- by that line of the
+    block -- where, in the checks of ONE run, the line fails, with the line above it or alone; is absent; stands
+    twice; is of another band; counts another number of calls; or has a cosine at the bar; and where the line above
+    it fails or is absent.  So does the cell, which reads every line of a run first: one that ends ``FAIL`` fails it
+    there.  The cell counts the verdict of those checks as a whole: with a band line of the decode steps on ``FAIL``
+    behind the prompt of 64 tokens, and the block's line of every run inside its band, the cell fails."""
     from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
 
     cell = test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack
@@ -4540,18 +4530,25 @@ def test_the_cell_of_four_sequences_holds_the_blocks_line_of_every_run_by_name(s
         cell(sample)
         return {key.rsplit(": ", 1)[-1]: value for key, value in record}
 
+    def read(checks):
+        """The holder of the block's line alone, on the same made-up lines."""
+        return _block_rows_fed_again("\n".join(_made_up_block_run(4, prompts, parts, checks)), prompts)
+
     def fails(line):
         return [line[: -len("PASS")] + "FAIL"]
 
     again, row = "  blocks            the prompt's passes: ", "    attention.prompt "
     of_steps = ("  blocks            11 of 11 ", "    linear_attention.step ")  # the decode steps behind a prompt: their line and the row of their band
-    not_counted = "lines of the runs' own checks that end FAIL, not counted by this cell"
-    assert called()[not_counted] == "none"
-    wrong = {
+    by_name = "the block in the passes the runs' own checks feed again"
+    assert called()[by_name].count("branch cosine >= ") == len(prompts)
+    ends_fail = {
         "the block's line fails, and the line above it": _in_the_checks((again, row), fails, at=2),
         "the block's line fails": _in_the_checks(row, fails, at=2),
         "the line above the block's fails": _in_the_checks(again, fails, at=2),
         "the block's line fails beside the line of the decode steps": _in_the_checks((*of_steps, row), fails, at=3),
+    }
+    wrong = {
+        **ends_fail,
         "no line of the block": _in_the_checks(row, lambda line: [], at=2),
         "two lines of the block": _in_the_checks(row, lambda line: [line, line], at=2),
         "the block's line is of another band": _in_the_checks(row, lambda line: [line.replace("attention_block_extend", "gdn_prompt_op")], at=2),
@@ -4559,19 +4556,24 @@ def test_the_cell_of_four_sequences_holds_the_blocks_line_of_every_run_by_name(s
         "a cosine of the block at the bar": _in_the_checks(row, lambda line: [line.replace("branch cosine >= 0.9999", "branch cosine >= 0.999")], at=2),
         "no line of the passes the checks feed again": _in_the_checks(again, lambda line: [], at=2),
     }
+    by_the_line = "in the passes a run's checks feed again, checks (4 sequences, "
     held = []
     for what, checks in wrong.items():
-        try:
-            called(checks)
-        except AssertionError as error:
-            assert "in the passes a run's checks feed again, checks (4 sequences, " in str(error), f"{what}: the cell fails by another line\n{error}"
-            continue
-        held.append(what)
-    assert not held, f"the cell holds although, in the checks of one run, {held}"
-    # the line of the decode steps that this cell does not count: shown and named, and the cell holds -- the block's line of every run with it
-    kept = called(_in_the_checks(of_steps, fails, at=3))
-    assert kept[not_counted].count("behind a prompt of 64 tokens fed as 64 tokens)") == 2 and kept[not_counted].count("[band: gdn_step]  FAIL") == 1, kept
-    assert kept["the block in the passes the runs' own checks feed again"].count("branch cosine >= ") == len(prompts), kept
+        for holder, name in ((read, "the holder of the block's line"), (called, "the cell")):
+            try:
+                holder(checks)
+            except AssertionError as error:
+                first = holder is called and what in ends_fail  # the cell reads every line of the run first, and fails there
+                assert first or by_the_line in str(error), f"{what}: {name} fails by another line\n{error}"
+                continue
+            held.append(f"{name}: {what}")
+    assert not held, f"held although, in the checks of one run, {held}"
+    # the whole of a run counts: a band line of the decode steps on FAIL fails the cell, the block's line of every run inside its band
+    of_the_steps = _in_the_checks(of_steps, fails, at=3)
+    assert len(read(of_the_steps)) == len(prompts), "the block's line of every run holds"
+    with pytest.raises(AssertionError) as counted:
+        called(of_the_steps)
+    assert by_the_line not in str(counted.value) and "[band: gdn_step]  FAIL" in str(counted.value), "by the line of the decode steps"
 
 
 @pytest.mark.cpu_only_test
