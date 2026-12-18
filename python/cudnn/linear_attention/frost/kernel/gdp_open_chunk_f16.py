@@ -99,15 +99,18 @@ def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tok
     of the call that the open block takes.  ``total`` is the call's token count: a sequence outside it is refused, and
     so is one whose slot is named twice (``twice`` nonzero, :func:`find_twice`)."""
     position = cutlass.Int64(mPos[b])
-    first = cutlass.Int32(mCu[b])
-    length = cutlass.Int32(mCu[b + cutlass.Int32(1)]) - first
+    first_row = cutlass.Int64(mCu[b])
+    end_row = cutlass.Int64(mCu[b + cutlass.Int32(1)])
+    inside = (first_row >= cutlass.Int64(0)) and (end_row >= first_row) and (end_row <= cutlass.Int64(total))
+    first = first_row.to(cutlass.Int32) if inside else cutlass.Int32(0)
+    length = (end_row - first_row).to(cutlass.Int32) if inside else cutlass.Int32(0)
     slot = cutlass.Int64(mIdx[b])
     slot_ok = (slot >= cutlass.Int64(0)) and (slot < cutlass.Int64(n_pool))
     row = slot if slot_ok else cutlass.Int64(0)
     header = mHeader.iterator.raw_ptr() + row * row_words
     held = cutlass.Int64(header.load())
     held_format = cutlass.Int64((header + 1).load())
-    in_call = (first >= cutlass.Int32(0)) and (length >= cutlass.Int32(0)) and (first + length <= total)
+    in_call = inside
     in_range = in_call and (position >= cutlass.Int64(0)) and (position + cutlass.Int64(length) <= cutlass.Int64(max_tokens))
     matches = (position == cutlass.Int64(0)) or ((held == position) and (held_format == word))
     good = slot_ok and in_range and matches and (twice == cutlass.Int32(0))

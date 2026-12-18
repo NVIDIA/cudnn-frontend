@@ -19,6 +19,7 @@ from cudnn.frost.device import compute_capability, current_device, multiprocesso
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze, qk_l2norm_eps
 from .common.context import backward_context, forward_apply_context, forward_context
+from .common.host import family_slots
 from .engine import (
     FrostLaPlan,
     LevelFacts,
@@ -307,7 +308,14 @@ class CompiledGdn:
                 shape = tuple(int(d) for d in tensor.dim)
                 if shape and all(d >= 0 for d in shape):
                     self.declared[name] = (shape, tuple(_dlpack_code_bits(tensor.get_data_type())))
-            self.declared.setdefault("O", ((self.q_rows, HO, V), tuple(_dlpack_code_bits(q.get_data_type()))))
+            self.declared.setdefault("O", ((self.q_rows, HO, V), (0, 0)))
+            # an output the graph gives no type has the width of q (O) or of the seed (a final state; fp32 without one)
+            seed = node.inputs.get("initial_state")
+            untyped = {"O": q.get_data_type(), "final_state": seed.get_data_type() if seed is not None else cudnn.data_type.FLOAT}
+            for name, kind in untyped.items():
+                if name in self.declared and self.declared[name][1] == (0, 0):
+                    self.declared[name] = (self.declared[name][0], (-1, _dlpack_code_bits(kind)[1]))
+        self.row_families = None
         self.long_slots = False
         self.rest_pieces = 0
         self.chain = self.pieces > 0
@@ -666,6 +674,17 @@ class CompiledGdn:
 
             if self.b_t != BLOCK_TOKENS:  # the forward stores a sequence's state at its last block of b_t tokens
                 raise ValueError(f"{self.plan_name}: open_chunk blocks are {BLOCK_TOKENS} tokens, the forward's chunks {self.b_t} rows")
+            rows, pool_rows = [int(d) for d in node.inputs["open_chunk"].dim], node.inputs.get("initial_state")
+            if (
+                len(rows) != 2
+                or rows[1] < slot_tables(HK, int(v.dim[-2]), HO, False).size
+                or (pool_rows is not None and int(pool_rows.dim[0]) != rows[0])
+                or any([int(d) for d in node.inputs[name].dim] != [B] for name in ("positions", "state_indices") if name in node.inputs)
+            ):
+                raise ValueError(
+                    f"{self.plan_name}: open_chunk must be [pool rows, open_chunk_size or more] with one row per row of the state pool, "
+                    f"positions and state_indices [{B}]; got open_chunk {rows}"
+                )
             if not self.call_invariant or self.use_qk_l2norm or B > MAX_SEQS or B < 1:
                 raise ValueError(
                     f"{self.plan_name}: open_chunk runs call_invariant forwards of 1 to {MAX_SEQS} sequences on rows normalized by the caller, "
@@ -906,7 +925,10 @@ class CompiledGdn:
         described, native = variant_pack.graph_described, variant_pack.native
         for name, index, _, kind in self.shaped_ports:
             slot = slots[index]
-            if kind != (0, 0) and slot not in described and tuple(native.dtype(slot)) != kind:
+            if kind == (0, 0) or slot in described:
+                continue
+            bound = tuple(native.dtype(slot))
+            if bound[1] != kind[1] or (kind[0] >= 0 and bound != kind):  # an untyped output: its width alone
                 raise ValueError(f"{self.plan_name}: {name} must have its declared element type")
         if not overridden:
             return
@@ -927,6 +949,15 @@ class CompiledGdn:
             for name, index, shape, _ in self.shaped_ports:
                 if tuple(views[index].shape) != shape:
                     raise ValueError(f"{self.plan_name}: {name} is {list(views[index].shape)}, the plan was built for {list(shape)}")
+            # the compiled launches read k and v by family; a slot plan reads beta, and its step call all three, by stride
+            ranks = ((self.index_k, 3), (self.index_v, 3), (self.index_beta, 2))[: 2 if self.open_chunk else 3]
+            families = tuple(family_slots(views[index], self.expand_num, rank) for index, rank in ranks)
+            if self.open_chunk and self.step_call:
+                pass
+            elif self.row_families is None:
+                self.row_families = families
+            elif families != self.row_families:  # the launches were compiled for the first call's row layout
+                raise ValueError(f"{self.plan_name}: the token strides of k, v and beta differ from those of the plan's first call")
         composed = views[self.index_composed] if self.index_composed is not None else None
         q = views[self.index_q]
         if self.chain and self.chain_launch is not None:

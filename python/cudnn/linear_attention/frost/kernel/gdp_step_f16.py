@@ -1294,9 +1294,12 @@ frost_gdp_fold.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 def refuse_rows(mO, mCu, b, head, nan):
     """NaN in ``head``'s rows of ``O`` for sequence ``b``, written by the calling thread; nothing where the sequence lies
     outside the call."""
-    first = I32(mCu[b])
-    length = I32(mCu[b + I32(1)]) - first
-    if (first >= I32(0)) and (length > I32(0)) and (first + length <= I32(mO.shape[0])):
+    first_row = I64(mCu[b])
+    end_row = I64(mCu[b + I32(1)])
+    inside = (first_row >= I64(0)) and (end_row >= first_row) and (end_row <= I64(mO.shape[0]))
+    first = first_row.to(I32) if inside else I32(0)
+    length = (end_row - first_row).to(I32) if inside else I32(0)
+    if length > I32(0):
         a_rows = mO.iterator.toint() + (I64(first) * I64(mO.stride[0]) + I64(head) * I64(mO.stride[1])) * I64(2)
         bits = fp32_to_fp16(nan, nan, dtype=BF16)
         for refused in cutlass.range(length, unroll=1):
@@ -1379,10 +1382,12 @@ def frost_gdp_step(
 
     total = I32(mO.shape[0])
     position = I64(mPos[b])
-    first = I32(mCu[b])
-    length = I32(mCu[b + I32(1)]) - first
+    first_row = I64(mCu[b])
+    end_row = I64(mCu[b + I32(1)])
+    in_call = (first_row >= I64(0)) and (end_row >= first_row) and (end_row <= I64(total))
+    first = first_row.to(I32) if in_call else I32(0)
+    length = (end_row - first_row).to(I32) if in_call else I32(0)
     held = ldg_b64(a_step + I64(STEP_POSITION))
-    in_call = (first >= I32(0)) and (length >= I32(0)) and (first + length <= total)
     in_range = in_call and (position >= I64(0)) and (position + I64(length) <= I64(max_tokens))
     matches = (position == I64(0)) or ((held == position) and (held_format == word))
     good = slot_ok and in_range and matches and (twice == I32(0))

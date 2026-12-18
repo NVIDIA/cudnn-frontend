@@ -5312,6 +5312,8 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     o_slots = next(tensor for tensor in held["pack"].values() if tuple(tensor.shape) == (8300, case.HO, case.V))
     with pytest.raises(ValueError, match="O is"):
         execute_recorded(held, [(o_slots, o_slots[:8000])])
+    with pytest.raises(ValueError, match="O must have its declared element type"):
+        execute_recorded(held, [(o_slots, torch.ones(tuple(o_slots.shape), dtype=torch.uint8, device="cuda"))])
     assert bool((small == SLOT_FILL).all()) and torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1])
 
     narrow = next(tensor for tensor in held["pack"].values() if tensor.dtype == torch.int64 and tuple(tensor.shape) == (1,))
@@ -5324,10 +5326,16 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     original = cudnn.pygraph
     monkeypatch.setattr(cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
     other = step_case(seq_lens=[8313], H=2)
-    o = step_fwd(other, random_state(other), call_invariant=True)[0]
+    o, final = step_fwd(other, random_state(other), call_invariant=True)
     try:
         with pytest.raises(ValueError, match="O is"):
             execute_recorded(held, [(o, o[:8000])])
+        with pytest.raises(ValueError, match="final_state must have its declared element type"):
+            execute_recorded(held, [(final, final.bfloat16())])
+        as_int16 = torch.ones(tuple(o.shape), dtype=torch.int16, device="cuda")
+        with pytest.raises(ValueError, match="Mismatched Tensor"):  # the engine checks an untyped output's width, the launch its type
+            execute_recorded(held, [(o, as_int16)])
+        assert bool((as_int16 == 1).all())
         (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
         own = dict(override_uids=[getattr(port, "uid", port)], override_shapes=[list(o.shape)], override_strides=[list(o.stride())])
         few = torch.ones(8000, *o.shape[1:], dtype=o.dtype, device="cuda")
@@ -5356,9 +5364,11 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-def test_gdp_call_invariant_token_major_rows_past_the_first_boundary(backend):
+def test_gdp_call_invariant_token_major_rows_past_the_first_boundary(backend, monkeypatch):
     """Token-major k / v / beta (the column slices of a joint buffer, its token stride) in a call past 8192 tokens: the
-    bytes of the expanded rows."""
+    bytes of the expanded rows.  The plan's launches are compiled for that row layout: the graph executed again with
+    dense token-major rows is refused."""
+    held = recorded_graph(monkeypatch)
     case = step_case(seq_lens=[8400, 100], H=2)
     state = random_state(case)
     want = step_fwd(case, state, call_invariant=True)
@@ -5367,6 +5377,8 @@ def test_gdp_call_invariant_token_major_rows_past_the_first_boundary(backend):
     got = op("gdp")(q, k_tm, v_tm, g, beta_tm, case.cu, case.n, initial_state=state, batch_invariant=True, call_invariant=True, output_final_state=True)[:2]
     assert_bitwise("o", got[0], want[0])
     assert_bitwise("final_state", got[1], want[1])
+    with pytest.raises(ValueError, match="token strides of k, v and beta differ"):
+        execute_recorded(held, [(k_tm, k_tm.contiguous())])
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -5400,6 +5412,18 @@ def test_gdp_call_invariant_offsets_that_do_not_partition_a_long_call(backend, m
         for first, end in zip(bad, bad[1:]):  # rows of a range that leaves the call are not written
             if 0 <= first <= end <= 9600:
                 assert torch.isnan(o[first:end].float()).all(), f"cu_seqlens {bad} over slots: rows {first}..{end}"
+    # offsets whose int32 difference wraps, in a call of several tokens and in a call of one token per sequence
+    wrap = torch.tensor([2**31 - 1, -(2**31)], dtype=torch.int32, device="cuda")
+    for tokens in (2, 1):
+        small = step_case(seq_lens=[tokens], H=2)
+        pool, chunk = new_slots(small, 1, long=True)
+        rows = pool.clone()
+        slots = dict(initial_state=pool, state_indices=torch.zeros(1, dtype=torch.int32, device="cuda"), open_chunk=chunk)
+        o = op("gdp")(*thd_tensors(small), wrap, small.n, positions=torch.zeros(1, dtype=torch.int64, device="cuda"), **slots, **kw)[0]
+        guarded = torch.ones(tokens + 16, *o.shape[1:], dtype=o.dtype, device="cuda")
+        execute_recorded(held, [(o, guarded[8 : 8 + tokens])])
+        assert bool((guarded == 1).all()), f"offsets that wrap in 32 bits, {tokens} tokens: the output and the rows around it"
+        assert torch.equal(pool, rows), f"offsets that wrap in 32 bits, {tokens} tokens: the pool row"
     again = step_fwd(case, state, call_invariant=True)
     assert_bitwise("the next call's o", again[0], want[0])
     assert_bitwise("the next call's final state", again[1], want[1])
