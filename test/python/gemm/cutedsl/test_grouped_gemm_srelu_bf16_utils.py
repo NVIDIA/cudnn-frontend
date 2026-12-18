@@ -596,10 +596,11 @@ def run_python_child(body: str, *, env: Dict[str, str], cwd, marker: str, timeou
         result = subprocess.run(argv, env={**os.environ, **env}, cwd=str(cwd), capture_output=True, text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         pytest.fail(f"fresh-process check timed out after {timeout_s:.0f} s\n--- stdout\n{_text(exc.stdout)}\n--- stderr\n{_text(exc.stderr)}")
-    assert (
-        result.returncode == 0 and marker in result.stdout
-    ), f"fresh-process check failed (rc {result.returncode})\n--- stdout\n{result.stdout}\n--- stderr\n{result.stderr}"
-    return result.stdout
+    else:
+        assert (
+            result.returncode == 0 and marker in result.stdout
+        ), f"fresh-process check failed (rc {result.returncode})\n--- stdout\n{result.stdout}\n--- stderr\n{result.stderr}"
+        return result.stdout
 
 
 # --------------------------------------------------------------------------- Rule 11 rendering pins
