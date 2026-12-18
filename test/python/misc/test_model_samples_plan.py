@@ -4897,6 +4897,26 @@ def test_the_memory_sentence_counts_what_a_recorded_step_keeps(monkeypatch):
     assert needs[1] - needs[0] == full.recorded_step_bytes(4) == 22 * mib
 
 
+@pytest.mark.parametrize("k", [1, 3, 4, 5])
+def test_the_memory_sentence_counts_what_the_recorded_passes_of_a_drafter_keep(monkeypatch, k):
+    """A session that records its drafter's passes keeps four recorded sequences, each with a pool of its own, and its
+    run prints what each took beside what the plan counted.  The count holds all four: the verify step and the
+    prompt's step by the model's arithmetic, and the two sequences of the passes by the drafter's -- those of a step
+    behind a verify step at the rows of that step, those of a first step at one row per sequence
+    (``QwenDenseDrafter.recorded_passes_bytes``: one block of 2 MiB, two from five rows of the first pass on).  A
+    session whose passes are launched from Python counts its two steps alone."""
+    mib = 1 << 20
+    with _recording(monkeypatch, capacity=24, draft_tokens=k, drafter=True, passes=True) as (session, _):
+        steps = session.model.recorded_step_bytes(k + 1) + session.model.recorded_step_bytes(1)
+        assert set(session.pool_of) == {"verify", "prompt", "draft", "draft_first"} and steps == 4 * mib
+        assert session._recorded_bytes() == steps + (2 if k < 4 else 4) * mib + 2 * mib, "the two sequences of the passes are counted with the two steps"
+        assert [session.drafter.recorded_passes_bytes(rows) // mib for rows in (1, 2, 3, 4, 5, 6)] == [2, 2, 2, 2, 4, 4]
+        session.close()
+    with _recording(monkeypatch, capacity=24, draft_tokens=k, drafter=True) as (session, _):
+        assert session.draft_reason and set(session.pool_of) == {"verify", "prompt"} and session._recorded_bytes() == 4 * mib
+        session.close()
+
+
 def test_a_state_holds_the_two_tables_only_where_a_block_of_its_sessions_plans_reads_them(monkeypatch):
     """One adapter of the closed list reads the page table and the lengths (``Block.attended_tables``): the library's paged
     decode attention.  A state of a run without such a block holds neither: its tables, its bytes and the memory

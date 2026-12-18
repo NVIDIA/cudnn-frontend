@@ -351,8 +351,12 @@ its plan counted (`recorded step, memory in a pool of its own`). For the two rec
 the sentence counts this arithmetic twice -- at the rows of the verify step, sequences x tokens, and at the
 sequences of the prompt's step: 22 MiB + 2 MiB at one sequence and six tokens of the published model and
 2 MiB + 2 MiB for the two-layer model, which is what the two recordings of such a run took on compute capability
-10.0 (2026-12-16). The run prints what each recording took beside the count (`recorded steps, memory in pools of
-their own`).
+10.0 (2026-12-16). Where the drafter's passes are recorded too, the sentence counts their two sequences
+(`QwenDenseDrafter.recorded_passes_bytes`: one block of 2 MiB, two where the first pass of the sequence runs at five
+rows or more): 2 MiB for the passes of a first step, and for the passes of a step behind a verify step 2 MiB at 1
+to 3 draft tokens and 4 MiB at 4 and 5 -- what those recordings took at one sequence on compute capability 10.0
+(2026-12-17). The run prints what each recording took beside the count (`recorded steps, memory in pools of their
+own`).
 
 No CI lane of this repository runs a recorded step: the stack calls a library that the runners do not have. The cells
 of the GPU test that hold it run where the library is installed.

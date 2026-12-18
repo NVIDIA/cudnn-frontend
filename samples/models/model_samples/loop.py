@@ -1375,14 +1375,22 @@ class Session:
 
     def _recorded_bytes(self) -> int:
         """What this session's recorded step adds to the need of a run, in bytes; 0 for a session that records none
-        (``recordable``) and for a family that states no such figure (``recorded_step_bytes``)."""
+        (``recordable``) and for a family that states no such figure (``recorded_step_bytes``).  A session with a
+        drafter counts every sequence it records, as its run lists them: the verify step, the prompt's decode step
+        and, where the drafter's passes are recorded, their two sequences by the drafter's own figure
+        (``recorded_passes_bytes``)."""
         count = getattr(self.model, "recorded_step_bytes", None)
         if not self.capture or count is None or self.recordable():
             return 0
         if self.drafter is None:
             return count(self.sequences)
         # two recordings: the verify step, at its rows, and -- where it is recorded -- the prompt's decode step
-        return count(self.sequences * self.tokens) + (0 if self.prompt_recordable() else count(self.sequences))
+        need = count(self.sequences * self.tokens) + (0 if self.prompt_recordable() else count(self.sequences))
+        passes = getattr(self.drafter, "recorded_passes_bytes", None)
+        if passes is not None and not self.draft_recordable():
+            # ... and two more: the passes of a step behind a verify step, whose first pass runs at that step's rows, and those of a first step
+            need += passes(self.sequences * self.tokens) + passes(self.sequences)
+        return need
 
     def _tables(self) -> str:
         """The served-by table of this session's step; for a session built with ``draft_tokens=`` the table of its verify
