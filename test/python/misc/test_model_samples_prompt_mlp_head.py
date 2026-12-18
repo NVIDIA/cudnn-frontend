@@ -123,6 +123,7 @@ def _counts(asked, what, plan):
 
 
 # ---------------------------------------------------------------------- the rows
+@pytest.mark.cpu_only_test
 def test_the_rows_above_the_chains_are_the_decode_steps():
     """Each of the four blocks has the decode step's kernel row above its chain: the row of the step in key, stack, band, form,
     call sites and widths, on compute capability 10.0 alone, with no record and no fallback.  The gate / up entry
@@ -165,6 +166,7 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
     assert {row.key for block in BLOCKS for row in table[block]} <= {row.key for rows in step.values() for row in rows}, "no key of a pass alone"
 
 
+@pytest.mark.cpu_only_test
 def test_where_each_row_serves():
     """On compute capability 10.0 the gate / up entry serves a pass of 2 to 64 rows in the stacks ``native`` and
     ``fe-entries``, each row count on the row of its token tile, and the chain every row count above; the library's
@@ -212,6 +214,7 @@ def test_where_each_row_serves():
 
 
 # ---------------------------------------------------------------------- the rows the head of a pass is called with
+@pytest.mark.cpu_only_test
 def test_the_head_of_a_pass_is_planned_at_one_row_per_sequence():
     """A pass calls its head on the last row of every sequence, so the three blocks of the head are called with one token per
     sequence whatever the pass holds (``PromptPass.tokens_of``).  The plan of a pass selects their rows and asks their
@@ -245,6 +248,7 @@ def test_the_head_of_a_pass_is_planned_at_one_row_per_sequence():
     assert select_row("output_head", head, DeviceFacts((10, 0)), 1, 8192, "native", None, passes).key == CHAIN["output_head"]
 
 
+@pytest.mark.cpu_only_test
 def test_a_plan_of_a_step_is_as_it_was():
     """The model of a decode step says nothing of the count its blocks are called with, so its plan is resolved as before: every
     block, the head included, at the tokens of the step -- a verify step of four tokens per sequence calls its head on
@@ -266,6 +270,7 @@ def test_a_plan_of_a_step_is_as_it_was():
         assert _counts(asked, "census", resolved) == {block: {(2 * tokens,)} for block in configs.PROVIDERS}
 
 
+@pytest.mark.cpu_only_test
 def test_the_load_compiles_the_head_of_a_pass_at_one_row_per_sequence(monkeypatch):
     """The load of a session of the route compiles each block of its pass at the count the block is called with: the head at
     one token per sequence, every other block at the chunk of the session; the blocks of its step at one token."""
@@ -284,6 +289,7 @@ def test_the_load_compiles_the_head_of_a_pass_at_one_row_per_sequence(monkeypatc
 
 
 # ---------------------------------------------------------------------- a short part behind a step's override
+@pytest.mark.cpu_only_test
 def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_the_full_chunk(monkeypatch):
     """A step's override of the gate / up block (``--provider mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize``)
     selects no row of a pass, and it takes the block's 4-bit codes out of what the load keeps: the step is on the chain
@@ -350,6 +356,7 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
     assert loaded("fe-entries", {block: chain}).stored_layouts() == {}, "the stack of the entries alone: no weight is kept in a row order of its own"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("prompt", [26, 8192 + 26], ids=["a short prompt", "a short tail behind a full pass"])
 def test_a_prompt_behind_a_steps_override_of_the_gate_up_onto_the_copys_row_is_fed_on_the_chain(monkeypatch, prompt):
     """A step's override of the gate / up block onto the library's multiply over a bf16 copy (``--provider
@@ -402,6 +409,7 @@ def test_a_prompt_behind_a_steps_override_of_the_gate_up_onto_the_copys_row_is_f
 
 
 # ---------------------------------------------------------------------- what served the passes of a prompt
+@pytest.mark.cpu_only_test
 def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
     """The gate / up entry serves a pass of 2 to 64 rows and the chain every pass above them.  The full chunk's plan -- the
     table of a pass a run prints before the load, ``Session.pass_blocks`` -- therefore names the chain of the block,
@@ -489,6 +497,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
 
 
 # ---------------------------------------------------------------------- the library's rows
+@pytest.mark.cpu_only_test
 def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(monkeypatch):
     """Where the plan of a pass is for a device the library launches on and the package is not installed, the row of the
     library's multiply declines by its name: the plan raises, and no chain serves in its place.  The stack that runs
@@ -512,6 +521,7 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     assert (resolved.rows["mlp.down"].key, resolved.rows["output_head"].key) == (CHAIN["mlp.down"], CHAIN["output_head"])
 
 
+@pytest.mark.cpu_only_test
 def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales():
     """The library's multiply reads its 4-bit operand in the layout of its kernel.  From the entry in front of it the block
     scales come in that layout and are handed over as they are; from a reference chain they come row by row, and the
@@ -587,6 +597,7 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
 
 
 # ---------------------------------------------------------------------- the bars beside the band, and the held pass
+@pytest.mark.cpu_only_test
 def test_the_cosine_beside_the_band_of_a_row_wise_block():
     """Every bf16 output of a call of a row-wise block of a pass is held, row by row, to its twin's at a cosine above
     ``BLOCK_COSINE``; the largest distance of an element is counted against ``BLOCK_ABSOLUTE`` and gates nothing.  A
@@ -629,6 +640,7 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
     assert (codes.row_outputs, codes.ok) == (0, True) and "gated above" not in codes.line()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block", ["mlp.gate_up", "output_head.quantize"])
 def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
     """The gate / up entry and the head's quantise entry write 4-bit codes with their block scales and no bf16 output.  Beside
@@ -708,6 +720,7 @@ def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
     assert tie_out._code_rows((torch.zeros(2, 8, dtype=torch.uint8), torch.zeros(2, 2, dtype=torch.uint8))) == (), "8 bytes of codes are 16 elements: one block"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("twin", ["the chain", "at the kernel's rounding points", "returns the chain's bytes"])
 def test_a_held_pass_goes_on_with_the_bytes_of_the_chain(twin):
     """A pass held with the reference's results going on is a pass of reference chains: behind a call of a kernel row it goes
@@ -756,6 +769,7 @@ def test_a_held_pass_goes_on_with_the_bytes_of_the_chain(twin):
 
 
 # ---------------------------------------------------------------------- the lines of the rows as the table renders them
+@pytest.mark.cpu_only_test
 def test_the_readme_lines_of_the_rows_are_the_rendered_table():
     """The lines the table of a pass renders for a README (``configs.readme_table``): the kernel rows of the MLP and the head
     stand in the place of the chains' lines on compute capability 10.0, in a pass of one sequence of 64 tokens, in the

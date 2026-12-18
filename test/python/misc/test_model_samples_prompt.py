@@ -309,6 +309,7 @@ def test_the_chunks_of_a_prompt():
 
 
 # ---------------------------------------------------------------------- the step's kernel rows as rows of a pass
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     """How a kernel row of a pass is written from the decode step's table (``configs._step_rows``): the step's row in
