@@ -312,17 +312,21 @@ Returns a `TupleDict` with keys:
 
 - `d_row_tensor`
 - `d_col_tensor`
+- `d_srelu_tensor`
 - `dprob_tensor`
 - `dbias_tensor`
 - `amax_tensor`
 - `sfd_row_tensor`
 - `sfd_col_tensor`
+- `sfd_col_d_srelu_tensor`
 
-Tuple unpacking order is: `(d_row_tensor, d_col_tensor, dprob_tensor, dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor)`.
+Tuple unpacking order is the order above: `(d_row_tensor, d_col_tensor, d_srelu_tensor, dprob_tensor, dbias_tensor, amax_tensor,
+sfd_row_tensor, sfd_col_tensor, sfd_col_d_srelu_tensor)`. Keys of outputs the configuration does not produce are present with value `None`.
 
-Further keys are appended after those (the keyed access above is unchanged): `d_srelu_tensor`, `sfd_col_d_srelu_tensor`, and, with the
-[fused RHT quantization](#fused-colwise-rht--nvfp4-quantization-of-the-recomputed-activation), `rht_col_tensor`, `sfrht_col_tensor`
-and `rht_amax_tensor`.
+With the [fused RHT quantization](#fused-colwise-rht--nvfp4-quantization-of-the-recomputed-activation) (`rht_norm_const_tensor` given) three
+keys are appended after those nine, in this order: `rht_col_tensor`, `sfrht_col_tensor` and `rht_amax_tensor` (`None` unless
+`generate_rht_amax=True`); `d_srelu_tensor` is `None` there. Without it the result keeps exactly the nine keys, so an existing
+nine-value unpacking is unaffected.
 
 ## Fused colwise RHT + NVFP4 quantization of the recomputed activation
 
@@ -367,16 +371,27 @@ grouped_gemm_wgrad_wrapper_sm100(
 
 Class API: pass `sample_rht_col`, `sample_sfrht_col`, `sample_rht_norm_const` (and optionally `sample_rht_amax`) to the constructor and
 `rht_col_tensor`, `sfrht_col_tensor`, `rht_norm_const_tensor` (and `rht_amax_tensor`) to `execute()`. All three of the first group are
-required together; do not pass `sample_d_srelu` with them.
+required together; do not pass `sample_d_srelu` with them. The kernel stores to the two flat buffers through raw addresses, so `execute()`
+checks them against that call's own `valid_m` and `n` before every launch (the compiled kernel keeps both symbolic): `rht_col_tensor`
+must hold at least `valid_m * n // 2` bytes, `sfrht_col_tensor` at least `valid_m * n // 16` bytes and `rht_amax_tensor` one entry per
+expert, else `ValueError`. A buffer left over from a call with a smaller `valid_m` or `n` is therefore rejected rather than overrun; a larger
+one is fine, only its prefix is written.
 
 - `rht_norm_const_tensor` is read on the device, so no host synchronization is needed. Per-expert token counts are the padded ones
   (`m_aligned == 256`); padded rows are processed like any other row.
 - `rht_amax_tensor` is the exact per-expert maximum of `|RHT(d_row)|`, rounded through BF16 like the transform's output. Initialize it to
   `-inf` (the wrapper does). It is computed by four additional warps (the kernel then launches 512 threads) and adds roughly 10-25 % to the
-  kernel's time on GB300, depending on the software stack (`benchmark/nvfp4_colquant/README.md`). If the exact value is not needed, `4 * amax_tensor` (the pre-RHT amax) is a valid upper bound for the
-  orthonormal 16-point transform and costs nothing.
+  kernel's time on GB300, depending on the software stack (`benchmark/nvfp4_colquant/README.md`). If the exact value is not needed,
+  `4 * amax_tensor` (the pre-RHT amax) estimates it at no cost. It bounds the orthonormal 16-point transform of the exact values, but the
+  kernel collects `amax_tensor` before the BF16 cast, transforms the BF16-rounded tile and rounds the result through BF16 again, so the exact
+  maximum can exceed `4 * amax_tensor` by up to `(1 + 2**-8) ** 2 - 1` (0.8 %): sixteen equal values of 1.005 become 1.0078125 in BF16,
+  whose transform has a DC term of 4.03125 against `4 * 1.005 = 4.02`. Use `4 * (1 + 2**-8) ** 2 * amax_tensor` where a strict upper bound is needed.
 - Requires `mma_tiler_mn == (256, 256)`, NVFP4 `A`/`B` with `float8_e4m3fn` scales and `sf_vec_size == 16`, `bfloat16` `d`, no `dbias` and no
   MXFP8 `sfd` outputs. Torch only (no JAX entry). The kernel launches 384 threads instead of 256 (512 with `generate_rht_amax`).
+- `n` must be a multiple of `mma_tiler_mn[1] * cluster_shape_mn[1]` (256 for the default `(2, 1)` cluster, 512 for `(2, 2)`; `ValueError`
+  otherwise, from `check_support` and again on every `execute()` / wrapper call). The scheduler hands out whole clusters, so with a
+  smaller `n` the CTAs of the last cluster that start at or past `n` still run the epilogue; the BF16 outputs are clipped by TMA bounds, the
+  flat RHT stores are not, and would land in the next expert's slice or past the end of the buffer.
 - A `CuTeDSL` below `4.8.0` is not supported by this repository at all (see the version gate in `cudnn.frost.buffers`).
 
 ---

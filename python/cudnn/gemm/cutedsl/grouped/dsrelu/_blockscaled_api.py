@@ -75,6 +75,25 @@ def _dprob_n_slots(n_out: int, mma_tiler_mn: Tuple[int, int], cluster_shape_mn: 
     return ceil_div(n_out, mma_tiler_mn[1] * cluster_n) * cluster_n
 
 
+def _rht_col_n_error(n_out: int, mma_tiler_mn: Tuple[int, int], cluster_shape_mn: Tuple[int, int]) -> Optional[str]:
+    """Why ``n_out`` cannot run the fused colwise RHT quantization, or ``None`` when it can.
+
+    The scheduler hands out whole clusters (see ``_dprob_n_slots``), so when ``n_out`` is not a multiple of
+    ``tile_n * cluster_n`` the CTAs of the last cluster that start at or past ``n_out`` still run the epilogue. Their BF16 stores are
+    clipped by the TMA bounds; the RHT warps store to flat buffers through raw addresses, which nothing clips, so such a CTA would write
+    the quantized data and scales of features that do not exist: into the next expert's slice, or past the end of the buffer for the
+    last expert. A partial tile (``n_out % tile_n != 0``) is the same failure with ``cluster_n == 1``.
+    """
+    step = mma_tiler_mn[1] * cluster_shape_mn[1]
+    if step > 0 and n_out % step != 0:
+        return (
+            f"the fused colwise RHT quantization needs n ({n_out}) to be a multiple of the MMA tile N times the cluster N "
+            f"({mma_tiler_mn[1]} * {cluster_shape_mn[1]} = {step}): the scheduler hands out whole clusters, and the flat RHT stores of a CTA "
+            f"that starts past n are not clipped"
+        )
+    return None
+
+
 def _cta_tile_m(mma_tiler_mn: Tuple[int, int]) -> int:
     """Rows one CTA's epilogue owns, and so the granularity of a deterministic dbias slot.
 
@@ -273,12 +292,16 @@ class GroupedGemmDsreluSm100(APIBase):
         :param sample_rht_col: Optional flat per-expert NVFP4 output of the colwise 16-token RHT + quantization of the
             recomputed activation (the FC2 wgrad operand), ``(valid_m * n // 2,)`` ``float4_e2m1fn_x2``. Fuses that
             quantization into the epilogue so the BF16 activation never reaches gmem; needs ``sample_sfrht_col`` and
-            ``sample_rht_norm_const`` and NVFP4 A/B with BF16 D
+            ``sample_rht_norm_const`` and NVFP4 A/B with BF16 D. ``n`` must be a multiple of
+            ``mma_tiler_mn[1] * cluster_shape_mn[1]``: the scheduler hands out whole clusters, and the flat stores of a CTA that starts past
+            ``n`` are not clipped. Checked in ``check_support`` and again, for the live ``n``, in ``execute``
         :param sample_sfrht_col: Block scales of ``sample_rht_col``, flat per-expert swizzled E4M3, ``(valid_m * n // 16,)``
         :param sample_rht_norm_const: ``(1,)`` float32 global encode scale ``2688 / post-RHT amax`` (device tensor, read in-kernel)
         :param sample_rht_amax: Optional ``(expert_cnt, 1)`` float32 output: per-expert post-RHT amax of the dgrad output ``d_row``
-            (the global scale of dH1's own colwise quantization). Initialize to ``-inf``. Without it, ``4 * amax`` (the
-            pre-RHT amax) is a valid upper bound for the orthonormal 16-point transform
+            (the global scale of dH1's own colwise quantization). Initialize to ``-inf``. Without it, ``4 * amax`` (the pre-RHT
+            amax) estimates it: that bounds the orthonormal 16-point transform of the exact values, but the kernel transforms the
+            BF16-rounded activation and rounds the result through BF16 again, so the exact maximum can exceed ``4 * amax`` by up to
+            ``(1 + 2**-8) ** 2 - 1`` (0.8 %); scale by ``(1 + 2**-8) ** 2`` where a strict bound is needed
         :param deterministic: Compute dprob and dbias run-to-run bit-exactly. dprob and dbias keep
             their shapes and dtypes; what the flag adds is the two scratch tensors above, which the
             kernel writes instead, and a reduction the caller runs after execute():
@@ -778,10 +801,8 @@ class GroupedGemmDsreluSm100(APIBase):
                 self.d_srelu_desc is not None,
                 "the fused colwise RHT quantization replaces the BF16 activation output: do not pass sample_d_srelu with sample_rht_col",
             )
-            self._value_error_if(
-                n_out % self.mma_tiler_mn[1] != 0,
-                f"the fused colwise RHT quantization needs n ({n_out}) to be a multiple of the MMA tile N ({self.mma_tiler_mn[1]})",
-            )
+            rht_n_error = _rht_col_n_error(n_out, self.mma_tiler_mn, self.cluster_shape_mn)
+            self._value_error_if(rht_n_error is not None, rht_n_error)
             self._check_dtype(
                 self.rht_col_desc,
                 dtype=cutlass.Float4E2M1FN,
@@ -1598,6 +1619,45 @@ class GroupedGemmDsreluSm100(APIBase):
 
         self._compiled_kernel = tensor_api
 
+    def _check_rht_col_live_shape(
+        self,
+        a_tensor: torch.Tensor,
+        d_row_tensor: torch.Tensor,
+        rht_col_tensor: torch.Tensor,
+        sfrht_col_tensor: torch.Tensor,
+        rht_amax_tensor: Optional[torch.Tensor],
+        padded_offsets: torch.Tensor,
+    ) -> None:
+        """Validate this call's fused colwise RHT outputs against its own ``valid_m`` and ``n``, before launch.
+
+        ``check_support`` saw the sample shapes only, and the compiled kernel does not carry them: ``valid_m`` and ``n`` are symbolic, the two
+        flat outputs' extents are bound independently of them (a product of symbolic extents is a fresh symbol), and the dense wrapper's
+        compile cache is keyed without ``n``. The kernel stores through raw addresses, so an output left over from a smaller call, or an ``n``
+        the stores cannot address, is an out-of-bounds write that no later check sees. Every call is checked, hit or miss.
+
+        An output larger than needed is fine (only its prefix is written), so the sizes are lower bounds. They are compared in bytes: the
+        packed FP4 pair and the E4M3 scale are one byte each.
+        """
+        valid_m, n_out = a_tensor.shape[0], d_row_tensor.shape[1]
+        n_error = _rht_col_n_error(n_out, self.mma_tiler_mn, self.cluster_shape_mn)
+        self._value_error_if(n_error is not None, n_error)
+        for name, tensor, required in (
+            ("rht_col_tensor", rht_col_tensor, valid_m * n_out // 2),
+            ("sfrht_col_tensor", sfrht_col_tensor, valid_m * n_out // 16),
+        ):
+            have = tensor.numel() * tensor.element_size()
+            self._value_error_if(
+                have < required,
+                f"{name} holds {have} bytes but the fused colwise RHT quantization of valid_m={valid_m} x n={n_out} writes {required}: "
+                f"allocate it for this call's shape (valid_m * n // {2 if name == 'rht_col_tensor' else 16})",
+            )
+        if rht_amax_tensor is not None:
+            experts = padded_offsets.shape[0]
+            self._value_error_if(
+                rht_amax_tensor.numel() < experts,
+                f"rht_amax_tensor holds {rht_amax_tensor.numel()} entries but this call has {experts} experts",
+            )
+
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -1658,11 +1718,15 @@ class GroupedGemmDsreluSm100(APIBase):
         :param amax_tensor: Optional amax tensor
         :param norm_const_tensor: Optional normalization constant
         :param current_stream: CUDA stream
-        :param rht_col_tensor: Fused colwise-RHT NVFP4 output of the recomputed activation (iff built with sample_rht_col)
-        :param sfrht_col_tensor: Its block scales (iff built with sample_rht_col)
+        :param rht_col_tensor: Fused colwise-RHT NVFP4 output of the recomputed activation (iff built with sample_rht_col);
+            at least ``valid_m * n // 2`` bytes for this call's ``valid_m`` and ``n`` (only that prefix is written)
+        :param sfrht_col_tensor: Its block scales (iff built with sample_rht_col); at least ``valid_m * n // 16`` bytes
         :param rht_norm_const_tensor: ``(1,)`` float32 global encode scale ``2688 / post-RHT amax`` (iff built with sample_rht_col)
         :param rht_amax_tensor: ``(expert_cnt, 1)`` float32 post-RHT amax of ``d_row`` per expert, initialized to ``-inf``
             (iff built with sample_rht_amax)
+        :raises ValueError: If the fused outputs cannot hold this call's ``valid_m`` x ``n`` result, or ``n`` is not a multiple of
+            ``mma_tiler_mn[1] * cluster_shape_mn[1]``. The compiled kernel keeps ``valid_m`` and ``n`` symbolic and stores through raw
+            addresses, so both are checked here, before launch, on every call (the wrapper reuses compiled kernels across shapes).
         """
         self._logger.debug("Entering execute")
         if current_stream is None:
@@ -1688,6 +1752,8 @@ class GroupedGemmDsreluSm100(APIBase):
             (self.rht_amax_desc is not None) != (rht_amax_tensor is not None),
             "rht_amax_tensor must be provided exactly when the op was built with sample_rht_amax",
         )
+        if self.generate_rht_col:
+            self._check_rht_col_live_shape(a_tensor, d_row_tensor, rht_col_tensor, sfrht_col_tensor, rht_amax_tensor, padded_offsets)
         if self._has_dbias:
             self._value_error_if(
                 dbias_tensor is None,

@@ -45,6 +45,8 @@ from ._blockscaled_api import (
     _dprob_n_slots,
     _reduce_dbias_slots,
     _reduce_dprob_slots,
+    _resolve_cluster_shape_mn,
+    _rht_col_n_error,
 )
 
 _logger = logging.getLogger(__name__)
@@ -138,15 +140,21 @@ def grouped_gemm_dsrelu_wrapper_sm100(
         rht_norm_const_tensor: ``(1,)`` float32 device tensor, the global encode scale ``2688 / post-RHT amax`` of the
             recomputed activation. Providing it fuses the colwise 16-token RHT + NVFP4 quantization of that activation
             (the FC2 wgrad operand) into the epilogue: ``rht_col_tensor`` / ``sfrht_col_tensor`` are returned and the BF16
-            ``d_srelu_tensor`` is not written (it is returned as ``None``). Needs NVFP4 A/B and BF16 D; torch only.
+            ``d_srelu_tensor`` is not written (it is returned as ``None``). Needs NVFP4 A/B and BF16 D; torch only. ``n`` must be a
+            multiple of ``mma_tiler_mn[1] * cluster_shape_mn[1]`` (``ValueError`` otherwise, on every call, also when the compiled
+            kernel is reused from a call with another ``n``).
         generate_rht_amax: With ``rht_norm_const_tensor``, also return ``rht_amax_tensor``, ``(l, 1)`` float32: the
             per-expert post-RHT amax of ``d_row_tensor`` (the global scale of dH1's own colwise quantization), computed
-            exactly in the epilogue. ``4 * amax_tensor`` is a valid upper bound if the exact value is not needed.
+            exactly in the epilogue. ``4 * amax_tensor`` estimates it if the exact value is not needed: that bounds the
+            orthonormal 16-point transform of the exact values, but the kernel transforms the BF16-rounded activation and rounds
+            the result through BF16 again, so the exact maximum can exceed it by up to ``(1 + 2**-8) ** 2 - 1`` (0.8 %); scale by
+            ``(1 + 2**-8) ** 2`` where a strict bound is needed.
 
     Returns:
-        TupleDict with keys: d_row_tensor, d_col_tensor, d_srelu_tensor, dprob_tensor,
-            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor, sfd_col_d_srelu_tensor,
-            rht_col_tensor, sfrht_col_tensor, rht_amax_tensor
+        TupleDict with keys, in unpacking order: d_row_tensor, d_col_tensor, d_srelu_tensor, dprob_tensor,
+            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor, sfd_col_d_srelu_tensor. With
+            ``rht_norm_const_tensor`` three more follow: rht_col_tensor, sfrht_col_tensor, rht_amax_tensor (``None`` unless
+            ``generate_rht_amax``). Without it the result keeps its nine keys, so an existing unpacking is unchanged.
     """
     framework = detect_framework(a_tensor)
     if framework not in ("torch", "jax"):
@@ -238,6 +246,12 @@ def grouped_gemm_dsrelu_wrapper_sm100(
         l = num_experts
 
     n_out = n_weight
+    if generate_rht:
+        # Before any allocation, and whatever the compile cache holds: the dense kernel is compiled with a symbolic n and the cache key
+        # below has no n, so a kernel built for another n is reused, and check_support (which ran on that call's shapes) is not repeated.
+        rht_n_error = _rht_col_n_error(n_out, mma_tiler_mn, _resolve_cluster_shape_mn(mma_tiler_mn, cluster_shape_mn))
+        if rht_n_error is not None:
+            raise ValueError(rht_n_error)
 
     _logger.debug("grouped_gemm_dsrelu_wrapper_sm100: Creating output tensors")
 
@@ -371,6 +385,13 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             dbias_tensor = _jax_alloc(lambda: jnp.zeros((l, n_out, 1), dtype=framework_dtype(cutlass.BFloat16, "jax"), device=a_tensor.device))
     dbias_kernel_tensor = dbias_workspace if dbias_workspace is not None else dbias_tensor
 
+    def _rht_results() -> dict:
+        # TupleDict unpacks every inserted value, so the fused outputs are appended only when the caller asked for them (None entries
+        # included): the default return keeps its nine fields and an existing unpacking of them keeps working.
+        if not generate_rht:
+            return {}
+        return dict(rht_col_tensor=rht_col_tensor, sfrht_col_tensor=sfrht_col_tensor, rht_amax_tensor=rht_amax_tensor)
+
     if valid_m == 0:
         _logger.debug("grouped_gemm_dsrelu_wrapper_sm100: valid_m is zero, skipping kernel execution")
         return TupleDict(
@@ -385,9 +406,7 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             sfd_row_tensor=sfd_row_tensor,
             sfd_col_tensor=sfd_col_tensor,
             sfd_col_d_srelu_tensor=sfd_col_d_srelu_tensor,
-            rht_col_tensor=rht_col_tensor,
-            sfrht_col_tensor=sfrht_col_tensor,
-            rht_amax_tensor=rht_amax_tensor,
+            **_rht_results(),
         )
 
     # ---- Build cache key ----
@@ -714,7 +733,5 @@ def grouped_gemm_dsrelu_wrapper_sm100(
         sfd_row_tensor=sfd_row_tensor,
         sfd_col_tensor=sfd_col_tensor,
         sfd_col_d_srelu_tensor=sfd_col_d_srelu_tensor,
-        rht_col_tensor=rht_col_tensor,
-        sfrht_col_tensor=sfrht_col_tensor,
-        rht_amax_tensor=rht_amax_tensor,
+        **_rht_results(),
     )

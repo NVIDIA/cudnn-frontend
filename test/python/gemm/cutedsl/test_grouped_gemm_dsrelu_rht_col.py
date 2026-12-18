@@ -21,15 +21,29 @@ from test_utils import torch_fork_set_rng
 N = 768  # three 256-wide MMA tiles
 K = 512
 
+# The wrapper's result, in unpacking order: nine fields with or without the fusion's outputs appended after them.
+_DEFAULT_KEYS = (
+    "d_row_tensor",
+    "d_col_tensor",
+    "d_srelu_tensor",
+    "dprob_tensor",
+    "dbias_tensor",
+    "amax_tensor",
+    "sfd_row_tensor",
+    "sfd_col_tensor",
+    "sfd_col_d_srelu_tensor",
+)
+_FUSED_KEYS = _DEFAULT_KEYS + ("rht_col_tensor", "sfrht_col_tensor", "rht_amax_tensor")
 
-def _build(group_m_list):
+
+def _build(group_m_list, n=N):
     ab, sf_dtype = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
     inputs = allocate_grouped_gemm_input_tensors(
-        n=N, k=K, l=len(group_m_list), group_m_list=group_m_list, ab_dtype=ab, b_major="k", sf_dtype=sf_dtype, sf_vec_size=16, m_aligned=256
+        n=n, k=K, l=len(group_m_list), group_m_list=group_m_list, ab_dtype=ab, b_major="k", sf_dtype=sf_dtype, sf_vec_size=16, m_aligned=256
     )
     inputs, outputs = allocate_grouped_gemm_dsrelu_tensors(
         tensor_m=inputs["tensor_m"],
-        n=N,
+        n=n,
         l=len(group_m_list),
         ab_dtype=ab,
         c_dtype=torch.bfloat16,
@@ -42,13 +56,26 @@ def _build(group_m_list):
     return inputs, outputs
 
 
-def _api(inputs, outputs, clamp_scale, rht):
+def _rht_buffers(tensor_m, n, experts, norm_const=1.0, amax=False):
+    """The fused outputs for a ``tensor_m`` x ``n`` call: flat NVFP4 data, flat E4M3 scales, the global encode scale (and the amax)."""
+    rht = dict(
+        rht_col=torch.empty_strided((tensor_m * n // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
+        sfrht_col=torch.empty_strided((tensor_m * n // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
+        norm=torch.tensor([norm_const], dtype=torch.float32, device="cuda"),
+    )
+    if amax:
+        rht["amax"] = torch.full((experts, 1), float("-inf"), dtype=torch.float32, device="cuda")
+    return rht
+
+
+def _make_api(inputs, outputs, clamp_scale, rht, cluster_shape_mn=None):
+    """The op, constructed only: ``check_support`` and ``compile`` are the caller's."""
     from cudnn import GroupedGemmDsreluSm100
 
     kw = {}
     if rht is not None:
         kw = dict(sample_rht_col=rht["rht_col"], sample_sfrht_col=rht["sfrht_col"], sample_rht_norm_const=rht["norm"], sample_rht_amax=rht.get("amax"))
-    api = GroupedGemmDsreluSm100(
+    return GroupedGemmDsreluSm100(
         sample_a=inputs["a_tensor"],
         sample_b=inputs["b_tensor"],
         sample_c=inputs["c_tensor"],
@@ -64,10 +91,15 @@ def _api(inputs, outputs, clamp_scale, rht):
         sample_amax=outputs.get("amax_tensor"),
         acc_dtype=torch.float32,
         mma_tiler_mn=(256, 256),
+        cluster_shape_mn=cluster_shape_mn,
         sf_vec_size=16,
         tanh_clamp_scale=clamp_scale,
         **kw,
     )
+
+
+def _api(inputs, outputs, clamp_scale, rht, cluster_shape_mn=None):
+    api = _make_api(inputs, outputs, clamp_scale, rht, cluster_shape_mn)
     assert api.check_support()
     api.compile()
     return api
@@ -112,7 +144,7 @@ def test_dsrelu_fused_rht_col_quant(group_m_list, clamp_scale):
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
     try:
-        import cudnn  # noqa: F401
+        from cudnn import GroupedGemmDsreluSm100  # noqa: F401
     except ImportError:
         pytest.skip("cudnn optional dependencies not installed")
 
@@ -232,6 +264,11 @@ def test_dsrelu_fused_rht_col_wrapper():
     )
     ref_out = grouped_gemm_dsrelu_wrapper_sm100(**common)
     torch.cuda.synchronize()
+    # Without the fusion the result keeps the nine fields it had before it existed: TupleDict unpacks every inserted value, so an
+    # unpacking written against them (the three fused keys would make it a ValueError) still works.
+    assert tuple(ref_out.keys()) == _DEFAULT_KEYS
+    d_row, d_col, d_srelu, dprob, dbias, amax, sfd_row, sfd_col, sfd_col_d_srelu = ref_out
+    assert d_row is ref_out["d_row_tensor"] and d_srelu is ref_out["d_srelu_tensor"] and amax is ref_out["amax_tensor"]
     rht_ref = _rht_ref(ref_out["d_srelu_tensor"].view(tensor_m, N, 1), rowwise=False)
     rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
 
@@ -241,12 +278,14 @@ def test_dsrelu_fused_rht_col_wrapper():
         generate_rht_amax=True,
     )
     torch.cuda.synchronize()
+    assert tuple(out.keys()) == _FUSED_KEYS, "the fused outputs are appended after the nine default fields"
     assert out["d_srelu_tensor"] is None, "the fused path must not write the BF16 activation"
     assert torch.equal(out["d_row_tensor"], ref_out["d_row_tensor"])
     assert out["rht_amax_tensor"].shape == (len(group_m_list), 1)
     # and the amax-free call still works (cache key distinguishes the two)
     out2 = grouped_gemm_dsrelu_wrapper_sm100(**common, rht_norm_const_tensor=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"))
     torch.cuda.synchronize()
+    assert tuple(out2.keys()) == _FUSED_KEYS
     assert out2["rht_amax_tensor"] is None
     for o in (out, out2):
         _check_colwise_rht(
@@ -346,7 +385,7 @@ def test_dsrelu_fused_rht_col_feeds_wgrad():
     """
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("dSReLU grouped GEMM and the block-scaled wgrad kernel need SM100/SM103")
-    import cudnn
+    from cudnn import grouped_gemm_wgrad_wrapper_sm100
     from gemm.cutedsl.test_grouped_gemm_glu_hadamard_quant import _blocked_sf_to_flat
     from gemm.cutedsl.test_grouped_gemm_wgrad_utils import (
         _wgrad_assemble_scales_2d2d,
@@ -397,7 +436,7 @@ def test_dsrelu_fused_rht_col_feeds_wgrad():
     global_scale_b = torch.full((experts,), 1.0 / rht_norm_const, dtype=torch.float32, device="cuda")
     offsets = torch.tensor([sum(group_k_list[: i + 1]) for i in range(experts)], dtype=torch.int32, device="cuda")
 
-    result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+    result = grouped_gemm_wgrad_wrapper_sm100(
         a_tensor=wgrad_to_ragged_layout(a_fp4, group_k_list, k_dim=1),
         # the fused buffers already are the expert-ragged blocks (N, tokens_e): view them as the K-major (tokens, N) operand
         b_tensor=rht["rht_col"].view(N, tensor_m // 2).permute(1, 0),
@@ -434,3 +473,172 @@ def test_dsrelu_fused_rht_col_feeds_wgrad():
     rel = ((wgrad - true).norm() / true.norm()).item()
     print(f"fused -> wgrad: relative Frobenius error vs the unquantized post-RHT activation = {rel:.4f}")
     assert rel < 0.25, f"wgrad from the fused NVFP4 operand deviates {rel:.3f} (relative Frobenius) from the unquantized post-RHT reference"
+
+
+# ---- Bounds of the flat stores -------------------------------------------------------------------------------------------------------------
+# The RHT warps store the quantized data and scales through raw addresses; nothing clips them the way TMA bounds clip the BF16 outputs. What the
+# host has to guarantee is therefore tested here: which n the scheduler's whole-cluster tiling can cover, and what each call's buffers hold.
+
+
+def _require_sm10x():
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+
+
+def _wrapper_args(inputs, **extra):
+    from cuda.bindings import driver as cuda
+
+    return dict(
+        a_tensor=inputs["a_tensor"],
+        b_tensor=inputs["b_tensor"],
+        c_tensor=inputs["c_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        acc_dtype=torch.float32,
+        d_dtype=torch.bfloat16,
+        mma_tiler_mn=(256, 256),
+        tanh_clamp_scale=16.0,
+        current_stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        **extra,
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "n, cluster_shape_mn",
+    [(256, (2, 2)), (768, (2, 2)), (768, (2, 4)), (384, (2, 1))],
+    ids=["one_tile_in_a_two_wide_cluster", "three_tiles_in_two_wide_clusters", "three_tiles_in_a_four_wide_cluster", "partial_tile"],
+)
+def test_dsrelu_fused_rht_col_declines_n_the_clusters_cannot_cover(n, cluster_shape_mn):
+    """The scheduler hands out whole clusters: for these shapes CTAs that start at or past n would run the RHT warps, and their flat
+    stores (unlike the BF16 outputs) are not clipped, so ``check_support`` has to decline instead of letting them write."""
+    _require_sm10x()
+    inputs, outputs = _build([256], n=n)
+    rht = _rht_buffers(inputs["tensor_m"], n, 1)
+    api = _make_api(inputs, outputs, 16.0, rht, cluster_shape_mn)
+    with pytest.raises(ValueError, match="multiple of the MMA tile N times the cluster N"):
+        api.check_support()
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_dsrelu_fused_rht_col_quant_wide_cluster():
+    """Positive control of the decline above: n = 512 is exactly one two-wide cluster of 256-wide tiles, and is quantized correctly."""
+    _require_sm10x()
+    n, cluster_shape_mn = 512, (2, 2)
+    inputs, outputs = _build([512, 300], n=n)
+    tensor_m = inputs["tensor_m"]
+
+    base = _api(inputs, outputs, 16.0, None, cluster_shape_mn)
+    _run(base, inputs, outputs, None)
+    d_row_ref = outputs["d_row_tensor"].clone()
+    rht_ref = _rht_ref(outputs["d_srelu_tensor"].view(tensor_m, n, 1).clone(), rowwise=False)
+    rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
+
+    rht = _rht_buffers(tensor_m, n, 2, rht_norm_const)
+    outputs["d_row_tensor"].zero_()
+    _run(_api(inputs, outputs, 16.0, rht, cluster_shape_mn), inputs, outputs, rht)
+    assert torch.equal(outputs["d_row_tensor"], d_row_ref), "d_row (dH1) changed when the RHT quantization was fused"
+    _check_colwise_rht(
+        inputs,
+        {"rht_rowwise_tensor": None, "sfrht_rowwise_tensor": None, "rht_colwise_tensor": rht["rht_col"], "sfrht_colwise_tensor": rht["sfrht_col"]},
+        rht_ref.cpu(),
+        rht_norm_const,
+        None,
+    )
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_dsrelu_fused_rht_col_execute_checks_the_live_shape():
+    """``execute`` validates every call against its own ``valid_m`` and ``n`` before the kernel is launched.
+
+    The compiled kernel keeps both symbolic and binds the flat outputs' extents independently of them, so an output left over from a smaller call
+    would be overrun. One op is compiled for (M=256, n=512); each short output on its own (data, scales, amax) and an n that leaves half of the
+    last tile outside the matrix are rejected, and the kernel (replaced by a spy for these calls) is never launched. An output with room to spare
+    is accepted and only its prefix is written.
+    """
+    _require_sm10x()
+    n = 512
+    inputs, outputs = _build([256], n=n)
+    tensor_m = inputs["tensor_m"]
+    small = _rht_buffers(tensor_m, n, 1, amax=True)
+    api = _api(inputs, outputs, 16.0, small)
+
+    launches = []
+    compiled = api._compiled_kernel
+    api._compiled_kernel = lambda *args, **kwargs: launches.append(1)
+    try:
+        big_inputs, big_outputs = _build([256, 256], n=n)  # twice the rows, two experts
+        full = _rht_buffers(big_inputs["tensor_m"], n, 2, amax=True)
+        for short, expected in (("rht_col", r"^rht_col_tensor holds"), ("sfrht_col", r"^sfrht_col_tensor holds"), ("amax", r"^rht_amax_tensor holds")):
+            rht = dict(full)
+            rht[short] = full["amax"][:1] if short == "amax" else small[short]
+            with pytest.raises(ValueError, match=expected):
+                _run(api, big_inputs, big_outputs, rht)
+        odd_inputs, odd_outputs = _build([256], n=384)
+        with pytest.raises(ValueError, match="multiple of the MMA tile N times the cluster N"):
+            _run(api, odd_inputs, odd_outputs, _rht_buffers(odd_inputs["tensor_m"], 384, 1, amax=True))
+    finally:
+        api._compiled_kernel = compiled
+    assert not launches, "execute() launched the kernel for a call it rejects"
+
+    roomy = _rht_buffers(2 * tensor_m, n, 1, amax=True)
+    used = {"rht_col": tensor_m * n // 2, "sfrht_col": tensor_m * n // 16}
+    for name in used:
+        roomy[name].view(torch.uint8).fill_(0xA5)
+    _run(api, inputs, outputs, roomy)
+    for name, count in used.items():
+        written = roomy[name].view(torch.uint8)
+        assert bool((written[count:] == 0xA5).all()), f"{name}: the kernel wrote past valid_m * n"
+        assert not bool((written[:count] == 0xA5).all()), f"{name}: the kernel did not write its output"
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_dsrelu_fused_rht_col_wrapper_declines_n_after_the_kernel_is_cached(monkeypatch):
+    """The dense wrapper compiles with a symbolic ``n`` and keys its cache without it, so the kernel compiled for n=512 would also serve n=384.
+
+    That is a way around ``check_support``, which ran on the first call's shapes only: every wrapper call is checked, not just the compiling one.
+    """
+    _require_sm10x()
+    from cudnn import grouped_gemm_dsrelu_wrapper_sm100
+    from cudnn.gemm.cutedsl.grouped.dsrelu import api as dsrelu_api
+
+    monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1")
+    dsrelu_api._cache_of_GroupedGemmDsreluSm100Objects.clear()
+    norm = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+
+    def call(n):
+        inputs, _ = _build([512, 512], n=n)  # M = 1024
+        out = grouped_gemm_dsrelu_wrapper_sm100(**_wrapper_args(inputs), cluster_shape_mn=(2, 1), deterministic=False, rht_norm_const_tensor=norm)
+        torch.cuda.synchronize()
+        return out
+
+    call(512)
+    assert len(dsrelu_api._cache_of_GroupedGemmDsreluSm100Objects) == 1
+    with pytest.raises(ValueError, match="multiple of the MMA tile N times the cluster N"):
+        call(384)
+    assert len(dsrelu_api._cache_of_GroupedGemmDsreluSm100Objects) == 1, "the rejected call compiled or cached a kernel"
+    call(512)  # the cached kernel still serves the valid shape
+
+
+@pytest.mark.L0
+def test_dsrelu_fused_rht_col_wrapper_zero_m_keeps_the_result_arity():
+    """A zero-token call returns the same fields as a regular one: nine by default, the fused outputs appended only with the fusion."""
+    _require_sm10x()
+    from cudnn import grouped_gemm_dsrelu_wrapper_sm100
+
+    inputs, _ = _build([0, 0])
+    assert inputs["a_tensor"].shape[0] == 0
+    plain = grouped_gemm_dsrelu_wrapper_sm100(**_wrapper_args(inputs))
+    assert tuple(plain.keys()) == _DEFAULT_KEYS
+    fused = grouped_gemm_dsrelu_wrapper_sm100(
+        **_wrapper_args(inputs), rht_norm_const_tensor=torch.ones(1, dtype=torch.float32, device="cuda"), generate_rht_amax=True
+    )
+    assert tuple(fused.keys()) == _FUSED_KEYS
+    assert fused["rht_col_tensor"].numel() == 0 and fused["sfrht_col_tensor"].numel() == 0
+    assert fused["rht_amax_tensor"].shape == (2, 1)

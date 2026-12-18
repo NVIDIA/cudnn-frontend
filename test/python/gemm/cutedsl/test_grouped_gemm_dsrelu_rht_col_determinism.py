@@ -20,7 +20,10 @@ from test_utils import torch_fork_set_rng
 pytestmark = pytest.mark.L0
 
 # Names of the tensors one fused call returns that the kernel writes (dprob through the fixed-order reduction of deterministic=True).
-OUTPUTS = ("d_row_tensor", "dprob_tensor", "rht_col_tensor", "sfrht_col_tensor", "rht_amax_tensor")
+# ``amax_tensor`` is the pre-transform amax the BF16 wrapper path returns next to the fused outputs; like ``rht_amax_tensor`` it keeps its
+# ``-inf`` initialization for an empty expert and nowhere else.
+OUTPUTS = ("d_row_tensor", "dprob_tensor", "amax_tensor", "rht_col_tensor", "sfrht_col_tensor", "rht_amax_tensor")
+INF_SENTINELS = {"amax_tensor": -torch.inf, "rht_amax_tensor": -torch.inf}
 
 
 @pytest.fixture(autouse=True)
@@ -111,11 +114,15 @@ def test_fused_rht_col_replays_bitwise(group_m_list, dynamic):
     problem = _problem(group_m_list)
     original = {k: v.clone() for k, v in problem["inputs"].items() if isinstance(v, torch.Tensor) and v.dtype != torch.float4_e2m1fn_x2}
     original_bytes = {k: v.view(torch.uint8).clone() for k, v in problem["inputs"].items() if isinstance(v, torch.Tensor) and v.dtype == torch.float4_e2m1fn_x2}
-    replayed = assert_replays(lambda: _bytes(_invoke(problem, use_dynamic_sched=dynamic)), repeats=4, allowed_inf={"rht_amax_tensor": -torch.inf})
+    replayed = assert_replays(lambda: _bytes(_invoke(problem, use_dynamic_sched=dynamic)), repeats=4, allowed_inf=INF_SENTINELS)
     # the replayed bytes are also right: an independent decode of the data and scales, and the amax of every nonempty expert
     out = _invoke(problem, use_dynamic_sched=dynamic)
     assert_bitwise(_bytes(out), replayed, "reference run")
     _check_reference(problem, out)
+    # both amax outputs keep -inf for the empty experts and are finite for every other one (the allowance above is per tensor, this is per expert)
+    empty = torch.tensor([m == 0 for m in problem["padded"]], device="cuda")
+    for name in ("amax_tensor", "rht_amax_tensor"):
+        assert torch.equal(torch.isinf(out[name].view(-1)), empty), f"{name}: -inf is only valid for the empty experts, got {out[name].view(-1).tolist()}"
     for k, v in original.items():
         assert_bitwise({k: problem["inputs"][k]}, {k: v}, "input bytes")
     for k, v in original_bytes.items():
@@ -140,6 +147,7 @@ def test_fused_rht_col_expert_ignores_neighbor_data():
         return {
             "d_row": out["d_row_tensor"][lo:hi],
             "dprob": out["dprob_tensor"][lo:hi],
+            "amax": out["amax_tensor"][e],
             "rht_col": out["rht_col_tensor"].view(torch.uint8)[N * lo // 2 : N * hi // 2],
             "sfrht_col": out["sfrht_col_tensor"].view(torch.uint8)[N * lo // 16 : N * hi // 16],
             "rht_amax": out["rht_amax_tensor"][e],
