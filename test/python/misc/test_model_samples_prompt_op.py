@@ -1007,7 +1007,9 @@ def test_a_recurrent_state_that_is_not_finite_fails_the_hand_over_line_above_the
     """Finite recurrent states are a gate of ``hand-over`` that stands on no band.  A pass that leaves one value that is not
     finite in the state of a linear-attention layer when the run feeds the prompt fails the line and the checks with one
     layer more than the logits band is validated at (``configs.LOGITS_BAND_VALIDATED_LAYERS``), as it does at that
-    depth -- where the id and the logits behind the prompt are the decode steps' and no cache row is written."""
+    depth -- where the id and the logits behind the prompt are the decode steps' and no cache row is written.  The
+    value is planted in the first linear-attention layer and in the last one, each alone: the gate reads the state of
+    every such layer."""
     from model_samples.qwen_dense import Geometry, QwenDense, configs
 
     depth = configs.LOGITS_BAND_VALIDATED_LAYERS
@@ -1030,12 +1032,14 @@ def test_a_recurrent_state_that_is_not_finite_fails_the_hand_over_line_above_the
         return of
 
     for layers in (depth, depth + 1):
-        last = max(index for index, kind in enumerate(Geometry().layer_kinds[-layers:]) if kind == LA)
-        checks, line, failing = _handed_over(layers, prompt_pass=not_finite(last))
-        assert not checks.ok and failing == ["hand-over"] and line.endswith("    FAIL"), f"{layers} layers:\n{checks.text()}"
-        assert "; NON-FINITE STATE; attention caches: every row behind the prompt byte-identical to the decode steps'" in line, line
-        assert "the ids behind 1 of 1 parts equal; 1 of 1 decidable greedy tokens equal to the reference; 0 near-ties" in line, line
-        assert "largest logit distance 0 = 0.00 bf16 units" in line, line
+        recurrent = [index for index, kind in enumerate(Geometry().layer_kinds[-layers:]) if kind == LA]
+        assert len(recurrent) > 1, f"{layers} layers: the first and the last linear-attention layer are one layer"
+        for layer in (recurrent[0], recurrent[-1]):
+            checks, line, failing = _handed_over(layers, prompt_pass=not_finite(layer))
+            assert not checks.ok and failing == ["hand-over"] and line.endswith("    FAIL"), f"{layers} layers, the state of layer {layer}:\n{checks.text()}"
+            assert "; NON-FINITE STATE; attention caches: every row behind the prompt byte-identical to the decode steps'" in line, line
+            assert "the ids behind 1 of 1 parts equal; 1 of 1 decidable greedy tokens equal to the reference; 0 near-ties" in line, line
+            assert "largest logit distance 0 = 0.00 bf16 units" in line, line
 
 
 def test_the_checks_of_a_run_judge_the_row_in_the_passes_they_feed_again():

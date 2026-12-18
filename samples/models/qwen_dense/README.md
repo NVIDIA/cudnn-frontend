@@ -2723,13 +2723,12 @@ pass of chains computes -- so the byte lines keep their gate. Three things follo
   tokens through decode steps of a provider stack, with no pass, were 4.28 units from the same reference at the
   largest step, every id equal: the band would fail a correct run of that length, so 16 layers are reported. At 32
   layers the line read 3.70 units while the decode steps of a provider stack, with no pass, were 4.40 from the same
-  reference; at 48 and 64 layers it read 5.03 and 5.19, and decode steps with no pass 5.20 to 6.11 over the 16
-  steps, every id equal. A
-  band that fails correct stacks separates nothing, and the number is not widened for depth. With more than 8
-  seeded layers (`--layers`) the line therefore prints the distance beside the band, held to nothing, and ends in
-  `REPORTED` where everything it still gates holds: finite logits and states, the cache rows behind the prompt, and
-  the ids behind the prompt wherever the reference's margin decides them -- a wrong token fails the line, and the
-  run, at every depth. The distance of the
+  reference; at 48 and 64 layers it read 5.03 and 5.19, and decode steps with no pass 5.20 to 6.11 over the 16 steps,
+  every id equal. A band that fails correct stacks separates nothing, and the number is not widened for depth. With
+  more than 8 seeded layers (`--layers`) the line therefore prints the distance beside the band, held to nothing, and
+  ends in `REPORTED` where everything it still gates holds: finite logits and states, the cache rows behind the
+  prompt, and the ids behind the prompt wherever the reference's margin decides them -- a wrong token fails the line,
+  and the run, at every depth. The distance of the
   recurrent states behind the prompt -- the operation's against the decode steps' -- is printed and never gated: no
   band is declared for it, and the state the row leaves in a call is judged in the band of its block. The rows
   behind the prompt of every attention cache are gated byte for byte against the decode steps': this feed leaves
