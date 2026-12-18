@@ -15822,3 +15822,12 @@ export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
 python3 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
 python3 -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
 ```
+
+## CuTe MoK MXFP8 transposed quantization on SM103 — 2026-12-18
+
+On `f56a12702` with the BF16 packing fix, the EP1 command above passed 32 cases
+and skipped the multi-rank barrier with CuTe DSL 4.8.0 and 4.9.0 (CUDA 13.4)
+and the December 17 nightly of 4.10.0a0 (CUDA 13.5) on the same GB300 runtime.
+Before the fix, six of the eight MXFP8 cases failed on that nightly.
+With the fix, the EP4 command above with `-k mxfp8` also passed all eight
+on each rank with the nightly, including the reference and bitwise replay checks.

@@ -232,6 +232,10 @@ def test_forward_backward(group, case):
         quantized = cutemok_quantize_weights(*routed)
         assert isinstance(quantized, TupleDict) and list(quantized.keys()) == ["forward_weights", "backward_weights"]
         forward_routed, backward_routed = quantized
+        # The columnwise pass must match rowwise quantization of the explicit transpose, including the scale bytes.
+        rowwise, _ = cutemok_quantize_weights(*(w.transpose(1, 2).contiguous() for w in routed))  # Gate/Up [E,H,I], Down [E,I,H]
+        for name, actual, expected in zip(("gate", "up", "down"), backward_routed, rowwise, strict=True):
+            assert_bitwise(dict(payload=actual[-2], scale=actual[-1]), dict(payload=expected[0], scale=expected[1]), f"{name} transpose")
     elif case == "split_weights":
         # One allocation per expert: a combined FC1 [2I, H] (gate rows first) and FC2 [H, I], each with an FP32
         # main_grad of its own; the shared expert's main_grads are three FP32 buffers.
