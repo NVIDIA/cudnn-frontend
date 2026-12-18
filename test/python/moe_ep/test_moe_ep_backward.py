@@ -294,6 +294,7 @@ def _source_weights(config):
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_only_stateless_training_types_are_public():
     removed = (
@@ -316,6 +317,7 @@ def test_only_stateless_training_types_are_public():
         assert hasattr(cudnn, name)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_device_prefers_explicit_then_current(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -329,6 +331,7 @@ def test_training_device_prefers_explicit_then_current(monkeypatch):
         _resolve_training_device("cpu")
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_input_rejects_noncontiguous_plain_tensor():
     config = _training_config()
@@ -348,6 +351,7 @@ def test_training_input_rejects_noncontiguous_plain_tensor():
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("operand_format", [MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2], ids=["e4m3", "e5m2"])
 def test_training_input_accepts_logical_view_of_padded_instance_scale(operand_format):
@@ -394,6 +398,7 @@ def test_training_input_accepts_logical_view_of_padded_instance_scale(operand_fo
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_input_strict_requires_dense_routes_and_trusted_skips_value_checks():
     config = _training_config()
@@ -430,6 +435,7 @@ def test_training_input_strict_requires_dense_routes_and_trusted_skips_value_che
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_input_strict_accepts_dense_routes():
     config = _training_config()
@@ -452,6 +458,7 @@ def test_training_input_strict_accepts_dense_routes():
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_forward_propagates_trusted_validation_mode(monkeypatch):
     import cudnn.moe_ep.api as api_module
@@ -484,6 +491,7 @@ def test_training_forward_propagates_trusted_validation_mode(monkeypatch):
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_bundle_fields_match_public_contracts():
     dummy = object()
@@ -514,6 +522,7 @@ def test_training_bundle_fields_match_public_contracts():
     ]
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_native_weight_validation_and_kernel_views_are_zero_copy():
     config = _training_config()
@@ -532,6 +541,7 @@ def test_native_weight_validation_and_kernel_views_are_zero_copy():
     assert backward_kernel.fc2_weight_sf.data_ptr() == backward.w1_transpose.scale.data_ptr()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_discrete_native_weight_types_and_kernel_views_are_zero_copy():
     config = _training_config()
@@ -555,6 +565,7 @@ def test_discrete_native_weight_types_and_kernel_views_are_zero_copy():
     assert backward_kernel.fc2_weight_sf is backward.w1_transpose.scale_ptrs
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_discrete_native_weight_validation_rejects_host_pointer_tables():
     config = _training_config()
@@ -576,6 +587,7 @@ def test_discrete_native_weight_validation_rejects_host_pointer_tables():
         validate_native_discrete_backward_weights(config, wrong_layout)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_discrete_native_weight_validation_checks_table_shape_and_dtype():
     config = _training_config()
@@ -603,6 +615,7 @@ def test_discrete_native_weight_validation_checks_table_shape_and_dtype():
         validate_native_discrete_forward_weights(config, wrong_dtype)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_strict_discrete_pointer_tables_must_be_warmed_before_capture(
     monkeypatch,
@@ -702,6 +715,7 @@ def _attach_mock_training_group(op, group):
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     import cudnn.moe_ep.api as api_module
@@ -736,6 +750,7 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     op.close()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, local_failure):
@@ -767,6 +782,7 @@ def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, loc
     assert op._execution_state.backend is None
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("mode", ["prepare", "autotune"])
 def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode):
@@ -826,6 +842,7 @@ def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode)
     op.close()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch, local_failure):
@@ -867,6 +884,7 @@ def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch,
     assert closed == ([] if local_failure else [True])
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "factory",
@@ -899,6 +917,7 @@ def test_native_weight_storage_mode_separates_kernel_config_and_cache_key(
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("factory", "expected_flags"),
@@ -947,6 +966,7 @@ _DEFAULT_FORWARD_KERNEL_FIELDS = {
 }
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("factory_name", "phase"),
@@ -1003,6 +1023,7 @@ def test_forward_kernel_tuning_public_values_map_to_kernel_parameters(factory_na
         factory(_training_config(**{phase: MoeEpTuningConfig(mixed_cga=True)}), launch_cluster_count=16)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_forward_kernel_tuning_leaves_backward_kernel_config_unchanged():
     from cudnn import MoeEpTuningConfig
@@ -1022,6 +1043,7 @@ def test_forward_kernel_tuning_leaves_backward_kernel_config_unchanged():
     assert forward.tuning_signature()[4:] == (True, None, "atomic_counter", "phase_interleave", (4, 1, 1), (2, 1))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("preferred", "fallback_total", "expected_fallback", "expected_launch"),
@@ -1060,6 +1082,7 @@ def test_resolve_mixed_cga_launch_matches_vendored_geometry(preferred, fallback_
     assert vendored.total_cta_cnt <= fallback_total * 2
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "architecture",
@@ -1131,6 +1154,7 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
             backward.kernel._mega_device_workspace.region(backward.kernel.combine_row_pool_region)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_resolve_mixed_cga_launch_rejects_unusable_occupancy():
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import resolve_mixed_cga_launch
@@ -1176,6 +1200,7 @@ def test_forward_kernel_construction_enforces_tuning_constraints():
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_backend_queries_cluster4_only_for_mixed_cga_phase(monkeypatch):
     from cudnn import MoeEpTuningConfig
@@ -1219,6 +1244,7 @@ def _vendored_dgrad_kernel_class():
     return Sm107MegaMoEMxfp8DgluKernel
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "profile, dedup_mode",
@@ -1281,6 +1307,7 @@ def test_vendored_dgrad_resolver_matches_moe_ep_profiles(profile, dedup_mode):
         assert resolved["load_balance_mode"] == implementation["load_balance_mode"]
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_backward_transport_tuning_defaults_and_phase_isolation():
     from cudnn import MoeEpTuningConfig
@@ -1331,6 +1358,7 @@ def test_backward_transport_tuning_defaults_and_phase_isolation():
     assert canonical_json_sha256(backward.effective_config()) != canonical_json_sha256(changed.effective_config())
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("profile", ["baseline", "rolling"])
 @pytest.mark.parametrize("combine_format", ["bf16", "mxfp8"])
@@ -1367,6 +1395,7 @@ def test_rubin_backward_kernel_prepares_standalone_and_rank_dedup(combine_format
     assert wire_config["input_dedup_mode"] == "rank"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
     from cudnn.moe_ep import _backend
@@ -1392,6 +1421,7 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
     assert op._execution_state.backend is None
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format"])
 def test_training_agreement_rejects_different_effective_config(monkeypatch, mismatch):
@@ -1425,6 +1455,7 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
     assert next(exchanges, None) is None
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_rank_dedup_route_limit_is_checked_only_in_training(monkeypatch):
     from cudnn import MoeEpTuningConfig
@@ -1471,6 +1502,7 @@ def test_rank_dedup_route_limit_is_checked_only_in_training(monkeypatch):
     assert isinstance(exc.value.__cause__, NotImplementedError)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("profile", ("baseline", "rolling", "ds3_ep4_pattern"))
 def test_vendored_blackwell_dgrad_resolver_matches_moe_ep_profiles(profile):
@@ -1546,6 +1578,7 @@ def _qualified_ds3_training_config(
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_dgrad_profiles_resolve_kernel_config_cache_and_capacity():
     from cudnn import MoeEpTuningConfig
@@ -1621,6 +1654,7 @@ def test_dgrad_profiles_resolve_kernel_config_cache_and_capacity():
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_ds3_public_config_accepts_upstream_expanded_topology_and_shape():
     from cudnn import MoeEpTuningConfig
@@ -1659,6 +1693,7 @@ def test_ds3_public_config_accepts_upstream_expanded_topology_and_shape():
     }
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("physical_pool", (131072, 131840))
 def test_ds3_rejects_undersized_public_physical_pool(physical_pool):
@@ -1671,6 +1706,7 @@ def test_ds3_rejects_undersized_public_physical_pool(physical_pool):
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_ds3_accepts_overprovisioned_exact_physical_pool():
     from cudnn import MoeEpTuningConfig
@@ -1710,6 +1746,7 @@ def _prepare_blackwell_backward(resolved):
     return prepare_backward_kernel(resolved, config, torch.device("cuda", 0), architecture=(10, 0))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_blackwell_backward_declines_ds3_outside_qualified_workload():
     from cudnn import MoeEpTuningConfig
@@ -1733,6 +1770,7 @@ def test_blackwell_backward_declines_ds3_outside_qualified_workload():
         _prepare_blackwell_backward(resolved)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_resolved_dgrad_profile_guard_rejects_upstream_drift():
     from cudnn import MoeEpTuningConfig
@@ -1784,6 +1822,7 @@ def test_resolved_dgrad_profile_guard_rejects_upstream_drift():
             )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_graph_patterns_preserve_smoke_and_qualify_ds3():
     from argparse import Namespace
@@ -1902,6 +1941,7 @@ def test_training_graph_patterns_preserve_smoke_and_qualify_ds3():
     assert overprovisioned_capacity == 132096
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("operand_format", [MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2], ids=["e4m3", "e5m2"])
 def test_standalone_weight_packers_write_only_caller_staging(operand_format):
@@ -1920,6 +1960,7 @@ def test_standalone_weight_packers_write_only_caller_staging(operand_format):
     validate_native_backward_weights(config, native_backward)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("operand_format", [MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2], ids=["e4m3", "e5m2"])
 def test_batch_invariant_inference_packs_the_same_native_weights_as_training(operand_format):
@@ -1947,6 +1988,7 @@ def test_batch_invariant_inference_packs_the_same_native_weights_as_training(ope
         assert torch.equal(trained.view(torch.uint8), inferred.view(torch.uint8)), field.name
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_mxfp8_operand_format_mismatch_rejected_before_execution():
     config = _training_config(batch_invariant=True, operand_format=MoeFormat.MXFP8_E5M2, validation_mode="trusted")
@@ -1975,6 +2017,7 @@ def test_mxfp8_operand_format_mismatch_rejected_before_execution():
         validate_native_discrete_forward_weights(config, _discrete_forward(config), validate_pointees=False)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_weight_packing_rejects_source_staging_alias():
     config = _training_config()
@@ -1991,6 +2034,7 @@ def test_weight_packing_rejects_source_staging_alias():
         pack_backward_weights(source[1], out=aliased_out)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_weight_staging_uses_singleton_expert_abi_strides():
     dtype = torch.float8_e4m3fn
@@ -2077,6 +2121,7 @@ def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_
         compile_kernel.assert_called_once()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_mxfp8_training_input_bypasses_quantization_stager():
     class RejectingStager:
@@ -2120,6 +2165,7 @@ def test_mxfp8_training_input_bypasses_quantization_stager():
     assert routing_idx[token_count:].eq(-1).all()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("alias_routes", [False, True])
 def test_mxfp8_training_input_already_in_symmetric_staging_is_not_copied(alias_routes):
@@ -2161,6 +2207,7 @@ def test_mxfp8_training_input_already_in_symmetric_staging_is_not_copied(alias_r
     assert routing_idx[token_count:].eq(-1).all()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_native_execution_rejects_compact_or_wrong_layout_scales():
     config = _training_config()
@@ -2186,6 +2233,7 @@ def test_native_execution_rejects_compact_or_wrong_layout_scales():
         validate_native_forward_weights(config, bad)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("phase", "missing"),
@@ -2241,6 +2289,7 @@ def test_training_output_requirements_reject_missing_fields(phase, missing):
         validate(output, requirements, device=torch.device("cpu"))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_output_types_remain_optional_before_validation():
     with pytest.raises(TypeError, match="fc1_preact"):
@@ -2251,6 +2300,7 @@ def test_training_output_types_remain_optional_before_validation():
     assert backward.grad_activation is None
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_forward_state_validation_uses_output_contract_names():
     requirement = ((1,), (1,), torch.float32, 1)
@@ -2279,6 +2329,7 @@ def test_training_forward_state_validation_uses_output_contract_names():
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_backward_rejects_missing_output_bundle_after_prepare():
     op = MoeEp(_training_public_config())
@@ -2301,6 +2352,7 @@ def test_training_backward_rejects_missing_output_bundle_after_prepare():
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_wgrad_assembly_returns_only_caller_owned_views():
     buffers = {
@@ -2338,6 +2390,7 @@ def test_wgrad_assembly_returns_only_caller_owned_views():
         assert getattr(operands, name).data_ptr() == buffers[name].data_ptr()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_private_training_state_has_no_bound_weights_or_wgrad_exporter():
     config = _training_config()
@@ -2377,6 +2430,7 @@ def test_private_training_state_has_no_bound_weights_or_wgrad_exporter():
     assert requirements["grad_activation"][2] is torch.bfloat16
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_private_training_workspace_keeps_only_live_instance_scratch():
     config = _training_config()
@@ -2444,6 +2498,7 @@ def test_private_training_workspace_keeps_only_live_instance_scratch():
     assert "backward.symmetric.backward_dprob" in names
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_views_require_col_quant_snapshot():
     config = _training_config()
@@ -2459,6 +2514,7 @@ def test_training_views_require_col_quant_snapshot():
         state.views(token_count=0)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_abi_fingerprint_covers_workspace_and_native_layouts():
     config = _training_config(
@@ -2529,6 +2585,7 @@ def test_training_abi_fingerprint_covers_workspace_and_native_layouts():
     assert canonical_json_sha256(first) != canonical_json_sha256(changed_storage_mode)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_workspace_harmonizes_symmetric_regions(monkeypatch):
     requirements = WorkspaceRequirements(
@@ -2560,6 +2617,7 @@ def test_training_workspace_harmonizes_symmetric_regions(monkeypatch):
     assert harmonized.local_regions == requirements.local_regions
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_contract_rejects_cross_bundle_aliases():
     storage = torch.empty(16)
@@ -2572,6 +2630,7 @@ def test_training_contract_rejects_cross_bundle_aliases():
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_training_methods_require_prepare_and_do_not_expose_cleanup():
     op = MoeEp(_training_public_config())

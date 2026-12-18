@@ -42,7 +42,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 MODEL, DRAFTER = "model.language_model.", "mtp."  # the two prefixes of the generated checkpoint, as a published one has them

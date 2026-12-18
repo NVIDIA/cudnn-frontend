@@ -185,6 +185,7 @@ def _run_stream(k_raw, lens, schedule, *, w, cos, sin, offset, ring_rows=_RING, 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_min_ring_rows_is_rows_plus_pool_minus_one():
     assert min_ring_rows(1) == 4 and min_ring_rows(4) == 7 and min_ring_rows(5) == 8 and min_ring_rows(2, pool=8) == 9
     assert SLOT_NO_BLOCK == -1 and SLOT_CAPACITY == -2
@@ -501,6 +502,7 @@ def test_run_rejects_contract_violations():
         run(without, k=torch.randn(2, 4, 132, device="cuda").to(dtype)[:, :, :_D])
 
 
+@pytest.mark.host_only_test
 def test_compile_rejects_unsupported_dtypes():
     with pytest.raises(ValueError, match="bf16/f16"):
         compile_qsa_compress_step(dtype=torch.float32, d=_D, rope_dim=_ROPE)
@@ -1147,6 +1149,7 @@ def test_paged_run_rejects_contract_violations():
         run(paged, k=k_raw[:, :0].contiguous(), sl=torch.zeros(batch, 0, dtype=torch.int32, device="cuda"))
 
 
+@pytest.mark.host_only_test
 def test_paged_compile_rejects_unsupported_declarations():
     with pytest.raises(ValueError, match="needs paged=True"):
         compile_qsa_compress_step(dtype=torch.bfloat16, d=_D, rope_dim=_ROPE, ring_slots=True)

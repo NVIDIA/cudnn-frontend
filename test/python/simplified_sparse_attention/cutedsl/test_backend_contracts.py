@@ -17,7 +17,7 @@ import torch
 
 from cudnn.simplified_sparse_attention.cutedsl import backend
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 
 @pytest.fixture

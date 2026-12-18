@@ -37,6 +37,7 @@ from deepseek_sparse_attention.cutedsl.dsa_reference import (
 )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_DSA_indexer_forward_api_is_split_from_top_k():
     try:
@@ -1042,6 +1043,7 @@ def test_DSA_indexer_forward_fp4_two_k_chunks(monkeypatch, precision):
     check_ref_indexer_forward(q_ref, k_ref, w, result["scores"], ratio, q_causal_offsets=q_causal_offsets, atol=1e-3, rtol=1e-3)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_DSA_indexer_forward_imports_without_block_scaled_torch_dtypes():
     """The indexer still imports, and names the missing dtypes, on a torch without E8M0 or packed FP4 (NVFP4's E4M3 scale
@@ -1086,6 +1088,7 @@ def test_DSA_indexer_forward_imports_without_block_scaled_torch_dtypes():
     assert proc.returncode == 0 and proc.stdout.strip().endswith("ok"), proc.stderr[-2000:]
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("block_scale", [1.0, 0.125, 4.0])
 @pytest.mark.parametrize("sf_vec_size,scale_dtype", [(32, "float8_e8m0fnu"), (16, "float8_e4m3fn")], ids=["mxfp4", "nvfp4"])
@@ -1181,6 +1184,7 @@ def test_DSA_indexer_forward_wrapper_rejects_mismatched_qk_last_dim():
         DSA.indexer_forward_wrapper(q[0], k[0], w[0], ratio=4, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=8, max_seqlen_k=32)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("precision", ["mxfp8", "mxfp4", "nvfp4"])
 def test_DSA_indexer_forward_wrapper_sm90_rejects_block_scaled_precisions(monkeypatch, precision):
@@ -1199,6 +1203,7 @@ def test_DSA_indexer_forward_wrapper_sm90_rejects_block_scaled_precisions(monkey
         api.indexer_forward_wrapper(q, k, w, precision=precision, cu_seqlens_q_scale_padded=prefix, cu_seqlens_k_scale_padded=prefix)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("precision", ["mxfp4", "nvfp4"])
 @pytest.mark.parametrize("gate", ["dsl_floor", "dsl_target", "arch_map"])

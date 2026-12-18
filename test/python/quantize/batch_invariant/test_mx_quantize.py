@@ -315,6 +315,7 @@ def test_mxfp8_public_allocating_masked_zeroes_dead_rows_and_replays(quant_devic
         g.reset()
 
 
+@pytest.mark.host_only_test
 def test_mx_tile_grid_y_boundary():
     from cudnn.quantize.batch_invariant import mx_schedule as MS
 

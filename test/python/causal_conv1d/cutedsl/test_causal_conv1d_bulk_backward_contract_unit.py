@@ -76,6 +76,7 @@ def _support_checked_api(
     return api, x, weight, dy, cu_seqlens, bias, initial_state, d_final_state
 
 
+@pytest.mark.host_only_test
 def test_auto_schedule_uses_the_measured_t64_t128_cutover():
     backward, *_ = _load_backward()
     assert backward.select_bulk_bwd_schedule(8192) == "t64"
@@ -84,6 +85,7 @@ def test_auto_schedule_uses_the_measured_t64_t128_cutover():
     assert backward.select_bulk_bwd_schedule(32768) == "t128"
 
 
+@pytest.mark.host_only_test
 def test_backward_support_accepts_bias_free_fp32_weight(monkeypatch):
     api, _, weight, *_ = _support_checked_api(
         monkeypatch,
@@ -120,6 +122,7 @@ def test_auto_schedule_uses_per_sequence_t_for_dense_and_total_t_for_packed(monk
     assert streaming.kernel_variant == "vec2-cpasync"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("state_kwarg", ("with_initial_state", "with_d_final_state"))
 def test_auto_schedule_keeps_state_gradients_on_scalar_kernel(monkeypatch, state_kwarg):
     api, *_ = _support_checked_api(
@@ -198,6 +201,7 @@ def test_v2_cpasync_uses_live_sm_count_and_preserves_explicit_vec4(monkeypatch):
     assert vec4.tiles_per_sequence == 46
 
 
+@pytest.mark.host_only_test
 def test_v2_cpasync_planner_is_safe_for_arbitrary_t_d_and_sm(monkeypatch):
     backward, *_ = _load_backward()
     stage = backward._VEC2_CPASYNC_TOKENS_PER_STAGE
@@ -220,6 +224,7 @@ def test_v2_cpasync_planner_is_safe_for_arbitrary_t_d_and_sm(monkeypatch):
                 assert channel_ctas * token_ctas <= sm_count * backward._VEC2_CPASYNC_TARGET_CTAS_PER_SM
 
 
+@pytest.mark.host_only_test
 def test_v2_cpasync_burst_store_uses_compact_row_major_staging():
     # This is the only test in this host-contract module that imports a kernel
     # implementation directly.  Keep exercising the host contracts below the
@@ -237,6 +242,7 @@ def test_v2_cpasync_burst_store_uses_compact_row_major_staging():
     assert _DX_STAGE_STRIDE == (2, 1)
 
 
+@pytest.mark.host_only_test
 def test_v2_cpasync_rejects_arch_without_packed_f32x2(monkeypatch):
     with pytest.raises(ValueError, match="requires packed-f32x2 support"):
         _support_checked_api(
@@ -248,6 +254,7 @@ def test_v2_cpasync_rejects_arch_without_packed_f32x2(monkeypatch):
         )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "kwargs",
     (
@@ -268,6 +275,7 @@ def test_auto_schedule_keeps_cpasync_unsupported_contracts_on_general_kernels(mo
     assert api.kernel_variant == "scalar"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
@@ -311,6 +319,7 @@ def test_packed_capacity_is_the_tight_shape_only_bound(monkeypatch):
     assert partial.total_workspace_bytes == 112 + 7 * 8 * 4 * 4
 
 
+@pytest.mark.host_only_test
 def test_dense_backward_needs_no_tile_map(monkeypatch):
     api, *_ = _support_checked_api(
         monkeypatch,
@@ -325,6 +334,7 @@ def test_dense_backward_needs_no_tile_map(monkeypatch):
     assert api.total_workspace_bytes == api.dweight_workspace_bytes
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("schedule", ["bad", "", "T64"])
 def test_unknown_schedule_fails_at_construction(schedule):
     _, _, api_class, _ = _load_backward()
@@ -333,6 +343,7 @@ def test_unknown_schedule_fails_at_construction(schedule):
         api_class(x, torch.zeros(8, 4, dtype=x.dtype), x, schedule=schedule)
 
 
+@pytest.mark.host_only_test
 def test_packed_requires_one_row_and_bounds_tiles_by_tokens(monkeypatch):
     backward, _, api_class, _ = _load_backward()
     monkeypatch.setattr(backward, "cutedsl_state", lambda: (True, None))
@@ -353,6 +364,7 @@ def test_packed_requires_one_row_and_bounds_tiles_by_tokens(monkeypatch):
     assert api.packed_tile_capacity_for(5) == 2
 
 
+@pytest.mark.host_only_test
 def test_backward_rejects_wrong_packed_metadata_dtype(monkeypatch):
     backward, _, api_class, _ = _load_backward()
     monkeypatch.setattr(backward, "cutedsl_state", lambda: (True, None))
@@ -367,6 +379,7 @@ def test_backward_rejects_wrong_packed_metadata_dtype(monkeypatch):
         api.check_support()
 
 
+@pytest.mark.host_only_test
 def test_backward_uses_the_shared_architecture_allowlist(monkeypatch):
     with pytest.raises(RuntimeError, match="does not support compute capability"):
         _support_checked_api(monkeypatch, capability=(10, 1))
@@ -385,6 +398,7 @@ def test_backward_serves_sm107_only_with_a_dsl_for_its_target(monkeypatch):
     _support_checked_api(monkeypatch, capability=(10, 3))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("case", ["rank", "shape", "dtype", "stride", "alignment"])
 def test_backward_rejects_invalid_bias_contract(monkeypatch, case):
     backward, _, api_class, _ = _load_backward()
@@ -409,6 +423,7 @@ def test_backward_rejects_invalid_bias_contract(monkeypatch, case):
         api.check_support()
 
 
+@pytest.mark.host_only_test
 def test_backward_rejects_non_tensor_bias():
     _, _, api_class, _ = _load_backward()
     x = torch.zeros(1, 4, 8, dtype=torch.bfloat16)
@@ -446,6 +461,7 @@ def test_dbias_reuses_dweight_schedule_without_extra_workspace(monkeypatch):
     assert with_bias.total_workspace_bytes == without_bias.total_workspace_bytes
 
 
+@pytest.mark.host_only_test
 def test_dbias_accumulator_must_not_overlap_dweight(monkeypatch):
     api, x, weight, dy, _, bias, *_ = _support_checked_api(monkeypatch, tokens=17, with_bias=True)
     api._compiled_kernel = object()
@@ -456,6 +472,7 @@ def test_dbias_accumulator_must_not_overlap_dweight(monkeypatch):
         api.execute(x, weight, dy, torch.empty_like(x), dw, bias=bias, db_accum=db_alias)
 
 
+@pytest.mark.host_only_test
 def test_state_presence_is_an_exact_compile_signature(monkeypatch):
     api, x, weight, dy, _, bias, initial_state, d_final_state = _support_checked_api(
         monkeypatch,
@@ -508,6 +525,7 @@ def test_state_presence_is_an_exact_compile_signature(monkeypatch):
         )
 
 
+@pytest.mark.host_only_test
 def test_state_gradient_output_must_not_overlap_inputs(monkeypatch):
     api, x, weight, dy, _, _, initial_state, _ = _support_checked_api(
         monkeypatch,
@@ -528,6 +546,7 @@ def test_state_gradient_output_must_not_overlap_inputs(monkeypatch):
         )
 
 
+@pytest.mark.host_only_test
 def test_execute_keeps_the_stateless_two_tuple_abi(monkeypatch):
     backward, *_ = _load_backward()
     api, x, weight, dy, *_ = _support_checked_api(
@@ -559,6 +578,7 @@ def test_execute_keeps_the_stateless_two_tuple_abi(monkeypatch):
     assert len(launches) == 1
 
 
+@pytest.mark.host_only_test
 def test_execute_rejects_input_output_alias_before_launch(monkeypatch):
     api, x, weight, dy, cu_seqlens, _, *_ = _support_checked_api(
         monkeypatch,
@@ -592,6 +612,7 @@ def test_execute_rejects_input_output_alias_before_launch(monkeypatch):
         )
 
 
+@pytest.mark.host_only_test
 def test_packed_execute_requires_tile_map_even_for_atomic_schedule(monkeypatch):
     api, x, weight, dy, cu_seqlens, _, *_ = _support_checked_api(
         monkeypatch,
@@ -611,12 +632,14 @@ def test_packed_execute_requires_tile_map_even_for_atomic_schedule(monkeypatch):
         )
 
 
+@pytest.mark.host_only_test
 def test_default_auto_schedule_still_accumulates_dweight_with_atomics(monkeypatch):
     backward, *_ = _load_backward()
     api, *_ = _support_checked_api(monkeypatch, schedule="auto")
     assert api.dweight_mode == backward._DWEIGHT_ATOMIC
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("kwargs", [{}, {"num_sequences": 4}, {"with_initial_state": True, "with_d_final_state": True}])
 def test_deterministic_auto_schedule_uses_partial_dweight(monkeypatch, kwargs):
     backward, *_ = _load_backward()
@@ -625,12 +648,14 @@ def test_deterministic_auto_schedule_uses_partial_dweight(monkeypatch, kwargs):
     assert api.dweight_workspace_numel > 0
 
 
+@pytest.mark.host_only_test
 def test_deterministic_auto_keeps_the_partial_streaming_schedule(monkeypatch):
     backward, *_ = _load_backward()
     api, *_ = _support_checked_api(monkeypatch, tokens=8192, channels=512, schedule="auto", deterministic=True)
     assert api.dweight_mode == backward._DWEIGHT_PARTIAL
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "kwargs, reason",
     [
@@ -643,6 +668,7 @@ def test_deterministic_strict_mode_rejects_remaining_atomics(monkeypatch, kwargs
         _support_checked_api(monkeypatch, deterministic=True, **kwargs)
 
 
+@pytest.mark.host_only_test
 def test_deterministic_warn_only_mode_warns_and_keeps_atomic_dbias(monkeypatch):
     backward, *_ = _load_backward()
     previous = torch.are_deterministic_algorithms_enabled()

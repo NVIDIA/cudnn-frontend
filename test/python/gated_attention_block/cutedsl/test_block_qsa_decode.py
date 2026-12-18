@@ -323,6 +323,7 @@ def test_the_indexer_band_declaration_over_the_pools_is_capture_safe_at_every_ro
     assert blk._proj.resolves_a_jit_tile() is resolves and blk._out_proj.resolves_a_jit_tile() is True
 
 
+@pytest.mark.host_only_test
 def test_the_sparse_split_rule_fills_the_machine_and_stays_inside_the_item():
     """The split the sparse decode mode lowers with when ``decode_split_kv=None``: enough chunks to put one work item per SM
     (the FILL rule, ``ceil(SMs / (B x H_kv x S_q))``), never more than the item's tile count ``ceil((top_k + 1) / 32)`` nor than the
@@ -396,6 +397,7 @@ _SPLIT_RULE_CELLS = (
 )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("sm_count", [212, 204], ids=["sms212", "sms204"])
 def test_the_sparse_split_rule_over_the_measured_decode_cells(sm_count):
     """The rule over the 19 measured decode cells (:data:`_SPLIT_RULE_CELLS`) at the measured part's SM count (212) and at the development
@@ -431,6 +433,7 @@ def test_the_sparse_split_rule_over_the_measured_decode_cells(sm_count):
     assert _sparse_combine_decode_grid(4, h_q, 4, 6, cc) == _sparse_combine_decode_grid(4, h_q, 4, 7, cc) == split_combine.DECODE_GRID_OFF
 
 
+@pytest.mark.host_only_test
 def test_typed_declines_of_the_sparse_decode_mode(monkeypatch):
     """Every request the mode cannot serve, declined at DECLARATION with the feature named: the serving table's ``sparse`` row through a
     record WITHOUT the THD x paged composition claim (INVERTED 2026-10-30: with the claim the packed form over the pools CONSTRUCTS -- the
@@ -3624,6 +3627,7 @@ def test_sparse_tile_form_typed_declines_equal_the_heuristics_text():
         )
 
 
+@pytest.mark.host_only_test
 def test_the_lean_split_rule_and_the_combine_form_table():
     """``sparse_decode_split_choice(..., tile_form="lean")``: the lean split of the default k (65 at k 1 on every cell class; the k pin
     selects 33 / 22 / 17), independent of the SM count (the lean tile's split is the list's cut, not a fill of the machine) -- and the

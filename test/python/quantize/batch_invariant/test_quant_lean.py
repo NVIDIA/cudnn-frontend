@@ -26,6 +26,7 @@ LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
 needs_lake = pytest.mark.skipif(not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed")
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_generated_cases_are_current():
     with open(lean_cases.CASES_PATH) as f:

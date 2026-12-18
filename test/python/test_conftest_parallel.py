@@ -53,6 +53,7 @@ def _host_tag():
     return re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname()) or "unknown-host"
 
 
+@pytest.mark.host_only_test
 def test_host_only_selection_preserves_device_tests_and_local_collection(top_conftest, request, monkeypatch):
     def item(name, owner=None):
         result = pytest.Function.from_parent(request.node.parent, name=name, callobj=lambda: None)
@@ -75,6 +76,7 @@ def test_host_only_selection_preserves_device_tests_and_local_collection(top_con
         assert reported == [case for case in items if case not in expected]
 
 
+@pytest.mark.host_only_test
 def test_collection_requires_an_owner_for_an_offline_probe(top_conftest, request):
     from sdpa.frost.frost_test_utils import run_sass_probe
 
@@ -103,6 +105,7 @@ def test_collection_requires_an_owner_for_an_offline_probe(top_conftest, request
     top_conftest.require_host_only_markers([offline, make_item(mixed)])
 
 
+@pytest.mark.host_only_test
 def test_routing_dir_is_keyed_by_this_host_and_this_runs_id(top_conftest):
     base, path, run_id = top_conftest._FROST_ROUTING_BASE, top_conftest._FROST_ROUTING_DIR, top_conftest._FROST_RUN_ID
     assert run_id and path == f"{base}_{_host_tag()}_{run_id}", (base, path, run_id)
@@ -112,6 +115,7 @@ def test_routing_dir_is_keyed_by_this_host_and_this_runs_id(top_conftest):
     assert os.environ.get("CUDNN_TEST_RUN_ID") == run_id
 
 
+@pytest.mark.host_only_test
 def test_a_controller_mints_a_fresh_id_even_under_a_parent_pytest(top_conftest, monkeypatch):
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     monkeypatch.setenv("CUDNN_TEST_RUN_ID", "parent_run")  # what a test that spawns pytest hands down
@@ -121,6 +125,7 @@ def test_a_controller_mints_a_fresh_id_even_under_a_parent_pytest(top_conftest, 
     assert top_conftest._frost_routing_run_id() != run_id, "two runs never share an id"
 
 
+@pytest.mark.host_only_test
 def test_a_worker_inherits_the_controllers_id(top_conftest, monkeypatch):
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw7")
     monkeypatch.setenv("CUDNN_TEST_RUN_ID", "4242_cafe0123")
@@ -143,6 +148,7 @@ class _Workerinput:
     workerinput = {"workerid": "gw3"}
 
 
+@pytest.mark.host_only_test
 def test_a_fresh_session_drops_the_worker_identity_it_inherited(top_conftest, monkeypatch):
     monkeypatch.setattr(top_conftest, "_TRACE_PATH", top_conftest._TRACE_PATH)  # the drop re-derives it; restored after the test
     for name, value in zip(_WORKER_IDENTITY, ("gw3", "4", "parentuid", "4242_parent00")):
@@ -154,6 +160,7 @@ def test_a_fresh_session_drops_the_worker_identity_it_inherited(top_conftest, mo
     assert run_id != "4242_parent00" and run_id.split("_")[0] == str(os.getpid()), "a run of its own"
 
 
+@pytest.mark.host_only_test
 def test_a_real_xdist_worker_keeps_its_identity(top_conftest, monkeypatch):
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw3")
     monkeypatch.setenv("CUDNN_TEST_RUN_ID", "4242_parent00")
@@ -162,6 +169,7 @@ def test_a_real_xdist_worker_keeps_its_identity(top_conftest, monkeypatch):
     assert top_conftest._frost_routing_run_id() == "4242_parent00", "the controller's id, as before"
 
 
+@pytest.mark.host_only_test
 def test_a_child_session_started_with_a_workers_environment_is_its_own_run(top_conftest):
     # What a test that runs pytest in a subprocess WITHOUT scrubbing its environment hands down: this worker's identity and this
     # run's id.  The child is a fresh session all the same -- a run id of its own (its pid), never this run's.
@@ -171,15 +179,16 @@ def test_a_child_session_started_with_a_workers_environment_is_its_own_run(top_c
             (os.environ.get("PYTEST_XDIST_WORKER", "gw0"), "1", os.environ.get("PYTEST_XDIST_TESTRUNUID", "parentuid"), top_conftest._FROST_RUN_ID),
         )
     )
-    child = _child_pytest(env=inherited)
+    child = _child_pytest("-m", "host_only_test", env=inherited)
     out = child.communicate(timeout=900)[0]
     assert child.returncode == 0, out[-2000:]
     run_id = _run_id_of(out)
     assert run_id != top_conftest._FROST_RUN_ID and run_id.split("_")[0] == str(child.pid), (run_id, top_conftest._FROST_RUN_ID, child.pid)
 
 
+@pytest.mark.host_only_test
 def test_two_concurrent_runs_on_one_tree_get_distinct_ids(top_conftest):
-    a, b = _child_pytest(), _child_pytest()
+    a, b = _child_pytest("-m", "host_only_test"), _child_pytest("-m", "host_only_test")
     out_a, out_b = a.communicate(timeout=900)[0], b.communicate(timeout=900)[0]
     assert a.returncode == 0 and b.returncode == 0, out_a[-2000:] + out_b[-2000:]
     ids = {_run_id_of(out_a), _run_id_of(out_b), top_conftest._FROST_RUN_ID}
@@ -205,6 +214,7 @@ def _age(path, seconds):
     os.utime(path, (old, old))
 
 
+@pytest.mark.host_only_test
 def test_session_start_sweeps_a_dead_runs_directory_and_keeps_a_live_ones(top_conftest):
     base, host = top_conftest._FROST_ROUTING_BASE, _host_tag()
     dead_dir, live_dir = f"{base}_{host}_{_exited_pid()}_deadrun", f"{base}_{host}_{os.getpid()}_liverun"
@@ -214,7 +224,7 @@ def test_session_start_sweeps_a_dead_runs_directory_and_keeps_a_live_ones(top_co
     for d in (dead_dir, live_dir, foreign_dir, legacy_dir):
         os.makedirs(d, exist_ok=True)
     try:
-        child = _child_pytest()
+        child = _child_pytest("-m", "host_only_test")
         out = child.communicate(timeout=900)[0]
         assert child.returncode == 0, out[-2000:]
         assert not os.path.isdir(dead_dir), "a crashed run's directory (this host, controller pid gone) is swept at the next session start"
@@ -226,6 +236,7 @@ def test_session_start_sweeps_a_dead_runs_directory_and_keeps_a_live_ones(top_co
             shutil.rmtree(d, ignore_errors=True)
 
 
+@pytest.mark.host_only_test
 def test_the_sweep_removes_a_dead_run_of_this_host_and_keeps_a_live_one(top_conftest, monkeypatch):
     base, host = top_conftest._FROST_ROUTING_BASE, _host_tag()
     dead_dir, live_dir = f"{base}_{host}_{_exited_pid()}_deadunit", f"{base}_{host}_{os.getpid()}_liveunit"
@@ -240,6 +251,7 @@ def test_the_sweep_removes_a_dead_run_of_this_host_and_keeps_a_live_one(top_conf
         shutil.rmtree(dead_dir, ignore_errors=True)
 
 
+@pytest.mark.host_only_test
 def test_the_sweep_keeps_another_hosts_directory_whose_pid_is_dead_here(top_conftest, monkeypatch):
     """A tree on shared storage holds other machines' live runs; ``os.kill(pid, 0)`` answers for this machine's pids only."""
     base = top_conftest._FROST_ROUTING_BASE
@@ -252,6 +264,7 @@ def test_the_sweep_keeps_another_hosts_directory_whose_pid_is_dead_here(top_conf
         shutil.rmtree(foreign_dir, ignore_errors=True)
 
 
+@pytest.mark.host_only_test
 def test_the_sweep_keeps_a_previous_layouts_directory_its_pid_may_be_another_hosts_live_run(top_conftest, monkeypatch):
     base = top_conftest._FROST_ROUTING_BASE
     legacy_dir = f"{base}_{_exited_pid()}_legacyunit"  # `.frost_routing_<pid>_<uid>`: no host to compare with
@@ -263,6 +276,7 @@ def test_the_sweep_keeps_a_previous_layouts_directory_its_pid_may_be_another_hos
         shutil.rmtree(legacy_dir, ignore_errors=True)
 
 
+@pytest.mark.host_only_test
 def test_the_sweep_removes_another_hosts_leftover_only_after_the_ttl(top_conftest, monkeypatch):
     base, ttl = top_conftest._FROST_ROUTING_BASE, top_conftest._ROUTING_LEFTOVER_TTL_S
     fresh_dir, old_dir = f"{base}_otherhost-02_{_exited_pid()}_fresh", f"{base}_otherhost-02_{_exited_pid()}_old"
@@ -283,6 +297,7 @@ def test_the_sweep_removes_another_hosts_leftover_only_after_the_ttl(top_conftes
             shutil.rmtree(d, ignore_errors=True)
 
 
+@pytest.mark.host_only_test
 def test_an_impossible_pid_of_this_host_is_a_dead_run_not_a_crash_of_the_sweep(top_conftest, monkeypatch):
     """``os.kill(pid, 0)`` raises OverflowError past what a pid_t holds; a same-host directory carrying such a number (a crafted or
     corrupted name) must read as a dead run and be swept -- not break every session start on this host until someone removes it."""
@@ -297,6 +312,7 @@ def test_an_impossible_pid_of_this_host_is_a_dead_run_not_a_crash_of_the_sweep(t
         shutil.rmtree(huge_dir, ignore_errors=True)
 
 
+@pytest.mark.host_only_test
 def test_the_sweep_never_removes_this_runs_own_directory(top_conftest, monkeypatch):
     own = top_conftest._FROST_ROUTING_DIR
     existed = os.path.isdir(own)
@@ -347,6 +363,7 @@ def test_empty_cache_waits_for_other_devices_default_stream(top_conftest, monkey
         torch.cuda.synchronize(other)
 
 
+@pytest.mark.host_only_test
 def test_under_xdist_flips_with_the_shared_gpu_switch(top_conftest, monkeypatch):
     monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "1")
     monkeypatch.delenv("CUDNN_TEST_SHARED_GPU", raising=False)
@@ -369,6 +386,7 @@ def test_the_armed_gate_announces_itself_once_per_test_process():
 # ---- the measured channel (frost_routing.measured -> the controller's terminal summary)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("workers", ["0", "2"], ids=["one_process", "xdist"])
 def test_a_measurement_reaches_the_controllers_summary(workers):
     """frost_routing.measured(key, text) is printed under "measured" in the run's terminal summary -- from the single process and,
@@ -383,13 +401,29 @@ def test_a_measurement_reaches_the_controllers_summary(workers):
             f.write(
                 "import frost_routing\n"
                 "import pytest\n"
-                "pytestmark = pytest.mark.L0\n"
+                "pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]\n"
                 "def test_records_a_measurement():\n"
                 f"    frost_routing.measured('pin {tag}', 'alpha=crash   beta=planned(3)\\n  gamma=declined')\n"
                 "    print('CAPTURED STDOUT OF A PASSING TEST')\n"
             )
         child_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_XDIST_") and k != "CUDNN_TEST_RUN_ID"}
-        cmd = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", "-p", "no:randomly", "-n", workers, module]
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            "-n",
+            workers,
+            "-m",
+            "host_only_test",
+            module,
+        ]
         child = subprocess.Popen(cmd, cwd=_HERE, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         out = child.communicate(timeout=900)[0]
     finally:
@@ -417,6 +451,7 @@ def _probe_lock(path, mode):
     return subprocess.run([sys.executable, "-c", _LOCK_PROBE, str(path), str(mode)], capture_output=True, text=True, timeout=10).returncode
 
 
+@pytest.mark.host_only_test
 @pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
 @pytest.mark.parametrize("exclusive", [False, True], ids=["shared", "exclusive"])
 @pytest.mark.parametrize("body_raises", [False, True], ids=["return", "raise"])
@@ -442,6 +477,7 @@ def test_gpu_exclusive_protocol_blocks_conflicts_and_releases(top_conftest, monk
     assert _probe_lock(path, fcntl.LOCK_EX) == 0
 
 
+@pytest.mark.host_only_test
 @pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
 def test_gpu_exclusive_protocol_keeps_torchrun_ranks_concurrent(top_conftest, monkeypatch, tmp_path):
     monkeypatch.setenv("WORLD_SIZE", "2")

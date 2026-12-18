@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 _REPO = Path(__file__).resolve().parents[3]
 _PKG_ROOT = _REPO / "python"

@@ -138,6 +138,7 @@ def _fork_has_fp4_arm() -> bool:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_w_qkvg_dtype_is_appended_after_the_mxfp8_fields_with_an_e4m3_default():
     """Append-only: the field follows the four MXFP8 fields (``o_fp4``, the O slice's field, comes after it), defaults to
     e4m3, and every existing spelling (positional included) is unchanged -- the MXFP8 suite's ``_SPEC`` is the same record
@@ -150,6 +151,7 @@ def test_w_qkvg_dtype_is_appended_after_the_mxfp8_fields_with_an_e4m3_default():
     mx_suite._SPEC.validate(fused=True)
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_w_qkvg_dtype_accepts_e2m1_and_declines_every_other_dtype_typed():
     """fp4x2 validates (unfused AND fused -- the fused decline is the FORK's, at check_support, not the spec's);
@@ -721,6 +723,7 @@ def _decl_block_fp4o(fmt, geom_kw=_GEOM, *, w_o_storage: str = "fp4", w_qkvg_fp4
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_fp4format_members_are_the_two_catalog_pairs_and_agree_with_the_quantize_kernel():
     """ONE member = (codes, scale dtype, block): NVFP4 = e4m3 / 16, MXFP4 = E8M0 / 32 -- and nothing else is spellable.
     ``kernels/quantize_fp4.py``'s ``fp4_format(member)`` resolves the member by NAME and cross-checks ``block_size``, so the
@@ -741,6 +744,7 @@ def test_fp4format_members_are_the_two_catalog_pairs_and_agree_with_the_quantize
         assert m.block_size % 4 == 0 and _GEOM["d_head"] % (4 * m.block_size) == 0  # d=256 passes both formats' whole-word rule
 
 
+@pytest.mark.host_only_test
 def test_o_fp4_is_appended_last_defaults_to_none_and_the_e4m3_spelling_is_unchanged():
     """Append-only: ``o_fp4`` is the LAST field, after ``w_qkvg_dtype``; every existing spelling (positional included) is
     unchanged and reads ``o_fp4 is None``."""
@@ -750,6 +754,7 @@ def test_o_fp4_is_appended_last_defaults_to_none_and_the_e4m3_spelling_is_unchan
     assert MxQuantSpec(0.03, 1.0, E4M3, 32, E4M3, None) == mx_suite._SPEC
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("fmt", _FMTS, ids=_FMT_IDS)
 def test_o_fp4_validate_accepts_both_members_and_pins_the_two_scales_to_one(fmt):
     """Both members validate unfused AND fused with unit scales (D8 is skipped under o_fp4: scale_o == 1.0 is already
@@ -776,6 +781,7 @@ def test_o_fp4_validate_accepts_both_members_and_pins_the_two_scales_to_one(fmt)
         MxQuantSpec(descale_w_o=0.0, o_fp4=fmt).validate()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("fmt", _FMTS, ids=_FMT_IDS)
 def test_o_fp4_declines_typed_on_a_torch_without_the_packed_e2m1_dtype(fmt, monkeypatch):
     """A torch without ``float4_e2m1fn_x2`` cannot view the o4 buffer or W_o: ``validate`` declines with a
@@ -1167,6 +1173,7 @@ _SNAPSHOT = {
 }
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("arm", list(_SNAPSHOT_ARMS))
 @pytest.mark.parametrize("shape", list(_SNAPSHOT_SHAPES))
 def test_workspace_layout_is_byte_identical_without_fp4(shape, arm):

@@ -12,6 +12,7 @@ import cudnn
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "binding_name,args,kernel_size_index,api_name,argument_name,max_kernel_size",
     [
@@ -124,6 +125,7 @@ def _require_variant(required_symbols, dtype, minimum_version):
         pytest.skip(f"SE causal conv1d case requires cuDNN {required_version // 10000}.{required_version // 100 % 100}")
 
 
+@pytest.mark.host_only_test
 def test_require_variant_skips_sm107_before_cudnn_926(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
     monkeypatch.setattr(cudnn, "backend_version", lambda: 92500)

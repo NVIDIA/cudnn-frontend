@@ -122,6 +122,7 @@ def _forward_api(q, k, v, cu, *, head_dim=64, scaling_seqlen=None):
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_rejects_torch_stream_from_another_device(monkeypatch):
     class _FakeStream:
@@ -132,6 +133,7 @@ def test_rejects_torch_stream_from_another_device(monkeypatch):
         _api._as_torch_stream(_FakeStream(), torch.device("cuda:0"))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_bwd_direct_grad_layout_rejects_static_zero_stride():
     storage = torch.empty((4, 64), dtype=torch.bfloat16)
@@ -149,6 +151,7 @@ def _assert_public_signature(callable_obj, names, defaults) -> None:
         assert parameter.default == defaults.get(name, inspect.Parameter.empty)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_public_functional_and_class_signatures_are_stable():
     common_defaults = {
@@ -1286,6 +1289,7 @@ def test_varlen_tail_and_asymmetric_lengths_match_pytorch(head_dim):
         torch.testing.assert_close(actual_grads[name].float(), expected_grad, rtol=8e-2, atol=8e-2)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("capability", "supported", "head_dim", "is_local", "window_size_left", "expected"),
@@ -1306,6 +1310,7 @@ def test_single_query_forward_config_selector(capability, supported, head_dim, i
     assert _interface._select_q1_fwd_config(capability, supported, head_dim, is_local, window_size_left) == expected
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("capability", "supported", "batch_size", "heads", "average_kv", "head_dim", "expected"),
@@ -1354,6 +1359,7 @@ def test_single_query_backward_split_selector(capability, supported, batch_size,
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("capability", "batch_size", "heads", "split_kv", "head_dim", "expected"),
@@ -1377,6 +1383,7 @@ def test_single_query_backward_thread_selector(capability, batch_size, heads, sp
     assert _interface._select_q1_bwd_num_threads(capability, batch_size, heads, split_kv, head_dim) == expected
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("algorithm", ("tc", "tc-small", "legacy"))
 def test_single_query_backward_rejects_removed_algorithms(algorithm):

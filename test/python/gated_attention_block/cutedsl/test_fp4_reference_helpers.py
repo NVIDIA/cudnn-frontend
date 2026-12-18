@@ -79,6 +79,7 @@ def gemm_utils():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_e2m1_constants_are_the_kernels():
     assert E2M1_GRID == (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
     inv = torch.tensor(FP4_INV_MAX, dtype=torch.float32)
@@ -90,6 +91,7 @@ def test_e2m1_constants_are_the_kernels():
     assert FP4_FORMATS == {"nvfp4": (16, torch.float8_e4m3fn), "mxfp4": (32, torch.float8_e8m0fnu)}
 
 
+@pytest.mark.host_only_test
 def test_e2m1_midpoint_table_ties_to_the_even_code():
     x = torch.tensor(_MIDPOINTS, dtype=torch.float32)
     want = torch.tensor([_MIDPOINT_TABLE[m] for m in _MIDPOINTS], dtype=torch.float32)
@@ -102,6 +104,7 @@ def test_e2m1_midpoint_table_ties_to_the_even_code():
     assert torch.equal(e2m1_rne(grid), grid) and torch.equal(e2m1_rne(-grid), -grid)
 
 
+@pytest.mark.host_only_test
 def test_reference_refuses_nan_and_non_finite_blocks_instead_of_fabricating_codes():
     """``satfinite`` saturates ``+-inf`` to ``+-6`` (pinned above) but its NaN byte is unspecified, and a non-finite
     element makes its block's amax non-finite (E8M0 ``0xFF`` / E4M3 ``0x7F`` scales, every code 6.0).  The oracle
@@ -143,6 +146,7 @@ def test_e2m1_codes_match_the_torchao_port(torchao_port):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_pack_unpack_identity_and_low_nibble_is_the_even_k(gemm_utils):
     torch.manual_seed(1)
     codes = torch.randint(0, 16, (7, 64), dtype=torch.uint8)
@@ -165,6 +169,7 @@ def test_pack_unpack_identity_and_low_nibble_is_the_even_k(gemm_utils):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("block", [16, 32])
 @pytest.mark.parametrize("rows,k", [(1, 256), (200, 256), (256, 8192), (1000, 512), (392, 544)])
 def test_blob_round_trips_at_both_blocks_and_matches_to_blocked(gemm_utils, block, rows, k):
@@ -180,6 +185,7 @@ def test_blob_round_trips_at_both_blocks_and_matches_to_blocked(gemm_utils, bloc
     assert int((blob != 0).sum()) <= e.numel()
 
 
+@pytest.mark.host_only_test
 def test_blob_default_block_is_32_and_unchanged():
     """The MXFP8 suites are bitwise pins on the default path -- ``block=`` must not have moved it."""
     torch.manual_seed(2)
@@ -195,6 +201,7 @@ def test_blob_default_block_is_32_and_unchanged():
         mx_unswizzle_sf_rowwise(torch.zeros(512 * 16, dtype=torch.uint8), 392, 512, 16)
 
 
+@pytest.mark.host_only_test
 def test_blob_builder_views_fp8_scales_as_bytes_not_values():
     s = torch.full((4, 8), 0.013671875).to(torch.float8_e4m3fn)  # 6/448: value-casting to uint8 would give 0
     blob = mx_swizzle_sf_rowwise_padded(s, block=16)
@@ -208,6 +215,7 @@ def test_blob_builder_views_fp8_scales_as_bytes_not_values():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_fp4_format_spellings():
     assert fp4_format("nvfp4") == ("nvfp4", 16, torch.float8_e4m3fn)
     assert fp4_format("MXFP4") == ("mxfp4", 32, torch.float8_e8m0fnu)
@@ -224,6 +232,7 @@ def test_fp4_format_spellings():
         fp4_quantize_rowwise_2d(torch.zeros(2, 40), "nvfp4")
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
 def test_all_zero_block_quantizes_to_zero_codes_and_the_format_floor_scale(fmt):
     """amax 0: MXFP4 -> E8M0 ``0x00`` (2^-127); NVFP4 -> the E4M3 min-subnormal ``0x01`` (2^-9), never a
@@ -245,6 +254,7 @@ def test_all_zero_block_quantizes_to_zero_codes_and_the_format_floor_scale(fmt):
     assert bool(torch.isfinite(deq).all())
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
 def test_grid_values_at_a_power_of_two_scale_round_trip_exactly(fmt):
     """A block holding the E2M1 grid x 2^p has amax 6 x 2^p, whose fp32(1/6) multiple is EXACTLY 2^p, so both
@@ -267,6 +277,7 @@ def test_grid_values_at_a_power_of_two_scale_round_trip_exactly(fmt):
     assert torch.equal(deq.abs(), x.abs()) and torch.equal(torch.signbit(deq[x != 0]), torch.signbit(x[x != 0]))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
 def test_random_blocks_dequantize_within_half_an_e2m1_ulp(fmt):
     """Random data whose block scales are NORMAL e4m3 / in-range E8M0: every code is within half a grid step
@@ -300,6 +311,7 @@ def test_random_blocks_dequantize_within_half_an_e2m1_ulp(fmt):
     assert diff.sum() >= 1
 
 
+@pytest.mark.host_only_test
 def test_nvfp4_subnormal_scale_regime_saturates_without_a_global_scale():
     """Below ``amax/6 < 2^-6`` the e4m3 scale is SUBNORMAL (step 2^-9), so RN can round it DOWN by up to
     2^-10 absolute: a block with ``amax = 6 x 1.4 x 2^-9`` gets scale ``2^-9`` (``0x01``), its top value scales
@@ -319,6 +331,7 @@ def test_nvfp4_subnormal_scale_regime_saturates_without_a_global_scale():
     assert sf.view(torch.uint8).item() == 0x01 and bool(torch.isfinite(unpack_e2m1(packed)).all())
 
 
+@pytest.mark.host_only_test
 def test_nvfp4_uses_a_true_division_so_exact_midpoints_round_to_even():
     """``0.5859375 / 0.46875 == 1.25`` exactly -> code 1.0 under RNE; a reciprocal-multiply gives
     1.2500001 -> 1.5.  amax 2.8125 makes the e4m3 scale exactly 0.46875 (the kernel's ``div.rn`` case)."""
@@ -335,6 +348,7 @@ def test_nvfp4_uses_a_true_division_so_exact_midpoints_round_to_even():
     assert e2m1_rne(torch.tensor(0.5859375) * rcp).item() == 1.5
 
 
+@pytest.mark.host_only_test
 def test_mxfp4_scale_is_the_shared_e8m0_ceil_rule():
     """The MXFP4 exponent is ``e8m0_ceil(amax * fp32(1/6))`` -- the same TE / cuDNN rounding-UP rule the
     MXFP8 oracle uses (with 1/448); an amax just above 6 x 2^p lands on 2^(p+1)."""

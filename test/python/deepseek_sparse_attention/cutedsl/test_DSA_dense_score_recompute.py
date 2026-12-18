@@ -105,6 +105,7 @@ def test_DSA_dense_attn_sm90_masked_output(heads, ratio, is_thd):
         k0 += sk
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_DSA_ratio_causal_mask_offsets_reference():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

@@ -335,6 +335,7 @@ def _check_packed_against_oracle(axis: str, src: torch.Tensor, dst: torch.Tensor
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_packed_contracts_are_typed():
     """The packed arm's algebra and its typed contract, no device: the capacity bound dominates the live total for any lengths
     (and IS the dense count at ``B = 1``), the byte twins place a slab at ``(h*n_cap + tile) * 1024`` with the V planes adjacent
@@ -394,6 +395,7 @@ def test_packed_contracts_are_typed():
         compile_quantize_mxfp8_dual(dtype_in=torch.bfloat16, h=2, d=D, sf_layout=SF_LAYOUT_GEMM, transposed_second=True, packed=True)
 
 
+@pytest.mark.host_only_test
 def test_rcp_448_is_the_exact_fp32_rounding():
     """The scale is ONE fp32 multiply by fp32(1/448); the oracle does the same (``torch.tensor(1/448, float32)``)."""
     bits = struct.unpack("<I", struct.pack("<f", 1.0 / 448.0))[0]
@@ -401,6 +403,7 @@ def test_rcp_448_is_the_exact_fp32_rounding():
     assert torch.tensor(1.0 / 448.0, dtype=torch.float32).view(torch.int32).item() == 0x3B124925
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "amax, byte, rcp",
     [
@@ -424,6 +427,7 @@ def test_e8m0_oracle_corners(amax, byte, rcp):
     assert float(2.0 ** (127 - byte)) == rcp
 
 
+@pytest.mark.host_only_test
 def test_sf_algebra_at_d256():
     assert sf_tile_bytes(256) == 1024 and sf_tile_bytes(128) == 512 and sf_tile_bytes(512) == 2048
     assert n_sf_tiles(128) == 1 and n_sf_tiles(129) == 2 and n_sf_tiles(1000) == 8
@@ -433,6 +437,7 @@ def test_sf_algebra_at_d256():
     assert moved_bytes(7, 2, 256, 2) == 7 * 2 * 256 * 3 + 7 * 2 * 256 // 32
 
 
+@pytest.mark.host_only_test
 def test_validate_shape_declines_what_the_lanes_cannot_cover():
     for axis in (AXIS_ROW, AXIS_COL):
         validate_shape(256, 256, axis)
@@ -463,6 +468,7 @@ def test_validate_shape_declines_what_the_lanes_cannot_cover():
         validate_shape(128, 512, AXIS_COL)  # 8 units over 16 warps
 
 
+@pytest.mark.host_only_test
 def test_compile_declines_bad_inputs_before_tracing():
     with pytest.raises(ValueError, match="bf16/f16"):
         compile_quantize_mxfp8(dtype_in=torch.float32, h=2, d=256, axis=AXIS_ROW)
@@ -474,6 +480,7 @@ def test_compile_declines_bad_inputs_before_tracing():
         run_quantize_mxfp8(QuantizeMxfp8Recipe(torch.bfloat16, 2, 256, AXIS_ROW), None, None, None, batch=1, seq_len=1, stream=0)
 
 
+@pytest.mark.host_only_test
 def test_f8_128x4_atom_rule_is_the_quoted_one():
     """``_swizzle_128x4``: atoms (128 rows x 4 cols) row-major; inside, (r, c) at ``(r%32)*16 + (r//32)*4 + c``."""
     g = torch.Generator().manual_seed(0)
@@ -486,6 +493,7 @@ def test_f8_128x4_atom_rule_is_the_quoted_one():
             assert int(sw[atom * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + c % 4]) == int(m[r, c])
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("b, h, s", [(1, 1, 128), (2, 3, 384), (1, 2, 1000), (2, 2, 256)])
 def test_rowwise_sf_byte_formula_matches_the_oracle_swizzle(b, h, s):
     """Section 2.3 Q/K row: tile (b, h, s_tile) = 1024 contiguous bytes; inside ``(c//4)*512 + (s%32)*16 + ((s%128)//32)*4 + c%4``."""
@@ -504,6 +512,7 @@ def test_rowwise_sf_byte_formula_matches_the_oracle_swizzle(b, h, s):
     assert sf_byte_rowwise(b - 1, h - 1, s_pad - 1, D - 1, n_heads=h, n_tiles=tiles, d=D) == sw.numel() - 1
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("b, h, s", [(1, 1, 128), (2, 3, 384), (1, 2, 1000), (2, 2, 256)])
 def test_columnwise_sf_byte_formula_matches_the_oracle_swizzle(b, h, s):
     """Section 2.3 V row: D-plane-major, plane stride ``B*KH*n_tiles*512`` -- NOT the Q/K per-tile order."""
@@ -524,6 +533,7 @@ def test_columnwise_sf_byte_formula_matches_the_oracle_swizzle(b, h, s):
         assert sf_byte_columnwise(0, 0, 0, 128, n_heads=h, n_tiles=tiles, batch=b) != sf_byte_rowwise(0, 0, 0, 128, n_heads=h, n_tiles=tiles, d=D)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("rows, k", [(256, 5120), (992, 5120), (1000, 17408), (2016, 5120), (5120, 256), (5120, 992), (17408, 2016)])
 def test_canonical_sf_byte_formula_matches_the_oracle_swizzle(rows, k):
     """``sf_byte_canonical(row, k_block, k=K)`` addresses the PADDED canonical blob exactly as ``mx_swizzle_sf_rowwise_padded`` lays it
@@ -612,6 +622,7 @@ def test_mode_contracts_are_typed():
         run_quantize_mxfp8(gemm_t, xr, torch.empty(h * D, 1000, dtype=torch.float8_e4m3fn, device="cuda"), sf_t, batch=1, seq_len=1000, stream=st)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("t", [256, 992, 2016])
 @pytest.mark.parametrize("n", [5120, 17408])
 def test_quantize_mxfp8_stage_sf_bytes_follows_the_layout(t, n):
@@ -641,6 +652,7 @@ def test_quantize_mxfp8_stage_sf_bytes_follows_the_layout(t, n):
             mk(**kw).check_support()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("b, s", [(1, 256), (2, 496), (2, 1008), (1, 1000)])
 def test_artifact_builder_backward_arm_is_the_transposed_requantization(b, s):
     """``quantize_block_inputs_mxfp8(inp, backward=True)`` appends the caller's four artifacts and nothing else changes:
@@ -674,6 +686,7 @@ def test_artifact_builder_backward_arm_is_the_transposed_requantization(b, s):
     assert not torch.equal(bwd["h_t"].view(torch.uint8), bwd["h"].reshape(t, dm).t().contiguous().view(torch.uint8))
 
 
+@pytest.mark.host_only_test
 def test_oracle_pads_s_to_128_with_zero_scales():
     """The pad rows the kernel must write as 0x00 are 0x00 in the oracle too (both arms), located by the section-2.3 formulas."""
     torch.manual_seed(3)

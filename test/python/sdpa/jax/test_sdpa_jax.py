@@ -14,6 +14,7 @@ import pytest
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.host_only_test
 def test_missing_ffi_header(monkeypatch, tmp_path):
     from cudnn._cake import loader
     from cudnn.sdpa import jax_runtime
@@ -33,6 +34,7 @@ def test_missing_ffi_header(monkeypatch, tmp_path):
     assert "Install compatible JAX and jaxlib" in str(error.value)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("library_dir", ["lib", "lib64", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu"])
 def test_bridge_links_cudnn_from_library_dir(monkeypatch, tmp_path, library_dir):
     from cudnn._cake import loader

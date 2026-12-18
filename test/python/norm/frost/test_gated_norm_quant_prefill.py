@@ -132,6 +132,7 @@ def _at_offset(dtype, shape, offset):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config and the constructor
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_config_plan_and_the_two_empty_tables():
     """The plan of the served form: 48 heads of 128 = 6144 elements a row, a half-warp per head, one thread block of 768 threads
     per row, no shared memory -- and the two audit tables, both empty: the kernel holds no barrier and no shared-memory buffer."""
@@ -146,30 +147,35 @@ def test_config_plan_and_the_two_empty_tables():
         kcfg.validate_cfg(dict(HEADS=48))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("heads", ("48", 48.0, True, None))
 def test_declines_a_head_count_that_is_not_an_int(heads):
     with pytest.raises(TypeError, match="heads must be an int"):
         make_entry("cpu", heads=heads)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("heads", (0, 1, -2, 3, 47, 66, 4096))
 def test_declines_a_head_count_outside_the_structure(heads):
     with pytest.raises(ValueError, match=r"heads must be an even number in 2 \.\. 64"):
         make_entry("cpu", heads=heads)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("heads", UNSERVED_HEADS)
 def test_declines_an_unserved_head_count_by_name(heads):
     with pytest.raises(NotImplementedError, match=rf"serves heads 48 .*got heads {heads}$"):
         make_entry("cpu", heads=heads)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("eps", (0.0, -1e-6, float("inf"), float("nan"), 1e-50, 1e39, "1e-6", None, True, 10**400))
 def test_declines_an_eps_that_is_not_a_finite_positive_float(eps):
     with pytest.raises(ValueError, match="eps must be a finite positive float"):
         make_entry("cpu", eps=eps)
 
 
+@pytest.mark.host_only_test
 def test_eps_enters_the_form_as_its_fp32_value():
     """The symbol's form text names the fp32 bits of ``eps`` (the constant the kernel adds); the compile key keeps the caller's
     float: two values that round to one fp32 value are two keys of one kernel text."""
@@ -179,6 +185,7 @@ def test_eps_enters_the_form_as_its_fp32_value():
     assert str(make_entry("cpu", eps=1e-5).cfg).endswith("eps3727c5ac") and make_entry("cpu", eps=1).cfg.EPS == 1.0
 
 
+@pytest.mark.host_only_test
 def test_form_keywords_are_required_and_validated_by_name():
     """``bf16`` and ``quant`` are required keywords.  ``bf16`` is a bool; ``quant`` names the quantization: the one served word,
     the words of the family the step does not serve (by name, with the function that has a form without codes), and anything
@@ -209,6 +216,7 @@ def test_form_keywords_are_required_and_validated_by_name():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the operands
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_served_operands_pass_the_host_checks():
     """What the entry serves, on the host: every row count band, both forms, taller outputs, both row shapes of every slab,
     ``o`` / ``z`` as the rows of a wider slab or as one token of every sequence, one tensor as ``o`` and ``z``, ONE row of a slab
@@ -241,6 +249,7 @@ def test_served_operands_pass_the_host_checks():
     assert _check(least, device_cc=(10, 0)) == 3
 
 
+@pytest.mark.host_only_test
 def test_the_output_set_follows_the_form():
     """``codes`` is the caller's buffer in every form; ``out`` is required by the form that writes it and declined by the form
     that does not (a tensor passed there would stay unwritten)."""
@@ -312,6 +321,7 @@ def _mutations():
     }
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_typed_declines_name_the_operand(name):
     """Every decline of an operand: its type, on the binding check, on the support check and on a call of an entry -- in front
@@ -328,6 +338,7 @@ def test_typed_declines_name_the_operand(name):
     assert not k.compiled, "declined in front of the compile and the launch"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("name", INPUTS + OUTPUTS)
 def test_declines_a_view_whose_lazy_negative_bit_is_set(name):
     """A launch reads and writes the bytes at an operand's address, and the values of a view with torch's lazy negative bit are
@@ -360,6 +371,7 @@ def test_declines_a_view_whose_lazy_negative_bit_is_set(name):
         k(*_call(ops))
 
 
+@pytest.mark.host_only_test
 def test_declines_a_written_operand_that_overlaps_another_operand():
     """An output may share no byte it writes with any other operand: the two outputs with each other, and each with every
     input.  The rows of a taller output past the call's rows are not written and may share bytes; an input that is the rows of a
@@ -394,6 +406,7 @@ def test_declines_a_written_operand_that_overlaps_another_operand():
     assert not k.compiled
 
 
+@pytest.mark.host_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_operands()
     assert _bind(ops, device="cpu") == 3
@@ -403,6 +416,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
         make_entry("cuda:1", bf16=True)(*_call(ops))
 
 
+@pytest.mark.host_only_test
 def test_row_count_declines_by_type():
     k = make_entry("cpu")
     for call in (k.compile, k.cfg_for):
@@ -420,6 +434,7 @@ def test_row_count_declines_by_type():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the launch step on stand-ins (the order behind a pending allocation, the device scope)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("bf16", (False, True))
 def test_a_call_orders_its_launch_behind_a_pending_record_over_what_it_writes(monkeypatch, bf16):
     """The entry owns no output, and a caller may pass another entry's buffer: IN FRONT of the launch and on the LAUNCH stream,
@@ -450,6 +465,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_what_it_writes(mo
     assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the launch alone"
 
 
+@pytest.mark.host_only_test
 def test_compile_and_launch_run_under_the_entrys_device(monkeypatch):
     """The device is implicit state like the stream: the trace-compile, and a call's whole launch step -- the launch stream, the
     order behind a pending allocation, the launch -- run inside the scope of the ENTRY's device and leave it again.  On
@@ -488,6 +504,7 @@ def test_compile_and_launch_run_under_the_entrys_device(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the compute-capability gate, the compile key, the launch facts
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     ops = _host_operands()
     for cc in ((9, 0), (9, 9), (8, 0), (8, 9), (12, 0), (12, 1), (11, 0)):
@@ -497,11 +514,13 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert all(entry.cc_supported(cc) for cc in ((10, 0), (10, 3), (10, 7), (10, 9))) and not entry.cc_supported(None)
 
 
+@pytest.mark.host_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="CUDA tensors only"):
         _check(_host_operands())
 
 
+@pytest.mark.host_only_test
 def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
     """The capability decline a CALLER reaches: an entry's calls run the binding checks, and the part is gated in ``compile()``.
     On MODELLED part facts (an entry for ``cuda:0`` with the device's compute capability patched: no device is touched)
@@ -532,6 +551,7 @@ def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
         assert not k.compiled
 
 
+@pytest.mark.host_only_test
 def test_compile_key_is_plan_time_only():
     """The key is the config alone: no row count, no operand, no stride.  Two entries of one form share it; the other form, the
     other ``eps`` have their own."""
@@ -541,6 +561,7 @@ def test_compile_key_is_plan_time_only():
     assert not hasattr(k, "buffers") and not hasattr(k, "outputs"), "the entry owns no output"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("bf16", (False, True))
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(bf16):
     """One thread block per row, 768 threads, no shared memory -- on every device and on an entry built without one -- and the
@@ -553,6 +574,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(bf16
         assert k.kernel_symbols_for(rows) == ()
 
 
+@pytest.mark.host_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     k = make_entry("cpu")
     form = k.form_for(3)
@@ -576,6 +598,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.host_only_test
 def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
     k = make_entry("cpu")
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(MAX_ROWS)
@@ -588,6 +611,7 @@ def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
         k.kernel_symbols_for(1)
 
 
+@pytest.mark.host_only_test
 def test_launch_arguments_are_the_addresses_and_the_row_strides_in_bytes():
     """The kernel's runtime arguments in launch order; the address of ``out`` is 0 on the form that does not write it."""
     ops = _host_operands(5)
@@ -601,6 +625,7 @@ def test_launch_arguments_are_the_addresses_and_the_row_strides_in_bytes():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the DSL gates (installed -> version floor -> the part's target -> the compiler that assembles it)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     from cudnn.frost import buffers
 
@@ -611,6 +636,7 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert entry._dsl_version_error() is None
 
 
+@pytest.mark.host_only_test
 def test_declines_a_missing_dsl(monkeypatch):
     from cudnn.frost import buffers
 
@@ -619,6 +645,7 @@ def test_declines_a_missing_dsl(monkeypatch):
         assert "nvidia-cutlass-dsl >= 4.8.0" in msg and "not installed" in msg
 
 
+@pytest.mark.host_only_test
 def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     """A version floor does not guarantee the part's target: with the version gate passed and a DSL whose target list lacks
     ``sm_107a`` cc 10.7 is declined naming the target, cc 10.0 / 10.3 are admitted.  The version gate runs first: the target probe
@@ -639,6 +666,7 @@ def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     assert "found 4.7.0" in entry._dsl_error((10, 7))
 
 
+@pytest.mark.host_only_test
 def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
     """cc 10.7 under a DSL whose compiler is the CUDA 12 toolchain flavour: declined BEFORE JIT, naming the compiler found and the
     one required.  cc 10.0 / 10.3 are served by both flavours.  The seam is this entry's own module."""
@@ -659,6 +687,7 @@ def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
     assert entry._dsl_error((10, 7)) is None, "a DSL build that reports no compiler is not declined by the compiler gate"
 
 
+@pytest.mark.host_only_test
 def test_a_dsl_that_reports_no_compiler_reaches_the_compile(monkeypatch):
     """A DSL build that exports no compiler version (``cutlass.base_dsl.version_info`` without ``CUDA_VERSION``): the entry's
     seam answers ``None`` -- never the import's own error -- and the compiler gate declines nothing, on cc 10.7 as elsewhere."""
@@ -677,6 +706,7 @@ def test_a_dsl_that_reports_no_compiler_reaches_the_compile(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the export and the import boundary
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_family_export_resolves_to_the_entry():
     import importlib
 
@@ -685,6 +715,7 @@ def test_family_export_resolves_to_the_entry():
     assert entry.NAME == kcfg.NAME and set(entry.__all__) >= {"GatedNormQuantPrefill", "check_binding", "check_support", "cc_supported", "make_cfg"}
 
 
+@pytest.mark.host_only_test
 def test_top_level_export_resolves_to_the_entry():
     """``cudnn.GatedNormQuantPrefill`` is the family's class, reached lazily: a row of the package's lazy table with its install
     hint, and not a name ``import *`` loads."""
@@ -693,6 +724,7 @@ def test_top_level_export_resolves_to_the_entry():
     assert "GatedNormQuantPrefill" in cudnn._OPTIONAL_DEPENDENCY_INSTALL_HINTS and "GatedNormQuantPrefill" not in cudnn.__all__
 
 
+@pytest.mark.host_only_test
 def test_constructing_an_entry_imports_neither_the_dsl_nor_the_kernel():
     """The lazy boundary, in fresh interpreters: what a statement imports is a DELTA against an empty interpreter.  Importing
     cudnn loads none of the family's modules; the family package, the config module and the host entry load neither torch nor
@@ -796,6 +828,7 @@ def _amplitudes(exponents):
     return torch.tensor([0.0 if e is None else 2.0**e for e in exponents], dtype=FP64)
 
 
+@pytest.mark.host_only_test
 def test_constructed_rows_have_the_stated_bytes_on_the_host():
     """The references against literals: in a row of positive signs the placed columns carry the stated code bytes and the zero
     of the gate the code 0x00; in a row of negative signs the same codes with the sign bit (a negative zero is 0x80); the value
@@ -815,6 +848,7 @@ def test_constructed_rows_have_the_stated_bytes_on_the_host():
         decided_out(exact_operands(torch.ones(HEAD_DIM, dtype=torch.float64), signs_of(1)), eps=midway)
 
 
+@pytest.mark.host_only_test
 def test_rows_of_other_magnitudes_are_decided_on_the_host():
     """The builder at other magnitudes of ``o``, against literals: a head far below ``sqrt(eps)`` normalizes against ``eps``
     (``2**-56 / sqrt(eps)`` times the target), a head far above it is the target itself; at the smallest ``eps`` a head of
@@ -832,6 +866,7 @@ def test_rows_of_other_magnitudes_are_decided_on_the_host():
         _constructed(1, amplitude=_amplitudes((-56,)))
 
 
+@pytest.mark.host_only_test
 def test_tree_heads_tell_the_associations_of_the_sum_apart_on_the_host():
     """The constructed heads against a host replay of three associations of the sum of squares (IEEE fp32): the documented tree,
     a thread that adds its eight squares one after another, and the lanes paired at the offsets 8, 4, 2, 1.  ``x`` overflows
@@ -909,6 +944,7 @@ def _render(tmp_path, arch, specs):
     return compiler, kept, rejected
 
 
+@pytest.mark.host_only_test
 @pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_has_no_synchronization_and_the_stated_rounding_chain(arch, cc, tmp_path):

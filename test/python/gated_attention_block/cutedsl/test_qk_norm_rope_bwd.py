@@ -234,6 +234,7 @@ def _check_dw(got, want64):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_moved_bytes_matches_the_bandwidth_budget():
     """397B: rows/token = h_q + 2*h_kv = 36; Q/K three passes + 4 B rstd, V two passes."""
     t, h_q, h_kv, d = 1, 32, 2, 256
@@ -243,6 +244,7 @@ def test_moved_bytes_matches_the_bandwidth_budget():
     assert moved_bytes(t, h_q, h_kv, d, apply_norm=False) == 36 * 1024
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "d, rope_dim, threads, match",
     [(250, 64, 128, "multiple of 8"), (256, 24, 128, "multiple of 16"), (256, 96, 128, "power of two"), (256, 64, 100, "multiple of the 32 lanes")],
@@ -264,6 +266,7 @@ def test_compile_time_refusals():
         compile_qk_norm_rope_bwd(**base, apply_norm=True, want_dw=True, n_ctas_policy="fixed:0")
 
 
+@pytest.mark.host_only_test
 def test_compile_time_refuses_rows_per_group_below_one(monkeypatch):
     """``rows_per_group`` is a row count per lane group. 0 would trace lane groups that own no
     rows and record ``rows_per_cta == 0`` (``n_ctas_for`` then divides by it), a negative value
@@ -286,6 +289,7 @@ def test_compile_time_refuses_rows_per_group_below_one(monkeypatch):
             kern.compile_qk_norm_rope_bwd(**kw, rows_per_group=bad)
 
 
+@pytest.mark.host_only_test
 def test_rows_per_group_default_resolves_per_arm(monkeypatch):
     """``rows_per_group=None`` -> 1 with the norm, 2 for the RoPE-only adjoint (each arm's
     measured optimum); an explicit value is honoured. CPU-only: ``cute.compile`` stubbed."""
@@ -306,6 +310,7 @@ def test_rows_per_group_default_resolves_per_arm(monkeypatch):
     assert norm.n_ctas_cap == 100 * CTAS_PER_SM
 
 
+@pytest.mark.host_only_test
 def test_n_ctas_is_per_class_sm_fill_or_fixed():
     """``min(row_groups_x, cap)`` PER CLASS; the cap is SMs x CTAS_PER_SM under
     ``sm_fill`` and N under ``fixed:N``. Hand-built recipes: no compile."""
@@ -334,6 +339,7 @@ def test_n_ctas_is_per_class_sm_fill_or_fixed():
     assert CTAS_PER_SM == 8
 
 
+@pytest.mark.host_only_test
 def test_execute_refusals_are_typed_and_pre_compile():
     """Presence in BOTH directions for x / rstd / weights / dW partials / seq_lens,
     dtype and H per operand, the partial plane's exact geometry -- all on the
@@ -473,6 +479,7 @@ def _host_launch(r, ops, **over):
     )
 
 
+@pytest.mark.host_only_test
 def test_execute_refuses_a_dense_operand_off_the_16_byte_access_grid():
     """Every ``[T, H, D]`` operand is traced with a SYMBOLIC token stride, so only the host can
     check that the stride is a whole number of 16-B accesses: a band of a slab whose width is
@@ -902,6 +909,7 @@ def _mask_pins(device):
         _key_padding_and_causal_mask(s, s, is_causal=False, causal_bottom_right=True, **kw)
 
 
+@pytest.mark.host_only_test
 def test_reference_mask_arm_pins_on_the_host():
     """The index-arithmetic pins and the two refusals need no GPU."""
     _mask_pins(torch.device("cpu"))

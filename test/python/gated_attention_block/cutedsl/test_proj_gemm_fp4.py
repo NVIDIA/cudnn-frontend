@@ -280,6 +280,7 @@ def describe(plan: ProjGemmPlan) -> str:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 @pytest.mark.parametrize("fmt", sorted(_PAIRS))
 def test_pairing_table_accepts_each_claimed_pair_and_resolves_its_default_scale_dtype(fmt):
@@ -294,6 +295,7 @@ def test_pairing_table_accepts_each_claimed_pair_and_resolves_its_default_scale_
     assert block_scale_pairing(dtype=_FP8, w_dtype=_FP8, sf_dtype=None, block_size=32, label="mx") == (_cudnn_sf("FP8_E8M0"), 32)
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 @pytest.mark.parametrize(
     "a_word, w_word, sf_name, block, match",
@@ -337,6 +339,7 @@ def test_pairing_table_rejects_every_unlisted_pair(a_word, w_word, sf_name, bloc
             _Projection(m=256, k=512, n=512, name="t", out_dtype=torch.bfloat16, block_scale=True, **kw).check_support()
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_pairing_table_validates_the_scale_storage_dtype_at_construction():
     """A scale dtype the table accepts must also have a torch STORAGE dtype (what ``_sf_view`` re-views the blob as),
@@ -362,6 +365,7 @@ def test_pairing_table_validates_the_scale_storage_dtype_at_construction():
             build_proj_gemm(m=256, k=512, n=512, dtype=_FP8, label="t", block_scale=True, pin_frost=False)
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_fp4_needs_block_scale_and_the_dense_gemm_takes_one_dtype():
     """No dense fp4 MMA exists: an e2m1 side without ``block_scale`` is a ValueError, and so is a per-weight dtype
@@ -380,6 +384,7 @@ def test_fp4_needs_block_scale_and_the_dense_gemm_takes_one_dtype():
         _Projection(m=256, k=512, n=512, dtype=torch.bfloat16, w_dtype=_FP8, name="t").check_support()
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 @pytest.mark.parametrize("fmt", sorted(_PAIRS))
 def test_alpha_stays_forbidden_and_k_stays_a_multiple_of_32_for_every_pair(fmt):
@@ -402,6 +407,7 @@ def test_alpha_stays_forbidden_and_k_stays_a_multiple_of_32_for_every_pair(fmt):
     _Projection(m=256, k=512, n=512, name="t", out_dtype=torch.bfloat16, block_scale=True, **kw).check_support()
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_sm103_tile_configs_are_refused_on_a_block_scale_plan():
     """The sm103 block-scale template orders its rings A, B, SFA, SFB; on Rubin's 327 KiB budget its SF roots
@@ -418,6 +424,7 @@ def test_sm103_tile_configs_are_refused_on_a_block_scale_plan():
         build_proj_gemm(m=256, k=512, n=512, dtype=_FP8, label="mx", block_scale=True, tile_config=sm103, pin_frost=False)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "rows, k, block, expect",
     [
@@ -445,6 +452,7 @@ def test_sf_helpers_take_the_block(rows, k, block, expect):
     assert SF_BLOCK_SIZES == (16, 32)
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_blocked_sf_at_block_16_matches_the_byte_formula():
     """The NVFP4 blob (``K/16`` e4m3 scales per row) uses the SAME F8_128x4 byte formula -- the block only
@@ -464,6 +472,7 @@ def test_blocked_sf_at_block_16_matches_the_byte_formula():
             assert all(int(blob[f8_128x4_byte(rows, c, cols_pad)]) == 0 for c in range(sf_k))
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_runner_checks_operand_dtypes_and_the_packed_fp4_extent():
     """The graph carries the dtypes and the kernel binds a pointer, so before this widening a wrong ``w`` was
@@ -500,6 +509,7 @@ def test_runner_checks_operand_dtypes_and_the_packed_fp4_extent():
     _check_operand(ProjGemmPlan(graph=None, a=None, b=None, c=None, m=1, k=1, n=1, label="probe"), None, "a", None)
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_sf_view_follows_the_plans_block_and_scale_dtype():
     """``_sf_view`` sizes the blob by the plan's ``block_size`` and re-views a uint8 blob as the plan's scale dtype:
@@ -545,6 +555,7 @@ def test_sf_view_follows_the_plans_block_and_scale_dtype():
         _sf_view(mx, blob32.view(_FP8), "sf_a", m)
 
 
+@pytest.mark.host_only_test
 @requires_fp4
 def test_make_tensor_desc_reports_the_logical_k_of_an_fp4x2_tensor():
     """THE tier-1 pin the block's shape checks are written against: for a ``float4_e2m1fn_x2`` tensor stored

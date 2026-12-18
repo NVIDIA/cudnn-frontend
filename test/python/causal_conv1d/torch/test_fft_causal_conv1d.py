@@ -136,6 +136,7 @@ def test_fft_causal_conv1d_runs_on_a_thread_with_no_cuda_context(path):
         torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_long_fft_fake_buffer_formula_matches_backend_query():
     _require_fft_causal_conv1d()

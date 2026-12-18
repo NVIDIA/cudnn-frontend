@@ -976,6 +976,7 @@ def _compile_variants():
         cute.compile(kernel, *args, options=f"--gpu-arch {os.environ['CUTE_DSL_ARCH']} --enable-tvm-ffi")
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
 def test_sm100_blk128_offline_compile(arch):
@@ -994,6 +995,7 @@ def test_sm100_blk128_offline_compile(arch):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_sm120_blk128_quantizer_offline_compile():
     from cudnn.block_sparse_attention import _interface

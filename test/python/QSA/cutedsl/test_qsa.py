@@ -121,6 +121,7 @@ def assert_close(actual, expected):
     assert diff.item() <= bound
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_signature():
     tail = ["sel_blocks", "lo", "hi", "blk_base", "tok_base", "block_first", "block_last", "scale", "block_size"]
@@ -136,6 +137,7 @@ def test_signature():
     assert inspect.signature(qsa_backward).parameters["deterministic"].default is False
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("first", ["cudnn.QSA.api", "cudnn.ops"])
 def test_exports_in_fresh_process(first):

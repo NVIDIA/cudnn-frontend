@@ -45,6 +45,7 @@ def test_allow_host_sync_disarms_the_detector():
     assert _late_api().execute() == 1.0
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_every_covered_directory_exists():
     """A renamed test directory silently drops out of the detector; fail instead."""
@@ -54,6 +55,7 @@ def test_every_covered_directory_exists():
     assert not missing, f"rule8_detector.COVERED_DIRS names directories that no longer exist: {missing}"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_detector_arms_the_frontend_api_directories_only():
     from rule8_detector import TEST_ROOT, covered

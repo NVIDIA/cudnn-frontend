@@ -144,6 +144,7 @@ def _check(got, want64, dtype):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_moved_bytes_counts_three_reads_two_writes_and_the_optional_og():
     t, h, d = 8192, 32, 256
     assert moved_bytes(t, h, d, has_og=False) == 5 * t * h * d * 2
@@ -153,6 +154,7 @@ def test_moved_bytes_counts_three_reads_two_writes_and_the_optional_og():
     assert moved_bytes(1, 32, 256, has_og=True) == 96 * 1024
 
 
+@pytest.mark.host_only_test
 def test_validate_shape_rejects():
     with pytest.raises(ValueError, match="multiple of 8"):
         validate_shape(250, 128)
@@ -160,6 +162,7 @@ def test_validate_shape_rejects():
         validate_shape(256, 100)
 
 
+@pytest.mark.host_only_test
 def test_recipe_refusals_are_typed_and_pre_compile():
     """Presence (both ways), dtype and H are checked on the HOST before the
     artifact is touched (Rule 1: no silent fallback, no silent ignore)."""
@@ -203,6 +206,7 @@ def test_recipe_refusals_are_typed_and_pre_compile():
         compile_sigmoid_gate_bwd(dtype=torch.float32, h=8, d=256, has_og=False, has_seq_lens=False)
 
 
+@pytest.mark.host_only_test
 def test_launch_refuses_an_operand_off_the_16_byte_access_grid():
     """Every ``[T, H, D]`` operand is traced with a SYMBOLIC token stride, so only the host can
     check that the stride is a whole number of 16-B accesses: a band of a slab whose width is
@@ -474,6 +478,7 @@ def test_gate_bwd_397b_geometry_on_rubin(want_og):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_gate_bwd_delta_geometry_is_the_chains():
     """The reduction order the delta reproduces is defined by the chain's row geometry (8 threads x 64-element chunks); the
     kernel keeps its own copy of the two numbers so this module does not import the chain -- pinned equal here, so a
@@ -807,6 +812,7 @@ def test_gate_bwd_default_artifacts_are_byte_identical():
     assert c.compiled is not a.compiled and c.has_amax_do is True and c.n_ctas_cap > 0 and a.n_ctas_cap == 0
 
 
+@pytest.mark.host_only_test
 def test_moved_bytes_counts_the_e4m3_og_at_one_byte():
     t, h, d = 8192, 32, 256
     assert moved_bytes(t, h, d, has_og=True, og_bytes=1) == 5 * t * h * d * 2 + t * h * d

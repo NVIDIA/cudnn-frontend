@@ -7,7 +7,7 @@ import importlib
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 
 @pytest.mark.parametrize(

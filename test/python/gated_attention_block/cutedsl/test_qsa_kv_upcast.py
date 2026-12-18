@@ -69,6 +69,7 @@ requires_rubin = pytest.mark.requires_rubin
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_geometry_couplings_and_views():
     upcast._validate_geometry()
     assert upcast.ROWS == upcast.UNITS_PER_ITEM * upcast.ROW_TILE == 2176
@@ -92,6 +93,7 @@ def test_geometry_couplings_and_views():
         upcast.q_items_view(torch.randn(1, 1, 5, D, dtype=torch.bfloat16), H_KV)
 
 
+@pytest.mark.host_only_test
 def test_declines_are_typed(monkeypatch):
     with pytest.raises(ValueError, match="top_k must be a multiple of 4"):
         upcast.validate_params(h_kv=2, top_k=502, page_size=16, zero_fill="full")

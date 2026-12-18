@@ -60,6 +60,7 @@ def test_frost_facts_are_shims_onto_the_common_device_info():
     assert F.device_name(0) == d.device_name
 
 
+@pytest.mark.host_only_test
 def test_dsl_target_error_names_a_device_zero_of_another_part(monkeypatch):
     """A kernel for the current device cannot be built when the DSL would target another part's device 0."""
     from cudnn.frost import device as F
@@ -77,6 +78,7 @@ def test_dsl_target_error_names_a_device_zero_of_another_part(monkeypatch):
     assert F.dsl_target_error() is None, "a named target stands"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "current,target,declined",
     [

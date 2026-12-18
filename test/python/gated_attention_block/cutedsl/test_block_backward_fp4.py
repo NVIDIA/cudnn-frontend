@@ -179,6 +179,7 @@ _FP4_EXECUTE_KWARGS = ("w_o_t", "w_o_t_sf")
 _FP4_ARTIFACTS = _MX_EXECUTE_KWARGS + _FP4_EXECUTE_KWARGS
 
 
+@pytest.mark.host_only_test
 def test_the_fp4_surface_is_an_appended_keyword_only_tail():
     """Host, no GPU: ``w_o_t`` / ``w_o_t_sf`` are the LAST two parameters of ``execute`` and of the convenience wrapper, after the MXFP8
     artifacts, keyword-only and defaulted (public signatures evolve append-only), with the gradient-scale margin ``grad_scale_margin_log2``
@@ -263,6 +264,7 @@ def fp4_launch_formula_from_facts(blk) -> int:
     return mx_bwd.mxfp8_launch_formula_from_facts(blk) + extra
 
 
+@pytest.mark.host_only_test
 def test_fp4_launch_formula_reproduces_the_derivations():
     """Host, no GPU: 15 / 16 at the bitwise cell (w4 / an fp4 W_o), 15 / 16 RoPE-only, 14 / 15 MHA, 30 / 31 at the padded GQA cell --
     the MXFP8 chain's fused counts (its PROLOGUE / dual-axis dO / EPILOGUE launches) over the row's single-launch block-scale dQ, plus

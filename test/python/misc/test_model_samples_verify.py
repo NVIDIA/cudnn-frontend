@@ -37,7 +37,7 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 VERIFY_SYMBOL = (

@@ -9,7 +9,7 @@ from cuda.bindings import runtime as cudart
 
 from cudnn.tensor_adapter import get_compute_capability
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 
 @pytest.mark.parametrize("backend", ["torch", "cuda"])

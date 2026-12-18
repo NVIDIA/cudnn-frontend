@@ -102,6 +102,7 @@ def _raw(x):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "declare, knob",
     [
@@ -232,6 +233,7 @@ def _assert_form_and_aliasing(blk, ws, views, mode):
         ws.zero_()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("declare, mode", _SERVED_FORMS)
 def test_the_views_of_a_declared_block_alias_the_workspace(declare, mode):
     """The layout is a fact of the declaration: on a DECLARED block of each served form the accessor hands out the form's keys --
@@ -274,6 +276,7 @@ def _cold_views(blk, ws):
     return views, [f"{name} -> {x.dtype} on {x.device}" for name, x in ops.made if x.untyped_storage().data_ptr() != home]
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("declare, mode", _SERVED_FORMS)
 def test_a_cold_first_call_makes_no_tensor(declare, mode):
     """The accessor allocates nothing on its FIRST call either, on any device: with the package's item-size memo empty -- what a

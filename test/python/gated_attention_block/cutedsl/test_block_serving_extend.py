@@ -251,11 +251,13 @@ def _assert_stage_in_pipeline_position(blk, page_size):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_page_size_align_is_the_serving_stacks_granularity():
     assert PAGED_KV_PAGE_ALIGN == 16 and PAGED_KV_PAGE_ALIGN % 4 == 0  # a 4-token sparse block never straddles a page
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("page_size", list(_PAGES) + [48, 256])
 def test_a_legal_page_size_builds_the_stage_in_pipeline_position(page_size):
@@ -263,6 +265,7 @@ def test_a_legal_page_size_builds_the_stage_in_pipeline_position(page_size):
     _assert_stage_in_pipeline_position(blk, page_size)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("page_size", _PAGES)
 def test_a_packed_declaration_builds_the_same_stage(page_size):
@@ -275,6 +278,7 @@ def test_a_packed_declaration_builds_the_same_stage(page_size):
     assert blk._cache_write.batch * blk._cache_write.seq_len == meta["t"]
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_zero_is_off_and_builds_no_stage():
     blk, *_ = _make_block(_SMALL_D256, 1, 64)
@@ -285,6 +289,7 @@ def test_zero_is_off_and_builds_no_stage():
     assert blk_thd.paged_kv_page_size == 0 and blk_thd._cache_write is None
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "page_size, exc, match",
@@ -305,6 +310,7 @@ def test_page_size_validator_rows(page_size, exc, match):
         _make_packed_block(_SMALL_D256, _PACKED_LENS, paged_kv_page_size=page_size)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_page_size_must_hold_whole_sparse_blocks_on_a_qsa_geometry():
     # 16 % 4 == 0 is implied by the alignment row; the cross-field row still exists so the message names the block size
@@ -319,6 +325,7 @@ def test_page_size_must_hold_whole_sparse_blocks_on_a_qsa_geometry():
     assert blk.paged_kv_page_size == 32 and isinstance(blk._sdpa, _SparseSdpa) and isinstance(blk._cache_write, _CacheWrite)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_typed_declines_at_declaration_name_the_feature():
     with pytest.raises(NotImplementedError, match="save_for_backward"):
@@ -410,6 +417,7 @@ def test_typed_declines_at_declaration_name_the_feature():
     assert blk16p._cache_write.dtype == torch.float16
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_the_workspace_carve_is_unchanged_by_write_through():
     """The pools and the slot mapping are the caller's; the stage reserves nothing, so the carve is the dense block's --
@@ -423,6 +431,7 @@ def test_the_workspace_carve_is_unchanged_by_write_through():
     assert plain_p._layout() == wt_p._layout()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_moved_bytes_counts_every_operand_once_in_and_once_out():
     from cudnn.gated_attention_block.kernels.cache_write import moved_bytes
@@ -434,6 +443,7 @@ def test_moved_bytes_counts_every_operand_once_in_and_once_out():
     assert blk._cache_write.moved_bytes(torch.int64) == 2 * 2 * t * 2 * 256 * 2 + t * 8
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_the_stage_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     """Rule 7: the stage's ``check_support`` reads the installed CuTe DSL version BEFORE importing its kernel module and
@@ -1012,6 +1022,7 @@ def test_write_through_on_the_other_bf16_pipelines(pipeline):
     assert torch.equal(_bits(_rows_at(k_cache, slot2, page_size)), _bits(k_rows)) and torch.equal(_bits(_rows_at(v_cache, slot2, page_size)), _bits(v_rows))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_fuse_cache_write_rows_are_typed_and_the_fused_arm_owns_the_write():
     """``fuse_cache_write`` (appended; None = AUTO): the paged write-through FOLDED into the fused norm + RoPE projection's epilogue
@@ -1417,6 +1428,7 @@ def _slot_table(lay, geom, t, act_dtype):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_extend_declaration_builds_the_paged_sdpa_stage_and_the_capture_safe_projections():
     blk, inp, out, samples = _declare_extend(4, 512, max_kv_len=512, page=16)
@@ -1440,6 +1452,7 @@ def test_extend_declaration_builds_the_paged_sdpa_stage_and_the_capture_safe_pro
     assert blk._layout() == plain._layout()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_extend_o_slot_is_aliased_by_no_other_stage_scratch():
     """The bounded-token contract (pad rows of ``out`` exactly 0 over a once-zeroed workspace) rests on the ``o`` slot being written by
@@ -1501,6 +1514,7 @@ def _declare_dense_sparse_paged():
     )
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_extend_typed_declines_match_the_envelope_row_by_row(monkeypatch):
     """Every row of the EXTEND declines table is reachable at declaration with exactly the message the envelope publishes for it --
@@ -1662,6 +1676,7 @@ def test_extend_argument_rows_are_typed():
             _declare_extend_with(2, 128, dict(good, sample_block_table=torch.zeros(2, 4, dtype=torch.int32)))
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_extend_write_through_declines_still_fire_first():
     """``quant`` / ``save_for_backward`` with the attribute are the write-through's typed declines, heard before anything of the
@@ -2505,6 +2520,7 @@ def test_extend_capture_of_the_first_execute_replays_with_new_lengths_tables_and
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_num_tokens_live_is_the_last_execute_parameter_with_default_none():
     """The append-only rule on the public ``execute`` signature: ``num_tokens_live`` (default ``None`` = the declared capacity) was appended
@@ -2541,6 +2557,7 @@ def test_num_tokens_live_is_the_last_execute_parameter_with_default_none():
     assert list(slot_params)[-1] == "t_live" and slot_params["t_live"].default is None
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("width", [64, 0], ids=["rope_dim_64", "rope_dim_0"])
 def test_token_rows_flatten_every_admitted_form_including_a_zero_width_rope_table(width):
@@ -3338,6 +3355,7 @@ def _row_cos(a, b):
     return torch.nn.functional.cosine_similarity(a.float().flatten(1), b.float().flatten(1), dim=1)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "oracle, block, exempt",
@@ -3364,6 +3382,7 @@ def test_model_shape_gated_o_scope_exempts_only_the_bf16_neighbour_across_magnit
     assert exempt or float((got - want).abs()) > 2e-2
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_model_shape_gated_o_bar_sees_the_wrong_channel_a_token_row_cosine_does_not():
     """A token row of 24 heads x 256 at 0.5 with ONE channel whose oracle is 1.9921875.  A block reading 3.0 there leaves the row's cosine

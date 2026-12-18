@@ -82,6 +82,7 @@ def test_every_listed_cell_collects(name, collected_ids):
     )
 
 
+@pytest.mark.host_only_test
 def test_nightly_only_rows_name_a_reason_and_a_kept_twin():
     with open(os.path.join(_TIERS, "nightly_only_reasons.tsv"), newline="") as fh:
         rows = list(csv.reader(fh, delimiter="\t"))
@@ -91,6 +92,7 @@ def test_nightly_only_rows_name_a_reason_and_a_kept_twin():
     assert all(len(row) == 3 and row[1].strip() and row[2].strip() for row in rows), "every demoted cell needs a reason and a kept twin"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("arch", _SMOKE_ARCHES)
 def test_smoke_code_paths_cover_exactly_the_listed_cells(arch):
     with open(os.path.join(_TIERS, f"smoke_{arch}_code_paths.tsv"), newline="") as fh:
@@ -122,6 +124,7 @@ def test_an_arch_without_a_smoke_list_has_an_empty_smoke_tier_and_says_so():
     assert "[tiers]" not in _collect_run([module], env={"CUDNN_TEST_TIER_ARCH": "cc999"}).stderr
 
 
+@pytest.mark.host_only_test
 def test_the_tier_hook_is_pinned_ahead_of_the_mark_plugins_deselection(request):
     """`-m smoke` / `-m "not nightly_only"` see the tier markers only if the conftest's pytest_collection_modifyitems runs before
     the built-in mark plugin's (deselect_by_mark).  Plain impls run last-registered-first, which puts the conftest first today;

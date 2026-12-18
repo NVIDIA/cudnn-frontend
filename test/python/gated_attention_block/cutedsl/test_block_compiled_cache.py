@@ -106,6 +106,7 @@ def _stub_cute_compile(monkeypatch, calls):
 # ---------------------------------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_every_block_compile_site_goes_through_the_compiled_plan_cache():
     """No bare ``cute.compile(`` is left in the kernel files (the five develop sites, plus the cache write where its module is in the
     tree); each passes ``compile_cached`` its key and symbol."""
@@ -123,6 +124,7 @@ def test_every_block_compile_site_goes_through_the_compiled_plan_cache():
 # ---------------------------------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("use_pdl", [False, True])
 def test_the_plain_modules_key_on_their_file_digest_and_the_memo_dict_key(monkeypatch, use_pdl):
     """Cache keys include the source digest, function tag and all compile flags."""
@@ -175,6 +177,7 @@ def test_the_plain_modules_key_on_their_file_digest_and_the_memo_dict_key(monkey
     assert [k[-3:] for k in keys[1:]] == [(True, 16, "torch.int32"), (True, 16, "torch.int64")] and all(k[:-3] == key[:-3] for k in keys[1:])
 
 
+@pytest.mark.host_only_test
 @requires_cache_write_kernel
 def test_the_cache_write_site_keys_on_its_file_digest_and_the_memo_dict_key(monkeypatch):
     """``cache_write`` (the serving write-through) hands ``compile_cached`` ``template_key(globals(), {"key": <the dict key>},
@@ -200,6 +203,7 @@ def test_the_cache_write_site_keys_on_its_file_digest_and_the_memo_dict_key(monk
     assert len(calls) == 3 and len({c["cache_key"] for c in calls}) == 3 and len(kern_cw.compiled_cache) == 3
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "template, params, symbol",
     [
@@ -272,6 +276,7 @@ def test_the_disable_switch_compiles_as_before_and_persists_nothing(monkeypatch,
     assert not list(tmp_path.rglob("entry.json")), "a stub object has no export_to_c: nothing is committed"
 
 
+@pytest.mark.host_only_test
 def test_the_memo_switch_off_lets_a_trace_time_spy_see_every_dict_miss(monkeypatch):
     """The module dict stays the FIRST memo (a repeat key never reaches ``compile_cached``); behind it, with
     ``CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO=0`` every dict miss is a real trace (a spy on ``cute.compile`` counts one call per

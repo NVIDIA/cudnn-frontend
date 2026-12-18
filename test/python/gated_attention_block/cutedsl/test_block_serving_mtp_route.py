@@ -221,6 +221,7 @@ def _check_route(r: DecodeRoute, want, *, group, s_q, policy):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_the_single_unit_table_and_the_rule():
     """ONE ordered table of single-unit widths (16, 32, 64); THE rule = the narrowest width of the FORM's table holding the packed
     rows, else 0 (past the table) -- the 64-column width for a packed group of >= 2 heads over a dense cache or over pages under the
@@ -250,6 +251,7 @@ def test_the_single_unit_table_and_the_rule():
     assert not config_sm107.decode_d256_wide_tile_admits(16, True, False) and config_sm107.decode_d256_wide_tile_admits(16, False, False)
 
 
+@pytest.mark.host_only_test
 def test_the_64_column_width_is_in_the_table_and_the_cap_restores_the_former_route():
     """The 64-column entry of the table routes the 24 / 2 step at ``S_q = 4`` -- 48 rows -- in ONE unit through the unchanged rule and
     the adapter's route; ``S_q`` 6 .. 8 (72 .. 96 rows) in TWO units of it (the adapter's token-unit arm on the widest width);
@@ -276,6 +278,7 @@ def test_the_64_column_width_is_in_the_table_and_the_cap_restores_the_former_rou
             decode_route(geom, 4, max_q_tile=bad)
 
 
+@pytest.mark.host_only_test
 def test_the_adapters_route_under_the_cap_is_the_former_rule_verbatim():
     """``config_sm107.decode_d256_q_tile(max_q_tile=32)`` equals the shared SM100 rule with the Rubin constants (16, 32) at every
     ``(S_q, group)``: the cap is the route before the 64-column width landed, value for value -- the A/B's "develop behaviour" arm.
@@ -299,6 +302,7 @@ def test_the_adapters_route_under_the_cap_is_the_former_rule_verbatim():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_constants_and_policies():
     # the served bound is the former one, in the former meaning: 32 tokens per sequence (the 32-column tile unpacked); the prefill
     # route's 128 packed rows carry their own name; the claimed bound stays 4 on the measured widths
@@ -314,6 +318,7 @@ def test_constants_and_policies():
     assert DECODE_MAX_ROWS == max(w for w in D256_DECODE_SINGLE_UNIT_Q_TILES if w <= 32)  # the widest width the UNPACKED form rides
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("policy", DECODE_ROUTE_POLICIES)
 @pytest.mark.parametrize("group", sorted(_GROUPS))
 def test_the_route_per_policy_at_every_served_group(group, policy):
@@ -346,6 +351,7 @@ def test_the_route_per_policy_at_every_served_group(group, policy):
             assert r.decode_tile and r.token_units == 1 and r.kv_streams == group and r.n_q == (16 if s_q <= 16 else 32) and not r.claimed, r
 
 
+@pytest.mark.host_only_test
 def test_the_corner_groups():
     """MHA stays the unpacked 16-column tile (one stream: one head per KV head); group 32 (64 / 2) packs on the 32-column tile at ``S_q = 1``,
     on the 64-column tile at ``S_q = 2`` and on the prefill tile up to 128 rows (two units of the 64-column tile under ``token_units``);
@@ -413,6 +419,7 @@ def _former_route(geom, s_q, policy):
     return (_T, n_q, 1, False, g) if n_q else (None, 0, 0, False, 0)
 
 
+@pytest.mark.host_only_test
 def test_the_unpacked_fallback_to_32_tokens_and_the_decline_past_it(monkeypatch):
     """The served envelope is the former one: past the packed routes the step rides the decode tile UNPACKED (one head per CTA,
     ``group`` streams) up to ``S_q = DECODE_MAX_ROWS = 32`` tokens -- 32 / 2 at ``S_q`` 9 .. 32 cell by cell (16 columns to 16 tokens,
@@ -645,6 +652,7 @@ def test_declaration_facts_on_the_prefill_route_and_the_policy_knob(monkeypatch)
         )
 
 
+@pytest.mark.host_only_test
 def test_the_prefill_routes_q_lengths_are_a_workspace_slot_not_plan_owned_memory(monkeypatch):
     _rubin_reading(monkeypatch)
     """The paged THD leg's per-sequence Q lengths on the prefill route (the constant ``S_q`` of every sequence) are a ``[B]`` int32 slot
@@ -674,6 +682,7 @@ def test_the_prefill_routes_q_lengths_are_a_workspace_slot_not_plan_owned_memory
     assert callable(getattr(on, "_fill_decode_q_lens", None))
 
 
+@pytest.mark.host_only_test
 def test_the_envelope_names_the_policy_and_the_claimed_bound(monkeypatch):
     from cudnn.frost import buffers
 
@@ -762,6 +771,7 @@ def _pin_route(case):
 _ORACLE_CELLS = [(16, 4), (16, 5), (16, 8), (8, 5), (8, 8), (8, 9), (8, 16), (4, 17), (4, 32), (12, 4), (12, 8), (16, 12), (16, 32)]
 
 
+@pytest.mark.host_only_test
 def test_the_sm100_line_has_no_token_unit_arm_and_takes_the_prefill_tile_at_any_batch():
     """The MTP step on the SM100 line (``decode_route(device_cc=(10, 0))``, 2026-10-29): no token-unit arm -- ``token_units`` is 1 on
     every decode-tile cell under BOTH policies (they coincide), the paged prefill tile packed at ANY batch for a group dividing 128 (the

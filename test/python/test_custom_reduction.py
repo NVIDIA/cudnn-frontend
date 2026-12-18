@@ -24,6 +24,7 @@ requires_cudnn_v9_29 = pytest.mark.skipif(
 )
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_surface_is_public():
     assert hasattr(cudnn, "custom_reduction_identity")
     assert hasattr(cudnn.pygraph, "custom_reduction")
@@ -34,6 +35,7 @@ def test_custom_reduction_surface_is_public():
     assert hasattr(cudnn.data_type, "BYTE_BOOLEAN")
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_node_type_preserves_existing_values():
     # CUSTOM_REDUCTION is appended; it must never renumber an existing member.
     assert cudnn.NodeType.BLOCK_SCALE_DEQUANTIZE.value == 42
@@ -63,6 +65,7 @@ def test_custom_reduction_refuses_a_cudnn_backend_older_than_9_29(cudnn_handle):
     assert calls == []
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_identity_is_typed_and_bit_exact():
     numeric_cases = [
         (cudnn.data_type.INT8, -1, "FF"),
@@ -92,6 +95,7 @@ def test_custom_reduction_identity_is_typed_and_bit_exact():
         assert identity.raw_hex == expected_bits
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_identity_rejects_lossy_or_invalid_construction():
     for dtype in (
         cudnn.data_type.HALF,
@@ -112,6 +116,7 @@ def test_custom_reduction_identity_rejects_lossy_or_invalid_construction():
         cudnn.custom_reduction_identity(cudnn.data_type.BOOLEAN, True)
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_public_signature():
     parameters = inspect.signature(cudnn.pygraph.custom_reduction).parameters
     assert list(parameters) == [
@@ -344,6 +349,7 @@ def test_two_custom_reducers_capture_distinct_callbacks_until_build(cudnn_handle
     assert all("nodes" in json.loads(repr(proxy._target)) for proxy in retained_child_proxies)
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_floating_identity_is_exact():
     exact_cases = [
         (cudnn.data_type.FLOAT, 0.5, "3F000000"),
@@ -385,6 +391,7 @@ def test_custom_reduction_floating_identity_is_exact():
         cudnn.custom_reduction_identity(cudnn.data_type.UINT32, 2**64)
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_identity_accepts_numpy_scalars():
     np = pytest.importorskip("numpy")
     float32_max = np.finfo(np.float32).max
@@ -428,6 +435,7 @@ def test_custom_reduction_identity_accepts_numpy_scalars():
             cudnn.custom_reduction_identity(cudnn.data_type.DOUBLE, np.longdouble(1) / 3)
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_byte_boolean_identity():
     true_identity = cudnn.custom_reduction_identity(cudnn.data_type.BYTE_BOOLEAN, True)
     false_identity = cudnn.custom_reduction_identity(cudnn.data_type.BYTE_BOOLEAN, False)
@@ -593,6 +601,7 @@ def test_custom_reduction_body_constants(cudnn_handle):
         graph._lowered_graph.build_operation_graph()
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_modifiers_match_the_cpp_keys():
     for helper, key in (
         (cudnn.reduction_modifiers.sum, "cudnn_frontend.reduction_modifiers.sum.v1"),
@@ -1269,6 +1278,7 @@ def test_custom_reduction_keeps_an_explicit_output_type_when_the_input_type_chan
     assert y.data_type == cudnn.data_type.FLOAT
 
 
+@pytest.mark.host_only_test
 def test_byte_boolean_maps_to_torch_bool_and_boolean_keeps_it():
     torch = pytest.importorskip("torch")
     assert cudnn.datatypes._cudnn_to_torch_data_type(cudnn.data_type.BYTE_BOOLEAN) is torch.bool
@@ -1276,6 +1286,7 @@ def test_byte_boolean_maps_to_torch_bool_and_boolean_keeps_it():
     assert cudnn.datatypes._torch_to_cudnn_data_type(torch.bool) == cudnn.data_type.BOOLEAN
 
 
+@pytest.mark.host_only_test
 def test_custom_reduction_wrapper_passes_a_namedtuple_argument_as_a_tuple():
     pytest.importorskip("torch")
 
@@ -1306,6 +1317,7 @@ def test_custom_reduction_wrapper_passes_a_namedtuple_argument_as_a_tuple():
 _ARG_RULES = ("torch", "xla", "ignore_nan")
 
 
+@pytest.mark.host_only_test
 def test_reduction_modifiers_arg_helpers_set_the_rule_key_and_exact_identities():
     dt = cudnn.data_type
     rule = cudnn.reduction_modifiers.ArgNanRule
@@ -1332,6 +1344,7 @@ def test_reduction_modifiers_arg_helpers_set_the_rule_key_and_exact_identities()
     assert defaulted["identity_values"][1].data_type == dt.INT32
 
 
+@pytest.mark.host_only_test
 def test_reduction_modifiers_rule_takes_the_enum_or_its_value():
     for helper in (cudnn.reduction_modifiers.argmax, cudnn.reduction_modifiers.argmin):
         for name in _ARG_RULES:
@@ -1492,6 +1505,7 @@ def _expected_arg_operations(is_max, rule):
     ], ("10", "9")
 
 
+@pytest.mark.host_only_test
 def test_reduction_modifiers_arg_bodies_hold_their_rule_on_a_host_model():
     # Checks the operations and port order of each body, then folds every row of 1 to 3 special values from the
     # helper's identity in every element order and operand side, with the reducer body's compare semantics.

@@ -8,6 +8,7 @@ import pytest
 import cudnn
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="cuDNN GNN APIs are not supported on Windows")
 def test_gnn_mha_bindings_do_not_depend_on_build_headers():

@@ -301,6 +301,7 @@ _FP4_EXECUTE_KWARGS = ("w_o_t", "w_o_t_sf")  # the fp4 weight modes' appended pa
 _ARTIFACTS = _MX_EXECUTE_KWARGS
 
 
+@pytest.mark.host_only_test
 def test_the_mxfp8_surface_is_an_appended_keyword_only_tail():
     """Host, no GPU: the MXFP8 backward's four artifacts follow the fp8 tail on ``execute`` and on the convenience wrapper, and the fp4
     weight modes' two (``w_o_t`` / ``w_o_t_sf``) are the LAST parameters -- keyword-only and defaulted, in the declared order (public
@@ -534,6 +535,7 @@ def mxfp8_launch_formula_from_facts(blk) -> int:
     )
 
 
+@pytest.mark.host_only_test
 def test_mxfp8_launch_formula_reproduces_the_derivations():
     """Host, no GPU: the COMPUTED expectation reproduces the module docstring's derivations under the fused block table and the row's
     single-launch dQ (``shipped_dq_launches``: q = 1 on the block-scale arm too) -- 15 at the bitwise cell (norm, GQA 8/2: the block's
@@ -1350,6 +1352,7 @@ def _dh_flip_fixture(*, t: int = 512, n: int = 512, dm: int = 32, seed: int = 0)
     return got, ref64, deq, deq_ref, deq_w_t, torch.zeros(t, dtype=torch.float64)
 
 
+@pytest.mark.host_only_test
 def test_seeded_dh_flip_attributed_form_rejects_what_the_cast_does_not_explain():
     """The seeded ``dh`` form's mutation pin (host, no device).  One legitimate ``dqkvg8`` flip (``_dh_flip_fixture``) puts exactly its
     ``dh`` row outside the bf16 bound: the plain form (``_assert_grad_close``) REJECTS it, the flip-attributed form accepts it.  The same

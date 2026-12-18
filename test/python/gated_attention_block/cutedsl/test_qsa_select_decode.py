@@ -125,6 +125,7 @@ def _oracle_counts(positions, top_k, block_size):
 # --------------------------------------------------------------------------------------------- the count rule (CPU)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("rows_per_seq", [1, 2, 3, 4, 5])
 def test_decode_row_counts_equal_the_oracle_count_rule_per_draft_row(rows_per_seq):
     """Every residue of the step-0 position modulo the block size, kv lengths from the identity region to past it:
@@ -149,6 +150,7 @@ def test_decode_row_counts_equal_the_oracle_count_rule_per_draft_row(rows_per_se
     assert torch.equal(shared_pos, pos[:, 0]) and torch.equal(shared_counts, counts[:, 0])
 
 
+@pytest.mark.host_only_test
 def test_decode_row_counts_are_clamped_to_the_cache_and_to_zero():
     kv = torch.tensor([1, 4, 4096], dtype=torch.int32)
     _, counts = decode_row_positions_and_counts(kv, 1, QSA_BLOCK_SIZE, 64, list_per_sequence=True)

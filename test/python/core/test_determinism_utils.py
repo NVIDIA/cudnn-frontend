@@ -12,6 +12,7 @@ import determinism_utils as checks
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.host_only_test
 def test_bit_comparison_rejects_signed_zero_and_nan_payload_changes():
     for left, right in ((0, -2147483648), (0x7FC00001, 0x7FC00002)):
         a = torch.tensor([left], dtype=torch.int32).view(torch.float32)
@@ -21,6 +22,7 @@ def test_bit_comparison_rejects_signed_zero_and_nan_payload_changes():
             checks.assert_bitwise({"out": a}, {"out": b})
 
 
+@pytest.mark.host_only_test
 def test_comparison_requires_all_outputs_and_metadata():
     expected = {"out": torch.ones(2), "dq": torch.ones(2)}
     with pytest.raises(AssertionError, match="names changed"):
@@ -30,6 +32,7 @@ def test_comparison_requires_all_outputs_and_metadata():
             checks.assert_bitwise({"out": changed, "dq": expected["dq"]}, expected)
 
 
+@pytest.mark.host_only_test
 def test_snapshot_detaches_reused_storage_and_rejects_nonfinite():
     value = torch.ones(3)
     saved = checks.snapshot({"out": value})
@@ -56,6 +59,7 @@ def test_replay_detects_changed_gradient_with_reused_storage():
         checks.assert_replays(launch, repeats=1)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 def test_fp8_snapshot_checks_finiteness_without_changing_payload(dtype):
     values = torch.tensor([0.0, -0.0, 1.0, -2.0]).to(dtype)
@@ -91,6 +95,7 @@ def test_infinity_sentinels_are_explicit_and_keep_sign_and_nan_checks(tmp_path, 
     checks.assert_golden("sentinels", {}, outputs, allowed_inf=allowed)
 
 
+@pytest.mark.host_only_test
 def test_golden_requires_exact_outputs_and_never_overwrites(tmp_path, monkeypatch):
     monkeypatch.setattr(checks, "runtime", lambda: {"sm": [10, 0]})
     monkeypatch.delenv("CUDNN_DETERMINISM_GOLDENS", raising=False)
@@ -111,6 +116,7 @@ def test_golden_requires_exact_outputs_and_never_overwrites(tmp_path, monkeypatc
         checks.assert_golden("missing", inputs, outputs)
 
 
+@pytest.mark.host_only_test
 def test_suite_local_goldens_and_explicit_directories(tmp_path, monkeypatch):
     monkeypatch.setattr(checks, "runtime", lambda: {"sm": [10, 0]})
     suite_goldens = tmp_path / "suite" / "goldens"

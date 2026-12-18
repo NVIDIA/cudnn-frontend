@@ -131,6 +131,7 @@ def _one_gate_rows(first=GATE_M8, last=GATE_M88_5):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the width's structure, the thread plan, the launch knobs
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("width", (WIDTH,) + UNSERVED_WIDTHS)
 def test_width_decides_full_warps_and_one_barrier_of_every_thread(width):
     """Whatever the structurally valid width: one vector per thread, full warps, at most 1024 threads, one fp32 word of shared
@@ -143,6 +144,7 @@ def test_width_decides_full_warps_and_one_barrier_of_every_thread(width):
     assert buffer["elems"] == cfg.WARPS and buffer["refilled_in_a_launch"] is False
 
 
+@pytest.mark.host_only_test
 def test_served_width_and_its_plan():
     cfg = _cfg()
     assert kcfg.SERVED_WIDTH == (WIDTH,) and MAX_ROWS == 160
@@ -150,24 +152,28 @@ def test_served_width_and_its_plan():
     assert make_row_entry("cpu").launch_shape_for(MAX_ROWS) == ((MAX_ROWS, 1, 1), (768, 1, 1), 96), "the barrier's count is the launch's block"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("width", (8, 0, -256, 128, 300, WIDTH + 8, WIDTH + 128, kcfg.MAX_WIDTH + 256))
 def test_declines_a_width_outside_the_structure(width):
     with pytest.raises(ValueError, match="width must be a multiple of 256"):
         make_row_entry("cpu", width=width)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("width", (float(WIDTH), str(WIDTH), None, True))
 def test_declines_a_width_that_is_not_an_int(width):
     with pytest.raises(TypeError, match="width must be an int"):
         make_row_entry("cpu", width=width)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("width", UNSERVED_WIDTHS)
 def test_declines_a_structurally_valid_width_it_does_not_serve(width):
     with pytest.raises(NotImplementedError, match=f"serves width {WIDTH}.*got width {width}"):
         make_row_entry("cpu", width=width)
 
 
+@pytest.mark.host_only_test
 def test_launch_knobs_validate_by_name():
     """``pdl`` ``None`` is off; ``pdl_release`` ``None`` follows ``pdl``; the release needs the wait; a knob is a ``bool`` or
     ``None``.  The form text names the width and the launch arm, one text per arm."""
@@ -192,6 +198,7 @@ def test_launch_knobs_validate_by_name():
         kcfg.validate_cfg(kcfg.Cfg(WIDTH=WIDTH, PDL=False, PDL_RELEASE=True))
 
 
+@pytest.mark.host_only_test
 def test_opt_out_overrides_an_explicit_knob(monkeypatch):
     """Under the process-wide opt-out of programmatic dependent launch an explicit ``pdl=True, pdl_release=True`` is the plain
     arm; the release without the wait is still the constructor's decline."""
@@ -241,6 +248,7 @@ def _at_offset(dtype, shape, offset):
     return t
 
 
+@pytest.mark.host_only_test
 def test_served_operands_pass_the_host_checks():
     """What the entry serves, on the host: the row counts 1 .. 160, caller-owned or entry-owned outputs, taller outputs, ``attn``
     and ``gate`` as the rows of two wider slabs with DIFFERENT row strides (each whole 16-byte vectors), a repeated row (stride
@@ -329,6 +337,7 @@ def _mutations():
     return table
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_typed_declines_name_the_operand(name):
     """One mutation per decline: the type, and a message that names the operand.  Every decline is raised by host metadata
@@ -340,6 +349,7 @@ def test_typed_declines_name_the_operand(name):
         _bind(ops)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("name", entry.INPUT_SLOTS + entry.OUTPUT_SLOTS)
 def test_declines_a_view_whose_lazy_negative_bit_is_set(name):
     """A launch reads and writes the bytes at an operand's address, and the values of a view with torch's lazy negative bit are
@@ -379,6 +389,7 @@ def test_declines_a_view_whose_lazy_negative_bit_is_set(name):
         k(**served)
 
 
+@pytest.mark.host_only_test
 def test_only_the_live_rows_of_an_output_count_as_written():
     """The overlap rule follows what a launch touches: the rows of a taller output past the call's rows may share bytes with
     another operand; its live rows may not."""
@@ -392,6 +403,7 @@ def test_only_the_live_rows_of_an_output_count_as_written():
         _bind(dict(ops, codes=codes, scales=scales_live))
 
 
+@pytest.mark.host_only_test
 def test_operands_that_only_touch_are_served():
     """The overlap rule is one of half-open byte ranges: an output that starts at the byte where another operand ends shares no
     byte with it.  ``attn``, ``gate``, ``codes`` and ``scales`` laid back to back in ONE buffer bind; the same ``scales`` moved
@@ -410,6 +422,7 @@ def test_operands_that_only_touch_are_served():
         entry.check_binding(_cfg(), attn, gate, codes, inside)
 
 
+@pytest.mark.host_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_operands()
     with pytest.raises(ValueError, match="every operand must live on one device, the entry's.*attn is on cpu"):
@@ -421,6 +434,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
     assert _bind(ops, device="cpu") == 3
 
 
+@pytest.mark.host_only_test
 def test_declines_an_operand_that_overlaps_an_entry_owned_output():
     """An output the call does not pass is the entry's own buffer of the row count, and a tensor an earlier call returned can come
     back as an operand: a ``scales`` laid inside the entry-owned ``codes``, or a ``gate`` read from them, is declined by name
@@ -446,6 +460,7 @@ def test_declines_an_operand_that_overlaps_an_entry_owned_output():
     assert not k.compiled
 
 
+@pytest.mark.host_only_test
 def test_compile_and_outputs_decline_a_bad_row_count():
     k = make_row_entry("cpu")
     for method in (k.compile, k.outputs):
@@ -468,6 +483,7 @@ def test_compile_and_outputs_decline_a_bad_row_count():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the order of a launch behind an entry-owned allocation (cudnn.frost.init_order), on stand-ins
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_the_entry_owned_pair_is_recorded_before_a_launch_can_find_it(monkeypatch):
     """The record of a pair's allocation, on stand-ins (no device): both tensors are allocated and only THEN one event is
     recorded on the stream that is current at that moment, with the whole byte range of each, BEFORE the entry holds the pair.
@@ -496,6 +512,7 @@ def test_the_entry_owned_pair_is_recorded_before_a_launch_can_find_it(monkeypatc
     )
 
 
+@pytest.mark.host_only_test
 def test_a_call_orders_its_launch_behind_a_pending_record_over_the_outputs_it_writes(monkeypatch):
     """The wiring, on stand-ins with the launch intercepted (no device): IN FRONT of the launch and on the LAUNCH stream, a call
     is ordered behind a pending record over the bytes of an output it writes -- passed, or the entry's own -- and behind none
@@ -526,6 +543,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_the_outputs_it_wr
     assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the launch alone"
 
 
+@pytest.mark.host_only_test
 def test_a_declined_call_compile_or_outputs_allocates_nothing_and_leaves_no_record(monkeypatch):
     """A decline touches nothing, on stand-ins (no device).  Whatever declines a call or a ``compile(rows)`` that would use an
     entry-owned pair -- a part the kernel does not serve, a DSL gate, a binding check, the row count, a host device -- runs IN
@@ -574,6 +592,7 @@ def test_a_declined_call_compile_or_outputs_allocates_nothing_and_leaves_no_reco
     assert [c[0] for c in s.calls] == ["empty", "empty", "enter", "record", "leave"] and len(k._pending) == 1 and set(k.buffers) == {3}
 
 
+@pytest.mark.host_only_test
 def test_compile_and_launch_run_under_the_entrys_device(monkeypatch):
     """The device is implicit state like the stream: the trace-compile, and a call's whole launch step -- the entry-owned pair, the
     launch stream, the order behind a pending allocation, the launch -- run inside the scope of the ENTRY's device and leave it
@@ -611,6 +630,7 @@ def test_compile_and_launch_run_under_the_entrys_device(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the compute-capability gate, the compile key, the launch facts
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     ops = _host_operands()
     for cc in ((9, 0), (9, 9), (8, 0), (8, 9), (12, 0), (12, 1), (11, 0)):
@@ -620,11 +640,13 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert all(entry.cc_supported(cc) for cc in ((10, 0), (10, 3), (10, 7), (10, 9))) and not entry.cc_supported(None)
 
 
+@pytest.mark.host_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="CUDA tensors only"):
         _check(_host_operands())
 
 
+@pytest.mark.host_only_test
 def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
     """The capability decline a CALLER reaches: an entry's calls run the binding checks, and the part is gated in ``compile()``.  On
     MODELLED part facts (an entry for ``cuda:0`` with the device's compute capability patched: no device is touched)
@@ -655,6 +677,7 @@ def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
         assert not k.compiled and not k.buffers
 
 
+@pytest.mark.host_only_test
 def test_compile_key_is_plan_time_only():
     """One key per entry whatever the row count; it changes with each field of the config."""
     k = make_row_entry("cpu", (True, None))
@@ -667,6 +690,7 @@ def test_compile_key_is_plan_time_only():
         k.cfg_for(MAX_ROWS + 1)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm, arm_id):
     """EVERY served row count, 1 .. 160, per launch arm: one thread block per row, the config's threads and shared memory; the
@@ -682,6 +706,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm,
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(MAX_ROWS), "nothing is compiled: no symbol"
 
 
+@pytest.mark.host_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     k = make_row_entry("cpu", (True, None))
     form = k.form_for(7)
@@ -708,6 +733,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.host_only_test
 def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
     k = make_row_entry("cpu")
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(MAX_ROWS)
@@ -720,6 +746,7 @@ def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
         k.kernel_symbols_for(1)
 
 
+@pytest.mark.host_only_test
 def test_launch_arguments_are_the_addresses_and_each_inputs_row_stride_in_bytes():
     ops = _host_operands(5)
     attn = torch.zeros(5, WIDTH + 8, dtype=BF16)[:, :WIDTH]
@@ -747,6 +774,7 @@ _DSL_GATES = {
 }
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("case", sorted(_DSL_GATES))
 def test_dsl_gates_decline_by_name_in_order(case, monkeypatch):
     """The gates of the installed CuTe DSL, in their order: installed, the version floor, the part's target, the compiler that
@@ -775,6 +803,7 @@ def test_dsl_gates_decline_by_name_in_order(case, monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: exports and the import boundary
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_family_exports_resolve_to_the_entry():
     import importlib
 
@@ -788,11 +817,13 @@ def test_family_exports_resolve_to_the_entry():
             module.NoSuchName
 
 
+@pytest.mark.host_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     assert cudnn.AttentionGateRowQuantDecode is entry.AttentionGateRowQuantDecode
     assert "AttentionGateRowQuantDecode" in cudnn._LAZY_OPTIONAL_IMPORTS and "AttentionGateRowQuantDecode" in cudnn._OPTIONAL_DEPENDENCY_INSTALL_HINTS
 
 
+@pytest.mark.host_only_test
 def test_constructing_an_entry_imports_neither_the_dsl_nor_the_kernel():
     """The lazy boundary, in fresh interpreters: what a statement imports is a DELTA against an empty interpreter.  Importing
     cudnn loads none of the family's modules; the family packages, the config module and the host entry load neither torch nor
@@ -831,6 +862,7 @@ def test_constructing_an_entry_imports_neither_the_dsl_nor_the_kernel():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the reference's own parts, its declared zones, and what separates it from the family's other class
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.host_only_test
 def test_reference_encoder_is_the_format():
     """The reference's own parts, on the host: its E4M3 table is the format's (every code decodes to its table value in torch's
     E4M3 dtype), its encoder inverts the table, sends every exact midpoint to the even code and agrees with torch's own
@@ -853,6 +885,7 @@ def test_reference_encoder_is_the_format():
     assert int((scale.view(torch.int32) == ROW_FLOOR_BITS).sum()) == ROW_KNEE_PATTERN + 1, "the floor holds for every magnitude up to the knee and for no other"
 
 
+@pytest.mark.host_only_test
 def test_reference_zones_are_the_declared_ones():
     """The three zones of the gated value as the reference states them, on the host, written out as numbers.  The margin is
     ``2 (|g| + 5)`` fp32 units, with ``|a| x 2**-148`` more at the three gates whose sigmoid is an fp32 subnormal (-87.5, -88,
@@ -895,6 +928,7 @@ def test_reference_zones_are_the_declared_ones():
 _OFF_THE_NEAREST = ((0x739C, 0xC292, 0x3EFA, 0x3EFB), (0xF39C, 0xC292, 0xBEFA, 0xBEFB), (0x6BDD, 0xC279, 0x3EFC, 0x3EFD))
 
 
+@pytest.mark.host_only_test
 def test_the_other_gate_class_reference_is_not_this_class_reference_on_recorded_pairs():
     """The family's two classes are two functions, and neither's reference serves the other.  ``AttentionGateQuantDecode`` is the
     QUOTIENT through the precise exponential: its reference holds the true nearest bf16 wherever the gated value lies more than
@@ -916,6 +950,7 @@ def test_the_other_gate_class_reference_is_not_this_class_reference_on_recorded_
     assert not bool(decided.any()) and bool(((_bits(first) == _bits(chain)) | (_bits(second) == _bits(chain))).all()), "this class admits both neighbours"
 
 
+@pytest.mark.host_only_test
 def test_reference_refuses_a_wrong_chain_at_every_gate_of_the_rows_of_one_gate():
     """What the device cell of the rows that hold ONE gate each can see, shown on the host with the step's output emulated by
     the per-row rule.  Emulated from the true nearest gated values, every row is held to the reference.  With one defect
@@ -1091,6 +1126,7 @@ def _scale_chain(defs, stored, barrier):
     return None
 
 
+@pytest.mark.host_only_test
 @pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_synchronizes_once_and_waits_before_every_global_access(arch, cc, tmp_path):

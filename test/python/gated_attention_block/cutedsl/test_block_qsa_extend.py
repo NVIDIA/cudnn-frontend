@@ -579,6 +579,7 @@ def _declare_extend(geom_kw=GEOM_SMALL, batch=1, s_q=128, *, page=16, n_pages=16
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 def test_extend_declaration_facts_route_carve_and_window_plan():
     """The route and the form's facts, device-free: ``"auto"`` at ``S_q x next_pow2(index_heads) <= 64`` builds the DECODE step (today's cells untouched),
     past it the EXTEND step -- ``_IndexerExtend`` in the indexer's slot before the sparse core, ``fuse_prepare`` reading False, the cache write's RING
@@ -866,6 +867,7 @@ def test_every_indexer_writer_carries_the_declared_rounding(monkeypatch):
     assert [kw["rounding"] for kw in seen] == list(INDEX_COMPRESS_ROUNDINGS)
 
 
+@pytest.mark.host_only_test
 def test_extend_envelope_facts_are_published_and_the_tail_is_append_only(monkeypatch):
     """The envelope's EXTEND facts on a Rubin reading (the DSL state MODELED as the served one, the sibling modules' convention): ``index_select_forms
     == ("auto", "decode", "extend")``, ``index_extend_ring_rows_min == 3 == index_state_rows_extra`` (the kernel's ``min_ring_rows(..., ring_write=False)``,

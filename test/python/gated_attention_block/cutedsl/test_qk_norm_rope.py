@@ -94,6 +94,7 @@ def _check(got, want, dtype):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("d, lanes, chunks", [(64, 8, 1), (128, 16, 1), (256, 32, 1), (512, 32, 2)])
 def test_lane_partition(d, lanes, chunks):
     """One 16-byte access per lane per chunk, and a row never straddles a warp."""
@@ -102,6 +103,7 @@ def test_lane_partition(d, lanes, chunks):
     assert lanes * chunks * 8 == d
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize(
     "d, rope_dim, threads, match",
     [
@@ -117,6 +119,7 @@ def test_validate_shape_rejects(d, rope_dim, threads, match):
         validate_shape(d, rope_dim, threads)
 
 
+@pytest.mark.host_only_test
 def test_moved_bytes_counts_a_read_and_a_write_of_q_and_k():
     t, h_q, h_kv, d = 8192, 32, 2, 256
     rows = t * (h_q + h_kv)
@@ -275,6 +278,7 @@ def test_rope_only_and_norm_are_distinct_cache_entries():
     assert compile_qk_norm_rope(**kw, apply_norm=False).compiled is off.compiled, "the RoPE-only recipe must itself be a cache hit"
 
 
+@pytest.mark.host_only_test
 def test_rope_only_rejects_weights_and_rstd():
     """Both directions, typed, and BEFORE any compile (so this runs on every box):
 
@@ -335,6 +339,7 @@ def test_rope_only_rejects_weights_and_rstd():
     _QkNormRope(g0, batch=1, seq_len=64, dtype=torch.bfloat16, want_rstd=False, impl="ldg").check_support()
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_block_default_tracks_the_kernel_default():
     """``api.py`` re-declares the deferred-load default so ``import cudnn`` stays
@@ -398,6 +403,7 @@ def test_impl_auto_resolves_and_explicit_tma_declines_loudly():
             assert f"h_q={h_q}" in str(ei.value) and f"h_kv={h_kv}" in str(ei.value), str(ei.value)
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_tile_rows_is_fitted_when_left_default_and_honored_when_given():
     """h_q=8 cannot tile at the measured optimum of 16. Left at None that must
@@ -494,6 +500,7 @@ def test_tma_is_deterministic_and_bitwise_ldg_when_ctas_reuse_the_output_stage()
         assert torch.equal(a, b), f"{name}: tma and ldg disagree at the multi-tile grid, max|diff| = {(a.float() - b.float()).abs().max().item():g}"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_tma_refuses_the_fused_drain_at_one_output_stage():
     """``fused_store_wait=True`` drains AFTER the lanes wrote ``sOut``, so it can only
@@ -603,6 +610,7 @@ def test_tma_k_tail_tile_reads_no_rope_table_row_past_t():
         assert torch.equal(a, b), f"{name}: ldg and tma disagree at the overshooting K tile, max|diff| = {(a.float() - b.float()).abs().max().item():g}"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_tma_compile_cache_keys_on_the_output_ring_depth(monkeypatch):
     """``stages_o`` is a Constexpr of the artifact -- it sizes ``sOut_raw`` and bounds
@@ -640,6 +648,7 @@ def test_tma_compile_cache_keys_on_the_output_ring_depth(monkeypatch):
     assert r1_again.compiled is r1.compiled and len(compiled_stages_o) == 2, "a repeat request is a cache hit, not a recompile"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.L0
 def test_stage_execute_checks_weights_against_the_geometry_both_ways():
     """``_QkNormRope.execute`` names ``geometry.qk_norm`` in a typed ValueError

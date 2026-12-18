@@ -26,7 +26,7 @@ from gated_block_bounds import (  # noqa: E402
     output_bound_stats,
 )
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 DTYPES = pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "f16"])
 

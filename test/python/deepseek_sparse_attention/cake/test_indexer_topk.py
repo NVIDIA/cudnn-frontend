@@ -14,6 +14,7 @@ from cudnn.deepseek_sparse_attention.cake import api
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.host_only_test
 def test_vendor_files_match_record():
     source_root = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "_cake"
     wheel_root = Path(api.__file__).resolve().parents[2] / "_cake"
@@ -28,6 +29,7 @@ def test_vendor_files_match_record():
             assert hashlib.sha1(f"blob {len(wheel_data)}\0".encode() + wheel_data).hexdigest() == expected
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("top_k", [0, 4097, True])
 def test_invalid_topk_never_compiles(top_k, monkeypatch):
     monkeypatch.setattr(api, "_plan", lambda *_: pytest.fail("invalid input reached compiler"))
@@ -39,6 +41,7 @@ def test_invalid_topk_never_compiles(top_k, monkeypatch):
         api.indexer_top_k_forward(q, k, w, cu, cu, top_k)
 
 
+@pytest.mark.host_only_test
 def test_plan_metadata_without_gpu():
     b = api._backend()
     for arch in ("sm_100a", "sm_103a", "sm_107a"):

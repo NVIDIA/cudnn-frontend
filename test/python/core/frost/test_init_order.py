@@ -21,7 +21,7 @@ pytest.importorskip("cudnn")
 from cudnn.frost import capture, init_order  # noqa: E402
 from init_order_schedules import spans_of, stand_ins  # noqa: E402
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 DEV = torch.device("cuda", 5)  # a name for the stand-ins: nothing here touches a device
 RELAXED, RESTORED = ("capture mode", "relaxed"), ("capture mode", "global")

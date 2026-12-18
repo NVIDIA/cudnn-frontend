@@ -298,6 +298,7 @@ def test_epilogue_is_bitwise_the_standalone_launches(want_dw, scale_src):
         assert torch.equal(dw_q_f, dw_q_s) and torch.equal(dw_k_f, dw_k_s), "the one-column-per-block reduce is not the (8, 128) reduce's fixed-order sum"
 
 
+@pytest.mark.host_only_test
 @pytest.mark.parametrize("d, threads", [(256, 48), (256, 16), (256, 80), (256, 112), (128, 24), (128, 40)], ids=lambda v: str(v))
 def test_epilogue_compile_rejects_a_partial_warp(d, threads):
     """``compile_fp8_bwd_epilogue`` refuses a ``threads_per_cta`` that is not a multiple of 32, by name, before any device is

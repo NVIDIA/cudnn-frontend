@@ -227,6 +227,7 @@ def _decl_block(geom_kw=_GEOM, **kw):
 _ABSENT = object()
 
 
+@pytest.mark.host_only_test
 def test_both_spec_classes_are_exported():
     import cudnn.gated_attention_block as pkg
 
@@ -234,6 +235,7 @@ def test_both_spec_classes_are_exported():
     assert "QuantSpec" in pkg.__all__ and "MxQuantSpec" in pkg.__all__
 
 
+@pytest.mark.host_only_test
 def test_mxquantspec_validation():
     """Positive finite floats, E4M3 only (E5M2 is a typed decline), block 32, and D8 on the fused path."""
     with pytest.raises(ValueError, match="positive"):
@@ -562,6 +564,7 @@ def test_mxfp8_gated_sdpa_declines_typed_without_the_adapters_sample_gate(monkey
             st_plain.check_support()
 
 
+@pytest.mark.host_only_test
 def test_mxfp8_gate_reads_the_mxfp8_row_and_the_production_adapter():
     """The gated MXFP8 SDPA stage reads the MXFP8 row's claims (gate at (256, 256), bf16 G) -- not the per-tensor
     row's -- and reaches the block-scale kernel through the adapter's ``sample_gate`` only (no fork).  A head dim

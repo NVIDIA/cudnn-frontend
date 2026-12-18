@@ -19,7 +19,7 @@ import pytest
 import cudnn
 from cudnn._pygraph import pygraph
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
 
 
 def _skip_if_patched():
