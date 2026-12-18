@@ -3096,6 +3096,20 @@ of a draft pass up to its cache write -- a prompt position has no proposal); a p
 of the prompt, on the prompt's decode plan. A prompt of 8,192 tokens is then one pass and one call of the drafter at
 8,191 rows in place of 8,192 decode steps and 8,191 passes of the drafter.
 
+That call has a provider table of its own (`configs.DRAFT_WRITE_PROVIDERS`; as a model of a plan,
+`QwenDenseDrafter.write_model()`): its five blocks, under the names they have in a pass, at 1 to 8,191 rows -- the
+rows of the largest pass but the last. The rows of the drafter's own table serve a pass of the drafter at the row
+counts of a step and say nothing of this call. **Every block of the call is its reference chain in every stack**, and
+its row says so; the lookup is PyTorch's own launch. This is its table in every stack and on every GPU class:
+
+| block | calls per call | provider key | entry [form] |
+|---|---|---|---|
+| token embedding lookup | 1 | `torch.index_select` | torch.index_select |
+| RMSNorm of the embedding rows and of the hidden rows + one quantisation per row over both | 1 | `torch_ref.pre_fc_norm_quantize` | torch_ref.pre_fc_norm_quantize, fallback: reference chain |
+| 8-bit multiply, a scale per weight row and per row of the step | 2 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
+| (residual add +) RMSNorm + quantise per row | 1 | `torch_ref.add_norm_quantize` | torch_ref.add_norm_quantize, fallback: reference chain |
+| attention preparation | 1 | `torch_ref.attention_prepare` | torch_ref.attention_prepare, fallback: reference chain |
+
 It is served where every plan the prompt runs -- the passes, the decode step of a part of one token, the drafter's
 -- is reference chains alone, which is read from the plans (no row whose band is not `same`) and not from the name of
 the stack: a kernel row of the drafter serves the two row counts of a step and has not run at the rows of a part.

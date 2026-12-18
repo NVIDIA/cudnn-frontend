@@ -74,6 +74,13 @@ The attention layer runs on
 ``cudnn.GatedAttentionBlockFwd`` where that block has run at the model's widths (``_block_row``: compute capability
 10.0, the stacks ``native`` and ``fe-entries``, one sequence and four); an override of the block
 (``attention.prompt=torch_ref.attention_prompt``) puts the layer back on its chain.
+
+The drafter's call behind a prompt pass has a table of its own too, ``DRAFT_WRITE_PROVIDERS``: one row per block of the
+call (``wiring.draft_write``: the calls of a draft pass up to its cache write), in every stack, at up to
+``DRAFT_WRITE_ROWS`` rows -- the rows of the largest pass but the last.  Every block of it is its reference chain and
+the table says so on that row; the lookup is PyTorch's own launch, as in every table, and names no fallback.  The rows
+of ``DRAFTER_PROVIDERS`` serve a pass of the drafter at the row counts of a step and say nothing of this call, which
+runs at the rows of a part of a prompt.
 """
 
 from __future__ import annotations
@@ -1033,6 +1040,33 @@ PROMPT_PROVIDERS = {
     "output_head.quantize": [_pass_row("torch_ref.quantize")],
     "output_head": [_pass_row("torch_ref.linear")],
     "token_choice": [ProviderRow(*ANY, "torch.argmax", EVERY, serves="any")],
+}
+
+#: the rows of the drafter's call behind a prompt pass at most: those of the largest pass but the last of its one sequence
+DRAFT_WRITE_ROWS = PASS_ROWS - 1
+_UP_TO_WRITE_ROWS = f"up to {DRAFT_WRITE_ROWS:,} rows"
+
+
+def _write_row(key: str) -> ProviderRow:
+    """A row of the drafter's call behind a prompt pass: the reference chain ``key`` in every stack, at up to ``DRAFT_WRITE_ROWS`` rows."""
+    return ProviderRow(*PASS_RANGE, key, EVERY, serves=_UP_TO_WRITE_ROWS, fallback="reference chain", rows=(1, DRAFT_WRITE_ROWS))
+
+
+#: the blocks of the drafter's call behind a prompt pass (``wiring.draft_write``: the calls of a draft pass up to its cache
+#: write), in the order of the call and under the names they have in a pass.  The call runs once behind a pass, at the
+#: rows of the part but the last of every sequence -- 1 to ``DRAFT_WRITE_ROWS`` -- where a pass of the drafter runs at
+#: the row counts of a step: a row of ``DRAFTER_PROVIDERS`` says nothing of this call, and a row here nothing of a pass.
+#: Every block is its reference chain, in every stack and on every GPU class, named as one in the table a run prints;
+#: the lookup is PyTorch's own launch, which is no chain and names no fallback.  The chains are those of a pass and give
+#: the same bytes at any row count, so the call leaves in the drafter's cache what one pass per position leaves.  A
+#: row above a chain would be a kernel row: it comes with its band, its twin and its lines in the comparison of the
+#: two routes (``tie_out.drafted_prompt_checks``)
+DRAFT_WRITE_PROVIDERS = {
+    "draft.embedding": [ProviderRow(*PASS_RANGE, "torch.index_select", EVERY, serves=_UP_TO_WRITE_ROWS, rows=(1, DRAFT_WRITE_ROWS))],
+    "draft.pre_fc_norm": [_write_row("torch_ref.pre_fc_norm_quantize")],
+    "draft.projection": [_write_row("torch_ref.linear")],
+    "draft.norm_quantize": [_write_row("torch_ref.add_norm_quantize")],
+    "draft.attention.prepare": [_write_row("torch_ref.attention_prepare")],
 }
 
 REGIMES = [
