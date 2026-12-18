@@ -4374,6 +4374,7 @@ _STRUCTURED_OPS = {
             "preceding_transition",
             "open_chunk",
             "positions",
+            "open_piece",
         ),
         attrs=(
             "num_householder",

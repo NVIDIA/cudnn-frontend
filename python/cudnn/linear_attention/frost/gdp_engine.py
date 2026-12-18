@@ -34,6 +34,8 @@ class GdpFrostEngine(BaseEngine):
             raise NotImplementedError("GdpFrostEngine: call_invariant is served by gdp_step_frost, not by this engine")
         if facts.has_open_chunk:
             raise NotImplementedError("GdpFrostEngine: open_chunk is served by gdp_step_frost under call_invariant, not by this engine")
+        if facts.has_positions or facts.has_open_piece:
+            raise NotImplementedError("GdpFrostEngine: positions and open_piece are served by gdp_step_frost under call_invariant, not by this engine")
         if facts.d_qk not in (64, 128):
             raise NotImplementedError(f"GdpFrostEngine: q/k head dim must be 64 or 128, got {facts.d_qk}")
         if facts.d_v not in (64, 128):
@@ -73,6 +75,13 @@ def step_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(f"{engine}: open_chunk requires positions and rows normalized by the caller (use_qk_l2norm off)")
     if facts.has_open_chunk and not facts.overwrite_initial_state:
         raise NotImplementedError(f"{engine}: open_chunk requires overwrite_initial_state: the state pool receives each sequence's state")
+    if facts.has_open_piece and (facts.has_open_chunk or not facts.has_positions):
+        raise NotImplementedError(f"{engine}: open_piece is the carry of a span call: it requires positions and cannot combine with open_chunk")
+    if facts.has_positions and not facts.has_open_chunk:
+        if not facts.has_open_piece or facts.has_state_indices or facts.state_dtype != cudnn.data_type.FLOAT:
+            raise NotImplementedError(f"{engine}: a span call (positions without open_chunk) requires open_piece and an fp32 initial_state row per sequence")
+        if facts.use_qk_l2norm or not facts.overwrite_initial_state:
+            raise NotImplementedError(f"{engine}: a span call requires overwrite_initial_state and rows normalized by the caller (use_qk_l2norm off)")
 
 
 class GdpStepFrostEngine(BaseEngine):

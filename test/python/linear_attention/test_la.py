@@ -4998,6 +4998,206 @@ def test_gdp_open_chunk_slot_moves_between_buffers(backend, cuts, carried):
     assert_slot_bitwise(f"spans cut at {cuts}, slot carried by {carried}", (torch.cat(outs), last[1], last[2]), whole)
 
 
+def new_carry(case, rows):
+    """The two carry buffers of a span call of ``rows`` sequences: zero states and ``open_piece`` rows of NaN."""
+    state = torch.zeros(rows, case.HO, case.V, case.K, device="cuda")
+    return state, torch.full((rows, case.HO, 256, case.K), float("nan"), device="cuda")
+
+
+def span_call(case, spans, state, piece, *, on_device=False, **kw):
+    """One span call over ``spans``, ``(sequence, first token, end token)`` runs of the packed case's sequences, from
+    the rows of ``state`` and ``piece``; ``on_device`` passes the positions as a CUDA tensor.  Returns ``O``."""
+    q, k, v, g, beta = thd_tensors(case)
+    n, bounds = case.n, case.cu.tolist()
+    rows = [(bounds[i] + a, bounds[i] + b) for i, a, b in spans]
+    cu = torch.tensor([0] + [b - a for a, b in rows], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+    positions = [a for _, a, _ in spans]
+    if on_device:
+        positions = torch.tensor(positions, dtype=torch.int64, device="cuda")
+    operands = [torch.cat([t[a * r : b * r] for a, b in rows]) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+    o, back = op("gdp")(*operands, cu, n, initial_state=state, positions=positions, open_piece=piece, **{"batch_invariant": True, "call_invariant": True, **kw})
+    assert back is state
+    return o
+
+
+def slot_long_region(case, chunk_row):
+    """A long-size slot row's long region as fp32 ``[HO, 256, K]``: the layout of an ``open_piece`` row."""
+    from cudnn.linear_attention.frost.common.gdp_slot import LONG_BYTES, slot_tables
+
+    start = slot_tables(case.HK, case.HV, case.HO, True).long
+    return chunk_row[start : start + case.HO * LONG_BYTES].clone().view(torch.float32).view(case.HO, 256, case.K)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("on_device", [False, True], ids=["host-positions", "device-positions"])
+@pytest.mark.parametrize(
+    "cuts",
+    [[4096], [8192], [9216], [8192, 10240], [9216, 10240, 10304], [64, 8128, 10368]],
+    ids=["first-piece", "on-the-first", "inside-a-piece", "boundaries", "mixed", "block-ends"],
+)
+def test_gdp_span_calls_match_one_call(backend, cuts, on_device):
+    """A sequence run as span calls (``positions`` and ``open_piece`` without slots), cut at multiples of 64, each span
+    in buffers of its own that receive the rows the span in front left.  The outputs joined are the one call's bytes.
+    The state row a span leaves is the state at its last 64-token boundary, and past token 8192 its ``open_piece`` row
+    is the long region of a slot after a prefill of the same tokens."""
+    length = 10400
+    case = step_case(seq_lens=[length], H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)
+    outs, at, state, piece = [], 0, None, None
+    for cut in cuts + [length]:
+        last = (state, piece)
+        state, piece = new_carry(case, 1)
+        state.copy_(last[0] if at else start)
+        if at >= 8192:
+            piece.copy_(last[1])
+        outs.append(span_call(case, [(0, at, cut)], state, piece, on_device=on_device))
+        boundary = cut // 64 * 64
+        assert_bitwise(f"state row after tokens {at}..{cut}", state, step_fwd(window(case, 0, boundary), start, call_invariant=True)[1])
+        if boundary >= 8192:
+            slot = slot_run(case, start, [[cut]], long=True)
+            assert_bitwise(f"open_piece row after tokens {at}..{cut}", piece[0], slot_long_region(case, slot[4][0]))
+        at = cut
+    assert_bitwise(f"spans cut at {cuts}", torch.cat(outs), plain[0])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("on_device", [False, True], ids=["host-positions", "device-positions"])
+def test_gdp_span_calls_packed_spans_match_solo(backend, on_device):
+    """Spans of several sequences in one call (a span past the first boundary, whole short sequences, a one-token
+    sequence, a span inside the first piece), then the rest of each: every sequence's joined rows are the one call's,
+    and a span returns in a packed call the bytes and carry rows it returns alone."""
+    seq_lens = [10400, 300, 1, 9000]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    bounds = case.cu.tolist()
+    first = [(0, 0, 8192), (1, 0, 300), (2, 0, 1), (3, 0, 4096)]
+    second = [(3, 4096, 9000), (0, 8192, 10400)]
+    state_a, piece_a = new_carry(case, 4)
+    state_a.copy_(start)
+    o_a = span_call(case, first, state_a, piece_a, on_device=on_device)
+    state_b, piece_b = new_carry(case, 2)
+    state_b.copy_(state_a[[3, 0]])
+    piece_b[1].copy_(piece_a[0])
+    o_b = span_call(case, second, state_b, piece_b, on_device=on_device)
+    pieces = dict(zip([s[:2] for s in first], o_a.split([b - a for _, a, b in first]))) | dict(
+        zip([s[:2] for s in second], o_b.split([b - a for _, a, b in second]))
+    )
+    for i, length in enumerate(seq_lens):
+        joined = torch.cat([pieces[key] for key in sorted(pieces) if key[0] == i])
+        assert_bitwise(f"sequence {i} joined", joined, plain[bounds[i] : bounds[i + 1]])
+    for (i, a, b), row_state, row_piece, row_o in zip(second, state_b, piece_b, o_b.split([b - a for _, a, b in second])):
+        state, piece = new_carry(case, 1)
+        state.copy_(state_a[3 if i == 3 else 0])
+        if a >= 8192:
+            piece.copy_(piece_a[0])
+        solo = span_call(case, [(i, a, b)], state, piece, on_device=on_device)
+        assert_bitwise(f"sequence {i} span alone", solo, row_o)
+        assert_bitwise(f"sequence {i} state row alone", state[0], row_state)
+        if b // 64 * 64 >= 8192:
+            assert_bitwise(f"sequence {i} open_piece row alone", piece[0], row_piece)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_repeats_follow_the_carry(backend):
+    """A span call repeated with the same shapes past the launcher's recording threshold, from other carry rows and
+    other positions each time, returns each time the bytes of its own span."""
+    length = 9216 + 20 * 128
+    case = step_case(seq_lens=[length], H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    state, piece = new_carry(case, 1)
+    state.copy_(start)
+    assert_bitwise("first span", span_call(case, [(0, 0, 9216)], state, piece, on_device=True), plain[:9216])
+    for at in range(9216, length, 128):
+        assert_bitwise(f"span at {at}", span_call(case, [(0, at, at + 128)], state, piece, on_device=True), plain[at : at + 128])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_refusals(backend):
+    """What a span call refuses.  On the host, by name and before a kernel runs: positions that are negative or no
+    multiple of 64, a missing ``open_piece`` or ``initial_state``, ``state_indices``, a call without ``call_invariant``,
+    ``open_piece`` without positions or beside ``open_chunk``, carry buffers of another shape, and a carry buffer that
+    shares bytes with an operand.  On the device: such a position gives that sequence NaN rows and leaves the other
+    sequences' bytes and the spare rows; offsets that do not partition the call's tokens give every row NaN."""
+    seq_lens = [200, 130]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    spans = [(0, 0, 200), (1, 0, 130)]
+    q, k, v, g, beta = thd_tensors(case)
+    kw = dict(batch_invariant=True, call_invariant=True)
+
+    def carry():
+        state, piece = new_carry(case, 2)
+        state.copy_(start)
+        return state, piece
+
+    for bad in ([32, 0], [-64, 0], [0, 1]):
+        with pytest.raises(ValueError, match="multiples of 64"):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=carry()[0], positions=bad, open_piece=carry()[1], **kw)
+    state, piece = carry()
+    with pytest.raises(ValueError, match="span call"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], **kw)
+    with pytest.raises(ValueError, match="span call"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, positions=[0, 0], open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="span call"):
+        indices = torch.arange(2, dtype=torch.int32, device="cuda")
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, state_indices=indices, positions=[0, 0], open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="span call"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=piece, batch_invariant=True)
+    with pytest.raises(ValueError, match="open_piece"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, open_piece=piece, **kw)
+    for wrong_piece in (piece[:1], piece[:, :, :128], piece.half(), piece[:, :, :, ::2]):
+        with pytest.raises(ValueError, match="span call must be"):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=wrong_piece, **kw)
+    for wrong_state in (state[:1], state.double(), state.bfloat16()):
+        with pytest.raises((ValueError, TypeError)):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=wrong_state, positions=[0, 0], open_piece=piece, **kw)
+    shared = torch.zeros(piece.numel() + 64, device="cuda")
+    with pytest.raises(ValueError):
+        op("gdp")(
+            q,
+            k,
+            v,
+            shared[: g.numel()].view_as(g),
+            beta,
+            case.cu,
+            case.n,
+            initial_state=state,
+            positions=[0, 0],
+            open_piece=shared[: piece.numel()].view_as(piece),
+            **kw,
+        )
+    assert_bitwise("states untouched by the refused calls", state, start)
+
+    for bad in (32, -64, 2**31 - 64, 2**40):
+        state, piece = new_carry(case, 4)
+        state[1:3].copy_(start)
+        spare = state.clone()
+        positions = torch.tensor([bad, 0], dtype=torch.int64, device="cuda")
+        o, _ = op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state[1:3], positions=positions, open_piece=piece[1:3], **kw)
+        assert torch.isnan(o[:200].float()).all(), bad
+        assert_bitwise(f"the other sequence beside position {bad}", o[200:], plain[200:])
+        for row in (0, 3):
+            assert_bitwise(f"spare state row {row}", state[row], spare[row])
+            assert torch.isnan(piece[row]).all()
+    for offsets in ([0, 200, 190], [0, 400, 330], [5, 200, 330], [0, 200, 329]):
+        state, piece = carry()
+        cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+        o = torch.zeros_like(plain)
+        got, _ = op("gdp")(
+            q, k, v, g, beta, cu, case.n, initial_state=state, positions=torch.zeros(2, dtype=torch.int64, device="cuda"), open_piece=piece, **kw
+        )
+        covered = torch.zeros(330, dtype=torch.bool, device="cuda")
+        for lo, hi in zip(offsets[:-1], offsets[1:]):
+            if 0 <= lo < hi <= 330:
+                covered[lo:hi] = True
+        assert torch.isnan(got[covered].float()).all(), offsets
+        del o
+
+
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_row_size_sets_the_token_range(backend):
     """The size of the buffer's rows says what a slot holds.  Rows of the default size refuse a sequence that would pass
@@ -5714,7 +5914,7 @@ def test_gdp_open_chunk_declines_by_name(backend):
         op("gdp")(*args, initial_state=pool, open_chunk=chunk, positions=[0], **kw)
     with pytest.raises(ValueError, match="open_chunk requires positions"):
         op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, **kw)
-    with pytest.raises(ValueError, match="positions are the token counts of open_chunk"):
+    with pytest.raises(ValueError, match="positions without open_chunk make a span call"):
         op("gdp")(*args, initial_state=pool, state_indices=indices, positions=[0], **kw)
     with pytest.raises(ValueError, match="open_chunk must be uint8"):
         op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk[:, :-16], positions=[0], **kw)

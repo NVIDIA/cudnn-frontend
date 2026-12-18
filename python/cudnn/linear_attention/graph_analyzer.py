@@ -191,7 +191,8 @@ class LaGraphFacts:
     batch_invariant: bool = False
     call_invariant: bool = False  # a token's bytes do not depend on the call around it (GDP sets it)
     has_open_chunk: bool = False  # the open_chunk operand: the pool rows are slots (GDP)
-    has_positions: bool = False  # the positions operand of the slots
+    has_positions: bool = False  # the positions operand of the slots, or of a span call (GDP)
+    has_open_piece: bool = False  # the open_piece operand of a span call (GDP)
     overwrite_initial_state: bool = False
     num_householder: int = 1
 
@@ -554,6 +555,7 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         call_invariant=bool(params.get("call_invariant", False)),
         has_open_chunk="open_chunk" in ins,
         has_positions="positions" in ins,
+        has_open_piece="open_piece" in ins,
         overwrite_initial_state=overwrite_initial_state,
         num_householder=num_householder,
         has_d="d" in ins,

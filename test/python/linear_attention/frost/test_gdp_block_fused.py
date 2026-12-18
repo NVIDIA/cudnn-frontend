@@ -446,6 +446,144 @@ def test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary():
         assert bits_equal(model.cuts(x, cuts, slot), one), label
 
 
+def span_carry(model, sequences, seed=3):
+    """The three carry buffers of a span call of ``sequences`` sequences, with arbitrary first contents (NaN in ``open_piece``)."""
+    g = torch.Generator(device=model.device).manual_seed(seed)
+    state = torch.randn(sequences, model.heads, V, K, generator=g, device=model.device)
+    conv_state = torch.randn(sequences, entry.TAPS - 1, entry.conv_channels(model.heads), generator=g, device=model.device).to(torch.bfloat16)
+    return state, conv_state, torch.full((sequences, model.heads, 256, K), float("nan"), device=model.device)
+
+
+def span(model, x, lens, positions, carry, **kw):
+    """One span call over the rows ``x`` of sequences of ``lens`` tokens that start at ``positions``."""
+    cu = torch.tensor([sum(lens[:i]) for i in range(len(lens) + 1)], dtype=torch.int32, device=model.device)
+    out = torch.empty(x.shape[0], model.heads * V, dtype=torch.bfloat16, device=model.device)
+    state, conv_state, open_piece = carry
+    got = model.block(
+        x, cu, *model.weights, state=state, conv_state=conv_state,
+        positions=torch.tensor(positions, dtype=torch.int64, device=model.device), out=out, open_piece=open_piece, **kw,
+    )  # fmt: skip
+    assert got is out
+    return out
+
+
+def slot_long_region(model, slot):
+    """A long-size slot's long region as fp32 ``[heads, 256, K]``: the layout of an ``open_piece`` row."""
+    from cudnn.linear_attention.frost.common.gdp_slot import LONG_BYTES, slot_tables
+
+    start = slot_tables(model.heads, model.heads, model.heads, True).long
+    return model.open_chunk[slot, start : start + model.heads * LONG_BYTES].clone().view(torch.float32).view(model.heads, 256, K)
+
+
+@pytest.mark.parametrize("cuts", ([4096], [8192, 10240], [9216, 10240, 10304], [64, 8128, 10368]), ids=("first-piece", "boundaries", "mixed", "block-ends"))
+def test_span_calls_return_the_bytes_of_the_stateless_call(cuts):
+    """A sequence run as span calls cut at multiples of 64, each span in carry buffers of its own that receive the three
+    rows the span in front left: the outputs joined are the stateless call's bytes, and the rows a span leaves are the
+    slot's after a prefill of the same tokens (the pool row, the convolution rows, and past token 8192 the long region)."""
+    device = served_device()
+    model = Model(6, 4, device, long=True)
+    tokens = 10400
+    x = model.rows(tokens, 5)
+    one = model.stateless(x, [tokens])
+    assert bool(torch.isfinite(one.float()).all())
+    outs, at, carry = [], 0, None
+    for slot, cut in enumerate(cuts + [tokens]):
+        last = carry
+        carry = span_carry(model, 1, seed=slot)
+        if at:
+            carry[0].copy_(last[0])
+            carry[1].copy_(last[1])
+        if at >= 8192:
+            carry[2].copy_(last[2])
+        versions = [t._version for t in carry]
+        outs.append(span(model, x[at:cut], [cut - at], [at], carry))
+        assert all(t._version > was for t, was in zip(carry, versions)), cut
+        if cut % 64 == 0:
+            model.call(x[:cut], [cut], [slot % 4], [0])
+            assert bits_equal(carry[0][0], model.state[slot % 4]), f"state row at {cut}"
+            assert bits_equal(carry[1][0], model.conv_state[slot % 4]), f"conv_state row at {cut}"
+            if cut >= 8192:
+                assert bits_equal(carry[2][0], slot_long_region(model, slot % 4)), f"open_piece row at {cut}"
+        at = cut
+    assert bits_equal(torch.cat(outs), one), cuts
+
+
+def test_packed_span_calls_return_each_sequence_bytes_and_write_the_saved_record():
+    """Spans of several sequences and whole short sequences in one call, then the rest of each: every sequence's rows
+    joined are the stateless call's, and a ``saved`` record handed to a span call holds the stateless call's
+    intermediate rows of the same tokens."""
+    device = served_device()
+    model = Model(6, 4, device, long=True)
+    lens = [10400, 300, 1, 9000]
+    x = torch.cat([model.rows(n, 20 + i) for i, n in enumerate(lens)])
+    starts = [sum(lens[:i]) for i in range(len(lens))]
+    whole = saved_record(6, x.shape[0], device)
+    one = model.block(x, torch.tensor(starts + [x.shape[0]], dtype=torch.int32, device=device), *model.weights, saved=whole)
+    first = [(0, 0, 8192), (1, 0, 300), (2, 0, 1), (3, 0, 4096)]
+    second = [(3, 4096, 9000), (0, 8192, 10400)]
+    carry_a = span_carry(model, 4)
+    rows_a = torch.cat([x[starts[i] + a : starts[i] + b] for i, a, b in first])
+    out_a = span(model, rows_a, [b - a for _, a, b in first], [a for _, a, _ in first], carry_a)
+    carry_b = span_carry(model, 2, seed=9)
+    carry_b[0].copy_(carry_a[0][[3, 0]])
+    carry_b[1].copy_(carry_a[1][[3, 0]])
+    carry_b[2][1].copy_(carry_a[2][0])
+    rows_b = torch.cat([x[starts[i] + a : starts[i] + b] for i, a, b in second])
+    saved = saved_record(6, rows_b.shape[0], device, fill=7)
+    out_b = span(model, rows_b, [b - a for _, a, b in second], [a for _, a, _ in second], carry_b, saved=saved)
+    at = 0
+    for spans, out in ((first, out_a), (second, out_b)):
+        at = 0
+        for i, a, b in spans:
+            assert bits_equal(out[at : at + b - a], one[starts[i] + a : starts[i] + b]), (i, a, b)
+            at += b - a
+    at = 0
+    for i, a, b in second:
+        lo, n = starts[i] + a, b - a
+        for name, per in (("q", 1), ("k", N), ("v", N), ("gate", 1), ("beta", N), ("core", 1)):
+            got, want = getattr(saved, name), getattr(whole, name)
+            assert bits_equal(got[at * per : (at + n) * per], want[lo * per : (lo + n) * per]), (name, i)
+        at += n
+
+
+def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
+    """The typed declines of a span call (slot operands beside ``open_piece``, a missing carry operand, a carry buffer of
+    another shape or dtype, an operand that requires grad, carry buffers that share bytes), none of which writes a row;
+    and a position that is no multiple of 64 gives that sequence NaN rows and leaves the other sequence's bytes."""
+    device = served_device()
+    model = Model(6, 4, device, long=True)
+    lens = [200, 130]
+    x = model.rows(330, 4)
+    one = model.stateless(x, lens)
+    cu = torch.tensor([0, 200, 330], dtype=torch.int32, device=device)
+    state, conv_state, piece = span_carry(model, 2)
+    kept = [t.clone() for t in (state, conv_state)]
+    positions = torch.zeros(2, dtype=torch.int64, device=device)
+    good = dict(state=state, conv_state=conv_state, positions=positions, open_piece=piece)
+    with pytest.raises(TypeError, match="neither open_chunk nor state_indices"):
+        model.block(x, cu, *model.weights, **good, state_indices=torch.zeros(2, dtype=torch.int32, device=device))
+    for name in ("state", "conv_state", "positions"):
+        with pytest.raises(TypeError, match=name):
+            model.block(x, cu, *model.weights, **{**good, name: None})
+    for name, wrong in (("state", state[:1]), ("conv_state", conv_state[:, :2]), ("open_piece", piece[:, :, :128]), ("positions", positions[:1])):
+        with pytest.raises(ValueError, match=name):
+            model.block(x, cu, *model.weights, **{**good, name: wrong})
+    for name, wrong in (("state", state.double()), ("open_piece", piece.half()), ("positions", positions.float())):
+        with pytest.raises(TypeError, match=name):
+            model.block(x, cu, *model.weights, **{**good, name: wrong})
+    with pytest.raises(NotImplementedError, match="forward only"):
+        model.block(x.clone().requires_grad_(True), cu, *model.weights, **good)
+    shared = torch.zeros(piece.numel() + state.numel(), device=device)
+    with pytest.raises(ValueError):
+        model.block(
+            x, cu, *model.weights, **{**good, "state": shared[: state.numel()].view_as(state), "open_piece": shared[64 : 64 + piece.numel()].view_as(piece)}
+        )
+    assert bits_equal(state, kept[0]) and bits_equal(conv_state, kept[1]) and bool(torch.isnan(piece).all())
+    out = span(model, x, lens, [32, 0], (state, conv_state, piece))
+    assert bool(torch.isnan(out[:200].float()).all())
+    assert bits_equal(out[200:], one[200:])
+
+
 @pytest.mark.parametrize("heads", (6, 24))
 def test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots(heads):
     """The call without slot operands (every sequence whole, from a zero state): one sequence against the prefill and
