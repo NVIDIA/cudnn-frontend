@@ -200,8 +200,9 @@ where the family has a prompt pass): a chunk of every sequence at once, with a p
 byte for byte to the decode steps of its tokens on the reference stack. On compute capability 10.0, in the provider
 stacks and at the published head counts, the recurrence of a linear-attention layer over a pass of two tokens per
 sequence or more is one call of cuDNN Frontend's public operation `cudnn.linear_attention.gated_delta_net` in its
-default form, held to the band that operation's own tests hold it to; in the stacks `native` and `fe-entries` blocks
-of the MLP and of the head of a pass run on the decode step's kernel rows, at the row counts those rows serve; every
+default form, held to the band that operation's own tests hold it to; in the stacks `native` and `fe-entries` the
+in-projection of such a layer in a pass of up to 32 rows and blocks of the MLP and of the head of a pass run on the
+decode step's kernel rows, at the row counts those rows serve, and so does the out-projection in `native`; every
 other call of a pass is a reference chain.
 An override of the recurrence's block (`--provider linear_attention.prompt=fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates`)
 selects a second row of it, on which the causal conv and the gated RMSNorm with its 8-bit quantisation are one call
