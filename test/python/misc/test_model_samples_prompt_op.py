@@ -19,8 +19,8 @@ the operation's own arithmetic -- which the GPU cells of ``test/python/linear_at
 * the checks of a pass with the row: the held pass and its seven byte lines, the block line, the hand-over line; the
   run's own checks; one defect per line;
 * the kernel check of a traced pass on written-out launch records: every call's kernels by name, the engine's kernels
-  in the calls of the operation and nowhere else; and the last line of a run of the program whose traced pass was
-  not observed;
+  in the calls of the operation and nowhere else; how often it searches the patterns for a kernel name, counted; and
+  the last line of a run of the program whose traced pass was not observed;
 * an override that names a block only a pass has; the decode step's chain as four functions.
 
 No GPU, no weights on disk, no profiler."""
@@ -29,6 +29,8 @@ import contextlib
 import dataclasses
 import math
 import sys
+import uuid
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1055,6 +1057,142 @@ def test_the_kernel_check_of_a_traced_pass_on_written_out_records():
     assert census.TracedPass.of(sites, []).missing == "the profiler recorded no kernel activity on this GPU"
     # the table of a plan says how the row's kernels are checked
     assert "by name, at least one a call: the operation's own plan, printed" in census.table(plan)
+
+
+class _Counted:
+    """A stand-in for one pattern of ``census.FAMILIES``: it searches as the pattern does and keeps every name it is asked."""
+
+    def __init__(self, pattern, asked):
+        self.pattern, self.asked = pattern, asked
+
+    def search(self, name):
+        self.asked.append(name)
+        return self.pattern.search(name)
+
+
+def test_the_kernel_check_of_a_traced_pass_searches_the_patterns_once_a_kernel_name(monkeypatch):
+    """``census.canonical`` under ``census.TracedPass``: the id of a kernel is a function of its name, and a traced pass
+    repeats a few names over all its launches -- its chains launch token by token.  So the check of a pass searches the
+    patterns of ``census.FAMILIES`` once for every distinct kernel name, up to the first pattern that names it, however
+    many records carry the name and however often the verdict, the first line and the detail lines ask for its id; no
+    pattern is asked about a copy.  Counted on stand-ins for the patterns, never timed.  The names are this call's
+    own, so that no answer kept for an earlier call stands for them; the verdict and the lines of the check are held
+    beside the count."""
+    from model_samples import census
+
+    with _the_operation_is(_recurrence()):
+        _, passes = _pair(2, 80)
+        sites = census.expected(passes.pass_plans[passes.pass_chunk], passes.pass_model)
+    own = uuid.uuid4().hex  # behind what a pattern reads of a name
+    names = {name: f"{name}_{own}" for name in (ENGINE, AROUND, CHAIN_KERNEL, GATHER)}
+    tokens = 256
+
+    def token_by_token(index, site, call, launch):  # the lookup is one launch a pass: an exact kernel of its row
+        return [launch(names[record.name]) for _ in range(1 if site.block == "embedding" else tokens) for record in call]
+
+    records = _records(census, sites, change=token_by_token)
+    patterns, asked = census.FAMILIES, []
+    once = {name: next(place for place, (_, pattern) in enumerate(patterns, 1) if pattern.search(name)) for name in names.values()}
+    assert len(once) == 4 and max(once.values()) > 1, "four names, not all of them named by the first pattern"
+    monkeypatch.setattr(census, "FAMILIES", tuple((kernel_id, _Counted(pattern, asked)) for kernel_id, pattern in patterns))
+    traced = census.TracedPass.of(sites, records)
+    status, sentences = traced.judge()
+    summary, details = traced.summary(), traced.details()
+    launches = sum(1 if site.block == "embedding" else tokens * (5 if site.block == BLOCK else 2) for site in sites)
+    assert len(records) == launches + len(sites), "every launch a record, and the host read behind every call"
+    assert Counter(asked) == once, (
+        f"{len(asked):,} pattern searches for the {launches:,} launches of a pass that repeats {len(once)} kernel names; "
+        f"{sum(once.values())} search every name once, up to the first pattern that names it"
+    )
+    assert (status, sentences) == (census.PASS, []), sentences
+    assert summary == (
+        f"of a prompt pass: {len(sites)} block calls with {launches} launches, each call's held to the row of its block by name; 2 of 2 calls of an "
+        "operation with an engine of its own launched its kernels"
+    )
+    assert details == [
+        f"{BLOCK} (layers 0, 2): cudnn.linear_attention.gated_delta_net launched {3 * tokens} kernels of cuDNN Frontend a call (printed, not gated)",
+        f"  {2 * tokens} x {names[ENGINE]!r}",
+        f"  {tokens} x {names[AROUND]!r}",
+    ]
+    # a second check of the same records asks no pattern again, and says the same
+    again = census.TracedPass.of(sites, records)
+    assert (again.judge(), again.summary(), again.details()) == ((status, sentences), summary, details) and Counter(asked) == once
+
+
+def test_the_id_of_a_record_is_the_first_patterns_whatever_was_asked_before_it():
+    """``census.canonical`` keeps one answer per kernel name, and that answer is the definition's, read out for the record
+    alone: a copy by its kind or by the name of a replayed copy node, else the id of the first pattern of
+    ``census.FAMILIES`` that names the kernel, else none.  Held on records asked one behind the other in three
+    orders: names that agree in their head and differ in their id, a name and its cut, a long name and a twin that
+    differs behind its 250th character, a name in another case, a name with a blank in front of it and one with a blank
+    behind it, and every name as a kernel record and as a copy record -- a kept answer of one must never stand for the
+    other."""
+    from model_samples import census
+
+    def read_out(record):
+        if record.kind == census.COPY or census.COPY_NODE.match(record.name):
+            return census.COPY
+        return next((kernel_id for kernel_id, pattern in census.FAMILIES if pattern.search(record.name)), "")
+
+    late = "void some_library::strided_kernel<" + "unsigned long, " * 16 + "cublasGemvParamsEx<int> >(int)"
+    names = [
+        ENGINE,
+        ENGINE[:-1],
+        ENGINE.upper(),
+        f" {ENGINE}",
+        f"{ENGINE} ",
+        AROUND,
+        "cudnn_kernel_cutlass_frost_gdn_decode_fused_x",
+        "cudnn_kernel_cutlass_frost_gdn_decode_fuse",
+        "cudnn_kernel_cutlass_frost_gdn_verify_fused_x",
+        CHAIN_KERNEL,
+        CHAIN_KERNEL.replace("at::native::", "at::natives::"),
+        GATHER,
+        GATHER.replace("LargeIndex", "HugeIndex"),
+        late,
+        late.replace("cublasGemv", "cubicGemv"),
+        "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_TNT",
+        "NVJET_SM100_TST_64X8_64X16_2X1_V_BZ_TNT",
+        "nvjet_sm100_qqtst_64x8_128x16_4x1_v_bz_TNT",
+        "memcpy32_post",
+        "memcpy32_posted",
+        f"{census.HOST_READ} (Device -> Pageable)",
+        "a_kernel_of_no_family",
+        "",
+    ]
+    assert len(late) > 250 and len(set(names)) == len(names)
+    kinds = ("kernel", census.COPY)
+    asked = [census.Launch(name, kind, 0.0, 1.0) for name in names for kind in kinds]
+    asked += [census.Launch(name, kind, 0.0, 1.0) for name in reversed(names) for kind in reversed(kinds)]
+    for order in (asked, asked[::-1], asked):
+        assert [census.canonical(record) for record in order] == [read_out(record) for record in order]
+    of_kernels = {name: read_out(census.Launch(name, "kernel", 0.0, 1.0)) for name in names}
+    assert [of_kernels[name] for name in names] == [
+        "gdn_forward",
+        "gdn_forward",
+        "",
+        "",
+        "gdn_forward",
+        "cudnn_fe",
+        "gdn_decode_fused",
+        "gdn_forward",
+        "gdn_verify_fused",
+        "pytorch",
+        "",
+        "embedding_gather",
+        "pytorch",
+        "cublas",
+        "",
+        "cublas",
+        "cublas",
+        "cublaslt_fp8_gemm",
+        census.COPY,
+        "",
+        "",
+        "",
+        "",
+    ], "what the definition reads out of these names as kernel records: the comparison above is not one of empty answers"
+    assert {read_out(census.Launch(name, census.COPY, 0.0, 1.0)) for name in names} == {census.COPY}
 
 
 def test_the_kernel_check_traces_one_pass_with_a_host_read_behind_every_call(monkeypatch):
