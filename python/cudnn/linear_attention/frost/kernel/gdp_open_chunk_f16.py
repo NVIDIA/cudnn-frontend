@@ -99,15 +99,18 @@ def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tok
     of the call that the open block takes.  ``total`` is the call's token count: a sequence outside it is refused, and
     so is one whose slot is named twice (``twice`` nonzero, :func:`find_twice`)."""
     position = cutlass.Int64(mPos[b])
-    first = cutlass.Int32(mCu[b])
-    length = cutlass.Int32(mCu[b + cutlass.Int32(1)]) - first
+    first_row = cutlass.Int64(mCu[b])
+    end_row = cutlass.Int64(mCu[b + cutlass.Int32(1)])
+    inside = (first_row >= cutlass.Int64(0)) and (end_row >= first_row) and (end_row <= cutlass.Int64(total))
+    first = first_row.to(cutlass.Int32) if inside else cutlass.Int32(0)
+    length = (end_row - first_row).to(cutlass.Int32) if inside else cutlass.Int32(0)
     slot = cutlass.Int64(mIdx[b])
     slot_ok = (slot >= cutlass.Int64(0)) and (slot < cutlass.Int64(n_pool))
     row = slot if slot_ok else cutlass.Int64(0)
     header = mHeader.iterator.raw_ptr() + row * row_words
     held = cutlass.Int64(header.load())
     held_format = cutlass.Int64((header + 1).load())
-    in_call = (first >= cutlass.Int32(0)) and (length >= cutlass.Int32(0)) and (first + length <= total)
+    in_call = inside
     in_range = in_call and (position >= cutlass.Int64(0)) and (position + cutlass.Int64(length) <= cutlass.Int64(max_tokens))
     matches = (position == cutlass.Int64(0)) or ((held == position) and (held_format == word))
     good = slot_ok and in_range and matches and (twice == cutlass.Int32(0))
@@ -237,6 +240,7 @@ def inclusive_scan(lane, value):
 def frost_gdp_open_chunk_enter(
     geometry: cutlass.Constexpr,
     single: cutlass.Constexpr[bool],
+    carried: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -289,13 +293,31 @@ def frost_gdp_open_chunk_enter(
     sTable = cutlass.Array(cutlass.Int32, TABLE, space=cutlass.AddressSpace.smem, alignment=16)
     for bucket in cutlass.range(tidx, TABLE, BLOCK, unroll=1):
         sTable[bucket] = cutlass.Int32(0)
+    sFalls = cutlass.Array(cutlass.Int32, WARPS, space=cutlass.AddressSpace.smem, alignment=16)
+    falls = cutlass.Int32(0)
     for seq in cutlass.range(lo + lane, hi, 32, unroll=1):
         named = cutlass.Int64(mIdx[seq])
         inside = (named >= cutlass.Int64(0)) and (named < cutlass.Int64(n_pool))
         sKey[seq] = named.to(cutlass.Int32) if inside else cutlass.Int32(-1)
         sTwice[seq] = cutlass.Int32(0)
+        lo_row = cutlass.Int64(mCu[seq])
+        hi_row = cutlass.Int64(mCu[seq + cutlass.Int32(1)])
+        if (lo_row < cutlass.Int64(0)) or (hi_row < lo_row) or (hi_row > cutlass.Int64(total)):
+            falls = cutlass.Int32(1)
+    # offsets that fall or leave the call's rows refuse every sequence: the rest of a call never passes the rows
+    for offset in [1, 2, 4, 8, 16]:
+        other = cutlass.Int32(nvvm.shfl_sync(0xFFFFFFFF, falls, offset, 0, kind=nvvm.Shfl.UP))
+        falls = falls + (other if lane >= cutlass.Int32(offset) else cutlass.Int32(0))
+    if lane == cutlass.Int32(31):
+        sFalls[warp] = falls
     nvvm.barrier_cta_sync()
     find_twice(lane, lo, hi, sKey, sTable, sTwice)
+    fallen = cutlass.Int32(0)
+    for w in cutlass.range_constexpr(WARPS):
+        fallen = fallen + sFalls[w]
+    if fallen != cutlass.Int32(0):
+        for seq in cutlass.range(lo + lane, hi, 32, unroll=1):
+            sTwice[seq] = cutlass.Int32(1)
     nvvm.barrier_cta_sync()
     carry_slot = cutlass.Int32(0)
     carry_rest = cutlass.Int32(0)
@@ -348,6 +370,9 @@ def frost_gdp_open_chunk_enter(
                     mPlan[PHASE_REST, b, SEQ_PLAN_QO] = rest_token
                     mPlan[PHASE_REST, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_rest)
                     mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = none
+                    if cutlass.const_expr(carried):
+                        # SEQ_PLAN_POSITION: where the rest starts in its sequence, for the carried piece table
+                        mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = (position + cutlass.Int64(appended)) if count_rest > cutlass.Int32(0) else none
                     mPlan[PHASE_REST, b, SEQ_PLAN_STORE] = one if count_rest >= cutlass.Int32(BLOCK_TOKENS) else none
         carry_slot = carry_slot + nvvm.shfl_sync(0xFFFFFFFF, incl_slot, 31, 31, kind=nvvm.Shfl.IDX)
         carry_rest = carry_rest + nvvm.shfl_sync(0xFFFFFFFF, incl_rest, 31, 31, kind=nvvm.Shfl.IDX)
@@ -514,6 +539,7 @@ def token_major(t: cute.Tensor, steps: cutlass.Constexpr[int], rank: cutlass.Con
 def enter_host(
     geometry: cutlass.Constexpr,
     single: cutlass.Constexpr[bool],
+    carried: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -547,6 +573,7 @@ def enter_host(
     frost_gdp_open_chunk_enter(
         geometry,
         single,
+        carried,
         mPos,
         mCu,
         mIdx,
@@ -667,11 +694,12 @@ ENTER_BUFFERS = (
 LEAVE_BUFFERS = ENTER_BUFFERS[:12] + ("good", "o")
 
 
-def build_open_chunk(buffers, *, single, device, stream):
+def build_open_chunk(buffers, *, single, device, stream, carried=False):
     """Compile (cached per static config: dtypes, ranks, the slot's geometry, phases, ``single``, device) the ``enter`` and
     ``leave`` launches of one plan over ``buffers`` (``ENTER_BUFFERS`` and ``o``); ``slot_k`` / ``slot_v`` / ``slot_beta`` /
     ``slot_g`` are the tables of the buffer's first row, and a phase the call's shape rules out has no gate tables.
-    ``single``: both phases as one sequence of one forward, whose tables are the slot phase's."""
+    ``single``: both phases as one sequence of one forward, whose tables are the slot phase's.  ``carried``: the rest
+    phase runs the carried chain of pieces, whose plan holds each sequence's position."""
     steps, heads_k, d_k = (int(extent) for extent in buffers["slot_k"].shape[1:])
     heads_v, d_v = (int(extent) for extent in buffers["slot_v"].shape[2:])
     geometry = (steps, heads_k, heads_v, int(buffers["slot_g"].shape[1]), d_k, d_v)
@@ -679,6 +707,7 @@ def build_open_chunk(buffers, *, single, device, stream):
         tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) if buffers[name] is not None else (name, None, 0) for name in (*ENTER_BUFFERS, "o")),
         geometry,
         bool(single),
+        bool(carried),
     )
     key = (*disk_key, int(device))
     if key not in open_chunk_cache:
@@ -687,6 +716,7 @@ def build_open_chunk(buffers, *, single, device, stream):
             enter_host,
             geometry,
             bool(single),
+            bool(carried),
             *table_views(buffers, ENTER_BUFFERS),
             *scalars,
             cutlass.Int32(1),

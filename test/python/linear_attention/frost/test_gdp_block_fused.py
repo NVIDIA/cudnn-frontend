@@ -85,6 +85,15 @@ def host_check(positional, keyword, heads=6, **kw):
 
 
 @pytest.mark.cpu_only_test
+def test_a_call_past_the_k_row_range_is_declined_by_name():
+    positional, keyword = operands(lens=(5,))
+    most = ((1 << 31) - 1) // (entry.STEPS * 6 * K)
+    wide = torch.empty(1, entry.row_channels(6), dtype=torch.bfloat16).expand(most + 1, -1)
+    with pytest.raises(ValueError, match=f"a call holds at most {most} tokens at 6 heads"):
+        host_check({**positional, "x": wide}, keyword, device="cpu")
+
+
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks():
     positional, keyword = operands(lens=(5, 1, 9))
     assert host_check(positional, keyword, device="cpu") == (15, 3)
@@ -358,7 +367,7 @@ def bits_equal(a, b):
 class Model:
     """One layer's parameters and a slot pool whose buffers start with arbitrary bytes."""
 
-    def __init__(self, heads, slots, device, seed=0):
+    def __init__(self, heads, slots, device, seed=0, long=False):
         from cudnn.linear_attention import gated_delta_product_open_chunk_size
 
         self.heads, self.device = heads, device
@@ -367,7 +376,8 @@ class Model:
         self.block = entry.GdpBlockFused(device, heads)
         g = torch.Generator(device=device).manual_seed(seed + 1)
         self.state = torch.randn(slots, heads, V, K, generator=g, device=device)
-        self.open_chunk = torch.randint(0, 255, (slots, gated_delta_product_open_chunk_size(heads)), generator=g, device=device, dtype=torch.uint8)
+        size = gated_delta_product_open_chunk_size(heads, long_sequences=long)
+        self.open_chunk = torch.randint(0, 255, (slots, size), generator=g, device=device, dtype=torch.uint8)
         self.conv_state = torch.randn(slots, entry.TAPS - 1, entry.conv_channels(heads), generator=g, device=device).to(torch.bfloat16)
 
     def rows(self, tokens, seed):
@@ -415,6 +425,25 @@ def test_prefill_equals_chunked_prefill_equals_decode(heads):
     ):
         got = model.cuts(x, cuts, slot)
         assert bits_equal(got, one[: cuts[-1][1]]), label
+
+
+def test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary():
+    """A sequence past 8192 tokens, on ``open_chunk`` rows of the long size: the recurrence cuts it at the anchored
+    schedule's boundaries, and the block's calls on a slot (cut on and around them, one token per call across them) and
+    its stateless call return the same bytes."""
+    device = served_device()
+    model = Model(6, 4, device, long=True)
+    tokens = 10400
+    x = model.rows(tokens, 5)
+    one = model.cuts(x, [(0, tokens)], 0)
+    assert bool(torch.isfinite(one.float()).all())
+    assert bits_equal(model.stateless(x, [tokens]), one), "stateless"
+    for label, cuts, slot in (
+        ("cut on and around the boundaries", [(0, 8191), (8191, 8192), (8192, 10239), (10239, 10241), (10241, tokens)], 1),
+        ("one token per call over the first boundary", [(0, 8150)] + [(t, t + 1) for t in range(8150, 8260)] + [(8260, tokens)], 2),
+        ("one token per call over the second boundary", [(0, 10200)] + [(t, t + 1) for t in range(10200, 10300)] + [(10300, tokens)], 3),
+    ):
+        assert bits_equal(model.cuts(x, cuts, slot), one), label
 
 
 @pytest.mark.parametrize("heads", (6, 24))

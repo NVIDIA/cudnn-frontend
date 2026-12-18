@@ -132,6 +132,7 @@ from ..common.split_k import (
     ORDER_CAPACITY,
     ORDER_ELEMENTS,
     ORDER_THREADS,
+    WORK_ITEM_DSTATE_DST,
     WORK_ITEM_FINAL_DST,
     decode_head,
     decode_work_item,
@@ -2568,6 +2569,13 @@ def compute1_warp_group(
             boundary_chunk = cutlass.Int32(0)
             if cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_STORE]) != cutlass.Int32(0):
                 boundary_chunk = (batch_seqlen // cutlass.Int32(cfg.b_t * cfg.expand_num)) * cutlass.Int32(cfg.expand_num)
+        if cutlass.const_expr(cfg.block_store and cfg.store_final_state):
+            # a sequence's last piece stores the state at its last block boundary; a later piece than the first also its entry state
+            item_final = mWorkItems[tile_idx, WORK_ITEM_FINAL_DST]
+            item_inner = mWorkItems[tile_idx, WORK_ITEM_DSTATE_DST] < cutlass.Int32(0)
+            boundary_chunk = cutlass.Int32(-1)
+            if item_final >= cutlass.Int32(0):
+                boundary_chunk = (batch_seqlen // cutlass.Int32(cfg.b_t * cfg.expand_num)) * cutlass.Int32(cfg.expand_num)
         if n_local > 0:
             if cutlass.const_expr(cfg.use_initial_state):
                 if cutlass.const_expr(cfg.state_table and not cfg.state_seed_copy):
@@ -2684,11 +2692,16 @@ def compute1_warp_group(
                             bars.mb_state_acc_ready[kv_acc_index.idx].wait(kv_acc_index.phase)
                             kv_acc_index = advance(kv_acc_index, cfg.tmem_state_acc_stages)
 
-                        if cutlass.const_expr(mSeqPlan is not None and cfg.store_final_state):
-                            if (chunk_idx == boundary_chunk) and (chunk_idx > 0):
+                        if cutlass.const_expr((mSeqPlan is not None or cfg.block_store) and cfg.store_final_state):
+                            store_here = (chunk_idx == boundary_chunk) and (chunk_idx > 0)
+                            if cutlass.const_expr(cfg.block_store):
+                                store_here = (chunk_idx == boundary_chunk) and ((chunk_idx > 0) or item_inner)
+                            if store_here:
                                 boundary_row = batch_idx
+                                if cutlass.const_expr(cfg.block_store):
+                                    boundary_row = item_final
                                 if cutlass.const_expr(mFinalIndices is not None):
-                                    boundary_row = cutlass.Int32(mFinalIndices[batch_idx])
+                                    boundary_row = cutlass.Int32(mFinalIndices[boundary_row])
                                 gBoundary = mState_out[None, None, head_o, boundary_row]
                                 boundary_vw = 16 // (mState_out.element_type.width // 8)
                                 boundary_dst = (gBoundary.iterator + gBoundary.layout((state_gmem_row + v_offset, 0))).raw_ptr()
@@ -3228,6 +3241,9 @@ def compute1_warp_group(
                     final_dst = ahead_final_dst
                 else:
                     final_dst = mWorkItems[tile_idx, WORK_ITEM_FINAL_DST]
+                if cutlass.const_expr(cfg.block_store):
+                    # a piece that ends inside a block stored at its last block boundary
+                    final_dst = final_dst if boundary_chunk == batch_num_chunks else cutlass.Int32(-1)
                 if final_dst >= 0:
                     final_row = final_dst
                     if cutlass.const_expr(mFinalIndices is not None):
@@ -3295,6 +3311,9 @@ def compute1_warp_group(
         else:
             if cutlass.const_expr(cfg.store_final_state):
                 final_dst = mWorkItems[tile_idx, WORK_ITEM_FINAL_DST]
+                if cutlass.const_expr(cfg.block_store):
+                    # an empty first piece leaves its sequence's row as it is
+                    final_dst = final_dst if item_inner else cutlass.Int32(-1)
                 if final_dst >= 0:
                     final_row = final_dst
                     if cutlass.const_expr(mFinalIndices is not None):
@@ -3382,6 +3401,7 @@ def build_descs_body(
     checkpoint_row_base=None,
     seq_plan=None,
     n_emit=None,
+    place=None,
 ) -> None:
     """Per-batch descriptor-array build, one warp per array (the tinv array on the K warp). Runs inside the
     prologue kernel after its order pass; warps past the array count fall
@@ -3404,20 +3424,23 @@ def build_descs_body(
 
     if widx == 0:
         emit_seq_descs(
-            base_q, sub0, cu_seqlens, q, n_batch, 2, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t, late_words=late_words, late_tokens=b_t
-        )
+            base_q, sub0, cu_seqlens, q, n_batch, 2, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t, late_words=late_words, late_tokens=b_t,
+            place=place,
+        )  # fmt: skip
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if widx == 1:
         emit_family_descs(
-            base_k, sub1, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words
-        )
+            base_k, sub1, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words,
+            place=place,
+        )  # fmt: skip
         if cutlass.const_expr(tinv is not None):
             emit_tile_seq_descs(base_tinv, sub5, cu_seqlens, tinv, n_batch, b_t, 3, expand_num, lanes=32)
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if widx == 2:
         emit_family_descs(
-            base_v, sub2, cu_seqlens, v, n_batch, b_t, v_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_V, late_words=late_words
-        )
+            base_v, sub2, cu_seqlens, v, n_batch, b_t, v_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_V, late_words=late_words,
+            place=place,
+        )  # fmt: skip
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if cutlass.const_expr(o is not None):
         if widx == 3:
@@ -3435,6 +3458,7 @@ def build_descs_body(
                 plan_box=b_t,
                 late_words=late_words,
                 late_tokens=b_t,
+                place=place,
             )
             nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if cutlass.const_expr(state_checkpoints_out is not None):
@@ -4464,6 +4488,7 @@ class GdnPrefillCfg:
     state_seed_copy: bool = False
     seed_alias_guard: bool = False
     call_invariant_rows: bool = False
+    block_store: bool = False
     output_first: bool = False
     seed_box_rows: int = 0
     seed_row_boxes: int = 0
@@ -4573,6 +4598,7 @@ def build_cfg(
     level_group: int = 1,
     call_invariant_rows: bool = False,
     output_first: bool = False,
+    block_store: bool = False,
 ) -> GdnPrefillCfg:
     """Build the per-compile ``GdnPrefillCfg`` (io_dtype in {Float16, BFloat16}; acc is
     always Float32).  ``tinv_source`` "compute" builds the chunk factor in compute
@@ -4683,6 +4709,9 @@ def build_cfg(
             f"tiles_per_head={tiles_per_head}, enable_checkpoints={bool(enable_checkpoints)}, has_composed={bool(has_composed)}"
         )
     cfg.call_invariant_rows = bool(call_invariant_rows)
+    if block_store and not (call_invariant_rows and store_final_state and use_initial_state):
+        raise ValueError("block_store is built with call-invariant rows over an fp32 state table that is stored back")
+    cfg.block_store = bool(block_store)
     if output_first and not (
         tinv_source == "compute" and expand_num == 1 and use_initial_state and not enable_checkpoints and not level_plan and not call_invariant_rows
     ):

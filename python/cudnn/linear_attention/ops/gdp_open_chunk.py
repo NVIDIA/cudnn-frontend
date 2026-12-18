@@ -10,19 +10,20 @@ from typing import Optional
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
-from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, MAX_SEQUENCES, STEPS, VALUE_DIM, slot_tables
+from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM, slot_tables
 
 
-def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None) -> int:
+def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None, long_sequences: bool = False) -> int:
     """Bytes of one slot's row of the ``open_chunk`` buffer for ``num_heads`` query heads (``num_v_heads`` value heads and
     ``num_k_heads`` key heads, each ``num_heads`` when ``None``).  The buffer is ``torch.uint8`` ``[N_pool, size]``, one
-    row per row of the state pool."""
+    row per row of the state pool.  ``long_sequences``: the row that also keeps the open piece of a sequence past
+    ``LONG_FROM`` tokens; a buffer of the other size holds sequences up to that many."""
     H = int(num_heads)
     HV = H if num_v_heads is None else int(num_v_heads)
     HK = H if num_k_heads is None else int(num_k_heads)
     if min(H, HV, HK) < 1 or HK not in (H, HV):
         raise ValueError(f"gated_delta_product: open_chunk needs positive head counts with the k heads equal to the q or v heads, got {H}, {HV}, {HK}")
-    return slot_tables(HK, HV, max(H, HV)).size
+    return slot_tables(HK, HV, max(H, HV), bool(long_sequences)).size
 
 
 def byte_span(t):
@@ -52,14 +53,15 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
         if dtype_name(tensor.dtype) not in DTYPE_CODES:
             raise TypeError(f"{name}: open_chunk cannot hold {label} of dtype {tensor.dtype}")
     H, HK, HV = q.shape[1], k.shape[-2], v.shape[-2]
-    size = open_chunk_size(H, HV, HK)
+    sizes = open_chunk_size(H, HV, HK), open_chunk_size(H, HV, HK, True)
     if initial_state.shape[0] < 1:
         raise ValueError(f"{name}: open_chunk needs a state pool of at least one row; got initial_state {tuple(initial_state.shape)}")
-    if open_chunk.dtype != torch.uint8 or open_chunk.dim() != 2 or tuple(open_chunk.shape) != (initial_state.shape[0], size):
+    if open_chunk.dtype != torch.uint8 or open_chunk.dim() != 2 or open_chunk.shape[0] != initial_state.shape[0] or open_chunk.shape[1] not in sizes:
         raise ValueError(
-            f"{name}: open_chunk must be uint8 [N_pool, open_chunk_size] = [{initial_state.shape[0]}, {size}] "
-            f"(one row per state pool row), got {open_chunk.dtype} {tuple(open_chunk.shape)}"
+            f"{name}: open_chunk must be uint8 [N_pool, open_chunk_size] = [{initial_state.shape[0]}, {sizes[0]}] "
+            f"(one row per state pool row; {sizes[1]} with long_sequences), got {open_chunk.dtype} {tuple(open_chunk.shape)}"
         )
+    size = int(open_chunk.shape[1])
     if open_chunk.device != q.device:
         raise ValueError(f"{name}: open_chunk must be on q's device ({q.device}); got {open_chunk.device}")
     if open_chunk.stride(1) != 1 or open_chunk.stride(0) % 16 or open_chunk.stride(0) < size or open_chunk.data_ptr() % 16 or open_chunk.storage_offset() % 16:
@@ -78,12 +80,11 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
             check_buffers_disjoint(written, read, what=f"the slot kernels of {name}")
 
 
-def device_positions(positions, state_indices, cu_seqlens, total, device) -> torch.Tensor:
+def device_positions(positions, state_indices, cu_seqlens, total, device, long_sequences=False, long_rows=False) -> torch.Tensor:
     """``positions`` as an int32 or int64 ``[N]`` tensor on ``device``.  A CUDA tensor is passed through and checked on the
     device alone.  Host values (a sequence or a CPU tensor) are checked here against ``cu_seqlens``, which is read back
-    (one synchronization), and copied."""
-    from ..frost.common.piece_chain import LENGTH_RULE_PIECE_TOKENS
-
+    (one synchronization), and copied.  ``long_sequences``: the plan serves sequences past the first piece (rows of the
+    long size, ``long_rows``, and a plan of the one-token step)."""
     name = "gated_delta_product"
     if positions is None:
         raise ValueError(f"{name}: open_chunk requires positions (the tokens each sequence has consumed)")
@@ -101,9 +102,19 @@ def device_positions(positions, state_indices, cu_seqlens, total, device) -> tor
     cu = cu_seqlens.to("cpu", torch.int64)
     if cu.shape[0] != N + 1 or int(cu[0]) != 0 or int(cu[-1]) != total or (N and int((cu[1:] - cu[:-1]).min()) < 0):
         raise ValueError(f"{name}: cu_seqlens must rise from 0 to the {total} tokens of q over {N} sequences")
-    if N and int((host + cu[1:] - cu[:-1]).max()) > LENGTH_RULE_PIECE_TOKENS:
+    limit = MAX_TOKENS if long_sequences else LONG_FROM
+    if N and int((host + cu[1:] - cu[:-1]).max()) > limit:
         raise ValueError(
-            f"{name}: open_chunk serves sequences of at most {LENGTH_RULE_PIECE_TOKENS} tokens (a longer one runs a chain of pieces), "
-            f"got {int((host + cu[1:] - cu[:-1]).max())}"
+            f"{name}: open_chunk serves sequences of at most {limit} tokens"
+            + (
+                ""
+                if long_sequences
+                else (
+                    " for this call's dtypes, gate form and head counts"
+                    if long_rows
+                    else " in rows of this size (a longer one takes rows of gated_delta_product_open_chunk_size(..., long_sequences=True))"
+                )
+            )
+            + f", got {int((host + cu[1:] - cu[:-1]).max())}"
         )
     return host.to(device)
