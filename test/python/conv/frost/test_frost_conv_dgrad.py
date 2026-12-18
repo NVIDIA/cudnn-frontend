@@ -176,6 +176,7 @@ def test_frost_dgrad_symmetric_padding_overload(monkeypatch):
     torch.testing.assert_close(dx, reference(dy, w, dx.shape, padding=(1, 1, 1)), atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "change,match",
     [
@@ -198,6 +199,7 @@ def test_frost_dgrad_rejections(monkeypatch, change, match):
         engine.FrostConvDgradEngine().check_support(graph)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("axis", range(3), ids=("D", "H", "W"))
 @pytest.mark.parametrize("filter_extent,value", ((1, 64), (2, 31), (2, 32), (3, 15), (3, 16), (4, 11)))
 def test_frost_dgrad_filter_offset_limit(monkeypatch, axis, filter_extent, value):
@@ -316,6 +318,7 @@ def test_frost_dgrad_warm_refill(monkeypatch, dtype, group):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation,match",
     [
@@ -356,6 +359,7 @@ def test_frost_dgrad_graph_rejections(monkeypatch, mutation, match):
         engine.FrostConvDgradEngine().check_support(graph)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("version", ["4.8.0", "4.8.2"])
 def test_frost_dgrad_dependency_gate(monkeypatch, version):
     graph, _ = declaration((1, 128, 1, 8, 8), (128, 128, 1, 1, 1))
@@ -364,6 +368,7 @@ def test_frost_dgrad_dependency_gate(monkeypatch, version):
         engine.FrostConvDgradEngine().check_support(graph)
 
 
+@pytest.mark.cpu_only_test
 def test_frost_dgrad_knob_rejection():
     candidate = FrostConvDgradEngine()
     assert candidate.knobs_to_public(candidate.knobs_from_public(fixed_knobs())) == fixed_knobs()
@@ -386,6 +391,7 @@ def test_frost_dgrad_knob_rejection():
             candidate.knobs_from_public({cudnn.knob_type.CTA_GROUP: value})
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", [0, 1, 2])
 @pytest.mark.parametrize("field", ["shape", "stride", "dtype", "alignment", "stream", "device"])
 def test_frost_dgrad_binding_rejection(monkeypatch, role, field):
@@ -413,6 +419,7 @@ def test_frost_dgrad_release_rendering(tmp_path):
     assert ptx.count("barrier.sync \t2, 128;") == 1
 
 
+@pytest.mark.cpu_only_test
 def test_frost_dgrad_slot_and_ranking(monkeypatch):
     graph, _ = declaration((1, 128, 1, 8, 8), (128, 128, 1, 1, 1))
     family = family_for(graph)
@@ -569,6 +576,7 @@ def test_frost_dgrad_rounding(monkeypatch, dtype):
     torch.testing.assert_close(dx, want, atol=0.002 if dtype == torch.float32 else 2e-6, rtol=0.002 if dtype == torch.float32 else 2e-5)
 
 
+@pytest.mark.cpu_only_test
 @requires_dense_cutedsl
 def test_frost_dgrad_stage_selection():
     from cudnn.conv.frost.templates.sm100_conv_dgrad import _DgradKernel, check_config
@@ -584,6 +592,7 @@ def test_frost_dgrad_stage_selection():
     assert _DgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap, stages=3).ab_stages == 3
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation,match",
     [
@@ -668,6 +677,7 @@ def test_frost_dgrad_filter_offset_boundary(monkeypatch, cudnn_handle, dtype, gr
         cudnn.set_stream(cudnn_handle, saved_stream)
 
 
+@pytest.mark.cpu_only_test
 @requires_dense_cutedsl
 def test_frost_dgrad_backward_epilogue_cases_match_contract():
     from cudnn.conv.frost.templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES as TEMPLATE_BACKWARD_EPILOGUES
@@ -749,6 +759,7 @@ def test_frost_dgrad_relu_backward_dead_unit_masks_nonfinite(monkeypatch):
     assert torch.equal(dx, torch.zeros_like(dx))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation,match",
     [
@@ -785,6 +796,7 @@ def test_frost_dgrad_backward_epilogue_rejections(monkeypatch, mutation, match):
         FrostConvDgradEngine().check_support(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("field", ["shape", "stride", "dtype", "alignment"])
 def test_frost_dgrad_aux_binding_rejection(monkeypatch, field):
     epilogue = next(c for c in BACKWARD_EPILOGUE_CASES if c.name == "relu_backward")

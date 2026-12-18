@@ -112,6 +112,7 @@ def _non_tile_wide_products(ptx, max_tile_id):
     return products
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "offset, count",
     [
@@ -142,6 +143,7 @@ def test_wide_product_filter_requires_bounded_tile_offset(offset, count):
     assert len(_non_tile_wide_products(ptx, 32767)) == count
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("b, kvh", [(4, 0), (4, 16), (5, 0), (5, 16)], ids=["mha", "gqa", "mha_past_int32", "gqa_past_int32"])
 def test_sm120_bwd_compact_dq_and_workspace_addressing_is_64_bit(b, kvh):
     """Compile compact tensors at and beyond 2**31 elements without allocating them.
@@ -160,6 +162,7 @@ def test_sm120_bwd_compact_dq_and_workspace_addressing_is_64_bit(b, kvh):
     assert len(products) <= 2, "\n".join(products)
 
 
+@pytest.mark.cpu_only_test
 def test_qat_triton_batch_head_offset_is_64_bit():
     triton = pytest.importorskip("triton")
     from triton.backends.compiler import GPUTarget
@@ -221,6 +224,7 @@ def test_flex_varlen_declines_int32_span(tokens, limit_ok):
             validate_create_mask_plan_inputs(mask, q, q, q, **call)
 
 
+@pytest.mark.cpu_only_test
 def test_bsa_sage_fp8_q_batch_stride_must_fit_int32():
     from types import SimpleNamespace
 

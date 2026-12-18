@@ -5,6 +5,7 @@
 
 from types import SimpleNamespace
 from dataclasses import replace
+from math import prod
 
 import cudnn
 import pytest
@@ -12,6 +13,50 @@ import pytest
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.parametrize("role", ["bias", "residual"])
+@pytest.mark.parametrize("case", ["valid", "short", "overlap"])
+def test_epilogue_bindings_use_their_declared_byte_spans(monkeypatch, role, case):
+    from cudnn.conv.frost import engine_base
+    from cudnn.conv.frost.fprop_heuristics import analyze_facts
+    from cudnn.engines.base import ExecutionContext
+    from shared_engine_utils import make_graph
+
+    graph = make_graph(suffix=("bias", "residual"))
+    graph.nodes[1].inputs["IN_1"].set_data_type(cudnn.data_type.FLOAT)
+    graph.nodes[2].inputs["IN_1"].set_data_type(cudnn.data_type.DOUBLE)
+    facts = analyze_facts(graph).require_2d()
+    tensors = facts.bindings
+    pointers = [0x100000 + 0x10000 * i for i in range(len(tensors))]
+    names = ("float16", "float16", "float32", "float64", "float16")
+    spans = [prod(t.dim) * width for t, width in zip(tensors, (2, 2, 4, 8, 2))]
+    target = 2 if role == "bias" else 3
+    # The final byte lies beyond an incorrectly inferred half-precision span.
+    scratch = pointers[target] + spans[target] - 1 if case == "overlap" else 0
+    if case == "short":
+        spans[target] -= 1
+    operands = [SimpleNamespace(shape=t.dim, dtype=name, stride=lambda t=t: t.stride) for t, name in zip(tensors, names)]
+    pack = SimpleNamespace(
+        overridden=False,
+        index_of={t.uid: i for i, t in enumerate(tensors)}.__getitem__,
+        native=SimpleNamespace(pointer=pointers.__getitem__),
+        observed_bytes=spans.__getitem__,
+        observed_device=lambda slot: (2, 0),
+        operands=lambda indices: [operands[i] for i in indices],
+        workspace=scratch,
+    )
+    monkeypatch.setattr(engine_base, "current_device", lambda: 0)
+    launches = []
+    plan = engine_base.ConvFamilyPlan("epilogue fixture", lambda *args: launches.append(args), facts, None, 0, 1 if scratch else 0, 1)
+    if case == "valid":
+        plan.execute(graph, pack, ExecutionContext(stream=0))
+        assert len(launches) == 1 and launches[0][0] == operands
+    else:
+        with pytest.raises(ValueError, match="storage is smaller" if case == "short" else f"overlaps {role}"):
+            plan.execute(graph, pack, ExecutionContext(stream=0))
+        assert not launches
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "dtype,name,width",
     [(cudnn.data_type.FLOAT, "float32", 4), (cudnn.data_type.DOUBLE, "float64", 8), (cudnn.data_type.INT8, "int8", 1)],

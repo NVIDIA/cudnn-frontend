@@ -27,6 +27,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from cudnn.moe_ep._cutemok.cutedsl.persistent_bf16_fwd_contract import MLP_SUPERGROUP_SIZE, MLP_TILE_ROWS
+
 
 @dataclass(frozen=True, slots=True)
 class CuteMoKConfig:
@@ -71,6 +73,11 @@ class CuteMoKConfig:
     X; ``False`` (default) lets the communication CTAs push the combine from the Y ring.  Same
     outputs; tune it per model.
 
+    ``fwd_fc1_supergroup_size`` (BF16 forward only): number of logical Gate/Up columns per swizzle
+    group for routed experts. Each column covers 128 intermediate channels. The default is 8.
+    A group spanning the intermediate width gives row-major order. Prepare and run with the
+    same positive integer. MXFP8 accepts only the default.
+
     ``comm_tile_shape`` (BF16 forward and backward only, a compiled variant): rows x columns of one
     communication tile, ``"auto"`` (default): 16 x 1024 when the routed hidden size is a multiple of 1024,
     otherwise 32 x 512 (chosen from the hidden size alone, a model parameter); or ``(32, 512)`` or
@@ -93,8 +100,15 @@ class CuteMoKConfig:
     epilogue_combine: bool = False
     bwd_recompute_num_comm_sms: int | None = None
     comm_tile_shape: tuple[int, int] | str = "auto"
+    fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE
 
     def __post_init__(self) -> None:
+        if type(self.fwd_fc1_supergroup_size) is not int or not 0 < self.fwd_fc1_supergroup_size < 2**31:
+            raise ValueError("fwd_fc1_supergroup_size must be a positive Int32")
+        # Each expert contributes at most one minibatch of row blocks to the Int32 swizzle.
+        rows = _fwd_minibatch_size(self)
+        if type(rows) is int and (rows // MLP_TILE_ROWS) * self.fwd_fc1_supergroup_size >= 2**31:
+            raise ValueError("fwd_fc1_supergroup_size times the forward minibatch row blocks must fit in Int32")
         # A config built from JSON passes a list: keep the frozen config hashable.
         if isinstance(self.comm_tile_shape, list):
             object.__setattr__(self, "comm_tile_shape", tuple(self.comm_tile_shape))
@@ -1175,8 +1189,8 @@ def forward(
                          combines the two (e.g. forward_latent_layer)
         forward_context: CuteMoKForwardContext
 
-    MXFP8 routed weights run the MXFP8 forward; ``config.epilogue_combine`` and ``config.comm_tile_shape`` are BF16
-    only.
+    MXFP8 routed weights run the MXFP8 forward; ``config.epilogue_combine``, ``config.fwd_fc1_supergroup_size``
+    and ``config.comm_tile_shape`` are BF16 only.
     """
     return _forward(
         config,
@@ -1282,6 +1296,8 @@ def _forward(
         routed_down_weights = routed_down_weights[:2]
         if config.epilogue_combine:
             raise NotImplementedError("epilogue_combine is implemented for the BF16 forward only")
+        if config.fwd_fc1_supergroup_size != MLP_SUPERGROUP_SIZE:
+            raise NotImplementedError("fwd_fc1_supergroup_size is implemented for the BF16 forward only")
         _require_default_comm_tile_shape(workspace, config)
         # Thirteen outputs with gate_up_context="mxfp8"; with "bf16" eleven, the routed Gate / Up
         # context one BF16 tensor each.  The host work (checks, state, arguments) follows the entry
@@ -1360,6 +1376,7 @@ def _forward(
             num_comm_sms=config.fwd_num_comm_sms,
             x_shared=x if split_hidden or routed_rows_only else None,
             epilogue_combine=config.epilogue_combine,
+            fwd_fc1_supergroup_size=config.fwd_fc1_supergroup_size,
             comm_tile_shape=config.comm_tile_shape,
             routed_storage_tables=(None if storage_tables is None else (storage_tables.gate, storage_tables.up, storage_tables.down)),
             up_row_offset=up_row_offset,
@@ -2517,8 +2534,8 @@ def make_plan(
 
     Compiled (over stand-in tensors of the kernels' ranks and dtypes; no caller data): the route all-gather and
     the scheduler; ``barrier_all``; the forward megakernel variant selected by the arguments below and
-    ``config.epilogue_combine`` (MXFP8: ``config.gate_up_context``), and the forward epilogue variant; with
-    ``backward``, the backward megakernel variant and the backward epilogue variant.  BF16 adds the routed-row
+    ``config.epilogue_combine`` / ``config.fwd_fc1_supergroup_size`` (MXFP8: ``config.gate_up_context``), and the forward epilogue
+    variant; with ``backward``, the backward megakernel variant and the backward epilogue variant.  BF16 adds the routed-row
     staging copies and the backward's metadata builder; the MXFP8 backward's tensormap prologue is part of its
     megakernel's compiled call.
 
@@ -2538,7 +2555,7 @@ def make_plan(
 
     Inputs:
         config:               CuteMoKConfig (``schedule_capacity_multiplier``, ``epilogue_combine``,
-                              ``comm_tile_shape``, ``macrobatch_size`` as the backward's bound)
+                              ``fwd_fc1_supergroup_size``, ``comm_tile_shape``, ``macrobatch_size`` as the backward's bound)
         group:                torch.distributed.ProcessGroup
         device:               torch.device
         max_tokens_per_rank:  int  the largest ``num_local_tokens`` of a call
@@ -2580,6 +2597,8 @@ def make_plan(
     mxfp8 = routed_precision == "mxfp8"
     if mxfp8 and config.epilogue_combine:
         raise NotImplementedError("epilogue_combine is implemented for the BF16 forward only")
+    if mxfp8 and config.fwd_fc1_supergroup_size != MLP_SUPERGROUP_SIZE:
+        raise NotImplementedError("fwd_fc1_supergroup_size is implemented for the BF16 forward only")
     if mxfp8:
         _require_default_comm_tile_shape(workspace, config)
     if native_columnwise and not mxfp8:
@@ -2616,6 +2635,7 @@ def make_plan(
             has_shared=has_shared,
             split_weights=split_routed_weights,
             epilogue_combine=config.epilogue_combine,
+            fwd_fc1_supergroup_size=config.fwd_fc1_supergroup_size,
             comm_tile_shape=config.comm_tile_shape,
         )
     if not split_hidden and not mxfp8:

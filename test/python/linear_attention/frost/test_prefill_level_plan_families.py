@@ -164,6 +164,7 @@ ADMITTED = {
 REFUSED_BY_COST = {"gdp": ((6, 6),), "kda": ((6, 8),), "gdn2": ((6, 8),), "mamba2": ((4, 8), (6, 2), (11, 8))}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("variant", list(FAMILIES))
 def test_admission_in_the_familys_chunks(variant):
@@ -196,6 +197,7 @@ def test_admission_in_the_familys_chunks(variant):
         assert engine.level_plan_refusal(prefill, facts(variant, sequences, chunks, **change)) == reason, change
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("variant", list(FAMILIES))
 def test_level_form_and_build(variant):
@@ -219,6 +221,7 @@ def test_level_form_and_build(variant):
         build(variant, level_plan=True, enable_checkpoints=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("variant", list(FAMILIES))
 def test_device_cell_is_levelled_at_every_sm_count(variant):

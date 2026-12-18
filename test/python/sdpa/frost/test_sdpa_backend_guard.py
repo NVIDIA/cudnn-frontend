@@ -126,12 +126,14 @@ def _plan_names(g):
 # --- the pure function on synthetic facts ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_guard_names_the_backend_and_the_reason_on_the_measured_domain(crashing_backend):
     reason = backend_guard(None, _facts())
     assert reason is not None
     assert _GUARD in reason and _TAIL in reason and "cuDNN 9.26.0 " in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -157,6 +159,7 @@ def test_every_single_query_mxfp8_graph_without_a_sink_is_guarded(crashing_backe
     assert backend_guard(None, _facts(**over)) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -184,10 +187,12 @@ def test_one_deviation_from_the_domain_lets_the_backend_be_consulted(crashing_ba
     assert backend_guard(None, _facts(**over)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_no_facts_no_guard():
     assert backend_guard(None, None) is None
 
 
+@pytest.mark.cpu_only_test
 def test_version_bound(monkeypatch):
     """The recorded fix version is the exact boundary: armed one below it, lifted at it; while none is recorded no version
     number lifts the guard (the installed library's own version decides for a real graph)."""
@@ -202,6 +207,7 @@ def test_version_bound(monkeypatch):
         assert backend_guard(None, _facts()) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_manifest_declares_the_guard_for_the_sdpa_forward_family():
     assert manifest.resolve_backend_guard(_FAMILY) is backend_guard
     assert all(manifest.resolve_backend_guard(f) is None for f in manifest.MANIFEST if f.name != "frost_sdpa_fwd")
@@ -210,6 +216,7 @@ def test_manifest_declares_the_guard_for_the_sdpa_forward_family():
 # --- the planning sequence on real graphs (host-only: nothing is built) ---------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("bshd", [False, True])
 def test_native_single_query_graph_plans_on_the_row_without_lowering_the_backend(rubin_host, monkeypatch, bshd):
     """The guarded graph plans on the FROST row alone: no C++ lowering happens (the tripwire would fail the test), the
@@ -226,6 +233,7 @@ def test_native_single_query_graph_plans_on_the_row_without_lowering_the_backend
     assert _GUARD in str(g._backend_declined) and _TAIL in str(g._backend_declined)
 
 
+@pytest.mark.cpu_only_test
 def test_unaligned_single_query_graph_declines_with_the_guard_text(rubin_host, monkeypatch):
     """A graph the row does not serve (unaligned K) and the guarded backend is not asked about: a typed decline whose text
     carries the guard's reason, with no C++ lowering on the way."""
@@ -241,6 +249,7 @@ def test_unaligned_single_query_graph_declines_with_the_guard_text(rubin_host, m
     assert g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_sink_single_query_graph_consults_the_backend(rubin_host, monkeypatch):
     """The guard's one exception, a sink token: the backend is lowered and queried as for any graph (the stub stands in
     for it and declines, so the row's plans are what remains)."""
@@ -260,6 +269,7 @@ def test_sink_single_query_graph_consults_the_backend(rubin_host, monkeypatch):
     assert "stub backend: declined" in str(g._backend_declined)
 
 
+@pytest.mark.cpu_only_test
 def test_multi_query_graph_consults_the_backend(rubin_host, monkeypatch):
     lowered = []
 
@@ -278,6 +288,7 @@ def test_multi_query_graph_consults_the_backend(rubin_host, monkeypatch):
 # --- the paths outside the planning sequence that create backend plans (host-only: nothing is built) ---------------
 
 
+@pytest.mark.cpu_only_test
 def test_explicit_backend_pin_on_a_guarded_graph_is_a_typed_decline(rubin_host, monkeypatch):
     """create_execution_plan(<backend engine id>, knobs) -- a replayed backend record -- on a guarded graph: the C++
     engine-config path crashes exactly as the heuristics query does (rc 139 measured on the board), so the append
@@ -296,6 +307,7 @@ def test_explicit_backend_pin_on_a_guarded_graph_is_a_typed_decline(rubin_host, 
     assert all(is_python_engine(p.engine_id) for p in g.plans)
 
 
+@pytest.mark.cpu_only_test
 def test_late_backend_lowering_on_a_guarded_graph_is_a_typed_decline(rubin_host, monkeypatch):
     """A classic query that lowers the backend late and runs its heuristics (_lower_backend_plan) refuses on a guarded
     graph instead of running the crashing query."""
@@ -309,6 +321,7 @@ def test_late_backend_lowering_on_a_guarded_graph_is_a_typed_decline(rubin_host,
     assert g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_a_guarded_graph_whose_row_fails_to_build_names_the_guard_in_the_exhaustion_error(rubin_host, monkeypatch):
     """When every FROST plan of a guarded graph declines at BUILD, the exhaustion error carries the recorded backend
     decline (the guard's reason) next to the build failures, so the reader sees why no backend plan was on the list."""
@@ -338,6 +351,7 @@ def test_a_guarded_graph_whose_row_fails_to_build_names_the_guard_in_the_exhaust
 from cudnn.sdpa.fwd import backend_guard as _bg  # noqa: E402
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
 @pytest.mark.parametrize("dims", [(128, 256), (64, 256), (128, 192)])
 def test_wide_v_engine_guard_arms_on_blackwell_from_9_23_1(monkeypatch, cc, dims):
@@ -349,6 +363,7 @@ def test_wide_v_engine_guard_arms_on_blackwell_from_9_23_1(monkeypatch, cc, dims
     assert all("#2401" in reason for reason in excluded.values())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -366,6 +381,7 @@ def test_wide_v_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
     assert _bg.backend_engine_guard(None, _facts(**{**base, **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_wide_v_engine_guard_version_bounds(monkeypatch):
     facts = _facts(d_qk=128, d_v=256, dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, device_cc=(10, 0), s_q=512)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 92300)  # 9.23.0.39 measured correct
@@ -377,6 +393,7 @@ def test_wide_v_engine_guard_version_bounds(monkeypatch):
     assert sorted(_bg.backend_engine_guard(None, facts)) == [10, 18]
 
 
+@pytest.mark.cpu_only_test
 def test_wide_v_engine_guard_is_declared_by_the_forward_family():
     assert manifest.resolve_backend_engine_guard(_FAMILY) is _bg.backend_engine_guard
 
@@ -488,6 +505,7 @@ def test_wide_v_engine_guard_is_current(monkeypatch):
 _FP8 = dict(is_mxfp8=False, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, device_sm_count=148)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("s_kv", [128, 257, 4096])
@@ -499,6 +517,7 @@ def test_fp8_single_query_guard_arms_below_9_25_1(monkeypatch, cc, d, s_kv, over
     assert reason is not None and "single-query per-tensor FP8" in reason and reason.endswith(_TAIL), reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -519,6 +538,7 @@ def test_fp8_single_query_guard_leaves_other_graphs_alone(monkeypatch, over):
     assert backend_guard(None, _facts(**{**_FP8, "device_cc": (10, 0), **over})) is None
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_single_query_guard_version_bound(monkeypatch):
     facts = _facts(**_FP8, device_cc=(10, 0))
     for version, armed in ((92101, True), (92400, True), (92500, True), (92501, False), (93000, False)):
@@ -629,6 +649,7 @@ _PAGED_THD_DECODE = dict(
 )  # fmt: skip
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q", [8, 16, 32])
 def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, engines, h_q):
@@ -640,6 +661,7 @@ def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, engines, h_q):
     assert set(excluded) == engines and all("one token per sequence" in excluded[e] for e in engines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -660,6 +682,7 @@ def test_paged_thd_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, ov
 _PAGED_DENSE_DECODE = dict(_PAGED_THD_DECODE, thd=False, padded=True, h_q=32, h_kv=1, d_qk=128, d_v=128, s_kv=700)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q, d, s_kv", [(17, 128, 257), (32, 128, 700), (64, 96, 4096), (32, 72, 700)])
 def test_paged_dense_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, d, s_kv):
@@ -672,6 +695,7 @@ def test_paged_dense_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, d, 
     assert set(excluded) == engines and all("dense GQA" in excluded[e] for e in engines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -691,6 +715,7 @@ def test_paged_dense_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, 
     assert _bg.backend_engine_guard(None, _facts(**{**_PAGED_DENSE_DECODE, **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_paged_dense_decode_engine_guard_version_bound(monkeypatch):
     facts = _facts(**_PAGED_DENSE_DECODE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
@@ -701,6 +726,7 @@ def test_paged_dense_decode_engine_guard_version_bound(monkeypatch):
     assert list(_bg.backend_engine_guard(None, facts)) == [10]
 
 
+@pytest.mark.cpu_only_test
 def test_paged_thd_decode_engine_guard_version_bound(monkeypatch):
     facts = _facts(**_PAGED_THD_DECODE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
@@ -711,6 +737,7 @@ def test_paged_thd_decode_engine_guard_version_bound(monkeypatch):
     assert list(_bg.backend_engine_guard(None, facts)) == [10]
 
 
+@pytest.mark.cpu_only_test
 def test_paged_decode_fixed_in_is_scoped_to_recovered_device(monkeypatch):
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
     for graph in (_PAGED_THD_DECODE, _PAGED_DENSE_DECODE):
@@ -747,6 +774,7 @@ def _skip_if_guarded_despite_fix(device_cc, recorded, errors):
 _PAGED_PAGE1_DECODE = dict(_PAGED_DENSE_DECODE, h_q=32, h_kv=8, s_kv=4096, page_size=1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q, h_kv, d, s_kv", [(32, 8, 128, 4096), (32, 2, 128, 1024), (64, 4, 128, 8192), (32, 8, 64, 4096)])
 def test_paged_page1_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, h_kv, d, s_kv):
@@ -758,6 +786,7 @@ def test_paged_page1_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, h_k
     assert set(excluded) == engines and all("page size 1" in excluded[e] for e in engines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -776,6 +805,7 @@ def test_paged_page1_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, 
     assert _bg.backend_engine_guard(None, _facts(**{**_PAGED_PAGE1_DECODE, **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_paged_page1_decode_engine_guard_version_bound(monkeypatch):
     facts = _facts(**_PAGED_PAGE1_DECODE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
@@ -786,6 +816,7 @@ def test_paged_page1_decode_engine_guard_version_bound(monkeypatch):
     assert list(_bg.backend_engine_guard(None, facts)) == [10]
 
 
+@pytest.mark.cpu_only_test
 def test_paged_page1_decode_recovery_keeps_the_dense_gqa_guard(monkeypatch):
     # A page-1 graph that also meets the dense GQA >= 17 rule stays guarded by that rule once only the page-1 cutoff is recorded.
     facts = _facts(**dict(_PAGED_DENSE_DECODE, page_size=1, device_cc=(10, 7)))
@@ -1073,6 +1104,7 @@ _MIXED_RAGGED_DECODE = dict(
 )  # fmt: skip
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc, engines", [((10, 0), {10, 3}), ((10, 3), {10, 3}), ((10, 7), {18, 10, 16, 3})])
 @pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
 @pytest.mark.parametrize("d", [64, 128])
@@ -1084,6 +1116,7 @@ def test_mixed_ragged_decode_engine_guard_arms(monkeypatch, cc, engines, dtype, 
     assert set(excluded) == engines and all("dense Q / O and ragged K / V" in excluded[e] for e in engines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -1102,6 +1135,7 @@ def test_mixed_ragged_decode_engine_guard_leaves_other_graphs_alone(monkeypatch,
     assert _bg.backend_engine_guard(None, _facts(**{**_MIXED_RAGGED_DECODE, **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_mixed_ragged_decode_engine_guard_version_bound(monkeypatch):
     facts = _facts(**_MIXED_RAGGED_DECODE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
@@ -1241,6 +1275,7 @@ def _pin_versions(monkeypatch, backend, compiled=None):
     monkeypatch.setattr(cudnn._pybind_module, "_compiled_cudnn_version", backend if compiled is None else compiled, raising=False)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("outputs", [dict(), dict(has_score_sum_exp=False), dict(has_score_max=False)], ids=["both", "max", "sum_exp"])
 def test_sm90_ragged_score_engine_guard_arms(monkeypatch, outputs, dtype):
@@ -1249,6 +1284,7 @@ def test_sm90_ragged_score_engine_guard_arms(monkeypatch, outputs, dtype):
     assert list(excluded) == [_bg.SM90_RAGGED_SCORE_NVRTC_ENGINE] and "#3085" in excluded[9]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "backend, compiled, implementation, engine",
     [
@@ -1268,6 +1304,7 @@ def test_sm90_ragged_score_engine_guard_follows_the_lowered_implementation(monke
     assert list(_bg._sm90_ragged_score_engine_guard(object(), _facts(**_SM90_RAGGED_SCORE))) == [engine]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -1283,6 +1320,7 @@ def test_sm90_ragged_score_engine_guard_leaves_other_graphs_alone(monkeypatch, o
     assert _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_sm90_ragged_score_engine_guard_version_bounds(monkeypatch):
     facts = _facts(**_SM90_RAGGED_SCORE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 91900)  # 9.19.0.56 measured to build
@@ -1402,6 +1440,7 @@ _FP8_PAGED_DECODE = dict(
 )  # fmt: skip
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("over", [{}, dict(h_q=32, h_kv=8, b=32, s_kv=4096), dict(s_kv=131072, page_size=16)])
 def test_fp8_paged_bf16_o_engine_guard_arms_below_9_25_1(monkeypatch, cc, over):
@@ -1412,6 +1451,7 @@ def test_fp8_paged_bf16_o_engine_guard_arms_below_9_25_1(monkeypatch, cc, over):
     assert all("cuDNN 9.24.0 engine" in r and "BF16 O" in r for r in excluded.values())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -1432,6 +1472,7 @@ def test_fp8_paged_bf16_o_engine_guard_leaves_other_graphs_alone(monkeypatch, ov
     assert _bg.backend_engine_guard(None, _facts(**{**_FP8_PAGED_DECODE, **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_paged_bf16_o_engine_guard_version_bound(monkeypatch):
     facts = _facts(**_FP8_PAGED_DECODE)
     monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.25.x")

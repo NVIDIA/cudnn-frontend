@@ -83,6 +83,7 @@ def _bs_record(a_is_m_major: bool, **extra) -> dict:
 # --------------------------------------------------------------------------------------------------------- host: the record
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_records_are_validated():
     """block_scale is the fp8 (256, 256) row's arm: EPI_NONE (the MMA dequantizes), a bf16 / fp16 output, and a THD leg over the
     packed per-sequence scale-factor tiles (bottom-right spelled ``thd_causal_bottom_right`` on a trimmed mode, no constant shift).
@@ -133,6 +134,7 @@ def test_block_scale_records_are_validated():
     assert fields[fields.index("block_scale") + 1 :] == ["thd_rows_kv", "thd_causal_bottom_right"], fields
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_thd_leg_sf_prefix_contract_and_operand_refusals():
     """The THD leg's scale-factor contract has ONE spelling, in the config module: the int32 ``sf_meta`` region is
     ``[cu_sf_q(B+1) | cu_sf_k(B+1)]`` in units of 128-token TILES (``2 * (B + 1)`` words, the k prefixes at ``B + 1``), and the
@@ -173,6 +175,7 @@ def test_block_scale_thd_leg_sf_prefix_contract_and_operand_refusals():
     plain_thd._require_epi_operands(some, some, some, None, None, None)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("a_is_m_major", (False, True), ids=("dK-Kmajor", "dQ-Mmajor"))
 def test_block_scale_renderings_derive_their_sf_geometry(a_is_m_major):
     """Every SF constant of the arm is DERIVED from the tile row: one F8_128x4 atom per 128-B K stage per 128-row block
@@ -202,6 +205,7 @@ def test_block_scale_renderings_derive_their_sf_geometry(a_is_m_major):
     assert layout["total"] <= _RUBIN_OVERSIZED_SMEM
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("a_is_m_major", (False, True), ids=("dK-Kmajor", "dQ-Mmajor"))
 def test_block_scale_false_keeps_the_fp8_arm_untouched(a_is_m_major):
     """The default record renders the constants it always did: 512 non-exclusive TMEM columns, no SF ring in the layout, the
@@ -218,6 +222,7 @@ def test_block_scale_false_keeps_the_fp8_arm_untouched(a_is_m_major):
 # ------------------------------------------------------- host: the default record folds the arm out of the template (its SOURCE)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_block_scale_default_folds_out_of_the_template():
     """``MatmulTemplateParams.block_scale`` at its default False renders what the template rendered before the field existed.  The
@@ -577,6 +582,7 @@ def _run_probe(tmp_path, arch: str, tag: str, params: dict, timeout: int = 900) 
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("a_is_m_major", (False, True), ids=("dK-Kmajor", "dQ-Mmajor"))
 def test_block_scale_renderings_sass_census(tmp_path, a_is_m_major):
@@ -606,6 +612,7 @@ for _g in (2, 4, 16):
     _BLOCK_SCALE_RECORDS[f"bs_dq_causal_gqa{_g}"] = dict(a_is_m_major=True, causal_mode=2, b_head_group=_g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("record", list(_BLOCK_SCALE_RECORDS))
 def test_block_scale_renderings_resolve_their_arm(tmp_path, record):

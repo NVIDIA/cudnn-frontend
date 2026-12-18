@@ -982,6 +982,7 @@ def _post_rht_amax_ref(inputs, d: torch.Tensor, rht_sign_mask: int = 0) -> Dict[
     return ref
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_post_rht_amax_ref_rounds_fp16_inputs_to_bf16():
     # Direct FP16 input gives 80.5; the BF16-rounded input gives 80.0.
@@ -996,6 +997,7 @@ def _assert_post_rht_amax(inputs, outputs, d: torch.Tensor, rht_sign_mask: int =
         assert got == want, f"expert {expert}: post-RHT amax {got} != reference {want} (rht_sign_mask={rht_sign_mask:#06x})"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_glu_hadamard_wrapper_keeps_legacy_positional_order():
     """New wrapper options are appended after current_stream, never inserted before it."""

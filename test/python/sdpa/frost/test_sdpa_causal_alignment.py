@@ -13,7 +13,7 @@ import pytest
 
 import cudnn
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 _TL = cudnn.diagonal_alignment.TOP_LEFT
 _BR = cudnn.diagonal_alignment.BOTTOM_RIGHT
 _CONFLICT = "use_causal_mask.*diagonal_alignment"

@@ -1,12 +1,15 @@
 # Python API index
 
-`api_index_modules.txt` lists the checked modules as sorted, unique dotted names.
-The scanner compares their public `__all__` exports, the public names in a
-module's `_LAZY_OPTIONAL_IMPORTS` table, and public members of exported cuDNN
-classes against `api_index.txt`. A lazy name is recorded by name only; the
-object it resolves to is indexed in the module that defines it. Import failures, invalid
-`__all__` declarations, unresolved exports, and API additions or removals fail
-the check.
+`api_index.txt` lists the imperative op APIs: the public functions exported
+from `cudnn.ops` and its families (see
+[API conventions](../../../docs/operations/api_conventions.md)). Classes,
+constants and modules are not indexed, and neither is any other package.
+
+`api_index_modules.txt` lists the checked modules as sorted, unique dotted
+names: `cudnn.ops` and each family. The scanner compares the public functions
+in their `__all__` against `api_index.txt`. Import failures, invalid `__all__`
+declarations, unresolved exports, an exported family missing from
+`api_index_modules.txt`, and API additions or removals fail the check.
 
 ## Run
 
@@ -33,4 +36,4 @@ CUDA_VISIBLE_DEVICES='' python3 test/python/api_index/api_index.py \
 git diff -- test/python/api_index/api_index.txt
 ```
 
-Edit `api_index_modules.txt` separately to change which modules are checked.
+Add a new family to `api_index_modules.txt`.

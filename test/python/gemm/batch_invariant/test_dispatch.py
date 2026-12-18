@@ -15,11 +15,13 @@ from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_gemm_manifest_slot():
     family = next(row for row in manifest.MANIFEST if row.name == "frost_gemm")
     assert family.slots["batch_invariant_gemm"].slot == 1
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
     """The bf16 chunk count is a power of two of whole MMA steps, grows with K, and keeps every chunk's chain within
     CHAIN_MAX_K on weights of at most CHAIN_MAX_N columns."""
@@ -35,6 +37,7 @@ def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
             previous = c
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("family", ["sm_100", "sm_103"])
 def test_batch_invariant_bf16_decode_placement_spreads_the_weight(family):
     """At decode a bf16 weight streams on 1-CTA tiles with no N cluster, at the narrowest tile whose CTAs fit one wave."""
@@ -126,6 +129,7 @@ def test_batch_invariant_note_declines_fp32_output_from_fp16_inputs(monkeypatch)
         graph.create_execution_plans()
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_declines_an_unsupported_matmul(monkeypatch):
     monkeypatch.delenv(manifest._ENABLE_ENV, raising=False)
     graph = pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -154,12 +158,14 @@ def test_batch_invariant_fp32_weight_declares_down_conversion(monkeypatch):
         graph.build_plans()
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_rejects_native_graph():
     graph = cudnn._pybind_module.backend_graph(handle=0)
     with pytest.raises(ValueError, match="BATCH_INVARIANT"):
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_distinguishes_the_graph_cache_key():
     graph = pygraph()
     graph._lowered_graph = SimpleNamespace(key=lambda: 721075, get_execution_plan_count=lambda: 0)
