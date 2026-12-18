@@ -1187,7 +1187,9 @@ for replay, batch-invariance, and stress-test results.
   coverage on SM90 and SM100, including packed sparse backward and queries
   behind longer K/V. Replay on SM103 and SM107 is unverified for these
   geometries.
-- Dense indexer backward exposes no determinism switch.
+- Dense indexer backward exposes no determinism switch. On SM90, synchronizing
+  the partial K tile makes its rows visible to the consumers. It does not
+  impose an order on dK contributions from different queries.
 - CSA compressor forward and dKV/dScore use fixed orders. Complete backward
   determinism requires `deterministic=True`, caller-owned workspace on the class API,
   and a prepared plan before CUDA Graph capture; the default dAPE path uses FP32

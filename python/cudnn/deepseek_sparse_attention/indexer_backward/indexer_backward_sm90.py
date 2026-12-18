@@ -42,6 +42,7 @@ Barriers:
   CTA barrier(4): wg_sched_0  (ping-pong: WG0 syncs on this, WG1 arrives)
   CTA barrier(5): wg_sched_1  (ping-pong: WG1 syncs on this, WG0 arrives)
   CTA barriers(6, 7): per-WG dK staging and sparse dK scatters before K_CONSUMED
+  CTA barrier(8): dense partial K tile ready (128 K-load threads)
 
 SMEM (kernel 2): sGradSignal[topk] holds precomputed grad_signal from kernel 1.
 Ordinary grid: (seqlen, batch, 1). Deterministic launches bounded
@@ -200,6 +201,8 @@ class IndexerBackwardSm90:
         # disjoint D/2 half, so they can synchronize independently.
         self.DK_STAGING_BARRIER_WG0 = 6
         self.DK_STAGING_BARRIER_WG1 = 7
+
+        self.DENSE_K_LOAD_BARRIER_ID = 8
 
     @cute.jit
     def _dense_num_k_blocks(self, q_token, seqlen_q, seqlen_k, q_causal_offset):
@@ -1575,6 +1578,8 @@ class IndexerBackwardSm90:
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.fence_view_async_shared()
+                # Each thread waits for its own copies. Join all four loader warps before one lane signals K_LOADED.
+                nvvm.barrier_cta_sync(self.DENSE_K_LOAD_BARRIER_ID, thread_count=self.WARPGROUP_SIZE)
                 if warp_idx_in_wg == 0:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive(mbar_k)
