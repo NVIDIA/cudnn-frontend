@@ -69,6 +69,7 @@ SLAB_ROWS = 1024
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_config_constants_and_limits():
     """The limits with their derivation: eight elements per thread; the element index is a signed 32-bit value, and the largest index ANY
     thread computes for the largest admitted slab stays below 2^31 under every served thread count -- with room: the arithmetic ceiling
@@ -86,6 +87,7 @@ def test_config_constants_and_limits():
     assert kcfg.blocks_for(1032, 256) == 1 and kcfg.blocks_for(3 * 1032, 256) == 2 and kcfg.blocks_for(8, 128) == 1
 
 
+@pytest.mark.cpu_only_test
 def test_pick_table_is_pinned():
     """The pick is a function of plan-time facts (rows x width, the part's SM count and compute capability) and performance-only; today ONE
     row -- 256 threads, the release off -- on every part.  The table literal is pinned, so a new row is a visible diff next to its table."""
@@ -102,6 +104,7 @@ def test_pick_table_is_pinned():
         kcfg.default_cfg(1, 2052)
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_knobs_validate_by_name():
     for threads in kcfg.SERVED_THREADS:
         assert kcfg.validate_cfg(kcfg.Cfg(THREADS=threads, PDL_RELEASE=True)).THREADS == threads
@@ -119,12 +122,14 @@ def test_cfg_knobs_validate_by_name():
         entry.AttentionGateQuantDecode("cpu", 2048, cfg=kcfg.Cfg(THREADS=512))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", (4, 0, -8, 2052, kcfg.MAX_WIDTH + 8))
 def test_declines_an_unserved_width_by_name(width):
     with pytest.raises(NotImplementedError, match=f"multiple of 8 elements up to {kcfg.MAX_WIDTH}.*got {width}"):
         entry.AttentionGateQuantDecode("cpu", width)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", (2048.0, "2048", None, True))
 def test_declines_a_width_that_is_not_an_int(width):
     with pytest.raises(TypeError, match="width must be an int"):
@@ -149,6 +154,7 @@ def _check(ops, **kw):
     return entry.check_support(ops["attn"], ops["gate"], ops["scale"], ops.get("out"), **{"device_cc": (10, 3), **kw})
 
 
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks():
     for width in (8, 768, 1024, 1032, 1536, 2048, 3072, 6144, kcfg.MAX_WIDTH):
         for rows in (1, 17, 160):
@@ -243,6 +249,7 @@ def _mutations():
     }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_typed_declines_name_the_operand(name):
     """Every binding decline of the entry, by exception type and by the operand it names; each mutation changes ONE served operand set."""
@@ -254,6 +261,7 @@ def test_typed_declines_name_the_operand(name):
         entry.check_binding(ops["attn"], ops["gate"], ops["scale"], ops.get("out"), width=2048)
 
 
+@pytest.mark.cpu_only_test
 def test_the_entry_owned_buffer_is_recorded_before_a_launch_can_find_it(monkeypatch):
     """The record of the buffer's allocation, on stand-ins (no device): the buffer is allocated and only THEN an event is recorded
     on the stream that is current at that moment, with the buffer's whole byte range, BEFORE the entry holds the buffer.  A second
@@ -279,6 +287,7 @@ def test_the_entry_owned_buffer_is_recorded_before_a_launch_can_find_it(monkeypa
     assert k._launch_writes(3, mine) == ((mine.data_ptr(), mine.data_ptr() + 3 * 2048),) and mine.numel() > 3 * 2048
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_orders_its_launch_behind_a_pending_record_over_the_out_it_writes(monkeypatch):
     """The wiring, on stand-ins with the launch intercepted (no device): IN FRONT of the launch and on the LAUNCH stream, a call
     is ordered behind a pending record over the bytes of the ``out`` it writes -- passed, or the entry's buffer -- and behind
@@ -307,6 +316,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_the_out_it_writes
     assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the launch alone"
 
 
+@pytest.mark.cpu_only_test
 def test_a_declined_call_compile_or_output_allocates_nothing_and_leaves_no_record(monkeypatch):
     """A decline touches nothing, on stand-ins (no device).  Whatever declines a call, a ``compile`` or an ``output`` that
     would use the entry-owned buffer -- a part the kernel does not serve, a DSL gate, a binding check, the row count, a host
@@ -351,6 +361,7 @@ def test_a_declined_call_compile_or_output_allocates_nothing_and_leaves_no_recor
     assert k.out_buffer is not None and k.output(3).data_ptr() == k.out_buffer.data_ptr()
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     for cc in ((8, 0), (9, 0), (12, 0), (12, 1), (11, 0)):
         with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.x.*this device is {cc[0]}\.{cc[1]}"):
@@ -358,6 +369,7 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert [entry.cc_supported(cc) for cc in ((10, 0), (10, 3), (10, 7), (9, 0), (12, 0), None)] == [True, True, True, False, False, False]
 
 
+@pytest.mark.cpu_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     ops = _host_operands()
     with pytest.raises(NotImplementedError, match="serves CUDA tensors only"):
@@ -368,6 +380,7 @@ def test_declines_cpu_operands_when_no_capability_is_given():
     assert not k.compiled
 
 
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_operands()
     with pytest.raises(ValueError, match=r"every operand must live on one device, the entry's \(cuda:1\); attn is on cpu"):
@@ -392,6 +405,7 @@ def test_binding_check_requires_the_operands_to_share_attns_device():
             _check(bad)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", (4, 2052, kcfg.MAX_WIDTH + 8))
 def test_width_taken_from_attn_is_validated_by_name(width):
     """Without an entry's width the binding checks take ``attn``'s own and validate it: a row that is not whole threads, or one wider
@@ -403,6 +417,7 @@ def test_width_taken_from_attn_is_validated_by_name(width):
         _check(ops)
 
 
+@pytest.mark.cpu_only_test
 def test_row_count_queries_decline_outside_the_served_band():
     """``cfg_for`` / ``key`` take a row count in 1 .. 8192: zero or a negative count is a ``ValueError``, a count past the ceiling the
     ``NotImplementedError`` of a call that tall."""
@@ -417,6 +432,7 @@ def test_row_count_queries_decline_outside_the_served_band():
     assert k.key(1) == k.key(160) == k.key(8191) == k.key(8192)
 
 
+@pytest.mark.cpu_only_test
 def test_launch_knob_applies_on_top_of_the_pick_and_of_a_given_cfg():
     """``pdl_release=None`` keeps the config's own field; a bool overrides it -- on the pick and on a caller's ``Cfg`` alike; the default
     is OFF.  Every served row count maps to a config resolved at construction."""
@@ -433,6 +449,7 @@ def test_launch_knob_applies_on_top_of_the_pick_and_of_a_given_cfg():
         entry.AttentionGateQuantDecode("cpu", 2048, None, True)  # the launch knobs are keyword-only
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     """The key is the config alone: one key for every row count and (across entries) for every width; it moves with ``THREADS`` and
     ``PDL_RELEASE`` only.  The element count is a runtime argument of the kernel."""
@@ -443,6 +460,7 @@ def test_compile_key_is_plan_time_only():
     assert entry.AttentionGateQuantDecode("cpu", 2048, cfg=kcfg.Cfg(THREADS=128)).key(1) != k.key(1)
 
 
+@pytest.mark.cpu_only_test
 def test_slab_views_bind_a_runtime_extent():
     """Rule 4 on the binding: the DSL views the entry builds for ``attn``, ``gate`` and ``out`` declare a DYNAMIC extent (and the unit
     stride), so the kernel is compiled for a runtime element count and a launch at another row count or width re-binds it -- never a
@@ -477,6 +495,7 @@ def _launch_arithmetic(cfg, rows, width):
 LAUNCH_FACT_ARMS = [dict(), dict(pdl_release=True), dict(cfg=kcfg.Cfg(THREADS=128)), dict(cfg=kcfg.Cfg(THREADS=128, PDL_RELEASE=True))]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arm", LAUNCH_FACT_ARMS, ids=["pick", "release", "threads128", "threads128-release"])
 @pytest.mark.parametrize("width", (8, 1032, 2048, 6144, kcfg.MAX_WIDTH))
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(width, arm):
@@ -494,6 +513,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(widt
     assert k.form_for(1)["PDL_RELEASE"] is bool(arm.get("pdl_release") or (arm.get("cfg") or kcfg.Cfg()).PDL_RELEASE), "the launch knob is part of the form"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_shape_of_the_served_configs_at_the_recorded_slabs():
     """The shapes a profiler recorded for launches on a cc 10.0 part at width 6144: 256 threads at 1 and at 6 rows, 128 threads at 3 rows
     (the device cell below repeats the comparison on whatever part runs it)."""
@@ -502,6 +522,7 @@ def test_launch_shape_of_the_served_configs_at_the_recorded_slabs():
     assert entry.AttentionGateQuantDecode("cpu", 6144, cfg=kcfg.Cfg(THREADS=128)).launch_shape_for(3) == ((18, 1, 1), (128, 1, 1), 0)
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     """The facts are plain data, a fresh object per call (a caller's edit reaches nothing of the entry) and the entry's typed declines
     for a row count outside 1 .. 8192; a row count that is not an ``int`` is a ``ValueError`` that says so, as on every entry's launch
@@ -533,6 +554,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_symbol_is_that_of_the_compiled_config_at_every_row_count():
     """Host-only, with a stand-in in the entry's compile cache: nothing compiled -> an empty tuple; once the config is compiled its ONE
     symbol answers every row count (one compiled kernel serves them all); a compiled kernel of another config is not named; a compiled
@@ -551,6 +573,7 @@ def test_kernel_symbol_is_that_of_the_compiled_config_at_every_row_count():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the DSL gates (installed -> version floor -> the part's target -> the compiler that assembles it)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     from cudnn.frost import buffers
 
@@ -561,6 +584,7 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert entry._dsl_version_error() is None
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_missing_dsl(monkeypatch):
     from cudnn.frost import buffers
 
@@ -569,6 +593,7 @@ def test_declines_a_missing_dsl(monkeypatch):
         assert "requires nvidia-cutlass-dsl >= 4.8.0" in msg and "not installed" in msg
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     """A version floor does not guarantee the part's target: with the version gate passed and a DSL whose target list lacks ``sm_107a``
     (a controlled missing-target probe), cc 10.7 is declined naming the target and the DSL found, cc 10.3 is admitted.  The version gate
@@ -589,6 +614,7 @@ def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     assert "found 4.7.0" in entry._dsl_error((10, 7))
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
     """cc 10.7 under a DSL whose compiler is the CUDA 12 toolchain flavour: declined BEFORE JIT, naming the compiler found and the one
     required (the flavour rejects the ``sm_107a`` target at compile time although the DSL lists it).  cc 10.0 / 10.3 are served by both
@@ -611,6 +637,7 @@ def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: exports and the import boundary
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     import importlib
 
@@ -717,6 +744,7 @@ def _sass(cubin):
 _RECORDED_CONTRACTED_ADDS = {12: 8, 13: 8}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_pins_the_convention(arch, cc, tmp_path):

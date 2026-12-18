@@ -701,6 +701,7 @@ def _host_plan(precision, shared_output_gate=False):
     return CuteMoKPlan(**fields | {"routed_precision": precision, "shared_output_gate": shared_output_gate, "_views": {}, "_shapes": {}})
 
 
+@pytest.mark.cpu_only_test
 def test_declines():
     """Inputs the plan cannot serve raise before anything is launched (no GPU needed)."""
     x = torch.zeros(512, 256, dtype=torch.bfloat16)
@@ -749,6 +750,7 @@ def test_declines():
             cutemok_quantize_weights(*arguments)
 
 
+@pytest.mark.cpu_only_test
 def test_public_exports():
     """The seven names are the public module's whole ``__all__`` and the same objects in ``cudnn.ops``; importing
     ``cudnn.ops`` imports neither the public module nor the implementation package."""
@@ -787,6 +789,7 @@ def toolchain_snapshot(monkeypatch, tmp_path):
     return backward, specs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("extra_roots", [0, 1, 2])
 def test_toolchain_allows_namespace_extensions(toolchain_snapshot, tmp_path, extra_roots):
     backward, specs = toolchain_snapshot
@@ -794,6 +797,7 @@ def test_toolchain_allows_namespace_extensions(toolchain_snapshot, tmp_path, ext
     backward._runtime_toolchain_snapshot(torch.device("cuda:0"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("module", ["cutlass.cute", "cutlass.base_dsl"])
 def test_toolchain_rejects_mixed_dsl_modules(toolchain_snapshot, tmp_path, module):
     backward, specs = toolchain_snapshot
@@ -802,6 +806,7 @@ def test_toolchain_rejects_mixed_dsl_modules(toolchain_snapshot, tmp_path, modul
         backward._runtime_toolchain_snapshot(torch.device("cuda:0"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("module", ["cutlass", "cutlass.cute", "cutlass.base_dsl"])
 def test_toolchain_requires_concrete_dsl_origins(toolchain_snapshot, module):
     backward, specs = toolchain_snapshot

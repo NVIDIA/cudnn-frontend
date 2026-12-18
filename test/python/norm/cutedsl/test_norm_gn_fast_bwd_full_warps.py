@@ -29,6 +29,7 @@ def _fast():
     return groupnorm_fast_sm100
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.norm_rejects_before_launch
 @pytest.mark.parametrize("cpg", [1, 2, 3, 5, 8, 10, 20, 40, 64, 96, 160])
@@ -39,6 +40,7 @@ def test_block_width_is_whole_warps_and_a_multiple_of_cpg(cpg, span):
     assert bt is not None and bt % 32 == 0 and bt % cpg == 0 and 32 <= bt <= 1024, bt
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.norm_rejects_before_launch
 def test_no_whole_warp_width_declines_the_route():

@@ -14,12 +14,14 @@ from cudnn.norm.cake.gated_rmsnorm import GatedRMSNormPlan, _geometry
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shape", [(), (128,), (0, 128), (1, 64), (1, 1, 1, 128), (2**31, 128), (True, 128)])
 def test_reject_geometry(shape):
     with pytest.raises(ValueError):
         _geometry(shape)
 
 
+@pytest.mark.cpu_only_test
 def test_vendor_files_match_pin():
     root = Path(__file__).resolve().parents[3] / "python/cudnn/_cake/_vendor"
     record = json.loads((root / "VENDORED_GATED_RMSNORM.json").read_text())
@@ -28,6 +30,7 @@ def test_vendor_files_match_pin():
         assert hashlib.sha256((package / name).read_bytes()).hexdigest() == digest, name
 
 
+@pytest.mark.cpu_only_test
 def test_invalid_bindings_fail_before_launch(monkeypatch):
     torch = pytest.importorskip("torch")
     plan = object.__new__(GatedRMSNormPlan)

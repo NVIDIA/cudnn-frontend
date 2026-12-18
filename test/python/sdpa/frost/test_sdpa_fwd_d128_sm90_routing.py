@@ -15,7 +15,7 @@ import pytest
 
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 _ROW = "sdpa_fwd_prefill_sm90"
 _D512, _D128 = (512, 512), (128, 128)

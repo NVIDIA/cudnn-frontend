@@ -22,6 +22,7 @@ def schema():
     )
 
 
+@pytest.mark.cpu_only_test
 def test_complete_configuration_round_trip():
     from cudnn.conv.frost.configs import Config
 
@@ -40,6 +41,7 @@ def test_complete_configuration_round_trip():
     assert s.from_knobs({}) == s.default
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "knobs",
     [
@@ -60,6 +62,7 @@ def test_invalid_or_incomplete_public_assignment_is_declined(knobs):
         schema().from_knobs(knobs)
 
 
+@pytest.mark.cpu_only_test
 def test_invalid_native_assignment_is_not_silently_repaired():
     from cudnn.conv.frost.configs import Config
 
@@ -68,6 +71,7 @@ def test_invalid_native_assignment_is_not_silently_repaired():
             schema().to_knobs(Config(0, values))
 
 
+@pytest.mark.cpu_only_test
 def test_schema_rejects_duplicate_names_ids_and_knob_meanings():
     from cudnn.conv.frost.configs import ConfigSchema, KnobAxis, Variant
 
@@ -106,6 +110,7 @@ def test_selector_preserves_mocked_rank_deduplicates_and_checks_legality():
         refusing.candidates(f)
 
 
+@pytest.mark.cpu_only_test
 def test_selector_rejects_empty_or_overlong_results():
     from cudnn.conv.frost.selector import FamilySelector
 
@@ -115,6 +120,7 @@ def test_selector_rejects_empty_or_overlong_results():
             FamilySelector(s, lambda f: candidates, lambda f, c: True).candidates(None)
 
 
+@pytest.mark.cpu_only_test
 def test_default_accepts_one_legal_choice_without_changing_automatic_ranking():
     from cudnn.conv.frost.selector import FamilySelector
 
@@ -125,6 +131,7 @@ def test_default_accepts_one_legal_choice_without_changing_automatic_ranking():
         selector.candidates(None)
 
 
+@pytest.mark.cpu_only_test
 def test_default_selects_first_schema_valid_legal_choice():
     from cudnn.conv.frost.configs import Config
     from cudnn.conv.frost.selector import FamilySelector
@@ -137,6 +144,7 @@ def test_default_selects_first_schema_valid_legal_choice():
     assert selector.default(None) == first
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("choices", ["empty", "malformed", "illegal"])
 def test_default_declines_when_no_schema_valid_legal_choice_exists(choices):
     from cudnn.conv.frost.configs import Config
@@ -149,6 +157,7 @@ def test_default_declines_when_no_schema_valid_legal_choice_exists(choices):
         selector.default(None)
 
 
+@pytest.mark.cpu_only_test
 def test_configuration_records_detach_mutable_construction_inputs():
     from cudnn.conv.frost.configs import Config, ConfigSchema, KnobAxis, Variant
 

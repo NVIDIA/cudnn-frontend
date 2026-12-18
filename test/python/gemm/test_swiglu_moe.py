@@ -32,6 +32,7 @@ def _reference(x, Wg, Wu, Wd, starts):
     return output
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_swiglu_moe_is_public():
     import cudnn.gemm as gemm
@@ -86,6 +87,7 @@ def test_swiglu_moe_forward_and_all_gradients_with_empty_expert():
         assert error < 1e-2, f"{name} relative L2 error {error.item():.3e}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_swiglu_moe_validates_public_layout():
     x = torch.empty(1, 8, 16, dtype=torch.bfloat16)
