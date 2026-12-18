@@ -3905,6 +3905,7 @@ def test_the_cell_of_the_native_draft_run_asks_a_recorded_step_of_the_classes_wh
         test_the_speculative_default_run_is_the_native_stack_with_its_verify_step_recorded(capsys)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_cells_of_the_draft_runs_ask_recorded_passes_of_the_classes_whose_rows_record(sample):
     """Which classes the cells of the runs with draft tokens ask recorded passes of the drafter of, without a GPU: on

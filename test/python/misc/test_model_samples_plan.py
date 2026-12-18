@@ -409,6 +409,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", DRAFT_PROBED_CLASSES, ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
 def test_the_drafters_row_scaled_rows_serve_a_class_they_name_and_no_other(cc):
     """The four kernel rows of the drafter's entries that take or form one scale per row, on the stated facts of one GPU
