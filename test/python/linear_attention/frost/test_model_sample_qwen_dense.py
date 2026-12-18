@@ -4064,10 +4064,10 @@ def test_the_performance_mode_with_draft_tokens_of_the_seeded_run_reports_and_wr
     library the stack calls is installed: the checked request and its checks, a warm-up request, two timed requests of
     the loop of speculative decoding, the traced request and the kernel check on it.  The run ends in ``[02] PASS`` --
     or, where the profiler's records cannot be had, in ``RAN native stack (kernels not observed: ...)`` --, prints the
-    mode's report in its reduced-model form (no rate; ``orientation``, with ``reduced model`` and ``launched from
-    Python`` among its reasons) on standard error, leaves standard output empty and writes the report file.  On compute
-    capability 10.0 the file names the rows that served the drafter's attention core and head.  No time of it is held
-    against anything."""
+    mode's report in its reduced-model form (no rate; ``orientation``, with ``reduced model`` first among its reasons
+    and, where a block call of a step was launched from Python, that count) on standard error, leaves standard output
+    empty and writes the report file.  On compute capability 10.0 the file names the rows that served the drafter's
+    attention core and head.  No time of it is held against anything."""
     import json
 
     if not torch.cuda.is_available():  # decided here, before a child is started
