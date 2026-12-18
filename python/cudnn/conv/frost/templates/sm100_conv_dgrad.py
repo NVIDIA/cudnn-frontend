@@ -297,6 +297,7 @@ def _kernel(
                     time_limit=_MBAR_WAIT_TIMEOUT,
                 ):
                     pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 acc_tmem_ptr = cutlass.Array(
                     tmem_base_ptr.data_ptr() + acc_stage_idx * cta_tile_n,
                     dtype=cutlass.Int32,
@@ -380,6 +381,7 @@ def _kernel(
                     offset=epi_datapath.ldtm_offset,
                 )
                 prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 # Release the accumulator slot immediately after every register
                 # loaded from it has been read (Rule 11), before SMEM staging and
                 # TMA stores so the MMA warp can reuse the slot early.
