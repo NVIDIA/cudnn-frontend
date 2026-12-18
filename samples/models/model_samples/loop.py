@@ -233,9 +233,26 @@ def served_by(plan) -> Dict[str, List[str]]:
     return found
 
 
+def served_by_passes(plans: Dict[int, "blocks.Plan"]) -> Dict[str, List[str]]:
+    """``served_by`` of the passes of one prompt as one: ``plans`` maps the tokens per sequence of a pass to the plan it
+    ran on.  A part every pass serves alike stands in its list as it is, in table order.  A block with a row for a
+    range of row counts can be on a kernel row in a short pass and on its chain in a full chunk: a part the passes do
+    not serve alike stands in each of its lists with the passes it is said of behind it (``projection.fp8.in (passes
+    of 26 tokens)``), so no list says of one pass what only another ran."""
+    served = {tokens: served_by(plan) for tokens, plan in plans.items()}
+    found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": []}
+    for label in dict.fromkeys(label for plan in plans.values() for label, _, _, _, _ in plan.parts()):
+        for kind, labels in found.items():
+            sizes = [f"{tokens:,}" for tokens in plans if label in served[tokens][kind]]
+            if sizes:
+                labels.append(label if len(sizes) == len(plans) else f"{label} (passes of {' and '.join(sizes)} tokens)")
+    return found
+
+
 def pass_blocks_text(blocks: Dict[str, List[str]]) -> str:
     """What serves the blocks of a prompt pass, as a run says it beside a first-token time.  ``blocks``: the blocks of a
-    pass by what serves them (``Session.pass_blocks``).  The sentence follows the plan of the pass and is no
+    pass by what serves them -- of the full chunk before the load (``Session.pass_blocks``), of the passes that fed a
+    prompt behind them (``Session.fed_blocks``).  The sentence follows the plan of the pass and is no
     constant: while every block is a reference chain it says so, and that the route has no prefill kernel; from the
     first row that is not, it names block by block what a kernel serves, what a library call over a copy and what
     a reference chain."""
@@ -817,13 +834,72 @@ class Session:
         -- is resolved at its first pass, where its blocks make their first use: a reference chain compiles nothing
         there, a block on an operation of cuDNN Frontend plans its call for that chunk size.  An override of the
         session that names a block only a pass has selects its row here (``_overrides``); every other override is the
-        step's and selects no row of a pass."""
+        step's and selects no row of a pass.
+
+        A plan resolved behind the load reads the forms of the weights that load kept, and the load was planned with
+        the full chunk's rows.  A block with a row for a range of row counts can have a row at a part's rows that the
+        full chunk has not; where that row multiplies on a stored form the load did not keep (``_unkept``: a step's
+        override took the block off the row that reads it, so no plan of the load named the form), the part is served
+        by the row of the full chunk's plan -- the stack's own choice, not a selected one.  The table's rows are asked
+        first (``_unkept_rows``), so no adapter is built for a call the part never makes: one that is built is asked
+        for its support, and would answer for the form of a weight the load does not hold."""
         plan = self.pass_plans.get(tokens)
         if plan is None:
             self.resolve()
-            plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, self._overrides(of_pass=True))
+            own = self._overrides(of_pass=True)
+            chunk = self.pass_plans[self.pass_chunk]
+            moved = {name: chunk.rows[name].key for name in self._unkept_rows(tokens, own)}
+            plan = self._resolve(tokens, self.pass_model, {**own, **moved})
+            later = {name: chunk.rows[name].key for name in self._unkept(plan)}  # a call site a row hands on: known from the plan alone
+            if later:
+                moved.update(later)
+                plan = self._resolve(tokens, self.pass_model, {**own, **moved})
+            if moved:
+                plan.overridden = tuple(own)
+            self.pass_plans[tokens] = plan
             plan.first_use()
         return plan
+
+    def _unkept_rows(self, tokens: int, own: dict) -> tuple:
+        """The blocks whose row at a pass of ``tokens`` tokens per sequence is another row than the full chunk's and
+        multiplies on the stored format of a weight that this session's load did not keep on it: ``_unkept``, asked of
+        the table's rows and of what their adapters say of themselves (``stored_weights``) before a block of the part
+        is built.  A block that is built is asked for its support (``Block.check_support``); an entry asked there on
+        behalf of a call the part never makes can decline what the load was made with -- a merge rule that keeps one
+        scale per weight row -- although the row of the full chunk's plan serves the part.  None before the load: a
+        plan resolved there is one the load is planned with, and a decline of its entry is the answer.  None for a
+        block an override of the session selects (``own``): that row was asked for.  A row that hands call sites on
+        to the next row is asked for the sites it serves; the others are known from the plan (``_unkept``)."""
+        kept = getattr(self.weights, "stored", None)
+        if kept is None:
+            return ()
+        from . import providers
+
+        chunk, build = self.pass_plans[self.pass_chunk], providers.factories()
+        found = []
+        for name, rows in self.pass_model.provider_table.items():
+            if name in own:
+                continue
+            try:
+                row = blocks.select_row(name, rows, chunk.facts, self.sequences, tokens, chunk.stack, None, self.pass_model)
+            except NotImplementedError:  # no row serves the part: its plan says so, in that row's words
+                continue
+            if row.key == chunk.rows[name].key or not getattr(build[row.key], "stored_weights", False):
+                continue
+            sites = row.served if row.passed else ("",)
+            if any(name not in kept and not (site and blocks.scoped(name, site) in kept) for site in sites):
+                found.append(name)
+        return tuple(found)
+
+    def _unkept(self, plan: blocks.Plan) -> tuple:
+        """The blocks of ``plan`` whose row multiplies on the stored format of a weight that this session's load did not
+        keep on it.  None before the load -- a plan resolved there is one the load is planned with -- and none for a
+        family whose loader holds one form of every weight."""
+        kept = getattr(self.weights, "stored", None)
+        if kept is None:
+            return ()
+        on_stored = ((name, site) for _, name, site, _, block in plan.parts() if getattr(block, "stored_weights", False))
+        return tuple(dict.fromkeys(name for name, site in on_stored if name not in kept and not (site and blocks.scoped(name, site) in kept)))
 
     def pass_table(self) -> str:
         """The line in front of the table of a prompt pass and that table, at this session's full chunk, as ``plan_table`` prints
@@ -839,11 +915,28 @@ class Session:
         """The blocks of this session's prompt pass by what serves them, as the table of the pass labels them (``served_by`` on
         the full chunk's plan): ``kernels``, ``copies`` -- a library call over a copy of the weights -- and ``chains``,
         the reference chains.  ``None`` on route ``decode-step``, which has no pass.  What a run says of a prefill
-        kernel is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``)."""
+        kernel before the load is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``).  It is the full
+        chunk's list, as the printed table of a pass is the full chunk's: a part of fewer rows can run another row of
+        a block, and what served the passes of a prompt is ``fed_blocks``."""
         if self.pass_model is None:
             return None
         self.resolve()
         return served_by(self.pass_plans[self.pass_chunk])
+
+    def fed_blocks(self, parts: Sequence[tuple]) -> Optional[Dict[str, List[str]]]:
+        """The blocks of the prompt passes among ``parts`` by what served them, in the lists of ``pass_blocks``.  ``parts``:
+        the parts a prompt was fed in (``prompt_parts``); a part of two tokens or more is one pass, and its blocks are
+        read from the plan of THAT pass (``pass_plan`` of its tokens per sequence), never from the full chunk's --
+        what a run says of a prompt it fed and timed.  Where the passes of the prompt do not serve a block alike, the
+        block stands in each of its lists with its passes behind it (``served_by_passes``).  Parts without a pass -- a
+        prompt of one token is a decode step -- have the full chunk's lists: no pass ran, and the lists say what one
+        would run.  ``None`` on route ``decode-step``."""
+        if self.pass_model is None:
+            return None
+        sizes = dict.fromkeys(tokens for _, tokens in parts if tokens > 1)
+        if not sizes:
+            return self.pass_blocks()
+        return served_by_passes({tokens: self.pass_plan(tokens) for tokens in sizes})
 
     def prompt_parts(self, tokens: int) -> List[tuple]:
         """The parts a prompt of ``tokens`` tokens per sequence is fed in by this session, from position 0 in one ``prefill``
@@ -1009,7 +1102,14 @@ class Session:
         """The weights this session's load keeps on their stored format ALONE, without a bf16 copy (named as
         ``stored_weights`` names them): a provider multiplying on the stored format serves their calls in this session's
         plan and in the plan of every session that will run on its weights (``plan_table(later)``), so no block of the
-        run reads a copy.  The reference blocks of the checks do, and get theirs per call (``on_demand``)."""
+        run reads a copy.  The reference blocks of the checks do, and get theirs per call (``on_demand``).
+
+        None where a session of the run feeds its prompt in passes: a pass has readers of a copy that no plan names under
+        the weight's own block -- the chain of an attention layer multiplies on the copies of both of its projections,
+        the twin of a kernel row of a pass is called on the session's own weights, and the decode steps a pass is held
+        to are a reference session on the same load -- so the load of such a run keeps the copy of every weight."""
+        if any(session.pass_model is not None for session in (self, *self._followers)):
+            return ()
         return self._on_stored(every=True)
 
     def stored_layouts(self) -> dict:
