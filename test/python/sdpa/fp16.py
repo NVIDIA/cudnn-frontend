@@ -1495,8 +1495,14 @@ def _paged_window_nan(cfg, cc):
 
 
 KNOWN_ISSUES = [
-    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V.
-    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
+    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V. Fixed in 9.31;
+    # every 9.30.0 build reports 93000, so the bound is the next minor.
+    KnownIssue(
+        "NVBug 7201599",
+        r"^eng\d+_",
+        r"mismatches",
+        lambda cfg, cc: cudnn.backend_version() < 93100 and _paged_window_nan(cfg, cc) and not cfg.batch_invariant,
+    ),
     # The unwritten rows past seq_len_kv inside the last live page are promised by the batch-invariant class only;
     # these SM100-line rows still read them into P.V.
     KnownIssue(
