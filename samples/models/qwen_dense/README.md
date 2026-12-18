@@ -2640,6 +2640,11 @@ and in a pass of 64 rows or more, on the stacks `native` and `fe-entries`, these
 | out-projection | the graph on the stored codes | `native` | 64 to 8,192 |
 | out-projection | the graph on the stored codes | `fe-entries` | 64 to 8,192 |
 
+Under a weight merge rule that keeps one scale per weight row (`merge_rule="own_scale"` of a session) the graph,
+which reads one scale per operand, is no row of the run -- its rows name the rule they serve, the default
+`largest_scale` -- and a pass runs the in-projection on its chain and the out-projection on its chain from 64 rows,
+with nothing declined for the graph and the chain named in the table of the pass.
+
 On `fe-entries` an out-projection of 2 to 63 rows is its chain: that stack has no library row, and the graph's row
 starts where it was run. What counts is the rows of a pass, `sequences x C`, not its tokens: 32 tokens of one sequence
 and 8 tokens of four are on the in-projection's entry, 33 tokens of one sequence and 9 of four on its graph. So a
@@ -2653,9 +2658,10 @@ kernel row in every pass, its entry or the graph, and is named once; on `fe-entr
 out-projection under its chains, and a prompt of a full chunk and a short remainder names it in both lists, each time
 with its passes (`projection.fp8.out (passes of 26 tokens)`).
 An override of the step's in-projection (`--provider projection.fp8.in=torch_ref.linear`) selects no row of a pass.
-The full chunk's plan multiplies on the stored 8-bit codes of both weights, so the load keeps them whatever the
-step's rows are, and every part runs on the row the table names for its rows; a part whose row reads a stored form
-that no plan of the load named runs on the row of the full chunk's plan instead (`Session.pass_plan`). On the stacks
+Where the graph serves it, the full chunk's plan multiplies on the stored 8-bit codes of both weights, so the load
+keeps them whatever the step's rows are, and every part runs on the row the table names for its rows; a part whose
+row reads a stored form that no plan of the load named runs on the row of the full chunk's plan instead
+(`Session.pass_plan`). On the stacks
 `fe-cublas` and `reference`, on compute capability 10.3, 10.7 and every other class, and for a checkpoint with other
 weight shapes both blocks are their chains: the rows name the class they have run on at the rows of a pass, and are
 widened when they have run on another. The step's rows of the entry for the out-projection of a verify step are no

@@ -15,7 +15,9 @@ judge in the band of the rows:
 * the rows: every row count of a pass, from 2 to 8,192, is served by exactly one row of a stack or by the chain -- no
   gap, no overlap --; what a row names; where the chain serves; what no row serves;
 * the plan of a pass on stated device facts: the adapters, the table lines, the kernels the kernel check expects at
-  every call, and what the adapter declines while a run is planned;
+  every call, and what the adapter declines when it is asked;
+* the merge rule: the graph's rows name the rule under which a merged weight has the one scale the graph reads; a
+  plan under that rule has the graph, a plan under a rule that keeps one scale per weight row the chain, by name;
 * the adapter on the stand-in: the graph as it is declared -- the tensors with their shapes, strides and types, the
   three operations, the note --, built once per row count and weight shape and before any call, its engine read back
   and held; the stored weight handed over as a view, no copy; and every decline: another engine, a graph nothing
@@ -354,9 +356,11 @@ def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain(
             assert (row.classes, row.sequences, row.tokens, row.rows) == (("cc10.0",), (1, None), (2, None), (first, last))
             assert (row.band, row.fallback, row.form, row.measured, row.batch_invariant) == (BAND, "", (), (), ()) and row.band in tie_out.BANDS
             assert row.serves == f"rows {first:,}-{last:,}" and row.sites == ((site, tuple(zip(fe_graph.SHAPE_FIELDS, PUBLISHED[block]))),)
+            assert row.merge_rules == ("largest_scale",) and row.serves_merge("largest_scale") and not row.serves_merge("own_scale")
             assert not any(row.serves_class(cc) for cc in ((9, 0), (10, 3), (10, 7), (8, 0), (12, 0))), "the class the row has run on, no more"
     assert next(row for row in table[IN] if row.key == ENTRY_KEY).rows == (2, configs.GRAPH_IN_FIRST - 1), "the entry's row ends in front of it"
     assert next(row for row in table[OUT] if row.key == LIBRARY_KEY).rows == (2, configs.GRAPH_OUT_FIRST["native"] - 1)
+    assert all(row.merge_rules == () for block in (IN, OUT) for row in table[block] if row.key != KEY), "the graph's rows alone name a merge rule"
 
     published, tiny = QwenDense().pass_model(), _tiny_model().pass_model()
 
@@ -394,9 +398,10 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
     projections on the graph's adapter in both stacks, with the weight shape of its one call site, the stored 8-bit
     codes as its weight and one line each in the plan's table.  The kernel table says how the row is checked -- by
     name, at least one kernel of the engine a call -- and prints the form of the one call site whole; the kernel check
-    expects that engine at every call of both.  What the adapter declines while a run is planned: a part of one token,
-    a merge rule that keeps a scale per weight row, an installation without the note or below the toolchain floor --
-    each a SKIP by name --, and a row that names a field the graph does not take, a wrong table."""
+    expects that engine at every call of both.  What the adapter declines when it is asked: a part of one token, a
+    merge rule that keeps a scale per weight row -- asked directly: a plan under such a rule never builds it --, an
+    installation without the note or below the toolchain floor -- each a SKIP by name --, and a row that names a field
+    the graph does not take, a wrong table."""
     import importlib.metadata as metadata
 
     from model_samples import blocks, census, loop
@@ -444,16 +449,18 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
     with pytest.raises(NotImplementedError, match="serves a prompt pass of two tokens per sequence or more; a part of one is a decode step"):
         made.check_support(1, 1)
     # the in-projection's weight is merged from several stored tensors: a rule that keeps each part's scale leaves it one per row.
-    # Which weights a rule leaves one scale is the family's to say, per call site; the model of a pass does not say, so a pass
-    # under another rule than the default is declined for both multiplies: nothing is assumed of a weight
+    # Which weights a rule leaves one scale is the family's to say, per call site; the model of a pass does not say, so the adapter
+    # of a pass under another rule than the default says no for both multiplies: nothing is assumed of a weight.  It is asked
+    # directly here: the rows of the table name the rule they serve, so a plan under another rule builds the chain (the merge rule, below)
     family = passes.model
     assert family.scale_per_row(IN_SITE, "own_scale") and not family.scale_per_row(OUT_SITE, "own_scale") and not family.scale_per_row(IN_SITE, "largest_scale")
     assert not hasattr(passes, "scale_per_row")
     declined = f"^{ENTRY} takes one scale per weight; the merge rule 'own_scale' keeps one per weight row"
-    with pytest.raises(NotImplementedError, match=declined):
-        planned(1, 64, merge_rule="own_scale")
-    with pytest.raises(NotImplementedError, match=declined):
-        blocks.plan({OUT: [made.row]}, passes.regimes, DeviceFacts((10, 0)), 1, 64, "native", model=passes, options={"merge_rule": "own_scale"})
+    for block in (IN, OUT):
+        row = next(row for row in table[block] if row.key == KEY)
+        with pytest.raises(NotImplementedError, match=declined):
+            fe_graph.MatmulFp8GraphBlock(row, passes, DeviceFacts((10, 0)), {"merge_rule": "own_scale"}).check_support(1, 64)
+        fe_graph.MatmulFp8GraphBlock(row, passes, DeviceFacts((10, 0)), {"merge_rule": "largest_scale"}).check_support(1, 64)
     installed = metadata.version
     monkeypatch.setattr(metadata, "version", lambda name: "4.7.9" if name == "nvidia-cutlass-dsl" else installed(name))
     assert fe.DSL_FLOOR == (4, 8, 0)
@@ -477,6 +484,94 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
             ValueError, match=rf"provider row {KEY}: its form at {OUT_SITE} {said}; this adapter builds its graph from OUT_FEATURES, IN_FEATURES"
         ):
             fe_graph.MatmulFp8GraphBlock(wrong, passes, DeviceFacts((10, 0)), {}).check_support(1, 64)
+
+
+# ---------------------------------------------------------------------- the merge rule
+def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps_one_scale_per_weight_row(monkeypatch):
+    """The graph reads ONE scale per operand, so its rows name the weight merge rule under which a merged weight has one
+    (``ProviderRow.merge_rules``): which runs a row serves is data of the table, asked before an adapter is built.
+    Accept: under ``largest_scale``, the default, the plan of a pass has the graph's row for both projections.  Reject:
+    under ``own_scale``, which keeps one scale per weight row, the graph's row is no row of the run and the chain
+    behind it serves, by name and with the reason a table prints, in both stacks -- nothing is declined, and a row in
+    front of the graph's is asked as before.  A session on the route ``prompt-pass`` with that rule and the step's
+    in-projection on another row plans, and what it says serves its pass names the chain for both projections.  A
+    selection no row serves by its rule says so in the selection's words, with no adapter built: a table with the
+    graph's row alone, and a caller who names the row.  Stated device facts, no load."""
+    from model_samples import Session, TextIO, blocks, loop
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe_graph
+    from model_samples.qwen_dense import QwenDense, configs
+
+    full = QwenDense()
+    passes = full.pass_model()
+    table = configs.PROMPT_PROVIDERS
+    # the linear-attention block, the MLP and the head on their chains: their rows are not this module's
+    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: table[block][-1].key for block in BEHIND}}
+
+    def planned(tokens, stack, merge_rule=None, **named):
+        options = None if merge_rule is None else {"merge_rule": merge_rule}
+        return blocks.plan(
+            table, passes.regimes, DeviceFacts((10, 0)), 1, tokens, stack, {**on_chain, **named}, model=passes, options=options, source=passes.table_source
+        )
+
+    def keys(plan):
+        return plan.rows[IN].key, plan.rows[OUT].key
+
+    for stack in configs.CHECKED_STACKS:
+        for tokens in (configs.GRAPH_OUT_FIRST[stack], 1024, passes.chunk(1)):
+            # accept: the default rule, named or not
+            assert keys(planned(tokens, stack)) == keys(planned(tokens, stack, "largest_scale")) == (KEY, KEY), (stack, tokens)
+            # reject: the graph's row is not the run's -- the chain behind it is, by name, and no adapter of the graph is built
+            ruled = planned(tokens, stack, "own_scale")
+            assert keys(ruled) == (CHAIN_KEY, CHAIN_KEY), (stack, tokens)
+            assert all(ruled.rows[block].fallback == "reference chain" and type(ruled[block]) is not fe_graph.MatmulFp8GraphBlock for block in (IN, OUT))
+            served = loop.served_by(ruled)
+            assert not {IN, OUT} & set(served["kernels"]) and {IN, OUT} <= set(served["chains"]), "the lists of a run name the chain"
+        # a row in front of the graph's names no rule: one row past the entry's last the out-projection is where it was
+        below = LIBRARY_KEY if stack == "native" else CHAIN_KEY
+        assert keys(planned(configs.GRAPH_IN_FIRST, stack)) == (KEY, below) and keys(planned(configs.GRAPH_IN_FIRST, stack, "own_scale")) == (CHAIN_KEY, below)
+
+    # the selection alone, on the table as it is
+    def selected(block, tokens, **rule):
+        return blocks.select_row(block, table[block], DeviceFacts((10, 0)), 1, tokens, "native", None, passes, **rule).key
+
+    for block in (IN, OUT):
+        assert selected(block, 64) == selected(block, 64, merge_rule="largest_scale") == KEY and selected(block, 64, merge_rule="own_scale") == CHAIN_KEY
+    # a selection no row serves by its rule: said by the selection, in the words of the row
+    unserved = f"^{ENTRY} serves weights merged under the rule 'largest_scale'; this run merges them under 'own_scale'$"
+    alone = {OUT: [row for row in table[OUT] if row.key == KEY]}
+    with pytest.raises(NotImplementedError, match=unserved):
+        blocks.plan(alone, passes.regimes, DeviceFacts((10, 0)), 1, 64, "native", model=passes, options={"merge_rule": "own_scale"})
+    assert blocks.plan(alone, passes.regimes, DeviceFacts((10, 0)), 1, 64, "native", model=passes).rows[OUT].key == KEY
+    for block in (IN, OUT):
+        with pytest.raises(NotImplementedError, match=unserved):
+            planned(64, "native", "own_scale", **{block: KEY})  # a caller who names the row: a key does not widen what a row serves
+        assert planned(64, "native", "largest_scale", **{block: KEY}).rows[block].key == KEY
+
+    # a session with that rule: the step's in-projection on another row (its own entry takes one scale per weight), the pass on the chains
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    text = TextIO.synthetic(full.geometry.vocab)
+
+    def session(stack, merge_rule):
+        made = Session(
+            full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides={IN: "cublas.bf16_dequantized"}, merge_rule=merge_rule
+        )
+        made.plan_table()
+        return made
+
+    for stack in configs.CHECKED_STACKS:
+        default, ruled = session(stack, "largest_scale"), session(stack, "own_scale")
+        assert default.pass_chunk == ruled.pass_chunk == 8192
+        assert keys(default.pass_plans[8192]) == (KEY, KEY) and {IN, OUT} <= set(default.pass_blocks()["kernels"]), stack
+        assert keys(ruled.pass_plans[8192]) == (CHAIN_KEY, CHAIN_KEY) and {IN, OUT} <= set(ruled.pass_blocks()["chains"]), stack
+        assert IN in default.stored_weights() and IN not in ruled.stored_weights(), "the load keeps the 8-bit codes for the graph alone"
+        assert {IN, OUT} <= set(loop.pass_fallbacks(ruled.pass_blocks())) and not {IN, OUT} & set(loop.pass_fallbacks(default.pass_blocks()))
+        # behind the load a part is asked as its plan asks: one row past the entry's last the in-projection's row is the chain, and no block is moved
+        ruled.weights = types.SimpleNamespace(stored=ruled.stored_weights(), uncopied=ruled.uncopied_weights())  # what its load keeps
+        part = configs.GRAPH_IN_FIRST
+        assert ruled._unkept_rows(part, {}) == () and keys(ruled.pass_plan(part)) == (CHAIN_KEY, LIBRARY_KEY if stack == "native" else CHAIN_KEY), stack
 
 
 # ---------------------------------------------------------------------- the adapter

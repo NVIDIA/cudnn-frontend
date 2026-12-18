@@ -32,8 +32,9 @@ pass):
 * **reject** -- what the step's rows do not serve, on the device's own facts: a pass of 33 rows of one sequence and of 36
   rows of four sequences selects the graph's row of the in-projection and runs it (no call of the entry is judged,
   the graph's is, in its band); the row counts of every row; a merge rule that keeps a scale per weight row is
-  declined by name before the load, by the entry and by the graph; a model of another head count than the weight's
-  shape follows from keeps both projections on their chains; the other two stacks select the chains.
+  declined by name before the load by the entry, and one row past the entry's row its plan has the chain: the
+  graph's row names the merge rule it serves; a model of another head count than the weight's shape follows from
+  keeps both projections on their chains; the other two stacks select the chains.
 
 The cells run where the rows serve: the run reads that from the sample's own table -- the GPU class and the stack a row
 claims -- and with what its provider needs installed.  Elsewhere they skip by the run's own line: uncovered there, not
@@ -253,11 +254,9 @@ try:
     passed = hold("merge rule", False, "a plan with the merge rule own_scale was not declined")
 except NotImplementedError as error:
     passed = hold("merge rule", "cudnn.Fp8ProjectionDecode takes one scale per weight" in str(error) and "own_scale" in str(error), str(error)[:160]) and passed
-try:
-    planned(1, LAST + 1, merge_rule="own_scale", device="cuda:0")
-    passed = hold("merge rule, the graph", False, "a plan with the merge rule own_scale was not declined")
-except NotImplementedError as error:
-    passed = hold("merge rule, the graph", "cudnn.pygraph matmul" in str(error) and "takes one scale per weight" in str(error) and "own_scale" in str(error), str(error)[:200]) and passed
+# ... and one row past the entry's row nothing is declined under that rule: the graph's row names the merge rule it serves and is not the run's, the chain behind it is
+ruled = planned(1, LAST + 1, merge_rule="own_scale", device="cuda:0").rows[IN].key
+passed = hold("merge rule, the graph", ruled == CHAIN, f"a pass of 1 x {{LAST + 1}} tokens under the merge rule own_scale serves {{IN}} with {{ruled}}") and passed
 # a model of another head count than the weight's shape follows from: both projections on their chains
 other = QwenDense(dataclasses.replace(model.geometry, la_value_heads=24), reductions=("another head count",)).pass_model()
 shapes = {{tokens: keys(planned(1, tokens, of=other)) for tokens in (2, LAST + 1, 8192)}}
@@ -401,8 +400,8 @@ def test_what_the_rows_of_the_projections_do_not_serve(sequences):
     """Stack ``fe-entries``, on the device's own facts: one row past the in-projection's entry -- 33 tokens of one sequence, 9
     tokens of four -- the block is on the graph's row and the pass runs with the graph judged in its band and nothing
     of the entry; the row counts at which each row serves; the chains on the other two stacks; a merge rule that
-    keeps a scale per weight row declined by name, by the entry and by the graph; a model of another head count on
-    both chains."""
+    keeps a scale per weight row declined by name by the entry, and planned on the chain one row past the entry's
+    row, where the graph's row names the rule it serves; a model of another head count on both chains."""
     over = LAST_ROWS // sequences + 1
     key = f"model sample qwen_dense prompt pass, what the projections' rows do not serve, {sequences} sequence{'s' if sequences > 1 else ''}, stack fe-entries"
     fields = _fields(

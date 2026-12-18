@@ -77,7 +77,9 @@ the decode step's own row at the rows of a pass (``_step_rows``): the in-project
 sample builds with the public graph API under the numerical note ``BATCH_INVARIANT``
 (``fe.batch_invariant_matmul_fp8``, ``_graph_row``), to ``PASS_ROWS`` rows: from ``GRAPH_IN_FIRST`` rows for the
 in-projection and from ``GRAPH_OUT_FIRST`` rows for the out-projection, where the graph was timed against what
-served the row count before it.  Four more blocks have the decode
+served the row count before it.  The graph reads one scale per operand: its rows name the weight merge rule that
+leaves one (``merge_rules``), and under a rule that keeps one scale per weight row the chain behind them serves.
+Four more blocks have the decode
 step's own kernel rows above their chains on compute capability 10.0 (``_step_rows``): the gate / up entry at 2 to 64
 rows of a pass and the head's quantise entry for one sequence (``native``, ``fe-entries``), and the library's 4-bit
 multiply for the down projection at every row count of a pass and for the head (``native``).  The head of a pass runs
@@ -960,7 +962,9 @@ def _graph_row(site, stacks, first: int, widths) -> ProviderRow:
     ``BATCH_INVARIANT``), from ``first`` rows to ``PASS_ROWS``: ``site`` is the block's one call site of a pass with the
     weight's shape there, which the graph is built for with the rows of the pass.  The row names nothing else: the
     engine that serves the graph and its kernel are the package's own choice under the note.  The band is the decode
-    entry's of the same multiply -- fp32 accumulation, one rounding to bf16 -- and the class the one the row has run on."""
+    entry's of the same multiply -- fp32 accumulation, one rounding to bf16 -- and the class the one the row has run on.
+    The graph reads ONE scale per operand, so the row names the weight merge rule that leaves a merged weight one
+    (``merge_rules``): a run that keeps one scale per weight row is not the row's, and the chain behind it serves."""
     return ProviderRow(
         ("cc10.0",),
         (1, None),
@@ -972,6 +976,7 @@ def _graph_row(site, stacks, first: int, widths) -> ProviderRow:
         rows=(first, PASS_ROWS),
         sites=(site,),
         widths=widths,
+        merge_rules=("largest_scale",),
     )
 
 

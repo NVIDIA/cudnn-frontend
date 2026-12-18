@@ -881,7 +881,7 @@ class Session:
             if name in own:
                 continue
             try:
-                row = blocks.select_row(name, rows, chunk.facts, self.sequences, tokens, chunk.stack, None, self.pass_model)
+                row = blocks.select_row(name, rows, chunk.facts, self.sequences, tokens, chunk.stack, None, self.pass_model, self.merge_rule)
             except NotImplementedError:  # no row serves the part: its plan says so, in that row's words
                 continue
             if row.key == chunk.rows[name].key or not getattr(build[row.key], "stored_weights", False):

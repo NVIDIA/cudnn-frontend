@@ -554,18 +554,17 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
 def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds_no_codes_for_is_asked(monkeypatch):
     """The merge rule ``own_scale`` keeps one scale per weight row, which ``cudnn.Fp8ProjectionDecode`` does not take: a
     session with it names another row for the step's in-projection (``projection.fp8.in=cublas.bf16_dequantized``).
-    Where the full chunk is on the chain by its rows -- a table with the step's rows alone above the chains --, the load
-    keeps no 8-bit codes of that weight, and a part of 2 to 32 rows runs the row of the full chunk's plan -- selected
-    from the table before the entry is built: built, the entry is asked for its support and declines the merge rule
-    on behalf of a call the part never makes.  The entry's decline stays where the entry is the row that was asked
-    for: a part planned before the load, a load that holds the 8-bit codes, and a step without the override.  On the
-    table as it is the graph's row serves the full chunk on the stored codes: the load keeps them and a short part
-    runs its entry, and under ``own_scale`` the graph declines the full chunk by its name, before the load.  Stated
-    device facts, no load."""
+    Its full chunk is on the chain -- the graph's row above the chain names the merge rule it serves and is no row of
+    such a run --, the load keeps no 8-bit codes of that weight, and a part of 2 to 32 rows runs the row of the full
+    chunk's plan -- selected from the table before the entry is built: built, the entry is asked for its support and
+    declines the merge rule on behalf of a call the part never makes.  The entry's decline stays where the entry is
+    the row that was asked for: a part planned before the load, a load that holds the 8-bit codes, and a step without
+    the override.  Under the default rule the graph's row serves the full chunk on the stored codes: the load keeps
+    them and a short part runs its entry.  The table is the one the sample ships.  Stated device facts, no load."""
     import types
 
     from model_samples import Session, TextIO, blocks
-    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.qwen_dense import QwenDense
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
@@ -584,19 +583,13 @@ def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds
         session.weights = types.SimpleNamespace(stored=(*session.stored_weights(), *stored), uncopied=session.uncopied_weights())  # what its load keeps
         return session
 
-    # the table as it is: the graph's row serves the full chunk on the stored codes, so the load keeps them and a part runs its own row;
-    # under the rule that keeps one scale per weight row the graph declines the full chunk by its name, before the load
+    # the default rule: the graph's row serves the full chunk on the stored codes, so the load keeps them and a part runs its own row
     kept = loaded("largest_scale")
     assert kept.plan.rows[IN].key == other_row and kept.pass_plans[kept.pass_chunk].rows[IN].key == GRAPH_KEY and IN in kept.weights.stored
     assert (kept.pass_plan(33).rows[IN].key, kept.pass_plan(26).rows[IN].key) == (GRAPH_KEY, ENTRY_KEY) and kept.pass_plan(26).overridden == ()
-    with pytest.raises(NotImplementedError, match="numerical note BATCH_INVARIANT takes one scale per weight; the merge rule 'own_scale' keeps one"):
-        planned("own_scale", {IN: other_row})
 
-    # a table with the step's rows alone above the chains: the full chunk of the in-projection on its chain, by its rows
-    table = configs.PROMPT_PROVIDERS
-    monkeypatch.setitem(table, IN, [*configs._step_rows(IN), table[IN][-1]])
-    monkeypatch.setitem(table, OUT, [*configs._step_rows(OUT, keep=lambda row: row.key == LIBRARY_KEY), table[OUT][-1]])
-    for merge_rule in ("largest_scale", "own_scale"):
+    # the rule that keeps one scale per weight row: the graph's row is not the run's, the full chunk of the in-projection is on its chain
+    for merge_rule in ("own_scale",):
         session = loaded(merge_rule)
         assert session.plan.rows[IN].key == other_row and IN not in session.weights.stored, merge_rule
         assert session.pass_plan(33).rows[IN].key == CHAIN_KEY, f"{merge_rule}: more rows than the row's, the chain by its rows"
