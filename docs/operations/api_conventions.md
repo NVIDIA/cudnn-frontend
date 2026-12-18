@@ -70,6 +70,9 @@ and `gnn`.
    JAX variant is marked by a `_jax` suffix, and a family is a subpackage of
    `cudnn.ops`. Existing exports are unaffected by these naming rules; this page
    does not define a deprecation or removal schedule.
+6. **Numerical modes are parameters.** Batch invariance is the `batch_invariant=True`
+   keyword of the op, not part of its name: `cudnn.ops.gated_delta_net_forward(..., batch_invariant=True)`,
+   not `cudnn.ops.batch_invariant_gated_delta_net_forward`.
 
 ## Examples
 
@@ -91,3 +94,37 @@ and `gnn`.
 | `cudnn.jax.kimi_delta_attention_fwd` | `cudnn.ops.kimi_delta_attention_forward_jax` |
 | `cudnn.ops.causal_conv1d` | `cudnn.ops.causal_conv1d_forward` |
 | `cudnn.causal_conv1d_forward` (raw pointers) | `cudnn.ops.causal_conv1d_forward_standalone` |
+
+## Marking an op
+
+Mark each public op function with `cudnn_api` where it is defined, and wrap each
+kernel launch in `kernel_range`:
+
+```python
+from cudnn._api import cudnn_api, kernel_range
+
+
+@cudnn_api(stability="experimental")
+def my_op_forward(x, *, out=None):
+    ...
+    with kernel_range("my_op_fwd"):
+        launch(...)
+```
+
+- `stability` is `"experimental"` or `"stable"`. New ops start as
+  `experimental`. The level and the public name are recorded on the function:
+  `cudnn._api.api_info(cudnn.ops.my_op_forward)`.
+- The public name defaults to `cudnn.ops.<function name>`. Pass `name=` when the
+  op is exported under another name or in a family:
+  `@cudnn_api(stability="experimental", name="cudnn.ops.dsa.indexer_forward")`.
+- A call emits an NVTX range named for the public name. A launch emits
+  `cudnn.kernel.<label>` inside it.
+- Ranges are on when an NVTX tool such as Nsight Systems is attached.
+  `CUDNN_FRONTEND_NVTX=1` forces them on and `0` off. When they are off,
+  `cudnn_api` returns the function unchanged.
+- The ranges use the `nvtx` package when it is installed, otherwise PyTorch's
+  NVTX binding when PyTorch is loaded. Without either, no range is emitted and
+  nothing fails.
+- A JAX op emits no range while JAX is tracing it (`jax.jit`, `jax.grad`,
+  `jax.vmap`): that call records the op and launches nothing. A jitted JAX call
+  therefore carries no range; an eager call carries the API range.

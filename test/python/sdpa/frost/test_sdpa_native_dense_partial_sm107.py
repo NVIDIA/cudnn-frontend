@@ -12,6 +12,7 @@ from frost_test_utils import requires_dsl
 pytestmark = [pytest.mark.L1, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [6, 12, 24, 192])
 def test_native_dense_partial_admission(group, monkeypatch):
     """A partial-group pin reaches the native tile and keeps other route boundaries."""
@@ -35,6 +36,7 @@ def test_native_dense_partial_admission(group, monkeypatch):
         assert engines.mismatch(caps, dataclasses.replace(facts, **changed), knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [3, 5, 9, 10, 127])
 def test_whole_group_admission(group, monkeypatch):
     """The multi-Q body packs any whole group that fits its tile, and declines a group larger than the tile with no divisor."""

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _HEAVY = ("torch", "jax", "jaxlib", "cutlass", "nvidia_cutlass_dsl")
 
@@ -421,7 +421,10 @@ g.validate()
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("module", ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics"])
+@pytest.mark.parametrize(
+    "module",
+    ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics", "cudnn.conv.frost.dgrad_heuristics"],
+)
 def test_classification_and_facts_pull_no_framework(module):
     """The manifest classifies and the analyzer describes; neither lowers."""
     _assert_absent(

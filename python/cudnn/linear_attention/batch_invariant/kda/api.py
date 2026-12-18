@@ -6,11 +6,11 @@
 
 """Torch-facing entry points for batch-invariant recurrent Kimi Delta Attention (class ``kda.bf16.c16``).
 
-Provides :func:`batch_invariant_recurrent_kda_forward`,
-:func:`batch_invariant_recurrent_kda_extend_forward`,
-:func:`batch_invariant_recurrent_kda_verify_forward`,
-:func:`accept_batch_invariant_recurrent_kda_tokens`, and
-:func:`reset_batch_invariant_recurrent_kda_state` on SM100, SM103, and SM107.
+Provides :func:`kimi_delta_attention_forward`,
+:func:`kimi_delta_attention_extend_forward`,
+:func:`kimi_delta_attention_verify_forward`,
+:func:`kimi_delta_attention_accept_tokens`, and
+:func:`kimi_delta_attention_reset_state` on SM100, SM103, and SM107.
 
 Every sequence's BF16 output rows ``[B, T, HV, 128]`` and its FP32 state at
 every 16-token boundary ``[slots, HV, 128, 128]`` match the pinned BT = 16
@@ -44,6 +44,11 @@ _FIXED_LAYOUT: Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor, torc
 
 def _unsupported(got: str, expected: str) -> ValueError:
     return ValueError(f"{CLASS}: unsupported {got}; expected {expected}")
+
+
+def require_batch_invariant(batch_invariant) -> None:
+    if batch_invariant is not True:
+        raise _unsupported(f"batch_invariant={batch_invariant!r}", "batch_invariant=True (cudnn.linear_attention.kimi_delta_attention serves the other paths)")
 
 
 def _require_runtime(device: torch.device) -> None:
@@ -592,7 +597,7 @@ def _verify(
     if T > CHUNK:
         raise _unsupported(
             f"a verify of {T} tokens per sequence",
-            f"at most {CHUNK} (a verify crosses one chunk boundary at most); longer appends are batch_invariant_recurrent_kda_extend_forward",
+            f"at most {CHUNK} (a verify crosses one chunk boundary at most); longer appends are kimi_delta_attention_extend_forward",
         )
     S = int(initial_state.shape[0])
     if isinstance(ssm_state_indices, torch.Tensor) and ssm_state_indices.ndim == 2:
@@ -646,7 +651,7 @@ def _verify(
     return rows
 
 
-def batch_invariant_recurrent_kda_forward(
+def kimi_delta_attention_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -669,6 +674,8 @@ def batch_invariant_recurrent_kda_forward(
     state_checkpoints: Optional[torch.Tensor] = None,
     checkpoint_cu_starts: Optional[torch.Tensor] = None,
     checkpoint_every_n_tokens: int = 0,
+    *,
+    batch_invariant: bool = False,
 ) -> TupleDict:
     """Batch-invariant recurrent Kimi Delta Attention forward (class ``kda.bf16.c16``).
 
@@ -678,10 +685,14 @@ def batch_invariant_recurrent_kda_forward(
     stateless whole-sequence execution (``initial_state=None``, with optional
     ``checkpoint_every_n_tokens=16`` writing BF16 or FP32 ``state_checkpoints``).
 
+    Only ``batch_invariant=True`` is served here; :func:`cudnn.linear_attention.kimi_delta_attention`
+    serves the other Kimi Delta Attention paths.
+
     Returns:
         ``TupleDict`` unpacking as ``(output, final_state)`` (or
         ``(output, None, state_checkpoints)`` when ``checkpoint_every_n_tokens=16``).
     """
+    require_batch_invariant(batch_invariant)
     # False and integer 0 ask for no speculative decode, matching FlashInfer's neutral arguments.
     if isinstance(num_spec_tokens, int) and num_spec_tokens == 0:
         num_spec_tokens = None
@@ -690,7 +701,7 @@ def batch_invariant_recurrent_kda_forward(
     if num_spec_tokens is None and num_accepted_tokens is not None:
         raise _unsupported(
             "num_accepted_tokens without num_spec_tokens",
-            "num_spec_tokens >= 1 or accept_batch_invariant_recurrent_kda_tokens",
+            "num_spec_tokens >= 1 or kimi_delta_attention_accept_tokens",
         )
     if not (use_qk_l2norm_in_kernel and use_gate_in_kernel and beta_is_logit):
         raise _unsupported(
@@ -867,13 +878,14 @@ def batch_invariant_recurrent_kda_forward(
     return TupleDict(output=out, final_state=initial_state if output_final_state else None)
 
 
-def batch_invariant_recurrent_kda_extend_forward(
+def kimi_delta_attention_extend_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
     *,
+    batch_invariant: bool = False,
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     initial_state: torch.Tensor,
@@ -883,7 +895,7 @@ def batch_invariant_recurrent_kda_extend_forward(
 ) -> TupleDict:
     """Append ``T`` tokens per sequence ``[N, T, HV, 128]`` to each slot's open chunk.
 
-    Unlike :func:`batch_invariant_recurrent_kda_forward` where ``[N, T > 1]``
+    Unlike :func:`kimi_delta_attention_forward` where ``[N, T > 1]``
     starts a fresh prefill from the slot's boundary state, ``extend`` preserves
     each slot's open-chunk rows so row ``t`` at position ``p`` matches row
     ``p + t`` of a full prefill bit for bit. Calls with ``T < 32`` and default
@@ -893,6 +905,7 @@ def batch_invariant_recurrent_kda_extend_forward(
     Returns:
         ``TupleDict`` unpacking as ``(output,)`` with ``output`` BF16 ``[N, T, HV, 128]``.
     """
+    require_batch_invariant(batch_invariant)
     H, HV = _check_inputs(q, k, v, g, beta)
     _check_params(A_log, dt_bias, lower_bound, HV)
     _require_runtime(q.device)
@@ -940,13 +953,14 @@ def batch_invariant_recurrent_kda_extend_forward(
     return TupleDict(output=rows.view(v.shape))
 
 
-def batch_invariant_recurrent_kda_verify_forward(
+def kimi_delta_attention_verify_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
     *,
+    batch_invariant: bool = False,
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     initial_state: torch.Tensor,
@@ -966,6 +980,7 @@ def batch_invariant_recurrent_kda_verify_forward(
     Returns:
         ``TupleDict`` unpacking as ``(output,)`` with ``output`` BF16 ``[N, T, HV, 128]``.
     """
+    require_batch_invariant(batch_invariant)
     rows = _verify(
         q,
         k,
@@ -985,7 +1000,7 @@ def batch_invariant_recurrent_kda_verify_forward(
     return TupleDict(output=out)
 
 
-def accept_batch_invariant_recurrent_kda_tokens(
+def kimi_delta_attention_accept_tokens(
     initial_state: torch.Tensor,
     num_accepted_tokens: Optional[torch.Tensor],
     *,
@@ -1017,7 +1032,7 @@ def accept_batch_invariant_recurrent_kda_tokens(
         get_pool(initial_state).settle(initial_state, slot_ids, accepted, 0)
 
 
-def reset_batch_invariant_recurrent_kda_state(
+def kimi_delta_attention_reset_state(
     initial_state: torch.Tensor,
     ssm_state_indices: Optional[torch.Tensor] = None,
 ) -> None:

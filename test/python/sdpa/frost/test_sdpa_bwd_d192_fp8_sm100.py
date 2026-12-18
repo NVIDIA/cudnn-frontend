@@ -39,6 +39,7 @@ def _mismatch(monkeypatch, cc=_SM100_CC, **kw):
     return engines.mismatch(_spec().capabilities, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_registered():
     c = _spec().capabilities
     assert c.is_fp8 and not c.is_mxfp8
@@ -49,6 +50,7 @@ def test_engine_is_registered():
     assert (c.sm_lo, c.sm_hi) == (100, 109)
 
 
+@pytest.mark.cpu_only_test
 def test_row_ranks_right_behind_the_half_row():
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
 
@@ -56,6 +58,7 @@ def test_row_ranks_right_behind_the_half_row():
     assert names.index("sdpa_bwd_sm100_d192") + 1 == names.index(_ENGINE) < names.index("sdpa_bwd_sm100_d256")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [_SM100_CC, _SM103_CC, _SM107_CC], ids=["sm100", "sm103", "sm107"])
 def test_row_admits_dense_d192_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc) is None
@@ -65,6 +68,7 @@ def test_row_admits_dense_d192_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc, deterministic=True) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,needle",
     [
@@ -83,6 +87,7 @@ def test_row_declines(monkeypatch, kw, needle):
     assert reason is not None and needle.lower() in reason.lower(), reason
 
 
+@pytest.mark.cpu_only_test
 def test_pair_host_binds_one_kernel_pair_per_specialization(monkeypatch):
     import cutlass
 

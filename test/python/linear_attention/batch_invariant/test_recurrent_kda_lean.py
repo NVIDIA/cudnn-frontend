@@ -18,9 +18,10 @@ import pytest
 
 from cudnn.linear_attention.batch_invariant.kda import spec
 
-import lean_cases
+import kda_lean_cases
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_lean_sources_have_no_unproved_placeholders():
     project = Path(__file__).with_name("lean")
@@ -33,13 +34,15 @@ def test_lean_sources_have_no_unproved_placeholders():
         assert not re.search(r"\b(sorry|admit|native_decide)\b", text), f"forbidden proof shortcut in {path.name}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_generated_cases_are_current():
-    committed = lean_cases.CASES_PATH.read_text(encoding="utf-8")
-    assert committed == lean_cases.render(), "regenerate with: python test/python/linear_attention/batch_invariant/lean_cases.py"
-    assert len(lean_cases.cases()) == len(lean_cases.POSITIONS)
+    committed = kda_lean_cases.CASES_PATH.read_text(encoding="utf-8")
+    assert committed == kda_lean_cases.render(), "regenerate with: python test/python/linear_attention/batch_invariant/kda_lean_cases.py"
+    assert len(kda_lean_cases.cases()) == len(kda_lean_cases.POSITIONS)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_spec_and_split_arithmetic():
     for p in range(0, 5000):
@@ -96,4 +99,4 @@ def test_recurrent_kda_lean():
         text=True,
         timeout=180,
     )
-    assert [ln for ln in result.stdout.splitlines() if ln.startswith("kda")] == lean_cases.conformance_lines()
+    assert [ln for ln in result.stdout.splitlines() if ln.startswith("kda")] == kda_lean_cases.conformance_lines()

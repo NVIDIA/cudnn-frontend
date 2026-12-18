@@ -281,6 +281,7 @@ def check_backward_replay_and_rebind(
             assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "retained replay changed raw gradient bits"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d,dv,thd,served",
     [
@@ -313,6 +314,7 @@ def test_exact_head_pair_admission(monkeypatch, d, dv, thd, served):
     assert (reason is None) == served, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d,h_kv,dtype,native_first",
     [
@@ -341,6 +343,7 @@ def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, d
     assert (len(plans) > 1) == native_first, plans
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("profile,thd,dqk,dv", [(2, False, 192, 128), (1, False, 128, 128), (1, False, 256, 128)])
 def test_unqualified_native_geometry_is_rejected(profile, thd, dqk, dv):
     from cudnn.sdpa.bwd.config_d256_2x2 import FAMILY_F16, TemplateParams2x2, make_cfg_d256_2x2
@@ -350,6 +353,7 @@ def test_unqualified_native_geometry_is_rejected(profile, thd, dqk, dv):
         make_cfg_d256_2x2(params, FAMILY_F16)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sm", [100, 103, 106, 107, 119])
 @pytest.mark.parametrize("d,dv", [(192, 128), (256, 256)])
 def test_stage3_native_width_stays_on_the_sm100_half_line(sm, d, dv):
@@ -365,6 +369,7 @@ def test_stage3_native_width_stays_on_the_sm100_half_line(sm, d, dv):
         assert tile == (256, 256), "D256 and other architecture lines retain their existing stage3 tile"
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_native_width_keeps_fp8_on_its_validated_tiles():
     from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3
     from cudnn.sdpa.bwd.config_sm100 import EPI_NONE, EPI_QUANT, MatmulTemplateParams, validate_matmul_params

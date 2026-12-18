@@ -5,7 +5,7 @@
 # Adapted from FlashInfer's flashinfer/batch_invariant/gdn/api.py (2cc98cb7b792 + PR #10659).
 
 """Torch-facing entry of the batch-invariant GDN class ``gdn.bf16.c64``:
-:func:`cudnn.ops.batch_invariant_gated_delta_net_forward`.
+:func:`cudnn.ops.gated_delta_net_forward`.
 
 Packed argument form (``[T, heads, 128]`` rows, ``cu_seqlens``). The state is an fp32 pool ``initial_state``
 ``[S, HV, 128, 128]``, addressed by ``state_indices`` (``arange`` when omitted) and updated in place; a slot holds the
@@ -286,13 +286,14 @@ def _stateless(rows, scale_f, output, cu_seqlens, cu_seqlens_cpu, pool_args, tra
     return TupleDict(output=out)
 
 
-def batch_invariant_gated_delta_net_forward(
+def gated_delta_net_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
     *,
+    batch_invariant: bool = False,
     scale: Optional[float] = None,
     initial_state: Optional[torch.Tensor] = None,
     output_final_state: bool = False,
@@ -316,7 +317,12 @@ def batch_invariant_gated_delta_net_forward(
 
     Returns a ``TupleDict`` with ``output`` (``[T, HV, 128]`` BF16), and ``final_state`` (``initial_state`` updated in
     place at the last 64-token boundaries) when ``output_final_state=True``.
+
+    Only ``batch_invariant=True`` is served here; :func:`cudnn.linear_attention.gated_delta_net` serves the other
+    Gated Delta Net paths.
     """
+    if batch_invariant is not True:
+        raise unsupported(CLASS, f"batch_invariant={batch_invariant!r}", "batch_invariant=True (cudnn.linear_attention.gated_delta_net serves the other paths)")
     if not isinstance(output_final_state, bool):
         raise unsupported(CLASS, f"output_final_state={output_final_state!r}", "a bool")
     if gate_domain != "log" or not use_qk_l2norm_in_kernel:

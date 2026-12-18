@@ -50,6 +50,47 @@ explicit first-plan warm/flushed geomeans are 1.598/1.515 and 1.582/1.552;
 these are training measurements, not automatic validation GO.
 Unmeasured declarations and alternate configurations TRAIL.
 The existing dense engine retains its historical position in the family hook.
+
+Small-dense uses a separate public split generated with seed 2088001: 32
+training geometries (64 FP16/BF16 cells), 12 hold-out geometries (24 cells)
+and 16 validation geometries (32 cells), with disjoint geometry. All eight
+bias/residual/ReLU suffixes occur. CPU operand seed is 2088002. Only training
+fit the selector and thresholds; validation and hold-out are checks. Training
+ran on SM100 (148 SMs) and SM107 (208 SMs), with the same captured GPU-time
+method above. SM100 used existing clocks; SM107 read back locked graphics
+and memory clocks. Ratios here are backend / selected explicit configuration,
+not automatic-routing qualification. SM90 and unqualified SM103 remain supported
+explicitly and through autotuning, but always TRAIL.
+
+The small-dense measured envelope is batch 1..8, Ci64..512 in multiples of 8,
+Co4..160, H/W4..16, filters 1x1/3x3, strides 1/2 and equal spatial padding 0/1.
+The dimension ranges interpolate the training grid; they do not claim every
+Cartesian geometry was timed. Legal declarations outside this envelope and
+all alternate knob configurations TRAIL. Let O = Ho*Wo*Co, excluding batch.
+The original total-output thresholds are conservatively evaluated at the
+maximum supported batch of eight, for both selection and placement. Thus
+adding unrelated samples cannot change a sample's numerical schedule:
+
+* Co>=128 always TRAILs, extending the original large-batch exclusion to all
+  batches. Pointwise (1x1, stride1, pad0) O>8192 and other O>2048 also TRAIL.
+* Pointwise selects 16 reduction lanes/vector4 below O4096. The 12 promoted
+  training cells span SM100 warm 1.256..1.641 / flushed 1.323..2.000 and
+  SM107 1.233..1.431 / 1.160..1.343. At/above O4096 it selects four
+  lanes/vector8: two promoted cells span SM100 1.390..1.423 / 1.000..1.002
+  and SM107 1.276..1.350 / 1.069..1.136.
+* For 3x3 O<=512, tree reduction uses 16 lanes/vector8/four accumulators.
+  Eight promoted cells span SM100 1.788..3.156 / 1.667..2.333 and
+  SM107 1.712..3.069 / 1.525..4.489. Eight lanes/vector8 is the fallback;
+  four promoted 3x3 cells above O512 span SM100 1.527..1.790 / 1.167..1.333
+  and SM107 1.436..1.768 / 1.354..1.498. Its 14 promoted nonpointwise 1x1
+  cells span SM100 1.357..4.583 / 1.333..3.333 and SM107
+  1.111..4.280 / 1.066..4.403. No dtype or exact-shape islands are fitted.
+
+Replaying only the training records promotes 40/64 cells on each GPU, with
+no losses and one SM100 flushed tie. Automatic training warm/flushed geomeans
+are 1.420/1.320 (SM100) and 1.356/1.334 (SM107). These are training estimates,
+not held-out GO. Unmeasured alignments remain behind the backend.
+
 """
 
 from math import prod
@@ -57,6 +98,7 @@ from math import prod
 from cudnn import data_type
 
 from .depthwise_configs import choose, measured_placement
+from .small_dense_configs import measured_placement as small_dense_measured_placement
 
 LEAD = "lead"
 TRAIL = "trail"
@@ -90,9 +132,29 @@ def _depthwise(engine_name, facts, config):
     return _depthwise_size(facts)
 
 
+def _small_dense(engine_name, facts, config):
+    if engine_name != "conv_small_dense":
+        return None
+    # SM90 and unqualified SM103 retain candidates behind the backend block.
+    if facts.device_cc in ((9, 0), (10, 3)):
+        return TRAIL
+    # Only the measured schedule may lead. A legal fallback after its decline
+    # remains available for explicit replay and tuning behind the backend.
+    if not small_dense_measured_placement(facts, config):
+        return TRAIL
+    co = facts.output.dim[1]
+    if co >= 128:
+        return TRAIL
+    output_elements = prod(facts.output.dim[1:])
+    r = facts.weight.dim[2]
+    pointwise = r == 1 and facts.stride == (1, 1) and facts.pre_padding == (0, 0)
+    leading = output_elements <= (8192 if pointwise else 2048)
+    return LEAD if leading else TRAIL
+
+
 # Each rule accepts (engine_name, Conv2dFacts, Config) and returns a
 # placement or None outside its measured domain. First applicable rule wins.
-RULES = (_depthwise,)
+RULES = (_depthwise, _small_dense)
 
 
 def position(engine_name, facts, config):

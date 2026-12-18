@@ -29,6 +29,7 @@ def sm120_cc():
     return cc
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dq,dv", _WIDTHS)
 @pytest.mark.parametrize("split", [1, 4])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
@@ -52,6 +53,7 @@ def test_sm120_actual_host_frames_and_half_partial_offsets(dq, dv, split, dtype)
     assert len(frames) == 2 and len(combined) == (2 if split > 1 else 0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("bad", ["dtype", "offset", "overflow", "missing_fp32_slot"])
 def test_sm120_bad_partial_contract_rejects(dtype, bad):
@@ -70,6 +72,7 @@ def test_sm120_bad_partial_contract_rejects(dtype, bad):
         cudnn._pybind_module._SdpaDenseBinder(s)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "k", "v", "o", "lse"])
 @pytest.mark.parametrize("split", [1, 4])
 def test_sm120_revalidates_current_storage_after_geometry_hit(role, split):
@@ -92,6 +95,7 @@ def test_sm120_native_graph_envelopes_fresh_storage_and_replay(dq, dv, split, dt
     _graph(False, dq, 65, dtype, monkeypatch, request, splits=split, d_v=dv, prefill=True, cc=sm120_cc)
 
 
+@pytest.mark.gpu_exclusive
 @pytest.mark.parametrize("dq,dv", [(48, 80), (248, 256), (264, 384)])
 @pytest.mark.parametrize("split", [1, 4])
 def test_sm120_native_physical_output_stride_above_int32(dq, dv, split, monkeypatch, request, sm120_cc):

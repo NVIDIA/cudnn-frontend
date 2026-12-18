@@ -69,6 +69,7 @@ def _caps(name):
     return {s.name: s.capabilities for s in engines.ENGINE_SPECS}[name]
 
 
+@pytest.mark.cpu_only_test
 def test_rows_claim_exactly_the_wired_flavors():
     """SM100 and SM107 share the adapter's shape constants. Both SM90 half owners store scores only for THD graphs."""
     from cudnn.sdpa.fwd import engines
@@ -94,6 +95,7 @@ def test_rows_claim_exactly_the_wired_flavors():
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("row", list(_ROWS))
 def test_mismatch_accepts_and_rejects(row):
     """Accept: dense d128 f16, each output alone, with Stats, with base-2 Stats, without Stats.  Reject (typed reasons):
@@ -154,6 +156,7 @@ def test_mismatch_accepts_and_rejects(row):
     assert "score_max output" in engines.mismatch(off, _facts(device_cc=cc))
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_field_is_appended():
     """``score_stats_d_shapes`` was appended after ``thd_pack_gqa_d_shapes``; the Rubin small-tile routing field
     ``dense_only_d_shapes`` (2026-10-08) is appended after it -- the append-only Capabilities record."""
@@ -183,6 +186,7 @@ def test_capabilities_field_is_appended():
     assert Capabilities.__dataclass_fields__["kv_mask"].default is False
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_signatures_append_the_score_kwargs():
     """Public-API signatures evolve append-only: existing parameter segments retain their order."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDsl, SdpaFwdDslSm100
@@ -388,6 +392,7 @@ _COUNTS = {
 _SCORE_ARM = {"dtype_qkv": 2, "__has_score_max": True, "__has_score_sum_exp": True}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
 def test_score_arm_adds_exactly_the_stores(tmp_path, arch):

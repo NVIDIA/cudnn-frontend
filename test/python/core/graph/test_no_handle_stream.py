@@ -142,6 +142,7 @@ def test_backend_without_handle_is_capturable():
     torch.testing.assert_close(y, x.relu())
 
 
+@pytest.mark.cpu_only_test
 def test_engine_launch_refuses_a_missing_stream():
     """A graph-API engine never falls back to stream 0; a None that bypassed the graph is refused."""
     from cudnn.engines.base import require_stream
@@ -219,6 +220,7 @@ def test_python_plan_without_handle_runs_on_its_build_device_while_another_is_cu
     assert seen[-1] == (0, stream.cuda_stream)
 
 
+@pytest.mark.cpu_only_test
 def test_caller_stream_with_a_cpu_only_torch_is_the_default_stream(monkeypatch):
     """A CUDA caller next to a CPU-only torch (no raw-stream getter, no CUDA) runs on stream 0."""
     import sys
@@ -236,6 +238,7 @@ def test_caller_stream_with_a_cpu_only_torch_is_the_default_stream(monkeypatch):
     assert _torch_stream.caller_stream(None) == 0
 
 
+@pytest.mark.cpu_only_test
 def test_default_handles_of_exited_threads_are_reused(monkeypatch):
     """A handle-less execute on many short-lived threads keeps one default handle per live thread."""
     import threading
@@ -314,6 +317,7 @@ def test_python_plan_first_lazy_execute_without_handle_builds_on_the_planning_de
     assert seen == [("build", 0), ("execute", 0)]
 
 
+@pytest.mark.cpu_only_test
 def test_thread_handle_pool_reclaims_a_lease_when_thread_state_is_dropped():
     """A foreign native thread entering Python through repeated callbacks keeps one live
     threading.current_thread() while its thread-local state is fresh on every entry."""

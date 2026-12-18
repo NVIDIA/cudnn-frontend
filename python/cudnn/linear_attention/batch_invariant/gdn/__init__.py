@@ -9,7 +9,7 @@
 from importlib import import_module
 
 _EXPORT_MODULES = {
-    "batch_invariant_gated_delta_net_forward": ".api",
+    "gated_delta_net_forward": ".api",
     "training_state_rows": ".train",
     "training_state_slots": ".train",
 }

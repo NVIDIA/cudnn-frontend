@@ -10,6 +10,7 @@ and PTX rendering tests for batch-invariant GDN (``gdn.bf16.c64``)."""
 
 from __future__ import annotations
 
+import functools
 import gc
 import glob
 from pathlib import Path
@@ -67,14 +68,14 @@ def test_tupledict_contract_and_plain_grad_free_outputs(gdn_device):
     (q, k, v, g, beta), s0 = make_gdn_inputs(65, 4, 8, 10, gdn_device)
     pool = s0[None].clone()
 
-    r_no_state = cudnn.ops.batch_invariant_gated_delta_net_forward(q, k, v, g, beta, initial_state=pool)
+    r_no_state = cudnn.ops.gated_delta_net_forward(q, k, v, g, beta, batch_invariant=True, initial_state=pool)
     assert isinstance(r_no_state, TupleDict)
     assert tuple(r_no_state.keys()) == ("output",)
     (u_out,) = r_no_state
     assert u_out is r_no_state["output"]
 
     pool2 = s0[None].clone()
-    r_with_state = cudnn.ops.batch_invariant_gated_delta_net_forward(q, k, v, g, beta, initial_state=pool2, output_final_state=True)
+    r_with_state = cudnn.ops.gated_delta_net_forward(q, k, v, g, beta, batch_invariant=True, initial_state=pool2, output_final_state=True)
     assert isinstance(r_with_state, TupleDict)
     assert tuple(r_with_state.keys()) == ("output", "final_state")
     u_out2, u_state2 = r_with_state
@@ -82,9 +83,9 @@ def test_tupledict_contract_and_plain_grad_free_outputs(gdn_device):
 
     # Inputs requiring grad return plain detached rows (forward-only operator).
     xg = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
-    st_res = cudnn.ops.batch_invariant_gated_delta_net_forward(*xg, cu_seqlens=_i32([0, 65], gdn_device))
+    st_res = cudnn.ops.gated_delta_net_forward(*xg, batch_invariant=True, cu_seqlens=_i32([0, 65], gdn_device))
     assert st_res["output"].grad_fn is None and not st_res["output"].requires_grad
-    assert torch.equal(st_res["output"], cudnn.ops.batch_invariant_gated_delta_net_forward(q, k, v, g, beta)["output"])
+    assert torch.equal(st_res["output"], cudnn.ops.gated_delta_net_forward(q, k, v, g, beta, batch_invariant=True)["output"])
 
 
 @pytest.mark.L0
@@ -122,28 +123,28 @@ if case == "old_dsl":
     buffers.cutedsl_state = lambda: (True, ("nvidia-cutlass-dsl", "4.7.0"))
     quant_api.cutedsl_requirement_error = lambda what, floor=None: buffers.cutedsl_requirement_error(what, floor=floor)
     with pytest.raises(ImportError, match=r"4\\.8\\.0"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(q, q, v, g, g)
+        cudnn.ops.gated_delta_net_forward(q, q, v, g, g, batch_invariant=True)
 elif case == "sm107_missing_target":
     torch.cuda.get_device_capability = lambda device=None: (10, 7)
     quant_api.cutedsl_arch_requirement_error = lambda cc: "installed CuTe DSL lacks sm_107a target"
     with pytest.raises(ImportError, match="sm_107a"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(q, q, v, g, g)
+        cudnn.ops.gated_delta_net_forward(q, q, v, g, g, batch_invariant=True)
 elif case == "sm107_old_compiler":
     torch.cuda.get_device_capability = lambda device=None: (10, 7)
     quant_api.cutedsl_arch_requirement_error = lambda cc: None
     quant_api._dsl_compiler_version = lambda: (13, 3)
     with pytest.raises(ImportError, match=r"CUDA 13\\.4"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(q, q, v, g, g)
+        cudnn.ops.gated_delta_net_forward(q, q, v, g, g, batch_invariant=True)
 elif case == "sm107_unknown_compiler":
     torch.cuda.get_device_capability = lambda device=None: (10, 7)
     quant_api.cutedsl_arch_requirement_error = lambda cc: None
     quant_api._dsl_compiler_version = lambda: None
     with pytest.raises(ImportError, match=r"CUDA 13\\.4"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(q, q, v, g, g)
+        cudnn.ops.gated_delta_net_forward(q, q, v, g, g, batch_invariant=True)
 elif case == "sm90_arch":
     torch.cuda.get_device_capability = lambda device=None: (9, 0)
     with pytest.raises(NotImplementedError, match="SM100"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(q, q, v, g, g)
+        cudnn.ops.gated_delta_net_forward(q, q, v, g, g, batch_invariant=True)
 else:
     raise AssertionError(case)
 
@@ -164,8 +165,9 @@ def test_unsupported_arguments_and_overlaps_raise_without_writing(gdn_device, mo
     before = pool.clone()
     v_before = v.clone()
 
-    fn = cudnn.ops.batch_invariant_gated_delta_net_forward
+    fn = functools.partial(cudnn.ops.gated_delta_net_forward, batch_invariant=True)
     for bad_kw in (
+        dict(batch_invariant=False),
         dict(gate_domain="linear"),
         dict(use_qk_l2norm_in_kernel=False),
         dict(initial_state=pool.to(torch.bfloat16)),
@@ -390,12 +392,12 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     HQ, HV = 4, 8
     x, s0 = make_gdn_inputs(120, HQ, HV, 31, gdn_device)
     pool_ref = s0[None].clone()
-    ref = cudnn.ops.batch_invariant_gated_delta_net_forward(*x, initial_state=pool_ref)["output"]
+    ref = cudnn.ops.gated_delta_net_forward(*x, batch_invariant=True, initial_state=pool_ref)["output"]
 
     # 1. Step launched directly without rebuild returns NaN; public call rebuilds and matches ref
     pool = torch.zeros(2, HV, D, D, device=gdn_device)
     pool[0] = s0
-    out0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 100), initial_state=pool, state_indices=_i32([0], gdn_device))["output"]
+    out0 = cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 100), batch_invariant=True, initial_state=pool, state_indices=_i32([0], gdn_device))["output"]
     assert torch.equal(out0, ref[:100])
     gp = get_pool(pool, HQ)
     assert gp.pending == {0: 36}
@@ -411,28 +413,30 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     graph = torch.cuda.CUDAGraph()
     try:
         with pytest.raises(RuntimeError, match="open tail"), torch.cuda.graph(graph, stream=cap_stream):
-            cudnn.ops.batch_invariant_gated_delta_net_forward(*tok100, initial_state=pool, state_indices=slot0, output=raw_out)
+            cudnn.ops.gated_delta_net_forward(*tok100, batch_invariant=True, initial_state=pool, state_indices=slot0, output=raw_out)
     finally:
         graph.reset()
     torch.cuda.synchronize(gdn_device)
 
     # Eager decode rebuilds the tail and matches ref
-    out100 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 100, 101), initial_state=pool, state_indices=_i32([0], gdn_device))["output"]
+    out100 = cudnn.ops.gated_delta_net_forward(*_cut(x, 100, 101), batch_invariant=True, initial_state=pool, state_indices=_i32([0], gdn_device))["output"]
     assert torch.equal(out100, ref[100:101]) and not gp.pending
 
     # 2. Wrong prefix_lens in span returns NaN and leaves slot untouched
     before_pool = pool.clone()
     for wrong in (36, 38, 100):
-        bad = cudnn.ops.batch_invariant_gated_delta_net_forward(
+        bad = cudnn.ops.gated_delta_net_forward(
             *_cut(x, 101, 105),
+            batch_invariant=True,
             initial_state=pool,
             state_indices=_i32([0], gdn_device),
             prefix_lens=_i32([wrong], gdn_device),
         )["output"]
         assert torch.isnan(bad.float()).all()
     assert torch.equal(pool, before_pool)
-    good = cudnn.ops.batch_invariant_gated_delta_net_forward(
+    good = cudnn.ops.gated_delta_net_forward(
         *_cut(x, 101, 105),
+        batch_invariant=True,
         initial_state=pool,
         state_indices=_i32([0], gdn_device),
         prefix_lens=_i32([101], gdn_device),
@@ -441,23 +445,23 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
 
     # 3. Whole-chunk prefill inside a CUDA graph capture MUST NOT drop host pending tails!
     pool[1] = s0
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 100), initial_state=pool, state_indices=_i32([1], gdn_device))
+    cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 100), batch_invariant=True, initial_state=pool, state_indices=_i32([1], gdn_device))
     assert gp.pending == {1: 36}
     whole64 = tuple(t.clone() for t in _cut(x, 0, 64))
     whole_out = torch.empty(64, HV, D, dtype=torch.bfloat16, device=gdn_device)
     slot1, cu64 = _i32([1], gdn_device), _i32([0, 64], gdn_device)
     # Warm compile the whole-chunk specialization outside capture first
     warm_pool64 = torch.zeros_like(pool)
-    cudnn.ops.batch_invariant_gated_delta_net_forward(
-        *whole64, initial_state=warm_pool64, state_indices=slot1, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=whole_out
+    cudnn.ops.gated_delta_net_forward(
+        *whole64, batch_invariant=True, initial_state=warm_pool64, state_indices=slot1, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=whole_out
     )
     torch.cuda.synchronize(gdn_device)
     graph2 = torch.cuda.CUDAGraph()
     try:
         cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
         with torch.cuda.graph(graph2, stream=cap_stream):
-            cudnn.ops.batch_invariant_gated_delta_net_forward(
-                *whole64, initial_state=pool, state_indices=slot1, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=whole_out
+            cudnn.ops.gated_delta_net_forward(
+                *whole64, batch_invariant=True, initial_state=pool, state_indices=slot1, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=whole_out
             )
         torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
         # Because capture did not execute eagerly on the pool, pending[1] is preserved on the host!
@@ -472,7 +476,7 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     graph3 = torch.cuda.CUDAGraph()
     try:
         with pytest.raises(RuntimeError, match="first call on a pool"), torch.cuda.graph(graph3, stream=cap_stream):
-            cudnn.ops.batch_invariant_gated_delta_net_forward(*tok0, initial_state=fresh_pool, state_indices=slot0, output=raw_out)
+            cudnn.ops.gated_delta_net_forward(*tok0, batch_invariant=True, initial_state=fresh_pool, state_indices=slot0, output=raw_out)
     finally:
         graph3.reset()
 
@@ -486,15 +490,27 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     # Warm the CPU-only [0, 32, 64] span on cap_stream so `_INDEX` holds an entry for it before capture
     cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
     with torch.cuda.stream(cap_stream):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(
-            *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 32, 64], prefix_lens=span2_pre, output=span2_out
+        cudnn.ops.gated_delta_net_forward(
+            *span2_in,
+            batch_invariant=True,
+            initial_state=span2_pool,
+            state_indices=span2_slots,
+            cu_seqlens_cpu=[0, 32, 64],
+            prefix_lens=span2_pre,
+            output=span2_out,
         )
     cap_stream.synchronize()
     graph_cpu_only = torch.cuda.CUDAGraph()
     try:
         with pytest.raises(BatchInvariantUnsupportedError, match="without a device cu_seqlens"), torch.cuda.graph(graph_cpu_only, stream=cap_stream):
-            cudnn.ops.batch_invariant_gated_delta_net_forward(
-                *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 32, 64], prefix_lens=span2_pre, output=span2_out
+            cudnn.ops.gated_delta_net_forward(
+                *span2_in,
+                batch_invariant=True,
+                initial_state=span2_pool,
+                state_indices=span2_slots,
+                cu_seqlens_cpu=[0, 32, 64],
+                prefix_lens=span2_pre,
+                output=span2_out,
             )
     finally:
         graph_cpu_only.reset()
@@ -505,8 +521,14 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     graph_no_mirror = torch.cuda.CUDAGraph()
     try:
         with pytest.raises(BatchInvariantUnsupportedError, match="without cu_seqlens_cpu"), torch.cuda.graph(graph_no_mirror, stream=cap_stream):
-            cudnn.ops.batch_invariant_gated_delta_net_forward(
-                *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens=cu_paired, prefix_lens=span2_pre, output=span2_out
+            cudnn.ops.gated_delta_net_forward(
+                *span2_in,
+                batch_invariant=True,
+                initial_state=span2_pool,
+                state_indices=span2_slots,
+                cu_seqlens=cu_paired,
+                prefix_lens=span2_pre,
+                output=span2_out,
             )
     finally:
         graph_no_mirror.reset()
@@ -522,8 +544,9 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
             prev_sync = torch.cuda.get_sync_debug_mode()
             torch.cuda.set_sync_debug_mode("error")
             try:
-                cudnn.ops.batch_invariant_gated_delta_net_forward(
+                cudnn.ops.gated_delta_net_forward(
                     *span2_in,
+                    batch_invariant=True,
                     initial_state=span2_pool,
                     state_indices=span2_slots,
                     cu_seqlens=cu_paired,
@@ -545,18 +568,19 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     pool_wide = torch.zeros(2, HV, D, D, device=gdn_device)
     pool_wide[0] = s0
     pool_wide[1] = s0
-    cudnn.ops.batch_invariant_gated_delta_net_forward(
+    cudnn.ops.gated_delta_net_forward(
         *tuple(torch.cat([t[:70], t[:75]]) for t in x),
+        batch_invariant=True,
         initial_state=pool_wide,
         state_indices=_i32([0, 1], gdn_device),
         cu_seqlens=_i32([0, 70, 145], gdn_device),
     )
     gp_wide = get_pool(pool_wide, HQ)
     assert gp_wide.pending == {0: 6, 1: 11}
-    d0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 70, 71), initial_state=pool_wide[:1], state_indices=slot0)["output"]
+    d0 = cudnn.ops.gated_delta_net_forward(*_cut(x, 70, 71), batch_invariant=True, initial_state=pool_wide[:1], state_indices=slot0)["output"]
     assert torch.equal(d0, ref[70:71])
     assert gp_wide.pending == {1: 11}
-    d1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 75, 76), initial_state=pool_wide, state_indices=slot1)["output"]
+    d1 = cudnn.ops.gated_delta_net_forward(*_cut(x, 75, 76), batch_invariant=True, initial_state=pool_wide, state_indices=slot1)["output"]
     assert torch.equal(d1, ref[75:76]) and not gp_wide.pending
 
     # 6. Full-width int64 prefix_lens preserves sign and % 64 phase: 2**31 is a valid chunk boundary; -2**32 is negative
@@ -565,8 +589,9 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     pool_i64[1] = s0
     pool_i64_before = pool_i64.clone()
     p_i64 = torch.tensor([1 << 31, -(1 << 32)], dtype=torch.int64, device=gdn_device)
-    span_i64 = cudnn.ops.batch_invariant_gated_delta_net_forward(
+    span_i64 = cudnn.ops.gated_delta_net_forward(
         *tuple(torch.cat([t[:4], t[:4]]) for t in x),
+        batch_invariant=True,
         initial_state=pool_i64,
         state_indices=_i32([0, 1], gdn_device),
         cu_seqlens=_i32([0, 4, 8], gdn_device),
@@ -577,13 +602,15 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     assert torch.equal(pool_i64[1], pool_i64_before[1])
 
     with pytest.raises(BatchInvariantUnsupportedError, match="negative prefix_lens"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(
+        cudnn.ops.gated_delta_net_forward(
             *_cut(x, 0, 65),
+            batch_invariant=True,
             initial_state=pool_i64[:1],
             prefix_lens=torch.tensor([-(1 << 32)], dtype=torch.int64, device=gdn_device),
         )
-    long_i64 = cudnn.ops.batch_invariant_gated_delta_net_forward(
+    long_i64 = cudnn.ops.gated_delta_net_forward(
         *_cut(x, 0, 65),
+        batch_invariant=True,
         initial_state=s0[None].clone(),
         prefix_lens=torch.tensor([1 << 31], dtype=torch.int64, device=gdn_device),
     )["output"]
@@ -594,7 +621,7 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
 def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     HQ, HV = 4, 8
     x, s0 = make_gdn_inputs(12, HQ, HV, 41, gdn_device)
-    ref = cudnn.ops.batch_invariant_gated_delta_net_forward(*x, initial_state=s0[None].clone())["output"]
+    ref = cudnn.ops.gated_delta_net_forward(*x, batch_invariant=True, initial_state=s0[None].clone())["output"]
 
     # DLPack views share pool side state sized to the visible slot range; growing the range is refused, while disjoint
     # slices of a shared backing arena register independently without false overlap errors!
@@ -602,13 +629,13 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     whole[0] = s0
     whole[2] = s0
     short = torch.from_dlpack(whole[:2])
-    r0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=short, state_indices=_i32([0], gdn_device))["output"]
+    r0 = cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=short, state_indices=_i32([0], gdn_device))["output"]
     assert torch.equal(r0, ref[0:1])
     assert get_pool(short, HQ).slots == 2
     assert get_pool(whole[:1], HQ) is get_pool(short, HQ)
     with pytest.raises(BatchInvariantUnsupportedError, match="holds the state of 2 slots"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 1, 2), initial_state=whole, state_indices=_i32([0], gdn_device))
-    r1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 1, 2), initial_state=torch.from_dlpack(short), state_indices=_i32([0], gdn_device))[
+        cudnn.ops.gated_delta_net_forward(*_cut(x, 1, 2), batch_invariant=True, initial_state=whole, state_indices=_i32([0], gdn_device))
+    r1 = cudnn.ops.gated_delta_net_forward(*_cut(x, 1, 2), batch_invariant=True, initial_state=torch.from_dlpack(short), state_indices=_i32([0], gdn_device))[
         "output"
     ]
     assert torch.equal(r1, ref[1:2])
@@ -616,26 +643,26 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     # Disjoint adjacent views from one arena (`arena[:1]` and `arena[1:]`) get independent 1-slot side pools, while overlapping
     # non-prefix views (`whole[1:3]` overlapping `whole[:2]`) are rejected!
     with pytest.raises(BatchInvariantUnsupportedError, match="overlaps another state pool"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=whole[1:3], state_indices=_i32([0], gdn_device))
+        cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=whole[1:3], state_indices=_i32([0], gdn_device))
     arena = torch.zeros(2, HV, D, D, device=gdn_device)
     arena[0] = s0
     arena[1] = s0
     sub0, sub1 = arena[:1], arena[1:]
-    a0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 5), initial_state=sub0, prefix_lens=_i32([0], gdn_device))["output"]
-    b0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 3), initial_state=sub1, prefix_lens=_i32([0], gdn_device))["output"]
+    a0 = cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 5), batch_invariant=True, initial_state=sub0, prefix_lens=_i32([0], gdn_device))["output"]
+    b0 = cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 3), batch_invariant=True, initial_state=sub1, prefix_lens=_i32([0], gdn_device))["output"]
     gp_sub0, gp_sub1 = get_pool(sub0, HQ), get_pool(sub1, HQ)
     assert gp_sub0 is not gp_sub1 and gp_sub0.slots == 1 and gp_sub1.slots == 1
-    a1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 5, 6), initial_state=sub0)["output"]
-    b1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 3, 4), initial_state=sub1)["output"]
+    a1 = cudnn.ops.gated_delta_net_forward(*_cut(x, 5, 6), batch_invariant=True, initial_state=sub0)["output"]
+    b1 = cudnn.ops.gated_delta_net_forward(*_cut(x, 3, 4), batch_invariant=True, initial_state=sub1)["output"]
     assert torch.equal(torch.cat([a0, a1]), ref[:6])
     assert torch.equal(torch.cat([b0, b1]), ref[:4])
     with pytest.raises(BatchInvariantUnsupportedError, match="overlaps another state pool"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=arena, state_indices=_i32([0], gdn_device))
+        cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=arena, state_indices=_i32([0], gdn_device))
     # Same-origin range growth without another offset pool hits the explicit slot-growth guard
     grow_arena = torch.zeros(2, HV, D, D, device=gdn_device)
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=grow_arena[:1])
+    cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=grow_arena[:1])
     with pytest.raises(BatchInvariantUnsupportedError, match="holds the state of 1 slots"):
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=grow_arena, state_indices=_i32([0], gdn_device))
+        cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=grow_arena, state_indices=_i32([0], gdn_device))
 
     # Out-of-range slots and out-of-bounds [start, end) ranges in StepModule write nothing to pool/side buffers
     gp = get_pool(short, HQ)
@@ -687,20 +714,20 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     base_pool = torch.zeros(2, HV, D, D, device=gdn_device)
     base_pool[0] = s0
     dl_first = torch.from_dlpack(base_pool)
-    out_dl0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 5), initial_state=dl_first, state_indices=_i32([0], gdn_device))["output"]
+    out_dl0 = cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 5), batch_invariant=True, initial_state=dl_first, state_indices=_i32([0], gdn_device))["output"]
     assert torch.equal(out_dl0, ref[:5])
     # Register surviving owner, then drop the first DLPack wrapper and force GC
-    out_dl1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 5, 6), initial_state=base_pool, state_indices=_i32([0], gdn_device))["output"]
+    out_dl1 = cudnn.ops.gated_delta_net_forward(*_cut(x, 5, 6), batch_invariant=True, initial_state=base_pool, state_indices=_i32([0], gdn_device))["output"]
     assert torch.equal(out_dl1, ref[5:6])
     del dl_first
     gc.collect()
-    out_dl2 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 6, 7), initial_state=base_pool, state_indices=_i32([0], gdn_device))["output"]
+    out_dl2 = cudnn.ops.gated_delta_net_forward(*_cut(x, 6, 7), batch_invariant=True, initial_state=base_pool, state_indices=_i32([0], gdn_device))["output"]
     assert torch.equal(out_dl2, ref[6:7])
 
     # 3. Captured whole-chunk prefill replayed with out-of-view slot index (>= pool_view.shape[0] or < 0)
     #    leaves adjacent slots and counts untouched!
     x64, _ = make_gdn_inputs(64, HQ, HV, 42, gdn_device)
-    zero_ref64 = cudnn.ops.batch_invariant_gated_delta_net_forward(*x64)["output"]
+    zero_ref64 = cudnn.ops.gated_delta_net_forward(*x64, batch_invariant=True)["output"]
     full_pool = torch.zeros(3, HV, D, D, device=gdn_device)
     full_pool[0] = s0
     full_pool[1].fill_(9.25)
@@ -713,7 +740,9 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     cu64 = _i32([0, 64], gdn_device)
     out64 = torch.empty(64, HV, D, dtype=torch.bfloat16, device=gdn_device)
     # Warm compile outside capture
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*x64, initial_state=view1, state_indices=slot_mut, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=out64)
+    cudnn.ops.gated_delta_net_forward(
+        *x64, batch_invariant=True, initial_state=view1, state_indices=slot_mut, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=out64
+    )
     full_pool[0] = s0
     torch.cuda.synchronize(gdn_device)
 
@@ -722,8 +751,8 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     try:
         cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
         with torch.cuda.graph(graph, stream=cap_stream):
-            cudnn.ops.batch_invariant_gated_delta_net_forward(
-                *x64, initial_state=view1, state_indices=slot_mut, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=out64
+            cudnn.ops.gated_delta_net_forward(
+                *x64, batch_invariant=True, initial_state=view1, state_indices=slot_mut, cu_seqlens=cu64, cu_seqlens_cpu=[0, 64], output=out64
             )
         torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
         snap_pool = full_pool.clone()
@@ -767,18 +796,18 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     inf_caller_pool = torch.zeros(2, HV, D, D, device=gdn_device)
     inf_caller_pool[0] = s0
     with torch.inference_mode():
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=inf_caller_pool, state_indices=_i32([0], gdn_device))
+        cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=inf_caller_pool, state_indices=_i32([0], gdn_device))
     # Outside inference_mode: whole-chunk prefill (both prefix view and full 2-slot pool) and subsequent decode succeed
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*x64, initial_state=inf_caller_pool[:1], cu_seqlens=cu64)
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*x64, initial_state=inf_caller_pool, state_indices=_i32([1], gdn_device), cu_seqlens=cu64)
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=inf_caller_pool, state_indices=_i32([1], gdn_device))
+    cudnn.ops.gated_delta_net_forward(*x64, batch_invariant=True, initial_state=inf_caller_pool[:1], cu_seqlens=cu64)
+    cudnn.ops.gated_delta_net_forward(*x64, batch_invariant=True, initial_state=inf_caller_pool, state_indices=_i32([1], gdn_device), cu_seqlens=cu64)
+    cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=inf_caller_pool, state_indices=_i32([1], gdn_device))
 
     # 6. Saved-tensor version tracking: mutating initial_state, output, or single-chunk train_states invalidates saved autograd tensors
     w = torch.ones(1, HV, D, D, device=gdn_device, requires_grad=True)
     saved_pool = torch.zeros(1, HV, D, D, device=gdn_device)
     loss_pool = (w * saved_pool).sum()
     v_pool = saved_pool._version
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*x64, initial_state=saved_pool, cu_seqlens=cu64)
+    cudnn.ops.gated_delta_net_forward(*x64, batch_invariant=True, initial_state=saved_pool, cu_seqlens=cu64)
     assert saved_pool._version > v_pool
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         loss_pool.backward()
@@ -786,7 +815,7 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     saved_ts = torch.ones(1, HV, D, D, device=gdn_device)
     loss_ts = (w * saved_ts).sum()
     v_ts = saved_ts._version
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*x64, cu_seqlens=cu64, train_states=saved_ts)
+    cudnn.ops.gated_delta_net_forward(*x64, batch_invariant=True, cu_seqlens=cu64, train_states=saved_ts)
     assert saved_ts._version > v_ts
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         loss_ts.backward()
@@ -802,11 +831,11 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
     # Warm all kernels and torch's own fill/arange kernels first (`init_order_schedules.warm_fills`)
     warm_pool = torch.zeros(2, HV, D, D, device=gdn_device)
     warm_pool[0] = s0
-    cudnn.ops.batch_invariant_gated_delta_net_forward(
-        *_cut(x, 0, 5), initial_state=warm_pool, state_indices=_i32([0], gdn_device), prefix_lens=_i32([0], gdn_device)
+    cudnn.ops.gated_delta_net_forward(
+        *_cut(x, 0, 5), batch_invariant=True, initial_state=warm_pool, state_indices=_i32([0], gdn_device), prefix_lens=_i32([0], gdn_device)
     )
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 5, 6), initial_state=warm_pool, state_indices=_i32([0], gdn_device))
-    ref = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 6), initial_state=s0[None].clone())["output"]
+    cudnn.ops.gated_delta_net_forward(*_cut(x, 5, 6), batch_invariant=True, initial_state=warm_pool, state_indices=_i32([0], gdn_device))
+    ref = cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 6), batch_invariant=True, initial_state=s0[None].clone())["output"]
     sched.warm_fills(gdn_device, torch.float32, torch.bfloat16, torch.int32)
     torch.arange(2, dtype=torch.int32, device=gdn_device)
     torch.cuda.synchronize(gdn_device)
@@ -847,8 +876,8 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
     torch.cuda.synchronize(gdn_device)
     marker = sched.park(alloc_stream, allocate_on_parked)
     with torch.cuda.stream(launch_stream):
-        r0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*tok0_5, initial_state=pool_holder[0], state_indices=slot0, prefix_lens=pre0)["output"]
-        r1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*tok5_6, initial_state=pool_holder[0], state_indices=slot0)["output"]
+        r0 = cudnn.ops.gated_delta_net_forward(*tok0_5, batch_invariant=True, initial_state=pool_holder[0], state_indices=slot0, prefix_lens=pre0)["output"]
+        r1 = cudnn.ops.gated_delta_net_forward(*tok5_6, batch_invariant=True, initial_state=pool_holder[0], state_indices=slot0)["output"]
     # Host enqueue did not block waiting for the parked stream
     assert not marker.query(), "host waited on parked stream instead of ordering via CUDA event"
     launch_stream.synchronize()
@@ -865,22 +894,32 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
     out_b = torch.empty(1, HV, D, dtype=torch.bfloat16, device=gdn_device)
     torch.cuda.synchronize(gdn_device)
 
-    with torch.cuda.stream(stream_a):
-        transient_pool = torch.zeros(2, HV, D, D, device=gdn_device)
-        transient_pool[0].copy_(s0)
-        r_pre = cudnn.ops.batch_invariant_gated_delta_net_forward(*tok_pre, initial_state=transient_pool, state_indices=slot0, prefix_lens=pre_zero)["output"]
-    stream_a.synchronize()
-    assert torch.equal(r_pre, ref[:5])
+    # The host work below must finish while stream_b still sleeps; that window depends on the SM clock and on how long
+    # gc.collect() takes, so a delay that ran out first is retried with a longer one.
+    for delay in (sched.DELAY, 4 * sched.DELAY, 16 * sched.DELAY):
+        with torch.cuda.stream(stream_a):
+            out_b.fill_(float("nan"))  # a retry must not pass on the previous attempt's store
+            transient_pool = torch.zeros(2, HV, D, D, device=gdn_device)
+            transient_pool[0].copy_(s0)
+            r_pre = cudnn.ops.gated_delta_net_forward(*tok_pre, batch_invariant=True, initial_state=transient_pool, state_indices=slot0, prefix_lens=pre_zero)[
+                "output"
+            ]
+        stream_a.synchronize()
+        assert torch.equal(r_pre, ref[:5])
 
-    done_b = torch.cuda.Event()
-    with torch.cuda.stream(stream_b):
-        torch.cuda._sleep(sched.DELAY)
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*tok_dec, initial_state=transient_pool, state_indices=slot0, output=out_b)
-        done_b.record(stream_b)
-    transient_pool.record_stream(stream_b)
-    del transient_pool
-    gc.collect()
-    assert not done_b.query(), "sleep on stream_b was too short to test pending cross-stream lifetime"
+        done_b = torch.cuda.Event()
+        with torch.cuda.stream(stream_b):
+            torch.cuda._sleep(delay)
+            cudnn.ops.gated_delta_net_forward(*tok_dec, batch_invariant=True, initial_state=transient_pool, state_indices=slot0, output=out_b)
+            done_b.record(stream_b)
+        transient_pool.record_stream(stream_b)
+        del transient_pool
+        gc.collect()
+        if not done_b.query():
+            break
+        stream_b.synchronize()
+    else:
+        pytest.fail("every delay on stream_b ran out before the host finished; cannot test pending cross-stream lifetime")
 
     # Allocate and fill matching-size buffers on stream_a while stream_b is still pending: without record_stream on
     # GdnPool's private tensors, the caching allocator would recycle their blocks on stream_a and corrupt stream_b!
@@ -897,6 +936,7 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
     assert torch.equal(out_b, ref[5:6])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_no_deprecation_warnings_and_ptx_pins():
@@ -1093,8 +1133,8 @@ pool = torch.zeros(2, 8, 128, 128, device="cuda", dtype=torch.float32)
 slot = torch.tensor([0], dtype=torch.int32, device="cuda")
 
 def exercise():
-    r0 = cudnn.ops.batch_invariant_gated_delta_net_forward(q[:70], k[:70], v[:70], g[:70], beta[:70], initial_state=pool, state_indices=slot)["output"]
-    r1 = cudnn.ops.batch_invariant_gated_delta_net_forward(q[70:71], k[70:71], v[70:71], g[70:71], beta[70:71], initial_state=pool, state_indices=slot)["output"]
+    r0 = cudnn.ops.gated_delta_net_forward(q[:70], k[:70], v[:70], g[:70], beta[:70], batch_invariant=True, initial_state=pool, state_indices=slot)["output"]
+    r1 = cudnn.ops.gated_delta_net_forward(q[70:71], k[70:71], v[70:71], g[70:71], beta[70:71], batch_invariant=True, initial_state=pool, state_indices=slot)["output"]
     torch.cuda.synchronize()
     return torch.cat([r0, r1])
 
@@ -1128,13 +1168,15 @@ def test_long_decode_sweep_1023_steps(gdn_device, heads):
     HQ, HV = heads
     L = 1023
     x, s0 = make_gdn_inputs(L, HQ, HV, L, gdn_device)
-    ref = cudnn.ops.batch_invariant_gated_delta_net_forward(*x, initial_state=s0[None].clone())["output"]
+    ref = cudnn.ops.gated_delta_net_forward(*x, batch_invariant=True, initial_state=s0[None].clone())["output"]
     pool = torch.zeros(2, HV, D, D, device=gdn_device)
     pool[1] = s0
     slot = _i32([1], gdn_device)
     rows = [
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=pool, state_indices=slot, prefix_lens=_i32([0], gdn_device))["output"]
+        cudnn.ops.gated_delta_net_forward(*_cut(x, 0, 1), batch_invariant=True, initial_state=pool, state_indices=slot, prefix_lens=_i32([0], gdn_device))[
+            "output"
+        ]
     ]
     for p in range(1, L):
-        rows.append(cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, p, p + 1), initial_state=pool, state_indices=slot)["output"])
+        rows.append(cudnn.ops.gated_delta_net_forward(*_cut(x, p, p + 1), batch_invariant=True, initial_state=pool, state_indices=slot)["output"])
     assert torch.equal(torch.cat(rows), ref)
