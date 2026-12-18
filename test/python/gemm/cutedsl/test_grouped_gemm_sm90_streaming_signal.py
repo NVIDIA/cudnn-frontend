@@ -211,6 +211,17 @@ def test_ops_streaming_capacity_covers_allocated_rows(kind):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("kind", sig.KINDS, ids=lambda kind: sig.KIND_IDS[kind])
+def test_signal_consumer_rejects_negative_view_warm(kind):
+    # A negative view reads as its unresolved values; it is rejected on the memoized signal call too.
+    problem = make_problem(kind, sig.ROUTINGS["uneven"])
+    gemm = Gemm(kind, len(sig.ROUTINGS["uneven"]), streaming_signal_capacity=capacity_of(problem))
+    gemm(problem)
+    with pytest.raises(ValueError, match="negative view"):
+        gemm(dict(problem, a=torch._neg_view(problem["a"])))
+
+
+@pytest.mark.L0
 def test_class_streaming_capacity_covers_sample_and_live_rows():
     """cudnn.GroupedGemmSm90 checks streaming_signal_capacity as cudnn.ops.grouped_gemm_forward does: against sample_a
     when it is built, and against each execute's A, since a built plan may run with more rows than its sample. Both
