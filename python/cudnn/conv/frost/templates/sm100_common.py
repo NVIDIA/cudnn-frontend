@@ -262,7 +262,6 @@ class MNMajorOperandLayout:
 
 def _check_tile_config(
     config: ConvTileConfig,
-    output_dtype: Type[Numeric],
     *,
     valid_k_bytes: tuple[int, ...],
     op_name: str,

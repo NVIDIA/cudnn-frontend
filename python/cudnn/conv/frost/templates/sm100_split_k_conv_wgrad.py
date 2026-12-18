@@ -78,8 +78,8 @@ from .sm100_common import (
     _EpiDatapath,
     _HALF_ROW_LANES,
     _MAX_AB_STAGES,
-    _MAX_SWIZZLE_BYTES,
     _MBAR_WAIT_TIMEOUT,
+    _MIN_C_STAGES,
     _MMA_INST_K_BYTES,
     _MMA_WARP_ID,
     _NON_EPI_REG_COUNT,
@@ -98,10 +98,9 @@ from .sm100_common import (
     _c_smem_swizzle,
     _mma_kind_for_dtype,
     _select_epi_datapath,
-    _select_pipeline_stages,
     _to_tensor_map_swizzle,
 )
-from .sm100_conv_wgrad import check_config
+from .sm100_conv_wgrad import _select_wgrad_stages, _wgrad_operand_layouts, check_config
 from cudnn.frost.pdl import graph_pdl_default
 
 # The engine enforces 16-byte channel alignment on X and dW, so C is always a
@@ -528,8 +527,8 @@ class _SplitKWgradKernel:
         c_dtype: Type[Numeric],
         epilogue: str,
         attrs: tuple[tuple[str, float], ...],
-        smem_capacity_bytes: int,
-        stages: int | None = None,
+        ab_stages: int,
+        c_stages: int,
         split_k_slices: int = 2,
     ) -> None:
         if type(split_k_slices) is not int or split_k_slices < 2:
@@ -539,27 +538,12 @@ class _SplitKWgradKernel:
         self.c_dtype = c_dtype
         self.split_k_slices = split_k_slices
         self.epilogue = _make_splitk_epilogue(get_unary_epilogue_op(epilogue, attrs), c_dtype)
-        reduction_per_stage = config.cta_tile_k(ab_dtype.width)  # reduction pixels per stage
-        # A (dY) tiles the K-out channels; B (X) tiles the C-in channels, split
-        # over the CTA group.
-        self.a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-        self.b_layout = MNMajorOperandLayout(
-            config.cta_tile_n // config.cta_group,
-            reduction_per_stage,
-            ab_dtype.width,
-            minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
-        )
+        self.a_layout, self.b_layout = _wgrad_operand_layouts(config, ab_dtype)
         # Kernel 1 always stages and TMA-stores FP32 partials; Kernel 2 applies
         # the unary epilogue and converts to c_dtype.
         self.epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-        self.ab_stages, self.c_stages = _select_pipeline_stages(
-            self.a_layout,
-            self.b_layout,
-            self.epi_datapath,
-            cutlass.Float32,
-            smem_capacity_bytes,
-            stages,
-        )
+        self.ab_stages = ab_stages
+        self.c_stages = c_stages
 
     @cute.jit
     def __call__(
@@ -698,20 +682,11 @@ def compile(
     """Compile and cache the two-kernel split-K wgrad artifact for the active device."""
     if type(split_k_slices) is not int or split_k_slices < 2:
         raise ValueError(f"frost_conv_wgrad: split_k_slices must be an int >= 2, got {split_k_slices}")
-    check_config(config, c_dtype)
+    check_config(config)
     device, target = build_target()
     smem_capacity_bytes = shared_memory_per_block_optin(device)
-    reduction_per_stage = config.cta_tile_k(ab_dtype.width)
-    a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-    b_layout = MNMajorOperandLayout(
-        config.cta_tile_n // config.cta_group,
-        reduction_per_stage,
-        ab_dtype.width,
-        minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
-    )
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-    ab_stages, _ = _select_pipeline_stages(a_layout, b_layout, epi_datapath, cutlass.Float32, smem_capacity_bytes, stages)
-    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, split_k_slices)
+    ab_stages, c_stages = _select_wgrad_stages(config, ab_dtype, cutlass.Float32, smem_capacity_bytes, stages)
+    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, ab_stages, c_stages, split_k_slices)
 
 
 @lru_cache(maxsize=None)
@@ -723,8 +698,8 @@ def _compile_cached(
     config: ConvTileConfig,
     epilogue: str,
     epilogue_attrs: tuple[tuple[str, float], ...],
-    smem_capacity_bytes: int,
     ab_stages: int = _MAX_AB_STAGES,
+    c_stages: int = _MIN_C_STAGES,
     split_k_slices: int = 2,
 ) -> Any:
     # Spatial/channel extents and convolution geometry stay symbolic so one
@@ -748,7 +723,7 @@ def _compile_cached(
         neutral_coord = (cutlass.Int32(1),) * 3
         geometry = [neutral_coord, neutral_coord, neutral_coord, neutral_coord]
         return cute.compile(
-            _SplitKWgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, split_k_slices),
+            _SplitKWgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, ab_stages, c_stages, split_k_slices),
             *args,
             utils.HardwareInfo().get_max_active_clusters(config.cta_group),  # persistent grid bound
             make_fake_stream(),

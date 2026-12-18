@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from cudnn import pygraph, GraphContext, Node, NodeType, Tensor
 
+
 # It is required that fprop-/wgrad-/dgrad-heuristics.py, which import this file,
 # should not import cutlass even indirectly because it is heavyweight. However
 # epilogue.py depends on cutlass (to implement epilogue functions), so we wrap
@@ -24,11 +25,15 @@ from cudnn import pygraph, GraphContext, Node, NodeType, Tensor
 # cutlass in global scope.
 def _supported_unary_epilogues() -> frozenset[str]:
     from .templates.epilogue import SUPPORTED_UNARY_EPILOGUES
+
     return SUPPORTED_UNARY_EPILOGUES
+
 
 def _supported_backward_epilogues() -> frozenset[str]:
     from .templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES
+
     return SUPPORTED_BACKWARD_EPILOGUES
+
 
 @dataclass(frozen=True)
 class BlockScaleData:

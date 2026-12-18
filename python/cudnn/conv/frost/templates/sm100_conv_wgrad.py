@@ -77,15 +77,18 @@ from .epilogue import get_unary_epilogue_op
 from .sm100_common import (
     DEFAULT_CONFIG,
     MNMajorOperandLayout,
-    _BITS_PER_BYTE,
     _ALLOCATOR_WARP_ID,
+    _BITS_PER_BYTE,
+    _CHANNEL_HALVES,
     _EPI_REG_COUNT,
     _EPI_SYNC_BAR_ID,
     _EPI_THREADS,
     _EpiDatapath,
+    _HALF_ROW_LANES,
     _MAX_AB_STAGES,
     _MAX_SWIZZLE_BYTES,
     _MBAR_WAIT_TIMEOUT,
+    _MIN_C_STAGES,
     _MMA_INST_K_BYTES,
     _MMA_WARP_ID,
     _NON_EPI_REG_COUNT,
@@ -101,8 +104,6 @@ from .sm100_common import (
     _TMEM_COLS,
     _TMA_WARP_ID,
     _WARP_SIZE,
-    _HALF_ROW_LANES,
-    _CHANNEL_HALVES,
     _c_smem_swizzle,
     _check_tile_config,
     _mma_kind_for_dtype,
@@ -112,9 +113,37 @@ from .sm100_common import (
 )
 
 
-def check_config(config: ConvTileConfig, output_dtype: Type[Numeric]) -> None:
+def check_config(config: ConvTileConfig) -> None:
     """The TMEM bands must contain complete output-store subtiles."""
-    _check_tile_config(config, output_dtype, valid_k_bytes=(64, 128, 256), op_name="frost_conv_wgrad")
+    _check_tile_config(config, valid_k_bytes=(64, 128, 256), op_name="frost_conv_wgrad")
+
+
+def _wgrad_operand_layouts(config: ConvTileConfig, ab_dtype: Type[Numeric]) -> tuple[MNMajorOperandLayout, MNMajorOperandLayout]:
+    reduction_per_stage = config.cta_tile_k(ab_dtype.width)
+    # A (dY) tiles the K-out channels; B (X) tiles the C-in channels, split over the CTA group.
+    a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
+    # Keep X TMA boxes 128-byte aligned across tile widths and CTA groups: the
+    # im2col descriptor takes its channels_per_pixel from this TMA box, and
+    # every stage then starts on a 128 B (whole swizzle) boundary.
+    b_layout = MNMajorOperandLayout(
+        config.cta_tile_n // config.cta_group,
+        reduction_per_stage,
+        ab_dtype.width,
+        minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
+    )
+    return a_layout, b_layout
+
+
+def _select_wgrad_stages(
+    config: ConvTileConfig,
+    ab_dtype: Type[Numeric],
+    c_dtype: Type[Numeric],
+    smem_capacity_bytes: int,
+    stages: int | None = None,
+) -> tuple[int, int]:
+    a_layout, b_layout = _wgrad_operand_layouts(config, ab_dtype)
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
+    return _select_pipeline_stages(a_layout, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages)
 
 
 @cute.kernel
@@ -525,38 +554,20 @@ class _WgradKernel:
         c_dtype: Type[Numeric],
         epilogue: str,
         attrs: tuple[tuple[str, float], ...],
-        smem_capacity_bytes: int,
-        stages: int | None = None,
+        ab_stages: int,
+        c_stages: int,
     ) -> None:
         self.config = config
         self.ab_dtype = ab_dtype
         self.c_dtype = c_dtype
         self.epilogue = get_unary_epilogue_op(epilogue, attrs)
-        reduction_per_stage = config.cta_tile_k(ab_dtype.width)  # reduction pixels per stage
-        # A (dY) tiles the K-out channels; B (X) tiles the C-in channels, split
-        # over the CTA group.
-        self.a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-        # Keep X TMA boxes 128-byte aligned across tile widths and CTA groups: the
-        # im2col descriptor takes its channels_per_pixel from this TMA box, and
-        # every stage then starts on a 128 B (whole swizzle) boundary.
-        self.b_layout = MNMajorOperandLayout(
-            config.cta_tile_n // config.cta_group,
-            reduction_per_stage,
-            ab_dtype.width,
-            minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
-        )
+        self.a_layout, self.b_layout = _wgrad_operand_layouts(config, ab_dtype)
         # One descriptor for the epilogue datapath: staging width, LDTM form,
-        # store kind and the epilogue warp split. The device SMEM sizing and the
-        # host dW descriptor both read it, so they cannot drift.
+        # and the epilogue warp split. The device SMEM sizing and the host dW
+        # descriptor both read it, so they cannot drift.
         self.epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-        self.ab_stages, self.c_stages = _select_pipeline_stages(
-            self.a_layout,
-            self.b_layout,
-            self.epi_datapath,
-            c_dtype,
-            smem_capacity_bytes,
-            stages,
-        )
+        self.ab_stages = ab_stages
+        self.c_stages = c_stages
 
     @cute.jit
     def __call__(
@@ -668,20 +679,11 @@ def compile(
     epilogue_attrs: tuple[tuple[str, float], ...] = (),
     stages: int | None = None,
 ) -> Any:
-    check_config(config, c_dtype)
+    check_config(config)
     device, target = build_target()
     smem_capacity_bytes = shared_memory_per_block_optin(device)
-    reduction_per_stage = config.cta_tile_k(ab_dtype.width)
-    a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-    b_layout = MNMajorOperandLayout(
-        config.cta_tile_n // config.cta_group,
-        reduction_per_stage,
-        ab_dtype.width,
-        minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
-    )
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-    ab_stages, _ = _select_pipeline_stages(a_layout, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages)
-    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages)
+    ab_stages, c_stages = _select_wgrad_stages(config, ab_dtype, c_dtype, smem_capacity_bytes, stages)
+    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, ab_stages, c_stages)
 
 
 @lru_cache(maxsize=None)
@@ -693,8 +695,8 @@ def _compile_cached(
     config: ConvTileConfig,
     epilogue: str,
     epilogue_attrs: tuple[tuple[str, float], ...],
-    smem_capacity_bytes: int,
     ab_stages: int = _MAX_AB_STAGES,
+    c_stages: int = _MIN_C_STAGES,
 ) -> Any:
     # Shapes and geometry never enter the artifact identity.
     # Every extent below is symbolic, so one artifact serves any conv of this
@@ -717,7 +719,7 @@ def _compile_cached(
         neutral_coord = (cutlass.Int32(1),) * 3
         geometry = [neutral_coord, neutral_coord, neutral_coord, neutral_coord]
         return cute.compile(
-            _WgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages),
+            _WgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, ab_stages, c_stages),
             *args,
             utils.HardwareInfo().get_max_active_clusters(config.cta_group),  # persistent grid bound
             make_fake_stream(),

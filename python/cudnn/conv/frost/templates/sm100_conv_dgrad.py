@@ -48,6 +48,7 @@ from .sm100_common import (
     _HALF_ROW_LANES,
     _MAX_AB_STAGES,
     _MBAR_WAIT_TIMEOUT,
+    _MIN_C_STAGES,
     _MMA_INST_K_BYTES,
     _MMA_WARP_ID,
     _NON_EPI_REG_COUNT,
@@ -72,9 +73,28 @@ from .sm100_common import (
 )
 
 
-def check_config(config: ConvTileConfig, output_dtype: Type[Numeric]) -> None:
+def check_config(config: ConvTileConfig) -> None:
     """The K-major A swizzle is 64B or 128B, and TMEM bands must hold full output subtiles."""
-    _check_tile_config(config, output_dtype, valid_k_bytes=(64, 128), op_name="frost_conv_dgrad")
+    _check_tile_config(config, valid_k_bytes=(64, 128), op_name="frost_conv_dgrad")
+
+
+def _dgrad_operand_layouts(config: ConvTileConfig, ab_dtype: Type[Numeric]) -> tuple[int, MNMajorOperandLayout]:
+    k_tile = config.cta_tile_k(ab_dtype.width)
+    a_stage_bytes = config.cta_tile_m * config.cta_tile_k_bytes
+    b_layout = MNMajorOperandLayout(config.cta_tile_n // config.cta_group, k_tile, ab_dtype.width)
+    return a_stage_bytes, b_layout
+
+
+def _select_dgrad_stages(
+    config: ConvTileConfig,
+    ab_dtype: Type[Numeric],
+    c_dtype: Type[Numeric],
+    smem_capacity_bytes: int,
+    stages: int | None = None,
+) -> tuple[int, int]:
+    a_stage_bytes, b_layout = _dgrad_operand_layouts(config, ab_dtype)
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
+    return _select_pipeline_stages(a_stage_bytes, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages, op_name="frost_conv_dgrad")
 
 
 @cute.kernel
@@ -444,8 +464,8 @@ class _DgradKernel:
         c_dtype: Type[Numeric],
         epilogue: str,
         attrs: tuple[tuple[str, float], ...],
-        smem_capacity_bytes: int,
-        stages: int | None = None,
+        ab_stages: int,
+        c_stages: int,
         aux_dtype: Type[Numeric] | None = None,
     ) -> None:
         self.config = config
@@ -453,23 +473,10 @@ class _DgradKernel:
         self.c_dtype = c_dtype
         self.aux_dtype = aux_dtype
         self.epilogue = get_backward_epilogue_op(epilogue, attrs) if aux_dtype is not None else get_unary_epilogue_op(epilogue, attrs)
-        k_tile = config.cta_tile_k(ab_dtype.width)
-        self.a_stage_bytes = config.cta_tile_m * config.cta_tile_k_bytes
-        self.b_layout = MNMajorOperandLayout(
-            config.cta_tile_n // config.cta_group,
-            k_tile,
-            ab_dtype.width,
-        )
+        self.a_stage_bytes, self.b_layout = _dgrad_operand_layouts(config, ab_dtype)
         self.epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-        self.ab_stages, self.c_stages = _select_pipeline_stages(
-            self.a_stage_bytes,
-            self.b_layout,
-            self.epi_datapath,
-            c_dtype,
-            smem_capacity_bytes,
-            stages,
-            op_name="frost_conv_dgrad",
-        )
+        self.ab_stages = ab_stages
+        self.c_stages = c_stages
 
     @cute.jit
     def __call__(
@@ -585,19 +592,11 @@ def compile(
     *,
     aux_dtype: Type[Numeric] | None = None,
 ) -> Any:
-    check_config(config, c_dtype)
+    check_config(config)
     device, target = build_target()
     smem_capacity_bytes = shared_memory_per_block_optin(device)
-    k_tile = config.cta_tile_k(ab_dtype.width)
-    a_stage_bytes = config.cta_tile_m * config.cta_tile_k_bytes
-    b_layout = MNMajorOperandLayout(
-        config.cta_tile_n // config.cta_group,
-        k_tile,
-        ab_dtype.width,
-    )
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
-    ab_stages, _ = _select_pipeline_stages(a_stage_bytes, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages, op_name="frost_conv_dgrad")
-    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, aux_dtype)
+    ab_stages, c_stages = _select_dgrad_stages(config, ab_dtype, c_dtype, smem_capacity_bytes, stages)
+    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, ab_stages, c_stages, aux_dtype)
 
 
 @lru_cache(maxsize=None)
@@ -609,8 +608,8 @@ def _compile_cached(
     config: ConvTileConfig,
     epilogue: str,
     epilogue_attrs: tuple[tuple[str, float], ...],
-    smem_capacity_bytes: int,
     ab_stages: int = _MAX_AB_STAGES,
+    c_stages: int = _MIN_C_STAGES,
     aux_dtype: Type[Numeric] | None = None,
 ) -> Any:
     # Shapes and geometry never enter the artifact identity.
@@ -639,7 +638,7 @@ def _compile_cached(
             (make_fake_compact_tensor(aux_dtype, shapes[2], stride_order=(4, 3, 2, 1, 0), assumed_align=_TENSOR_ALIGN_BYTES),) if aux_dtype is not None else ()
         )
         return cute.compile(
-            _DgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, aux_dtype),
+            _DgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, ab_stages, c_stages, aux_dtype),
             *args,
             utils.HardwareInfo().get_max_active_clusters(config.cta_group),
             make_fake_stream(),

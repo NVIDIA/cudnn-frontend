@@ -678,7 +678,7 @@ def test_frost_wgrad_operand_descriptor_swizzles():
             assert layout.stride_bytes == (512 if bits == 32 else 8 * layout.tma_box_bytes)
 
     from cudnn.conv.frost.templates.sm100_common import _select_epi_datapath
-    from cudnn.conv.frost.templates.sm100_conv_wgrad import _WgradKernel
+    from cudnn.conv.frost.templates.sm100_conv_wgrad import _select_wgrad_stages
     from cudnn.conv.frost.tile_config import ConvTileConfig
     import cutlass
 
@@ -689,12 +689,14 @@ def test_frost_wgrad_operand_descriptor_swizzles():
     cfgb = _select_epi_datapath(64, False)
     assert (cfgb.subtile_n, cfgb.ldtm_shape, cfgb.ldtm_repx, cfgb.ldtm_offset, cfgb.warp_m_count, cfgb.warp_n_count) == (32, "16x32bx2", 16, 16, 4, 1)
     smem_cap = 227 * 1024
-    assert _WgradKernel(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
-    assert _WgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
-    assert _WgradKernel(ConvTileConfig(128, 256, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 4
-    assert _WgradKernel(ConvTileConfig(128, 256, 256, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 3
-    assert _WgradKernel(ConvTileConfig(128, 256, 256, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 2
-    assert _WgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap, stages=3).ab_stages == 3
+    assert _select_wgrad_stages(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (6, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (6, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 128, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (4, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 256, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (3, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 256, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (2, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap, stages=3) == (3, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 256, 2), cutlass.BFloat16, cutlass.Float32, smem_cap) == (3, 2)
+    assert _select_wgrad_stages(ConvTileConfig(128, 128, 128, 2), cutlass.BFloat16, cutlass.Float32, smem_cap) == (6, 4)
 
 
 @pytest.mark.parametrize(

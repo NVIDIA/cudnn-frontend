@@ -571,17 +571,19 @@ def test_frost_dgrad_rounding(monkeypatch, dtype):
 
 @requires_dense_cutedsl
 def test_frost_dgrad_stage_selection():
-    from cudnn.conv.frost.templates.sm100_conv_dgrad import _DgradKernel, check_config
+    from cudnn.conv.frost.templates.sm100_conv_dgrad import _select_dgrad_stages, check_config
     from cudnn.conv.frost.tile_config import ConvTileConfig
     import cutlass
 
     with pytest.raises(ValueError, match="64- or 128-byte"):
-        check_config(ConvTileConfig(128, 128, 256, 1), cutlass.BFloat16)
+        check_config(ConvTileConfig(128, 128, 256, 1))
     smem_cap = 227 * 1024
-    assert _DgradKernel(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
-    assert _DgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
-    assert _DgradKernel(ConvTileConfig(128, 256, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 4
-    assert _DgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap, stages=3).ab_stages == 3
+    assert _select_dgrad_stages(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (6, 4)
+    assert _select_dgrad_stages(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (6, 4)
+    assert _select_dgrad_stages(ConvTileConfig(128, 256, 128, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (4, 4)
+    assert _select_dgrad_stages(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap, stages=3) == (3, 4)
+    assert _select_dgrad_stages(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.Float32, smem_cap) == (6, 2)
+    assert _select_dgrad_stages(ConvTileConfig(128, 128, 128, 2), cutlass.BFloat16, cutlass.Float32, smem_cap) == (6, 4)
 
 
 @pytest.mark.parametrize(
