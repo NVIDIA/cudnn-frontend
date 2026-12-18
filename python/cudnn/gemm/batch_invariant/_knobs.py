@@ -219,6 +219,29 @@ def widen_ok(knobs: Knobs, K: int, b_major: str, chunks: int) -> bool:
     return not knobs.use_2cta_instrs and knobs.cluster_shape_mn == (1, 1) and b_major == "k" and Kc % 8 == 0 and (not knobs.k_block or Kc % knobs.k_block == 0)
 
 
+def widen_tmem_ok(knobs: Knobs, K: int, b_major: str, chunks: int) -> bool:
+    """The TMEM widen: the CTA lands its own 128 BF16 rows and the converter stores them widened into tensor memory, which
+    the MMA reads as A. The 1-CTA instruction only: the converter and the MMA then share a CTA, so the CTA-scoped mbarrier
+    arrive after ``tcgen05.wait::st`` and ``tcgen05.fence::before_thread_sync`` orders the store before the MMA; a 2-CTA
+    pair would have the peer's converter signal the leader across CTAs, which needs a cluster-scope release. One 64-byte
+    landing row per k-tile (the default 32-wide one), no multicast cluster, and room in the 512 tensor-memory columns for
+    two accumulator stages (three with the in-CTA fold) beside two 32-column A stages. A single accumulator serializes the
+    epilogue with the mainloop, which the cost model does not price. Tile N at least 64: the converters widen the CTA's
+    whole 128-row A block per k-tile, which a narrower tile does not amortize."""
+    return (
+        b_major == "k"
+        and (K // chunks) % 8 == 0
+        and not knobs.k_block
+        and not knobs.swap_ab
+        and knobs.cluster_k == 1
+        and not knobs.use_2cta_instrs
+        and knobs.tile_m == 128
+        and knobs.cluster_shape_mn == (1, 1)
+        and knobs.tile_n >= 64
+        and (3 if knobs.cta_chunks else 2) * knobs.tile_n + 2 * 32 <= 512
+    )
+
+
 def can_implement(
     knobs: Knobs,
     M: int,

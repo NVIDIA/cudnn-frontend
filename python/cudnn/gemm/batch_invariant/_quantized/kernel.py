@@ -44,7 +44,7 @@ from .operands import (
 )
 from .producer import stream_operand, tma_producer_loop
 from .scheduler import SchedParams, TileScheduler, build_grid
-from .widen import load_resident_a, widen_loop, widen_loop_tmem
+from .widen import TMEM_WIDEN_PAIR_MAX_TN, load_resident_a, widen_loop, widen_loop_tmem
 
 
 def _rows_staged(layout, tile_m: int, rows: int):
@@ -119,13 +119,13 @@ class BlockGemm:
         self.a_tmem = widen_tmem
         self.resident_a = resident_a
         if resident_a or widen_tmem:
-            assert in_fmt == "tf32" and not cta_chunks and not knobs.use_2cta_instrs and knobs.k_block in (0, 64), knobs
+            assert in_fmt == "tf32" and not knobs.use_2cta_instrs and knobs.k_block in (0, 64), knobs
             assert knobs.cluster_shape_mn == (1, 1) and knobs.cluster_k == 1, knobs
         if resident_a:
-            assert not widen_a and not knobs.k_block and a_box_rows in (8, 16) and knobs.tile_m == 64 and knobs.tile_n <= 64, knobs
+            assert not cta_chunks and not widen_a and not knobs.k_block and a_box_rows in (8, 16) and knobs.tile_m == 64 and knobs.tile_n <= 64, knobs
         if widen_tmem:
-            # 1-CTA only: the converter's CTA-scoped arrive must reach an MMA in the same CTA
-            assert widen_a and knobs.tile_m == 128 and knobs.tile_n <= 192 and not a_box_rows, knobs
+            # 1-CTA only: the converter's CTA-scoped arrive must reach an MMA in the same CTA (see widen_tmem_ok)
+            assert widen_a and knobs.tile_m == 128 and not a_box_rows, knobs
         self.landing_rows = (a_box_rows or knobs.tile_m) if self.widened or resident_a else 0
         assert not cta_chunks or knobs.cta_chunks, knobs
         self.cta_chunks = cta_chunks
@@ -496,7 +496,10 @@ class BlockGemm:
             )
         sLand = None
         if cutlass.const_expr(self.widened):
-            # the BF16 landing ring: (rows, bk) stages, unicast, with a row-width swizzle for TMEM
+            # the BF16 landing ring: (rows, bk) stages, unicast, with a row-width swizzle for the tensor-memory widen. A stage
+            # goes back to the TMA with the MMA's release of its AB stage (shared-memory widen), or with the converter's arrive
+            # behind the tcgen05.st of the values widened from it (tensor-memory widen; Rule 11's store-anchored form,
+            # ``widen._store_row``)
             r, bk = self.landing_rows, st.mma_tiler[2]
             sLand = smem.allocate_tensor(
                 element_type=cutlass.BFloat16,
@@ -568,7 +571,7 @@ class BlockGemm:
             producer_chunk = rank
         if cutlass.const_expr(self.resident_a or self.a_tmem):
             if warp_idx == TMA_WARP:
-                stream_operand(k_tile_cnt, tile_sched, ab_producer, tma_atom_b, tBgB, tBsB, 1)
+                stream_operand(k_tile_cnt, tile_sched, ab_producer, tma_atom_b, tBgB, tBsB, 1, chunks=chunk_count, cc=cc)
             if cutlass.const_expr(self.resident_a):
                 # Reuse epilogue warps before the first MMA. Only the B producer can run ahead.
                 if warp_idx < MMA_WARP or warp_idx > TMA_WARP:
@@ -578,7 +581,7 @@ class BlockGemm:
                     named_barrier_sync_unaligned(BAR_RESIDENT_A, RESIDENT_THREADS + 32)
             else:
                 if warp_idx == a_load_warp:
-                    stream_operand(k_tile_cnt, tile_sched, land_producer, tma_atom_a, tAgA, tAsA, 0)
+                    stream_operand(k_tile_cnt, tile_sched, land_producer, tma_atom_a, tAgA, tAsA, 0, chunks=chunk_count, cc=cc)
         elif warp_idx == TMA_WARP:
             tma_producer_loop(
                 atom_thr_size,
@@ -630,7 +633,7 @@ class BlockGemm:
                 # FP32 stores: TF32 is the MMA's view of FP32 storage, and the widened values are exact in both
                 repeat = min(st.mma_tiler[1], st.mma_tiler[2])
                 store_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition(repeat), tcgen05.Unpack.NONE), cutlass.Float32)
-                # the ring as (row, K element, stage), the strides of the MMA's fragment
+                # the ring as (lane = row, column = K element, stage), the strides of the MMA's fragment
                 bk = st.mma_tiler[2]
                 ring = cute.make_tensor(
                     tmem.retrieve_ptr(ACC_DTYPE) + st.a_tmem_col,
@@ -647,6 +650,8 @@ class BlockGemm:
                     tiled_store.get_slice(tidx % 128),  # the warp rank within a warpgroup determines the addressable rows
                     tiled_store,
                     tidx % 128,
+                    chunks=chunk_count,
+                    pair=self.knobs.tile_n <= TMEM_WIDEN_PAIR_MAX_TN and not self.knobs.k_block,
                 )
         elif cutlass.const_expr(self.widened):
             if warp_idx >= CONVERT_WARPS[0]:

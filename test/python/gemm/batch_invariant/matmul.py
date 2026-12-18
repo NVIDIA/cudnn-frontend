@@ -8,7 +8,8 @@ import cudnn
 from cudnn.engines import is_backend_engine
 
 
-def build_matmul(a, b, bias=None, out_dtype=torch.bfloat16):
+def build_matmul(a, b, bias=None, out_dtype=torch.bfloat16, knobs=None):
+    """``knobs``: build the engine's plan pinned to these public knobs ``{cudnn.knob_type: int}`` instead of its default."""
     graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     x = graph.tensor_like(a)
     w = graph.tensor_like(b)
@@ -21,7 +22,19 @@ def build_matmul(a, b, bias=None, out_dtype=torch.bfloat16):
         y = graph.add(a=y, b=v)
     y.set_output(True).set_data_type(cudnn.data_type.FLOAT if out_dtype == torch.float32 else cudnn.data_type.BFLOAT16)
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    graph.build()
+    if knobs is None:
+        graph.build()
+    else:
+        graph.validate()
+        graph.build_operation_graph()
+        graph.create_execution_plans([cudnn.heur_mode.A])
+        engine, _ = graph.get_engine_and_knobs_at_index(0)
+        graph.create_execution_plan(engine, knobs)
+        pinned = graph.get_execution_plan_count() - 1
+        assert dict(graph.get_engine_and_knobs_at_index(pinned)[1]) == knobs, "the pinned record round-trips"
+        graph.select_plan(pinned)
+        graph.check_support()
+        graph.build_plans()
     assert graph.selected_engine.name == "batch_invariant_gemm"
     work = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device=a.device)
 

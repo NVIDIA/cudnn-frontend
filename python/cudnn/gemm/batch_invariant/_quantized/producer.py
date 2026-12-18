@@ -114,20 +114,32 @@ def tma_producer_loop(
 
 
 @cute.jit
-def stream_operand(k_tile_cnt, tile_sched, producer, atom, src, dst, dim: cutlass.Constexpr):
-    """Unicast one operand of a workspace split. B can stream while the converters prepare A."""
+def _stream_ktiles(k_tile_cnt, producer, atom, tiles, dst):
+    """The k-tiles of one tile (or of one chunk of a tile), ascending, into ``producer``'s ring. Returns the producer
+    (loop-carried)."""
+    producer.reset()
+    peek = producer.try_acquire()
+    for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        stage = producer.acquire_and_advance(peek)
+        cute.copy(atom, tiles[(None, stage.count)], dst[(None, stage.index)], tma_bar_ptr=stage.barrier)
+        peek = cutlass.Boolean(1)
+        if stage.count + 1 < k_tile_cnt:
+            peek = producer.try_acquire()
+    return producer
+
+
+@cute.jit
+def stream_operand(k_tile_cnt, tile_sched, producer, atom, src, dst, dim: cutlass.Constexpr, chunks=1, cc: cutlass.Constexpr = False):
+    """Unicast one operand: each tile's k-tiles, of its chunk (a workspace split) or, with ``cc`` (the in-CTA chunk fold), of
+    each of its ``chunks`` chunks, ascending. B can stream while the converters prepare A."""
     tile = tile_sched.initial_work_tile_info()
     while tile.is_valid_tile:
         coord = tile.tile_idx
-        tiles = src[(None, coord[dim], None, coord[2])]
-        producer.reset()
-        peek = producer.try_acquire()
-        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-            stage = producer.acquire_and_advance(peek)
-            cute.copy(atom, tiles[(None, stage.count)], dst[(None, stage.index)], tma_bar_ptr=stage.barrier)
-            peek = cutlass.Boolean(1)
-            if stage.count + 1 < k_tile_cnt:
-                peek = producer.try_acquire()
+        if cutlass.const_expr(cc):
+            for c in cutlass.range(0, chunks, 1, unroll=1):  # chunks ascending: the batch mode of the split views
+                producer = _stream_ktiles(k_tile_cnt, producer, atom, src[(None, coord[dim], None, c)], dst)
+        else:
+            producer = _stream_ktiles(k_tile_cnt, producer, atom, src[(None, coord[dim], None, coord[2])], dst)
         tile_sched.advance_to_next_work()
         tile = tile_sched.get_current_work()
     producer.tail()

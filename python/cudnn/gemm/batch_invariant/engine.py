@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass
 
-from cudnn import behavior_note, data_type, numerical_note, tensor_reordering
+from cudnn import behavior_note, data_type, knob_type, numerical_note, tensor_reordering
 from cudnn.datatypes import _dlpack_code_bits, _library_type
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import device as devices
@@ -14,6 +14,32 @@ from cudnn.frost.workspace import Workspace, check_workspace_device
 from cudnn.graph_types import NodeType, Tensor, storage_geometry, storage_slot_bytes
 
 from ._scaled_graph import ScaledMatmul, is_scaled, match_scaled
+
+# A_WIDEN values (knobs.h) -> Geometry.widen
+_WIDENS = {0: "prepass", 1: "kernel", 2: "tmem"}
+
+
+@dataclass(frozen=True)
+class GemmKnobs:
+    """The engine's native knobs. ``widen``: where a BF16 activation of an FP32 weight is widened (``Geometry.widen``);
+    None leaves it to the cost model. Every choice gives the same bits."""
+
+    widen: str | None = None
+
+    def to_public(self) -> dict:
+        if self.widen is None:
+            return {}
+        return {knob_type.A_WIDEN: next(v for v, w in _WIDENS.items() if w == self.widen)}
+
+    @classmethod
+    def from_public(cls, public: dict) -> "GemmKnobs":
+        unknown = [k for k in public if k != knob_type.A_WIDEN]
+        if unknown:
+            raise NotImplementedError(f"batch_invariant_gemm takes only the A_WIDEN knob, got {unknown}")
+        value = int(public[knob_type.A_WIDEN])
+        if value not in _WIDENS:
+            raise NotImplementedError(f"batch_invariant_gemm: A_WIDEN must be one of {sorted(_WIDENS)}, got {value}")
+        return cls(widen=_WIDENS[value])
 
 
 @dataclass(frozen=True)
@@ -29,6 +55,11 @@ class _Matmul:
     b_major: str
     out_fmt: str
     in_fmt: str = "bf16"
+
+
+def _widens(op) -> bool:
+    """tf32 with a BF16 activation: A is widened to FP32 on the way to the MMA."""
+    return op.in_fmt == "tf32" and op.a.get_data_type() == data_type.BFLOAT16
 
 
 def _match(graph) -> _Matmul | ScaledMatmul:
@@ -223,6 +254,14 @@ class BatchInvariantGemmEngine(BaseEngine):
     def check_support(self, graph):
         self._operation(graph)
 
+    def knobs_to_public(self, knobs) -> dict:
+        if isinstance(knobs, GemmKnobs):
+            return knobs.to_public()
+        return super().knobs_to_public(knobs)
+
+    def knobs_from_public(self, public: dict):
+        return GemmKnobs.from_public(public) if public else None
+
     def _operation(self, graph):
         op = graph._facts_for(_match)
         device = devices.current_device()
@@ -254,14 +293,20 @@ class BatchInvariantGemmEngine(BaseEngine):
         else:
             from ._schedule import select_schedule
 
-            widen_a = op.in_fmt == "tf32" and op.a.get_data_type() == data_type.BFLOAT16
-            select_schedule(op.m, op.n, op.k, op.b_major, device, in_fmt=op.in_fmt, widen_a=widen_a)
+            select_schedule(op.m, op.n, op.k, op.b_major, device, in_fmt=op.in_fmt, widen_a=_widens(op))
         return op
 
     def build_plan(self, graph, plan, ctx=None):
-        if plan.knobs:
-            raise NotImplementedError("batch_invariant_gemm accepts no tuning knobs")
+        knobs = plan.knobs if plan is not None else None
+        if isinstance(knobs, dict):  # a replayed public record, not yet converted
+            knobs = self.knobs_from_public(knobs)
+        widen = knobs.widen if knobs is not None else None
+        # a native GemmKnobs skips from_public; an unknown mode would launch without any widen and read BF16 storage as TF32
+        if widen is not None and widen not in _WIDENS.values():
+            raise NotImplementedError(f"batch_invariant_gemm: A_WIDEN mode must be one of {sorted(_WIDENS.values())}, got {widen!r}")
         op = self._operation(graph)
+        if widen is not None and (isinstance(op, ScaledMatmul) or not _widens(op)):
+            raise NotImplementedError("batch_invariant_gemm: A_WIDEN applies to an FP32 weight with a BF16 activation only")
         device = devices.current_device()
         if isinstance(op, ScaledMatmul):
             from .quantized import build
@@ -270,6 +315,5 @@ class BatchInvariantGemmEngine(BaseEngine):
         else:
             from .kernel import build
 
-            a_widen = op.in_fmt == "tf32" and op.a.get_data_type() == data_type.BFLOAT16
-            kernel = build(op.m, op.n, op.k, op.lda, op.b_major, op.bias is not None, device, op.out_fmt, op.in_fmt, a_widen)
+            kernel = build(op.m, op.n, op.k, op.lda, op.b_major, op.bias is not None, device, op.out_fmt, op.in_fmt, _widens(op), widen)
         return _BatchInvariantGemmPlan(op, kernel, device)

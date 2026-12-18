@@ -1971,6 +1971,86 @@ latency from 11.654 to 9.411 µs across 32 shapes (geometric mean, N=512,
 K=4608 or 8704, M=1–512). Both versions in that comparison already used
 the one-column PDL reduction, isolating the router changes.
 
+### FP32-weight (TF32) matmul: tensor-memory widen of a BF16 activation (2026-12-13 PT)
+
+A BF16 activation against an FP32 weight can now be widened in tensor memory: converter
+warps read the BF16 tile from a 64-byte-swizzled landing ring, widen it exactly and store it
+with `tcgen05.st`; the MMA reads A from tensor memory (1-CTA instruction only, so the converter's
+CTA-scoped arrive and the MMA share a CTA). The widen is exact,
+so every placement (`A_WIDEN` 0 cast pass, 1 shared memory, 2 tensor memory) gives the FP32
+activation's bytes; the schedule picks one by M and N. No existing bits change and no
+goldens were added.
+
+New checks in `test_matmul_determinism.py`: every `A_WIDEN` value against the default plan
+and the FP32 activation at slices 0:1, 37:300, 513:1100 and the full batch, for a two-chunk
+and a one-chunk weight; token counts on both sides of the decode and tensor-memory widen
+edges against the full batch; and a warm-stress case of the tensor-memory landing ring
+(Rule 11; one refill per launch, control validated).
+
+A/B on a B200 (SM100, 1000 W) and a B300 SXM6 (SM103, 1100 W), cuDNN 9.27.0, CuTe DSL
+4.8.0, one nanobind module for both trees, `-m L0` over `gemm/batch_invariant` and
+`core/test_knob_vocabulary.py`: develop ran 114 passed, 24 failed and the branch 123
+passed, 23 failed on each GPU, with the same failing tests on both sides except
+`test_frontend_only_band` (develop's vocabulary test against the branch's module, which
+has `A_WIDEN`). The shared failures are FlashInfer-integration tests (environmental: the
+FlashInfer checkout under test does not match them) and the quantized and BF16 goldens, which have no
+record for this runtime hash. SM107 is unverified.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -m L0 -rs gemm/batch_invariant core/test_knob_vocabulary.py
+```
+
+Update 2026-12-15 PT: the tensor-memory widen runs the 1-CTA instruction only, so its CTA-scoped
+handoff never crosses CTAs. Bits are unchanged (every placement still gives the FP32 activation's
+bytes). On the SM100 DRIVE P2021, cuDNN 9.29, CuTe DSL 4.8.0, `-m "L0 or L1" -k "tf32 or widen or tmem"` over
+`test_matmul_determinism.py`, `test_dispatch.py` and `test_tf32_widen_near_best.py` ran **18 passed**. The
+tensor-memory landing-ring warm stress had 0 wrong in 3,000 warm and 3,000 poisoned launches; its
+unsafe control failed 200 of 200. SM103 and SM107 are unverified for this change.
+
+Update 2026-12-17 PT: merged with develop's SM103 router-decode tensor-memory widen (#3739) into one
+tensor-memory widen: develop's A producer warp beside the B producer, now also for the in-CTA chunk
+fold, and #3557's prefill placement beside develop's SM103 decode placement. The converter warps
+give a landing stage back after the `tcgen05.st` of the values widened from it (Rule 11's
+store-anchored form); in the 2026-12-13 rendering the landing arrive came before the first read of
+the stage's `LDS.128` registers. They widen with integer operations on the BF16 bits and, on
+64-wide tiles with 32-wide k-tiles, widen two stages per pass. The narrow epilogue tile of a wide
+tensor-memory tile is kept for the workspace split only. Bits are unchanged. The release follows
+its stage's `STTM` in the disassembly of 128x64 (with and without the in-CTA fold), 128x128 with
+the in-CTA fold, and 128x32 and 128x64 with 64-wide k-tiles. Every forced tensor-memory plan
+matched the FP32 activation's bytes: 128x64, 128x128, 128x192 and 128x256, and 128x64 and 128x128
+with the in-CTA fold where the weight has more than one chunk, at N=512, K in {1048, 1056, 2096,
+2128, 8704} and M in {1, 263, 1000, 4096}; and 128x32 and 128x64 with 64-wide k-tiles, 128x128
+and 128x192, at N=512, K in {4352, 4608, 8704, 9216} (544-element chunks end on a half stage)
+and M in {1, 63, 128, 263, 512}. New check: a warm-stress case of the two-stage pass
+(`tf32-tmem-pair`: 128x64 at M=4096, N=64, K=4096). Past 512 tokens,
+`test_batch_invariant_tf32_router_decode` expects the prefill placement's tensor-memory widen, not
+the cast pass.
+
+On the SM100 DRIVE P2021 (68 SMs, driver 610.57.04), cuDNN 9.24.0, Torch 2.14.1+cu130, CuTe DSL
+4.9.0, TVM-FFI 0.1.16, revision `05b4f3847`, the command above ran **114 passed, 39 skipped, 1
+failed**. The failure, `test_batch_invariant_forward_with_native_cudnn_linear_backward`, fails the
+same way before this change: cuDNN 9.24 proposes no engine for its backward graph on this part. The
+skips are goldens with no record for this runtime hash (16), FlashInfer tests (15, not installed)
+and the SM103 router placements (8). `-m "L0 or L1" -k "tf32 or widen or tmem"` over
+`test_matmul_determinism.py`, `test_dispatch.py`, `test_tf32_widen_near_best.py` and
+`test_matmul_pdl.py` ran **22 passed, 8 skipped** (the SM103 placements). Both tensor-memory
+landing-ring warm stresses (one and two stages per pass) had 0 wrong in 3,000 warm and 3,000
+poisoned launches each; the unsafe control failed 200 of 200. The Lean model build (L1) was
+skipped: no Lean toolchain on the host. SM103 (where develop's decode placement runs this
+converter) and SM107 are unverified for this change.
+
+Update 2026-12-18 PT: merged with develop at `f56a12702`. The kernel is unchanged; the changes
+are in the checks around it. The generated Lean cases now hold the records of every widen the
+`A_WIDEN` knob pins (30 more records), and a new L0 check pins each mode on the grid and finds its
+plan among them (before the generator change it failed on 12 pinned plans). The near-best test
+prices a pick against the fastest leg the kernel still admits (`_schedule.tf32_admits`), and the
+sweep's pinned legs skip the SM103 router decode placement. On the same SM100 host and runtime,
+revision `700c11b74`, the L0 command above ran **115 passed, 39 skipped, 1 failed**: the same
+backward-graph failure and the same skips (16 goldens, 15 FlashInfer, 8 SM103 placements). The
+TF32 set ran **22 passed, 8 skipped**, and `-m "L0 and cpu_only_test"` over `gemm/batch_invariant`
+and `core/test_knob_vocabulary.py` with no visible GPU ran **24 passed**. The Lean model build
+(L1) was not run. SM103 and SM107 remain unverified.
+
 ### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
 
 A new class of the dense kernel: an FP32 weight read as TF32 by `tcgen05.mma kind::tf32`

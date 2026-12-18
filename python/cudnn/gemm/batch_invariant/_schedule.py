@@ -14,7 +14,7 @@ from cudnn._device import device_info, execution_context
 
 from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, chunk_unit
 from ._heuristic import DECODE_M, PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
-from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product, widen_ok
+from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product, widen_ok, widen_tmem_ok
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +36,25 @@ CHAIN_MAX_N = 256
 TF32_CHAIN_MAX_K = 1024
 TF32_CHAIN_MAX_N = 2048
 # `widen_in_kernel`: the in-kernel widen up to TF32_WIDEN_KERNEL_DECODE_M rows on weights up to TF32_WIDEN_KERNEL_MAX_N columns,
-# and from TF32_WIDEN_KERNEL_NARROW_M rows on weights up to TF32_WIDEN_KERNEL_NARROW_N columns
+# and from TF32_WIDEN_KERNEL_NARROW_M rows (and TF32_WIDEN_KERNEL_NARROW_MIN_MK activation elements) on weights up to
+# TF32_WIDEN_KERNEL_NARROW_N columns
 TF32_WIDEN_KERNEL_MAX_N = 2048
 TF32_WIDEN_KERNEL_DECODE_M = 32
+# a BF16 activation of at least TF32_WIDEN_TMEM_MIN_MK elements (and TF32_WIDEN_TMEM_MIN_M rows) is widened into tensor memory
+# where a placement allows it: the cast pass's extra FP32 round trip grows with M*K, the converter's per-tile fill does not.
+# Weights from TF32_WIDEN_TMEM_WIDE_N columns amortize it sooner; under TF32_WIDEN_TMEM_NARROW_N columns half the TMEM tile is
+# idle, so short K (under TF32_WIDEN_TMEM_NARROW_K) needs TF32_WIDEN_TMEM_NARROW_MIN_MK
+TF32_WIDEN_TMEM_MIN_M = 256
+TF32_WIDEN_TMEM_MIN_MK = 2**21
+TF32_WIDEN_TMEM_WIDE_N = 1024
+TF32_WIDEN_TMEM_WIDE_MIN_MK = 3 * 2**18
+TF32_WIDEN_TMEM_NARROW_N = 64
+TF32_WIDEN_TMEM_NARROW_K = 4096
+TF32_WIDEN_TMEM_NARROW_MIN_MK = 2**23
+TF32_WIDEN_TMEM_WIDE_TILE_MAX_MN = 2**20
 TF32_WIDEN_KERNEL_NARROW_N = 256
 TF32_WIDEN_KERNEL_NARROW_M = 1024
+TF32_WIDEN_KERNEL_NARROW_MIN_MK = 2**21
 # bytes of weight per smem stage the widened decode placement aims at: below it the per-stage hand-off, not the stream, paces a CTA
 TF32_STAGE_B_BYTES = 16384
 # ... and the most bytes one stage (FP32 A rows, BF16 landing, weight) may take, so the ring keeps several stages in flight
@@ -100,8 +114,10 @@ class Geometry:
     knobs: Knobs
     total_clusters: int
     resident_clusters: int
-    #: TF32 with BF16 input uses "kernel" (shared memory ring), "prepass" (cast into workspace),
-    #: "resident" (whole chunk in shared memory) or "tmem" (TMEM ring). Other inputs use "".
+    #: tf32 with a BF16 activation: "kernel" (converter warps widen it in shared memory), "tmem" (converter warps widen it
+    #: into tensor memory, which the MMA reads as A), "resident" (the whole chunk widened once into shared memory) or
+    #: "prepass" (a cast kernel widens it into the workspace and the GEMM reads FP32); "" otherwise. All read the same
+    #: values, so the bits are the same.
     widen: str = ""
     b_prefetch_tiles: int = 0  # the bf16 kernel's early release and weight L2 prefetch (BlockGemm.b_prefetch_tiles)
 
@@ -155,7 +171,7 @@ def _decode_folds_in_cluster(m: int, n: int, chunks: int, sm_count: int) -> bool
     return chunks <= TF32_DECODE_MAX_CLUSTER_K or -(-m // 64) * -(-n // _decode_tile_n(m, n, chunks, sm_count)) * chunks <= sm_count // 2
 
 
-def widen_in_kernel(m: int, n: int, chunks: int, sm_count: int) -> bool:
+def widen_in_kernel(m: int, n: int, k: int, chunks: int, sm_count: int) -> bool:
     """Where a BF16 activation is widened (measured, B300 / B200). In the kernel each N tile widens its own copy of A on the
     1-CTA instruction; the cast pass widens A once, at the cost of a launch and 6 bytes per element of traffic. The kernel wins at decode when its placement folds the chunks in a cluster (with
     the workspace split the cast pass is level or ahead), and when one or two N tiles cover the weight at large M."""
@@ -163,7 +179,7 @@ def widen_in_kernel(m: int, n: int, chunks: int, sm_count: int) -> bool:
         return False
     if m <= TF32_WIDEN_KERNEL_DECODE_M:
         return _decode_folds_in_cluster(m, n, chunks, sm_count)
-    return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M
+    return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M and m * k >= TF32_WIDEN_KERNEL_NARROW_MIN_MK
 
 
 def _router_decode(m, n, k, b_major, chunks, part, capacity):
@@ -217,18 +233,39 @@ def _widened_decode(candidates, m, n, chunks, sm_count):
     return next(c for c in pool if (c.k_block or 32) == kb)
 
 
-def candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen_a=False):
-    """The records the kernel admits for the shape; the cost model picks among them."""
-    candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
-    if fmt == "tf32":
-        candidates = [c for c in candidates if widen_ok(c, k, b_major, chunks)] if widen_a else [c for c in candidates if not c.k_block]
-        if widen_a:
-            candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
+def tf32_admits(knobs, m, n, k, b_major, chunks, widen):
+    """Whether the kernel runs the tf32 record ``knobs`` with the widen ``widen`` ("" for an FP32 activation or the cast pass)."""
+    if not can_implement(knobs, m, n, k, b_major, chunks, "tf32"):
+        return False
+    if widen == "tmem":
+        return widen_tmem_ok(knobs, k, b_major, chunks)
+    if widen == "kernel":
+        return widen_ok(knobs, k, b_major, chunks)
+    return not knobs.k_block
+
+
+def _tf32_candidates(m, n, k, b_major, chunks, widen):
+    """The tf32 records the cost model ranks for the widen ``widen``: those the kernel runs (``tf32_admits``)."""
+    candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt="tf32") if tf32_admits(knobs, m, n, k, b_major, chunks, widen)]
+    if widen == "tmem" and not (chunks == 1 or m * n <= TF32_WIDEN_TMEM_WIDE_TILE_MAX_MN):
+        # a 192-wide tile wins only on a one-chunk K or a small grid; elsewhere the cost model ranks it ahead of the faster 128-wide one
+        candidates = [c for c in candidates if c.tile_n <= 128]
     return candidates
 
 
-def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=False):
-    candidates = candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen_a)
+def candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen=""):
+    """The records the kernel admits for the shape and the widen ``widen`` (``Geometry.widen``); the cost model picks among them."""
+    if fmt != "tf32":
+        return [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
+    candidates = _tf32_candidates(m, n, k, b_major, chunks, widen)
+    if widen == "kernel":
+        candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
+    return candidates
+
+
+def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen=""):
+    widen_a = widen == "kernel"
+    candidates = candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen)
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
     if widen_a and m <= TF32_WIDEN_KERNEL_DECODE_M:
@@ -251,29 +288,48 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=F
     return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2, partials))
 
 
-def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1, widen_a=False):
+def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1, widen_a=False, widen=None):
     """Select the instruction, chunk fold, persistent tile order and grid for a graph plan. ``widen_a``: the tf32 class with
     a BF16 activation; ``Geometry.widen`` says where it is widened. The chunk count is the FP32 activation's, so both give
-    the same bits."""
+    the same bits. ``widen``: place the widen there instead of where the cost model would (the A_WIDEN knob); a choice the
+    shape cannot take raises NotImplementedError."""
+    if widen is not None and not widen_a:
+        raise NotImplementedError("batch_invariant_gemm: A_WIDEN applies to an FP32 weight with a BF16 activation only")
     if min(m, n, k, batch) <= 0 or max(m, n, k, batch) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm requires positive int32 dimensions")
     part, sm_count, l2, capacity = _hardware(device)
-    return _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, tuple(sorted(capacity.items())), widen_a)
+    return _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, tuple(sorted(capacity.items())), widen_a, widen)
+
+
+def _place_widen(m, n, k, b_major, chunks, sm_count):
+    """Where the cost model widens a BF16 activation (the bits do not depend on it)."""
+    if n >= TF32_WIDEN_TMEM_WIDE_N:
+        min_mk = TF32_WIDEN_TMEM_WIDE_MIN_MK
+    elif n < TF32_WIDEN_TMEM_NARROW_N and k < TF32_WIDEN_TMEM_NARROW_K:
+        min_mk = TF32_WIDEN_TMEM_NARROW_MIN_MK
+    else:
+        min_mk = TF32_WIDEN_TMEM_MIN_MK
+    if m >= TF32_WIDEN_TMEM_MIN_M and m * k >= min_mk and _tf32_candidates(m, n, k, b_major, chunks, "tmem"):
+        return "tmem"
+    return "kernel" if widen_in_kernel(m, n, k, chunks, sm_count) else "prepass"
 
 
 @lru_cache(maxsize=4096)
-def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, capacities, widen_a=False):
+def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, capacities, widen_a=False, widen=None):
     # Key the placement by queried hardware facts so a plan built with nominal occupancy
     # does not mask a subsequent successful occupancy query.
     capacity = dict(capacities)
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
-    widen = ("kernel" if widen_in_kernel(m, n, chunks, sm_count) else "prepass") if widen_a else ""
-    decode = _router_decode(m, n, k, b_major, chunks, part, capacity) if widen_a and fmt == "tf32" and batch == 1 else None
+    decode = None
+    if widen is None and widen_a and fmt == "tf32" and batch == 1:
+        decode = _router_decode(m, n, k, b_major, chunks, part, capacity)
     if decode is not None:
         widen, knobs = decode
     else:
-        knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen == "kernel")
+        if widen is None:
+            widen = _place_widen(m, n, k, b_major, chunks, sm_count) if widen_a else ""
+        knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen)
     pm, pn = (n, m) if knobs.swap_ab else (m, n)
     cm, cn = knobs.cluster_shape_mn
     rows, cols = knobs.cta_tile_mn

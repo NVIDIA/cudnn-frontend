@@ -549,11 +549,23 @@ def plans4 : List (Nat × Nat × Plan) := [
   (2048, 32768, { inFmt := .nvfp4, fam := .sm_103, fmt := .nvfp4, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (2048, 32768, { inFmt := .nvfp4, fam := .sm_107, fmt := .nvfp4_k128, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (2048, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (2048, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 32 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 64 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 128 }),
   (2048, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (2048, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 32 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 64 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 128 }),
   (2048, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 32, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (2048, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 32 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 64 }),
+  (2048, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 32, ctaChunks := true, clusterK := 1, kTile := 128 }),
   (8192, 96, { inFmt := .bf16, fam := .sm_100, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
   (8192, 96, { inFmt := .bf16, fam := .sm_103, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
   (8192, 96, { inFmt := .bf16, fam := .sm_107, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
@@ -601,8 +613,14 @@ def plans4 : List (Nat × Nat × Plan) := [
   (8192, 384, { inFmt := .nvfp4, fam := .sm_103, fmt := .nvfp4, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (8192, 384, { inFmt := .nvfp4, fam := .sm_107, fmt := .nvfp4_k128, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (8192, 384, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (8192, 384, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 384, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 384, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (8192, 384, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 384, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 384, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (8192, 384, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 384, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 4096, { inFmt := .bf16, fam := .sm_100, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
   (8192, 4096, { inFmt := .bf16, fam := .sm_103, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
   (8192, 4096, { inFmt := .bf16, fam := .sm_107, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
@@ -613,7 +631,12 @@ def plans4 : List (Nat × Nat × Plan) := [
   (8192, 4096, { inFmt := .e4m3_block128, fam := .sm_103, fmt := .e4m3_bs, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 4096, { inFmt := .e4m3_block128, fam := .sm_107, fmt := .e4m3_bs, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 4096, { inFmt := .e5m2, fam := .sm_100, fmt := .e5m2, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
-  (8192, 4096, { inFmt := .e5m2, fam := .sm_103, fmt := .e5m2, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
+  (8192, 4096, { inFmt := .e5m2, fam := .sm_103, fmt := .e5m2, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 })
+]
+
+theorem plans4_ok : plans4.all (fun (N, K, p) => PlanOK N K p) = true := by decide
+
+def plans5 : List (Nat × Nat × Plan) := [
   (8192, 4096, { inFmt := .e5m2, fam := .sm_107, fmt := .e5m2, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 4096, { inFmt := .mxfp4, fam := .sm_100, fmt := .mxfp4, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (8192, 4096, { inFmt := .mxfp4, fam := .sm_103, fmt := .mxfp4, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
@@ -629,14 +652,15 @@ def plans4 : List (Nat × Nat × Plan) := [
   (8192, 4096, { inFmt := .nvfp4, fam := .sm_103, fmt := .nvfp4, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (8192, 4096, { inFmt := .nvfp4, fam := .sm_107, fmt := .nvfp4_k128, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (8192, 4096, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (8192, 4096, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 4096, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 4096, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (8192, 4096, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 4096, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 4096, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
-  (8192, 32768, { inFmt := .bf16, fam := .sm_100, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 })
-]
-
-theorem plans4_ok : plans4.all (fun (N, K, p) => PlanOK N K p) = true := by decide
-
-def plans5 : List (Nat × Nat × Plan) := [
+  (8192, 4096, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 4096, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
+  (8192, 32768, { inFmt := .bf16, fam := .sm_100, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
   (8192, 32768, { inFmt := .bf16, fam := .sm_103, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
   (8192, 32768, { inFmt := .bf16, fam := .sm_107, fmt := .bf16, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
   (8192, 32768, { inFmt := .e4m3, fam := .sm_100, fmt := .e4m3, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
@@ -662,8 +686,14 @@ def plans5 : List (Nat × Nat × Plan) := [
   (8192, 32768, { inFmt := .nvfp4, fam := .sm_103, fmt := .nvfp4, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (8192, 32768, { inFmt := .nvfp4, fam := .sm_107, fmt := .nvfp4_k128, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 256 }),
   (8192, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (8192, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 32768, { inFmt := .tf32, fam := .sm_100, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
   (8192, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
-  (8192, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 })
+  (8192, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 32768, { inFmt := .tf32, fam := .sm_103, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 }),
+  (8192, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 32 }),
+  (8192, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 }),
+  (8192, 32768, { inFmt := .tf32, fam := .sm_107, fmt := .tf32, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 128 })
 ]
 
 theorem plans5_ok : plans5.all (fun (N, K, p) => PlanOK N K p) = true := by decide
