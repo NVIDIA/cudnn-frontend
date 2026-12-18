@@ -233,16 +233,24 @@ def _widened_decode(candidates, m, n, chunks, sm_count):
     return next(c for c in pool if (c.k_block or 32) == kb)
 
 
-def _tf32_candidates(m, n, k, b_major, chunks, widen):
-    """The tf32 records that can run the widen ``widen`` ("" for an FP32 activation or the cast pass)."""
-    candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt="tf32") if can_implement(knobs, m, n, k, b_major, chunks, "tf32")]
+def tf32_admits(knobs, m, n, k, b_major, chunks, widen):
+    """Whether the kernel runs the tf32 record ``knobs`` with the widen ``widen`` ("" for an FP32 activation or the cast pass)."""
+    if not can_implement(knobs, m, n, k, b_major, chunks, "tf32"):
+        return False
     if widen == "tmem":
-        # a 192-wide tile wins only on a one-chunk K or a small grid; elsewhere the cost model ranks it ahead of the faster 128-wide one
-        wide_ok = chunks == 1 or m * n <= TF32_WIDEN_TMEM_WIDE_TILE_MAX_MN
-        return [c for c in candidates if widen_tmem_ok(c, k, b_major, chunks) and (c.tile_n <= 128 or wide_ok)]
+        return widen_tmem_ok(knobs, k, b_major, chunks)
     if widen == "kernel":
-        return [c for c in candidates if widen_ok(c, k, b_major, chunks)]
-    return [c for c in candidates if not c.k_block]
+        return widen_ok(knobs, k, b_major, chunks)
+    return not knobs.k_block
+
+
+def _tf32_candidates(m, n, k, b_major, chunks, widen):
+    """The tf32 records the cost model ranks for the widen ``widen``: those the kernel runs (``tf32_admits``)."""
+    candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt="tf32") if tf32_admits(knobs, m, n, k, b_major, chunks, widen)]
+    if widen == "tmem" and not (chunks == 1 or m * n <= TF32_WIDEN_TMEM_WIDE_TILE_MAX_MN):
+        # a 192-wide tile wins only on a one-chunk K or a small grid; elsewhere the cost model ranks it ahead of the faster 128-wide one
+        candidates = [c for c in candidates if c.tile_n <= 128]
+    return candidates
 
 
 def candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen=""):
