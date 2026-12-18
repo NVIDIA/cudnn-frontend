@@ -443,6 +443,9 @@ the weighting and can differ by one BF16 ulp.
 
 ### BF16 arguments
 
+The kernel reads and writes storage directly. The wrapper and `execute()` reject PyTorch
+negative views (`tensor.is_neg()`). Call `tensor.resolve_neg()` before passing such a view.
+
 | Argument | BF16 meaning | Default |
 | --- | --- | --- |
 | `a_tensor` / `sample_a` | `(valid_m, K, 1)` BF16, `k`-major | required |
@@ -450,7 +453,8 @@ the weighting and can differ by one BF16 ulp.
 | `b_ptrs`, `n`, `b_dtype`, `b_major` (wrapper); `num_experts`, `b_shape=(N, K)`, `b_dtype`, `b_major` (class) | discrete weights: a contiguous int64 CUDA tensor of per-expert BF16 pointers, each to a row-major `[N, K]` (`b_major="k"`) or `[K, N]` (`b_major="n"`) matrix | `b_major="k"` |
 | `padded_offsets` / `sample_padded_offsets` | `(L,)` int32 or int64 cumulative row ends (torch tensors; values fit in int32) | required |
 | `prob_tensor` / `sample_prob` | `(valid_m, 1, 1)` float32 | required |
-| `sample_c` / `c_tensor`, `sample_d` / `d_tensor` (class) | `(valid_m, N, 1)` BF16, `n`-major; the wrapper allocates them | required |
+| `sample_c` / `c_tensor` (class) | `(valid_m, N, 1)` BF16, `n`-major. Pass `None` for both to omit the C output and its TMA descriptor. | optional |
+| `sample_d` / `d_tensor` (class) | `(valid_m, N, 1)` BF16, `n`-major | required |
 | `tanh_clamp_scale` | `None`: plain; `s > 0`: tanh-clamped, baked into the kernel | `None` |
 | `tanh_mode` | `"approx"` or `"accurate"` | `"approx"` |
 | `act_input` | `"acc"` or `"saved"` | `"acc"` |

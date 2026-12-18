@@ -43,6 +43,7 @@ from gemm.cutedsl.test_grouped_gemm_srelu_bf16_utils import (
     eager_forward,
     exact_forward_reference,
     exact_prob,
+    main_kernel_ptx,
     make_problem,
     make_prob,
     mn1,
@@ -562,6 +563,24 @@ def test_srelu_bf16_plain_mode_shares_one_kernel_across_tanh_modes(monkeypatch):
 
 
 @pytest.mark.L0
+def test_srelu_bf16_wrapper_rejects_negative_views_on_cache_hit():
+    from cudnn import grouped_gemm_srelu_wrapper_sm100
+
+    problem = make_problem([256], 256, 256, identity=True)
+    a = problem["a"].fill_(1)
+    prob = torch.ones((256, 1, 1), device="cuda", dtype=torch.float32)
+    inputs = dict(a_tensor=a, b_tensor=problem["b"], padded_offsets=problem["offsets"], prob_tensor=prob)
+    grouped_gemm_srelu_wrapper_sm100(**inputs)
+    for name, tensor in inputs.items():
+        with pytest.raises(ValueError, match=name):
+            grouped_gemm_srelu_wrapper_sm100(**{**inputs, name: torch._neg_view(tensor)})
+
+    out = grouped_gemm_srelu_wrapper_sm100(**{**inputs, "a_tensor": torch._neg_view(a).resolve_neg()})
+    assert_values_equal("C", out["c_tensor"], -a)
+    assert_values_equal("D", out["d_tensor"], torch.zeros_like(a))
+
+
+@pytest.mark.L0
 def test_srelu_bf16_wrapper_reuses_one_plan_across_runtime_values(monkeypatch):
     """Cache-miss regression: M, the offset values and the weight pointers are runtime values of one
     plan. Four calls that change all three (empty experts included) compile once and keep one cache
@@ -701,6 +720,7 @@ def test_srelu_bf16_workspace_rejected_before_launch(discrete, monkeypatch):
         other = DeviceView(aligned.data_ptr(), (nbytes,), "uint8", index + 1)  # an ordinal that does not exist
     cases = [
         (None, f"requires a {nbytes}-byte workspace"),
+        (torch._neg_view(aligned), "workspace"),
         (aligned[: nbytes - 64], f"needs a {nbytes}-byte workspace, got {nbytes - 64} bytes"),
         (storage[base + 64 : base + 64 + nbytes], "must be 128-byte aligned"),
         (storage[base : base + 2 * nbytes : 2], "must be contiguous"),
@@ -748,7 +768,9 @@ def test_srelu_bf16_workspace_alias_rejected_before_launch(discrete, operand, mo
     assert len(launches) == 1
     with pytest.raises(ValueError, match="workspace must not overlap " + operand):
         srelu_execute(api, problem, prob, c, d, workspace=storage[:nbytes], **{operand: overlapping})
-    assert len(launches) == 1, "an aliased workspace reached the launch"
+    with pytest.raises(ValueError, match=operand):
+        srelu_execute(api, problem, prob, c, d, workspace=storage[:nbytes], **{operand: torch._neg_view(disjoint)})
+    assert len(launches) == 1, "a rejected binding reached the launch"
 
 
 @pytest.mark.L0
@@ -1161,10 +1183,10 @@ SRELU_RENDER_CHILD = r"""
 from cudnn import GroupedGemmSreluSm100
 
 rows, n, k, experts = 512, 256, 128, 2
-for weights in ("discrete", "dense"):
+for weights in ("discrete", "dense", "dense_without_c"):
     kwargs = dict(
         sample_a=mn1(torch.randn(rows, k, device="cuda").to(torch.bfloat16)),
-        sample_c=mn1(torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")),
+        sample_c=None if weights == "dense_without_c" else mn1(torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")),
         sample_d=mn1(torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")),
         sample_padded_offsets=torch.tensor([256, 512], dtype=torch.int32, device="cuda"),
         sample_prob=torch.rand(rows, 1, 1, device="cuda"),
@@ -1188,12 +1210,15 @@ def test_srelu_bf16_rendering_orders_every_release(tmp_path):
     """python/cudnn/AGENTS.md Rule 11, the proof, in the forward kernel's PTX for discrete and dense weights: the six
     tile-info releases (TMA, MMA and epilogue warps, two each) arrive at addresses computed from the four loaded words
     through the release-zero argument; every warp-subset named barrier is the unaligned form; only discrete weights
-    acquire the per-expert tensormaps. A fresh process compiles both kernels with the DSL keeping their PTX."""
+    acquire the per-expert tensormaps. Omitting C removes one descriptor prefetch."""
     env, ptx_dir = render_env(tmp_path)
     run_python_child(RENDER_CHILD_PRELUDE + SRELU_RENDER_CHILD, env=env, cwd=tmp_path, marker="SRELU_RENDER_OK")
-    for weights in ("discrete", "dense"):
+    for weights in ("discrete", "dense", "dense_without_c"):
         ptx = (ptx_dir / f"{weights}.ptx").read_text()
         assert_release_rendering(f"srelu {weights}", ptx, sites=6, wide_words=None, acquire=weights == "discrete")
+    dense = main_kernel_ptx((ptx_dir / "dense.ptx").read_text())
+    without_c = main_kernel_ptx((ptx_dir / "dense_without_c.ptx").read_text())
+    assert without_c.count("prefetch.tensormap") == dense.count("prefetch.tensormap") - 1
 
 
 @pytest.mark.L0

@@ -116,7 +116,7 @@ def _inputs(batch):
     return {"a": batch["a"][:, :, 0], "prob": batch["prob"], "offsets": batch["offsets"], "b_ptrs": batch["b_ptrs"], "b": torch.stack(batch["weights"])}
 
 
-def _run(batch, clamp_scale, tanh_mode, act_input):
+def _run(batch, clamp_scale, tanh_mode, act_input, *, generate_c=True):
     from cudnn import grouped_gemm_srelu_wrapper_sm100
 
     out = grouped_gemm_srelu_wrapper_sm100(
@@ -129,6 +129,7 @@ def _run(batch, clamp_scale, tanh_mode, act_input):
         tanh_clamp_scale=clamp_scale,
         tanh_mode=tanh_mode,
         act_input=act_input,
+        generate_c=generate_c,
     )
     return out["c_tensor"], out["d_tensor"]
 
@@ -197,7 +198,14 @@ def test_srelu_bf16_forward_replay_and_batch_invariance(clamp_scale, tanh_mode, 
 
     large = _batch(arrangements["large"][0])
     routed = sum(large["counts"])
-    assert_replays(lambda: _rows(_run(large, clamp_scale, tanh_mode, act_input), 0, routed), repeats=8)
+    both = assert_replays(lambda: _rows(_run(large, clamp_scale, tanh_mode, act_input), 0, routed), repeats=8)
+
+    def without_c():
+        c, d = _run(large, clamp_scale, tanh_mode, act_input, generate_c=False)
+        assert c is None
+        return {"d": d[:routed, :, 0]}
+
+    assert_bitwise(assert_replays(without_c, repeats=4), {"d": both["d"]}, "D without C")
 
 
 @pytest.mark.parametrize("clamp_scale, tanh_mode, act_input", CELLS)
