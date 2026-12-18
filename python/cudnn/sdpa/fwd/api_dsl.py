@@ -2585,6 +2585,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1, cga=self.cga
         )
 
+    def _rubin_paged_fp8_d192(self) -> bool:
+        return self._device_cc == (10, 7) and self._fp8 and self._pertensor and bool(self.paged) and self.flavor == (192, 128)
+
     def _rubin_mxfp8_d64(self) -> bool:
         return self._device_cc == (10, 7) and self._fp8 and not self._pertensor and self.flavor == (64, 64)
 
@@ -3467,7 +3470,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # d192 path would then clear check_support() and die inside compile().
         if self._device_cc == (10, 7) and self.flavor == (192, 128) and not self._fp8 and not self.thd:
             supported_cgas = (2,)
-        if self._device_cc == (10, 7) and self.flavor == (192, 128) and self._fp8 and self._pertensor and self.paged:
+        if self._rubin_paged_fp8_d192():
             supported_cgas = (2,)  # The paged D128-family body at its D192 flavor (sm107/d192_fp8_multi_q/contract.paged_geometry).
         if selected_kernel is not None:
             # This adapter parameter names the MMA group. Wide explicit
@@ -4845,7 +4848,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 params = replace(
                     params,
                     sched_policy=auto_sched if self.sched_policy is None else params.sched_policy,
-                    cta_mma=auto_cga if self.cga is None else params.cta_mma,
+                    # The paged D128-family body at its D192 flavor runs two CTAs only (contract.paged_geometry).
+                    cta_mma=(2 if self._rubin_paged_fp8_d192() else auto_cga) if self.cga is None else params.cta_mma,
                 )
             params = canonicalize_d192_lowering(
                 params,

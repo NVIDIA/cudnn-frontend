@@ -4929,7 +4929,7 @@ _P6A_DECLINES = {
     "d192x128_pools": (dict(d=192, d_v=128), "d128, d256 kernel flavors only"),
     "d512_pools": (dict(d=512, d_v=512), "d128, d256 kernel flavors only"),
     "sf_o_over_pools": (dict(sf_o=True), "block-scaled O"),
-    "d64": (dict(d=64), "exact native shapes"),  # control: green before and after
+    "d64": (dict(d=64), "d128, d256 kernel flavors only"),  # 20565 serves dense D64 only
     "bhsd_queries": (dict(bhsd_q=True, s_q=4), None),  # native-layout positive control
     "prefolded_scale": (dict(prefolded=True), "paged-KV kernel bodies"),  # control
 }
@@ -5970,7 +5970,7 @@ _P1_DECLINE_CASES = {  # id: (graph kwargs, expectation, the row's reason -- unr
     "paged_page64":  (dict(page=64, sq=8),                 "decline",      _P1_ROW_PAGE),  # pools page in 128-row atoms: 64 declines on the row AND the backend
     "paged_page128": (dict(page=128, sq=8),                "frost",        _P1_ROW_PAGE),  # P6a: the row serves page-128 F8_128x4 pools with dense queries
     "thd":           (dict(thd=True),                      "frost_absent", _P1_ROW_THD_LEG),  # d128 THD: the THD-shape clause (d256 only since #1488); the backend may plan it and NaNs / hangs at execute, so never executed
-    "d64":           (dict(d=64, dv=64),                   "frost_absent", _P1_ROW_EXACT),
+    "d64":           (dict(d=64, dv=64),                   "frost",        None),  # 20565's D64 flavor
     "d200":          (dict(d=200, dv=200),                 "frost_absent", _P1_ROW_EXACT),
     "sq1_bhsd":      (dict(sq=1, bshd=False, stats=False), "frost",        None),  # native layout, backend remains guarded
     "sq1_unaligned_k": (dict(sq=1, stats=False, unaligned_k=True), "guard", _P1_ROW_LAYOUT),  # both the native row and the backend (guarded or not) decline

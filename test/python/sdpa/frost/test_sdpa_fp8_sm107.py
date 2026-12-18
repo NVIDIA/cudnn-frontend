@@ -946,7 +946,7 @@ def test_sm107_standalone_adapter_lowers_the_owner_geometry(monkeypatch):
     e4m3 = torch.float8_e4m3fn
     pool = _desc((64, 2, 16, 192), e4m3, "k")
 
-    def paged(cga):
+    def paged(cga, window=None):
         return SdpaFwdDslSm100(
             _desc((2, 8, 4, 192), e4m3, "q"),
             pool,
@@ -958,13 +958,14 @@ def test_sm107_standalone_adapter_lowers_the_owner_geometry(monkeypatch):
             seq_kv_lens_present=True,
             paged_page_size=16,
             paged_max_seq_len_kv=512,
+            window_size_left=window,
             pertensor_fp8=True,
             dtype_o=torch.bfloat16,
             cga=cga,
         )
 
-    for cga in (None, 2):
-        api = paged(cga)
+    for cga, window in ((None, None), (None, 127), (2, 127)):
+        api = paged(cga, window)
         assert api.check_support()
         filename, params, _ = _sm100_kernel_choice((192, 128), api.template_params(), fp8=True, pertensor=True, rubin=True)
         assert filename == "sm107/d128_fp8_multi_q/kernel.py"
