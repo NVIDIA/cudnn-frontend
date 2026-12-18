@@ -694,6 +694,15 @@ def test_the_route_refuses_a_session_with_a_drafter_whose_prompt_would_run_a_ker
     assert on_steps.resolve() is not None and on_steps.draft_plan.rows["draft.gate_quantize"].band != "same", "route decode-step takes the same drafter"
 
 
+def test_the_route_serves_a_session_with_a_drafter_by_its_plans_whatever_its_stack_is_called():
+    """The lift is read from the plans, not from the name of the stack: a session whose every plan is reference chains is
+    served under another stack's name too."""
+    session = _routed()
+    session.resolve()
+    session.stack = "native"  # the name alone: the plans stay the chains they were resolved to
+    session._route_held()  # no RouteRefused
+
+
 def test_the_route_refuses_a_part_whose_pass_would_run_a_kernel_row_in_front_of_the_first_call():
     """The plan of a part of another size than the full chunk is resolved where the prompt is fed.  Where it has a row that
     is not a reference chain, ``prefill`` is a ``RouteRefused`` in front of the first block call: nothing ran, the
