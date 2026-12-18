@@ -3,9 +3,11 @@ name: ops-api-review
 # Codex reviews a pull request's changes to the public cudnn.ops API and posts
 # one advisory comment. Runs as `pull_request_target` so the base branch's
 # workflow and prompt are used. PR code is never checked out or executed: the
-# diff is read as data. The `review` job waits in the `codex-review`
-# environment until a required reviewer approves it; only then is the Codex
-# token released, and that job has no write permission.
+# diff is read as data. Codex runs only when the pull request's author has
+# write access to this repository: a contributor's pull request never reaches
+# the job that holds the token. That `review` job then waits in the
+# `codex-review` environment until a required reviewer approves it; only then
+# is the Codex token released, and that job has no write permission.
 on:
   pull_request_target:
     branches:
@@ -26,8 +28,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  review:
+  author:
     if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      trusted: ${{ steps.permission.outputs.trusted }}
+    steps:
+      - name: Check the author's repository permission
+        id: permission
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          permission="$(gh api "repos/${REPO}/collaborators/${AUTHOR}/permission" --jq .permission)"
+          case "${permission}" in
+            admin | write) echo "trusted=true" >> "${GITHUB_OUTPUT}" ;;
+            *) echo "${AUTHOR} has ${permission} access: Codex does not run on this pull request." ;;
+          esac
+
+  review:
+    needs: author
+    if: needs.author.outputs.trusted == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: codex-review
