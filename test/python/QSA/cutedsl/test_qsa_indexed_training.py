@@ -39,12 +39,14 @@ def indices_for(inputs):
 
 def check_case(inputs, indices):
     out = qsa_indexed_forward(inputs["q"], inputs["k"], inputs["v"], indices, inputs["scale"])
+    assert tuple(out.keys()) == ("out", "lse")
+    assert out["out"].dtype == inputs["q"].dtype and out["lse"].dtype == torch.float32
     for actual, expected in zip(out, reference(inputs)):
         assert_close(actual, expected)
     skip_without_cuda13_for_12q1kv(1)
     grad = inputs["q"].clone()
-    grads = qsa_indexed_backward(grad, inputs["q"], inputs["k"], inputs["v"], out["out_fp32"], out["lse"], indices, inputs["scale"])
-    for actual, expected in zip(grads, reference(inputs, grad, out["out_fp32"], out["lse"])):
+    grads = qsa_indexed_backward(grad, inputs["q"], inputs["k"], inputs["v"], out["out"], out["lse"], indices, inputs["scale"])
+    for actual, expected in zip(grads, reference(inputs, grad, out["out"], out["lse"])):
         assert_close(actual, expected)
     return out, grads
 
@@ -91,13 +93,13 @@ def test_indexed_changed_values_replay(supported_gpu):
     try:
         with torch.cuda.graph(graph, stream=stream):
             captured = qsa_indexed_forward(inputs["q"], inputs["k"], inputs["v"], indices)
-            captured_grad = qsa_indexed_backward(inputs["q"], inputs["q"], inputs["k"], inputs["v"], captured["out_fp32"], captured["lse"], indices)
+            captured_grad = qsa_indexed_backward(inputs["q"], inputs["q"], inputs["k"], inputs["v"], captured["out"], captured["lse"], indices)
         indices.fill_(-1)
         for tensor in (*captured, *captured_grad):
             tensor.fill_(torch.nan)
         graph.replay()
         torch.cuda.synchronize()
-        for tensor in (captured["out"], captured["out_fp32"], *captured_grad):
+        for tensor in (captured["out"], *captured_grad):
             assert torch.count_nonzero(tensor) == 0
         assert torch.isneginf(captured["lse"]).all()
         indices.copy_(clean_indices)
@@ -137,18 +139,18 @@ def test_indexed_execute_uses_only_caller_storage(supported_gpu, monkeypatch):
     plan = _plan(q.shape[0], indices.shape[1], q.device, "bprop")
     outputs = tuple(torch.empty_like(expected[name]) for name in ("dq", "dk", "dv"))
     workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
-    _execute_on_caller_storage(monkeypatch, plan, q, k, v, indices, outputs, 1 / 16, workspace, q, out["out_fp32"], out["lse"])
+    _execute_on_caller_storage(monkeypatch, plan, q, k, v, indices, outputs, 1 / 16, workspace, q, out["out"], out["lse"])
     for actual, ref in zip(outputs, expected):
         assert_close(actual, ref)
     with monkeypatch.context() as patch:
         patch.setattr(plan, "_metadata", _forbidden)
         with pytest.raises(ValueError, match="workspace"):
-            plan.execute(q, k, v, indices, outputs, 1 / 16, workspace[:0], q, out["out_fp32"], out["lse"])
+            plan.execute(q, k, v, indices, outputs, 1 / 16, workspace[:0], q, out["out"], out["lse"])
         with pytest.raises(ValueError, match="overlap"):
-            plan.execute(q, k, v, indices, (q, *outputs[1:]), 1 / 16, workspace, q, out["out_fp32"], out["lse"])
+            plan.execute(q, k, v, indices, (q, *outputs[1:]), 1 / 16, workspace, q, out["out"], out["lse"])
         with pytest.raises(ValueError, match="aligned"):
             bad = torch.empty(q.numel() + 1, device=q.device, dtype=q.dtype)[1:].view(q.shape)
-            plan.execute(bad, k, v, indices, outputs, 1 / 16, workspace, q, out["out_fp32"], out["lse"])
+            plan.execute(bad, k, v, indices, outputs, 1 / 16, workspace, q, out["out"], out["lse"])
 
 
 def test_indexed_contract_rejection(supported_gpu):
@@ -212,10 +214,10 @@ def _canonical_call(inputs, **kwargs):
 def test_public_causal_topk_uses_native_saved_state(canonical_inputs, total, bounds, h_q, h_kv):
     from QSA.cutedsl.qsa_index_list_reference import reference_backward, assert_grads_close
 
-    inputs = canonical_inputs(total, 71, h_q=h_q, h_kv=h_kv, cu_seqlens=bounds, width=2052, saved_output_dtype=torch.float32)
+    inputs = canonical_inputs(total, 71, h_q=h_q, h_kv=h_kv, cu_seqlens=bounds, width=2052)
     # Use saved state from the actual public forward, not a private test-only path.
     out = qsa_indexed_forward(inputs["q"], inputs["k"], inputs["v"], inputs["topk_idxs"])
-    inputs["out"], inputs["lse"] = out["out_fp32"], out["lse"]
+    inputs["out"], inputs["lse"] = out["out"], out["lse"]
     actual = _canonical_call(inputs)
     expected = reference_backward(**{k: inputs[k] for k in ("q", "k", "v", "out", "dout", "lse", "topk_idxs")})
     for name, value, ref in zip(("dq", "dk", "dv"), actual, expected):
@@ -226,7 +228,7 @@ def test_public_causal_topk_uses_native_saved_state(canonical_inputs, total, bou
 def test_public_causal_topk_graph_refreshes_packed_bounds(canonical_inputs):
     from QSA.cutedsl.qsa_index_list_reference import reference_backward, assert_grads_close
 
-    inputs = canonical_inputs(32773, 73, h_kv=1, cu_seqlens=[0, 3, 32773], width=2052, saved_output_dtype=torch.float32)
+    inputs = canonical_inputs(32773, 73, h_kv=1, cu_seqlens=[0, 3, 32773], width=2052)
     _canonical_call(inputs)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -236,7 +238,7 @@ def test_public_causal_topk_graph_refreshes_packed_bounds(canonical_inputs):
             outputs = _canonical_call(inputs)
         # First remove all sparse rows, then restore them with an empty document.
         for bounds in ([0, 16385, 32773], [0, 0, 32773]):
-            fresh = canonical_inputs(32773, 79, h_kv=1, cu_seqlens=bounds, width=2052, saved_output_dtype=torch.float32)
+            fresh = canonical_inputs(32773, 79, h_kv=1, cu_seqlens=bounds, width=2052)
             for name, tensor in inputs.items():
                 if isinstance(tensor, torch.Tensor):
                     tensor.copy_(fresh[name])
@@ -254,7 +256,7 @@ def test_public_causal_topk_graph_refreshes_packed_bounds(canonical_inputs):
 def test_indexed_execute_on_a_sparse_plan_uses_only_caller_storage(canonical_inputs, monkeypatch):
     from QSA.cutedsl.qsa_index_list_reference import reference_backward, assert_grads_close
 
-    inputs = canonical_inputs(28000, 83, h_kv=1, width=2052, saved_output_dtype=torch.float32)
+    inputs = canonical_inputs(28000, 83, h_kv=1, width=2052)
     q, k, v, indices = (inputs[name] for name in ("q", "k", "v", "topk_idxs"))
     plan = _plan(q.shape[0], indices.shape[1], q.device, "bprop", 0, 12)
     assert plan.engine_plan.has_sparse
@@ -302,13 +304,13 @@ def test_queries_behind_keys_match_padded_rows_and_reference(canonical_inputs, b
     if torch.cuda.get_device_capability() == (10, 7):
         with pytest.raises(NotImplementedError, match="more K/V rows than queries"):
             qsa_indexed_forward(q[q0:], k, v, indices[q0:])
-        out_fp32 = torch.empty(q[q0:].shape, dtype=torch.float32, device=q.device)
+        out = torch.empty_like(q[q0:])
         lse = torch.empty((h_q, queries), dtype=torch.float32, device=q.device)
         with pytest.raises(NotImplementedError, match="more K/V rows than queries"):
-            qsa_indexed_backward(dout[q0:], q[q0:], k, v, out_fp32, lse, indices[q0:], deterministic=deterministic, **options)
+            qsa_indexed_backward(dout[q0:], q[q0:], k, v, out, lse, indices[q0:], deterministic=deterministic, **options)
         return
     out = qsa_indexed_forward(q[q0:], k, v, indices[q0:])
-    grads = qsa_indexed_backward(dout[q0:], q[q0:], k, v, out["out_fp32"], out["lse"], indices[q0:], deterministic=deterministic, **options)
+    grads = qsa_indexed_backward(dout[q0:], q[q0:], k, v, out["out"], out["lse"], indices[q0:], deterministic=deterministic, **options)
     assert all(tensor.dtype == dtype for tensor in (out["out"], *grads))
     assert grads["dk"].shape == k.shape and grads["dv"].shape == v.shape
 
@@ -317,16 +319,15 @@ def test_queries_behind_keys_match_padded_rows_and_reference(canonical_inputs, b
     padded = qsa_indexed_forward(padded_q, k, v, padded_indices)
     padded_lse = torch.cat((torch.full_like(padded["lse"][:, :q0], torch.inf), padded["lse"][:, q0:]), dim=1).contiguous()
     padded_dout = torch.cat((torch.zeros_like(dout[:q0]), dout[q0:]))
-    padded_grads = qsa_indexed_backward(padded_dout, padded_q, k, v, padded["out_fp32"], padded_lse, padded_indices, deterministic=deterministic, **options)
+    padded_grads = qsa_indexed_backward(padded_dout, padded_q, k, v, padded["out"], padded_lse, padded_indices, deterministic=deterministic, **options)
 
     expected_out, expected_lse = reference_forward(q[q0:], k, v, indices[q0:], torch.float32)
-    assert_grads_close("out_fp32", out["out_fp32"], expected_out)
     assert_grads_close("out", out["out"], expected_out)
     assert_close(out["lse"], expected_lse.T)
-    assert_grads_close("out_fp32 against the padded call", out["out_fp32"], padded["out_fp32"][q0:])
+    assert_grads_close("out against the padded call", out["out"], padded["out"][q0:])
     assert_close(out["lse"], padded["lse"][:, q0:])
 
-    expected = reference_backward(q[q0:], k, v, out["out_fp32"], dout[q0:], out["lse"], indices[q0:])
+    expected = reference_backward(q[q0:], k, v, out["out"], dout[q0:], out["lse"], indices[q0:])
     padded_rows = (padded_grads["dq"][q0:], padded_grads["dk"], padded_grads["dv"])
     for name, actual, reference, padded_value in zip(("dq", "dk", "dv"), grads, expected, padded_rows):
         assert_grads_close(name, actual, reference)
@@ -346,13 +347,13 @@ def test_general_selection_keeps_empty_rows(supported_gpu):
 
 def test_causal_topk_options_are_explicit_and_append_only(supported_gpu):
     signature = inspect.signature(qsa_indexed_backward)
-    assert list(signature.parameters)[:8] == ["grad_out", "q", "k", "v", "out_fp32", "lse", "indices", "scale"]
+    assert list(signature.parameters)[:8] == ["grad_out", "q", "k", "v", "out", "lse", "indices", "scale"]
     assert all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in list(signature.parameters.values())[8:])
     inputs = make_inputs((5,), 12, 1, all_selected=True)
     q, k, v = (inputs[name] for name in ("q", "k", "v"))
     indices = indices_for(inputs)
     out = qsa_indexed_forward(q, k, v, indices)
-    args = (q, q, k, v, out["out_fp32"], out["lse"], indices)
+    args = (q, q, k, v, out["out"], out["lse"], indices)
     for kwargs, message in [
         ({"selection_mode": "two_pass"}, "selection_mode"),
         ({"selection_mode": None}, "selection_mode"),
