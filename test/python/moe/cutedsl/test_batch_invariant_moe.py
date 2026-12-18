@@ -221,7 +221,8 @@ def test_gated_swiglu_logits_decode_and_prefill_invariance(recipe):
             w1, w2 = decode_mxfp4(c1, s1), decode_mxfp4(c2, s2)
             checkpoint = cudnn.ops.moe_prepare_weights(c1, c2, recipe=recipe, batch_invariant=True, block_scales=(s1, s2))
             decoded = prepare("bf16", w1, w2)
-            for n in (1, len(x)):
+            # With four experts and top-2 routing these cover all five token tiles.
+            for n in (1, 17, 33, 65, len(x)):
                 route = dict(routing_logits=logits[:n], top_k=2)
                 expected = fn(x[:n], decoded, **route)
                 assert_bitwise(fn(x[:n], checkpoint, **route), expected, "packed MXFP4 checkpoint")
@@ -352,7 +353,6 @@ def test_mxfp4_bf16_checkpoint_validation():
     pack = functools.partial(cudnn.ops.moe_prepare_weights, recipe="mxfp4_bf16", batch_invariant=True)
     host = pack(c1.cpu(), c2.cpu(), block_scales=(s1.cpu(), s2.cpu()))
     gpu = pack(w1.float().cpu(), w2.float().cpu(), device=x.device)
-    assert isinstance(host, cudnn.ops.MoEWeightsW4A16)
     for name in ("w1i", "s1t", "w2", "s2t"):
         assert torch.equal(getattr(host, name), getattr(gpu, name).cpu()), name
 
@@ -362,7 +362,12 @@ def test_mxfp4_bf16_checkpoint_validation():
         assert view.is_contiguous() and view.stride(1) == 1
         return view
 
-    rebuilt = cudnn.ops.MoEWeightsW4A16(gpu.w1i, restore_tile(gpu.s1t), gpu.w2, restore_tile(gpu.s2t), gpu.gated, gpu.act, gpu.params)
+    view = gpu.view()
+    for key in ("s1t", "s2t"):
+        view[key] = restore_tile(view[key])
+    rebuilt = type(gpu).from_view(view)
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert getattr(rebuilt, key) is view[key]
     fn = forward("mxfp4_bf16")
     assert_bitwise(fn(x, rebuilt, ids, scales), fn(x, gpu, ids, scales), "reconstructed weights")
     with pytest.raises(TypeError, match="block_scales"):
@@ -380,6 +385,9 @@ def test_mxfp4_bf16_checkpoint_validation():
         pack(c1, misaligned, block_scales=(s1, s2))
     with pytest.raises(ValueError, match="128"):
         pack(w1[:, :128], w2[..., :64])
+    too_wide = 65536 + 128
+    with pytest.raises(ValueError, match="65536"):
+        pack(w1[:1, :1].expand(1, 2 * too_wide, 128), w2[:1, :, :1].expand(1, 128, too_wide))
     with pytest.raises(TypeError, match="bf16"):
         forward("mxfp4_bf16")(x.float(), pack(w1, w2), ids, scales)
     with pytest.raises(ValueError, match="activation_params"):
@@ -391,7 +399,8 @@ def test_mxfp4_bf16_checkpoint_validation():
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-def test_mxfp4_bf16_warm_refill():
+@pytest.mark.parametrize("tile, experts, rows_per_expert", [(8, 1, 512), (64, 32, 17)], ids=["full", "masked"])
+def test_mxfp4_bf16_warm_refill(tile, experts, rows_per_expert):
     from cudnn.moe.batch_invariant._bf16 import launch_grid
     from cudnn.moe.batch_invariant.api_w4a16 import _launch, _scale_words
     from cudnn.moe.batch_invariant.blocks.epilogue import GroupedChain
@@ -402,23 +411,27 @@ def test_mxfp4_bf16_warm_refill():
     # Isolate the grouped GEMM so stress can poison and compare every byte it writes.
     # Each K sweep refills even the largest raw ring. The chosen dyadic products
     # and their partial sums are exactly representable in FP32.
-    rows, n, k = 512, 1024, 4352
+    # With 17 of 64 tokens live, two epilogue warpgroups must release fully
+    # masked subtiles. Each expert uses the same weights for the FP64 oracle.
+    rows, n, k = experts * rows_per_expert, 1024, 4352
     g = torch.Generator().manual_seed(31)
-    x = torch.randint(-3, 4, (rows, k), generator=g).bfloat16().cuda()
+    x = torch.randint(-3, 4, (rows + tile, k), generator=g).bfloat16().cuda()
     codes = torch.randint(256, (1, n, k // 2), dtype=torch.uint8, generator=g).cuda()
     sf = torch.randint(125, 130, (1, n, k // 32), dtype=torch.uint8, generator=g).cuda()
-    expected = (x.double() @ decode_mxfp4(codes, sf)[0].double().T).bfloat16()
+    expected = (x[:rows].double() @ decode_mxfp4(codes, sf)[0].double().T).bfloat16()
+    codes = codes.expand(experts, -1, -1).contiguous()
+    words = _scale_words(sf.expand(experts, -1, -1))
     out = torch.empty_like(expected)
-    counts = torch.tensor([rows], device=x.device, dtype=torch.int32)
-    cfg = w4a16_knobs(8)
-    launch = functools.partial(_launch, x, codes, _scale_words(sf), out, counts, cfg, GroupedChain())
+    counts = torch.full((experts,), rows_per_expert, device=x.device, dtype=torch.int32)
+    cfg = w4a16_knobs(tile)
+    launch = functools.partial(_launch, x, codes, words, out, counts, cfg, GroupedChain())
     launch()
     assert_warm_stress(
         StressCase(
-            "W4A16 grouped GEMM",
+            f"W4A16 grouped GEMM tile {tile}",
             launch=launch,
             outputs={"out": out},
-            thread_blocks=launch_grid(x.device, cfg, rows, 1, n),
+            thread_blocks=launch_grid(x.device, cfg, rows, experts, n),
             refills_per_launch=k // 256 - W4A16_RAW_STAGES_MAX,
             reference={"out": expected},
         )

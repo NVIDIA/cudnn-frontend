@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
-from cudnn.quantize.batch_invariant.api import mxfp4_quantize_forward
+from cudnn.quantize.batch_invariant.api import MAX_ROW_BYTES, mxfp4_quantize_forward
 
 from . import spec
 from .spec_w4a16 import K_ALIGN, MX_BLOCK, w4a16_knobs
@@ -57,8 +57,6 @@ def _check_activation(gated, act, params):
 class MoEWeightsW4A16:
     """Prepared MXFP4 experts for BF16 activations.
 
-    Use ``moe_prepare_weights`` for checkpoints. A framework can reconstruct a prepared
-    view from the four tensors and activation metadata without reordering the rows again.
     ``w1i`` and ``w2`` contain packed E2M1 codes. Gated FC1 rows are interleaved in
     groups of eight up and eight gate rows. Each ``s1t`` or ``s2t`` int32 word holds
     four UE8M0 bytes, with shape [experts, K / 128, output rows].
@@ -102,7 +100,7 @@ class MoEWeightsW4A16:
         _check_shape(self.w1i, self.w2, self.gated, packed=True)
 
     @classmethod
-    def _prepare(cls, fc1, fc2, *, block_scales, device, gated, act, params):
+    def prepare(cls, fc1, fc2, *, block_scales, device, gated, act, params):
         act = act if act is not None else ("silu" if gated else "relu2")
         _check_activation(gated, act, params)
         if block_scales is None:
@@ -123,6 +121,16 @@ class MoEWeightsW4A16:
         w2, s2t = _pack(fc2, s2, False, device)
         return cls(w1i, s1t, w2, s2t, gated, act, params)
 
+    def view(self) -> dict:
+        """The prepared tensors and activation metadata stored in a FlashInfer MoEWeightPack."""
+        return dict(w1i=self.w1i, s1t=self.s1t, w2=self.w2, s2t=self.s2t, gated=self.gated, act=self.act, params=self.params)
+
+    @classmethod
+    def from_view(cls, view: dict) -> "MoEWeightsW4A16":
+        """Restore a prepared view without quantizing or interleaving it again."""
+        gated = bool(view.get("gated", True))
+        return cls(view["w1i"], view["s1t"], view["w2"], view["s2t"], gated, view.get("act", "silu" if gated else "relu2"), tuple(view.get("params", ())))
+
 
 def _check_shape(fc1, fc2, gated, packed):
     e, n, width = fc1.shape
@@ -131,6 +139,9 @@ def _check_shape(fc1, fc2, gated, packed):
         raise ValueError(f"mxfp4_bf16 requires H and I to be positive multiples of {K_ALIGN}")
     if not 1 <= e <= spec.MAX_E or (gated and n % 2) or fc2.shape != (e, h, i // 2 if packed else i):
         raise ValueError(f"incompatible mxfp4_bf16 fc1 and fc2 shapes for gated={gated}, expected 1 to {spec.MAX_E} experts")
+    # Check both BF16 row widths before allocating or quantizing the first matrix.
+    if not packed and max(h, i) * 2 > MAX_ROW_BYTES:
+        raise ValueError(f"mxfp4_bf16 requires H and I to be at most {MAX_ROW_BYTES // 2} for floating weights")
 
 
 def _launch(rows, codes, words, out, counts, cfg, chain):

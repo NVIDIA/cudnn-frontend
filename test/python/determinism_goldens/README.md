@@ -1711,16 +1711,20 @@ The 137-token identity-expert case has four experts, top-2 routing and hidden an
 The MXFP4 encoding preserves these power-of-two weights exactly. An independent sum in slot order checks the
 BF16 output. The recorded output hash also matches the BF16 identity-expert golden. No prior records changed.
 
-On SM100 (68 SMs, cuDNN 9.29.0, PyTorch 2.15.0+cu132), the 12 W4A16 cases without FlashInfer passed in each
-combination of CuTe DSL 4.8.0 and 4.8.1 with CUDA 12.9 and 13.4 compilers. Each used a separate process and
-empty object cache. All four input and output hash sets matched. The CUDA 12.9 compiler exercises the conversion
-through FP16 and the CUDA 13.4 compiler exercises direct conversion. The warm refill test compares the grouped GEMM
-with an independent FP64 calculation. The checkpoint case exercises every finite UE8M0 scale byte.
+On SM100 (68 SMs, cuDNN 9.29.0, PyTorch 2.15.0+cu132), base `77a8cc54d` plus this change passed the 13 W4A16
+cases independent of FlashInfer in each combination of CuTe DSL 4.8.0 and 4.8.1 with CUDA 12.9 and 13.4 compilers.
+Each run used a separate process and empty object cache. The recorded input and output hashes in all four runs
+matched the checked-in golden for CuTe DSL 4.8.1 with CUDA 13.4. The CUDA 12.9 compiler exercises the conversion
+through FP16 and the CUDA 13.4 compiler exercises direct conversion.
+
+The decoded BF16 comparison covers all five token tiles. The full and masked grouped GEMM cases each matched
+an independent FP64 calculation in 3,000 warm and 3,000 poisoned launches. The masked case uses 17 valid tokens
+per 64-token tile. The checkpoint case exercises every finite UE8M0 scale byte.
 The routing case compares BF16 logits at a two-byte storage offset with an aligned copy at three and 65 tokens,
 covering the fused and standalone routing kernels.
 Physical SM103 and SM107 execution remains unverified. This recipe exposes forward only.
 
-To reproduce the strict check on the recorded runtime, run from `test/python`.
+To reproduce the strict check with CuTe DSL 4.8.1 and CUDA 13.4, run from `test/python`.
 
 ```bash
 CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" CUBLAS_WORKSPACE_CONFIG=:4096:8 \

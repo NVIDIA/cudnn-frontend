@@ -93,7 +93,7 @@ def moe_prepare_weights(
         if recipe == "mxfp4_bf16":
             from .api_w4a16 import MoEWeightsW4A16
 
-            return MoEWeightsW4A16._prepare(fc1, fc2, block_scales=block_scales, device=pack_device, **common)
+            return MoEWeightsW4A16.prepare(fc1, fc2, block_scales=block_scales, device=pack_device, **common)
         if recipe == "bf16":
             from ._bf16 import MoEWeights
 

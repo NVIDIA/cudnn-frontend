@@ -68,7 +68,7 @@ weights = cudnn.ops.moe_prepare_weights(
 )
 ```
 
-The returned `cudnn.ops.MoEWeightsW4A16` holds the packed tensors and activation metadata. Frameworks that store these fields separately can reconstruct the prepared view with `cudnn.ops.MoEWeightsW4A16(w1i, s1t, w2, s2t, gated, act, params)`. Use only fields from the prepared layout. Gated FC1 rows are already interleaved and scale words are stored in K-tile order.
+Pass the returned weights directly to `moe_forward` and reuse them across batches. Preparation can reuse the storage of contiguous packed FC2 codes and ungated FC1 codes. These buffers must be 16-byte aligned. Keep their contents unchanged while using the prepared weights.
 
 The codes and scales must share a device. A prequantized checkpoint can be repacked on the CPU. To run inference from CPU tensors, pass `device="cuda"` to `moe_prepare_weights`. Pass only BF16 activations to `moe_forward` and omit `sf_layout`. Resolve negative views with `resolve_neg()` before passing packed tensors, activations or routing inputs. This recipe provides forward inference only.
 
