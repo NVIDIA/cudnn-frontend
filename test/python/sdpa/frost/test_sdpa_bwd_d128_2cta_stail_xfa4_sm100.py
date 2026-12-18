@@ -87,6 +87,7 @@ def _run_case(case, repeats=2, **fields):
 
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
+@pytest.mark.cpu_only_test
 def test_xfa4_role_shape_config_is_the_truth():
     """Every number the the alternate role shape header block quotes is a derived, asserted field of ``d128_f16_accum_2cta.config`` (G10 config-as-truth): the
     typed domain, the 32-row ``BAR_LAYOUT_XFA4`` (pasted from the barrier audit AND re-derived from the audited 34-row table: the two deletions +
@@ -138,6 +139,7 @@ def test_xfa4_role_shape_config_is_the_truth():
     assert (body.XCHG_BARRIER_LANES_16W, body.XCHG_BARRIER_LANES_16W_FA4) == (128, 256)
 
 
+@pytest.mark.cpu_only_test
 def test_xfa4_warp_roles_is_typed_and_declines_by_name():
     """``warp_roles`` is a typed field: ``None`` -> "16w" (the shipped rendering); "16w_fa4" is the alternate shape; any other name declines BY NAME;
     under "16w_fa4" the STAMPS lever and ``dkv_accum = "fp32_reduce"`` are not built (both decline BY NAME at the config bundle check and at
@@ -177,6 +179,7 @@ def test_xfa4_warp_roles_is_typed_and_declines_by_name():
         compile_host((2, 8, 2, True), specs, dtypes, None, True, 100, warp_roles="20w")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_xfa4_host_renders_for_sm_100a(tmp_path):
     """The FA4 exchange uses the barrier with all 256 participants in the pair kernel."""
@@ -186,6 +189,7 @@ def test_xfa4_host_renders_for_sm_100a(tmp_path):
     assert sorted(regs) == _setmaxnreg_of(), regs  # the split is UNCHANGED
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_xfa4_default_rendering_is_unchanged_and_16w_named_is_the_default(tmp_path):
     """The default and explicit 16-warp layouts use the 128-participant exchange barrier."""
@@ -209,6 +213,7 @@ def _xfa4_block(code, start_token, end_token):
     return code[start + 1 : end]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     """Punch list item 2: per tile under ``fa4_roles`` -- ... STTM -> wait(STORE) -> fence -> ds_ready -> `_wait(dq_done, dq_war)` -> advance -> 8 STS
@@ -278,6 +283,7 @@ def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     assert any("off = row_base + (xor_lane ^ v) * 16" in ln for ln in helper), "the (row % 8) ^ vec XOR of _store_words"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_xfa4_reduce_group_order_and_no_ds_work():
     """Punch list item 5: the reduce group = dq_done wait -> the x64 dQ ld -> wait(LOAD) -> fence -> s_tail_empty BEFORE any `_dq_round`; both rounds
@@ -306,6 +312,7 @@ def test_xfa4_reduce_group_order_and_no_ds_work():
     assert any("empty_state = PipelineState.start(phase=1)" in ln for ln in rd), "the ring's pre-armed empty state (D3, no bootstrap)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_xfa4_dp_empty_and_ds_tmem_absent_from_the_16w_fa4_paths():
     """Punch list item 3 / 4: every ``dp_empty`` statement of the leader (the state, the slot-1 wait, the advance, the P15 drain) sits under
@@ -351,6 +358,7 @@ def test_xfa4_dp_empty_and_ds_tmem_absent_from_the_16w_fa4_paths():
         assert not any("fa4_roles" in ln for ln in code), fn
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_xfa4_skew_levers_keep_one_site_each_and_the_new_dq_war_lever_exists():
     """Punch list item 12: the moved levers (LEADER_SHIP, FOLLOWER_OWN_HALF, EPILOGUE_DQ_READOUT, FOLLOWER_EPILOGUE_ITEM_END) are ONE-site helpers called
@@ -447,7 +455,7 @@ def test_xfa4_launch_count_and_cluster_facts():
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    kernels = [n for n in names if n.startswith("cudnn_kernel_")]
+    kernels = [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 5, kernels
     assert any("bprop_d128_accum_grouped_2cta_stail_kernel" in n for n in kernels) and not any(
         "bprop_d128_accum_grouped_2cta_kernel" in n for n in kernels

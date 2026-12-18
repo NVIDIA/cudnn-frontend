@@ -13,7 +13,7 @@ import pytest
 from cudnn.sdpa.fwd import prepared_sm80_thd
 from cudnn.sdpa.fwd.prepared import BufferFacts, _native_pack_from_facts
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 ROLES = ("q", "k", "v", "o", "stats", "cu_q", "cu_k", "sink")
 
 

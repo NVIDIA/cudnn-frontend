@@ -161,6 +161,8 @@ class NormGraphFacts:
     y_epilogue: Optional[NormEpilogue] = None
     # The node requests programmatic dependent launch (the rmsnorm ``enable_pdl`` attribute).
     enable_pdl: bool = False
+    # The graph's block_scale_quantize nodes, in node order. The FROST norm engines fuse those of Y or DX (block_scale.py).
+    quantize_nodes: tuple = ()
 
     @property
     def extended_affine(self):
@@ -184,6 +186,17 @@ class NormGraphFacts:
     dx_t: Any = None
     dscale_t: Any = None
     dbias_t: Any = None
+
+
+def quantize_coverage_mismatch(facts: NormGraphFacts) -> Optional[str]:
+    """Why some ``block_scale_quantize`` of the graph is not a quantization in Y's epilogue (one of X, say), else None.
+    A plan of the norm and Y's epilogue writes no other quantizer's codes or scales."""
+    covered = facts.y_epilogue.quantizes if facts.y_epilogue is not None else ()
+    for node in facts.quantize_nodes:
+        q = _port(dict(getattr(node, "outputs", {}) or {}), "Y")
+        if not any(q is quantize.q_t for quantize in covered):
+            return "every block_scale_quantize must quantize Y"
+    return None
 
 
 def rowwise_axes_mismatch(facts: NormGraphFacts) -> Optional[str]:
@@ -210,8 +223,9 @@ def rowwise_axes_mismatch(facts: NormGraphFacts) -> Optional[str]:
     return None
 
 
-#: Nodes of a norm graph at most: the norm, a pointwise add before it with the identity that may store its sum, and an
-#: epilogue after Y of a scale (with the reciprocal it may take), two quantizes and an identity of Y.
+#: Nodes of a norm graph at most: the norm, a pointwise add into X with the identity that may store its sum, a scalar
+#: add into the scale, and an epilogue after Y of a scale (with the reciprocal it may take), two quantizes and an
+#: identity of Y.
 _MAX_NODES = 8
 
 
@@ -525,8 +539,8 @@ def _epilogue(facts: NormGraphFacts, nodes: list, norm: Any) -> tuple:
 def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     """Describe a norm, its optional add prologue and its optional epilogue.
 
-    The prologue is a scalar add into the scale (a scale of ``1 + gamma``), or, in a forward graph, an add of two
-    tensors into X (a residual add, see ``NormGraphFacts.x_addends``). The epilogue, in a forward LayerNorm/RMSNorm
+    The prologue is a scalar add into the scale (a scale of ``1 + gamma``), an add of two tensors into X in a forward
+    graph (a residual add, see ``NormGraphFacts.x_addends``), or both. The epilogue, in a forward LayerNorm/RMSNorm
     graph, scales, quantizes or copies Y (see :class:`NormEpilogue`).
 
     Mutable graphs are analyzed afresh. The graph lifecycle caches facts after
@@ -538,21 +552,29 @@ def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     facts = _extract_facts(node)
     if facts.invalid or len(graph.nodes) == 1:
         return facts
+    # Every block_scale_quantize is listed in quantize_nodes. Those of Y in a forward graph also join the epilogue; the
+    # others, such as a backward graph's quantizations of DX, are left out of the prologue.
+    quantizers = tuple(n for n in graph.nodes if _node_type_name(n) == "BLOCK_SCALE_QUANTIZE")
+    if quantizers:
+        facts = replace(facts, quantize_nodes=quantizers)
     epilogue, others = _epilogue(facts, [n for n in graph.nodes if n is not node], node)
     if others is None:
         return None
     if epilogue is not None:
         facts = replace(facts, y_epilogue=epilogue)
-    stored = None
-    if len(others) == 2:
-        stored = _stored_sum(others, facts.x_t)
-        if stored is None:
-            return None
+    others = [n for n in others if not any(n is q for q in quantizers)]
+    stored = _stored_sum(others, facts.x_t) if len(others) > 1 else None
+    if stored is not None:
         others = [n for n in others if n is not stored[0]]
-    if len(others) > 1:
+    # At most one add into X and one into the scale, each described by _prologue. X has one producer; an add producing
+    # the gamma of the add into the scale comes before it, while the scale is still that add's output, so it is rejected.
+    if len(others) > 2:
         return None
-    facts = _prologue(facts, others[0]) if others else facts
-    if stored is not None and (facts is None or not facts.x_addends):
+    for add in others:
+        facts = _prologue(facts, add)
+        if facts is None:
+            return None
+    if stored is not None and not facts.x_addends:
         return None
     if stored is None:
         return facts

@@ -26,7 +26,7 @@ operations.
 **Scope:** this module ships CuTe-DSL kernels for sparse-attention forward and
 backward, indexer scores/top-K, sparse/dense score recompute, and sparse/dense
 indexer backward. On SM90, sparse forward covers H16/H32/H64/H96/H128 Prefill;
-on SM100 it covers regular H64/H96/H128 and small-top-k H128 Prefill. It does not
+on SM100 it covers H64/H96/H128 Prefill. It does not
 include a decode or split-KV forward mode.
 
 The module packages the following operations:
@@ -261,17 +261,13 @@ attention sink participates only in the output denominator, not in any stats.
 - **Variants**
   - SM90: `H in {16, 32, 64, 96, 128}`, `D_qk in {512, 576}`, and
     `indexer_topk in {0, 512, 1024, 2048}`
-  - SM100 H64: `D_qk in {512, 576}`, `indexer_topk in {0, 512, 1024, 2048}`
-  - SM100 H96: as H64. It launches the H64 kernel twice, on heads `[0, 64)`
-    and `[32, 96)` of the same tensors, so it does the work of 128 heads;
-    both launches write identical bytes to heads `[32, 64)`.
-  - SM100 H128 small-top-k Prefill: `D_qk=512`,
-    `indexer_topk in {0, 512, 1024}`
-  - SM100 H128 otherwise (`D_qk=576`, or `D_qk=512` with `indexer_topk=2048`):
-    the H64 kernel runs twice, on the disjoint heads `[0, 64)` and `[64, 128)`,
-    and each head's bytes equal an H64 run on that window. For `D_qk=512`,
-    `indexer_topk=2048` therefore uses a different kernel than `{0, 512, 1024}`,
-    and results can differ in rounding between the two.
+  - SM100: `H in {64, 96, 128}`, `D_qk in {512, 576}`, and
+    `indexer_topk in {0, 512, 1024, 2048}`. H64 uses a single CTA per query.
+    H96 and H128 share a two-CTA kernel that gathers KV once per query.
+    H96 reads and writes compact 96-head tensors and matches the first 96
+    heads of an H128 call with the same inputs for those heads. The two-CTA
+    reduction order can round differently from separate H64 calls.
+    For `D_qk=576`, the final 64 channels contribute only to QK.
 - **Indexer prefix constraint** — `indexer_topk <= K`. When `topk_length` is
   present, a meaningful `lse_indexer` additionally requires
   `topk_length >= indexer_topk` for that row. Shorter rows retain the SM100
@@ -403,33 +399,37 @@ two-SM clusters. The plan fixes the split count at compile time.
 On SM90, `deterministic=True` and the default
 `deterministic_dkv_mode='records'` use conflict-rank dKV storage for
 H16/H32/H64/H96/H128. A setup kernel builds an immutable 128-bit
-query-selection bitmap and four zero-initialized ticket words for every
-referenced `(query wave, M64 head tile, KV row)`. Each query computes its stable
-conflict rank by popcounting lower query ordinals. Ranks zero through three
-accumulate into four separate dense FP32 planes. Higher ranks reuse plane zero
-after all lower plane-zero writers for that row publish monotonically increasing
-release tickets. On a resident 128-CTA wave, D512 uses four independent column groups
-and D576 uses two, so adjacent overflow ranks can pipeline disjoint columns
-instead of serializing the complete row update. A multi-launch schedule keeps
-one ticket per row because its phases are already stream ordered. Ranks one
-through three require no ticket because their planes are disjoint. A prepared
-plan reads the device SM count once and divides each wave into cooperative
-power-of-two phases with at most one CTA per SM. Cooperative launch guarantees
-that every writer a CTA can wait for is resident; same-stream phase order
-carries completed tickets across launches. The selected phase count is compiled
-into the plan and is not queried during execution or CUDA Graph replay.
-Head tiles and later waves remain stream ordered, and
-the postprocess kernel combines the four planes in fixed order. One warp per
-head computes `d_sink` with a fixed strided-lane/tree reduction order.
-Duplicate valid top-k indices within one query row remain outside this
-deterministic contract.
+query-selection bitmap for every referenced `(128-query wave, KV row)` and
+writes each query's valid rows in ascending order to the workspace; a second
+pass counts, for every KV row and wave, the queries of earlier waves that
+select the row. The queries that select a KV row are ranked in query order.
+Rank `r` accumulates into dense FP32 plane `r % 4` after rank `r - 4`
+publishes the row's ticket on that plane, so each plane chains a quarter of the
+row's queries; a query's M64 head tiles follow each other on its plane. Each
+row keeps one ticket per column phase, so a later rank starts a phase as soon as
+the earlier rank publishes it. The plan uses `min(4, 2048 / top-k)` phases,
+at least one. One launch covers every query and head tile, and each CTA
+claims the next `(query, head tile)` item from a counter, so every writer it
+can wait for is already running or done; this needs no co-residency and no
+cooperative launch. Every CTA walks its rows in ascending order, so a writer
+reaches a shared row after the lower-ranked writers that started before it.
+The first writer on each plane stores its row instead of adding, so only the
+plane tails are zeroed; a query that selects a row more than once adds every
+copy into a row the setup kernel zeroes. The postprocess kernel combines, in
+fixed order, the planes a row's ranks reached. One warp per head computes
+`d_sink` with a fixed strided-lane/tree reduction order. A duplicate valid
+top-k index publishes its row only after the query's last copy. With
+`cli_target`, rows keep slot order, every plane is zeroed, and duplicate valid
+top-k indices within one query row remain outside this deterministic contract.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
 `K64 = round_up(total_S_kv, 64)`, `D32 = round_up(D, 32)`, and
-`mask_rows = ceil(2 * ceil(total_S_q / 128) * ceil(H / 64) * K64 / D32)`.
-The factor two stores the immutable bitmap and four 32-bit column-phase ticket
-words; both groups are striped across the four planes.
+`mask_rows = ceil((W * K64 + (W + 1) * K64 / 4 + 4 * K64 + 4) / D32)` with
+`W = ceil(total_S_q / 128)`. Plane `p` stores, for KV rows `p (mod 4)`, the
+bitmaps, the earlier-wave counts and the total count, then four 32-bit
+column-phase tickets per KV row for its own rank chain; plane zero ends with the
+claim counter.
 
 An explicit `deterministic_relay_cluster_size=C`, for
 `C in {4, 8, 16, 32, 64}`, selects the previous `'shards'` cluster relay even
@@ -443,7 +443,8 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 `(128 / C) * (K64 + mask_rows) * D32 * sizeof(float)`, with
 `mask_rows = ceil(ceil(total_S_q / 128) * ceil(H / 64) *
 (K64 / (mask_bits / C)) * (mask_bits / 32) / D32)` and `mask_bits` equal to
-64 for C64 and 32 otherwise.
+64 for C64 and 32 otherwise. Both deterministic layouts also hold the sorted
+rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation.
 The caller-owned workspace is cleared and the masks are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
 After one eager execution populates the SM90 concrete-tensor compile caches,
@@ -834,17 +835,19 @@ capture uses caller-owned outputs and workspace, and replay requires the same
 declared tensor shapes and storage addresses while their contents may change.
 
 `SparseAttentionBackward.scratch_workspace_bytes()` reports the full scratch
-requirement on every backend: the SM100 FP32 statistics and dKV-accumulator
-planes, and on SM90 the FP32 dPsum and log2-scaled LSE vectors plus the dKV
-accumulator. The ordinary SM90 dKV term is
-`align128(round64(total_S_kv) * round32(D) * 4)` bytes; deterministic SM90 uses
-the selected relay term above. Both add
-`2 * align128(round64(total_S_q) * H * 4)` bytes of statistics. Pass a contiguous CUDA
+requirement on every backend. SM90 needs
+`2 * align128(round64(total_S_q) * H * 4)` bytes for FP32 dPsum and log2-scaled
+LSE. Ordinary SM90 plans that accumulate directly into the caller's FP32 dKV
+need only those statistics. Other ordinary SM90 plans add
+`align128(round64(total_S_kv) * round32(D) * 4)` bytes for dKV. Deterministic
+SM90 plans add the selected relay term above and reserve
+`align128(total_S_q * topk_max * 4)` bytes for sorted row indices. Pass a contiguous CUDA
 `uint8` tensor of at least this size to `execute(..., workspace=workspace)` and
-reuse it across calls; the launch sequence re-initializes the accumulators on
-every execution (in-kernel on SM100, and with one stream-ordered memset for the
-SM90 dKV accumulator and for `d_sink` on the routes that accumulate it
-atomically). `execute(q, kv, out, dout, lse, attn_sink, topk_idxs, dq, dkv,
+reuse it across calls. Each launch initializes the accumulators in-kernel
+on SM100. On SM90, sorted `records` plans clear the plane tails and initialize
+rows as described above. Other SM90 plans clear the full dKV accumulator on
+the launch stream. Routes that accumulate `d_sink` atomically also clear it.
+`execute(q, kv, out, dout, lse, attn_sink, topk_idxs, dq, dkv,
 ..., d_sink=...)` requires caller-provided `dq`, `dkv`, and the keyword-only
 `d_sink` on every backend and never allocates or copies during execution.
 Every SM100 plan compiles its selected ordinary, deterministic, two-CTA, or
@@ -872,13 +875,24 @@ result = DSA.sparse_attention_backward_wrapper(
 dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
 ```
 
-For D512 and D576 inputs on SM100-family GPUs, pass
+For D512 and D576 inputs on SM90 and SM100-family GPUs, pass
 `dkv=torch.empty_like(kv, dtype=torch.float32)` to write the accumulated
 gradient directly in FP32 across the supported head counts and Top-K widths.
 Omitting `dkv` returns the KV dtype (BF16 for BF16 inputs). For prepared execution,
 pass the FP32 buffer as `sample_dkv` at construction and bind an FP32 output
-with the same shape as KV on each execution. The dedicated H96/H128 D576
-two-CTA plans require 16-byte-aligned dKV buffers for both output dtypes.
+with the same shape as KV on each execution.
+
+On SM90, sparse ordinary plans clear the FP32 output on the launch stream and
+accumulate into it in logical column order. This skips the final writeback
+kernel. The plan chooses this path from the query and KV lengths, head count
+and declared Top-K width. A contiguous output slice at a scalar offset uses
+scalar atomics when its address is not 16-byte aligned. Other ordinary plans
+and both deterministic modes (`records` and `shards`) restore column order
+during final writeback. All paths preserve FP32 without rounding through the
+input dtype. Warm each SM90 plan once before CUDA Graph capture.
+
+The dedicated SM100-family H96/H128 D576 two-CTA plans require
+16-byte-aligned dKV buffers for both output dtypes.
 
 ### 3. Indexer Forward (score-only)
 
@@ -1261,10 +1275,17 @@ current_stream=None, *, out_indices, out_values=None, workspace=None, starts=Non
 caller-owned outputs: `out_indices` is `(n_rows, top_k)` INT32 and `out_values`
 is `(n_rows, top_k)` in the input dtype, both contiguous and on `input_values`'
 device. `out_values` is required when the object was built with
-`return_val=True` and must be `None` otherwise. The radix scratch is carved from
-`workspace`, a CUDA `uint8` tensor of at least `scratch_workspace_bytes()` bytes
-(`n_rows * (2 for FP32, else 1) * num_cols * 4`, rounded up to 128) that is
-32-byte aligned; an absent or undersized workspace raises before launch.
+`return_val=True` and must be `None` otherwise.
+
+When the physical score width `num_cols <= top_k`, every eligible column fits.
+The plan copies the interval in column order, pads the remaining slots, and
+returns zero from `scratch_workspace_bytes()`. You can omit `workspace` in
+this case. A supplied workspace is unused.
+
+For wider inputs, even when all current intervals are short, pass a 32-byte
+aligned CUDA `uint8` workspace of at least `scratch_workspace_bytes()` bytes
+(`n_rows * (2 for FP32, else 1) * num_cols * 4`, rounded up to 128).
+An absent or undersized workspace raises before launch.
 Build the plan with `has_starts=True` to bind a contiguous `starts` tensor at
 execution. Its contents may change between CUDA Graph replays.
 The writable `out_indices`, optional `out_values`, and carved scratch byte
@@ -1273,7 +1294,7 @@ the same backing allocation are valid. The class API also requires a 32-byte
 aligned input base; the eager wrapper copies a contiguous storage-offset view
 when needed to satisfy this alignment.
 `compile()` builds the kernel from fake tensors and allocates nothing.
-`indexer_top_k_wrapper` allocates the outputs and the workspace per call on the
+`indexer_top_k_wrapper` allocates the outputs and any required workspace on the
 launch stream. Rows the `next_n` stagger leaves empty are canonicalized to
 `-1` indices and `-inf` values.
 

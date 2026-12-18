@@ -61,24 +61,34 @@ column-major), so no transpose copy is materialized.
 
 Requires an SM100 (Blackwell) device for the fused runtime-fusion engine; on
 other architectures the graph build declines and the op raises.
+
+CUDA graphs: the first call for a shape builds and times its plans, which cannot
+run during capture. Call the op once eagerly with the same shapes on the same
+device and thread (any stream); later calls, including under
+``torch.cuda.graph``, reuse the selected plans. A first call under capture
+raises instead of invalidating the capture.
 """
 
+import atexit
+import logging
 import math
 import os
 
 import torch
 
 import cudnn
+from cudnn._handle import ThreadHandlePool
+
+_LOG = logging.getLogger(__name__)
 
 _BF16 = cudnn.data_type.BFLOAT16
 _FP32 = cudnn.data_type.FLOAT
 
-# One cuDNN handle -- and its plans + workspaces -- per (device, stream). The
-# handle's stream is bound once at creation, and the caches below key on the same
-# (device.index, stream), so two streams that use the op concurrently never share a
-# handle or a scratch workspace (which would race and silently corrupt grads under
-# DDP comm streams / explicit torch.cuda.stream() regions / multi-threaded backward).
-_HANDLES = {}
+# One cuDNN handle per (thread, device), rebound to the caller's stream on every
+# call. Plans are keyed by shape/stride/device only, and each call allocates its
+# workspace on the current stream, so concurrent streams never share scratch
+# memory and a CUDA-graph capture reuses the plan an eager warm-up selected.
+_HANDLES = ThreadHandlePool()
 _MM_CACHE = {}
 _SWIGLU_CACHE = {}
 _DSWIGLU_CACHE = {}
@@ -133,41 +143,66 @@ def _graph_scalar(g, value, name):
     return g.tensor_scalar(float(value), cudnn.scalar_type.RUNTIME_PARAM, name=name)
 
 
+def _refuse_under_capture(what, device):
+    # Handle creation allocates device memory and autotuning synchronizes; both
+    # invalidate a CUDA-graph capture. The query must target the operand's device,
+    # not the ambient one.
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        raise RuntimeError(
+            f"cudnn.gemm.swiglu_mlp: {what} cannot run during CUDA graph capture; "
+            "call the op once eagerly with the same shapes on this device and thread before capturing"
+        )
+
+
 def _handle(device):
-    """The cuDNN handle for ``(device, current stream)``, its stream bound once at
-    creation. Returns ``(handle, stream)``; callers fold ``stream`` into their plan/
-    workspace cache key so per-stream state stays isolated. A stream serialises its
-    own kernels on the GPU, so a per-stream cached workspace is safe to reuse; the
-    only unsafe sharing -- one workspace/handle across two concurrent streams -- can
-    no longer happen."""
-    stream = torch.cuda.current_stream(device).cuda_stream
-    key = (device.index, stream)
-    h = _HANDLES.get(key)
-    if h is None:
+    """This thread's cuDNN handle for ``device``, bound to the current stream."""
+
+    def create():
+        _refuse_under_capture("cuDNN handle creation", device)
         with torch.cuda.device(device):
-            h = cudnn.create_handle()
-            cudnn.set_stream(handle=h, stream=stream)
-        _HANDLES[key] = h
-    return h, stream
+            return cudnn.create_handle()
+
+    h = _HANDLES.get(device.index, create)
+    cudnn.set_stream(handle=h, stream=torch.cuda.current_stream(device).cuda_stream)
+    return h
+
+
+def _destroy_handles():
+    for h in _HANDLES.clear():
+        try:
+            cudnn.destroy_handle(h)
+        except Exception:  # noqa: BLE001 -- CUDA may already be torn down at exit
+            pass
+
+
+atexit.register(_destroy_handles)
 
 
 def _autotune(g, handle, buffers, tensor_uids):
-    """Build every candidate plan, time each on the graph's device, and return
-    ``(best_index, workspace)``. The top heuristic plan is not always fastest, so
-    every plan that builds and executes is timed and the fastest kept. If no plan
-    executes, raise instead of caching a known-failing index."""
+    """Build every candidate plan, time each one that builds and executes, and
+    return ``(best_index, workspace_size)``. The top heuristic plan is not always
+    fastest. Candidates that fail to build or execute are skipped with a logged
+    reason; if none executes, raise instead of caching a known-failing index."""
     g.check_support()
     g.build_plans(cudnn.build_plan_policy.ALL)
     n = g.get_execution_plan_count()
     if n == 0:
         raise RuntimeError("cudnn.gemm.swiglu_mlp: no execution plan was generated for this graph")
     dev = buffers[0].device
-    times = [float("inf")] * n
     errors = {}
+    sizes = {}
+    for i in range(n):
+        try:
+            sizes[i] = g.get_workspace_size_plan_at_index(i)
+        except Exception as exc:  # build_plans(ALL) keeps going past plans that fail to build
+            errors[i] = f"build: {exc}"
+    times = {}
     with torch.cuda.device(dev):  # events/workspace/sync must be on the graph's device
-        ws = torch.empty(max(g.get_workspace_size_plan_at_index(i) for i in range(n)), device=dev, dtype=torch.uint8)
+        ws = torch.empty(max(sizes.values(), default=0), device=dev, dtype=torch.uint8)
         start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        for i in range(n):
+        for i in sizes:
             try:
                 g.execute_plan_at_index(buffers, ws, index=i, handle=handle, tensor_uids=tensor_uids)  # warm up / validity
                 torch.cuda.synchronize(dev)
@@ -177,21 +212,28 @@ def _autotune(g, handle, buffers, tensor_uids):
                 stop.record()
                 stop.synchronize()
                 times[i] = start.elapsed_time(stop) / _AUTOTUNE_ITERS
-            except Exception as exc:  # a plan may build but fail to execute on this shape; skip it
-                errors[i] = repr(exc)
-    best = min(range(n), key=times.__getitem__)
-    if times[best] == float("inf"):
-        raise RuntimeError(f"cudnn.gemm.swiglu_mlp: all {n} autotune plans failed to execute; errors: {errors}")
-    return best, ws
+            except Exception as exc:  # a plan may build but fail to execute on this shape
+                errors[i] = f"execute: {exc}"
+    for i, reason in errors.items():
+        _LOG.info("cudnn.gemm.swiglu_mlp: autotune skipped plan %d of %d: %s", i, n, reason)
+    if not times:
+        raise RuntimeError(f"cudnn.gemm.swiglu_mlp: all {n} autotune plans failed to build or execute; errors: {errors}")
+    best = min(times, key=times.__getitem__)
+    return best, sizes[best]
+
+
+def _workspace(size, device):
+    return torch.empty(size, device=device, dtype=torch.uint8)
 
 
 def _mm(a2, b2):
     """``[M,K] @ [K,N] -> [M,N]`` on cuDNN (cached, autotuned graph keyed by shape/stride/dtype/device)."""
-    h, stream = _handle(a2.device)
+    h = _handle(a2.device)
     a, b = a2.unsqueeze(0), b2.unsqueeze(0)
-    key = (tuple(a.shape), tuple(a.stride()), tuple(b.shape), tuple(b.stride()), a.dtype, a2.device.index, stream)
+    key = (tuple(a.shape), tuple(a.stride()), tuple(b.shape), tuple(b.stride()), a.dtype, a2.device.index)
     e = _MM_CACHE.get(key)
     if e is None:
+        _refuse_under_capture("plan selection", a2.device)
         g = cudnn.pygraph(handle=h, compute_data_type=_FP32)
         A = g.tensor(dim=list(a.shape), stride=list(a.stride()), data_type=_BF16)
         B = g.tensor(dim=list(b.shape), stride=list(b.stride()), data_type=_BF16)
@@ -202,12 +244,12 @@ def _mm(a2, b2):
         g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
         out = torch.empty((1, a.shape[1], b.shape[2]), device=a2.device, dtype=a2.dtype)
         tensor_uids = (A.get_uid(), B.get_uid(), C.get_uid())
-        best, ws = _autotune(g, h, [a, b, out], tensor_uids)
-        e = (g, tensor_uids, best, ws)
+        best, ws_size = _autotune(g, h, [a, b, out], tensor_uids)
+        e = (g, tensor_uids, best, ws_size)
         _MM_CACHE[key] = e
-    g, tensor_uids, best, ws = e
+    g, tensor_uids, best, ws_size = e
     out = torch.empty((1, a.shape[1], b.shape[2]), device=a2.device, dtype=a2.dtype)
-    g.execute_plan_at_index([a, b, out], ws, index=best, handle=h, tensor_uids=tensor_uids)
+    g.execute_plan_at_index([a, b, out], _workspace(ws_size, a2.device), index=best, handle=h, tensor_uids=tensor_uids)
     return out.squeeze(0)
 
 
@@ -229,7 +271,7 @@ def _swiglu_act(
     Returns ``(h, gate, up):[M,I]``; gate/up are ``None`` for h-only.
     """
     activation, situ_beta, situ_linear_beta = _normalize_activation_config(activation, situ_beta, situ_linear_beta)
-    h, stream = _handle(x.device)
+    h = _handle(x.device)
     M, H = x.shape
     interm = Wg.shape[0]
     xv = x.unsqueeze(0)
@@ -244,13 +286,13 @@ def _swiglu_act(
         wu.stride(),
         bool(save_preacts),
         x.device.index,
-        stream,
         activation,
         situ_beta,
         situ_linear_beta,
     )
     e = _SWIGLU_CACHE.get(key)
     if e is None:
+        _refuse_under_capture("plan selection", x.device)
         g = cudnn.pygraph(handle=h, compute_data_type=_FP32)
         X = g.tensor(dim=[1, M, H], stride=list(xv.stride()), data_type=_BF16)
         WG = g.tensor(dim=[1, H, interm], stride=list(wg.stride()), data_type=_BF16)
@@ -287,10 +329,10 @@ def _swiglu_act(
             tensors += (gate, up)
             buffers.extend((gb.unsqueeze(0), ub.unsqueeze(0)))
         tensor_uids = tuple(t.get_uid() for t in tensors)
-        best, ws = _autotune(g, h, buffers, tensor_uids)
-        e = (g, tensor_uids, best, ws)
+        best, ws_size = _autotune(g, h, buffers, tensor_uids)
+        e = (g, tensor_uids, best, ws_size)
         _SWIGLU_CACHE[key] = e
-    g, tensor_uids, best, ws = e
+    g, tensor_uids, best, ws_size = e
     hb = torch.empty(M, interm, device=x.device, dtype=x.dtype)
     buffers = [xv, wg, wu, hb.unsqueeze(0)]
     if save_preacts:
@@ -299,7 +341,7 @@ def _swiglu_act(
         buffers.extend((gb.unsqueeze(0), ub.unsqueeze(0)))
     else:
         gb = ub = None
-    g.execute_plan_at_index(buffers, ws, index=best, handle=h, tensor_uids=tensor_uids)
+    g.execute_plan_at_index(buffers, _workspace(ws_size, x.device), index=best, handle=h, tensor_uids=tensor_uids)
     return hb, gb, ub
 
 
@@ -319,11 +361,12 @@ def _dswiglu(
     includes ``1-tanh(up/linear_beta)^2``. Returns ``(dgate, dup)``.
     """
     activation, situ_beta, situ_linear_beta = _normalize_activation_config(activation, situ_beta, situ_linear_beta)
-    h, stream = _handle(dh.device)
+    h = _handle(dh.device)
     M, interm = dh.shape
-    key = (M, interm, dh.dtype, dh.device.index, stream, activation, situ_beta, situ_linear_beta)
+    key = (M, interm, dh.dtype, dh.device.index, activation, situ_beta, situ_linear_beta)
     e = _DSWIGLU_CACHE.get(key)
     if e is None:
+        _refuse_under_capture("plan selection", dh.device)
         g = cudnn.pygraph(handle=h, compute_data_type=_FP32)
         DH = g.tensor(dim=[1, M, interm], stride=[M * interm, interm, 1], data_type=_BF16)
         GATE = g.tensor(dim=[1, M, interm], stride=[M * interm, interm, 1], data_type=_BF16)
@@ -360,14 +403,18 @@ def _dswiglu(
         dub = torch.empty(M, interm, device=dh.device, dtype=dh.dtype)
         tensor_uids = (DH.get_uid(), GATE.get_uid(), UP.get_uid(), dup.get_uid(), dgate.get_uid())
         buffers = [dh.unsqueeze(0), gate.unsqueeze(0), up.unsqueeze(0), dub.unsqueeze(0), dgb.unsqueeze(0)]
-        best, ws = _autotune(g, h, buffers, tensor_uids)
-        e = (g, tensor_uids, best, ws)
+        best, ws_size = _autotune(g, h, buffers, tensor_uids)
+        e = (g, tensor_uids, best, ws_size)
         _DSWIGLU_CACHE[key] = e
-    g, tensor_uids, best, ws = e
+    g, tensor_uids, best, ws_size = e
     dgb = torch.empty(M, interm, device=dh.device, dtype=dh.dtype)
     dub = torch.empty(M, interm, device=dh.device, dtype=dh.dtype)
     g.execute_plan_at_index(
-        [dh.unsqueeze(0), gate.unsqueeze(0), up.unsqueeze(0), dub.unsqueeze(0), dgb.unsqueeze(0)], ws, index=best, handle=h, tensor_uids=tensor_uids
+        [dh.unsqueeze(0), gate.unsqueeze(0), up.unsqueeze(0), dub.unsqueeze(0), dgb.unsqueeze(0)],
+        _workspace(ws_size, dh.device),
+        index=best,
+        handle=h,
+        tensor_uids=tensor_uids,
     )
     return dgb, dub
 
@@ -469,13 +516,14 @@ def _frost_dswiglu(
     # allocations, and launch under the tensor's device and pass the caller's
     # PyTorch stream explicitly (None would launch on CUDA stream 0).
     with torch.cuda.device(device):
-        from cudnn.gemm.frost.compiler import jit_from_cudnn_graph
-        from cudnn.gemm.frost.tile_config import CATALOG
-
         torch_stream = torch.cuda.current_stream(device)
         stream = torch_stream.cuda_stream
         capability = torch.cuda.get_device_capability(device)
         key = (M, H, interm, dout2.dtype, device.index, capability)
+        e = _FROST_DSWIGLU_CACHE.get(key)
+        if isinstance(e, _FrostDeclined):
+            # Replaying the decline keeps a capture on the fallback the eager warm-up used.
+            raise NotImplementedError(e.reason)
         dgate = torch.empty(1, M, interm, device=device, dtype=dout2.dtype)
         dup = torch.empty(1, M, interm, device=device, dtype=dout2.dtype)
 
@@ -493,64 +541,82 @@ def _frost_dswiglu(
                 stream=stream,
             )
 
-        e = _FROST_DSWIGLU_CACHE.get(key)
         if e is None:
-            cta_group = 2 if M > 128 else 1
-            cluster_m = 2 if cta_group == 2 else 1
-            g = cudnn.pygraph(io_data_type=_BF16, intermediate_data_type=_FP32, compute_data_type=_FP32)
-            DY = g.tensor(name="dy", dim=[1, M, H], stride=[M * H, H, 1])
-            # Natural down weight [H,I] as an N-major (I-contiguous) B -- FROST takes
-            # arbitrary t/n operand layouts, so no transpose copy is needed.
-            WD = g.tensor(name="Wd", dim=[1, H, interm], stride=[H * interm, interm, 1])
-            G = g.tensor(name="gate_pre", dim=[1, M, interm], stride=[M * interm, interm, 1])
-            U = g.tensor(name="up_pre", dim=[1, M, interm], stride=[M * interm, interm, 1])
-            dh = g.matmul(A=DY, B=WD, name="dgrad")
-            g.mul(a=dh, b=g.swish(input=G), name="dup").set_output(True).set_data_type(_BF16)
-            g.mul(a=g.swish_backward(loss=dh, input=G), b=U, name="dgate").set_output(True).set_data_type(_BF16)
-
-            if _FROST_BWD_AUTOTUNE and interm >= 256:
-                tile_ns = (128, 256)
-            else:
-                tile_ns = (256 if interm >= 256 else 128,)
-            entries = []
-            for tn in tile_ns:
-                cfg = next(
-                    c
-                    for c in CATALOG
-                    if (c.pipeline, c.cta_tile_m, c.cta_tile_n, c.cta_tile_k_bytes, c.cga_size_m, c.cga_size_n, c.cta_group)
-                    == ("sm100", 128, tn, 128, cluster_m, 1, cta_group)
-                )
-                compiled = jit_from_cudnn_graph(g, config=cfg)
-                bd = compiled.binding
-                out_by = {o.get_name().split("::")[0]: o for o in bd.outputs}
-                aux_by = {a.get_name(): a for a in bd.aux}
-                entries.append((compiled, bd, out_by, aux_by))
-
-            if len(entries) == 1:
-                e = entries[0]
-            else:
-                # Warm both candidates before timing. Events and launches share
-                # torch_stream, so the measured interval excludes JIT and host work.
-                for entry in entries:
-                    launch(entry)
-                torch_stream.synchronize()
-                samples = [[] for _ in entries]
-                start = torch.cuda.Event(enable_timing=True)
-                stop = torch.cuda.Event(enable_timing=True)
-                for repeat in range(_FROST_AUTOTUNE_REPEATS):
-                    order = range(len(entries)) if repeat % 2 == 0 else reversed(range(len(entries)))
-                    for index in order:
-                        start.record(torch_stream)
-                        for _ in range(_FROST_AUTOTUNE_ITERS):
-                            launch(entries[index])
-                        stop.record(torch_stream)
-                        stop.synchronize()
-                        samples[index].append(start.elapsed_time(stop) / _FROST_AUTOTUNE_ITERS)
-                medians = [sorted(values)[len(values) // 2] for values in samples]
-                e = entries[min(range(len(entries)), key=medians.__getitem__)]
+            _refuse_under_capture("FROST backward compilation", device)
+            try:
+                e = _build_frost_dswiglu(M, H, interm, launch, torch_stream)
+            except _FROST_DECLINE_ERRORS as exc:
+                _FROST_DSWIGLU_CACHE[key] = _FrostDeclined(f"cudnn.gemm.swiglu_mlp: FROST backward declined this shape: {exc!r}")
+                raise
             _FROST_DSWIGLU_CACHE[key] = e
         launch(e)
     return dgate.squeeze(0), dup.squeeze(0)
+
+
+class _FrostDeclined:
+    def __init__(self, reason):
+        self.reason = reason
+
+
+def _build_frost_dswiglu(M, H, interm, launch, torch_stream):
+    """Compile the FROST dgrad+dSwiGLU candidates and return the fastest entry."""
+    from cudnn.gemm.frost.compiler import jit_from_cudnn_graph
+    from cudnn.gemm.frost.tile_config import CATALOG
+
+    cta_group = 2 if M > 128 else 1
+    cluster_m = 2 if cta_group == 2 else 1
+    g = cudnn.pygraph(io_data_type=_BF16, intermediate_data_type=_FP32, compute_data_type=_FP32)
+    DY = g.tensor(name="dy", dim=[1, M, H], stride=[M * H, H, 1])
+    # Natural down weight [H,I] as an N-major (I-contiguous) B -- FROST takes
+    # arbitrary t/n operand layouts, so no transpose copy is needed.
+    WD = g.tensor(name="Wd", dim=[1, H, interm], stride=[H * interm, interm, 1])
+    G = g.tensor(name="gate_pre", dim=[1, M, interm], stride=[M * interm, interm, 1])
+    U = g.tensor(name="up_pre", dim=[1, M, interm], stride=[M * interm, interm, 1])
+    dh = g.matmul(A=DY, B=WD, name="dgrad")
+    g.mul(a=dh, b=g.swish(input=G), name="dup").set_output(True).set_data_type(_BF16)
+    g.mul(a=g.swish_backward(loss=dh, input=G), b=U, name="dgate").set_output(True).set_data_type(_BF16)
+
+    if _FROST_BWD_AUTOTUNE and interm >= 256:
+        tile_ns = (128, 256)
+    else:
+        tile_ns = (256 if interm >= 256 else 128,)
+    entries = []
+    for tn in tile_ns:
+        cfg = next(
+            c
+            for c in CATALOG
+            if (c.pipeline, c.cta_tile_m, c.cta_tile_n, c.cta_tile_k_bytes, c.cga_size_m, c.cga_size_n, c.cta_group)
+            == ("sm100", 128, tn, 128, cluster_m, 1, cta_group)
+        )
+        compiled = jit_from_cudnn_graph(g, config=cfg)
+        bd = compiled.binding
+        out_by = {o.get_name().split("::")[0]: o for o in bd.outputs}
+        aux_by = {a.get_name(): a for a in bd.aux}
+        entries.append((compiled, bd, out_by, aux_by))
+
+    if len(entries) == 1:
+        e = entries[0]
+    else:
+        # Warm both candidates before timing. Events and launches share
+        # torch_stream, so the measured interval excludes JIT and host work.
+        for entry in entries:
+            launch(entry)
+        torch_stream.synchronize()
+        samples = [[] for _ in entries]
+        start = torch.cuda.Event(enable_timing=True)
+        stop = torch.cuda.Event(enable_timing=True)
+        for repeat in range(_FROST_AUTOTUNE_REPEATS):
+            order = range(len(entries)) if repeat % 2 == 0 else reversed(range(len(entries)))
+            for index in order:
+                start.record(torch_stream)
+                for _ in range(_FROST_AUTOTUNE_ITERS):
+                    launch(entries[index])
+                stop.record(torch_stream)
+                stop.synchronize()
+                samples[index].append(start.elapsed_time(stop) / _FROST_AUTOTUNE_ITERS)
+        medians = [sorted(values)[len(values) // 2] for values in samples]
+        e = entries[min(range(len(entries)), key=medians.__getitem__)]
+    return e
 
 
 class _GatedMLP(torch.autograd.Function):
@@ -630,6 +696,9 @@ class _GatedMLP(torch.autograd.Function):
                     try:
                         dgate, dup = _frost_dswiglu(dout2, Wd, gate, up, activation=ctx.activation)
                     except _FROST_DECLINE_ERRORS:
+                        # Fall back outside the handler: the exception's frames hold FROST's outputs.
+                        dgate = None
+                    if dgate is None:
                         dgate, dup = _dswiglu(_mm(dout2, Wd), gate, up)
                 else:
                     dgate, dup = _dswiglu(_mm(dout2, Wd), gate, up)

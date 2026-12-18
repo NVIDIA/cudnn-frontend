@@ -7,6 +7,8 @@ import itertools
 import torch
 import cudnn
 
+from cudnn.conv.frost.depthwise_configs import SELECTOR
+from conv_family_test_utils import ConvFamilyHarness
 from shared_engine_utils import make_graph
 
 
@@ -33,25 +35,13 @@ def facts_for(**kwargs):
 
 
 def build_depthwise(monkeypatch, *, knobs=None, handle=None, **kwargs):
-    from cudnn.engines import manifest
-    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
-
-    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
-    graph = graph_for(**kwargs)
-    if handle is not None:
-        graph._handle = handle
-    engine_id = FROST_CONV_FPROP_ID_BASE + 1
-    assert manifest.engine_for_id(engine_id).name == "conv_depthwise"
-    graph.create_execution_plan(engine_id, knobs)
-    graph.select_plan(0)
-    graph.check_support()
-    graph.build_plans()
-    assert graph.selected_engine.name == "conv_depthwise"
+    graph = FAMILY.build(monkeypatch, knobs=knobs, handle=handle, **kwargs)
     assert graph.get_workspace_size() == 0
     return graph
 
 
 def bindings(graph, *, seed=191003, pattern="random", magnitude=0.2):
+    assert graph.get_workspace_size() == 0
     tensors = sorted((t for t in graph.tensors.values() if not t.is_virtual), key=lambda t: t.uid)
     assert len(tensors) == 3
     dtype = torch.float16 if graph.context.io_data_type == cudnn.data_type.HALF else torch.bfloat16
@@ -90,3 +80,15 @@ def bindings(graph, *, seed=191003, pattern="random", magnitude=0.2):
 def check(actual, expected):
     assert torch.isfinite(actual).all(), "nonfinite or unwritten depthwise output"
     torch.testing.assert_close(actual, expected.to(actual.dtype))
+
+
+FAMILY = ConvFamilyHarness(
+    name="conv_depthwise",
+    engine_id=20801,
+    graph_for=graph_for,
+    bindings=bindings,
+    check=check,
+    engine_module="cudnn.conv.frost.depthwise_engine",
+    engine_class="ConvDepthwiseEngine",
+    schema=SELECTOR.schema,
+)

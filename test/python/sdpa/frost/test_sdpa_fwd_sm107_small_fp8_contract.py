@@ -12,7 +12,7 @@ from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q import contract as native
 from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab import contract as swap
 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as shared_swap
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = {native.LEGACY_ROW: 20514, native.NAME: 20563, swap.NAME: 20564}
 
@@ -309,3 +309,29 @@ def test_envelope_owner_uses_covering_geometry_and_preserves_thd_boundary(dq, dv
     spec.lower(spec, f, None)
     assert calls[0][1].d_flavor == flavor
     assert calls[0][0].cga == (1 if flavor == 64 else 2)
+
+
+@pytest.mark.parametrize("b,split", [(1, 1), (1, 16), (4, 8), (64, 4), (128, 1)])
+@pytest.mark.parametrize("sink", [False, True])
+@pytest.mark.parametrize("opted_out", [False, True])
+def test_swap_lowering_declares_pdl_with_an_admissible_release(b, split, sink, opted_out, monkeypatch):
+    """The swap-AB lowering declares PDL on its tile and split combine unless opted out or a sink rides the split. The early
+    release bound is the device's one wave whatever the graph's batch (the kernel compares its launched grid against it, so a
+    plan run at a larger batch than its graph releases at exit), and is declared only with PDL."""
+    from cudnn.frost import pdl
+
+    # A process that read both policies marks its compiled cache "unknown" (pdl.cache_tag); keep this test's reads its own.
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    if opted_out:
+        monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
+    else:
+        monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_PDL", raising=False)
+    calls = []
+    monkeypatch.setattr(engines, "lower_dsl_prefill", lambda spec, f, k, *, selected_kernel: calls.append((k, selected_kernel)))
+    spec = next(s for s in engines._sm107_small_fp8_specs() if s.name == swap.NAME)
+    f = replace(_paged_decode(b, 4096), h_q=48, h_kv=8, has_sink=sink)
+    spec.lower(spec, f, engines.SdpaFwdKnobs(pack_gqa=True, split_kv=split))
+    (knobs, geometry), ctas = calls[0], b * f.h_kv * split
+    assert not (geometry.use_pdl and (opted_out or sink))
+    assert geometry.use_pdl or opted_out or sink or ctas > f.device_sm_count
+    assert geometry.pdl_release_ctas == (f.device_sm_count if geometry.use_pdl else 0)

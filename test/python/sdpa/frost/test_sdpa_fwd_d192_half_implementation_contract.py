@@ -15,7 +15,7 @@ from cudnn.sdpa.fwd.kernels.sm100.d192_f16_multi_q import contract as multi
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {spec.name: spec for spec in engines.ENGINE_SPECS}
 OFFERED = {multi.NAME: 20531, single.NAME: 20532, multi.LEGACY_ROW: 20511}
 

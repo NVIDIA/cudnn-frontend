@@ -16,7 +16,7 @@ from cudnn.sdpa.bwd.heuristics import _DEFAULT_TILE_RESOLVERS, default_knobs, re
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]  # mismatch() declines every row without the DSL
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]  # mismatch() declines every row without the DSL
 
 
 @pytest.fixture(autouse=True)
@@ -180,7 +180,7 @@ def test_sm100_d256_row_lists_ahead_of_the_d192_half_row_on_dense_graphs(monkeyp
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (10, 7), (11, 0)], ids=["cc10.0", "cc10.3", "cc10.6", "cc10.7", "cc11.0"])
 def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
-    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row. The D256 row's head-pair
+    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row, and dense grouped also lists the pair. The D256 row's head-pair
     envelope lists after them on its own line (cc 10.0-10.6 and Thor), and alone for a grouped FP16 graph."""
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS, PAIR_CCS
 
@@ -193,7 +193,8 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     assert [(p.engine_id, p.knobs) for p in recommend("A", facts, _OFFERED)] == expected + envelope
     grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.BFLOAT16), _OFFERED)
     two_cta = [(20631, None)] if cc != (11, 0) else []  # the two-CTA accumulation row keeps its named parts (no Thor)
-    assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta if cc in ACCUMULATION_CCS else []) + envelope
+    pair = [(20629, None)] if cc in PAIR_CCS else []  # an unspecified request keeps the deterministic pair, last of the row
+    assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta + pair if cc in ACCUMULATION_CCS else []) + envelope
     assert ((10, 7) in ACCUMULATION_CCS) and ((10, 6) not in ACCUMULATION_CCS)  # the admitted parts are named, the envelope's hypothetical ccs are not
     half_grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED)
     assert [(p.engine_id, p.knobs) for p in half_grouped] == envelope
@@ -345,6 +346,23 @@ def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
             assert [tag(p) for p in heuristics.propose("A", _facts(d_qk=256, d_v=256), _OFFERED)] == ["backend", "last_resort", "frost"], owner
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     assert [tag(p) for p in heuristics.propose("A", _facts(), _OFFERED)] == ["frost"]
+
+
+def test_sm90_square_study_lifts_squares_of_its_own_request_mode(monkeypatch):
+    """A ``sm90_bwd_`` entry answers the square graphs of its class: a non-square graph keyed the same keeps trailing (the study
+    timed squares only), and a deterministic graph keys its own ``prefill_det`` class."""
+    from cudnn.sdpa import placement_table as pt
+    from cudnn.sdpa.bwd import heuristics
+
+    spec = {s.name: s for s in bwd_engines.ENGINE_SPECS}["sdpa_bwd_sm90"]
+    square = _facts(dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), causal=False, s_q=4096, s_kv=4096)
+    key = pt.class_key("sdpa_bwd_sm90", square)
+    monkeypatch.setattr(pt, "TABLE", {key: pt.Entry("always", None, "sm90_bwd_property")})
+    assert heuristics._lifted(spec, square)
+    chunk = dataclasses.replace(square, s_q=2048)
+    assert pt.class_key("sdpa_bwd_sm90", chunk) == key and not heuristics._lifted(spec, chunk)
+    det = dataclasses.replace(square, deterministic=True)
+    assert pt.class_key("sdpa_bwd_sm90", det)[4] == "prefill_det" and not heuristics._lifted(spec, det)
 
 
 @pytest.mark.parametrize("row,cc", [("sdpa_bwd_sm120", (12, 1)), ("sdpa_bwd_sm80", (8, 0)), ("sdpa_fwd_prefill_sm120", (12, 0))])

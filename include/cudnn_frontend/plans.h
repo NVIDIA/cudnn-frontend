@@ -155,7 +155,8 @@ query_cudnn_heuristics_impl(std::shared_ptr<OperationGraph_v8> const& operation_
                             std::vector<HeurMode_t> const& modes,
                             int32_t sm_count,
                             std::shared_ptr<const DeviceProperties> device_properties = nullptr,
-                            int64_t shared_memory_limit                               = -1) {
+                            int64_t shared_memory_limit                               = -1,
+                            bool disable_cooperative                                  = false) {
     RETURN_CUDNN_FRONTEND_ERROR_IF(
         operation_graph == nullptr,
         error_code_t::HEURISTIC_QUERY_FAILED,
@@ -168,14 +169,28 @@ query_cudnn_heuristics_impl(std::shared_ptr<OperationGraph_v8> const& operation_
 #ifdef NV_CUDNN_DISABLE_EXCEPTION
     // disable exception macro is defined. Calling build will not throw.
     // Check status of desc and return error.
-    statuses = cudnn_frontend::get_heuristics_list(
-        modes, *operation_graph, allowAllConfig, configs, true, sm_count, device_properties, shared_memory_limit);
+    statuses = cudnn_frontend::get_heuristics_list(modes,
+                                                   *operation_graph,
+                                                   allowAllConfig,
+                                                   configs,
+                                                   true,
+                                                   sm_count,
+                                                   device_properties,
+                                                   shared_memory_limit,
+                                                   disable_cooperative);
 #else
     // build() can throw
     // wrap in try catch
     try {
-        statuses = cudnn_frontend::get_heuristics_list(
-            modes, *operation_graph, allowAllConfig, configs, true, sm_count, device_properties, shared_memory_limit);
+        statuses = cudnn_frontend::get_heuristics_list(modes,
+                                                       *operation_graph,
+                                                       allowAllConfig,
+                                                       configs,
+                                                       true,
+                                                       sm_count,
+                                                       device_properties,
+                                                       shared_memory_limit,
+                                                       disable_cooperative);
     } catch (cudnn_frontend::cudnnException& e) {
         // Silly MSVC error that thinks below condition is constexpr
         // RETURN_CUDNN_FRONTEND_ERROR_IF(

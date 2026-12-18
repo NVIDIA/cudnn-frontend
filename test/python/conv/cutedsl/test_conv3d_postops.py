@@ -117,6 +117,7 @@ def _assert_warm_execute_contract(execute):
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_public_exports():
     """Verify top-level and family exports resolve to the same public objects."""
@@ -129,6 +130,7 @@ def test_public_exports():
         assert getattr(cutedsl, name) is getattr(conv3d_postops, name)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_pack_conv3d_weight_rejects_unsupported_channels():
     """Verify weight packing rejects unsupported channel pairs."""
@@ -139,6 +141,7 @@ def test_pack_conv3d_weight_rejects_unsupported_channels():
         pack_conv3d_weight_sm100(weight)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_pack_conv3d_weight_layout_and_padding():
     """Verify filter reordering and zero-filled channel padding."""
@@ -240,6 +243,7 @@ def test_causal_conv3d_class_and_wrapper(frames, history_frames, height, width):
         CausalConv3dWithCacheSm100(input, packed_weight, padded_input, aliased_cache, output, previous).check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("version", ("4.6.2", "4.8.0"))
 @pytest.mark.parametrize(
@@ -982,6 +986,7 @@ def test_tf32_causal_dynamic_packing():
     assert plans[0]._compiled_kernel is plans[1]._compiled_kernel
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_tf32_weight_rounding():
     """Verify RN-even ties and K32 padding without requiring a GPU."""

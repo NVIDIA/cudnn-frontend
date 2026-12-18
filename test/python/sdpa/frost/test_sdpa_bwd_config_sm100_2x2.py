@@ -47,7 +47,7 @@ from cudnn.sdpa.bwd.config_sm100 import (
     tmem_cols_2x2,
 )
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _KERNELS = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "sdpa" / "bwd" / "kernels" / "sm100"
 _KERNEL_2X2 = _KERNELS / "d512_f16_2x2/kernel.py"
@@ -445,7 +445,7 @@ def test_kernel_source_pins():
     assert len(tiles) == 6, len(tiles)
     assert all("desc_version=DESC_VERSION" in t for t in tiles)
     assert src.count("DESC_VERSION: int = desc_version_2x2(CFG)") == 1
-    assert src.count("@cute.kernel") == 3 == src.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)')
+    assert src.count("@cute.kernel") == 3 == src.count('.set_name_prefix("cudnn")')
     assert "Q_SLOT, DO_SLOT, K_SLOT, V_SLOT = 0, 1, 2, 3" in src and "_THD_SEQ_ORD = 2" in src
     for gone in ("cp_async_bulk_shared_cluster_shared_cta", "tcgen05_cp", "mb_op_utccp_done", "mb_s_xfer", "barrier_id=8", "cross_sg_peer", "mma_ts("):
         assert gone not in src, gone
