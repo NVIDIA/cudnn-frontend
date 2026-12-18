@@ -63,7 +63,6 @@ def test_grouped_gemm_forward_matches_sm100_wrapper(discrete, dynamic):
     ``use_dynamic_sched=None`` (the default) selects the static scheduler there.
     """
     import cudnn
-    from cudnn import grouped_gemm_wrapper_sm100
 
     problem = make_grouped_gemm_bf16_problem(discrete=discrete, enable_bias=True)
     kwargs = dict(
@@ -82,7 +81,7 @@ def test_grouped_gemm_forward_matches_sm100_wrapper(discrete, dynamic):
         kwargs.update(b_tensor=problem["b"])
 
     forward = cudnn.ops.grouped_gemm_forward(**kwargs, **({} if dynamic is None else {"use_dynamic_sched": dynamic}))
-    wrapper = grouped_gemm_wrapper_sm100(**kwargs, use_dynamic_sched=bool(dynamic))
+    wrapper = cudnn.grouped_gemm_wrapper_sm100(**kwargs, use_dynamic_sched=bool(dynamic))
     torch.cuda.synchronize()
     expected_c, expected_d = grouped_gemm_bf16_reference(problem)
     assert_grouped_gemm_close(forward["c_tensor"], expected_c)

@@ -419,6 +419,15 @@ def test_sm90_forward_matches_sm100_wrapper_signature():
     assert forward["use_dynamic_sched"].default is None
 
 
+def test_sm90_rejects_negative_view_warm():
+    # A negative view reads as its unresolved values; it is rejected on the cold call and on the memoized one.
+    problem = make_problem((256, 512), n=256, k=128)
+    run(problem)
+    for name in ("a", "weights", "prob", "alpha"):
+        with pytest.raises(ValueError, match="negative view"):
+            run(dict(problem, **{name: torch._neg_view(problem[name])}))
+
+
 def test_sm90_legacy_names_match_forward():
     """The SM90 names of earlier releases stay exported and give grouped_gemm_forward's bytes."""
     import inspect
