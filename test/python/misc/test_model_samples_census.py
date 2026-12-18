@@ -3422,7 +3422,8 @@ def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_on
     silu = F.silu(rounded[:, :taps].sum(-1) + rounded[:, -1])
     want = _bf16_of_fp64_by_integers(silu)
     assert conv.dtype == torch.float64 and torch.equal(conv[0], want.double()), "the conv's values: the fp64 SiLU rounded once"
-    assert int((silu.float().to(torch.bfloat16) != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+    control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
     assert torch.equal(slots.conv_storage[1], torch.cat((history[1:], x))), "and the history moved on by the row"
     # (2) a step of a small layer: its four roundings, and nothing else, go through the one function
     keys, heads, width, hidden, rows = 2, 4, 16, 48, 3
@@ -3490,7 +3491,8 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
         want = _bf16_of_fp64_by_integers(silu)
         rows = torch_ref.gdn_conv_rows(x, history, wide, tokens, torch.float64, tap_rounding=tap_rounding)
         assert rows.dtype == torch.bfloat16 and torch.equal(rows.view(torch.int16), want.view(torch.int16)), "the conv of a pass: the fp64 SiLU rounded once"
-        assert int((silu.float().to(torch.bfloat16) != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+        control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+        assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
     step = torch.cat([torch_ref.gdn_conv(x[token : token + 1], one_slot, wide, slots, torch.float64) for token in range(tokens)])
     assert torch.equal(rows.double(), step), "with every product rounded: the step's conv, token by token"
     # (2) the gated norm of handed rows: 64 rows of 32 value heads, 1,024 wide
@@ -3503,7 +3505,8 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
     value = ((wide_o * torch.rsqrt(wide_o.square().mean(-1, keepdim=True) + eps)) * layer.norm_weight.double()) * (gate / (1 + torch.exp(-gate)))
     want = _bf16_of_fp64_by_integers(value).flatten(1)
     assert normed.dtype == torch.bfloat16 and torch.equal(normed.view(torch.int16), want.view(torch.int16)), "the gated norm: the fp64 value rounded once"
-    assert int((value.float().to(torch.bfloat16).flatten(1) != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+    control = value.float().to(torch.bfloat16).flatten(1)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
     real, coded = torch_ref.round_bf16, []
     monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (coded.append(real(t)), coded[-1])[1])
     torch_ref.gdn_norm_quantize(o, z, layer, eps, torch.float64)
