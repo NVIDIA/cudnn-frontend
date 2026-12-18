@@ -183,7 +183,10 @@ def _sm100_quantized_leads(facts) -> bool:
     GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
     backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
     gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8. A deterministic per-tensor FP8 graph trails: the
-    study timed none. Off the 128-key tile the box widens (:func:`_sm100_quantized_off_tile_leads`)."""
+    study timed none. Off the 128-key tile the box widens (:func:`_sm100_quantized_off_tile_leads`), and on cc 10.0 so does
+    unwindowed D64 GQA with the per-tensor FP8 row (:func:`_sm100_fp8_d64_gqa_leads`)."""
+    if _sm100_fp8_d64_gqa_leads(facts):
+        return True
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
         return False
     if facts.is_fp8 and facts.deterministic:
@@ -198,6 +201,35 @@ def _sm100_quantized_leads(facts) -> bool:
     else:
         box = facts.d_qk == 128 and facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
     return box or (facts.s_q % 128 != 0 and _sm100_quantized_off_tile_leads(facts, gqa))
+
+
+SM100_FP8_D64_GQA_HALF_GRAD_LEADS = {
+    # S_kv off the 128-key tile -> conditions on placement_table.FEATURES that must all hold (mask-free graphs only)
+    False: (("le", 8.5, "q"), ("ge", 6.5, "tiles")),
+    True: (("ge", 6.533, "kv_tiles"),),
+}
+
+
+def _sm100_fp8_d64_gqa_leads(facts) -> bool:
+    """Unwindowed D64 GQA on the per-tensor FP8 row, cc 10.0, no determinism request (study sm100_bwd_pair_unspec_20261217,
+    B200 against cuDNN 9.24.0.43 and 9.30.0.26). With E4M3 gradients the row's accumulation body leads on causal squares
+    (S_q == S_kv) and on mask-free graphs with S_kv >= S_q. With FP16 gradients only the pair serves; it leads mask-free graphs
+    with S_kv >= S_q where the conditions hold, and never causal ones (2.2x slower than the backend at h_kv = 1). placement_table keys no FP8
+    class, hence the hand-written conditions."""
+    if not facts.is_fp8 or facts.device_cc != (10, 0) or facts.deterministic or facts.thd or facts.padded or facts.seq_q_trim:
+        return False
+    if (facts.d_qk, facts.d_v) != (64, 64) or facts.h_q == facts.h_kv or facts.window_left is not None or facts.right_band_widening:
+        return False
+    if facts.s_q != facts.s_kv if facts.causal else facts.s_kv < facts.s_q:
+        return False
+    if facts.dtype_o == cudnn.data_type.FP8_E4M3:
+        return True
+    if facts.dtype_o != cudnn.data_type.HALF or facts.causal:
+        return False
+    from cudnn.sdpa import placement_table
+
+    conditions = SM100_FP8_D64_GQA_HALF_GRAD_LEADS[facts.s_kv % 128 != 0]
+    return all(placement_table._holds(d, t, feature, facts) for d, t, feature in conditions)
 
 
 def _sm100_quantized_off_tile_leads(facts, gqa: bool) -> bool:

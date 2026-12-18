@@ -186,15 +186,15 @@ row of each input and nothing of another row, and the reduction never leaves the
 
 | question | answer |
 | --- | --- |
-| device | compute capability 10.x. The kernel compiles for the `sm_100a`, `sm_103a` and `sm_107a` targets with the same synchronization and dependent-launch positions (the suite's rendering cell). cc 10.0 (148 SMs) has a recorded device run of the functional module and of the determinism suite with its goldens; cc 10.3 and cc 10.7 have none and are admitted on the rendering alone until the suite's device cells have run there. An entry on a device that is not the caller's current one has not run on any part (the case needs two visible devices). 9.0 and 12.x are declined by type |
+| device | compute capability 10.x. The kernel compiles for the `sm_100a`, `sm_103a` and `sm_107a` targets with the same synchronization and dependent-launch positions (the suite's rendering cell). cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a VR200-class part, 212 SMs) each have a recorded device run of the functional module and of the determinism suite with goldens of one runtime. An entry on a device that is not the caller's current one has not run on any part (the case needs two visible devices). 9.0 and 12.x are declined by type |
 | rows | 1 .. 160 per call (runtime argument); 161 and up declined by name. At most two thread blocks of 768 threads share an SM (the thread limit; the compiled kernel's registers can bind first). The kernel holds no state between thread blocks |
 | width | 6144, fixed at construction; another multiple of 256 up to 8192 is declined by name |
 | forms | one kernel body; three launch arms (plain, wait, release + wait) |
 | dtypes | bf16 `attn` / `gate`; E4M3 `codes`; fp32 `scales`; fp32 arithmetic, the gated value rounded once to bf16 |
 | layouts | `attn`, `gate`: rows of a slab whose row stride is whole 16-byte vectors, 16-byte aligned; contiguous outputs (`codes` 8-byte, `scales` 4-byte aligned); no written operand overlapping another |
-| determinism | by construction a row's bytes are a function of its own values (replay, batch invariance); verified on cc 10.0 with goldens of that one runtime, unverified on cc 10.3 and cc 10.7 (the [status page](/operations/determinism)) |
+| determinism | by construction a row's bytes are a function of its own values (replay, batch invariance); verified on cc 10.0, cc 10.3 and cc 10.7 with goldens of one runtime each (the [status page](/operations/determinism)) |
 | backward | none: a decode step |
-| DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT). The rendering cell ran under the CUDA 13.4 and the CUDA 12.9 flavour of 4.8.0, and the device cells ran on cc 10.0 under both; other DSL versions, and the CUDA 12.9 flavour on cc 10.3, are served unverified |
+| DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT). The rendering cell ran under the CUDA 13.4 and the CUDA 12.9 flavour of 4.8.0, and the device cells ran on cc 10.0 under both and on cc 10.3 and cc 10.7 under the CUDA 13.4 flavour; other DSL versions, and the CUDA 12.9 flavour on cc 10.3, are served unverified |
 
 Tests: `test/python/attention_gate/frost/test_gate_row_quant_decode.py` (the width's structure and thread plan, the host
 declines, the order behind an entry-owned allocation, the gates, the launch facts against the configuration arithmetic and

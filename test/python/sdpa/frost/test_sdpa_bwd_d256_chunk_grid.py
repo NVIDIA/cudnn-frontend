@@ -24,6 +24,7 @@ _ROUTES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "b,h,group,bpe,batch_chunking,expected",
     [
@@ -103,6 +104,7 @@ def _api(monkeypatch, kind, *, b, h, hk, thd=False, dtype=torch.bfloat16, d=256,
     return api, facts, spec
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("b,h,hk", [(65536, 1, 1), (1, 65536, 1), (256, 256, 256), (256, 256, 1)])
 def test_sm107_dense_twin_preserves_shared_chunk_bounds(monkeypatch, dtype, b, h, hk):
@@ -118,6 +120,7 @@ def test_sm107_dense_twin_preserves_shared_chunk_bounds(monkeypatch, dtype, b, h
         assert api._b_chunk * api._qh_chunk <= 65535
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind", ["sm100-half", "sm103-half"])
 @pytest.mark.parametrize("d,dv", [(200, 192), (248, 192), (256, 192), (256, 256), (192, 128)])
 @pytest.mark.parametrize("mode", ["dense-legal", "thd-legal", "dense-bad-grid", "thd-bad-grid"])
@@ -139,6 +142,7 @@ def test_sm100_head_envelope_and_grid_compose(monkeypatch, kind, d, dv, mode):
         assert "grid" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,dtype", [route for route in _ROUTES if route.values[0] != "mx"])
 @pytest.mark.parametrize("b", [32767, 32768])
 @pytest.mark.parametrize("entry", ["graph", "standalone"])
@@ -155,6 +159,7 @@ def test_d192_sibling_checks_final_gemm_grid(monkeypatch, kind, dtype, b, entry)
             api.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
 @pytest.mark.parametrize("b,h,hk,accepted", [(65535, 1, 1, True), (65536, 1, 1, False), (32767, 2, 1, True), (32768, 2, 1, False)])
 @pytest.mark.parametrize("entry", ["graph", "standalone"])
@@ -171,6 +176,7 @@ def test_thd_actual_batch_and_indivisible_group(monkeypatch, kind, dtype, b, h, 
             api.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
 def test_prefix_only_rows_decline_thd_graphs(monkeypatch, kind, dtype):
     """The chunk tests above drive the row's THD lowering under ``packed_offsets_rows``; in production a row without
@@ -183,6 +189,7 @@ def test_prefix_only_rows_decline_thd_graphs(monkeypatch, kind, dtype):
         assert reason is not None and "ragged offsets" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
 def test_dense_large_batch_depends_on_batch_chunking(monkeypatch, kind, dtype):
     api, facts, spec = _api(monkeypatch, kind, b=65536, h=1, hk=1, dtype=dtype)
@@ -197,6 +204,7 @@ def test_dense_large_batch_depends_on_batch_chunking(monkeypatch, kind, dtype):
             api.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
 @pytest.mark.usefixtures("packed_offsets_rows")
 def test_thd_chunk_uses_sequence_count_not_storage_batch(monkeypatch, kind, dtype):
@@ -208,6 +216,7 @@ def test_thd_chunk_uses_sequence_count_not_storage_batch(monkeypatch, kind, dtyp
     assert api._qh_chunk == 128
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
 @pytest.mark.parametrize("single_dq", [True, False])
 def test_dense_group_preserves_qualified_subgroup_path(monkeypatch, kind, dtype, single_dq):

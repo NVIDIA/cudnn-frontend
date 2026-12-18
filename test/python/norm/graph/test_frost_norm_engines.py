@@ -32,6 +32,8 @@ from cudnn.norm.config_sm100 import NormVariant as NV  # noqa: E402
 from cudnn.norm.fprop import engines as fe  # noqa: E402
 from cudnn.norm.bprop import engines as be  # noqa: E402
 
+pytestmark = pytest.mark.cpu_only_test
+
 _DT = cudnn.data_type
 
 

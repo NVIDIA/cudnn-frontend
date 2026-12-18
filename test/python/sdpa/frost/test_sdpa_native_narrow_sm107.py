@@ -12,6 +12,7 @@ from frost_test_utils import requires_dsl
 pytestmark = [pytest.mark.L1, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 @pytest.mark.parametrize("thd,cga", [(False, 2), (True, 1), (True, 2)])
 @pytest.mark.parametrize("tile_n", [None, 64, 128])
@@ -31,6 +32,7 @@ def test_native_narrow_adapter_record(dtype_name, thd, cga, tile_n, monkeypatch)
     assert api._s_slots() == (2 if tile_n == 64 else 1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd,cga,split", [(False, 2, 1), (False, 2, 2), (True, 1, 1), (True, 2, 1)])
 @pytest.mark.parametrize("packed", [False, True])
 def test_native_narrow_graph_admission(thd, cga, split, packed, monkeypatch):
@@ -48,6 +50,7 @@ def test_native_narrow_graph_admission(thd, cga, split, packed, monkeypatch):
     assert engines.mismatch(caps, facts, dataclasses.replace(knobs, tile_n=128)) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cga,split", [(1, 1), (2, 1), (1, 2), (2, 2)])
 @pytest.mark.parametrize("packed", [False, True])
 def test_native_narrow_dense_paged_admission(cga, split, packed, monkeypatch):
@@ -66,6 +69,7 @@ def test_native_narrow_dense_paged_admission(cga, split, packed, monkeypatch):
     assert engines.mismatch(caps, facts, dataclasses.replace(knobs, tile_n=128)) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("change", ["dense_cga1", "ragged_split", "paged_split", "bias", "kv_mask", "sm100"])
 def test_native_narrow_keeps_other_body_domains(change, monkeypatch):
     from test_sdpa_fwd_dsl_sm107 import _caps, _f16_facts

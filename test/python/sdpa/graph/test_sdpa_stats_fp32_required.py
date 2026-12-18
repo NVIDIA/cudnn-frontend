@@ -18,7 +18,7 @@ import cudnn
 import pytest
 import torch
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _DTYPE = {
     torch.float32: cudnn.data_type.FLOAT,

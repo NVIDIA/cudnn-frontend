@@ -49,6 +49,7 @@ def _gemm_sources():
     return sorted(p for p in _GEMM_ROOT.rglob("*.py"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("kind, expected", [("fmax", True), ("max", False)])
 def test_direct_redux_scan_handles_multiline_call(kind, expected):
@@ -58,6 +59,7 @@ def test_direct_redux_scan_handles_multiline_call(kind, expected):
     assert bool(_DIRECT_FMAX_REDUX.search(source)) is expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_no_direct_fp32_redux_outside_the_shared_helper():
     offenders = []
@@ -68,6 +70,7 @@ def test_no_direct_fp32_redux_outside_the_shared_helper():
     assert offenders == [], f"FP32 fmax redux must go through warp_amax_with_nan (SM110 has no redux.f32): {offenders}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_redux_f32_inline_asm_only_in_the_hadamard_helper():
     offenders = []
@@ -79,6 +82,7 @@ def test_redux_f32_inline_asm_only_in_the_hadamard_helper():
     assert offenders == [], offenders
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_shared_helper_keeps_both_forms():
     text = _HELPER.read_text(encoding="utf-8")
@@ -88,6 +92,7 @@ def test_shared_helper_keeps_both_forms():
     assert "target_needs_shuffle_amax()" in hadamard
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("major", "minor", "expected"),
@@ -104,6 +109,7 @@ def test_target_predicate_selects_the_shuffle_only_on_sm110(major, minor, expect
         assert grouped._target_needs_shuffle_amax() is expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_helper_reexports_the_shared_names():
     from cudnn.gemm.cutedsl.grouped import moe_kernel_helpers as grouped

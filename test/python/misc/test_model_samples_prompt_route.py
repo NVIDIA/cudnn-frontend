@@ -200,6 +200,7 @@ def _starting(lines, start):
 
 
 # ---------------------------------------------------------------------- the flag
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatch, capsys):
     """``--prompt-route``: the routes are the helper layer's, the default is ``decode-step`` -- a run that does not name the
@@ -241,8 +242,9 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert stop.value.code == 0 and "--prompt-route{decode-step,prompt-pass}" in text
     for sentence in (
         "decode-step (default): one decode step per prompt token.",
-        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain but the recurrence of a linear-attention "
-        "layer, which cuDNN Frontend's operation serves on compute capability 10.0 in the provider stacks: the route states no speed",
+        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain but two where a row of the printed table "
+        "serves them on compute capability 10.0 (the recurrence of a linear-attention layer on cuDNN Frontend's operation in the provider stacks, "
+        "the attention layer one kernel call in the stacks native and fe-entries): the route states no speed",
         "its tokens can differ from the default route's on a provider stack",
         "the run holds its passes against decode steps of the reference stack in its last line (--pass-check-tokens)",
         'see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
@@ -263,6 +265,7 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert not any("".join(limit.split()) in text for limit in limits), "a limit of a pass written into the help text"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_what_the_route_does_not_serve_is_an_error_line_before_the_plan(monkeypatch, capsys):
     """One sequence more than the route serves -- a page of every sequence no longer fits the rows of a pass: the session's
@@ -282,6 +285,7 @@ def test_what_the_route_does_not_serve_is_an_error_line_before_the_plan(monkeypa
     assert code == 1 and f"got sequences={2 * most}" in lines[-1] and not any(line.startswith("served by ") for line in lines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_only_a_refusal_of_the_route_is_printed_under_the_flag(monkeypatch, capsys):
     """What route ``prompt-pass`` does not serve is refused by a type of its own (``loop.RouteRefused``, a ``ValueError``), and
@@ -316,6 +320,7 @@ def test_only_a_refusal_of_the_route_is_printed_under_the_flag(monkeypatch, caps
 
 
 # ---------------------------------------------------------------------- the pass check
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_pass_check_holds_the_passes_of_a_run_against_decode_steps_of_the_reference_stack():
     """``tie_out.pass_checks`` on a loaded session of the route: it builds the session of decode steps itself, on the
@@ -353,6 +358,7 @@ def test_the_pass_check_holds_the_passes_of_a_run_against_decode_steps_of_the_re
         tie_out.pass_checks(decode, prompts)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
     """Where the decode step of the session is on kernels -- by its plan, not by the name of its stack -- a part of one token
@@ -402,6 +408,7 @@ def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
         assert whole.lines[1].endswith("a prompt of 65 tokens fed as 64 tokens + 1 decode step; 3 layers)")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_bound_of_the_pass_check_is_a_stated_limit(monkeypatch):
     """What a bounded pass check does not see, pinned as that.  Sixteen sequences of 130 tokens are two passes of 64 tokens
@@ -430,6 +437,7 @@ def test_the_bound_of_the_pass_check_is_a_stated_limit(monkeypatch):
 
 
 # ---------------------------------------------------------------------- the verdict of a run
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_run_on_the_route_counts_its_pass_check_into_its_own_verdict(monkeypatch, capsys):
     """``main()`` on the CPU, the seeded run on the reference stack at one and at two sequences.  On the route every count says
@@ -485,6 +493,7 @@ def test_a_run_on_the_route_counts_its_pass_check_into_its_own_verdict(monkeypat
     assert _starting(plain, "[00] seeded weights: the output is not language; ids hash ") == hashed, "the same tokens by either route"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_flag_sets_how_many_prompt_tokens_the_pass_check_of_a_run_holds(monkeypatch, capsys):
     """``--pass-check-tokens`` under ``main()``, the seeded run on the reference stack.  Without the flag the seeded run holds its
@@ -563,6 +572,7 @@ def _planted(monkeypatch, defect):
     return failing
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("defect", list(WRONG_PASSES))
 def test_a_planted_pass_defect_fails_the_runs_own_verdict(monkeypatch, capsys, defect):
@@ -592,6 +602,7 @@ def test_a_planted_pass_defect_fails_the_runs_own_verdict(monkeypatch, capsys, d
     assert sum(line.endswith("    FAIL") for line in lines) == 1, "one line fails: the one that names the item"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_pass_that_keeps_no_chosen_ids_fails_the_line_of_the_first_new_token():
     """A pass that leaves the state without the ids it chose: the comparison does not stop on the missing tensor, it fails
@@ -618,6 +629,7 @@ def test_a_pass_that_keeps_no_chosen_ids_fails_the_line_of_the_first_new_token()
     assert tie_out.pass_checks(session, prompts).ok, "the same session without the defect"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_same_value_that_is_not_finite_on_both_sides_fails_its_line_on_the_reference_stack():
     """Equal bytes are no pass where they hold a value that is not finite.  The same NaN or infinity behind the prompt in
@@ -687,6 +699,7 @@ def _route_of_a_run(lines, calls):
     return reported
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_run_that_takes_another_route_than_it_was_asked_for_fails_by_name(monkeypatch, capsys):
     """Wrong routes under ``main()``, each failing for the reason it names.  A run reads its route off its session: with the
@@ -724,6 +737,7 @@ def test_a_run_that_takes_another_route_than_it_was_asked_for_fails_by_name(monk
         assert route([]) == ROUTE, "and off a default run that took it"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_routed_run_that_feeds_other_parts_than_the_rule_fails_its_parts_line(monkeypatch, capsys):
     """A session of the route whose prompt is cut into other parts than the route's rule -- here every token a part of its
@@ -743,6 +757,7 @@ def test_a_routed_run_that_feeds_other_parts_than_the_rule_fails_its_parts_line(
     assert " decode steps; 3 layers)" in lines[start], "the first line of the comparison names what the prompt was fed as"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_pass_check_whose_decode_side_is_fed_by_the_route_is_refused(monkeypatch):
     """The blind spot the pass check is there for: a comparison whose other side feeds the prompt by the route as well holds a
@@ -759,6 +774,7 @@ def test_a_pass_check_whose_decode_side_is_fed_by_the_route_is_refused(monkeypat
 
 
 # ---------------------------------------------------------------------- the sentences
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkeypatch):
     """The first-token line before the load, by route, and where its words about a prefill kernel come from.  On route
@@ -855,6 +871,7 @@ def _decode_session():
     return Session(model, TextIO.synthetic(model.geometry.vocab), sequences=1, stack="reference", device="cpu", capacity=16)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_performance_mode_names_the_route_and_judges_timed_positions():
     """The pieces of the performance mode that follow the route.  The protocol line counts the decode steps of the stack: on

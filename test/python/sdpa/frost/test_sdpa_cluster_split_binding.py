@@ -15,7 +15,7 @@ from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 from test_sdpa_native_dense_binding import _pack
 from test_sdpa_native_split_binding import _split_fixture
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _fused_fixture(stats):

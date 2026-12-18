@@ -20,6 +20,7 @@ pytestmark = pytest.mark.L0
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_backend_mirror_values_are_frozen():
     """Downstream autotune caches persist ``int(knob_type)``; the backend-mirror
     band must keep the numbers it shipped with."""
@@ -81,6 +82,7 @@ def test_backend_mirror_values_are_frozen():
     assert all(value < cudnn.FRONTEND_KNOB_TYPE_BASE for value in backend_band.values())
 
 
+@pytest.mark.cpu_only_test
 def test_frontend_only_band():
     """Keep frontend knob values stable and reject forwarding them to the backend."""
     kt = cudnn.knob_type
@@ -157,6 +159,7 @@ class _Plain(BaseEngine):
     engine_id = PYTHON_ENGINE_ID_BASE + 99_999  # never registered; only the adapters are exercised
 
 
+@pytest.mark.cpu_only_test
 def test_base_engine_default_adapters():
     e = _Plain()
     assert e.knobs_to_public(None) == {}
@@ -167,12 +170,14 @@ def test_base_engine_default_adapters():
         e.knobs_to_public(object())  # a typed knob object needs an engine override
 
 
+@pytest.mark.cpu_only_test
 def test_public_knobs_repr_is_sorted_by_name():
     kt = cudnn.knob_type
     assert public_knobs_repr({kt.TILE_N: 128, kt.TILE_M: 64, kt.SPLIT_KV: 2}) == "SPLIT_KV=2, TILE_M=64, TILE_N=128"
     assert public_knobs_repr({}) == ""
 
 
+@pytest.mark.cpu_only_test
 def test_sdpa_fwd_knobs_round_trip():
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
@@ -220,6 +225,7 @@ def test_sdpa_fwd_knobs_round_trip():
         SdpaFwdKnobs.from_public({kt.SPLIT_K_SLC: 2})  # not an SDPA-forward axis
 
 
+@pytest.mark.cpu_only_test
 def test_sdpa_bwd_knobs_round_trip():
     from cudnn.sdpa.bwd.engines import SdpaBwdKnobs
 
@@ -231,6 +237,7 @@ def test_sdpa_bwd_knobs_round_trip():
         SdpaBwdKnobs.from_public({kt.SPLIT_KV: 2})
 
 
+@pytest.mark.cpu_only_test
 def test_frost_sdpa_engines_speak_the_public_vocabulary(monkeypatch):
     """The engine-level adapters used by pygraph at the public boundary."""
     from cudnn.engines import manifest
