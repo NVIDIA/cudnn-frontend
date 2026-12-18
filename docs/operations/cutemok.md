@@ -98,8 +98,11 @@ call and compile nothing. Variants are compile-time choices of prepare:
 `silu(min(gate, C)) * clip(up, -C, C)`), `situ` (SiTU-GLU, `situ_beta`),
 `has_shared`, `shared_output_gate`, `split_routed_weights`,
 `main_grad_dtype`, `routed_precision`, `native_columnwise` and the config's
-`gate_up_context`, `comm_tile_shape` and `epilogue_combine`. A plan prepared
-with `shared_output_gate=True` takes `shared_output_gate_weight` (BF16 `[1,H]`)
+`gate_up_context`, `comm_tile_shape`, `epilogue_combine` and `fwd_fc1_supergroup_size`.
+For BF16 routed Gate/Up, `fwd_fc1_supergroup_size` groups columns of 128 intermediate
+channels (default 8). A group covering all columns gives row-major order.
+
+A plan prepared with `shared_output_gate=True` takes `shared_output_gate_weight` (BF16 `[1,H]`)
 in every forward and backward, and a plan without it declines one: the shared
 output is scaled by `sigmoid(x @ w^T)`, and the backward returns the weight's
 FP32 gradient as `d_w_output_gate`, or adds it into
