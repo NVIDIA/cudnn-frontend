@@ -15522,6 +15522,29 @@ From `test/python`:
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest sdpa/test_fp8_bwd_dropout.py -m "L0 or L1" -rs
 ```
 
+## SM100 kernel pairs without a deterministic request — 2026-12-17 (PT)
+
+`sdpa_bwd_sm100_d128_pair` (20629) and `sdpa_bwd_sm100_d128_fp8_pair` (20622) are now candidates, with their deterministic
+bytes, for every graph they serve under `use_deterministic_algorithm` when the request does not set it. No golden was added;
+the tests compare an unspecified-request launch with the deterministic one:
+- `test_sdpa_bwd_d128_pair_explicit_engine.py::test_grouped_pair_serves_an_unspecified_request`: MQA and GQA, D64 and D128,
+  BF16 and FP16, a left window, and S_q 65 / S_kv 129; dQ / dK / dV bytes equal the deterministic graph's;
+- `test_sdpa_bwd_fp8_sm100.py::test_unspecified_pair_replays_the_deterministic_bytes`: D64 E4M3, MQA with FP16 gradients and
+  windowed GQA with BF16 gradients; dQ / dK / dV bytes equal.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| cc 10.0, 148 SMs | torch 2.14 cu130, cuDNN 9.30.0, CuTe DSL 4.8.0 | 9 passed |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0 | 9 passed (within the pair, FP8 and heuristics suites: 357 passed, 6 skipped for missing goldens on this runtime key) |
+| cc 10.7 | | unverified |
+
+From `test/python`:
+
+```bash
+python -m pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_d128_pair_explicit_engine.py sdpa/frost/test_sdpa_bwd_fp8_sm100.py \
+  -k "grouped_pair_serves_an_unspecified_request or unspecified_pair_replays_the_deterministic_bytes"
+```
+
 ## FROST norm SM107 enablement — 2026-11-13
 
 The graph engines now admit cc 10.7 through `norm_fprop_sm100` and

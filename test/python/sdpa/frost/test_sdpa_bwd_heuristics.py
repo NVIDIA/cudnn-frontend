@@ -181,7 +181,7 @@ def test_sm100_d256_row_lists_ahead_of_the_d192_half_row_on_dense_graphs(monkeyp
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (10, 7), (11, 0)], ids=["cc10.0", "cc10.3", "cc10.6", "cc10.7", "cc11.0"])
 def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row, and dense grouped also lists the pair. The D256 row's head-pair
-    envelope lists after them on its own line (cc 10.0-10.6 and Thor), and alone for a grouped FP16 graph."""
+    envelope lists after them on its own line (cc 10.0-10.6 and Thor), and after the pair alone for a grouped FP16 graph."""
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS, PAIR_CCS
 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
@@ -197,7 +197,7 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta + pair if cc in ACCUMULATION_CCS else []) + envelope
     assert ((10, 7) in ACCUMULATION_CCS) and ((10, 6) not in ACCUMULATION_CCS)  # the admitted parts are named, the envelope's hypothetical ccs are not
     half_grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED)
-    assert [(p.engine_id, p.knobs) for p in half_grouped] == envelope
+    assert [(p.engine_id, p.knobs) for p in half_grouped] == pair + envelope
 
 
 @pytest.mark.parametrize(
@@ -298,7 +298,8 @@ def test_sm100_quantized_bodies_are_offered_by_default_and_bounded_outside_their
     def order(**over):
         plans = heuristics.propose("A", _facts(**{**base, **over}), _OFFERED)
         assert [p.engine_id for p in plans if tag(p) == "frost"], ("no quantized body admits the graph", over)
-        return [tag(p) for p in plans]
+        tags = [tag(p) for p in plans]
+        return [t for i, t in enumerate(tags) if i == 0 or t != tags[i - 1]]  # a row's bodies list together
 
     lead, trail = ["frost"], ["backend", "last_resort", "frost"]
     in_box = (dict(h_kv=1), dict(), dict(h_kv=1, causal=False), dict(d_qk=64, d_v=64, window_left=127))
