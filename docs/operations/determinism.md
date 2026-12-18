@@ -1483,11 +1483,9 @@ Gaps:
   (cuDNN 9.27.0) dQ / dK / dV repeat but dSink changed between launches in every sink cell. A 20-launch probe on SM100
   (cuDNN 9.30.0.26) gave 20 different dSink byte patterns, within a relative 1e-6 of its magnitude. The backend sink
   cells xfail on this. The backend's dSink repeats from cuDNN 9.30.0 (one byte pattern in 20 launches on engines 5 and 7
-  on SM100 and 6 and 7 on SM90, nightly builds 9.30.0.27 and 9.30.0.31; the pre-release 9.30.0.26 build still varies).
+  on SM100 and 6 and 7 on SM90, nightly builds 9.30.0.27 and 9.30.0.31).
   Below cuDNN 9.30.0 the frontend declines a deterministic backward with `dSink_token` on the backend, so only the
-  FROST plans serve it. Every 9.30.0 build reports version 9.30.0 and the library exposes no build number, so on a
-  9.30.0 build older than 9.30.0.27 a deterministic backward with `dSink_token` can still run a backend plan whose
-  dQ / dK / dV repeat but whose dSink does not; `test_sdpa_bwd_dsink_repeat.py` xfails only that dSink mismatch there. Backend packed THD with a sink has no plan below cuDNN 9.26. The FROST plans serve every sink
+  FROST plans serve it. Backend packed THD with a sink has no plan below cuDNN 9.26. The FROST plans serve every sink
   cell their no-sink twin serves and repeat dSink ([dSink](#attention-sinks-in-the-frost-backward)).
 - **SM90 packed THD.** `sdpa_bwd_sm90` serves dense graphs only, so packed THD runs on backend engine 6, which passes.
   With a sink this cell has no plan below cuDNN 9.30.0.

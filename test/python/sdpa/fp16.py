@@ -1466,15 +1466,12 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
 class KnownIssue(NamedTuple):
     """A tracked defect, matched on the plan name and the failure text. `applies(cfg, cc)` predicts exactly the cases
     the defect breaks on this arch, so the table is strict both ways: a failure it does not predict fails the case,
-    and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS).
-    `or_backend_refusal` also accepts, instead of the failure, a matching plan whose backend refuses the runtime
-    attn_scale at execute."""
+    and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS)."""
 
     ref: str
     plan: str
     failure: str
     applies: Callable
-    or_backend_refusal: bool = False
 
 
 def _nonpositive_scale(cfg):
@@ -1483,8 +1480,6 @@ def _nonpositive_scale(cfg):
 
 _SM10X = ((10, 0), (10, 3))
 
-# TEMPORARY: the backend engines that return NaN or wrong values for attn_scale <= 0 on backends without the refusal.
-SCALE_FOLDING_ENGINES = (5, 7, 9, 10, 17, 18)
 
 def _paged_window_nan(cfg, cc):
     """A served case of test_sdpa_paged_window_recycled_pages_*: the batch-invariant class is served on SM90, and on
@@ -1505,30 +1500,26 @@ KNOWN_ISSUES = [
         r"mismatches",
         lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),
-    # cuDNN backend: runtime-compiled engines return NaN or wrong values for attn_scale <= 0 (eng8 is correct). No backend
-    # engine serves the d512 backward these graphs use, so that cell never reaches it. Fixed backends refuse the scale
-    # at execute instead, and no version tells them apart (9.30.0 and 9.31 builds exist both ways): TEMPORARY, accept
-    # either outcome until every tested backend carries the refusal, then drop these entries.
+    # cuDNN backend before 9.30: runtime-compiled engines return NaN or wrong values for attn_scale <= 0 (eng8 is
+    # correct). From 9.30 the backend refuses the scale at execute, which counts as a decline. No backend engine serves
+    # the d512 backward these graphs use, so that cell never reaches it.
     KnownIssue(
         "NVBug 7197634",
         r"^eng9_",
         r"mismatches",
-        lambda cfg, cc: cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged,
-        or_backend_refusal=True,
+        lambda cfg, cc: cudnn.backend_version() < 93000 and cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged,
     ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(5|7|10)_",
         r"mismatches",
-        lambda cfg, cc: cc in _SM10X and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
-        or_backend_refusal=True,
+        lambda cfg, cc: cudnn.backend_version() < 93000 and cc in _SM10X and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
     ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(10|17|18)_",
         r"mismatches",
-        lambda cfg, cc: cc == (10, 7) and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
-        or_backend_refusal=True,
+        lambda cfg, cc: cudnn.backend_version() < 93000 and cc == (10, 7) and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
     ),
     # This forward leg ignores the bound THD offsets at head_dim 64.
     KnownIssue(
@@ -1550,7 +1541,7 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
     validate_config(cfg)
     candidates, declined, wrong = _probe_plans(cfg, cudnn_handle)
     wrong = [(str(recipe), why) for recipe, why in wrong]
-    served, refused_by_backend = [], []
+    served = []
     for recipe, name in candidates:
         outcome = _run_recipe(cfg, request, cudnn_handle, recipe, name)
         if outcome is None:
@@ -1559,7 +1550,6 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
             declined.append(name)
         elif outcome == BACKEND_SCALE_DECLINE:
             declined.append(name)
-            refused_by_backend.append(name)
         else:
             wrong.append((name, outcome))
     print(f"@@@@ every plan: served={served} declined={len(declined)} wrong={wrong}")
@@ -1569,8 +1559,7 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
     unknown = [(name, why) for name, why in wrong if known[name] is None]
     if unknown:
         pytest.fail(f"plans that mis-serve the graph: {unknown}", pytrace=False)
-    refused = [k for k in expected if k.or_backend_refusal and any(re.search(k.plan, name) for name in refused_by_backend)]
-    fixed = sorted({k.ref for k in expected if k not in known.values() and k not in refused})
+    fixed = sorted({k.ref for k in expected if k not in known.values()})
     if fixed:
         pytest.fail(f"known issues no longer reproduce here, update their KNOWN_ISSUES entries: {fixed}", pytrace=False)
     if wrong:
