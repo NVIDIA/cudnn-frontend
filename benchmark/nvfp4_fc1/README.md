@@ -29,8 +29,9 @@ gradient. When FC1 hands TE both amaxes, TE no longer needs its own Hadamard ama
 | `most_skewed` | 9089, 10742, 5847, 8896, 34322, 12656, 11965, 4787 | 98,304 |
 | `max_total` | 12540, 25341, 7822, 18995, 7889, 10868, 6546, 24687 | 114,688 |
 
-The timings below were measured on unpublished token-count vectors with the same names, 49K to 115K tokens in total and
-a similar skew. Timings on the synthetic vectors are close but not identical.
+Most timings below were measured on unpublished token-count vectors with the same names, 49K to 115K tokens in total
+and a similar skew. [On the synthetic vectors](#on-the-synthetic-vectors) repeats the develop A/B, TE's quantization and
+the overlap sweep on the vectors above; every conclusion holds there, and the times differ by at most 1–2 %.
 
 ## Running
 
@@ -347,6 +348,32 @@ On the second GB300, two rounds each of the PR head and the guarded source on `m
 - **Speed:** every `fused`, `fused_tmem` and `epi_proxy` median is within 0.4 % between the two, in both directions.
 - **Outputs:** amaxes and C/D fingerprints are equal between the two and to the earlier runs. TE's amaxes equal the
   kernel's, and `fused_tmem`'s D equals `fused`'s byte for byte.
+
+### On the synthetic vectors
+
+The same second GB300, software and harness, on the vectors of [synthetic_expert_m.json](synthetic_expert_m.json):
+develop against the guarded final source, two rounds each in one job, then TE's quantization and the overlap sweep.
+Each cell is the median of the rounds, as `fused` / `fused_tmem` / `epi_proxy`:
+
+| Vector | develop | final | final vs develop | `srelu` (final) |
+|---|---|---|---:|---:|
+| `min_total` | 0.9200 / 1.1603 / 0.8341 | 0.6628 / 0.7718 / 0.5427 | −27.9 % / −33.5 % / −34.9 % | 0.7464 |
+| `uniform_mean` | 1.4882 / 1.8684 / 1.3361 | 1.0779 / 1.2522 / 0.8759 | −27.6 % / −33.0 % / −34.4 % | 1.2114 |
+| `median_total` | 1.5006 / 1.8862 / 1.3523 | 1.0836 / 1.2580 / 0.8841 | −27.8 % / −33.3 % / −34.6 % | 1.2218 |
+| `most_skewed` | 1.7955 / 2.2550 / 1.6194 | 1.2921 / 1.5025 / 1.0563 | −28.0 % / −33.4 % / −34.8 % | 1.4644 |
+| `max_total` | 2.1114 / 2.6248 / 1.8883 | 1.5017 / 1.7487 / 1.2300 | −28.9 % / −33.4 % / −34.9 % | 1.7075 |
+
+- **Speed:** the same gains as on the unpublished vectors. Develop's `max_total` `fused` median includes one slow
+  round (2.131 ms against 2.092 ms), which accounts for its −28.9 %. `fused` is 11.0–12.1 % faster than `srelu` alone.
+- **Outputs:** `fused_tmem`'s D and PostRhtAmax equal `fused`'s byte for byte, and both amaxes TE computes from D
+  equal the fused kernel's, on all five vectors.
+- **End to end** (`bench_overlap.py`, no communication, dynamic scheduler, margin 0): `fused+q` against `srelu+q` is
+  1.663 against 2.050 ms on `median_total` (−18.9 %) and 2.304 against 2.847 ms on `max_total` (−19.1 %).
+- **Under an all-to-all:** the overlap sweep reproduces every pattern above, with times within 0.03 ms of the earlier sweep. At margin 0, a 250 MB
+  all-to-all adds 0.14–0.15 ms to `fused+q` on `median_total`. At 500 MB, margin 16 gives 1.962–1.984 ms against
+  2.267–2.288 ms at margin 0 on `median_total`, and a static margin of 8 gives 2.541–2.550 ms against 2.772–2.779 ms on
+  `max_total`. Started together at margin 0, a 250 MB all-to-all overlaps `fused` under the dynamic scheduler
+  (1.389 ms) and runs after it under the static one (1.567 ms).
 
 ## Verdict
 
