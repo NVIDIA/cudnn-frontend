@@ -168,12 +168,16 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         int64_t d_qk = attributes.inputs.at(input_names::Q)->get_dim()[3];
         int64_t d_v  = attributes.inputs.at(input_names::V)->get_dim()[3];
 
-        auto const& dq_tensor = attributes.outputs.at(output_names::dQ);
-        auto const& dq_data_type = dq_tensor->get_data_type();
-        auto const& dk_tensor = attributes.outputs.at(output_names::dK);
-        auto const& dk_data_type = dk_tensor->get_data_type();
-        auto const& dv_tensor = attributes.outputs.at(output_names::dV);
-        auto const& dv_data_type = dv_tensor->get_data_type();
+        // An output without an explicit type takes its type from the graph later (Tensor_attributes::fill_from_context
+        // in infer_properties_node), so the checks below read that effective type rather than NOT_SET.
+        auto const effective_data_type = [&](std::shared_ptr<Tensor_attributes> const& tensor) {
+            auto const data_type = tensor->get_data_type();
+            if (data_type != DataType_t::NOT_SET) return data_type;
+            return tensor->get_is_virtual() ? context.get_intermediate_data_type() : context.get_io_data_type();
+        };
+        auto const dq_data_type = effective_data_type(attributes.outputs.at(output_names::dQ));
+        auto const dk_data_type = effective_data_type(attributes.outputs.at(output_names::dK));
+        auto const dv_data_type = effective_data_type(attributes.outputs.at(output_names::dV));
 
         auto const& bias_mask = attributes.inputs.find(input_names::Bias);
         bool const is_bias    = (bias_mask != attributes.inputs.end() && bias_mask->second != nullptr);

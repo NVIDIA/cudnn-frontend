@@ -502,14 +502,24 @@ namespace {
 namespace fe       = cudnn_frontend;
 using EngineConfig = std::pair<int64_t, std::unordered_map<fe::KnobType_t, int64_t>>;
 
+enum class Gradients {
+    DENSE_FP8,              // unragged, FP8 gradients
+    RAGGED_HALF,            // ragged, gradients typed FP16
+    RAGGED_INHERITED_HALF,  // ragged, untyped gradients under an FP16 graph IO type, FP8 inputs typed explicitly
+};
+
 // The backend FP8 SDPA backward at D128, B1, H2, S512, causal, validated twice and lowered. A ragged graph takes
-// ragged Q/K/V/O/dO/dQ/dK/dV with a padding mask and FP16 gradients.
+// ragged Q/K/V/O/dO/dQ/dK/dV with a padding mask.
 std::unique_ptr<fe::graph::Graph>
-fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, bool ragged_half_gradients) {
+fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, Gradients gradients) {
     int64_t const b = 1, h = 2, s = 512, d = 128;
-    auto const fp32 = fe::DataType_t::FLOAT;
-    auto graph      = std::make_unique<fe::graph::Graph>();
-    graph->set_io_data_type(fe::DataType_t::FP8_E4M3).set_intermediate_data_type(fp32).set_compute_data_type(fp32);
+    auto const fp32                  = fe::DataType_t::FLOAT;
+    bool const ragged_half_gradients = gradients != Gradients::DENSE_FP8;
+    bool const inherited             = gradients == Gradients::RAGGED_INHERITED_HALF;
+    auto graph                       = std::make_unique<fe::graph::Graph>();
+    graph->set_io_data_type(inherited ? fe::DataType_t::HALF : fe::DataType_t::FP8_E4M3)
+        .set_intermediate_data_type(fp32)
+        .set_compute_data_type(fp32);
     auto int32 = [&](std::string const& name, int64_t n) {
         return graph->tensor(fe::graph::Tensor_attributes()
                                  .set_name(name)
@@ -522,6 +532,7 @@ fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, bool ragged_ha
         auto t = graph->tensor(
             fe::graph::Tensor_attributes().set_name(name).set_dim({b, h, s, d}).set_stride({s * h * d, d, h * d, 1}));
         if (ragged_offset) t->set_ragged_offset(ragged_offset);
+        if (inherited) t->set_data_type(fe::DataType_t::FP8_E4M3);
         return t;
     };
     auto scalar = [&](std::string const& name) {
@@ -564,7 +575,8 @@ fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, bool ragged_ha
                                             options);
     for (int i = 0; i < 3; ++i) {
         outputs[i]->set_output(true).set_dim({b, h, s, d}).set_stride({s * h * d, d, h * d, 1});
-        if (ragged_half_gradients) outputs[i]->set_ragged_offset(ragged_offset).set_data_type(fe::DataType_t::HALF);
+        if (ragged_half_gradients) outputs[i]->set_ragged_offset(ragged_offset);
+        if (gradients == Gradients::RAGGED_HALF) outputs[i]->set_data_type(fe::DataType_t::HALF);
     }
     for (int i = 3; i < 7; ++i) {
         outputs[i]->set_output(true).set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1}).set_data_type(fp32);
@@ -608,7 +620,7 @@ TEST_CASE("SDPA FP8 backward revalidation and replay keep the caller's determini
 
     // The heuristics offer their own config for the unragged D128 graph, so it stays a candidate unless the caller
     // asked for determinism; validating twice must not turn the unset request into a deterministic one.
-    auto unset = fp8_sdpa_backward_graph(handle, false, false);
+    auto unset = fp8_sdpa_backward_graph(handle, false, Gradients::DENSE_FP8);
     REQUIRE(unset->create_execution_plans({fe::HeurMode_t::A}).is_good());
     auto const unset_configs        = listed_configs(*unset);
     auto const deterministic_config = std::find_if(unset_configs.begin(), unset_configs.end(), is_deterministic_config);
@@ -617,15 +629,24 @@ TEST_CASE("SDPA FP8 backward revalidation and replay keep the caller's determini
     REQUIRE(deterministic_config != unset_configs.end());
     REQUIRE(other_config != unset_configs.end());
 
-    auto requested = fp8_sdpa_backward_graph(handle, true, false);
-    REQUIRE(requested->create_execution_plans({fe::HeurMode_t::A}).is_good());
-    for (auto const& config : listed_configs(*requested)) {
-        REQUIRE(is_deterministic_config(config));
+    // The other configs return a wrong ragged FP16 dQ (also when dQ takes FP16 from the graph IO type), so even an
+    // unset request lists only the deterministic one there.
+    for (auto const& [deterministic, gradients] : {std::make_pair(true, Gradients::DENSE_FP8),
+                                                   std::make_pair(false, Gradients::RAGGED_HALF),
+                                                   std::make_pair(false, Gradients::RAGGED_INHERITED_HALF)}) {
+        CAPTURE(deterministic, static_cast<int>(gradients));
+        auto graph = fp8_sdpa_backward_graph(handle, deterministic, gradients);
+        REQUIRE(graph->create_execution_plans({fe::HeurMode_t::A}).is_good());
+        auto const configs = listed_configs(*graph);
+        REQUIRE(!configs.empty());
+        for (auto const& config : configs) {
+            CHECK(is_deterministic_config(config));
+        }
     }
 
     // A saved (engine ID, knobs) tuple replayed on a graph passes the same admission.
-    auto replay = [&](bool deterministic, bool ragged_half_gradients, EngineConfig const& config) {
-        auto graph  = fp8_sdpa_backward_graph(handle, deterministic, ragged_half_gradients);
+    auto replay = [&](bool deterministic, Gradients gradients, EngineConfig const& config) {
+        auto graph  = fp8_sdpa_backward_graph(handle, deterministic, gradients);
         auto status = graph->create_execution_plan(config.first, config.second);
         INFO(status.get_message());
         return std::make_pair(status.get_code(), graph->get_execution_plan_count());
@@ -633,13 +654,17 @@ TEST_CASE("SDPA FP8 backward revalidation and replay keep the caller's determini
     auto partial = *deterministic_config;
     partial.second.erase(fe::KnobType_t::STAGES);
 
-    CHECK(replay(false, false, *other_config).first == fe::error_code_t::OK);
-    CHECK(replay(true, false, *deterministic_config) == std::make_pair(fe::error_code_t::OK, int64_t{1}));
-    CHECK(replay(true, false, *other_config) == std::make_pair(fe::error_code_t::GRAPH_NOT_SUPPORTED, int64_t{0}));
-    CHECK(replay(true, false, partial) == std::make_pair(fe::error_code_t::GRAPH_NOT_SUPPORTED, int64_t{0}));
-    // The other configs return a wrong ragged FP16 dQ, so even an unset request admits only the deterministic one.
-    CHECK(replay(false, true, *deterministic_config) == std::make_pair(fe::error_code_t::OK, int64_t{1}));
-    CHECK(replay(false, true, *other_config) == std::make_pair(fe::error_code_t::GRAPH_NOT_SUPPORTED, int64_t{0}));
+    auto const accepted = std::make_pair(fe::error_code_t::OK, int64_t{1});
+    auto const refused  = std::make_pair(fe::error_code_t::GRAPH_NOT_SUPPORTED, int64_t{0});
+    CHECK(replay(false, Gradients::DENSE_FP8, *other_config) == accepted);
+    CHECK(replay(true, Gradients::DENSE_FP8, *deterministic_config) == accepted);
+    CHECK(replay(true, Gradients::DENSE_FP8, *other_config) == refused);
+    CHECK(replay(true, Gradients::DENSE_FP8, partial) == refused);
+    for (auto const gradients : {Gradients::RAGGED_HALF, Gradients::RAGGED_INHERITED_HALF}) {
+        CAPTURE(static_cast<int>(gradients));
+        CHECK(replay(false, gradients, *deterministic_config) == accepted);
+        CHECK(replay(false, gradients, *other_config) == refused);
+    }
     cudnnDestroy(handle);
 }
 
