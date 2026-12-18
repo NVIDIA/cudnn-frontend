@@ -3934,6 +3934,25 @@ def test_the_recorded_drafter_passes_go_with_the_verify_step_they_read(monkeypat
         assert session.recorded_draft is not None and session.recorded_draft.verify is session.recorded and len(graphs.built) == 8
 
 
+def test_a_closed_session_holds_nothing_of_the_passes_its_last_step_replayed(monkeypatch):
+    """What the last step replayed for its drafter's passes is the recorded sequence itself, with the tensors its pass
+    returned -- the final-norm rows, the logits, the proposals -- and the recorded verify step it reads.  It is
+    released with the sequences: behind ``close`` the session answers ``draft_passes`` with ``None`` at once, before
+    any reset, where a kept reference would hold tensors of a released sequence's pool."""
+    from model_samples import sampling
+
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, graphs):
+        session.read(session.prefill([_prompts_of(4)]))
+        for _ in range(2):
+            ((window, greedy),) = session.read(session.speculate())
+            session.accept(sampling.accepted(window, greedy))
+        rows, logits = session.draft_passes
+        assert session.drafted and len(rows) == len(logits) == 2, "the passes of the last step were a replay: their rows and logits, pass by pass"
+        session.close()
+        assert all(graph.released for graph in graphs.built) and session.recorded is None and session.recorded_draft is None
+        assert session.draft_passes is None, "what the last step replayed goes with the sequences, before any reset"
+
+
 def test_a_declined_capture_of_the_drafter_passes_leaves_them_launched_from_python(monkeypatch):
     """An installation that declines the capture of the drafter's passes: the verify step and the prompt's step stay
     recorded, both sequences of the passes are released, the passes are launched from Python with the sentence that

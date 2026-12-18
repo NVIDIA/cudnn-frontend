@@ -1552,12 +1552,14 @@ class Session:
         self._release_drafts()
 
     def _release_drafts(self) -> None:
-        """Drop the recorded passes of the drafter: they read the tensors of the recorded verify step, and go with it."""
+        """Drop the recorded passes of the drafter: they read the tensors of the recorded verify step, and go with it.  So
+        does what the last step replayed (``draft_passes``): it is one of them, and holds the tensors its pass returned."""
         for name in ("recorded_draft", "recorded_draft_first"):
             made = getattr(self, name)
             if made is not None:
                 made.release()
                 setattr(self, name, None)
+        self._drafted = None
 
     def close(self) -> None:
         """Release the recorded step of a session that is done: the sequence and its pool go now, not when the session is
