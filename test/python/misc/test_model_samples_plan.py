@@ -1016,6 +1016,7 @@ def test_a_model_without_a_declared_band_reports_its_token_line_and_fails_only_o
     assert not checks.ok and "NON-FINITE LOGITS" in _line(checks, "tokens") and _line(checks, "tokens").endswith("FAIL"), checks.text()
 
 
+@pytest.mark.cpu_only_test
 def test_the_logits_band_is_a_gate_as_deep_as_it_is_validated():
     """The seeded model's band of 4 bf16 units is validated up to ``configs.LOGITS_BAND_VALIDATED_LAYERS`` layers.
     ``tie_out.logits_band`` hands a line of the token check the band and, for a deeper model, the clause that says the
@@ -1052,6 +1053,7 @@ def test_the_logits_band_is_a_gate_as_deep_as_it_is_validated():
         assert sentence in page, sentence
 
 
+@pytest.mark.cpu_only_test
 def test_a_token_check_of_a_deeper_model_reports_the_distance_and_fails_on_a_wrong_token():
     """Above the validated depth ``token_check`` is handed the reason (``logits_band``).  The distance is then printed beside
     the band and judged against nothing; the tokens stay gated by the band's margin rule, and so do finite logits.
@@ -1091,6 +1093,7 @@ def test_a_token_check_of_a_deeper_model_reports_the_distance_and_fails_on_a_wro
     assert held and text.endswith("[no band is declared for this model: reported, gated on finite logits]") and "decidable" not in text, text
 
 
+@pytest.mark.cpu_only_test
 def test_the_margin_rule_of_a_deeper_model_is_the_rule_of_the_validated_depth():
     """Above the validated depth the greedy tokens stay gated by the margin rule the band has up to it: a step decides its
     token where the reference's margin exceeds ``LOGITS_FACTOR`` times the band, and no wider multiple.  With the band and
@@ -1116,6 +1119,7 @@ def test_the_margin_rule_of_a_deeper_model_is_the_rule_of_the_validated_depth():
             assert "largest logit distance 0 = 0.00 bf16 units of the largest logit  [band: 4 units = 2, declared" in text, text
 
 
+@pytest.mark.cpu_only_test
 def test_the_token_line_of_a_run_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above():
     """A run of the tiny widths whose down projection returns, in every layer, every element one bf16 value further from zero:
     inside the band of its block, so the block lines pass, and many units from the reference at the logits, every greedy
