@@ -156,11 +156,11 @@ arbitrary user callbacks.
 | `MoeEp.training_wgrad` | wgrad | MXFP8 E4M3 operands, BF16 or FP32 dW | Unsupported | Unsupported | Supported for the tested configurations. Replay, expert invariance and warm stress passed. |
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 E4M3 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
-| `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Supported | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`, Unverified at `(5120, 6144)` | Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`; Unverified at `(5120, 6144)` |
-| `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported | Supported |
+| `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at the per-row FP8 forms (`quant="e4m3_row"`), Unverified at the other forms | Supported at the per-row FP8 forms (`quant="e4m3_row"`); Unverified at the other forms |
+| `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported | Supported |
 | `GatedNormQuantPrefill` (gated RMSNorm per head of 128 + static FP8 quantization for prompt rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes under one static FP32 scale, optionally the BF16 output; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -829,8 +829,11 @@ for replay, batch-invariance, and stress-test results.
   such a row has unspecified bytes and leaves every other row as it is.
   SM100 is verified on cc 10.0 (148 SMs) with the committed goldens of that
   one runtime, recorded under CuTe DSL 4.8.0 and checked under both of its
-  compiler flavours. cc 10.3 and cc 10.7 have not been run, so SM103
-  and SM107 are unverified: the entry admits compute capability 10.x, the
+  compiler flavours. SM103 and SM107 are verified on cc 10.3 (a GB300, 152
+  SMs) and cc 10.7 (a VR200-class part, 212 SMs): replay, batch invariance
+  and locality, and two goldens committed for one runtime of each class,
+  recorded on an aarch64 host under CuTe DSL 4.8.0 compiling with CUDA 13.4.
+  The entry admits compute capability 10.x, the
   kernel compiles for the `sm_100a`, `sm_103a` and `sm_107a` targets, and
   cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are
   declined by type. A thread block is 768 threads and the kernel as compiled
@@ -863,8 +866,10 @@ for replay, batch-invariance, and stress-test results.
   verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
   VR200-class part, 212 SMs). `ProjectionGeometry(5120, 6144)` is verified on
   cc 10.0 only: the entry admits it on cc 10.3 and cc 10.7, where its replay
-  and batch-invariance cells have not been run. Goldens are committed for one
-  cc 10.0 runtime (all seven classes),
+  and batch-invariance cells have passed inside one session of the whole
+  suite and no golden of it is committed; its status there is left
+  Unverified until that class has a record of its own. Goldens are committed
+  for one cc 10.0 runtime (all seven classes),
   for two cc 10.3 runtimes (the first three classes on one, the classes of
   `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` on
   the other) and for one cc 10.7 runtime (those two classes); where a runtime
@@ -879,15 +884,18 @@ for replay, batch-invariance, and stress-test results.
   `ProjectionGeometry(5120, 17408)` at split 2. A row brings its own scale
   wherever it is placed, so the batch-invariance statement is the same one.
   The replay, batch-invariance and golden cells of these five classes are in
-  the suite. The five classes are verified on cc 10.0 only (148 SMs, one
+  the suite. The five classes are verified on cc 10.0 (148 SMs, one
   visible device), with CuTe DSL 4.8.0 compiling with CUDA 13.4 and with its
   CUDA 12.9 compiler flavor: replay and batch invariance at every row count
   1 .. 32, and fifteen goldens (five classes at three token tiles) committed
-  for that one cc 10.0 runtime and compared strictly under both flavors. The
-  entry admits the five classes on cc 10.3 and cc 10.7, where they have not
-  been run: their status is Unverified there. Another DSL version and an
-  aarch64 host were not run with the form either, and on a runtime other
-  than the recorded one the golden comparison is not covered. More than 32
+  for that one cc 10.0 runtime and compared strictly under both flavors. They
+  are verified on cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a VR200-class
+  part, 212 SMs) too, on aarch64 hosts with CuTe DSL 4.8.0 compiling with
+  CUDA 13.4: the same cells, and fifteen goldens committed for one runtime
+  of each of the two, whose operand and result hashes equal those of the
+  cc 10.0 files. Another DSL version was not run with the form, its CUDA 12.9
+  compiler flavor was run on cc 10.0 alone, and on a runtime other
+  than the recorded ones the golden comparison is not covered. More than 32
   rows, up to 8,192, run a grid of 32-row token tiles in one further
   rendering whose row count is a launch argument. Every thread block of the
   grid computes one token tile of one K slice as in a call of 32 rows and
@@ -914,10 +922,14 @@ for replay, batch-invariance, and stress-test results.
   verified on cc 10.0 (148 SMs)
   with the committed goldens of that one runtime, under both compiler
   flavours of CuTe DSL 4.8.0; the per-row FP8 forms ran there with the
-  others, and two of the eight goldens are theirs. cc 10.3 and cc 10.7 have
-  no golden set for any form (the suite ran there without the golden
-  comparison, the per-row FP8 forms included), so
-  SM103 and SM107 are unverified: the entry admits compute capability 10.x,
+  others, and two of the eight goldens are theirs. On cc 10.3 (a GB300, 152
+  SMs) and cc 10.7 (a VR200-class part, 212 SMs) the per-row FP8 forms are
+  verified: replay and batch invariance with the suite, and their two
+  goldens committed for one runtime of each class, recorded on an aarch64
+  host under CuTe DSL 4.8.0 compiling with CUDA 13.4. The other forms have
+  no committed golden on those two runtimes (their replay and
+  batch-invariance cases ran there), so SM103 and SM107 are unverified at
+  them. The entry admits compute capability 10.x,
   the kernel's rendering is pinned for the `sm_100a`, `sm_103a` and
   `sm_107a` targets, and cc 10.7 needs the DSL's CUDA 13 compiler flavour.
   SM90 and SM120 are declined by type. The bytes follow the part's
@@ -942,8 +954,11 @@ for replay, batch-invariance, and stress-test results.
   (`pdl`, `pdl_release`), the row stride of `a` / `b` and the owner of an
   output write the same bytes. SM100 is verified on cc 10.0 (148 SMs) with
   the committed goldens of that one runtime, under both compiler flavours of
-  CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have not been run, so SM103 and SM107
-  are unverified: the entry admits compute capability 10.x, the kernel's
+  CuTe DSL 4.8.0. SM103 and SM107 are verified on cc 10.3 (a GB300, 152
+  SMs) and cc 10.7 (a VR200-class part, 212 SMs): replay, batch invariance
+  and locality with the suite, and two goldens committed for one runtime of
+  each class, recorded on an aarch64 host under CuTe DSL 4.8.0 compiling
+  with CUDA 13.4. The entry admits compute capability 10.x, the kernel's
   rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets, and
   cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are
   declined by type. The status covers
