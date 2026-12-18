@@ -2874,9 +2874,11 @@ on route `decode-step`. The comparison is `tie_out.drafted_prompt_checks`: the s
 `decode-step`, on one load -- the parts, the position, what every layer stands on, the last row, the first new token,
 the drafter's cache behind the prompt with zeros from the last prompt position on, the window, the greedy ids, the
 kept count and the drafter's proposals of every step behind the prompt, and the drafter's cache at the end --, gated
-byte for byte where both ran reference chains alone and reported elsewhere. The checks of a run
-(`tie_out.run_checks`, `tie_out.speculative_checks`) feed a prompt through decode steps and refuse such a session by
-name.
+byte for byte where both ran reference chains alone and reported elsewhere. With a second session on the route on
+its other side, built for fewer rows a pass (`Session(pass_rows=)`), the same lines hold a pass and its one call of
+the drafter to smaller passes with theirs: the form in which the pass of 8,192 rows is held on a GPU, where the
+decode steps of its tokens cost too much. The checks of a run (`tie_out.run_checks`, `tie_out.speculative_checks`)
+feed a prompt through decode steps and refuse such a session by name.
 
 **The performance mode on the route** (`--perf --prompt-route prompt-pass`). Every request feeds its prompt in passes,
 so the time to first token is the route's; the definition of the statistic is the one of every run. The judged

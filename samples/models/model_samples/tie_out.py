@@ -87,8 +87,9 @@ position in front of the last prompt position byte for byte, every position from
 cache --, and of every step the window, the greedy ids, the kept count and the drafter's proposals, then the drafter's
 cache at the end.  The two runs call the drafter by two functions of the wiring (the six calls up to the cache write
 over the rows of a part, the body of a pass at one row), so the lines hold the call behind a pass to the passes it
-stands for.  The checks above feed the prompt of a session with draft tokens through decode steps and refuse such a
-session by name.
+stands for.  With a second session on the route on its other side, built for fewer rows a pass, the same lines hold a
+larger pass and its one call to smaller passes with theirs.  The checks above feed the prompt of a session with draft
+tokens through decode steps and refuse such a session by name.
 
 Bands: ``bf16_rounding`` / ``bf16_unit`` = every element finite and within one bf16 unit of the reference, the unit taken at
 the larger magnitude and not below 2**-8 of the tensor's largest value (a multiply that rounds its unscaled sum to bf16 and the
@@ -3428,17 +3429,37 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
     where a tensor it compares is of another shape on the two sides or holds a value that is not finite.
     ``Checks.judged`` is the number of gated lines.  Both sessions are left reset.
 
-    Refused, each a ``ValueError`` in front of the first reset: sessions on other routes than the two, without a
-    drafter or of two draft-token counts, of other sequences or on two loads; fewer than two new tokens (no step
-    would run); a run that would verify past the capacity of either session; a record of either that keeps fewer
-    steps than the run takes at most (the proposals are read from it); a ``stream`` too short for the schedule."""
-    if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
-        raise ValueError(f"drafted_prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step")
+    **Against smaller passes.**  ``decode`` may be on route ``prompt-pass`` too, built for fewer rows a pass
+    (``Session(pass_rows=)``): the same lines then hold the passes of ``session``, each with its one call of the
+    drafter, to the smaller passes of ``decode`` with theirs -- the form in which the largest pass is held where the
+    decode steps of its tokens cost too much (``pass_size_checks`` is that form for a session without a drafter).
+    The line ``parts`` holds the parts of both sides to the route's rule for their own chunk, and the lines name the
+    larger and the smaller passes.  What this form sees is what depends on the SIZE of a pass and of the drafter's
+    call behind it -- a buffer or an index that ends below the rows of the call -- and what the call does otherwise
+    than the drafter's pass in front of a part, which writes the last position of every smaller pass.  What it
+    cannot see is an error both sizes share, as rows a pass hands on wrong alike at every size; the comparison
+    against decode steps at the smaller size holds that.
+
+    Refused, each a ``ValueError`` in front of the first reset: sessions on other routes than the two, or a second
+    session on route ``prompt-pass`` whose passes are not smaller, or a prompt the rule cuts into the same parts for
+    both (a pass would be held to itself); sessions without a drafter or of two draft-token counts, of other
+    sequences or on two loads; fewer than two new tokens (no step would run); a run that would verify past the
+    capacity of either session; a record of either that keeps fewer steps than the run takes at most (the proposals
+    are read from it); a ``stream`` too short for the schedule."""
+    smaller = decode.prefill_route == PROMPT_PASS  # the other side on the route too: the same prompt in smaller passes
+    if session.prefill_route != PROMPT_PASS or (smaller and not decode.pass_chunk < session.pass_chunk):
+        raise ValueError(
+            f"drafted_prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step, or with one on route {PROMPT_PASS} "
+            "that feeds SMALLER passes (build that one with a smaller pass_rows=)"
+        )
+    # how the lines name the two sides, their routes and what fed their prompts
+    their_route = f"route {PROMPT_PASS} in smaller passes" if smaller else "route decode-step"
+    mine_fed, theirs_fed = ("the larger passes", "the smaller passes") if smaller else ("the passes", "the decode steps")
     if session.drafter is None or decode.drafter is None or session.draft_tokens != decode.draft_tokens:
         raise ValueError(
             "drafted_prompt_checks compares two sessions with a drafter (drafter=) built with the same draft_tokens=; got "
             f"draft_tokens={session.draft_tokens!r}{'' if session.drafter is not None else ' without a drafter'} on route {PROMPT_PASS} and "
-            f"draft_tokens={decode.draft_tokens!r}{'' if decode.drafter is not None else ' without a drafter'} on route decode-step"
+            f"draft_tokens={decode.draft_tokens!r}{'' if decode.drafter is not None else ' without a drafter'} on {their_route}"
         )
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
         raise ValueError("drafted_prompt_checks compares two sessions of the same sequences on one load (share=), both loaded")
@@ -3448,17 +3469,26 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         )
     calls = [list(prompts)] if isinstance(prompts[0], torch.Tensor) else [list(call) for call in prompts]
     asked, drafted = sum(int(call[0].numel()) for call in calls), session.draft_tokens
+    # the parts of either side on the route by its rule, written out a second time: what each must feed, and what the two must not share
+    tokens_of_calls = [int(call[0].numel()) for call in calls]
+    wanted = _parts_of(tokens_of_calls, session.pass_chunk, session.pass_model.page)
+    other_wanted = _parts_of(tokens_of_calls, decode.pass_chunk, decode.pass_model.page) if smaller else None
+    if wanted == other_wanted:
+        raise ValueError(
+            f"drafted_prompt_checks holds the passes of a session to SMALLER passes: a prompt of {asked} tokens is fed as {parts_text(wanted)} by both "
+            "sessions, so a pass would be held to itself (feed a longer prompt, or build the second with a smaller pass_rows=)"
+        )
     reach = asked + new + drafted - 1  # the last step starts at position asked + new - 2 at most and feeds draft_tokens + 1 tokens
-    for side, route in ((session, PROMPT_PASS), (decode, "decode-step")):
+    for side, route in ((session, f"route {PROMPT_PASS}"), (decode, their_route)):
         if side.capacity < reach:
             raise ValueError(
                 f"drafted_prompt_checks runs {new} new tokens behind a prompt of {asked} tokens at {drafted} draft tokens a step, up to position "
-                f"{reach - 1}; the session on route {route} was built for {side.capacity} positions per sequence"
+                f"{reach - 1}; the session on {route} was built for {side.capacity} positions per sequence"
             )
         if side.record_steps < new - 1:
             raise ValueError(
                 f"drafted_prompt_checks reads the drafter's proposals of every step from the record: a run of {new} new tokens takes up to "
-                f"{new - 1} steps and the session on route {route} keeps {side.record_steps} (record_steps)"
+                f"{new - 1} steps and the session on {route} keeps {side.record_steps} (record_steps)"
             )
     if stream is not None and len(stream) < new + drafted - 1:
         raise ValueError(
@@ -3467,25 +3497,32 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         )
     mine = _drafted_run(session, calls, new, stream)
     theirs = _drafted_run(decode, calls, new, stream)
-    on_kernels = _off_chains(session, f"route {PROMPT_PASS}") or _off_chains(decode, "route decode-step")
+    on_kernels = _off_chains(session, f"route {PROMPT_PASS}") or _off_chains(decode, their_route)
     layers, steps = len(session.model.geometry.layer_kinds), len(theirs.steps)
     said = "scheduled to keep 0, 1, .. in turn" if stream is not None else "on the drafter's own proposals"
     lines = [
-        f"draft tokens behind prompt passes against draft tokens behind decode steps ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, "
-        f"a prompt of {asked:,} tokens fed as {parts_text(mine.parts)}; {drafted} draft tokens a step, {new} new tokens in {steps} steps {said}; "
-        f"{layers} layers)"
+        f"draft tokens behind prompt passes against draft tokens behind {'smaller prompt passes' if smaller else 'decode steps'} "
+        f"({session.sequences} sequence{'s' if session.sequences > 1 else ''}, "
+        f"a prompt of {asked:,} tokens fed as {parts_text(mine.parts)}{f' against {parts_text(theirs.parts)}' if smaller else ''}; "
+        f"{drafted} draft tokens a step, {new} new tokens in {steps} steps {said}; {layers} layers)"
     ]
 
     def line(name: str, text: str) -> None:
         lines.append(f"  {name:<24}{text}")
 
-    wanted = _parts_of([int(call[0].numel()) for call in calls], session.pass_chunk, session.pass_model.page)
-    parts_ok = mine.parts == wanted and mine.calls == [int(call[0].numel()) for call in calls]
-    line("parts", f"the parts are those of the route's rule for {len(calls)} call{'s' if len(calls) > 1 else ''}, from host integers    {_verdict(parts_ok)}")
+    parts_ok = mine.parts == wanted and mine.calls == tokens_of_calls
+    of_rule = f"the parts are those of the route's rule for {len(calls)} call{'s' if len(calls) > 1 else ''}, from host integers"
+    if smaller:  # each side's parts are those of the rule for its own chunk
+        parts_ok = parts_ok and theirs.parts == other_wanted and theirs.calls == tokens_of_calls
+        of_rule = (
+            f"the parts of both sides are those of the route's rule for {len(calls)} call{'s' if len(calls) > 1 else ''}, at up to {session.pass_chunk:,} "
+            f"and up to {decode.pass_chunk:,} tokens per sequence a pass, from host integers"
+        )
+    line("parts", f"{of_rule}    {_verdict(parts_ok)}")
     position_ok = mine.position == theirs.position == asked and mine.kept == theirs.kept == 0
     line(
         "position",
-        f"behind {asked:,} prompt tokens the state of the passes stands at {mine.position:,} on token {mine.kept} of its state, the decode steps' at "
+        f"behind {asked:,} prompt tokens the state of {mine_fed} stands at {mine.position:,} on token {mine.kept} of its state, {theirs_fed}' at "
         f"{theirs.position:,} on token {theirs.kept}    {_verdict(position_ok)}",
     )
     pairs = [(a, b, f"layer {i}") for i, (own, other) in enumerate(zip(mine.standing, theirs.standing)) for a, b in zip(own, other)]
@@ -3506,11 +3543,11 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
     cache_ok, text = _alike(pairs, f"the keys and the values of the {front:,} positions in front of the last prompt position", on_kernels)
     written = [
         (route, at)
-        for route, at in ((PROMPT_PASS, _written_behind(mine.cache, front)), ("decode-step", _written_behind(theirs.cache, front)))
+        for route, at in ((f"route {PROMPT_PASS}", _written_behind(mine.cache, front)), (their_route, _written_behind(theirs.cache, front)))
         if at is not None
     ]
     if cache_ok and written:  # on every stack: the pass over the last prompt position is the first pass of the first step
-        cache_ok, text = False, f"the drafter's cache was WRITTEN behind the prompt, at position {written[0][1]:,} on route {written[0][0]}    FAIL"
+        cache_ok, text = False, f"the drafter's cache was WRITTEN behind the prompt, at position {written[0][1]:,} on {written[0][0]}    FAIL"
     elif cache_ok:
         verdict = text.rsplit("    ", 1)[1]
         text = f"{text.rsplit('    ', 1)[0]}; every position from {front:,} on holds the zeros of a reset cache    {verdict}"
@@ -3521,9 +3558,9 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         equal = sum(int(a[index] == b[index]) for a, b in zip(mine.steps, theirs.steps))
         differs = next((j for j, (a, b) in enumerate(zip(mine.steps, theirs.steps)) if a[index] != b[index]), None)
         ok = len(mine.steps) == steps and equal == steps
-        text = f"{what} of {equal} of {steps} steps equal to those behind the decode steps"
+        text = f"{what} of {equal} of {steps} steps equal to those behind {theirs_fed}"
         if len(mine.steps) != steps:
-            text += f" (the run behind the passes took {len(mine.steps)} steps)"
+            text += f" (the run behind {mine_fed} took {len(mine.steps)} steps)"
         elif differs is not None:
             text += f" (the first that differs is step {differs})"
         if on_kernels:
@@ -3552,7 +3589,7 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         text = f"the steps of both runs kept the counts they were scheduled to keep ({', '.join(str(count) for count in counts[1])})"
         if not as_scheduled:
             text = "a step did not keep the count it was scheduled to keep: " + "; ".join(
-                f"route {route} kept {', '.join(str(count) for count in kept)}" for route, kept in zip((PROMPT_PASS, "decode-step"), counts)
+                f"{route} kept {', '.join(str(count) for count in kept)}" for route, kept in zip((f"route {PROMPT_PASS}", their_route), counts)
             )
         text += f"; every count from 0 to {drafted} was kept at least once" if not never else f"; never kept: {', '.join(never)}"
         acceptance_ok = as_scheduled and not never
@@ -3561,7 +3598,8 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         else:
             line("acceptance", f"{text}    {_verdict(acceptance_ok)}")
             ok, gated = ok and acceptance_ok, gated + 1
-    line("block calls", f"the prompt took {mine.block_calls:,} block calls fed in passes and {theirs.block_calls:,} through decode steps    REPORTED")
+    fed_in, fed_through = ("fed in the larger passes", "in the smaller passes") if smaller else ("fed in passes", "through decode steps")
+    line("block calls", f"the prompt took {mine.block_calls:,} block calls {fed_in} and {theirs.block_calls:,} {fed_through}    REPORTED")
     session.reset(fresh=True)
     decode.reset(fresh=True)
     return Checks(lines, ok, gated)

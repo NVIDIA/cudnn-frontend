@@ -18,6 +18,11 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
   with the model's attention cache in pages on the routed side;
 * ONE pass of 8,192 rows with ONE call of the drafter of 8,191 rows against 8,192 decode steps and 8,191 passes of the
   drafter at one row, and the same prompt in passes of 1,024 rows;
+* the same comparison with a second session on the route on its other side, one that feeds SMALLER passes: the form the
+  GPU cell of the largest pass with a drafter runs (``test_model_sample_qwen_dense_prompt_rows.py``), here on the CPU
+  -- the call of that cell at the tiny widths, what the form sees (a call of the drafter that ends below its rows, a
+  call that is not what the drafter's pass in front of a part is) and what it leaves to the comparison against decode
+  steps (rows a pass hands on wrong alike at every size);
 * what the session calls for a prompt, in order, and on which plan;
 * what a session WITHOUT a drafter runs in front of a pass: nothing -- no tensor is made between the entry of the
   route's loop and the first block call of the pass, where the kernel check of a traced pass would count a launch;
@@ -247,6 +252,108 @@ def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_8192_decode
     assert "every position from 8,191 on holds the zeros of a reset cache" in _line(checks, "drafter cache, prompt")
     rows = 8192 if pass_rows is None else pass_rows
     assert written == [(position, rows - 1) for position in range(0, 8192, rows)], "one call of the drafter behind every pass, of its rows but one"
+
+
+# ---------------------------------------------------------------------- the comparison against smaller passes
+#: name -> (layer kinds, the tokens of the prompt's calls, draft tokens a step, the rows of a pass at most of the two sides (None: the
+#: family's 8,192), the parts the route's rule feeds the calls in on either side -- written out from host integers)
+SIZES = {
+    "70 tokens in one pass against 64 + 6": ((LA, FA, LA), (70,), 3, (None, 64), ([(0, 70)], [(0, 64), (64, 6)])),
+    "65 tokens in one pass against 64 + a part of one token": ((LA, FA, LA), (65,), 5, (None, 64), ([(0, 65)], [(0, 64), (64, 1)])),
+    "128 + 72 against 3 x 64 + 8": ((LA, FA, LA), (200,), 3, (128, 64), ([(0, 128), (128, 72)], [(0, 64), (64, 64), (128, 64), (192, 8)])),
+    "two calls of 100 and 50, four layers": (
+        (LA, LA, LA, FA),
+        (100, 50),
+        5,
+        (None, 64),
+        ([(0, 100), (100, 28), (128, 22)], [(0, 64), (64, 36), (100, 28), (128, 22)]),
+    ),
+}
+
+
+def _beside(built, pass_rows):
+    """One more session with a seeded drafter on the route, on the load of ``built`` and loaded: it feeds its prompt in passes
+    of ``pass_rows`` rows at most (None: the family's 8,192)."""
+    from model_samples import Session, TextIO
+    from model_samples.qwen_dense import QwenDenseDrafter
+
+    model, drafts = built.routed.model, dict(share=built.plain, draft_tokens=built.drafted)
+    common = dict(sequences=1, stack="reference", device="cpu", capacity=built.routed.capacity)
+    session = Session(
+        model, TextIO.synthetic(model.geometry.vocab), drafter=QwenDenseDrafter.seeded(model), prefill=ROUTE, pass_rows=pass_rows, **drafts, **common
+    )
+    session.load()
+    return session
+
+
+def _calls_of_the_drafter(session):
+    """What the drafter of ``session`` is called for behind its passes from here on: a list of (position, rows)."""
+    written, write = [], session.drafter.write
+    session.drafter.write = lambda call, weights, cache, hidden, ids, position: (
+        written.append((position, hidden.shape[0])),
+        write(call, weights, cache, hidden, ids, position),
+    )[1]
+    return written
+
+
+@pytest.mark.parametrize("name", list(SIZES))
+def test_draft_tokens_behind_prompt_passes_are_those_behind_smaller_prompt_passes(name):
+    """The comparison with a session on the route on both sides: the passes of one, each with its one call of the drafter,
+    against the SMALLER passes of the other with theirs -- every line of the comparison against decode steps, exact, the
+    parts of both sides held to the route's rule for their own rows.  One pass against two; against a pass and a part
+    of one token, where the last row is a pass's own on one side and a decode step's on the other; two passes against
+    four; a prompt in two calls.  The smaller passes are then held to the decode steps: what the larger are held to
+    through them."""
+    from model_samples import loop, tie_out
+
+    kinds, pieces, drafted, (rows, smaller_rows), (parts, smaller_parts) = SIZES[name]
+    built = _sessions(kinds, pieces, drafted, rows)
+    smaller = _beside(built, smaller_rows)
+    checks = tie_out.drafted_prompt_checks(built.routed, smaller, built.calls, NEW, built.stream)
+    _all_pass(checks)
+    steps = {3: 10, 5: 8}[drafted]
+    assert checks.lines[0] == (
+        f"draft tokens behind prompt passes against draft tokens behind smaller prompt passes (1 sequence, a prompt of {built.asked} tokens fed as "
+        f"{loop.parts_text(parts)} against {loop.parts_text(smaller_parts)}; {drafted} draft tokens a step, {NEW} new tokens in {steps} steps "
+        f"scheduled to keep 0, 1, .. in turn; {len(kinds)} layers)"
+    )
+    calls = f"{len(pieces)} call{'s' if len(pieces) > 1 else ''}"
+    assert f"the parts of both sides are those of the route's rule for {calls}, at up to {rows or 8192:,} and up to 64 tokens" in _line(checks, "parts")
+    stands = f"the state of the larger passes stands at {built.asked} on token 0 of its state, the smaller passes' at {built.asked} on token 0"
+    assert stands in _line(checks, "position")
+    assert f"every position from {built.asked - 1} on holds the zeros of a reset cache" in _line(checks, "drafter cache, prompt")
+    assert f"the {drafted} proposals of the drafter of {steps} of {steps} steps equal to those behind the smaller passes" in _line(checks, "draft proposals")
+    assert " block calls fed in the larger passes and " in _line(checks, "block calls") and " in the smaller passes    REPORTED" in _line(checks, "block calls")
+    assert built.routed.state.position == 0 and smaller.state.position == 0, "both sessions are left reset"
+    own = tie_out.drafted_prompt_checks(built.routed, smaller, built.calls, NEW)
+    _all_pass(own, scheduled=False)
+    assert " steps on the drafter's own proposals; " in own.lines[0]
+    _all_pass(tie_out.drafted_prompt_checks(smaller, built.decode, built.calls, NEW, built.stream))
+
+
+def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_eight_passes_of_1024_rows_leave():
+    """The call the GPU cell of the largest pass with a drafter makes (``test_model_sample_qwen_dense_prompt_rows.py``), here
+    on the CPU at the tiny widths: a prompt of 8,192 tokens of one sequence as ONE pass of 8,192 rows with ONE call of
+    the drafter of 8,191 rows behind it, against the same prompt in eight passes of 1,024 rows of a second session on
+    the load, each behind the drafter's pass over the position in front of it and in front of its call of 1,023 rows.
+    Every line is exact; no decode step of the prompt runs on either side, which is what lets the cell run where the
+    8,192 decode steps of the test above cost too much."""
+    from model_samples import tie_out
+
+    built = _sessions((LA, FA, LA), (8192,), 3, new=12, plain_route=ROUTE)
+    smaller = _beside(built, 1024)
+    written, written_smaller = _calls_of_the_drafter(built.routed), _calls_of_the_drafter(smaller)
+    checks = tie_out.drafted_prompt_checks(built.routed, smaller, built.calls, 12, built.stream)
+    _all_pass(checks)
+    assert checks.lines[0] == (
+        "draft tokens behind prompt passes against draft tokens behind smaller prompt passes (1 sequence, a prompt of 8,192 tokens fed as 8,192 tokens "
+        "against 8 x 1,024 tokens; 3 draft tokens a step, 12 new tokens in 5 steps scheduled to keep 0, 1, .. in turn; 3 layers)"
+    )
+    assert "at up to 8,192 and up to 1,024 tokens per sequence a pass, from host integers" in _line(checks, "parts")
+    assert "kept the counts they were scheduled to keep (0, 1, 2, 3, 0); every count from 0 to 3 was kept at least once" in _line(checks, "acceptance")
+    assert "every position from 8,191 on holds the zeros of a reset cache" in _line(checks, "drafter cache, prompt")
+    assert written == [(0, 8191)], "one call of the drafter behind the one pass, of its rows but one"
+    assert written_smaller == [(position, 1023) for position in range(0, 8192, 1024)], "one call behind every smaller pass, of its rows but one"
 
 
 # ---------------------------------------------------------------------- what the session calls for a prompt
@@ -806,6 +913,130 @@ def test_what_the_comparison_refuses(three_cases):
         assert routed.state.position == 9 and decode.state.position == 9, what
     routed.reset(fresh=True)
     decode.reset(fresh=True)
+
+
+def _a_call_that_ends_at_the_rows_of_a_page(session, monkeypatch):
+    """The call behind a pass is made over the rows of the first page of the part and no further: a buffer that ends below the
+    rows of a larger pass.  A pass of up to a page is called for as it was."""
+    write = session._write
+
+    def cut(normed, ids, position, tokens):
+        kept = min(tokens, PAGE)
+        rows = normed.unflatten(0, (session.sequences, tokens))[:, :kept].reshape(-1, normed.shape[1])
+        write(rows, ids.view(session.sequences, tokens)[:, :kept].reshape(-1), position, kept)
+
+    monkeypatch.setattr(session, "_write", cut)
+
+
+def _the_rows_a_pass_hands_on_are_zero(session, monkeypatch):
+    """Every final-norm row a pass hands on is zero: the rows the drafter's call behind it is made on, and its last row, which
+    the drafter's next pass reads from the state.  Wrong alike at every size of a pass."""
+    prompt_pass = session.model.prompt_pass
+
+    def wrong(call, weights, state, ids, tokens, every_row=False):
+        out = prompt_pass(call, weights, state, ids, tokens, True)
+        state.pass_hidden.zero_()
+        return (out[0], out[1], torch.zeros_like(out[2])) if every_row else out[:2]
+
+    monkeypatch.setattr(session.model, "prompt_pass", wrong)
+
+
+def test_what_the_comparison_against_smaller_passes_sees_and_what_it_leaves_to_the_decode_steps(three_cases, monkeypatch):
+    """A prompt of 70 tokens as one pass against passes of 64 rows, and the passes of 64 rows against decode steps, with one
+    defect at a time in BOTH sessions on the route -- where a session's own code would have it.
+
+    * A call of the drafter that ends below its rows: only the larger pass has rows beyond the cut, so the comparison
+      against smaller passes fails the line of the drafter's cache (and the proposals and the cache at the end with
+      it), and the comparison of the smaller passes against decode steps passes every line.
+    * Zero rows in place of the final-norm rows in the call behind a pass: the last position of a smaller pass is
+      written by the drafter's pass in front of the next part and not by the call, so the comparison against smaller
+      passes fails the line too.
+    * Zero rows wherever a pass hands its rows on, to the call and to the state: the two sizes agree on the wrong
+      cache and every line of the comparison against smaller passes prints PASS -- the comparison against decode
+      steps fails the last rows and the drafter's cache.
+
+    A write over the last prompt position on the side of the smaller passes fails the line with the name of that
+    side."""
+    from model_samples import tie_out
+
+    built = three_cases[TWO_PASSES]
+    whole, smaller, arguments = _beside(built, None), built.routed, (built.calls, NEW, built.stream)
+    of_the_drafter = ["drafter cache, prompt", "draft proposals", "drafter cache, end"]
+    _all_pass(tie_out.drafted_prompt_checks(whole, smaller, *arguments))
+    with monkeypatch.context() as planted:
+        for session in (whole, smaller):
+            _a_call_that_ends_at_the_rows_of_a_page(session, planted)
+        sizes = tie_out.drafted_prompt_checks(whole, smaller, *arguments)
+        steps = tie_out.drafted_prompt_checks(smaller, built.decode, *arguments)
+    assert not sizes.ok and _failing(sizes) == of_the_drafter, sizes.lines
+    _all_pass(steps)
+    with monkeypatch.context() as planted:
+        for session in (whole, smaller):
+            _zero_rows(session, planted)
+        sizes = tie_out.drafted_prompt_checks(whole, smaller, *arguments)
+    assert not sizes.ok and _failing(sizes) == of_the_drafter, sizes.lines
+    with monkeypatch.context() as planted:
+        _the_rows_a_pass_hands_on_are_zero(whole, planted)  # the model of both sessions
+        sizes = tie_out.drafted_prompt_checks(whole, smaller, *arguments)
+        steps = tie_out.drafted_prompt_checks(smaller, built.decode, *arguments)
+    _all_pass(sizes)
+    assert not steps.ok and _failing(steps) == ["last rows", *of_the_drafter], steps.lines
+    with monkeypatch.context() as planted:
+        _a_write_over_the_last_position(smaller, planted)
+        sizes = tie_out.drafted_prompt_checks(whole, smaller, *arguments)
+    assert not sizes.ok and _failing(sizes) == ["drafter cache, prompt"], sizes.lines
+    assert "WRITTEN behind the prompt, at position 69 on route prompt-pass in smaller passes    FAIL" in _line(sizes, "drafter cache, prompt")
+
+
+def test_what_the_comparison_refuses_of_a_second_session_on_the_route(three_cases):
+    """With a session on the route on its other side the comparison holds larger passes to SMALLER ones.  Refused, each a
+    ``ValueError`` that names what is asked, in front of the first reset: a second session whose passes are larger, or
+    of the same rows; a prompt the route's rule cuts into the same parts for both, where a pass would be held to
+    itself; and, with the name of the side, two draft-token counts, a run past the capacity, a record that keeps too
+    few steps."""
+    from model_samples import Session, TextIO, tie_out
+    from model_samples.qwen_dense import QwenDenseDrafter
+
+    built = three_cases[TWO_PASSES]
+    smaller, plain, calls = built.routed, built.plain, built.calls
+    whole, alike = _beside(built, None), _beside(built, 64)
+    model = smaller.model
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=1, stack="reference", device="cpu", capacity=built.asked + NEW + 3, prefill=ROUTE, pass_rows=64)
+    two_drafts = Session(model, text, share=plain, draft_tokens=2, drafter=QwenDenseDrafter.seeded(model), **common)
+    short = Session(model, text, share=plain, draft_tokens=3, drafter=QwenDenseDrafter.seeded(model), **{**common, "capacity": built.asked + NEW + 1})
+    few = Session(model, text, share=plain, draft_tokens=3, drafter=QwenDenseDrafter.seeded(model), record_steps=NEW - 2, **common)
+    for session in (two_drafts, short, few):
+        session.load()
+    for session in (whole, smaller):
+        session.prefill([built.prompt[:9]])
+    not_smaller = r"or with one on route prompt-pass that feeds SMALLER passes \(build that one with a smaller pass_rows=\)"
+    refused = {
+        "a second session whose passes are larger": ((smaller, whole, calls, NEW), not_smaller),
+        "a second session of the same rows": ((smaller, alike, calls, NEW), not_smaller),
+        "a prompt both feed in the same parts": (
+            (whole, smaller, [[built.prompt[:60]]], NEW),
+            "a prompt of 60 tokens is fed as 60 tokens by both sessions, so a pass would be held to itself",
+        ),
+        "two draft-token counts": (
+            (whole, two_drafts, calls, NEW),
+            "draft_tokens=3 on route prompt-pass and draft_tokens=2 on route prompt-pass in smaller passes",
+        ),
+        "a run past the capacity": (
+            (whole, short, calls, NEW),
+            f"the session on route prompt-pass in smaller passes was built for {built.asked + NEW + 1} positions per sequence",
+        ),
+        "a record that keeps too few steps": (
+            (whole, few, calls, NEW),
+            rf"the session on route prompt-pass in smaller passes keeps {NEW - 2} \(record_steps\)",
+        ),
+    }
+    for what, (arguments, sentence) in refused.items():
+        with pytest.raises(ValueError, match=sentence):
+            tie_out.drafted_prompt_checks(*arguments)
+        assert whole.state.position == 9 and smaller.state.position == 9, what
+    whole.reset(fresh=True)
+    smaller.reset(fresh=True)
 
 
 def test_the_lines_of_the_comparison_are_reported_where_a_side_ran_a_kernel_row(monkeypatch):

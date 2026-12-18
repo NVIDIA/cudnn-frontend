@@ -392,9 +392,11 @@ does not hold is printed as not known and ignored, so a new name for one of them
       `tie_out.drafted_prompt_checks`, whose other side feeds through decode steps: there every prompt position is
       written by `wiring.draft_pass`, on the route the positions of a part but the last by `wiring.draft_write`,
       which is written out beside `draft_pass` and not factored out of it (a shared prefix would be wrong alike on
-      both routes); the pass in front of a part and the passes of a step are `draft_pass` on both. The program
-      refuses the flag beside draft tokens until a run holds that comparison in its own verdict. Detector:
-      `test/python/misc/test_model_samples_prompt_drafts.py`.
+      both routes); the pass in front of a part and the passes of a step are `draft_pass` on both. A pass with a
+      drafter above 1,024 rows is held to passes of that size by the same check with a second session on the route
+      on its other side (`Session(pass_rows=)`): on the host beside the one direct cell, on a GPU at one sequence.
+      The program refuses the flag beside draft tokens until a run holds that comparison in its own verdict.
+      Detector: `test/python/misc/test_model_samples_prompt_drafts.py`.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
