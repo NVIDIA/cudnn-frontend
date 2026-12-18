@@ -1172,6 +1172,27 @@ pytest -q -n 8 -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa
   sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/frost/test_sdpa_fwd_sm120_half_exact_contract.py sdpa/frost/test_sdpa_fwd_decode_sm120.py
 ```
 
+### SM90 multi-Q with dense Q and paged KV
+
+| Explicit graph plan | Types | Outputs | Repeatability | Batch invariance |
+| --- | --- | --- | --- | --- |
+| 20541, exact D64, D128, D192/V128, D192 and D256 | FP16, BF16 | O and FP32 Stats | Byte-identical | Byte-identical on the tested unmasked requests |
+
+The forward tests exercise independent K and V page tables, empty KV, partial
+Q and KV tiles and NaN padding. The fixed-plan byte checks run under concurrent
+load and compare fresh allocations after removing, duplicating and reordering
+requests. Separate FP64 references check the outputs. The paged graph has no
+backward path. These checks compare bytes within a run and add no golden files.
+
+On H100 and H200 SXM with Torch 2.14.1+cu130 and CuTe DSL 4.8.0 (cu13),
+all 18 tests passed on each of cuDNN 9.24.0, 9.30.0 and 9.31.0. Separate
+cold-cache runs on H100 with 9.31.0 passed all 18 with each DSL compiler
+(cu12 and cu13) under the same CUDA 13 runtime. Run from `test/python` with
+
+```bash
+python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_sm90.py -k 'admission or multi_q'
+```
+
 ### SM90 paged MLA decode forward
 
 Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3

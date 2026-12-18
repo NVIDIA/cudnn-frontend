@@ -50,6 +50,8 @@ from cudnn.sdpa.fwd.config_sm90 import (
     FP8_KV_TILES as _SM90_FP8_KV_TILES,
     D64_FP8 as _SM90_D64_FP8,
     MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
+    MULTI_Q_PAGED_FEATURES as _SM90_MULTI_Q_PAGED_FEATURES,
+    MULTI_Q_PAGED_GEOMETRY as _SM90_MULTI_Q_PAGED_GEOMETRY,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
     D128_CLAIM_WORKSPACE_BYTES as _SM90_D128_CLAIM_WORKSPACE_BYTES,
@@ -6501,6 +6503,18 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR or self.tile_m == 128)
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
+        # The half multi-Q page loader is available by tile pin only. Keep unpinned and batch-invariant routes unchanged.
+        if (
+            selected_kernel is None
+            and self.paged
+            and self.tile_m == 128
+            and (d_qk, d_v) in _SM90_MULTI_Q_PAGED_GEOMETRY
+            and not (self.thd or self.batch_invariant or self._fp8)
+        ):
+            from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q.contract import Geometry
+
+            self._not_implemented_error_if(declared != _SM90_MULTI_Q_PAGED_FEATURES, "paged multi-Q supports only dense queries and per-batch lengths")
+            self._selected_kernel = selected_kernel = Geometry(flavor=(d_qk, d_v), kv_tile=_SM90_MULTI_Q_PAGED_GEOMETRY[(d_qk, d_v)][0])
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
         if self._fp8 and (d_qk, d_v) == _SM90_D64_FP8 and self.tile_m in (None, 128):
             # Per-tensor FP8 D64 runs the multi-Q body on 128-byte padded rows, never the half D64 / D512 bodies.
@@ -6510,6 +6524,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             # head dims keep the D512 body and meet its tile refusal below ("tiles other than 64/64").
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
         tile_m, tile_n = _sm90_flavor_tiles(self.flavor)
+        paged_multi_q = self.paged and tile_m == 128 and not self._fp8
+        if paged_multi_q:
+            tile_n = _SM90_MULTI_Q_PAGED_GEOMETRY[self.flavor][0]
 
         ragged_th = False
         if self.kv_scale_th and self.thd and not self.paged:
@@ -6828,7 +6845,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
             # D192/V128 has only the overlapped loop; D128's overlap switch is read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D192_128_FLAVOR
+            intra_wg_overlap=paged_multi_q
+            or self.flavor == _SM90_D192_128_FLAVOR
             or (self.flavor in _SM90_MULTI_Q_GEOMETRY and _SM90_MULTI_Q_GEOMETRY[self.flavor][2] and D128_INTRA_WG_OVERLAP and not self.batch_invariant),
             # D128 only: the persistent-loop switch and, on a causal plan, its walk. The class's D128 placement is the
             # one-tile v1 loop.
