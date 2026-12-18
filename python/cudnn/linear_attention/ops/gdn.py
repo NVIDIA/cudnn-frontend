@@ -2355,6 +2355,9 @@ def gated_delta_net_summary(
     semantics match :func:`gated_delta_net` (k ``[total_tokens, HK, K]``, v ``[total_tokens, HV, V]``, g/beta
     ``[total_tokens, HO]``, cu_seqlens ``[N+1]`` int32/int64); ``initial_state`` is float32.
 
+    For BF16, ``gdn_summary_frost`` forms the state-update residual for ``H``
+    in FP32 before rounding it once, matching ``gdn_frost``.
+
     Args:
         use_beta_sigmoid_in_kernel: apply ``sigmoid(beta)`` in the kernel; ``beta`` then holds raw logits.
         safe_gate: ``g`` is read as ``-exp(a_log) * softplus(g + dt_bias)``; ``a_log`` / ``dt_bias`` ``[HO]`` (fp32/bf16/fp16)

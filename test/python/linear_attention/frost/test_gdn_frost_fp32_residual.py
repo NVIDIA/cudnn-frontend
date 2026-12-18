@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from cudnn.linear_attention.ops import gated_delta_net, gated_delta_net_summary, gated_delta_product
+from cudnn.linear_attention.ops import gated_delta_net, gated_delta_net_summary, gated_delta_product, gated_delta_product_summary
 
 from linear_attention.test_la import frost_la_unavailable
 
@@ -43,17 +43,18 @@ def cancellation_inputs(dim_k, dim_v, active, *, tokens=33, num_householder=1):
     return (q, k, v, gate, beta, cu), seed, expected
 
 
-def summary_cancellation_inputs(dim_k, dim_v, active, *, tokens=97):
+def summary_cancellation_inputs(dim_k, dim_v, active, *, tokens=97, num_householder=1):
     """Build the midpoint projection in one chunk and consume it in the next."""
     projected = active + 64
     q = torch.zeros(tokens, 1, dim_k, dtype=torch.bfloat16, device="cuda")
-    k = torch.zeros_like(q)
+    updates = tokens * num_householder
+    k = torch.zeros(updates, 1, dim_k, dtype=torch.bfloat16, device="cuda")
     k[active, :, :2] = 1
     k[projected, :, 0], k[projected, :, 1] = 1, 1 / 256
-    v = torch.zeros(tokens, 1, dim_v, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros(updates, 1, dim_v, dtype=torch.bfloat16, device="cuda")
     v[active], v[projected] = 1, 1
     gate = torch.zeros(tokens, 1, dtype=torch.float32, device="cuda")
-    beta = torch.zeros(tokens, 1, dtype=torch.bfloat16, device="cuda")
+    beta = torch.zeros(updates, 1, dtype=torch.bfloat16, device="cuda")
     beta[active], beta[projected] = 1, 0.5
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     seed = torch.zeros(1, 1, dim_v, dim_k, device="cuda")
@@ -114,6 +115,19 @@ def test_backward_retains_projection_residual(checkpoint):
     (d_beta,) = torch.autograd.grad(final_state[0, 0, 0, 0], (leaves[4],))
     torch.testing.assert_close(d_beta[active, 0].float(), torch.tensor(-1 / 256, device="cuda"), rtol=0, atol=0)
     assert torch.count_nonzero(torch.cat((d_beta[:active], d_beta[active + 1 :]))) == 0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("transition", [False, True], ids=["state-only", "transition"])
+def test_gdp_summary_retains_projection_residual(transition):
+    """Check the shared recompute kernel directly as well as the H chain that also produces the transition."""
+    args, seed, expected = summary_cancellation_inputs(64, 64, 17, tokens=64, num_householder=2)
+    options = dict(num_householder=2, initial_state=seed, batch_invariant=True, plan_name="gdp_summary_frost")
+    if transition:
+        state, _ = gated_delta_product_summary(*args[1:], **options)
+    else:
+        state, _, _ = torch.ops.cudnn.gated_delta_product_summary(*args[1:], output_transition=False, **options)
+    torch.testing.assert_close(state, expected.float(), rtol=0, atol=0)
 
 
 @pytest.mark.L0

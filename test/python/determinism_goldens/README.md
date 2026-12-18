@@ -120,7 +120,10 @@ this pack), and a measurement that the second-stream work overlaps the replays.
 ### FROST GDN and GDP state-update residuals (2026-12-19)
 
 The cancellation cases in `test_gdn_frost_fp32_residual.py` cover GDN forward, summary and backward,
-plus GDP backward with K=V=64 and two Householder updates per token.
+plus GDP summary and backward with K=V=64 and two Householder updates per token.
+The two-chunk GDP summary tests exercise both state-only recomputation and
+the fused state and transition path. Each builds a state at expanded row 17
+and checks the cancellation at row 81.
 With a single active update, the GDP final-state coordinate is exactly
 `1 - 1/512` and its derivative with respect to the active beta is `-1/256`
 with either saved or recomputed checkpoints.
@@ -133,14 +136,17 @@ and backward goldens. No records were regenerated.
 
 For `gdp_step_frost`, the open-chunk replay includes a one-token call between
 prefill calls. All paths keep the same packed BF16 subtraction so splitting a
-sequence preserves the output bytes. Both GPUs also passed the five split,
-one-token and fill cases selected by `python -m pytest linear_attention/test_la.py
--k 'gdp_open_chunk_one_token_calls_match_one_call or gdp_open_chunk_every_split_of_a_block or gdp_open_chunk_fill_leaves_the_slot_of_the_steps'`.
+sequence preserves the output bytes. Both GPUs also passed the 57
+`linear_attention/test_la.py` cases selected by
+`-k 'gdp_open_chunk or gdp_call_invariant or gdp_step_engine'`, including
+the state pool without open slots. For a pool without slots PyTorch only
+needs to track mutations of the initial state. The slot path also mutates
+the open-chunk buffer.
 
 | GPU | Runtime | Cancellation | GDN determinism | GDP determinism |
 | --- | --- | --- | --- | --- |
-| SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 38 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
-| B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 38 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
+| SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
+| B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
 
 ### Fused GDP block (2026-12-14)
 
