@@ -93,6 +93,7 @@ _all_recordings = []  # every function's recordings, released at exit before the
 _signatures = itertools.count()  # one number per combination of argument types, env and stream parameter
 _torch = None  # torch, imported on first use
 _raw_current_stream = None  # cudnn._torch_stream._raw_current_stream
+_as_torch_stream = None  # cudnn._torch_stream.as_torch_stream
 _stream_types = None
 _Recorder = None  # the TorchDispatchMode recordings run under, made on first use
 _Zeroing = None  # the TorchDispatchMode that zero-fills new tensors (verify mode)
@@ -230,10 +231,11 @@ def _binder(parameters):
 
 
 def _load():
-    global _torch, _raw_current_stream
+    global _torch, _raw_current_stream, _as_torch_stream
     import torch
 
     from cudnn._torch_stream import _raw_current_stream
+    from cudnn._torch_stream import as_torch_stream as _as_torch_stream
 
     _torch = torch
     _TENSORS.update((torch.Tensor, torch.nn.Parameter))
@@ -823,7 +825,7 @@ class _Recording:
             buffers = [strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype in self.dense]  # faster than torch.empty
             buffers.extend([empty(size, dtype=byte, device=device) for size, _ in self.arenas])
             return buffers
-        side = torch.cuda.ExternalStream(stream, device=device)
+        side = _as_torch_stream(stream, device)  # never ExternalStream(0): before torch 2.13 that is an unrelated stream
         buffers = []
         for shape, stride, dtype, on in self.outputs:
             if on:

@@ -166,6 +166,45 @@ def test_a_less_aligned_call_runs_the_wrapper():
             plain(**shifted)
 
 
+def test_explicit_default_stream_replay_never_wraps_it(monkeypatch):
+    """torch on a side stream and current_stream=CUstream(0): the replay places its outputs on torch's default stream,
+    which the launch uses. torch.cuda.ExternalStream(0) is a different, non-blocking stream before torch 2.13."""
+    import functools
+
+    from cuda.bindings import driver as cuda
+    from cudnn.cpp_launcher import cpp_launched
+    from cudnn.gemm.cutedsl.grouped.backend_utils import LAUNCHER_ENV
+
+    kind, kwargs = CASES["gemm_bf16"]()
+    plain = launched_wrapper(kind)[1]
+    python_calls = []
+
+    @functools.wraps(plain)
+    def counted(*args, **kw):
+        python_calls.append(1)
+        return plain(*args, **kw)
+
+    run = cpp_launched(counted, env=LAUNCHER_ENV, stream="current_stream")
+    kwargs = dict(kwargs, current_stream=cuda.CUstream(0))
+    ambient = torch.cuda.Stream()
+    ambient.wait_stream(torch.cuda.current_stream())
+    original_external_stream = torch.cuda.ExternalStream
+
+    def external_stream(handle, *args, **kw):
+        assert int(handle) not in (0, 1), f"ExternalStream({int(handle)})"
+        return original_external_stream(handle, *args, **kw)
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", external_stream)
+    with torch.cuda.stream(ambient):
+        for _ in range(2):  # compile, record
+            call(run, kwargs, {})
+        assert the_recording(run).side
+        recorded = len(python_calls)
+        replayed_outputs = call(run, kwargs, {})
+        assert len(python_calls) == recorded, "the third call ran the Python wrapper instead of the replay"
+    assert_same_outputs(replayed_outputs, call(plain, dict(kwargs), {}))
+
+
 @pytest.mark.parametrize("case", ["quant_mxfp8_amax", "wgrad_bf16"])
 def test_outputs_are_allocated_on_the_launch_stream(case):
     """A launch stream other than torch's current one: a replay allocates its outputs there, on each call's stream."""
