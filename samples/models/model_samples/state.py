@@ -437,15 +437,20 @@ class PagedKvCache:
     def for_pass(self, tokens: int) -> "PagedKvCache":
         """The same pool as a pass that inserts ``tokens`` positions per sequence takes it, as :meth:`KvCache.for_pass`: this
         object at the tokens per sequence of its tables, its token-0 form at one.  A pool has the position and slot rows
-        of those two counts and of no other, so any other count is a ``ValueError`` that names both."""
+        of those two counts and of no other, so any other count is a ``ValueError`` that names both -- one count on the
+        token-0 form, whose table is that of one token alone."""
         if tokens == self.table.tokens:
             return self if self.tabled else PagedKvCache(self.pool, self.pages, self.table, tokens, self.first, self.sequences)
         if tokens == 1:
             return self.first_token()
-        raise ValueError(
-            f"this attention cache has the position and slot tables of passes of {self.table.tokens} tokens per sequence and of 1; "
-            f"a pass of {tokens} was handed it"
-        )
+        raise ValueError(f"this attention cache has the position and slot tables of passes of {self._counts_held()}; a pass of {tokens} was handed it")
+
+    def _counts_held(self) -> str:
+        """The tokens per sequence this pool's tables hold rows for, as a refusal names them: those of its table and one,
+        which on the token-0 form are the same count and are named once."""
+        if self.table.tokens == 1:
+            return "1 token per sequence"
+        return f"{self.table.tokens} tokens per sequence and of 1"
 
     def for_write(self, tokens: int) -> "PagedKvCache":
         """The same pool as a call takes it that inserts ``tokens`` positions per sequence through ``write`` and reads no
@@ -524,7 +529,7 @@ class PagedKvCache:
         if not self.tabled:
             raise ValueError(
                 f"this attention cache is taken at {self.tokens} positions per sequence by a call that writes it through its accessors; its tables "
-                f"hold the position and slot rows of passes of {self.table.tokens} tokens per sequence and of 1, and none of this count"
+                f"hold the position and slot rows of passes of {self._counts_held()}, and none of this count"
             )
 
     def _starts(self, position: int) -> None:

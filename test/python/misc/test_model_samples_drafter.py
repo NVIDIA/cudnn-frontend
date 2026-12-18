@@ -1623,6 +1623,20 @@ def test_the_drafters_call_behind_a_prompt_pass_writes_a_pool_of_pages_as_it_wri
         ValueError, match=f"^this attention cache has the position and slot tables of passes of 4 tokens per sequence and of 1; a pass of {rows}"
     ):
         pool.for_pass(rows)  # a pass of the drafter still takes the pool at the two counts of its tables alone
+    # the token-0 form of the pool has the table of ONE count: both refusals name that count once, not as two counts that are the same
+    one = pool.first_token()
+    assert (one.tokens, one.table.tokens, one.tabled) == (1, 1, True) and one.for_write(1) is one and one.for_write(rows).tabled is False
+    no_rows_of_one = (
+        f"^this attention cache is taken at {rows} positions per sequence by a call that writes it through its accessors; its tables hold the position "
+        "and slot rows of passes of 1 token per sequence, and none of this count$"
+    )
+    for asks in (one.for_write(rows).at, one.for_write(rows).attended):
+        with pytest.raises(ValueError, match=no_rows_of_one):
+            asks(0)
+    with pytest.raises(
+        ValueError, match=f"^this attention cache has the position and slot tables of passes of 1 token per sequence; a pass of {rows} was handed it$"
+    ):
+        one.for_pass(rows)
     for count in (0, -1, True, 2.0):
         with pytest.raises(ValueError, match="^a call inserts a whole number of positions per sequence, from 1; got "):
             pool.for_write(count)
