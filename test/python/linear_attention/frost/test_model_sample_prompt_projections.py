@@ -15,7 +15,9 @@ pass):
 
 * **accept** -- prompts through ``tie_out.prompt_checks`` against decode steps of the reference stack on the same load:
   the seven lines of the held pass byte for byte (the chain's result goes on behind every kernel row, so the pass is
-  one of reference chains); every call of a kernel row inside the band of its row against its twin, element by
+  one of reference chains) -- and, where the gated attention block serves the attention layer of the pass (the run's
+  own table of a pass names it), the ids of the pass as the run makes it on an eighth gated line, ``next token``;
+  every call of a kernel row inside the band of its row against its twin, element by
   element, and every row of its output at a cosine above 0.999 against the twin's row beside it (``blocks of a
   pass``, whose count is the count of kernel rows in the plan of the pass; the largest distance of an element is
   printed with the count beyond 0.02 and gates nothing); the pass as the run makes it against the decode steps
@@ -322,7 +324,10 @@ def _a_pass_holds(out, sequences, tokens, rows):
     header, body, named = _case(out, sequences, [tokens])
     several = f"{sequences} sequence{'s' if sequences > 1 else ''}"
     assert body[0] == f"prompt passes against decode steps ({several}, a prompt of {tokens} tokens fed as {tokens:,} tokens; {LAYERS} layers)", body[0]
-    assert header.endswith(": 7 lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
+    # the seven lines of the held pass; and, where the run's table of a pass names the gated attention block for the attention layer, the ids of
+    # the pass as the run makes it (``next token``): one more gated line
+    gated = 7 + area._pass_has_the_block(out.splitlines())
+    assert header.endswith(f": {gated} lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "behind every kernel row the chain's result goes on: a pass of reference chains"
@@ -404,7 +409,8 @@ def test_what_the_rows_of_the_projections_do_not_serve(sequences):
     assert all(line.endswith("    PASS") for line in held), held
     # the pass one row past the row: held byte for byte, and no call of the in-projection judged -- it ran on its chain
     header, body, named = _case(out, sequences, [over])
-    assert header.endswith(": 7 lines gated by their bytes or integers")
+    gated = 7 + area._pass_has_the_block(out.splitlines())  # ... and the ids of the pass as the run makes it, where the gated attention block serves
+    assert header.endswith(f": {gated} lines gated by their bytes or integers")
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES)
     judged = [line.split()[0] for line in body if "[band: " in line and line.startswith("    ")]
     assert IN not in judged and OUT not in judged, f"no kernel row of a projection served this pass: {judged}"
@@ -412,7 +418,9 @@ def test_what_the_rows_of_the_projections_do_not_serve(sequences):
     assert len(judged) == count and named["blocks of a pass"].startswith(
         f"  blocks of a pass  {count} of {count} kernel row{'s' if count != 1 else ''} of the passes inside their bands against "
     ), named["blocks of a pass"]
-    frost_routing.measured(key, f"{len(held)} lines PASS; a pass of {sequences} x {over} tokens on the in-projection's chain: 7 lines gated, byte-identical")
+    frost_routing.measured(
+        key, f"{len(held)} lines PASS; a pass of {sequences} x {over} tokens on the in-projection's chain: {gated} lines gated, byte-identical"
+    )
 
 
 @pytest.mark.L1
@@ -434,7 +442,8 @@ def test_the_longest_prompt_pass_runs_its_out_projection_on_the_library():
     count = full // SMALLER
     assert full % SMALLER == 0 and count > 1, "the longest pass is several passes of the smaller session"
     assert _served(out, 1, full) == (CHAIN_KEY, LIBRARY_KEY)
-    assert f"[proj] sizes 1 x {full} tokens: 7 lines gated by their bytes or integers" in lines, "both sides held: every line gated"
+    gated = 7 + area._pass_has_the_block(lines)  # ... and the ids of the one pass as the run makes it, where the gated attention block serves
+    assert f"[proj] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers" in lines, "both sides held: every line gated"
     start = lines.index(
         f"prompt passes against smaller prompt passes (1 sequence, a prompt of {full} tokens fed as {full:,} tokens against {count} x {SMALLER:,} tokens; {LAYERS} layers)"
     )
