@@ -220,7 +220,8 @@ def test_forward_backward(group, case):
     rank, world_size, device = group
     config = _config()
     plan = _prepare(config, device, **CASES[case])
-    x, top_experts, router_weights, shared, routed, d_output = _inputs(rank, world_size, device, 40)
+    layer = _inputs(rank, world_size, device, 40)
+    x, top_experts, router_weights, shared, routed, d_output = layer
     limit = SWIGLU_LIMIT if case == "clamped_swiglu" else None
     tolerance = MXFP8_TOLERANCE if case == "mxfp8" else BF16_TOLERANCE
     call_shared, forward_routed, backward_routed = shared, routed, routed
@@ -281,6 +282,14 @@ def test_forward_backward(group, case):
             assert actual is None, name
         else:
             _check(f"{case}: {name}", expected, actual, tolerance)
+
+    if case == "bf16":
+        # Four FC1 columns split into a full group of three and a reversed one-column tail.
+        grouped = dataclasses.replace(config, fwd_fc1_supergroup_size=3)
+        grouped_plan = _prepare(grouped, device)
+        names = ("output", *GRADIENT_NAMES)
+        actual = assert_replays(lambda: dict(zip(names, _call(grouped_plan, grouped, layer), strict=True)))
+        assert_bitwise(actual, dict(zip(names, (output, *grads), strict=True)), "FC1 supergroup vs default")
 
 
 def _gate_weight(rank, device, seed):

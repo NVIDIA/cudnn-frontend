@@ -174,6 +174,9 @@ navigation:
           - page: Fused GDN Decode / Verify Steps (FlashInfer Backend)
             path: ../../operations/linear_attention/gdn_decode_flashinfer_backend.md
             slug: gdn_decode_flashinfer_backend
+          - page: Fused GDP Block
+            path: ../../operations/linear_attention/gdp_block_fused.md
+            slug: gdp_block_fused
           - page: Batch-invariant Recurrent KDA Forward
             path: ../../operations/linear_attention/batch_invariant_recurrent_kda.md
             slug: batch_invariant_recurrent_kda

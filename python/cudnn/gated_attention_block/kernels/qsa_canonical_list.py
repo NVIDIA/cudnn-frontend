@@ -434,4 +434,4 @@ def moved_bytes(t: int, top_k: int) -> int:
     return 2 * int(t) * int(top_k) * 4 + 2 * int(t) * 4
 
 
-frost_qsa_canonical_list.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_canonical_list.set_name_prefix("cudnn")

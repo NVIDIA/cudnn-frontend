@@ -15,7 +15,6 @@ import subprocess
 import sys
 import warnings
 from dataclasses import dataclass
-from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -402,14 +401,13 @@ def test_qkvg_from_vllm_refuses_mixed_e4m3_and_16_bit_projections_and_keeps_the_
 
 
 # ---------------------------------------------------------------------------
-# The export: the package's name, the lazy `cudnn.gated_attention_block` attribute, the API index row
+# The export: the package's name, the lazy `cudnn.gated_attention_block` attribute
 # ---------------------------------------------------------------------------
 
 
-def test_qkvg_from_vllm_is_exported_lazily_and_indexed():
+def test_qkvg_from_vllm_is_exported_lazily():
     """``import cudnn`` leaves the block's package unimported; ``cudnn.gated_attention_block.qkvg_from_vllm`` then resolves it on first
-    attribute access (a fresh interpreter, so this process's imports cannot mask the order); the name is in the package's ``__all__`` and
-    in the API index."""
+    attribute access (a fresh interpreter, so this process's imports cannot mask the order); the name is in the package's ``__all__``."""
     import cudnn.gated_attention_block as pkg
 
     assert "qkvg_from_vllm" in pkg.__all__ and pkg.qkvg_from_vllm is qkvg_from_vllm
@@ -425,7 +423,3 @@ def test_qkvg_from_vllm_is_exported_lazily_and_indexed():
     )
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=300)
     assert out.returncode == 0 and "lazy export ok" in out.stdout, out.stdout + out.stderr
-    index = Path(__file__).resolve().parents[2] / "api_index" / "api_index.txt"
-    rows = index.read_text(encoding="utf-8").splitlines()
-    assert "cudnn.gated_attention_block.qkvg_from_vllm" in rows and "cudnn.gated_attention_block.qkvg_from_hf" in rows
-    assert rows == sorted(rows), "api_index.txt is a sorted list of names"

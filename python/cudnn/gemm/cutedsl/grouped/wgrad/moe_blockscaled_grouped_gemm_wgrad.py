@@ -843,7 +843,7 @@ class BlockScaledMoEGroupedGemmWgradKernel:
                 counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # kernel (GPU device kernel)
@@ -1751,4 +1751,4 @@ class BlockScaledMoEGroupedGemmWgradKernel:
             epilog_sync_barrier.arrive_and_wait()
             tmem.free(acc_tmem_ptr)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

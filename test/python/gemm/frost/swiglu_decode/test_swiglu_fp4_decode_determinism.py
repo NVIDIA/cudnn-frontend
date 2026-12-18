@@ -29,7 +29,8 @@ WHAT IS PINNED, at both served geometries -- ``(5120, 17408)`` and ``(5120, 128)
 * a duplicated row (both copies write the alone bytes); neighbours redrawn around a fixed row at every token tile -- with ordinary
   rows, with raw random codes and scales, and with rows whose scale bytes are E4M3 NaN codes;
 * the token-tile pick is byte-neutral: at EVERY row count 1 .. 64 a wider token tile than the rows need writes the default's bytes;
-* the operands hold their bytes after the launches; 64 -> 65 rows is the typed decline, never another kernel or provider;
+* the operands hold their bytes after the launches; 8,192 -> 8,193 rows is the typed decline, never another kernel or provider;
+* a call of more than 64 rows (a grid of 64-token tiles in one launch) replays bitwise and writes the bytes its rows write alone;
 * goldens: one small case per token tile at the default geometry and one at the small geometry, compared only after the replay and
   the reference passed.  Record a missing set into a NEW directory with ``CUDNN_DETERMINISM_RECORD``; a golden belongs to the one
   runtime that recorded it.
@@ -57,7 +58,7 @@ from cudnn.gemm.frost.swiglu_decode.kernel import swiglu_fp4_decode_config as kc
 pytestmark = [pytest.mark.L0, pytest.mark.no_workspace_shim]
 
 Cfg = kcfg.Cfg
-MAX_ROWS = kcfg.MAX_ROWS
+MAX_ROWS = kcfg.ONE_TILE_ROWS  # the rows of ONE token tile: the cells below walk every count up to it
 GEOMETRIES = (U.G_DEFAULT, U.G_SMALL)
 TILE_ROWS = (1, 9, 17, 33)  # the first row count of each token tile (8 / 16 / 32 / 64)
 GOLDEN_CASES = ((U.G_DEFAULT, 3), (U.G_DEFAULT, 12), (U.G_DEFAULT, 20), (U.G_DEFAULT, 40), (U.G_SMALL, 20))  # one per token tile, + the small geometry
@@ -375,7 +376,7 @@ def test_inputs_are_unmodified(geometry):
     assert_bitwise(snapshot(ops), before, f"{did(geometry)}: the operands after {len(entries) * len(subs)} launches")
 
 
-def test_sixty_four_to_sixty_five_rows_is_the_typed_decline():
+def test_past_the_served_rows_is_the_typed_decline():
     """The row ceiling is a ``NotImplementedError`` at the launch and at the plan-time compile -- never another kernel or provider --
     and the declined call writes nothing."""
     dev = U.device_or_skip()
@@ -383,14 +384,43 @@ def test_sixty_four_to_sixty_five_rows_is_the_typed_decline():
     k = _entry(dev, geometry)
     ops, act = _ops(dev, geometry, seed=33, rows=MAX_ROWS + 1)
     snapshot(run_rows(k, ops, act, list(range(MAX_ROWS)))[0])
-    out = torch.full((MAX_ROWS + 1, geometry.INTERMEDIATE // 2), SENTINEL, dtype=torch.uint8, device=dev)
-    band = U.new_outputs(geometry, MAX_ROWS, dev, SENTINEL)[1]
-    with pytest.raises(NotImplementedError, match="at most 64 rows per call"):
-        k(ops["weight"], ops["weight_scale"], ops["activation"], ops["activation_scale"], ops["alpha"], ops["out_global_scale"], out, band)
-    with pytest.raises(NotImplementedError, match="at most 64 rows per call"):
-        k.compile(MAX_ROWS + 1)
+    past = kcfg.MAX_ROWS + 1
+    activation = torch.zeros(past, geometry.HIDDEN // 2, dtype=torch.uint8, device=dev)
+    activation_scale = torch.zeros(U.atom_bands(past) * 128 * geometry.HIDDEN // 16, dtype=torch.uint8, device=dev)
+    out, bands = U.new_outputs(geometry, past, dev, SENTINEL)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+        k(ops["weight"], ops["weight_scale"], activation, activation_scale, ops["alpha"], ops["out_global_scale"], out, bands)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+        k.compile(past)
     torch.cuda.synchronize()
-    assert int((out != SENTINEL).sum()) == 0 and int((band != SENTINEL).sum()) == 0, "the declined call wrote an output byte"
+    assert int((out != SENTINEL).sum()) == 0 and int((bands != SENTINEL).sum()) == 0, "the declined call wrote an output byte"
+
+
+GRID_ROWS = (65, 129, 300)
+
+
+@pytest.mark.parametrize("geometry", GEOMETRIES, ids=did)
+def test_a_token_grid_replays_and_keeps_each_rows_bytes(geometry):
+    """More than 64 rows in ONE call (a grid of 64-token tiles): three executions write the same bytes -- codes, block scales and the
+    untouched rest of the scale bands -- and they are the bytes of the same rows launched alone, at 65 rows (the second tile holds
+    one row), 129 (a second scale-atom band) and 300; a row keeps them in the reversed batch, where it sits in another token tile
+    and band.  The fp64 reference holds at every count."""
+    dev = U.device_or_skip()
+    ops, act = _ops(dev, geometry, seed=700, rows=max(GRID_ROWS))
+    k = _entry(dev, geometry)
+    parts = [per_row(snapshot(run_rows(k, ops, act, [t])[0])) for t in range(max(GRID_ROWS))]
+    alone = {name: torch.cat([p[name] for p in parts], dim=0) for name in ("out", "scale")}
+    for rows in GRID_ROWS:
+        first = list(range(rows))
+        batch = assert_replays(lambda: run_rows(k, ops, act, first)[0], repeats=3)
+        _assert_untouched(batch, rows, geometry, f"{did(geometry)} token grid rows {rows}")
+        assert_bitwise(per_row(batch), rows_of(alone, slice(0, rows)), f"{did(geometry)}: {rows} rows in one call against each row alone")
+        _, sub_ops, sub_act = run_rows(k, ops, act, first)
+        _in_bound(batch, sub_ops, sub_act, geometry, f"{did(geometry)} token grid rows {rows}")
+        assert k.cfg_for(rows) is k.forms[64]
+    reverse = torch.arange(max(GRID_ROWS) - 1, -1, -1, device=dev)
+    got = snapshot(run_rows(k, ops, act, reverse)[0])
+    assert_bitwise(per_row(got), rows_of(alone, reverse), f"{did(geometry)}: the reversed batch of {max(GRID_ROWS)} rows")
 
 
 @pytest.mark.parametrize("geometry, rows", GOLDEN_CASES, ids=[f"{did(g)}-{rid(r)}" for g, r in GOLDEN_CASES])

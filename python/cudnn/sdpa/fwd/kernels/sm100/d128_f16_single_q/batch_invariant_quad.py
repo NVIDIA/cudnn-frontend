@@ -30,6 +30,12 @@ def mismatch(facts, knobs):
     reason = _class.mismatch(facts, knobs)
     if reason is not None:
         return reason
+    return placement_mismatch(facts, knobs)
+
+
+def placement_mismatch(facts, knobs):
+    """The placement's rules on a graph its architecture's class serves; shared with the Rubin row, which runs this body
+    too."""
     if (facts.d_qk, facts.d_v) != (64, 64):
         return "the batch-invariant quadrant placement serves exact D64"
     if facts.thd:
