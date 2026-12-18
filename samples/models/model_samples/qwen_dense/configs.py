@@ -895,7 +895,8 @@ def _block_row(sequences: int, tokens: int) -> ProviderRow:
     """A row of the attention layer of a prompt pass on ``cudnn.GatedAttentionBlockFwd``: its EXTEND form with 8-bit
     projections and bf16 attention, one call per attention layer over a chunk of ``2`` to ``tokens`` tokens of each of
     ``sequences`` sequences.  One row per sequence count the block has run at with these widths on this class; every
-    other shape stays on the reference chain below."""
+    other shape stays on the reference chain below.  The block multiplies on the merged in-projection with its one
+    scale (``one_scale``): a load whose merge rule keeps one scale per weight row stays on the chain too."""
     return ProviderRow(
         ("cc10.0",),  # the class the block has run on at these widths and shapes
         (sequences, sequences),
@@ -910,6 +911,7 @@ def _block_row(sequences: int, tokens: int) -> ProviderRow:
         form=BLOCK_FORM,
         rows=(2, PASS_ROWS),
         widths=BLOCK_WIDTHS,
+        one_scale=("full_attention.qkv",),
     )
 
 

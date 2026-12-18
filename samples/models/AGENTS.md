@@ -76,7 +76,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
 7. **Provider selection is data.** A family's `configs.py` holds ordered `ProviderRow`s per block; the first row whose GPU
    classes, sequence range, tokens-per-sequence range and stack contain the run serves the block. An entry that serves
    some layer widths only names them in its row (`widths`); a model with another width falls to the next row, never
-   `ERROR`.
+   `ERROR`. An entry that multiplies on a merged weight with one scale names the call site in its row (`one_scale`); a
+   load whose merge rule keeps one scale per weight row falls to the next row as well, and the table says why in the
+   row that serves.
    - To add a provider: add its key to `providers.KEYS` with its factory; place its row above the rows it should win
      against and below any row of the same key that an existing `--provider` command selects; name its tie-out band;
      regenerate the family README tables (`configs.readme_table`). A host test keeps them in agreement.

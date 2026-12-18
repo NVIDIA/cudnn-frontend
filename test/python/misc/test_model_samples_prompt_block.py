@@ -555,6 +555,100 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
 
 
 @pytest.mark.cpu_only_test
+def test_a_merge_rule_that_keeps_a_scale_per_weight_row_leaves_the_attention_layer_on_its_chain(monkeypatch):
+    """The block multiplies on the merged in-projection of an attention layer with its ONE scale, and its rows say so
+    (``one_scale``).  A session whose merge rule keeps one scale per weight row (``merge_rule="own_scale"``, with the
+    step's in-projection on another row, as such a session names it) is planned on the layer's reference chain: the
+    table names the block in the chain's row, the load is asked for no layout of that weight, and the weight the
+    family's loader merges under that rule -- three stored tensors, three scales -- is kept as it was merged.  Under
+    the default rule the same session has the block's row, and the layout its plan returns lays the weight merged
+    under that rule out in the band order, whose way back is the merged codes.  The block's row by name declines the
+    rule it does not take, with the rule to load with.  Stated device facts, the published widths, no load: the
+    layouts are applied as the family's loader applies them, to weights ``merge_scaled`` made."""
+    from dataclasses import replace
+
+    from model_samples import Session, TextIO, blocks
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.weights import BandOrderWeight, ScaledTensor, merge_scaled, quantize_fp8
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text, g = TextIO.synthetic(full.geometry.vocab), full.geometry
+    generator = torch.Generator().manual_seed(7)
+
+    def stored(rows, scale):  # one stored tensor of the layer's in-projection, at a scale of its own
+        return quantize_fp8((torch.randn(rows, g.hidden, generator=generator) * g.hidden**-0.5).to(torch.bfloat16), scale)
+
+    queries, keys = 2 * g.attn_heads * g.attn_head_dim, g.attn_kv_heads * g.attn_head_dim
+    parts = [stored(queries, 0.01), stored(keys, 0.02), stored(keys, 0.005)]  # the queries with their gates, the keys, the values
+
+    def planned(merge_rule, **overrides):
+        named = {"projection.fp8.in": "cublas.bf16_dequantized", **overrides}
+        session = Session(full, text, sequences=1, stack="fe-entries", device="cuda:0", capacity=600, prefill=ROUTE, overrides=named, merge_rule=merge_rule)
+        return session, session.plan_table()
+
+    def kept(session, merge_rule):
+        """``(merged, kept)``: the layer's in-projection as the family's loader merges it, and as it keeps it -- in the
+        layout the plans of the session ask for, where they ask for one."""
+        merged = merge_scaled(parts, merge_rule)
+        layout = session.stored_layouts().get(IN_AT_ATTENTION)
+        return merged, merged if layout is None else layout(merged)
+
+    def line_of(table):
+        return next(line for line in table.splitlines() if line.split()[:1] == ["attention.prompt"])
+
+    chain_reason = "fallback: reference chain, its preparation and core token by token"
+    # the default rule: one scale, the block's row, and the band order of what the loader merged
+    session, table = planned("largest_scale")
+    chunk = session.pass_plans[session.pass_chunk]
+    assert chunk.rows["attention.prompt"].key == BLOCK_KEY and chunk.declined == {} and BLOCK_ENTRY in line_of(table)
+    assert IN_AT_ATTENTION in session.stored_weights()
+    merged, banded = kept(session, "largest_scale")
+    assert isinstance(merged, ScaledTensor) and merged.scale == 0.02, "re-quantised at the largest scale of its parts"
+    assert isinstance(banded, BandOrderWeight) and banded.scale == merged.scale and not _same(banded.codes, merged.codes)
+    assert _same(banded.row_major().codes, merged.codes), "the band order holds the bytes the loader merged"
+
+    # one scale per weight row: the chain, by the row's own word, and nothing of the weight is laid out
+    session, table = planned("own_scale")
+    merged, as_kept = kept(session, "own_scale")
+    assert as_kept is merged and merged.scale.shape == (queries + 2 * keys,), "kept as merged: one scale per weight row"
+    assert torch.equal(merged.scale, torch.cat([torch.full((len(part.codes),), part.scale) for part in parts])), "every part's own scale"
+    assert _same(merged.codes, torch.cat([part.codes for part in parts])), "... and every part's own codes"
+    chunk = session.pass_plans[session.pass_chunk]
+    reason = f"{BLOCK_ENTRY} takes one scale per weight; the merge rule 'own_scale' keeps one per weight row"
+    assert chunk.rows["attention.prompt"].key == CHAIN_KEY and chunk.declined == {"attention.prompt": reason}
+    assert line_of(table).endswith(f"{chain_reason} ({reason})") and BLOCK_ENTRY not in line_of(table).split("fallback: ")[0]
+    assert IN_AT_ATTENTION not in session.stored_weights() and OUT_AT_ATTENTION not in session.stored_weights()
+    assert session.pass_plan(33).rows["attention.prompt"].key == CHAIN_KEY, "a part of the prompt: the chain as well"
+    with pytest.raises(ValueError, match=r"with its one scale; this weight has one scale per weight row$"):
+        fe.attention_band_order(merged, full)  # what the row is passed over for
+    with pytest.raises(NotImplementedError, match=rf'^{re.escape(reason)}: load with the merge rule "largest_scale", or select another declared row'):
+        planned("own_scale", **{"attention.prompt": BLOCK_KEY})  # the row that was asked for: its decline is the answer
+    session, table = planned("own_scale", **{"attention.prompt": CHAIN_KEY})
+    assert session.pass_plans[session.pass_chunk].declined == {} and line_of(table).endswith(chain_reason), "the chain by name: nothing was passed over"
+
+    # the rows alone: what a row multiplies on with one scale is data of the table, asked of the family per call site
+    one, four, chain = configs.PROMPT_PROVIDERS["attention.prompt"]
+    passes, facts = full.pass_model(), blocks.DeviceFacts((10, 0))
+    assert one.one_scale == four.one_scale == ("full_attention.qkv",) and chain.one_scale == ()
+
+    def selected(merge_rule, key=None):
+        return blocks.select_row("attention.prompt", [one, four, chain], facts, 4, 64, "native", key, passes, merge_rule).key
+
+    assert (selected("largest_scale"), selected("own_scale"), selected("own_scale", CHAIN_KEY)) == (BLOCK_KEY, CHAIN_KEY, CHAIN_KEY)
+    with pytest.raises(NotImplementedError, match=rf"^{re.escape(reason)}: "):
+        selected("own_scale", BLOCK_KEY)
+    assert all(row.serves_merge(model, "largest_scale") for row in (one, four, chain) for model in (full, passes, None))
+    assert not any(row.serves_merge(model, "own_scale") for row in (one, four) for model in (full, passes, None))
+    assert chain.serves_merge(passes, "own_scale") and chain.serves_merge(None, "own_scale"), "a row that names no weight serves every rule"
+    out = replace(one, one_scale=("full_attention.out",))  # one stored tensor: one scale under every rule, where the family says so
+    assert out.serves_merge(full, "own_scale") and not out.serves_merge(None, "own_scale"), "a model that does not say is asked for the default rule"
+
+
+@pytest.mark.cpu_only_test
 def test_the_twin_of_the_block_is_the_layers_chain_kept_stage_by_stage():
     """The twin the block is judged with is the reference chain of the layer with what it forms on the way: its branch and
     what it leaves in the cache are the chain's, byte for byte, and it keeps the gated attention output before its

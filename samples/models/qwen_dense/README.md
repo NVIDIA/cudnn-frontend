@@ -2666,6 +2666,15 @@ rows of a pass changes what these rows claim, and runs the block's cells -- whic
 same name -- at the new length first. At 8,192 tokens the one call of a layer covers 128 pages of the cache. Every other shape, stack and class keeps the reference chain: the other sequence
 counts, the stacks `fe-cublas` and `reference`, and every class the block's calls of this sample have not run on.
 
+So does a load whose merge rule keeps one scale per weight row (`merge_rule="own_scale"` of a session). The block
+multiplies on the layer's merged in-projection with its one scale, and its rows say so (`one_scale` in `configs.py`):
+under that rule the plan passes them over, the load is asked for no band order, and the table of the pass names the
+block in the chain's row (`attention.prompt ... torch_ref.attention_prompt ... fallback: reference chain, its
+preparation and core token by token (cudnn.GatedAttentionBlockFwd takes one scale per weight; the merge rule
+'own_scale' keeps one per weight row)`). The block's row by name
+(`--provider attention.prompt=fe.gated_attention_block_extend`) declines such a run before the load, with that
+sentence and the rule to load with.
+
 | stage of the call | what it reads and writes |
 |---|---|
 | in-projection | the stored 8-bit codes of the layer's merged weight in the block's band order -- the queries of every head, the gates, the keys, the values -- which the load keeps for the layer (`stored_operands`, `fe.attention_band_order`) |
