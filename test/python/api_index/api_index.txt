@@ -141,6 +141,16 @@ cudnn.ops.quantize_mok_weights
 cudnn.ops.ragged_grouped_gemm_backward
 cudnn.ops.ragged_grouped_gemm_forward
 cudnn.ops.rms_norm_forward_jax
+cudnn.ops.sampling.from_logits_forward
+cudnn.ops.sampling.from_probs_forward
+cudnn.ops.sampling.log_probs_forward
+cudnn.ops.sampling.log_softmax_forward
+cudnn.ops.sampling.min_p_from_probs_forward
+cudnn.ops.sampling.softmax_forward
+cudnn.ops.sampling.top_k_from_probs_forward
+cudnn.ops.sampling.top_k_top_p_from_logits_forward
+cudnn.ops.sampling.top_k_top_p_from_probs_forward
+cudnn.ops.sampling.top_p_from_probs_forward
 cudnn.ops.sdpa_backward_jax
 cudnn.ops.sdpa_forward_jax
 cudnn.ops.simplified_sparse_attention_forward
