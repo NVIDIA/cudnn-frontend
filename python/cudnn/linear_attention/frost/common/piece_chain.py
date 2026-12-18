@@ -432,6 +432,7 @@ def piece_table_body(
     mFirstX: cute.Tensor | None = None,
     mChainSeqs: cute.Tensor | None = None,
     mSeedIndices: cute.Tensor | None = None,
+    row_limit=None,
 ):
     """Piece table of one CTA (every thread calls; CTA barriers inside).  The wave is ``num_seqs * pieces`` slots and every
     slot spans ``span = ceil(total_chunks / wave)`` chunks (units rounded up); thread ``b`` owns sequence ``b``, taking
@@ -455,7 +456,8 @@ def piece_table_body(
     last, ``mSeedRows[slot]`` is the row a slot's item is seeded from (a first slot: the sequence's row of the caller's
     states, by ``mSeedIndices``; any other: its row ``slot - seq - 1`` of the chain's entry states), ``mFirstX[seq]`` the
     entry-state row of the sequence's second slot, and ``mChainSeqs[row]`` the sequence whose second slot holds that row
-    (-1: none).  Deterministic, no host sync."""
+    (-1: none).  ``row_limit`` (the call's token rows): offsets that do not partition them (one below zero, falling, or past
+    the rows) make every sequence empty, so the tables stay inside their capacity.  Deterministic, no host sync."""
     num_warps = cutlass.const_expr(n_threads // 32)
     sWarpMain = cutlass.Array(cutlass.Int32, num_warps, space=cutlass.AddressSpace.smem, alignment=16)
     sWarpSummary = cutlass.Array(cutlass.Int32, num_warps, space=cutlass.AddressSpace.smem, alignment=16)
@@ -501,6 +503,29 @@ def piece_table_body(
             if taken > wave:
                 span_chunks = chunks_per_slot(unit_chunks, total_chunks, wave - num_seqs + cutlass.Int32(1))
 
+    disorder = False
+    if cutlass.const_expr(row_limit is not None):
+        wrong = cutlass.Int32(0)
+        probe = tidx
+        while probe < num_seqs:
+            lo_row = cutlass.Int64(mCu[probe])
+            hi_row = cutlass.Int64(mCu[probe + cutlass.Int32(1)])
+            if (lo_row < cutlass.Int64(0)) or (hi_row < lo_row) or (hi_row > cutlass.Int64(row_limit)):
+                wrong = cutlass.Int32(1)
+            probe = probe + cutlass.Int32(n_threads)
+        for offset in [1, 2, 4, 8, 16]:
+            other = cutlass.Int32(nvvm.shfl_sync(0xFFFFFFFF, wrong, offset, 0, kind=nvvm.Shfl.UP))
+            wrong = wrong + (other if lane >= cutlass.Int32(offset) else cutlass.Int32(0))
+        if lane == cutlass.Int32(31):
+            sWarpMain[warp] = wrong
+        nvvm.barrier_cta_sync()
+        found = cutlass.Int32(0)
+        for i in cutlass.range_constexpr(num_warps):
+            found = found + sWarpMain[i]
+        nvvm.barrier_cta_sync()
+        disorder = found > cutlass.Int32(0)
+        first_start = cutlass.Int32(0) if disorder else first_start
+        first_end = cutlass.Int32(0) if disorder else first_end
     if cutlass.const_expr(mChainSeqs is not None):
         unset = tidx
         while unset < cutlass.Int32(mChainSeqs.shape[0]):
@@ -519,6 +544,9 @@ def piece_table_body(
             b_read = b if valid else num_seqs - cutlass.Int32(1)
             start = cutlass.Int32(mCu[b_read])
             end = cutlass.Int32(mCu[b_read + 1])
+        if cutlass.const_expr(row_limit is not None):
+            start = cutlass.Int32(0) if disorder else start
+            end = cutlass.Int32(0) if disorder else end
         length = end - start
         position = cutlass.Int32(0)
         span_tokens = cutlass.Int64(0)
@@ -603,6 +631,8 @@ def piece_table_body(
     # (the T pass, the descriptor builders' callers) see the trailing slots as empty
     total_slots = running_main // cutlass.Int32(heads_out)
     batch_end = cutlass.Int32(mCu[num_seqs])
+    if cutlass.const_expr(row_limit is not None):
+        batch_end = cutlass.Int32(0) if disorder else batch_end
     tail = total_slots + tidx
     while tail < cutlass.Int32(mCuPieces.shape[0]):
         mCuPieces[tail] = batch_end

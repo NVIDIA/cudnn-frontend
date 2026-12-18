@@ -389,19 +389,24 @@ unset. Not covered: the backward (unsupported, as for `call_invariant`) and FP16
 
 ### GDP sequences past 8192 tokens (2026-12-17)
 
-`linear_attention/test_la.py` has 19 cases for `gated_delta_product(..., call_invariant=True)` past the first boundary of
+`linear_attention/test_la.py` has 25 cases for `gated_delta_product(..., call_invariant=True)` past the first boundary of
 its fixed schedule (8192, then every 2048 tokens up to 32768, then every 8192): the schedule helper;
 `test_gdp_call_invariant_sequence_past_the_first_boundary` (10400 tokens packed with 300, a sequence that ends on 12288,
-8193 tokens packed with 64 and 8192: against the reference, the pool form, packed against solo, and the first 8192
-tokens against a call over them alone);
+8193 tokens packed with 64 and 8192, 33000 tokens packed with 70: against the reference, the pool form, packed against
+solo, the first 8192 tokens against a call over them alone, and the plan form each call runs);
+`test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes` (the graph executed without the op's checks);
+`test_gdp_call_invariant_offsets_that_do_not_partition_a_long_call`;
 `test_gdp_open_chunk_sequence_past_the_first_boundary` (rows of the long size, ten cut patterns on, before and behind
 8192 and 10240, against the one stateless call: outputs, pool rows, live slot bytes);
 `test_gdp_open_chunk_one_token_calls_across_a_boundary` (tokens 8150 to 8260 and 10200 to 10300);
 `test_gdp_open_chunk_packed_sequences_past_the_first_boundary`; `test_gdp_open_chunk_spaced_rows_past_the_first_boundary`;
+`test_gdp_open_chunk_across_the_schedule_switch` (33000 tokens: a call that ends on 32768, cuts around it, one token per
+call across it); `test_gdp_open_chunk_long_rows_under_a_plan_without_the_step`;
 `test_gdp_open_chunk_row_size_sets_the_token_range` (rows of the default size refuse a sequence past 8192 tokens, a row
-continued at the other size returns NaN rows). `linear_attention/frost/test_gdp_block_fused.py` has
-`test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary`. No golden is recorded for this form: every
-case compares calls with each other on the device it runs on.
+continued at the other size returns NaN rows, either way round). `linear_attention/frost/test_gdp_block_fused.py` has
+`test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary` and the host check of the block's token
+range. No golden is recorded for this form: every case compares calls with each other on the device it runs on, so the
+schedule's bytes themselves are pinned by the byte checks against the reference implementation, outside this tree.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
