@@ -5755,6 +5755,68 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("ordered", [False, True], ids=["map", "ordered"])
+def test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust(backend, monkeypatch, ordered):
+    """``graph.execute`` on a slot graph, with the buffers as a map and as an ordered list: an execute-time override
+    (one count presented as ``[2]``, slot rows without the window words presented with the current row size, an
+    operand's own extents repeated) and a count buffer that is not CUDA storage are declined before the plan runs."""
+    from cudnn.linear_attention.frost import gdn_engine
+    from cudnn.linear_attention.ops import gdp as gdp_ops
+
+    monkeypatch.setattr(importlib.import_module("cudnn.cpp_launcher"), "HOT_CALLS", sys.maxsize)  # every call runs the op's Python
+    clear_caches()
+    case = step_case(seq_lens=[20, 20], H=2)
+    state = random_state(case)
+    indices = torch.arange(2, dtype=torch.int32, device="cuda")
+    slots = new_slots(case, 2)
+    slots[0][:] = state
+    size = slots[1].shape[1]
+    window_call(case, slots, indices, [[0, 1, 2], [20, 21, 22]], [0, 0])
+    seen, execute_graph = [], gdp_ops.execute_graph
+    monkeypatch.setattr(
+        gdp_ops, "execute_graph", lambda graph, pack, *rest, **kw: (seen.append((graph, dict(pack), *rest[:2])), execute_graph(graph, pack, *rest, **kw))[1]
+    )
+    window_call(case, slots, indices, [[3], [23]], [3, 3], [1, 1])
+    graph, pack, workspace, handle = seen[-1]
+    held = slots[0].clone(), slots[1].clone()
+    port = lambda dtype, shape: next(t for t, value in pack.items() if value.dtype == dtype and tuple(value.shape) == shape)  # noqa: E731
+    rows, at = port(torch.uint8, (2, size)), port(torch.int64, (2,))
+    counts = next(t for t, value in pack.items() if value.dtype == torch.int32 and tuple(value.shape) == (2,) and value is not indices)
+    assert counts.name == "num_accepted_tokens" and rows.name == "open_chunk" and at.name == "positions"
+
+    def execute(changed, **override):
+        bound = {**pack, **changed}
+        if ordered:
+            tensors = list(bound)
+            return graph.execute([bound[t] for t in tensors], workspace=workspace, handle=handle, tensor_uids=[t.uid for t in tensors], **override)
+        return graph.execute(bound, workspace=workspace, handle=handle, **override)
+
+    def launched(*args, **kw):
+        raise AssertionError("the plan ran on operands it had to decline")
+
+    run = gdn_engine.CompiledGdn.run
+    monkeypatch.setattr(gdn_engine.CompiledGdn, "run", launched)
+    one = torch.tensor([1, 77], dtype=torch.int32, device="cuda")[:1]
+    old = torch.zeros(2 * (size - 64), dtype=torch.uint8, device="cuda").view(2, size - 64)
+    overrides = (
+        ({counts: one}, dict(override_uids=[counts.uid], override_shapes=[[2]], override_strides=[[1]])),
+        ({rows: old}, dict(override_uids=[rows.uid], override_shapes=[[2, size]], override_strides=[[size, 1]])),
+        ({}, dict(override_uids=[at.uid], override_shapes=[[2]], override_strides=[[1]])),
+    )
+    for changed, override in overrides:
+        with pytest.raises(ValueError, match="execute-time shape or stride overrides are not supported"):
+            execute(changed, **override)
+    with pytest.raises(ValueError, match="num_accepted_tokens must be CUDA storage"):
+        execute({counts: torch.ones(2, dtype=torch.int32)})
+    assert not old.any(), "rows the call cannot serve are not written"
+    assert_bitwise("pool after the declines", slots[0], held[0])
+    assert_bitwise("open_chunk after the declines", slots[1], held[1])
+    monkeypatch.setattr(gdn_engine.CompiledGdn, "run", run)
+    execute({at: torch.tensor([4, 4], dtype=torch.int64, device="cuda")})  # the same graph serves a call without overrides
+    assert torch.isfinite(next(value for value in pack.values() if value.dtype == torch.bfloat16 and tuple(value.shape) == (2, case.HO, case.V)).float()).all()
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("route", ["loop", "replay"])
 def test_gdp_open_chunk_window_graph_replay(backend, monkeypatch, route):
     """A captured window call replays with other positions, counts and rows, on the route that steps the tokens and on

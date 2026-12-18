@@ -266,6 +266,7 @@ class FrostLaPlan(CompiledPlan):
         self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
+        self.slot_bindings = None  # (port, operand index, element bytes) of a plan on open_chunk slots
 
     def get_workspace_size(self) -> int:
         return self.compiled.workspace_bytes()
@@ -288,6 +289,15 @@ class FrostLaPlan(CompiledPlan):
             tma_ports = getattr(self.compiled, "tma_ports", frozenset())
             self.tma_indices = [slot for direction in (slots.inputs, slots.outputs) for port, slot in direction.items() if port in tma_ports]
             self.compiled.bind(names)
+            if getattr(self.compiled, "open_chunk", False):
+                items = {**self.compiled.slot_items, "O": self.compiled.slot_items["q"], "final_state": 4}
+                self.slot_bindings = [(name, index, items.get(name, 1)) for name, index in zip(names, self.indices)]
+        if self.slot_bindings is not None:
+            from .common.gdp_slot import slot_pack_refusal
+
+            refusal = slot_pack_refusal(variant_pack, self.slot_bindings, self.compiled.device)
+            if refusal:
+                raise ValueError(f"{self.compiled.plan_name}: {refusal}")
         ok, offender = variant_pack.all_dense_layout()
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))

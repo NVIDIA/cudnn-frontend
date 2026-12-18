@@ -28,13 +28,16 @@ its call may be NaN, never finite and different; every row behind the call that 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | B100 (SM100, 148 SMs) | CuTe DSL of the cu134 CI image, torch 2.15.0+cu134 | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 47 passed, 2 skipped |
-| B100 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "window and gdp"`; `-k "open_chunk and not window"`; `linear_attention/frost/test_gdp_block_fused.py` | 23 passed; 44 passed; 186 passed |
-| B300 (SM103, 148 SMs) | same | same three commands and the determinism file | 47 passed, 2 skipped; 23; 44; 186 |
-| R100 (SM107, 208 SMs) | same | same | 47 passed, 2 skipped; 23; 44; 186 |
+| B100 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "window and gdp"`; `-k "open_chunk and not window"`; `linear_attention/frost/test_gdp_block_fused.py` | 23 passed; 46 passed; 186 passed |
+| B300 (SM103, 148 SMs) | same | same three commands and the determinism file | 47 passed, 2 skipped; 23; 46; 186 |
+| R100 (SM107, 208 SMs) | same | same | 47 passed, 2 skipped; 23; 46; 186 |
 
 The window tests also pass under the C++ launcher's verify mode on the three devices. A graph built on `graph.gdp`
 whose slot rows, positions or counts are not a slot call's is declined by `gdp_step_frost` before a launch
-(`test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls`, among the 44). Not covered: stored goldens (the
+(`test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls`), and a slot call declines
+execute-time shape or stride overrides and storage smaller than the extents it is bound with, through the map and
+the ordered form of `graph.execute` (`test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust`);
+both are among the 46. Not covered: stored goldens (the
 tests compare bytes within one device), FP16 rows, a draft that crosses a 64-token block boundary and is dropped
 afterwards (refused), GB200 / GB300.
 

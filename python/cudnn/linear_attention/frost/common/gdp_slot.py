@@ -155,6 +155,26 @@ def slot_overlap_refusal(written, read):
     return None
 
 
+def slot_pack_refusal(pack, bindings, device: int):
+    """Why a slot call cannot run on this variant pack, or ``None``.  ``bindings`` are the plan's ``(port, operand index,
+    element bytes)``.  The kernels index every operand by the extents it is bound with, so those must be the
+    producer's own or the declaration's: an execute-time override can present storage as larger than it is."""
+    if pack.overridden:
+        return "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
+    native = pack.native
+    for port, index, item in bindings:
+        if tuple(pack.observed_device(index)) not in ((-1, -1), (2, device)):
+            return f"{port} must be CUDA storage on cuda:{device}"
+        observed = pack.observed_bytes(index)
+        if observed < 0:
+            continue
+        shape = native.shape(index)
+        span = (1 + sum((int(extent) - 1) * int(step) for extent, step in zip(shape, native.stride(index)))) * item if all(shape) else 0
+        if observed < span:
+            return f"{port} is bound with extents {[int(extent) for extent in shape]} that reach {span} bytes of storage that holds {observed}"
+    return None
+
+
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:
     """The header's format word for these head counts and dtype names."""
     return (
