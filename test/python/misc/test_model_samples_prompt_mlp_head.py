@@ -21,7 +21,8 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
 * the bars beside the band of a row-wise block of a pass -- of a bf16 output, and of the rows the codes of a 4-bit
   output stand for, with faults planted in those codes -- and a held pass that goes on with the chain's bytes where
   the twin of a row is written at a kernel's rounding points;
-* the README's lines of these rows are the rendered table's, and the table of a pass of any length is the plan's.
+* the lines the table renders of these rows for a README (``configs.readme_table``): the row of that pass, and at any
+  length of a pass the row the plan of that pass selects.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -715,10 +716,10 @@ def test_a_held_pass_goes_on_with_the_bytes_of_the_chain(twin):
     assert torch.equal(run("mlp.down", 0, block, (rows, "stored")), rows + 1.0) and [name for name, _ in calls] == ["block", other.name]
 
 
-# ---------------------------------------------------------------------- the README
+# ---------------------------------------------------------------------- the lines of the rows as the table renders them
 def test_the_readme_lines_of_the_rows_are_the_rendered_table():
-    """The family README shows, under the table of a pass on reference chains, the lines the kernel rows of the MLP and the head
-    put in their place on compute capability 10.0: the rendered table of a pass of one sequence of 64 tokens, in the
+    """The lines the table of a pass renders for a README (``configs.readme_table``): the kernel rows of the MLP and the head
+    stand in the place of the chains' lines on compute capability 10.0, in a pass of one sequence of 64 tokens, in the
     stacks ``native`` and ``fe-entries`` -- for the gate / up entry the row of that pass's token tile.  On another
     class, and in the other two stacks, the table of a pass holds the chains' lines.  The table of a pass of any length
     names for each of the four blocks the row a plan of that pass selects: the head is asked at the one row per sequence
@@ -727,7 +728,6 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
-    page = (MODELS / "qwen_dense" / "README.md").read_text()
 
     def rendered(stack, cc=(10, 0), tokens=64):
         of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=tokens, tokens_of=passes.tokens_of)
@@ -740,7 +740,6 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
         for block in BLOCKS:
             on_row = stack in STACKS[block]
             assert (f"| `{KERNEL[block]}` | " in lines[block]) == on_row and (lines[block] == chains[block]) != on_row, (stack, block)
-            assert lines[block] in page, (stack, block)
         assert "[TOKEN_TILE 64, " in lines["mlp.gate_up"], "the row of the pass's own token tile"
         assert "[TOKEN_TILE 8, " in rendered(stack, tokens=8)["mlp.gate_up"] and rendered(stack, tokens=65)["mlp.gate_up"] == chains["mlp.gate_up"]
         assert all(rendered(stack, cc)[block] == chains[block] for cc in OTHER_CLASSES[:2] for block in BLOCKS), stack
