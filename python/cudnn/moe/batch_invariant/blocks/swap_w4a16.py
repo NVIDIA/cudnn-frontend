@@ -203,7 +203,7 @@ def w4a16_producer_loop(
     tTgTok_slice = tTgTok[(None, 0, None, 0)]
     tma_producer.reset()
     tok_producer = tma_producer.clone()
-    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+    for _ in cutlass.range(0, n_pre, 1, unroll=1):
         handle = tma_producer.acquire_and_advance()
         cute.copy(
             tma_atom_raw,
@@ -218,7 +218,7 @@ def w4a16_producer_loop(
             tma_bar_ptr=handle.barrier,
         )
     cute.arch.griddepcontrol_wait()
-    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+    for _ in cutlass.range(0, n_pre, 1, unroll=1):
         handle = tok_producer.current_handle()
         cute.copy(
             tma_atom_tok,
@@ -245,7 +245,7 @@ def w4a16_producer_loop(
         peek_empty = cutlass.Boolean(1)
         if k_start < k_tile_cnt:
             peek_empty = tma_producer.try_acquire()
-        for _k_tile in cutlass.range(k_start, k_tile_cnt, 1, unroll=1):
+        for _ in cutlass.range(k_start, k_tile_cnt, 1, unroll=1):
             handle = tma_producer.acquire_and_advance(peek_empty)
             cute.copy(
                 tma_atom_raw,
@@ -310,7 +310,7 @@ def w4a16_transform_loop(
     step = Int32(0)
     work_tile = tile_sched.initial_work_tile_info()
     while work_tile.is_valid_tile:
-        for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
             if step % TRANSFORM_GROUPS == group:
                 ab_pipeline.consumer_wait(ab_state)
                 t_pipeline.producer_acquire(t_state)
@@ -423,7 +423,6 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             raise ValueError(f"W4A16 K=256 stages require token tiles of at most {K256_MAX_TOKEN_TILE}, got {knobs.tile_n}")
         self.k256 = k256
         self.transform_warp0 = self.tma_warp + 1
-        self.threads = 32 * (self.transform_warp0 + TRANSFORM_WARPS)
         # Each epilogue warpgroup handles at most 32 token columns in one TMEM load.
         self.epi_cols = self.token_tile // self.epi_wgs
         assert self.epi_wgs * self.epi_cols == self.token_tile and self.epi_cols <= 32
@@ -545,7 +544,7 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             Int32(0),
         ).launch(
             grid=(1, 1, max_active_clusters),
-            block=[self.threads, 1, 1],
+            block=[self.threads + 32 * TRANSFORM_WARPS, 1, 1],
             cluster=(1, 1, 1),
             stream=stream,
             use_pdl=True,
