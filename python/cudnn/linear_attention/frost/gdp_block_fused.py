@@ -173,6 +173,9 @@ def check_binding(
     if x.dim() != 2 or x.shape[0] < 1 or x.shape[1] != row:
         raise ValueError(f"{NAME}: x must be [tokens, {row}] with at least one token ({heads} heads); got {tuple(x.shape)}")
     tokens = int(x.shape[0])
+    if tokens * STEPS * heads * KEY_DIM >= 1 << 31:
+        most = ((1 << 31) - 1) // (STEPS * heads * KEY_DIM)
+        raise ValueError(f"{NAME}: a call holds at most {most} tokens at {heads} heads (its k rows are addressed by element in 31 bits); got {tokens}")
     if cu_seqlens.dim() != 1 or cu_seqlens.shape[0] < 2:
         raise ValueError(f"{NAME}: cu_seqlens must be [sequences + 1] with at least one sequence; got {tuple(cu_seqlens.shape)}")
     seqs = int(cu_seqlens.shape[0]) - 1

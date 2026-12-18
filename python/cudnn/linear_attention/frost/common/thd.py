@@ -354,7 +354,19 @@ def emit_family_descs(
     base_ptr = expanded_view(base_ptr, slots, expand_num)
     if cutlass.const_expr(slots == 1):
         emit_seq_descs(
-            base_desc, desc_words, cu_seqlens, base_ptr, n_batch, 2, expand_num, lanes, seq_plan, plan_field, late_words=late_words, late_tokens=b_t, place=place
+            base_desc,
+            desc_words,
+            cu_seqlens,
+            base_ptr,
+            n_batch,
+            2,
+            expand_num,
+            lanes,
+            seq_plan,
+            plan_field,
+            late_words=late_words,
+            late_tokens=b_t,
+            place=place,
         )
     else:
         full_tokens = b_t // slots

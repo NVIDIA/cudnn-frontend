@@ -283,9 +283,23 @@ def scale_factor(tidx, a_step, chunk_row, sT, held=None):
 
 @cute.jit
 def close_chunk(
-    carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_bytes, c0, chunk_row, row_lo, row_hi, cs63, a_k, a_q, sT, sY, sK,
+    carry: cutlass.Constexpr[bool],
+    tidx,
+    a_step,
+    a_pool,
+    pool_row_bytes,
+    c0,
+    chunk_row,
+    row_lo,
+    row_hi,
+    cs63,
+    a_k,
+    a_q,
+    sT,
+    sY,
+    sK,
     lane_rows: cutlass.Constexpr[bool] = False,
-):  # fmt: skip
+):
     """Close the open chunk, whose 64 rows of the factor, Y and K are in shared memory: U of the whole chunk, then the
     next chunk's state into the head's states (the pool row at the block's end; the block's first chunk starts from the
     pool row).  ``carry``: also the new rounded state times the token's rows and q, the fragment ``mma`` returns.
@@ -781,10 +795,21 @@ def drain_rows(tidx, tile, a_step, offset: cutlass.Constexpr[int], held):
 
 @cute.jit
 def chunk_y(
-    heads: cutlass.Constexpr[int], lane, head, column, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY,
+    heads: cutlass.Constexpr[int],
+    lane,
+    head,
+    column,
+    chunk_row,
+    held,
+    row_lo,
+    row_hi,
+    a_slot_v,
+    a_step,
+    sK,
+    sY,
     a_lane=None,
     values: cutlass.Constexpr[bool] = True,
-):  # fmt: skip
+):
     """``Y = v - round(state_bf K^T 2^cs)`` of the chunk's rows at the 16 columns from ``column``; +0 behind the held rows.
     ``a_lane``: the state is a summary lane, 64 fp32 rows at that address, rounded here; ``values`` off: its v is +0."""
     lq = lane // 4
@@ -924,7 +949,9 @@ def is_anchor(position):
 
 
 @cute.jit
-def fold_block(log_gate: cutlass.Constexpr[bool], heads: cutlass.Constexpr[int], tidx, head, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_long, sK, sT, sY, sM):
+def fold_block(
+    log_gate: cutlass.Constexpr[bool], heads: cutlass.Constexpr[int], tidx, head, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_long, sK, sT, sY, sM
+):
     """Fold the block whose 64 tokens the slot's tables hold into the head's summary lanes ``h`` and ``m``: each of the
     block's three chunks advances a lane as it advances the state (``fill_chunk``), ``h`` with the block's v rows and the
     two 64-row halves of ``m`` with v = +0, on one chunk factor.  The head's region holds the block's fp32 betas."""
@@ -973,7 +1000,9 @@ def fold_block(log_gate: cutlass.Constexpr[bool], heads: cutlass.Constexpr[int],
         nvvm.barrier_cta_sync()
         scale_factor(tidx, a_step, chunk_row, sT)
         nvvm.barrier_cta_sync()
-        close_chunk(False, tidx, a_step, a_long + I64(LONG_H), lane_bytes, c0, chunk_row, row_lo, row_hi, cs63, [a_step, a_step, a_step], a_step, sT, sY, sK, True)
+        close_chunk(
+            False, tidx, a_step, a_long + I64(LONG_H), lane_bytes, c0, chunk_row, row_lo, row_hi, cs63, [a_step, a_step, a_step], a_step, sT, sY, sK, True
+        )
         nvvm.barrier_cta_sync()
         # ---- the two halves of m: Y = +0 - round(m_bf K^T 2^cs) ----
         for half in cutlass.range_constexpr(2):
@@ -1035,9 +1064,24 @@ def land_boundary(tidx, chained, a_pool, pool_row_bytes, a_step, a_long):
 
 @cute.jit
 def close_block(
-    log_gate: cutlass.Constexpr[bool], heads: cutlass.Constexpr[int], tidx, head, end, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes,
-    a_long, sK, sT, sY, sM,
-):  # fmt: skip
+    log_gate: cutlass.Constexpr[bool],
+    heads: cutlass.Constexpr[int],
+    tidx,
+    head,
+    end,
+    a_slot_k,
+    a_slot_v,
+    slot_g,
+    slot_beta,
+    a_step,
+    a_pool,
+    pool_row_bytes,
+    a_long,
+    sK,
+    sT,
+    sY,
+    sM,
+):
     """A block of the slot closed at the Int32 token position ``end`` and its rows are in the slot's tables: past the
     first piece fold it into the summary lanes, and on a boundary bring the pool row and the long region there."""
     if end >= I32(LONG_FROM):

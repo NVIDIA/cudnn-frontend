@@ -1116,7 +1116,9 @@ class CompiledGdn:
             fold = dict(step, good=region["oc_good"])
             if self.fold_launch is None:
                 self.fold_launch = step_kernels.build_fold(fold, **build)
-            step_kernels.run_fold(self.fold_launch, fold, row_bytes=step_launch["row_bytes"], n_pool=step_launch["n_pool"], num_ctas=step_launch["num_ctas"], stream=stream)
+            step_kernels.run_fold(
+                self.fold_launch, fold, row_bytes=step_launch["row_bytes"], n_pool=step_launch["n_pool"], num_ctas=step_launch["num_ctas"], stream=stream
+            )
         if self.phase_tokens[1] and self.long_slots:
             rest = dict(
                 q=q,

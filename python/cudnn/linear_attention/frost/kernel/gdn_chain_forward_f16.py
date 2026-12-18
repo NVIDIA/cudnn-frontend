@@ -588,7 +588,9 @@ def build_chain_forward(
     first slot's long region as fp32 ``[HO, LONG_BYTES // 4]``): the carried form for a slot call's tokens behind the open
     block, with ``seed`` the state pool and ``seed_indices`` / ``final_indices`` the sequences' pool rows."""
     slot_carry = place is not None
-    if slot_carry and not (anchored and call_invariant_rows and seed is not None and seed_indices is not None and final_state is not None and tail_enable is not None):
+    if slot_carry and not (
+        anchored and call_invariant_rows and seed is not None and seed_indices is not None and final_state is not None and tail_enable is not None
+    ):
         raise ValueError("the carried chain forward is anchored, call-invariant, and seeded from and stored to the state pool by indices under an enable word")
     _HQ, DK = q.shape[1], q.shape[2]
     DV = v.shape[-1]
