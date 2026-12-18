@@ -4888,11 +4888,11 @@ def _sm100_fp8_spec(*, arch: str = "sm100") -> EngineSpec:
             # strides, including the shared D576/V512 MLA record. Dense Q,
             # scalar-scaled O, padding/causal/windows, sink and legal KV splits
             # compose with the loader. Native Rubin serves dense-Q D512 pools
-            # through its role-split pipeline and dense-Q D64/D128/D256 pools through the multi-Q / single-Q bodies.
+            # through its role-split pipeline and dense-Q D64/D128/D192xD128/D256 pools through the multi-Q / single-Q bodies.
             # THD D512 and block-scaled O decline.
             paged_kv=True,
             paged_d_shapes=(
-                frozenset({(64, 64), (128, 128), (256, 256), (512, 512)})
+                frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
                 if rubin_row
                 else frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512), SM100_NATIVE_D576_SHAPE})
             ),
@@ -5355,8 +5355,8 @@ def _sm107_mid_fp8_specs():
             d_pad_multiple=16,
             d_envelope_floors=(),
             thd_d_shapes=shape,
-            paged_kv=dims == (256, 256),
-            paged_d_shapes=shape if dims == (256, 256) else frozenset(),
+            paged_kv=True,
+            paged_d_shapes=shape,
             split_d_shapes=shape,
             pack_gqa_d_shapes=shape,
             out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
@@ -5492,7 +5492,7 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             # stays on the row default cgas={2}: at cga1 its four SF tiles start
             # past the 256 KiB version-0 tcgen05 descriptor window and the UTCCP
             # would read Q data as scale factors.  See make_cfg_d192_mxfp8.
-            d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
+            d_shapes=frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)}),
             d_pad_multiple=0,
             dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
             out_dtypes=frozenset(
@@ -5506,7 +5506,7 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             # fused with the f16 arm on stats-less graphs): every MXFP8 flavor carries both.  FLOAT is the
             # f32 pipeline.
             softmax_precisions=frozenset({cudnn.data_type.FLOAT, cudnn.data_type.HALF}),
-            attn_scale_prefolded_d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
+            attn_scale_prefolded_d_shapes=frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)}),
             causal=True,
             bottom_right=True,
             right_band_widening=True,
@@ -5599,16 +5599,16 @@ def _sm107_mxfp8_spec() -> EngineSpec:
 
 def _sm107_mxfp8_owner_spec(implementation, host_lower) -> EngineSpec:
     """One SM107 MXFP8 body per native head shape; shared graph binding and launch construction."""
-    (shape,) = (s for s in _sm107_mxfp8.SHAPES if _sm107_mxfp8.owner_of_shape(s) == implementation)
+    shapes = frozenset(s for s in _sm107_mxfp8.SHAPES if _sm107_mxfp8.owner_of_shape(s) == implementation)
     legacy = _sm107_mxfp8_spec().capabilities
-    gated = shape in legacy.epilogue_gate_d_shapes
-    split = shape in legacy.split_d_shapes
+    gated = bool(shapes & legacy.epilogue_gate_d_shapes)
+    split = bool(shapes & legacy.split_d_shapes)
     capabilities = replace(
         legacy,
         implementation=implementation,
         delegated_exact=frozenset(),
         sm_hi=107,
-        d_shapes=frozenset({shape}),
+        d_shapes=shapes,
         d_pad_multiple=0,
         d_envelope_floors=(),
         epilogue_gate=gated,
