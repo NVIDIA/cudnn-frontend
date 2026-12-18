@@ -3701,6 +3701,7 @@ def _drafted_walk(monkeypatch, k, schedule, **more):
     return _walk(monkeypatch, k, schedule, capture=True, passes=True, **more)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k", [1, 2, 3, 4, 5])
 def test_a_request_whose_drafter_passes_are_replays_is_the_request_launched_from_python(monkeypatch, k):
     """A session with a drafter whose plans say that a recorded sequence can hold their calls records the drafter's
@@ -3735,6 +3736,7 @@ def test_a_request_whose_drafter_passes_are_replays_is_the_request_launched_from
     assert said["draft_reason"].endswith(", which a recorded launch sequence cannot hold") and said["handed"] == FIRST_STEP
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k", [1, 3, 5])
 def test_the_rows_of_a_recorded_drafter_pass_stand_where_the_hosts_integers_stand(monkeypatch, k):
     """The cursors of the drafter's cache over two requests on ONE state (a session with a drafter serves one sequence):
@@ -3751,6 +3753,7 @@ def test_the_rows_of_a_recorded_drafter_pass_stand_where_the_hosts_integers_stan
     assert facts["handed"] == [("prompt", 0, "position rows"), FIRST_STEP[0], ("verify", 0, "kept count"), FIRST_STEP[1], *DRAFTED_STEPS[2:]]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k", [1, 3, 5])
 def test_an_unforced_request_holds_the_window_the_recorded_passes_wrote(monkeypatch, k):
     """A request that verifies what the drafter proposed (no forced drafts): the last launch of the recorded passes
@@ -3834,6 +3837,7 @@ def _one_off(session, drafts):
     return proposals
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "fault, fails, tail",
     [
@@ -3865,6 +3869,7 @@ def test_a_planted_fault_of_the_recorded_drafter_passes_fails_its_own_line(monke
     assert facts["tail"][:2] != (True, True) or not tail
 
 
+@pytest.mark.cpu_only_test
 def test_a_drafter_row_with_a_wrong_length_is_refused_where_it_is_read(monkeypatch):
     """The lengths row of the drafter's one-token rows -- one position per sequence where the wide pass holds its tokens:
     a row one too long is read by the first pass behind it, and the stand-in, which holds the lengths to the rows it
@@ -3874,6 +3879,7 @@ def test_a_drafter_row_with_a_wrong_length_is_refused_where_it_is_read(monkeypat
         _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
 
 
+@pytest.mark.cpu_only_test
 def test_a_window_copy_one_token_off_fails_the_unforced_request_alone(monkeypatch):
     """Why one request is not forced: the last launch of the recorded passes writes the window.  With that copy one token
     off, a request on forced drafts is equal in every line -- the forced tokens are copied over the window -- and the
@@ -3907,6 +3913,7 @@ DRAFT_HAND_OVERS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("behind", sorted(DRAFT_HAND_OVERS))
 def test_the_recorded_drafter_passes_are_handed_what_a_step_from_python_left(monkeypatch, behind):
     """What the recorded passes of a drafter read at fixed addresses has ONE writer outside a recording
@@ -3931,6 +3938,7 @@ def test_the_recorded_drafter_passes_are_handed_what_a_step_from_python_left(mon
     assert "proposals" in _differ(got, want), sorted(_differ(got, want))
 
 
+@pytest.mark.cpu_only_test
 def test_a_drafter_hand_over_that_writes_every_time_hides_a_wrong_move_and_fails_its_count(monkeypatch):
     """Why the writes for the drafter are counted too.  Rows of the first pass that the passes' own launches move one
     position too far fail the drafter's PROPOSALS in the step behind.  A writer that set the drafter's rows in front
@@ -3949,6 +3957,7 @@ def test_a_drafter_hand_over_that_writes_every_time_hides_a_wrong_move_and_fails
     assert not facts["parts"]["drafter rows of a verify step"], "behind the request the rows stand one too far"
 
 
+@pytest.mark.cpu_only_test
 def test_the_block_calls_of_the_recorded_passes_are_those_of_the_wiring(monkeypatch):
     """The recorded passes make the block calls of ``wiring.draft``, in its order, with its operands' rows: the calls of
     every step of a walk whose passes are replays -- as the stand-in sequence runs them -- against the calls of the
@@ -3974,6 +3983,7 @@ def test_the_block_calls_of_the_recorded_passes_are_those_of_the_wiring(monkeypa
     assert [name for name, index, _ in python[:18]] == [name for name, _ in wiring.DRAFT_BODY + wiring.DRAFT_HEAD]
 
 
+@pytest.mark.cpu_only_test
 def test_the_recorded_drafter_passes_go_with_the_verify_step_they_read(monkeypatch):
     """The recorded passes read the tensors of the recorded verify step they were recorded against and write its window:
     they hold that step, are replayed beside it alone -- a replay against another recorded verify step, or on another
@@ -3998,6 +4008,7 @@ def test_the_recorded_drafter_passes_go_with_the_verify_step_they_read(monkeypat
         assert session.recorded_draft is not None and session.recorded_draft.verify is session.recorded and len(graphs.built) == 8
 
 
+@pytest.mark.cpu_only_test
 def test_a_closed_session_holds_nothing_of_the_passes_its_last_step_replayed(monkeypatch):
     """What the last step replayed for its drafter's passes is the recorded sequence itself, with the tensors its pass
     returned -- the final-norm rows, the logits, the proposals -- and the recorded verify step it reads.  It is
@@ -4017,6 +4028,7 @@ def test_a_closed_session_holds_nothing_of_the_passes_its_last_step_replayed(mon
         assert session.draft_passes is None, "what the last step replayed goes with the sequences, before any reset"
 
 
+@pytest.mark.cpu_only_test
 def test_a_declined_capture_of_the_drafter_passes_leaves_them_launched_from_python(monkeypatch):
     """An installation that declines the capture of the drafter's passes: the verify step and the prompt's step stay
     recorded, both sequences of the passes are released, the passes are launched from Python with the sentence that
@@ -4040,6 +4052,7 @@ def test_a_declined_capture_of_the_drafter_passes_leaves_them_launched_from_pyth
     assert loop.DRAFT_KINDS == {"draft": "the drafter's passes", "draft_first": "the drafter's passes of a first step"}
 
 
+@pytest.mark.cpu_only_test
 def test_a_capacity_below_the_second_warm_up_step_leaves_the_passes_launched_from_python(monkeypatch):
     """The load runs the drafter's first pass at the rows of a verify step before it records it: a second warm-up step,
     which needs the positions of a prompt token and two steps.  A session built for fewer records its verify step and
@@ -4250,6 +4263,7 @@ def test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it
         assert steps.endswith(f" | {session._report.calls_per_step} block calls per step")
 
 
+@pytest.mark.cpu_only_test
 def test_a_run_whose_drafter_passes_were_replays_says_what_each_sequence_holds(monkeypatch):
     """What a session that replays its drafter's passes beside its verify step prints: the ONE line behind the load --
     what each of its four recorded sequences holds, and the one part that stays launched from Python, with its count --;
@@ -4393,6 +4407,7 @@ def _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=1, warmup=1, steps=4
     return outcome.data, seen, live
 
 
+@pytest.mark.cpu_only_test
 def test_a_short_warm_up_leaves_no_recorded_sequence_to_be_made_launchable_inside_a_timed_request(monkeypatch, tmp_path):
     """The mode at its shortest counts: 1 draft token, a warm-up request of one new token behind the first, one timed
     request of four.  The warm-up request is then ONE step, the first behind its prompt: it replays the prompt's step,
@@ -4411,6 +4426,7 @@ def test_a_short_warm_up_leaves_no_recorded_sequence_to_be_made_launchable_insid
     assert [graph.launchable for graph in sequences] == ["warm-up"] * 4, "no recorded sequence is made launchable inside a timed request"
 
 
+@pytest.mark.cpu_only_test
 def test_a_request_that_keeps_nothing_for_the_checks_keeps_no_history_of_the_pairs_the_host_read(monkeypatch, tmp_path):
     """The pairs the host read of the replayed verify steps of a request (``Session.pairs_read``) are what the checks of
     that request read (``tie_out.recorded_speculative``).  A request whose steps keep nothing for the checks -- the
@@ -4970,6 +4986,7 @@ def test_the_memory_sentence_counts_what_a_recorded_step_keeps(monkeypatch):
     assert needs[1] - needs[0] == full.recorded_step_bytes(4) == 22 * mib
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k", [1, 3, 4, 5])
 def test_the_memory_sentence_counts_what_the_recorded_passes_of_a_drafter_keep(monkeypatch, k):
     """A session that records its drafter's passes keeps four recorded sequences, each with a pool of its own, and its
