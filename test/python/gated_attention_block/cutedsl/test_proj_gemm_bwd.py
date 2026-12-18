@@ -493,6 +493,7 @@ def test_forward_fp8_gemm_plans_stay_k32():
     )
 
 
+@pytest.mark.cpu_only_test
 def test_backward_gemm_stage_mma_tile_k_bytes_is_appended_and_explicit(monkeypatch):
     """``_GemmStage(mma_tile_k_bytes=)`` is appended with default ``None`` -- the plan request is byte-identical
     to before (the kwarg reaches ``build_proj_gemm`` as ``None``) -- and a value on a bf16 / fp16 stage is a
@@ -1297,6 +1298,7 @@ def test_stream_threading(how):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_build_refuses_an_unknown_major_or_split_k_before_any_graph():
     """The kwargs are validated FIRST: a typo in a major or a negative / bool split_k is a
     ``ValueError`` naming the kwarg, before ``cudnn`` builds anything."""
@@ -1310,6 +1312,7 @@ def test_build_refuses_an_unknown_major_or_split_k_before_any_graph():
         build_proj_gemm(m=256, k=256, n=256, dtype=torch.bfloat16, label="bad", split_k=True)
 
 
+@pytest.mark.cpu_only_test
 def test_split_k_needs_pin_frost():
     """A pinned split is a JIT plan by definition; ``pin_frost=False`` deselects the FROST engine, so
     there is nothing to pin -- a typed ``ValueError`` naming both kwargs, not a silently dropped knob
@@ -1320,6 +1323,7 @@ def test_split_k_needs_pin_frost():
             build_proj_gemm(m=512, k=2048, n=2048, dtype=torch.bfloat16, label="x", a_major="m", b_major="n", split_k=split_k, pin_frost=False)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.skipif(_FP8 is None, reason="this torch has no float8_e4m3fn")
 def test_fp8_mn_major_outside_the_table_is_a_typed_decline():
     """The fp8 MN-major lift is a TABLE (``FP8_MN_MAJOR_VALIDATED``): exactly the wgrad ``("m", "n")`` and
@@ -1398,6 +1402,7 @@ def test_fp8_mn_major_refuses_the_graph_fallback_when_the_forced_compile_decline
         assert plan.jit is None and plan.route == "graph" and plan.tile_config_name == "heuristic (graph engine)", (plan.route, plan.tile_config_name)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.skipif(_FP8 is None, reason="this torch has no float8_e4m3fn")
 def test_fp8_k_rule_is_the_k_contiguous_operands_rule(monkeypatch):
     """The fp8 ``K % 16`` decline is TMA's 16-byte rule on an operand whose CONTIGUOUS axis is K -- the forward's two
@@ -1428,6 +1433,7 @@ def test_fp8_k_rule_is_the_k_contiguous_operands_rule(monkeypatch):
         build_proj_gemm(m=512, k=4104, n=2048, dtype=_FP8, label="wgrad_k4104", a_major="m", b_major="n", alpha=True, mma_tile_k_bytes=64)
 
 
+@pytest.mark.cpu_only_test
 def test_dense_mma_tile_k_bytes_is_an_8bit_knob():
     """``mma_tile_k_bytes`` on a DENSE plan: refused on bf16 / f16 (one MMA K width exists -- a typed
     ``ValueError``, never a silently kept default), refused outside {32, 64} on e4m3, refused with
@@ -1443,6 +1449,7 @@ def test_dense_mma_tile_k_bytes_is_an_8bit_knob():
             build_proj_gemm(m=512, k=2048, n=2048, dtype=_FP8, label="k64_unpinned", mma_tile_k_bytes=64, pin_frost=False)
 
 
+@pytest.mark.cpu_only_test
 def test_forced_tile_pick_is_dtype_agnostic():
     """The forced-tile pick takes the shape only -- ``_forced_tile_config(n)`` -- and names the K=32 form;
     the 64-byte MMA K reaches a plan ONLY through an explicit ``mma_tile_k_bytes=64`` (the backward GEMM
@@ -1454,6 +1461,7 @@ def test_forced_tile_pick_is_dtype_agnostic():
     assert _forced_tile_config(4100) is None
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_bytes_is_the_max_of_graph_and_jit():
     """``ProjGemmPlan.workspace_bytes`` on fakes, so the ``max(graph, jit)`` rule is pinned
     independently of what the backend heuristic happens to report: the JIT's split-K
@@ -1491,6 +1499,7 @@ def test_workspace_bytes_is_the_max_of_graph_and_jit():
     assert plan.workspace_bytes == 1
 
 
+@pytest.mark.cpu_only_test
 def test_tma_rule_is_typed():
     """B1 at ``dm = 4100``: A is M-major, so TMA reads M contiguously and needs ``M % 8 == 0``
     at bf16 (16-byte contiguous-extent rule).  A typed ``ValueError`` naming the operand

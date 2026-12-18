@@ -89,6 +89,7 @@ def _rubin_pool():
     return tuple(f for f in _SM107_FLAVORS if f in _SM107_KERNEL_FILES)
 
 
+@pytest.mark.cpu_only_test
 @requires_sm107_dsl
 def test_row_serves_every_small_head_dim_on_the_next_width():
     """The three implementations of the pick agree on every served D (rule 8b'): the row's envelope walk
@@ -125,6 +126,7 @@ def test_row_serves_every_small_head_dim_on_the_next_width():
     assert _pick_flavor(24, 24, None) == (64, 64), "Blackwell has no 32-wide tile: its smallest flavor stays d64"
 
 
+@pytest.mark.cpu_only_test
 @requires_sm107_dsl
 def test_row_serves_the_dense_leg_on_the_small_tiles():
     """Accept on the small tiles: the dense feature set at d32 (both dtypes, causal / bottom-right / right band / SWA / padded /
@@ -257,6 +259,7 @@ def test_row_routes_every_leg_beyond_dense_past_the_small_tiles():
     assert why is not None and "cga=3" in why and "[1, 2]" in why, why
 
 
+@pytest.mark.cpu_only_test
 @requires_sm107_dsl
 @pytest.mark.parametrize("d_qk,d_v", [(8, 8), (24, 16), (32, 32), (48, 32), (64, 64)])
 @pytest.mark.parametrize("cga", [None, 1, 2])
@@ -294,6 +297,7 @@ def test_native_d64_split_retains_thd_and_paged_boundaries(cga, packed):
         cfg.make_cfg_d64(dataclasses.replace(params, thd_varlen=True, seq_kv_lens_present=True))
 
 
+@pytest.mark.cpu_only_test
 def test_one_constant_feeds_the_row_the_adapter_and_the_factory():
     """``SM107_SMALL_D_CGAS`` is read by the row (cgas_by_d_shape), the adapter's cga twin (``supported_cgas_for``) and the config
     factory (which refuses any other width) -- the three cannot drift (rule 8b').  Same for the shapes and the kernel-file map."""
@@ -315,6 +319,7 @@ def test_one_constant_feeds_the_row_the_adapter_and_the_factory():
         assert cfg.CTA_MMA == cta
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", [32, 64])
 def test_config_factories_derive_everything_from_the_tile(width):
     """Every coupled value follows TILE_K = TILE_O = width -- swizzle atoms, TMA iteration counts, the ring depth, the TMEM map, the
@@ -369,6 +374,7 @@ def test_config_factories_derive_everything_from_the_tile(width):
         make(c.TemplateParams(dtype_qkv=2, cta_mma=1, epilogue_gate=True))
 
 
+@pytest.mark.cpu_only_test
 def test_d128_tmem_map_is_the_historical_one():
     """The derived map at TILE_K = TILE_O = 128 is exactly what the kernel always had (S 0 / 128, P 64 / 192, O 256 / 384, STATS 544)
     -- the d128 rendering does not move (the cubin md5 records in test_sdpa_fwd_score_stats.py are the binary pin)."""
@@ -380,6 +386,7 @@ def test_d128_tmem_map_is_the_historical_one():
         assert (lay.S_OFF, lay.P_OFF, lay.O_OFF, lay.STATS_OFF, lay.TOTAL_COLS) == ((0, 128), (64, 192), (256, 384), 544, 576)
 
 
+@pytest.mark.cpu_only_test
 def test_loader_binds_the_flavor_to_the_record():
     """``_load_sm100_kernel_module((32, 32) | (64, 64), <bare record>, rubin=True)`` traces the small geometry: the loader sets
     ``d_flavor`` from the flavor, so no caller can pair the key with the d128 geometry under a d32 tag."""
@@ -403,6 +410,7 @@ def test_loader_binds_the_flavor_to_the_record():
         assert sorted(mod._MAKE_CFG) == [32, 64, 128]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_expect_tx_is_the_full_box_and_every_box_is_the_tile():
     """Static pin of the zero-fill contract (frost-tile-dsl.md s5: an overshooting TMA box delivers the FULL box's bytes): the aggregate boxes cover each tile's
@@ -576,6 +584,7 @@ def _probe(tmp_path, d, cta, mask, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("mask", ["dense", "causal"])
 def test_small_tile_renderings_keep_the_register_split_and_spill_no_more(tmp_path, mask):

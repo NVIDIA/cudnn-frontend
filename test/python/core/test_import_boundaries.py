@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _HEAVY = ("torch", "jax", "jaxlib", "cutlass", "nvidia_cutlass_dsl")
 
@@ -246,7 +246,18 @@ def test_importing_norm_op_packages_pulls_no_framework(module):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("module", ["cudnn.quantize.batch_invariant", "cudnn.norm.batch_invariant.engine"])
+@pytest.mark.parametrize(
+    "module",
+    [
+        "cudnn.quantize.batch_invariant",
+        "cudnn.norm.batch_invariant.engine",
+        "cudnn.linear_attention.batch_invariant",
+        "cudnn.linear_attention.batch_invariant.gdn",
+        "cudnn.linear_attention.batch_invariant.gdn.spec",
+        "cudnn.linear_attention.batch_invariant.kda",
+        "cudnn.linear_attention.batch_invariant.kda.spec",
+    ],
+)
 def test_importing_batch_invariant_quantization_pulls_no_framework(module):
     """The batch-invariant quantizers export their torch functions lazily, so the batch-invariant RMSNorm engine, which
     reads the quantizers' layout module, imports without a tensor framework or the DSL."""
@@ -410,7 +421,10 @@ g.validate()
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("module", ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics"])
+@pytest.mark.parametrize(
+    "module",
+    ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics", "cudnn.conv.frost.dgrad_heuristics"],
+)
 def test_classification_and_facts_pull_no_framework(module):
     """The manifest classifies and the analyzer describes; neither lowers."""
     _assert_absent(

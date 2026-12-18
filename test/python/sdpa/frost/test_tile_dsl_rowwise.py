@@ -16,6 +16,7 @@ reference that is named here, or a bound that is the instruction's own specifica
 * device (the SM100 line; ``tile_dsl_rowwise_probe.py``), bit-exact unless a bound is named:
   - the block sum against the replay of ITS tree in every lane, per order and warp count, with the wrong orders and a swapped
     ``(warp, lane)`` call shown NOT to reproduce it;
+  - the pair of block sums behind one barrier: each total against the replay of the ascending tree on its own value;
   - the block maximum against ``torch.amax(abs)``, and the maximum of SIGNED values against ``torch.amax`` at warp counts with
     and without padding lanes; the maximum with index against the lowest index of the maximum;
   - the shuffle arm of the two maxima against the single-instruction arm;
@@ -167,17 +168,23 @@ _REFUSED = [
     (dict(kind="max_index", order=None, index_limit=2**31), "needs index_limit"),
     (dict(kind="sum", order="ascending", index_limit=128), "index_limit belongs to"),
     (dict(kind="max", order=None, index_limit=128), "index_limit belongs to"),
+    (dict(kind="sum_pair", order=None), "a sum needs order"),
+    (dict(kind="sum_pair", order="descending"), "kind='sum_pair' is built for order='ascending'"),
+    (dict(kind="sum_pair", order="ascending"), "kind='sum_pair' reduces a pair"),  # the value of these calls is None
+    (dict(kind="sum_pair", order="ascending", index_limit=128), "index_limit belongs to"),
 ]
 _REFUSED_WARPS = [0, 33, -4, True, 4.0, "4", None]
 _REFUSED += [(dict(kind="sum", order="descending", warps=w), "power-of-two warp count") for w in (3, 20, 24)]
 
 
+@pytest.mark.cpu_only_test
 def test_api_refuses_a_missing_or_wrong_order():
     """``kind`` and ``order`` are keyword-only and have no default: a call without either is a ``TypeError`` before anything is
     traced.  Every other malformed call is a ``ValueError`` raised in plain Python before any operation is emitted (the operands
     here are ``None``: nothing reads them): an unknown kind or order, an order handed to a maximum, a warp count that is not an
-    int in 1 .. 32, a missing or malformed ``index_limit``, an ``index_limit`` handed to another kind, a slot tensor of another
-    type or statically too small."""
+    int in 1 .. 32, a missing or malformed ``index_limit``, an ``index_limit`` handed to another kind, a pair of sums in another
+    order than the one it is built for or with a value that is not a pair, a slot tensor of another type or statically too
+    small."""
     rw = _rowwise()
     with pytest.raises(TypeError):
         rw.block_reduce(None, None, None, None, 4)
@@ -203,19 +210,27 @@ def test_api_refuses_a_missing_or_wrong_order():
         rw._check_slots(cutlass.Float32, 4, "max_index", 4)
     with pytest.raises(ValueError, match="needs 20 slot words, the tensor holds 16"):
         rw._check_slots(cutlass.Float32, 16, "sum", 20)
+    for value in ((1.0,), (1.0, 2.0, 3.0), 1.0):
+        with pytest.raises(ValueError, match="kind='sum_pair' reduces a pair"):
+            rw.block_reduce(value, None, None, None, 4, kind="sum_pair", order="ascending")
+    with pytest.raises(ValueError, match="needs 40 slot words, the tensor holds 20"):
+        rw._check_slots(cutlass.Float32, 20, "sum_pair", 20)
     rw._check_slots(cutlass.Float32, 8, "max_index", 4)
     rw._check_slots(cutlass.Float32, 32, "sum", 4)  # a larger array is the caller's choice
 
 
+@pytest.mark.cpu_only_test
 def test_slot_words():
-    """One word per warp for a sum and a maximum, two for a maximum with its index; plain arithmetic with its own refusals."""
+    """One word per warp for a sum and a maximum, two for a maximum with its index and for a pair of sums; plain arithmetic with
+    its own refusals."""
     rw = _rowwise()
-    assert rw.WARP == WARP and rw.BUTTERFLY_STEPS == 5 and rw.KINDS == ("sum", "max", "max_index")
+    assert rw.WARP == WARP and rw.BUTTERFLY_STEPS == 5 and rw.KINDS == ("sum", "max", "max_index", "sum_pair")
     assert set(order for order, _ in SUM_CELLS) == set(rw.SUM_ORDERS)
     for warps in (1, 4, 20, 32):
         assert rw.slot_words("sum", warps) == warps
         assert rw.slot_words("max", warps) == warps
         assert rw.slot_words("max_index", warps) == 2 * warps
+        assert rw.slot_words("sum_pair", warps) == 2 * warps
     with pytest.raises(ValueError, match="kind must be one of"):
         rw.slot_words("amax", 4)
     for warps in _REFUSED_WARPS:
@@ -223,6 +238,7 @@ def test_slot_words():
             rw.slot_words("sum", warps)
 
 
+@pytest.mark.cpu_only_test
 def test_target_predicate():
     """The single-instruction fp32 warp maximum is taken for compute capability 10.x and for nothing else the installed DSL
     names: the 11.0 and 12.x targets do not assemble it, and an older or unlisted target takes the arm that assembles
@@ -245,6 +261,7 @@ def test_target_predicate():
     assert "sm_100a" in names
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("order,warp_counts", SUM_CELLS, ids=[order for order, _ in SUM_CELLS])
 def test_sum_orders_are_observable(order, warp_counts):
     """What the device sum cell relies on, shown on the host replay alone: at every warp count the three row classes tell the
@@ -289,6 +306,7 @@ def _units_from_rounded(got: torch.Tensor, exact: torch.Tensor) -> torch.Tensor:
     return (got.double() - rounded).abs() / _ulp_at_larger(got, rounded)
 
 
+@pytest.mark.cpu_only_test
 def test_bound_from_the_correctly_rounded_result_is_judged_from_it():
     """``_units_from_rounded``, the judge of the ``ex2.approx.f32`` cell, on constructed results (no kernel).  For 4,096 exponents
     whose ``2^x`` is at least three fp32 values away from a power of two:
@@ -327,6 +345,12 @@ def _sum_pin(offsets: str, guard: int) -> dict:
     return {"offsets": offsets, "load_guard": guard}
 
 
+def _sum_pair_pin(guard: int) -> dict:
+    """Both first levels, ONE barrier, both second levels: the call puts no barrier of its own between the slot loads of one sum
+    and their first read, which two single-sum calls do."""
+    return {"offsets": _ASC10 + "," + _ASC10, "load_guard": guard, "bar.sync": 1}
+
+
 def _max_pin(redux: bool, index: bool) -> dict:
     return {"offsets": "-" if redux else _ASC10, "load_guard": 2}
 
@@ -350,6 +374,7 @@ def expected_pins(arch: str) -> dict:
             "sum_descending_w32": _sum_pin("16,8,4,2,1,16,8,4,2,1", 0),
         }
     )
+    want["sum_pair_ascending_w20"] = _sum_pair_pin(2)
     return want
 
 
@@ -360,6 +385,7 @@ def _render(tmp_path, arch):
     return subprocess.run([sys.executable, _PROBE_PATH, arch, str(dump), *nvdisasm_candidates()], capture_output=True, text=True, timeout=900, env=env)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_107a", "sm_120a"])
 def test_rendering_of_every_primitive(tmp_path, arch):
@@ -443,6 +469,73 @@ def test_block_sum_is_the_documented_tree(order, warp_counts):
         reproduced == 0
     ), f"{order}: the swapped (warp, lane) call reproduced the tree on {reproduced} of {SUM_ROWS} rows; the cell cannot see the argument order"
     assert bool(torch.isfinite(swapped).all())
+
+
+@pytest.mark.cpu_only_test
+def test_lane_group_sum_ascending_refuses_a_group_that_is_not_a_power_of_two():
+    """``lanes`` is a Python int, a power of two in 2 .. 32: anything else is a ``ValueError`` before any operation is emitted."""
+    rowwise = _rowwise()
+    for bad in (0, 1, 3, 12, 48, 64, 16.0, "16", True, None):
+        with pytest.raises(ValueError, match=r"lanes must be a power of two in 2 \.\. 32"):
+            rowwise.lane_group_sum_ascending(None, bad)
+
+
+@requires_blackwell
+@pytest.mark.parametrize("lanes", (2, 4, 8, 16, 32))
+def test_lane_group_sum_ascending_is_the_documented_tree(lanes):
+    """``lane_group_sum_ascending(x, lanes)`` on one warp per row: what EVERY lane holds equals, bit for bit, the host replay of
+    the butterfly with the offsets 1, 2, 4, ... below ``lanes`` (IEEE fp32 additions); every lane of an aligned group holds one
+    value and two groups of a warp hold their own; rows of ``-0`` return ``-0``; and from four lanes on the replay of the
+    opposite pairing (offsets ``lanes / 2 .. 1``) differs on at least one group, so the cell can tell the two orders apart."""
+    probe = _probe()
+    rows = 384
+    gen = torch.Generator(device="cpu").manual_seed(64 + lanes)
+    x = _wide(gen, (rows, WARP))
+    x[:2] = -0.0
+    offsets = tuple(1 << step for step in range(lanes.bit_length() - 1))
+    want = _butterfly(x, offsets)
+    got = probe.run_lane_group_sum(x.contiguous().to(_device()), lanes).cpu()
+    bad = _bits(got) != _bits(want)
+    assert not bool(bad.any()), f"{lanes} lanes: {int(bad.any(dim=1).sum())} rows are not the documented tree ({_first_bad_row(bad)})"
+    groups = _bits(want).view(rows, WARP // lanes, lanes)
+    assert bool((groups == groups[..., :1]).all()), "every lane of a group holds the group's total"
+    assert bool((_bits(want[:2]) == _bits(torch.full((2, WARP), -0.0))).all()), "a group of -0 sums to -0"
+    if lanes < WARP:
+        assert bool((groups[2:, 0, 0] != groups[2:, 1, 0]).any()), "two groups of a warp hold their own totals"
+    if lanes >= 4:
+        assert bool((_bits(_butterfly(x, offsets[::-1])) != _bits(want)).any()), f"{lanes} lanes: the cell cannot tell the opposite pairing apart"
+
+
+@requires_blackwell
+def test_block_sum_pair_is_two_block_sums():
+    """``block_reduce(kind="sum_pair", order="ascending")`` at every warp count of the ascending sum cell, each row class of
+    ``sum_rows`` as one value beside ANOTHER class as the other value (so neither total can stand in for the other), plus a row of
+    ``-0`` in every lane:
+
+    * each total EVERY thread of the block holds equals, bit for bit, the host replay of the ascending tree on ITS OWN value --
+      the bits ``kind="sum", order="ascending"`` returns for that value alone;
+    * the two values exchanged return the two totals exchanged;
+    * the two replays differ on at least one row of every pairing, so a body that returned one total twice, or the totals in the
+      other order, fails."""
+    probe = _probe()
+    dev = _device()
+    gen = torch.Generator(device="cpu").manual_seed(33)
+    for warps in dict(SUM_CELLS)["ascending"]:
+        classes = sum_rows(gen, warps, SUM_ROWS)
+        classes["negative_zero"] = torch.full((SUM_ROWS, warps, WARP), -0.0)
+        names = list(classes)
+        for name, beside in zip(names, names[1:] + names[:1]):
+            values = {name: classes[name], beside: classes[beside]}
+            want = {key: replay_sum(x, "ascending", "ascending") for key, x in values.items()}
+            assert int((_bits(want[name]) != _bits(want[beside])).sum()) > 0, f"{warps} warps: {name} beside {beside} cannot tell the two totals apart"
+            for first, second in ((name, beside), (beside, name)):
+                on_device = [values[key].reshape(SUM_ROWS, warps * WARP).contiguous().to(dev) for key in (first, second)]
+                got = dict(zip((first, second), (total.cpu() for total in probe.run_sum_pair(*on_device, warps))))
+                for key in (first, second):
+                    bad = _bits(got[key]) != _bits(want[key])[:, None]
+                    assert not bool(
+                        bad.any()
+                    ), f"{warps} warps, ({first}, {second}): the total of {key} is not its ascending tree on {int(bad.any(dim=1).sum())} rows ({_first_bad_row(bad)})"
 
 
 def max_rows(gen, warps: int) -> torch.Tensor:
@@ -763,6 +856,7 @@ E4M3 = torch.float8_e4m3fn
 ROW_SCALE_FLOOR_BITS = 0x36924925  # fp32(1 / (448 * 512))
 
 
+@pytest.mark.cpu_only_test
 def test_row_load8_needs_its_dtype():
     """``row_load8`` decodes sixteen bytes as eight bf16 or as eight fp16 values, and the two readings of one word differ (the
     fp16 pattern of 1.0 read as bf16 is 0.0078125), so ``dtype`` is keyword-only and has NO default -- the conversion helpers of
@@ -948,6 +1042,7 @@ def test_row_store16_e2m1_nibble_order():
     assert bool((codes[: probe.PAD] == 0xA5).all()) and bool((codes[-probe.PAD :] == 0xA5).all()), "a byte outside the blocks was written"
 
 
+@pytest.mark.cpu_only_test
 def test_row_store16_e2m1_needs_sixteen_values():
     """A value list of another length is a ``ValueError`` raised before any operation is emitted."""
     rowwise = _rowwise()

@@ -12,6 +12,7 @@ from test_sdpa_bwd_dsl_sm107 import _reference64
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 def test_window_and_head_dim_select_the_accumulation_route():
     """Head dim 64 and a left window at d64 stay on the accumulation route; a d128 window does not."""
     from cudnn.sdpa.bwd.d128_contract import workspace_layout
@@ -23,6 +24,7 @@ def test_window_and_head_dim_select_the_accumulation_route():
         workspace_layout(1, 1, 128, 96)
 
 
+@pytest.mark.cpu_only_test
 def test_config_geometry_d64():
     from cudnn.sdpa.bwd.config_sm100_d128_accum import CFG, make_bar_layout, make_config, validate_config
 

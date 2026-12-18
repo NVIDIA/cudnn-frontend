@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def test_shared_imports_do_not_load_frameworks_or_kernel_compilers():
@@ -61,14 +61,14 @@ def check_prefix(source):
     assert calls, "test fixture must include a named kernel"
     for call in calls:
         assert len(call.args) == 1 and isinstance(call.args[0], ast.Constant) and call.args[0].value == "cudnn"
-        assert {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords} == {"remove_cutlass_symbol": True}
+        assert {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords} == {}
 
 
 def test_test_kernel_has_exact_cudnn_prefix():
     check_prefix(Path(__file__).with_name("shared_test_kernel.py").read_text())
 
 
-@pytest.mark.parametrize("naming", ["", 'k.set_name_prefix("other", remove_cutlass_symbol=True)', 'k.set_name_prefix("cudnn", remove_cutlass_symbol=False)'])
+@pytest.mark.parametrize("naming", ["", 'k.set_name_prefix("other")', 'k.set_name_prefix("cudnn", remove_cutlass_symbol=True)'])
 def test_prefix_detector_rejects_negative_controls(naming):
     with pytest.raises(AssertionError):
         check_prefix("@cute.kernel\ndef k():\n    pass\n" + naming + "\n")

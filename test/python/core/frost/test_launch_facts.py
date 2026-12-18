@@ -20,7 +20,7 @@ import frost_routing
 import launch_records
 from cudnn.frost import launch_facts as lf
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @dataclass(frozen=True)

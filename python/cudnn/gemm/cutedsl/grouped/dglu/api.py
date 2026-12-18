@@ -342,6 +342,8 @@ class GroupedGemmDgluSm100(APIBase):
                     geglu_alpha=kwargs["geglu_alpha"],
                     glu_clamp_max=kwargs["glu_clamp_max"],
                     glu_clamp_min=kwargs["glu_clamp_min"],
+                    situ_beta1=kwargs["situ_beta1"],
+                    situ_beta2=kwargs["situ_beta2"],
                     round_dgrad_to_input_dtype=kwargs["round_dgrad_to_input_dtype"],
                     sample_activation=kwargs["sample_activation"],
                     glu_layout=kwargs["glu_layout"],
@@ -599,7 +601,7 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
             specialization; non-default dSiTU-GLU uses scalar FP32.
         m_aligned: M alignment (must be 256)
         discrete_col_sfd: Generate discrete col-major scale factor tensor
-        act_func: Activation function ("dswiglu", "dgeglu", or block-scaled "dsituglu")
+        act_func: Activation function ("dswiglu", "dgeglu", or "dsituglu"; dSiTU-GLU requires SM100/SM103)
         linear_offset: Linear offset matching the forward GeGLU activation, i.e.
             the same value used by ``grouped_gemm_glu_wrapper_sm100`` so the
             backward gradients are mathematically consistent. Affects
@@ -1226,8 +1228,6 @@ def _normalize_dglu_call(
 
     if call.cd_major != "n":
         raise ValueError(f"cd_major must be 'n', got {call.cd_major}")
-    if call.act_func not in ("dswiglu", "dgeglu"):
-        raise ValueError(f"BF16 act_func must be 'dswiglu' or 'dgeglu'; dsituglu is block-scaled only, got {call.act_func}")
     if call.d_dtype not in (cutlass.BFloat16, cutlass.Float16, cutlass.Float32):
         raise ValueError(f"d_dtype must be BF16, FP16, or FP32, got {call.d_dtype}")
     if call.m_aligned != 256:
@@ -1260,6 +1260,11 @@ def _normalize_dglu_call(
         raise RuntimeError("CUDA is not available")
     major, minor = get_compute_capability()
     capability = major * 10 + minor
+    if call.act_func == "dsituglu":
+        if detect_framework(call.a_tensor) != "torch":
+            raise NotImplementedError("BF16 dsituglu requires torch tensors")
+        if (major, minor) not in ((10, 0), (10, 3)):
+            raise NotImplementedError(f"BF16 dsituglu requires SM100/SM103, found SM{capability}")
     if not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmDgluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{capability}")
     return normalized, backend
@@ -1333,6 +1338,10 @@ def _dglu_bf16_workspace(api, framework, streaming_signal_workspace, device, lau
 
 
 def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = None) -> TupleDict:
+    if call.deterministic and call.activation_tensor is not None:
+        # execute() sees the scratch slots, but the reduction writes the caller's dprob.
+        GroupedGemmDgluBf16API._validate_activation_aliases(call.activation_tensor, {"dprob_tensor": call.dprob_tensor})
+
     framework = detect_framework(call.a_tensor)
     valid_m = get_shape(call.a_tensor)[0]
     n_weight = b_nkl(call.b_tensor, call.b_major)[0] if call.b_tensor is not None else call.n
@@ -1353,6 +1362,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
         call.geglu_alpha,
         call.glu_clamp_max,
         call.glu_clamp_min,
+        (float(call.situ_beta1), float(call.situ_beta2)) if call.act_func == "dsituglu" else None,
         call.round_dgrad_to_input_dtype,
         _dglu_tensor_signature(call.activation_tensor, dynamic_m=True),
         _dglu_tensor_signature(call.a_tensor, dynamic_m=True),
@@ -1423,6 +1433,8 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
             geglu_alpha=call.geglu_alpha,
             glu_clamp_max=call.glu_clamp_max,
             glu_clamp_min=call.glu_clamp_min,
+            situ_beta1=call.situ_beta1,
+            situ_beta2=call.situ_beta2,
             round_dgrad_to_input_dtype=call.round_dgrad_to_input_dtype,
             sample_activation=call.activation_tensor,
             glu_layout=call.glu_layout,
@@ -1533,6 +1545,9 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
     gate/up halves in D, dbias and both D scale buffers. It is independent of
     the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
+    On SM100/SM103, both branch orders support ``dswiglu``, ``dgeglu`` (including
+    clamped SwiGLU), and Torch ``dsituglu`` (with compile-time ``situ_beta1``
+    and ``situ_beta2``); on SM107, ``gate_then_up`` currently supports ``dswiglu`` only.
     ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103/107) also returns ``h_tensor`` and
     ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
     ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and

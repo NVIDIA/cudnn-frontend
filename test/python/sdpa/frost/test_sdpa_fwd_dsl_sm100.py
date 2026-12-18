@@ -2670,6 +2670,39 @@ def test_dsl_sm100_thd_pack_gqa_stats_capture(dtype, stats_layout, H_q, H_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("H_q,H_kv,mask,with_sink", [(40, 8, "none", False), (24, 8, "none", True), (56, 8, "causal_br", False), (5, 1, "swa", False)])
+@torch_fork_set_rng(seed=1215)
+def test_dsl_sm100_thd_pack_gqa_whole_odd_group(monkeypatch, H_q, H_kv, mask, with_sink):
+    """A group with no factor in common with the 128-row tile packs whole on nonpaged THD: 128 // G tokens per tile, dead
+    tail rows that store neither O nor Stats, over ragged, empty and one-tile sequences."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    original = SdpaFwdDslSm100.compile
+    seen = []
+
+    def compile_checked(api):
+        original(api)
+        seen.append((api._k_mod.CFG.PACK_G, api._k_mod.LIVE_Q_ROWS))
+
+    monkeypatch.setattr(SdpaFwdDslSm100, "compile", compile_checked)
+    _run_thd_stats_case(
+        seq_lens_q=[257, 0, 1000, 26, 25],
+        seq_lens_kv=[513, 7, 1000, 26, 300],
+        dtype=torch.bfloat16,
+        H_q=H_q,
+        H_kv=H_kv,
+        mask=mask,
+        with_sink=with_sink,
+        stats_layout="head_major" if H_q % 3 else "token_major",
+        cu_lens=True,
+        pack_gqa=True,
+        capture=True,
+    )
+    g = H_q // H_kv
+    assert seen and all(s == (g, (128 // g) * g) for s in seen), seen
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("mask", ["none", "causal", "causal_br", "swa"])
 @pytest.mark.parametrize("with_sink", [False, True])
 @torch_fork_set_rng(seed=1909)
@@ -3645,7 +3678,7 @@ class TestD64ThdPackedUnsplit:
 
 @pytest.mark.L0
 @requires_dsl
-@pytest.mark.skipif(not 100 <= _SM <= 106, reason="SM100-family entry; native SM107 entry owns Rubin")
+@pytest.mark.skipif(_SM is None or not 100 <= _SM <= 106, reason="SM100-family entry; native SM107 entry owns Rubin")
 class TestSplitCombineZeroWeight:
     """The fixed-order combine excludes zero-weight payloads before multiplication."""
 

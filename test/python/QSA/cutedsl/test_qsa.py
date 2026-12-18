@@ -121,6 +121,7 @@ def assert_close(actual, expected):
     assert diff.item() <= bound
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_signature():
     tail = ["sel_blocks", "lo", "hi", "blk_base", "tok_base", "block_first", "block_last", "scale", "block_size"]
@@ -136,6 +137,7 @@ def test_signature():
     assert inspect.signature(qsa_backward).parameters["deterministic"].default is False
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("first", ["cudnn.QSA.api", "cudnn.ops"])
 def test_exports_in_fresh_process(first):
@@ -586,3 +588,58 @@ def test_compaction_boundaries_and_replay(supported_gpu, blocks, offset):
                 torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
     finally:
         graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_scan_kv_tail_poison_replay(supported_gpu, dtype):
+    """Poison the masked final token beyond MAX_SCAN_BLOCKS * 2048 flat elements (both halfwords)."""
+    inputs = make_inputs((2050,), 24, 2, all_selected=True, dtype=dtype)
+    inputs["hi"].clamp_(max=2048)
+    clean_v = inputs["v"][-1].clone()
+    clean = qsa_forward(**inputs)
+    for actual, ref in zip(clean, reference(inputs)):
+        assert_close(actual, ref)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                qsa_forward(**inputs)
+        stream.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = qsa_forward(**inputs)
+        for elem in (-2, -1, None):
+            inputs["v"][-1].copy_(clean_v)
+            if elem is not None:
+                inputs["v"].view(-1)[elem] = torch.nan
+            for tensor in captured:
+                tensor.fill_(torch.nan)
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, ref in zip(captured, clean):
+                assert actual.isfinite().all()
+                assert_close(actual, ref)
+    finally:
+        graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("lengths", [(2,) * 256, (1, 1) + (2,) * 255], ids=["nb256-fused", "nb257-global"])
+def test_short_fused_compaction_boundary(supported_gpu, lengths):
+    """Cover T=512 across the 256-block shared-memory compaction threshold with partial blocks and empty rows."""
+    from determinism_utils import assert_bitwise, snapshot
+
+    inputs = make_inputs(lengths, 6, 1, empty=True)
+    expected = reference(inputs)
+    result = qsa_forward(**inputs)
+    for actual, ref in zip(result, expected):
+        assert_close(actual, ref)
+    replayed = qsa_forward(**inputs)
+    assert_bitwise(
+        snapshot(dict(zip(replayed.keys(), replayed))),
+        snapshot(dict(zip(result.keys(), result))),
+        "short fused compaction boundary replay",
+    )

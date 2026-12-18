@@ -32,6 +32,7 @@ def cuda_scale_packer():
         pytest.skip(str(exc))
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_scale_reference_roundtrip_and_datapath_order_host_only():
     """Verify oracle round-tripping and the UMMA data-path byte order."""
     logical = torch.arange(130 * 5 * 3, dtype=torch.int64).reshape(130, 5, 3)
@@ -44,6 +45,7 @@ def test_mxfp8_scale_reference_roundtrip_and_datapath_order_host_only():
     assert torch.equal(tile[16:32], logical[[1, 33, 65, 97], :4, 0].reshape(-1))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype_name", ["float8_e8m0fnu", "float8_e4m3fn"], ids=["e8m0", "e4m3"])
 def test_mxfp8_scale_reference_preserves_scale_bits_host_only(dtype_name):
     """Verify that the oracle packs and unpacks one-byte scales (MXFP E8M0, NVFP4 E4M3) as their raw encoding."""
@@ -60,6 +62,7 @@ def test_mxfp8_scale_reference_preserves_scale_bits_host_only(dtype_name):
     assert torch.equal(unpacked.view(torch.uint8), logical_bytes)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("qhead_per_kv_head,seqlen_q", [(64, 2), (32, 4), (4, 33)])
 def test_mxfp8_scale_reference_bshd_order_host_only(qhead_per_kv_head, seqlen_q):
     """Verify BSHD-to-MKL ordering for supported query-head groups."""
@@ -76,6 +79,7 @@ def test_mxfp8_scale_reference_bshd_order_host_only(qhead_per_kv_head, seqlen_q)
     assert torch.equal(k_mkl[6, :, 3], k[1, 6, 1])
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_scale_reference_thd_padding_host_only():
     """Verify that the THD oracle inserts aligned per-sequence padding."""
     cu_q = torch.tensor([0, 2, 3], dtype=torch.int32)
@@ -95,6 +99,7 @@ def test_mxfp8_scale_reference_thd_padding_host_only():
     assert torch.count_nonzero(k_mkl[3:128]) == 0
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_scale_reference_preserves_custom_thd_padding_host_only():
     """Verify that explicit THD padded offsets determine output capacity."""
     prefix = torch.tensor([0, 1, 2], dtype=torch.int32)
@@ -107,6 +112,7 @@ def test_mxfp8_scale_reference_preserves_custom_thd_padding_host_only():
     assert k_packed.shape == (1, 512, 4)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "total_tokens,num_sequences,alignment,expected",
     [
@@ -122,6 +128,7 @@ def test_minimal_padded_token_capacity_host_only(total_tokens, num_sequences, al
     assert mxfp8_scale_utils.minimal_padded_token_capacity(total_tokens, num_sequences, alignment) == expected
 
 
+@pytest.mark.cpu_only_test
 def test_runtime_packer_rejects_cpu_inputs_before_launch(monkeypatch):
     """Verify that CPU input is rejected before launcher lookup."""
 
@@ -196,6 +203,7 @@ def test_fused_packer_rejects_known_alias_before_allocating(monkeypatch):
         mxfp8_scale_utils.pack_qk_scale_bshd(q, k, 4, q_out=k.view(1, 128, 4))
 
 
+@pytest.mark.cpu_only_test
 def test_thd_runtime_packer_requires_caller_output_host_only():
     """Verify that THD packing requires caller-owned output storage."""
     q = torch.empty((3, 8, 4), dtype=torch.uint8)
@@ -363,6 +371,7 @@ def test_runtime_packer_reports_unavailable_fast_path_without_mutating_output(mo
         mxfp8_scale_utils._cuda_packer_requirement_error.cache_clear()
 
 
+@pytest.mark.cpu_only_test
 def test_blockscaled_umma_descriptor_bitfields_host_only():
     """Verify block-scaled UMMA instruction-descriptor bit fields."""
     cutlass = pytest.importorskip("cutlass")
@@ -393,6 +402,7 @@ def test_blockscaled_umma_descriptor_bitfields_host_only():
     assert desc & reserved_mask == 0
 
 
+@pytest.mark.cpu_only_test
 def test_blockscaled_mma_op_adapter_maps_scale_and_major_modes_host_only():
     """Verify MMA adapter mapping for scale IDs and operand major modes."""
     cutlass = pytest.importorskip("cutlass")
@@ -424,6 +434,7 @@ def test_blockscaled_mma_op_adapter_maps_scale_and_major_modes_host_only():
     )
 
 
+@pytest.mark.cpu_only_test
 def test_blockscaled_umma_descriptor_mxfp4_host_only():
     """Packed E2M1 with UE8M0 scales selects the .kind::mxf4 encodings."""
     cutlass = pytest.importorskip("cutlass")
@@ -461,6 +472,7 @@ def test_blockscaled_umma_descriptor_mxfp4_host_only():
         mxfp4_desc(sf_id=1)
 
 
+@pytest.mark.cpu_only_test
 def test_blockscaled_umma_descriptor_nvfp4_host_only():
     """Packed E2M1 with UE4M3 scales in 16-value blocks selects the .kind::mxf4nvf4 scale_vec::4X encodings: the MXFP4
     formats with the scale type bit (23) cleared, and scale id 0 only (each MMA reads a whole scale column)."""
@@ -529,6 +541,7 @@ def test_blockscaled_mma_op_adapter_nvfp4():
     assert mma_desc.blockscaled_mma_op_to_idesc(op, 0) == 0x08200480
 
 
+@pytest.mark.cpu_only_test
 def test_block_scaled_format_table_matches_kernels_host_only():
     """Each format's host-side scale contract (torch scale dtype, scale vector size) is its kernel class's, and the tests'
     packed-FP4 precisions are the formats that pack two values per byte."""

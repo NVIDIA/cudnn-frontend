@@ -21,6 +21,12 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
 
   It also checks that `enable_pdl` requires the note and is a bool, and that `CUDNN_FRONTEND_DISABLE_PDL=1` launches
   its plan without PDL.
+
+  It also checks the persistent grid:
+  - a persistent launch holds no more CTAs than the device holds of its compiled kernel, by the driver's occupancy
+    query on the kernel's device image, nor more than the estimate, and computes the class at that grid;
+  - the grid follows the query, down to one CTA per SM;
+  - without the kernel's device image the estimate's grid stays.
 - [Determinism](test_bi_rmsnorm_determinism.py) covers:
   - Byte comparisons against the exact CPU model of the class, for FP32, FP16 and BF16 inputs, mixed-dtype weights, uneven lane loads, sub-warp rows, hidden sizes whose granules are 8, 4 and 2 bytes, and a row of 131072 elements held by a cluster. The model is `reference` in [bi_rmsnorm_utils.py](bi_rmsnorm_utils.py).
   - Replays, batch invariance under reordering, duplication, truncation and changed neighbours, and training-versus-inference equality,
@@ -30,9 +36,9 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
     sharing warps, a cluster row), the codes and scales compared as rows and with an FP64 reference of the decoded
     values.
   - Every placement of the class, including staged prefetch and clusters, at its scheduled grid and at grids small
-    enough that each CTA or cluster walks many row groups; for classes up to 131072 elements (two blocks of the fold,
-    ragged and 2-byte granules, FP32), the first and last placement of each cluster size
-    ([every placement](test_bi_rmsnorm_cluster_placements.py) at L1).
+    enough that each CTA or cluster walks many row groups, without writing past the launch's last row; for classes up
+    to 131072 elements (two blocks of the fold, ragged and 2-byte granules, FP32), the first and last placement of each
+    cluster size ([every placement](test_bi_rmsnorm_cluster_placements.py) at L1).
   - The cluster's exchange of group sums under warm and poisoned launches with two CTAs per SM.
   - Programmatic dependent launch (`enable_pdl`): every graph kind computes the class, and a chain of launches, each
     normalizing the rows the one before wrote in another row order, gives the bytes of the chain without it, eagerly and
@@ -45,6 +51,23 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   - Rows addressed through a token stride and a head stride (8 heads of 128 elements, 2 heads of 65536), under CTAs
     that hold rows of several tokens and heads, staged and direct loads, and every cluster size, without writing
     outside the rows of Y ([every placement](test_bi_rmsnorm_cluster_placements.py) of three QK-norm classes at L1).
+- A zero-centered scale `1 + w` (Gemma's), over a weight near zero (`centered_weight`), compares with the exact model
+  of the class without it over the FP32 weight `rd(add.rn(w, 1))` (`zero_centered_weight` in
+  [bi_rmsnorm_utils.py](bi_rmsnorm_utils.py)). In the determinism tests above:
+  - replays, the exact model and batch invariance of every graph kind once, rounded in FP32: RMSNorm, both residual
+    adds, FP8, NVFP4, MXFP4, MXFP8, NVFP4 over blocks of 32 (both layouts and a BF16 copy of Y) and 1x128 FP8;
+  - RMSNorm rounded to BF16 and FP16 (also over granules of one element), and in FP32 over an FP32 weight, FP16 rows
+    and granules of one and two elements;
+  - the residual add of the FP32 sum under `enable_pdl`;
+  - training against inference, row-count overrides and known bytes, for RMSNorm and the residual add of the FP32 sum;
+  - staged, row-group (several tokens and heads), one-element-granule and NVFP4 placements.
+
+  [Strided rows](test_bi_rmsnorm_strided.py) runs query and key heads under it. [Plan selection](test_bi_rmsnorm_dispatch.py)
+  checks:
+  - the class name;
+  - a constant or bound offset of 1, in either operand order; a bound offset of another value or dtype rejected;
+  - the declined scales, each by its reason: an FP64 sum, an FP16 offset, an offset other than 1, an offset added twice;
+  - a residual add with a zero-centered scale, with and without the note.
 - [Strided rows](test_bi_rmsnorm_strided.py) covers graphs over rows sliced from wider rows, in BF16 (2-D and rank 3),
   FP16 and FP32, and over the query and key heads of a fused QKV projection (QK-norm), in BF16, FP16 and FP32, with
   packed, strided or heads-major outputs: byte comparisons against the exact model and against the same rows packed,
@@ -131,5 +154,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   the residual add (three over the FP32 sum), four with a copy of Y and both scale layouts (blocks of 32 with the add,
   the FP32 sum, rows of 10 blocks, and 65536 elements over clusters), and five of the 1x128 FP8 recipe (with the add,
   over the FP32 sum with a copy of Y, two rows per warp, a block per warp, clusters).
+- [Lean model](test_bi_rmsnorm_lean.py) keeps the generated classes and placements in `lean/BIRmsNorm/Cases.lean`
+  current; with `lake` installed it builds the model and checks its axioms.
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.

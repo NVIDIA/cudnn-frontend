@@ -11,7 +11,7 @@ from cudnn.deepseek_sparse_attention.indexer_backward.dense_indexer_backward_sm1
 )
 from test_utils import torch_fork_set_rng
 
-from deepseek_sparse_attention.cutedsl.dsa_utils import dsa_init, with_dsa_dense_indexer_backward_params
+from deepseek_sparse_attention.cutedsl.dsa_utils import _require_sm90, dsa_init, with_dsa_dense_indexer_backward_params
 from deepseek_sparse_attention.cutedsl.dsa_reference import (
     _batched_ratio_causal_mask,
     check_ref_dense_indexer_backward,
@@ -450,6 +450,88 @@ def test_dense_plan_rejects_cross_tensor_shape_mismatch():
     ):
         with pytest.raises(ValueError, match=name):
             DSA.DenseIndexerBackward(**{**thd, f"sample_{name}": bad}).check_support()
+
+
+def _sm90_dense_tail_case(batch, queries, keys, dk_dtype):
+    from cudnn import DSA
+
+    _require_sm90()
+    q = torch.ones((batch, queries, 64, 128), device="cuda", dtype=torch.bfloat16)
+    k = q.new_full((batch, keys, 128), -1)
+    k[:, 0] = 1
+    k[:, -1] = 0.75
+    weights = q.new_zeros(q.shape[:-1])
+    weights[..., 0] = 1
+    offsets = torch.full((batch,), keys, device=q.device, dtype=torch.int32)
+
+    # Only the first and last keys activate ReLU. FP32 softmax rounds to 1 at the first,
+    # and a one-hot target at the last makes their score gradients +1 and -1.
+    scores = torch.zeros((batch, queries, keys), device=q.device, dtype=torch.float32)
+    scores[..., 0] = 128
+    scores[..., -1] = 96
+    target = torch.zeros_like(scores)
+    target[..., -1] = 1
+    lse = scores.new_full((batch, queries), 128)
+    norm = torch.ones_like(lse)
+    grad_loss = scores.new_ones(())
+
+    expected = {
+        "d_index_q": torch.zeros_like(q),
+        "d_weights": torch.full_like(weights, 128 - 96),
+        "d_index_k": torch.zeros_like(k, dtype=dk_dtype),
+        "index_score": torch.zeros_like(scores),
+    }
+    expected["d_index_q"][:, :, 0] = 1 - 0.75
+    expected["d_index_k"][:, 0] = queries
+    expected["d_index_k"][:, -1] = -queries
+    expected["index_score"][..., 0] = 1
+    expected["index_score"][..., -1] = -1
+    outputs = {name: torch.empty_like(value) for name, value in expected.items()}
+
+    def launch():
+        outputs["index_score"].copy_(scores)
+        DSA.dense_indexer_backward_wrapper(
+            q,
+            weights,
+            k,
+            target,
+            norm,
+            outputs["index_score"],
+            lse,
+            grad_loss,
+            loss_coeff=float(batch * queries),
+            q_causal_offsets=offsets,
+            d_index_q=outputs["d_index_q"],
+            d_weights=outputs["d_weights"],
+            d_index_k=outputs["d_index_k"],
+        )
+        return outputs
+
+    return launch, outputs, expected
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dk_dtype", [torch.bfloat16, torch.float32], ids=["dk-bf16", "dk-fp32"])
+def test_sm90_dense_indexer_backward_partial_k(dk_dtype):
+    from determinism_utils import assert_replays
+
+    # One query per sequence isolates the partial tile without a reduction across queries.
+    launch, _, expected = _sm90_dense_tail_case(batch=512, queries=1, keys=127, dk_dtype=dk_dtype)
+    torch.testing.assert_close(assert_replays(launch), expected, rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_sm90_dense_indexer_backward_partial_k_warm_refill():
+    from warm_stress import StressCase, assert_warm_stress
+
+    # The fourth tile refills stage 0. Loader warp 3 replaces row 15 (-1) with the last key (+0.75).
+    queries = 512
+    launch, outputs, expected = _sm90_dense_tail_case(batch=1, queries=queries, keys=3 * 128 + 16, dk_dtype=torch.float32)
+    assert_warm_stress(
+        StressCase("SM90 dense indexer backward partial K tile", launch, outputs, thread_blocks=queries, refills_per_launch=1, reference=expected)
+    )
 
 
 @pytest.mark.L0

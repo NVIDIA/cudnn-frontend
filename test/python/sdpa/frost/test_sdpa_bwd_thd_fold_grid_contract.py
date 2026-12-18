@@ -6,7 +6,7 @@ import pytest
 
 from frost_test_utils import arch_known_to_the_dsl, requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 
 def test_impossible_flat_work_declines_before_launch():

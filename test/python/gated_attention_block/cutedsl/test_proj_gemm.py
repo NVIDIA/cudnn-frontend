@@ -76,6 +76,7 @@ def _run(plan, a, w, out):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_the_two_projections_have_the_shapes_the_block_claims():
     """397B full-attention layer: 17408x4096 in, 4096x8192 out."""
     p1 = _qkv_gate_projection(GEOM, batch=1, seq_len=8192, dtype=torch.bfloat16)
@@ -86,6 +87,7 @@ def test_the_two_projections_have_the_shapes_the_block_claims():
     assert p1.n == GEOM.n_qkvg and p6.k == GEOM.h_q * GEOM.d_head
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int8])
 def test_declines_unsupported_dtypes(dtype):
     p = _qkv_gate_projection(GEOM, batch=1, seq_len=128, dtype=dtype)
@@ -93,6 +95,7 @@ def test_declines_unsupported_dtypes(dtype):
         p.check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_missing_frost_plan_raises_rather_than_falling_back():
     """The failure mode this guards is silent: an unpinned graph runs a cuDNN
     backend plan and every number measured off it is of that kernel. The
@@ -140,6 +143,7 @@ def _counting_resolver(monkeypatch, bound_ids):
     return calls
 
 
+@pytest.mark.cpu_only_test
 def test_pack_resolution_is_taken_once_per_plan_and_dies_with_it(monkeypatch):
     """The forced-tile JIT route resolves the pack's graph-tensor keys to the JIT's bound tensors ONCE per plan (the keys are the
     plan's own graph tensors) and keeps that resolution on the plan: a second plan resolves its own, a key the entry has not seen
@@ -212,6 +216,7 @@ def test_run_proj_gemm_resolves_the_pack_once_per_plan(monkeypatch):
     assert jit_ref() is None
 
 
+@pytest.mark.cpu_only_test
 def test_pack_resolution_is_by_role_so_one_tensor_may_be_bound_as_a_and_w(monkeypatch):
     """The key resolution names the plan's ROLES -- which bound tensor each graph tensor is -- never the identity of a call's
     buffers: a square projection binds ONE rank-3 tensor as both A and W (``_rank3`` passes rank-3 through unchanged) and the
@@ -407,6 +412,7 @@ def _fused_stage(geom=_FUSED_GEOM, m=1000, want_rstd=True, dtype=torch.bfloat16)
     return _FusedQkvProjection(geom, batch=1, seq_len=m, dtype=dtype, want_rstd=want_rstd)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "bad, match", [(dict(d_head=128, rope_dim=64), "d_head == 256"), (dict(d_head=256, rope_dim=32), "rope_dim"), (dict(d_head=256, rope_dim=256), "rope_dim")]
 )
@@ -418,11 +424,13 @@ def test_fused_stage_declines_geometry_the_epilogue_cannot_tile(bad, match):
         _fused_stage(geom).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_fused_stage_declines_f16():
     with pytest.raises(NotImplementedError, match="bf16"):
         _fused_stage(dtype=torch.float16).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_fusion_params_offsets_follow_the_layout_contract():
     p = NormRopeFusionParams(d_head=256, rope_dim=64, h_q=32, h_kv=2)
     assert p.offsets == _FUSED_GEOM.__class__(d_model=4096, h_q=32, h_kv=2, d_head=256, rope_dim=64).qkvg_offsets
@@ -432,6 +440,7 @@ def test_fusion_params_offsets_follow_the_layout_contract():
         validate_norm_rope_params(NormRopeFusionParams(norm_source="tma"))
 
 
+@pytest.mark.cpu_only_test
 def test_qk_norm_knob_is_appended_and_validated():
     """``qk_norm`` (then ``quant_mxfp8``, ``weight_fp4``, and the paged write-through's ``kv_pool_page_size`` /
     ``kv_slot_i64``) are APPENDED with defaults that spell every existing key identically -- a norm-on render's
@@ -459,6 +468,7 @@ def test_qk_norm_knob_is_appended_and_validated():
     validate_norm_rope_params(NormRopeFusionParams(qk_norm=False, norm_source="const"))
 
 
+@pytest.mark.cpu_only_test
 def test_quant_mxfp8_key_loads_the_twin_and_stays_exclusive():
     """The MXFP8 twin (kernels/proj_gemm_norm_rope_mxfp8.py) is selected by ``quant_mxfp8`` and by
     nothing else: its geometry rules hold, the two quant flags are exclusive, and an MXFP8 key
@@ -480,6 +490,7 @@ def test_quant_mxfp8_key_loads_the_twin_and_stays_exclusive():
     assert mod.PARAMS.quant_mxfp8 is True and mod.PARAMS.quant_fp8 is False
 
 
+@pytest.mark.cpu_only_test
 def test_fused_runners_check_the_weights_against_the_artifact_before_launch():
     """Norm weights present iff the params say ``qk_norm`` -- both directions, on the host, before
     the (None) launch handle is touched: a mismatch would otherwise be a tvm-ffi ABI error."""
@@ -697,6 +708,7 @@ def test_fp8_alpha_plan_refuses_a_missing_alpha():
         run_proj_gemm(plan, a, w, out, torch.empty(1, dtype=torch.uint8, device="cuda"))
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_needs_k_multiple_of_16():
     if _FP8 is None:
         pytest.skip("no float8_e4m3fn")
@@ -704,6 +716,7 @@ def test_fp8_needs_k_multiple_of_16():
         build_proj_gemm(m=256, k=200, n=256, dtype=_FP8, label="fp8", pin_frost=False)
 
 
+@pytest.mark.cpu_only_test
 def test_unsupported_dtype_message_names_fp8():
     with pytest.raises(ValueError, match="fp8-e4m3"):
         build_proj_gemm(m=16, k=16, n=16, dtype=torch.float32, label="x", pin_frost=False)
@@ -830,6 +843,7 @@ def _fused_fp8_params(geom=_FUSED_GEOM, **kw) -> NormRopeFusionParams:
     return NormRopeFusionParams(d_head=geom.d_head, rope_dim=geom.rope_dim, h_q=geom.h_q, h_kv=geom.h_kv, eps=geom.qk_norm_eps, quant_fp8=True, **kw)
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_fusion_params_are_inference_only_and_keep_the_bf16_keys():
     """``quant_fp8`` is the LAST field with a False default, so every bf16 params key
     (the template-loader cache key) is unchanged; under FP8 there is no rstd and no
@@ -846,6 +860,7 @@ def test_fp8_fusion_params_are_inference_only_and_keep_the_bf16_keys():
     validate_norm_rope_params(NormRopeFusionParams(want_rstd=True, norm_source="off"))  # bf16: both still legal
 
 
+@pytest.mark.cpu_only_test
 def test_fused_runners_refuse_the_other_fork_before_touching_a_tensor():
     """The bf16 and FP8 plans have different ABIs; each runner refuses the other's plan
     on the ``fp8`` flag alone (Rule 1: no silent misbind)."""
@@ -1008,6 +1023,7 @@ _FLASH_NEXT_24_2 = dict(d_model=2560, n_qkvg=(2 * 24 + 2 * 2) * 256, k_o=24 * 25
 _RUBIN_SMS = 212
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "m, n, k, expect",
     [
@@ -1059,6 +1075,7 @@ def test_small_m_route_names_a_swap_ab_tile_for_decode_row_counts(m, n, k, expec
     assert n % (cfg.cta_tile_m if cfg.swap_ab else cfg.cta_tile_n) == 0  # the WEIGHT tile (MMA M under swap-AB, MMA N otherwise) divides N
 
 
+@pytest.mark.cpu_only_test
 def test_small_m_route_leaves_prefill_rows_on_the_forced_tile(monkeypatch):
     """Past SMALL_M_MAX nothing changes: the 256-wide forced tile is the prefill / training plan it always was (on the route's
     own compiler family; an ``sm120`` process keeps the forced tile at every row count -- its own cell below)."""
@@ -1073,6 +1090,7 @@ def test_small_m_route_leaves_prefill_rows_on_the_forced_tile(monkeypatch):
     assert _auto_tile_name(1, n, k, dtype=torch.bfloat16, a_major="k", b_major="k", block_scale=False, alpha=False) != _FORCED_TILE_NAME
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -1088,6 +1106,7 @@ def test_small_m_route_is_dense_k_major_bf16_only(kwargs):
     assert small_m_tile_config(4, _FLASH_NEXT_24_2["n_qkvg"], _FLASH_NEXT_24_2["d_model"], sm_count=_RUBIN_SMS, **kwargs) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("m, n, k", [(1, 0, 32 * 256), (0, 2560, 6144), (1, 2560, 0), (-1, 2560, 6144)], ids=["n0_deep_k", "m0", "k0", "m_negative"])
 def test_small_m_route_declines_non_positive_extents(m, n, k):
     """A non-positive extent never reaches the route's one-wave arithmetic (``n = 0`` with a deep K divided by a zero CTA count
@@ -1098,6 +1117,7 @@ def test_small_m_route_declines_non_positive_extents(m, n, k):
         build_proj_gemm(m=m, k=k, n=n, dtype=torch.bfloat16, label="extent")
 
 
+@pytest.mark.cpu_only_test
 def test_small_m_route_admits_the_indexer_band_slab_off_the_256_grid_and_keeps_other_off_grid_shapes_on_todays_resolution(monkeypatch):
     """The indexer band's slab (N 13312 + 640 = 13952, ``QsaSpec.index_band``) is the ONE N off the 256 grid the route names a tile
     for: 128 divides it and its 218 64-row tiles overflow the wave, so the overflow branch's 128-row swap-AB tiles (109 CTAs, no
@@ -1143,6 +1163,7 @@ def test_small_m_route_admits_the_indexer_band_slab_off_the_256_grid_and_keeps_o
     assert small_m_tile_config(128, fits, k, dtype=torch.bfloat16, sm_count=_RUBIN_SMS) is None
 
 
+@pytest.mark.cpu_only_test
 def test_small_m_route_is_an_sm100_family_selection(monkeypatch):
     """The route's names are the tcgen05 tree's: a process on the ``sm120`` compiler family (SM 12.x) keeps the forced tile
     for a small-M projection instead of a name its compiler would refuse; the ``sm100`` family takes the route."""
@@ -1219,6 +1240,7 @@ def _dense_chain(m, k, n):
     return chain
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sm", [212, 204], ids=["sm212", "sm204"])
 @pytest.mark.parametrize("m", _LARGE_M_ROWS)
 def test_large_m_rule_names_the_engines_baseline_for_the_band_slab_past_small_m(monkeypatch, m, sm):
@@ -1244,6 +1266,7 @@ def test_large_m_rule_names_the_engines_baseline_for_the_band_slab_past_small_m(
     assert _auto_tile_name(m, _FLASH_NEXT_24_2["n_qkvg"], _BAND_K, **_KW_DENSE, sm_count=sm) == _FORCED_TILE_NAME
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("m", _LARGE_M_ROWS)
 def test_band_slab_projection_stage_resolves_a_jit_tile_past_small_m_on_the_live_part(monkeypatch, m):
     """The block's own predicate (``_Projection.resolves_a_jit_tile``, what sets ``capture_safe`` on a paged declaration's slab stage) reads
@@ -1264,6 +1287,7 @@ def test_band_slab_projection_stage_resolves_a_jit_tile_past_small_m_on_the_live
     assert small_m_tile_config(m, _BAND_N, _BAND_K, dtype=torch.bfloat16) is None  # the small-M route ends at 128 rows
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -1290,6 +1314,7 @@ def test_large_m_rule_is_dense_k_major_bf16_f16_only(monkeypatch, kwargs):
     assert _auto_tile_name(256, _BAND_N, _BAND_K, **full, sm_count=_RUBIN_SMS) is None
 
 
+@pytest.mark.cpu_only_test
 def test_large_m_rule_keeps_the_small_m_rows_the_256_grid_and_the_off_grid_shapes_to_their_own_routes(monkeypatch):
     """The rule's domain is exactly the 128 grid off the 256 grid past ``SMALL_M_MAX``: up to 128 rows it is None (the small-M route's rows,
     whose names are unchanged on the band slab); an N that 256 divides is None at every row count (the forced tile); an N off the 128 grid
@@ -1318,6 +1343,7 @@ def test_large_m_rule_keeps_the_small_m_rows_the_256_grid_and_the_off_grid_shape
     assert _auto_tile_name(256, _BAND_N, _BAND_K, **_KW_DENSE, sm_count=_RUBIN_SMS) is None
 
 
+@pytest.mark.cpu_only_test
 def test_large_m_rule_keeps_the_graph_route_where_the_engines_planner_could_re_plan():
     """GUARD 1 -- the identity with the graph route needs the engine's device-aware planner to return its baseline: ``planning.select_strategies``
     ranks other strategies only under a cost profile, and ``profile_for`` claims a shape only inside the profile's M / N / K bounds.  The rule
@@ -1360,6 +1386,7 @@ def test_large_m_rule_keeps_the_graph_route_where_the_engines_planner_could_re_p
         assert planning.select_strategies(chain, cfg, probe=never, device=dev) == [cfg]
 
 
+@pytest.mark.cpu_only_test
 def test_large_m_rule_resolves_without_the_planner_module(monkeypatch):
     """The resolver runs at DECLARATION (``_Projection.resolves_a_jit_tile`` sets the capture flag of a paged declaration's slab stage) and
     reaches no graph-route module: a JIT-only deployment of this driver carries the catalog (``tile_config``) and the compiler, not the planner
@@ -1390,6 +1417,7 @@ def test_large_m_rule_resolves_without_the_planner_module(monkeypatch):
     assert large_m_tile_config(256, 640, 2048, **bf16) is None  # the planner-claimed shape keeps the graph route, read off the envelope
 
 
+@pytest.mark.cpu_only_test
 def test_large_m_rule_split_k_mirror_follows_the_compilers_auto_split_k(monkeypatch):
     """GUARD 2 -- the rule names a pick only where the engine's ``_auto_split_k`` would leave it unsplit, and its mirror ``_auto_split_k_slices``
     is pinned against the compiler's own function on analyzed graphs: at the band slab's shapes (M 129 .. 8192) and every served SM count the
@@ -1428,6 +1456,7 @@ def test_large_m_rule_split_k_mirror_follows_the_compilers_auto_split_k(monkeypa
     assert _auto_tile_name(256, 5760, 512, **_KW_DENSE, sm_count=_RUBIN_SMS) == shallow.name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", [100, 103, 107])
 def test_large_m_rule_pick_passes_the_engines_preferred_strategy_unchanged(monkeypatch, arch):
     """The remaining step of the engine's ``_baseline_config`` -- ``preferred_strategy`` -- is the identity for a dense bf16 chain on every

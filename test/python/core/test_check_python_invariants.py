@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "check_python_invariants.py"
 _spec = importlib.util.spec_from_file_location("check_python_invariants", _SCRIPT)
@@ -28,7 +28,7 @@ def test_experimental_layer_decorator_on_a_method():
     """A kernel on the ``cute.experimental`` layer is a method of its kernel class; the prefix call is the next statement of the class body."""
     missing = "class K:\n    @cute.experimental.kernel\n    def body(self):\n        pass\n"
     assert lint.missing_name_prefixes(ast.parse(missing)) == ["3:K.body"]
-    prefixed = missing + '    body.set_name_prefix("cudnn", remove_cutlass_symbol=True)\n'
+    prefixed = missing + '    body.set_name_prefix("cudnn")\n'
     assert lint.missing_name_prefixes(ast.parse(prefixed)) == []
 
 
@@ -43,6 +43,24 @@ def test_kernel_rule_applies_only_under_its_roots():
     src = "@cute.kernel\ndef k():\n    pass\n"
     assert len(lint.check_file(_KERNEL_FILE, src)) == 1
     assert lint.check_file("python/cudnn/hstu/kernel.py", src) == []
+
+
+@pytest.mark.parametrize(
+    "src, reported",
+    [
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=True)\n', True),
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=(True))\n', True),
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=flag)\n', True),
+        ('k.set_name_prefix("cudnn", **{"remove_cutlass_symbol": True})\n', True),
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=False)\n', False),
+        ('k.set_name_prefix("cudnn")  # never pass remove_cutlass_symbol=True\n', False),
+        ('"""Do not pass remove_cutlass_symbol=True."""\n', False),
+    ],
+)
+def test_cutlass_symbol_removal_is_read_from_the_call(src, reported):
+    errors = lint.check_file("python/cudnn/x.py", src)
+    assert bool(errors) == reported
+    assert all("remove_cutlass_symbol" in e for e in errors)
 
 
 @pytest.mark.parametrize(
@@ -274,3 +292,9 @@ def test_sm107_prefill_kernel_rules(src, errors):
 
 def test_sm107_running_max_rule_only_on_kernel_bodies():
     assert lint.check_file("python/cudnn/sdpa/fwd/kernels/sm107/d128_x/host.py", "m = 1\n") == []
+
+
+def test_cutlass_symbol_component_stays():
+    src = 'k.set_name_prefix(f"cudnn_{NAME}", remove_cutlass_symbol=True)\n'
+    assert len(lint.check_file("python/cudnn/sdpa/fwd/x.py", src)) == 1
+    assert lint.check_file("python/cudnn/sdpa/fwd/x.py", 'k.set_name_prefix(f"cudnn_{NAME}")\n') == []

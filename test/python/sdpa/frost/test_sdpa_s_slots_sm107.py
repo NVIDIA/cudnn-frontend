@@ -55,6 +55,7 @@ def _pins(monkeypatch):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_the_field_is_appended_the_seam_is_private_and_the_record_default_is_one():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -78,6 +79,7 @@ def test_the_field_is_appended_the_seam_is_private_and_the_record_default_is_one
     assert c.sm107_s_slots_pick(32, 64, request=2) == 2 and c.sm107_s_slots_pick(32, 64, request=1) == 1
 
 
+@pytest.mark.cpu_only_test
 def test_the_measured_default_is_two_slots_on_the_plain_tile_n_64_body_only():
     """The knob-less pick is the measured rule (``sm107_s_slots_pick``'s docstring carries the cells): two slots on the plain body (no bias,
     no kv_mask) at TILE_N 64 of the f16/bf16 32- / 64-wide tiles -- the served pick at ``s_kv % 128`` in 1..64 (S 300: d32 +4.33 %, d64
@@ -100,6 +102,7 @@ def test_the_measured_default_is_two_slots_on_the_plain_tile_n_64_body_only():
     assert c.sm107_tile_n_pick(32, 300, has_bias=False, has_kv_mask=False) == 64 and c.sm107_tile_n_pick(32, 384, has_bias=False, has_kv_mask=False) == 128
 
 
+@pytest.mark.cpu_only_test
 def test_the_tmem_map_gains_the_slot_axis_at_two_and_is_untouched_at_one():
     """S[qs][p] = (qs x S_SLOTS + p) x TILE_N with P in each slot's tail, O after the LAST slot, STATS at 544: the map the kernel renders (one
     formula; D 32 here, the d64 map is the same arithmetic with a wider O slot)."""
@@ -124,6 +127,7 @@ def test_the_tmem_map_gains_the_slot_axis_at_two_and_is_untouched_at_one():
     assert (l.S_OFF, l.P_OFF, l.O_OFF, l.STATS_OFF, l.S_SLOTS) == ((0, 128), (64, 192), (256, 384), 544, 1)
 
 
+@pytest.mark.cpu_only_test
 def test_a_two_slot_record_degrades_the_knobless_group_count_to_two():
     """The measured three-group default of the bias + kv_mask pair form (S_kv >= 640) yields to a two-slot record: two slots are served with two
     groups only, and a default must never produce an invalid record.  A REQUEST of three groups passes verbatim (the factory declines it typed)."""
@@ -136,6 +140,7 @@ def test_a_two_slot_record_degrades_the_knobless_group_count_to_two():
     assert c.sm107_softmax_wgs_pick(None, **{**three, "s_kv": 384}, s_slots=2) == 2
 
 
+@pytest.mark.cpu_only_test
 def test_two_slots_off_the_domain_raise_typed():
     """TILE_N 128 (the map ends past STATS), 3 slots, the d128 TILE_N 128 rendering, a quantized dtype and the third softmax warp group are raises that name the failure."""
     from cudnn.sdpa.fwd import config_sm107 as c
@@ -160,6 +165,7 @@ def test_two_slots_off_the_domain_raise_typed():
         c.make_cfg_d32(TemplateParams(cta_mma=1, dtype_qkv=2, d_flavor=32, bias_mode=1, kv_mask_form=1, n_chunk=4, tile_n=64, softmax_wgs=3, s_slots=2))
 
 
+@pytest.mark.cpu_only_test
 def test_two_records_are_two_modules_and_the_adapter_reads_the_pick(_pins):
     """The module cache keys on the record: a two-slot record loads a SECOND module beside the one-slot one in the same process (the A/B's
     precondition), and the adapter's record field follows the pick."""
@@ -204,6 +210,7 @@ def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, extra",

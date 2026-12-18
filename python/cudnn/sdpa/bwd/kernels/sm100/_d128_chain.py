@@ -88,7 +88,7 @@ def dot_do_o_kernel(
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
 
 
-dot_do_o_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -110,11 +110,14 @@ def delta_zero_turns_host(
     turns: cute.Tensor,
     stream: cuda_driver.CUstream,
     turn_halves: cutlass.Constexpr[int] = 1,
+    clear_dq: cutlass.Constexpr[bool] = True,
 ):
-    """One dense launch over dQ's rounded rows that also resets the per-query-tile turn counters and the key-tile tickets."""
+    """One dense launch over dQ's rounded rows that also resets the per-query-tile turn counters and the key-tile tickets,
+    and clears dQ unless the caller's first add into every dQ row is a store."""
     lanes = o.shape[3] // ELEMENTS_PER_LANE
     rows = THREADS // lanes
-    dot_do_o_kernel(o, do, delta, dq_accum, cutlass.Float32(1.0), lanes, rows, turns, dq_accum.shape[3] // lanes, turn_halves).launch(
+    cleared = dq_accum if cutlass.const_expr(clear_dq) else None
+    dot_do_o_kernel(o, do, delta, cleared, cutlass.Float32(1.0), lanes, rows, turns, dq_accum.shape[3] // lanes, turn_halves).launch(
         grid=(dq_accum.shape[1] // rows, o.shape[0], o.shape[2]), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -170,7 +173,7 @@ def cast_dq_d128_kernel(
         Pointer(cutlass.make_array_view(dq_out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
 
 
-cast_dq_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+cast_dq_d128_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -220,7 +223,7 @@ def fold_dkv_d128_kernel(
         Pointer(cutlass.make_array_view(out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
 
 
-fold_dkv_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+fold_dkv_d128_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

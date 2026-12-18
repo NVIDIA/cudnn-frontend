@@ -227,3 +227,99 @@ def test_golden_boundary_inputs(quant_device, fmt):
     ref_codes, _ = reference_codes(fmt, x)
     assert_bitwise({"codes": codes.reshape(16, -1)}, {"codes": ref_codes.reshape(16, -1)}, "independent reference")
     assert_golden(f"batch_invariant_{fmt}_quantize_boundary_bf16_128x4", {"x": x}, {"codes": codes, "sf": sf}, baseline_dir=Path(__file__).with_name("goldens"))
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_mx_masked_rows_preserve_dead_codes_and_zero_scales(quant_device, fmt, layout):
+    from cudnn.quantize.batch_invariant.api import mx_quantize
+    from cudnn.quantize.batch_invariant.mx_spec import MXFP4, MXFP8
+
+    m, k = 135, 256
+    x = make_input(quant_device, torch.bfloat16, m, k, 99)
+    valid = torch.tensor([(r if r % 3 != 1 else -1) for r in range(m)], dtype=torch.int32, device=quant_device)
+    mx_fmt = MXFP8 if fmt == "mxfp8" else MXFP4
+    kbytes = k if fmt == "mxfp8" else k // 2
+    codes_out = torch.full((m, kbytes), 0x5A, dtype=torch.uint8, device=quant_device)
+    sf_out = torch.full(
+        (logical_scales(torch.zeros(128 * 16 * 4, dtype=torch.uint8, device=quant_device), m, k, layout).numel() * 4,),
+        0xFF,
+        dtype=torch.uint8,
+        device=quant_device,
+    )
+    codes, sf = mx_quantize(x, mx_fmt, layout, out=(codes_out, sf_out), valid=valid)
+    want_codes, want_sf = mx_quantize(x, mx_fmt, layout)
+    live = valid >= 0
+    assert_bitwise({"codes": codes[live]}, {"codes": want_codes[live]}, "live codes")
+    assert bool((codes[~live] == 0x5A).all()), "dead rows must not overwrite caller codes"
+    scales = logical_scales(sf, m, k, layout)
+    want_scales = logical_scales(want_sf, m, k, layout)
+    assert_bitwise({"scales": scales[live]}, {"scales": want_scales[live]}, "live scales")
+    assert not scales[~live].any(), "dead rows must write zero scale bytes"
+    misaligned = torch.empty(m * kbytes + 1, dtype=torch.uint8, device=quant_device)[1:].view(m, kbytes)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        mx_quantize(x, mx_fmt, layout, out=(misaligned, sf_out), valid=valid)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_mxfp8_public_allocating_masked_zeroes_dead_rows_and_replays(quant_device, layout):
+    """Allocating ``mxfp8_quantize_forward(..., valid=valid)`` writes deterministic zero code bytes and zero scale bytes on
+    inactive rows (including across ``alignment`` padding and poisoned allocator storage) and replays bitwise under CUDA
+    Graph capture."""
+    m, k, align = 128, 224, 256
+    x = make_input(quant_device, torch.bfloat16, m, k, 107)
+    valid = torch.tensor([(r if r % 2 == 0 else -1) for r in range(m)], dtype=torch.int32, device=quant_device)
+    live = valid >= 0
+    # Poison inactive input rows with NaNs and seed the caching allocator with 0x7F bytes of the exact output shape.
+    x_masked = x.clone()
+    x_masked[~live] = float("nan")
+    poison = torch.full((m, align), 0x7F, dtype=torch.uint8, device=quant_device)
+    del poison
+
+    ref_q, ref_sf = cudnn.ops.mxfp8_quantize_forward(x, layout, alignment=align)
+    got_q, got_sf = cudnn.ops.mxfp8_quantize_forward(x_masked, layout, alignment=align, valid=valid)
+    got_u8 = got_q.view(torch.uint8)
+    assert not torch.isnan(got_q).any(), "inactive rows must never leak NaNs from poisoned allocator storage"
+    assert_bitwise({"live_codes": got_u8[live]}, {"live_codes": ref_q.view(torch.uint8)[live]}, "live codes")
+    assert not got_u8[~live].any(), "inactive rows must emit zero code bytes across all padded_K columns"
+    assert not got_u8[:, k:].any(), "alignment padding columns must be zero on every row"
+    scales = logical_scales(got_sf, m, align, layout)
+    ref_scales = logical_scales(ref_sf, m, align, layout)
+    assert_bitwise({"live_scales": scales[live]}, {"live_scales": ref_scales[live]}, "live scales")
+    assert not scales[~live].any(), "inactive rows must emit zero scale bytes"
+    with pytest.raises(ValueError, match="1-D contiguous int32"):
+        cudnn.ops.mxfp8_quantize_forward(x_masked, layout, alignment=align, valid=valid.view(m, 1))
+
+    def run_public():
+        q, s = cudnn.ops.mxfp8_quantize_forward(x_masked, layout, alignment=align, valid=valid)
+        return {"codes": q.view(torch.uint8), "sf": s}
+
+    assert_replays(run_public)
+
+    # CUDA Graph replay with poisoned output buffers between replays.
+    cap_stream = torch.cuda.Stream(device=quant_device)
+    cap_stream.wait_stream(torch.cuda.current_stream(quant_device))
+    g = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(cap_stream):
+            cap_q, cap_sf = cudnn.ops.mxfp8_quantize_forward(x_masked, layout, alignment=align, valid=valid)
+        cap_stream.synchronize()
+        with torch.cuda.graph(g, stream=cap_stream):
+            cap_q, cap_sf = cudnn.ops.mxfp8_quantize_forward(x_masked, layout, alignment=align, valid=valid)
+        cap_q.view(torch.uint8).fill_(0x7F)
+        cap_sf.fill_(0xFF)
+        g.replay()
+        cap_stream.synchronize()
+        assert_bitwise({"codes": cap_q.view(torch.uint8), "sf": cap_sf}, {"codes": got_u8, "sf": got_sf}, "masked graph replay")
+    finally:
+        g.reset()
+
+
+@pytest.mark.cpu_only_test
+def test_mx_tile_grid_y_boundary():
+    from cudnn.quantize.batch_invariant import mx_schedule as MS
+
+    k = 1024
+    ok = MS.default_config(65535 * 128, k, 2, 148, "128x4")
+    over = MS.default_config(65535 * 128 + 1, k, 2, 148, "128x4")
+    assert ok.mode == "tile" and over.mode == "row"

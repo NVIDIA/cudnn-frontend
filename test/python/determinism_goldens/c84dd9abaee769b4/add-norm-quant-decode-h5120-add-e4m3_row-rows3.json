@@ -1,0 +1,68 @@
+{
+  "inputs": {
+    "residual": {
+      "dtype": "torch.bfloat16",
+      "sha256": "5989ac34089018bb551b42126020dedb08532a3ec19787c3eef994ab1668e173",
+      "shape": [
+        3,
+        5120
+      ]
+    },
+    "weight": {
+      "dtype": "torch.bfloat16",
+      "sha256": "63b45e1deaff398ace20a241651086b77164a49e774f0103cf559660a8a68a7d",
+      "shape": [
+        5120
+      ]
+    },
+    "x": {
+      "dtype": "torch.bfloat16",
+      "sha256": "5c4eeb17687eda5ae4e535293367fb7e679f11e11ca101901fea7e6df9824538",
+      "shape": [
+        3,
+        5120
+      ]
+    }
+  },
+  "outputs": {
+    "codes": {
+      "dtype": "torch.float8_e4m3fn",
+      "sha256": "83128e2af2ff7f53fe42d440a89da9791eda8f8b455aaf21509ab4a67fd40e23",
+      "shape": [
+        3,
+        5120
+      ]
+    },
+    "residual": {
+      "dtype": "torch.bfloat16",
+      "sha256": "45d384b2ffb7a7ee07443bc83f199a59e86ef0f9835d15a7ca25855be3752bc9",
+      "shape": [
+        3,
+        5120
+      ]
+    },
+    "scales": {
+      "dtype": "torch.float32",
+      "sha256": "7a95cda9234ebcf804dcc175078d5e513075dfc50dd3e35bdfb21960f52acf54",
+      "shape": [
+        3,
+        1
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13010,
+    "cudnn": 92700,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 148,
+    "torch": "2.13.0+cu130",
+    "tvm_ffi": "0.1.13.post3"
+  },
+  "schema": 1
+}

@@ -27,33 +27,51 @@ CLC = "\tclusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx
 SPIN = "$L__BB0_1:\n\tld.acquire.gpu.global.u32 \t%r3, [%rd4];\n\tsetp.lt.s32 \t%p2, %r3, %r4;\n\t@%p2 bra \t$L__BB0_1;"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("early", [LOAD, STORE, BULK, CLC], ids=["load", "predicated-store", "tma", "clc"])
 def test_s1_flags_an_access_in_front_of_the_wait(early):
     assert s1_violations(_entry("\n".join([early, WAIT, LOAD]))) == [("k", early.strip())]
     assert s1_violations(_entry("\n".join([WAIT, early, LOAD]))) == []
 
 
+@pytest.mark.cpu_only_test
 def test_s1_ignores_a_function_without_a_wait():
     assert s1_violations(_entry("\n".join([LOAD, STORE]))) == []
 
 
+@pytest.mark.cpu_only_test
 def test_s1_checks_every_function_on_its_own():
     ptx = _entry("\n".join([WAIT, LOAD]), "a") + _entry("\n".join([LOAD, WAIT]), "b")
     assert [name for name, _ in s1_violations(ptx)] == ["b"]
 
 
+L2_HINT = "\tprefetch.global.L2 \t[%rd1];"
+TMA_L2_HINT = "\tcp.async.bulk.prefetch.tensor.2d.L2.global.tile [%rd11, {%r1, %r2}];"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("hint", [L2_HINT, TMA_L2_HINT], ids=["prefetch", "tensor-prefetch"])
+def test_s1_flags_a_prefetch_and_ignores_the_descriptor_prefetch(hint):
+    assert s1_violations(_entry("\n".join([hint, WAIT, LOAD]))) == [("k", hint.strip())]
+    assert s1_violations(_entry("\n".join([WAIT, hint, LOAD]))) == []
+    assert s1_violations(_entry("\n".join(["\tprefetch.tensormap \t[%rd8];", WAIT, LOAD]))) == []
+
+
+@pytest.mark.cpu_only_test
 def test_s3_flags_a_spin_behind_the_release():
     assert s3_violations(_entry("\n".join([RELEASE, SPIN]))) == [("k", "$L__BB0_1")]
     assert s3_violations(_entry("\n".join([SPIN, RELEASE]))) == []
     assert s3_violations(_entry(SPIN)) == []
 
 
+@pytest.mark.cpu_only_test
 def test_s3_ignores_a_loop_without_a_global_acquire():
     shared = SPIN.replace("ld.acquire.gpu.global", "ld.shared")
     forward = "\t@%p2 bra \t$L__BB0_9;\n\tld.acquire.gpu.global.u32 \t%r3, [%rd4];\n$L__BB0_9:"
     assert s3_violations(_entry("\n".join([RELEASE, shared, forward]))) == []
 
 
+@pytest.mark.cpu_only_test
 def test_a_pdl_launch_without_a_wait_is_a_finding():
     clean = _entry("\n".join([WAIT, LOAD]), "waits")
     silent = _entry(LOAD, "never_waits")
@@ -63,6 +81,7 @@ def test_a_pdl_launch_without_a_wait_is_a_finding():
     ]
 
 
+@pytest.mark.cpu_only_test
 def test_a_dump_the_lint_cannot_check_is_a_finding():
     clean = _entry("\n".join([WAIT, LOAD]), "waits")
     assert pdl_lint(PtxDump({"a.ptx": clean}, {"waits": False})) == ["no PDL launch recorded (launches: ['waits'])"]

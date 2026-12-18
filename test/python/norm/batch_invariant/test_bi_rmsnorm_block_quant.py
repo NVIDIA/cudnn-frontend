@@ -386,6 +386,74 @@ assert (sf == 0x5A).all(), "CTAs past the padding items wrote scale bytes"
 """
 
 
+#: Global scales of the encode-scale check: ordinary, negative, subnormal, extreme, signed zeros, infinities and NaN, so
+#: that ``mul(sf_d, div(1, gs))`` takes every value class the NVFP4 encode scale special-cases.
+_ENCODE_GLOBAL_SCALES = [0.75, 1.0, 1 / 3, 6.0, 336.0, -0.75, 2.0**-126, 3.0e-39, 1.0e-30, 1.0e30, 3.4e38, 0.0, -0.0, float("inf"), float("-inf"), float("nan")]
+
+
+@pytest.mark.parametrize("recipe", ["nvfp4", "mx"])
+def test_encode_scales_match_the_spec(bi_device, recipe):
+    """The kernel's encode scale of every scale byte, which fills the CTA's table (and for MX also encodes the blocks of a
+    launch that does without one), has the bits of the spec's ``inv_scale``: NVFP4 under each of
+    ``_ENCODE_GLOBAL_SCALES`` (its terms as the kernel forms them), MX for every UE8M0 byte."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32, Int64
+
+    from cudnn.norm.batch_invariant import class_for
+    from cudnn.norm.batch_invariant._heuristic import base
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
+    from cudnn.norm.batch_invariant.kernel import _mx_encode_scale, _nvfp4_table_scale, _quant_terms, make_config
+    from cudnn.quantize.batch_invariant import mx_spec, nvfp4_spec
+    from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+    from cudnn.quantize.batch_invariant.blocks import cvt_f32_to_ue8m0
+
+    quant = QuantEpilogue("nvfp4", "e2m1", "gs", "fp32") if recipe == "nvfp4" else QuantEpilogue("mx", "e4m3", "", "fp32")
+    cls = class_for(128, "bf16", False, quant)
+    cfg = make_config(cls, base(cls), "bf16", "fp32", False, store_y=False, sf_layout="128x4")
+    scales = _ENCODE_GLOBAL_SCALES if recipe == "nvfp4" else [1.0]
+    n = len(scales)
+
+    @cute.kernel
+    def encode(cfg: cutlass.Constexpr, gs_addr: Int64, out_addr: Int64):
+        b, _, _ = cute.arch.thread_idx()
+        k, _, _ = cute.arch.block_idx()
+        gs = cute.make_tensor(cute.make_ptr(Float32, gs_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(n))[k]
+        out = cute.make_tensor(
+            cute.make_ptr(Float32, out_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((3, n, 256), stride=(n * 256, 256, 1))
+        )
+        if cutlass.const_expr(cfg.quant.nvfp4_chain):
+            sf_d = cutlass.Vector.from_elements((cutlass.Uint8(b),), cutlass.Uint8).bitcast(cutlass.Float8E4M3FN)[0].to(Float32)
+            out[0, k, b] = _nvfp4_table_scale(sf_d, _quant_terms(cfg, gs))
+            out[1, k, b] = nvfp4_spec.inv_scale(CuteF32, sf_d, gs)
+            out[2, k, b] = Float32(b)
+        else:
+            # The value of byte b, 2^(b - 127): its exponent field for the normal values, the subnormal 2^-127, and NaN.
+            bits = Int32(b) << 23
+            if b == 0:
+                bits = Int32(0x00400000)
+            if b == 255:
+                bits = Int32(0x7FC00000)
+            v = cutlass.Vector.from_elements((bits,), Int32).bitcast(Float32)[0]
+            byte, sf_d = cvt_f32_to_ue8m0(v, mx_spec.DEFAULT_RULE.round)
+            out[0, k, b] = _mx_encode_scale(byte.to(Int32))
+            out[1, k, b] = mx_spec.inv_scale(CuteF32, sf_d)
+            out[2, k, b] = byte.to(Float32)
+
+    @cute.jit
+    def launch(cfg: cutlass.Constexpr, gs_addr: Int64, out_addr: Int64):
+        encode(cfg, gs_addr, out_addr).launch(grid=[n, 1, 1], block=[256, 1, 1])
+
+    gs = torch.tensor(scales, dtype=torch.float32, device=bi_device)
+    out = torch.full((3, n, 256), float("nan"), dtype=torch.float32, device=bi_device)
+    launch(cfg, Int64(gs.data_ptr()), Int64(out.data_ptr()))
+    torch.cuda.synchronize()
+    assert torch.equal(out[2], torch.arange(256, dtype=torch.float32, device=bi_device).expand(n, 256)), "a scale byte was not reached"
+    got, want = out[0].view(torch.int32), out[1].view(torch.int32)
+    bad = (got != want).nonzero()
+    assert bad.numel() == 0, f"{recipe}: {len(bad)} encode scales differ from the spec's, first at (global scale, byte) {bad[0].tolist()}"
+
+
 def test_scale_padding_index_is_64_bit(bi_device, tmp_path):
     """The grid zeroes the 128x4 padding with one item per thread of the whole grid; at 2^31 threads and more the item
     and its stride must not wrap, or the pass writes before the scale bytes. The probe runs in a fresh process, so that
@@ -696,31 +764,73 @@ def test_the_global_scale_needs_the_note(bi_device):
         build_block_quant(x, w, recipe="nvfp4", note=False)
 
 
-@pytest.mark.parametrize("form", ["copy", "both-layouts", "copy-and-both-layouts", "fp8-and-copy"])
-def test_the_frost_norm_engines_decline_the_epilogue(form):
-    """The forward norm analyzer describes a copy of Y and a pair of quantizes in Y's epilogue, and every FROST forward
-    norm engine declines the graph by it rather than serving the norm alone (host only)."""
-    from cudnn.norm import graph_analyzer
-    from cudnn.norm.fprop.engines import ENGINE_SPECS, mismatch
-
+def _norm_graph():
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt = graph.tensor(name="X", dim=[8, 256], stride=[256, 1], data_type=torch.bfloat16)
     wt = graph.tensor(name="W", dim=[1, 256], stride=[256, 1], data_type=torch.bfloat16)
-    eps = graph.tensor_like(torch.full((1, 1), 1e-6), name="epsilon")
+    eps = graph.tensor_like(torch.full((1, 1), 1e-6, dtype=torch.float32), name="epsilon")
     y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=eps)
+    return graph, xt, y.set_data_type(torch.bfloat16)
+
+
+def _quantize(graph, source, fp4, output=True):
+    block, codes, scales = (16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3) if fp4 else (32, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E8M0)
+    q, sf = graph.block_scale_quantize(source, block_size=block)
+    q.set_output(output).set_data_type(codes).set_dim([8, 256]).set_stride([256, 1])
+    sf.set_output(True).set_data_type(scales).set_dim([8, 256 // block]).set_stride([256 // block, 1])
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("form", ["quantize", "copy", "both-layouts", "copy-and-both-layouts", "fp8-and-copy"])
+def test_the_frost_norm_engines_decline_the_epilogue(form, monkeypatch):
+    """The forward norm analyzer describes a copy of Y and a pair of quantizes in Y's epilogue, and on an SM100 device
+    every FROST forward norm engine declines the graph rather than serving the norm alone, while one serves a single
+    quantize of Y (host only)."""
+    from cudnn.norm import graph_analyzer
+    from cudnn.norm.fprop.engines import ENGINE_SPECS, mismatch
+
+    monkeypatch.setattr(graph_analyzer, "_device_cc", lambda: (10, 0))
+    graph, _, y = _norm_graph()
     if "copy" in form:
         graph.identity(input=y).set_output(True).set_data_type(torch.bfloat16)
     if form == "fp8-and-copy":
         st = graph.tensor(name="s", dim=[1, 1], stride=[1, 1], data_type=torch.float32)
         graph.mul(a=y, b=st).set_output(True).set_data_type(torch.float8_e4m3fn)
     for k in range(0 if form == "fp8-and-copy" else 2 if "both" in form else 1):
-        q, sf = graph.block_scale_quantize(y, block_size=16)
-        q.set_output(k == 0).set_data_type(cudnn.data_type.FP4_E2M1)
-        sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
-    epilogue = graph_analyzer.analyze(graph).y_epilogue
-    assert (len(epilogue.quantizes), epilogue.copy_t is not None) == ({"copy": 1, "fp8-and-copy": 0}.get(form, 2), "copy" in form)
-    for spec in ENGINE_SPECS:
-        assert "quantization of Y" in mismatch(spec.capabilities, graph_analyzer.analyze(graph)), spec.name
+        _quantize(graph, y, fp4=True, output=k == 0)
+    facts = graph_analyzer.analyze(graph)
+    assert (len(facts.y_epilogue.quantizes), facts.y_epilogue.copy_t is not None) == (
+        {"copy": 1, "quantize": 1, "fp8-and-copy": 0}.get(form, 2),
+        "copy" in form,
+    )
+    reasons = {spec.name: mismatch(spec.capabilities, facts) for spec in ENGINE_SPECS}
+    if form == "quantize":
+        assert None in reasons.values(), reasons
+    else:
+        assert None not in reasons.values(), reasons
+
+
+@pytest.mark.parametrize("form", ["y", "x", "y-and-x"])
+def test_a_quantize_of_another_tensor_is_declined(bi_device, form):
+    """The engine writes the codes and scales of quantizations of Y only. A ``block_scale_quantize`` of X, alone or
+    beside one of Y, makes it decline the graph, whose plan would leave those outputs unwritten, and native validation
+    does not defer the graph's lowering for the note."""
+    from cudnn import _norm_validate
+    from cudnn.norm.batch_invariant.engine import BatchInvariantRmsNormEngine
+
+    graph, xt, y = _norm_graph()
+    if form == "x":
+        y.set_output(True)
+    for source in {"y": [y], "x": [xt], "y-and-x": [y, xt]}[form]:
+        _quantize(graph, source, fp4=False)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    if form == "y":
+        assert _norm_validate.validate_graph(graph)
+        BatchInvariantRmsNormEngine().check_support(graph)
+    else:
+        assert not _norm_validate.validate_graph(graph)
+        with pytest.raises(NotImplementedError, match="block_scale_quantize"):
+            BatchInvariantRmsNormEngine().check_support(graph)
 
 
 #: Graphs without the note, X's shape and the quantization: a quantize, a quantize per scale layout (X of rank 3, which
