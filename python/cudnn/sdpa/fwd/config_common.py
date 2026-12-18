@@ -415,6 +415,9 @@ class TemplateParams:
     # (APPENDED) The runtime count is chosen on the device from the live lengths (launch count 0 means "choose"). A pinned
     # count compiles without that code, so pinned plans keep the runtime_split kernel unchanged.
     device_split: bool = False
+    # (APPENDED) Blackwell Thread-Block-Cluster Distributed Shared Memory (DSM) in-launch split-KV reduction on the D128
+    # single-Q tile: eliminates global Partial O / Partial LSE workspace and the separate combine kernel launch.
+    dsm_cluster: bool = False
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -476,8 +479,18 @@ def _validate_params(
     # The 2-Q body also runs the prefill-optimized class at D64 on a CTA pair.
     prefill_pair_d64 = flavor == "d64" and k.batch_invariant == 2 and k.cta_mma == 2
     bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256") or slotted_d128 or prefill_pair_d64
-    if k.runtime_split and not (k.thd_varlen and k.split_kv > 1 and not k.batch_invariant):
-        raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
+    if k.runtime_split and not ((k.thd_varlen or k.dsm_cluster) and k.split_kv > 1 and not k.batch_invariant):
+        raise ValueError(f"{flavor}: runtime_split requires the THD split or DSM cluster path (split_kv > 1, not batch-invariant)")
+    if k.dsm_cluster and not (
+        flavor == "d128"
+        and k.d_flavor == 128
+        and k.cta_mma == 1
+        and k.split_kv > 1
+        and not k.batch_invariant
+        and not k.ragged_q
+        and not k.device_split
+    ):
+        raise ValueError(f"{flavor}: dsm_cluster requires the D128 cga1 single-Q split tile without device_split, ragged_q, or batch-invariant")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
     if k.device_split and not k.runtime_split:

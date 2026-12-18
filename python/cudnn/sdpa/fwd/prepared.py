@@ -949,8 +949,9 @@ class PreparedThdLaunch:
 
 # Constants written at build, and slots the native dense binder writes per call.
 _FILLED_AT_BUILD_DENSE = frozenset(
-    "final_o_ptr final_lse_ptr final_o_strides final_lse_strides "
-    "lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr thd_q_lens_ptr thd_kv_lens_ptr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
+    "final_o_ptr final_lse_ptr final_o_strides final_lse_strides n_splits "
+    "lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr "
+    "thd_q_lens_ptr thd_kv_lens_ptr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
     "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale key_mask_ptr key_mask_strides "
@@ -1201,8 +1202,9 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.paged, s.page_size = bool(api.paged), int(api.paged_page_size or 0)
     s.paged_hnd = _declared_paged_hnd(api) if s.paged else False
     s.paged_v_hnd = _declared_paged_hnd(api, which_v=True) if s.paged else False
-    s.split = int(api.split_kv)
-    s.fused_split = bool(getattr(api, "_cluster_combine", False))
+    dsm_cluster = bool(getattr(api, "_dsm_cluster", False))
+    s.split = 1 if dsm_cluster else int(api.split_kv)
+    s.fused_split = bool(getattr(api, "_cluster_combine", False)) and not dsm_cluster
     s.fp32_partial = bool(api._fp32_partial_split()) if s.split > 1 else False
     # A batch-invariant split types the O port FP32 itself and doubles the Stats region (the native binder's bi_split).
     s.bi_split = bool(getattr(api, "_bi_split", lambda: False)())
@@ -1411,6 +1413,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         put(name, None)
     put("thd_max_sq", int(api.s_q_max))
     put("n_thd_units", 0)
+    put("n_splits", int(api.split_kv))
     put("seq_q_lens_addr", 0)
     put("thd_q_lens_ptr", None)
     put("thd_kv_lens_ptr", None)
