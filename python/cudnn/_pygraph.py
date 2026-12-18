@@ -153,34 +153,11 @@ def _is_dense(dim, stride) -> bool:
     return True
 
 
-def _observed_span(data) -> Optional[int]:
-    """Element span of a caller's buffer as the CALLER describes it (``1 + sum((size-1)*stride)``,
-    numel when compact); None for a bare address or a producer without shape/stride."""
-    if data is None or type(data) is int:
-        return None
-    try:
-        shape, strides = tuple(data.shape), tuple(data.stride())
-    except (AttributeError, TypeError):
-        try:
-            return int(data.numel())
-        except (AttributeError, TypeError):
-            return None
-    n = 1
-    for extent in shape:
-        n *= int(extent)
-    if n == 0:
+def _forward_span(shape, strides) -> int:
+    """Elements from a buffer's pointer to one past the highest one it addresses: a zero or negative stride adds none."""
+    if 0 in shape:
         return 0
-    return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
-
-
-def _described_span(tensor) -> Optional[int]:
-    """Element span of the geometry a producer's protocol reported; None when it gave no strides or no nameable dtype."""
-    dim, stride = tuple(tensor.dim), tuple(tensor.stride)
-    if 0 in dim:
-        return 0
-    if tensor.data_type is None or len(stride) != len(dim):
-        return None
-    return 1 + sum((int(size) - 1) * int(step) for size, step in zip(dim, stride))
+    return 1 + sum((int(size) - 1) * int(step) for size, step in zip(shape, strides) if step > 0)
 
 
 _UNKNOWN_DEVICE = (-1, -1)
@@ -228,16 +205,32 @@ def _shortcut_device(data, ptr: int) -> Tuple[int, int]:
     return device
 
 
-def _producer_itemsize(data, declared_data_type) -> int:
-    """Bytes per element of the caller's buffer as the caller types it; the declaration's slot width when the producer does not say."""
+def _producer_itemsize(data, described_data_type) -> int:
+    """Bytes per element of a tensor-like buffer: the described dtype's slot width and its ``element_size()``, the smaller
+    when both are stated, else one."""
+    slot = int(storage_slot_bytes(described_data_type) or 0)
     es = getattr(data, "element_size", None)
     if callable(es):
         try:
-            return int(es())
+            width = int(es())
         except TypeError:
-            pass
-    slot = storage_slot_bytes(declared_data_type)
-    return int(slot) if slot else 1
+            width = 0
+        if width > 0:
+            return min(width, slot) if slot else width
+    return slot or 1
+
+
+def _has(data, name) -> bool:
+    """``hasattr`` for attributes whose getter may raise (torch's array interface on bfloat16)."""
+    try:
+        return getattr(data, name, None) is not None
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _check_stride_rank(uid, dim, strides) -> None:
+    if strides is not None and len(strides) != len(dim):
+        raise ValueError(f"the buffer for tensor uid {uid} reports {len(strides)} strides for {len(dim)} dimensions")
 
 
 def _in_axis_order_of(shape, stride, reference_stride):
@@ -2936,12 +2929,9 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
-            ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
-            span = _observed_span(data)
-            if span is None and type(data) is not int:
-                span = _described_span(tensor)  # the producer's own geometry (its DLPack capsule or array interface)
-            if span is not None:
-                span *= _producer_itemsize(data, tensor.data_type)
+            ptr, tensor, (dev_type, dev_id), observed = self._describe_observed(data, order[i])
+            if (observed is not None and observed < 0) or any(extent < 0 for extent in tensor.dim):
+                raise ValueError(f"the buffer for tensor uid {order[i]} reports a negative size")
             native.set_operand(
                 i,
                 ptr,
@@ -2949,7 +2939,7 @@ class pygraph:
                 tuple(tensor.stride),
                 *_dlpack_code_bits(tensor.data_type),
                 _dlpack_lanes(tensor.data_type),
-                -1 if span is None else span,
+                -1 if observed is None else observed,
                 dev_type,
                 dev_id,
             )
@@ -3105,9 +3095,13 @@ class pygraph:
         return layout
 
     def _describe(self, data: Any, uid: int):
-        """``(pointer, Tensor, device)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
+        return self._describe_observed(data, uid)[:3]
+
+    def _describe_observed(self, data: Any, uid: int):
+        """``(pointer, Tensor, device, bytes)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
         the buffer reports (:func:`_producer_device`), else the one its DLPack capsule records; ``(-1, -1)`` for a bare
-        address or a buffer that says nothing.
+        address or a buffer that says nothing. ``bytes`` runs from the pointer to one past the highest element the buffer
+        addresses, in the element width of the branch that read its geometry; None when unknown.
 
         The Tensor carries the buffer's OWN dim/stride/data_type, which need
         not match what the graph declared. ``_normalize`` then re-describes a
@@ -3134,26 +3128,32 @@ class pygraph:
         if type(data) is int:  # bare device address
             declared = self._tensor_by_uid.get(uid)
             if declared is None or not declared.dim:
-                return data, Tensor(uid=uid), _UNKNOWN_DEVICE
+                return data, Tensor(uid=uid), _UNKNOWN_DEVICE, None
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
             storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE, None
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
         if dim is not None and hasattr(data, "data_ptr") and callable(getattr(data, "stride", None)):
-            ptr = data.data_ptr()
-            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, ptr)
+            ptr, stride, data_type = data.data_ptr(), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)
+            _check_stride_rank(uid, dim, stride)
+            observed = _forward_span(dim, stride) * _producer_itemsize(data, data_type)
+            return ptr, describing_tensor(uid, tuple(dim), stride, data_type), _shortcut_device(data, ptr), observed
 
         # cupy / numba: pointer from .data.ptr, strides from .strides in BYTES
         ptr = getattr(getattr(data, "data", None), "ptr", None)
         if dim is not None and ptr is not None:
             itemsize = data.dtype.itemsize
+            if not isinstance(itemsize, numbers.Integral) or itemsize <= 0:
+                raise ValueError(f"the buffer for tensor uid {uid} reports an element width of {itemsize!r} bytes")
             strides = getattr(data, "strides", None)
+            _check_stride_rank(uid, dim, strides)
             stride = tuple(s // itemsize for s in strides) if strides else _row_major_stride(dim)
-            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr))
+            observed = _forward_span(dim, stride) * itemsize
+            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr)), observed
 
         # jax and bare DLPack producers: one capsule read, which is also the
         # only reader that gets cupy's byte strides right without knowing it is
@@ -3168,15 +3168,26 @@ class pygraph:
         geometry = _dlpack_geometry(data)
         if geometry is None:  # neither __dlpack__ nor __cuda_array_interface__
             ptr = self._device_pointer(data)
-            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr)
+            if _has(data, "stride") or _has(data, "strides"):
+                raise ValueError(f"the buffer for tensor uid {uid} carries strides but offers no array protocol to read them through")
+            if _has(data, "__cuda_array_interface__"):
+                raise ValueError(f"the buffer for tensor uid {uid} offers only an array interface of a dtype the graph cannot name")
+            count = getattr(data, "numel", None)  # logical elements: a measure only for an object without strides
+            observed = int(count()) * _producer_itemsize(data, None) if callable(count) else None
+            if dim is not None and 0 in tuple(dim):
+                observed = 0
+            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr), observed
         ptr, dims, strides = geometry.ptr, geometry.shape, geometry.strides
+        _check_stride_rank(uid, dims, strides)
         # A producer with only __dlpack__ says where it lives in the capsule this read consumed.
         device = _producer_device(data, ptr)
         if device == _UNKNOWN_DEVICE:
             device = (geometry.device_type, geometry.device_id)
         # data_type is None for a dtype with no cuDNN enum (fp4 and friends)
         tensor = describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(geometry.dtype))
-        return ptr, tensor, device
+        whole_bytes = geometry.itembits and geometry.itembits % 8 == 0  # a sub-byte element has no width to count in
+        observed = _forward_span(tensor.dim, tensor.stride) * (geometry.itembits // 8) if whole_bytes else None
+        return ptr, tensor, device, observed
 
     @staticmethod
     def _device_pointer(data: Any) -> int:

@@ -5738,8 +5738,10 @@ def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
 def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend, monkeypatch, gate):
     """A graph executed with shape overrides that describe a one-row buffer as the declared rows is refused on the
     producer's byte count, and nothing behind the producer is written; the full buffer under the same overrides runs and
-    stays inside its rows; a host tensor is refused on its device.  With gate parameters the buffer's slot is not its port
-    position."""
+    stays inside its rows; a host tensor is refused on its device.  A producer outside torch is measured by the geometry
+    it reports (a zero or negative stride adds no bytes, whatever ``numel()`` or ``element_size()`` say).  With gate
+    parameters the buffer's slot is not its port position."""
+    import numpy as np
     import cudnn
     from cudnn.linear_attention.ops import gdp as gdp_ops
 
@@ -5779,6 +5781,47 @@ def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend
         for producer in (lambda t: t, dlpack_only, cai_only):
             with pytest.raises(ValueError, match="train_states storage holds"):
                 execute(producer(view))
+    counted = lambda build: lambda t: SimpleNamespace(numel=t.numel, **vars(build(t)))  # noqa: E731
+    for view, held in ((whole[0, :1].reshape(1, -1).expand(2, -1), 65536), (whole[0, :1, :1, :1, :1].expand(*shape), 4)):
+        for producer in (dlpack_only, cai_only, counted(dlpack_only), counted(cai_only)):
+            with pytest.raises(ValueError, match=f"train_states storage holds {held} bytes"):
+                execute(producer(view))
+    last = whole[0].reshape(-1)[-1:]
+    for count in (5, whole[0].numel()):
+        reversed_view = dict(shape=(count,), typestr="<f4", data=(last.data_ptr(), False), version=3, strides=(-4,))
+        for extra in ({}, dict(numel=lambda count=count: count)):
+            with pytest.raises(ValueError, match="train_states storage holds 4 bytes"):
+                execute(SimpleNamespace(__cuda_array_interface__=reversed_view, **extra))
+    array = lambda t: SimpleNamespace(  # noqa: E731
+        data=SimpleNamespace(ptr=t.data_ptr()), shape=tuple(t.shape), strides=tuple(4 * step for step in t.stride()), dtype=np.dtype("float32")
+    )
+    for short in (array(whole[0, :1]), counted(array)(whole[0, :1].reshape(1, -1).expand(2, -1))):
+        with pytest.raises(ValueError, match="train_states storage holds 65536 bytes"):
+            execute(short)
+    for producer in (dlpack_only, cai_only, array):
+        with pytest.raises(ValueError, match="train_states storage holds 4 bytes"):
+            execute(producer(whole[0, 0, 0, 0, 0]))
+    wide = SimpleNamespace(element_size=lambda: 16, **vars(cai_only(whole[0, :1])))
+    with pytest.raises(ValueError, match="train_states storage holds 65536 bytes"):
+        execute(wide)
+    row = whole[0, :1]
+    mixed = SimpleNamespace(data_ptr=row.data_ptr, stride=row.stride, element_size=lambda: 8, **vars(cai_only(row)))
+    with pytest.raises(ValueError, match="train_states storage holds 65536 bytes"):
+        execute(mixed)
+    for strides in ((4,), ()):
+        ragged = dict(row.__cuda_array_interface__, strides=strides)
+        with pytest.raises(ValueError, match=f"reports {len(strides)} strides for 4 dimensions"):
+            execute(SimpleNamespace(__cuda_array_interface__=ragged))
+    unread = SimpleNamespace(data_ptr=row.data_ptr, shape=(2, row.numel()), strides=(0, 4), numel=lambda: 2 * row.numel())
+    unnamed = SimpleNamespace(data_ptr=row.data_ptr, numel=lambda: 2 * row.numel(), __cuda_array_interface__=dict(row.__cuda_array_interface__, typestr="<u4"))
+    for producer, refusal in ((unread, "carries strides but offers no array protocol"), (unnamed, "an array interface of a dtype the graph cannot name")):
+        with pytest.raises(ValueError, match=refusal):
+            execute(producer)
+    duck = SimpleNamespace(shape=tuple(row.shape), data_ptr=row.data_ptr, stride=row.stride, dtype=torch.float32, element_size=lambda: 16)
+    with pytest.raises(ValueError, match="train_states storage holds 65536 bytes"):
+        execute(duck)
+    with pytest.raises(ValueError, match="reports a negative size"):
+        execute(SimpleNamespace(__cuda_array_interface__=dict(row.__cuda_array_interface__, shape=(-1,), strides=None)))
     assert bool((whole == TRAIN_FILL).all()), "a refused execute wrote behind the producer"
     for producer in (dlpack_only, cai_only):
         execute(producer(whole[0]))

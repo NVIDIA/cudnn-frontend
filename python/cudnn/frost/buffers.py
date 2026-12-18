@@ -294,7 +294,8 @@ class DeviceBuffer(DeviceView):
 class BufferGeometry(NamedTuple):
     """What :func:`_dlpack_geometry` reads off a buffer. ``strides`` are in elements (None: dense row-major),
     ``dtype`` is None for a dtype ``DTYPES`` does not name, and ``device_type`` / ``device_id`` are the DLPack device
-    (``kDLCUDA`` for a ``__cuda_array_interface__``)."""
+    (``kDLCUDA`` for a ``__cuda_array_interface__``).  ``itembits`` is the protocol's own bits per element, named dtype or
+    not (0: not stated)."""
 
     ptr: int
     shape: Tuple[int, ...]
@@ -302,6 +303,7 @@ class BufferGeometry(NamedTuple):
     dtype: Optional[str]
     device_id: int
     device_type: int
+    itembits: int = 0
 
 
 def probe(buf):
@@ -343,7 +345,7 @@ def _dlpack_geometry(buf) -> Optional[BufferGeometry]:
     ):
         ptr = buf.data_ptr() if buf.numel() else 0  # CAI's empty-buffer convention
         strides = None if buf.is_contiguous() else tuple(buf.stride())
-        return BufferGeometry(ptr, tuple(buf.shape), strides, "uint8", buf.device.index, _KDL_CUDA)
+        return BufferGeometry(ptr, tuple(buf.shape), strides, "uint8", buf.device.index, _KDL_CUDA, 8)
     try:
         # torch's property RAISES for dtypes CAI can't express (bf16) instead
         # of being absent — treat any failure as "no CAI" and use DLPack
@@ -358,10 +360,10 @@ def _dlpack_geometry(buf) -> Optional[BufferGeometry]:
             ptr, _ro = cai["data"]
             strides_b = cai.get("strides")
             itemsize = DTYPE_ITEMSIZE[dtype]
-            strides = tuple(s // itemsize for s in strides_b) if strides_b else None
+            strides = tuple(s // itemsize for s in strides_b) if strides_b is not None else None
             dev = getattr(buf, "device", None)
             device_id = getattr(dev, "index", None) or 0
-            return BufferGeometry(int(ptr), tuple(cai["shape"]), strides, dtype, int(device_id), _KDL_CUDA)
+            return BufferGeometry(int(ptr), tuple(cai["shape"]), strides, dtype, int(device_id), _KDL_CUDA, 8 * itemsize)
 
     dl = getattr(buf, "__dlpack__", None)
     if dl is None:
@@ -398,7 +400,7 @@ def _dlpack_geometry(buf) -> Optional[BufferGeometry]:
     _PyCapsule_SetName(capsule, b"used_dltensor")
     if mt.deleter:
         mt.deleter(ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)))
-    return BufferGeometry(int(ptr), shape, strides, dtype, int(device_id), int(device_type))
+    return BufferGeometry(int(ptr), shape, strides, dtype, int(device_id), int(device_type), t.dtype.bits * t.dtype.lanes)
 
 
 def is_contiguous(shape, strides) -> bool:
