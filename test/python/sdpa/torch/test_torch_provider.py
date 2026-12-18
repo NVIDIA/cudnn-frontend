@@ -181,6 +181,31 @@ def test_attn_mask_without_a_python_plan_runs_the_cpp_worker(monkeypatch):
 
 
 @pytest.mark.L0
+def test_deterministic_request_never_reaches_the_cpp_worker(monkeypatch):
+    """The C++ worker has no deterministic cuDNN plan: a deterministic request alerts instead of running it."""
+    q, k, v = (torch.randn(1, 2, 128, 64, dtype=torch.bfloat16, device="cuda") for _ in range(3))
+    lse = torch.zeros(1, 2, 128, dtype=torch.float32, device="cuda")
+    seed = torch.zeros((), dtype=torch.int64, device="cuda")
+    before = dict(provider.calls)
+    was = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
+    torch.use_deterministic_algorithms(True)
+    try:
+        with pytest.raises(RuntimeError, match="deterministic"):
+            sdpa_provider._bwd(q, q, k, v, q, lse, seed, seed, None, None, None, 128, 128, 0.1, False)
+    finally:
+        torch.use_deterministic_algorithms(was[0], warn_only=was[1])
+    assert provider.calls == before, "a deterministic request reached the C++ worker"
+    # warn_only: the alert is a warning and the call goes on to the worker.
+    monkeypatch.setattr(torch.ops.aten, "_cudnn_attention_backward", lambda *args, **kwargs: "worker")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        with pytest.warns(UserWarning, match="deterministic"):
+            assert sdpa_provider._bwd(q, q, k, v, q, lse, seed, seed, None, None, None, 128, 128, 0.1, False) == "worker"
+    finally:
+        torch.use_deterministic_algorithms(was[0], warn_only=was[1])
+
+
+@pytest.mark.L0
 def test_per_key_mask_detection():
     keep = torch.ones(2, 1, 1, 64, dtype=torch.bool, device="cuda")
     for mask, batches in ((keep.expand(2, 4, 32, 64), 2), (keep[:1].expand(2, 1, 32, 64), 1), (keep.expand(2, 1, 1, 64), 2)):

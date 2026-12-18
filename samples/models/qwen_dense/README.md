@@ -3104,6 +3104,14 @@ slot; and any element beyond the cap. One wrong output byte of one head at every
 prints the state's rms ratio (the rms of the difference over the rms of the reference state, at the worst call) as a second
 view of the same comparison; it is printed, not gated.
 
+The reference rounds each value of the step to bf16 once from its fp64 value -- the SiLU of the conv, the gate logits, the
+rows in front of the gated norm, the gated norm (`model_samples/providers/torch_ref.py`: `round_bf16`). A cast of an fp64
+tensor to bf16 goes through fp32: a value within half an fp32 unit of the midpoint of two bf16 values becomes that midpoint
+there and then takes the even neighbour, whichever side it stood on. A difference of that kind would be the reference's
+own rounding, not the kernel's, so the step's reference does not make it. The twin of a prompt pass on its entries
+rounds the SiLU of its conv and its gated norm the same way (`gdn_conv_rows`, `GdnPromptEntries.normed_of`): a pass is
+held against decode steps, so both sides round a value alike.
+
 The gate + quantise entry is not compared with the reference chain of its block but with its twin, the same gate
 written at the kernel's rounding points (`model_samples/providers/torch_ref.py`: `GateQuantizeQuotient`). The reference
 chain rounds the sigmoid to bf16 and then the product; the kernel forms the gated value as the quotient
