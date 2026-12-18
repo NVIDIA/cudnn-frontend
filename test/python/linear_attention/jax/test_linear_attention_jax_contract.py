@@ -11,7 +11,7 @@ from cudnn import ops
 from cudnn.frost import buffers
 from cudnn.linear_attention import jax_api
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def test_old_cutedsl_rejected_before_build(monkeypatch):

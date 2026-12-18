@@ -11,6 +11,8 @@ import pytest
 
 from frost_test_utils import requires_dsl
 
+pytestmark = pytest.mark.cpu_only_test
+
 
 @pytest.mark.L0
 @requires_dsl

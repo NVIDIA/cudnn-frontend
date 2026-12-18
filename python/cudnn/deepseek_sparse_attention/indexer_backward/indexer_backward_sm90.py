@@ -685,7 +685,7 @@ class IndexerBackwardSm90:
         gdQ = cute.local_tile(mdQ_b, (self.heads_padded, self.head_dim_padded), (0, 0, seq_idx))
         store_dQ, _, _ = copy_ops.tma_get_copy_fn(tma_atom_dQ, 0, cute.make_layout(1), sQ, gdQ, single_stage=True)
 
-        if warp_idx == 0:
+        if tidx == 0:
             if const_expr(self.is_dense):
                 cute.arch.mbarrier_init(mbar + MBAR_K_LOADED_0, 1)
                 cute.arch.mbarrier_init(mbar + MBAR_K_LOADED_1, 1)

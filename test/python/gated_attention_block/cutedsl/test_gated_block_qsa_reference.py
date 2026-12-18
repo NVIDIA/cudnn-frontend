@@ -139,6 +139,7 @@ def _differing_rows(qsa, dense) -> list:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 class TestVisibleMask:
     def test_listed_complete_blocks_plus_the_tail(self):
         # p = 13: n_vis 14, complete blocks 0..2, tail [12, 14); the list names blocks 0 and 2 -> 0..3, 8..11, 12, 13.
@@ -231,6 +232,7 @@ class TestVisibleMask:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 class TestIdentityBound:
     @pytest.mark.parametrize("S", [4, 5, 7, 512, 2051])
     def test_full_list_equals_the_dense_oracle(self, S):
@@ -354,6 +356,7 @@ def _indexer(inp, geom, spec, **kw):
     return qsa_indexer_reference(inp["h"], inp["w_i"], inp["w_iq_norm"], inp["w_ik_norm"], None, None, inp["cos"], inp["sin"], spec, geom, **kw)
 
 
+@pytest.mark.cpu_only_test
 class TestIndexerReference:
     def test_selects_every_complete_block_below_the_identity_bound(self):
         S = 300
@@ -475,6 +478,7 @@ class TestIndexerReference:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 class TestInputs:
     @pytest.mark.parametrize("index_source", INDEX_SOURCES)
     def test_every_list_source_satisfies_the_contract(self, index_source):
@@ -582,6 +586,7 @@ def _check_row(ref, b, t, visible, geom, *, tag=""):
     torch.testing.assert_close(ref.lse[b, :, t].double(), lse64, rtol=1e-5, atol=1e-5, msg=f"{tag} row {t}: LSE")
 
 
+@pytest.mark.cpu_only_test
 class TestDegenerateRows:
     """The sdpa-invariants degenerate matrix in QSA vocabulary, each row with the code that handles it (``qsa_visible_mask``)
     and the OUTPUT asserted directly (``O``, ``LSE``, ``out``), never a diff of two NaNs."""
@@ -708,6 +713,7 @@ def _packed_full_lists(lens, top_k=512):
     return torch.cat(ids), torch.cat(bl)
 
 
+@pytest.mark.cpu_only_test
 class TestPacked:
     @pytest.mark.parametrize("lens", [[300, 128, 200], [0, 300, 0, 128, 200, 0], [5, 1029, 7], [2051, 13]])
     def test_packed_equals_the_per_sequence_dense_oracle_loop_bitwise(self, lens):

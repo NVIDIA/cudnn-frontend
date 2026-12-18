@@ -10,7 +10,7 @@ import pytest
 from cudnn.conv.frost import checks
 from cudnn.frost import buffers
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.fixture

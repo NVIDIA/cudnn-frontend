@@ -263,6 +263,7 @@ def pick_arms(numerics, rows, default):
     return arms
 
 
+@pytest.mark.cpu_only_test
 def test_pick_arms_cover_other_ring_depths_at_every_class():
     """Host: the arms of :func:`test_pick_is_byte_neutral` are not vacuous -- at every served class they hold at least two ring depths
     OTHER than the depth of the pick they are compared with (the early-release twin of a class run as written has the pick's depth and
