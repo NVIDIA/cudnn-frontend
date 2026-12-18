@@ -29,6 +29,7 @@ from cudnn.flex_attention.plan.mask_plan import (
 )
 from cudnn.flex_attention.plan.validation import (
     SUPPORTED_HEAD_DIM_RULE,
+    backward_dq_layout,
     is_supported_head_dims,
 )
 from cudnn.flex_attention.kernels.common import device_utils as utils
@@ -1458,7 +1459,6 @@ def _flex_attn_bwd(
         return dq, dk, dv
 
     seqlen_q_bwd = seqlen_q * pack_gqa_group
-    total_q_bwd = total_q * pack_gqa_group
     resolved_max_q_bwd = resolved_max_q * pack_gqa_group
     if is_varlen and bwd_pack_gqa:
         if _cu_seqlens_q_bwd is not None:
@@ -1469,22 +1469,16 @@ def _flex_attn_bwd(
     else:
         cu_seqlens_q_bwd = cu_seqlens_q
 
-    seqlen_q_rounded = math.ceil(seqlen_q_bwd / tile_m) * tile_m
+    num_q_tiles = (seqlen_q_bwd + tile_m - 1) // tile_m
     seqlen_k_rounded = math.ceil(seqlen_k / tile_n) * tile_n
     if cluster_size == 2 and (seqlen_k_rounded // tile_n) % 2:
         seqlen_k_rounded += tile_n
 
-    # Generic SM90/SM100 kernels pad MMA head dimensions to 16 elements.
-    # Keep the flattened accumulator workspace on the same row stride.
-    head_dim_rounded = math.ceil(head_dim / 16) * 16
+    dq_rows, head_dim_rounded = backward_dq_layout(q.shape[-3] * pack_gqa_group, head_dim, tile_m, varlen_batch_size=batch_size if is_varlen else 0)
     head_dim_v_rounded = math.ceil(head_dim_v / 16) * 16
-    if is_varlen:
-        total_q_padded = (total_q_bwd + cu_seqlens_q_bwd.shape[0] * tile_m - 1) // tile_m * tile_m
-        dq_accum_shape = None if use_hd256 else (num_bwd_q_heads, total_q_padded * head_dim_rounded)
-        dpsum_shape = (num_bwd_q_heads, total_q_padded)
-    else:
-        dq_accum_shape = None if use_hd256 else (batch_size, num_bwd_q_heads, seqlen_q_rounded * head_dim_rounded)
-        dpsum_shape = (batch_size, num_bwd_q_heads, seqlen_q_rounded)
+    batch_heads = (num_bwd_q_heads,) if is_varlen else (batch_size, num_bwd_q_heads)
+    dq_accum_shape = None if use_hd256 else (*batch_heads, dq_rows * head_dim_rounded)
+    dpsum_shape = (*batch_heads, dq_rows)
 
     if _preallocated is None:
         dq_accum = torch.empty(dq_accum_shape, dtype=torch.float32, device=q.device) if dq_accum_shape is not None else None
@@ -1568,7 +1562,7 @@ def _flex_attn_bwd(
             expected_fixed_total_m_blocks=(None if is_varlen else batch_size * math.ceil(seqlen_q / dq_config.block_size[0])),
         )
     spt = deterministic and not use_hd256
-    dq_semaphore_shape = (batch_size, num_bwd_q_heads, seqlen_q_rounded // tile_m, cluster_size) if deterministic and not use_hd256 else None
+    dq_semaphore_shape = (batch_size, num_bwd_q_heads, num_q_tiles, cluster_size) if deterministic and not use_hd256 else None
     dk_semaphore_shape = (
         (batch_size, num_kv_heads, seqlen_k_rounded // tile_n, 2) if deterministic and effective_qhead_per_kvhead > 1 and not use_hd256 else None
     )

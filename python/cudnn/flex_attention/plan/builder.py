@@ -7,6 +7,7 @@ import math
 import os
 import re
 import time
+from dataclasses import replace
 from typing import Literal
 
 import cutlass.cute as cute
@@ -75,7 +76,7 @@ from cudnn.flex_attention.plan.topology import (
     _ResolvedSm100Hd256FwdTopologyConfig,
     _consumer_plan_signature,
 )
-from cudnn.flex_attention.plan.validation import validate_create_mask_plan_inputs
+from cudnn.flex_attention.plan.validation import _INT32_MAX, backward_dq_layout, validate_create_mask_plan_inputs
 from cudnn.flex_attention.runtime.compile_cache import get_jit_cache
 from cudnn.flex_attention.runtime.dsl_utils import to_cute_tensor
 from cudnn.flex_attention.runtime.fake_tensor import is_fake_mode
@@ -1313,6 +1314,19 @@ def _build_packed_mask_plan(
     else:
         raise NotImplementedError("arbitrary plan building supports SM90/SM100/SM103 only")
 
+    # The flattened dQ extent and the preprocess offsets are both Int32.
+    # Resolve packing before deriving the K2Q geometry or scaling any prefixes.
+    if isinstance(bwd_config, (_ResolvedSm90BwdConsumerConfig, _ResolvedSm100BwdConsumerConfig)) and bwd_config.pack_gqa:
+        varlen_batch = metadata["batch_size"] if metadata["is_varlen"] else 0
+        rows, stride = backward_dq_layout(q.shape[-3] * bwd_config.qhead_per_kvhead, q.shape[-1], bwd_config.tile_m, varlen_batch_size=varlen_batch)
+        if rows * stride > _INT32_MAX:
+            if pack_gqa is True:
+                raise ValueError("backward pack_gqa=True exceeds the Int32 limit for the padded dQ accumulator")
+            unpacked_rows, _ = backward_dq_layout(q.shape[-3], q.shape[-1], bwd_config.tile_m, varlen_batch_size=varlen_batch)
+            if unpacked_rows * stride > _INT32_MAX:
+                raise ValueError("unpacked backward also exceeds the Int32 limit for the padded dQ accumulator")
+            bwd_config = replace(bwd_config, pack_gqa=False)
+
     qratio = fwd_config.qhead_per_kvhead if fwd_config.pack_gqa else 1
     fwd_plan_tile_m = fwd_config.block_size[0]
     fwd_max_m_blocks = math.ceil(metadata["max_seqlen_q"] * qratio / fwd_plan_tile_m)
@@ -2339,6 +2353,14 @@ def create_mask_plan(
     arguments switches to flattened THD layouts; the plan clones the prefix
     tensors and owns that geometry. ``build_backward=None`` builds backward
     payloads when autograd is enabled and any sample input requires gradients.
+
+    ``pack_gqa=False`` disables query-head folding. With ``None``, generic
+    backward folds groups of 2 or 4 for a shared mask. If the padded dQ
+    accumulator per head exceeds signed Int32, it falls back to unpacked
+    backward without changing forward packing. An explicit ``True`` allows
+    larger power-of-two groups dividing the query tile and raises
+    ``ValueError`` on packed dQ overflow. Planning also fails if the fallback
+    cannot fit. See ``plan.metadata.bwd_pack_gqa`` for the backward layout.
     """
 
     if pack_gqa is not None and type(pack_gqa) is not bool:

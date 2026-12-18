@@ -567,7 +567,11 @@ def validate_arbitrary_attention_plan(
 
 @dataclass(frozen=True)
 class MaskPlanMetadata:
-    """Immutable public description of a compiled mask plan."""
+    """Immutable public description of a compiled mask plan.
+
+    ``pack_gqa`` describes forward query-head folding. ``bwd_pack_gqa`` is
+    selected independently and is false when no backward plan was built.
+    """
 
     mode: str
     arch: int

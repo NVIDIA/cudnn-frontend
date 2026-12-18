@@ -362,7 +362,14 @@ class FlexAttentionFwd(APIBase):
 
 
 class FlexAttentionBwd(APIBase):
-    """Explicit compile/execute API for reusable-plan Flex Attention backward."""
+    """Compile backward for nonempty FP16/BF16 BSHD or THD inputs and a backward-enabled MaskPlan.
+
+    Use the forward Q, K, V, O, FP32 LSE and matching upstream dO. Optional
+    FP32 dLSE matches LSE. The plan selects query-head folding internally.
+    The caller always supplies dQ, dK and dV matching Q, K and V respectively.
+    Call ``check_support()`` and ``compile()`` before reading ``workspace_size``.
+    Set ``deterministic=True`` to request ordered reductions.
+    """
 
     def __init__(
         self,
@@ -507,6 +514,15 @@ class FlexAttentionBwd(APIBase):
         softmax_scale: Optional[float] = None,
         current_stream: Optional[cuda.CUstream | torch.cuda.Stream] = None,
     ) -> None:
+        """Enqueue backward and overwrite dQ, dK and dV in place, returning None.
+
+        Match the compiled shapes, strides, dtypes, CUDA device, dLSE presence
+        and plan configuration. Use the forward scale (default ``1 / sqrt(Dqk)``).
+        Supply distinct output buffers and a contiguous, 128-byte-aligned CUDA
+        workspace of at least ``workspace_size`` bytes. Keep them separate from
+        inputs and live until work on ``current_stream`` (by default the current
+        PyTorch stream) completes. Concurrent launches need separate storage.
+        """
         if self._compiled_kernel is None:
             raise RuntimeError("FlexAttentionBwd kernels are not compiled")
         _validate_plan(mask_plan)

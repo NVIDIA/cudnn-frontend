@@ -7,6 +7,7 @@ import math
 
 import pytest
 import torch
+from determinism_utils import assert_bitwise, assert_replays
 
 from cudnn.flex_attention import FlexAttentionBwd, FlexAttentionFwd, create_mask_plan, flex_attn_func
 from cudnn.flex_attention.runtime.arch import SUPPORTED_ARCHES
@@ -254,6 +255,108 @@ def test_pack_gqa_bwd_varlen_matches_fp32_reference(hq, hkv, deterministic):
             _assert_bitwise_equal(first, second)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("sq, expected_packing", [(8159, True), (8184, False)])
+def test_pack_gqa_bwd_padded_dq_bound(sq, expected_packing):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    _require_supported_arch()
+    # Compact Q fits Int32 in both cases. Per-sequence tile padding can
+    # push only the flattened, packed dQ accumulator over the limit.
+    with FakeTensorMode():
+        batch, sk = 512, 128
+        q = torch.empty((batch * sq, 4, 128), dtype=torch.bfloat16, device="cuda")
+        k = torch.empty((batch * sk, 1, 128), dtype=q.dtype, device=q.device)
+        mask = torch.full((1, 1, batch * sq), sk, dtype=torch.int32, device=q.device)
+        offsets = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
+        kwargs = dict(cu_seqlens_q=offsets * sq, cu_seqlens_k=offsets * sk, max_seqlen_q=sq, max_seqlen_k=sk, build_backward=True)
+        plan = create_mask_plan(mask, q, k, k, **kwargs)
+        assert plan.metadata.pack_gqa
+        assert plan.metadata.bwd_pack_gqa is expected_packing
+        if not expected_packing:
+            with pytest.raises(ValueError, match="pack_gqa=True.*dQ"):
+                create_mask_plan(mask, q, k, k, pack_gqa=True, **kwargs)
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize(
+    ("head_dim", "head_dim_v"),
+    [
+        pytest.param(48, 48, marks=pytest.mark.L0),
+        pytest.param(64, 48, marks=pytest.mark.L1),
+        pytest.param(48, 64, marks=pytest.mark.L1),
+        pytest.param(64, 64, marks=pytest.mark.L1),
+    ],
+)
+def test_pack_gqa_bwd_varlen_direct_stores(head_dim, head_dim_v):
+    if _require_supported_arch() == 90:
+        pytest.skip("The direct TMEM epilogue is specific to Blackwell")
+
+    torch.manual_seed(3106)
+    q = 0.5 * torch.randn((128, 4, head_dim), dtype=torch.bfloat16, device="cuda")
+    k = 0.5 * torch.randn((128, 1, head_dim), dtype=q.dtype, device=q.device)
+    v = 0.5 * torch.randn((128, 1, head_dim_v), dtype=q.dtype, device=q.device)
+    dout = 0.5 * torch.randn((128, 4, head_dim_v), dtype=q.dtype, device=q.device)
+    cu = torch.tensor([0, 128], dtype=torch.int32, device=q.device)
+    endpoints = torch.full((1, 1, 128), 128, dtype=torch.int32, device=q.device)
+    plan = create_mask_plan(endpoints, q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=128, max_seqlen_k=128, build_backward=True)
+    assert plan.metadata.bwd_pack_gqa
+    out, lse, *refs = _varlen_reference(q, k, v, endpoints, (128,), (128,), dout)
+    sentinel = 1232
+    grads = [torch.full_like(t, sentinel) for t in (q, k, v)]
+    args = (q, k, v, out.to(q.dtype), dout, lse, *grads, plan)
+    bwd = FlexAttentionBwd(*args)
+    assert bwd.check_support()
+    bwd.compile()
+    workspace = torch.empty(bwd.workspace_size, dtype=torch.uint8, device=q.device)
+    bwd.execute(*args, workspace=workspace)
+    assert [torch.count_nonzero(g == sentinel).item() for g in grads] == [0, 0, 0]
+    for actual, reference in zip(grads, refs):
+        torch.testing.assert_close(actual.float(), reference, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_pack_gqa_varlen_d48_determinism(dtype):
+    if _require_supported_arch() == 90:
+        pytest.skip("The direct TMEM epilogue is specific to Blackwell")
+
+    torch.manual_seed(3107)
+    lengths = (257, 37, 37, 0)
+    samples = [tuple(0.5 * torch.randn((n, h, 48), device="cuda", dtype=dtype) for h in (4, 1, 1, 4)) for n in lengths]
+
+    def run(order):
+        sizes = [lengths[i] for i in order]
+        q, k, v, dout = (torch.cat(parts) for parts in zip(*(samples[i] for i in order)))
+        cu = torch.tensor([0, *sizes], device=q.device).cumsum(0, dtype=torch.int32)
+        mask = torch.cat([torch.full((n,), n, device=q.device, dtype=torch.int32) for n in sizes]).view(1, 1, -1)
+        plan = create_mask_plan(mask, q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=max(sizes), max_seqlen_k=max(sizes), build_backward=True)
+        assert plan.metadata.bwd_pack_gqa
+        inputs = (q.requires_grad_(), k.requires_grad_(), v.requires_grad_())
+        out, lse = flex_attn_func(*inputs, mask_plan=plan, return_lse=True, deterministic=True)
+        dq, dk, dv = torch.autograd.grad(out, inputs, dout)
+        return {"out": out, "lse": lse, "dq": dq, "dk": dk, "dv": dv}
+
+    expected = assert_replays(lambda: run((0,)))
+    q, k, v, dout = samples[0]
+    n = lengths[0]
+    mask = torch.full((1, 1, n), n, dtype=torch.int32, device=q.device)
+    refs = _varlen_reference(q, k, v, mask, (n,), (n,), dout)
+    for name, ref in zip(("out", "lse", "dq", "dk", "dv"), refs):
+        torch.testing.assert_close(expected[name].float(), ref, atol=5e-2, rtol=5e-2)
+    for order in ((0, 1), (1, 0), (2, 0), (0, 3, 1, 0)):
+        results = run(order)
+        start = 0
+        for i in order:
+            if i == 0:
+                sample = {name: value.narrow(1 if name == "lse" else 0, start, n) for name, value in results.items()}
+                assert_bitwise(sample, expected, f"{order} at {start}")
+            start += lengths[i]
+
+
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L1
@@ -355,11 +458,12 @@ def test_pack_gqa_bwd_workspace_sync_plan_reuse_and_cuda_graph(is_varlen):
     ws = torch.empty((bwd_packed.workspace_size,), dtype=torch.uint8, device="cuda")
     # Zero D2H syncs during execute().
     torch.cuda.synchronize()
+    previous_sync_mode = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         bwd_packed.execute(q, k, v, out, do, lse, dq, dk, dv, plan_packed, workspace=ws)
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(previous_sync_mode)
     torch.cuda.synchronize()
 
     if is_varlen:
@@ -385,18 +489,21 @@ def test_pack_gqa_bwd_workspace_sync_plan_reuse_and_cuda_graph(is_varlen):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        bwd_packed.execute(q, k, v, out, do, lse, dq, dk, dv, plan_packed, workspace=ws)
-    for _ in range(2):
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            bwd_packed.execute(q, k, v, out, do, lse, dq, dk, dv, plan_packed, workspace=ws)
+        for _ in range(2):
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, reference in ((dq, dq_ref), (dk, dk_ref), (dv, dv_ref)):
+                torch.testing.assert_close(actual.float(), reference, atol=5e-2, rtol=5e-2)
+        do.mul_(0.5)
         graph.replay()
         torch.cuda.synchronize()
         for actual, reference in ((dq, dq_ref), (dk, dk_ref), (dv, dv_ref)):
-            torch.testing.assert_close(actual.float(), reference, atol=5e-2, rtol=5e-2)
-    do.mul_(0.5)
-    graph.replay()
-    torch.cuda.synchronize()
-    for actual, reference in ((dq, dq_ref), (dk, dk_ref), (dv, dv_ref)):
-        torch.testing.assert_close(actual.float(), reference * 0.5, atol=5e-2, rtol=5e-2)
+            torch.testing.assert_close(actual.float(), reference * 0.5, atol=5e-2, rtol=5e-2)
+    finally:
+        graph.reset()
 
 
 @pytest.mark.gpu_exclusive
