@@ -174,6 +174,7 @@ def test_batch_invariant_note_distinguishes_the_graph_cache_key():
     assert 0 <= graph.key() < 2**64 and graph.key() != ordinary
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_a_widen_knob_round_trips_and_declines(monkeypatch):
     """A_WIDEN converts at the engine boundary: every value round-trips through the public vocabulary; an unknown value
     (public or native), another knob type, or A_WIDEN on a graph whose activation is not widened is declined."""
@@ -202,6 +203,7 @@ def test_batch_invariant_a_widen_knob_round_trips_and_declines(monkeypatch):
         _schedule.select_schedule(512, 512, 2048, "k", 0, in_fmt="tf32", widen="tmem")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("family", ["sm_100", "sm_103"])
 def test_batch_invariant_tmem_widen_places_only_tmem_records(family):
     """A pinned TMEM widen runs on a record that lands 128 rows per CTA with no multicast cluster, at every M; the cast pass
