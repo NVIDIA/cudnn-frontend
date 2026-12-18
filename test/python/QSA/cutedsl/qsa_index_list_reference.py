@@ -50,7 +50,7 @@ def make_topk_idxs(seq_len, generator, cu_seqlens=None, width=W):
 
 
 def reference_forward(q, k, v, topk_idxs, output_dtype=torch.bfloat16, scale=SCALE):
-    """bf16 output and fp32 natural-log LSE of the scaled scores, the backward's saved tensors."""
+    """Return the requested output dtype and FP32 natural-log LSE in token-major order."""
     h_q, h_kv = q.shape[1], k.shape[1]
     group = h_q // h_kv
     out = torch.empty_like(q, dtype=output_dtype)
@@ -74,12 +74,11 @@ def reference_forward(q, k, v, topk_idxs, output_dtype=torch.bfloat16, scale=SCA
 
 
 def reference_backward(q, k, v, out, dout, lse, topk_idxs, scale=SCALE, dtype=torch.float32):
-    """(dq, dk, dv) in ``dtype`` from the saved bf16 ``out`` and fp32 ``lse``, the operands the backward consumes.
+    """Compute gradients from the rounded output and head-major FP32 LSE.
 
     Not autograd: rows with few keys cancel in dP - Delta, so a Delta from the unrounded O misses the tolerance.
     """
-    if out.dtype == torch.float32:
-        lse = lse.T
+    lse = lse.T
     h_q, h_kv = q.shape[1], k.shape[1]
     group = h_q // h_kv
     kf, vf = k.to(dtype), v.to(dtype)
@@ -106,9 +105,7 @@ def reference_backward(q, k, v, out, dout, lse, topk_idxs, scale=SCALE, dtype=to
     return dq, dk, dv
 
 
-def make_inputs(
-    seq_len, seed, grad_scale=1.0, device="cuda", h_kv=2, cu_seqlens=None, width=W, saved_output_dtype=torch.bfloat16, h_q=None, dtype=torch.bfloat16
-):
+def make_inputs(seq_len, seed, grad_scale=1.0, device="cuda", h_kv=2, cu_seqlens=None, width=W, h_q=None, dtype=torch.bfloat16):
     """Random QSA backward operands. ``grad_scale`` shrinks dO to training-like gradient magnitudes.
 
     ``cu_seqlens`` (a Python list) packs several sequences into the T rows; the returned dict then carries it as an
@@ -123,9 +120,8 @@ def make_inputs(
     q, k, v = randn(seq_len, h_q, D), randn(seq_len, h_kv, D), randn(seq_len, h_kv, D)
     dout = (torch.randn((seq_len, h_q, D), device=device, generator=generator) * grad_scale).to(dtype)
     topk_idxs = make_topk_idxs(seq_len, generator, cu_seqlens, width)
-    out, lse = reference_forward(q, k, v, topk_idxs, saved_output_dtype)
-    if saved_output_dtype == torch.float32:
-        lse = lse.T.contiguous()
+    out, lse = reference_forward(q, k, v, topk_idxs, dtype)
+    lse = lse.T.contiguous()
     inputs = {"q": q, "k": k, "v": v, "out": out, "dout": dout, "lse": lse, "topk_idxs": topk_idxs}
     if cu_seqlens is not None:
         inputs["cu_seqlens"] = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
@@ -165,7 +161,6 @@ def queries_behind_keys(bounds, queries, seed, device="cuda", h_q=12, h_kv=1, dt
         h_kv=h_kv,
         cu_seqlens=bounds if packed else None,
         width=2052,
-        saved_output_dtype=torch.float32,
         h_q=h_q,
         dtype=dtype,
     )
