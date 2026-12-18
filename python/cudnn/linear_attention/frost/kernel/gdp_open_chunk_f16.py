@@ -19,7 +19,7 @@ Where the call's k and v rows lie as the slot's do (dense, token-major), the two
 (the plan's late maps, ``common/thd.py``), so a call launches one forward where it launched two.
 
 ``enter`` runs in front of the forwards: it checks each position against the slot's header (a window call's against
-the header's window word and the call's accepted counts: such a call may start behind tokens the slot holds, which it
+the row's window word and the call's accepted counts: such a call may start behind tokens the slot holds, which it
 drops), appends the call's rows
 that the open block takes to the slot, writes the two phases' token counts (``cu``), sequence plans and pool rows,
 packs the gates and betas each phase reads and leaves each phase's token count as the word that enables its forward.
@@ -100,8 +100,9 @@ def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tok
     token in the call, ``n_slot`` the tokens of its slot phase, ``n_whole`` + ``n_tail`` those of the rest (whole blocks, then the tail) and ``appended`` the tokens
     of the call that the open block takes.  ``total`` is the call's token count: a sequence outside it is refused, and
     so is one whose slot is named twice (``twice`` nonzero, :func:`find_twice`).  With ``mAccepted`` the call is a window
-    call: the position is the slot's last call's start plus the accepted count, at or behind the slot's last block
-    boundary and not behind the tokens it holds."""
+    call: the position is the slot's last window call's start plus the accepted count (while the slot holds what that
+    call left), or the count the slot holds with a count of 1; at or behind the slot's last block boundary and not
+    behind the tokens it holds."""
     position = cutlass.Int64(mPos[b])
     first = cutlass.Int32(mCu[b])
     length = cutlass.Int32(mCu[b + cutlass.Int32(1)]) - first
@@ -118,7 +119,9 @@ def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tok
         accepted = cutlass.Int64(mAccepted[b])
         window = cutlass.Int64((header + window_word).load())
         boundary = held - (held & cutlass.Int64(BLOCK_TOKENS - 1))
-        led = (window >= cutlass.Int64(0)) and (position - accepted == window)
+        # the window word counts while the slot holds what the call that wrote it left: a later step or prefill ends that
+        stamp = cutlass.Int64((header + (window_word + 1)).load())
+        led = (window >= cutlass.Int64(0)) and (position - accepted == window) and (stamp == held)
         # a call that starts at the count the slot holds drops nothing: 1 serves there, whatever the last call was
         kept = (accepted >= cutlass.Int64(1)) and (led or ((position == held) and (accepted == cutlass.Int64(1))))
         inside = (held >= cutlass.Int64(0)) and (position <= held) and (position >= boundary)
@@ -513,14 +516,13 @@ def frost_gdp_open_chunk_leave(
                         header.store(position + cutlass.Int64(length))
                         (header + 1).store(word)
                         (header + window_word).store(position)
+                        (header + (window_word + 1)).store(position + cutlass.Int64(length))
                 else:
                     header.store(cutlass.Int64(INVALID_POSITION))
                     (header + 1).store(word)
             else:
                 header.store((position + cutlass.Int64(length)) if good else cutlass.Int64(INVALID_POSITION))
                 (header + 1).store(word)
-                if good and (length > cutlass.Int32(0)):
-                    (header + window_word).store(position + cutlass.Int64(length - cutlass.Int32(1)))
         b = b + num_ctas
 
 

@@ -11,7 +11,7 @@ and what a one-token call needs of the open 64-row chunk.  A call of several tok
 its own from the boundary state; a call of one token per sequence continues the open chunk (``kernel/gdp_step_f16.py``).
 A window call (``num_accepted_tokens``) starts ``num_accepted_tokens`` tokens behind the row's window word and drops
 the tokens the slot holds behind that position (:func:`window_limit` bounds the drafts that stay droppable); a sequence
-it brings no token keeps its slot as it is.
+it brings no token keeps its slot as it is (at position 0 it restarts).
 
 One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output heads (:func:`slot_tables`)::
 
@@ -22,10 +22,12 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
     beta  [64, 3, HO]       4 bytes per value reserved; the call's beta dtype
     g     [64, HO]          4 bytes per value reserved; the call's g dtype
     step  [HO, STEP_BYTES]  per head, the open chunk of the one-token step (``STEP_*`` offsets)
-    int64 window     the first token of the slot's last window call, or the last token of its last call of several
-                     tokens without counts (a one-token step does not move it): a window call starts behind it by the
-                     count of tokens it keeps, or at the count the slot holds with a count of 1
-    56 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
+    int64 window     the first token of the slot's last window call: the next window call starts behind it by the
+                     count of tokens it keeps
+    int64 held       the count that call left the slot at; the window word counts while the slot still holds it (any
+                     call without counts moves the slot on, and then a window call starts at the count the slot holds,
+                     with a count of 1)
+    48 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
 

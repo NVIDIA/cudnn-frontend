@@ -1459,6 +1459,22 @@ def test_a_window_call_at_position_zero_restarts_the_slot_also_without_tokens():
     assert bits_equal(model.call(x[:40], [40], [2], [0], accepted=[1]), one[:40])
 
 
+def test_decode_steps_behind_a_window_end_its_count():
+    """One-token calls behind a window move the slot on: a later window call starts at the count the slot holds with a
+    count of 1, and a count taken from the window in front of the steps is refused."""
+    device = served_device()
+    model = Model(6, 3, device, spec=5)
+    x = model.rows(60, 79)
+    one = model.cuts(x, [(0, 60)], 0)
+    model.call(torch.cat([x[:30], x[:30]]), [30, 30], [1, 2], [0, 0])
+    model.call(torch.cat([x[30:36], x[30:36]]), [6, 6], [1, 2], [30, 30], accepted=[1, 1])
+    for t in (36, 37):
+        model.call(torch.cat([x[t : t + 1]] * 2), [1, 1], [1, 2], [t, t])
+    out = model.call(torch.cat([x[38:42], x[33:37]]), [4, 4], [1, 2], [38, 33], accepted=[1, 3])
+    assert bits_equal(out[:4], one[38:42])
+    assert bool(torch.isnan(out[4:].float()).all())
+
+
 def test_a_count_of_one_serves_a_window_call_at_the_held_count():
     device = served_device()
     model = Model(6, 2, device, spec=5)

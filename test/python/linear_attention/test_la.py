@@ -5392,7 +5392,7 @@ def window_feed(case, state, starts, drafts, accepts, *, slots=None, indices=Non
     return torch.cat([piece for pieces in outs for piece in pieces]), slots[0][rows].clone(), live_rows(case, slots[1][rows], lengths), *slots
 
 
-# (first position, drafts per window, drafts kept): the sweep over all of them runs outside the L0 lane
+# (first position, drafts per window, drafts kept)
 WINDOW_WALKS = [(0, 0, "all"), (0, 5, "random"), (21, 1, "first"), (22, 20, "random"), (43, 5, "all"), (63, 20, "first"), (63, 3, "random"), (85, 20, "random")]
 
 
@@ -5541,6 +5541,26 @@ def test_gdp_open_chunk_window_refusals(backend):
     refused("a position behind the tokens the slot holds", 37, 7)
     refused("a position inside a prefill", 29, 1, window=None, good=(30, 1))
     refused("a plain call behind tokens the slot holds", 33, None, good=(36, None))
+
+    # one-token steps behind a window end what its count may be taken from: only a count of 1 at the held count serves
+    slots = new_slots(case, 2)
+    slots[0][:] = state
+    window_call(case, slots, indices, span(0, 30), [0, 0])
+    window_call(case, slots, indices, span(30, 36), [30, 30], [1, 1])
+    for at in (36, 37):
+        window_call(case, slots, indices, span(at, at + 1), [at, at])
+    a, b = window_call(case, slots, indices, [list(range(38, 42)), list(range(133, 137))], [38, 33], [1, 3])
+    assert_bitwise("behind steps: the sequence at the held count", a, whole[0][38:42])
+    assert torch.isnan(b.float()).all(), "a count taken from a window in front of one-token steps"
+
+    # a window call at position 0 without tokens restarts the slot: the count it held is gone
+    slots = new_slots(case, 2)
+    slots[0][:] = state
+    window_call(case, slots, indices, span(0, 30), [0, 0])
+    a, b = window_call(case, slots, indices, [list(range(30, 34)), []], [30, 0], [1, 1])
+    assert_bitwise("beside a restart without tokens", a, whole[0][30:34])
+    late = window_call(case, slots, indices[1:], [[130]], [30], [1])
+    assert torch.isnan(late[0].float()).all(), "the count a slot held before its restart"
     # a window that ignored the limit closed the block with drafts: they cannot be dropped any more
     refused("a position in front of the last block boundary", 62, 2, prefill=60, window=(60, 70), good=(70, 10))
 
