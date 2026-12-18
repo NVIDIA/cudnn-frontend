@@ -106,6 +106,7 @@ class IndexerForwardTopKPlan(APIBase):
         return_softmax: bool = True,
         return_lse: bool = False,
         deterministic: bool = False,
+        tie_break: int = 0,
     ):
         super().__init__()
         self._warn_experimental_api()
@@ -129,6 +130,7 @@ class IndexerForwardTopKPlan(APIBase):
         self.return_softmax = bool(return_softmax)
         self.return_lse = bool(return_lse)
         self.deterministic = bool(deterministic)
+        self.tie_break = tie_break
         self._compile_samples = (
             sample_q,
             sample_k,
@@ -165,6 +167,10 @@ class IndexerForwardTopKPlan(APIBase):
         self._value_error_if(self.precision not in ("bf16", "fp8"), "precision must be 'bf16' or 'fp8'")
         self._not_implemented_error_if(self.ratio != 4, f"SM90 prepared IndexerForwardTopK is validated only for ratio=4, got {self.ratio}")
         self._value_error_if(not 0 < self.top_k <= 2048, f"top_k must be in [1, 2048], got {self.top_k}")
+        self._value_error_if(
+            isinstance(self.tie_break, bool) or self.tie_break not in (0, 1, 2),
+            f"tie_break must be 0 (none), 1 (small), or 2 (large), got {self.tie_break!r}",
+        )
         dsl_error = cutedsl_requirement_error("SM90 prepared IndexerForwardTopK")
         if dsl_error:
             raise ImportError(dsl_error)
@@ -268,6 +274,7 @@ class IndexerForwardTopKPlan(APIBase):
             q_causal_offsets=q_causal_offsets,
             return_softmax=self.return_softmax,
             deterministic=self.deterministic,
+            tie_break=self.tie_break,
         )
         self._compiled_kernel = (score, topk)
         self._compile_samples = None
@@ -369,6 +376,7 @@ class IndexerForwardTopKPlan(APIBase):
             return_lse=self.return_lse,
             lse_out=lse_out,
             deterministic=self.deterministic,
+            tie_break=self.tie_break,
             stream=current_stream,
             _compiled_score=self._compiled_kernel[0],
             _compiled_topk=self._compiled_kernel[1],
@@ -416,6 +424,7 @@ def prepare_indexer_forward_top_k(
     return_softmax: bool = True,
     return_lse: bool = False,
     deterministic: bool = False,
+    tie_break: int = 0,
 ) -> IndexerForwardTopKPlan:
     """Validate and compile a reusable SM90 packed-THD IndexerForward+Top-K plan.
 
@@ -427,7 +436,9 @@ def prepare_indexer_forward_top_k(
     contiguous INT32 ``[segments + 1]`` tensors; candidate offsets are INT64
     with that shape.  Optional causal offsets are INT32 ``[segments]``.
 
-    ``top_k``, ``ratio``, precision, optional outputs, and determinism select
+    ``top_k``, ``ratio``, precision, optional outputs, determinism, and
+    ``tie_break`` (0 arbitrary / 1 smallest local KV id / 2 largest local KV
+    id; ``deterministic=True`` with ``tie_break=0`` resolves to 1) select
     bounded generated-code variants.  ``max_seqlen_q/k`` and
     ``max_candidate_count`` describe plan/workspace capacity without entering
     the compile key.  ``sm_scale`` is a host FP32 scoring scalar fixed by the
@@ -460,6 +471,7 @@ def prepare_indexer_forward_top_k(
         return_softmax=return_softmax,
         return_lse=return_lse,
         deterministic=deterministic,
+        tie_break=tie_break,
     )
     plan.check_support()
     plan.compile()

@@ -44,6 +44,7 @@ def pooled_select_forward(
     output=None,
     workspace=None,
     current_stream=None,
+    tie_break=0,
 ):
     """Select causal pools and emit token IDs in one launch.
 
@@ -51,7 +52,9 @@ def pooled_select_forward(
     zero-based token positions. Negative positions disable a query.
     Output is INT32 [output_rows, width], with width at least
     selected_pools * pool_size + pool_size - 1. Extra entries become -1.
-    Tied pool IDs and output order are unspecified. No backward is provided.
+    tie_break is 0 (unspecified, default), 1 (smaller pool ID), or 2
+    (larger pool ID) among equal logits; output slot order remains
+    unspecified. No backward is provided.
 
     Supply output and a contiguous, 256-byte-aligned UINT8 workspace to
     avoid device allocation. Query its size with pooled_select_workspace_size.
@@ -63,6 +66,8 @@ def pooled_select_forward(
         raise ValueError("pool_size must be 4/16 and mode must be prefill/decode")
     if not isinstance(selected_pools, int) or not 1 <= selected_pools <= 2048 or selected_pools % 32:
         raise ValueError("selected_pools must be a multiple of 32 up to 2048")
+    if isinstance(tie_break, bool) or tie_break not in (0, 1, 2):
+        raise ValueError(f"tie_break must be 0 (none), 1 (small), or 2 (large), got {tie_break!r}")
     if not isinstance(positions, torch.Tensor):
         raise TypeError("positions must be a torch tensor")
     if positions.ndim != 1 or positions.shape[0] != logits.shape[0] or positions.dtype not in (torch.int32, torch.int64):
@@ -107,7 +112,7 @@ def pooled_select_forward(
             output = torch.empty((logits.shape[0], width), dtype=torch.int32, device=device)
         if workspace is None:
             workspace = torch.empty(scratch_bytes, dtype=torch.uint8, device=device)
-        kernel = _compile_pooled_select(device.index, capability, max_pools, selected_pools, pool_size, positions.dtype, mode, logits.dtype)
+        kernel = _compile_pooled_select(device.index, capability, max_pools, selected_pools, pool_size, positions.dtype, mode, logits.dtype, tie_break)
         if output.shape[0]:
             scratch = workspace[:scratch_bytes].view(torch.int32).view(scratch_shape)
             kernel(logits, scratch, positions, output, cuda.CUstream(torch.cuda.current_stream(device).cuda_stream))

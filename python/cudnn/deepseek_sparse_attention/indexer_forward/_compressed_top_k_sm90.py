@@ -9,7 +9,7 @@ from typing import Optional
 
 import torch
 
-from cudnn.deepseek_sparse_attention.indexer_top_k.compress_top_k_sm100 import compress_stage2_topk_varlen
+from cudnn.deepseek_sparse_attention.indexer_top_k.compress_top_k_sm100 import _resolve_tie_break, compress_stage2_topk_varlen
 from cudnn.deepseek_sparse_attention.indexer_top_k.local_to_global_dsl import _local_to_global_inplace
 from cudnn.deepseek_sparse_attention.utils.runtime import resolve_stream, torch_stream_context
 from cudnn.frost.capture import is_capturing
@@ -77,6 +77,7 @@ def indexer_fwd_compress_topk_sm90(
     return_lse: bool = False,
     lse_out: Optional[torch.Tensor] = None,
     deterministic: bool = False,
+    tie_break: int = 0,
     stream=None,
     _compiled_score=None,
     _compiled_topk=None,
@@ -87,6 +88,7 @@ def indexer_fwd_compress_topk_sm90(
     ratio=4, D=128, one KV head, and 64 query heads per KV head. Candidate,
     output, softmax and LSE buffers must be caller-owned during graph capture.
     """
+    _resolve_tie_break(tie_break, deterministic)
     precision = precision.lower()
     if precision not in ("bf16", "fp8"):
         raise NotImplementedError("SM90 compressed indexer forward supports precision='bf16' or 'fp8' only")
@@ -291,6 +293,7 @@ def indexer_fwd_compress_topk_sm90(
         return_softmax=want_softmax,
         deterministic=deterministic,
         _compiled_kernel=_compiled_topk,
+        tie_break=tie_break,
     )
     if want_softmax:
         indices, logits, softmax = stage2
