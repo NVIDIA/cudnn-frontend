@@ -249,6 +249,7 @@ def member_ptx(tmp_path_factory):
     return entries
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_kernel_entries_carry_the_cudnn_prefix(member_ptx):
@@ -257,6 +258,7 @@ def test_kernel_entries_carry_the_cudnn_prefix(member_ptx):
         assert entry.startswith("cudnn_kernel_cutlass_kernel_"), (name, entry[:120])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_xbuf_releases_depend_on_the_previous_exchange(member_ptx):
@@ -283,6 +285,7 @@ def test_xbuf_releases_depend_on_the_previous_exchange(member_ptx):
         assert releases, (name, "no xbuf release")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_cluster_arrives_follow_a_store_of_the_remote_loads(member_ptx):
@@ -310,6 +313,7 @@ def test_cluster_arrives_follow_a_store_of_the_remote_loads(member_ptx):
         assert releases, (name, "no cbuf release")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_the_release_zero_has_no_other_use(member_ptx):
@@ -331,6 +335,7 @@ def test_the_release_zero_has_no_other_use(member_ptx):
         assert masks and not other, (name, other)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_pdl_wait_precedes_global_accesses_and_trigger_follows_stores(member_ptx):

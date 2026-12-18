@@ -183,6 +183,7 @@ def _skip_without_the_kernel_module():
 # ----------------------------------------------------------------------------------------------- device-free
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_fingerprints_are_pinned():
     """The receipts: one specification per (vocabulary, input dtype, temperature form); the three ops run one class;
@@ -217,6 +218,7 @@ def test_fingerprints_are_pinned():
         classes.softmax_fingerprint(N=300)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("N", [8, 300, 4097])
 def test_every_placement_traces_to_the_canonical_trees(N):
@@ -231,6 +233,7 @@ def test_every_placement_traces_to_the_canonical_trees(N):
         canon.verify(canon.plan(sp.sum_reduction(0), pl), sp.alg)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dispatcher_picks_are_members_of_the_space():
     """R3 membership: every configuration the closed-form dispatcher returns, for both regimes, both output kinds,
@@ -245,6 +248,7 @@ def test_dispatcher_picks_are_members_of_the_space():
                         assert cfg in space, (N, eb, M, sm, row_output, cfg.describe())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_long_row_rule_picks_are_the_sweeps_and_constant_in_the_rows():
     """The throughput rule of the long rows (from ``TP_LONG_KP_MIN`` blocks of the padded tree), as properties that survive a
@@ -287,6 +291,7 @@ def test_long_row_rule_picks_are_the_sweeps_and_constant_in_the_rows():
     assert C.default_config(151936, 64, 4, 148, True) == C.default_config(151936, 64, 4, 204, True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("N", [4096, 4097, 19008])
 def test_group_form_is_the_member_tree(N):
@@ -345,6 +350,7 @@ def test_group_form_is_the_member_tree(N):
     assert seen
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_group_blocks_live_ctas_and_mixed_width_pieces():
     """The group size is a function of the member (and the element size / pass count), at most half the thread's share; a
@@ -406,6 +412,7 @@ def _every_valid_config(N, eb):
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_group_form_of_configs_outside_the_enumerated_space():
     """The group table over every VALID configuration, not only the enumerated ones: a re-reading config whose thread share
@@ -453,6 +460,7 @@ def test_group_form_of_configs_outside_the_enumerated_space():
     assert seen and small
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_max_threads_bounds_every_member_of_the_lse_space():
     """``lse_valid_configs(max_threads=)`` bounds every member it returns -- the re-reading cluster members too."""
@@ -466,6 +474,7 @@ def test_max_threads_bounds_every_member_of_the_lse_space():
     assert not any(c.num_threads > 256 for c in C.lse_valid_configs(151936, 4, max_threads=256))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_b200_odd_rows_under_the_long_row_rule():
     """The B200 class's odd rows from ``B200_V1_KP_MIN`` blocks up to the long-row rule (8193 .. 32768 elements) take its own
@@ -485,6 +494,7 @@ def test_b200_odd_rows_under_the_long_row_rule():
                         assert C.default_config(N, M, eb, sm, ro) == C.default_config(N, M, eb, 204, ro), (N, M, eb, sm, ro)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_shared_default_config_is_the_rule_without_the_lse_only_rules():
     """``shared_default_config`` -- the pick another kernel's dispatcher may borrow -- is ``default_config`` without the
@@ -512,6 +522,7 @@ def test_shared_default_config_is_the_rule_without_the_lse_only_rules():
     assert lse not in set(C.all_valid_configs(151936, 4)) and lse in set(C.lse_valid_configs(151936, 4))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_unsupported_inputs_raise_before_any_kernel():
     """A CPU tensor is outside the class (the error names it); the public ops serve ``batch_invariant=True`` only: any
@@ -565,6 +576,7 @@ def fresh_gate():
     support._check_device_cached.cache_clear()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_gate_caches_a_passing_check_and_never_a_failing_one(fresh_gate, monkeypatch):
     """The device and DSL gate is cached per (CUDA ordinal, class, archs) once it passes -- neither the part nor the installed
@@ -1493,6 +1505,7 @@ def test_in_place_row_output_at_a_large_shape(sampling_device):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_overlap_check_is_skipped_without_buffers(monkeypatch):
     """Without an output buffer the overlap check touches no input (the eager entries that allocate their outputs pay no
@@ -1518,6 +1531,7 @@ def test_overlap_check_is_skipped_without_buffers(monkeypatch):
             support.check_no_overlap([("out", o)], [("x", i)], in_place=(("out", "x"),))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_space_members_are_bounded_in_loads_per_thread():
     """Every member of the enumerated space issues at most ``LOADS_PER_THREAD_MAX`` loads per thread per pass: the
@@ -1538,6 +1552,7 @@ def test_space_members_are_bounded_in_loads_per_thread():
                         assert cfg in members, (N, eb, M, sm, row_output, cfg.describe())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_forced_staged_config_checks_the_element_size():
     """A staged config is validated against the element size when it is known: f16 at N = 256 with a 4-element
@@ -1655,6 +1670,7 @@ def test_symbolic_oracle_temperature_broadcast_and_empty_rows(sampling_device):
     assert e2["probs"].shape == (0, 64) and e2["logprobs"].shape == (0, 64)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_every_vocabulary_up_to_the_covered_size_has_a_member():
     """The space is non-empty for every dtype at every vocabulary up to ``VOCAB_COVERED`` (sampled: powers of two and

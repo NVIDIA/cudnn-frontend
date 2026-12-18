@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.cpu_only_test
+
 _CASES_SPEC = importlib.util.spec_from_file_location("sampling_lean_cases", Path(__file__).with_name("sampling_lean_cases.py"))
 sampling_lean_cases = importlib.util.module_from_spec(_CASES_SPEC)
 _CASES_SPEC.loader.exec_module(sampling_lean_cases)
