@@ -21,6 +21,7 @@ def facts(**over):
     return SdpaGraphFacts(**(dict(b=2, h_q=4, h_kv=1, s_q=70, s_kv=100, d_qk=64, d_v=64, dtype=cudnn.data_type.HALF, device_cc=(9, 0)) | over))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("is_paged", [False, True])
 def test_exact_d64_legacy_recipe_declines_and_has_one_owner(is_paged):
     f = facts(has_paged_kv=is_paged, page_size=16 if is_paged else 0)
@@ -30,6 +31,7 @@ def test_exact_d64_legacy_recipe_declines_and_has_one_owner(is_paged):
     assert engines.mismatch(SPECS[other.NAME].capabilities, f) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_d64_three_wg_decode_boundaries():
     caps = SPECS[paged.NAME].capabilities
     knobs = engines.SdpaFwdKnobs(pack_gqa=True, split_kv=3)
@@ -41,6 +43,7 @@ def test_d64_three_wg_decode_boundaries():
         assert engines.mismatch(caps, facts(**changes), knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sq", [1, 16, 65, 129])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("cache", [{}, dict(b=1, h_q=8, s_kv=32768, device_sm_count=132)], ids=["short", "long"])
@@ -58,11 +61,13 @@ def test_native_candidates_keep_public_records_and_placement(sq, causal, cache):
         assert placement.place(SPECS[native.NAME], f, plan.knobs) == placement.place(old, f, plan.knobs)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("change", [dict(tile_m=128), dict(tile_n=32), dict(cga=2), dict(pack_gqa=True), dict(split_kv=2)])
 def test_explicit_native_rejects_sibling_configuration(change):
     assert engines.mismatch(SPECS[native.NAME].capabilities, facts(), engines.SdpaFwdKnobs(**change)) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("over", [dict(thd=True), dict(has_sink=True), dict(padded=True), dict(window_left=16), dict(device_cc=(10, 0))])
 def test_explicit_native_preserves_feature_bounds(over):
     assert engines.mismatch(SPECS[native.NAME].capabilities, facts(**over)) is not None
@@ -150,6 +155,7 @@ def test_public_recipe_replay_keeps_fixed_body_and_capture(monkeypatch, dtype, c
         _graph(q, k, v, causal=causal, stats=stats, record=(20517, record[1]))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("owner", [native, paged])
 def test_compiled_identity_rejects_legacy_or_sibling_parameter_records(owner):
     from importlib import import_module
@@ -224,6 +230,7 @@ def test_paged_public_recipe_keeps_three_wg_body(monkeypatch, dtype):
     assert loaded and set(loaded) == {paged.KERNEL_FILE}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("owner", [native, paged])
 @pytest.mark.parametrize("causal,skv,expected", [(False, 100, 0), (True, 100, 2), (True, 300000, 1)])
 def test_omitted_scheduler_keeps_adapter_default(owner, causal, skv, expected):

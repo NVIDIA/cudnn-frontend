@@ -215,6 +215,7 @@ def test_frost_wgrad_rejections(monkeypatch, change, match):
             engine.FrostConvWgradEngine().build_plan(short_reduction, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("axis", range(3), ids=("D", "H", "W"))
 @pytest.mark.parametrize("filter_extent,value", ((1, 64), (2, 31), (2, 32), (3, 15), (3, 16), (4, 11)))
 def test_frost_wgrad_filter_offset_limit(monkeypatch, axis, filter_extent, value):
@@ -327,6 +328,7 @@ def test_frost_wgrad_warm_refill(monkeypatch, dtype, group, split_k):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation,match",
     [
@@ -364,6 +366,7 @@ def test_frost_wgrad_graph_rejections(monkeypatch, mutation, match):
         engine.FrostConvWgradEngine().check_support(graph)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("version", ["4.8.0", "4.8.2"])
 def test_frost_wgrad_dependency_gate(monkeypatch, version):
     graph, _ = declaration((1, 128, 1, 8, 8), (128, 128, 1, 1, 1))
@@ -372,6 +375,7 @@ def test_frost_wgrad_dependency_gate(monkeypatch, version):
         engine.FrostConvWgradEngine().check_support(graph)
 
 
+@pytest.mark.cpu_only_test
 def test_frost_wgrad_knob_rejection():
     engine = FrostConvWgradEngine()
     assert engine.knobs_to_public(engine.knobs_from_public(fixed_knobs())) == fixed_knobs()
@@ -471,6 +475,7 @@ def test_frost_wgrad_release_rendering(tmp_path):
     assert "griddepcontrol.wait;" in split_ptx
 
 
+@pytest.mark.cpu_only_test
 def test_frost_wgrad_slot_and_ranking(monkeypatch):
     graph, _ = declaration((1, 128, 1, 8, 8), (128, 128, 1, 1, 1))
     family = family_for(graph)
@@ -656,6 +661,7 @@ def test_frost_wgrad_rounding(monkeypatch, dtype):
     torch.testing.assert_close(dw, want, atol=0.002 if dtype == torch.float32 else 2e-6, rtol=0.002 if dtype == torch.float32 else 2e-5)
 
 
+@pytest.mark.cpu_only_test
 @requires_dense_cutedsl
 def test_frost_wgrad_operand_descriptor_swizzles():
     from cudnn.conv.frost.templates.sm100_common import MNMajorOperandLayout
@@ -693,6 +699,7 @@ def test_frost_wgrad_operand_descriptor_swizzles():
     assert _WgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap, stages=3).ab_stages == 3
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation,match",
     [

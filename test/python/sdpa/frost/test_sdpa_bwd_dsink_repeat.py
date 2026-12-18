@@ -212,6 +212,7 @@ _MALFORMED = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", sorted(_MALFORMED))
 def test_pass_rows_decline_malformed_dsink(kind, monkeypatch):
@@ -235,6 +236,7 @@ def test_pass_rows_decline_malformed_dsink(kind, monkeypatch):
     assert len(checked) >= 3, checked
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_pass_rows_decline_heads_past_grid_y(monkeypatch):
     from cudnn.sdpa import graph_analyzer as ga
@@ -251,6 +253,7 @@ def test_pass_rows_decline_heads_past_grid_y(monkeypatch):
         assert mismatch(spec.capabilities, facts) is not None, spec.name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_pass_declines_tokens_past_int32():
     from cudnn.sdpa import graph_analyzer as ga

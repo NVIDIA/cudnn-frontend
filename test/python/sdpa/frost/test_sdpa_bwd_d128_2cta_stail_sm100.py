@@ -190,6 +190,7 @@ def _function_code(source, name, next_name=None):
 
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
+@pytest.mark.cpu_only_test
 def test_2cta_stail_config_is_the_truth():
     """Every number the second body's header quotes is a derived, asserted field of ``d128_f16_accum_2cta.config.CFG`` (G10 config-as-truth):
     the slab chain (Q1 one stage, the dedicated sDQ ring at 212992, STATS / DELTA / scaffold unchanged), the TMEM map (dQ at S^T's dead tail),
@@ -436,6 +437,7 @@ def test_2cta_stail_config_is_the_truth():
     first.validate_config()
 
 
+@pytest.mark.cpu_only_test
 def test_2cta_stail_fields_are_typed():
     """The typed fields decline BY NAME: ``diag_2cta`` resolves the seven probes of the code space and nothing else (two probes of an earlier pair
     body are outside the domain); ``debug_clk`` is a bool (False by default); the adapter readers prefix the engine name; the record defaults are
@@ -472,6 +474,7 @@ def test_2cta_stail_fields_are_typed():
         assert not hasattr(cfgmod.CFG, pruned) and not hasattr(base.CFG, pruned), pruned
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_mask_form_is_typed():
     """``mask_form`` is a typed field: ``None`` = "fsel" (the shipped rendering); "predicated" and the DIAGNOSTIC "diag_mask_off" are the other two
@@ -506,6 +509,7 @@ def test_2cta_stail_mask_form_is_typed():
     assert (body.MASK_FORM_FSEL, body.MASK_FORM_PREDICATED, body.MASK_FORM_DIAG_OFF) == tuple(cfgmod.MASK_FORM_CODES[f] for f in _MASK_FORMS)
 
 
+@pytest.mark.cpu_only_test
 def test_2cta_stail_stats_form_is_typed():
     """``stats_form`` is a typed field (lever S1): ``None`` = the role shape's form -- "tma_ring" (THE default since the day-4 decision) under the
     default roles, "ldg" under "16w_fa4" (the only form sited there); "ldg" is the other value (the previous default); anything else declines BY
@@ -557,6 +561,7 @@ def test_2cta_stail_stats_form_is_typed():
         compile_host((2, 8, 2, True), (None,) * 9, (None,) * 9, None, True, 100, stats_form="ring")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_tmem_map_is_typed_and_part_keyed(monkeypatch):
     """``tmem_map`` is a typed, PART-KEYED field (the kernel header sections 9 / 11 / 13): ``None`` = the part's default = "s_tail" on every admitted
@@ -640,6 +645,7 @@ def test_2cta_stail_tmem_map_is_typed_and_part_keyed(monkeypatch):
     assert body._dvk_stage_empty_row(body.BarsDQ576) == body._dvk_stage_empty_row(body.BarsRingDQ576) == 32 and body._dvk_stage_empty_row(body.BarsXFA4) == -1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_smem_map_is_typed_and_part_keyed(monkeypatch):
     """``smem_map`` is a typed, PART-KEYED field (the kernel header sections 5 / 8 / 11; arm R2.c): ``None`` = the part's default = "sm100" on every
@@ -732,6 +738,7 @@ def test_2cta_stail_smem_map_is_typed_and_part_keyed(monkeypatch):
         assert any(f"if cutlass.const_expr({guard}):" in ln for ln in kernel), guard
 
 
+@pytest.mark.cpu_only_test
 def test_2cta_stail_tile_mask_predicate_is_exact_against_the_per_cell_mask():
     """Lever the mask-form lever's interior-tile skip is bitwise ONLY if `tile_may_mask` is never FALSE on a tile that holds a masked cell (kernel header section 7).
     The kernel's own plain-Python helper runs here on host ints against the per-cell mask _p_values applies -- keep column c of the lane with key k iff
@@ -778,6 +785,7 @@ def _render(tmp_path, form_kw, extra_census=None):
     return _render_kernels(tmp_path, form_kw, extra_census)[:3]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_for_sm_100a(tmp_path):
     """Compile the default SM100 chain and verify its register allocation and launch entries."""
@@ -787,6 +795,7 @@ def test_2cta_stail_host_renders_for_sm_100a(tmp_path):
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels  # the chain's five launches: four own + the shared fold
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_dense_form_for_sm_100a(tmp_path):
     """Compile the dense and packed declarations and compare the launch entries and register allocation."""
@@ -802,6 +811,7 @@ def test_2cta_stail_host_renders_dense_form_for_sm_100a(tmp_path):
     assert set(default) == set(kernels)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_for_sm_103a(tmp_path):
     """Compile the pair chain for SM103 and verify its launch entries and register allocation."""
@@ -815,6 +825,7 @@ def test_2cta_stail_host_renders_for_sm_103a(tmp_path):
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_for_sm_107a(tmp_path):
     """Compile the default and explicit S-tail map for SM107 and verify the local TMEM allocation."""
@@ -830,6 +841,7 @@ def test_2cta_stail_host_renders_for_sm_107a(tmp_path):
     assert set(kernels_n) == set(kernels) and census_n["tmem_alloc_cta2"] > 0 and census["tmem_alloc_cta2"] > 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_dq576_named_for_sm_107a(tmp_path):
     """The named 576-column map selects the exclusive TMEM allocation in the pair kernel."""
@@ -848,6 +860,7 @@ def test_2cta_stail_host_renders_dq576_named_for_sm_107a(tmp_path):
     assert set(kernels_s) == set(kernels)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_dq576_ldg_for_sm_107a(tmp_path):
     """The LDG stats path and the exclusive TMEM allocation compose in the same main kernel."""
@@ -868,6 +881,7 @@ def test_2cta_stail_host_renders_dq576_ldg_for_sm_107a(tmp_path):
     assert set(kernels_d) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_probes_under_dq576_for_sm_107a(tmp_path):
     """The DQ576 map compiles its supported diagnostics and rejects the S-tail-only waits."""
@@ -893,6 +907,7 @@ def test_2cta_stail_host_renders_probes_under_dq576_for_sm_107a(tmp_path):
         _check_diag_arm(probe, census_d, census)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_sm100_oversized_byte_identical_to_sm100(tmp_path):
     """The oversized map preserves launch entries and register allocation while changing the SMEM allocation."""
@@ -912,6 +927,7 @@ def test_2cta_stail_host_renders_sm100_oversized_byte_identical_to_sm100(tmp_pat
         assert ovs.SMEM_BYTES == 262144 and ovs.SCHED_PAYLOAD == cfgmod.cfg_for_geometry("tma_ring", tmem, "sm100").SCHED_PAYLOAD
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_rubin_b2_named_for_sm_107a(tmp_path):
     """The B2 map compiles with exclusive TMEM allocation and the pair-chain register split."""
@@ -931,6 +947,7 @@ def test_2cta_stail_host_renders_rubin_b2_named_for_sm_107a(tmp_path):
     assert set(kernels_n) == set(kernels_d) and census_n["tmem_alloc_exclusive_cta2"] > 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("probe", _PROBES)
 def test_2cta_stail_host_renders_probes_for_sm_100a(tmp_path, probe):
@@ -945,6 +962,7 @@ def test_2cta_stail_host_renders_probes_for_sm_100a(tmp_path, probe):
         base.resolve_diag_2cta("ds_gates_off")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_probes_resolve_the_same_way_under_fp32_dkv_accum(tmp_path):
     """The FP32 accumulation path still supports exchange-off and rejects unsupported diagnostics."""
@@ -959,6 +977,7 @@ def test_2cta_stail_probes_resolve_the_same_way_under_fp32_dkv_accum(tmp_path):
     _check_diag_arm("exchange_off", census_fp32, census)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_fields_under_16w_fa4_decline_or_resite_by_name(tmp_path):
     """The FA4 warp role rejects unsupported combinations and compiles its exchange-off diagnostic."""
@@ -980,6 +999,7 @@ def test_2cta_stail_fields_under_16w_fa4_decline_or_resite_by_name(tmp_path):
     _check_diag_arm("exchange_off", census_fa4, census)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_debug_clk_for_sm_100a(tmp_path):
     """The debug arm reads the clock in the compiled pair kernel and the default arm does not."""
@@ -993,6 +1013,7 @@ def test_2cta_stail_host_renders_debug_clk_for_sm_100a(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------------------ host: the audit's deterministic-hang topologies as SOURCE assertions
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_mask_forms_for_sm_100a(tmp_path):
     """Compile each mask specialization with the pair-kernel register split."""
@@ -1007,6 +1028,7 @@ def test_2cta_stail_host_renders_mask_forms_for_sm_100a(tmp_path):
     assert sorted(regs_d) == sorted(regs_f) == sorted(regs_p) == sorted(regs_o) == _setmaxnreg_of()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
     """The ring stages stats with a bulk copy. The LDG form uses the named barrier and compact delta kernel."""
@@ -1024,6 +1046,7 @@ def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
     assert census_c["clock64"] > 0 and census_c["bulk_g2s_plain"] > 0 and regs_c == regs_d
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_stats_ring_sites_follow_the_skeleton():
     """SOURCE assertions on lever S1's sites (resources/s1-barrier-table.md sections 1 / 7.1 / 14 -- the deterministic-hang topologies the skeleton
@@ -1089,6 +1112,7 @@ def test_2cta_stail_stats_ring_sites_follow_the_skeleton():
     assert copy < ladv and ladv < first(loader, "pair, head, batch, valid, sched_state = _next_tile(")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_dp_empty_is_arrived_at_the_ds_readout_before_the_recv_arm():
     """RED 3: dp_empty arrived after the dQ readout under the rotated order is a deterministic HANG (dP^T(t+1) waits a readout of a dQ issued
@@ -1112,6 +1136,7 @@ def test_2cta_stail_dp_empty_is_arrived_at_the_ds_readout_before_the_recv_arm():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("protocol", ("s_tail", "dq576", "rubin_b2"))
 def test_2cta_stail_ds_gates_ride_the_xchg_state(protocol):
@@ -1151,6 +1176,7 @@ def test_2cta_stail_ds_gates_ride_the_xchg_state(protocol):
     assert not any("ready_state" in ln and ("ds_smem" in ln or "ds_recv_full" in ln or "ds_pair_ready" in ln) for ln in leader)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_s_tail_empty_waits_sit_at_the_three_guarded_sites():
     """RED 5 (D1): table 3's form (a wait before EVERY S^T) parks tile lo's lookahead on the readout of a dQ not yet issued.  The body's four
@@ -1215,6 +1241,7 @@ def test_2cta_stail_s_tail_empty_waits_sit_at_the_three_guarded_sites():
     assert not any("s_tail_empty" in ln or "bars.s_read" in ln for ln in _function_code(source, "_dq_issue")), "the three gates know no S-tail row"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_geometry_keyed_bodies_take_every_depth_and_offset_from_geo():
     """RED-first source pin of the rubin_b2 bring-up HANG (runs/r2c/l0_map: exit 124 after STAGE=kernel on the FIRST rubin_b2 cell; the three
@@ -1270,6 +1297,7 @@ def _assert_epilogue_readout_precedes_next_staging(code):
     assert len(round_a) == 1, "the loaded registers feed this iteration's round A (no lagging readout)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_dq576_reuse_edge_rides_the_epilogue_program_order():
     """RED-first SOURCE assertion of the independent dQ image's reuse edge on the sm100 SMEM map (tmem_map dq_576 x smem_map sm100; the kernel header
@@ -1361,6 +1389,7 @@ def _assert_dq_read_done_row(epi_b2, issue, leader):
     assert depth(leader, drains[0]) == 4, "the fixed B2 body drains unconditionally after the persistent loop"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_rubin_b2_reuse_edge_is_the_dq_read_done_row():
     """RED-first SOURCE assertion of the two-stage ring's reuse edge (smem_map rubin_b2 ON dq_576; the kernel header section 5, the barrier skeleton
@@ -1404,6 +1433,7 @@ def test_2cta_stail_rubin_b2_reuse_edge_is_the_dq_read_done_row():
         _assert_dq_read_done_row(epi, issue, red4)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_dq_ring_release_cadence_is_the_d4_pair():
     """D4: the store's closed per-round release (tma_store_wait(1) -> slot 0, (0) -> slot 1) AND the epilogue's both-slots wait before each round
@@ -1427,6 +1457,7 @@ def test_2cta_stail_dq_ring_release_cadence_is_the_d4_pair():
     assert not any("empty_state = advance" in ln for ln in epi), "no item-end flip: 2N rounds == 2N releases per slot"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_exchange_off_keeps_every_wait_and_fakes_the_bytes():
     """SOURCE assertion for `exchange_off` (the safe exchange ceiling): in the epilogue the ONE ds_recv_full arm keeps its elected lane and arms
@@ -1462,6 +1493,7 @@ def test_2cta_stail_exchange_off_keeps_every_wait_and_fakes_the_bytes():
     assert not any("diag" in ln.lower() for ln in relay), "no probe reaches the relay"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_2cta_stail_skew_levers_follow_the_house_form():
     """The body exposes the four base levers plus SOFTMAX_S_READ / EPILOGUE_DQ_READOUT / SOFTMAX_DQ_WAR and the rubin_b2 ring's LEADER_ARM_DELAY /

@@ -21,7 +21,7 @@ from cudnn.sdpa.bwd import config_d256_2x2 as c2
 from cudnn.sdpa.bwd import config_sm107 as c4
 from cudnn.sdpa.bwd.config_sm107 import FAMILY_F16, FAMILY_FP8, FAMILY_MXFP8, TemplateParams
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 P1, P2 = c2.PROFILE_SM100, c2.PROFILE_SM107_INTERLEAVED
 

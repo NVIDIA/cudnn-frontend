@@ -528,6 +528,7 @@ def test_debug_device_values_use_requested_stream(monkeypatch, kind, valid):
     assert calls == [producer.cuda_stream]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind", ["offsets", "pointers"])
 def test_debug_device_values_disabled_never_reads_host(monkeypatch, kind):
     from cudnn.gemm.cutedsl.grouped import backend_utils as utils
