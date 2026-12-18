@@ -430,8 +430,8 @@ def _order(plans):
 
 def test_sm100_fp8_d64_gqa_leads_on_the_measured_part_only(monkeypatch):
     """Unwindowed D64 GQA on the per-tensor FP8 row leads on cc 10.0 without a determinism request: with E4M3 gradients the row's
-    first body (accumulation) runs ahead of the backend; with FP16 gradients the pair does on mask-free graphs where the conditions
-    hold, never on causal ones. cc 10.3 and a deterministic request keep the backend first."""
+    first body (accumulation) runs ahead of the backend on causal squares and mask-free graphs; with FP16 gradients the pair does on
+    mask-free graphs only, where the conditions hold. cc 10.3 and a deterministic request keep the backend first."""
     from cudnn.sdpa.bwd import heuristics
 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
@@ -445,3 +445,7 @@ def test_sm100_fp8_d64_gqa_leads_on_the_measured_part_only(monkeypatch):
     assert heuristics._sm100_fp8_d64_gqa_leads(half) and _order(heuristics.propose("A", half, _OFFERED))[0] == 20622
     for trail in (dataclasses.replace(half, b=1, s_q=16384, s_kv=16384), dataclasses.replace(half, causal=True, s_kv=256)):
         assert not heuristics._sm100_fp8_d64_gqa_leads(trail) and _order(heuristics.propose("A", trail, _OFFERED))[0] == "backend"
+    # Off the key tile the FP16-gradient lead needs enough key tiles: 88 trails, 96 leads.
+    below, above = (dataclasses.replace(half, b=1, s_q=256, s_kv=s_kv) for s_kv in (1281, 1409))
+    assert _order(heuristics.propose("A", below, _OFFERED))[0] == "backend"
+    assert _order(heuristics.propose("A", above, _OFFERED))[0] == 20622

@@ -212,9 +212,9 @@ SM100_FP8_D64_GQA_HALF_GRAD_LEADS = {
 
 def _sm100_fp8_d64_gqa_leads(facts) -> bool:
     """Unwindowed D64 GQA on the per-tensor FP8 row, cc 10.0, no determinism request (study sm100_bwd_pair_unspec_20261217,
-    B200 against cuDNN 9.24.0.43 and 9.30.0.26): causal squares and mask-free graphs with S_kv >= S_q. With E4M3 gradients
-    the row's accumulation body leads everywhere timed. With FP16 gradients only the pair serves; it leads mask-free graphs
-    where the conditions hold, and trails causal ones (2.2x slower than the backend at h_kv = 1). placement_table keys no FP8
+    B200 against cuDNN 9.24.0.43 and 9.30.0.26). With E4M3 gradients the row's accumulation body leads on causal squares
+    (S_q == S_kv) and on mask-free graphs with S_kv >= S_q. With FP16 gradients only the pair serves; it leads mask-free graphs
+    with S_kv >= S_q where the conditions hold, and never causal ones (2.2x slower than the backend at h_kv = 1). placement_table keys no FP8
     class, hence the hand-written conditions."""
     if not facts.is_fp8 or facts.device_cc != (10, 0) or facts.deterministic or facts.thd or facts.padded or facts.seq_q_trim:
         return False
