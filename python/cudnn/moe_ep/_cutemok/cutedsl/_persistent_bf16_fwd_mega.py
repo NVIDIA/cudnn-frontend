@@ -88,6 +88,7 @@ from .persistent_bf16_fwd_contract import (
     EPILOGUE_WARPS,
     EXPERT_TABLE_CAP,
     FC1_CTA_M,
+    MLP_SUPERGROUP_SIZE,
     MLP_TILE_COLUMNS,
     MLP_TILE_ROWS,
     SWIGLU_TILE_COLUMNS,
@@ -301,6 +302,7 @@ def _expert_tile_from_owner(
     mini_end_row: Int32,
     column_blocks: Int32,
     task_index: Int32,
+    group_width: cutlass.Constexpr,
 ) -> tuple[Int32, Int32, Int32, Int32, Int32]:
     """Tile of ``task_index`` inside the owner expert's block grid in this minibatch: the
     expert owns row blocks [max(first, offset), min(mini_end, offset + expert_rows)) and
@@ -309,7 +311,7 @@ def _expert_tile_from_owner(
     first = cutlass.max(first_row_block, offset)
     rows = cutlass.min(mini_end_row, offset + expert_rows) - first
     local_task = task_index - (first - first_row_block) * column_blocks
-    local_row, column = _swizzled_mlp_tile_coord_i32(rows, column_blocks, local_task)
+    local_row, column = _swizzled_mlp_tile_coord_i32(rows, column_blocks, local_task, group_width)
     row_block = first + local_row
     return Int32(1), owner, row_block, column, (row_block - offset) * Int32(MLP_TILE_ROWS)
 
@@ -324,6 +326,7 @@ def _decode_linear_scan(
     minibatch_row_blocks: Int32,
     column_blocks: Int32,
     task_index: Int32,
+    group_width: cutlass.Constexpr,
 ) -> tuple[Int32, Int32, Int32, Int32, Int32]:
     """TaskDecode.LINEAR_SCAN: walk tokens_per_expert from expert 0 until the expert whose
     task range inside the minibatch holds ``task_index`` (only the expert, its row-block offset,
@@ -356,7 +359,7 @@ def _decode_linear_scan(
         expert_rows = _row_blocks_i32(tokens_per_expert[expert])
         first = cutlass.max(first_row_block, offset)
         rows = cutlass.min(mini_end_row, offset + expert_rows) - first
-        local_row, column = _swizzled_mlp_tile_coord_i32(rows, column_blocks, remaining)
+        local_row, column = _swizzled_mlp_tile_coord_i32(rows, column_blocks, remaining, group_width)
         valid = Int32(1)
         owner = expert
         row = first + local_row
@@ -389,6 +392,7 @@ def _decode_smem_binary(
     minibatch_row_blocks: Int32,
     column_blocks: Int32,
     task_index: Int32,
+    group_width: cutlass.Constexpr,
 ) -> tuple[Int32, Int32, Int32, Int32, Int32]:
     """TaskDecode.SMEM_BINARY: the owner is the first expert e with ``cu_end[e] >
     row_block`` over the shared inclusive prefix of all E experts (stride 1, expert_groups =
@@ -409,7 +413,7 @@ def _decode_smem_binary(
                 offset = expert_cu_end[expert - Int32(1)]
             expert_rows = expert_cu_end[expert] - offset
             valid, owner, row, column, row_offset = _expert_tile_from_owner(
-                expert, offset, expert_rows, first_row_block, mini_end_row, column_blocks, task_index
+                expert, offset, expert_rows, first_row_block, mini_end_row, column_blocks, task_index, group_width
             )
     return valid, owner, row, column, row_offset
 
@@ -424,6 +428,7 @@ def _decode_smem_group(
     minibatch_row_blocks: Int32,
     column_blocks: Int32,
     task_index: Int32,
+    group_width: cutlass.Constexpr,
 ) -> tuple[Int32, Int32, Int32, Int32, Int32]:
     """TaskDecode.SMEM_GROUP: ``cu_end`` holds the inclusive prefix over groups of
     expert_stride = ceil(E / EXPERT_TABLE_CAP) experts (expert_groups = ceil(E / stride)
@@ -461,7 +466,7 @@ def _decode_smem_group(
             if found == Int32(0):
                 expert_rows = group_end - offset  # the group's last expert (row_block < group_end)
             valid, owner, row, column, row_offset = _expert_tile_from_owner(
-                expert, offset, expert_rows, first_row_block, mini_end_row, column_blocks, task_index
+                expert, offset, expert_rows, first_row_block, mini_end_row, column_blocks, task_index, group_width
             )
     return valid, owner, row, column, row_offset
 
@@ -477,6 +482,7 @@ def _routed_expert_tile_i32(
     minibatch_row_blocks: Int32,
     column_blocks: Int32,
     task_index: Int32,
+    group_width: cutlass.Constexpr = MLP_SUPERGROUP_SIZE,
 ) -> tuple[Int32, Int32, Int32, Int32, Int32]:
     """Map a minibatch-local task index to (valid, expert, global row block, column, the expert's
     rows before that block) with the compile-time decode method (TaskDecode): exactly one of the
@@ -492,6 +498,7 @@ def _routed_expert_tile_i32(
             minibatch_row_blocks,
             column_blocks,
             task_index,
+            group_width,
         )
     elif cutlass.const_expr(task_decode == TaskDecode.SMEM_BINARY):
         return _decode_smem_binary(
@@ -503,6 +510,7 @@ def _routed_expert_tile_i32(
             minibatch_row_blocks,
             column_blocks,
             task_index,
+            group_width,
         )
     else:
         return _decode_smem_group(
@@ -514,6 +522,7 @@ def _routed_expert_tile_i32(
             minibatch_row_blocks,
             column_blocks,
             task_index,
+            group_width,
         )
 
 
@@ -576,6 +585,7 @@ def _routed_gate_up_tile_i32(
     comm_tile_shape: cutlass.Constexpr,
     routed_comm_tile_columns: Int32,
     intermediate_size: Int32,
+    fwd_fc1_supergroup_size: cutlass.Constexpr,
 ) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
     """Decode a routed Gate/Up expert tile and its readiness edge.
 
@@ -599,6 +609,7 @@ def _routed_gate_up_tile_i32(
         minibatch_row_blocks,
         column_blocks,
         task_index,
+        fwd_fc1_supergroup_size,
     )
 
     macrobatch_row_block = global_row_block - (macrobatch_index * Int32(macrobatch_size // MLP_TILE_ROWS))
@@ -761,6 +772,7 @@ class _PersistentBf16FwdMega:
         shared_fc1_only: bool = False,
         has_tail: bool = False,
         comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE,
+        fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE,
     ) -> None:
         # The communication tile shape (contract CommTileShape, CuteMoKConfig.comm_tile_shape): the one compile-time
         # parameter of the communication CTAs, like the compute tile sizes.  A communication warp moves one tile at a
@@ -775,6 +787,7 @@ class _PersistentBf16FwdMega:
         # ring and push it; True = the routed Down epilogue stores each finished row into the source rank's combine
         # buffer and the communication CTAs only pull.
         self.epilogue_combine = bool(epilogue_combine)
+        self.fwd_fc1_supergroup_size = fwd_fc1_supergroup_size
         # SiTU-GLU instead of SwiGLU, betas at runtime; never with a clamp.
         self.is_situ = bool(is_situ)
         if self.is_situ and self.is_clamped:
@@ -1373,6 +1386,7 @@ class _PersistentBf16FwdMega:
                 self.comm_tile_shape,
                 routed_comm_tile_columns,
                 intermediate_size,
+                self.fwd_fc1_supergroup_size,
             )
             k_tile_count = routed_k_tiles
         elif kind == Int32(3):
@@ -3284,9 +3298,10 @@ def prepare_mega_bf16(
     shared_fc1_only: bool = False,
     has_tail: bool = False,
     comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE,
+    fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE,
     **kwargs,
 ):
-    """Compile one kernel variant (clamp mode, task decode, combine placement, weight layout, activation,
+    """Compile one kernel variant (clamp mode, task decode, FC1 order, combine placement, weight layout, activation,
     shared expert, shared FC1 alone, tail tiles, communication tile shape) and return the executor; every
     argument stays in the launch ABI."""
 
@@ -3301,6 +3316,7 @@ def prepare_mega_bf16(
             is_clamped=is_clamped,
             task_decode=task_decode,
             epilogue_combine=epilogue_combine,
+            fwd_fc1_supergroup_size=fwd_fc1_supergroup_size,
             split_weights=split_weights,
             is_situ=is_situ,
             has_shared=has_shared,

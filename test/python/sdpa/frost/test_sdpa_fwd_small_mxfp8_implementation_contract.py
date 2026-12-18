@@ -18,7 +18,7 @@ from cudnn.sdpa.fwd.kernels.sm100.d128_mxfp8_multi_q import config as small_conf
 from cudnn.sdpa.fwd.kernels.sm100.d192_mxfp8_multi_q import config as mid_config, contract as mid
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = {small.LEGACY_ROW: 20512, small.NAME: 20550, mid.NAME: 20551}
 

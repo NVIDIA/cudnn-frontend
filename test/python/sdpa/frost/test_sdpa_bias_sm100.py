@@ -36,6 +36,7 @@ def _caps():
 # --------------------------------------------------------------------------- tier 1: the row's claims (host)
 
 
+@pytest.mark.cpu_only_test
 def test_row_claims_the_resident_bias_on_the_derived_shapes_and_budgets():
     """The SM100 row claims the bias on the shapes the SM100 budget derives (``SM100_BIAS_D_SHAPES`` = the 32- and the 64-wide tile: the
     staged forms) and on the shapes that read it from global memory, the io-dtype bias only, the kv_mask in its four dtypes; the

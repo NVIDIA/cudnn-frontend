@@ -205,9 +205,9 @@ default form, held to the band that operation's own tests hold it to, and the ca
 its 8-bit quantisation around it are one call each of `cudnn.ops.causal_conv1d` and `cudnn.GatedNormQuantPrefill`;
 the beta / alpha projection has no entry and stays the chain's function, called once a layer for the rows of the
 pass and held byte for byte, in a checked pass, to the chain's calls token by token (with `--reference-precision
-ieee-fp32` it stays those calls). In the stacks `native` and `fe-entries` blocks
-of the MLP and of the head of a pass run on the decode step's kernel rows, at the row counts those rows serve; every
-other call of a pass is a reference chain.
+ieee-fp32` it stays those calls). In the stacks `native` and `fe-entries` the in-projection of such a layer in a pass
+of up to 32 rows and blocks of the MLP and of the head of a pass run on the decode step's kernel rows, at the row
+counts those rows serve, and so does the out-projection in `native`; every other call of a pass is a reference chain.
 An override of the recurrence's block (`--provider linear_attention.prompt=fe.gated_delta_net+torch_ref.gdn_chains`)
 selects the row below it, on which the recurrence alone is that call and the conv, the projection and the gated norm
 are the chain's functions, token by token.

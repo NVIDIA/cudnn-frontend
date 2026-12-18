@@ -79,6 +79,7 @@ _OPERAND_NAMES = (
 # Host-only contract
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("m", "n", "tile", "cluster"),
@@ -97,12 +98,14 @@ def test_wgrad_tile_divides_problem_and_pins_k_to_padding(m, n, tile, cluster):
     assert tile[2] == _wgrad_compile.WGRAD_TILE_K == 128
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_tile_selection_declines_partial_tiles():
     assert select_wgrad_tile(64, 512) is None
     assert select_wgrad_tile(128, 64) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_input_order_routes_global_pitch_k_major_to_tensor2d():
     assert wgrad_input_order(False, False) == "tensor_ragged"
@@ -110,6 +113,7 @@ def test_wgrad_input_order_routes_global_pitch_k_major_to_tensor2d():
     assert wgrad_input_order(True, False) == "tensor2d"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_scale_view_is_zero_copy():
     exact = torch.zeros((256, 8), dtype=torch.uint8).view(torch.float8_e8m0fnu)
@@ -128,6 +132,7 @@ def test_wgrad_scale_view_is_zero_copy():
         scale_view(torch.zeros((16, 256), dtype=torch.uint8).view(torch.float8_e8m0fnu).T, 256, 256)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_discrete_output_view_aliases_pointer_table():
     table = torch.arange(4, dtype=torch.int64)
@@ -139,6 +144,7 @@ def test_wgrad_discrete_output_view_aliases_pointer_table():
         assert view.data_ptr() == table.data_ptr()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dense_wgrad_outputs_resolve_both_layouts():
     config = _training_config()
@@ -156,6 +162,7 @@ def test_dense_wgrad_outputs_resolve_both_layouts():
     }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("fc1", "message"),
@@ -176,6 +183,7 @@ def test_dense_wgrad_outputs_reject_unbindable_tensors(fc1, message):
         validate_training_wgrad_outputs(config, out, device=torch.device("cpu"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_discrete_wgrad_outputs_validate_tables_and_layout():
     config = _training_config()
@@ -198,6 +206,7 @@ def test_discrete_wgrad_outputs_validate_tables_and_layout():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_operand_validation_names_the_operand():
     requirement = ((4,), (1,), torch.int32, 1)
@@ -211,6 +220,7 @@ def test_wgrad_operand_validation_names_the_operand():
         validate_training_wgrad_operands(object(), requirements, device=torch.device("cpu"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_declines_architectures_without_a_wgrad_kernel():
     from cudnn.moe_ep._megamoe_backend.mxfp8._wgrad_compile import wgrad_unavailable_reason
@@ -245,6 +255,7 @@ def test_training_wgrad_declines_on_device_without_a_wgrad_kernel():
             op.training_wgrad(None, out=None)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_gate_probes_the_tma_residue_op(monkeypatch):
     pytest.importorskip("cutlass")
@@ -264,6 +275,7 @@ def test_wgrad_gate_probes_the_tma_residue_op(monkeypatch):
     assert _cutedsl.rubin_wgrad_cutedsl_error() is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_gate_names_the_required_dsl_when_none_is_installed(monkeypatch):
     monkeypatch.setattr(_cutedsl, "_public_cutedsl_version", lambda: None)
@@ -272,6 +284,7 @@ def test_wgrad_gate_names_the_required_dsl_when_none_is_installed(monkeypatch):
     assert reason is not None and "nvidia-cutlass-dsl>=4.8.0" in reason and "no CUTLASS DSL is installed" in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_gate_reports_an_old_public_dsl(monkeypatch):
     monkeypatch.setattr(_cutedsl, "_public_cutedsl_version", lambda: "4.7.1")
@@ -279,6 +292,7 @@ def test_wgrad_gate_reports_an_old_public_dsl(monkeypatch):
     assert reason is not None and "4.7.1" in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_preparation_requires_128_padding(monkeypatch):
     monkeypatch.setattr(_wgrad_compile, "require_rubin_wgrad_cutedsl", lambda: None)
@@ -303,6 +317,7 @@ def test_wgrad_preparation_requires_128_padding(monkeypatch):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_wgrad_reports_why_it_is_unavailable():
     op = MoeEp(_training_config().public_config)
@@ -334,6 +349,7 @@ def _fake_wgrad(pool_rows: int) -> PreparedMxfp8Wgrad:
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_workspace_reserves_the_wgrad_region_only_when_prepared():
     config = _training_config()
@@ -371,6 +387,7 @@ def test_training_workspace_reserves_the_wgrad_region_only_when_prepared():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_abi_fingerprint_covers_the_wgrad_plan():
     config = _training_config(ep_size=2, ep_global_ranks=(0, 1))

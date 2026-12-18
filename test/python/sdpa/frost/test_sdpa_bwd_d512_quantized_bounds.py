@@ -11,7 +11,7 @@ from cudnn.sdpa.bwd import engines
 from cudnn.sdpa.bwd.heuristics import recommend
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _ROUTES = [
     pytest.param(mx, grad, id=f"{'mxfp8' if mx else 'fp8'}-{str(grad).split('.')[-1]}")

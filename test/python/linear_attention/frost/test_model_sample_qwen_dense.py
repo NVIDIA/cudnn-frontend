@@ -255,6 +255,7 @@ def _a_run_with(among_four: str, *others: str) -> str:
 ANOTHER_CHECK = "  tokens            a line of another check of the run    REPORTED"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_gate_that_a_run_stops_naming_is_not_judged_on_compute_capability_10_0(monkeypatch):
     """The named gates, without a GPU: the helper is called on lines in the form the sample prints, with the class of the
@@ -288,6 +289,7 @@ def test_a_gate_that_a_run_stops_naming_is_not_judged_on_compute_capability_10_0
     assert not _judged_among_four("  batch invariance  not applicable at 1 sequence\n[00] PASS\n", "mlp.gate_up"), "a run without a line among 4"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "cc, gate, verdict",
@@ -2380,6 +2382,7 @@ DRAFTER_ON_CHAINS = (
 NOT_THE_SAMPLES = ("a line on standard error in front of the run: a library's, at import", "a line on standard error behind the run: a library's, at exit")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_header_of_a_run_is_found_behind_a_line_a_library_printed_first():
     """A run's lines are read from standard error, and standard error is not the sample's alone: a library may print a
@@ -2396,6 +2399,7 @@ def test_the_header_of_a_run_is_found_behind_a_line_a_library_printed_first():
         _header(warning, "[02] ")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last():
     """The other end of a run's lines.  A cell that holds the line in front of the verdict counts from the verdict -- the
@@ -2414,6 +2418,7 @@ def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last(
             _in_front_of_the_verdict(nothing_in_front, "[02] ")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_run_in_this_process_leaves_nothing_of_itself_behind(capsys):
     """A host case, no GPU, with the collector switched off so that nothing but the helper frees a cycle.  What a run
@@ -2646,6 +2651,7 @@ def test_the_reference_chains_on_a_paged_cache_give_the_plain_caches_bytes_and_l
     frost_routing.measured("model sample: the reference chains on a paged attention cache, the kernels of the traced steps", observed[0].strip())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_cell_of_the_paged_cache_runs_where_the_family_serves_the_gpu_and_on_compute_capability_8_0(sample, monkeypatch):
     """Where the cell of the paged cache runs, without a GPU: the cell is called on stated compute capabilities, with a
@@ -3214,6 +3220,7 @@ def test_the_speculative_default_run_is_the_native_stack_with_its_verify_step_re
     assert hashes[0] == hashes[1], "the tokens of the run whose verify steps were replays are those of the run launched from Python"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_cell_of_the_native_draft_run_asks_a_recorded_step_of_the_classes_whose_rows_record(sample, monkeypatch, capsys):
     """Which classes the cell above asks a recorded verify step of, without a GPU: on stated device facts.  A run with 5
@@ -3667,12 +3674,15 @@ def _pass_has_the_kernel_row(lines):
 
 def _pass_has_the_library_row(lines):
     """Whether a table of a pass among a run's lines names the library's 8-bit multiply in the row of the out-projection.  The
-    table of a step names it too, in every run of the sample's stack: a table of a pass is the one whose first line
-    states the tokens per sequence of the pass, and its rows are read up to the next table."""
+    table of a step names it too, in every run of the sample's stack, and so does the table of the kernels a run plans,
+    which a run prints behind its table of a pass: a table of a pass is the one whose first line states the tokens per
+    sequence of the pass, and its rows are the indented lines under that line, up to the first line that is not."""
     inside = False
     for line in lines:
         if line.startswith("served by ("):
             inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
         elif inside:
             columns = re.split(r"\s{2,}", line.strip())
             if columns[0] == PASS_OUT_BLOCK and any(column.startswith(PASS_OUT_ENTRY) for column in columns[1:]):
@@ -3844,6 +3854,7 @@ def _routed_asserts(lines, counts, stack, layers=2):
     return held
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     """The cells of the route read from a run's own table of a pass whether the recurrence of a pass is on its kernel row, and
@@ -3892,6 +3903,14 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     assert f"  by provider: {PASS_SHORT_NATIVE}" in with_row, with_row
     step = ["served by (decided before the load; stack native, 1 sequence, cc 10.0)", f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY}  any  none"]
     assert not _pass_has_the_library_row(step) and not _pass_has_the_library_row(chains[0]), "the row of a step, and the chain of another class"
+    # ... and what a run prints behind a table of a pass is no row of it: the table of the kernels it plans names the step's call of the same block
+    planned = [
+        "kernels, planned (decided before the load; stack native, 1 sequence, cc 10.3, 152 SMs)",
+        f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY} [BACKEND auto]",
+    ]
+    assert not _pass_has_the_library_row([*chains[0], *planned]), "a pass of chains with the kernel table of its step behind it"
+    assert _pass_has_the_library_row([*full["native"], *planned]), "the table of a pass decides: the sample's stack on compute capability 10.0"
+    assert not _pass_has_the_library_row([*full["fe-entries"], *planned]), "the table of a pass decides: the stack of the entries"
     for lines in chains:
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
         assert len(_passes_by_provider(lines, False)) == 1 and not _passes_by_provider(lines, True), lines

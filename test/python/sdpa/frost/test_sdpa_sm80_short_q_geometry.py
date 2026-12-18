@@ -9,7 +9,7 @@ from cudnn.api_base import TensorDesc
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
 from cudnn.sdpa.fwd.config_sm80 import TemplateParams, validate_params
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize(

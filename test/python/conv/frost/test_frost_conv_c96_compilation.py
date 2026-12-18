@@ -12,7 +12,7 @@ from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
 from cudnn.frost import buffers
 from utils import requires_dense_cutedsl
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("sm", (100, 103))

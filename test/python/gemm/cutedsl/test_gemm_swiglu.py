@@ -740,6 +740,7 @@ def test_gemm_glu_forward_geglu_quant(ab_dtype, sf_dtype, sf_vec_size, c_dtype, 
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_gemm_glu_forward_keeps_positional_order():
     pytest.importorskip("cudnn.gemm.cutedsl.dense.swiglu.api")
@@ -793,6 +794,7 @@ def test_gemm_glu_forward_rejects_unsupported_activation():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dense_swiglu_legacy_api_lowers_to_glu():
     pytest.importorskip("cudnn.gemm.cutedsl.dense.swiglu.api")

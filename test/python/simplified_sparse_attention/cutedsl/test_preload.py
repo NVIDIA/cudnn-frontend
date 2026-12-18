@@ -11,7 +11,7 @@ import weakref
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 from cudnn.simplified_sparse_attention.cutedsl.kernels import _cuda_preload as preload
 
