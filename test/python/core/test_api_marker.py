@@ -145,6 +145,7 @@ def test_jax_tracing_emits_no_api_range(ranges):
         ("gqa_attention_forward", "torch"),
         ("gqa_attention_backward", "torch"),
         ("grouped_gemm_forward", "torch"),
+        ("grouped_gemm_glu_forward", "torch"),
     ],
 )
 def test_first_marked_ops(name, framework):

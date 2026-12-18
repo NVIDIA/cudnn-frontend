@@ -51,6 +51,7 @@ from typing import Any, Literal, Tuple, Optional, overload
 
 import cutlass
 
+from cudnn._api import cudnn_api, kernel_range
 from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict, ceil_div, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
@@ -1007,34 +1008,35 @@ def glu_block_scaled_run(
         outputs = glu_block_scaled_outputs(
             valid_m, n_full, n_out, l, c_dtype, d_dtype, sf_dtype, sf_vec_size, a_tensor.device, a_tensor.ndim == 2, generate_amax=generate_amax
         )
-    api.execute(
-        a_tensor=a_tensor,
-        c_tensor=outputs["c_tensor"],
-        d_tensor=outputs["d_tensor"],
-        sfa_tensor=sfa_tensor,
-        padded_offsets=padded_offsets,
-        alpha_tensor=alpha_tensor,
-        b_tensor=b_tensor,
-        sfb_tensor=sfb_tensor,
-        bias_tensor=bias_tensor,
-        b_ptrs=b_ptrs,
-        sfb_ptrs=sfb_ptrs,
-        d_col_tensor=outputs["d_col_tensor"],
-        sfd_row_tensor=outputs["sfd_row_tensor"],
-        sfd_col_tensor=outputs["sfd_col_tensor"],
-        amax_tensor=outputs["amax_tensor"],
-        norm_const_tensor=norm_const_tensor,
-        prob_tensor=prob_tensor,
-        linear_offset=linear_offset,
-        geglu_alpha=geglu_alpha,
-        glu_clamp_max=glu_clamp_max,
-        glu_clamp_min=glu_clamp_min,
-        situ_beta1=situ_beta1,
-        situ_beta2=situ_beta2,
-        current_stream=current_stream,
-        scheduler_counter_tensor=scheduler_counter_tensor,
-        streaming_signal_workspace=streaming_signal_workspace,
-    )
+    with kernel_range(f"grouped_gemm_glu_{api._ARCH}"):
+        api.execute(
+            a_tensor=a_tensor,
+            c_tensor=outputs["c_tensor"],
+            d_tensor=outputs["d_tensor"],
+            sfa_tensor=sfa_tensor,
+            padded_offsets=padded_offsets,
+            alpha_tensor=alpha_tensor,
+            b_tensor=b_tensor,
+            sfb_tensor=sfb_tensor,
+            bias_tensor=bias_tensor,
+            b_ptrs=b_ptrs,
+            sfb_ptrs=sfb_ptrs,
+            d_col_tensor=outputs["d_col_tensor"],
+            sfd_row_tensor=outputs["sfd_row_tensor"],
+            sfd_col_tensor=outputs["sfd_col_tensor"],
+            amax_tensor=outputs["amax_tensor"],
+            norm_const_tensor=norm_const_tensor,
+            prob_tensor=prob_tensor,
+            linear_offset=linear_offset,
+            geglu_alpha=geglu_alpha,
+            glu_clamp_max=glu_clamp_max,
+            glu_clamp_min=glu_clamp_min,
+            situ_beta1=situ_beta1,
+            situ_beta2=situ_beta2,
+            current_stream=current_stream,
+            scheduler_counter_tensor=scheduler_counter_tensor,
+            streaming_signal_workspace=streaming_signal_workspace,
+        )
     return outputs
 
 
@@ -1226,10 +1228,11 @@ def _glu_tensor_signature(tensor: Optional[torch.Tensor], *, dynamic_m: bool = F
 
 def _glu_bf16_execute(api, framework: str, streaming_signal_workspace, **kwargs) -> None:
     """The BF16 launch: on the caller's signal workspace with streaming_signal_capacity (SM90), else on per-call scratch."""
-    if streaming_signal_workspace is not None:
-        api.execute(_workspace=streaming_signal_workspace, **kwargs)
-    else:
-        execute_with_wrapper_workspace(api, framework, **kwargs)
+    with kernel_range(f"grouped_gemm_glu_{api._ARCH}"):
+        if streaming_signal_workspace is not None:
+            api.execute(_workspace=streaming_signal_workspace, **kwargs)
+        else:
+            execute_with_wrapper_workspace(api, framework, **kwargs)
 
 
 def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None) -> TupleDict:
@@ -1819,6 +1822,7 @@ class _GroupedGemmGluSm90(GroupedGemmGluSm100):
     preferred_gate_then_up_mma_tiler = None
 
 
+@cudnn_api(stability="experimental")
 def grouped_gemm_glu_forward(
     a_tensor: torch.Tensor,
     sfa_tensor: Optional[torch.Tensor],

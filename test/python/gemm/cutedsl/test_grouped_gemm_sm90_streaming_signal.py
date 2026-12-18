@@ -211,6 +211,61 @@ def test_ops_streaming_capacity_covers_allocated_rows(kind):
 
 
 @pytest.mark.L0
+def test_class_streaming_capacity_covers_sample_and_live_rows():
+    """cudnn.GroupedGemmSm90 checks streaming_signal_capacity as cudnn.ops.grouped_gemm_forward does: against sample_a
+    when it is built, and against each execute's A, since a built plan may run with more rows than its sample. Both
+    refusals come before any launch: the compiled kernel is a stub that fails the test."""
+    import cudnn
+
+    tokens = sig.ROUTINGS["uneven"]
+    small, grown = (make_problem("plain", tokens, rows=tiles * sig.ROWS_ALIGNMENT) for tiles in (7, 9))
+
+    def outputs(problem):
+        c = torch.empty(problem["rows"], sig.gemm_n("plain"), dtype=torch.bfloat16, device="cuda")
+        return c, c.clone()
+
+    def build(capacity):
+        c, d = outputs(small)
+        op = cudnn.GroupedGemmSm90(
+            sample_a=small["a"],
+            sample_c=c,
+            sample_d=d,
+            sample_padded_offsets=sig.aligned_offsets(small),
+            sample_alpha=small["alpha"],
+            sample_b=small["b"],
+            sample_prob=small["prob"].view(-1),
+            mma_tiler_mn=sig.SCHEDULES["cooperative"][0],
+            cluster_shape_mn=(2, 1),
+            generate_c=True,
+            streaming_signal_capacity=capacity,
+        )
+        assert op.check_support()
+        return op
+
+    with pytest.raises(ValueError, match="streaming_signal_capacity=6 does not cover a_tensor's 1792 allocated rows"):
+        build(6)
+    op = build(7)
+
+    def launch(*args, **kwargs):
+        raise AssertionError("launched with a capacity that does not cover A")
+
+    op._implementation._compiled_kernel = launch
+    c, d = outputs(grown)
+    workspace = Gemm("plain", len(tokens), streaming_signal_capacity=7).new_workspace()
+    with pytest.raises(ValueError, match="streaming_signal_capacity=7 does not cover a_tensor's 2304 allocated rows"):
+        op.execute(
+            a_tensor=grown["a"],
+            c_tensor=c,
+            d_tensor=d,
+            padded_offsets=sig.aligned_offsets(grown),
+            alpha_tensor=grown["alpha"],
+            b_tensor=grown["b"],
+            prob_tensor=grown["prob"].view(-1),
+            _workspace=workspace,
+        )
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", sig.KINDS, ids=lambda kind: sig.KIND_IDS[kind])
 def test_ops_streaming_options_reject_invalid(kind):
     """Through the cudnn.ops functions: an option the SM90 kernels do not implement, a missing, stray or short caller

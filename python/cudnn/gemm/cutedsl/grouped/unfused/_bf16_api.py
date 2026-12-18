@@ -37,7 +37,7 @@ from cudnn.tensor_adapter import (
 
 from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream, reject_streaming_options, streaming_kernel_options
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
-from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_signal_workspace_offsets
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..moe_utils import MoEWeightMode
 from .moe_grouped_gemm import MoEGroupedGemmBf16Kernel
 from .moe_grouped_gemm_sm90 import MoEGroupedGemmBf16KernelSm90, check_pingpong_tile, default_mma_tiler, use_pingpong
@@ -121,6 +121,8 @@ class GroupedGemmBf16API(APIBase):
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         )
+        check_streaming_signal_capacity(streaming_signal_capacity, sample_a)
+        self.streaming_signal_capacity = streaming_signal_capacity
 
         if sample_b is not None and num_experts is None:
             self.weight_mode = MoEWeightMode.DENSE
@@ -605,6 +607,8 @@ class GroupedGemmBf16API(APIBase):
         current_stream: Optional[cuda.CUstream] = None,
         _workspace=None,
     ) -> None:
+        # A cached plan may be executed with a larger A than its sample: check the capacity against this call's rows.
+        check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if current_stream is None:
             # torch inputs stay ordered with the caller's current torch stream;
             # other frameworks (e.g. JAX) default to the CUDA legacy default stream.
