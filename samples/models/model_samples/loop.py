@@ -2733,7 +2733,8 @@ class Session:
     def trace(self, steps: int = 32, records: Optional[bool] = None) -> None:
         """The traced pass of the report: replay the first ``steps`` recorded inputs of this run from a zero state under the
         profiler, each step ending in the host read of its ids, as in the loop.  The run's own state and record are put
-        back afterwards.  Where kernel activity records cannot be had the report says why.
+        back afterwards, and with them what the last step of the run replayed for its drafter's passes
+        (``draft_passes``).  Where kernel activity records cannot be had the report says why.
 
         With ``records`` (default: the session's ``check_kernels``) the pass also keeps ``self.traced`` for the kernel check:
         the sites of a step with what the entries state about their launches, read before the first traced step; the log
@@ -2784,6 +2785,8 @@ class Session:
             return
         inputs, accepted, calls = self.record.inputs[:count], list(self.record.accepted[:count]), self._calls
         kept = (self.state, self.record, self.prompt_record)
+        # what the last step of the run replayed for its drafter's passes: a traced step, launched from Python, replays none and says so
+        drafted = self._drafted
         prompt = None if self.prompt_record is None else self.prompt_record.prompt
         parts = [] if self.prompt_record is None else list(self.prompt_record.parts)  # of a prompt that was fed in passes
         # a session that replayed its request: the first of the traced steps once more as replays, in the same pass, on the
@@ -2834,6 +2837,7 @@ class Session:
                 self._report.trace, self._report.trace_missing = trace_steps(step, count, self.device, **more)
         finally:
             (self.state, self.record, self.prompt_record), self._calls, self._call_log = kept, calls, None
+            self._drafted = drafted  # of the run's own state, with it: ``draft_passes`` and the drafter's parts of ``read_tail`` read it
             if saved is not None:
                 own.restore(saved)
         if records:
