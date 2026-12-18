@@ -1,9 +1,11 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/support_schedule.py (e9d1911de3dc).
+
 """The dispatcher of ``support.row.v1``: the row class's configuration space (``schedule.all_valid_configs``) at one row
-per CTA group, a closed-form pick with constants fitted on the regret sweeps of both parts, no table. Outside every
-kernel cache closure: an edit here
-recompiles nothing.
+per CTA group, a closed-form pick with constants fitted on the regret sweeps of both parts, no table.
 
 The support kernel stages the CTA's share of the row in shared memory once (through the loader's predicated register
 loads: ``_DrawLoader.stage_from_regs``) and reads it from there in every pass -- the trees, the four radix sweeps, the
@@ -31,11 +33,6 @@ from .schedule import (
 #: per row sized so that the row-CTAs fill the SMs. Rows filling the device many times over: the fewest CTAs per row
 #: that keep the share under a large target (fewer cluster round trips per pass).
 SMALL_ROWS_MULT = 8
-#: The regimes, by how many rows share the device. Few rows (``M * SMALL_ROWS_MULT <= sm_count``): the latency regime --
-#: a row spread over many CTAs with a small share each. Rows filling the device about once (``M <= sm_count``): a cluster
-#: per row sized so that the row-CTAs fill the SMs. Rows filling the device many times over: the fewest CTAs per row
-#: that keep the share under a large target (fewer cluster round trips per pass).
-SMALL_ROWS_MULT = 8
 #: The staged share of a row per CTA the rule aims at in each regime (the cluster grows until the share is under it).
 SHARE_TARGET_SMALL = 16 * 1024
 SHARE_TARGET_MID = 64 * 1024
@@ -58,10 +55,9 @@ def support_config(N: int, M: int, elem_bytes: int, sm_count: int) -> LSEConfig:
     """The default of ``support.row.v1`` for ``M`` rows of vocabulary ``N``: one row per CTA group, the row's share staged
     in shared memory through the predicated register loads (the cp.async form timed no better), the cluster and the
     thread count by the regime rules above -- a closed form of ``(N, M, elem_bytes, sm_count)`` fitted on the regret
-    sweeps of the restricted space (every member timed at every grid point: ``bench_support_regret.py`` /
-    ``fit_support_rule.py``, the sandbox's bench/): a joint fit over Rubin NVL8 (SM107) and the B200 (SM100) -- geomean
-    regret 1.029 (81 % of the points within 5 %) and 1.070 (50 %), from 1.19 / 30 % (Rubin) for the first rule. Every pick is a member of ``all_valid_configs`` at one row per CTA, so it
-    never changes bits."""
+    sweeps of the restricted space (every member timed at every grid point): a joint fit over Rubin NVL8 (SM107) and the
+    B200 (SM100) -- geomean regret 1.029 (81 % of the points within 5 %) and 1.070 (50 %), from 1.19 / 30 % (Rubin) for
+    the first rule. Every pick is a member of ``all_valid_configs`` at one row per CTA, so it never changes bits."""
     return _rule(int(N), int(M), int(elem_bytes), int(sm_count))
 
 

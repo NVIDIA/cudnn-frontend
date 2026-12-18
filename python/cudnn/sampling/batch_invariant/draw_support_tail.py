@@ -1,10 +1,14 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""K5's list tail (docs/sampling_plan.md 21.3, 21.8): once the kept set is on the compaction list WITH its positions, the
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/draw_support_tail.py (e9d1911de3dc).
+
+"""The truncated draw's list tail: once the kept set is on the compaction list WITH its positions, the
 kept-set sum, the final mass and the draw's crossing are computed on the list by one warp -- the canonical tree over the kept
 entries with the identity leaves exact (``add(x, +0) = x`` for the positive kept weights, the absent leaves being ``+0``), the
 crossing's prefixes as the add chain of the left-sibling nodes along each entry's slot address, bit for bit the dense sweeps'
-values (the CPU prototypes of 2026-11-17: 300 + 400 random kept sets, no mismatch).
+values.
 
 Tree order (``reference.row_sum``, ``draw_reference.slot_folds`` / ``outer_prefix``): the leaf of element ``g`` is at slot
 ``s = (lane << kp_log) | block`` (``block = g >> 8``, ``lane = (g >> 3) & 31``) and position ``e = g & 7`` within it; the slot
@@ -14,14 +18,19 @@ index has a 1 bit, from ``+0``; the inclusive prefix is ``add(outer, running)`` 
 element. The crossing: the first leaf in tree order with a positive weight whose inclusive prefix reaches ``mul(u, mass)``,
 else the last positive leaf (``draw_kernel._crossing_pass``).
 
-The placement (lever C, 2026-11-17): the entries stay in registers at their SORTED index -- two per lane, a bitonic sort of
+The placement: the entries stay in registers at their SORTED index -- two per lane, a bitonic sort of
 the packed ``(tree address, list index)`` keys over shuffles -- and every level looks up ONE sibling entry by index: the node
 containing entry ``i`` at level ``L`` is the run of entries ``[rs, re]`` with the same ``slot >> L``, its sibling the adjacent
 run (``re + 1`` or ``rs - 1``) whose ``slot >> L`` is the sibling id; the node value becomes ``add(left, right)``, the run
 bounds merge, and a LEFT sibling's value joins the entry's outer prefix. No node tables, no compaction, no shared-memory round
-trips: the previous form (sorted node tables in shared memory, an O(64^2) rank, 15 levels of dependent loads) cost 10-19k cycles
-per call. One ``@cute.jit`` over the list tensors (no Python object crosses its dynamic branch): warp 0 computes, the other warps
-wait at the barriers, the three results are broadcast through a shared slot.
+trips: node tables in shared memory would make every level a dependent load. One ``@cute.jit`` over the list tensors (no Python
+object crosses its dynamic branch): warp 0 computes, the other warps wait at the barriers, the three results are broadcast
+through a shared slot.
+
+Shared-memory reuse (Rule 11): warp 0's list loads are consumed by the slot stores they feed; every thread's three slot loads
+are consumed by a sink store of their fold (``support_kernel._Release``) in front of the CTA barrier after them (the release
+of the slot, which the next list tail rewrites); the gather consumes the box and the peers' counts through the sink and the
+peers' list words through their stores.
 """
 
 from __future__ import annotations
@@ -29,11 +38,13 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 from cutlass import Boolean, Float32, Int32
-from .cute_ext import CuteF32
+
+from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+
 from .draw_kernel import _imax, _imin, _ld_shared_cluster_i32
 from .kernel import _map_shared_rank, _select
 from .schedule import LANES
-from .support_kernel import CAP, _bitcast_i32_to_f32, _f32_bits, _popc
+from .support_kernel import CAP, _bitcast_i32_to_f32, _consume, _f32_bits, _popc
 
 TAIL_WORDS = 4  # the broadcast slot: mass bits, first token, last token, (spare)
 SENTINEL = 0x7FFFFFC0  # a non-participant's key (above every participant's: the tree address is below 2^25)
@@ -88,10 +99,12 @@ def list_tail(
     lane: Int32,
     out: cute.Tensor,
     kp_log: cutlass.Constexpr[int],
+    rel=None,
 ):
     """The kept entries of ``cand`` / ``cpos`` (the first ``n_all <= CAP`` slots) with pattern ``>= floor_bits`` and positive:
     their canonical sum tree, and with ``draw`` the crossing at ``mul(u, sum)``. Returns ``(sum, first token, last token)``
-    as every thread's values (``-1`` tokens when nothing is kept or ``draw`` is off)."""
+    as every thread's values (``-1`` tokens when nothing is kept or ``draw`` is off). ``rel`` is the thread's
+    ``support_kernel._Release``: its sink store orders the slot's last barrier behind the slot loads (Rule 11)."""
     levels = kp_log + 5
     cute.arch.barrier()  # the lists are complete (the caller's gather)
     if warp == Int32(0):
@@ -260,10 +273,14 @@ def list_tail(
             out[1] = _select(draw & (first < Int32(CAP)), tok_first, Int32(-1))
             out[2] = _select(draw & (m > Int32(0)), tok_last, Int32(-1))
     cute.arch.barrier()
-    total = _bitcast_i32_to_f32(out[0])
+    total_bits = out[0]
     first_tok = out[1]
     last_tok = out[2]
-    cute.arch.barrier()  # every thread has read the slot before the next tail overwrites it
+    total = _bitcast_i32_to_f32(total_bits)
+    # every thread has read the slot before the next tail overwrites it: a sink store of a zero computed from the three words
+    # this thread loaded, then barrier 0, which cannot pass the store (Rule 11; a register barrier ID would reserve all 16)
+    _consume(rel, [total_bits, first_tok, last_tok])
+    cute.arch.barrier()
     return total, first_tok, last_tok
 
 
@@ -283,19 +300,24 @@ def gather_lists(
     c_rank: Int32,
     C: cutlass.Constexpr[int],
     nthreads: cutlass.Constexpr[int],
+    rel=None,
 ) -> Int32:
     """After every CTA compacted its share: the cluster's lists (patterns and positions) appended to this CTA's through
     ``mapa`` (a candidate past the capacity to the dummy slot), so every CTA holds the same list in the same order (own
     entries, then the peers' in rank order); returns the cluster-wide count (CTA-uniform). The loads stop at the capacity:
-    a peer's count may exceed it (the caller then takes the dense path), and a read past its list ran past the shared
-    memory window once the tail's scratch shrank (2026-11-17: the top-p launch failures at 152064)."""
+    a peer's count may exceed it (the caller then takes the dense path), and a read past its list runs past the shared
+    memory window when the tail's scratch is small. The box and the peers' counts are consumed at once (``rel``, a
+    ``support_kernel._Release``), the peers' list words by their stores (Rule 11)."""
     n_all = cbox[0]
+    _consume(rel, [n_all])
     if cutlass.const_expr(C > 1):
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
         off = n_all
+        counts = []
         for sid in cutlass.range_constexpr(C):
             cnt_s = _ld_shared_cluster_i32(_map_shared_rank(cbox.iterator, Int32(sid)))
+            counts.append(cnt_s)
             cnt_s = _select(Int32(sid) == c_rank, Int32(0), cnt_s)
             base_c = _map_shared_rank(cand.iterator, Int32(sid))
             base_p = _map_shared_rank(cpos.iterator, Int32(sid))
@@ -309,6 +331,7 @@ def gather_lists(
                 cand[slot] = v
                 cpos[slot] = g
             off = off + cnt_s
+        _consume(rel, counts)
         n_all = off
         cute.arch.barrier()
     return n_all

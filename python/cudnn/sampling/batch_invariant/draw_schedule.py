@@ -1,12 +1,15 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/draw_schedule.py (e9d1911de3dc).
+
 """The dispatcher of ``sample.icdf.v1``: the row class's configuration space (``schedule.all_valid_configs``), a closed-form
 pick, no table.
 
 The draw kernel runs the row class's passes and then a crossing pass that unrolls per element of a thread's share, so a
 long register-resident share spills (the register form at 256 elements per thread ran 8-10x slower on SM100); the kernel
-stages such a share in shared memory (``draw_kernel.STAGE_ABOVE_ELEMS``) and this rule never picks one. Outside every
-kernel cache closure: an edit here recompiles nothing.
+stages such a share in shared memory (``draw_kernel.STAGE_ABOVE_ELEMS``) and this rule never picks one.
 """
 
 from __future__ import annotations

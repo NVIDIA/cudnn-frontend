@@ -1,5 +1,9 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/stream_kernel.py (e9d1911de3dc).
+
 """The device side of the stream (``stream.py``): Philox4x32-10 on the request key, the fp32 and fp64 uniform
 conversions, as CuTe-DSL device functions built from inline PTX integer ops (``mul.lo`` / ``mul.hi`` / ``xor`` / ``add``
 on 32- and 64-bit words, the two declared ``cvt`` forms, ``mul.rn.f64`` for the fp64 lane) so the compiler cannot
@@ -16,8 +20,11 @@ from cutlass import Float32, Float64, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .. import jit
-from .cute_ext import CuteF32
+from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.device import device_context, resolve_device
+from cudnn.quantize.batch_invariant.blocks import compile_options
+from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+
 from .stream import (
     PHILOX_M0,
     PHILOX_M1,
@@ -33,8 +40,9 @@ from .stream import (
 )
 
 THREADS = 128
-#: The on-disk cache module of the stream conformance kernel and the draw kernels (``sampling/__init__.py``).
+#: The prefix of the compiled-object cache key of the stream conformance kernel and the draw kernels.
 DRAW_MODULE = "batch_invariant_sampling_draw"
+STREAM_SYMBOL = "cudnn_bi_sampling_stream_words"  # the exported symbol of the conformance kernel's cached object
 
 
 def _asm2(ty, fmt, cons, a, b):
@@ -365,10 +373,13 @@ class StreamWordsKernel:
             mU32[b, d] = uniform32(w0)
             mU64[b, d] = uniform64(w1, w2)
 
+    kernel.set_name_prefix("cudnn")
+
 
 @functools.cache
-def get_stream_words_kernel():
-    """The compiled conformance kernel (built once, cached in the draw's module)."""
+def get_stream_words_kernel(device: int):
+    """The compiled conformance kernel for CUDA ordinal ``device`` (built once per device, kept in the compiled cache):
+    the in-process cache is keyed by the device, so a kernel never serves another device's launch."""
 
     def compile_fn():
         # Distinct symbolic sizes per axis: the TVM-FFI entry checks the call's shapes against the compiled ones, so a
@@ -380,7 +391,7 @@ def get_stream_words_kernel():
         u32 = cute.runtime.make_fake_tensor(Float32, (sb, sd), (cute.sym_int64(), 1), assumed_align=4)
         u64 = cute.runtime.make_fake_tensor(Float64, (sb, sd), (cute.sym_int64(), 1), assumed_align=8)
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        return cute.compile(
+        return compile_cached(
             StreamWordsKernel(),
             seeds,
             offs,
@@ -390,10 +401,13 @@ def get_stream_words_kernel():
             Int32(1),
             Int32(1),
             stream_fake,
-            options="--enable-tvm-ffi",
+            cache_key=f"{DRAW_MODULE}_v1_stream_words",
+            symbol=STREAM_SYMBOL,
+            options=compile_options(device),
         )
 
-    return jit.build_and_load(DRAW_MODULE, "stream_words", compile_fn)
+    with device_context(device):
+        return compile_fn()
 
 
 def stream_words(seeds, offsets, draws: int):
@@ -406,5 +420,5 @@ def stream_words(seeds, offsets, draws: int):
     w = torch.empty(B, draws, 4, dtype=torch.int32, device=seeds.device)
     u32 = torch.empty(B, draws, dtype=torch.float32, device=seeds.device)
     u64 = torch.empty(B, draws, dtype=torch.float64, device=seeds.device)
-    get_stream_words_kernel()(seeds, offsets, w, u32, u64, B, draws)
+    get_stream_words_kernel(resolve_device(seeds.device))(seeds, offsets, w, u32, u64, B, draws)
     return w, u32, u64

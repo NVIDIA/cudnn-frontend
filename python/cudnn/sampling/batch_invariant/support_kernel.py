@@ -1,5 +1,9 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/support_kernel.py (e9d1911de3dc).
+
 """The selection passes of ``support.row.v1`` (``support_spec.py``) as the truncated draw kernel
 (``draw_support_kernel.py``) runs them: the row class's passes, the per-row thresholds by radix selection over the
 weights' bit patterns, and the kept set's mass and count. The class has no kernel or entry of its own: this module holds
@@ -37,8 +41,14 @@ the canonical sum tree over the kept weights (the others ``+0``), the count an i
 ``mul(add(z_j, neg(lg2(mass))), LN2)``.
 
 The passes are built on the row kernel's plumbing (``kernel.py``: the peers, the predicates) and run over the draw
-kernel's staged tile (``draw_kernel._DrawLoader``: the pad an absent element reads and the register-path staging); they
-belong to the truncated draw kernel's cache module (an edit here recompiles it and nothing else).
+kernel's staged tile (``draw_kernel._DrawLoader``: the pad an absent element reads and the register-path staging).
+
+Shared-memory reuse (``python/cudnn/AGENTS.md`` Rule 11; the kernel's buffer table is in ``draw_support_kernel.py``): every
+word this machinery loads from a buffer that a later step of the launch rewrites -- a histogram, a mass, a list, a count
+box, the integer reducer's buffers -- or from a peer CTA's shared memory is consumed before this thread's next barrier or
+cluster arrive, inside the branch that loaded it: by a store of the word itself (the gathers, the list filter, the mass and
+cluster reductions) or by :func:`_consume`, a store of the release-zero fold of the words to the thread's sink word.
+Neither moves a floating-point operation: the folds are integer adds on the loaded bits.
 """
 
 from __future__ import annotations
@@ -50,8 +60,11 @@ from cutlass import Boolean, Float32, Int32, Int64
 from cutlass._mlir.dialects import arith, llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .. import canon
-from .cute_ext import CuteF32
+from cudnn.frost.tile_dsl.consume import consumed_zero
+from cudnn.linear_attention.batch_invariant.gdn.ptx import st_shared_u32
+from cudnn.quantize.batch_invariant import canon
+from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+
 from .draw_kernel import INT_MAX, _imax, _imin, _ld_shared_cluster_i32
 from .kernel import (
     _map_shared_rank,
@@ -81,7 +94,6 @@ WPT = 4  # 32-bit words a thread reads per sweep iteration
 CAP = 64
 #: The count selection's list mode: the selected bin's candidates after the first pass that fit the gathered list.
 CAP_L = 1024
-#: The list mode pays from this staged share on, and only for the four-pass kernels (measured 2026-11-13).
 EARLY_AFTER = 2  # the passes before the early finish decides (the prefix then has 16 bits)
 
 
@@ -282,45 +294,36 @@ def chunking(N: int):
     return chunk_bits, -(-MASS_BITS // chunk_bits)
 
 
+class _Release:
+    """This thread's word of the kernel's sink and the kernel's release-zero (``python/cudnn/AGENTS.md`` Rule 11).
+    :func:`_consume` stores ``(wrapping sum of the given loaded words) & release_zero`` -- 0 at run time -- to the word: the
+    store cannot issue before those loads have returned, and no later barrier or cluster arrive of this thread can pass a
+    prior shared-memory store, so every release after the call orders the loads. The word is never read. ``zero`` is the
+    kernel's :func:`~cudnn.frost.tile_dsl.consume.release_zero`, ``sink`` the Int32 tensor of one word per thread, ``slot``
+    this thread's index in it."""
+
+    def __init__(self, zero, sink, slot):
+        self.zero = zero
+        self.addr = Int32(sink.iterator.toint()) + slot * 4
+
+
+def _consume(rel, loaded):
+    """Store the release-zero fold of ``loaded`` (the loaded words themselves, each once, or the exact integer sum of loaded
+    words none of which is passed: its adds read every one) to the sink word of ``rel`` (a
+    :class:`_Release`). A plain function, not a method: inside a runtime branch of a ``@cute.jit`` body the DSL carries the
+    receiver of a method call through the branch, and a Python object cannot be carried."""
+    st_shared_u32(rel.addr, consumed_zero(loaded, rel.zero))
+
+
 class _IntReducer:
     """Exact integer reductions (min / add) of one value per thread over the lanes, the CTA's warps and the cluster's
-    CTAs."""
+    CTAs. A reduction consumes the words it loads (``rel``, a :class:`_Release`) before it returns, so the barrier and the
+    cluster arrive in front of the next reduction's stores release both buffers (Rule 11)."""
 
-    def __init__(self, W, C, warp_id, lane_id, ibuf=None, icbuf=None, ibuf64=None, icbuf64=None):
+    def __init__(self, W, C, warp_id, lane_id, ibuf=None, icbuf=None, rel=None):
         self.W, self.C, self.warp_id, self.lane_id = W, C, warp_id, lane_id
-        self.ibuf, self.icbuf, self.ibuf64, self.icbuf64 = ibuf, icbuf, ibuf64, icbuf64
+        self.ibuf, self.icbuf, self.rel = ibuf, icbuf, rel
         self.n_cluster = 0
-
-    def reduce64(self, v, peers):
-        """The exact 64-bit integer sum of one value per thread (lanes by shuffles of the halves, then the 64-bit
-        buffers)."""
-        for mask in (1, 2, 4, 8, 16):
-            lo = cute.arch.shuffle_sync_bfly((v & Int64(I64_MASK)).to(Int32), offset=mask)
-            hi = cute.arch.shuffle_sync_bfly((v >> 32).to(Int32), offset=mask)
-            v = v + ((hi.to(Int64) << 32) | (lo.to(Int64) & Int64(I64_MASK)))
-        if self.W > 1:
-            cute.arch.barrier()
-            self.ibuf64[self.warp_id, self.lane_id] = v
-            cute.arch.barrier()
-            acc = self.ibuf64[0, self.lane_id]
-            for sid in range(1, self.W):
-                acc = acc + self.ibuf64[sid, self.lane_id]
-            v = acc
-        if self.C > 1:
-            if self.n_cluster:
-                cute.arch.cluster_arrive()
-                cute.arch.cluster_wait()
-            self.icbuf64[self.lane_id] = v
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
-            self.n_cluster += 1
-            peers.n_cluster_exchanges += 1
-            off = self.lane_id * 8
-            acc = _ld_shared_cluster_i64(_map_shared_rank(self.icbuf64.iterator, Int32(0)) + off)
-            for sid in range(1, self.C):
-                acc = acc + _ld_shared_cluster_i64(_map_shared_rank(self.icbuf64.iterator, Int32(sid)) + off)
-            v = acc
-        return v
 
     def reduce(self, v, op: str, peers):
         """The exact 32-bit integer reduction (``"min"`` or ``"add"``) of one value per thread."""
@@ -331,9 +334,14 @@ class _IntReducer:
             cute.arch.barrier()  # the previous reduction's readers are done
             self.ibuf[self.warp_id, self.lane_id] = v
             cute.arch.barrier()
-            acc = self.ibuf[0, self.lane_id]
+            word = self.ibuf[0, self.lane_id]
+            loaded = [word]
+            acc = word
             for sid in range(1, self.W):
-                acc = comb(acc, self.ibuf[sid, self.lane_id])
+                word = self.ibuf[sid, self.lane_id]
+                loaded.append(word)
+                acc = comb(acc, word)
+            _consume(self.rel, loaded)
             v = acc
         if self.C > 1:
             if self.n_cluster:
@@ -345,19 +353,21 @@ class _IntReducer:
             self.n_cluster += 1
             peers.n_cluster_exchanges += 1  # so that ``peers.finish()`` holds the CTA for the peers' reads
             off = self.lane_id * 4
-            acc = _ld_shared_cluster_i32(_map_shared_rank(self.icbuf.iterator, Int32(0)) + off)
+            word = _ld_shared_cluster_i32(_map_shared_rank(self.icbuf.iterator, Int32(0)) + off)
+            loaded = [word]
+            acc = word
             for sid in range(1, self.C):
-                acc = comb(
-                    acc,
-                    _ld_shared_cluster_i32(_map_shared_rank(self.icbuf.iterator, Int32(sid)) + off),
-                )
+                word = _ld_shared_cluster_i32(_map_shared_rank(self.icbuf.iterator, Int32(sid)) + off)
+                loaded.append(word)
+                acc = comb(acc, word)
+            _consume(self.rel, loaded)
             v = acc
         return v
 
 
 class _Radix:
     """What the radix passes need: the staged words, their count and global column origin, the histograms, and the early
-    finish's buffers: the candidate list (``cand``), its counter box (``cbox``)."""
+    finish's buffers: the candidate list (``cand``), its counter box (``cbox``); ``rel`` the thread's :class:`_Release`."""
 
     def __init__(
         self,
@@ -378,7 +388,9 @@ class _Radix:
         lst=None,
         cbox=None,
         lpos=None,
+        rel=None,
     ):
+        self.rel = rel
         self.words, self.n_words, self.col0, self.N, self.nm, self.c = (
             words,
             n_words,
@@ -411,12 +423,10 @@ def _kind(dtype) -> int:
 
 
 def count_list_default(n_passes: int, tile_bytes: int) -> bool:
-    """The count selection's list mode by default: every kernel with two passes or more. Since 2026-11-17 the list carries the
-    kept set (the compaction with positions of every candidate at or above the selected bin), so the mode replaces the later
-    passes AND the row-wide kept compaction the tail needed otherwise (22k cycles per row); until then it was the four-pass
-    kernels at a staged share of 128 KB or more only (2026-11-13: f32 262144 x 4096 rows 7126 -> 6600 us, bf16
-    3081 -> 3537 us, f32 at one row 34.5 -> 39.4 us), and the M = 64 picks (T256 members, short shares) ran the four passes
-    plus the kept compaction: 121k cycles per row against 89k on the list path."""
+    """The count selection's list mode by default: every kernel with two passes or more. The list carries the kept set (the
+    compaction with positions of every candidate at or above the selected bin), so the mode replaces the later passes AND
+    the row-wide kept compaction the tail needed otherwise; a rule restricted to the four-pass kernels at large staged
+    shares would leave the short-share picks running the four passes plus the kept compaction."""
     return n_passes >= 2
 
 
@@ -475,7 +485,7 @@ def _alloc_hist(k, smem):
         if k.C > 1:
             gmass = smem.allocate_tensor(Int64, cute.make_layout((2 * BINS,)), byte_alignment=16)
         # the count selection's gathered list and its positions alias the mass slots (never live together: the count selection
-        # completes before the mass selection clears its slots, and a cluster barrier ends the gather)
+        # ends with a barrier (``_end_count``) before the mass selection clears its slots, and a cluster barrier ends the gather)
         assert (BINS * RM + LANES) * k.n_chunks >= 2 * (CAP_L + 1), "the mass slots hold the list and its positions"
         lst = cute.make_tensor(mslot.iterator, cute.make_layout((CAP_L + 1,)))
         lpos = cute.domain_offset(
@@ -548,7 +558,8 @@ def _radix_sweep(
     # the candidate test is on the VALUE: ``we >= base`` (a mass selection: ``>=`` the smallest positive pattern, so zeros are
     # out) -- for the class's non-negative weights exactly the pattern test ``bits >= base_bits`` (one compare, as before, and no
     # magnitude mask), and a NEGATIVE weight or a NaN is no candidate at all, so pass 0's cluster-wide count falls short of N
-    # exactly when the row holds one: the kernel's input-domain test on the list paths, at no cost (2026-11-18, docs 21.9)
+    # exactly when the row holds one: the kernel's input-domain test on the list paths, at no cost (for the ex2 weights of a
+    # logits input ptxas drops that compare: there the count selection's first scan drops bin 255, ``_scan_bins``'s skip_top)
     if cutlass.const_expr(by_mass):
         base_f = _bitcast_i32_to_f32(_imax(base_bits, Int32(1)))
     else:
@@ -569,8 +580,8 @@ def _radix_sweep(
                 digit = (bits >> shift) & dmask
                 _red_inc_u32(_select(ok, cnt_base + digit * 4, dummy_c))
                 if cutlass.const_expr(by_mass):
-                    # (2026-11-17: grouping the lanes by digit with match.any + redux.sync and issuing the reds from the group
-                    # leaders measured 4x SLOWER than these per-lane reds -- the hardware aggregates same-address lanes itself)
+                    # (per-lane reds, not reds from digit-group leaders found by match.any + redux.sync: the hardware
+                    # aggregates same-address lanes itself, and the grouping only adds instructions)
                     q = _cvt_rzi_s64_f32(CuteF32.mul(we, scale_fix))
                     slot = m_base + ((digit * RM + rep) * n_chunks) * 4
                     for ch in cutlass.range_constexpr(n_chunks):
@@ -598,10 +609,15 @@ def _reduce_mass(mslot, mred, buf, tid, n: int, n_chunks: int, chunk_bits: int):
         mred[Int32(buf * BINS) + bin_] = tot
 
 
-def _scan_bins(hist, mred, gcnt, gmass, buf, lane, by_mass: bool, rem_k, rem_m, C: int):
+def _scan_bins(hist, mred, gcnt, gmass, buf, lane, by_mass: bool, rem_k, rem_m, C: int, rel=None, skip_top: bool = False):
     """Every warp: the bins from the top, 8 per lane, with an exact integer prefix over the lanes. Returns ``(any, bin,
     count above, mass above, total count, total mass, the selected bin's count)`` -- the first bin (from the top) with
-    elements whose running count (mass) reaches the remaining goal."""
+    elements whose running count (mass) reaches the remaining goal. The loaded bins are consumed (``rel``) before it
+    returns (a mass pass: the masses through their sum, the counts after the walk): the next pass's clear rewrites this
+    buffer two passes on, the next selection's first pass sooner (Rule 11). With ``skip_top`` (a logits count selection's
+    first pass) bin 255 counts as empty: an ``ex2`` weight of a shifted logit is at most 1.0, so only a NaN (MUFU.EX2 of a
+    NaN is ``0x7FFFFFFF``) or a ``+inf`` lands there, and the total then falls short of N -- the input-domain test, which
+    ptxas would lose in the sweep (it takes an ``ex2`` result for never below ``+0`` and folds ``we >= +0``)."""
     cs, ms, bins = [], [], []
     for i in range(BINS_PER_LANE):
         b = Int32(BINS - 1 - i) - lane * BINS_PER_LANE
@@ -614,11 +630,17 @@ def _scan_bins(hist, mred, gcnt, gmass, buf, lane, by_mass: bool, rem_k, rem_m, 
             m = mred[Int32(buf * BINS) + b] if by_mass else Int64(0)
         cs.append(cnt)
         ms.append(m)
+    if not by_mass:
+        _consume(rel, cs)
+    if skip_top:  # lane 0's first bin is bin 255: consumed as loaded above, counted as empty
+        cs[0] = _select(lane == Int32(0), Int32(0), cs[0])
     tc = cs[0]
     tm = ms[0]
     for i in range(1, BINS_PER_LANE):
         tc = tc + cs[i]
         tm = tm + ms[i]
+    if by_mass:  # the masses through their sum: a fold of the 24 words kept the 16 mass words live across the lane scan
+        _consume(rel, [tm])
     inc_c, inc_m = tc, tm
     for d in (1, 2, 4, 8, 16):
         oc = cute.arch.shuffle_sync_up(inc_c, offset=d)
@@ -647,6 +669,8 @@ def _scan_bins(hist, mred, gcnt, gmass, buf, lane, by_mass: bool, rem_k, rem_m, 
         found = found | hit
         cum_c = nc
         cum_m = nmv
+    if by_mass:
+        _consume(rel, cs)
     hit_lane = _select(found, lane, Int32(LANES))
     for mask in (1, 2, 4, 8, 16):
         hit_lane = _imin(hit_lane, cute.arch.shuffle_sync_bfly(hit_lane, offset=mask))
@@ -664,7 +688,9 @@ def _cluster_reduce(hist, mred, gcnt, gmass, buf, tid, by_mass: bool, C: int, n:
     """The cluster-wide bins in ONE round trip: every CTA publishes its bins (the barrier: release / acquire) and every thread
     sums its bins over the ``C`` peers' shared memories through ``mapa`` + ``ld.shared::cluster`` (``C`` remote loads per bin,
     256 bins over the CTA's threads) into its own ``gcnt`` / ``gmass`` of this buffer; the scans then read local shared memory.
-    (Until 2026-11-17 an owner-sum round and a gather round: two round trips per pass; the sums are the same integers.)"""
+    (An owner-sum round and a gather round give the same integers in two round trips per pass.) Every remote word is
+    consumed by the store of its bin's sum before the CTA barrier that ends the reduction (Rule 11): the peers rewrite the
+    buffer behind a later cluster barrier only."""
     cute.arch.cluster_arrive()
     cute.arch.cluster_wait()
     hb = [_map_shared_rank(hist.iterator, Int32(sid)) + Int32(buf * (BINS + 1) * 4) for sid in range(C)]
@@ -717,10 +743,11 @@ def _pass(
     from_logits: bool,
     by_mass: bool,
     dbg=None,
+    rel=None,
 ):
     """One radix pass: clear, sweep, (reduce the masses,) the cluster reduction, the scan. Returns ``(prefix, rem_k, rem_m, the
     sweep's smallest candidate pattern, total count, total mass, the selected bin's count)``; ``dbg`` the debug trace's
-    ``(tensor, row)`` (the plain passes only)."""
+    ``(tensor, row)`` (the plain passes only); ``rel`` the thread's :class:`_Release` (the scan consumes its bins)."""
     shift, width = PASS_SHIFTS[p], PASS_WIDTHS[p]
     buf = p % 2
     _clear(hist, buf * (BINS + 1), BINS + 1, tid, Int32(0), n)
@@ -763,7 +790,9 @@ def _pass(
         dbg[0][dbg[1], 48 + p] = hist[Int32(buf * (BINS + 1)) + Int32(127)]
         dbg[0][dbg[1], 52 + p] = hist[Int32(buf * (BINS + 1)) + Int32(254)]
         dbg[0][dbg[1], 56 + p] = hist[Int32(buf * (BINS + 1)) + Int32(0)]
-    anyhit, sel, ab_c, ab_m, tot_c, tot_m, sel_c = _scan_bins(hist, mred, gcnt, gmass, buf, lane, by_mass, rem_k, rem_m, C)
+    anyhit, sel, ab_c, ab_m, tot_c, tot_m, sel_c = _scan_bins(
+        hist, mred, gcnt, gmass, buf, lane, by_mass, rem_k, rem_m, C, rel, skip_top=from_logits and not by_mass and p == 0
+    )
     if dbg is not None:
         dbg[0][dbg[1], p * 8 + 0] = tot_c
         dbg[0][dbg[1], p * 8 + 1] = sel
@@ -808,12 +837,11 @@ def _compact_sweep(
     == prefix``; for the mass goal positive) appended to ``cand`` -- warp-aggregated over one iteration's ``WPT x epw`` sub-batches: the ballots of every
     sub-batch first, then -- behind one warp-uniform branch per iteration, rarely taken -- ONE ``atom.shared.add`` by lane 0 for
     their total (the other lanes add 0 to the box's second word) and the slots from the running prefix of the ballots (a store
-    in every iteration would order the next iteration's loads behind it: 16.5k cycles per sweep against the histogram sweep's
-    9.7k, measured 2026-11-17); a candidate past the list's capacity goes to the dummy slot ``cap`` (the
-    caller takes the list path only when the count fits); with ``with_pos`` the candidates' positions go to ``cpos`` at the
-    same slots. The list ORDER is a placement: the selections rank by pattern value (ties by position pick the same value)
-    and the list tail sorts by position. (Until 2026-11-17 every sub-batch ended in a dynamic ``if n_w > 0`` region with its
-    own atomic: 20-25k cycles per sweep against the histogram sweep's 9k.)"""
+    in every iteration would order the next iteration's loads behind it); a candidate past the list's capacity goes to the
+    dummy slot ``cap`` (the caller takes the list path only when the count fits); with ``with_pos`` the candidates'
+    positions go to ``cpos`` at the same slots. The list ORDER is a placement: the selections rank by pattern value (ties by
+    position pick the same value) and the list tail sorts by position. (One branch and one atomic per iteration, not a
+    dynamic region with its own atomic per sub-batch.)"""
     lane_lt = (Int32(1) << lane) - Int32(1)
     lead = lane == Int32(0)
     dummy = cnt_addr + Int32(4)
@@ -880,9 +908,8 @@ def _compact_sweep_eager(
 ):
     """The early finish's compaction, the EAGER form: every sub-batch of words whose ballot has candidates reserves its slots
     behind its own warp-uniform branch -- the right form when almost every sub-batch is empty (the selected bin's few
-    candidates over the whole share): the branch-free form (`_compact_sweep`, the count tail's and the kept set's, where
-    many candidates are compacted) measured 56 us against this form's 32 us for top-p alone at bf16 32768 on the one-CTA
-    member (2026-11-17 ablation, docs 21.9). The patterns of the selected bin's candidates (``bits >> shift == prefix``, the same
+    candidates over the whole share), unlike the branch-free form (`_compact_sweep`, the count tail's and the kept set's,
+    where many candidates are compacted). The patterns of the selected bin's candidates (``bits >> shift == prefix``, the same
     candidates the pass counted) appended to ``cand`` -- warp-aggregated: a word batch with candidates reserves its slots with
     one ``atom.shared.add`` by lane 0, the lanes' ranks within the ballot place them; a candidate past the list's capacity
     goes to the dummy slot ``CAP`` (the caller takes this path only when the count fits)."""
@@ -951,18 +978,21 @@ def _select_small(
     rem_m: Int64,
     scale_fix: Float32,
     by_mass: cutlass.Constexpr[bool],
+    rel=None,
 ) -> Int32:
     """The exact selection over the compacted candidates (at most ``CAP``, two per lane): the candidates sorted by pattern,
     descending (the bitonic network over shuffles; equal patterns in any order: the result is a pattern value), then the
     ``rem_k``-th largest pattern, or -- the masses in that order with an exact 64-bit prefix over the lanes -- the first pattern
     at which the running mass reaches ``rem_m`` (the first candidate when ``rem_m`` is 0, as the bin scan selects the first
-    non-empty bin). Every warp computes the same value from the same list; no candidate (``n_all == 0``) gives 0."""
+    non-empty bin). Every warp computes the same value from the same list; no candidate (``n_all == 0``) gives 0. The two
+    list words are consumed at once (``rel``): the list may be rewritten by the next step (Rule 11)."""
     i0 = lane
     i1 = lane + Int32(LANES)
     v0 = i0 < n_all
     v1 = i1 < n_all
     p0 = cand[_select(v0, i0, Int32(CAP))]
     p1 = cand[_select(v1, i1, Int32(CAP))]
+    _consume(rel, [p0, p1])
     k0 = _select(v0, Int32(INT_MAX) - p0, Int32(INT_MAX))  # ascending keys = descending patterns; a non-candidate sorts last
     k1 = _select(v1, Int32(INT_MAX) - p1, Int32(INT_MAX))
     k0, k1 = _bitonic64_desc(k0, k1, lane)
@@ -1035,6 +1065,7 @@ def _passes_tail(
     from_logits: cutlass.Constexpr[bool],
     by_mass: cutlass.Constexpr[bool],
     n_pass: cutlass.Constexpr[int],
+    rel=None,
 ) -> Int32:
     """The remaining radix passes (the early finish's other branch): the passes the plain form runs; the pattern is the
     final prefix shifted by the last pass's digit position."""
@@ -1070,6 +1101,7 @@ def _passes_tail(
             kind,
             from_logits,
             by_mass,
+            rel=rel,
         )
     return prefix << PASS_SHIFTS[n_pass - 1]
 
@@ -1099,9 +1131,11 @@ def _finish_small(
     kind: cutlass.Constexpr[int],
     from_logits: cutlass.Constexpr[bool],
     by_mass: cutlass.Constexpr[bool],
+    rel=None,
 ) -> Int32:
     """The early finish: compact the selected bin's candidates (every CTA its share; a cluster's CTAs append the peers' lists
-    through ``mapa``, so every CTA selects over the same set), then the exact rank selection over the list."""
+    through ``mapa``, so every CTA selects over the same set), then the exact rank selection over the list. The box and the
+    peers' counts are consumed at once (``rel``), the peers' list words by their stores (Rule 11)."""
     if tid == Int32(0):
         cbox[0] = Int32(0)
     cute.arch.barrier()
@@ -1128,12 +1162,15 @@ def _finish_small(
     )
     cute.arch.barrier()
     n_all = cbox[0]
+    _consume(rel, [n_all])
     if cutlass.const_expr(C > 1):
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
         off = n_all
+        counts = []
         for sid in cutlass.range_constexpr(C):
             cnt_s = _ld_shared_cluster_i32(_map_shared_rank(cbox.iterator, Int32(sid)))
+            counts.append(cnt_s)
             cnt_s = _select(Int32(sid) == c_rank, Int32(0), cnt_s)
             base_s = _map_shared_rank(cand.iterator, Int32(sid))
             if warp == Int32(0):
@@ -1144,10 +1181,11 @@ def _finish_small(
                     dst = off + j
                     cand[_select(ok & (dst < Int32(CAP)), dst, Int32(CAP))] = v
             off = off + cnt_s
+        _consume(rel, counts)
         n_all = off
         cute.arch.barrier()
     n_all = _imin(n_all, Int32(CAP))
-    return _select_small(cand, n_all, lane, warp, rem_k, rem_m, scale_fix, by_mass)
+    return _select_small(cand, n_all, lane, warp, rem_k, rem_m, scale_fix, by_mass, rel)
 
 
 @cute.jit
@@ -1186,6 +1224,7 @@ def _select_tail(
     from_logits: cutlass.Constexpr[bool],
     by_mass: cutlass.Constexpr[bool],
     n_pass: cutlass.Constexpr[int],
+    rel=None,
 ) -> Int32:
     """After the first two passes: the early finish when the selected bin's candidates fit the list (``small``, a
     cluster-uniform value), else the remaining passes."""
@@ -1215,6 +1254,7 @@ def _select_tail(
             kind,
             from_logits,
             by_mass,
+            rel,
         )
     else:
         result = _passes_tail(
@@ -1248,6 +1288,7 @@ def _select_tail(
             from_logits,
             by_mass,
             n_pass,
+            rel,
         )
     return result
 
@@ -1261,15 +1302,17 @@ def _kept_shortcut(k) -> bool:
     return bool(k.use_k and k.use_p and k.filters.order == "top_k_first")
 
 
-def _list_totals(cand, n_all, lane, scale_fix):
+def _list_totals(cand, n_all, lane, scale_fix, rel=None):
     """The compacted candidates' total fixed-point mass (an exact 64-bit sum, order immaterial) and smallest pattern
-    (INT_MAX when the list is empty): what the mass selection's first pass reports for its fallbacks."""
+    (INT_MAX when the list is empty): what the mass selection's first pass reports for its fallbacks. The two list words
+    are consumed at once (``rel``, Rule 11)."""
     i0 = lane
     i1 = lane + Int32(LANES)
     v0 = i0 < n_all
     v1 = i1 < n_all
     p0 = cand[_select(v0, i0, Int32(CAP))]
     p1 = cand[_select(v1, i1, Int32(CAP))]
+    _consume(rel, [p0, p1])
     q0 = _select(v0, _cvt_rzi_s64_f32(CuteF32.mul(_bitcast_i32_to_f32(p0), scale_fix)), Int64(0))
     q1 = _select(v1, _cvt_rzi_s64_f32(CuteF32.mul(_bitcast_i32_to_f32(p1), scale_fix)), Int64(0))
     tot = q0 + q1
@@ -1283,9 +1326,10 @@ def _list_totals(cand, n_all, lane, scale_fix):
 
 
 # ---- the count selection's list mode -------------------------------------------------------------------------------
-def _list_pass(p: int, lst, n_all, tid, lane, prefix, rem_k, hist, hbase, nthreads: int):
+def _list_pass(p: int, lst, n_all, tid, lane, prefix, rem_k, hist, hbase, nthreads: int, rel=None):
     """One count pass over the gathered list (CTA-local: every CTA holds the same list, so every CTA finds the same
-    digit): clear, the list's candidates of the prefix counted per digit, the scan. Returns ``(prefix, rem_k)``."""
+    digit): clear, the list's candidates of the prefix counted per digit, the scan. Returns ``(prefix, rem_k)``. A list word
+    is consumed by the increment whose address it forms, the bins by the scan (Rule 11)."""
     shift, width = PASS_SHIFTS[p], PASS_WIDTHS[p]
     buf = p % 2
     _clear(hist, buf * (BINS + 1), BINS + 1, tid, Int32(0), nthreads)
@@ -1301,7 +1345,7 @@ def _list_pass(p: int, lst, n_all, tid, lane, prefix, rem_k, hist, hbase, nthrea
         digit = (bits >> shift) & dmask
         _red_inc_u32(_select(ok, cnt_base + digit * 4, dummy))
     cute.arch.barrier()
-    anyhit, sel, ab_c, _, _, _, _ = _scan_bins(hist, hist, hist, hist, buf, lane, False, rem_k, Int64(0), 1)
+    anyhit, sel, ab_c, _, _, _, _ = _scan_bins(hist, hist, hist, hist, buf, lane, False, rem_k, Int64(0), 1, rel)
     prefix = (prefix << width) | _select(anyhit, sel, Int32(0))
     rem_k = _select(anyhit, rem_k - ab_c, rem_k)
     return prefix, rem_k
@@ -1339,6 +1383,7 @@ def _count_tail(
     kind: cutlass.Constexpr[int],
     from_logits: cutlass.Constexpr[bool],
     n_pass: cutlass.Constexpr[int],
+    rel=None,
 ):
     """After the count selection's first pass: when the selected bin's candidates fit the list (``small``, cluster-uniform) they
     are compacted WITH their positions -- and when the candidates ABOVE the bin fit too (``all_fit``) those as well, so that
@@ -1348,7 +1393,8 @@ def _count_tail(
     by exact rank when at most ``CAP`` entries (the ``k_all``-th largest over the whole list with the entries above, the
     ``rem_k``-th within the bin alone), else by CTA-local histogram passes over the list (the entries above the bin do not
     match the prefix and are not counted); otherwise the remaining passes run over the words. Returns ``(the threshold
-    pattern, the list's count when it holds the kept set, else -1)``."""
+    pattern, the list's count when it holds the kept set, else -1)``. The box and the peers' counts are consumed at once
+    (``rel``), the peers' list words by their stores, before the cluster arrive that releases the lists (Rule 11)."""
     pattern = Int32(0)
     n_list = Int32(-1)
     if small:
@@ -1388,19 +1434,24 @@ def _count_tail(
         )
         cute.arch.barrier()
         n_all = cbox[0]
+        _consume(rel, [n_all])
         if cutlass.const_expr(C > 1):
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
             off = n_all
+            counts = []
             for sid in cutlass.range_constexpr(C):
                 cnt_s = _ld_shared_cluster_i32(_map_shared_rank(cbox.iterator, Int32(sid)))
+                counts.append(cnt_s)
                 cnt_s = _select(Int32(sid) == c_rank, Int32(0), cnt_s)
                 base_s = _map_shared_rank(lst.iterator, Int32(sid))
                 base_p = _map_shared_rank(lpos.iterator, Int32(sid))
                 n_s = (cnt_s + Int32(nthreads - 1)) // Int32(nthreads)
                 for s in range(n_s):
                     j = tid + s * Int32(nthreads)
-                    ok = j < cnt_s
+                    # the loads stop at the capacity: a pass 0 without a hit (fewer candidates than k, an invalid row) compacts
+                    # every candidate, and a read past a peer's list runs past its shared memory window
+                    ok = (j < cnt_s) & (j < Int32(CAP_L))
                     v = _ld_shared_cluster_i32(base_s + _select(ok, j, Int32(0)) * 4)
                     g = _ld_shared_cluster_i32(base_p + _select(ok, j, Int32(0)) * 4)
                     dst = off + j
@@ -1409,6 +1460,7 @@ def _count_tail(
                     lpos[slot] = g
                 off = off + cnt_s
             n_all = off
+            _consume(rel, counts)
             cute.arch.cluster_arrive()  # every CTA has read the peers' lists (the list may alias the mass slots)
             cute.arch.cluster_wait()
         n_all = _imin(n_all, Int32(CAP_L))
@@ -1423,12 +1475,13 @@ def _count_tail(
                 Int64(0),
                 Float32(0.0),
                 False,
+                rel,
             )
         else:
             pre = prefix
             rk = rem_k
             for p in cutlass.range_constexpr(1, n_pass):
-                pre, rk = _list_pass(p, lst, n_all, tid, lane, pre, rk, hist, hbase, nthreads)
+                pre, rk = _list_pass(p, lst, n_all, tid, lane, pre, rk, hist, hbase, nthreads, rel)
             pattern = pre << PASS_SHIFTS[n_pass - 1]
     else:
         pre = prefix
@@ -1465,6 +1518,7 @@ def _count_tail(
                 kind,
                 from_logits,
                 False,
+                rel=rel,
             )
         pattern = pre << PASS_SHIFTS[n_pass - 1]
     return pattern, n_list
@@ -1482,10 +1536,12 @@ def _list_filter(
     tid: Int32,
     lane: Int32,
     nthreads: cutlass.Constexpr[int],
+    rel=None,
 ) -> Int32:
     """The kept entries of the count tail's list (pattern ``>= thr_bits``, positive) compacted with their positions into the
     tail's list (every CTA holds the same count-tail list, so every CTA builds a list of the same entries); returns the count
-    (CTA-uniform; past ``CAP`` the entries went to the dummy slot and the caller takes the dense path)."""
+    (CTA-uniform; past ``CAP`` the entries went to the dummy slot and the caller takes the dense path). The list words are
+    consumed by their stores, the count at once (``rel``, Rule 11)."""
     if tid == Int32(0):
         cbox[0] = Int32(0)
     cute.arch.barrier()
@@ -1508,7 +1564,9 @@ def _list_filter(
         cand[slot] = b
         cpos[slot] = g
     cute.arch.barrier()
-    return cbox[0]
+    n_all = cbox[0]
+    _consume(rel, [n_all])
+    return n_all
 
 
 def _radix_select(
@@ -1586,6 +1644,7 @@ def _radix_select(
             rx.from_logits,
             False,
             dbg,
+            rel=rx.rel,
         )
         small = sel_c <= Int32(CAP_L)
         all_fit = (sel_c + (goal_k - rem_k)) <= Int32(CAP_L)  # the bin's candidates plus every candidate above it
@@ -1620,9 +1679,11 @@ def _radix_select(
             rx.kind,
             rx.from_logits,
             n_pass,
+            rx.rel,
         )
         if C > 1:
             peers.n_cluster_exchanges += n_pass + 2
+        _end_count(k, n_pass)
         return prefix, tot_c, tot_m, min_pos, n_list
     for p in range(EARLY_AFTER if use_ef else n_pass):
         prefix, rem_k, rem_m, mp, tot_c, tot_m, sel_c = _pass(
@@ -1657,6 +1718,7 @@ def _radix_select(
             rx.from_logits,
             by_mass,
             dbg,
+            rel=rx.rel,
         )
         if C > 1:
             peers.n_cluster_exchanges += 1
@@ -1704,6 +1766,7 @@ def _radix_select(
             rx.from_logits,
             by_mass,
             n_pass,
+            rx.rel,
         )
         if C > 1:
             peers.n_cluster_exchanges += 1
@@ -1711,7 +1774,24 @@ def _radix_select(
         prefix = prefix << PASS_SHIFTS[n_pass - 1]
     if by_mass:
         min_pos = red.reduce(min_pos, "min", peers)
+    else:
+        _end_count(k, n_pass, use_ef)
     return prefix, tot_c0, tot_m0, min_pos, Int32(-1)
+
+
+def _end_count(k, n_pass: int, early: bool = False):
+    """The end of a count selection. The kernel's next writers follow it without a barrier of their own in front of the
+    write -- the box reset by thread 0 of the list filter or the kept compaction, the mass selection's clears of the mass
+    slots (which hold the count selection's list) and of histogram buffer 0 -- while other warps may still read the box,
+    the list or the last scan's bins: this barrier orders those reads first, and as every word read is consumed already
+    (``_Release``), it is their release too (Rule 11). In a cluster the barrier is the cluster's where the peers read this
+    CTA's storage remotely: with an odd pass count the last pass's bins are in buffer 0, which a mass selection clears
+    first; after the early finish (``early``) its gather read this CTA's box and list (in the mass slots with top-p)."""
+    if k.C > 1 and ((n_pass % 2 == 1 and k.use_p) or early):
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+    else:
+        cute.arch.barrier()
 
 
 def _masked_sum(k, leaf, peers, thr_bits):

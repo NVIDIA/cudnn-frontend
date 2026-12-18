@@ -1,5 +1,9 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/stream.py (e9d1911de3dc).
+
 """The request-keyed random stream of the batch-invariant samplers (``stream.philox4x32-10.splitmix-key.v1``), as an
 exact integer specification.
 
@@ -8,9 +12,9 @@ exact integer specification.
 * **counter**: Philox4x32-10 (Random123 / CUDA ``curand``: multipliers ``0xD2511F53``, ``0xCD9E8D57``, Weyl constants
   ``0x9E3779B9``, ``0xBB67AE85``, ten rounds) on the counter ``(n, 0, 0, 0)`` gives the four 32-bit words of block
   ``n``: ``word(i) = block(i >> 2)[i & 3]`` is what ``curand_init(K, 0, 0)`` followed by ``i`` calls of ``curand``
-  returns. **No batch term anywhere**: a row's words depend on its key alone, never on its slot in the batch (the
-  operator's own samplers seed ``curand_init(seed, slot, offset)``: the slot is the Philox subsequence there, so a row's
-  draw changes with its position; under ``batch_invariant=True`` it cannot);
+  returns. **No batch term anywhere**: a row's words depend on its key alone, never on its slot in the batch (a sampler
+  that seeds ``curand_init(seed, slot, offset)`` makes the slot the Philox subsequence, so a row's draw changes with its
+  position; under ``batch_invariant=True`` it cannot);
 * **draws**: a class consumes whole blocks: draw ``d`` of a call reads block ``d``; the fp32 lane is word 0 of the
   block, the fp64 lane words 1 and 2, so enabling one lane never shifts the other (``words(key, d)``);
 * **uniforms**: ``uniform32(w) = add(mul(cvt.rn.f32.u32(w), 2^-32), 2^-33)`` (``curand_uniform``'s conversion: one
@@ -19,8 +23,9 @@ exact integer specification.
   ``(2 z + 1) * 2^-53`` (exact in binary64; in (0, 1), symmetric about 1/2, never 0 or 1).
 
 Everything here is integer arithmetic plus the two declared conversions; the CPU model below is the specification, the
-device helpers (``stream_kernel.py``) are checked against it word for word, and ``lean/BIKernels/Stream.lean`` states
-the round function and the key layout and decides the published vectors.
+device helpers (``stream_kernel.py``) are checked against it word for word, and
+``test/python/sampling/cutedsl/lean/BIKernels/Stream.lean`` states the round function and the key layout and decides the
+published vectors.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ import hashlib
 import struct
 from typing import List, Tuple
 
-from ..fp_interface import exact as fp32
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
 
 MASK32 = 0xFFFFFFFF
 MASK64 = 0xFFFFFFFFFFFFFFFF

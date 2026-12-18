@@ -1,5 +1,9 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/draw_kernel.py (e9d1911de3dc).
+
 """The ``sample.icdf.v1`` kernel (``draw_spec.py``): the row class's passes, then the draw as a reading of the canonical
 sum tree.
 
@@ -16,7 +20,44 @@ or its gather index lies outside the source rows. The uniform is the fp32 lane o
 kernel from ``(seed, offset)`` of the row (``stream_kernel.py``'s Philox helpers).
 
 The kernel is built on the row kernel's plumbing (``kernel.py``: the loader, the peers, the tiled copies, the
-predicates); its own cache module (``stream_kernel.DRAW_MODULE``), so an edit here never recompiles the row kernels.
+predicates); its compiled objects carry their own cache-key prefix (``stream_kernel.DRAW_MODULE``). The operands a
+specialisation does not read (the gather indices, the per-row temperatures, the log-probability output) are compiled out:
+``None`` at compile and at launch, read only under the ``const_expr`` of the specialisation. So is the per-row validity
+word, which no entry reads (a row's validity is its token's sign): the kernel stores it only when the slot is a tensor.
+
+Shared memory (one dynamic allocation per CTA) and its releases (``python/cudnn/AGENTS.md`` Rule 11):
+
+========  =====================================  =========================================  ==========================================
+buffer    written                                read                                       released (rewritten / freed) behind
+========  =====================================  =========================================  ==========================================
+smem_x    once per CTA: by ``cp.async``          by the thread that wrote each element      never refilled: no release site
+          (``stage == "smem"``), or by the       (every pass and the crossing pass)
+          register staging of a long share
+xbuf      the cross-warp exchange of each pass   by the row's warps (``ld.shared``) after   the row kernel's peers (``kernel.py``): the
+          (``W > 1``), one word per lane         the publishing CTA barrier                 CTA barrier in front of the next exchange's
+                                                                                            stores, behind the release-zero fold of
+                                                                                            every word this thread loaded from
+                                                                                            ``xbuf`` in the previous exchange (its
+                                                                                            barrier ID, or a store to ``sink``)
+ibuf      once per kernel, by the integer        by the row's warps (``ld.shared``) after   written once (one reduction per kernel,
+          reduction (``W > 1``)                  the publishing CTA barrier                 checked at trace time): no release site
+cbuf      the cross-CTA exchange of each pass    by the cluster's CTAs                      the row kernel's peers: each
+          (``C > 1``), one word per lane         (``ld.shared::cluster``) after the         ``barrier.cluster.arrive`` in front of the
+                                                 publishing cluster barrier                 next exchange's stores and the final one
+                                                                                            before exit follows a store to ``sink`` of
+                                                                                            the release-zero fold of every word this
+                                                                                            thread loaded from a peer's ``cbuf`` or
+                                                                                            ``icbuf`` since its previous release
+icbuf     once per kernel, by the integer        by the cluster's CTAs                      written once: released only by the final
+          reduction (``C > 1``)                  (``ld.shared::cluster``) after the         cluster arrive before exit, whose ``sink``
+                                                 publishing cluster barrier                 store folds these remote loads too
+sink      one word per thread (``W > 1`` or      never                                      not a stage: the store only orders the
+          ``C > 1``)                                                                        loads before the barrier or the arrive
+========  =====================================  =========================================  ==========================================
+
+The release-zero is the kernel's last argument (the host passes the literal 0) and its only use is
+``release_zero(rz_arg)``; the folds are integer instructions on the loaded registers' bits, so no floating-point
+operation of the dataflow moves.
 """
 
 from __future__ import annotations
@@ -29,8 +70,15 @@ from cutlass import Boolean, Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .. import canon, jit
-from .cute_ext import CuteF32
+from cudnn._cutlass_compat import SmemAllocator
+from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.device import device_context, resolve_device
+from cudnn.frost.tile_dsl.consume import release_zero
+from cudnn.quantize.batch_invariant import canon
+from cudnn.quantize.batch_invariant.blocks import compile_options
+from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+from cudnn.quantize.batch_invariant.layout import sanitize_symbol_name
+
 from .kernel import (
     NAN,
     NEG_INF,
@@ -56,6 +104,7 @@ from .stream_kernel import (
 #: and spilled at 256 elements per thread; the dispatcher never picks such a share, user configs may).
 STAGE_ABOVE_ELEMS = 128
 INT_MAX = 0x7FFFFFFF
+DRAW_SYMBOL = "cudnn_bi_sampling_draw"  # the exported symbol of the cached object
 
 
 @dsl_user_op
@@ -166,7 +215,11 @@ class _DrawLoader(_RowLoader):
 class _DrawPeers(_CutePeers):
     """The hardware peers of ``lse.row`` plus a recorder: during the sum pass it keeps the butterfly partner of every
     lane step and the sibling lists of the warp and CTA exchanges (the tree's nodes the draw's prefixes are made of), and
-    it reduces the draw's two integers (first crossing: min; last positive: max) over the same levels."""
+    it reduces the draw's two integers (first crossing: min; last positive: max) over the same levels.
+
+    The exchanges' releases are the row kernel's (``rz`` / ``sink`` / ``sink_slot``, Rule 11). The integer reduction runs
+    once per kernel, so ``ibuf`` and ``icbuf`` are written once: its remote ``icbuf`` loads join the row kernel's record of
+    remote loads, which the final cluster arrive (:meth:`finish`) folds into its ``sink`` store."""
 
     def __init__(
         self,
@@ -180,14 +233,18 @@ class _DrawPeers(_CutePeers):
         icbuf=None,
         W=1,
         C=1,
+        rz=None,
+        sink=None,
+        sink_slot=None,
     ):
         """The row kernel's peers with the integer-reduce buffers and the recording state."""
-        super().__init__(xbuf, group, warp_id, lane_id, cbuf, cta_rank)
+        super().__init__(xbuf, group, warp_id, lane_id, cbuf, cta_rank, rz=rz, sink=sink, sink_slot=sink_slot)
         self.ibuf, self.icbuf, self.W, self.C = ibuf, icbuf, W, C
         self.recording = False
         self.lane_partners: dict = {}
         self.warp_sibs = None
         self.cta_sibs = None
+        self.int_reduced = False
 
     def shuffle_xor(self, key, value, mask):
         """The engine's butterfly step; during the sum pass the partner's value is recorded per mask."""
@@ -211,6 +268,10 @@ class _DrawPeers(_CutePeers):
     def int_reduce(self, first, last):
         """The exact integer reduction of the two addresses over lanes, warps and CTAs: ``first`` by
         minimum, ``last`` by maximum."""
+        # ibuf / icbuf have no release site because they are written once: a second reduction would rewrite them while the
+        # first one's loads may be pending (Rule 11)
+        assert not self.int_reduced, "the integer reduction runs once per kernel"
+        self.int_reduced = True
         for mask in (1, 2, 4, 8, 16):
             first = _imin(first, cute.arch.shuffle_sync_bfly(first, offset=mask))
             last = _imax(last, cute.arch.shuffle_sync_bfly(last, offset=mask))
@@ -232,18 +293,19 @@ class _DrawPeers(_CutePeers):
             off0 = cute.crd2idx((self.group, 0, self.lane_id), self.icbuf.layout) * 4
             off1 = cute.crd2idx((self.group, 1, self.lane_id), self.icbuf.layout) * 4
             for b in bases:
-                first = _imin(first, _ld_shared_cluster_i32(b + off0))
-                last = _imax(last, _ld_shared_cluster_i32(b + off1))
+                v0 = _ld_shared_cluster_i32(b + off0)
+                first = _imin(first, v0)
+                v1 = _ld_shared_cluster_i32(b + off1)
+                last = _imax(last, v1)
+                self.cbuf_loaded += [v0, v1]  # the remote loads the final cluster arrive (finish) releases
         return first, last
 
 
-# PDL is a runtime launch argument of every kernel (2026-11-18): the `griddepcontrol` instructions are always emitted and have
-# no effect unless the launch carries the attribute. The temperature form, the index gather and the log-probability output
-# STAY compile-time variants of this kernel: the register-resident 512-thread kernel (152064 x 4096) holds 128 of its 128
-# registers with the host scale as a constant-bank operand; a per-row scale costs one live register and the log-probability
-# chain two across the crossing phase, and the variants carrying them spill (144 / 80 bytes of stack, 1.27-1.34x at that cell,
-# measured on Rubin) -- folded in as runtime flags, the plain path inherited the spill. The K5 kernels have the headroom and
-# fold everything; the lse kernels, like this one, fold PDL only (the per-row scale cost them 2-12 %).
+# PDL is a runtime launch argument of every kernel: the `griddepcontrol` instructions are always emitted and have no effect
+# unless the launch carries the attribute. The temperature form, the index gather and the log-probability output STAY
+# compile-time variants of this kernel: the register-resident 512-thread kernel holds all of its 128 registers with the host
+# scale as a constant-bank operand; a per-row scale costs one live register and the log-probability chain two across the
+# crossing phase, so the variants carrying them spill -- folded in as runtime flags, the plain path would carry the spill.
 
 
 class DrawRowKernel:
@@ -310,6 +372,8 @@ class DrawRowKernel:
         b += self.rows * 2 * self.W * LANES * 4 if self.W > 1 else 0  # the integer reduce
         if self.C > 1:
             b += self.rows * self.n_entries_cta * LANES * 4 + self.rows * 2 * LANES * 4
+        if self.W > 1 or self.C > 1:
+            b += self.num_threads * 4  # the sink words of the releases (Rule 11)
         if self.stage_tile:
             b += self.tile_bytes + 128
         return b + 128
@@ -349,6 +413,7 @@ class DrawRowKernel:
             N,
             self._tv_layout(self.vec),
             (self.rows, BLOCK),
+            Int32(0),  # the release-zero (Rule 11): always 0, and the kernel never learns it
         )
         if cutlass.const_expr(self.C > 1):
             k.launch(
@@ -386,7 +451,9 @@ class DrawRowKernel:
         N: Int32,
         tv_layout: cute.Layout,
         tiler_mn: cute.Shape,
+        rz_arg: Int32,
     ):
+        rz = release_zero(rz_arg)  # the release-zero argument's only use (Rule 11)
         fp = CuteF32
         bidx, _, _ = cute.arch.block_idx()
         cute.arch.griddepcontrol_wait()  # no effect unless the launch carried the PDL attribute (a runtime launch argument)
@@ -413,14 +480,14 @@ class DrawRowKernel:
             src = mIdx[row_c]
             src_ok = (src >= 0) & (src < Msrc)
             src_c = _select(src_ok, src, Int64(0))
-            tile_row = src_c.to(Int32)
+            tile_row = src_c  # Int64: an index of 2^31 or more into a source of more than 2^31 rows
         else:
             src_c = row_c
             tile_row = rg
 
-        # ---- shared memory ------------------------------------------------------------------------------------------
-        smem = cutlass.utils.SmemAllocator()
-        xbuf = cbuf = smem_x = ibuf = icbuf = None
+        # ---- shared memory (and the releases' sink) ---------------------------------------------------------------------
+        smem = SmemAllocator()
+        xbuf = cbuf = smem_x = ibuf = icbuf = sink = None
         if cutlass.const_expr(self.stage_tile):
             smem_x = smem.allocate_tensor(
                 mX.element_type,
@@ -441,6 +508,8 @@ class DrawRowKernel:
                 byte_alignment=16,
             )
             icbuf = smem.allocate_tensor(Int32, cute.make_layout((rows, 2, LANES)), byte_alignment=16)
+        if cutlass.const_expr(W > 1 or C > 1):
+            sink = smem.allocate_tensor(Int32, cute.make_layout(self.num_threads), byte_alignment=16)
 
         in_bits = self.vec * mX.element_type.width
         thr_x, atom_x = _tiled_copy(mX, in_bits, tv_layout, tiler_mn, vtid)
@@ -482,7 +551,21 @@ class DrawRowKernel:
         if cutlass.const_expr(self.stage_tile and self.cfg.stage != "smem"):
             loader.stage_from_regs(smem_x, cta_base)
             cute.arch.barrier()
-        peers = _DrawPeers(xbuf, row_in_cta, w, lane_idx, cbuf, c_rank, ibuf, icbuf, W, C)
+        peers = _DrawPeers(
+            xbuf,
+            row_in_cta,
+            w,
+            lane_idx,
+            cbuf,
+            c_rank,
+            ibuf,
+            icbuf,
+            W,
+            C,
+            rz=rz,
+            sink=sink,
+            sink_slot=warp_idx * LANES + lane_idx,
+        )
 
         # ===== the weights' tree: (max pass,) sum pass with the peers recording ======================================
         nm = Float32(0.0)
@@ -527,7 +610,8 @@ class DrawRowKernel:
                 if c_rank == 0:
                     if row_ok:
                         mTok[row] = token
-                        mValid[row] = _select(valid, Int32(1), Int32(0))
+                        if cutlass.const_expr(mValid is not None):
+                            mValid[row] = _select(valid, Int32(1), Int32(0))
         if cutlass.const_expr(self.return_logprob):
             tok_c = _select(valid, token, Int32(0))
             xt = mX[src_c, tok_c].to(Float32)
@@ -540,6 +624,8 @@ class DrawRowKernel:
                             mLogp[row] = lp
         peers.finish()
         cute.arch.griddepcontrol_launch_dependents()
+
+    kernel.set_name_prefix("cudnn")
 
 
 def _block_totals(plan, state, kpw):
@@ -617,7 +703,7 @@ def kernel_name(
 ) -> str:
     """The cache object's name: one per (dtype, Kp bucket, config, input kind, temperature form, gather, log-probability
     output); PDL is a runtime launch argument (``enable_pdl`` is accepted and ignored)."""
-    return jit.sanitize_symbol_name(
+    return sanitize_symbol_name(
         f"draw_{'logits' if from_logits else 'probs'}_{dtype_str}_Kp{Kp}_{cfg.describe()}_{'trow' if temp_rows else 'tconst'}"
         f"{'_idx' if has_indices else ''}{'_lp' if return_logprob else ''}"
     )
@@ -649,10 +735,14 @@ def get_compiled_kernel(
     has_indices: bool,
     return_logprob: bool,
     enable_pdl: bool,
+    device=None,
 ):
     """The compiled kernel serving vocabulary ``N``: one per (dtype, Kp bucket, config, input kind, temperature form,
-    index gather, log-probability output); ``N``, ``M``, the row stride and PDL are runtime arguments (``enable_pdl`` is
-    accepted and ignored)."""
+    index gather, log-probability output, CUDA device); ``N``, ``M``, the row stride and PDL are runtime arguments
+    (``enable_pdl`` is accepted and ignored). ``device`` is the CUDA ordinal (or ``torch.device``) the kernel is built for
+    and launched on, the current device when omitted. ``kernel(x, seeds, offsets, indices, tokens, valid, logp,
+    temperature, c, draw, M, Msrc, N, pdl)`` with ``None`` in the slots the specialisation compiles out (no gather, no
+    log-probability output, no per-row temperatures) and in ``valid``."""
     return _compile_bucket(
         *_key(
             dtype_str,
@@ -663,44 +753,15 @@ def get_compiled_kernel(
             has_indices,
             return_logprob,
             enable_pdl,
-        )
-    )
-
-
-def precompile(
-    dtype_str: str,
-    N: int,
-    cfg: LSEConfig,
-    from_logits: bool,
-    temp_rows: bool,
-    has_indices: bool,
-    return_logprob: bool,
-    enable_pdl: bool,
-) -> None:
-    """Compile the kernel serving ``N`` into the on-disk cache without loading it, outside the op family's module lock
-    (:func:`jit.precompile`): what a precompile pool's worker calls. ``get_compiled_kernel`` holds the lock for the whole build
-    (concurrent processes missing the same kernel compile it once), so workers compiling different kernels of one family
-    through it would run serially."""
-    jit.precompile(
-        DRAW_MODULE,
-        *_spec(
-            *_key(
-                dtype_str,
-                N,
-                cfg,
-                from_logits,
-                temp_rows,
-                has_indices,
-                return_logprob,
-                enable_pdl,
-            )
         ),
+        resolve_device(device),
     )
 
 
 def _spec(dtype_str, Kp, cfg, from_logits, temp_rows, has_indices, return_logprob, enable_pdl):
-    """The cache object's name and the compile function of one Kp bucket and specialisation."""
-    from ..fp_interface.cute import get_cutlass_dtype
+    """The cache object's name and the compile function of one Kp bucket and specialisation (``compile_fn(device)``,
+    called under that device's context)."""
+    from cudnn.quantize.batch_invariant.fp_interface.cute import get_cutlass_dtype
 
     dtype = get_cutlass_dtype(dtype_str)
     name = kernel_name(
@@ -714,7 +775,7 @@ def _spec(dtype_str, Kp, cfg, from_logits, temp_rows, has_indices, return_logpro
         enable_pdl,
     )
 
-    def compile_fn():
+    def compile_fn(device: int):
         obj = DrawRowKernel(dtype, Kp, cfg, from_logits, temp_rows, has_indices, return_logprob)
         sym_m, sym_n = cute.sym_int(64), cute.sym_int(32)
         x = cute.runtime.make_fake_tensor(
@@ -725,22 +786,23 @@ def _spec(dtype_str, Kp, cfg, from_logits, temp_rows, has_indices, return_logpro
         )
 
         def vector(dt, align):
-            # every per-row vector has its own size symbol: the FFI entry then checks ndim / dtype only, so the unused
-            # ones may be small dummies
+            # every per-row vector has its own size symbol: the FFI entry checks ndim / dtype only
             return cute.runtime.make_fake_tensor(dt, (cute.sym_int(32),), (1,), assumed_align=align)
 
+        # the operands this specialisation does not read are compiled out: None here and at every launch (Rule 8, R3);
+        # the validity word is never read by an entry, so its store is compiled out as well
         args = (
             x,
             vector(Int64, 8),
             vector(Int64, 8),
-            vector(Int64, 8),
+            vector(Int64, 8) if has_indices else None,
             vector(Int32, 4),
-            vector(Int32, 4),
-            vector(Float32, 4),
-            vector(Float32, 4),
+            None,
+            vector(Float32, 4) if return_logprob else None,
+            vector(Float32, 4) if temp_rows else None,
         )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        return cute.compile(
+        return compile_cached(
             obj,
             *args,
             Float32(1.0),
@@ -750,7 +812,9 @@ def _spec(dtype_str, Kp, cfg, from_logits, temp_rows, has_indices, return_logpro
             Int32(1),
             Int32(0),
             stream_fake,
-            options="--enable-tvm-ffi",
+            cache_key=f"{DRAW_MODULE}_v1_{name}",
+            symbol=DRAW_SYMBOL,
+            options=compile_options(device),
         )
 
     return name, compile_fn
@@ -758,6 +822,9 @@ def _spec(dtype_str, Kp, cfg, from_logits, temp_rows, has_indices, return_logpro
 
 @functools.cache
 def _compile_bucket(*key):
-    """Compile, or load from the cache, the kernel of one compile key (the serving path: the module lock is held for the
-    whole build)."""
-    return jit.build_and_load(DRAW_MODULE, *_spec(*key))
+    """Compile, or load from the compiled cache, the kernel of one compile key (its last element the CUDA ordinal): the
+    in-process cache is keyed by the device as well, so a kernel never serves another device's launch."""
+    *spec_key, device = key
+    _, compile_fn = _spec(*spec_key)
+    with device_context(device):
+        return compile_fn(device)

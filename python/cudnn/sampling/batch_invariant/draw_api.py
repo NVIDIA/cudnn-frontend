@@ -1,22 +1,34 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/draw_api.py (e9d1911de3dc).
+
 """Torch-facing entry points of the draw class ``sample.icdf.v1``.
 
-:func:`sampling_from_probs_batch_invariant` is what :func:`flashinfer.sampling.sampling_from_probs` runs under
-``batch_invariant=True``, :func:`sampling_from_logits_batch_invariant` what :func:`flashinfer.sampling.sampling_from_logits`
-runs: one token per output row by the inverse CDF over the canonical sum tree of the row's weights (the probabilities as
-given, or the ``lse.row`` weights ``e_j = ex2((x_j - m) c)`` of the logits), from the fp32 uniform of the request-keyed
-stream (``stream.py``). The RNG is the class's own: a row's key is ``(seed, offset)`` -- the per-row tensors as given, one
-key per output row; a scalar, a length-one tensor or the pair FlashInfer reserves from the ``generator`` exactly as the
-operator's own path does serves a single row, and a call with more rows and such a shared key raises ``ValueError``
-(every row would draw at the same uniform: identical rows identical tokens) -- and the draw index is the Philox counter;
-the row's slot in the batch enters nothing, so the token is a function of (row, seed, offset) alone. The uniforms are not those of the operator's own samplers for any slot (those seed
-``curand_init(seed, slot, offset)``).
+The public functions (``cudnn.ops.sampling``, defined in :mod:`.api`) serve ``batch_invariant=True`` only:
+
+* :func:`from_probs_forward`: one token per output row of unnormalised weights;
+* :func:`from_logits_forward`: one token per output row of logits, drawn from the ``lse.row`` weights
+  ``e_j = ex2((x_j - m) c)`` without materialising the probabilities, and with ``return_logprob`` the drawn token's
+  log-probability from the same statistics.
+
+Both draw by the inverse CDF over the canonical sum tree of the row's weights, from the fp32 uniform of the
+request-keyed stream (``stream.py``). The RNG is the class's own: a row's key is ``(seed, offset)`` -- the per-row tensors
+as given, one key per output row; a scalar, a length-one tensor or the pair reserved from a ``generator`` (:mod:`._keys`,
+the reservation FlashInfer's samplers make) serves a single row, and a call with more rows and such a shared key raises
+``ValueError`` (every row would draw at the same uniform: identical rows identical tokens) -- and the draw index is the
+Philox counter; the row's slot in the batch enters nothing, so the token is a function of (row, seed, offset) alone. The
+uniforms are not those of a sampler that seeds ``curand_init(seed, slot, offset)``, for any slot. Under CUDA graph
+capture the keys must be tensors (the kernel reads them at every replay): a pair reserved from a generator during the
+capture would be fixed into the graph, so such a call raises ``ValueError``.
 
 :func:`draw` is the generic entry the tests drive (``config=`` to force a member of the enumerated space, ``sm_count=``
 to ask the dispatcher for another part's pick, ``draw=`` the block index, ``return_logprob`` the drawn token's
-log-probability from the same statistics). Every unsupported input raises
-:class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back.
+log-probability from the same statistics); :func:`sampling_from_probs_batch_invariant` and
+:func:`sampling_from_logits_batch_invariant` are the class's entries with the argument forms of the FlashInfer functions
+they serve (``config=`` / ``sm_count=``), returning tensors. Every unsupported input raises
+(:class:`BatchInvariantUnsupportedError` for an input outside the class); nothing falls back.
 """
 
 from __future__ import annotations
@@ -25,11 +37,15 @@ from typing import Dict, Optional, Tuple, Union
 
 import torch
 
-from ..support import check_no_overlap, out_buffer, scratch, unsupported
+from cudnn._api import kernel_range
+from cudnn.frost.pdl import graph_pdl_default
+
+from ._keys import _validate_and_convert_seed_offset, draw_increment, get_seed_and_offset
+from ._support import check_no_overlap, out_buffer, unsupported
 from .api import (
     _DTYPE_STR,
+    MAX_GRID_X,
     _aligned_rows,
-    _dummy,
     _pdl,
     _rows,
     _temperature,
@@ -64,6 +80,23 @@ def _check_input(x: torch.Tensor, name: str) -> int:
     )
 
 
+def check_draw_launch_grid(config: LSEConfig, M: int, cls: str = CLASS) -> None:
+    """Refuse ``M`` output rows of the draw classes that one launch of ``config`` cannot cover
+    (:class:`BatchInvariantUnsupportedError` naming ``cls``: ``sample.icdf.v1``, or ``sample.icdf.v1+support.row.v1`` for
+    the truncated draws; the row class's rule is ``api.check_launch_grid``): the draw kernels launch
+    ``ceil(M / rows_per_cta)`` row groups of ``cluster`` CTAs along grid X -- the whole
+    cluster, also where only some of its CTAs own a block of the row (``DrawSupportKernel`` holds one row per CTA group:
+    ``M * cluster``) -- with no grid-stride loop, and CUDA's grid X stops at ``2^31 - 1`` (the DSL narrows a larger one
+    to 32 bits). Host arithmetic only."""
+    grid_x = -(-M // config.rows_per_cta) * config.cluster
+    if grid_x > MAX_GRID_X:
+        raise unsupported(
+            cls,
+            f"{M} rows with the configuration {config.describe()} (a grid of {grid_x} CTAs along X)",
+            "CUDA's grid-X limit of 2^31 - 1 CTAs (one launch, no grid-stride loop)",
+        )
+
+
 def _shared_key_error(M: int) -> ValueError:
     """The refusal of a key shared by several output rows (the operator takes ``seed`` / ``offset`` both as tensors or both
     as scalars, so the per-row form is two tensors, at least one with a value per output row)."""
@@ -73,6 +106,22 @@ def _shared_key_error(M: int) -> ValueError:
         "(scalars, length-one tensors or a bare generator) would give every row the same uniform, so identical rows would "
         "draw identical tokens"
     )
+
+
+def _capture_key_error() -> ValueError:
+    """The refusal of keys left to a generator while the launch stream is capturing a CUDA graph."""
+    return ValueError(
+        "a batch-invariant draw captured in a CUDA graph needs explicit keys: pass seed and offset as int64 / uint64 "
+        "tensors on the input's device (one value per output row), which the captured kernel reads at every replay; a "
+        "(seed, offset) pair reserved from a generator during the capture would be fixed into the graph, so every replay "
+        "would draw the same tokens"
+    )
+
+
+def _capturing(device) -> bool:
+    """Whether the current stream of ``device`` is capturing a CUDA graph."""
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def _signed64(v: int) -> int:
@@ -89,6 +138,7 @@ def _row_keys(seed, offset, M: int, device) -> Tuple[torch.Tensor, torch.Tensor]
 
     def one(v, name):
         if isinstance(v, torch.Tensor):
+            v = v.resolve_neg()  # a negative view by its logical values (itself when the bit is clear)
             if v.dtype == torch.int64 and v.device == device and v.dim() == 1 and v.shape[0] == M and v.is_contiguous():
                 return (
                     v,
@@ -115,18 +165,34 @@ def _row_keys(seed, offset, M: int, device) -> Tuple[torch.Tensor, torch.Tensor]
     return s, o
 
 
-def _resolve_keys(seed, offset, generator, increment: int, M: int, device):
-    """FlashInfer's own key resolution: without both ``seed`` and ``offset`` the pair is reserved from the generator
-    (``get_seed_and_offset``, the same increment as the operator's path), then both are validated as the operator
-    validates them (both tensors or both scalars; int64 / uint64, 1-D, one value or one per output row)."""
-    from ...sampling import _validate_and_convert_seed_offset, get_seed_and_offset
+def _check_per_row_keys(seed, offset, M: int) -> None:
+    """Refuse a key shared by all of ``M > 1`` output rows before either key is converted: two Python ints or two
+    one-value tensors key every row alike (:func:`_shared_key_error`)."""
+    if M > 1 and (not isinstance(seed, torch.Tensor) or seed.numel() == 1) and (not isinstance(offset, torch.Tensor) or offset.numel() == 1):
+        raise _shared_key_error(M)
 
+
+def _resolve_keys(seed, offset, generator, increment: int, M: int, device):
+    """The key resolution of the public entries: without both ``seed`` and ``offset`` the pair is reserved from the
+    generator (:func:`._keys.get_seed_and_offset`, the reservation FlashInfer's samplers make, ``increment`` offsets) -- for
+    one output row only, and never while the device's current stream is capturing a CUDA graph (both refused before the
+    generator advances) -- then both are validated (both tensors or both scalars; int64 / uint64, 1-D, one value or one
+    per output row, not one value for every row) and returned as given: the draw converts them (:func:`_row_keys`) after
+    its overlap check, which reads the caller's tensors."""
     if seed is None or offset is None:
         if M > 1:  # the generator's pair would key every row alike: refused before the generator's state is advanced
             raise _shared_key_error(M)
+        if _capturing(device):  # the reserved pair would be fixed into the graph: every replay would draw alike
+            raise _capture_key_error()
+        if generator is not None and generator.device.type != "cuda":
+            raise ValueError(
+                f"generator must be a CUDA torch.Generator (torch.Generator(device='cuda')), got one on {generator.device}: the key "
+                "is reserved from a CUDA generator's offset; pass a CUDA generator, or seed and offset"
+            )
         seed, offset = get_seed_and_offset(increment, generator, device)
     _validate_and_convert_seed_offset(seed, offset, device, M)
-    return _row_keys(seed, offset, M, device)
+    _check_per_row_keys(seed, offset, M)
+    return seed, offset
 
 
 def draw(
@@ -145,6 +211,7 @@ def draw(
     return_valid: bool = True,
     out: Optional[torch.Tensor] = None,
     logprob_out: Optional[torch.Tensor] = None,
+    _checked_n: Optional[int] = None,
 ) -> Dict[str, torch.Tensor]:
     """One launch of the class: ``{"samples"`` (int32, ``-1`` for an invalid row), ``"valid"`` (bool, with
     ``return_valid``), and with ``return_logprob`` (logits only) ``"logp"`` (fp32: the drawn token's natural
@@ -155,33 +222,29 @@ def draw(
     tensor, for one row), ``draw`` the block of the stream the uniform is read from. An index outside the source rows
     makes its output row invalid (token ``-1``). Bitwise identical for every ``config`` in
     :func:`schedule.all_valid_configs` (at one row per CTA with ``indices``), every batch composition and every
-    ``sm_count``."""
-    from .draw_kernel import get_compiled_kernel
-
+    ``sm_count``. ``enable_pdl`` launches with programmatic dependent launch (off under ``CUDNN_FRONTEND_DISABLE_PDL=1``).
+    ``_checked_n`` is the vocabulary a public entry's gate already returned for ``x`` (the gate then runs once per call)."""
     name = "logits" if from_logits else "probs"
     if logprob_out is not None:
         return_logprob = True
     if return_logprob and not from_logits:
         raise ValueError("the drawn token's log-probability is defined for logits")
-    N = _check_input(x, name)
-    try:
-        x2 = _rows(x, N, name)
-    except ValueError:
-        x2 = x.reshape(-1, N).contiguous()  # a strided view: copied first, a placement
-    Msrc = x2.shape[0]
+    N = _check_input(x, name) if _checked_n is None else _checked_n
+    # an output may overlap neither another output nor an input, checked on the caller's tensors: the conversions below
+    # copy (a negative view, a broadcast key, a temperature tensor of another form), and a copy hides an alias
+    check_no_overlap(
+        [("out", out), ("logprob_out", logprob_out)],
+        [("x", x), ("seed", seed), ("offset", offset), ("indices", indices), ("temperature", temperature)],
+    )
     dev = x.device
     if indices is not None:
         if indices.dtype not in (torch.int32, torch.int64):
             raise unsupported(CLASS, f"indices of dtype {indices.dtype}", "int32 or int64 indices")
         lead: Tuple[int, ...] = tuple(indices.shape)
-        idx = indices.to(device=dev, dtype=torch.int64).reshape(-1).contiguous()
-        M = idx.numel()
+        M = indices.numel()
     else:
         lead = tuple(x.shape[:-1])
-        idx = _dummy(dev, torch.int64)
-        M = Msrc
-    seeds, offs = _row_keys(seed, offset, M, dev)
-    temp_t, c = _temperature(temperature, M, lead, dev) if from_logits else (None, 0.0)
+        M = x.numel() // N
     elem_bytes = x.element_size()
     if config is None:
         try:
@@ -204,29 +267,32 @@ def draw(
         raise ValueError("an index gather needs a config with one row per CTA")
     if config.vec_elems > max_vec_elems(N, elem_bytes):
         raise ValueError("config vector width exceeds the row alignment")
-    x2 = _aligned_rows(x2, config.vec_elems * elem_bytes)
+    check_draw_launch_grid(config, M)  # before any copy or allocation
+    _check_per_row_keys(seed, offset, M)  # the keys' and the temperature's refusals, before any copy too
+    temp_t, c = _temperature(temperature, M, lead, dev) if from_logits else (None, 0.0)
     ob = out_buffer(out, "out", lead, torch.int32, x, 4)
+    lb = out_buffer(logprob_out, "logprob_out", lead, torch.float32, x, 4) if return_logprob else None
+    x = x.resolve_neg()  # a negative view by its logical values (itself when the bit is clear)
+    try:
+        x2 = _rows(x, N, name)
+    except ValueError:
+        x2 = x.reshape(-1, N).contiguous()  # a strided view: copied first, a placement
+    Msrc = x2.shape[0]
+    idx = None  # compiled out without a gather
+    if indices is not None:
+        idx = indices.resolve_neg().to(device=dev, dtype=torch.int64).reshape(-1).contiguous()
+    seeds, offs = _row_keys(seed, offset, M, dev)
+    x2 = _aligned_rows(x2, config.vec_elems * elem_bytes)
     tok = ob.view(-1) if ob is not None else torch.empty(M, dtype=torch.int32, device=dev)
-    # the kernel's validity word is never read: validity is the token's sign (an invalid row draws -1), so the word
-    # goes to a per-device scratch and the call allocates nothing it does not return
-    valid = scratch(dev, torch.int32, M)
+    # the kernel's validity word is never read: validity is the token's sign (an invalid row draws -1), so its store is
+    # compiled out (the slot is None) and the call allocates nothing it does not return
+    lp = None
     if return_logprob:
-        lb = out_buffer(logprob_out, "logprob_out", lead, torch.float32, x, 4)
         lp = lb.view(-1) if lb is not None else torch.empty(M, dtype=torch.float32, device=dev)
-    else:
-        lb, lp = None, _dummy(dev, torch.float32)
-    check_no_overlap(
-        [("out", ob), ("logprob_out", lb)],
-        [
-            ("x", x),
-            ("seed", seeds),
-            ("offset", offs),
-            ("indices", indices),
-            ("temperature", temp_t),
-        ],
-    )
-    temp_arg = temp_t if temp_t is not None else _dummy(dev, torch.float32)
     if M > 0 and (indices is None or Msrc > 0):
+        from .draw_kernel import get_compiled_kernel  # after the DSL gate (Rule 7) and every check of the call
+
+        pdl = bool(enable_pdl) and graph_pdl_default()
         kernel = get_compiled_kernel(
             _DTYPE_STR[x.dtype],
             N,
@@ -235,24 +301,30 @@ def draw(
             temp_t is not None,
             indices is not None,
             return_logprob,
-            bool(enable_pdl),
+            pdl,
+            device=dev,
         )
-        kernel(
-            x2,
-            seeds,
-            offs,
-            idx,
-            tok,
-            valid,
-            lp,
-            temp_arg,
-            float(c),
-            int(draw),
-            M,
-            Msrc,
-            N,
-            int(bool(enable_pdl)),
-        )
+        with kernel_range("sampling_from_logits_fwd" if from_logits else "sampling_from_probs_fwd"):  # the public op's
+            kernel(
+                x2,
+                seeds,
+                offs,
+                idx,
+                tok,
+                None,
+                lp,
+                temp_t,
+                float(c),
+                int(draw),
+                M,
+                Msrc,
+                N,
+                int(pdl),
+            )
+        # the kernel wrote the caller's buffers behind autograd's back: mark them mutated in place
+        for t in (ob, lb):
+            if t is not None and not t.is_inference():
+                torch.autograd.graph.increment_version(t)
     elif M > 0:  # a gather from an empty source: every index lies outside the source rows, nothing is read
         tok.fill_(-1)
         if return_logprob:
@@ -281,10 +353,10 @@ def _entry(
     out: Optional[torch.Tensor] = None,
     logprob_out: Optional[torch.Tensor] = None,
 ):
-    """The public entries' common body: the operator's key resolution and validation, the draw, the output
-    dtype rule (the indices' dtype with ``indices``); the outputs ``samples[, logp][, valid]``. ``out`` takes the
-    samples: an int32 buffer is the kernel's own output; with int64 ``indices`` an int64 buffer is filled by a cast
-    from the kernel's int32 tokens (the operator's dtype contract). ``logprob_out`` takes the log-probability."""
+    """The public entries' common body: the key resolution and validation, the draw, the output dtype rule (the
+    indices' dtype with ``indices``); the outputs ``samples[, logp][, valid]``. ``out`` takes the samples: an int32
+    buffer is the kernel's own output; with int64 ``indices`` an int64 buffer is filled by a cast from the kernel's int32
+    tokens (the dtype contract: int64 samples with int64 indices). ``logprob_out`` takes the log-probability."""
     name = "logits" if from_logits else "probs"
     N = _check_input(x, name)
     if indices is not None:
@@ -293,35 +365,26 @@ def _entry(
         M = int(indices.numel())
     else:
         M = int(x.numel() // N) if N else 0
-    increment = M * N if from_logits else M  # the operator's own reservation per entry
-    seeds, offs = _resolve_keys(seed, offset, generator, increment, M, x.device)
+    increment = draw_increment(M, N, from_logits)  # the reservation FlashInfer's samplers make per call
+    seed, offset = _resolve_keys(seed, offset, generator, increment, M, x.device)
     out64 = None
     if out is not None and indices is not None and indices.dtype == torch.int64 and out.dtype == torch.int64:
-        # the operator's contract gives int64 samples with int64 indices: the kernel's int32 tokens are cast into the
+        # the dtype contract gives int64 samples with int64 indices: the kernel's int32 tokens are cast into the
         # caller's int64 buffer (an int32 buffer is written directly)
         out64, out = (
             out_buffer(out, "out", tuple(indices.shape), torch.int64, x, 8),
             None,
         )
-        check_no_overlap(
+        check_no_overlap(  # on the caller's tensors, as draw() checks the others
             [("out", out64), ("logprob_out", logprob_out)],
-            [
-                ("x", x),
-                ("seed", seeds),
-                ("offset", offs),
-                ("indices", indices),
-                (
-                    "temperature",
-                    temperature if isinstance(temperature, torch.Tensor) else None,
-                ),
-            ],
+            [("x", x), ("seed", seed), ("offset", offset), ("indices", indices), ("temperature", temperature)],
         )
     if logprob_out is not None:
         return_logprob = True
     res = draw(
         x,
-        seeds,
-        offs,
+        seed,
+        offset,
         from_logits=from_logits,
         temperature=temperature,
         indices=indices,
@@ -332,12 +395,13 @@ def _entry(
         return_valid=return_valid,
         out=out,
         logprob_out=logprob_out,
+        _checked_n=N,
     )
     samples = res["samples"]
     if out64 is not None:
         samples = out64.copy_(samples)
     elif out is None and indices is not None and indices.dtype != samples.dtype:
-        samples = samples.to(indices.dtype)  # the operator's contract: the output takes the indices' dtype
+        samples = samples.to(indices.dtype)  # the dtype contract: the output takes the indices' dtype
     outs = [samples]
     if return_logprob:
         outs.append(res["logp"])
@@ -359,9 +423,11 @@ def sampling_from_probs_batch_invariant(
     config: Optional[LSEConfig] = None,
     sm_count: Optional[int] = None,
 ):
-    """``flashinfer.sampling.sampling_from_probs(probs, indices, generator=, seed=, offset=, return_valid=,
-    batch_invariant=True, out=)``: the class ``sample.icdf.v1`` over the given weights. ``out`` is a caller-owned
-    buffer for the samples (int32 of the output shape, or int64 with int64 ``indices``), written in place and returned.
+    """:func:`from_probs_forward` with FlashInfer's call shape (``indices``, ``generator``, ``seed``, ``offset``
+    and ``return_valid`` positional), the test hooks ``config`` / ``sm_count`` (a member of the enumerated space / another
+    part's dispatcher pick: the bits never depend on them), and the samples returned as a tensor (``(samples, valid)``
+    with ``return_valid``). ``out`` is a caller-owned buffer for the samples (int32 of the output shape, or int64 with
+    int64 ``indices``), written in place and returned.
 
     One token per output row of ``probs`` (unnormalised weights ``>= 0``; bf16 / f16 / fp32, any vocabulary) by the
     inverse CDF over the canonical sum tree of the row, with the fp32 uniform of the request stream keyed by the row's
@@ -369,12 +435,10 @@ def sampling_from_probs_batch_invariant(
     ``generator`` serves a single row; with more rows such a shared key raises ``ValueError``). ``indices[i]`` selects the
     source row of output ``i``. Returns int32 tokens (the indices' dtype with ``indices``; ``-1`` for a row whose weights
     do not sum to a positive finite number, and for an output whose index lies outside the source rows), and with
-    ``return_valid`` the bool mask of the valid rows. ``enable_pdl=None`` follows the device. ``config`` / ``sm_count``
-    force a configuration / another part's dispatcher pick (members of the enumerated space: the bits never depend on
-    them).
+    ``return_valid`` the bool mask of the valid rows. ``enable_pdl=None`` follows the device.
 
-    Raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` for any input outside the class (dtype,
-    device, architecture); it never falls back."""
+    Raises :class:`BatchInvariantUnsupportedError` for any input outside the class (dtype, device, architecture); it
+    never falls back."""
     return _entry(
         probs,
         False,
@@ -405,20 +469,20 @@ def sampling_from_logits_batch_invariant(
     config: Optional[LSEConfig] = None,
     sm_count: Optional[int] = None,
 ):
-    """``flashinfer.sampling.sampling_from_logits(logits, indices, generator=, seed=, offset=, batch_invariant=True,
-    temperature=, return_logprob=, out=, logprob_out=)``: the class ``sample.icdf.v1`` over the ``lse.row`` weights ``e_j =
+    """:func:`from_logits_forward` with FlashInfer's call shape (``indices``, ``generator``, ``seed`` and
+    ``offset`` positional), the test hooks ``config`` / ``sm_count``, and the samples returned as a tensor (``(samples,
+    logp)`` with ``return_logprob``): the class ``sample.icdf.v1`` over the ``lse.row`` weights ``e_j =
     ex2.approx.ftz((x_j - m) c)`` of the row, ``c = log2(e) / temperature`` (``None``, a positive scalar or one per row,
-    as :func:`softmax` takes it), without materialising the probabilities. The same draw as
+    as ``softmax_forward`` takes it), without materialising the probabilities. The same draw as
     :func:`sampling_from_probs_batch_invariant`; a row of ``-inf`` logits (or with a NaN) is invalid and draws ``-1``.
 
     ``return_logprob`` adds the drawn token's natural log-probability under the full distribution at the given
     temperature (fp32, the samples' shape, NaN for an invalid row): ``lse.row``'s ``log_probs(logits, samples,
-    temperature)`` bit for bit -- the value a trainer re-scoring the token computes. Returns the samples alone, or the
-    pair ``(samples, logp)``. ``out`` (int32 of the output shape, or int64 with int64 ``indices``) and ``logprob_out``
-    (fp32; it implies ``return_logprob``) are caller-owned buffers, written in place and returned.
+    temperature)`` bit for bit -- the value a trainer re-scoring the token computes. ``out`` (int32 of the output shape, or
+    int64 with int64 ``indices``) and ``logprob_out`` (fp32; it implies ``return_logprob``) are caller-owned buffers,
+    written in place and returned.
 
-    Raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` for any input outside the class; it never
-    falls back."""
+    Raises :class:`BatchInvariantUnsupportedError` for any input outside the class; it never falls back."""
     return _entry(
         logits,
         True,

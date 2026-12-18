@@ -1,7 +1,11 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/draw_spec.py (e9d1911de3dc).
+
 """``sample.icdf.v1``: the inverse-CDF draw as a reading of the row class's canonical sum tree (the class behind
-``flashinfer.sampling.sampling_from_probs(..., batch_invariant=True)`` and ``sampling_from_logits(...,
+``cudnn.ops.sampling.from_probs_forward(..., batch_invariant=True)`` and ``from_logits_forward(...,
 batch_invariant=True)``).
 
 Weights ``w_j``: the given probabilities (``_from_probs``, widened exactly) or ``e_j = EX2(z_j)`` of ``lse.row``
@@ -18,7 +22,7 @@ last present element with ``w_j > 0``; if ``S`` is not a positive finite number,
 positivity condition is part of the rule (``SELECT_RULE``): the inclusive prefixes are not monotone across slot boundaries
 (the last prefix of a slot and the ``outer`` of the next are different ``add`` chains over the same nodes -- equal exactly,
 a rounding apart in binary32), so without it a zero-weight slot head could be the first crossing and a masked token drawn
-(found in review, 2026-11-11, at ~1e-5 per draw on half-masked rows).
+(at ~1e-5 per draw on half-masked rows).
 
 Every node is a value every placement already holds (the thread's own block tree, the exchanged warp / CTA siblings, the
 butterfly partners), so the draw adds no reduction and no numerics beyond these declared ``add`` chains, and is as

@@ -14,6 +14,13 @@ _LAZY_EXPORTS = {
     "softmax_forward": ("cudnn.sampling.batch_invariant.api", "softmax_forward"),
     "log_softmax_forward": ("cudnn.sampling.batch_invariant.api", "log_softmax_forward"),
     "log_probs_forward": ("cudnn.sampling.batch_invariant.api", "log_probs_forward"),
+    "from_probs_forward": ("cudnn.sampling.batch_invariant.api", "from_probs_forward"),
+    "from_logits_forward": ("cudnn.sampling.batch_invariant.api", "from_logits_forward"),
+    "top_k_from_probs_forward": ("cudnn.sampling.batch_invariant.api", "top_k_from_probs_forward"),
+    "top_p_from_probs_forward": ("cudnn.sampling.batch_invariant.api", "top_p_from_probs_forward"),
+    "min_p_from_probs_forward": ("cudnn.sampling.batch_invariant.api", "min_p_from_probs_forward"),
+    "top_k_top_p_from_probs_forward": ("cudnn.sampling.batch_invariant.api", "top_k_top_p_from_probs_forward"),
+    "top_k_top_p_from_logits_forward": ("cudnn.sampling.batch_invariant.api", "top_k_top_p_from_logits_forward"),
 }
 
 __all__ = list(_LAZY_EXPORTS)

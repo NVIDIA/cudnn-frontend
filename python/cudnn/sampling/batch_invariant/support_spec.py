@@ -1,9 +1,14 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/support_spec.py (e9d1911de3dc).
+
 """``support.row.v1``: the kept set of a row under top-k / top-p / min-p with ties kept -- the selection stage of the
-truncated samplers ``top_k_sampling_from_probs`` / ``top_p_sampling_from_probs`` / ``min_p_sampling_from_probs`` /
-``top_k_top_p_sampling_from_probs`` / ``top_k_top_p_sampling_from_logits`` under ``batch_invariant=True`` and of
-``log_probs(..., top_k / top_p / min_p)``; no entry of its own.
+truncated samplers ``cudnn.ops.sampling.top_k_from_probs_forward`` / ``top_p_from_probs_forward`` /
+``min_p_from_probs_forward`` / ``top_k_top_p_from_probs_forward`` /
+``top_k_top_p_from_logits_forward`` under ``batch_invariant=True`` and of ``log_probs_forward(..., top_k / top_p /
+min_p)``; no entry of its own.
 
 Weights ``w_j >= 0`` (the given probabilities, or ``e_j = EX2(z_j)`` of ``lse.row`` for logits); ``S`` their canonical sum
 tree. Every filter keeps ``{j : w_j >= threshold}`` for a per-row threshold, so the kept set is closed upwards (ties kept):
@@ -42,8 +47,8 @@ import hashlib
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from ..fp_interface import exact as fp32
-from ..fp_interface.term import Term
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
+from cudnn.quantize.batch_invariant.fp_interface.term import Term
 
 CLASS = "support.row.v1"
 FIX_BITS = 44
@@ -51,7 +56,7 @@ FIX_SCALE = float(1 << FIX_BITS)
 ORDERS = ("top_k_first", "joint")
 INF_PATTERN = 0x7F800000  # the threshold that keeps nothing finite
 #: The selection rules, named in the fingerprint (a change is a change of the class): the cut, the ties, the three
-#: thresholds with their fallbacks, the two orders; since 2026-11-17 a row whose (kept) sum is below ~2^-84 -- where
+#: thresholds with their fallbacks, the two orders; a row whose (kept) sum is below ~2^-84 -- where
 #: ``div(2^44, S)`` overflows and every positive weight would saturate to the same fixed-point mass -- keeps nothing
 #: under top-p and is invalid (unreachable for logits, whose maximum weight is 1).
 SELECT_RULE = (
@@ -123,7 +128,7 @@ def fixed_target(p: float) -> int:
 
 def mass_term(N: int, keep: Sequence[bool], alg=None) -> Term:
     """The kept mass as a term: ``lse.row``'s canonical sum tree over the row's weights (symbols ``x_i``), the dropped
-    elements ``+0`` (what the kernel's masked pass computes; ``Support.massTree`` in Lean)."""
+    elements ``+0`` (what the kernel's masked pass computes; ``SupportRow.massTree`` in Lean)."""
     from .spec import sum_reduction
     from .sterm import TermAlgebra
 
@@ -133,7 +138,7 @@ def mass_term(N: int, keep: Sequence[bool], alg=None) -> Term:
 
 def renorm_term(N: int, keep: Sequence[bool], j: int, alg=None) -> Term:
     """The renormalised probability of a kept element ``j`` as a term: ``lse.row``'s ``prob`` chain, ``mul(x_j, div(1,
-    mass))`` with the kept mass tree (``Support.renormProb`` in Lean)."""
+    mass))`` with the kept mass tree (``SupportRow.renormProb`` in Lean)."""
     from .spec import inv_sum, prob
     from .sterm import TermAlgebra
 
@@ -144,7 +149,7 @@ def renorm_term(N: int, keep: Sequence[bool], j: int, alg=None) -> Term:
 def kept_logp_term(N: int, keep: Sequence[bool], j: int, alg=None) -> Term:
     """The log-probability of a kept element ``j`` under the kept set as a term: ``lse.row``'s ``logp`` chain at ``j`` over
     the kept mass tree, ``mul(add(z_j, neg(lg2(mass))), LN2)`` with ``z_j`` the symbol of the token's shifted logit -- the
-    drawn token's ``kept_logp`` and ``log_probs(..., top_k / top_p / min_p)`` at a given token (``SupportRow.keptLogp``)."""
+    drawn token's ``kept_logp`` and ``log_probs_forward(..., top_k / top_p / min_p)`` at a given token (``SupportRow.keptLogp``)."""
     from .spec import lg2, logp
     from .sterm import TermAlgebra
 
