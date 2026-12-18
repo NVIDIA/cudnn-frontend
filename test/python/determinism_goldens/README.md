@@ -611,8 +611,8 @@ Not covered here: SM107 runtime execution in the author's environment (marked un
 
 ### BF16 grouped GEMM dSReLU backward
 
-At `f7d97a187`, replay, batch invariance, warm stress and deterministic dprob
-passed on both GPUs with CuTe DSL 4.8.0 and the CUDA 13.4 compiler.
+At `5b849adbf` and `f7d97a187`, replay, batch invariance, warm stress and
+deterministic dprob passed on both GPUs with CuTe DSL 4.8.0 and the CUDA 13.4 compiler.
 
 | GPU | Torch / CUDA / cuDNN | L0 backward |
 | --- | --- | --- |
@@ -705,11 +705,11 @@ SM100/SM103. Atomic dprob is numerically checked but is not claimed deterministi
 
 ### BF16 grouped GEMM sReLU forward
 
-The forward sources from `e27b37f98` were tested in the combined tree at
-`f7d97a187`. Six replay cases compare D with and without C on the same large
-batch. D matched byte for byte for both rounding modes with plain squared-ReLU
-and both tanh modes.
-CuTe DSL 4.8.0 with the CUDA 13.4 compiler gave the following results.
+The standalone forward run at `06cb1b927` reproduced the results of the
+earlier combined run at `f7d97a187` (forward sources from `e27b37f98`).
+Six replay cases compared D with and without C on the same large batch.
+D matched byte for byte for both rounding modes with plain squared-ReLU
+and both tanh modes. Both runs used CuTe DSL 4.8.0 and the CUDA 13.4 compiler.
 
 | GPU | Torch / CUDA / cuDNN | L0 forward |
 | --- | --- | --- |
