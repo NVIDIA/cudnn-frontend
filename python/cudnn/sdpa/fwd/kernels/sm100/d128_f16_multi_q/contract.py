@@ -13,6 +13,13 @@ KERNEL_FILE = "sm100/d128_f16_multi_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm100"
 
 
+def packs_whole_group(group: int, *, thd: bool, paged: bool, split_kv: int) -> bool:
+    """Whether D128 PackGQA packs ``group`` whole on a nonpaged unsplit THD launch although it shares no factor with the
+    128-row tile (3, 5, 7, ...): each tile holds 128 // G tokens and its last 128 % G rows stay dead. Other groups pack their
+    largest divisor of the tile."""
+    return thd and not paged and split_kv <= 1 and 1 < group < 128 and group % 2 == 1
+
+
 @dataclass(frozen=True)
 class Geometry:
     d_flavor: int = 128

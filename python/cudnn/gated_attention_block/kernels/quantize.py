@@ -1672,7 +1672,7 @@ def run_init_scalars(
     r.compiled(slots, _slot_view(scale_dp), _slot_view(descale_dp_out), *args, cuda.CUstream(int(stream)))
 
 
-frost_quantize_fp8.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-frost_amax_abs.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-frost_amax_partials.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-_init_scalars.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_quantize_fp8.set_name_prefix("cudnn")
+frost_amax_abs.set_name_prefix("cudnn")
+frost_amax_partials.set_name_prefix("cudnn")
+_init_scalars.set_name_prefix("cudnn")

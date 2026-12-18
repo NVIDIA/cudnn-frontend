@@ -1317,7 +1317,7 @@ def test_physical_origin_rejects_invalid_storage(rows):
 # [.., 2|3, H, D] K/V or QKV records, token-major Stats. Each case runs EVERY offered plan with the opt-in FROST rows
 # on (exec_sdpa_every_plan): a wrong row behind a non-default plan is still reachable through autotuning or a pin.
 _TE_LENS = ([33, 65, 17], [47, 147, 80])
-_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
+_TE_LAYOUT_IDS = ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
 
 
 def _te_ragged(layout):
@@ -1508,8 +1508,8 @@ def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, requ
 @pytest.mark.L1
 @pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
 @pytest.mark.parametrize("scale", ["const", "runtime"])
-@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
-@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("layout", ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
+@pytest.mark.parametrize("d", [64, 128, 256, 512])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
 def test_sdpa_te_dense_head_dims_L1(dtype, d, layout, scale, train, request, cudnn_handle, monkeypatch):
     """TE's dense graphs on interleaved records across head dims, bound as TE binds them (natural shape)."""
@@ -3438,6 +3438,7 @@ def test_sdpa_fwd_dense_mtp_decode_tile_sink_keyless_rows_frost_L0(env_info, req
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
 def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle):
     """Packed-THD decode whose whole-buffer size exceeds INT32_MAX elements.
 
@@ -3451,8 +3452,9 @@ def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle
     128 heads x d_qk=192 x 90,800 packed KV tokens = 2.23e9 > 2^31. K alone is
     4.4 GiB -- that size is the bug's precondition, not a knob.
     """
-    if torch.cuda.get_device_properties(0).total_memory < 16 * 2**30:
-        pytest.skip("needs a >4 GiB packed K buffer (plus V and reference)")
+    # Peak is about 8.4 GiB. Other processes on the card (CUDA contexts, other pipelines) can still hold memory.
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("needs 10 GiB free: a >4 GiB packed K buffer plus V and reference")
     seq_len_kv = [11400] * 4 + [11300] * 4  # 90,800 tokens; each K token is 128*192 elements
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     test.cfg = ExecConfig(
@@ -4322,7 +4324,8 @@ def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn
     test.showConfig(test_no, request)
     with _must_run(request):
         _exec_cc107(test, request, cudnn_handle, "half")
-    if cfg.with_sink_token and cfg.left_bound is not None and not request.config.option.dryrun:
+    # A random-plan draw (cfg.plan_pin) serves its own knobs; only the heuristic walk owes an unsplit plan here.
+    if cfg.with_sink_token and cfg.left_bound is not None and not cfg.plan_pin and not request.config.option.dryrun:
         assert frost_routing.LAST_PLAN[1].split_kv in (None, 1), frost_routing.LAST_PLAN
 
 

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """cudnn.gemm.frost.projection_decode: the FP8 split-K projection for decode rows ``Fp8ProjectionDecode`` (E4M3 weight x E4M3 activation
--> bf16, 1 .. 32 rows, the weight stream issued ahead of the dependent-launch wait; SM100-class parts).  Lazy exports: nothing here
-imports torch or the CuTe DSL at import time."""
+-> bf16, 1 .. 32 rows as one token tile and up to 8,192 rows as a grid of token tiles, the weight stream issued ahead of the
+dependent-launch wait; SM100-class parts).  Lazy exports: nothing here imports torch or the CuTe DSL at import time."""
 
 from typing import Any
 

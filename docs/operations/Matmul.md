@@ -89,6 +89,31 @@ and an FP32 sum over the rows of `dY` for the bias gradient. The backward graphs
 use the saved input and weight and do not require the `BATCH_INVARIANT` note.
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism).
 
+### Batch-invariant FP32-weight (TF32) forward
+
+The same engine takes an FP32 weight, for example an lm_head or router weight, against a
+BF16 or FP32 activation, with FP32 accumulation and a `FLOAT` or `BFLOAT16` output.
+The tensor cores read both operands as TF32: each FP32 value is rounded to 10 mantissa
+bits, to nearest even. A BF16 activation is exactly representable in TF32. Depending on
+the GPU and shape, the engine stores the widened FP32 values in shared memory, tensor
+memory (TMEM), or a workspace buffer. All three paths produce the same bits as an
+FP32 copy of the activation. These plans carry the `DOWN_CONVERT_INPUTS` numerical
+note, so `g.deselect_numeric_notes([cudnn.numerical_note.DOWN_CONVERT_INPUTS])` declines
+them.
+
+```python
+a = g.tensor(dim=[m, k], stride=[k, 1], data_type=cudnn.data_type.BFLOAT16)
+w = g.tensor(dim=[k, n], stride=[1, k], data_type=cudnn.data_type.FLOAT)  # an (N, K) weight
+y = g.matmul(A=a, B=w)
+y.set_output(True).set_data_type(cudnn.data_type.FLOAT)
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+```
+
+The batch-invariance contract is the BF16 one, with K8 TF32 steps. The weight must be
+K-major (the `(N, K)` layout of a linear layer) and the graph takes no bias. Weights of at
+most 2048 columns split K into chunks of at most 1024 elements; the split depends only on
+the weight shape.
+
 ### Batch-invariant FP8 and FP4 forward
 
 Select `cudnn.numerical_note.BATCH_INVARIANT` on the training graph and pass
@@ -105,6 +130,12 @@ identify the numerical recipe.
 | `mm_fp4` (NVFP4) | E2M1 × E2M1 | E4M3 block scales along K, 16 elements per scale. Optional FP32 output multiplier. |
 | `mm_fp4` (MXFP4) | E2M1 × E2M1 | E8M0 block scales along K, 32 elements per scale. Optional FP32 output multiplier. |
 | `mm_mxfp8_mxfp4` | E4M3 × E2M1 | E8M0 block scales along K, 32 elements per scale. Optional FP32 output multiplier. |
+
+On SM90 the engine runs per-tensor E4M3 and E5M2 only, with a K-major (`(N, K)`) weight, since wgmma reads 8-bit
+operands K-major. FP8 wgmma accumulates in reduced precision, so each 128-element K block's product starts from zero
+and is added to the FP32 accumulator with round-to-nearest; the scale product then multiplies the sum. As with BF16,
+the SM90 bits are not specified to equal those of SM100, SM103 or SM107. No FlashInfer rollout operation reaches the
+SM90 class: build the same scaled graph for rollout.
 
 All these paths require N divisible by 8. Per-tensor FP8 requires K divisible
 by 16 (and N divisible by 16 for row-major B). Groupwise FP8 requires a whole
@@ -142,6 +173,12 @@ The bitwise forward contract applies on the same GPU architecture and software
 stack with fixed weights, scales, output dtype and logical input rows. Training
 can compute gradients for the effective floating-point operands using native
 cuDNN matmuls. A scalar output multiplier also multiplies the upstream gradient.
+A Lean model in `test/python/gemm/batch_invariant/lean/` proves that every modelled plan satisfying its `PlanOK`
+hypotheses (instruction format and chunk count of the shape's class, the same padded K-step count) computes the class's
+reduction: the K-step fold, the chunk fold (workspace fixup, in-CTA running sum or in-cluster fold), the block-scale
+promotion and the epilogue chain. It does not cover every record the engine could admit: a test checks those
+hypotheses on the records the Python schedule admits for a finite grid of shapes and batch sizes. Tile, cluster and
+raster choices are not modelled, and the model proves invariance, not that the product is correct.
 See the [batch-invariant tests](../../test/python/gemm/batch_invariant/README.md) for executable graphs.
 The [forward benchmark](../../benchmark/gemm/benchmark_batch_invariant.py) measures the selected
 engine and the native cuDNN plan for the same graph. Pass `--flashinfer-legacy` to include

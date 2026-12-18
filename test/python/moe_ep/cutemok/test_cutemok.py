@@ -220,7 +220,8 @@ def test_forward_backward(group, case):
     rank, world_size, device = group
     config = _config()
     plan = _prepare(config, device, **CASES[case])
-    x, top_experts, router_weights, shared, routed, d_output = _inputs(rank, world_size, device, 40)
+    layer = _inputs(rank, world_size, device, 40)
+    x, top_experts, router_weights, shared, routed, d_output = layer
     limit = SWIGLU_LIMIT if case == "clamped_swiglu" else None
     tolerance = MXFP8_TOLERANCE if case == "mxfp8" else BF16_TOLERANCE
     call_shared, forward_routed, backward_routed = shared, routed, routed
@@ -281,6 +282,14 @@ def test_forward_backward(group, case):
             assert actual is None, name
         else:
             _check(f"{case}: {name}", expected, actual, tolerance)
+
+    if case == "bf16":
+        # Four FC1 columns split into a full group of three and a reversed one-column tail.
+        grouped = dataclasses.replace(config, fwd_fc1_supergroup_size=3)
+        grouped_plan = _prepare(grouped, device)
+        names = ("output", *GRADIENT_NAMES)
+        actual = assert_replays(lambda: dict(zip(names, _call(grouped_plan, grouped, layer), strict=True)))
+        assert_bitwise(actual, dict(zip(names, (output, *grads), strict=True)), "FC1 supergroup vs default")
 
 
 def _gate_weight(rank, device, seed):
@@ -390,6 +399,40 @@ def test_cuda_graph(group, precision, gated):
             dict(zip(names, captured, strict=True)), dict(zip(names, eager, strict=True)), f"{precision}{' gated' if gated else ''}: seed {seed} vs eager"
         )
     del graph
+    dist.barrier()
+
+
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_recompute_forward_context(group, precision):
+    """``recompute_forward_context`` (the forward megakernel's shared FC1 tasks alone) gives the forward context's
+    shared Gate / Up / Hidden bit for bit: twice in a row, and on two streams at once.  Every launch claims its roles
+    and tasks from a zeroed counter of its own, so a later or concurrent recompute skips no task."""
+    rank, world_size, device = group
+    config = _config()
+    plan = _prepare(config, device, routed_precision=precision)
+    x, top_experts, router_weights, shared, routed, _ = _inputs(rank, world_size, device, 70)
+    forward_routed = cutemok_quantize_weights(*routed)[0] if precision == "mxfp8" else routed
+    _, schedule, saved = cutemok_forward(x, top_experts, router_weights, *shared, *forward_routed, plan=plan, config=config)
+    names = ("gate_shared", "up_shared", "hidden_shared")
+    expected = {name: getattr(saved, name).clone() for name in names}
+    workspace = plan.workspace_for(TOKENS)
+
+    def recompute():
+        context = functional.recompute_forward_context(config, workspace, schedule, x, shared[0], shared[1], forward_routed[0], forward_routed[1])
+        return {name: getattr(context, name) for name in names}
+
+    results = [("first", recompute()), ("second", recompute())]
+    current = torch.cuda.current_stream(device)
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    for index, stream in enumerate(streams):
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            results.append((f"stream {index}", recompute()))
+    for stream in streams:
+        current.wait_stream(stream)
+    torch.cuda.synchronize(device)
+    for label, actual in results:
+        assert_bitwise(actual, expected, f"{precision}: {label} recompute vs forward")
     dist.barrier()
 
 

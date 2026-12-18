@@ -144,6 +144,8 @@ def dkdv_kernel(
     g: cutlass.Constexpr,
     ks: cutlass.Constexpr[int],  # walk split (1 or 2)
     cl: cutlass.Constexpr[int],  # cluster size
+    c1_rt: Float32,  # attn_scale * log2(e) and attn_scale / 256 of a runtime-scale build (unused otherwise)
+    c2_rt: Float32,
 ):
     """KS == 2: cluster c owns key blocks 2c and 2c+1 (rank & 1); rank >> 1 selects the half of the query walk. Walk
     group = ranks {0,1} (half 0) or {2,3} (half 1): each group multicasts its own Q / dO tiles within itself, and the
@@ -494,8 +496,12 @@ def dkdv_kernel(
                 cute.arch.sync_warp()
                 _mbar_arrive_if(is_l0, _aa(sm, "kv_ready"))
             tsfds = trow + Uint32(_G.TA_SFDS) + Uint32(2) * cb + quad
-            c1 = Float32(g.c1)
-            c2 = Float32(g.c2)
+            if cutlass.const_expr(g.runtime_scale):
+                c1 = c1_rt
+                c2 = c2_rt
+            else:
+                c1 = Float32(g.c1)
+                c2 = Float32(g.c2)
             tsd = trow + Uint32(_G.TA_SD) + cb * Uint32(32)
             tp = trow + Uint32(_G.TA_P) + cb * Uint32(8)
             tds = trow + Uint32(_G.TA_DS) + cb * Uint32(8)
@@ -687,4 +693,4 @@ def dkdv_kernel(
     prims.barrier_cluster_wait_aligned()
 
 
-dkdv_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dkdv_kernel.set_name_prefix("cudnn")

@@ -800,9 +800,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
     SCORE_DONE_STAGES = 2
     DP_DONE_STAGES = 1
     TAIL_WARP = 19
-    # Staged N64 tile-index slots: tile t uses slot t % INDEX_SLOTS and the slot of
-    # tile t is restaged for tile t + 2 (the deterministic class keeps three).
-    INDEX_SLOTS = 2
+    # Gather reads tiles t and t + 1 while refilling t + 2. With three slots the
+    # refill replaces t - 1, whose readers have crossed the gather barrier.
+    INDEX_SLOTS = 3
     MMA_DONE_STAGES = 2
     DQ_EPI_BATCH_CHUNKS = 4
     # TMEM chunks per wait of the gather warps' top-k 128 dQ round-0 store.
@@ -3439,22 +3439,16 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                         pipe_khalf.producer_commit(khalf_state)
                     khalf_state.advance()
                 for score_iter in cutlass.range(Int32(0), my_tile_count):
-                    if cutlass.const_expr(self.deterministic):
-                        index_slot = score_iter % Int32(self.INDEX_SLOTS)
-                        next_score_iter = score_iter + Int32(1)
-                        next_index_slot = next_score_iter % Int32(self.INDEX_SLOTS)
-                        restage_index_slot = (score_iter + Int32(2)) % Int32(self.INDEX_SLOTS)
-                    else:
-                        # Two slots: tile t + 2 is restaged into the slot of tile t.
-                        index_slot = score_iter & Int32(1)
-                        next_score_iter = score_iter + Int32(1)
-                        next_index_slot = next_score_iter & Int32(1)
+                    index_slot = score_iter % Int32(self.INDEX_SLOTS)
+                    next_score_iter = score_iter + Int32(1)
+                    next_index_slot = next_score_iter % Int32(self.INDEX_SLOTS)
+                    restage_index_slot = (score_iter + Int32(2)) % Int32(self.INDEX_SLOTS)
                     next_kv_0 = Int32(-1)
                     next_kv_1 = Int32(-1)
-                    if cutlass.const_expr(self.deterministic and not self.rank_shard and self.max_topk != 128):
-                        # Private-plane tails run before the preceding iteration's final
-                        # cp.async wait, so this barrier publishes the restaged index slot
-                        # to every gather thread before it is read.
+                    # Each thread waits for its own cp.async copies. Publish the indices to
+                    # all gather warps before any reads. Rank shards already synchronize
+                    # after the wait in the dK tail, and Top-K 128 never refills a slot.
+                    if cutlass.const_expr(not self.rank_shard and self.max_topk != 128):
                         self.gather_barrier.arrive_and_wait()
                     else:
                         if score_iter == Int32(0):
@@ -3577,20 +3571,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                         if cutlass.const_expr(split_regime or self.max_topk == 128):
                             pipe_kscore.producer_acquire(gather_state)
                             if score_iter + Int32(2) < my_tile_count:
-                                if cutlass.const_expr(self.deterministic):
-                                    self._prefetch_tile_indices(
-                                        mTopkIdxs,
-                                        staged_indices,
-                                        token_idx,
-                                        batch_idx,
-                                        walk_base + walk_step * (score_iter + Int32(2)),
-                                        restage_index_slot,
-                                        tidx,
-                                    )
-                                else:
-                                    self._prefetch_tile_indices(
-                                        mTopkIdxs, staged_indices, token_idx, batch_idx, walk_base + walk_step * (score_iter + Int32(2)), index_slot, tidx
-                                    )
+                                self._prefetch_tile_indices(
+                                    mTopkIdxs, staged_indices, token_idx, batch_idx, walk_base + walk_step * (score_iter + Int32(2)), restage_index_slot, tidx
+                                )
                             self._load_score_kv_indexed(
                                 mKV,
                                 mTopkIdxs,
@@ -3631,20 +3614,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                             if cutlass.const_expr(score_halves):
                                 cute.arch.cp_async_commit_group()
                             if score_iter + Int32(2) < my_tile_count:
-                                if cutlass.const_expr(self.deterministic):
-                                    self._prefetch_tile_indices(
-                                        mTopkIdxs,
-                                        staged_indices,
-                                        token_idx,
-                                        batch_idx,
-                                        walk_base + walk_step * (score_iter + Int32(2)),
-                                        restage_index_slot,
-                                        tidx,
-                                    )
-                                else:
-                                    self._prefetch_tile_indices(
-                                        mTopkIdxs, staged_indices, token_idx, batch_idx, walk_base + walk_step * (score_iter + Int32(2)), index_slot, tidx
-                                    )
+                                self._prefetch_tile_indices(
+                                    mTopkIdxs, staged_indices, token_idx, batch_idx, walk_base + walk_step * (score_iter + Int32(2)), restage_index_slot, tidx
+                                )
                             pipe_kscore.producer_acquire(gather_state)
                             if cutlass.const_expr(self.use_tma_gather4 and not split_regime):
                                 self._gather_score_kv_tma_upper(
@@ -4070,7 +4042,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(pds_ready_mbars)
                     if cutlass.const_expr(split_regime):
-                        cute.arch.mbarrier_arrive(ds_local_ready_mbar, Int32(0))
+                        if is_dq_owner:
+                            cute.arch.mbarrier_arrive(ds_local_ready_mbar, Int32(0))
                 if cutlass.const_expr(split_regime):
                     pds_state.advance()
                 else:
@@ -4639,7 +4612,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                     else:
                         _cpasync_bulk_s2cluster(p_xchg_raw.iterator, p_block_raw_ptrs[1], landing_mbars, self.PDS_BLOCK_BYTES, peer_rank)
                     _mbarrier_wait_acquire_cluster(landing_mbars, loop_iter & Int32(1))
-                    cute.arch.mbarrier_arrive(relay_mbars, Int32(0))
+                    # Only dKV consumers wait on the leader relay barriers.
+                    if has_dkv:
+                        cute.arch.mbarrier_arrive(relay_mbars, Int32(0))
                     cute.arch.mbarrier_wait(pds_ready_mbars, loop_iter & Int32(1))
                     cute.arch.mbarrier_arrive_and_expect_tx(landing_mbars + 1, self.PDS_BLOCK_BYTES, peer_cta_rank_in_cluster=peer_rank)
                     if rank == Int32(0):
@@ -4650,7 +4625,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                         pds_com = pipeline.PipelineState(1, loop_iter, Int32(0), Int32(1) ^ loop_iter & Int32(1))
                         pipe_pds.producer_commit(pds_com)
                     _mbarrier_wait_acquire_cluster(landing_mbars + 1, loop_iter & Int32(1))
-                    cute.arch.mbarrier_arrive(relay_mbars + 1, Int32(0))
+                    if has_dkv:
+                        cute.arch.mbarrier_arrive(relay_mbars + 1, Int32(0))
                 if cutlass.const_expr(split_regime):
                     if my_tile_count > Int32(0):
                         pds_tail = pipeline.PipelineState(1, my_tile_count, Int32(0), Int32(1) ^ my_tile_count & Int32(1))
@@ -4893,6 +4869,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
             dq1_done_state,
             commit_final,
         )
+        # The caller releases this single stage after the relay warps commit.
+        pds_pipeline.consumer_wait(pds_consumer_state)
         return (kscore_consumer_state, pds_consumer_state)
 
     @cute.jit
@@ -5550,10 +5528,6 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic(TwoCTADeterminis
     wave_pdl = True
     # One score accumulator stage: S(t + 1) is issued only after the math warps read S(t).
     SCORE_DONE_STAGES = 1
-    # Three staged tile-index slots: the slot restaged for tile t + 2 last held tile
-    # t - 1, whose readers all precede the gather warps' dK-tail barrier of the
-    # previous iteration.
-    INDEX_SLOTS = 3
     # Top-k 128 stores both dQ rounds within the roles' 96-register budget (no epilogue
     # register raise): two TMEM chunks per wait keep the batch in registers.
     DQ_EPI_NARROW_BATCH_CHUNKS = 2

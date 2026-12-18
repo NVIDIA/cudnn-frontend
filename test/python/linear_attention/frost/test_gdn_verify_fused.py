@@ -1240,8 +1240,8 @@ def test_launch_facts_take_the_tokens_per_request_and_never_assume_it():
     assert (k.launch_shape_for(1, kcfg.TOKENS_MIN).shared_memory, k.launch_shape_for(1, 6).shared_memory) == (112368, 126512), "two launch shapes behind it"
     assert (k.form_for(1, kcfg.TOKENS_MIN)["TOKENS"], k.form_for(1, 6)["TOKENS"]) == (kcfg.TOKENS_MIN, 6)
     ops = make_operands(requests=1, tokens=6)
-    k.compiled[_key(k, ops)] = _CompiledStandIn("cudnn_kernel_frost_gdn_verify_fused_T6_0")
-    assert k.kernel_symbols_for(1, 6) == ("cudnn_kernel_frost_gdn_verify_fused_T6_0",) and k.kernel_symbols_for(1, kcfg.TOKENS_MIN) == ()
+    k.compiled[_key(k, ops)] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_T6_0")
+    assert k.kernel_symbols_for(1, 6) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_T6_0",) and k.kernel_symbols_for(1, kcfg.TOKENS_MIN) == ()
     for fact in (k.kernel_symbols_for, k.form_for, k.launch_shape_for):
         with pytest.raises(TypeError, match="missing 1 required positional argument: 'tokens'"):
             fact(1)
@@ -1295,16 +1295,16 @@ def test_kernel_symbols_are_those_of_the_forms_compiled_for_the_step_shape():
     ops = make_operands(requests=2, tokens=4)
     native, fp32 = _key(k, ops), _key(k, dict(ops, dt_bias=ops["dt_bias"].float()))  # another parameter dtype set: another compile key
     assert native != fp32 and native[:3] == fp32[:3] == (2, 4, k.cfg_for(2, 4))
-    k.compiled[native] = _CompiledStandIn("cudnn_kernel_frost_gdn_verify_fused_A_0")
-    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_frost_gdn_verify_fused_A_0",)
+    k.compiled[native] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0")
+    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0",)
     assert k.kernel_symbols_for(2, 6) == () == k.kernel_symbols_for(4, 4) == k.kernel_symbols_for(2, kcfg.TOKENS_MIN), "another step shape names nothing"
-    k.compiled[fp32] = _CompiledStandIn("cudnn_kernel_frost_gdn_verify_fused_A_0")
-    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_frost_gdn_verify_fused_A_0",), "two dtype sets behind one symbol: named once"
-    k.compiled[fp32] = _CompiledStandIn("cudnn_kernel_frost_gdn_verify_fused_B_0")
-    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_frost_gdn_verify_fused_A_0", "cudnn_kernel_frost_gdn_verify_fused_B_0")
+    k.compiled[fp32] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0")
+    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0",), "two dtype sets behind one symbol: named once"
+    k.compiled[fp32] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_B_0")
+    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0", "cudnn_kernel_cutlass_frost_gdn_verify_fused_B_0")
     other_cfg = (2, 4, replace(k.cfg_for(2, 4), PDL=True, PDL_RELEASE=True), *native[3:])
-    k.compiled[other_cfg] = _CompiledStandIn("cudnn_kernel_frost_gdn_verify_fused_PDL_0")
-    assert "cudnn_kernel_frost_gdn_verify_fused_PDL_0" not in k.kernel_symbols_for(2, 4), "a form the step shape does not run is not named"
+    k.compiled[other_cfg] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_PDL_0")
+    assert "cudnn_kernel_cutlass_frost_gdn_verify_fused_PDL_0" not in k.kernel_symbols_for(2, 4), "a form the step shape does not run is not named"
     k.compiled[native] = object()
     with pytest.raises(NotImplementedError, match="the fused GDN verify step: the installed CuTe DSL .* does not expose the kernel symbols"):
         k.kernel_symbols_for(2, 4)
@@ -1980,7 +1980,7 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(requests, tokens, p
     ops = make_operands(requests=requests, tokens=tokens, device=dev, accepted="full")
     assert k.kernel_symbols_for(requests, tokens) == (), "nothing is compiled yet"
     record = assert_facts_equal_the_launch(k, lambda: _run(k, ops), requests, tokens, what=entry.NAME)
-    assert record.name.startswith("cudnn_kernel_frost_gdn_verify_fused_"), record.name
+    assert record.name.startswith("cudnn_kernel_cutlass_frost_gdn_verify_fused_"), record.name
     form = k.form_for(requests, tokens)
     assert form == {**asdict(k.cfg_for(requests, tokens)), "REQUESTS": requests, "TOKENS": tokens, "EPS": 1e-6}
     assert (form["PDL"], form["PDL_RELEASE"]) == (bool(pdl), bool(pdl))

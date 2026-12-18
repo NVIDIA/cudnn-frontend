@@ -77,6 +77,7 @@ class TestHalfForwardOwnerRegressions:
     from sdpa.frost import native_d64_paged_thd_determinism as _paged_thd
 
     _d512_role_split = staticmethod(_half._d512_role_split)
+    test_packed_sink_combine_counts_virtual_key_once = staticmethod(_half.test_packed_sink_combine_counts_virtual_key_once)
     test_role_split_reference = staticmethod(_half.test_d512_half_prefolded_scale_matches_the_oracle)
     test_role_split_dead_rows = staticmethod(_half.test_d512_half_prefolded_scale_keyless_and_dead_rows)
     test_role_split_masked_leading_tile = staticmethod(_half.test_d512_half_masked_leading_tile_keeps_rows_with_later_keys_finite)

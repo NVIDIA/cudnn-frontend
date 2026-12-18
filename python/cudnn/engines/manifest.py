@@ -47,6 +47,7 @@ from .engine_ids import (
     KDA_ID_BASE,
     FROST_CONV_FPROP_ID_BASE,
     FROST_CONV_WGRAD_ID_BASE,
+    FROST_CONV_DGRAD_ID_BASE,
     MAMBA2_ID_BASE,
 )
 
@@ -206,6 +207,7 @@ _ANCHOR_NODE_TO_FAMILY = {
     "MOE_GROUPED_MATMUL": "frost_gemm",
     "CONV_FPROP": "frost_conv_fprop",
     "CONV_WGRAD": "frost_conv_wgrad",
+    "CONV_DGRAD": "frost_conv_dgrad",
     "SDPA": "frost_sdpa_fwd",
     "SDPA_FP8": "frost_sdpa_fwd",
     "SDPA_MXFP8": "frost_sdpa_fwd",
@@ -295,7 +297,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "gdp",
         "cudnn.linear_attention",
         "GdpEngines",
-        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1)},
+        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1), "gdp_step_frost": EngineSlot(2)},
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
     ),
     EngineFamily(
@@ -347,6 +349,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm90_f16_three_wg": EngineSlot(40),
             "sdpa_fwd_sm90_d128_multi_q": EngineSlot(41),
             "sdpa_fwd_sm90_d192x128_multi_q": EngineSlot(79),
+            # Per-tensor FP8 Q/K/V on the D128 multi-Q body (dense uniform lengths).
+            "sdpa_fwd_sm90_d128_fp8": EngineSlot(82),
             "sdpa_fwd_prefill_sm120_mxfp8": EngineSlot(18),
             "sdpa_fwd_sm100_d256_lookahead": EngineSlot(19),
             "sdpa_fwd_sm100_d256_swap_ab": EngineSlot(20),
@@ -405,6 +409,10 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_bi": EngineSlot(77, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm100_bi_quad": EngineSlot(78, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm120_bi": EngineSlot(80, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_multi_q": EngineSlot(83, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_lookahead": EngineSlot(84, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_swap": EngineSlot(85, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_quad": EngineSlot(86, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),
@@ -470,7 +478,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "frost_conv_fprop",
         "cudnn.conv.frost.fprop_engine",
         "FrostConvFpropEngines",
-        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True)},
+        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True), "conv_small_dense": EngineSlot(2, opt_in=True)},
         analyzer=("cudnn.conv.frost.fprop_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.fprop_heuristics", "propose"),
         skip_hooks_when_disabled=True,
@@ -485,6 +493,15 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         heuristics=("cudnn.conv.frost.wgrad_heuristics", "propose"),
     ),
     EngineFamily(
+        FROST_CONV_DGRAD_ID_BASE,
+        "frost_conv_dgrad",
+        "cudnn.conv.frost.dgrad_engine",
+        "FrostConvDgradEngines",
+        slots={"frost_conv_dgrad": EngineSlot(0, opt_in=True)},
+        analyzer=("cudnn.conv.frost.dgrad_heuristics", "analyze_facts"),
+        heuristics=("cudnn.conv.frost.dgrad_heuristics", "propose"),
+    ),
+    EngineFamily(
         FROST_NORM_FWD_ID_BASE,
         "frost_norm_fwd",
         "cudnn.norm.fprop.engine",
@@ -497,6 +514,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
@@ -506,6 +524,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         slots={"norm_bprop_sm100": EngineSlot(0), "norm_bprop_sm90": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
 )
 
