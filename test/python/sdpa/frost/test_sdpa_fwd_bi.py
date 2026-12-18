@@ -12,6 +12,7 @@ K/V under THD or dense Q), batch composition, plan and launch, and stay within t
 
 import math
 import sys
+import types
 
 import pytest
 import torch
@@ -53,8 +54,8 @@ FP8_KV_DIMS = {90: (64, 128), 100: (64, 128, 256), 103: (64, 128, 256), 107: (64
 LOW_BIT_EXT_DIMS = (64, 128) if _SM in (100, 103) else ()
 # Per-(token, KV head) FP8 scales in the class: SM90 / SM100 / SM103 / SM107.
 TH_KV_DIMS = (64, 128) if _SM in (90, 100, 103, 107) else ()
-# NVFP4 K/V in the class: SM90 / SM100 / SM103 / SM107.
-NVFP4_KV_DIMS = (64, 128) if _SM in (90, 100, 103, 107) else ()
+# NVFP4 K/V in the class: SM90 / SM100 / SM103 / SM107; D256 on the SM100 / SM103 lookahead pair.
+NVFP4_KV_DIMS = (64, 128, 256) if _SM in (100, 103) else (64, 128) if _SM in (90, 107) else ()
 # Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
 NON_BI_LOW_BIT = _SM in (100, 103)
 H_Q, H_KV = 8, 2
@@ -2743,7 +2744,10 @@ def _nvfp4_graph(case):
     # An interleaved view: the right dims, every other byte of a twice-as-wide buffer.
     strided = dict(sf, stride=[2 * s_kv * H_KV * ds, 2 * ds, 2 * H_KV * ds, 2])
     bdsc_k = g.tensor(**{"block_descale_fp32": dict(sf, data_type=f32), "block_descale_k_strided": strided}.get(case, sf))
-    bdsc_v = g.tensor(**{"block_descale_dims": dict(sf, dim=[2, H_KV, s_kv, d // 32]), "block_descale_v_strided": strided}.get(case, sf))
+    backward = dict(sf, stride=[s_kv * H_KV * ds, ds, -H_KV * ds, 1])  # rows step down from the base
+    bdsc_v = g.tensor(
+        **{"block_descale_dims": dict(sf, dim=[2, H_KV, s_kv, d // 32]), "block_descale_v_strided": strided, "block_descale_v_backward": backward}.get(case, sf)
+    )
     host = dict(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=f32, is_pass_by_value=True)
     kw = dict(descale_k=g.tensor(**host), descale_v=g.tensor(**host), block_descale_k=bdsc_k, block_descale_v=bdsc_v)
     if case == "missing_descale_k":
@@ -2771,6 +2775,7 @@ _NVFP4_REFUSALS = {
     "block_descale_dims": "block_descale_v",
     "block_descale_k_strided": "block_descale_k",
     "block_descale_v_strided": "block_descale_v",
+    "block_descale_v_backward": "block_descale_v",
     "swizzle_dense": "block_descale_v_layout",
     "bad_layout": "block_descale_v_layout",
 }
@@ -2788,6 +2793,39 @@ def test_nvfp4_kv_contract_refused(case):
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+class _ClaimsDevice:
+    """A scale buffer described by torch-style metadata whose ``device`` names CUDA device ``index``."""
+
+    def __init__(self, tensor, index):
+        self.storage, self.shape, self.dtype = tensor, tensor.shape, tensor.dtype
+        self.device = types.SimpleNamespace(type="cuda", index=index)
+
+    def data_ptr(self):
+        return self.storage.data_ptr()
+
+    def stride(self):
+        return self.storage.stride()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103 / SM107")
+@pytest.mark.parametrize("side", ["block_descale_k", "block_descale_v"])
+def test_nvfp4_kv_block_scales_on_another_device_refused(side):
+    """A block-scale buffer whose producer names another CUDA device is refused at execute, naming the operand; the
+    native binders take these addresses raw."""
+    reqs = _nvfp4_problem(128, lengths=(70, 3))
+    run = _nvfp4_dense(reqs, _full(reqs), 128)
+    scales = [key for key, buf in run.vp.items() if isinstance(buf, torch.Tensor) and buf.dtype == torch.float8_e4m3fn]
+    assert len(scales) == 2
+    key = scales[side == "block_descale_v"]
+    here = torch.cuda.current_device()
+    run.vp[key] = _ClaimsDevice(run.vp[key], here)
+    run.launch()
+    run.vp[key] = _ClaimsDevice(run.vp[key].storage, here + 1)
+    with pytest.raises(ValueError, match=f"{side} must be on CUDA device {here}"):
+        run.launch()
 
 
 @pytest.mark.L0
@@ -2961,10 +2999,12 @@ def _assert_close_to(exact, rows, label, dv=_DESCALE[1]):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103 / SM107")
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_nvfp4_kv_phases_agree(d):
     """NVFP4 K / V in the class: every phase, storage form and V-scale layout stores the dense prefill's rows bit for
     bit, within tolerance of FP64 over the dequantized, descaled K / V."""
+    if d not in NVFP4_KV_DIMS:
+        pytest.skip(f"the class takes NVFP4 K/V at D{d} on SM100 / SM103")
     reqs = _nvfp4_problem(d)
     reference = _nvfp4_dense(reqs, _full(reqs), d).launch()
     _assert_close_to(_nvfp4_exact(reqs, d), reference, "dense prefill")
@@ -2996,10 +3036,12 @@ def test_nvfp4_kv_phases_agree(d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103 / SM107")
-@pytest.mark.parametrize("d, dtype", [(64, torch.float16), (128, torch.bfloat16)])
+@pytest.mark.parametrize("d, dtype", [(64, torch.float16), (128, torch.bfloat16), (256, torch.float16)])
 def test_nvfp4_kv_decodes_every_code_and_scale(d, dtype):
     """One visible key under zero Q and K and unit descales: O is the decoded V exactly and Stats is 0. The V blocks hold
     all 16 E2M1 codes under every positive finite E4M3 scale, from the smallest subnormal to 448."""
+    if d not in NVFP4_KV_DIMS:
+        pytest.skip(f"the class takes NVFP4 K/V at D{d} on SM100 / SM103")
     lut = torch.tensor(_E2M1, device="cuda")
     codes = torch.arange(16, device="cuda")
     block = (codes[0::2] | (codes[1::2] << 4)).to(torch.uint8)
@@ -3041,14 +3083,14 @@ def _low_bit_window_runs(fmt, d, page):
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("page", [16, 64])
-@pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
-def test_low_bit_kv_skips_pages_before_the_window(fmt, page):
+@pytest.mark.parametrize("fmt, d", [("fp8", 128), ("fp8_per_key", 128), ("nvfp4", 128), ("nvfp4", 256)])
+def test_low_bit_kv_skips_pages_before_the_window(fmt, d, page):
     """Low-bit K / V under a left window: the pages wholly before each segment's window hold NaN (codes and scales),
     and every offered plan stores the bytes the dense K / V rows store. A masked key gets P = +0, but 0 * a NaN read
     from such a page (a raw value or its scale) would still reach O."""
-    if fmt == "nvfp4" and 128 not in NVFP4_KV_DIMS or fmt == "fp8_per_key" and 128 not in TH_KV_DIMS:
-        pytest.skip(f"the class takes {fmt} K/V on SM90 / SM100 / SM103")
-    for phase, (dense, paged) in _low_bit_window_runs(fmt, 128, page).items():
+    if fmt == "nvfp4" and d not in NVFP4_KV_DIMS or fmt == "fp8_per_key" and d not in TH_KV_DIMS:
+        pytest.skip(f"the class takes {fmt} K/V at D{d} on SM90 / SM100 / SM103")
+    for phase, (dense, paged) in _low_bit_window_runs(fmt, d, page).items():
         reference = dense.launch()
         assert paged.plans, f"{phase}: no plan at page {page}"
         for plan in paged.plans:
@@ -3273,6 +3315,8 @@ def _th_graph(case):
         kw["descale_v"] = g.tensor(**dict(th, dim=[2, H_KV, s_kv, 2], stride=[s_kv * H_KV * 2, 2, H_KV * 2, 1]))
     elif case == "half_scales":
         kw["descale_k"] = g.tensor(**dict(th, data_type=cudnn.data_type.BFLOAT16))
+    elif case == "backward_rows":
+        kw["descale_v"] = g.tensor(**dict(th, stride=[s_kv * H_KV, 1, -H_KV, 1]))
     elif case == "nvfp4_kv":
         e4m3, ds = cudnn.data_type.FP8_E4M3, d // 16
         sf = dict(dim=[2, H_KV, s_kv, ds], stride=[s_kv * H_KV * ds, ds, H_KV * ds, 1], data_type=e4m3)
@@ -3289,6 +3333,7 @@ _TH_REFUSALS = {
     "mixed_granularity": "descale_k / descale_v",
     "bad_dims": "descale_v",
     "half_scales": "descale_k",
+    "backward_rows": "descale_v",
     "nvfp4_kv": "descale_k / descale_v",
 }
 
