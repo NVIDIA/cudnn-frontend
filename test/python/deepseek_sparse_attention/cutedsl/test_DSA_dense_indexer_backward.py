@@ -535,6 +535,7 @@ def test_sm90_dense_indexer_backward_partial_k_warm_refill():
 
 
 @pytest.mark.L0
+@pytest.mark.host_only(100)
 def test_DSA_dense_indexer_backward_tmem_alloc_ptx(tmp_path):
     """Only the MMA, compute and reduce warps rendezvous at allocation barrier 4."""
     import cutlass
