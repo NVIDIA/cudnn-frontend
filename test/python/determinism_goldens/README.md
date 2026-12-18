@@ -14256,11 +14256,12 @@ a read of every value its lanes loaded (Rule 11). The post-RHT amax loads two D
 columns per 32-bit word and runs the 16-point transform in packed FP32. Both
 amaxes keep an FP32 maximum and round it once per tile, which equals rounding
 every element (round-to-nearest is monotone and odd and keeps NaN). They then
-reduce per warp into the per-expert atomics. The bytes of C, D, Amax and
-PostRhtAmax matched develop's on three MoE FC1 token-count vectors. These had 8
+reduce per warp into the per-expert atomics. Amax and PostRhtAmax matched
+develop's exactly, and C and D matched by fingerprint, on three MoE FC1 token-count vectors. These had 8
 experts, N=10240, K=3072 and 49K to 115K tokens, with use_dynamic_sched,
 tanh clamp 16 and TE's sign mask `0xD7E8`, and both RHT paths were compared.
-The C and D comparison used position-weighted fingerprints.
+The C and D fingerprints are three sums of the bit patterns (plain, squared
+and position-weighted): strong evidence, not a byte comparison.
 
 Runtime: one NVIDIA GB300 (SM103, 152 SMs), PyTorch 2.14.0a0+b2c75dd062.nv26.09,
 CUDA 13.4, cuDNN backend 9.26.0, CuTe DSL 4.8.0. The source was develop
@@ -14329,11 +14330,33 @@ CUDA_VISIBLE_DEVICES=0 python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu
   were deselected.
 - `gemm/jax/test_grouped_gemm_glu_hadamard_jax.py` was skipped: the image has
   no JAX. The JAX entry point is unverified.
-- C, D, Amax and PostRhtAmax of the final source were byte-identical to
-  develop's on all five FC1 token-count vectors timed for `benchmark/nvfp4_fc1`, in
-  every round; C and D were compared as fingerprints. In every run, the TMEM
-  path's D and PostRhtAmax equalled the shared-memory path's. SM100 is
+- Amax and PostRhtAmax of the final source equalled develop's, and the C and
+  D fingerprints matched, on all five FC1 token-count vectors
+  timed for `benchmark/nvfp4_fc1`, in every round. In every run, the TMEM path's D
+  fingerprint and PostRhtAmax equalled the shared-memory path's. SM100 is
   unverified.
+
+Review fixes, same machine and stack, 2026-12-18 (PT). The final source gained
+a logical-N guard on the C/D stores and both amax folds for cluster-N CTAs past
+the output's N. New L0 test
+`test_grouped_gemm_glu_hadamard_srelu_discrete_cluster_n_past_logical_n`
+(both post-RHT paths): discrete weights, one expert, M=N=K=256, cluster (2, 2),
+five launches compared byte for byte with cluster (2, 1). It also passed on the
+unguarded PR head, so the race was not observed on this GB300.
+
+```bash
+cd test/python
+export CUDNN_TEST_NO_ISOLATION=1
+CUDA_VISIBLE_DEVICES=0,1 python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py               # 102 passed
+CUDA_VISIBLE_DEVICES=0 python -m pytest -m "L0 or L1" gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py \
+  gemm/cutedsl/test_tma_store_buffer_reuse.py                             # 40 passed
+```
+
+- The harness compared the TMEM path's D with the shared-memory path's byte
+  for byte against a NaN-filled destination: equal on `median_total`,
+  `max_total` and `min_total`, both rounds. Amaxes and fingerprints equalled
+  the unguarded PR head's.
 
 ### SM107 D256 per-tensor FP8 two-warpgroup body — 2026-11-19
 

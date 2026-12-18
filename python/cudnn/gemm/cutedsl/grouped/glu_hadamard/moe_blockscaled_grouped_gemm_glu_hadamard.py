@@ -2040,6 +2040,12 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     cutlass.Int32(0),
                 )
 
+                # A static singleton output-tile N axis can drop an excess cluster CTA's N coordinate, so its
+                # stores would alias valid tiles (python/cudnn/AGENTS.md). Such CTAs keep every pipeline step
+                # but write nothing and fold no amax.
+                is_valid_output_tile = cutlass.Boolean(True)
+                if cutlass.const_expr(self.cluster_shape_mn[1] > 1):
+                    is_valid_output_tile = epi_work_tile_info.tile_n_idx * self.cta_tile_shape_mnk_d[1] < cute.size(mD_mnl.shape[1])
                 expert_idx = epi_work_tile_info.expert_idx
                 alpha_val = alpha[expert_idx]
                 epi_ext.update_expert_info(padded_offsets, epi_work_tile_info.expert_idx)
@@ -2285,7 +2291,8 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     # the max of the rounded elements: round-to-nearest is monotone and odd, and keeps NaN.
                     thread_tile_amax = self.round_amax(thread_tile_amax, self.d_dtype)
                     gAmax = mAmax_tensor[(expert_idx, None)].iterator.llvm_ptr  # First element
-                    self.amax_reduction_per_warp(thread_tile_amax, gAmax)
+                    if is_valid_output_tile:
+                        self.amax_reduction_per_warp(thread_tile_amax, gAmax)
 
                 #
                 # Async arrive accumulator buffer empty
@@ -2416,6 +2423,12 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     epi_work_tile_info.tile_n_idx,
                     cutlass.Int32(0),
                 )
+                # A static singleton output-tile N axis can drop an excess cluster CTA's N coordinate, so its
+                # stores would alias valid tiles (python/cudnn/AGENTS.md). Such CTAs keep every pipeline step
+                # but write nothing and fold no amax.
+                is_valid_output_tile = cutlass.Boolean(True)
+                if cutlass.const_expr(self.cluster_shape_mn[1] > 1):
+                    is_valid_output_tile = epi_work_tile_info.tile_n_idx * self.cta_tile_shape_mnk_d[1] < cute.size(mD_mnl.shape[1])
                 expert_idx = epi_work_tile_info.expert_idx
                 epi_ext.update_expert_info(padded_offsets, epi_work_tile_info.expert_idx)
 
@@ -2466,8 +2479,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     pingpong_pipeline.consumer_wait(pingpong_rht_consumer_state)
                     epi_buffer = pingpong_rht_consumer_state.index
                     if is_store_warp:
-                        cute.copy(tma_atom_c, bSG_sC[(None, epi_buffer)], bSG_gC[(None, real_subtile_idx)])
-                        cute.copy(tma_atom_d, bSG_sD[(None, epi_buffer)], bSG_gD[(None, real_subtile_idx)])
+                        if is_valid_output_tile:
+                            cute.copy(tma_atom_c, bSG_sC[(None, epi_buffer)], bSG_gC[(None, real_subtile_idx)])
+                            cute.copy(tma_atom_d, bSG_sD[(None, epi_buffer)], bSG_gD[(None, real_subtile_idx)])
                         store_pipeline.producer_commit()
 
                     if cutlass.const_expr(self.generate_post_rht_amax and not self.use_tmem_post_rht_amax):
@@ -2510,7 +2524,8 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     thread_tile_post_rht_amax = self.round_amax(thread_tile_post_rht_amax, cutlass.BFloat16)
                     gPostRhtAmax = mPostRhtAmax_tensor[(expert_idx, None)].iterator.llvm_ptr
                     # The 1/4 normalization of the 16-point transform (exact).
-                    self.amax_reduction_per_warp(thread_tile_post_rht_amax, gPostRhtAmax, scale=0.25)
+                    if is_valid_output_tile:
+                        self.amax_reduction_per_warp(thread_tile_post_rht_amax, gPostRhtAmax, scale=0.25)
 
                 #
                 # Update overlapping_accum stage index for next tile

@@ -103,7 +103,8 @@ def main(argv=None):
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(rank)
-    named = json.load(open(os.path.join(HERE, "synthetic_expert_m.json")))["vectors"]
+    with open(os.path.join(HERE, "synthetic_expert_m.json")) as fh:
+        named = json.load(fh)["vectors"]
     m_list = [int(x) for x in args.vector.split(":")] if ":" in args.vector else named[args.vector]
     inputs = build_inputs(m_list, args.n, args.k, seed=0)
     tot_m, n, L = inputs["tensor_m"], args.n, len(m_list)
@@ -123,6 +124,8 @@ def main(argv=None):
         quantize = lambda: tex.group_quantize(d2d, q, L, first_dims)  # noqa: E731
         amax_in, post_in = inputs["amax"].view(-1), inputs["post_rht_amax"].view(-1)
         quantize_with_amax = lambda: tex.nvfp4_group_quantize_with_amax(d2d, q, L, first_dims, rowwise_amax=amax_in, columnwise_amax=post_in)  # noqa: E731
+
+    srelu_amax = torch.zeros_like(inputs["amax"])  # the unfused arm computes a different amax: keep it apart
 
     comm_bufs = {}
     for mb in [int(x) for x in args.comm_mb.split(",")]:
@@ -170,7 +173,7 @@ def main(argv=None):
                     d_tensor=inputs["d"],
                     b_tensor=inputs["b_tensor"],
                     sfb_tensor=inputs["sfb_tensor"],
-                    amax_tensor=inputs["amax"],
+                    amax_tensor=srelu_amax,
                     prob_tensor=inputs["prob_tensor"],
                     current_stream=stream,
                 )

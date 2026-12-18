@@ -145,8 +145,10 @@ There is no per-subtile barrier any more: the activation warps wait only when bo
 A 32-bit view of the swizzled D stage has to be built from the shared-storage member. `cute.recast_tensor` drops the
 swizzle; see [python/cudnn/AGENTS.md](../../python/cudnn/AGENTS.md), "Indexing and memory".
 
-**Outputs stay byte-identical.** C, D, Amax and PostRhtAmax are byte-identical to develop's on `median_total`,
-`max_total` and `min_total`, on both RHT paths. C and D were compared through position-weighted fingerprints. The new
+**The outputs match develop's.** Amax and PostRhtAmax equal develop's exactly on `median_total`, `max_total` and
+`min_total`, on both RHT paths. C and D were compared through three-sum fingerprints (sum, sum of squares and a
+position-weighted sum of the bit patterns), which matched; a fingerprint match is strong evidence but not a byte
+comparison. The new
 L0 test `test_grouped_gemm_glu_hadamard_srelu_amaxes_match_dsrelu_regeneration` adds a forward/backward check: with
 clamp 16 and mask `0xD7E8`, D equals the dSReLU backward's regeneration from the saved C byte for byte, and the two
 amaxes are the amaxes of that regeneration.
@@ -258,8 +260,9 @@ Develop, v4 and the final source ran in the same jobs: two rounds for every vect
   1.657 ms.
 - **The fused kernel beats the unfused pair on this machine too.** It is 25.5–26.5 % faster than `srelu` plus TE's
   Hadamard amax kernel, and 10.8–11.7 % faster than `srelu` alone.
-- **The outputs did not change.** C, D, Amax and PostRhtAmax were identical across develop, v4 and the final source,
-  on all five vectors and in every round. `fused_tmem` gave the same D and PostRhtAmax as `fused`. The C and D
+- **The outputs did not change.** Amax and PostRhtAmax were identical, and the C and D fingerprints matched, across
+  develop, v4 and the final source, on all five vectors and in every round. `fused_tmem` gave the same D fingerprint
+  and PostRhtAmax as `fused`; a later run compared its D byte for byte (see [Review fixes](#review-fixes)). The C and D
   fingerprints equal the first machine's on the three vectors fingerprinted there (`min_total`, `median_total` and
   `max_total`); the amaxes equal its amaxes on all five.
 - **TE agrees with the final kernel.** TE's columnwise sign mask is `0xD7E8`, and the amaxes TE computes from D equal
@@ -270,7 +273,7 @@ Develop, v4 and the final source ran in the same jobs: two rounds for every vect
 - **`vector_f32=True` is 1.5 % faster with the same bytes.** It packs the α, 1/s, t² and prob products of the
   activation warps. It made `fused` 1.5 % faster on `median_total` and `min_total`, and `epi_proxy` 2.4–2.5 % faster on
   those two and `max_total`. On `max_total`, `fused` varied too much between rounds to resolve the gain. C, D, Amax and
-  PostRhtAmax were byte-identical to the default path's. The flag is the caller's, and this change leaves its default
+  PostRhtAmax matched the default path's (amaxes exactly, C and D by fingerprint). The flag is the caller's, and this change leaves its default
   off.
 
 ### Under a concurrent all-to-all
@@ -326,6 +329,25 @@ taken from the persistent grid). For each setting it times the compute alone and
 - **The fused path keeps its lead under communication.** At each cell's best setting, `fused+q` is 0.34–0.43 ms faster
   than `srelu+q` on `median_total` and 0.53–0.54 ms faster on `max_total`.
 
+### Review fixes
+
+The final source then gained a logical-N guard: with a cluster wider than the output in N, the excess cluster CTAs
+still run every pipeline step but issue no C/D stores and fold no amax. The new L0 test
+`test_grouped_gemm_glu_hadamard_srelu_discrete_cluster_n_past_logical_n` runs discrete weights with one expert,
+M = N = K = 256 and cluster (2, 2), and compares five launches with cluster (2, 1) byte for byte. That test also passed
+without the guard on this GB300, so the race it guards against was not observed there.
+
+The harness now compares outputs byte for byte against independently initialized destinations (`fused_tmem` against
+`fused`, and `srelu` against `fused`). It also zeros both amax buffers after the alpha calibration, gives `srelu` its
+own amax buffer, checks that the amaxes handed to TE are the fused kernel's, and keys its compiled APIs by expert count.
+
+On the second GB300, two rounds each of the PR head and the guarded source on `median_total`, `max_total` and
+`min_total`:
+
+- **Speed:** every `fused`, `fused_tmem` and `epi_proxy` median is within 0.4 % between the two, in both directions.
+- **Outputs:** amaxes and C/D fingerprints are equal between the two and to the earlier runs. TE's amaxes equal the
+  kernel's, and `fused_tmem`'s D equals `fused`'s byte for byte.
+
 ## Verdict
 
 **The fusion pays only with the restructured epilogue.** Develop's fused kernel was slower than the unfused pair, so
@@ -357,7 +379,7 @@ measurably better. A 500 MB one is worth a margin of 8–16 clusters, which save
      one's stores, which needs three or more stages. Evidence: the store warp's read wait is 11 % of all RHT samples,
      the activation warps wait 23 % for a free stage, and four stages alone gave at most 1.8 %.
   2. Have TE pass `vector_f32=True`. The flag saves about 64 of the 334 instructions per subtile in the activation
-     warps. It made `fused` 1.5 % faster with byte-identical outputs (see "Final source on a second GB300").
+     warps. It made `fused` 1.5 % faster with matching outputs (see "Final source on a second GB300").
   3. Remove the 2-way bank conflict of the RHT pair loads: rows t and t + 16 share a bank half. 22.8 M of the
      load-side conflicts remain.
   4. Apply the same handoff to `GroupedGemmSreluSm100`. With BF16 D it has one C and one D stage, and its first

@@ -35,10 +35,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "test", "python"))
 
 # TE, when installed, loads before cudnn, as test/python/conftest.py requires (CUDA library load order).
-try:
-    import transformer_engine  # noqa: F401
-except (ImportError, OSError):
-    pass
+import importlib.util
+
+if importlib.util.find_spec("transformer_engine") is not None:
+    importlib.import_module("transformer_engine")
 
 import cudnn  # noqa: E402
 from cuda.bindings import driver as cuda  # noqa: E402
@@ -159,7 +159,7 @@ _API_CACHE = {}
 
 
 def make_fused(inputs, args, *, tmem=False):
-    key = ("fused", tmem, inputs["a_tensor"].shape[1])
+    key = ("fused", tmem, inputs["a_tensor"].shape[1], len(inputs["aligned_group_m_list"]))
     api = _API_CACHE.get(key)
     if api is None:
         api = _API_CACHE[key] = _compile_fused(inputs, args, tmem)
@@ -214,7 +214,7 @@ def _compile_fused(inputs, args, tmem):
 
 
 def make_srelu(inputs, args):
-    key = ("srelu", inputs["a_tensor"].shape[1])
+    key = ("srelu", inputs["a_tensor"].shape[1], len(inputs["aligned_group_m_list"]))
     api = _API_CACHE.get(key)
     if api is None:
         api = _API_CACHE[key] = _compile_srelu(inputs, args)
@@ -283,6 +283,14 @@ def fingerprint(t, inputs, m_list):
     return s1, s2 % (1 << 61), s3 % (1 << 61)
 
 
+def same_bytes(a, b, inputs, m_list):
+    """Exact equality of the valid rows of two outputs, chunk by chunk."""
+    n = a.shape[1]
+    va, vb = a.view(-1, n).view(torch.int16), b.view(-1, n).view(torch.int16)
+    offs = inputs["offs"]
+    return all(torch.equal(va[offs[i] : offs[i] + m], vb[offs[i] : offs[i] + m]) for i, m in enumerate(m_list))
+
+
 def calibrate_alpha(inputs, m_list, run, c_std):
     """Scale alpha per expert so the pre-activation C has std c_std (alpha only scales C; the work is unchanged)."""
     inputs["alpha_tensor"].fill_(1.0)
@@ -295,6 +303,9 @@ def calibrate_alpha(inputs, m_list, run, c_std):
         rows = c2d[offs[i] : offs[i] + m : 64].float()
         alpha.append(c_std / max(rows.std().item(), 1e-6))
     inputs["alpha_tensor"].copy_(torch.tensor(alpha, dtype=torch.float32, device="cuda"))
+    # The amaxes only ever atomic-max: drop the alpha = 1 maxima before anything reads them.
+    inputs["amax"].zero_()
+    inputs["post_rht_amax"].zero_()
     return alpha
 
 
@@ -335,7 +346,7 @@ def run_vector(name, m_list, args, variants):
         run()
         torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStop()
-        return
+        return {}
 
     res = {}
     # Reference outputs of the fused kernel: the srelu kernel computes the same C and D.
@@ -344,6 +355,7 @@ def run_vector(name, m_list, args, variants):
     fused()
     torch.cuda.synchronize()
     fp_fused = (fingerprint(inputs["c"], inputs, m_list), fingerprint(inputs["d"], inputs, m_list))
+    ref_c, ref_d = inputs["c"].clone(), inputs["d"].clone()
     amax_fused = inputs["amax"].view(-1).clone()
     post_fused = inputs["post_rht_amax"].view(-1).clone()
     print("fused amax       :", [f"{x:.6g}" for x in amax_fused.tolist()])
@@ -363,23 +375,30 @@ def run_vector(name, m_list, args, variants):
         inputs["post_rht_amax"].zero_()
         run()
         torch.cuda.synchronize()
-        same = fingerprint(inputs["d"], inputs, m_list) == fp_fused[1] and torch.equal(inputs["post_rht_amax"].view(-1), post_fused)
-        print(f"fused_tmem: D and post-RHT amax identical to the smem path: {same}")
+        inputs["d"].fill_(float("nan"))  # independently initialized destination
+        run()
+        torch.cuda.synchronize()
+        same = same_bytes(inputs["d"], ref_d, inputs, m_list) and torch.equal(inputs["post_rht_amax"].view(-1), post_fused)
+        print(f"fused_tmem: D bytes and post-RHT amax identical to the smem path: {same}")
         res["fused_tmem"] = gpu_time_ms(run, args.warmup, args.iters)
         report("(a') fused, TMEM post-RHT amax", res["fused_tmem"], gemm_bytes + cd_bytes, flops)
 
     if "srelu" in variants:
-        run = make_srelu(inputs, args)
-        inputs["amax"].fill_(float("-inf"))
+        srelu_inputs = dict(inputs, amax=torch.zeros_like(inputs["amax"]))  # the unfused path's own amax
+        run = make_srelu(srelu_inputs, args)
+        inputs["c"].fill_(float("nan"))
+        inputs["d"].fill_(float("nan"))
         run()
         torch.cuda.synchronize()
-        fp_srelu = (fingerprint(inputs["c"], inputs, m_list), fingerprint(inputs["d"], inputs, m_list))
         print(
-            f"srelu C/D identical to fused: C {fp_srelu[0] == fp_fused[0]} D {fp_srelu[1] == fp_fused[1]}; amax identical: {torch.equal(inputs['amax'].view(-1), amax_fused)}"
+            f"srelu C/D identical to fused: C {same_bytes(inputs['c'], ref_c, inputs, m_list)} D {same_bytes(inputs['d'], ref_d, inputs, m_list)}; "
+            f"amax identical: {torch.equal(srelu_inputs['amax'].view(-1), amax_fused)}"
         )
         res["srelu"] = gpu_time_ms(run, args.warmup, args.iters)
         report("(b1) srelu kernel (C+D+amax)", res["srelu"], gemm_bytes + cd_bytes, flops)
         # leave the fused kernel's outputs in place for the TE passes
+        inputs["amax"].zero_()
+        inputs["post_rht_amax"].zero_()
         fused()
         torch.cuda.synchronize()
 
@@ -420,6 +439,7 @@ def run_vector(name, m_list, args, variants):
             q = quantizer(True, False)
             amax_in = inputs["amax"].view(-1)
             post_in = inputs["post_rht_amax"].view(-1)
+            assert torch.equal(amax_in, amax_fused) and torch.equal(post_in, post_fused), "amaxes handed to TE are not the fused kernel's"
             run = lambda: tex.nvfp4_group_quantize_with_amax(d2d, q, L, first_dims, rowwise_amax=amax_in, columnwise_amax=post_in)  # noqa: E731
             run()
             torch.cuda.synchronize()
@@ -465,13 +485,15 @@ def main(argv=None):
         digest = hashlib.sha256()
         for f in sorted(os.listdir(kernel_dir)):
             if f.endswith(".py"):
-                digest.update(open(os.path.join(kernel_dir, f), "rb").read())
+                with open(os.path.join(kernel_dir, f), "rb") as fh:
+                    digest.update(fh.read())
         print(f"{sym}: {api_file} (sources sha256 {digest.hexdigest()[:12]})")
     expect = os.environ.get("EXPECT_CC")
     if expect:
         assert f"{cc[0]}.{cc[1]}" == expect, (expect, cc)
     print_env()
-    named = json.load(open(os.path.join(HERE, "synthetic_expert_m.json")))["vectors"]
+    with open(os.path.join(HERE, "synthetic_expert_m.json")) as fh:
+        named = json.load(fh)["vectors"]
     variants = set(args.variants.split(","))
     for spec in args.vectors.split(","):
         m_list = [int(x) for x in spec.split(":")] if ":" in spec else named[spec]
