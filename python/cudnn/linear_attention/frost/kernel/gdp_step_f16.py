@@ -50,6 +50,11 @@ from ..common.gdp_slot import (
     BLOCK_TOKENS,
     INVALID_POSITION,
     KEY_DIM,
+    LONG_BYTES,
+    LONG_FROM,
+    LONG_H,
+    LONG_M,
+    LONG_X,
     STEP_BETA,
     STEP_BYTES,
     STEP_CLAIM,
@@ -65,6 +70,7 @@ from ..common.gdp_slot import (
     slot_tables,
     word_halves,
 )
+from ..common.piece_chain import ANCHOR_HI, ANCHOR_LO, ANCHOR_SWITCH
 from ..common.split_k import RCP_LN2
 from .gdp_open_chunk_f16 import token_major
 
@@ -276,10 +282,15 @@ def scale_factor(tidx, a_step, chunk_row, sT, held=None):
 
 
 @cute.jit
-def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_bytes, c0, chunk_row, row_lo, row_hi, cs63, a_k, a_q, sT, sY, sK):
+def close_chunk(
+    carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_bytes, c0, chunk_row, row_lo, row_hi, cs63, a_k, a_q, sT, sY, sK,
+    lane_rows: cutlass.Constexpr[bool] = False,
+):  # fmt: skip
     """Close the open chunk, whose 64 rows of the factor, Y and K are in shared memory: U of the whole chunk, then the
     next chunk's state into the head's states (the pool row at the block's end; the block's first chunk starts from the
-    pool row).  ``carry``: also the new rounded state times the token's rows and q, the fragment ``mma`` returns."""
+    pool row).  ``carry``: also the new rounded state times the token's rows and q, the fragment ``mma`` returns.
+    ``lane_rows``: the state is a summary lane, 64 fp32 rows at ``a_pool`` updated in place; ``sT`` holds the factor
+    times the betas already, and the head's step region is not written."""
     warp = tidx // 32
     lane = tidx % 32
     lq = lane // 4
@@ -287,8 +298,9 @@ def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_b
     mA = warp * 16 + lq
     zero = opaque_f32_zero()
     cp63 = ex2(cs63)
-    scale_factor(tidx, a_step, chunk_row, sT)
-    nvvm.barrier_cta_sync()
+    if cutlass.const_expr(not lane_rows):
+        scale_factor(tidx, a_step, chunk_row, sT)
+        nvvm.barrier_cta_sync()
     # ---- U of the chunk's 64 rows, decayed to the chunk's end, as this lane's fragments of the state update ----
     tile = sT.data_ptr()
     ya = [frag_cols(sY.data_ptr(), 16 * g, warp * 16, lane, 64) for g in range(4)]
@@ -314,6 +326,9 @@ def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_b
     rows = sK.data_ptr()
     first = c0 == 0
     last = c0 == 2
+    if cutlass.const_expr(lane_rows):
+        first = cutlass.Boolean(True)
+        last = cutlass.Boolean(True)
     # the pool row is [64, 128]; the slot keeps its fp32 state by blocks of 8 columns, [16, 64, 8]
     in_block = I64(32) if first else I64(64 * 32)
     out_block = I64(32) if last else I64(64 * 32)
@@ -346,8 +361,9 @@ def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_b
             stg_v(a_out_b + I64(block) * out_block, (c[2], c[3]), 0, F32)
             wa_s = fp32_to_fp16(c[0], c[1], dtype=BF16)
             wb_s = fp32_to_fp16(c[2], c[3], dtype=BF16)
-            stg("b32", a_sb, wa_s, block * BLOCK_BYTES)
-            stg("b32", a_sb, wb_s, block * BLOCK_BYTES + 128)
+            if cutlass.const_expr(not lane_rows):
+                stg("b32", a_sb, wa_s, block * BLOCK_BYTES)
+                stg("b32", a_sb, wb_s, block * BLOCK_BYTES + 128)
             words += [wa_s, wb_s]
         if cutlass.const_expr(carry):
             k1 = mma(words, b[2 * pair], b[2 * pair + 1], k1)
@@ -764,8 +780,13 @@ def drain_rows(tidx, tile, a_step, offset: cutlass.Constexpr[int], held):
 
 
 @cute.jit
-def chunk_y(heads: cutlass.Constexpr[int], lane, head, column, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY):
-    """``Y = v - round(state_bf K^T 2^cs)`` of the chunk's rows at the 16 columns from ``column``; +0 behind the held rows."""
+def chunk_y(
+    heads: cutlass.Constexpr[int], lane, head, column, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY,
+    a_lane=None,
+    values: cutlass.Constexpr[bool] = True,
+):  # fmt: skip
+    """``Y = v - round(state_bf K^T 2^cs)`` of the chunk's rows at the 16 columns from ``column``; +0 behind the held rows.
+    ``a_lane``: the state is a summary lane, 64 fp32 rows at that address, rounded here; ``values`` off: its v is +0."""
     lq = lane // 4
     lr = lane % 4
     zero = opaque_f32_zero()
@@ -773,15 +794,28 @@ def chunk_y(heads: cutlass.Constexpr[int], lane, head, column, chunk_row, held, 
     s_y = smem32(sY)
     mA = column + lq
     mB = mA + 8
-    a_sb = a_step + I64(STEP_STATE_BF + mA * 16 + lr * 4)
-    sb = [ldg("b32", a_sb, (2 * g + d) * BLOCK_BYTES + m * 16) for g in range(8) for d in (0, 1) for m in (0, 8)]
+    if cutlass.const_expr(a_lane is None):
+        a_sb = a_step + I64(STEP_STATE_BF + mA * 16 + lr * 4)
+        sb = [ldg("b32", a_sb, (2 * g + d) * BLOCK_BYTES + m * 16) for g in range(8) for d in (0, 1) for m in (0, 8)]
+    else:
+        a_z = a_lane + I64((mA * KEY_DIM + lr * 2) * 4)
+        sb = []
+        for g in cutlass.range_constexpr(8):
+            for d in cutlass.range_constexpr(2):
+                for m in cutlass.range_constexpr(2):
+                    z2 = ldg_v(2, a_z, (m * 8 * KEY_DIM + (2 * g + d) * 8) * 4, F32)
+                    sb.append(fp32_to_fp16(z2[0], z2[1], dtype=BF16))
     for nb in cutlass.range(8, unroll=1):
         n_0 = 8 * nb + 2 * lr
         n_1 = n_0 + 1
-        a_v0 = a_slot_v + I64(((chunk_row + n_0) * heads + head) * (VALUE_DIM * 2))
-        a_v1 = a_v0 + I64(heads * VALUE_DIM * 2)
-        v_a = ldg_u16(a_v0 + I64(mA * 2)) | (ldg_u16(a_v1 + I64(mA * 2)) << 16)
-        v_b = ldg_u16(a_v0 + I64(mB * 2)) | (ldg_u16(a_v1 + I64(mB * 2)) << 16)
+        if cutlass.const_expr(values):
+            a_v0 = a_slot_v + I64(((chunk_row + n_0) * heads + head) * (VALUE_DIM * 2))
+            a_v1 = a_v0 + I64(heads * VALUE_DIM * 2)
+            v_a = ldg_u16(a_v0 + I64(mA * 2)) | (ldg_u16(a_v1 + I64(mA * 2)) << 16)
+            v_b = ldg_u16(a_v0 + I64(mB * 2)) | (ldg_u16(a_v1 + I64(mB * 2)) << 16)
+        else:
+            v_a = opaque_i32_zero()
+            v_b = opaque_i32_zero()
         k0, k1, k2, k3 = zero, zero, zero, zero
         if 8 * nb < held:
             r = 8 * nb + lane % 8
@@ -879,6 +913,138 @@ def chunk_u(tidx, held, sT, sY, sU):
             sts_u16(s_u + (n_1 * 64 + swz(n_1, mA)) * 2, u_a >> 16)
             sts_u16(s_u + (n_0 * 64 + swz(n_0, mB)) * 2, u_b)
             sts_u16(s_u + (n_1 * 64 + swz(n_1, mB)) * 2, u_b >> 16)
+
+
+@cute.jit
+def is_anchor(position):
+    """Whether the Int32 token position is a boundary of the anchored schedule (``common/piece_chain.py``)."""
+    lo = position % I32(ANCHOR_LO) == I32(0)
+    hi = position % I32(ANCHOR_HI) == I32(0)
+    return (position >= I32(ANCHOR_HI)) and (lo if position < I32(ANCHOR_SWITCH) else hi)
+
+
+@cute.jit
+def fold_block(log_gate: cutlass.Constexpr[bool], heads: cutlass.Constexpr[int], tidx, head, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_long, sK, sT, sY, sM):
+    """Fold the block whose 64 tokens the slot's tables hold into the head's summary lanes ``h`` and ``m``: each of the
+    block's three chunks advances a lane as it advances the state (``fill_chunk``), ``h`` with the block's v rows and the
+    two 64-row halves of ``m`` with v = +0, on one chunk factor.  The head's region holds the block's fp32 betas."""
+    warp = tidx // 32
+    lane = tidx % 32
+    zero = opaque_f32_zero()
+    blank = opaque_i32_zero()
+    whole = blank + I32(16)
+    lg1 = token_log(log_gate, zero if cutlass.const_expr(log_gate) else zero + F32(1.0), zero)
+    lane_bytes = I64(KEY_DIM * 4)
+    c0 = I32(0)
+    while c0 < I32(STEPS):
+        chunk_row = c0 * 64
+        held = I32(64)
+        # ---- the chunk's k rows into shared memory ----
+        k_row = tidx >> 4
+        k_at = smem32(sK) + (k_row * 16 + ((tidx & 15) ^ (k_row & 7))) * 16
+        a_held = a_slot_k + I64(((chunk_row + k_row) * heads + head) * (KEY_DIM * 2) + (tidx & 15) * 16)
+        for u in cutlass.range_constexpr(8):
+            stage16(k_at + u * 2048, a_held + I64(u * 8 * heads * KEY_DIM * 2), 0, whole)
+        # ---- the chunk's row logs as two 32-wide scans, the rows' betas ----
+        r_lo = chunk_row + lane
+        r_hi = r_lo + 32
+        owner_lo = r_lo // 3
+        owner_hi = r_hi // 3
+        lg_lo = token_log(log_gate, (slot_g + I64(owner_lo * heads + head)).load().to(F32), zero)
+        lg_hi = token_log(log_gate, (slot_g + I64(owner_hi * heads + head)).load().to(F32), zero)
+        y_lo = lg_lo if r_lo - owner_lo * 3 == 0 else lg1
+        y_hi = lg_hi if r_hi - owner_hi * 3 == 0 else lg1
+        row_lo = scan32(y_lo, lane)
+        row_hi = scan32(y_hi, lane) + pick(row_lo, 31)
+        be_lo = (slot_beta + I64(r_lo * heads + head)).load().to(F32)
+        be_hi = (slot_beta + I64(r_hi * heads + head)).load().to(F32)
+        cs63 = pick(row_hi, 31)
+        staged()
+        nvvm.barrier_cta_sync()
+        # ---- two warps: -M, then the factor by rows; the other two: Y of lane h ----
+        if warp >= 2:
+            chunk_y(heads, lane, head, (warp - 2) * 32, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY, a_long + I64(LONG_H))
+            chunk_y(heads, lane, head, (warp - 2) * 32 + 16, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY, a_long + I64(LONG_H))
+        else:
+            chunk_minus_m(lane, warp * 16, held, row_lo, row_hi, be_lo, be_hi, sK, sM)
+            chunk_minus_m(lane, (I32(3) - warp) * 16, held, row_lo, row_hi, be_lo, be_hi, sK, sM)
+            nvvm.barrier_cta_sync(SOLVE_BARRIER, thread_count=64)
+            rowwise_inverse_64x64(FactorTile(), sM.data_ptr(), sT.data_ptr(), lane, c0, warp, held)
+        nvvm.barrier_cta_sync()
+        scale_factor(tidx, a_step, chunk_row, sT)
+        nvvm.barrier_cta_sync()
+        close_chunk(False, tidx, a_step, a_long + I64(LONG_H), lane_bytes, c0, chunk_row, row_lo, row_hi, cs63, [a_step, a_step, a_step], a_step, sT, sY, sK, True)
+        nvvm.barrier_cta_sync()
+        # ---- the two halves of m: Y = +0 - round(m_bf K^T 2^cs) ----
+        for half in cutlass.range_constexpr(2):
+            a_half = a_long + I64(LONG_M + half * 64 * KEY_DIM * 4)
+            chunk_y(heads, lane, head, warp * 16, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY, a_half, False)
+            nvvm.barrier_cta_sync()
+            close_chunk(False, tidx, a_step, a_half, lane_bytes, c0, chunk_row, row_lo, row_hi, cs63, [a_step, a_step, a_step], a_step, sT, sY, sK, True)
+            nvvm.barrier_cta_sync()
+        c0 = c0 + I32(1)
+
+
+@cute.jit
+def land_boundary(tidx, chained, a_pool, pool_row_bytes, a_step, a_long):
+    """The slot reached a boundary of the anchored schedule: the pool row becomes the state behind it, ``x @ m + h`` of
+    the piece in front (``chained``; each element four ascending 32-term ``fma`` sums from +0 added to ``h`` in order,
+    the state chain's rule) or, behind the first piece, the recurrence's state with a positive zero.  The open piece
+    restarts there: ``x`` the pool row, ``h`` zero, ``m`` the identity, and the head's rounded state follows the pool row."""
+    zero = opaque_f32_zero()
+    row = tidx >> 1
+    half = tidx & 1
+    a_out = a_pool + I64(row) * pool_row_bytes + I64(half * 64 * 4)
+    a_x = a_long + I64(LONG_X + row * KEY_DIM * 4)
+    a_h = a_long + I64(LONG_H + (row * KEY_DIM + half * 64) * 4)
+    a_m = a_long + I64(LONG_M + half * 64 * 4)
+    for group in cutlass.range(16, unroll=1):
+        column = I64(group * 16)
+        total = list(ldg_v(4, a_h + column, 0, F32))
+        kept = ldg_v(4, a_out + column, 0, F32)
+        if chained:
+            for part in cutlass.range_constexpr(4):
+                acc = [zero, zero, zero, zero]
+                for kk in cutlass.range(8, unroll=1):
+                    k_at = I64((part * 32 + kk * 4) * 4)
+                    x4 = ldg_v(4, a_x + k_at, 0, F32)
+                    for e in cutlass.range_constexpr(4):
+                        m4 = ldg_v(4, a_m + (k_at + I64(e * 4)) * I64(KEY_DIM) + column, 0, F32)
+                        acc = [fma_rn(x4[e], m4[i], acc[i]) for i in range(4)]
+                total = [add_rn(total[i], acc[i]) for i in range(4)]
+        else:
+            total = [add_rn(kept[i], zero) for i in range(4)]
+        stg_v(a_out + column, total, 0, F32)
+    nvvm.barrier_cta_sync()
+    # ---- the open piece restarts: x = the pool row, h = 0, m = the identity ----
+    for group in cutlass.range(16, unroll=1):
+        column = I64(group * 16)
+        stg_v(a_x + I64(half * 64 * 4) + column, ldg_v(4, a_out + column, 0, F32), 0, F32)
+        stg_v(a_h + column, [zero, zero, zero, zero], 0, F32)
+    one = zero + F32(1.0)
+    for m_row in cutlass.range(2, unroll=1):
+        k_row = row * 2 + m_row
+        for group in cutlass.range(16, unroll=1):
+            col = half * 64 + group * 4
+            unit = [one if col + i == k_row else zero for i in range(4)]
+            stg_v(a_long + I64(LONG_M) + I64((k_row * KEY_DIM + col) * 4), unit, 0, F32)
+    nvvm.barrier_cta_sync()
+    restart(tidx, a_pool, pool_row_bytes, a_step)
+    nvvm.barrier_cta_sync()
+
+
+@cute.jit
+def close_block(
+    log_gate: cutlass.Constexpr[bool], heads: cutlass.Constexpr[int], tidx, head, end, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes,
+    a_long, sK, sT, sY, sM,
+):  # fmt: skip
+    """A block of the slot closed at the Int32 token position ``end`` and its rows are in the slot's tables: past the
+    first piece fold it into the summary lanes, and on a boundary bring the pool row and the long region there."""
+    if end >= I32(LONG_FROM):
+        if end - I32(BLOCK_TOKENS) >= I32(LONG_FROM):
+            fold_block(log_gate, heads, tidx, head, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_long, sK, sT, sY, sM)
+        if is_anchor(end):
+            land_boundary(tidx, end > I32(LONG_FROM), a_pool, pool_row_bytes, a_step, a_long)
 
 
 @cute.jit
@@ -1097,6 +1263,7 @@ def frost_gdp_step(
     row = slot if slot_ok else I64(0)
     a_row = mHeader.iterator.toint() + row * row_bytes
     a_step = a_row + I64(tables.step) + I64(head) * I64(STEP_BYTES)
+    a_long = a_row + I64(tables.long) + I64(head) * I64(LONG_BYTES)
     a_slot_k = a_row + I64(tables.k)
     a_slot_v = a_row + I64(tables.v)
     a_pool = mPool.iterator.toint() + (row * I64(mPool.stride[0]) + I64(head) * I64(mPool.stride[1])) * I64(4)
@@ -1174,6 +1341,12 @@ def frost_gdp_step(
             sK, sT, sY, sU, sM, sTb, sBo, sScal,
         )  # fmt: skip
         nvvm.barrier_cta_sync()
+        if t == I32(BLOCK_TOKENS - 1):
+            # the tile of u_bf takes -M
+            close_block(
+                log_gate, heads, tidx, head, I32(position) + done + I32(1), a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes,
+                a_long, sK, sT, sY, sU,
+            )  # fmt: skip
         done = done + I32(1)
 
     if slot_ok and (tidx == 0):

@@ -924,7 +924,7 @@ class CompiledGdn:
         """The slot form of the ``call_invariant`` forward.  A call of one token per sequence by its shape is the step of
         ``kernel/gdp_step_f16.py``; any other call is ``enter``, the forwards of the phases its shape allows (each over
         the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the step regions to the new position."""
-        from .common.gdp_slot import FORMAT_STEP, format_word
+        from .common.gdp_slot import FORMAT_STEP, MAX_TOKENS, format_word
         from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
         from .kernel import gdp_open_chunk_f16 as slot_kernels
 
@@ -955,7 +955,7 @@ class CompiledGdn:
                 row_bytes=int(open_chunk.stride()[0]),
                 n_pool=int(open_chunk.shape[0]),
                 word=word,
-                max_tokens=LENGTH_RULE_PIECE_TOKENS,
+                max_tokens=MAX_TOKENS,
                 scale=self.scale,
                 num_ctas=self.num_seqs * self.n_heads_out,
                 stream=stream,

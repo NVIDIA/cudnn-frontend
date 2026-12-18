@@ -19,6 +19,7 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
     beta  [64, 3, HO]       4 bytes per value reserved; the call's beta dtype
     g     [64, HO]          4 bytes per value reserved; the call's g dtype
     step  [HO, STEP_BYTES]  per head, the open chunk of the one-token step (``STEP_*`` offsets)
+    long  [HO, LONG_BYTES]  per head, the open piece of a sequence past its first piece (``LONG_*`` offsets)
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
 
@@ -35,6 +36,16 @@ Token ``t`` of the open block is row ``t`` of each table.  A head's step region:
 With ``o`` open tokens the open chunk is ``3 o // 64`` and holds ``3 o % 64`` rows.  Live are the tables' rows of the open
 tokens, ``state_bf``, ``state`` behind the block's first chunk and the open chunk's rows of ``factor``, ``y`` and ``u_bf``;
 what lies behind them is not specified and never read (:func:`live_bytes`).
+
+A sequence past ``ANCHOR_HI`` tokens is cut at the boundaries of the anchored schedule (``common/piece_chain.py``), and the
+state behind a boundary is ``x @ m + h`` of the piece in front of it.  A head's long region, all fp32, holds the open
+piece at the slot's last block boundary ``P``, live once ``P >= ANCHOR_HI``::
+
+    x  [64, 128]   the state at the start of the open piece
+    h  [64, 128]   the piece's state summary up to ``P`` (the recurrence from zero)
+    m  [128, 128]  the piece's transition up to ``P`` (the recurrence without values from the identity)
+
+On a boundary ``x`` is the pool row, ``h`` zero and ``m`` the identity.
 """
 
 from typing import NamedTuple
@@ -47,7 +58,7 @@ GATE_BYTES = 4
 INVALID_POSITION = -1
 MAX_SEQUENCES = 4096  # sequences of one slot call
 DTYPE_CODES = {"bfloat16": 1, "float16": 2, "float32": 3}
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 FORMAT_STEP = 1 << 52  # set by a plan that keeps the step regions
 CHUNK_ROWS = 64
 STEP_POSITION = 0
@@ -60,6 +71,12 @@ STEP_FACTOR = STEP_STATE + VALUE_DIM * KEY_DIM * 4
 STEP_Y = STEP_FACTOR + CHUNK_ROWS * CHUNK_ROWS * IO_BYTES
 STEP_U_BF = STEP_Y + CHUNK_ROWS * VALUE_DIM * IO_BYTES
 STEP_BYTES = STEP_U_BF + CHUNK_ROWS * VALUE_DIM * IO_BYTES
+LONG_X = 0
+LONG_H = LONG_X + VALUE_DIM * KEY_DIM * 4
+LONG_M = LONG_H + VALUE_DIM * KEY_DIM * 4
+LONG_BYTES = LONG_M + KEY_DIM * KEY_DIM * 4
+LONG_FROM = 8192  # the anchored schedule's first boundary (piece_chain.ANCHOR_HI): the long region is live from there
+MAX_TOKENS = (1 << 31) - 8192  # tokens a sequence over a slot holds: positions are int32 in the piece table
 
 
 class SlotTables(NamedTuple):
@@ -70,6 +87,7 @@ class SlotTables(NamedTuple):
     beta: int
     g: int
     step: int
+    long: int
     size: int
 
 
@@ -79,7 +97,8 @@ def slot_tables(heads_k: int, heads_v: int, heads_o: int) -> SlotTables:
     beta = v + BLOCK_TOKENS * STEPS * heads_v * VALUE_DIM * IO_BYTES
     g = beta + BLOCK_TOKENS * STEPS * heads_o * GATE_BYTES
     step = g + BLOCK_TOKENS * heads_o * GATE_BYTES
-    return SlotTables(k, v, beta, g, step, step + heads_o * STEP_BYTES)
+    long = step + heads_o * STEP_BYTES
+    return SlotTables(k, v, beta, g, step, long, long + heads_o * LONG_BYTES)
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:
@@ -121,4 +140,6 @@ def live_bytes(position: int, heads_k: int, heads_v: int, heads_o: int, step: bo
             spans.append((base + STEP_STATE_BF, (STEP_FACTOR if rows >= CHUNK_ROWS else STEP_STATE) - STEP_STATE_BF))
             for offset, width in ((STEP_FACTOR, CHUNK_ROWS * IO_BYTES), (STEP_Y, VALUE_DIM * IO_BYTES), (STEP_U_BF, VALUE_DIM * IO_BYTES)):
                 spans.append((base + offset, fill * width))
+    if position - held >= LONG_FROM:
+        spans.append((tables.long, heads_o * LONG_BYTES))
     return [span for span in spans if span[1]]

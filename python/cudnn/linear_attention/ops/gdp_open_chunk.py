@@ -10,7 +10,7 @@ from typing import Optional
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
-from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, MAX_SEQUENCES, STEPS, VALUE_DIM, slot_tables
+from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM, slot_tables
 
 
 def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None) -> int:
@@ -82,8 +82,6 @@ def device_positions(positions, state_indices, cu_seqlens, total, device) -> tor
     """``positions`` as an int32 or int64 ``[N]`` tensor on ``device``.  A CUDA tensor is passed through and checked on the
     device alone.  Host values (a sequence or a CPU tensor) are checked here against ``cu_seqlens``, which is read back
     (one synchronization), and copied."""
-    from ..frost.common.piece_chain import LENGTH_RULE_PIECE_TOKENS
-
     name = "gated_delta_product"
     if positions is None:
         raise ValueError(f"{name}: open_chunk requires positions (the tokens each sequence has consumed)")
@@ -101,9 +99,6 @@ def device_positions(positions, state_indices, cu_seqlens, total, device) -> tor
     cu = cu_seqlens.to("cpu", torch.int64)
     if cu.shape[0] != N + 1 or int(cu[0]) != 0 or int(cu[-1]) != total or (N and int((cu[1:] - cu[:-1]).min()) < 0):
         raise ValueError(f"{name}: cu_seqlens must rise from 0 to the {total} tokens of q over {N} sequences")
-    if N and int((host + cu[1:] - cu[:-1]).max()) > LENGTH_RULE_PIECE_TOKENS:
-        raise ValueError(
-            f"{name}: open_chunk serves sequences of at most {LENGTH_RULE_PIECE_TOKENS} tokens (a longer one runs a chain of pieces), "
-            f"got {int((host + cu[1:] - cu[:-1]).max())}"
-        )
+    if N and int((host + cu[1:] - cu[:-1]).max()) > MAX_TOKENS:
+        raise ValueError(f"{name}: open_chunk serves sequences of at most {MAX_TOKENS} tokens, got {int((host + cu[1:] - cu[:-1]).max())}")
     return host.to(device)
