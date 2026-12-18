@@ -43,8 +43,8 @@ row.  On the two checked stacks an entry of the package -- on compute capability
 (``cudnn.AttentionPrepareDecode``, in the form of the model's row), the activation quantise
 (``cudnn.RowQuantizeFp8Decode``), the final norm (``cudnn.AddNormQuantDecode``, in the form of the model's final norm),
 the head's quantise (``cudnn.RowQuantizeFp4Decode``) and the token choice over a list of 65,536 ids
-(``cudnn.RowArgmaxDecode``); on compute capability 10.0 also the entries that take or form
-one scale per row: the norm pair (``cudnn.NormPairQuantDecode``), the five multiplies (``cudnn.Fp8ProjectionDecode``),
+(``cudnn.RowArgmaxDecode``); on the classes of ``DRAFT_ROW_SCALED_CLASSES`` also the entries that take or
+form one scale per row: the norm pair (``cudnn.NormPairQuantDecode``), the five multiplies (``cudnn.Fp8ProjectionDecode``),
 the two norm + quantise calls (``cudnn.AddNormQuantDecode``) and the gate (``cudnn.AttentionGateRowQuantDecode``).  On
 ``native`` a library call as well, each in the form of the model's row: the attention core (the paged decode attention,
 on the drafter's own pool of pages) and the head (the 4-bit multiply, on the listed head rows).  Three blocks are
@@ -630,14 +630,18 @@ DRAFT_TOKEN_CHOICE_FORM = (("WIDTH", DRAFT_LISTED_IDS),)
 #: serves a drafter whose count of ids is such a multiple (``QwenDenseDrafter.listed_ids_modulo_8``: 0), and a list of
 #: any other count keeps the block on its reference multiply
 DRAFT_HEAD_IDS_MULTIPLE = 8
+#: the GPU classes the drafter's kernel rows of the entries that take or form one scale per row name -- the norm pair, the
+#: five multiplies, the two norm + quantise calls and the gate.  Each class stands here by its name, never as ``cc10.x``
+#: for the classes in between: a kernel row names a class it has been run on, not one its entry would accept
+DRAFT_ROW_SCALED_CLASSES = ("cc10.0", "cc10.3", "cc10.7")
 
 #: the blocks of one pass of the checkpoint's drafter.  The first pass of a step behind a verify step runs at sequences x
 #: tokens rows and every other pass at one row per sequence, and one row of this table serves a block at both row counts: a
 #: session resolves the table once at each and holds the two answers to one another, and a block whose kernel row does not
 #: serve the rows of the first pass is on the chain below it in every pass.  A block whose kernel is in the package has the
-#: row of that entry in front, for the classes, stacks and widths the entry was run with here -- compute capability 10.0 for
-#: the rows of the entries that take or form one scale per row (the two norms in front of the first multiply, the five
-#: multiplies, the two norm + quantise calls and the gate), kept as it is until a row is run on another class --, and a
+#: row of that entry in front, for the classes, stacks and widths the entry was run with here -- the classes of
+#: ``DRAFT_ROW_SCALED_CLASSES`` for the rows of the entries that take or form one scale per row (the two norms in front of
+#: the first multiply, the five multiplies, the two norm + quantise calls and the gate) --, and a
 #: block that a library call serves on ``native`` the row of that call; the row behind it serves every stack, every GPU
 #: class and any row count: the reference chain, or -- for the three blocks that are launches of PyTorch's own with
 #: nothing formed on the host (the lookup, SiLU x up, the token choice) -- those launches, which name no fallback
@@ -648,7 +652,7 @@ DRAFTER_PROVIDERS = {
     "draft.embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "draft.pre_fc_norm": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 1024),
             (1, None),
             "fe.norm_pair_quant_decode",
@@ -663,7 +667,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.projection": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 32),
             (1, None),
             "fe.fp8_projection_decode",
@@ -682,7 +686,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.norm_quantize": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 1024),
             (1, None),
             "fe.add_norm_quant_decode",
@@ -739,7 +743,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.gate_quantize": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 160),
             (1, None),
             "fe.attention_gate_row_quant_decode",

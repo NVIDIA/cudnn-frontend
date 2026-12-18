@@ -578,7 +578,8 @@ class QwenDenseDrafter:
 
         An allowance from runs, not a bound: on compute capability 10.0, at one sequence, PyTorch's reservation grew by
         2 MiB for the passes of a first step, and for the passes of a step behind a verify step by 2 MiB at 1, 2 and 3
-        draft tokens (two to four rows) and by 4 MiB at 4 and 5 (five and six rows).  Its reach ends there, and a run
+        draft tokens (two to four rows) and by 4 MiB at 4 and 5 (five and six rows); on compute capability 10.3 and
+        10.7 it grew by the same at 1, 3 and 5 draft tokens, the counts run there.  Its reach ends there, and a run
         prints what each recording took beside what its plan counted."""
         return (2 if rows < 5 else 4) << 20
 
