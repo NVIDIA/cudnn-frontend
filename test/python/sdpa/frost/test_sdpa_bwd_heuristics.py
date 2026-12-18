@@ -420,3 +420,51 @@ def test_thd_lead_boxes_on_capacity_shaped_declarations(monkeypatch, d, cc):
     at_k, below = order(k), order(k - 1)
     assert at_k[0] == "backend" and "frost" in at_k, at_k
     assert below[0] == "frost", below
+
+
+def _order(plans):
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+
+    return ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in plans]
+
+
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
+def test_sm100_half_pair_leads_from_its_own_placement_row_without_a_determinism_request(monkeypatch, dtype):
+    """Without a determinism request the half pair keys a placement row of its own: where its class's entry leads, the pair runs
+    ahead of the backend and the row's other bodies keep trailing; past the entry's range the backend leads. A deterministic graph
+    keeps the row's prefill_det classes."""
+    from cudnn.sdpa import placement_table as pt
+    from cudnn.sdpa.bwd import heuristics
+    from cudnn.sdpa.bwd.d128_selection import PAIR_OWNER
+
+    monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    short = _facts(device_cc=(10, 0), dtype=dtype, b=8, h_q=32, h_kv=8, s_q=128, s_kv=512, causal=False)
+    long = dataclasses.replace(short, b=1, s_q=8192, s_kv=8192)
+    assert pt.lookup(PAIR_OWNER, short) is True and pt.lookup(PAIR_OWNER, long) is False
+    assert pt.matched_entry(PAIR_OWNER, short).study == pt.matched_entry(PAIR_OWNER, long).study
+    order = _order(heuristics.propose("A", short, _OFFERED))
+    assert order[:2] == [20629, "backend"] and 20629 not in order[2:]
+    assert _order(heuristics.propose("A", long, _OFFERED))[0] == "backend"
+    spec = {s.name: s for s in bwd_engines.ENGINE_SPECS}[PAIR_OWNER]
+    det = dataclasses.replace(short, deterministic=True)
+    assert heuristics._placement_row(spec, det) == "sdpa_bwd_sm100_d128" and heuristics._placement_row(spec, short) == PAIR_OWNER
+
+
+def test_sm100_fp8_d64_gqa_leads_on_the_measured_part_only(monkeypatch):
+    """Unwindowed D64 GQA on the per-tensor FP8 row leads on cc 10.0 without a determinism request: with E4M3 gradients the row's
+    first body (accumulation) runs ahead of the backend; with FP16 gradients the pair does where its class's conditions hold. cc 10.3
+    and a deterministic request keep the backend first."""
+    from cudnn.sdpa.bwd import heuristics
+
+    monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    e4m3 = cudnn.data_type.FP8_E4M3
+    base = _facts(device_cc=(10, 0), dtype=e4m3, dtype_o=e4m3, is_fp8=True, d_qk=64, d_v=64, b=8, h_q=32, h_kv=8, s_q=1024, s_kv=1024)
+    assert _order(heuristics.propose("A", base, _OFFERED))[:2] == [20623, 20622]
+    for other in (dataclasses.replace(base, device_cc=(10, 3)), dataclasses.replace(base, deterministic=True)):
+        assert _order(heuristics.propose("A", other, _OFFERED))[0] == "backend"
+    half = dataclasses.replace(base, dtype_o=cudnn.data_type.HALF)
+    assert heuristics._sm100_fp8_d64_gqa_leads(half) and _order(heuristics.propose("A", half, _OFFERED))[0] == 20622
+    long = dataclasses.replace(half, b=1, s_q=16384, s_kv=16384)
+    assert not heuristics._sm100_fp8_d64_gqa_leads(long) and _order(heuristics.propose("A", long, _OFFERED))[0] == "backend"

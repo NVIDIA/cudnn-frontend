@@ -3527,4 +3527,24 @@ TABLE: Dict[Tuple, Entry] = {
     # both builds, so they stay as they are (not a new fit).
     ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("le", 30.5, "sm90_bwd_20261211", "cost"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("le", 28.506, "sm90_bwd_20261211", "cost"),
+    # study sm100_bwd_pair_unspec_20261217: the SM100 half kernel pair without a determinism request, B200 1000 W against cuDNN 9.24.0.43 and
+    # 9.30.0.26 (joint fit on 528 train cells, holdout 176 scored once on both builds); the classes whose twins passed.
+    ("sdpa_bwd_sm100_d128_pair", (10, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", False): Entry(
+        "le", 7.5, "sm100_bwd_pair_unspec_20261217", "q", also=("ge", 4.953, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128_pair", (10, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", True): Entry(
+        "le", 7.006, "sm100_bwd_pair_unspec_20261217", "q", also=("ge", 5.792, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128_pair", (10, 0), "f16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "le", 10.5, "sm100_bwd_pair_unspec_20261217", "kv", also=("ge", 7.792, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128_pair", (10, 0), "f16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "le", 10.501, "sm100_bwd_pair_unspec_20261217", "kv", also=("ge", 8.107, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128_pair", (10, 0), "f16", (128, 128), "prefill", "dense", "none", False, "gqa", False): Entry(
+        "le", 9.5, "sm100_bwd_pair_unspec_20261217", "q", also=("ge", 7.5, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128_pair", (10, 0), "f16", (128, 128), "prefill", "dense", "none", False, "gqa", True): Entry(
+        "le", 8.003, "sm100_bwd_pair_unspec_20261217", "q", also=("ge", 7.508, "kv")
+    ),
 }

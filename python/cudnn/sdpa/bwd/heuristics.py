@@ -28,6 +28,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple
 import cudnn
 from cudnn.engines.base import PlanConfig
 
+from .d128_selection import PAIR_OWNER
 from .engines import ENGINE_SPECS, EngineSpec, SdpaBwdKnobs, legal_implementations, mismatch, policy_name
 
 
@@ -80,10 +81,14 @@ def _eligible(facts, offered: Dict[str, int]) -> Iterator[Tuple[int, EngineSpec]
             yield engine_id, spec
 
 
-def _placement_row(spec: EngineSpec) -> str:
+def _placement_row(spec: EngineSpec, facts) -> str:
     # The Ada D64 study timed the dedicated body. Its shared policy still
     # governs the generic owner and fallback order.
     if spec.name == "sdpa_bwd_sm89_f16_d64":
+        return spec.name
+    # The SM100 half kernel pair is placed on its own where determinism is not requested; a deterministic graph keeps the row's
+    # prefill_det classes, where the pair is the row's default body.
+    if spec.name == PAIR_OWNER and not facts.deterministic:
         return spec.name
     return policy_name(spec)
 
@@ -113,7 +118,7 @@ def _leads(spec: EngineSpec, facts) -> bool:
     from cudnn.sdpa import placement_table
 
     name = policy_name(spec)
-    measured = placement_table.lookup(_placement_row(spec), facts)
+    measured = placement_table.lookup(_placement_row(spec, facts), facts)
     if measured is not None:
         return measured
     if name == "sdpa_bwd_sm100_d128":
@@ -166,7 +171,7 @@ def _measured_lead(spec: EngineSpec, facts) -> bool:
     study in :data:`SQUARE_ONLY_STUDIES` keeps trailing too."""
     from cudnn.sdpa import placement_table
 
-    name = _placement_row(spec)
+    name = _placement_row(spec, facts)
     entry = placement_table.matched_entry(name, facts)
     if entry is not None and facts.s_q != facts.s_kv and entry.study.startswith(SQUARE_ONLY_STUDIES):
         return False
@@ -183,7 +188,10 @@ def _sm100_quantized_leads(facts) -> bool:
     GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
     backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
     gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8. A deterministic per-tensor FP8 graph trails: the
-    study timed none. Off the 128-key tile the box widens (:func:`_sm100_quantized_off_tile_leads`)."""
+    study timed none. Off the 128-key tile the box widens (:func:`_sm100_quantized_off_tile_leads`), and on cc 10.0 so does
+    unwindowed D64 GQA with the per-tensor FP8 row (:func:`_sm100_fp8_d64_gqa_leads`)."""
+    if _sm100_fp8_d64_gqa_leads(facts):
+        return True
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
         return False
     if facts.is_fp8 and facts.deterministic:
@@ -198,6 +206,37 @@ def _sm100_quantized_leads(facts) -> bool:
     else:
         box = facts.d_qk == 128 and facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
     return box or (facts.s_q % 128 != 0 and _sm100_quantized_off_tile_leads(facts, gqa))
+
+
+SM100_FP8_D64_GQA_HALF_GRAD_LEADS = {
+    # (causal, S_kv off the 128-key tile) -> conditions on placement_table.FEATURES that must all hold
+    (True, False): (("le", 12.5, "kv"), ("ge", 8.292, "tiles")),
+    (True, True): (("le", 13.5, "kv"), ("ge", 7.17, "tiles")),
+    (False, False): (("le", 8.5, "q"), ("ge", 6.5, "tiles")),
+    (False, True): (("ge", 6.533, "kv_tiles"),),
+}
+
+
+def _sm100_fp8_d64_gqa_leads(facts) -> bool:
+    """Unwindowed D64 GQA on the per-tensor FP8 row, cc 10.0, no determinism request (study sm100_bwd_pair_unspec_20261217,
+    B200 against cuDNN 9.24.0.43 and 9.30.0.26): causal squares and mask-free graphs with S_kv >= S_q. With E4M3 gradients
+    the row's accumulation body leads everywhere timed; with FP16 gradients only the pair serves, and it leads where the
+    class's conditions hold (few keys per request over enough query tiles). placement_table keys no FP8 class, hence the
+    hand-written conditions."""
+    if not facts.is_fp8 or facts.device_cc != (10, 0) or facts.deterministic or facts.thd or facts.padded or facts.seq_q_trim:
+        return False
+    if (facts.d_qk, facts.d_v) != (64, 64) or facts.h_q == facts.h_kv or facts.window_left is not None or facts.right_band_widening:
+        return False
+    if facts.s_q != facts.s_kv if facts.causal else facts.s_kv < facts.s_q:
+        return False
+    if facts.dtype_o == cudnn.data_type.FP8_E4M3:
+        return True
+    if facts.dtype_o != cudnn.data_type.HALF:
+        return False
+    from cudnn.sdpa import placement_table
+
+    conditions = SM100_FP8_D64_GQA_HALF_GRAD_LEADS[(bool(facts.causal), facts.s_kv % 128 != 0)]
+    return all(placement_table._holds(d, t, feature, facts) for d, t, feature in conditions)
 
 
 def _sm100_quantized_off_tile_leads(facts, gqa: bool) -> bool:
