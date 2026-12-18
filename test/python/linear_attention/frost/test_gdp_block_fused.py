@@ -343,7 +343,7 @@ def bits_equal(a, b):
 class Model:
     """One layer's parameters and a slot pool whose buffers start with arbitrary bytes."""
 
-    def __init__(self, heads, slots, device, seed=0):
+    def __init__(self, heads, slots, device, seed=0, spec=0):
         from cudnn.linear_attention import gated_delta_product_open_chunk_size
 
         self.heads, self.device = heads, device
@@ -353,23 +353,59 @@ class Model:
         g = torch.Generator(device=device).manual_seed(seed + 1)
         self.state = torch.randn(slots, heads, V, K, generator=g, device=device)
         self.open_chunk = torch.randint(0, 255, (slots, gated_delta_product_open_chunk_size(heads)), generator=g, device=device, dtype=torch.uint8)
-        self.conv_state = torch.randn(slots, entry.TAPS - 1, entry.conv_channels(heads), generator=g, device=device).to(torch.bfloat16)
+        self.conv_state = torch.randn(slots, entry.conv_state_rows(spec), entry.conv_channels(heads), generator=g, device=device).to(torch.bfloat16)
 
     def rows(self, tokens, seed):
         g = torch.Generator().manual_seed(seed)
         return (torch.randn(tokens, entry.row_channels(self.heads), generator=g) * 0.5).to(torch.bfloat16).to(self.device)
 
-    def call(self, x, lens, slots, positions, index_dtype=torch.int32):
+    def call(self, x, lens, slots, positions, index_dtype=torch.int32, accepted=None):
         cu = [0]
         for n in lens:
             cu.append(cu[-1] + n)
         out = torch.empty(x.shape[0], self.heads * V, dtype=torch.bfloat16, device=self.device)
+        window = {} if accepted is None else {"num_accepted_tokens": torch.tensor(accepted, dtype=torch.int32, device=self.device)}
         self.block(
             x, torch.tensor(cu, dtype=index_dtype, device=self.device), *self.weights,
             state=self.state, open_chunk=self.open_chunk, conv_state=self.conv_state,
             state_indices=torch.tensor(slots, dtype=index_dtype, device=self.device), positions=torch.tensor(positions, dtype=torch.int64, device=self.device), out=out,
+            **window,
         )  # fmt: skip
         return out
+
+    def windows(self, xs, starts, slots, drafts, accepts, seed=5):
+        """Decode the sequences ``xs`` in window calls behind a prefill of ``starts[i]`` tokens: every call brings each
+        unfinished sequence its next token and up to ``drafts[i]`` drafts (within the window limit), of which the next
+        call keeps all, the ``first`` or a ``random`` number.  A kept draft is the sequence's own row, a dropped one
+        another row.  Returns each sequence's kept rows, the prefill's in front."""
+        import random
+
+        from cudnn.linear_attention import gated_delta_product_window_limit as limit
+
+        n = len(xs)
+        outs = [[] for _ in range(n)]
+        live = [i for i in range(n) if starts[i]]
+        if live:
+            out = self.call(torch.cat([xs[i][: starts[i]] for i in live]), [starts[i] for i in live], [slots[i] for i in live], [0] * len(live))
+            for i, piece in zip(live, out.split([starts[i] for i in live])):
+                outs[i].append(piece)
+        at, kept, rng = list(starts), [1] * n, random.Random(seed)
+        noise = self.rows(64, seed + 100)
+        while any(at[i] < xs[i].shape[0] for i in range(n)):
+            live = [i for i in range(n) if at[i] < xs[i].shape[0]]
+            rows, counts, taken = [], [], []
+            for i in live:
+                count = min(drafts[i] + 1, limit(at[i]), xs[i].shape[0] - at[i])
+                a = {"all": count, "first": 1, "random": rng.randint(1, count)}[accepts[i]]
+                rows += [xs[i][at[i] : at[i] + a], noise[rng.randrange(40) :][: count - a]]
+                counts.append(count)
+                taken.append(a)
+            out = self.call(torch.cat(rows), counts, [slots[i] for i in live], [at[i] for i in live], accepted=[kept[i] for i in live])
+            for i, a, piece in zip(live, taken, out.split(counts)):
+                outs[i].append(piece[:a])
+                at[i] += a
+                kept[i] = a
+        return [torch.cat(pieces) for pieces in outs]
 
     def stateless(self, x, lens, index_dtype=torch.int32):
         cu = [0]
@@ -800,13 +836,14 @@ def stage_buffers(model, x, lens, slots, positions):
     conv_weight, a_log, dt_bias, norm_weight = model.weights
     buffers = dict(
         x=x, cu_seqlens=torch.tensor(cu, dtype=torch.int32, device=dev), positions=torch.tensor(positions, dtype=torch.int64, device=dev),
-        cu_safe=torch.empty(len(cu), dtype=torch.int32, device=dev),
+        cu_safe=torch.empty(len(cu), dtype=torch.int32, device=dev), open_chunk=model.open_chunk,
         state_indices=torch.tensor(slots, dtype=torch.int32, device=dev), conv_weight=conv_weight, conv_state=model.conv_state, a_log=a_log, dt_bias=dt_bias,
         norm_weight=norm_weight, out=torch.empty(t, h * V, dtype=torch.bfloat16, device=dev),
         q=torch.empty(t, h, K, dtype=torch.bfloat16, device=dev), k=torch.empty(t * N, h, K, dtype=torch.bfloat16, device=dev),
         v=torch.empty(t * N, h, V, dtype=torch.bfloat16, device=dev), gate=torch.empty(t, h, device=dev), beta=torch.empty(t * N, h, device=dev),
         state=model.state,
     )  # fmt: skip
+    buffers["accepted"] = buffers["kept"] = buffers["cu_safe"]  # a call without counts reads neither
     stream = torch.cuda.current_stream(dev).cuda_stream
     return buffers, kernels.build_block({**buffers, "o": buffers["out"]}, heads=h, device=dev.index, stream=stream), stream
 
@@ -1213,3 +1250,182 @@ def test_a_captured_decode_call_replays():
         graph.replay()
         got.append(out.clone())
     assert bits_equal(torch.cat(got), want[61:])
+
+
+# ---- window calls (num_accepted_tokens) ----
+
+
+def test_conv_state_rows_follow_the_drafts():
+    assert [entry.conv_state_rows(n) for n in (0, 1, 5, 20)] == [3, 4, 8, 23]
+    assert entry.GdpBlockFused.conv_state_rows() == 3 and entry.GdpBlockFused("cpu", 6).conv_state_rows(20) == 23
+    for bad in (-1, 21):
+        with pytest.raises(NotImplementedError, match="0 to 20 drafts"):
+            entry.conv_state_rows(bad)
+    for bad in (1.0, "1", None, True):
+        with pytest.raises(ValueError, match="num_spec_tokens must be an int"):
+            entry.conv_state_rows(bad)
+
+
+def test_window_operands_pass_or_are_declined_by_name():
+    conv = entry.conv_channels(6)
+    positional, keyword = operands(lens=(5, 3))
+    counts = torch.ones(2, dtype=torch.int32)
+    for rows in (3, 4, 23):
+        wide = {**keyword, "conv_state": torch.zeros(3, rows, conv, dtype=torch.bfloat16)}
+        assert host_check(positional, wide, num_accepted_tokens=counts) == (8, 2)
+        assert host_check(positional, wide) == (8, 2)
+    with pytest.raises(NotImplementedError, match="0 to 20 drafts"):
+        host_check(positional, {**keyword, "conv_state": torch.zeros(3, 24, conv, dtype=torch.bfloat16)})
+    with pytest.raises(ValueError, match="conv_state must be"):
+        host_check(positional, {**keyword, "conv_state": torch.zeros(3, 2, conv, dtype=torch.bfloat16)})
+    for bad, error in (
+        (counts.long(), TypeError),
+        (counts.float(), TypeError),
+        ([1, 1], TypeError),
+        (counts[:1], ValueError),
+        (torch.ones(4, dtype=torch.int32)[::2], ValueError),
+        (torch.ones(2, 1, dtype=torch.int32), ValueError),
+    ):
+        with pytest.raises(error, match="num_accepted_tokens"):
+            host_check(positional, keyword, num_accepted_tokens=bad)
+    block = entry.GdpBlockFused("cpu", 6)
+    with pytest.raises(TypeError, match="num_accepted_tokens are the counts of a window call on slots"):
+        block(*(positional[n] for n in NAMES), num_accepted_tokens=counts)
+    with pytest.raises(NotImplementedError, match="CUDA tensors only"):
+        block(*(positional[n] for n in NAMES), **keyword, num_accepted_tokens=counts)
+
+
+@pytest.mark.parametrize("accept", ("all", "first", "random"))
+@pytest.mark.parametrize("drafts", (1, 3, 5, 20))
+@pytest.mark.parametrize("start", (21, 22, 43, 63))
+def test_window_calls_return_the_bytes_of_a_prefill(start, drafts, accept):
+    """A sequence decoded in window calls (drafts 1 to 20, all kept, none or a random number) from the tokens that
+    straddle a chunk and from a block's last token: the kept rows are the one prefill's, across a block boundary, and
+    the slot then serves one-token calls."""
+    device = served_device()
+    model = Model(6, 2, device, spec=drafts)
+    tokens = start + 80
+    x = model.rows(tokens + 5, 23)
+    one = model.cuts(x, [(0, tokens + 5)], 0)
+    got = model.windows([x[:tokens]], [start], [1], [drafts], [accept])[0]
+    assert bits_equal(got, one[:tokens])
+    steps = torch.cat([model.call(x[t : t + 1], [1], [1], [t]) for t in range(tokens, tokens + 5)])
+    assert bits_equal(steps, one[tokens:])
+
+
+@pytest.mark.parametrize("heads", (6, 24))
+def test_packed_window_calls_return_each_sequence_solo_bytes(heads):
+    """A batch whose sequences stand at different positions (one on a block's last token), hold different numbers of
+    drafts and keep different numbers of them, on permuted slots: each sequence's kept rows are those of its prefill."""
+    device = served_device()
+    model = Model(heads, 6, device, spec=20)
+    lens, starts = [150, 100, 90, 77, 140], [63, 21, 0, 64, 127]
+    xs = [model.rows(n, 31 + i) for i, n in enumerate(lens)]
+    want = [model.cuts(x, [(0, x.shape[0])], 0) for x in xs]
+    got = model.windows(xs, starts, [3, 1, 5, 2, 4], [20, 5, 1, 3, 20], ["random", "first", "all", "random", "random"])
+    for i in range(len(lens)):
+        assert bits_equal(got[i], want[i]), i
+
+
+def test_window_calls_mix_with_prefill_and_decode_calls():
+    """Windows, then a prefill from the kept position (a call of many tokens with ``num_accepted_tokens``), a one-token
+    call behind a window that kept everything, and a one-token window call that drops the drafts in front of it."""
+    device = served_device()
+    model = Model(6, 2, device, spec=5)
+    x = model.rows(200, 41)
+    noise = model.rows(8, 42)
+    one = model.cuts(x, [(0, 200)], 0)
+    got = [model.call(x[:30], [30], [1], [0])]
+    got.append(model.call(torch.cat([x[30:33], noise[:3]]), [6], [1], [30], accepted=[1])[:3])
+    got.append(model.call(x[33:140], [107], [1], [33], accepted=[3]))  # a prefill behind three kept tokens
+    got.append(model.call(x[140:144], [4], [1], [140], accepted=[107]))  # every token of the call in front is kept
+    got.append(model.call(x[144:145], [1], [1], [144]))  # a decode step behind a window that kept everything
+    got.append(model.call(torch.cat([x[145:147], noise[3:7]]), [6], [1], [145], accepted=[1])[:2])
+    got.append(model.call(x[147:148], [1], [1], [147], accepted=[2]))  # one token: drops the four drafts
+    got.append(model.call(x[148:200], [52], [1], [148]))
+    assert bits_equal(torch.cat(got), one)
+
+
+def test_decode_on_a_slot_sized_for_windows_keeps_its_bytes():
+    """Prefill, chunked prefill and one-token calls on a slot whose ``conv_state`` holds drafts return the bytes of a
+    three-row slot."""
+    device = served_device()
+    plain, wide = Model(6, 2, device), Model(6, 2, device, spec=20)
+    x = plain.rows(150, 3)
+    cuts = [(0, 101)] + [(t, t + 1) for t in range(101, 150)]
+    want = plain.cuts(x, cuts, 1)
+    assert bits_equal(wide.cuts(x, cuts, 1), want)
+    assert bits_equal(wide.cuts(x, [(0, 2), (2, 70), (70, 150)], 0), want)
+
+
+def test_a_window_call_the_slot_cannot_serve_is_refused():
+    """NaN rows, for that sequence alone, and the slot refused until position 0: a count that does not lead to the
+    position, a position further behind the held tokens than ``conv_state`` holds inputs for, and any step back on a
+    three-row slot.  A three-row slot serves window calls that drop nothing."""
+    device = served_device()
+    x = Model(6, 1, device).rows(120, 51)
+
+    def run(spec, window, position, accepted, good=True):
+        model = Model(6, 3, device, spec=spec)
+        one = model.cuts(x, [(0, 120)], 0)
+        model.call(torch.cat([x[:30], x[:30]]), [30, 30], [1, 2], [0, 0])
+        model.call(torch.cat([x[30 : 30 + window]] * 2), [window, window], [1, 2], [30, 30], accepted=[1, 1])
+        out = model.call(torch.cat([x[30 + window : 34 + window], x[position : position + 4]]), [4, 4], [1, 2], [30 + window, position], accepted=[window, accepted])
+        assert bits_equal(out[:4], one[30 + window : 34 + window]), "the sequence beside it"
+        if good:
+            assert bits_equal(out[4:], one[position : position + 4])
+            return
+        assert bool(torch.isnan(out[4:].float()).all())
+        again = model.call(x[position : position + 1], [1], [2], [position], accepted=[1])
+        assert bool(torch.isnan(again.float()).all())
+        assert bits_equal(model.call(x[:40], [40], [2], [0]), one[:40]), "restarted"
+
+    run(5, 6, 33, 3)
+    run(5, 6, 33, 4, good=False)  # the count is one too large
+    run(5, 6, 31, 2, good=False)  # the count is one too large for the position
+    run(2, 6, 34, 4)  # two rows back: within the slot's rows
+    run(2, 6, 33, 3, good=False)  # three rows back on a slot that holds two drafts
+    run(0, 4, 33, 3, good=False)  # a three-row slot holds no draft
+    run(0, 4, 34, 4)  # nothing dropped
+
+
+def test_a_captured_window_call_replays_with_other_counts():
+    device = served_device()
+    width, tokens = 4, 60
+    eager, graphed = Model(6, 3, device, spec=3), Model(6, 3, device, spec=3)
+    xs = [eager.rows(tokens, 61), eager.rows(tokens, 62)]
+    want = [eager.cuts(x, [(0, tokens)], 0) for x in xs]
+    noise = eager.rows(8, 63)
+    at = [2, 10]
+    first = graphed.call(torch.cat([xs[0][:2], xs[1][:10]]), at, [1, 2], [0, 0])
+    got = [[first[:2]], [first[2:]]]
+    rows = torch.empty(2 * width, xs[0].shape[1], dtype=torch.bfloat16, device=device)
+    cu = torch.tensor([0, width, 2 * width], dtype=torch.int32, device=device)
+    index = torch.tensor([1, 2], dtype=torch.int32, device=device)
+    positions = torch.tensor(at, dtype=torch.int64, device=device)
+    counts = torch.ones(2, dtype=torch.int32, device=device)
+    out = torch.empty(2 * width, 6 * V, dtype=torch.bfloat16, device=device)
+    kw = dict(state=graphed.state, open_chunk=graphed.open_chunk, conv_state=graphed.conv_state, state_indices=index, positions=positions, out=out, num_accepted_tokens=counts)
+    graph = None
+    for step in range(8):
+        keep = [(step + i) % width + 1 for i in range(2)]
+        for i in range(2):
+            rows[i * width : i * width + keep[i]].copy_(xs[i][at[i] : at[i] + keep[i]])
+            rows[i * width + keep[i] : (i + 1) * width].copy_(noise[: width - keep[i]])
+        if step < 2:
+            graphed.block(rows, cu, *graphed.weights, **kw)  # warm: the shape's first call compiles
+        elif graph is None:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                graphed.block(rows, cu, *graphed.weights, **kw)
+            graph.replay()
+        else:
+            graph.replay()
+        for i in range(2):
+            got[i].append(out[i * width : i * width + keep[i]].clone())
+            at[i] += keep[i]
+        positions.copy_(torch.tensor(at, dtype=torch.int64, device=device))
+        counts.copy_(torch.tensor(keep, dtype=torch.int32, device=device))
+    last = graphed.call(torch.cat([xs[0][at[0] :], xs[1][at[1] :]]), [tokens - at[0], tokens - at[1]], [1, 2], at, accepted=counts.tolist())
+    assert bits_equal(torch.cat([*got[0], last[: tokens - at[0]]]), want[0])
+    assert bits_equal(torch.cat([*got[1], last[tokens - at[0] :]]), want[1])
