@@ -314,10 +314,9 @@ _thd_tma_offsets = _sdpa_h.thd_tma_offsets
 # === PackGQA ===
 #
 # HEADS_PER_TILE = CFG.PACK_G heads share one token row-group of the Q tile
-# (row r <-> token r // PACK_G, head r % PACK_G): the whole GQA group when it
-# divides TILE_M, else its largest divisor that does (partial PackGQA -- 96/8
-# packs 4 of its 12 heads, so the grid's head axis holds QH / 4 packed heads
-# and PACKED_HEADS_PER_KV = 3 of them read the same KV head).  CFG.QH_PER_KH
+# (row r <-> token r // PACK_G, head r % PACK_G). A whole group may leave
+# unused rows. Partial PackGQA instead packs a divisor of the group that
+# divides TILE_M. CFG.QH_PER_KH
 # stays the graph's GQA ratio (it drives the bottom-right diagonal).  The
 # bounds helpers take HEADS_PER_TILE (the packed group), never QH_PER_KH --
 # the same mapping as sm100/d128_f16_multi_q/kernel.py.
@@ -328,6 +327,8 @@ PACKED_HEADS_PER_KV = CFG.QH_PER_KH // HEADS_PER_TILE if CFG.PACK_GQA else 1
 # fills LIVE_Q_ROWS, the tail is zeroed once, and no per-row store reads it.
 LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE
 CGA_TOKENS = CFG.TILES_Q * TOKENS_PER_TILE * CFG.CTA_MMA
+# Dead rows cannot hold part of another token. Count the same packed units as the THD work prefix.
+THD_UNIT_TOKENS = CGA_TOKENS if LIVE_Q_ROWS < CFG.TILE_M else 0
 qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE
 
 # === KV split === (shared mechanics; see d128_f16_multi_q/kernel.py and _common_blackwell)
