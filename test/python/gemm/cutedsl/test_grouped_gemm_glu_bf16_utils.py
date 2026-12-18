@@ -20,6 +20,7 @@ def make_grouped_gemm_glu_bf16_problem(
     b_major: str = "k",
     enable_bias: bool = False,
     alpha_values: tuple[float, ...] = (0.75, -1.25),
+    scale: float = 0.125,
 ) -> dict[str, Any]:
     """Create source-compatible BF16 inputs for GLU forward."""
     if m % (256 * experts) != 0:
@@ -28,7 +29,7 @@ def make_grouped_gemm_glu_bf16_problem(
         raise ValueError("n must contain paired 32-column gate/up blocks")
 
     generator = torch.Generator(device="cuda").manual_seed(20260717 + m + int(discrete) + int(enable_bias))
-    a = (torch.randn((1, m, k), generator=generator, device="cuda", dtype=torch.bfloat16) * 0.125).permute(1, 2, 0)
+    a = (torch.randn((1, m, k), generator=generator, device="cuda", dtype=torch.bfloat16) * scale).permute(1, 2, 0)
     b_reference = (
         torch.randn(
             (experts, n, k),
@@ -36,7 +37,7 @@ def make_grouped_gemm_glu_bf16_problem(
             device="cuda",
             dtype=torch.bfloat16,
         )
-        * 0.125
+        * scale
     )
     if b_major not in ("k", "n"):
         raise ValueError(f"b_major must be 'k' or 'n', got {b_major}")
@@ -61,7 +62,7 @@ def make_grouped_gemm_glu_bf16_problem(
                 device="cuda",
                 dtype=torch.bfloat16,
             )
-            * 0.125
+            * scale
         ).t()
 
     return {
@@ -100,6 +101,8 @@ def grouped_gemm_glu_bf16_reference(
     geglu_alpha: float = 1.702,
     glu_clamp_max: float = 7.0,
     glu_clamp_min: float = -7.0,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return FP32 C/D matching the upstream 32-column GLU epilogue."""
     a = problem["a"].float().squeeze(-1)
@@ -125,13 +128,21 @@ def grouped_gemm_glu_bf16_reference(
         gate = torch.clamp(gate, max=glu_clamp_max)
         up = torch.clamp(up, min=glu_clamp_min, max=glu_clamp_max)
         activated = (up + linear_offset) * gate * torch.sigmoid(geglu_alpha * gate)
+    elif act_func == "situglu":
+        activated = situ_beta1 * torch.tanh(gate / situ_beta1) * torch.sigmoid(gate) * situ_beta2 * torch.tanh(up / situ_beta2)
     else:
         raise ValueError(f"unsupported activation {act_func}")
     d_reference = activated * probability
     return c_reference, d_reference
 
 
-def assert_grouped_gemm_glu_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
+def assert_grouped_gemm_glu_close(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    rtol: float = 2e-2,
+    atol: float = 4e-2,
+) -> None:
     """Compare after output conversion with BF16/CuTe fast-math tolerances."""
     converted = expected.to(actual.dtype).float()
-    torch.testing.assert_close(actual.float(), converted, rtol=2e-2, atol=4e-2)
+    torch.testing.assert_close(actual.float(), converted, rtol=rtol, atol=atol)

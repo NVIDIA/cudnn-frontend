@@ -19,6 +19,7 @@ pytestmark = [pytest.mark.L0]
 _PYTHON_FRAME_FOR_UNBOUND_ARMS = ("bind_dense", "bind_dense_split")
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("name", ["bind_dense", "bind_dense_split", "bind_thd", "_bind_thd_python", "execute_thd", "execute_quantized"])
 def test_forward_python_framing_is_test_only(name):
     if name in _PYTHON_FRAME_FOR_UNBOUND_ARMS:

@@ -430,10 +430,10 @@ def test_block_scale_compiler_cache_keys_on_tensor_shapes_not_runtime_geometry(m
         sm100_block_scale_conv_fprop._compile_cached.cache_clear()
 
     assert upper_padded is lower_padded
-    assert unpadded is not upper_padded
-    assert artifacts == [upper_padded, unpadded]
-    assert cache_info.misses == 2
-    assert cache_info.hits == 1
+    assert unpadded is upper_padded
+    assert artifacts == [upper_padded]
+    assert cache_info.misses == 1
+    assert cache_info.hits == 2
 
 
 @pytest.mark.L0

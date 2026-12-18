@@ -55,92 +55,54 @@ class ApiIndexTest(unittest.TestCase):
         self.write("cudnn/__init__.py", "import os\n__all__ = ['run']\ndef run(): pass\ndef helper(): pass")
         self.write("cudnn/kernels/template.py", "raise RuntimeError('must not import')")
         self.write("cudnn/deep/api.py", "__all__ = ['entry']\ndef entry(): pass")
-        self.assertEqual(self.names(), {"cudnn", "cudnn.run"})
+        self.assertEqual(self.names(), {"cudnn.run"})
         self.write("modules.txt", "cudnn\ncudnn.deep.api\n")
-        self.assertEqual(self.names(), {"cudnn", "cudnn.run", "cudnn.deep.api", "cudnn.deep.api.entry"})
+        self.assertEqual(self.names(), {"cudnn.run", "cudnn.deep.api.entry"})
 
-    def test_generated_and_inherited_class_members(self):
+    def test_only_functions_are_indexed(self):
         self.write(
             "cudnn/__init__.py",
             """
-            class Base:
-                def inherited(self): pass
-            class Builder(Base):
-                @property
-                def value(self): raise RuntimeError('must not evaluate')
-                def _helper(self): pass
-            Builder.generated = lambda self: None
-            Alias = Builder
-            __all__ = ['Builder', 'Alias']
+            import os
+            from enum import Enum
+            from functools import partial
+            from pathlib import Path
+            class Plan:
+                def forward(self): pass
+            class Mode(Enum):
+                FAST = 1
+            LIMIT = 4
+            def op_forward(): pass
+            op_backward = partial(op_forward)
+            alias_forward = op_forward
+            __all__ = ['Plan', 'Mode', 'LIMIT', 'os', 'Path', 'op_forward', 'op_backward', 'alias_forward']
             """,
         )
-        expected = {"cudnn"}
-        for name in ("Builder", "Alias"):
-            expected.update(f"cudnn.{name}{suffix}" for suffix in ("", ".inherited", ".value", ".generated"))
-        self.assertEqual(self.names(), expected)
+        self.assertEqual(self.names(), {"cudnn.op_forward", "cudnn.op_backward", "cudnn.alias_forward"})
 
     def test_lazy_exports_resolve_only_declared_names(self):
         self.write(
             "cudnn/__init__.py",
             """
-            __all__ = ['Builder']
+            __all__ = ['op_forward']
             def __getattr__(name):
-                if name == 'Builder':
-                    from ._impl import Builder
-                    return Builder
+                if name == 'op_forward':
+                    from ._impl import op_forward
+                    return op_forward
                 raise RuntimeError('unlisted export')
             """,
         )
-        self.write("cudnn/_impl.py", "class Builder:\n    def build(self): pass")
-        self.assertEqual(self.names(), {"cudnn", "cudnn.Builder", "cudnn.Builder.build"})
+        self.write("cudnn/_impl.py", "def op_forward(): pass")
+        self.assertEqual(self.names(), {"cudnn.op_forward"})
 
-    def test_lazy_optional_imports_are_recorded_by_name(self):
-        self.write(
-            "cudnn/__init__.py",
-            """
-            __all__ = []
-            _LAZY_OPTIONAL_IMPORTS = {'Builder': ('._impl', 'Builder'), '_hidden': ('._impl', 'Builder')}
-            def __getattr__(name):
-                if name in _LAZY_OPTIONAL_IMPORTS:
-                    from ._impl import Builder
-                    return Builder
-                raise AttributeError(name)
-            """,
-        )
-        self.write("cudnn/_impl.py", "class Builder:\n    def build(self): pass")
-        self.assertEqual(self.names(), {"cudnn", "cudnn.Builder"})
-
-    def test_enum_instance_properties_and_export_aliases(self):
-        for base in ("Enum", "IntEnum"):
-            with self.subTest(base=base):
-                self.write(
-                    "cudnn/__init__.py",
-                    f"""
-                    from enum import {base}
-                    from types import DynamicClassAttribute
-                    class Mode({base}):
-                        FAST = 1
-                        @DynamicClassAttribute
-                        def description(self): raise RuntimeError('must not evaluate')
-                        @DynamicClassAttribute
-                        def _private(self): raise RuntimeError('must not evaluate')
-                    Alias = Mode
-                    __all__ = ['Mode', 'Alias']
-                    """,
-                )
-                expected = {"cudnn"}
-                for name in ("Mode", "Alias"):
-                    expected.update(f"cudnn.{name}{suffix}" for suffix in ("", ".FAST", ".name", ".value", ".description"))
-                actual = self.names()
-                # IntEnum exposes additional int methods on newer Python versions.
-                self.assertTrue(expected <= actual, expected - actual)
-                self.assertNotIn("cudnn.Mode._private", actual)
-                self.assertNotIn("cudnn.Alias._private", actual)
-
-    def test_module_aliases_and_external_classes_do_not_expand_scope(self):
-        self.write("cudnn/__init__.py", "import os\nfrom pathlib import Path\nfrom . import api\n__all__ = ['os', 'Path', 'api']")
-        self.write("cudnn/api.py", "__all__ = ['run']\ndef run(): pass")
-        self.assertEqual(self.names(), {"cudnn", "cudnn.os", "cudnn.Path", "cudnn.api"})
+    def test_exported_submodules_must_be_listed(self):
+        self.write("cudnn/__init__.py", "from . import family\n__all__ = ['family']")
+        self.write("cudnn/family.py", "__all__ = ['op_forward']\ndef op_forward(): pass")
+        result = self.run_scanner("--write")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("cudnn.family: exported submodule is absent from modules.txt", result.stderr)
+        self.write("modules.txt", "cudnn\ncudnn.family\n")
+        self.assertEqual(self.names(), {"cudnn.family.op_forward"})
 
     def test_import_and_export_failures_preserve_baseline(self):
         self.write("index.txt", "keep this baseline\n")
@@ -153,7 +115,6 @@ class ApiIndexTest(unittest.TestCase):
             "__all__ = 'invalid'",
             "__all__ = [1]",
             "def unlisted(): pass",
-            "__all__ = []\n_LAZY_OPTIONAL_IMPORTS = {'gone': ('._impl', 'gone')}",
         ):
             with self.subTest(source=source):
                 self.write("cudnn/__init__.py", source)
@@ -197,7 +158,8 @@ class RuntimeApiIndexTest(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=180,
+            # Shared CI runners import the package 10-20x slower than an idle host.
+            timeout=900,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The drafter of a dense Qwen 3.5-architecture checkpoint: which tensors it is, what a load makes of them, the rows of the
-model's output head it proposes tokens from, and its draft pass on reference blocks.
+model's output head it proposes tokens from, and its draft pass.
 
 A checkpoint of this family can carry a drafter beside the model: a small network that reads the model's last hidden row
 and the embedding of the last token and proposes the next tokens, which the model then verifies in one step (speculative
@@ -27,8 +27,9 @@ itself:
 draft vocabulary drawn from that seed instead of a file.
 
 **The draft pass.**  One pass is 18 block calls (``wiring()``; the provider table ``configs.DRAFTER_PROVIDERS``): the body,
-15 calls that end in the final norm (``body``), and the head, 3 calls (``propose``).  ``rows`` rows of a step, sequence
-by sequence:
+15 calls that end in the final norm (``body``), and the head, 3 calls (``propose``).  The calls themselves, in order, are
+``wiring.py`` beside this file; the methods here refuse what a pass cannot take and call them.  ``rows`` rows of a step,
+sequence by sequence:
 
 ========================= ================================================== ===========================================
 block (call site)         operands                                           result
@@ -59,7 +60,9 @@ Every 8-bit operand of a pass is quantised per row of the step, at a scale forme
 and the scale of the weight's row.  The first multiply reads the embedding of a token and a hidden row side by side;
 its result is the residual stream of the pass, which the layer's input norm reads without an add.  The attention layer
 has a cache of the drafter's own (``state``): a pass writes its keys and values at the positions of its rows and is told
-where they stand; the cache has no position.  The model's caches and state are never written by a pass.
+where they stand; the cache has no position.  It is a plain cache, or -- where a block that serves the pass writes or
+reads a pool of pages -- a pool of the drafter's own with its own tables, in the layout of the model's attention
+caches.  The model's caches and state are never written by a pass.
 
 ``draft`` is the passes of one step of speculative decoding: the first pass over the rows it is handed -- the final-norm
 rows of the model's last step and the token that follows each -- then the row of the last kept token, the head, and
@@ -67,10 +70,15 @@ every later pass on the pass's own output row and its own last proposal, one pos
 pass, *operands)`` runs one block, as a family's step takes it; the pass, counted from 0, stands where a step hands
 over the layer.
 
-Every block of a pass is a reference chain in every stack, so nothing judges it against another implementation of
-itself: each function is held to its definition by a host test, each block to its function, and a pass over several
-rows to passes of one row.  The reference blocks multiply on bf16 copies of the five weights and of the listed head
-rows, which a load keeps beside the codes (``load(copies=True)``).
+What serves a block of a pass is a row of the drafter's table (``configs.DRAFTER_PROVIDERS``): a kernel of the package,
+or on ``native`` a call of the library that stack calls, where the table has its row for the stack, the device and the
+widths, else the block's last row -- its reference chain, or PyTorch's own launches.  A block on a
+kernel is judged against the drafter's plan on the reference stack by the checks of a run (``tie_out``: the line of
+the drafter's passes).  A block on its chain is judged by nothing against another implementation of itself: each
+function is held to its definition by a host test, each block to its function, and a pass over several rows to passes
+of one row.  The reference blocks multiply on bf16 copies of the five weights and of the listed head rows, which a
+load keeps beside the codes (``load(copies=True)``); a kernel multiply reads the codes and the scales the same load
+holds (``Dequantized.stored``).
 """
 
 from __future__ import annotations
@@ -79,15 +87,16 @@ import json
 import os
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
-from ..providers import ROW_QUANT, AttentionParams, Quant
-from ..state import KvCache
-from ..weights import BLOCK, BlockScaledTensor, Dequantized, ScaledTensor, TensorSpec, dequantize, quantize_fp8_per_channel
-from . import configs
+from ..providers import AttentionParams, Quant
+from ..state import KvCache, PagedKvCache, PageTable
+from ..weights import BLOCK, TILE_COLUMNS, TILE_ROWS, BlockScaledTensor, Dequantized, ScaledTensor, TensorSpec, dequantize, quantize_fp8_per_channel
+from . import configs, wiring  # the module of the block calls; the method ``QwenDenseDrafter.wiring()`` is its order as data
 from .model import BRANCH_GAIN, Geometry
+from .wiring import DRAFT_BODY as BODY, DRAFT_HEAD as HEAD  # the block calls of one pass, under the names they have here
 
 #: this family's names of the drafter's own tensors start with this; the checkpoint's prefix for them is found in its headers
 OWN = "drafter."
@@ -114,26 +123,9 @@ NORMS = (
     ("post_norm", "layers.0.post_attention_layernorm"),
     ("final_norm", "norm"),
 )
-#: the block calls of one pass in the order ``body`` and ``propose`` make them, each with its call site (``""`` for a block
-#: that is called once): the body ends in the final norm, the head runs on one row per sequence
-BODY = (
-    ("draft.embedding", ""),
-    ("draft.pre_fc_norm", ""),
-    ("draft.projection", "fc"),
-    ("draft.norm_quantize", "input"),
-    ("draft.projection", "qkv"),
-    ("draft.attention.prepare", ""),
-    ("draft.attention.core", ""),
-    ("draft.gate_quantize", ""),
-    ("draft.projection", "o"),
-    ("draft.norm_quantize", "mlp"),
-    ("draft.projection", "gate_up"),
-    ("draft.silu_mul", ""),
-    ("draft.activation_quantize", ""),
-    ("draft.projection", "down"),
-    ("draft.final_norm", ""),
-)
-HEAD = (("draft.head.quantize", ""), ("draft.head", ""), ("draft.token_choice", ""))
+#: the blocks of a pass that multiply on a weight of the drafter's load, each with what it reads there (a key of ``load_bytes``
+#: and of ``copy_bytes``): the five weights, and the listed head rows
+WEIGHT_READS = {"draft.projection": "weights", "draft.head": "head"}
 #: the weight rows a reference multiply converts to fp64 at a time (``torch_ref.linear``): what a pass's working memory follows
 REFERENCE_CHUNK = 8192
 READS = "it reads a drafter stored in bf16, whose multiplies it quantises to 8 bits when it loads"
@@ -236,8 +228,8 @@ class DrafterWeights:
 
 @dataclass
 class QwenDenseDrafter:
-    """The drafter of one model: its tensor list, its draft vocabulary and its load; its draft pass on reference blocks
-    (``state``, ``body``, ``propose``, ``draft``) and what a plan asks of a model (``provider_table``, ``regimes``,
+    """The drafter of one model: its tensor list, its draft vocabulary and its load; its draft pass, on the blocks a plan
+    of its table hands it (``state``, ``body``, ``propose``, ``draft``), and what a plan asks of a model (``provider_table``, ``regimes``,
     ``wiring()``, ``sites()``).  ``describe`` makes it from a described checkpoint, ``seeded`` for the reduced seeded
     model."""
 
@@ -304,6 +296,23 @@ class QwenDenseDrafter:
     def norm_eps(self) -> float:
         return self.geometry.norm_eps
 
+    #: the weights of a load a provider may multiply on in a layout of its entry's own, each with the block of the pass that
+    #: multiplies by it: a session asks the layout of that block's adapter and hands it to the load (``load(layouts=)``)
+    laid_out = {"head": "draft.head"}
+
+    @property
+    def listed_ids(self) -> int:
+        """The ids of the draft vocabulary: the rows of the head a pass multiplies by and the columns of its token choice.
+        The drafter's own width and no layer's: a provider row that serves one list size names it (``widths``)."""
+        return len(self.vocabulary.ids)
+
+    @property
+    def listed_ids_modulo_8(self) -> int:
+        """``listed_ids`` past the last multiple of 8 (``configs.DRAFT_HEAD_IDS_MULTIPLE``): 0 for a list whose rows the
+        library's 4-bit multiply takes as a weight -- the width the library's row of ``draft.head`` names.  It counts the
+        ids the list keeps, not the entries it was given: a list that names one id twice holds one row fewer."""
+        return self.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE
+
     def calls(self) -> Dict[str, int]:
         """Calls per pass of every block: five for the multiply, two for the norm + quantise, one for every other block."""
         counts: Dict[str, int] = {}
@@ -313,6 +322,11 @@ class QwenDenseDrafter:
 
     def calls_per_pass(self) -> int:
         return len(BODY) + len(HEAD)
+
+    def body_calls(self) -> int:
+        """How many calls of a pass, from its first, are its body: they run at the rows the pass is handed -- every row of a
+        verify step for the first pass behind one -- and the calls behind them, the head, at one row per sequence."""
+        return len(BODY)
 
     def calls_text(self) -> Dict[str, str]:
         return {block: str(count) for block, count in self.calls().items()}
@@ -330,15 +344,30 @@ class QwenDenseDrafter:
         return tuple(site for _, site in (*BODY, *HEAD))
 
     # ------------------------------------------------------------------ the draft pass
-    def state(self, sequences: int, capacity: int, device) -> KvCache:
-        """The drafter's own attention cache for ``sequences`` sequences of up to ``capacity`` positions: keys and values
-        ``[sequences, kv_heads, capacity, head_dim]`` bf16, zero.  It has no position of its own: every pass is told
-        where its rows stand."""
+    def state(
+        self, sequences: int, capacity: int, device, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None
+    ) -> Union[KvCache, PagedKvCache]:
+        """The drafter's own attention cache for ``sequences`` sequences of up to ``capacity`` positions, zero.  It has no
+        position of its own: every pass is told where its rows stand.
+
+        Without ``page`` a plain cache: keys and values ``[sequences, kv_heads, capacity, head_dim]`` bf16
+        (``state.KvCache``).  With ``page``, the positions of a page, one pool of pages (``state.PagedKvCache``) with tables
+        of its own -- the cos / sin table of the drafter's rotary width and the position and slot rows of the two row
+        counts a pass can have: ``tokens`` per sequence, the rows of the first pass behind a verify step of that many
+        tokens, and one; with ``max_model_len``, the page table and the lengths of that maximum length too.  ``ValueError``
+        for a count below one, and what ``state.PageTable.build`` refuses of its integers."""
         if sequences < 1 or capacity < 1:
             raise ValueError(f"a drafter's cache needs at least one sequence and one position; got sequences={sequences}, capacity={capacity}")
-        g = self.geometry
-        shape = (sequences, g.attn_kv_heads, capacity, g.attn_head_dim)
-        return KvCache(torch.zeros(shape, dtype=torch.bfloat16, device=device), torch.zeros(shape, dtype=torch.bfloat16, device=device))
+        if tokens < 1:
+            raise ValueError(f"a pass of the drafter has at least one row per sequence; got tokens={tokens}")
+        g, bf16 = self.geometry, dict(dtype=torch.bfloat16, device=device)
+        if page is None:
+            shape = (sequences, g.attn_kv_heads, capacity, g.attn_head_dim)
+            return KvCache(torch.zeros(shape, **bf16), torch.zeros(shape, **bf16))
+        pages = -(-capacity // page)
+        cos_sin = PageTable.rotary(capacity, g.rotary_dim, g.rope_theta, device)
+        table = PageTable.build(sequences, tokens, capacity, page, pages, cos_sin, device, max_model_len)
+        return PagedKvCache(torch.zeros((sequences * pages, g.attn_kv_heads, page, 2 * g.attn_head_dim), **bf16), pages, table, tokens)
 
     def _copies(self, weights: DrafterWeights) -> Dict[str, Dequantized]:
         if weights.copies is None:
@@ -348,75 +377,30 @@ class QwenDenseDrafter:
             )
         return weights.copies
 
-    def body(self, call, weights: DrafterWeights, cache: KvCache, hidden, ids, position: int, index: int = 0):
-        """The body of one pass, 15 block calls: ``hidden`` ``[rows, hidden]`` bf16 and ``ids`` ``[rows]`` int32 on the device
-        -> the final-norm rows ``[rows, hidden]`` bf16.  The rows stand sequence by sequence, ``rows / sequences`` per
-        sequence (the sequences are the cache's); row ``t`` of a sequence reads hidden row ``t`` and the embedding of id
-        ``t`` and stands at ``position + t``, where its key and value are written into ``cache``.  ``call(block, pass,
-        *operands)`` runs one block; ``index`` is the pass this is, counted from 0, which ``call`` is handed in the
-        place a step hands over the layer.  Nothing is read from the device.
+    def _attention(self, weights: DrafterWeights) -> AttentionParams:
+        """The operands of the drafter's attention layer: its widths and its two norm weights."""
+        g = self.geometry
+        return AttentionParams(g.attn_heads, g.attn_kv_heads, g.attn_head_dim, g.rotary_dim, g.rope_theta, weights.q_norm, weights.k_norm)
 
-        The attention of a row reads every position of its sequence from 0 to its own.  A position in front that no
-        pass wrote holds the zeros the cache starts with and is read as that: nothing refuses it.
-
-        The attention blocks are handed the cache as a view of their own (``KvCache(k, v, rows / sequences)``): how many
-        positions a pass inserts is the pass's, not a property of the cache.  ``ValueError`` for rows that are not a
-        whole number per sequence, for ids that are not one per row, and for a pass that would write past the cache."""
-        sequences, rows = cache.k.shape[0], hidden.shape[0]
+    def _check_pass(self, cache: Union[KvCache, PagedKvCache], hidden, ids, position: int) -> None:
+        """What a pass refuses of its rows: rows that are not a whole number per sequence of the cache or ids that are not
+        one per row, then a pass that would write past the cache."""
+        sequences, rows = cache.sequences, hidden.shape[0]
         if rows < sequences or rows % sequences or ids.shape[0] != rows:
             raise ValueError(
                 f"a draft pass takes a whole number of rows per sequence of its cache ({sequences}) and one id per row; "
                 f"got {rows} hidden rows and {ids.shape[0]} ids"
             )
         tokens = rows // sequences
-        if position < 0 or position + tokens > cache.k.shape[2]:
+        if position < 0 or position + tokens > cache.capacity:
             raise ValueError(
-                f"the drafter's cache was built for {cache.k.shape[2]} positions per sequence; this pass writes {position} to {position + tokens - 1}"
+                f"the drafter's cache was built for {cache.capacity} positions per sequence; this pass writes {position} to {position + tokens - 1}"
             )
-        copies, g = self._copies(weights), self.geometry
-        view = KvCache(cache.k, cache.v, tokens)
-        attention = AttentionParams(g.attn_heads, g.attn_kv_heads, g.attn_head_dim, g.rotary_dim, g.rope_theta, weights.q_norm, weights.k_norm)
-        embedded = call("draft.embedding", index, ids, weights.embedding)
-        q = call("draft.pre_fc_norm", index, embedded, hidden, weights.pre_fc_norm_embedding, weights.pre_fc_norm_hidden, ROW_QUANT)
-        stream = call("draft.projection", index, q, copies["fc"], "fc")  # the residual stream of the pass
-        q, _, residual = call("draft.norm_quantize", index, stream, None, weights.input_norm, ROW_QUANT, "input")
-        row = call("draft.projection", index, q, copies["qkv"], "qkv")
-        qh, gate = call("draft.attention.prepare", index, row, view, position, attention)
-        attended = call("draft.attention.core", index, qh, view, position)
-        q = call("draft.gate_quantize", index, attended, gate, ROW_QUANT)
-        branch = call("draft.projection", index, q, copies["o"], "o")
-        q, _, residual = call("draft.norm_quantize", index, branch, residual, weights.post_norm, ROW_QUANT, "mlp")
-        gate_up = call("draft.projection", index, q, copies["gate_up"], "gate_up")
-        q = call("draft.activation_quantize", index, call("draft.silu_mul", index, gate_up), ROW_QUANT)
-        branch = call("draft.projection", index, q, copies["down"], "down")
-        _, normed, _ = call("draft.final_norm", index, branch, residual, weights.final_norm, None)
-        return normed
 
-    def propose(self, call, weights: DrafterWeights, rows, index: int = 0):
-        """The head of one pass, 3 block calls: the final-norm rows of one row per sequence ``[sequences, hidden]`` bf16 ->
-        the proposed token of every sequence ``[sequences]`` int32, on the device: the head's static 4-bit quantisation,
-        the multiply over the listed rows of the model's output head, the column of the largest logit (the first of
-        equal ones) and its token id.  ``index``: as for ``body``."""
-        q = call("draft.head.quantize", index, rows, weights.head_quant)
-        logits = call("draft.head", index, q, self._copies(weights)["head"])
-        return call("draft.token_choice", index, logits, weights.head_ids)
-
-    def draft(self, call, weights: DrafterWeights, cache: KvCache, hidden, ids, position: int, kept: int, passes: int):
-        """The ``passes`` passes of one step of speculative decoding -> the proposed tokens ``[sequences, passes]`` int32, on
-        the device.
-
-        Pass 0 is ``body`` on what it is handed: per sequence the final-norm rows of the model's last step and, for each
-        of them, the token that follows it; ``position`` is where the first row of a sequence stands.  Of its output the
-        row ``kept`` of every sequence is taken -- the row of the last token the run kept; a view by a host integer,
-        nothing is launched for it -- and ``propose`` gives the first proposal.  Pass ``j`` = 1, 2, .. is ``body`` on
-        the output row of pass ``j - 1`` and the proposal of pass ``j - 1``, one row per sequence at position ``position
-        + kept + j``, then ``propose``.  The rows of pass 0 behind ``kept`` write cache positions that the later passes
-        and the first pass of the next step write again before a row reads them.
-
-        ``ValueError`` for a ``kept`` that is not a row of a sequence, for no pass, and for a step whose later passes
-        would write past the cache: that one before the first pass runs, so a refused step wrote nothing.  What
-        ``body`` refuses of the first pass is refused here as it is there."""
-        sequences, capacity = cache.k.shape[0], cache.k.shape[2]
+    def _check_step(self, cache: Union[KvCache, PagedKvCache], hidden, position: int, kept: int, passes: int) -> None:
+        """What a step refuses in front of its first pass: a ``kept`` that is not a row of a sequence, no pass, and later
+        passes that would write past the cache."""
+        sequences, capacity = cache.sequences, cache.capacity
         tokens = hidden.shape[0] // sequences  # fewer rows than sequences: none to keep, and the first pass says what it takes
         if isinstance(kept, bool) or not isinstance(kept, int) or not 0 <= kept < max(tokens, 1):
             raise ValueError(f"a draft step continues from one of the {tokens} rows per sequence it is handed, 0 to {tokens - 1}; got kept={kept!r}")
@@ -427,12 +411,61 @@ class QwenDenseDrafter:
                 f"the drafter's cache was built for {capacity} positions per sequence; the passes of this step write up to position "
                 f"{position + kept + passes - 1}"
             )
-        row = self.body(call, weights, cache, hidden, ids, position).unflatten(0, (sequences, tokens))[:, kept]
-        drafts = [self.propose(call, weights, row)]
-        for index in range(1, passes):
-            row = self.body(call, weights, cache, row, drafts[-1], position + kept + index, index)
-            drafts.append(self.propose(call, weights, row, index))
-        return torch.stack(drafts, dim=1)
+
+    def body(self, call, weights: DrafterWeights, cache: Union[KvCache, PagedKvCache], hidden, ids, position: int, index: int = 0):
+        """The body of one pass, 15 block calls: ``hidden`` ``[rows, hidden]`` bf16 and ``ids`` ``[rows]`` int32 on the device
+        -> the final-norm rows ``[rows, hidden]`` bf16.  The rows stand sequence by sequence, ``rows / sequences`` per
+        sequence (the sequences are the cache's); row ``t`` of a sequence reads hidden row ``t`` and the embedding of id
+        ``t`` and stands at ``position + t``, where its key and value are written into ``cache``.  ``call(block, pass,
+        *operands)`` runs one block; ``index`` is the pass this is, counted from 0, which ``call`` is handed in the
+        place a step hands over the layer.  Nothing is read from the device.
+
+        The attention of a row reads every position of its sequence from 0 to its own.  A position in front that no
+        pass wrote holds the zeros the cache starts with and is read as that: nothing refuses it.
+
+        The attention blocks are handed the cache as it is taken by a pass of this pass's rows per sequence
+        (``cache.for_pass(rows / sequences)``): how many positions a pass inserts is the pass's, not a property of the
+        cache; a pool of pages has the tables of the two row counts it was built for.  ``ValueError`` for rows that are not a
+        whole number per sequence, for ids that are not one per row, and for a pass that would write past the cache;
+        and, raised by the cache in front of the first call (``PagedKvCache.for_pass``), for a pool of pages that is
+        handed a pass of a row count it has no tables for.  The block calls themselves are ``wiring.draft_pass``."""
+        self._check_pass(cache, hidden, ids, position)
+        self._copies(weights)  # behind the two sentences of the pass: rows that do not fit are named first
+        return wiring.draft_pass(call, weights, cache, self._attention(weights), hidden, ids, position, index)
+
+    def propose(self, call, weights: DrafterWeights, rows, index: int = 0):
+        """The head of one pass, 3 block calls: the final-norm rows of one row per sequence ``[sequences, hidden]`` bf16 ->
+        the proposed token of every sequence ``[sequences]`` int32, on the device: the head's static 4-bit quantisation,
+        the multiply over the listed rows of the model's output head, the column of the largest logit (the first of
+        equal ones) and its token id.  ``index``: as for ``body``.  A load without its copies is refused in front of
+        the first call.  The block calls themselves are ``wiring.draft_head``."""
+        self._copies(weights)
+        return wiring.draft_head(call, weights, rows, index)
+
+    def draft(self, call, weights: DrafterWeights, cache: Union[KvCache, PagedKvCache], hidden, ids, position: int, kept: int, passes: int):
+        """The ``passes`` passes of one step of speculative decoding -> the proposed tokens ``[sequences, passes]`` int32, on
+        the device.
+
+        Pass 0 is the calls of ``body`` on what the step is handed: per sequence the final-norm rows of the model's last
+        step and, for each of them, the token that follows it; ``position`` is where the first row of a sequence stands.
+        Of its output the row ``kept`` of every sequence is taken -- the row of the last token the run kept; a view by a
+        host integer, nothing is launched for it -- and the calls of ``propose`` give the first proposal.  Pass ``j`` =
+        1, 2, .. is the calls of ``body`` on the output row of pass ``j - 1`` and the proposal of pass ``j - 1``, one row
+        per sequence at position ``position + kept + j``, then those of ``propose``.  The rows of pass 0 behind ``kept``
+        write cache positions that the later passes and the first pass of the next step write again before a row reads
+        them.
+
+        ``ValueError`` for a ``kept`` that is not a row of a sequence, for no pass, and for a step whose later passes
+        would write past the cache: that one before the first pass runs, so a refused step wrote nothing.  What
+        ``body`` refuses of the first pass is refused here as it is there.  Everything is refused in front of the first
+        call: the later passes are handed the pass before them and are checked with the step, not again one by one.
+        The block calls themselves are ``wiring.draft`` -- ``wiring.draft_pass`` and ``wiring.draft_head`` once per pass,
+        with one set of attention operands for the passes of the step.  The methods ``body`` and ``propose`` are not
+        called, so a subclass that overrides one of them does not change the passes of ``draft``."""
+        self._check_step(cache, hidden, position, kept, passes)
+        self._check_pass(cache, hidden, ids, position)
+        self._copies(weights)
+        return wiring.draft(call, weights, cache, self._attention(weights), hidden, ids, position, kept, passes)
 
     # ------------------------------------------------------------------ the tensor list
     def tensor_specs(self) -> List[TensorSpec]:
@@ -489,14 +522,52 @@ class QwenDenseDrafter:
         weights = sum(2 * specs[OWN + part + ".weight"].numel for _, parts in MULTIPLIES for part in parts)
         return {"weights": weights, "head": 2 * len(self.vocabulary.ids) * self.geometry.hidden}
 
-    def memory_bytes(self, sequences: int, capacity: int, copies: bool = True) -> int:
+    def memory_bytes(
+        self,
+        sequences: int,
+        capacity: int,
+        copies: bool = True,
+        tokens: int = 1,
+        page: Optional[int] = None,
+        max_model_len: Optional[int] = None,
+        layouts: Tuple[str, ...] = (),
+    ) -> int:
         """What a loaded drafter and its cache hold on the device besides the model's embedding table, in bytes: what the
-        load holds (``load_bytes``), the bf16 copies of a load with ``copies`` (``copy_bytes``), and the cache of
-        ``sequences`` sequences of ``capacity`` positions (keys and values, 2 bytes per element).  No working memory:
-        a run that states what it needs adds its own allowance."""
+        load holds (``load_bytes``), the bf16 copies of a load with ``copies`` (``copy_bytes``), the cache of
+        ``sequences`` sequences of ``capacity`` positions (``cache_bytes``, with its three keywords), and for
+        every weight of ``layouts`` what a load keeps beside it for a provider that multiplies on it in a layout of its
+        own (``layout_bytes``).  No working memory: a run that states what it needs adds its own allowance."""
+        cache = self.cache_bytes(sequences, capacity, tokens, page, max_model_len)
+        laid_out = sum(self.layout_bytes(name) for name in layouts)
+        return sum(self.load_bytes().values()) + (sum(self.copy_bytes().values()) if copies else 0) + cache + laid_out
+
+    def layout_bytes(self, name: str) -> int:
+        """What a load holds beside the weight ``name`` where a provider multiplies on it in a layout of its entry's own
+        (``load(layouts=)``), in bytes.  The one such weight is the head (``laid_out``): its block scales a second time in
+        the 128 x 4 layout, whole bands of 128 rows and whole tiles of 4 scale columns (``weights.tile_scales``); the
+        packed codes are held once, the layout shares them."""
+        if name not in self.laid_out:
+            raise ValueError(f"no provider multiplies on the drafter's weight {name!r} in a layout of its own (those it can: {', '.join(self.laid_out)})")
+        rows, blocks = len(self.vocabulary.ids), self.geometry.hidden // BLOCK
+        return (-(-rows // TILE_ROWS) * TILE_ROWS) * (-(-blocks // TILE_COLUMNS) * TILE_COLUMNS)
+
+    def cache_bytes(self, sequences: int, capacity: int, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None) -> int:
+        """Bytes of the cache ``state`` builds from the same arguments: arithmetic, not a measurement.  A plain cache holds
+        keys and values, 2 bytes per element.  A pool of pages holds the capacity rounded up to whole pages and its
+        tables -- the arithmetic the model states for the tables of its own paged caches (``state_bytes``): 2 bytes per
+        position and rotary element, 32 bytes per row for every position a pass of ``tokens`` rows per sequence can
+        start at and again for a pass of one, and with ``max_model_len`` the page table and the lengths, 4 bytes an
+        entry."""
         g = self.geometry
-        cache = 2 * sequences * g.attn_kv_heads * capacity * g.attn_head_dim * 2
-        return sum(self.load_bytes().values()) + (sum(self.copy_bytes().values()) if copies else 0) + cache
+        if page is None:
+            return 2 * sequences * g.attn_kv_heads * capacity * g.attn_head_dim * 2
+        pages, counts = -(-capacity // page), sorted({tokens, 1})
+        held = sequences * pages * g.attn_kv_heads * page * 2 * g.attn_head_dim * 2 + capacity * g.rotary_dim * 2
+        held += sum(max(capacity - each + 1, 0) * sequences * each * 32 for each in counts)
+        if max_model_len is not None:
+            held += (sequences + 1) * (-(-max(pages, -(-max_model_len // page)) // 4) * 4) * 4
+            held += sum(max(capacity - each + 1, 0) * (-(-sequences // 4) * 4) * 4 for each in counts)
+        return held
 
     def working_bytes(self) -> int:
         """What a pass on reference blocks needs on the device beyond what is held, in bytes: an allowance, not a bound.  A
@@ -511,15 +582,24 @@ class QwenDenseDrafter:
             chunks.append(min(REFERENCE_CHUNK, sum(shape[0] for shape in shapes)) * shapes[0][1])
         return 2 * 8 * max(chunks)
 
-    def bytes_per_pass(self, positions: int = 0) -> Dict[str, int]:
+    def bytes_per_pass(self, positions: int = 0, stored: Sequence[str] = ()) -> Dict[str, int]:
         """What one pass at one row reads, in bytes: arithmetic on the tensor list, not a measurement.  ``weights``: the five
         weights, the norm weights and the listed head rows in the formats a load holds them (``load_bytes``), one row of
         the model's embedding table, and the cache up to ``positions`` positions (keys and values); ``copies``: the same
-        with the five weights and the head rows as the bf16 copies the reference blocks multiply on (``copy_bytes``) --
-        what a pass moves while its blocks are reference chains."""
-        g, held = self.geometry, self.load_bytes()
+        as the blocks of a pass read it -- the five weights and the head rows as the bf16 copies the reference blocks
+        multiply on (``copy_bytes``), but the weight of a block of ``stored`` in the format the load holds: the blocks of
+        the drafter's plan whose provider multiplies on the stored format (``Block.stored_weights``), named by block
+        (``WEIGHT_READS``: ``draft.projection`` reads the five weights, ``draft.head`` the listed head rows).  With no
+        such block it is what a pass moves while its blocks are reference chains.  A ``ValueError`` names a block of
+        ``stored`` that multiplies on no weight of the load."""
+        unknown = [name for name in stored if name not in WEIGHT_READS]
+        if unknown:
+            raise ValueError(f"{', '.join(unknown)} multiplies on no weight of the drafter's load; the blocks that do: {', '.join(WEIGHT_READS)}")
+        g, held, copied = self.geometry, self.load_bytes(), self.copy_bytes()
+        on_stored = {WEIGHT_READS[name] for name in stored}
         row = 2 * g.hidden + 2 * g.attn_kv_heads * positions * g.attn_head_dim * 2
-        return {"weights": sum(held.values()) + row, "copies": sum(self.copy_bytes().values()) + held["norms"] + row}
+        read = sum(held[part] if part in on_stored else count for part, count in copied.items())
+        return {"weights": sum(held.values()) + row, "copies": read + held["norms"] + row}
 
     def manifest_text(self) -> str:
         """The manifest as a run prints it: no path, a file by its own name."""
@@ -546,13 +626,17 @@ class QwenDenseDrafter:
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ load
-    def load(self, checkpoint, device, stages=None, embedding=None, copies: bool = True) -> DrafterWeights:
+    def load(self, checkpoint, device, stages=None, embedding=None, copies: bool = True, layouts: Optional[dict] = None) -> DrafterWeights:
         """Read (or draw) the drafter's tensors, concatenate the parts of its merged weights, quantise the five weights to
         8 bits per row, and cut the head.  The head is read whole on the CPU and only its listed rows go to ``device``.
         ``embedding``: the table the model loaded, so that the drafter holds no second copy; without it the table is read.
         ``copies``: beside the codes, the bf16 copies the reference blocks of a pass multiply on -- of the five weights
         and of the listed head rows, each made from the codes the load keeps (``DrafterWeights.copies``; exact:
         ``weights.dequantize``).  A pass on a load without them is a ``ValueError``.
+        ``layouts``: for a weight a provider of the run's plans multiplies on in a layout of its entry's own, the function
+        that makes the layout from the stored tensor (``{"head": Block.stored_layout}``): the stored tensor beside that
+        weight's copy is then in that layout -- the same codes, nothing requantised -- and its copy stays, for the
+        reference blocks of the checks.  It is asked of a load with ``copies``.
         ``stages`` (``timing.Stages``) accumulates the seconds of read (or draw), merge, quantise and dequantise."""
         from ..timing import Stages
 
@@ -583,7 +667,9 @@ class QwenDenseDrafter:
             with stages.stage("dequantise"):
                 for name, held in (*((name, loaded[name]) for name, _ in MULTIPLIES), ("head", head)):
                     copied[name] = dequantize(held)
-                    copied[name].stored = held
+                    copied[name].stored = held if not (layouts and name in layouts) else layouts[name](held)
+        elif layouts:
+            raise ValueError("a load that keeps a weight in a provider's layout keeps it beside that weight's copy; this load is asked for no copies")
         return DrafterWeights(
             embedding=stored(SHARED[0]) if embedding is None else embedding,
             head=head,

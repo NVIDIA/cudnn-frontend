@@ -1496,14 +1496,16 @@ def test_grouped_gemm_quant_single_group_runtime_offsets(request):
     [
         pytest.param(torch.float8_e4m3fn, torch.float8_e4m3fn, 32, torch.float8_e8m0fnu, (9, 0, 2), id="mxfp8_e4m3_d"),
         pytest.param(torch.float4_e2m1fn_x2, torch.float32, 16, torch.float8_e4m3fn, (7, 1, 2), id="nvfp4_fp32_d"),
+        pytest.param(torch.float4_e2m1fn_x2, torch.bfloat16, 16, torch.float8_e4m3fn, (8, 0, 2), id="nvfp4_bf16_d"),
     ],
 )
 def test_grouped_gemm_quant_rubin_without_c_stages(ab_dtype, d_dtype, sf_vec_size, sf_dtype, stages, request, monkeypatch):
-    """SM107: the API's quant kernel stores no C.  The C stages' shared memory goes to the A/B stages only where that adds
-    a whole one and leaves at least 2 D stages, over 16 or more K tiles, and the outputs match the reference.  Stages
-    (A/B, C, D) at 256x256:
+    """SM107: the API's quant kernel stores no C.  The C stages' shared memory goes to the A/B stages where that adds a
+    whole one, or else, where the layout with C has a single D stage, to D stages, over 16 or more K tiles, and the
+    outputs match the reference.  Stages (A/B, C, D) at 256x256:
     - MXFP8 with E4M3 D and SFD: (9, 0, 2) instead of (8, 2, 6).
-    - NVFP4 with FP32 D: unchanged (7, 1, 2), since the no-C layout would leave 1 D stage."""
+    - NVFP4 with FP32 D: unchanged (7, 1, 2), since dropping C adds no A/B stage and the layout has 2 D stages.
+    - NVFP4 with BF16 D: (8, 0, 2) instead of (8, 1, 1)."""
     if torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("The SM107 (Rubin) quant kernel only")
     from cudnn.gemm.cutedsl.grouped.quant import api as grouped_gemm_quant_api

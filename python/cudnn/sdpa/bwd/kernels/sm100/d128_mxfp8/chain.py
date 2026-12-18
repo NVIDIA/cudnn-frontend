@@ -11,12 +11,13 @@ launch planning live in ``geometry``; addresses, workspace and grid sizes are ru
 from cuda.bindings import driver
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64
+from cutlass import Float32, Int32, Int64
 from cutlass.experimental.cuda import tensor_map as tmap
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.common import _G
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.prep import prep_kernel
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.dkdv import dkdv_kernel
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.dq import dq_kernel
+from cudnn.frost.pdl import graph_pdl_default
 
 
 def _rows_map(addr, dtype, itemsize, box_x, l2, heads, g):
@@ -39,10 +40,11 @@ def _rows_map(addr, dtype, itemsize, box_x, l2, heads, g):
 
 # ================================================================ the chain on the caller's stream
 @cute.jit
-def chain_host(q: Int64, k: Int64, v: Int64, o: Int64, do: Int64, stats: Int64, dq: Int64, dk: Int64, dv: Int64, q_t: Int64, k_t: Int64, do_t: Int64, do_f16: Int64, sf_q: Int64, sf_q_t: Int64, sf_k: Int64, sf_k_t: Int64, sf_v: Int64, sf_do: Int64, sf_do_t: Int64, amax_dq: Int64, amax_dk: Int64, amax_dv: Int64, ws: Int64, kv_grid: Int32, dq_clusters: Int32, g: cutlass.Constexpr, ks: cutlass.Constexpr[int], cl: cutlass.Constexpr[int], stream: driver.CUstream,):  # fmt: skip
-    """prep (normal launch) -> dK/dV (PDL behind prep) -> persistent dQ (PDL behind dK/dV)"""
+def chain_host(q: Int64, k: Int64, v: Int64, o: Int64, do: Int64, stats: Int64, dq: Int64, dk: Int64, dv: Int64, q_t: Int64, k_t: Int64, do_t: Int64, do_f16: Int64, sf_q: Int64, sf_q_t: Int64, sf_k: Int64, sf_k_t: Int64, sf_v: Int64, sf_do: Int64, sf_do_t: Int64, amax_dq: Int64, amax_dk: Int64, amax_dv: Int64, ws: Int64, kv_grid: Int32, dq_clusters: Int32, c1: Float32, c2: Float32, ndelta: Float32, nl2s: Float32, g: cutlass.Constexpr, ks: cutlass.Constexpr[int], cl: cutlass.Constexpr[int], stream: driver.CUstream,):  # fmt: skip
+    """prep (normal launch) -> dK/dV (PDL behind prep) -> persistent dQ (PDL behind dK/dV). c1 / c2 / ndelta / nl2s:
+    ``geometry.scale_args`` of a runtime-scale build; a constant-scale build ignores them."""
     rows = g.rows
-    prep_kernel(o, do_f16, stats, ws, amax_dq, amax_dk, amax_dv, g).launch(grid=(rows // 32, 1, 1), block=(256, 1, 1), stream=stream)
+    prep_kernel(o, do_f16, stats, ws, amax_dq, amax_dk, amax_dv, g, ndelta).launch(grid=(rows // 32, 1, 1), block=(256, 1, 1), stream=stream)
     l2 = tmap.TensorMapL2Promotion.l2_256b
     tq = _rows_map(q, cutlass.Uint8, 1, 128, l2, g.nhq, g)
     tdo = _rows_map(do, cutlass.Uint8, 1, 128, l2, g.nhq, g)
@@ -55,11 +57,11 @@ def chain_host(q: Int64, k: Int64, v: Int64, o: Int64, do: Int64, stats: Int64, 
     tdv = _rows_map(dv, cutlass.BFloat16, 2, 64, tmap.TensorMapL2Promotion.none, g.nhkv, g)
     tdq = _rows_map(dq, cutlass.BFloat16, 2, 64, tmap.TensorMapL2Promotion.none, g.nhq, g)
     dkdv_kernel(tq, tdo, tdot, tqt, tdk, tdv, k, v, sf_q, sf_do, sf_do_t, sf_q_t, sf_k, sf_v, ws + Int64(4 * rows), ws + Int64(8 * rows),
-                amax_dk, amax_dv, g, ks, cl).launch(grid=(kv_grid, 1, 1), block=(_G.A_NTHREADS, 1, 1), cluster=(cl, 1, 1), smem=_G.SMEM_A,
-                                                    stream=stream, use_pdl=True)  # fmt: skip
+                amax_dk, amax_dv, g, ks, cl, c1, c2).launch(grid=(kv_grid, 1, 1), block=(_G.A_NTHREADS, 1, 1), cluster=(cl, 1, 1), smem=_G.SMEM_A,
+                                                    stream=stream, use_pdl=graph_pdl_default())  # fmt: skip
     lse = ws + Int64(12 * rows) if cutlass.const_expr(g.tail) else stats
-    dq_kernel(tk, tv, tkt, tq, tdo, tdq, sf_q, sf_do, sf_k, sf_v, sf_k_t, lse, ws, ws + Int64(16 * rows), amax_dq, g, Int32(0)).launch(
-        grid=(dq_clusters * 2, 1, 1), block=(_G.P_NTHREADS, 1, 1), cluster=(2, 1, 1), smem=_G.SMEM_P, stream=stream, use_pdl=True
+    dq_kernel(tk, tv, tkt, tq, tdo, tdq, sf_q, sf_do, sf_k, sf_v, sf_k_t, lse, ws, ws + Int64(16 * rows), amax_dq, g, Int32(0), c1, nl2s).launch(
+        grid=(dq_clusters * 2, 1, 1), block=(_G.P_NTHREADS, 1, 1), cluster=(2, 1, 1), smem=_G.SMEM_P, stream=stream, use_pdl=graph_pdl_default()
     )
 
 
@@ -67,14 +69,14 @@ def chain_host(q: Int64, k: Int64, v: Int64, o: Int64, do: Int64, stats: Int64, 
 # spills in the dK/dV softmax and MMA loops and runs more than 10 % slower; -O2 compiles every kernel of the chain
 # without spills (measured on B300).
 CHAIN_OPTIONS = "--enable-tvm-ffi --gpu-arch sm_{sm}a --ptxas-options=-O2"  # sm: 100 or 103, the device the plan targets
-CHAIN_ABI = 1  # part of the cache key: bump when chain_host's arguments change
+CHAIN_ABI = 2  # part of the cache key: bump when chain_host's arguments change
 
 
 def compile_chain(g, ks: int, cl: int, sm: int = 103):
     """The chain compiled from declarations only (addresses, workspace and grids are runtime arguments)."""
     from cudnn.frost.compiled_cache import compile_cached
 
-    args = [Int64(0)] * 24 + [Int32(1), Int32(1)]
+    args = [Int64(0)] * 24 + [Int32(1), Int32(1)] + [Float32(1.0)] * 4
     return compile_cached(
         chain_host,
         *args,

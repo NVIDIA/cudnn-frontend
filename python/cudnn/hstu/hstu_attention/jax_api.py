@@ -175,7 +175,8 @@ class Backward:
             is_local=c.is_local,
             use_2cta_instrs=c.head_dim == 128,
         )
-        problem_shape = (Int32(c.max_seqlen_q), Int32(c.max_seqlen_k), Int32(c.head_dim), ((Int32(1), Int32(c.heads)), Int32(c.batch)))
+        # Batch and head counts are static JAX dimensions used in the conversion grid.
+        problem_shape = (Int32(c.max_seqlen_q), Int32(c.max_seqlen_k), Int32(c.head_dim), ((1, c.heads), c.batch))
         kernel(
             problem_shape,
             q,

@@ -12,10 +12,16 @@ thread (so a cell sees every lane).
 * ``frost_rowwise_sum_probe``: ``block_reduce(x, lane, warp, slots, warps, kind="sum", order=...)``.  Under ``swapped`` the probe
   hands the primitive ``(warp, lane)`` in place of ``(lane, warp)`` -- the negative control of the sum cell; it then allocates 32
   slot words, because the swapped call indexes the slots by lane.
+* ``frost_rowwise_sum_pair_probe``: ``block_reduce((first, second), ..., kind="sum_pair", order="ascending")`` -- two values per
+  thread, both totals stored by every thread.
 * ``frost_rowwise_max_probe``: ``block_reduce(|x|, ..., kind="max", order=None)``; with ``magnitude`` off the value is ``x``
   itself, sign and all (the maximum of signed values, where the lanes past the warp count must hold the identity ``-inf``).
 * ``frost_rowwise_max_index_probe``: ``block_reduce((x, index), ..., kind="max_index", order=None, index_limit=...)`` with the
   index read from a second tensor.
+
+LANE-GROUP PROBE: ``frost_rowwise_lane_group_sum_probe`` -- one warp per row, one value per lane,
+``lane_group_sum_ascending(x, lanes)`` stored by every lane.  No barrier and no shared memory: the reduction closes inside the
+warp.
 
 BARRIER TABLE (each reduction probe): the thread-block barrier inside ``block_reduce`` -- named barrier 0, participants = the
 launch's ``32 x warps`` threads, every thread issues it once (the probe reaches the call unconditionally), so the issuing lanes
@@ -51,7 +57,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
 from cudnn.frost.tile_dsl import rowwise
 from cudnn.frost.tile_dsl.pointwise import div_full_f32, div_rn_f32, ex2_approx_f32, min_xorsign_abs_f32, rsqrt_approx_ftz_f32
-from cudnn.frost.tile_dsl.rowwise import WARP, block_reduce, slot_words
+from cudnn.frost.tile_dsl.rowwise import WARP, block_reduce, lane_group_sum_ascending, slot_words
 from cudnn.frost.tile_dsl.rowwise import fp8_dynamic_row_scale, row_load8, row_store8_bf16, row_store8_e4m3, row_store16_e2m1
 
 THREADS = 256  # the element-wise probes
@@ -95,7 +101,23 @@ def frost_rowwise_sum_probe(x: cute.Tensor, y: cute.Tensor, warps: cutlass.Const
     y[i] = block_reduce(x[i], first, second, slots, warps, kind="sum", order=order)
 
 
-frost_rowwise_sum_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_sum_probe.set_name_prefix("cudnn")
+
+
+@cute.kernel
+def frost_rowwise_sum_pair_probe(first: cute.Tensor, second: cute.Tensor, first_total: cute.Tensor, second_total: cute.Tensor, warps: cutlass.Constexpr[int]):
+    tid, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    lane = tid % WARP
+    warp = tid // WARP
+    slots = cutlass.memory.SmemAllocator().allocate_tensor(F32, cute.make_layout(slot_words("sum_pair", warps)), byte_alignment=16)
+    i = row * (WARP * warps) + tid
+    total_first, total_second = block_reduce((first[i], second[i]), lane, warp, slots, warps, kind="sum_pair", order="ascending")
+    first_total[i] = total_first
+    second_total[i] = total_second
+
+
+frost_rowwise_sum_pair_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.kernel
@@ -110,7 +132,7 @@ def frost_rowwise_max_probe(x: cute.Tensor, y: cute.Tensor, warps: cutlass.Const
     y[i] = block_reduce(value, lane, warp, slots, warps, kind="max", order=None)
 
 
-frost_rowwise_max_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_max_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -134,7 +156,23 @@ def frost_rowwise_max_index_probe(
     first[i] = where
 
 
-frost_rowwise_max_index_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_max_index_probe.set_name_prefix("cudnn")
+
+
+@cute.kernel
+def frost_rowwise_lane_group_sum_probe(x: cute.Tensor, y: cute.Tensor, lanes: cutlass.Constexpr[int]):
+    tid, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    i = row * WARP + tid
+    y[i] = lane_group_sum_ascending(x[i], lanes)
+
+
+frost_rowwise_lane_group_sum_probe.set_name_prefix("cudnn")
+
+
+@cute.jit
+def _launch_lane_group_sum(x: cute.Tensor, y: cute.Tensor, lanes: cutlass.Constexpr[int], rows: cutlass.Int32, stream: cuda.CUstream):
+    frost_rowwise_lane_group_sum_probe(x, y, lanes).launch(grid=(rows, 1, 1), block=(WARP, 1, 1), stream=stream)
 
 
 @cute.jit
@@ -148,6 +186,19 @@ def _launch_sum(
     stream: cuda.CUstream,
 ):
     frost_rowwise_sum_probe(x, y, warps, order, swapped).launch(grid=(rows, 1, 1), block=(WARP * warps, 1, 1), stream=stream)
+
+
+@cute.jit
+def _launch_sum_pair(
+    first: cute.Tensor,
+    second: cute.Tensor,
+    first_total: cute.Tensor,
+    second_total: cute.Tensor,
+    warps: cutlass.Constexpr[int],
+    rows: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    frost_rowwise_sum_pair_probe(first, second, first_total, second_total, warps).launch(grid=(rows, 1, 1), block=(WARP * warps, 1, 1), stream=stream)
 
 
 @cute.jit
@@ -200,7 +251,7 @@ def frost_rowwise_pointwise_probe(a: cute.Tensor, b: cute.Tensor, out: cute.Tens
         out[6 * n + i] = min_xorsign_abs_f32(u, v)
 
 
-frost_rowwise_pointwise_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_pointwise_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -219,7 +270,7 @@ def frost_rowwise_render_probe(src: cute.Tensor, dst: cute.Tensor, helper: cutla
         dst[tid] = min_xorsign_abs_f32(u, v)
 
 
-frost_rowwise_render_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_render_probe.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -261,6 +312,21 @@ def run_sum(x, warps, order, *, swapped=False):
     y = torch.full_like(x, float("nan"))
     _run("sum", _launch_sum, (x.view(-1), y.view(-1)), (warps, order, swapped), x.shape[0])
     return y
+
+
+def run_lane_group_sum(x, lanes):
+    """The total of each aligned group of ``lanes`` lanes as EVERY lane of the group holds it: ``[rows, 32]`` fp32 for ``x`` of
+    that shape (contiguous, CUDA)."""
+    y = torch.full_like(x, float("nan"))
+    _run("lane_group_sum", _launch_lane_group_sum, (x.view(-1), y.view(-1)), (lanes,), x.shape[0])
+    return y
+
+
+def run_sum_pair(first, second, warps):
+    """The two block totals as EVERY thread holds them: two ``[rows, 32 * warps]`` fp32 for ``first`` and ``second`` of that shape."""
+    first_total, second_total = torch.full_like(first, float("nan")), torch.full_like(second, float("nan"))
+    _run("sum_pair", _launch_sum_pair, (first.view(-1), second.view(-1), first_total.view(-1), second_total.view(-1)), (warps,), first.shape[0])
+    return first_total, second_total
 
 
 def run_max(x, warps, *, shuffle=False, signed=False):
@@ -307,7 +373,7 @@ def frost_rowwise_scale_probe(amax: cute.Tensor, scale: cute.Tensor, inv: cute.T
         inv[i] = r
 
 
-frost_rowwise_scale_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_scale_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -322,7 +388,7 @@ def frost_rowwise_store_e4m3_probe(x: cute.Tensor, inv: cute.Tensor, codes: cute
         row_store8_e4m3((codes.iterator + (PAD + VEC * i)).toint(), vals, inv[i], clamp=clamp)
 
 
-frost_rowwise_store_e4m3_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_store_e4m3_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -337,7 +403,7 @@ def frost_rowwise_load8_probe(src: cute.Tensor, out: cute.Tensor, dtype: cutlass
             out[VEC * i + j] = vals[j]
 
 
-frost_rowwise_load8_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_load8_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -351,7 +417,7 @@ def frost_rowwise_roundtrip_probe(src: cute.Tensor, dst: cute.Tensor, n: cutlass
         row_store8_bf16((dst.iterator + VEC * i).toint(), vals)
 
 
-frost_rowwise_roundtrip_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_roundtrip_probe.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -389,7 +455,7 @@ def frost_rowwise_store_e2m1_probe(x: cute.Tensor, encode: cute.Tensor, codes: c
         row_store16_e2m1((codes.iterator + (PAD + (BLOCK // 2) * i)).toint(), vals, encode[i])
 
 
-frost_rowwise_store_e2m1_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_store_e2m1_probe.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -470,6 +536,7 @@ RENDERS += [
     ("sum_descending_w4", "sum", (4, "descending", False), False),
     ("sum_descending_w32", "sum", (32, "descending", False), False),
 ]
+RENDERS += [("sum_pair_ascending_w20", "sum_pair", (20,), False)]
 
 # PTX statements the rendering cell counts: exact opcode tokens, and the two families counted by prefix.
 PTX_EXACT = (
@@ -540,6 +607,8 @@ if __name__ == "__main__":
     def args_of(kind, const):
         if kind == "sum":
             return _launch_sum, [fake(), fake(), *const, cutlass.Int32(1)]
+        if kind == "sum_pair":
+            return _launch_sum_pair, [fake(), fake(), fake(), fake(), *const, cutlass.Int32(1)]
         if kind == "max":
             return _launch_max, [fake(), fake(), *const, cutlass.Int32(1)]
         if kind == "max_index":

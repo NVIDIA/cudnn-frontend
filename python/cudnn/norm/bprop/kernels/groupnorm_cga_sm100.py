@@ -35,11 +35,13 @@ row-too-big-but-enough-rows case, where the bounded staging alone is the fix.
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
 from cudnn.norm.strided import fake_strided_vector
@@ -321,7 +323,7 @@ def _gn_bwd_cga_kernel(
             mDBp[p * CPG + tid] = aggb
 
 
-_gn_bwd_cga_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_cga_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -445,7 +447,7 @@ def backward(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, params, knobs=None
     fgrid = (GPS * CPG + fbt - 1) // fbt
 
     ce = (M, V, CPG, SPAN, GPS, bt, CGA, PER, KS, NVS, it_ty, et, bool(spec.has_mean), has_beta, nparts, smem_bytes, fbt, fgrid)
-    key = (params.io_dtype,) + ce
+    key = (params.io_dtype,) + ce + (current_device(),)
     fn = _KCACHE.get(key)
     if fn is None:
         with dsl_compile_lock():
