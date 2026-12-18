@@ -1,7 +1,10 @@
--- Copyright (c) 2026 by FlashInfer team.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 -- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/Stream.lean (e9d1911de3dc).
 /-!
-# The request-keyed stream of the batch-invariant samplers (`sampling/stream.py`)
+# The request-keyed stream of the batch-invariant samplers (`python/cudnn/sampling/batch_invariant/stream.py`)
 
 The samplers under `batch_invariant=True` draw their uniforms from Philox4x32-10 on the counter `(n, 0, 0, 0)` under
 the key `K = mix64(seed ^ mix64(offset))` (SplitMix64's finalizer): word `i` of a request is `block(i / 4)[i % 4]`,

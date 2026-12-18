@@ -1,5 +1,8 @@
--- Copyright (c) 2026 by FlashInfer team.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 -- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/SupportRow.lean (e9d1911de3dc).
 import BIKernels.Canon
 import BIKernels.Semantics
 import BIKernels.Support
@@ -8,7 +11,7 @@ import BIKernels.Draw
 /-!
 # `support.row.v1`: the kept set under top-k / top-p / min-p
 
-The class (`sampling/support_spec.py`) keeps, per row, the set `{j : w_j >= threshold}` for a per-row threshold, so
+The class (`python/cudnn/sampling/batch_invariant/support_spec.py`) keeps, per row, the set `{j : w_j >= threshold}` for a per-row threshold, so
 every kept set is closed upwards and ties at the cut are kept. The thresholds are *integer* procedures over the weights'
 binary32 bit patterns (non-negative values order as their patterns): top-k's is the largest pattern whose cut keeps at
 least `k` elements, top-p's the largest positive pattern whose cut's fixed-point mass reaches the target -- or, when the
@@ -308,7 +311,7 @@ def renormProb (N kb : Nat) (w : Nat → Term) (keep : Nat → Bool) (j : Nat) :
 /-! ## The kept-set log-probability of a token: `lse.row`'s `logp` chain over the kept mass -/
 
 /-- The log-probability of token `j` under the kept set -- the drawn token's `kept_logp` and the trainer-side
-`log_probs(logits, ids, top_k / top_p / min_p)` at a given token (`support_spec.kept_logp_term`): `lse.row`'s `logp` chain
+`log_probs_forward(logits, ids, top_k / top_p / min_p)` at a given token (`support_spec.kept_logp_term`): `lse.row`'s `logp` chain
 at `j` with the kept mass in place of the row sum, `mul(add(z_j, neg(lg2(mass))), LN2)`, `z` the shifted logits. -/
 def keptLogp (N kb : Nat) (w z : Nat → Term) (keep : Nat → Bool) (j : Nat) : Option Term :=
   (massTree N kb w keep).map (fun m => Sampling.logp (z j) (Term.neg (Sampling.lg2 m)))

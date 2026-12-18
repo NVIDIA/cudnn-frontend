@@ -9,4 +9,7 @@ import BIKernels.Support
 import BIKernels.Export
 import BIKernels.QuantExport
 import BIKernels.Sampling
+import BIKernels.Stream
+import BIKernels.Draw
+import BIKernels.SupportRow
 import BIKernels.SamplingCases

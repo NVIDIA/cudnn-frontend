@@ -1,5 +1,8 @@
--- Copyright (c) 2026 by FlashInfer team.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 -- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/Draw.lean (e9d1911de3dc).
 import BIKernels.Canon
 import BIKernels.Semantics
 import BIKernels.Support
@@ -7,15 +10,15 @@ import BIKernels.Sampling
 /-!
 # `sample.icdf.v1`: the inverse-CDF draw as a reading of the canonical sum tree
 
-The draw (`sampling/draw_spec.py`) adds no reduction to the row class: its threshold is `mul(u, S)` with `S` the
+The draw (`python/cudnn/sampling/batch_invariant/draw_spec.py`) adds no reduction to the row class: its threshold is `mul(u, S)` with `S` the
 canonical `add` tree over the row's weights (the `[kb, 5]` digits of `Sampling.specSum`, leaves the slot folds), and the
 prefix of an element is built from *nodes of that tree*: the slot fold's running value, plus, for every set bit of the
 element's tree address (block bits low to high, then lane bits), the left-sibling sub-tree -- `blockNode` (the `treeC
 .add` over an aligned group of blocks of one lane) or `laneNode` (the `treeC .add` over an aligned group of lanes) --
 chained by `add` in ascending bit order from `+0`. Because every operand is a node of the tree, the prefix is as
 placement-invariant as the tree (`config_invarianceC`); this file pins the declared dataflow, `total_logits_eq_specSum`
-states that the logits form's `S` is the row class's `s` term (the R4 coupling of `sampling_from_logits` with
-`log_probs`), and the generated cases (`SamplingCases.lean`, `draw*`) couple the terms node for node to the Python
+states that the logits form's `S` is the row class's `s` term (the R4 coupling of `from_logits_forward` with
+`log_probs_forward`), and the generated cases (`SamplingCases.lean`, `draw*`) couple the terms node for node to the Python
 spec's S-expressions. `select` states the selection rule over the evaluated row, and `select_pos` that a drawn element has a positive
 weight (a masked token is never drawn).
 -/
@@ -70,8 +73,8 @@ def logitWeights (row : Nat → Term) (nm c : Term) : Nat → Term :=
   fun j => Sampling.weight (Sampling.shifted (row j) nm c)
 
 /-- **The logits form's `S` is the row class's `s`**: the draw's total over the `lse.row` weights is `Sampling.specSum`
-of the same row, negated maximum and scale, node for node (so `sampling_from_logits(batch_invariant=True)` draws against
-the statistics `log_probs` reports). -/
+of the same row, negated maximum and scale, node for node (so `from_logits_forward(batch_invariant=True)` draws against
+the statistics `log_probs_forward` reports). -/
 theorem total_logits_eq_specSum (N kb : Nat) (row : Nat → Term) (nm c : Term) :
     total N kb (logitWeights row nm c) = Sampling.specSum N kb row nm c := rfl
 
@@ -84,7 +87,7 @@ positive (then `S` is not a positive finite number and the row is invalid). The 
 rule (`draw_spec.SELECT_RULE`, named in the fingerprint): the inclusive prefixes are not monotone across slot
 boundaries -- the last prefix of a slot and the `outer` of the next are different `add` chains over the same nodes,
 equal exactly and a rounding apart in binary32 -- so without it a zero-weight slot head could be the first crossing
-and a masked token drawn (found in review, 2026-11-11). -/
+and a masked token drawn. -/
 
 /-- The first index in `[0, n)` that is present, positive and crosses; else the last present positive index. -/
 def select (n : Nat) (present pos cross : Nat → Bool) : Option Nat :=
