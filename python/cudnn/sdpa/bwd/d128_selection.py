@@ -71,7 +71,9 @@ def legal_implementations(facts, version) -> tuple[str, ...]:
     natural = select_implementation(facts.device_cc, version, facts.b, facts.h_q, facts.s_q, facts.s_kv, scale, d_qk=facts.d_qk, d_v=facts.d_v)
     pair = pair_available(natural, facts.device_cc, facts.d_qk, facts.s_kv, facts.window_left)
     if facts.h_q != facts.h_kv:
-        return (PAIR_OWNER,) if facts.deterministic and pair else grouped_implementations(facts)
+        if facts.deterministic:
+            return (PAIR_OWNER,) if pair else grouped_implementations(facts)
+        return (*grouped_implementations(facts), PAIR_OWNER) if pair else grouped_implementations(facts)
     chosen = default_dense_implementation(natural, facts.device_cc, facts.d_qk, facts.s_kv, facts.window_left, facts.deterministic)
     if chosen == PAIR:
         return (PAIR_OWNER, RECOMPUTE_OWNER)
