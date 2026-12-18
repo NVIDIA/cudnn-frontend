@@ -145,6 +145,7 @@ from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_FP16, D
 from cudnn.frost.tile_dsl.pointwise import abs_max_tree, fmax_f32, opaque_f32_zero
 from cudnn.frost.tile_dsl.sf_layout import SF_ATOM_BYTES, SF_ATOM_COLS, SF_ATOM_ROWS
 from cudnn.frost.tile_dsl.thd import THD_SETUP_THREADS, TENSOR_MAP_QWORDS, emit_clamped_desc, emit_seq_descs
+from cudnn.frost.tile_dsl.tma import opaque_i64
 from cudnn.sdpa.bwd.config_sm100 import (
     CAUSAL_K_HI,
     CAUSAL_K_LO,
@@ -423,6 +424,7 @@ b_head_group = int(getattr(PARAMS, "b_head_group", 1))
 # SM100 d512 chain's, the sm107 d256 chain's dense one) and every dense rendering trace exactly what they did.
 thd_causal_bottom_right = bool(getattr(PARAMS, "thd_causal_bottom_right", False))
 _THD_TRIM = _THD_MM and causal_mode != CAUSAL_K_NONE
+_THD_CAUSAL_ORDER = bool(getattr(PARAMS, "thd_causal_order", False))
 mma_a_major = 1 if a_is_m_major else 0
 mma_b_major = 1 if b_is_n_major else 0
 ab_stages = _ROW.ab_stages
@@ -684,6 +686,16 @@ def _b_collector_op(mi):
 
 
 @cute.jit
+def _causal_tile(m, l):
+    # Across heads and sequences, visit early dK and late dQ rows first.
+    if cutlass.const_expr(_THD_CAUSAL_ORDER):
+        if cutlass.const_expr(causal_mode == CAUSAL_K_HI):
+            return cute.arch.grid_dim()[2] - cutlass.Int32(1) - l, m
+        return l, m
+    return m, l
+
+
+@cute.jit
 def _decode_bh(l, n_head):
     """Flat CLC batch index -> ``(head, batch)``.
 
@@ -704,7 +716,7 @@ def _b_head(tile_h):
 
 
 @cute.jit
-def _thd_group(meta_t, tile_b, n_batch, num_k_tiles):
+def _thd_group(meta_t, tile_b, n_batch, num_k_tiles, tile_m, cluster_m_rows):
     """Per-sequence offsets and k-tile count for one (head, sequence) group.
 
     Returns ``(a_k_off, a_m_off, b_k_off, num_k_tiles)``.  Dense returns zeros
@@ -734,6 +746,10 @@ def _thd_group(meta_t, tile_b, n_batch, num_k_tiles):
     b_k_off = k_tok if cutlass.const_expr(_THD_K_IS_KV) else q_tok
     k_len = s_kv if cutlass.const_expr(_THD_K_IS_KV) else s_q
     nkt = (k_len + cutlass.Int32(cta_tile_mnk[2] - 1)) // cutlass.Int32(cta_tile_mnk[2])
+    if cutlass.const_expr(_THD_CAUSAL_ORDER and _THD_K_IS_KV):
+        # Empty query tiles use the existing zero-K pipeline protocol.
+        live = tile_m * cluster_m_rows < s_q
+        nkt = cutlass.Int32(arith.select(live.ir_value(), nkt.ir_value(), cutlass.Int32(0).ir_value()))
     return a_k_off, a_m_off, b_k_off, nkt
 
 
@@ -1104,7 +1120,7 @@ def _bprop_matmul_bh_sm100_kernel(
         swizzle_w,
         identity=tile_swizzle_n == 1,
     )
-    init_tile_l = bidz
+    init_tile_m, init_tile_l = _causal_tile(init_tile_m, bidz)
 
     if cutlass.const_expr(cta_group == 1):
         a_pattern = a_mcast_pattern
@@ -1362,6 +1378,8 @@ def _bprop_matmul_bh_sm100_kernel(
                     sched_iter += 1
 
     if warp_idx == tma_warp_id:
+        # dS streams through each matmul once. Prefer keeping the reused Q or K tiles in L2.
+        ds_hint = opaque_i64(0x12F0000000000000) if cutlass.const_expr(_THD_CAUSAL_ORDER) else None
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
         if cutlass.const_expr(USE_PDL):
             nvvm.griddepcontrol("wait")
@@ -1405,7 +1423,7 @@ def _bprop_matmul_bh_sm100_kernel(
                 tile_h_b = _b_head(tile_h)
                 tile_b_b = tile_b
 
-            _a_k_off, _a_m_off, _b_k_off, _nkt = _thd_group(meta_t, tile_b, n_batch, num_k_tiles)
+            _a_k_off, _a_m_off, _b_k_off, _nkt = _thd_group(meta_t, tile_b, n_batch, num_k_tiles, tile_m, cgrp_tile_m_cur)
             if cutlass.const_expr(thd_per_sequence_inputs):
                 _b_k_off = cutlass.Int32(0)
             if cutlass.const_expr(_THD_MM):
@@ -1453,6 +1471,7 @@ def _bprop_matmul_bh_sm100_kernel(
                                     ab_full_mbar_ptr.subview(stage),
                                     [],
                                     multicast_mask=tma_mcast_mask_a,
+                                    l2_cache_hint=ds_hint,
                                     group=_CTA_GROUP,
                                 )
                         else:
@@ -1469,6 +1488,7 @@ def _bprop_matmul_bh_sm100_kernel(
                                         ab_full_mbar_ptr.subview(stage),
                                         [],
                                         multicast_mask=tma_mcast_mask_a,
+                                        l2_cache_hint=ds_hint,
                                         group=_CTA_GROUP,
                                     )
                     elif cutlass.const_expr(multicast_a):
@@ -1488,6 +1508,7 @@ def _bprop_matmul_bh_sm100_kernel(
                                             ab_full_mbar_ptr.subview(stage),
                                             [],
                                             multicast_mask=tma_mcast_mask_a,
+                                            l2_cache_hint=ds_hint,
                                             group=_CTA_GROUP,
                                         )
                             else:
@@ -1499,6 +1520,7 @@ def _bprop_matmul_bh_sm100_kernel(
                                         ab_full_mbar_ptr.subview(stage),
                                         [],
                                         multicast_mask=tma_mcast_mask_a,
+                                        l2_cache_hint=ds_hint,
                                         group=_CTA_GROUP,
                                     )
                     else:
@@ -1517,6 +1539,7 @@ def _bprop_matmul_bh_sm100_kernel(
                                         ab_full_mbar_ptr.subview(stage),
                                         [],
                                         multicast_mask=tma_mcast_mask_a,
+                                        l2_cache_hint=ds_hint,
                                         group=_CTA_GROUP,
                                     )
                         else:
@@ -1528,6 +1551,7 @@ def _bprop_matmul_bh_sm100_kernel(
                                     ab_full_mbar_ptr.subview(stage),
                                     [],
                                     multicast_mask=tma_mcast_mask_a,
+                                    l2_cache_hint=ds_hint,
                                     group=_CTA_GROUP,
                                 )
 
@@ -1702,7 +1726,7 @@ def _bprop_matmul_bh_sm100_kernel(
                 swizzle_w,
                 identity=tile_swizzle_n == 1,
             )
-            tile_l = l_idx
+            tile_m, tile_l = _causal_tile(tile_m, l_idx)
             tile_h, tile_b = _decode_bh(tile_l, n_head)
             nvvm.bar_warp_sync(0xFFFFFFFF)
             if elect_one:
@@ -1862,7 +1886,7 @@ def _bprop_matmul_bh_sm100_kernel(
                 # Under THD that means the same PER-GROUP count too: a consumer
                 # still counting the kernel-wide tiles would wait for k-blocks
                 # the producer never issues.
-                _, _, _, _nkt_mma = _thd_group(meta_t, tile_b_mma, n_batch, num_k_tiles)
+                _, _, _, _nkt_mma = _thd_group(meta_t, tile_b_mma, n_batch, num_k_tiles, tile_m, cgrp_tile_m_cur)
                 if cutlass.const_expr(_THD_TRIM):
                     k_begin, k_end = _causal_k_range(tile_m * cgrp_tile_m_cur, _nkt_mma, _thd_shift(meta_t, tile_b_mma, n_batch))
                 else:
@@ -1980,7 +2004,8 @@ def _bprop_matmul_bh_sm100_kernel(
                         mma_nt_m = gridx >> _fallback_cluster_m_shift
                         mma_nt_n = gridy >> _fallback_cluster_n_shift
                 tile_m, _tile_n_mma = _l2_swizzle_tile(mma_raw_m, mma_raw_n, mma_nt_m, mma_nt_n, swizzle_w, identity=tile_swizzle_n == 1)
-                _, tile_b_mma = _decode_bh(_l_idx, n_head)
+                tile_m, mma_tile_l = _causal_tile(tile_m, _l_idx)
+                _, tile_b_mma = _decode_bh(mma_tile_l, n_head)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 is_valid = vld
                 nvvm.bar_warp_sync(0xFFFFFFFF)
@@ -2170,7 +2195,7 @@ def _bprop_matmul_bh_sm100_kernel(
             # The same `_causal_k_range` call the producer and the MMA warp made for this tile decides it (`_thd_causal_k_range`).
             _thd_store_live = cutlass.Boolean(True)
             if cutlass.const_expr(_THD_TRIM):
-                _, _, _, _nkt_epi = _thd_group(meta_t, tile_b, n_batch, num_k_tiles)
+                _, _, _, _nkt_epi = _thd_group(meta_t, tile_b, n_batch, num_k_tiles, tile_m, cgrp_tile_m_cur)
                 _kb_epi, _ke_epi = _causal_k_range(tile_m * cgrp_tile_m_cur, _nkt_epi, _thd_shift(meta_t, tile_b, n_batch))
                 _thd_store_live = _ke_epi > _kb_epi
             # The EPI_QUANT amax fold's gate under THD: this tile's part (its band live / its reduction non-empty -- the store's own
@@ -2356,7 +2381,7 @@ def _bprop_matmul_bh_sm100_kernel(
                 swizzle_w,
                 identity=tile_swizzle_n == 1,
             )
-            tile_l = l_idx
+            tile_m, tile_l = _causal_tile(tile_m, l_idx)
             tile_h, tile_b = _decode_bh(tile_l, n_head)
             nvvm.bar_warp_sync(0xFFFFFFFF)
             if elect_one:
@@ -2756,6 +2781,8 @@ def _host_chain(
     grid_x = num_tile_m_host * cluster_m
     grid_y = num_tile_n_host * cluster_n
     grid_shape = (grid_x, grid_y, batch)
+    if cutlass.const_expr(_THD_CAUSAL_ORDER):
+        grid_shape = (batch * cluster_m, grid_y, num_tile_m_host)
     if cutlass.const_expr(_THD_MM):
         # Ahead of the GEMM on the same stream; kernel-boundary ordering is what
         # makes the patched descriptors visible to it.

@@ -630,6 +630,17 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python3 -m pytest -q -rs -m "L0 or L1" quantize/
 
 Not covered here: SM107 runtime execution in the author's environment (marked unverified in [docs/operations/determinism.md](../../../docs/operations/determinism.md)) and backward (NVFP4 QDQ is a forward-only op; QAT callers supply an identity straight-through estimator).
 
+### SM107 packed D256 head-group replay
+
+The causal BF16 THD backward test pins the D256 engine, checks dQ, dK and dV against FP64,
+and compares their bytes across replay and a change in the position of an empty sequence.
+The forward path is unchanged. This test does not establish general batch invariance
+or deterministic mode support.
+
+| GPU | Runtime | Command (from the FROST test directory) | Result |
+| --- | --- | --- | --- |
+| SM107 | cuDNN 9.27, CuTe DSL 4.9, torch 2.15.0a0, FE 1.35.1 with this change | `pytest -q test_sdpa_bwd_thd_sm107.py -k "graph_thd_gqa or graph_thd_two_launches_are_bitwise"` | 7 passed |
+
 ### SM120 THD-Q paged-KV half forward (2026-12-07 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_determinism` runs the compact THD batch harness of
