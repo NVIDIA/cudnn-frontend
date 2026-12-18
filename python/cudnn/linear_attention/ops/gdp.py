@@ -1667,12 +1667,17 @@ class EagerGdp(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
-def gated_delta_product_open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None) -> int:
+def gated_delta_product_open_chunk_size(
+    num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None, long_sequences: bool = False
+) -> int:
     """Bytes of one row of the ``open_chunk`` buffer of :func:`gated_delta_product` for ``num_heads`` query heads
     (``num_v_heads`` value heads and ``num_k_heads`` key heads, each ``num_heads`` when ``None``).  Allocate the buffer
     as ``torch.uint8`` ``[N_pool, size]`` on the device, one row per row of the state pool; its first contents do not
-    matter.  The head counts are the call's (the heads of one rank under tensor parallelism)."""
-    return open_chunk_size(num_heads, num_v_heads, num_k_heads)
+    matter.  The head counts are the call's (the heads of one rank under tensor parallelism).  ``long_sequences``: the
+    row for sequences past 8192 tokens, 131072 bytes per head larger (it keeps the open piece of the schedule
+    ``call_invariant`` cuts such a sequence by); a buffer of the default size holds sequences of up to 8192 tokens, and
+    a call takes the path of the size its buffer has."""
+    return open_chunk_size(num_heads, num_v_heads, num_k_heads, long_sequences)
 
 
 def gated_delta_product(
@@ -1822,9 +1827,10 @@ def gated_delta_product(
             launches follow from its shapes alone, so it can be captured in a CUDA graph and replayed at other
             positions.  Requires ``state_indices`` and ``positions``; the pool is always written, and neither it nor
             the buffer may share bytes with another operand of the call (``ValueError``).  A call holds 1 to
-            4096 sequences; a sequence over a slot may pass 8192 tokens, cut by the schedule of ``call_invariant``
-            with the open piece kept in the buffer row; q and k are normalized by the caller
-            (``use_qk_l2norm_in_kernel=False``).
+            4096 sequences and a sequence over a slot at most 8192 tokens; with rows of
+            ``gated_delta_product_open_chunk_size(..., long_sequences=True)`` a sequence may pass them, cut by the
+            schedule of ``call_invariant`` with the open piece kept in the buffer row; q and k are normalized by the
+            caller (``use_qk_l2norm_in_kernel=False``).
         positions: with ``open_chunk``, the tokens each sequence has consumed before this call: ``[N]`` integers.  A
             CUDA int32 or int64 tensor is used as it is and checked on the device, with no host work; a CPU tensor or
             a sequence is checked on the host against ``cu_seqlens``, which is read back (one synchronization), and
@@ -1862,7 +1868,8 @@ def gated_delta_product(
         if output_context:
             raise ValueError("gated_delta_product: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
         if open_chunk is not None:
-            positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device)
+            long_rows = open_chunk.dim() == 2 and open_chunk.shape[1] == open_chunk_size(q.shape[1], v.shape[-2], k.shape[-2], True)
+            positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows)
             if q.shape[0] == 0:
                 return q.new_empty(0, max(q.shape[1], v.shape[-2]), v.shape[-1]), initial_state
         o, state_checkpoints = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(

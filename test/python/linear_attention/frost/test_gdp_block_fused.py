@@ -343,7 +343,7 @@ def bits_equal(a, b):
 class Model:
     """One layer's parameters and a slot pool whose buffers start with arbitrary bytes."""
 
-    def __init__(self, heads, slots, device, seed=0):
+    def __init__(self, heads, slots, device, seed=0, long=False):
         from cudnn.linear_attention import gated_delta_product_open_chunk_size
 
         self.heads, self.device = heads, device
@@ -352,7 +352,8 @@ class Model:
         self.block = entry.GdpBlockFused(device, heads)
         g = torch.Generator(device=device).manual_seed(seed + 1)
         self.state = torch.randn(slots, heads, V, K, generator=g, device=device)
-        self.open_chunk = torch.randint(0, 255, (slots, gated_delta_product_open_chunk_size(heads)), generator=g, device=device, dtype=torch.uint8)
+        size = gated_delta_product_open_chunk_size(heads, long_sequences=long)
+        self.open_chunk = torch.randint(0, 255, (slots, size), generator=g, device=device, dtype=torch.uint8)
         self.conv_state = torch.randn(slots, entry.TAPS - 1, entry.conv_channels(heads), generator=g, device=device).to(torch.bfloat16)
 
     def rows(self, tokens, seed):
@@ -403,10 +404,11 @@ def test_prefill_equals_chunked_prefill_equals_decode(heads):
 
 
 def test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary():
-    """A sequence past 8192 tokens: the recurrence cuts it at the anchored schedule's boundaries, and the block's calls
-    on a slot (cut on and around them, one token per call across them) and its stateless call return the same bytes."""
+    """A sequence past 8192 tokens, on ``open_chunk`` rows of the long size: the recurrence cuts it at the anchored
+    schedule's boundaries, and the block's calls on a slot (cut on and around them, one token per call across them) and
+    its stateless call return the same bytes."""
     device = served_device()
-    model = Model(6, 4, device)
+    model = Model(6, 4, device, long=True)
     tokens = 10400
     x = model.rows(tokens, 5)
     one = model.cuts(x, [(0, tokens)], 0)

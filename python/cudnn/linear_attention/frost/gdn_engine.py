@@ -567,8 +567,14 @@ class CompiledGdn:
         if self.tinv_pass:
             from .kernel import gdn_tinv_f16 as tinv_module
 
-            # a slot call's tokens behind the open block run the carried chain of pieces over these tables too
-            self.rest_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows, carried=True) if self.open_chunk else 0
+            # rows of the long size (common/gdp_slot.py): a slot call's tokens behind the open block run the carried chain of
+            # pieces over these tables too
+            self.long_slots = False
+            if self.open_chunk:
+                from .common.gdp_slot import slot_tables as long_tables
+
+                self.long_slots = int(node.inputs["open_chunk"].dim[-1]) == long_tables(HK, int(v.dim[-2]), HO, True).size
+            self.rest_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows, carried=True) if self.long_slots else 0
             factor_pieces = max(self.num_pieces, self.rest_pieces)
             rows = tinv_module.tinv_rows(factor_tokens, factor_pieces, self.expand_num, self.b_t)
             if not self.output_chunk_factors:
@@ -623,7 +629,7 @@ class CompiledGdn:
             regions.append(
                 ("oc_beta_single", layout.add(single_tokens * self.expand_num * HO * beta_bytes), self.beta_name, (single_tokens * self.expand_num, HO))
             )
-            if self.phase_tokens[1]:
+            if self.phase_tokens[1] and self.long_slots:
                 # the carried chain of pieces over the tokens behind the open block (run_open_chunk)
                 from .kernel import gdn_summary_f16 as rest_summary_module
 
@@ -651,10 +657,10 @@ class CompiledGdn:
                     ("rest_state_m", layout.add(inner * HO * K * K * 4), "float32", (inner, HO, K, K)),
                     ("rest_state_x", layout.add(rest * HO * V * K * 4), "float32", (rest, HO, V, K)),
                 ]
-            tables = slot_tables(HK, int(v.dim[-2]), HO)
+            tables = slot_tables(HK, int(v.dim[-2]), HO, self.long_slots)
             block_rows = BLOCK_TOKENS * self.expand_num
             self.slot_bytes = tables.size
-            self.slot_names = ("header", "slot_k", "slot_v", "slot_beta", "slot_g", "rows_k", "rows_v", "long")
+            self.slot_names = ("header", "slot_k", "slot_v", "slot_beta", "slot_g", "rows_k", "rows_v", "long")[: 8 if self.long_slots else 7]
             self.slot_carve = carve_plan(
                 self.plan_name,
                 [
@@ -668,7 +674,7 @@ class CompiledGdn:
                     (tables.v, self.io_name, (BLOCK_TOKENS, self.expand_num, int(v.dim[-2]), V) if len(v.dim) == 4 else (block_rows, int(v.dim[-2]), V)),
                     # the heads' long regions (common/gdp_slot.py), fp32
                     (tables.long, "float32", (HO, LONG_WORDS)),
-                ],
+                ][: 8 if self.long_slots else 7],
             )
             self.open_launch = {}
             self.phase_launches = {}
@@ -968,7 +974,9 @@ class CompiledGdn:
         fold of that block into the slot's long region where it closed past the first piece; the carried chain of pieces
         (``kernel/gdn_chain_forward_f16.py``) over the tokens behind it, placed by the plan ``enter`` wrote, seeded from
         the pool and the long regions and leaving both at the sequence's last block boundary; ``leave``; and the fill
-        that brings the step regions to the new position."""
+        that brings the step regions to the new position.  That is the call over rows of the long size.  Rows without
+        the long region hold sequences inside the first piece: the tokens behind the open block run as an uncut forward,
+        as one forward with the open block where the call's k and v rows lie as the slot's do, and nothing folds."""
         from .common.gdp_slot import FORMAT_STEP, MAX_TOKENS, format_word
         from .common.piece_chain import ANCHOR_HI
         from .kernel import gdp_open_chunk_f16 as slot_kernels
@@ -976,7 +984,9 @@ class CompiledGdn:
         if final_state is None or data_ptr(final_state) != data_ptr(pool):
             raise ValueError(f"{self.plan_name}: open_chunk writes each sequence's state to the pool, so final_state must be bound to the initial_state buffer")
         slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))
-        word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name)
+        word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name, self.long_slots)
+        # a sequence past the first piece needs the long region, and the fold that only the step's plans have
+        max_tokens = MAX_TOKENS if self.long_slots and self.step_served else ANCHOR_HI
         if self.step_served:
             from .kernel import gdp_step_f16 as step_kernels
 
@@ -1000,7 +1010,7 @@ class CompiledGdn:
                 row_bytes=int(open_chunk.stride()[0]),
                 n_pool=int(open_chunk.shape[0]),
                 word=word,
-                max_tokens=MAX_TOKENS,
+                max_tokens=max_tokens,
                 scale=self.scale,
                 num_ctas=self.num_seqs * self.n_heads_out,
                 stream=stream,
@@ -1008,11 +1018,12 @@ class CompiledGdn:
             build = dict(log_gate=self.log_gate, heads=self.n_heads_out, device=self.device, stream=stream)
             if self.step_call:
                 if self.step_launch is None:
-                    self.step_launch = step_kernels.build_step(step, fill=False, **build)
+                    self.step_launch = step_kernels.build_step(step, fill=False, long_rows=self.long_slots, **build)
                 step_kernels.run_step(self.step_launch, step, fill=False, **step_launch)
                 return
-        # the tokens behind the open block run a chain of pieces: the two phases stay apart
-        single = False
+        # the slot's k / v rows are dense and token-major: a call whose rows lie the same way runs one forward, unless the
+        # tokens behind the open block run a chain of pieces (rows of the long size)
+        single = not self.long_slots and all(dense_rows(rows) for rows in (k, v))
         buffers = dict(
             positions=positions,
             cu_seqlens=cu,
@@ -1038,14 +1049,13 @@ class CompiledGdn:
             o=o,
         )
         if self.open_launch.get(single) is None:
-            self.open_launch[single] = slot_kernels.build_open_chunk(buffers, single=single, device=self.device, stream=stream)
+            self.open_launch[single] = slot_kernels.build_open_chunk(buffers, single=single, device=self.device, stream=stream, carried=self.long_slots)
         enter, leave = self.open_launch[single]
         launch = dict(
             row_bytes=int(open_chunk.stride()[0]),
             n_pool=int(open_chunk.shape[0]),
             word=word,
-            # a plan without the step has no fold of a closed block: its sequences stay inside the first piece
-            max_tokens=MAX_TOKENS if self.step_served else ANCHOR_HI,
+            max_tokens=max_tokens,
             # every multiprocessor takes a share of a short batch's rows
             num_ctas=self.num_seqs * (self.num_sm // self.num_seqs) if self.num_seqs <= self.num_sm else self.num_sm,
             stream=stream,
@@ -1053,7 +1063,7 @@ class CompiledGdn:
         slot_kernels.run_enter(enter, buffers, **launch)
         phases = (("slot", "single", (k, v)),) if single else (("slot", "slot", (slot["rows_k"], slot["rows_v"])), ("rest", "rest", (k, v)))
         for name, gates, rows in phases:
-            if name == "rest" or (not single and not self.phase_tokens[("slot", "rest").index(name)]):
+            if (name == "rest" and self.long_slots) or (not single and not self.phase_tokens[("slot", "rest").index(name)]):
                 continue
             forward = dict(
                 q=q,
@@ -1102,12 +1112,12 @@ class CompiledGdn:
                     call_invariant_rows=True,
                 )
             self.run_warmup_forward(*compiled, **forward, checkpoint_every_n_tokens=0, scale=self.scale, stream=stream)
-        if self.step_served:
+        if self.step_served and self.long_slots:
             fold = dict(step, good=region["oc_good"])
             if self.fold_launch is None:
                 self.fold_launch = step_kernels.build_fold(fold, **build)
             step_kernels.run_fold(self.fold_launch, fold, row_bytes=step_launch["row_bytes"], n_pool=step_launch["n_pool"], num_ctas=step_launch["num_ctas"], stream=stream)
-        if self.phase_tokens[1]:
+        if self.phase_tokens[1] and self.long_slots:
             rest = dict(
                 q=q,
                 k=k,

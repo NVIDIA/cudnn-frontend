@@ -19,7 +19,8 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
     beta  [64, 3, HO]       4 bytes per value reserved; the call's beta dtype
     g     [64, HO]          4 bytes per value reserved; the call's g dtype
     step  [HO, STEP_BYTES]  per head, the open chunk of the one-token step (``STEP_*`` offsets)
-    long  [HO, LONG_BYTES]  per head, the open piece of a sequence past its first piece (``LONG_*`` offsets)
+    long  [HO, LONG_BYTES]  per head, the open piece of a sequence past its first piece (``LONG_*`` offsets); a row of
+                            the long size only
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
 
@@ -37,9 +38,11 @@ With ``o`` open tokens the open chunk is ``3 o // 64`` and holds ``3 o % 64`` ro
 tokens, ``state_bf``, ``state`` behind the block's first chunk and the open chunk's rows of ``factor``, ``y`` and ``u_bf``;
 what lies behind them is not specified and never read (:func:`live_bytes`).
 
-A sequence past ``ANCHOR_HI`` tokens is cut at the boundaries of the anchored schedule (``common/piece_chain.py``), and the
-state behind a boundary is ``x @ m + h`` of the piece in front of it.  A head's long region, all fp32, holds the open
-piece at the slot's last block boundary ``P``, live once ``P >= ANCHOR_HI``::
+A row comes in two sizes (:func:`slot_tables`), and the size a call's buffer has says which the call serves.  A row
+without the long region holds a sequence of up to ``LONG_FROM`` tokens.  A sequence past them is cut at the boundaries
+of the anchored schedule (``common/piece_chain.py``), and the state behind a boundary is ``x @ m + h`` of the piece in
+front of it: a row of the long size keeps that piece.  A head's long region, all fp32, holds the open piece at the
+slot's last block boundary ``P``, live once ``P >= LONG_FROM``::
 
     x  [64, 128]   the state at the start of the open piece
     h  [64, 128]   the piece's state summary up to ``P`` (the recurrence from zero)
@@ -58,7 +61,8 @@ GATE_BYTES = 4
 INVALID_POSITION = -1
 MAX_SEQUENCES = 4096  # sequences of one slot call
 DTYPE_CODES = {"bfloat16": 1, "float16": 2, "float32": 3}
-FORMAT_VERSION = 3
+FORMAT_VERSION = 2
+FORMAT_VERSION_LONG = 3  # a row with the long region
 FORMAT_STEP = 1 << 52  # set by a plan that keeps the step regions
 CHUNK_ROWS = 64
 STEP_POSITION = 0
@@ -91,18 +95,19 @@ class SlotTables(NamedTuple):
     size: int
 
 
-def slot_tables(heads_k: int, heads_v: int, heads_o: int) -> SlotTables:
+def slot_tables(heads_k: int, heads_v: int, heads_o: int, long: bool = False) -> SlotTables:
+    """The row's table offsets; ``long``: the row of the long size, with the heads' long regions at ``.long``."""
     k = HEADER_BYTES
     v = k + BLOCK_TOKENS * STEPS * heads_k * KEY_DIM * IO_BYTES
     beta = v + BLOCK_TOKENS * STEPS * heads_v * VALUE_DIM * IO_BYTES
     g = beta + BLOCK_TOKENS * STEPS * heads_o * GATE_BYTES
     step = g + BLOCK_TOKENS * heads_o * GATE_BYTES
-    long = step + heads_o * STEP_BYTES
-    return SlotTables(k, v, beta, g, step, long, long + heads_o * LONG_BYTES)
+    behind = step + heads_o * STEP_BYTES
+    return SlotTables(k, v, beta, g, step, behind, behind + (heads_o * LONG_BYTES if long else 0))
 
 
-def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:
-    """The header's format word for these head counts and dtype names."""
+def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str, long: bool = False) -> int:
+    """The header's format word for these head counts and dtype names; ``long``: of a row of the long size."""
     return (
         heads_k
         | heads_v << 12
@@ -110,7 +115,7 @@ def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype
         | DTYPE_CODES[io_dtype] << 36
         | DTYPE_CODES[g_dtype] << 40
         | DTYPE_CODES[beta_dtype] << 44
-        | FORMAT_VERSION << 48
+        | (FORMAT_VERSION_LONG if long else FORMAT_VERSION) << 48
     )
 
 
@@ -120,9 +125,12 @@ def word_halves(word: int):
     return (low - (1 << 32), high + 1) if low >= 1 << 31 else (low, high)
 
 
-def live_bytes(position: int, heads_k: int, heads_v: int, heads_o: int, step: bool = True, g_bytes: int = GATE_BYTES, beta_bytes: int = GATE_BYTES):
-    """The ``(offset, length)`` byte ranges of a row that are live at ``position`` tokens; ``step``: the step regions too."""
-    tables = slot_tables(heads_k, heads_v, heads_o)
+def live_bytes(
+    position: int, heads_k: int, heads_v: int, heads_o: int, step: bool = True, g_bytes: int = GATE_BYTES, beta_bytes: int = GATE_BYTES, long: bool = False
+):
+    """The ``(offset, length)`` byte ranges of a row that are live at ``position`` tokens; ``step``: the step regions too;
+    ``long``: a row of the long size."""
+    tables = slot_tables(heads_k, heads_v, heads_o, long)
     held = position % BLOCK_TOKENS
     rows = held * STEPS
     spans = [(0, HEADER_BYTES)]
@@ -140,6 +148,6 @@ def live_bytes(position: int, heads_k: int, heads_v: int, heads_o: int, step: bo
             spans.append((base + STEP_STATE_BF, (STEP_FACTOR if rows >= CHUNK_ROWS else STEP_STATE) - STEP_STATE_BF))
             for offset, width in ((STEP_FACTOR, CHUNK_ROWS * IO_BYTES), (STEP_Y, VALUE_DIM * IO_BYTES), (STEP_U_BF, VALUE_DIM * IO_BYTES)):
                 spans.append((base + offset, fill * width))
-    if position - held >= LONG_FROM:
+    if long and position - held >= LONG_FROM:
         spans.append((tables.long, heads_o * LONG_BYTES))
     return [span for span in spans if span[1]]

@@ -1211,7 +1211,7 @@ def frost_gdp_fold(
     bidx = I32(cute.arch.block_idx()[0])
     b = bidx // heads
     head = bidx - b * heads
-    tables = slot_tables(heads, heads, heads)
+    tables = slot_tables(heads, heads, heads, True)
     sK = cutlass.Array(BF16, 64 * KEY_DIM, space=cutlass.AddressSpace.smem, alignment=16)
     sT = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
     sY = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
@@ -1265,6 +1265,7 @@ def refuse_rows(mO, mCu, b, head, nan):
 def frost_gdp_step(
     log_gate: cutlass.Constexpr[bool],
     heads: cutlass.Constexpr[int],
+    long_rows: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -1291,7 +1292,7 @@ def frost_gdp_step(
     bidx = I32(cute.arch.block_idx()[0])
     b = bidx // heads
     head = bidx - b * heads
-    tables = slot_tables(heads, heads, heads)
+    tables = slot_tables(heads, heads, heads, long_rows)
     sK = cutlass.Array(BF16, 64 * KEY_DIM, space=cutlass.AddressSpace.smem, alignment=16)
     sT = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
     sY = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
@@ -1399,12 +1400,13 @@ def frost_gdp_step(
             sK, sT, sY, sU, sM, sTb, sBo, sScal,
         )  # fmt: skip
         nvvm.barrier_cta_sync()
-        if t == I32(BLOCK_TOKENS - 1):
-            # the tile of u_bf takes -M
-            close_block(
-                log_gate, heads, tidx, head, I32(position) + done + I32(1), a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes,
-                a_long, sK, sT, sY, sU,
-            )  # fmt: skip
+        if cutlass.const_expr(long_rows):
+            if t == I32(BLOCK_TOKENS - 1):
+                # the tile of u_bf takes -M
+                close_block(
+                    log_gate, heads, tidx, head, I32(position) + done + I32(1), a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes,
+                    a_long, sK, sT, sY, sU,
+                )  # fmt: skip
         done = done + I32(1)
 
     if slot_ok and (tidx == 0):
@@ -1436,6 +1438,7 @@ def step_host(
     fill: cutlass.Constexpr[bool],
     log_gate: cutlass.Constexpr[bool],
     heads: cutlass.Constexpr[int],
+    long_rows: cutlass.Constexpr[bool],
     mPos: Optional[cute.Tensor],
     mCu: Optional[cute.Tensor],
     mIdx: cute.Tensor,
@@ -1470,6 +1473,7 @@ def step_host(
         frost_gdp_step(
             log_gate,
             heads,
+            long_rows,
             mPos,
             mCu,
             mIdx,
@@ -1564,15 +1568,17 @@ def views(buffers, absent=()):
     return placed
 
 
-def build_step(buffers, *, fill, log_gate, heads, device, stream):
+def build_step(buffers, *, fill, log_gate, heads, device, stream, long_rows=False):
     """Compile (cached per static config: build, gate domain, head count, dtypes, ranks, device) the step or the fill launch
-    over ``buffers`` (``STEP_BUFFERS``; the fill reads none of the call's rows)."""
+    over ``buffers`` (``STEP_BUFFERS``; the fill reads none of the call's rows).  ``long_rows``: the step over rows of
+    the long size, which folds the blocks it closes past the first piece."""
     absent = FILL_ABSENT if fill else ()
     disk_key = (
         bool(fill),
         bool(log_gate),
         int(heads),
         tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in STEP_BUFFERS if name not in absent),
+        bool(long_rows),
     )
     key = (*disk_key, int(device))
     if key not in step_cache:
@@ -1581,6 +1587,7 @@ def build_step(buffers, *, fill, log_gate, heads, device, stream):
             bool(fill),
             bool(log_gate),
             int(heads),
+            bool(long_rows),
             *views(buffers, absent),
             *([cutlass.Int32(0)] * 5),
             cutlass.Float32(0.0),

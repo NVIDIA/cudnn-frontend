@@ -151,7 +151,7 @@ Every decline is typed and names the operand.
 - `TypeError`: an operand that is not a tensor, one of another dtype than the table's, or a call with some of the five slot operands and not the others.
 - `ValueError`: a shape, stride, alignment or device other than the table's, a slot pool without a slot, a written buffer (`out`, `conv_state`, `state`, `open_chunk`) that shares bytes with another operand, and the backward of a stateless call whose offsets did not partition its rows.
 
-The recurrence's limits hold: a call holds 1 to 4096 sequences. A sequence may pass 8192 tokens, on slots and in the stateless call: the recurrence then cuts it by the fixed schedule of `call_invariant` (a boundary at token 8192, then every 2048 tokens up to 32768, then every 8192), and prefill, chunked prefill and decode across those boundaries still return the same bytes.
+The recurrence's limits hold: a call holds 1 to 4096 sequences, and a sequence over a slot holds at most 8192 tokens in `open_chunk` rows of the default size. With rows of `gated_delta_product_open_chunk_size(H, long_sequences=True)` (131072 bytes per head larger) a sequence may pass 8192 tokens, as it may in the stateless call: the recurrence then cuts it by the fixed schedule of `call_invariant` (a boundary at token 8192, then every 2048 tokens up to 32768, then every 8192), and prefill, chunked prefill and decode across those boundaries still return the same bytes.
 
 Not served: the backward of a call on slots, an output mask, a quantized output, and speculative (multi-token verify) windows.
 

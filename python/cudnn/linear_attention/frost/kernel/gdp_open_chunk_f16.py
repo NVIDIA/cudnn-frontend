@@ -237,6 +237,7 @@ def inclusive_scan(lane, value):
 def frost_gdp_open_chunk_enter(
     geometry: cutlass.Constexpr,
     single: cutlass.Constexpr[bool],
+    carried: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -347,8 +348,10 @@ def frost_gdp_open_chunk_enter(
                     mPlan[PHASE_REST, b, SEQ_PLAN_V] = rest_token * cutlass.Int64(mV.stride[0])
                     mPlan[PHASE_REST, b, SEQ_PLAN_QO] = rest_token
                     mPlan[PHASE_REST, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_rest)
-                    # SEQ_PLAN_POSITION: where the rest starts in its sequence, for the piece table of a long call
-                    mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = (position + cutlass.Int64(appended)) if count_rest > cutlass.Int32(0) else none
+                    mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = none
+                    if cutlass.const_expr(carried):
+                        # SEQ_PLAN_POSITION: where the rest starts in its sequence, for the carried piece table
+                        mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = (position + cutlass.Int64(appended)) if count_rest > cutlass.Int32(0) else none
                     mPlan[PHASE_REST, b, SEQ_PLAN_STORE] = one if count_rest >= cutlass.Int32(BLOCK_TOKENS) else none
         carry_slot = carry_slot + nvvm.shfl_sync(0xFFFFFFFF, incl_slot, 31, 31, kind=nvvm.Shfl.IDX)
         carry_rest = carry_rest + nvvm.shfl_sync(0xFFFFFFFF, incl_rest, 31, 31, kind=nvvm.Shfl.IDX)
@@ -515,6 +518,7 @@ def token_major(t: cute.Tensor, steps: cutlass.Constexpr[int], rank: cutlass.Con
 def enter_host(
     geometry: cutlass.Constexpr,
     single: cutlass.Constexpr[bool],
+    carried: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -548,6 +552,7 @@ def enter_host(
     frost_gdp_open_chunk_enter(
         geometry,
         single,
+        carried,
         mPos,
         mCu,
         mIdx,
@@ -668,11 +673,12 @@ ENTER_BUFFERS = (
 LEAVE_BUFFERS = ENTER_BUFFERS[:12] + ("good", "o")
 
 
-def build_open_chunk(buffers, *, single, device, stream):
+def build_open_chunk(buffers, *, single, device, stream, carried=False):
     """Compile (cached per static config: dtypes, ranks, the slot's geometry, phases, ``single``, device) the ``enter`` and
     ``leave`` launches of one plan over ``buffers`` (``ENTER_BUFFERS`` and ``o``); ``slot_k`` / ``slot_v`` / ``slot_beta`` /
     ``slot_g`` are the tables of the buffer's first row, and a phase the call's shape rules out has no gate tables.
-    ``single``: both phases as one sequence of one forward, whose tables are the slot phase's."""
+    ``single``: both phases as one sequence of one forward, whose tables are the slot phase's.  ``carried``: the rest
+    phase runs the carried chain of pieces, whose plan holds each sequence's position."""
     steps, heads_k, d_k = (int(extent) for extent in buffers["slot_k"].shape[1:])
     heads_v, d_v = (int(extent) for extent in buffers["slot_v"].shape[2:])
     geometry = (steps, heads_k, heads_v, int(buffers["slot_g"].shape[1]), d_k, d_v)
@@ -680,6 +686,7 @@ def build_open_chunk(buffers, *, single, device, stream):
         tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) if buffers[name] is not None else (name, None, 0) for name in (*ENTER_BUFFERS, "o")),
         geometry,
         bool(single),
+        bool(carried),
     )
     key = (*disk_key, int(device))
     if key not in open_chunk_cache:
@@ -688,6 +695,7 @@ def build_open_chunk(buffers, *, single, device, stream):
             enter_host,
             geometry,
             bool(single),
+            bool(carried),
             *table_views(buffers, ENTER_BUFFERS),
             *scalars,
             cutlass.Int32(1),
