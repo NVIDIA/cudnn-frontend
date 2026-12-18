@@ -34,19 +34,27 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", "test", "python"))
 
 import bench_fused as BF  # noqa: E402
-from bench_baseline import print_env  # noqa: E402
+from bench_baseline import current_gpu_uuid, print_env  # noqa: E402
 from cuda.bindings import driver as cuda  # noqa: E402
 
 
 class Sampler:
-    """Background NVML sampler of GPU 0 (SM clock, board power, clock-event reasons)."""
+    """Background NVML sampler of the GPU this process runs on (SM clock, board power, clock-event reasons).
 
-    def __init__(self, idx=0, period=0.005):
+    The board is picked by its CUDA UUID, the same one the environment report of ``print_env`` names: NVML indexes the physical boards, so
+    ``nvmlDeviceGetHandleByIndex(0)`` would sample another board than the one the benchmark runs on whenever ``CUDA_VISIBLE_DEVICES`` remaps it.
+    """
+
+    def __init__(self, period=0.005):
         import pynvml
 
         self.nv = pynvml
         pynvml.nvmlInit()
-        self.h = pynvml.nvmlDeviceGetHandleByIndex(idx)
+        uuid = current_gpu_uuid()
+        if uuid is None:  # torch cannot name the board: the index of the current device is the best left
+            self.h = pynvml.nvmlDeviceGetHandleByIndex(torch.cuda.current_device())
+        else:
+            self.h = pynvml.nvmlDeviceGetHandleByUUID(uuid.encode())  # bytes: older pynvml does not convert a str
         self.period = period
         self.samples = []
         self._stop = threading.Event()
@@ -214,9 +222,10 @@ def main(argv=None):
     torch.manual_seed(0)
     print(f"device={torch.cuda.get_device_name()} cc={'.'.join(map(str, torch.cuda.get_device_capability()))}")
     print_env()
-    named = json.load(open(os.path.join(HERE, "real_expert_m.json")))["vectors"]
+    with open(os.path.join(HERE, "real_expert_m.json")) as f:
+        named = json.load(f)["vectors"]
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    sampler = Sampler(0)
+    sampler = Sampler()
     report = {}
     for spec in args.vectors.split(","):
         m_list = [int(x) for x in spec.split(":")] if ":" in spec else named[spec]
@@ -243,7 +252,8 @@ def main(argv=None):
         print(f"   fused vs dsrelu alone: {mean['fused']['ms'] / mean['dsrelu']['ms']:.3f}x")
         report[spec] = {"m": m_list, "padded_m": tot_m, "rounds": rounds, "mean": mean}
         if args.out:
-            json.dump(report, open(args.out, "w"), indent=1)
+            with open(args.out, "w") as f:
+                json.dump(report, f, indent=1)
         del fns
         torch.cuda.empty_cache()
 

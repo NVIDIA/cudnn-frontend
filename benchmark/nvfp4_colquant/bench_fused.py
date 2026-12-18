@@ -126,7 +126,8 @@ def main(argv=None):
     cc = torch.cuda.get_device_capability()
     print(f"device={torch.cuda.get_device_name()} cc={cc[0]}.{cc[1]}")
     print_env()
-    named = json.load(open(os.path.join(HERE, "real_expert_m.json")))["vectors"]
+    with open(os.path.join(HERE, "real_expert_m.json")) as f:
+        named = json.load(f)["vectors"]
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     for spec in args.vectors.split(","):
         m_list = [int(x) for x in spec.split(":")] if ":" in spec else named[spec]

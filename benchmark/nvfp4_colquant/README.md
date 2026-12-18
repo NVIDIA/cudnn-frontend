@@ -91,6 +91,10 @@ The global scale of dH1's own colwise quantization needs the post-RHT amax of dH
 | fused, exact amax in the RHT warps | 1.666 | 2.287 |
 | fused, exact amax in four dedicated amax warps (what ships, 512 threads) | 1.627 | 2.235 |
 
+Here and below, "the 4x bound" is an estimate, not a strict bound: the kernel transforms the BF16-rounded activation and rounds the result through BF16
+again, so the exact post-RHT amax can exceed `4 * amax_tensor` by up to 0.8 % (`(1 + 2**-8) ** 2 - 1`; scale by `(1 + 2**-8) ** 2` where a
+strict bound is needed).
+
 The exact value is a second 16-token transform per subtile (about 300 more instructions and 16 more shared loads per thread, which have a 2-way
 bank conflict). Moving it to its own warps recovered only 3 %, so it is bound by issue slots / shared-memory bandwidth, not by one warp's latency.
 It costs 0.29-0.38 ms (22-27 %). The unfused flow needs a separate pass over dH1 for the same number, which I did not measure (one read of

@@ -110,7 +110,8 @@ def main(argv=None):
     rank, world = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(rank)
     torch.manual_seed(0)
-    named = json.load(open(os.path.join(HERE, "real_expert_m.json")))["vectors"]
+    with open(os.path.join(HERE, "real_expert_m.json")) as f:
+        named = json.load(f)["vectors"]
     m_list = [int(x) for x in args.vector.split(":")] if ":" in args.vector else named[args.vector]
     inputs, outputs = build(m_list, args.n, args.k, args.clamp_scale)
     tot_m = inputs["tensor_m"]

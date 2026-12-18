@@ -88,12 +88,27 @@ def print_env():
     except Exception as e:  # noqa: BLE001
         print("env.te_core_lib: unavailable", repr(e)[:120])
     try:
+        uuid = current_gpu_uuid()
         smi = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,driver_version,clocks.max.sm,clocks.sm,power.limit", "--format=csv,noheader"], capture_output=True, text=True
+            ["nvidia-smi", *(["-i", uuid] if uuid else []), "--query-gpu=name,driver_version,clocks.max.sm,clocks.sm,power.limit", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
         ).stdout.strip()
-        print("env.gpu0:", smi.splitlines()[0] if smi else None)
+        print("env.gpu:", smi.splitlines()[0] if smi else None, f"({uuid})" if uuid else "(first board: torch gave no UUID)")
     except Exception as e:  # noqa: BLE001
-        print("env.gpu0: unavailable", repr(e))
+        print("env.gpu: unavailable", repr(e))
+
+
+def current_gpu_uuid():
+    """The UUID (``GPU-...``, as NVML and nvidia-smi spell it) of the device this process runs on, or None when torch cannot report it.
+
+    NVML and nvidia-smi index the physical boards while torch indexes the visible ones, so under ``CUDA_VISIBLE_DEVICES`` "GPU 0" can be a
+    board the benchmark never touches and its clocks and power are not the benchmark's. A UUID names the same board in all three.
+    """
+    try:
+        return f"GPU-{torch.cuda.get_device_properties(torch.cuda.current_device()).uuid}"
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def test_baseline():
@@ -125,7 +140,8 @@ def main(argv=None):
         assert f"{cc[0]}.{cc[1]}" == expect, (expect, cc)
 
     print_env()
-    named = json.load(open(os.path.join(HERE, "real_expert_m.json")))["vectors"]
+    with open(os.path.join(HERE, "real_expert_m.json")) as f:
+        named = json.load(f)["vectors"]
     for spec in args.vectors.split(","):
         m_list = [int(x) for x in spec.split(":")] if ":" in spec else named[spec]
         run_one(spec, m_list, args)
