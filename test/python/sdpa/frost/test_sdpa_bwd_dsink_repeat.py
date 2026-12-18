@@ -301,7 +301,8 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
 @pytest.mark.L0
 def test_backend_deterministic_dsink_repeats_or_is_declined():
     """Before cuDNN 9.30.0 the backend reduces dSink in hardware order, so the node declines a deterministic dSink and
-    only FROST plans remain; from 9.30.0 every backend plan that builds repeats dSink bitwise."""
+    only FROST plans remain; from 9.30.0.27 every backend plan that builds repeats dSink bitwise. Earlier 9.30.0 builds
+    report the same version and xfail."""
     case = _Case("dense", 128, torch.bfloat16)
     try:
         g, p, vp = case.graph()
@@ -311,7 +312,7 @@ def test_backend_deterministic_dsink_repeats_or_is_declined():
     if cudnn.backend_version() < 93000:
         assert not backend, [g.get_plan_name_at_index(i) for i in backend]
         return
-    built = 0
+    built, unrepeatable = 0, []
     for i in backend:
         g.select_plan(i)
         try:
@@ -320,7 +321,24 @@ def test_backend_deterministic_dsink_repeats_or_is_declined():
         except cudnn.cudnnGraphNotSupportedError:
             continue
         built += 1
+        label = f"SM{_SM} {g.get_plan_name_at_index(i)}"
         first = snapshot(case.run(g, p, vp))
-        assert_bitwise(assert_replays(lambda: case.run(g, p, vp), repeats=8), first, f"SM{_SM} {g.get_plan_name_at_index(i)}")
+        dsinks = []
+
+        def grads():
+            out = case.run(g, p, vp)
+            dsinks.append(snapshot({"dsink": out["dsink"]}))
+            return {n: out[n] for n in ("dq", "dk", "dv")}
+
+        assert_bitwise(assert_replays(grads, repeats=8), {n: first[n] for n in ("dq", "dk", "dv")}, label)
+        try:
+            for dsink in dsinks:
+                assert_bitwise(dsink, {"dsink": first["dsink"]}, label)
+        except AssertionError as error:
+            unrepeatable.append(str(error))
+    if unrepeatable:
+        # Every 9.30.0 build reports 93000, but the fixed-order dSink first ships in 9.30.0.27.
+        assert cudnn.backend_version() == 93000, unrepeatable
+        pytest.xfail(f"cuDNN 9.30.0 build older than 9.30.0.27: dSink is not fixed-order (GitHub #3649): {unrepeatable}")
     if not built:
         pytest.skip(f"SM{_SM}: the backend builds no deterministic sink backward plan")
