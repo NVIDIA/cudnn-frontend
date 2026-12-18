@@ -508,7 +508,7 @@ def test_the_table_of_a_session_with_a_drafter_on_the_route_says_what_its_prompt
     call = loop.DRAFTER_WRITE_ROWS.format(calls=6, rows=63)
     assert call == (
         "behind a prompt pass the drafter is called once, 6 block calls -- those of a pass up to its cache write --, at the rows of the part but the "
-        "last of every sequence: up to 63 a sequence in this session.  That call runs on these rows:"
+        "last of every sequence: up to 63 a sequence, behind a pass of a full chunk.  That call runs on these rows:"
     )
     passes = "the prompt of this session goes through prompt passes of up to 64 tokens per sequence"
     for said in (loop.PART_ROWS, line, call, passes):
@@ -534,6 +534,16 @@ def test_the_table_of_a_session_with_a_drafter_on_the_route_says_what_its_prompt
     assert all(row[-3:] == ["fallback:", "reference", "chain"] for block, row in served.items() if block != "draft.embedding")
     assert of_call[7] == "  by provider: fallbacks 4 (PyTorch chains 4) | PyTorch 1" and len(of_call) == 9
     assert decode.count("served by (") == 3 and routed.count("served by (") == 5, "the step, the prompt's step, the drafter -- and the call, and a pass"
+
+    # the figure of that line is the call's behind a pass of a full chunk, whose table stands under it, and the line says so: a
+    # session built for fewer positions than a full chunk makes no call of that size, and its line does not say that it does
+    short = _routed(capacity=40)
+    said = short._tables().splitlines()
+    of_short = loop.DRAFTER_WRITE_ROWS.format(calls=6, rows=8191)
+    assert (short.pass_chunk, short.capacity) == (8192, 40) and said.count(of_short) == 1
+    assert of_short.endswith("up to 8,191 a sequence, behind a pass of a full chunk.  That call runs on these rows:")
+    assert not any("in this session" in text for text in said if text.startswith("behind a prompt pass the drafter is called once"))
+    assert said[said.index(of_short) + 1].endswith("stack reference, 1 sequence x 8191 tokens per sequence, cc 0.0)")
 
 
 # ---------------------------------------------------------------------- the drafter's call behind a pass: a plan of its own

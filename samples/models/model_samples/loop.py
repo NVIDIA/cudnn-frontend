@@ -137,10 +137,11 @@ DRAFTER_PASS_ROWS = (
     "in front of every part of the prompt at S rows; every row of this table is a reference chain"
 )
 #: ... and the line under the drafter's table, in front of the table of the drafter's call behind a prompt pass (``{calls}``: its
-#: block calls; ``{rows}``: its rows per sequence behind a pass of a full chunk)
+#: block calls; ``{rows}``: its rows per sequence behind a pass of a full chunk, the call whose table stands under the line -- a
+#: session built for fewer positions than a full chunk makes smaller calls only, so the line names the pass and not the session)
 DRAFTER_WRITE_ROWS = (
     "behind a prompt pass the drafter is called once, {calls} block calls -- those of a pass up to its cache write --, at the rows of the part "
-    "but the last of every sequence: up to {rows:,} a sequence in this session.  That call runs on these rows:"
+    "but the last of every sequence: up to {rows:,} a sequence, behind a pass of a full chunk.  That call runs on these rows:"
 )
 #: the line in front of the table of a prompt pass
 PASS_TABLE = (
