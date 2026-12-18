@@ -359,6 +359,27 @@ def test_dsrelu_bf16_dynamic_scheduler_matches_static():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "deterministic"])
+def test_dsrelu_bf16_cluster_tail_dprob(deterministic):
+    """Each of the 256 columns contributes one to dprob, even with two cluster columns."""
+    problem = make_problem([256], 256, 256, b_major="n", identity=True)
+    a = problem["a"].fill_(1)
+    prob = torch.ones((256, 1, 1), device="cuda", dtype=torch.float32)
+    out = run_dsrelu(
+        problem,
+        torch.ones_like(a),
+        prob,
+        clamp_scale=None,
+        deterministic=deterministic,
+        generate_d_srelu=False,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 2),
+    )
+    assert_values_equal("dprob", out["dprob_tensor"], torch.full_like(prob, 256))
+    assert_values_equal("dZ", out["d_row_tensor"], torch.full_like(a, 2))
+
+
+@pytest.mark.L0
 def test_dsrelu_bf16_raster_bands_match_short_side_first(monkeypatch):
     """Banded tile order only reorders whole tiles. With two-row bands over three N tiles the 5- and 3-row experts end in
     a partial band and the 1-row expert keeps short side first; dZ, H and the deterministic dprob are bitwise those of
@@ -745,6 +766,7 @@ def test_dsrelu_bf16_wrapper_reuses_one_plan_across_runtime_values(monkeypatch):
 
 DESCRIPTOR_TILINGS = [
     pytest.param((256, 256), (2, 1), False, id="2cta-static"),
+    pytest.param((256, 256), (2, 2), False, id="2cta-cluster-tail"),
     pytest.param((128, 128), (1, 1), False, id="1cta-static"),
     pytest.param((256, 256), (2, 1), True, id="2cta-dynamic"),
 ]

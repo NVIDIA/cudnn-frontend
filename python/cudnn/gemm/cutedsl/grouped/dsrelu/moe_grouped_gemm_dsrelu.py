@@ -56,7 +56,7 @@ the block-scaled dSReLU kernel (``moe_blockscaled_grouped_gemm_dsrelu_quant.py``
 block-scaled dGLU kernel) parks each subtile's partial (``dprob_slot_parking``) only because its
 overlapping accumulator reverses the loop on alternate tiles. The tile's partial goes to slot
 ``(row, tile_n)`` of a zero-initialized
-``[M, num_n_slots]`` FP32 buffer. Exactly one thread of one CTA writes each slot, so the FP32
+``[M, num_n_slots]`` FP32 buffer. Each valid slot has one writer. Padded slots stay zero. The FP32
 atomic add used for the write is uncontended and stores the partial bit-for-bit. The slots are then
 summed in increasing ``j`` by ``_dprob_fold.py``.
 
@@ -151,7 +151,7 @@ class MoEGroupedGemmDsreluBf16Kernel:
     :param acc_dtype: Accumulator type; only ``cutlass.Float32``.
     :param use_2cta_instrs: 2-CTA tcgen05 MMA (``mma_tiler_mn[0] == 256``).
     :param mma_tiler_mn: MMA tile (M, N); M in {128 (1-CTA), 256 (2-CTA)}, N in {32, 64, ..., 256}.
-    :param cluster_shape_mn: Cluster shape; (2, 1) for 2-CTA, (1, 1) for 1-CTA.
+    :param cluster_shape_mn: The API defaults to (2, 1) for 2-CTA and (1, 1) for 1-CTA.
     :param expert_cnt: Number of local experts E (<= 1024).
     :param clamp_scale: Soft-clamp scale ``s`` (trace-time constant). Pass the same Python float
         as to the forward kernel: the PTX immediates ``fp32(s)`` and ``fp32(1/s)`` are derived from
@@ -1307,6 +1307,11 @@ class MoEGroupedGemmDsreluBf16Kernel:
                     epi_work_tile_info.tile_n_idx,
                     cutlass.Int32(0),
                 )
+                # A singleton N tile can have zero stride. Suppress out-of-range writes
+                # while every CTA still participates in the pipelines and barriers.
+                is_valid_output_tile = cutlass.Boolean(True)
+                if cutlass.const_expr(self.cluster_shape_mn[1] > 1):
+                    is_valid_output_tile = epi_work_tile_info.tile_n_idx * self.cta_tile_shape_mnk[1] < cute.size(mD_mnl.shape[1])
                 epi_ext.update_expert_info(padded_offsets, expert_idx)
 
                 #
@@ -1419,9 +1424,10 @@ class MoEGroupedGemmDsreluBf16Kernel:
                     cute.arch.fence_proxy("async.shared", space="cta")
                     named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                     if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, subtile_idx)])
-                        if cutlass.const_expr(self.generate_h):
-                            cute.copy(tma_atom_h, bSG_sH[(None, d_buffer)], bSG_gH[(None, subtile_idx)])
+                        if is_valid_output_tile:
+                            cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, subtile_idx)])
+                            if cutlass.const_expr(self.generate_h):
+                                cute.copy(tma_atom_h, bSG_sH[(None, d_buffer)], bSG_gH[(None, subtile_idx)])
                         d_pipeline.producer_commit()
                         # Wait until the buffer written next is no longer read by an older store
                         d_pipeline.producer_acquire()
@@ -1435,22 +1441,11 @@ class MoEGroupedGemmDsreluBf16Kernel:
                 acc_consumer_state.advance()
 
                 real_dprob, _ = epi_ext.get_gmem_tensor("dprob", dprob, padded_offsets, epi_work_tile_info)
-                if cutlass.const_expr(self.dprob_atomic):
-                    #
-                    # Atomic dprob: every N tile of the row adds into its single slot, in the
-                    # order the tiles get here (the dGLU kernel's dprob accumulation).
-                    #
-                    _ = atomic_add_float32(ptr=real_dprob[(mPosition, 0, None)].iterator.llvm_ptr, value=dProbVal)
-                else:
-                    #
-                    # Deterministic dprob: this thread is the only writer of slot (row, tile_n)
-                    # of the zero-initialized partial buffer, so the atomic add stores dProbVal
-                    # exactly.
-                    #
-                    _ = atomic_add_float32(
-                        ptr=real_dprob[(mPosition, epi_work_tile_info.tile_n_idx, None)].iterator.llvm_ptr,
-                        value=dProbVal,
-                    )
+                # Atomic mode shares one slot per row. Deterministic mode has a single
+                # writer per (row, tile_n) and leaves padded slots at zero.
+                slot_n = 0 if cutlass.const_expr(self.dprob_atomic) else epi_work_tile_info.tile_n_idx
+                if is_valid_output_tile:
+                    _ = atomic_add_float32(ptr=real_dprob[(mPosition, slot_n, None)].iterator.llvm_ptr, value=dProbVal)
 
                 #
                 # Advance to next tile
