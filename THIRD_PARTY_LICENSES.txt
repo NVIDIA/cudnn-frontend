@@ -507,6 +507,32 @@ of binding placeholder tensors, orders each reuse of the shared-memory exchange 
 behind the values the thread read from them, and replaces FlashInfer's launch and
 validation layer.
 
+The batch-invariant token draws (the inverse-CDF draw class sample.icdf.v1 and the top-k,
+top-p and min-p kept-set class support.row.v1) in python/cudnn/sampling/batch_invariant/ and
+their exact CPU models, Lean model, case generator and tests in test/python/sampling/cutedsl/
+adapt Apache-2.0 sources from FlashInfer at the same commit: the request-keyed Philox stream
+(stream.py, stream_kernel.py); the draw's specification, dispatcher, CuTe-DSL kernel and entry
+points (draw_spec.py, draw_schedule.py, draw_kernel.py, draw_api.py); the kept set's
+specification, dispatcher, device selection, list tail, one-launch kernel and entry points
+(support_spec.py, support_schedule.py, support_kernel.py, draw_support_tail.py,
+draw_support_kernel.py, draw_support_api.py); and the draw and kept-set fingerprints of
+classes.py, all from flashinfer/batch_invariant/sampling/; the fingerprint registry (ClassInfo,
+fingerprint and class_name) of flashinfer/batch_invariant/__init__.py (in classes.py); the seed
+and offset reservation and validation of flashinfer/sampling.py and flashinfer/utils.py
+together with the reservation sizes of the draw entry points (as _keys.py); the exact CPU
+models draw_reference.py and support_reference.py (as sampling_draw_reference.py and
+sampling_support_reference.py); the Lean 4 modules BIKernels/Stream.lean, Draw.lean and
+SupportRow.lean with the stream, draw and kept-set cases of SamplingCases.lean,
+SamplingMain.lean and the case generator; and the tests
+tests/utils/test_batch_invariant_sampling_draw.py and
+tests/utils/test_batch_invariant_sampling_draw_support.py with their helpers
+tests/utils/batch_invariant_sampling_common.py (as sampling_draw_common.py). Each adapted file
+keeps its upstream notice. The cuDNN Frontend port compiles and caches the kernels through
+cudnn.frost.compiled_cache, compiles unused kernel operands and dead outputs out instead of
+binding placeholder or scratch tensors, orders each reuse of the shared-memory exchange buffers
+behind the values the thread read from them, refuses a generator-keyed draw during CUDA graph
+capture, and replaces FlashInfer's launch and validation layer.
+
 FlashInfer's NOTICE:
 
     FlashInfer
