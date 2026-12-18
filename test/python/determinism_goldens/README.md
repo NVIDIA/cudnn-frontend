@@ -709,6 +709,27 @@ of zero-filled, the page-16 case stores different O bytes at (request 0, token 5
 
 Not covered: per-(token, KV head) scales at D256, ragged K/V (declined for NVFP4 at every head dim), SM90 D256.
 
+### SM100 / SM103 per-(token, KV head) FP8 scales at D256 on the lookahead pair (2026-12-16 PT)
+
+Engine 20574 takes FP32 per-(token, KV head) `descale_k` / `descale_v` over FP8 K/V at D256: the load warp stages each
+tile's K and V scales with 4-byte `cp.async` copies into a three-slot ring (K(t), V(t), K(t + 1), ...), and the softmax
+releases a slot after its last read. `sdpa/frost/test_sdpa_fwd_bi.py` runs `test_fp8_kv_token_head_scales_phases_agree[d256-e4m3]`
+(every phase and plan stores the dense prefill's rows, within tolerance of FP64 over the scaled K/V),
+`test_fp8_kv_unit_token_head_scales_keep_the_bits[256]` (unit scales store the per-tensor FP8 bits),
+`test_d256_lookahead_split_matches_the_fused_rows[e4m3_token_head]` (the chunk split and the walk store the fused rows),
+`test_low_bit_kv_skips_pages_before_the_window[fp8_per_key-256-*]` and `test_fp8_kv_token_head_scale_ring_under_warm_stress`
+(a fixed plan refilling the ring 1587 times per launch with key-by-key scales: warm and poisoned launches agree with the
+cold reference; cluster-2 control 200 of 200). With the load warp's wait for a free slot removed, the stress test fails
+(the cold launches disagree).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "token_head or d256_lookahead or skips_pages_before_the_window or warm_stress or 256"` | 71 passed, 7 skipped |
+| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1 or L2 or L3 or L4" sdpa/frost/test_sdpa_fwd_bi.py -k "token_head or scale_ring or admission_reads_its_launch_grid"` | 23 passed, 2 skipped; warm and poisoned 0 of 3000, control 200 of 200 |
+| B300 (SM103, 148 SMs) | same | same | 23 passed, 2 skipped; warm and poisoned 0 of 3000, control 200 of 200 |
+
+Not covered: ragged K/V under THD Q at D256 (declined), SM107 (its class has no D256 placement).
+
 ### SM100 / SM103 batch-invariant D256 chunk split on the lookahead pair (2026-12-16 PT)
 
 Engine 20574 offers `KV_CHUNK_SPLIT=1` under dense or padded Q: one absolute 512-key chunk per CTA pair, stored
@@ -768,7 +789,7 @@ units of 9 to 16 live rows, and `test_every_advertised_decode_plan_builds[256-e4
 `test_fp8_kv_swap_raw_slots_under_warm_stress` refills the raw slots on the fused plan (296 CTAs, 2 per SM) and on the
 persistent walk (592 CTAs, 4 per SM), 7104 half-slot refills per launch, against the half rows over the widened K/V as an
 independent reference: 0 wrong of 3000 warm and 3000 poisoned launches on each, control 200 of 200.
-`test_fp8_kv_swap_declines_key_mask_and_gathered_pages` checks that a `key_mask` and pages of 2 keys raise. Every plan of
+`test_fp8_kv_swap_declines_key_mask` checks that a `key_mask` raises (pages below 8 keys: next section). Every plan of
 a paged decode stores the half rows' bytes at pages of 16, 64 and 128 keys. compute-sanitizer racecheck and synccheck
 report no hazard or error over every plan of one-token and four-token paged decode graphs with descales and partial pages. The 69
 half swap-AB renderings (FP16 and BF16) compile to develop's cubins on sm_100a and sm_103a. In the SASS of the 24 FP8
@@ -783,6 +804,26 @@ and moving the V release above its widening for its 16, in each of 6 renderings.
 | B200 (SM100, 148 SMs) | same, BF16 widened through FP16 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "fp8_kv_d256 or fp8_kv_swap or sixteen_live_rows or every_advertised_decode_plan_builds"` | 30 passed, 1 skipped |
 
 Not covered: SM103 hardware (sm_103a compile and SASS checks only), and the CUDA 12 DSL itself.
+
+### SM100 / SM103 FP8 K/V at D256: pages below 8 keys and the 32-row swap-AB tile (2026-12-17 PT)
+
+Engine 20573 now takes per-tensor FP8 K/V at D256 over pages of 1, 2 and 4 keys, where three copy warps fill each raw
+half slot with `cp.async` in place of the TMA load, and packs units of 17 to 32 live rows (four-token steps at a group of
+8) into a 32-row tile: two 16-column softmax groups over one key tile, with four raw slots in place of five.
+`test_fp8_kv_d256_small_pages_keep_the_page16_rows` compares decode and multi-token decode at pages 1, 2 and 4, under
+every plan (fused, `KV_CHUNK_SPLIT=1`, the persistent walk) and CUDA Graph replay, with the page-16 rows byte for byte.
+`test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile` (pages 16 and 2) checks that the 32-row tile is offered fused, split
+and walked, and compares every plan's rows with the dense prefill's. `test_fp8_kv_swap_raw_slots_under_warm_stress` adds
+the 32-row tile (`tile32-mtp`) at pages 64 and 2, fused and walked, against the half rows on the 16-row swap-AB plan of the
+same split. In the SASS of the 32-row renderings (page 2 fused and split, page 16 fused), every raw-slot load is read
+before the slot's release.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.24.0, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_sdpa_fwd_pointer_abi.py sdpa/frost/test_sdpa_native_dense_binding.py sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py` | 2258 passed, 39 skipped, 1 failed at 26dee64: the D256 decode config backstop still refused FP8 K/V at page 4; with it updated, `test_sdpa_fwd_decode_d256_sm100.py` 149 passed, 2 skipped |
+| B300 (SM103, 148 SMs) | same | same | 2183 passed, 114 skipped, the same 1 failed; with the backstop updated, `test_sdpa_fwd_decode_d256_sm100.py` 74 passed, 77 skipped |
+
+Not covered: SM107 (the FP8 D256 swap-AB rows are SM100 / SM103 placements), and the CUDA 12 DSL itself.
 
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
