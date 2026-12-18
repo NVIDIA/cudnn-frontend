@@ -51,7 +51,7 @@ under a heading of their own, and the memory a checkpoint run asks for per stack
 | `--text-out FILE` | -- | with `--model`: the generated text of sequence 0 goes to FILE instead of standard output; the file then holds what standard output would have held: one text per prompt, in order, each ending in a line break. An empty name (`--text-out "$OUT"` with the variable unset) is an `ERROR` before anything is planned, as it is for `--dump-tokens` and `--dump-census` |
 | `--no-stream` | off | with `--model`: the text is written once, after the report of its prompt, instead of piece by piece as it is generated |
 | `--sequences N[,N...]` | `1,4` without `--model`, `1` with it | sequences per run, fixed before the first step; a list repeats the run per count; with `--model` every sequence of a run gets the same prompt, and the text of a prompt is written once, with the first count of the list (a later count reports whether its sequence 0 produced the same text; `--dump-tokens` has the ids of every count) |
-| `--layers N` | `2` | layers of the reduced model: the last N of the published order, so the model ends in an attention layer; not with `--model` |
+| `--layers N` | `2` | layers of the reduced model: the last N of the published order, so the model ends in an attention layer; not with `--model`. The logits band of the seeded model (4 bf16 units of the largest reference logit) is a gate up to 8 layers, the depth it is validated at. With more layers every line that holds it -- `tokens` of a run's checks and of the verify and the speculative comparison, `hand-over` of the pass check -- prints the distance as `REPORTED` beside the band and keeps its gate on the greedy tokens ("The checks of a run" and "The prompt pass" below) |
 | `--stack native\|fe-entries\|fe-cublas\|reference` | `native` | `fe-cublas`: cuDNN Frontend + cuBLAS + PyTorch, checked against the reference. `native`: every block on a kernel that works on the stored weights ("The stack `native`" below); the kernel check is always on. `fe-entries`: the cuDNN Frontend rows of `native`, everything else on fallback rows. `reference`: every block in PyTorch, nothing checked. Explicit, never chosen by what is installed |
 | `--provider BLOCK=KEY` | -- | selects one declared provider row of a block; the key list is closed. Block names are in the table a run prints, keys in the table below; an unknown block or key is an `ERROR` that lists the declared ones |
 | `--reference-precision fp64\|ieee-fp32` | `fp64` | accumulation of the reference blocks; printed in the header. `ieee-fp32` sets `torch.backends.cuda.matmul.fp32_precision` for the rest of the process, which ends with the run |
@@ -2948,7 +2948,21 @@ of their own:
   layer -- against the decode steps: the row of every part by the rule of a run's `tokens` line (the logits inside the
   family's band, the ids equal wherever the reference's margin decides them; reported where the family declares no
   band), with the count of parts whose ids are equal. It is another feed of the prompt and no finer band: what it
-  adds to the block's line is the pass as the run makes it, with what the layers add up to. The distance of the
+  adds to the block's line is the pass as the run makes it, with what the layers add up to. The band of the seeded
+  model, 4 bf16 units of the largest reference logit, is a gate here up to 8 layers (`configs.py`:
+  `LOGITS_BAND_VALIDATED_LAYERS`), the depth it is validated at: on compute capability 10.0, with one sequence, the
+  line read 0.89 units at 4 layers and 2.57 at 8 behind a prompt of 16 tokens, and 2.41 at 8 behind one of 1,024. The
+  distance is the row's rounding carried through the layers' quantisers, and it grows with the depth as the distance
+  of any two correct stacks does. At 16 layers the line read 3.08 units behind the prompt of 16 tokens, but 1,024
+  tokens through decode steps of a provider stack, with no pass, were 4.28 units from the same reference at the
+  largest step, every id equal: the band would fail a correct run of that length, so 16 layers are reported. At 32
+  layers the line read 3.70 units while the decode steps of a provider stack, with no pass, were 4.40 from the same
+  reference; at 48 and 64 layers it read 5.03 and 5.19, and decode steps with no pass 5.20 to 6.11 over the 16 steps,
+  every id equal. A band that fails correct stacks separates nothing, and the number is not widened for depth. With
+  more than 8 seeded layers (`--layers`) the line therefore prints the distance beside the band, held to nothing, and
+  ends in `REPORTED` where everything it still gates holds: finite logits and states, the cache rows behind the
+  prompt, and the ids behind the prompt wherever the reference's margin decides them -- a wrong token fails the line,
+  and the run, at every depth. The distance of the
   recurrent states behind the prompt -- the operation's against the decode steps' -- is printed and never gated: no
   band is declared for it, and the state the row leaves in a call is judged in the band of its block. The rows
   behind the prompt of every attention cache are gated byte for byte against the decode steps': this feed leaves
@@ -3059,11 +3073,39 @@ serves, eight here:
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more sequences than the
 rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built with `pass_rows=1024`);
 a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
-a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of
+a session with draft tokens and no drafter; a session with a drafter whose prompt would run a block that is not a
+reference chain, or whose drafter's cache is in pages (below); a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a
 prompt behind the first step; a token stream of such a run (`tie_out.Stream.of`: its record starts behind the
 prompt); a pass check of a session on route `decode-step`. The program prints the session's refusal as `[00] ERROR
 --prompt-route prompt-pass: ...` before anything is planned, and refuses the flag beside draft tokens as a usage error.
+
+**A session with a drafter on the route** (`Session(prefill="prompt-pass", draft_tokens=, drafter=)`; the helper
+layer, not the program). The drafter's cache of a prompt holds one key and one value per position in front of the
+last, each made from the final-norm row of that position and the token that follows it. On route `decode-step` a
+pass of the drafter at one row writes it in front of every prompt step. On the route the session feeds part by part:
+in front of every part that pass over the position in front of it -- in front of the prompt pass, which writes its
+own last row into the buffer the row before stands in; a part of two tokens or more as ONE prompt pass, which hands
+back the final-norm rows of all its rows (`QwenDense.prompt_pass(every_row=True)`), and behind it ONE call of the
+drafter over the positions of the part but the last (`QwenDenseDrafter.write`, `wiring.draft_write`: the six calls
+of a draft pass up to its cache write -- a prompt position has no proposal); a part of one token as the decode step
+of the prompt, on the prompt's decode plan. A prompt of 8,192 tokens is then one pass and one call of the drafter at
+8,191 rows in place of 8,192 decode steps and 8,191 passes of the drafter.
+
+It is served where every plan the prompt runs -- the passes, the decode step of a part of one token, the drafter's
+-- is reference chains alone, which is read from the plans (no row whose band is not `same`) and not from the name of
+the stack, and where the drafter's cache is one buffer per sequence: a kernel row of the drafter serves the two row
+counts of a step, a pool of pages has the tables of those two, and neither has run at the rows of a part. Elsewhere
+the session is refused where its plans are resolved (`RouteRefused`), by the block and the row, and feeds its prompt
+on route `decode-step`. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
+`decode-step`, on one load -- the parts, the position, what every layer stands on, the last row, the first new token,
+the drafter's cache behind the prompt with zeros from the last prompt position on, the window, the greedy ids, the
+kept count and the drafter's proposals of every step behind the prompt, and the drafter's cache at the end --, gated
+byte for byte where both ran reference chains alone and reported elsewhere. With a second session on the route on
+its other side, built for fewer rows a pass (`Session(pass_rows=)`), the same lines hold a pass and its one call of
+the drafter to smaller passes with theirs: the form in which the pass of 8,192 rows is held on a GPU, where the
+decode steps of its tokens cost too much. The checks of a run (`tie_out.run_checks`, `tie_out.speculative_checks`)
+feed a prompt through decode steps and refuse such a session by name.
 
 **The performance mode on the route** (`--perf --prompt-route prompt-pass`). Every request feeds its prompt in passes,
 so the time to first token is the route's; the definition of the statistic is the one of every run. The judged
@@ -3088,7 +3130,8 @@ capability 10.0 -- 10.3 and 10.7 wait for a run of each row there, and a class t
 uncovered, not passing. A prompt longer than one pass in one call of the operation. Any time of a kernel row in a
 pass: the rows were run for what they compute. The working memory of the block in the memory
 sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded
-sequence. The route with draft tokens. A default that follows the prompt's length.
+sequence. The route with draft tokens in the program, on a provider stack or with a drafter's cache in pages, and
+any time of it; draft tokens of the caller behind passes. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 
@@ -3161,7 +3204,7 @@ Against the plain-PyTorch reference of every block, which keeps the chain's cast
 |---|---|
 | replay | the same inputs from a fresh state give byte-identical ids and logits |
 | blocks, teacher-forced | every value finite; every multiply within one bf16 rounding of the reference, element by element; the linear-attention step inside its band (below); in the stacks `native` and `fe-entries`, the gate + quantise entry, the add + RMSNorm + quantise entry and the attention preparation entry each inside its band against its twin, and the fused gate / up entry inside the error bound of its contract around the fp64 chain (below) |
-| tokens | the logits of the two stacks, each run end to end on its own state, are finite. On the reduced seeded model they are also within the declared logits band (`configs.py`: 4 bf16 units of the run's largest reference logit), and the greedy token equals the reference stack's at every step whose margin exceeds twice that band; steps below it are counted and printed as near-ties. On a checkpoint no band is declared and the line is `REPORTED` (the section on checkpoints says why). The largest logit distance and the number of equal greedy tokens are printed either way |
+| tokens | the logits of the two stacks, each run end to end on its own state, are finite. On the reduced seeded model they are also within the declared logits band (`configs.py`: 4 bf16 units of the run's largest reference logit), and the greedy token equals the reference stack's at every step whose margin exceeds twice that band; steps below it are counted and printed as near-ties. The band is a gate up to 8 seeded layers, the depth it is validated at (`configs.py`: `LOGITS_BAND_VALIDATED_LAYERS`): with more layers two correct stacks can be farther apart than the band, so the distance is printed beside it, held to nothing, and the line is `REPORTED` where the logits are finite and the greedy tokens hold by the same rule -- a wrong token still fails it. On a checkpoint no band is declared and the line is `REPORTED` (the section on checkpoints says why). The largest logit distance and the number of equal greedy tokens are printed either way |
 | batch invariance | one sequence alone gives the bytes it has among 4; the sequence that runs alone rotates with the step, so every row of the batch is covered: a gate for the linear-attention step on compute capability 10.0, 10.3 and 12.0 (in its `native` form on 10.0 alone: on 10.3 and 10.7, where that form has run inside this sample's runs, the line is printed) and for the gate + quantise entry, the add + RMSNorm + quantise entry, the attention preparation entry and the fused gate / up entry on 10.0, for the FP8 projection entry on 10.0, 10.3 and 10.7, a printed fact for every other block and class |
 
 The band of the linear-attention step is judged twice. Over the whole run: more than 99.9 % of its 8-bit output bytes
