@@ -1063,7 +1063,13 @@ class Session:
         launch of the ``prefill`` call that meets it, where its blocks make their first use.  No override selects a
         row of it: an override that names a block of the drafter selects its row in the drafter's passes.  A row
         that is not a reference chain is refused as in every plan the prompt of such a session runs
-        (``_route_held``)."""
+        (``_route_held``).  A session that makes no such call -- one without a drafter, or on route ``decode-step`` --
+        has no plan of it: a ``ValueError`` that names what the session lacks, and nothing is resolved or kept."""
+        if self.write_model is None:
+            raise ValueError(
+                f"the drafter's call behind a prompt pass is made by a session with a drafter on route {PROMPT_PASS}: this session "
+                + ("has no drafter" if self.drafter is None else f"feeds its prompt on route {self.prefill_route}")
+            )
         if rows not in self.write_plans:
             self.resolve()  # the full chunk's, where the session was not planned yet
         plan = self.write_plans.get(rows)

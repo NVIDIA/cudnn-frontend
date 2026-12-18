@@ -622,6 +622,37 @@ def test_the_drafters_call_behind_a_pass_has_a_plan_per_part_size_and_its_first_
     assert on_steps._first_used()[-2:] == [on_steps.draft_first_plan, on_steps.draft_plan]
 
 
+def test_a_session_that_does_not_make_the_drafters_call_behind_a_pass_refuses_to_plan_it():
+    """``Session.write_plan`` is the plan of a call that a session with a drafter on route ``prompt-pass`` makes.  A session
+    without a drafter, on either route, and a session with a drafter on route ``decode-step`` make no such call:
+    asked for its plan they refuse by name -- a ``ValueError`` that says which of the two the session lacks -- and
+    keep nothing of the call, no plan of it and none among the plans that make their first use.  Unrefused, the
+    plan handed back would be one of the session's own model at those rows, held as a plan of the call."""
+    from model_samples import Session, TextIO
+
+    model = _model()
+    common = dict(sequences=1, stack="reference", device="cpu", capacity=100)
+    no_drafter, on_steps = "this session has no drafter$", "this session feeds its prompt on route decode-step$"
+    sessions = [
+        (Session(model, TextIO.synthetic(model.geometry.vocab), **common), no_drafter),
+        (Session(model, TextIO.synthetic(model.geometry.vocab), prefill=ROUTE, **common), no_drafter),
+        (_routed(model, prefill="decode-step"), on_steps),
+    ]
+    for session, lacks in sessions:
+        first_used = list(session._first_used())
+        for rows in (1, 5, 63):
+            with pytest.raises(ValueError, match="^the drafter's call behind a prompt pass is made by a session with a drafter on route prompt-pass: " + lacks):
+                session.write_plan(rows)
+        assert session.write_model is None and session.write_plans == {} and session._write_kinds() == []
+        held = session._first_used()
+        assert len(held) == len(first_used) and all(plan is before for plan, before in zip(held, first_used)), "no plan more makes a first use"
+    assert [session.prefill_route for session, _ in sessions] == ["decode-step", ROUTE, "decode-step"]
+    assert [session.drafter is None for session, _ in sessions] == [True, True, False]
+
+    makes_it = _routed(model, pass_rows=64)  # ... and the session that makes the call plans it at any of its sizes
+    assert makes_it.write_plan(5).tokens == 5 and list(makes_it.write_plans) == [63, 5]
+
+
 def test_the_drafters_call_behind_a_pass_is_served_by_its_own_plan_at_the_row_counts_of_a_pass():
     """The rows of the drafter's call behind a pass do not say which plan serves it.  Behind a part of the tokens of a verify
     step and one the call has the rows of that step, at which the first pass behind a verify step is served by the
