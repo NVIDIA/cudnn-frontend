@@ -573,6 +573,12 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
             model.block(x, cu, *model.weights, **{**good, name: wrong})
     with pytest.raises(NotImplementedError, match="forward only"):
         model.block(x.clone().requires_grad_(True), cu, *model.weights, **good)
+    wide = torch.randn(2, 6, V, K, device=device)[::2]
+    held, cu1 = wide.clone(), torch.tensor([0, 330], dtype=torch.int32, device=device)
+    one_row = span_carry(model, 1)
+    with pytest.raises(ValueError, match="state"):
+        model.block(x, cu1, *model.weights, state=wide, conv_state=one_row[1], positions=positions[:1], open_piece=one_row[2])
+    assert bits_equal(wide, held), "a one-row state with a row stride of two rows is refused unwritten"
     shared = torch.zeros(piece.numel() + state.numel(), device=device)
     with pytest.raises(ValueError):
         model.block(

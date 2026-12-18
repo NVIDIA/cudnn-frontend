@@ -5,6 +5,7 @@
 checks of the slot operands that need no value from the device.  The row layout is ``frost/common/gdp_slot.py``'s; the
 engine reads and writes the slots on the device (``frost/kernel/gdp_open_chunk_f16.py``, ``frost/kernel/gdp_step_f16.py``)."""
 
+import math
 from typing import Optional
 
 import torch
@@ -144,7 +145,8 @@ def check_span(
     if not 1 <= N <= MAX_SEQUENCES:
         raise ValueError(f"{name}: a span call serves 1 to {MAX_SEQUENCES} sequences, got {N}")
     for label, tensor, shape in (("initial_state", initial_state, (N, HO, V, K)), ("open_piece", open_piece, (N, HO, OPEN_PIECE_ROWS, K))):
-        if tensor.dtype != torch.float32 or tuple(tensor.shape) != shape or not tensor.is_contiguous() or tensor.data_ptr() % 16:
+        dense = tuple(math.prod(shape[axis + 1 :]) for axis in range(4))  # by stride: is_contiguous passes any stride of a one-row axis
+        if tensor.dtype != torch.float32 or tuple(tensor.shape) != shape or tuple(tensor.stride()) != dense or tensor.data_ptr() % 16:
             raise ValueError(
                 f"{name}: {label} of a span call must be a contiguous, 16-byte aligned float32 {list(shape)} tensor, "
                 f"got {tensor.dtype} {tuple(tensor.shape)} with strides {tuple(tensor.stride())}"

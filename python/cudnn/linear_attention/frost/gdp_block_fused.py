@@ -53,6 +53,7 @@ leaving one row each of ``state``, ``conv_state`` and ``open_piece``.  Forward o
 """
 
 import dataclasses
+import math
 import threading
 from typing import Optional, Tuple
 
@@ -503,7 +504,8 @@ def check_span_binding(heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_w
             raise ValueError(f"{NAME}: every operand must live on one device ({x.device}); {name} is on {t.device}")
         if t.dtype not in allowed:
             raise TypeError(f"{NAME}: {name} must be {' or '.join(str(d) for d in allowed)}, got {t.dtype}")
-        if tuple(t.shape) != shape or not t.is_contiguous() or (name != "positions" and t.data_ptr() % ALIGN_BYTES):
+        dense = tuple(math.prod(shape[axis + 1 :]) for axis in range(len(shape)))  # is_contiguous passes any stride of a one-row axis
+        if tuple(t.shape) != shape or tuple(t.stride()) != dense or (name != "positions" and t.data_ptr() % ALIGN_BYTES):
             raise ValueError(
                 f"{NAME}: {name} of a span call must be a contiguous{'' if name == 'positions' else ', 16-byte aligned'} {list(shape)} tensor "
                 f"(one row per sequence of the call); got {tuple(t.shape)} with strides {tuple(t.stride())}"

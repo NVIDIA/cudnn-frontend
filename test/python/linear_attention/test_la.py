@@ -5229,6 +5229,15 @@ def test_gdp_span_call_refusals(backend):
     for wrong_piece in (piece[:1], piece[:, :, :128], piece.half(), piece[:, :, :, ::2]):
         with pytest.raises(ValueError, match="span call must be"):
             op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=wrong_piece, **kw)
+    one = step_case(seq_lens=[200], H=2)
+    wide_state = torch.zeros(2, one.HO, one.V, one.K, device="cuda")[::2]
+    wide_piece = torch.full((2, one.HO, 256, one.K), float("nan"), device="cuda")[::2]
+    for kept, wrong in ((wide_state, dict(initial_state=wide_state)), (wide_piece, dict(open_piece=wide_piece))):
+        rows = dict(initial_state=torch.zeros(1, one.HO, one.V, one.K, device="cuda"), open_piece=torch.zeros(1, one.HO, 256, one.K, device="cuda")) | wrong
+        held = kept.clone()
+        with pytest.raises(ValueError, match="span call must be"):
+            op("gdp")(*thd_tensors(one), one.cu, one.n, positions=[0], **rows, **kw)
+        assert_bitwise("a one-row carry buffer with a row stride of two rows is refused unwritten", kept, held)
     for wrong_state in (state[:1], state.double(), state.bfloat16()):
         with pytest.raises((ValueError, TypeError)):
             op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=wrong_state, positions=[0, 0], open_piece=piece, **kw)
