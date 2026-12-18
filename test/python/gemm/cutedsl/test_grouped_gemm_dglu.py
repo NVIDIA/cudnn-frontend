@@ -360,6 +360,49 @@ def test_grouped_gemm_dglu_dense_compile_execute_with_h(mma_tiler_mn, cluster_sh
     torch.testing.assert_close(runs[1]["dprob_tensor"], runs[0]["dprob_tensor"], rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.L0
+@torch_fork_set_rng(seed=13)
+@pytest.mark.parametrize(
+    ("situ_beta1", "situ_beta2"),
+    [(4.0, 25.0), (5.0, 25.0)],
+    ids=["packed_beta4", "generic_beta5"],
+)
+def test_grouped_gemm_dglu_dense_compile_execute_dsituglu_with_h(situ_beta1, situ_beta2, request):
+    """sample_h / sample_sfh_col (MXFP8 dSiTU-GLU, SM100/103): covers both the packed beta1==4.0 specialization
+    and the generic scalar path; h and its scales match the reference, and dH and both SFD planes are byte-equal
+    to the run without h."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("dsituglu requires SM100/SM103")
+    runs = []
+    for generate_h in (False, True):
+        torch.manual_seed(13)
+        _, outputs, _ = _test_grouped_gemm_dglu_dense_compile_execute(
+            ab_dtype=torch.float8_e4m3fn,
+            c_dtype=torch.bfloat16,
+            d_dtype=torch.float8_e4m3fn,
+            b_major="k",
+            cd_major="n",
+            acc_dtype=torch.float32,
+            mma_tiler_mn=(256, 256),
+            cluster_shape_mn=(2, 1),
+            sf_vec_size=32,
+            sf_dtype=torch.float8_e8m0fnu,
+            vector_f32=True,
+            discrete_col_sfd=True,
+            request=request,
+            cfg_overrides={"group_m_list": [700, 0, 256, 1]},
+            use_dynamic_sched=True,
+            generate_h=generate_h,
+            act_func="dsituglu",
+            situ_beta1=situ_beta1,
+            situ_beta2=situ_beta2,
+        )
+        runs.append(outputs)
+    for name in ("d_row_tensor", "d_col_tensor", "sfd_row_tensor", "sfd_col_tensor"):
+        assert torch.equal(bitwise_bits(runs[1][name]), bitwise_bits(runs[0][name])), f"{name} changes with h"
+    torch.testing.assert_close(runs[1]["dprob_tensor"], runs[0]["dprob_tensor"], rtol=1e-4, atol=1e-4)
+
+
 # ---------------------------------------------------------------------------
 #  Dense mode: Wrapper API
 # ---------------------------------------------------------------------------
@@ -670,6 +713,9 @@ def _test_grouped_gemm_dglu_dense_compile_execute(
     use_single_group_runtime_offsets=False,
     sf_fp8_dtype_override=None,
     generate_h=False,
+    act_func="dswiglu",
+    situ_beta1=4.0,
+    situ_beta2=25.0,
 ):
     try:
         from cudnn import GroupedGemmDgluSm100
@@ -692,6 +738,9 @@ def _test_grouped_gemm_dglu_dense_compile_execute(
         discrete_col_sfd=discrete_col_sfd,
         b_major=b_major,
     )
+    cfg["act_func"] = act_func
+    cfg["situ_beta1"] = situ_beta1
+    cfg["situ_beta2"] = situ_beta2
     cfg = _apply_grouped_gemm_cfg_overrides(cfg, cfg_overrides)
 
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
@@ -765,7 +814,9 @@ def _test_grouped_gemm_dglu_dense_compile_execute(
         vector_f32=cfg["vector_f32"],
         m_aligned=cfg["m_aligned"],
         discrete_col_sfd=cfg["discrete_col_sfd"],
-        act_func="dswiglu",
+        act_func=cfg["act_func"],
+        situ_beta1=cfg["situ_beta1"],
+        situ_beta2=cfg["situ_beta2"],
         use_dynamic_sched=use_dynamic_sched,
         use_single_group_runtime_offsets=use_single_group_runtime_offsets,
     )
@@ -1277,8 +1328,11 @@ def test_grouped_gemm_dglu_discrete_compile_execute_fp8(act_func, b_major, use_d
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
-def test_grouped_gemm_dglu_discrete_compile_execute_with_h(request):
+@pytest.mark.parametrize("act_func", ["dswiglu", "dsituglu"])
+def test_grouped_gemm_dglu_discrete_compile_execute_with_h(act_func, request):
     """sample_h / sample_sfh_col with discrete weights: h and its scales match the reference."""
+    if act_func == "dsituglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("dsituglu requires SM100/SM103")
     _test_grouped_gemm_dglu_discrete_compile_execute(
         ab_dtype=torch.float8_e4m3fn,
         c_dtype=torch.bfloat16,
@@ -1291,7 +1345,7 @@ def test_grouped_gemm_dglu_discrete_compile_execute_with_h(request):
         sf_dtype=torch.float8_e8m0fnu,
         vector_f32=True,
         discrete_col_sfd=True,
-        act_func="dswiglu",
+        act_func=act_func,
         use_dynamic_sched=True,
         request=request,
         generate_h=True,

@@ -239,8 +239,11 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param glu_layout: Branch order for C, D and dbias. ``gate_then_up``
             keeps gate/up halves contiguous, including both output scale directions.
         :param sample_h: Optional h output (valid_m, n, 1) in D's FP8 dtype: the forward activation
-            prob * silu(beta * gate) * (beta * up), column-quantized for the FC2 weight gradient.
-            Requires dswiglu, FP8 D with E8M0 scales and SM100/103/107. Give both or neither.
+            (``prob * silu(beta * gate) * (beta * up)`` for dSwiGLU, or
+            ``prob * (situ_beta1 * tanh(beta * gate / situ_beta1) * sigmoid(beta * gate)) * (situ_beta2 * tanh(beta * up / situ_beta2))``
+            for dSiTU-GLU), column-quantized for the FC2 weight gradient.
+            Requires ``dswiglu`` (SM100/103/107) or ``dsituglu`` (SM100/103), FP8 D with E8M0 scales.
+            Give both or neither.
         :param sample_sfh_col: Column scales of h, 1-D E8M0 (valid_m * n / 32,): one scale per 32-row block
             of a column, per expert in the MMA scale-factor layout of an n x rows operand
         """
@@ -814,8 +817,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         if self.h_desc is not None or self.sfh_col_desc is not None:
             self._value_error_if(self.h_desc is None or self.sfh_col_desc is None, "sample_h and sample_sfh_col must be given together")
             self._value_error_if(
-                self.act_func != "dswiglu" or not self.generate_sfd,
-                "sample_h requires dswiglu and an MXFP8 D (FP8 D with E8M0 scales)",
+                self.act_func not in ("dswiglu", "dsituglu") or not self.generate_sfd,
+                "sample_h requires dswiglu or dsituglu and an MXFP8 D (FP8 D with E8M0 scales)",
             )
             self._value_error_if(n % 128 != 0, f"sample_h requires N divisible by 128, got N={n}")
             self._check_tensor_shape(self.h_desc, (tensor_m, n, 1), "h")

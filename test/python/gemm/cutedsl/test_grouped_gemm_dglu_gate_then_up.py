@@ -207,14 +207,17 @@ def test_gate_then_up_dglu_outputs(discrete, discrete_col_sfd, b_major):
 
 
 @pytest.mark.L0
-@torch_fork_set_rng(seed=0)
-def test_gate_then_up_dglu_h():
+@torch_fork_set_rng(seed=13)
+@pytest.mark.parametrize("act_func", ["dswiglu", "dsituglu"])
+def test_gate_then_up_dglu_h(act_func):
     """h and its column scales do not depend on the GLU layout, and the other outputs keep their canonical bytes."""
+    if act_func == "dsituglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("dsituglu requires SM100/SM103")
     cfg, inputs = problem(n=384)
-    legacy = run(cfg, inputs, canonical=False, generate_h=True)
-    check_ref_grouped_gemm_dswiglu(inputs, legacy, {**cfg, "discrete_col_sfd": False})
+    legacy = run(cfg, inputs, canonical=False, generate_h=True, act_func=act_func)
+    check_ref_grouped_gemm_dswiglu(inputs, legacy, {**cfg, "discrete_col_sfd": False, "act_func": act_func})
     natural = {**inputs, "c_tensor": unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
-    canonical = run(cfg, natural, canonical=True, generate_h=True)
+    canonical = run(cfg, natural, canonical=True, generate_h=True, act_func=act_func)
     for name in ("h_tensor", "sfh_col_tensor", "dprob_tensor"):
         assert_bytes(canonical[name], legacy[name])
     for name in ("d_row_tensor", "d_col_tensor"):

@@ -927,8 +927,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         if cutlass.const_expr(self.generate_h):
             if cutlass.const_expr(sfh_col_tensor is None):
                 raise ValueError("h_tensor needs sfh_col_tensor, its column scales")
-            if cutlass.const_expr(self.act_func != "dswiglu" or not self.generate_sfd or h_tensor.element_type != self.d_dtype):
-                raise ValueError("h: dswiglu with an MXFP8 dH (FP8 D with E8M0 scales), h in D's dtype")
+            if cutlass.const_expr(self.act_func not in ("dswiglu", "dsituglu") or not self.generate_sfd or h_tensor.element_type != self.d_dtype):
+                raise ValueError("h: dswiglu or dsituglu with an MXFP8 dH (FP8 D with E8M0 scales), h in D's dtype")
         # discrete_col_sfd is enabled via __init__, padded_offsets contains the same info as m_split_cumsum
         # Set per trace, so discrete_col_sfd keeps its constructor value across compiles.
         self.use_discrete_col_sfd = self.generate_sfd_col and self.discrete_col_sfd
@@ -1995,6 +1995,9 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
     ):
         dgate_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
         dup_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
+        h_vec = None
+        if cutlass.const_expr(self.generate_h):
+            h_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
         beta1_f32 = cutlass.Float32(beta1)
         beta2_f32 = cutlass.Float32(beta2)
         beta1_rcp = cutlass.Float32(1.0 / beta1)
@@ -2085,10 +2088,17 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 if cutlass.const_expr(self.generate_dprob):
                     dprob = fmul2(fmul2(grad, gate_value), up_value)
                     dprob_swiglu[i], dprob_swiglu[i + 1] = dprob
+                if cutlass.const_expr(self.generate_h):
+                    h_pair = fmul2(gate_value, up_value)
+                    if cutlass.const_expr(self.has_prob):
+                        h_pair = fmul2(h_pair, mprob2)
+                    h_vec[i], h_vec[i + 1] = h_pair
 
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return dgate_vec.load(), dup_vec.load(), dprob_swiglu
+            if cutlass.const_expr(self.generate_h):
+                h_vec = h_vec.load()
+            return dgate_vec.load(), dup_vec.load(), dprob_swiglu, h_vec
 
         for i in cutlass.range_constexpr(cute.size(acc_vec)):
             grad = acc_vec[i] * square_alpha_f32
@@ -2109,10 +2119,17 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             dup_vec[i] = activation_grad * gate_value * up_grad
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu[i] = grad * gate_value * up_value
+            if cutlass.const_expr(self.generate_h):
+                h_val = gate_value * up_value
+                if cutlass.const_expr(self.has_prob):
+                    h_val = h_val * mprob_f32
+                h_vec[i] = h_val
 
         if cutlass.const_expr(self.generate_dprob):
             dprob_swiglu = dprob_swiglu.load()
-        return dgate_vec.load(), dup_vec.load(), dprob_swiglu
+        if cutlass.const_expr(self.generate_h):
+            h_vec = h_vec.load()
+        return dgate_vec.load(), dup_vec.load(), dprob_swiglu, h_vec
 
     @cute.jit
     def dgeglu(
@@ -3350,7 +3367,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                             dprob_swiglu,
                         )
                     elif cutlass.const_expr(self.act_func == "dsituglu"):
-                        d1_vec, d2_vec, dprob_swiglu = self.dsituglu(
+                        d1_vec, d2_vec, dprob_swiglu, h_vec = self.dsituglu(
                             acc_vec,
                             ab1_vec_load,
                             ab2_vec_load,
@@ -3361,6 +3378,12 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                             situ_beta2,
                             dprob_swiglu,
                         )
+                        if cutlass.const_expr(self.generate_h):
+                            # h's column scales (one per lane's column), its codes, then both stores.
+                            self.quant_sfd_col(0, tiled_copy_r2s, h_vec, tCrSFHCol_pvscale, norm_const, d_rcp_limits, tRS_rH, column_scratch)
+                            self.store_h_subtile(
+                                mH_mnl, mSFHCol, tRS_rH, tCrSFHCol_pvscale, epi_ext, mPosition, tidx, warp_idx, epi_work_tile_info, real_subtile_idx
+                            )
 
                     if cutlass.const_expr(self.generate_dprob):
                         # dprob sum reduction

@@ -766,15 +766,22 @@ def allocate_dglu_h_tensors(tensor_m: int, n: int, d_dtype: torch.dtype, sf_vec_
 
 
 def check_ref_dglu_h(inputs: Dict[str, Any], outputs: Dict[str, Any], cfg: Dict[str, Any], atol: float = 1e-1, rtol: float = 1e-2) -> None:
-    """Check h = prob * silu(beta * gate) * (beta * up) against the reference quantization of D_col: one scale per
-    32-row block of a column (compared exactly), each expert's scales in the scale-factor layout of an (n, expert rows)
-    operand, and the codes within FP8 rounding."""
+    """Check the recomputed forward activation h (dSwiGLU or dSiTU-GLU) against the reference quantization of D_col:
+    one scale per 32-row block of a column (compared exactly), each expert's scales in the scale-factor layout of an
+    (n, expert rows) operand, and the codes within FP8 rounding."""
     rows, n = inputs["valid_m"], cfg["n"]
     group_rows = inputs["aligned_group_m_list"]
     beta = inputs["beta_tensor"].repeat_interleave(torch.tensor(group_rows, device=inputs["beta_tensor"].device)).view(rows, 1, 1)
     c = inputs["c_tensor"][:rows, :, 0].float().view(rows, n // 32, 2, 32)
     gate, up = c[:, :, 0] * beta, c[:, :, 1] * beta
-    h = (gate * torch.sigmoid(gate) * up * inputs["prob_tensor"][:rows].view(rows, 1, 1)).reshape(rows, n)
+    if cfg.get("act_func") == "dsituglu":
+        situ_beta1 = cfg.get("situ_beta1", 4.0)
+        situ_beta2 = cfg.get("situ_beta2", 25.0)
+        gate_val = situ_beta1 * torch.tanh(gate / situ_beta1) * torch.sigmoid(gate)
+        up_val = situ_beta2 * torch.tanh(up / situ_beta2)
+        h = (gate_val * up_val * inputs["prob_tensor"][:rows].view(rows, 1, 1)).reshape(rows, n)
+    else:
+        h = (gate * torch.sigmoid(gate) * up * inputs["prob_tensor"][:rows].view(rows, 1, 1)).reshape(rows, n)
     norm_const = inputs["norm_const_tensor"][0].item()
     sf_ref, h_ref = compute_reference_row_quant(h.t().contiguous().unsqueeze(-1), cfg["d_dtype"], cfg["sf_dtype"], cfg["sf_vec_size"], norm_const)
     # Both scale layouts to (n, rows / 32): the reference's for the whole (n, rows) operand, the kernel's per expert.
