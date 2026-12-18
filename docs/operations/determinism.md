@@ -89,7 +89,7 @@ arbitrary user callbacks.
 | API | Direction | Datatype | SM90 (Hopper) | SM100/103 | SM107 (Rubin) |
 | --- | --- | --- | --- | --- | --- |
 | `pygraph.matmul` with numerical note `BATCH_INVARIANT`, optional column bias | fprop | BF16 inputs, BF16 or FP32 output, FP32 accumulation | Supported on H100 for the tested configurations; bits not specified to match SM100+ | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
-| `pygraph.matmul` with numerical note `BATCH_INVARIANT`, FP32 weight (TF32 tensor-core read) | fprop | BF16 or FP32 activation, K-major FP32 weight, FP32 or BF16 output, FP32 accumulation | Unsupported | Supported on SM100 and SM103 for the tested configurations | Unverified |
+| `pygraph.matmul` with numerical note `BATCH_INVARIANT`, FP32 weight (TF32 tensor-core read) | fprop | BF16 or FP32 activation, K-major FP32 weight, FP32 or BF16 output, FP32 accumulation | Unsupported | Supported on SM100 and SM103 for the tested configurations. The ordered workspace reduction with PDL is verified on both, including SM103 router decode with BF16 activations | Unverified |
 | Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output. [MXFP8 split-K coverage](../../test/python/determinism_goldens/README.md#mxfp8-batch-invariant-split-k-2026-12-01) | Per-tensor E4M3/E5M2 with a K-major weight: supported on H100 for the tested configurations; bits not specified to match SM100+. Other formats unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
 | `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT`, over packed or strided rows, QK-norm head views included, optionally with `enable_pdl` ([layouts](/operations/Normalizations#batch-invariant-forward), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#batch-invariant-forward)) | fprop | FP32, FP16 or BF16 input, scale and output; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 and SM103 for the tested configurations; with `enable_pdl`, SM100 only (SM103 unverified) | Supported for the tested configurations; with `enable_pdl` unverified |
 | `pygraph.add` into `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT` (residual add + RMSNorm, in place included; the sum stored and normalized rounded, or normalized in FP32 and stored by a `pygraph.identity`; [usage](/operations/Normalizations#residual-add--rmsnorm), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#residual-add--rmsnorm)) | fprop | FP32, FP16 or BF16 addends, sum, scale and output; sum written rounded to the input dtype, normalized rounded or in FP32; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
@@ -132,6 +132,8 @@ arbitrary user callbacks.
 | KDA reverse summary, G-only request on SM90 | reverse state G only | BF16 ordinary-backward scan, FP32 output | Supported | Unsupported | Unsupported |
 | `conv_depthwise` graph engine | fprop | FP16, BF16 | Unsupported | SM100: Supported; SM103: qualified on an earlier backend only, current-backend requalification pending | Supported |
 | `conv_depthwise` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
+| `conv_small_dense` graph engine | fprop | FP16, BF16 | Supported (tested MMA configurations) | SM100: Supported (tested configurations); SM103: Unverified | Supported (tested configurations) |
+| `conv_small_dense` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
 | `gated_delta_product` (GDP) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `use_qk_l2norm_in_kernel`, at the default `qk_l2norm_eps` and at a custom one | fprop, bprop | BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `call_invariant=True` (`gdp_step_frost`: `batch_invariant=True`, three Householder steps, K=128, V=64) | fprop; bprop is declined | BF16 | Unsupported | Supported; a prefix of a sequence also returns the whole sequence's bytes for its tokens | Unverified |
@@ -281,7 +283,7 @@ arbitrary user callbacks.
 | MXFP8 GLU kernel on SM107 (`BlockScaledMoEGroupedGemmGluKernel`, Rubin) with `d_col` and `sfd_col_tensor` None | fprop | MXFP8 E4M3/E8M0 D_row and SFD_row; BF16 C; FP32 amax | Unsupported for this kernel | Unsupported for this kernel | As the full launch: byte equality of C, D_row and SFD_row with it, and of C, D_row, SFD_row and amax between an N cluster of 2 over one N tile and an N cluster of 1 over three launches (tested configurations); batch invariance unverified |
 | `grouped_gemm_glu_hadamard_wrapper_sm100`, `srelu` with `tanh_clamp_scale` and `rht_sign_mask` | fprop | FP4 inputs with E8M0 block scales; BF16 C/D; FP32 Amax and PostRhtAmax | Unsupported | Replay only (tested configurations) | Unverified |
 | `grouped_gemm_glu_hadamard_wrapper_sm100`, packed TMEM post-RHT amax | fprop | FP4 inputs; BF16 or FP16 C/D; FP32 Amax and PostRhtAmax | Unsupported | Unverified | Unverified |
-| `cutemok_forward` / `cutemok_backward` | fprop, bprop | BF16; MXFP8 routed weights | Unsupported | Unverified (SM100 MXFP8 replay checked; batch invariance and SM103 unverified) | Unsupported |
+| `cutemok_forward` / `cutemok_backward` | fprop, bprop | BF16; MXFP8 routed weights | Unsupported | Unverified (MXFP8 replay checked on SM100, BF16 replay checked on SM103 at EP1 and EP4. Batch invariance unverified) | Unsupported |
 | BF16 grouped GEMM kernels (`MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel`), `use_dynamic_sched=True` with `streaming_signal_capacity` (host or `device_layout` expert layout, optional PDL triggers), dense weights, (2, 1) cluster | fprop | BF16 A/B/C/D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations; bytes equal the stock dynamic scheduler's for every producer release order); SM103: Unverified | Supported (tested configurations; bytes equal the stock dynamic scheduler's for every producer release order) |
 | `MoEGroupedGemmBf16Kernel`, `use_dynamic_sched=True` with `streaming_output_notify` (`N_CHUNK`), dense weights | fprop | BF16 A/B/C/D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations, early-stopping and non-stopping extra clusters); SM103: Unverified | Supported (tested configurations, early-stopping and non-stopping extra clusters) |
 | `BlockScaledMoEGroupedGemmQuantKernel` (SM100, `quant/grouped_gemm_quant.py`; Rubin twin `quant/moe_blockscaled_grouped_gemm_quant_rubin.py` on SM107; both also through `grouped_gemm_quant_wrapper_sm100`), `use_dynamic_sched=True` with `streaming_output_notify` (`N_CHUNK`), dense weights, BF16 D | fprop | MXFP8 A/B (E4M3, E8M0 block scales); BF16 D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations: cluster (2, 1) and (1, 1), early-stopping and non-stopping extra clusters, chunk sizes); SM103: Unverified | Supported (tested configurations as on SM100; bytes equal the stock dynamic scheduler's; the claim-slot warm stress is a coverage gap) |
@@ -661,6 +663,27 @@ for replay, batch-invariance, and stress-test results.
   L0 checks compare all four variants on identical input bytes; L1 replays
   every legal configuration. Golden and batch-invariance checks remain L0.
   These statuses concern the selected depthwise engine, not fallback plans.
+- Small-spatial dense convolution: select `conv_small_dense` (FROST convolution
+  slot 2) with complete kernel and tuning-knob records and opt-in enabled. There is no separate
+  determinism switch. FP16/BF16 forward supports the ordered optional bias,
+  residual and ReLU suffix with FP32 intermediates. ReLU propagates NaN from
+  bias or residual inputs. Nonfinite numerical checks verify NaN locations and
+  infinity signs without asserting NaN payload bytes. Direct and vectorized-direct
+  recipes skip weights at out-of-image taps, so a NaN or Inf weight can leave
+  padded-edge outputs finite where other recipes and the reference produce NaN;
+  finite inputs are unaffected. Finite-input replay and batch comparisons
+  pin the same configuration; different reduction configurations need not return
+  identical bytes. Recipe selection and placement use per-sample geometry and
+  are independent of N within the supported batch range. Retuning may change
+  FP32 reduction association, as with ordinary graph GEMM split-K; retain the
+  complete engine/knob record when comparing bytes across plan rebuilds.
+  On SM90 and SM103, default placement leaves cuDNN first. SM90's MMA
+  configurations remain available explicitly or through autotune; SM103 has
+  no native local qualification. SM103 native compile/execute evidence is
+  supplied by the PR's FE GPU CI SM103 convolution lane; it remains unverified
+  until that lane passes.
+  The engine's geometry, compiler, alignment and workspace requirements apply.
+  Backward/dgrad/wgrad are unsupported; fallback plans are outside this contract.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;

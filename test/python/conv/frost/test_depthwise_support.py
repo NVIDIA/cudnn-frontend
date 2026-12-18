@@ -4,7 +4,8 @@
 from dataclasses import replace
 import pytest
 import cudnn
-from depthwise_test_utils import facts_for, assignments
+from conv_family_test_utils import assert_channels_last_required
+from depthwise_test_utils import FAMILY, facts_for, assignments
 
 pytestmark = pytest.mark.L0
 
@@ -18,7 +19,7 @@ def test_plain_convolution_only(monkeypatch, suffix):
 
     monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
     monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
-    with pytest.raises(NotImplementedError, match="suffix"):
+    with pytest.raises(NotImplementedError, match="plain convolution"):
         ConvDepthwiseEngine().check_support(graph_for(suffix=suffix))
 
 
@@ -78,15 +79,7 @@ def test_unqualified_declarations_decline_with_a_reason(change, reason):
 
 @pytest.mark.parametrize("tensor", ["image", "weight", "output"])
 def test_non_channels_last_declines_before_family_compilation(tensor):
-    from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
-    from depthwise_test_utils import graph_for
-
-    graph = graph_for()
-    desc = graph.nodes[0].outputs["Y"] if tensor == "output" else graph.nodes[0].inputs[tensor]
-    n, c, h, w = desc.dim
-    desc.set_stride((c * h * w + 1, h * w, w, 1))
-    with pytest.raises(NotImplementedError, match="channels-last"):
-        analyze(graph).require_2d()
+    assert_channels_last_required(FAMILY, tensor)
 
 
 @pytest.mark.parametrize("field", ["image", "output"])
@@ -101,12 +94,16 @@ def test_unsafe_address_domain_is_refused_without_allocation(field, elements):
         assert not indices_safe(huge, SELECTOR.schema.from_knobs(knobs))
 
 
-def test_single_legal_configuration_near_index_limit_supports_public_pin():
+def test_single_legal_configuration_near_index_limit_supports_public_pin(monkeypatch):
+    from cudnn.conv.frost import engine_base
     from cudnn.conv.frost.depthwise_configs import SELECTOR
     from cudnn.conv.frost.depthwise_engine import ConvDepthwiseEngine
     from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
+    from cudnn.frost import device
     from depthwise_test_utils import graph_for
 
+    monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
     graph = graph_for(n=12, c=1149, h=344, w=452)
     facts = analyze(graph).require_2d()
     legal, illegal = [SELECTOR.schema.from_knobs(knobs) for knobs in list(assignments())[-2:]]
