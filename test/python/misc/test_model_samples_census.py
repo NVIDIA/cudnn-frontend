@@ -320,6 +320,14 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "fi_mm_fp4",
         "cublaslt_fp8_gemm",
         "fi_decode_attention",
+        # the stages of one call of the gated attention block (a prompt pass's attention layer)
+        "attention_block_fp8_matmul",
+        "attention_block_qk_norm_rope",
+        "attention_block_cache_write",
+        "attention_block_attention_setup",
+        "attention_block_attention",
+        "attention_block_gate",
+        "attention_block_quantize_fp8",
     } and judged <= set(named), "a pattern of its own each"
     # the library's kernels: both classes of its 4-bit multiply under one id; for its 8-bit multiply the cuBLASLt kernel of
     # 8-bit operands and the library's own CUTLASS multiply (a mangled name), each in front of the family it would fall to
@@ -9937,7 +9945,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 61 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 73 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):

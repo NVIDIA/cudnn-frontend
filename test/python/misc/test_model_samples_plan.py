@@ -240,7 +240,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert {key: providers.ENTRY_NAMES[key] for key in row_scaled} == row_scaled, "the two entries no row of the model calls"
     assert providers.factories()["fe.norm_pair_quant_decode"] is fe.NormPairQuantDecodeBlock
     assert providers.factories()["fe.attention_gate_row_quant_decode"] is fe.AttentionGateRowQuantDecodeBlock
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 36 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 37 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and four entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, the row argmax, and the two above
@@ -255,9 +255,10 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert used_by_a_prompt_pass - used_by_the_model == {
         "torch_ref.gdn_prompt",
         "torch_ref.attention_prompt",
+        "fe.gated_attention_block_extend",
         "fe.gated_delta_net+torch_ref.gdn_chains",
         "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
-    }, "the two blocks a pass has and a step has not, and the two kernel rows of the first"
+    }, "the two blocks a pass has and a step has not, the two kernel rows of the first and the kernel row of the second"
     assert not used_by_the_model & set(row_scaled) and set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass | set(
         row_scaled
     ), "no key that no table names"
@@ -2163,8 +2164,9 @@ def test_one_provider_asks_for_a_paged_cache_and_every_other_plan_builds_the_pla
     asking = {key: factory.cache_page for key, factory in providers.factories().items() if getattr(factory, "cache_page", None) is not None}
     assert providers.BlockBase.cache_page is None and asking == {
         "fe.attention_prepare_decode": PAGE,
+        "fe.gated_attention_block_extend": PAGE,
         "flashinfer.decode_attention": PAGE,
-    }, "the adapter whose kernel writes a paged pool, and the adapter whose kernel reads it"
+    }, "the adapters whose kernels write a paged pool (a step's preparation, a pass's block), and the adapter whose kernel reads it"
     model = _tiny_model()
     for more in ({}, {"tokens": 4}, {"draft_tokens": 3}):
         assert Session(model, TextIO.synthetic(model.geometry.vocab), sequences=2, stack="reference", device="cpu", capacity=16, **more).cache_page() is None
@@ -2695,7 +2697,8 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
     assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains", "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"}
     own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains | own
+    passes_only = {"fe.gated_attention_block_extend"}  # the block of a pass: it writes a layer's scales in front of its launches, and no pass is recorded
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - passes_only | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):
@@ -5064,8 +5067,8 @@ def test_the_memory_sentence_counts_what_the_recorded_passes_of_a_drafter_keep(m
 
 @pytest.mark.cpu_only_test
 def test_a_state_holds_the_two_tables_only_where_a_block_of_its_sessions_plans_reads_them(monkeypatch):
-    """One adapter of the closed list reads the page table and the lengths (``Block.attended_tables``): the library's paged
-    decode attention.  A state of a run without such a block holds neither: its tables, its bytes and the memory
+    """Two adapters of the closed list read the page table and the lengths (``Block.attended_tables``): the library's paged
+    decode attention, and the block that serves the attention layer of a prompt pass.  A state of a run without such a block holds neither: its tables, its bytes and the memory
     sentence of its run do not follow the run's maximum length.  A session whose plans have a block that says so -- in its step's plan or in its prompt's, a part of a block that
     several rows serve included -- builds its state with both, for the session's maximum length; the family's
     arithmetic counts them to the byte and the memory sentence holds that count.  Such a block in a session whose
@@ -5077,7 +5080,15 @@ def test_a_state_holds_the_two_tables_only_where_a_block_of_its_sessions_plans_r
     from model_samples.state import DecodeState
 
     reading = [key for key, factory in providers.factories().items() if getattr(factory, "attended_tables", False)]
-    assert providers.BlockBase.attended_tables is False and blocks.BySite.attended_tables is False and reading == ["flashinfer.decode_attention"]
+    assert (
+        providers.BlockBase.attended_tables is False
+        and blocks.BySite.attended_tables is False
+        and reading
+        == [
+            "fe.gated_attention_block_extend",
+            "flashinfer.decode_attention",
+        ]
+    )
     tiny = _paged_model()
     text = TextIO.synthetic(tiny.geometry.vocab)
     kinds, shapes = tiny.geometry.layer_kinds, tiny.state_shapes()
