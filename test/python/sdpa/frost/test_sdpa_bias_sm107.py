@@ -115,6 +115,7 @@ def _caps(facts=None, knobs=None):
     return {s.name: s.capabilities for s in engines.ENGINE_SPECS}[_owner(facts, knobs)]
 
 
+@pytest.mark.cpu_only_test
 def test_row_claims_the_bias_on_the_derived_shapes_and_budgets():
     """The serving set and the S_kv budgets are DERIVED from the SMEM arithmetic (one function for the row, the adapter and the
     config factory, rule 8b'): 3 tiles at the 32-wide tile, 1 / 2 at the 64-wide one (cga 1 / 2), none at d128."""
@@ -220,6 +221,7 @@ def _resolve_dtypes(kw):
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _CELLS, ids=[c[0] for c in _CELLS])
 def test_row_accepts_and_declines_the_bias_and_kv_mask(name, fkw, kkw, accept):
     """The engine row's table: an accept is ``mismatch() is None`` and the selected flavor is a bias shape; a decline names its
@@ -236,6 +238,7 @@ def test_row_accepts_and_declines_the_bias_and_kv_mask(name, fkw, kkw, accept):
         assert engines._selected_d_shape(caps, f, knobs) in caps.bias_d_shapes, name
 
 
+@pytest.mark.cpu_only_test
 def test_heuristics_pick_the_narrowest_width_whose_block_holds_s_kv():
     """The row's knob-less eligibility and the heuristics' width agree (rule 8b'): a d64 PER-BATCH bias graph at S_kv 256 gets cga2
     plans (the one-batch-entry item's 2-tile block) and NO cga1 plan from ``recommend``, while a batch-BROADCAST bias at the same
@@ -387,6 +390,7 @@ def test_adapter_check_support_is_the_rows_twin(_rubin_device_for_the_adapter, n
     assert params.cta_mma == cta_mma, (name, params.cta_mma)
 
 
+@pytest.mark.cpu_only_test
 def test_config_factory_derives_the_block_and_raises_on_each_coupling():
     """Every block field follows the tile and the cga (frost-kernels s5 "bind the couplings"): the tile count from the carveout,
     256 rows, two 64-column boxes per 128-column tile, the 128-B swizzle, eight releasing warps, the descriptor-fed region under
@@ -438,6 +442,7 @@ def test_config_factory_derives_the_block_and_raises_on_each_coupling():
         c.make_cfg_d32(TemplateParams(dtype_qkv=2, cta_mma=1, tile_n=48))
 
 
+@pytest.mark.cpu_only_test
 def test_template_params_and_capabilities_are_appended():
     """The three TemplateParams fields default to the pre-bias record (every existing module key renders byte-identically) and
     retain their original order; later appended fields are legal."""
@@ -482,6 +487,7 @@ def test_template_params_and_capabilities_are_appended():
     ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_kernel_module_constants_and_mask_sites(monkeypatch):
     """The per-kernel constant ``BIAS_PRELOAD_CHUNKS`` is in its domain, the bias barriers ride ``make_classic_bars(bias_resident=,
@@ -571,6 +577,7 @@ def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, cta, extra, base_arm",
@@ -1020,6 +1027,7 @@ def _dense_plan_stand_in(kernel_file, *, scale):
     )  # fmt: skip
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", sorted(_D128_HOST_FILES))
 @pytest.mark.parametrize("sign", [1.0, -1.0], ids=["positive_scale", "negative_scale"])

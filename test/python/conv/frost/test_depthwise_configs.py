@@ -27,6 +27,7 @@ def test_bad_fast_config_is_always_rejected(stride):
         SELECTOR.validate(facts_for(stride=stride), config)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mutation", ["missing", "extra", "bool", "range", "variant"])
 def test_malformed_replay_is_rejected(mutation):
     from cudnn.conv.frost.depthwise_configs import SELECTOR
@@ -110,6 +111,7 @@ def test_depthwise_trails_without_applicable_placement_rules(monkeypatch):
     assert all(placement.position("conv_depthwise", facts, config) == placement.TRAIL for config in _fitted_candidates(facts))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("verdict", ["lead", "trail"])
 def test_depthwise_first_measured_candidate_transports_size_verdict(monkeypatch, verdict):
     from cudnn.conv.frost import placement
@@ -125,6 +127,7 @@ def test_depthwise_first_measured_candidate_transports_size_verdict(monkeypatch,
     assert seen == [facts]
 
 
+@pytest.mark.cpu_only_test
 def test_depthwise_unmeasured_candidate_skips_size_policy(monkeypatch):
     from cudnn.conv.frost import placement
 

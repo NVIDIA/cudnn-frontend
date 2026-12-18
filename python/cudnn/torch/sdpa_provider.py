@@ -38,10 +38,13 @@ goes in as the per-key ``kv_mask``, any other as the additive bias, in the
 Hybrid fallback to the C++ worker ops (bit-exact with the shadowed native
 kernel): dropout_p > 0, the padded dense backward (per-batch lengths), and an
 attn_bias no Python-API plan serves. Dense and varlen backward both run on the
-python API.
+python API. The backward reads ``torch.are_deterministic_algorithms_enabled()``: the
+Python API then plans a deterministic backward, and a fallback to the C++ worker,
+which has no deterministic plan, raises (or warns under ``warn_only=True``).
 """
 
 import math
+import warnings
 from typing import Optional
 
 import torch
@@ -159,12 +162,12 @@ def _bwd(
     # else runs on the python API, closing the last C++ hop in a dense
     # training step.
     served = None
+    deterministic = torch.are_deterministic_algorithms_enabled()
     if dropout_p == 0.0 and cum_seq_q is None:
         attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
         # aten hands us logsumexp as (B, H, S) fp32 — exactly the layout the dense
         # backward wants, modulo the trailing 1 the descriptor declares.
         lse = logsumexp if logsumexp.dim() == 4 else logsumexp.unsqueeze(-1)
-        deterministic = torch.are_deterministic_algorithms_enabled()
         if attn_bias is None:
             served = torch.ops.cudnn.sdpa_bwd(grad_out, query, key, value, out, lse, attn_scale, is_causal=is_causal, is_deterministic=deterministic)
         else:
@@ -178,6 +181,16 @@ def _bwd(
             except (cudnn.cudnnGraphNotSupportedError, ValueError):
                 pass  # no Python-API plan serves this bias: the C++ worker below runs it
     if served is None:
+        if deterministic:
+            # The C++ worker never requests a deterministic cuDNN plan: raise under
+            # torch.use_deterministic_algorithms(True), warn under warn_only=True.
+            message = (
+                "cuDNN SDPA backward with dropout, per-batch lengths or an attn_bias no deterministic plan serves "
+                "does not have a deterministic implementation, but torch.use_deterministic_algorithms(True) is set"
+            )
+            if not torch.is_deterministic_algorithms_warn_only_enabled():
+                raise RuntimeError(message)
+            warnings.warn(message, stacklevel=2)
         calls["bwd_cpp"] += 1
         return torch.ops.aten._cudnn_attention_backward(
             grad_out, query, key, value, out, logsumexp,

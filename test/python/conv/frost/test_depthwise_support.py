@@ -77,6 +77,7 @@ def test_unqualified_declarations_decline_with_a_reason(change, reason):
         require_supported(facts_for(**change))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("tensor", ["image", "weight", "output"])
 def test_non_channels_last_declines_before_family_compilation(tensor):
     assert_channels_last_required(FAMILY, tensor)

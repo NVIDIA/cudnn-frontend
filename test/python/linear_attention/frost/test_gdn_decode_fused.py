@@ -107,10 +107,12 @@ def call_check(ops, device_cc=(10, 0)):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_served_geometry_passes_the_host_checks():
     call_check(make_operands())
 
 
+@pytest.mark.cpu_only_test
 def test_default_cfg_is_the_measured_pick_per_rows():
     """The three forms of the default (measured on a cc 10.0 part with 148 SMs, every form bitwise with the reference kernel): the
     two-CTAs-per-head pair while ``rows x 96 <= SM count`` (the fastest form at rows 1), one CTA per SM while ``rows x 48 <= SM count``
@@ -131,6 +133,7 @@ def test_default_cfg_is_the_measured_pick_per_rows():
     assert kcfg.make_cfg() == cfg
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sm_count", (148, 152))
 def test_default_form_switches_where_the_grid_outgrows_the_sms(sm_count):
     """96 cluster CTAs at rows 1 fit 148 / 152 SMs (the pair), 192 at rows 2 do not; ``rows x 48`` CTAs: 144 at rows 3 fit (one CTA
@@ -151,6 +154,7 @@ def test_default_form_switches_where_the_grid_outgrows_the_sms(sm_count):
         kcfg.default_cfg(1, 0)
 
 
+@pytest.mark.cpu_only_test
 def test_default_cfg_on_the_cc100_reading_is_the_measured_pick_at_every_sm_count():
     """The cc 10.0 readings, explicit and as the defaults: the capped form IS two per SM there (three footprints by shared memory, two by
     the cap), so the pick is PAIR_CFG / CFG / CAPPED_CFG by the SM-count rule alone at every rows count -- the byte-identity pin of the
@@ -170,6 +174,7 @@ def test_default_cfg_on_the_cc100_reading_is_the_measured_pick_at_every_sm_count
     assert kcfg.part_readings(per_sm, optin) == _on(SM100_READING)
 
 
+@pytest.mark.cpu_only_test
 def test_default_cfg_on_the_cc120_reading_never_picks_a_cap_the_part_cannot_use():
     """The cc 12.0 readings (100 KB per SM, 99 KB opt-in) on 170 / 188 SMs: rows 1 the pair, rows 2 and up the one-CTA form -- two waves
     from rows 4 rather than CAPPED_CFG / STREAMED_CFG, whose cap keeps nothing co-resident on a 100 KB SM and spills; on 84 SMs the
@@ -202,6 +207,7 @@ def test_default_cfg_on_the_cc120_reading_never_picks_a_cap_the_part_cannot_use(
         kcfg.default_cfg(1, 170, per_sm, 0)
 
 
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     assert cudnn.GdnDecodeFused is entry.GdnDecodeFused, "the lazy cudnn-level export (import cudnn; cudnn.GdnDecodeFused) is the entry class"
     from cudnn.linear_attention import frost
@@ -212,6 +218,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
 # ---------------------------------------------------------------------------------------------------------------------------
 # the geometry: the default unchanged, the per-rank geometries derived, admitted and keyed
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_the_default_geometry_is_the_validated_one_and_its_constants_are_unchanged():
     """The default ``Geometry`` is the 16 K / 48 V / hidden 5120 one every form was validated at; the module constants name it; every
     module form carries it (the SAME object: a default-geometry pick is the module form itself, so the forms cache and the compile keys of
@@ -230,6 +237,7 @@ def test_the_default_geometry_is_the_validated_one_and_its_constants_are_unchang
     assert g.describe() == "16 K heads, 48 V heads x 128, hidden 5120"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", RANK_GEOMETRIES, ids=_gid)
 def test_a_rank_geometry_derives_its_constants_and_moves_nothing_but_the_geometry(g):
     """The derived constants of a per-rank geometry (the QKV channel layout, the output row, the V-per-K ratio, the BA chunk counts, the
@@ -262,6 +270,7 @@ def test_a_rank_geometry_derives_its_constants_and_moves_nothing_but_the_geometr
     assert kcfg.admissible(cfg) and kcfg.admissible(pair) and kcfg.first_fitting((cfg,)) is cfg
 
 
+@pytest.mark.cpu_only_test
 def test_geometry_envelope_declines_by_field():
     """Outside the envelope (a non-positive count, more than 16 K heads, more than 128 V heads, V heads not a multiple of the K heads, a
     hidden width that is not a multiple of 1024) is a ``ValueError`` naming the field at construction; the field-wise form of the same
@@ -293,6 +302,7 @@ def test_geometry_envelope_declines_by_field():
         kcfg.with_geometry(kcfg.CFG, None)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", RANK_GEOMETRIES, ids=_gid)
 def test_default_cfg_ladder_follows_the_geometry_v_heads(g):
     """The pick's regime switches move with the V heads per rank by the one rule (the pair while ``rows x 2 V <= SMs``, one CTA per SM while
@@ -314,6 +324,7 @@ def test_default_cfg_ladder_follows_the_geometry_v_heads(g):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", RANK_GEOMETRIES, ids=_gid)
 def test_host_checks_accept_the_rank_geometry_operands_and_decline_a_mismatch(g):
     """The entry's binding checks at a per-rank geometry: its operand shapes pass (the QKV slab width, the state slab per V head, the BA
@@ -341,6 +352,7 @@ def test_host_checks_accept_the_rank_geometry_operands_and_decline_a_mismatch(g)
         entry.check_support(*_binding_args(ops), device_cc=(10, 0), geometry=(g.K_HEADS, g.V_HEADS, g.HIDDEN))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", RANK_GEOMETRIES, ids=_gid)
 def test_entry_takes_the_geometry_and_keys_every_form_by_it(g):
     """An entry built for a per-rank geometry stamps it into every form it picks (the pick ladder at the geometry's V heads), sizes its
@@ -375,6 +387,7 @@ def test_entry_takes_the_geometry_and_keys_every_form_by_it(g):
     assert pdl.cfg_for(1) == replace(kcfg.PAIR_CFG, GEOM=g, PDL=True, PDL_RELEASE=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", [kcfg.DEFAULT_GEOMETRY] + RANK_GEOMETRIES, ids=_gid)
 def test_decode_ba_partition_covers_every_hidden_index_once(g):
     """The reference 128-thread BA partition the kernel loads and accumulates (``_ba_weight_loads`` / ``_ba_hidden_loads`` / ``_ba_dots``:
@@ -388,6 +401,7 @@ def test_decode_ba_partition_covers_every_hidden_index_once(g):
     assert seen == Counter(range(g.HIDDEN)), g
 
 
+@pytest.mark.cpu_only_test
 def test_rows_are_bounded_by_the_int32_row_address_headroom_at_wide_geometries():
     """The kernel forms its row addresses in 32-bit arithmetic: ``check_binding`` declines, by type and naming the geometry, a rows count
     whose widest row stride overflows 2^31 elements -- below ``MAX_ROWS`` only off the default geometry.  At the default geometry
@@ -436,6 +450,7 @@ def test_rows_are_bounded_by_the_int32_row_address_headroom_at_wide_geometries()
     entry.check_binding(*_binding_args(ops), geometry=deep)  # 63550 rows of contiguous operands are served
 
 
+@pytest.mark.cpu_only_test
 def test_geometry_envelope_takes_any_integral_and_holds_plain_ints():
     """A numpy integer (a config's field) constructs the same Geometry as the Python int; a bool never does; the fields are plain ints."""
     np = pytest.importorskip("numpy")
@@ -448,6 +463,7 @@ def test_geometry_envelope_takes_any_integral_and_holds_plain_ints():
     assert gdn_geometry.geometry_fields_off(True, 8, 8192) == {"K_HEADS": True}
 
 
+@pytest.mark.cpu_only_test
 def test_host_entry_keeps_the_one_cta_form_and_a_given_cfg_overrides_the_pick():
     k = entry.GdnDecodeFused("cpu", 1e-6)
     assert k.sm_count is None and not k.cfg_given
@@ -460,6 +476,7 @@ def test_host_entry_keeps_the_one_cta_form_and_a_given_cfg_overrides_the_pick():
     assert k8.cfg_given and k8.cfg_for(1) == k8.cfg_for(4) == given  # the override wins at every rows
 
 
+@pytest.mark.cpu_only_test
 def test_entry_on_a_99kb_part_picks_the_one_cta_form_past_the_pair_regime(monkeypatch):
     """Host-only, the device readers stubbed to the cc 12.0 readings and 170 SMs: the entry's pick reads the part -- the pair at rows 1,
     the one-CTA form from rows 2 on (two waves from rows 4, never CAPPED_CFG: the whole slab is one CTA per SM by shared memory there,
@@ -493,6 +510,7 @@ def test_entry_on_a_99kb_part_picks_the_one_cta_form_past_the_pair_regime(monkey
         entry.GdnDecodeFused("cuda:0", 1e-6, cfg=kcfg.PAIR_CFG)
 
 
+@pytest.mark.cpu_only_test
 def test_pdl_launch_knobs_apply_on_top_of_the_pick_and_of_a_given_cfg():
     """``pdl`` / ``pdl_release`` are launch knobs on top of whatever form serves: ``pdl=True`` sets ``PDL`` and ``PDL_RELEASE`` on every
     pick (the pair, the one-CTA and the capped forms alike; the release follows ``pdl`` unless said otherwise), a knob left None keeps the
@@ -516,6 +534,7 @@ def test_pdl_launch_knobs_apply_on_top_of_the_pick_and_of_a_given_cfg():
     assert plain.key(2, ops["x"], ops["cs"], ops["state"], ops["z"]) != pdl.key(2, ops["x"], ops["cs"], ops["state"], ops["z"])
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_knobs_validate():
     for tpr in (2, 4, 8, 16):  # at 256 threads: 1 x 64, 2 x 32, 4 x 16, 8 x 8 state values per thread
         cfg = kcfg.make_cfg(TPR=tpr)
@@ -585,6 +604,7 @@ def test_cfg_knobs_validate():
     assert kcfg.CONV_BULK_BYTES == 6144 and kcfg.STATE_SLAB_BYTES == 65536
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("per_sm, optin", PART_READINGS)
 @pytest.mark.parametrize("path", kcfg.STATE_LOAD_PATHS)
 def test_occupancy_pad_caps_the_ctas_per_sm_on_every_part_reading(per_sm, optin, path):
@@ -606,6 +626,7 @@ def test_occupancy_pad_caps_the_ctas_per_sm_on_every_part_reading(per_sm, optin,
         assert per_sm // per_cta == n and c.co_resident_ctas == 1, "the pad admits exactly n by shared memory; an uncapped form guarantees one by registers"
 
 
+@pytest.mark.cpu_only_test
 def test_cc120_reading_footprints_and_co_residency():
     """The cc 12.0 readings (100 KB per SM, 99 KB per-CTA opt-in) through the module's own arithmetic: the launch footprints of the forms
     (no pad fits beside a slab there: the natural footprints launch), which of them two can share an SM -- ``co_resident_ctas`` reads BOTH
@@ -640,6 +661,7 @@ def test_cc120_reading_footprints_and_co_residency():
     assert kcfg.make_cfg(TWO_CTAS_PER_HEAD=True, CTAS_PER_SM=0, MIN_CTAS_PER_SM=2, **_on(SM100_READING)).co_resident_ctas == 2
 
 
+@pytest.mark.cpu_only_test
 def test_state_box_bank_map_is_conflict_free_at_every_tpr():
     """The 8 lanes of a 128-bit shared-memory phase read 8 distinct bank quads: bank = 4 rg + (128 / TPR) tpr + 4 c4 (mod 32)."""
     forms = [(256, tpr, False) for tpr in (2, 4, 8, 16)] + [(128, 1, False)] + [(256, tpr, True) for tpr in (4, 8, 16)] + [(128, 2, True)]
@@ -657,6 +679,7 @@ def test_state_box_bank_map_is_conflict_free_at_every_tpr():
                     assert len(quads) == 8, (threads, tpr, two, c4, m, phase, sorted(quads))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation, exc, token",
     [
@@ -698,6 +721,7 @@ def test_typed_declines_name_the_operand(mutation, exc, token):
         call_check(ops)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     """The admission is two closed ranges of ``10 * major + minor``: SM100-class (cc 10.x) and SM120-class (cc 12.x) -- cc 12.0 is served,
     cc 12.1 structurally with it, while cc 9.x, 11.x (these kernels never ran there) and 13.x are declined by name, the decline naming
@@ -713,11 +737,13 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert not entry.cc_supported(None) and not hasattr(entry, "SUPPORTED_CC_MAJOR")
 
 
+@pytest.mark.cpu_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="CUDA tensors only"):
         call_check(make_operands(), device_cc=None)
 
 
+@pytest.mark.cpu_only_test
 def test_every_launch_re_checks_the_binding():
     """A compiled DSL entry accepts a tensor of another dtype or footprint silently, so the entry re-runs the binding checks on every
     launch, before the compiled kernel sees the pointers: with a kernel planted under the binding's compile key (rows, strides, the
@@ -743,6 +769,7 @@ def test_every_launch_re_checks_the_binding():
             _run(k, bad)
 
 
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     """With the entry's device given (a concrete CUDA ordinal), every operand must live on exactly it, type AND index: CPU operands of
     the served shapes and strides are a ``ValueError`` naming the operand and both devices -- host-only, no CUDA needed."""
@@ -756,6 +783,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
         entry.check_binding(*_binding_args(dict(ops, idx=ops["idx"].to("meta"))))  # without a device: x's
 
 
+@pytest.mark.cpu_only_test
 def test_entry_device_is_a_concrete_ordinal_that_guards_a_warm_cache_too(monkeypatch):
     """A CUDA entry resolves ``cuda`` to the current ordinal at construction, and a WARM entry (a kernel under the binding's compile key)
     still runs the device check before the compiled callable is looked up: CPU operands of the same shapes and strides (the key matches)
@@ -779,6 +807,7 @@ def test_entry_device_is_a_concrete_ordinal_that_guards_a_warm_cache_too(monkeyp
     assert not calls, "the planted kernel was never invoked"
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     """The kernel's 4.8.0 floor runs through the library's one version parser (cudnn.frost.buffers.cutedsl_too_old with the kernel's
     floor), so a prerelease of the floor compares as the floor and an internal build is never judged by the public numbering."""
@@ -803,6 +832,7 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert buffers.cutedsl_too_old(("nvidia-cutlass-dsl", "4.7.9"), floor=entry.DSL_FLOOR)
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     k = entry.GdnDecodeFused("cpu", 1e-6)
     a = make_operands(seed=1)
@@ -819,6 +849,7 @@ def test_compile_key_is_plan_time_only():
     assert k.cfg.SMEM_PER_SM_BYTES == kcfg.SM100_SMEM_PER_SM_BYTES  # a host entry keeps the module reading; a CUDA device replaces it
 
 
+@pytest.mark.cpu_only_test
 def test_debug_buffers_exist_under_debug_only():
     """Without DEBUG the kernel's three debug slots are compiled out (None), never bound to an allocation; a debug entry allocates them."""
     plain, debug = entry.GdnDecodeFused("cpu", 1e-6), entry.GdnDecodeFused("cpu", 1e-6, debug=True)
@@ -828,6 +859,7 @@ def test_debug_buffers_exist_under_debug_only():
     assert tuple(debug.outputs(ROWS)["convout"].shape) == (ROWS, kcfg.QKV_CHANNELS) and tuple(debug.outputs(ROWS)["baout"].shape) == (ROWS, 2 * kcfg.V_HEADS)
 
 
+@pytest.mark.cpu_only_test
 def test_flat_view_covers_the_footprint_with_16_byte_alignment():
     from cudnn.frost.buffers import cutedsl_requirement_error
 
@@ -854,6 +886,7 @@ def _plain_ints(shape):
     return all(type(v) is int for v in (*shape.grid, *shape.block, shape.shared_memory))
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_rows_count():
     """EVERY served rows count, 1 .. 65535, on the cc 10.0 readings at 148 SMs (the pick walks all three default forms there): the launch
     shape is the configuration arithmetic of the form ``cfg_for`` returns, and the form is that config's fields (the geometry nested)
@@ -871,6 +904,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_rows_count():
     assert {(c.TWO_CTAS_PER_HEAD, c.MIN_CTAS_PER_SM) for c in fields} == {(True, 1), (False, 1), (False, 2)}, "the three default forms were walked"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("pdl", (None, True))
 @pytest.mark.parametrize("g", [kcfg.DEFAULT_GEOMETRY] + RANK_GEOMETRIES, ids=_gid)
 @pytest.mark.parametrize("reading, sm_count", [(SM100_READING, 148), (SM100_READING, 152), (SM100_READING, 212), (SM120_READING, 170)])
@@ -894,6 +928,7 @@ def test_launch_facts_follow_the_part_the_geometry_and_the_launch_knobs(monkeypa
         assert (form["SMEM_PER_SM_BYTES"], form["SMEM_OPTIN_BYTES"]) == reading, "the part's readings are part of the form"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_shape_of_the_three_default_forms_on_the_cc100_readings():
     """The shapes of the three module forms, each given as an explicit ``cfg`` on the cc 10.0 readings: the values a profiler recorded
     for their launches on a cc 10.0 part (the device cell below repeats the comparison on whatever part runs it)."""
@@ -908,6 +943,7 @@ def test_launch_shape_of_the_three_default_forms_on_the_cc100_readings():
     assert threads128.launch_shape_for(3).block == (128, 1, 1) and threads128.launch_shape_for(3).grid == (48, 3, 1), "the block follows THREADS"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_rows_count():
     """The facts are plain data (ints, a JSON-serialisable form), a fresh object per call (a caller's edit reaches nothing of the entry)
     and typed declines for a rows count no launch of the entry serves: ``ValueError`` below one or off the integers (a ``bool``
@@ -943,6 +979,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_symbols_are_those_of_the_forms_compiled_for_the_rows_count():
     """Host-only, with stand-ins in the entry's compile cache: nothing compiled -> an empty tuple; the symbols of every compiled form of
     THAT rows count in THAT config, in compile order, without repeats (two operand layouts of one rows count are two compiled kernels);

@@ -1,13 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only tests of the model samples' helper layer (``samples/models/model_samples``): the provider and regime tables,
-the plan's row selection and its typed declines, the memory sentence on stated device facts and for a
-run of several sequence counts, the precision setting of the fallback multiply, the environment check on stated metadata,
-token choice, the stop rules, the call counts of a decode step, the import boundary of a dry plan, one decode on the CPU (a
-tiny geometry on the reference stack, replayed byte for byte), and the tie-out itself: what the band of the fused step and
-of a multiply accept and refuse on stated tensors, the token check against its declared band, and the checks of a whole run
-through stand-in providers with deliberate defects.  No GPU, no weights."""
+"""Check model-sample planning, memory estimates, token selection and replay.
+
+Most cases use stated device facts and stand-in providers. Recording decisions can query the CUDA device.
+"""
 
 import contextlib
 import dataclasses
@@ -25,6 +22,11 @@ pytestmark = [pytest.mark.L0]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 GIB = 1024**3
+#: the GPU classes the drafter's four kernel rows of the entries that take or form one scale per row name: a list of this
+#: module's own, on purpose not read from the table, which the cases below hold to it class by class
+DRAFT_ROW_SCALED_CLASSES = ((10, 0), (10, 3), (10, 7))
+#: the classes those cases resolve the drafter's table on, named by the rows or not: the list above decides what each expects
+DRAFT_PROBED_CLASSES = ((10, 0), (10, 1), (10, 3), (10, 7), (12, 0))
 
 
 #: the stack the host runs of this module are planned on where a run names none: a functional-validation stack, as the
@@ -61,18 +63,20 @@ def _plan(cc=(10, 0), sequences=1, stack="fe-cublas", overrides=None, layers=2, 
     return plan(model.provider_table, model.regimes, _facts(cc), sequences, 1, stack, overrides, model=model, **kwargs)
 
 
+@pytest.mark.cpu_only_test
 def test_every_block_has_a_provider_row_and_a_title():
     from model_samples.qwen_dense import QwenDense, configs
 
     assert set(configs.PROVIDERS) == set(configs.BLOCK_TITLES) == set(QwenDense().calls())
 
 
+@pytest.mark.cpu_only_test
 def test_the_drafters_plan_its_table_and_its_keys():
     """The drafter of a checkpoint as a model of a plan: its provider table resolved on stated facts in every stack, for any
     GPU class and any row count; every block with a last row for every stack -- a reference chain, or PyTorch's own
     launches for the lookup, SiLU x up and the token choice --, the blocks of ``entries`` and of ``on_kernels`` below
     with an entry of the package in front of it on the checked stacks (the token choice's for a list of 65,536 ids
-    alone; those of ``on_kernels``, nine of the 18 calls of a pass, on compute capability 10.0) and the blocks of
+    alone; those of ``on_kernels``, nine of the 18 calls of a pass, on the classes of ``DRAFT_ROW_SCALED_CLASSES``) and the blocks of
     ``library`` with a library call on ``native``; no row gates batch invariance, which no run of one sequence judges;
     the provider keys its pass added to the closed list; its call sites; and the two tables rendered from the data."""
     from model_samples import providers
@@ -139,8 +143,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
     entries.update({"draft.final_norm": "fe.add_norm_quant_decode", "draft.head.quantize": "fe.row_quantize_fp4_decode"})
     choice = {"draft.token_choice": "fe.row_argmax_decode"}  # the entry of one list size: 65,536 ids
     library = {core: "flashinfer.decode_attention", "draft.head": "flashinfer.mm_fp4_head"}  # the library's calls, on native alone
-    # four more blocks -- nine of the 18 calls -- have ONE kernel row above the chain, for the two checked stacks on compute
-    # capability 10.0 at the published widths and the rows its entry serves, with its form stated whole
+    # four more blocks -- nine of the 18 calls -- have ONE kernel row above the chain, for the two checked stacks on the classes
+    # of ``DRAFT_ROW_SCALED_CLASSES`` at the published widths and the rows its entry serves, with its form stated whole
     on_kernels = {
         "draft.pre_fc_norm": ("fe.norm_pair_quant_decode", (1, 1024), "norm_row_fp8"),
         "draft.projection": ("fe.fp8_projection_decode", (1, 32), "bf16_rounding_row"),
@@ -162,9 +166,12 @@ def test_the_drafters_plan_its_table_and_its_keys():
             continue
         key, served, band = on_kernels[block]
         kernel = rows[0]
-        assert (kernel.key, kernel.rows, kernel.band, kernel.stacks, kernel.classes) == (key, served, band, configs.CHECKED_STACKS, ("cc10.0",)), block
+        named = tuple(f"cc{major}.{minor}" for major, minor in DRAFT_ROW_SCALED_CLASSES)
+        assert (kernel.key, kernel.rows, kernel.band, kernel.stacks, kernel.classes) == (key, served, band, configs.CHECKED_STACKS, named), block
         assert kernel.fallback == "" and kernel.widths == configs.DRAFT_WIDTHS and kernel.serves_model(drafter) and not kernel.serves_model(None)
-        assert [kernel.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))] == [False, True, False, False], "the class the row was run on"
+        assert all(
+            kernel.serves_class(cc) == (cc in DRAFT_ROW_SCALED_CLASSES) for cc in ((8, 0), (12, 1), *DRAFT_PROBED_CLASSES)
+        ), "the classes the row names, each by its name, and no other"
         assert kernel.serves_run(1, 1) and kernel.serves_run(1, served[1]) and not kernel.serves_run(1, served[1] + 1), "the rows its entry serves"
         assert dict(kernel.form)["PDL"] is False and dict(kernel.form)["PDL_RELEASE"] is False, "an ordinary launch"
     # the row in front of it, for the four blocks of ``entries`` and the token choice: an entry of the package on the two checked stacks, on its GPU classes, at
@@ -241,7 +248,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert {key: providers.ENTRY_NAMES[key] for key in row_scaled} == row_scaled, "the two entries no row of the model calls"
     assert providers.factories()["fe.norm_pair_quant_decode"] is fe.NormPairQuantDecodeBlock
     assert providers.factories()["fe.attention_gate_row_quant_decode"] is fe.AttentionGateRowQuantDecodeBlock
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 36 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 37 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and four entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, the row argmax, and the two above
@@ -256,9 +263,10 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert used_by_a_prompt_pass - used_by_the_model == {
         "torch_ref.gdn_prompt",
         "torch_ref.attention_prompt",
+        "fe.gated_attention_block_extend",
         "fe.gated_delta_net+torch_ref.gdn_chains",
         "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
-    }, "the two blocks a pass has and a step has not, and the two kernel rows of the first"
+    }, "the two blocks a pass has and a step has not, the two kernel rows of the first and the kernel row of the second"
     assert not used_by_the_model & set(row_scaled) and set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass | set(
         row_scaled
     ), "no key that no table names"
@@ -268,8 +276,9 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert [name for name, captures in held.items() if captures] == list(own)
 
     # a dry plan in every stack: the last rows everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
-    # of ``entries`` are the entries' -- at one row per sequence and at the rows of a verify step alike --, on compute capability 10.0
-    # the four of ``on_kernels`` too, while the rows of the run are rows the entry serves, and on native the two blocks of the library's
+    # of ``entries`` are the entries' -- at one row per sequence and at the rows of a verify step alike --, on the classes of
+    # ``DRAFT_ROW_SCALED_CLASSES`` the four of ``on_kernels`` too, while the rows of the run are rows the entry serves, and on native the
+    # two blocks of the library's
     # calls; a drafter of 65,536 ids has the token choice on its entry there as well
     kernels = {
         "draft.attention.prepare": [("attention_prepare", "exact", "entry")],
@@ -283,7 +292,9 @@ def test_the_drafters_plan_its_table_and_its_keys():
     tables = {}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
         for model in (drafter, wide):
-            for cc, sequences, tokens in (((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1), ((10, 0), 1, 33), ((10, 3), 1, 1)):
+            runs = [((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1), ((10, 0), 1, 33), ((10, 3), 1, 1)]
+            runs += [(cc, 1, tokens) for cc in ((10, 1), (10, 3), (10, 7)) for tokens in (6, 33)]  # every probed class of 10.x, named or not
+            for cc, sequences, tokens in runs:
                 resolved = plan(table, model.regimes, DeviceFacts(cc), sequences, tokens, stack, model=model, source=model.table_source)
                 on_class = stack in configs.CHECKED_STACKS and cc[0] == 10
                 on_package = {**entries, **(choice if model is wide else {})} if on_class else {}
@@ -291,7 +302,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
                 on_scaled = {
                     block: key
                     for block, (key, rows, _) in on_kernels.items()
-                    if stack in configs.CHECKED_STACKS and cc == (10, 0) and sequences * tokens <= rows[1]
+                    if stack in configs.CHECKED_STACKS and cc in DRAFT_ROW_SCALED_CLASSES and sequences * tokens <= rows[1]
                 }
                 served = {block: {**on_package, **on_scaled}[block] for block in table if block in on_package or block in on_scaled}  # in table order
                 assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
@@ -323,8 +334,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
                 )
                 assert resolved.recordable() == cannot, (stack, cc, sequences, tokens)
                 assert bool(chained) == (
-                    stack != "native" or cc != (10, 0) or sequences * tokens > 32
-                ), "native on compute capability 10.0, at the rows its rows serve"
+                    stack != "native" or cc not in DRAFT_ROW_SCALED_CLASSES or sequences * tokens > 32
+                ), "native on a class the four rows name, at the rows its rows serve"
         text = plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, stack, model=drafter, source=drafter.table_source).table().splitlines()
         assert text[0] == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 1 sequence, cc 10.0)"
         by_provider = {
@@ -380,10 +391,13 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 13
     assert all(
         (rendered == configs.readme_table(drafter.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "pass"))
-        == (cc == (10, 0) and stack == "native")
+        == (cc in DRAFT_ROW_SCALED_CLASSES and stack == "native")
         for stack in configs.EVERY
-        for cc in ((10, 0), (12, 0))
+        for cc in DRAFT_PROBED_CLASSES
     ), "the table of native on the rows' classes: the entries' rows and the library's two calls"
+    # the family's page lists the classes of those four rows, one line a class, and has no other line of that form
+    listed = [line for line in (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8").splitlines() if line.startswith("- compute capability ")]
+    assert listed == [f"- compute capability {major}.{minor}" for major, minor in DRAFT_ROW_SCALED_CLASSES], listed
     entries_alone = configs.readme_table(drafter.calls_text(), "fe-entries", (10, 0), table, configs.DRAFTER_BLOCK_TITLES, "pass")
     assert "flashinfer" in rendered and "flashinfer" not in entries_alone and "cudnn.AttentionPrepareDecode" in entries_alone
     assert "fe.row_quantize_fp8_decode" in rendered and "cudnn.RowQuantizeFp8Decode [WIDTH 17408, PDL False, PDL_RELEASE False]" in rendered
@@ -396,6 +410,70 @@ def test_the_drafters_plan_its_table_and_its_keys():
     )
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", DRAFT_PROBED_CLASSES, ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_the_drafters_row_scaled_rows_serve_a_class_they_name_and_no_other(cc):
+    """The four kernel rows of the drafter's entries that take or form one scale per row, on the stated facts of one GPU
+    class at a time (``DRAFT_PROBED_CLASSES``).  What a class expects follows from this module's own list of the classes
+    the rows name (``DRAFT_ROW_SCALED_CLASSES``), not from the table.
+
+    On a class the rows name, on the two checked stacks: each of the four blocks is on its kernel row from one row to the
+    last row count its row serves, and one row further it is on its chain.  On ``native`` both plans of a step's passes
+    -- one row per sequence, and the rows of a verify step at 1, 3 and 5 draft tokens -- say that a recorded launch
+    sequence can hold them; on ``fe-entries`` the attention core's chain is why it cannot.  Refused on such a class too:
+    the stacks that are not checked, a block the caller put on its chain (that block alone, and the pass is then not
+    recorded, by its name), a drafter of other widths, and -- for the recording alone -- a draft vocabulary whose count
+    of ids is no multiple of 8, which keeps the head on its reference multiply.
+
+    On a class the rows do not name -- another class of compute capability 10.x, or 12.x -- none of the four is on its
+    kernel row at any row count on any stack, and the pass is not recorded: the first of the four says so by name."""
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+
+    named = cc in DRAFT_ROW_SCALED_CLASSES
+    last = {"draft.pre_fc_norm": 1024, "draft.projection": 32, "draft.norm_quantize": 1024, "draft.gate_quantize": 160}
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced())
+    assert drafter.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE == 0, "a list the library's row of the head serves"
+
+    def resolved(stack, rows, model=drafter, overrides=None):
+        return plan(configs.DRAFTER_PROVIDERS, model.regimes, DeviceFacts(cc), 1, rows, stack, overrides, model=model, source=model.table_source)
+
+    def on_kernels(found):
+        served = {block for block in last if found[block].provider == "cuDNN FE"}
+        assert all(found.rows[block].fallback == ("" if block in served else "reference chain") for block in last)
+        return served
+
+    def chained(block, fallback="reference chain"):
+        return f"{block} is on a fallback row of this stack ({fallback}), which a recorded launch sequence cannot hold"
+
+    first = chained("draft.pre_fc_norm")  # the first block of a pass that has a chain
+    # accept and reject by rows: the first and the last row count each row serves, and one row past each
+    for stack in configs.CHECKED_STACKS:
+        for rows in (1, 2, 4, 6, 32, 33, 160, 161, 1024, 1025):
+            assert on_kernels(resolved(stack, rows)) == ({block for block, most in last.items() if rows <= most} if named else set()), (stack, rows)
+    # the passes of a step at 1, 3 and 5 draft tokens: one row per sequence, and the rows of the verify step in front of the first pass
+    for rows in (1, 2, 4, 6):
+        assert resolved("native", rows).recordable() == ("" if named else first), rows
+        core = chained("draft.attention.core", "reference chain over the drafter's own attention cache")
+        assert resolved("fe-entries", rows).recordable() == (core if named else first), rows
+    assert resolved("native", 33).recordable() == (chained("draft.projection") if named else first), "past the multiply's rows"
+    # reject: a stack that is not checked
+    for stack in ("fe-cublas", "reference"):
+        assert on_kernels(resolved(stack, 1)) == set() and resolved(stack, 1).recordable() == first, stack
+    # reject: a block the caller put on its chain -- that block alone
+    selected = resolved("native", 1, overrides={"draft.gate_quantize": "torch_ref.gate_row_quantize"})
+    assert on_kernels(selected) == (set(last) - {"draft.gate_quantize"} if named else set())
+    assert selected.recordable() == (chained("draft.gate_quantize") if named else first)
+    # reject: a drafter of other widths than the published ones
+    narrow = QwenDenseDrafter.seeded(_tiny_model())
+    assert all(on_kernels(resolved(stack, 1, model=narrow)) == set() for stack in configs.CHECKED_STACKS)
+    # reject, for the recording alone: a list whose count of ids is no multiple of 8 -- the four rows serve it, the head's does not
+    off = QwenDenseDrafter.seeded(QwenDense.reduced(), rows=drafter.listed_ids - 2)
+    assert off.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE == 6 and on_kernels(resolved("native", 1, model=off)) == (set(last) if named else set())
+    assert resolved("native", 1, model=off).recordable() == (chained("draft.head") if named else first)
+
+
+@pytest.mark.cpu_only_test
 def test_call_counts_of_a_decode_step():
     from model_samples.qwen_dense import QwenDense
 
@@ -407,6 +485,7 @@ def test_call_counts_of_a_decode_step():
         QwenDense.reduced(0)
 
 
+@pytest.mark.cpu_only_test
 def test_plan_selects_the_first_matching_row_of_the_stack_and_prints_it():
     plan = _plan()
     assert plan.rows["linear_attention.step"].key == "fe.gdn_decode_fused" and plan["linear_attention.step"].provider == "cuDNN FE"
@@ -418,6 +497,7 @@ def test_plan_selects_the_first_matching_row_of_the_stack_and_prints_it():
     assert {row.key.split(".")[0].split("+")[0] for row in reference.rows.values()} <= {"torch_ref", "torch"}
 
 
+@pytest.mark.cpu_only_test
 def test_a_row_no_test_runs_is_printed_as_unverified():
     from dataclasses import replace
 
@@ -432,6 +512,7 @@ def test_a_row_no_test_runs_is_printed_as_unverified():
     assert "unverified in CI" not in _plan().table()
 
 
+@pytest.mark.cpu_only_test
 def test_a_row_outside_the_stack_is_never_selected():
     from model_samples.blocks import ProviderRow, select_row
 
@@ -453,6 +534,7 @@ def test_a_row_outside_the_stack_is_never_selected():
         select_row("b", rows, _facts(), 1, 1, "fe-cublas", key="torch.argmax")
 
 
+@pytest.mark.cpu_only_test
 def test_a_declined_row_is_a_skip_and_a_contract_violation_a_value_error():
     from model_samples.blocks import parse_overrides
 
@@ -472,6 +554,7 @@ def test_a_declined_row_is_a_skip_and_a_contract_violation_a_value_error():
         parse_overrides(["mlp.down"])
 
 
+@pytest.mark.cpu_only_test
 def test_an_older_package_without_the_decode_step_is_a_skip_that_names_the_fix(monkeypatch):
     import cudnn
     from model_samples.providers import fe
@@ -489,6 +572,7 @@ def test_an_older_package_without_the_decode_step_is_a_skip_that_names_the_fix(m
     assert hasattr(cudnn, "GdnDecodeFused")
 
 
+@pytest.mark.cpu_only_test
 def test_a_pre_release_of_the_dsl_is_read_by_its_numbers(monkeypatch):
     """The fused step states a floor for the CuTe DSL.  A version is compared by the leading digits of its first three
     fields: a release candidate of a later version serves, one of the floor itself does not, and the SKIP names what it read."""
@@ -529,6 +613,7 @@ def test_a_pre_release_of_the_dsl_is_read_by_its_numbers(monkeypatch):
         _plan()
 
 
+@pytest.mark.cpu_only_test
 def test_memory_sentence_on_stated_device_facts():
     from model_samples.blocks import DeviceFacts
     from model_samples.qwen_dense import QwenDense, configs
@@ -551,6 +636,7 @@ def test_memory_sentence_on_stated_device_facts():
     assert "free memory on this GPU" not in str(skip.value), "freeing memory cannot help there, and the sentence does not ask for it"
 
 
+@pytest.mark.cpu_only_test
 def test_every_count_of_a_run_is_planned_before_the_first_load(monkeypatch):
     """The first session plans the sessions that follow it on its weights, and its memory sentence covers the whole run
     against what is free before anything is loaded: a later count can decline only there."""
@@ -630,6 +716,7 @@ def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, envi
         sys.path[:] = paths
 
 
+@pytest.mark.cpu_only_test
 def test_the_sample_declines_before_its_first_load_and_checks_the_gpu_before_the_environment(monkeypatch, capsys):
     """Every sequence count is planned before anything is loaded, so a SKIP cannot follow a check that ran; and the
     environment check comes after the plan, so a GPU the sample does not serve skips whatever is installed."""
@@ -667,6 +754,7 @@ def test_the_sample_declines_before_its_first_load_and_checks_the_gpu_before_the
     assert "[00] cuDNN Frontend 1.33.0 (editable checkout, source hash 0123456789ab; distribution 1.33.0)" in out and "SKIP" not in out
 
 
+@pytest.mark.cpu_only_test
 def test_the_fallback_multiply_asks_for_the_fp32_accumulator_and_restores_the_setting(monkeypatch):
     """PyTorch lets cuBLAS reduce the partial sums of a bf16 multiply in bf16 by default; the fallback multiply switches that
     off for its own call and leaves the caller's setting as it found it."""
@@ -695,6 +783,7 @@ def test_the_fallback_multiply_asks_for_the_fp32_accumulator_and_restores_the_se
     assert seen == [False, False], "the partial sums stay in the fp32 accumulator during the call"
 
 
+@pytest.mark.cpu_only_test
 def test_check_environment_on_stated_metadata():
     import model_samples
 
@@ -712,6 +801,7 @@ def test_check_environment_on_stated_metadata():
         model_samples.check_environment(sources=(), probe=lambda sources: dict(facts, editable=False, distribution_version="1.32.3"))
 
 
+@pytest.mark.cpu_only_test
 def test_token_choice_and_stop_rules():
     from model_samples.loop import StopRule
     from model_samples.sampling import greedy, margin
@@ -727,6 +817,7 @@ def test_token_choice_and_stop_rules():
         StopRule(eos_ids=(), max_new_tokens=0)
 
 
+@pytest.mark.cpu_only_test
 def test_a_dry_plan_imports_nothing_beyond_the_package_pytorch_and_the_standard_library():
     """In a fresh interpreter: after ``cudnn`` (with its decode entry resolved) and PyTorch are loaded, importing the helper layer
     and planning on stated device facts adds only ``model_samples`` and standard-library modules."""
@@ -752,11 +843,12 @@ print("TABLE", "cudnn.GdnDecodeFused" in table)
     assert "ADDED []" in done.stdout and "TABLE True" in done.stdout, done.stdout + done.stderr
 
 
-def _tiny_model():
+def _tiny_model(layers=None):
+    """The tiny geometry: one layer of each kind; ``layers``: that many layers, the last ones of the published order."""
     from model_samples.qwen_dense import Geometry, QwenDense
 
     geometry = Geometry(
-        layer_kinds=("linear_attention", "full_attention"),
+        layer_kinds=("linear_attention", "full_attention") if layers is None else Geometry().layer_kinds[-layers:],
         hidden=64,
         vocab=272,
         mlp=96,
@@ -782,6 +874,7 @@ def _tiny_session(sequences, stack="reference"):
     return session, text
 
 
+@pytest.mark.cpu_only_test
 def test_reference_stack_decodes_a_tiny_geometry_on_the_cpu_and_replays_byte_for_byte():
     from model_samples.tie_out import bytes_equal
 
@@ -833,6 +926,7 @@ def _judged_step(calls, rows=2, defect=None):
     return stats
 
 
+@pytest.mark.cpu_only_test
 def test_the_fused_step_is_judged_per_sequence_and_value_head():
     """One value head of one sequence is one block of the step's launch grid.  A defect confined to such a cell is a small
     share of a run's bytes and state, so the band also holds every cell to a share of its own."""
@@ -884,6 +978,7 @@ def test_the_fused_step_is_judged_per_sequence_and_value_head():
     assert not _judged_step(4, defect=beyond_the_cap_once).ok
 
 
+@pytest.mark.cpu_only_test
 def test_a_value_that_is_not_finite_fails_its_block():
     """A NaN is not a tie: Python's ``max(x, nan)`` keeps ``x`` and a comparison with a NaN is false, so the bands ask for
     finite values and judge element by element."""
@@ -919,6 +1014,7 @@ def test_a_value_that_is_not_finite_fails_its_block():
     assert "largest distance nan" in multiply(nan, ref).line()
 
 
+@pytest.mark.cpu_only_test
 def test_the_token_check_has_a_declared_band_and_can_fail():
     """The logits band is declared in bf16 units of the run's largest reference logit, not taken from the run's own distance:
     a band that follows the distance forces the tokens to be equal at every decidable step and can never fail."""
@@ -951,6 +1047,7 @@ def test_the_token_check_has_a_declared_band_and_can_fail():
     assert not held and "NON-FINITE LOGITS" in text, text
 
 
+@pytest.mark.cpu_only_test
 def test_a_model_without_a_declared_band_reports_its_token_line_and_fails_only_on_logits_that_are_not_finite():
     """A checkpoint read from local disk declares no logits band (``configs.CHECKPOINT_LOGITS_BAND_UNITS``): no band both
     passes two correct stacks and fails a wrong one there.  Its token line is reported: a finite distance of any size holds
@@ -997,6 +1094,167 @@ def test_a_model_without_a_declared_band_reports_its_token_line_and_fails_only_o
     assert not checks.ok and "NON-FINITE LOGITS" in _line(checks, "tokens") and _line(checks, "tokens").endswith("FAIL"), checks.text()
 
 
+@pytest.mark.cpu_only_test
+def test_the_logits_band_is_a_gate_as_deep_as_it_is_validated():
+    """The seeded model's band of 4 bf16 units is validated up to ``configs.LOGITS_BAND_VALIDATED_LAYERS`` layers.
+    ``tie_out.logits_band`` hands a line of the token check the band and, for a deeper model, the clause that says the
+    distance is reported.  The number is the same at every depth; a model that declares no band has none at any depth,
+    and a family that names no depth holds its band at every depth."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense, configs
+
+    assert (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS) == (4.0, 8), "the band is not widened; the depth it is validated at"
+    assert (QwenDense.logits_band_units, QwenDense.logits_band_layers) == (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS)
+    for layers in (1, 2, 4, 8):
+        assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, ""), f"{layers} layers: a gate"
+    for layers in (9, 16, 17, 32, 48, 64):
+        clause = f"a gate up to 8 layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
+        assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, clause), f"{layers} layers: the same number, reported"
+    assert tie_out.logits_band(QwenDense())[1].startswith("a gate up to 8 layers: at 64 layers "), "the published geometry"
+    for layers in (2, 8, 9, 16, 17, 64):  # what ``QwenDense.describe`` makes of a checkpoint: no band, at any depth
+        model = QwenDense.reduced(layers)
+        model.logits_band_units = configs.CHECKPOINT_LOGITS_BAND_UNITS
+        assert tie_out.logits_band(model) == (None, ""), f"{layers} layers: the reported line of a model without a band, as it was"
+    no_depth = SimpleNamespace(logits_band_units=2, geometry=SimpleNamespace(layer_kinds=("linear_attention",) * 99))
+    assert tie_out.logits_band(no_depth) == (2.0, ""), "a family that names no validated depth holds its band at every depth"
+    # the family README names that depth where it describes the flag and the two lines that hold the band
+    page = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    for sentence in (
+        f"The logits band of the seeded model (4 bf16 units of the largest reference logit) is a gate up to {depth} layers, the depth it is validated at.",
+        f"is a gate here up to {depth} layers (`configs.py`: `LOGITS_BAND_VALIDATED_LAYERS`), the depth it is validated at",
+        f"With more than {depth} seeded layers (`--layers`) the line therefore prints the distance beside the band, held to nothing, and ends in `REPORTED`",
+        f"The band is a gate up to {depth} seeded layers, the depth it is validated at (`configs.py`: `LOGITS_BAND_VALIDATED_LAYERS`)",
+    ):
+        assert sentence in page, sentence
+
+
+@pytest.mark.cpu_only_test
+def test_a_token_check_of_a_deeper_model_reports_the_distance_and_fails_on_a_wrong_token():
+    """Above the validated depth ``token_check`` is handed the reason (``logits_band``).  The distance is then printed beside
+    the band and judged against nothing; the tokens stay gated by the band's margin rule, and so do finite logits.
+    Without the reason the same logits fail the band."""
+    from model_samples import tie_out
+    from model_samples.sampling import greedy
+
+    reason = "a gate up to 8 layers: at 9 layers the distance is reported and the greedy tokens stay gated"
+    logits = torch.tensor([[[64.0, 1.0, 0.0, -3.0]], [[2.0, 70.0, 69.5, 0.0]]], dtype=torch.bfloat16)  # 2 steps of 1 sequence
+    ids = torch.stack([greedy(step) for step in logits])
+
+    def moved(by, step=0, at=1):
+        out = logits.clone()
+        out[step, 0, at] += by
+        return out
+
+    # the largest logit is 70: one bf16 unit there is 0.5, the band is 1; three units are outside it
+    held, text = tie_out.token_check(moved(1.5), logits, ids, ids, 2.0)
+    assert not held and text.endswith("largest logit distance 1.5 = 3.00 bf16 units of the largest logit  [band: 2 units = 1, declared]"), text
+    held, text = tie_out.token_check(moved(1.5), logits, ids, ids, 2.0, reason)
+    assert held and "1 of 1 decidable greedy tokens equal to the reference; 1 near-ties" in text, text
+    assert text.endswith(f"largest logit distance 1.5 = 3.00 bf16 units of the largest logit  [band: 2 units = 1, declared; {reason}]"), text
+    assert tie_out.token_check(moved(40.0), logits, ids, ids, 2.0, reason)[0], "a distance of any finite size: reported, with every decidable token equal"
+    other = ids.clone()
+    other[1, 0] = 2
+    assert tie_out.token_check(logits, logits, other, ids, 2.0, reason)[0], "another token at a near-tie is counted, not failed"
+    other[0, 0] = 3
+    held, text = tie_out.token_check(logits, logits, other, ids, 2.0, reason)
+    assert not held and "0 of 1 decidable greedy tokens equal to the reference" in text and "largest logit distance 0 = 0.00 bf16 units" in text, text
+    for unusable in (moved(float("nan"), step=1, at=3), moved(float("inf"))):
+        held, text = tie_out.token_check(unusable, logits, ids, ids, 2.0, reason)
+        assert not held and "NON-FINITE LOGITS" in text, text
+    held, text = tie_out.token_check(logits, moved(float("nan")), ids, ids, 2.0, reason)
+    assert not held and "NON-FINITE LOGITS" in text, "a reference that is not finite fails the line too"
+    # a model without a band is given no reason: its reported line is what it was
+    held, text = tie_out.token_check(moved(40.0), logits, ids, ids, None)
+    assert held and text.endswith("[no band is declared for this model: reported, gated on finite logits]") and "decidable" not in text, text
+
+
+@pytest.mark.cpu_only_test
+def test_the_margin_rule_of_a_deeper_model_is_the_rule_of_the_validated_depth():
+    """Above the validated depth the greedy tokens stay gated by the margin rule the band has up to it: a step decides its
+    token where the reference's margin exceeds ``LOGITS_FACTOR`` times the band, and no wider multiple.  With the band and
+    the reason of a seeded model one layer deeper than the band is validated at (``tie_out.logits_band``), another token
+    at a step whose margin is three times the band, or just above twice the band, fails the check as it does at that
+    depth; at twice the band and below, the step is a near-tie at both depths, counted and not failed."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.sampling import greedy
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    assert tie_out.LOGITS_FACTOR == 2.0, "the multiple of the band above which a margin decides a token"
+    for layers in (depth, depth + 1):
+        band_units, reported = tie_out.logits_band(QwenDense.reduced(layers))
+        assert band_units == configs.LOGITS_BAND_UNITS and bool(reported) == (layers > depth), (layers, band_units, reported)
+        # the largest logit is 70: one bf16 unit there is 0.5, the band of 4 units is 2, and a margin above 4 decides the token
+        for gap, decided in ((6.0, True), (4.5, True), (4.0, False), (3.0, False)):
+            logits = torch.tensor([[[70.0, 70.0 - gap, 0.0, -3.0]]], dtype=torch.bfloat16)  # 1 step of 1 sequence
+            ids = torch.stack([greedy(step) for step in logits])
+            held, text = tie_out.token_check(logits, logits, (ids + 1) % 4, ids, band_units, reported)  # the runner-up in place of the greedy token
+            counted = f"0 of {int(decided)} decidable greedy tokens equal to the reference; {int(not decided)} near-ties"
+            assert held == (not decided) and counted in text, f"{layers} layers, a margin of {gap}: {text}"
+            assert "largest logit distance 0 = 0.00 bf16 units of the largest logit  [band: 4 units = 2, declared" in text, text
+
+
+@pytest.mark.cpu_only_test
+def test_the_token_line_of_a_run_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above():
+    """A run of the tiny widths whose down projection returns, in every layer, every element one bf16 value further from zero:
+    inside the band of its block, so the block lines pass, and many units from the reference at the logits, every greedy
+    token equal.  With as many layers as the band is validated at, the ``tokens`` line fails and so does the run; with
+    one layer more the line prints the distance beside the band as REPORTED -- never PASS -- and the run holds.  A wrong
+    token fails the line and the run above that depth too, and a model without a band is reported as it was."""
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated"
+
+    def one_value_off(product, weight):
+        if weight.data.shape == (64, 96):  # the down projection: the bf16 bit pattern one further, of either sign
+            product = (product.clone().view(torch.int16) + 1).view(torch.bfloat16)
+        return product
+
+    def another_token(product, weight):
+        if weight.data.shape == (272, 64):  # the output head: every logit one id further
+            product = product.roll(1, dims=-1)
+        return product
+
+    def failing(checks):
+        return [line.split()[0] for line in checks.lines if line.endswith("FAIL")]
+
+    def units(line):
+        return float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
+
+    for layers in (depth, depth + 1):
+        clean = _checked_run(1, layers=layers)
+        assert clean.ok and "largest logit distance 0 = 0.00 bf16 units" in _line(clean, "tokens"), clean.text()
+        assert _line(clean, "tokens").endswith("declared]    PASS" if layers == depth else f"declared; {reason}]    REPORTED"), clean.text()
+
+    at = _checked_run(1, multiply_defect=one_value_off, layers=depth)
+    line = _line(at, "tokens")
+    assert not at.ok and failing(at) == ["tokens"], at.text()
+    assert "7 of 7 decidable greedy tokens equal to the reference; 0 near-ties" in line and units(line) > 2 * configs.LOGITS_BAND_UNITS, line
+    assert line.endswith("  [band: 4 units = 0.125, declared]    FAIL"), line
+
+    above = _checked_run(1, multiply_defect=one_value_off, layers=depth + 1)
+    line = _line(above, "tokens")
+    assert above.ok and failing(above) == [], above.text()
+    assert "7 of 7 decidable greedy tokens equal to the reference; 0 near-ties" in line and units(line) > 2 * configs.LOGITS_BAND_UNITS, line
+    assert line.endswith(f"  [band: 4 units = 0.125, declared; {reason}]    REPORTED") and "PASS" not in line, line
+
+    wrong = _checked_run(1, multiply_defect=another_token, layers=depth + 1)
+    line = _line(wrong, "tokens")
+    assert not wrong.ok and "tokens" in failing(wrong) and line.endswith(f"declared; {reason}]    FAIL"), wrong.text()
+    equal, decidable = (int(count) for count in line.split("stack's; ", 1)[1].split(" decidable", 1)[0].split(" of "))
+    assert equal < decidable, f"a token that is not the reference's where its margin decides it: {line}"
+
+    unbanded = _checked_run(1, multiply_defect=one_value_off, band=None, layers=depth + 1)
+    line = _line(unbanded, "tokens")
+    assert unbanded.ok and line.endswith("[no band is declared for this model: reported, gated on finite logits]    REPORTED"), unbanded.text()
+    assert "decidable" not in line and "a gate up to" not in line, line
+
+
+@pytest.mark.cpu_only_test
 def test_the_traced_pass_tells_a_failure_of_the_profiler_from_a_failure_of_a_step(monkeypatch):
     """Where the profiler cannot start or stop, the report says why and the run goes on.  An error raised by a step under
     the profiler is the step's: it leaves the traced pass as it is, and is never printed as a missing trace."""
@@ -1045,11 +1303,12 @@ def test_the_traced_pass_tells_a_failure_of_the_profiler_from_a_failure_of_a_ste
     assert timing.trace_steps(out_of_memory, 1) == (None, "this PyTorch build records no kernel activity")
 
 
-def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declared"):
+def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declared", layers=None):
     """One decode of the tiny geometry on the CPU through the ``fe-cublas`` rows and the sample's checks of it.  Every provider
     of that stack is replaced by a stand-in that runs the reference's own arithmetic under another type -- the tie-out then
     judges it with the row's band, and a clean run is exact on any host -- plus a deliberate defect.  ``band`` replaces the
-    model's declared logits band (``None``: a model that declares none)."""
+    model's declared logits band (``None``: a model that declares none).  ``layers``: the tiny widths with that many
+    layers (``_tiny_model``)."""
     import model_samples
     from model_samples import blocks, tie_out
     from model_samples.providers import factories, torch_ref
@@ -1070,7 +1329,7 @@ def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declar
         pass
 
     stand_ins = {"fe.gdn_decode_fused": Step, "cublas.bf16_dequantized": Multiply, "cublas.bf16_dequantized+torch_ref.silu_mul_quantize": GateUp}
-    model = _tiny_model()
+    model = _tiny_model(layers)
     if band != "declared":
         model.logits_band_units = band
     text = model_samples.TextIO.synthetic(model.geometry.vocab)
@@ -1105,6 +1364,7 @@ def _sample_script(monkeypatch):
     return sample
 
 
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_run_hold_on_exact_stand_ins_and_fail_on_a_nan():
     from model_samples import tie_out
 
@@ -1136,6 +1396,7 @@ def test_the_checks_of_a_run_hold_on_exact_stand_ins_and_fail_on_a_nan():
     assert not checks.ok and "NON-FINITE VALUES" in _line(checks, "linear_attention.step"), checks.text()
 
 
+@pytest.mark.cpu_only_test
 def test_a_run_that_judged_no_provider_block_is_reported_and_never_a_pass(monkeypatch):
     """``--provider`` can put every judged block on its reference row.  Such a run compares the reference with itself: its
     blocks line is ``REPORTED`` and its last line ``RAN``, as for ``--stack reference``.  ``PASS`` is kept for a run in
@@ -1176,6 +1437,7 @@ def test_a_run_that_judged_no_provider_block_is_reported_and_never_a_pass(monkey
     assert sample._verdict("reference", True, 0) == "RAN reference stack (no provider checked)"
 
 
+@pytest.mark.cpu_only_test
 def test_the_samples_loop_says_what_comes_next_before_the_phases_that_print_nothing(monkeypatch, capsys):
     """The sample's own loop function on a CPU session of the tiny geometry: one line before the prompt and the decode loop,
     one before the checks; the report and the text stand between them, so a reader of a long run knows what it waits for."""
@@ -1205,6 +1467,7 @@ def test_the_samples_loop_says_what_comes_next_before_the_phases_that_print_noth
     assert out.startswith("[00] decoding: 3 prompt tokens through the decode step, then up to 4 new tokens and a traced pass; ") and "[00] checks on" not in out
 
 
+@pytest.mark.cpu_only_test
 def test_the_samples_flags_say_what_they_apply_to_and_none_is_ignored_in_silence(monkeypatch, capsys):
     """The defaults of the two kinds of run, the flags that belong to one kind only, and the help text: it names the
     requirement file, what a checkpoint run needs and where the rest is written."""
@@ -1251,6 +1514,7 @@ def test_the_samples_flags_say_what_they_apply_to_and_none_is_ignored_in_silence
         assert part in shown, part
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariance_covers_every_sequence_of_the_batch():
     """The sequence that runs alone rotates with the step, so a row other than the first that reads its neighbour is seen."""
 
@@ -1264,6 +1528,7 @@ def test_batch_invariance_covers_every_sequence_of_the_batch():
     assert "linear_attention.step DIFFERS (gated)" in line and "linear_attention.step (2 of 7 calls)" in line and line.endswith("FAIL"), line
 
 
+@pytest.mark.cpu_only_test
 def test_the_traced_pass_is_read_from_kernel_activity_records():
     """A step of the loop ends in its one host read, which the records show as a device-to-host copy: the records up to
     and including it are one step.  GPU busy is the union of the intervals, idle the rest of the step's span."""
@@ -1318,6 +1583,7 @@ def test_the_traced_pass_is_read_from_kernel_activity_records():
     assert "rate                  not printed for a reduced model" in reduced.text() and "bytes per step        reduced model: model 17.92 GB" in reduced.text()
 
 
+@pytest.mark.cpu_only_test
 def test_a_session_traces_only_what_it_recorded_and_keeps_its_run(monkeypatch):
     """The traced pass replays the recorded inputs from a zero state on a record of its own and puts the run's state and
     record back, also when a step under the profiler raises.  A stand-in for the profiler runs the steps here, on the CPU."""
@@ -1364,6 +1630,7 @@ def test_a_session_traces_only_what_it_recorded_and_keeps_its_run(monkeypatch):
     assert ids.shape == (1,)
 
 
+@pytest.mark.cpu_only_test
 def test_the_published_model_states_its_bytes_and_its_memory_need(monkeypatch):
     """The published geometry by arithmetic on its tensor list: what a step reads in the stored formats, what this stack
     moves instead, and the memory sentence of a run with every weight held as a bf16 copy -- on a GPU that has less, a
@@ -1398,6 +1665,7 @@ def test_the_published_model_states_its_bytes_and_its_memory_need(monkeypatch):
     assert "this stack needs about 59." in table and "80.0 GiB are free" in table and "add_norm_quantize        129" in table and "48 / 16" in table
 
 
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_long_run_cover_its_first_steps_and_print_a_second_reference():
     from model_samples import Session, tie_out
 
@@ -1418,6 +1686,7 @@ def test_the_checks_of_a_long_run_cover_its_first_steps_and_print_a_second_refer
     assert bounded.record.count == 7 and tie_out.run_checks(bounded, prompt_tokens=7).lines[0] == "checks (1 sequence, the first 5 steps: 5 prompt + 0 decode)"
 
 
+@pytest.mark.cpu_only_test
 def test_one_session_with_two_plans_keeps_the_forms_both_read_and_counts_one_state(monkeypatch):
     """A session built with ``draft_tokens=`` has a verify plan and a decode plan, on ONE state.  On stated facts (compute
     capability 10.0, 148 SMs, stack ``native``, the published geometry): its load keeps the forms both plans read -- as a
@@ -1534,6 +1803,7 @@ def test_one_session_with_two_plans_keeps_the_forms_both_read_and_counts_one_sta
 # --------------------------------------------------------------------------- a run with draft tokens: its plan, its verdict, its help
 
 
+@pytest.mark.cpu_only_test
 def test_a_run_with_draft_tokens_plans_every_kind_of_step_before_its_first_load(monkeypatch, capsys):
     """``main()`` of the program with draft tokens (``--draft-tokens 5``, or a client's object) on stated device facts, up
     to its first load.  The plain plan, the verify
@@ -1606,6 +1876,7 @@ def test_a_run_with_draft_tokens_plans_every_kind_of_step_before_its_first_load(
     capsys.readouterr()
 
 
+@pytest.mark.cpu_only_test
 def test_both_kinds_of_run_end_in_the_same_verdict(monkeypatch):
     """The last line of a run is one function for both kinds of run, each under its own tag: a failed check is
     ``FAIL`` on every stack -- a run with draft tokens compares on the reference stack too --, then the reference stack's
@@ -1628,6 +1899,7 @@ def test_both_kinds_of_run_end_in_the_same_verdict(monkeypatch):
     assert len(answers) == 5, "PASS, FAIL and three kinds of RAN: SKIP and ERROR are printed by main()"
 
 
+@pytest.mark.cpu_only_test
 def test_the_help_states_the_memory_of_a_plain_checkpoint_run_as_the_tree_computes_it(monkeypatch):
     """The memory figures the help text states for a plain run of the 27B checkpoint, per stack and GPU class, are the memory
     sentence of such a run at the published widths on stated facts (one sequence, the default context length), and the classes
@@ -1661,6 +1933,7 @@ def test_the_help_states_the_memory_of_a_plain_checkpoint_run_as_the_tree_comput
         assert part in said, part
 
 
+@pytest.mark.cpu_only_test
 def test_the_help_states_the_memory_of_a_run_with_draft_tokens_as_the_tree_computes_it(monkeypatch):
     """The memory figures the help text states for a run with draft tokens, per stack and GPU class, are the one memory
     sentence of such a run at the published widths on stated facts: a plain session and a session with the drafter (65,536
@@ -1761,6 +2034,7 @@ def _written(plain, paged, positions, seed=0):
     return keys, values
 
 
+@pytest.mark.cpu_only_test
 def test_a_state_builds_the_plain_cache_or_a_pool_of_pages():
     """``page=None`` builds exactly the tensors a state had: two per attention layer, ``[sequences, kv heads, capacity, head
     width]``.  ``page=64`` builds per attention layer ONE zero pool ``[sequences x pages, kv heads, 64, 2 x head width]``
@@ -1807,6 +2081,7 @@ def test_a_state_builds_the_plain_cache_or_a_pool_of_pages():
     assert without.table is None and without.bytes() == DecodeState(("linear_attention",), 3, 130, KV_SHAPES, "cpu").bytes()
 
 
+@pytest.mark.cpu_only_test
 def test_a_write_lands_on_the_page_and_the_row_of_its_position_and_nowhere_else():
     """``write(position, k, v)`` of sequence ``i`` lands at ``pool[i x pages + position // 64, :, position % 64]``, keys in the
     first half of the last axis and values in the second -- computed here, not by the class -- and every other byte of
@@ -1836,6 +2111,7 @@ def test_a_write_lands_on_the_page_and_the_row_of_its_position_and_nowhere_else(
         assert _same(tensor, was)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("pages", [None, 5])
 def test_the_keys_and_values_of_a_pool_are_those_of_the_plain_cache(pages):
     """``keys(n, dtype)`` / ``values(n, dtype)``: the first ``n`` positions of every sequence, ``[sequences, kv heads, n, head
@@ -1865,6 +2141,7 @@ def test_the_keys_and_values_of_a_pool_are_those_of_the_plain_cache(pages):
     assert bool((least.pool[0] == 1).all()), "always a copy"
 
 
+@pytest.mark.cpu_only_test
 def test_the_two_reference_chains_write_and_read_either_layout():
     """The attention preparation and the attention core of the reference chain on a plain cache and on a paged one, positions
     0 to 66 at three sequences: the same queries, gates and attention outputs, byte for byte.  And what the preparation
@@ -1891,6 +2168,7 @@ def test_the_two_reference_chains_write_and_read_either_layout():
     assert _same(paged.layers[0].keys(67, torch.float64), plain.layers[0].keys(67, torch.float64))
 
 
+@pytest.mark.cpu_only_test
 def test_a_paged_cache_answers_what_the_plain_cache_answers():
     """Everything a check asks of a cache -- the sequences that own some rows of a step (``rows``), where a sequence lives
     (``of``), the cache as a decode step takes it (``first_token``), ``tensors``, and of the state ``snapshot``,
@@ -1972,6 +2250,7 @@ def test_a_paged_cache_answers_what_the_plain_cache_answers():
     ), "the capacity rounded up to a page: 62 positions more per sequence"
 
 
+@pytest.mark.cpu_only_test
 def test_the_position_and_slot_tables_of_a_paged_state():
     """``PageTable``: what a kernel that prepares the operands of a paged attention reads beside the pool.  ``cos_sin``
     ``[capacity, rotary width]`` bf16, per position the cosines and then the sines, each row what the reference chain
@@ -2065,6 +2344,7 @@ def test_the_position_and_slot_tables_of_a_paged_state():
         PageTable.build(sequences, tokens, capacity, PAGE, 2, table.cos_sin, "cpu")
 
 
+@pytest.mark.cpu_only_test
 def test_a_paged_cache_takes_the_tables_of_its_own_pool_and_no_others():
     """A slot is an index into ONE pool, and a row of the tables the rows of ONE step shape.  Tables built for other
     sequences, other pages per sequence, another page or other tokens per sequence would hand a kernel slots past the
@@ -2110,6 +2390,7 @@ def test_a_paged_cache_takes_the_tables_of_its_own_pool_and_no_others():
         cache.rows(8, 16)  # the rows 8 to 15 of a step would be sequences 2 and 3
 
 
+@pytest.mark.cpu_only_test
 def test_one_provider_asks_for_a_paged_cache_and_every_other_plan_builds_the_plain_one():
     """Two adapters of the closed list name a page, and the same one: the attention preparation's entry, whose kernel writes a
     pool of pages, and the library's paged decode attention, whose kernel reads that pool.  So a plan builds a pool where
@@ -2122,8 +2403,9 @@ def test_one_provider_asks_for_a_paged_cache_and_every_other_plan_builds_the_pla
     asking = {key: factory.cache_page for key, factory in providers.factories().items() if getattr(factory, "cache_page", None) is not None}
     assert providers.BlockBase.cache_page is None and asking == {
         "fe.attention_prepare_decode": PAGE,
+        "fe.gated_attention_block_extend": PAGE,
         "flashinfer.decode_attention": PAGE,
-    }, "the adapter whose kernel writes a paged pool, and the adapter whose kernel reads it"
+    }, "the adapters whose kernels write a paged pool (a step's preparation, a pass's block), and the adapter whose kernel reads it"
     model = _tiny_model()
     for more in ({}, {"tokens": 4}, {"draft_tokens": 3}):
         assert Session(model, TextIO.synthetic(model.geometry.vocab), sequences=2, stack="reference", device="cpu", capacity=16, **more).cache_page() is None
@@ -2174,6 +2456,7 @@ def _decoded(session, prompts, steps):
     return chosen, session.record.logits[: session.record.count].clone(), standing
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sequences", [1, 3])
 def test_a_session_on_a_paged_cache_is_the_session_on_the_plain_one_byte_for_byte(sequences):
     """Two sessions of the reference stack on one load: in one the attention preparation is a stand-in that asks for a cache
@@ -2255,6 +2538,7 @@ def _judged_run(defect=None):
     return tie_out.run_checks(session, prompt_tokens=60)
 
 
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_run_on_a_paged_cache_judge_the_block_that_asked_for_it():
     """The checks of a run whose attention preparation asks for a paged cache, over steps that cross positions 63 / 64 at
     three sequences.  The stand-in is another type than the reference chain and its row names a band, so it is judged:
@@ -2278,6 +2562,7 @@ def test_the_checks_of_a_run_on_a_paged_cache_judge_the_block_that_asked_for_it(
     assert not failed.ok and "STATE DIFFERS" in line and line.endswith("[band: bitwise]  FAIL"), failed.text()
 
 
+@pytest.mark.cpu_only_test
 def test_two_layouts_in_one_session_are_a_wrong_table_and_the_memory_sentence_counts_the_pool_and_the_tables(monkeypatch):
     """A session has one state, so the blocks of its plans ask for one layout of its attention cache: two pages -- inside a
     plan, or in the two plans of a session that verifies behind its prompt -- are a ``ValueError`` that names the blocks
@@ -2432,6 +2717,7 @@ TABLE_CASES = (
 )
 
 
+@pytest.mark.cpu_only_test
 def test_a_session_holds_the_runs_maximum_length_and_hands_it_to_every_block_of_its_plans():
     """``Session(max_model_len=)`` is the positions a sequence of the run may reach at most.  Left out it is the session's
     capacity; below the capacity it is a ``ValueError`` that names both; so is a value that is no whole number from 1.
@@ -2455,6 +2741,7 @@ def test_a_session_holds_the_runs_maximum_length_and_hands_it_to_every_block_of_
             Session(model, text, max_model_len=wrong, **common)
 
 
+@pytest.mark.cpu_only_test
 def test_the_page_table_and_the_lengths_of_a_paged_state():
     """What a kernel that reads a paged cache is handed beside the pool, built with a state that is given the run's
     maximum length (``DecodeState(max_model_len=)``).  ``blocks`` int32 ``[sequences + 1, width]``: row ``i`` names the pages
@@ -2488,6 +2775,7 @@ def test_the_page_table_and_the_lengths_of_a_paged_state():
         assert table.first_token().blocks is table.blocks, f"{case}: one page table for both kinds of step"
 
 
+@pytest.mark.cpu_only_test
 def test_a_paged_cache_hands_out_its_rows_of_the_two_tables_as_views():
     """``PagedKvCache.attended(position)`` -> the page-table rows of this object's sequences and the positions each of them
     holds after the step that starts at ``position``: views inside the state's two tables -- the same memory, contiguous,
@@ -2531,6 +2819,7 @@ def test_a_paged_cache_hands_out_its_rows_of_the_two_tables_as_views():
             DecodeState(("full_attention",), sequences, capacity, KV_SHAPES, "cpu", tokens, page=PAGE, max_model_len=wrong)
 
 
+@pytest.mark.cpu_only_test
 def test_the_cursor_holds_the_rows_of_one_position_at_fixed_addresses():
     """``DecodeState.step_cursor()``: what a recorded decode step reads at fixed addresses.  At every position of a state,
     at 1 and at 4 sequences and across a page boundary, the rows of the cursor are the rows ``at`` and ``attended`` hand
@@ -2629,6 +2918,7 @@ def test_the_cursor_holds_the_rows_of_one_position_at_fixed_addresses():
         DecodeState(("linear_attention",), 2, 70, KV_SHAPES, "cpu", page=PAGE).step_cursor()
 
 
+@pytest.mark.cpu_only_test
 def test_a_plan_says_whether_its_step_can_be_recorded():
     """``Plan.recordable()``: whether a step of the plan can be recorded once as a launch sequence and replayed, from the
     adapters' own data (``Block.captures``) and before anything is built.  The adapters that say yes are the closed
@@ -2646,7 +2936,8 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
     assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains", "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"}
     own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains | own
+    passes_only = {"fe.gated_attention_block_extend"}  # the block of a pass: it writes a layer's scales in front of its launches, and no pass is recorded
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - passes_only | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):
@@ -2695,11 +2986,16 @@ class _StandInGraph:
     tensors the first pass returned (a replay writes where the recorded pass allocated) and takes the host's side of
     it back, which a replay never moves.  So a replay computes the step from the ids buffer and the cursor's rows, at
     fixed addresses, as a recorded sequence does.  ``session`` is set by the test; ``refuse`` makes the next pass raise
-    behind its last launch; ``stated`` is what ``nodes()`` answers; every graph that was built is in ``built``."""
+    behind its last launch; ``stated`` is what ``nodes()`` answers; every graph that was built is in ``built``.
+
+    As a build that keeps the recorded sequence, the stand-in makes the launchable form of a sequence where it is asked
+    to (``instantiate``) and, where it was not, at the first replay: ``launchable`` is what the test said was running
+    then (``inside``), ``None`` until then."""
 
     session = None
     refuse = None
     stated = None
+    inside = "outside every request"
     built: list = []
 
     @staticmethod
@@ -2708,14 +3004,19 @@ class _StandInGraph:
 
     def __init__(self, device):
         self.device, self.body, self.out, self.replays, self.released = device, None, None, 0, False
+        self.launchable = None
         type(self).built.append(self)
 
     @staticmethod
     def fixed(state) -> tuple:
         """``(cursors, tensors)``: the cursors of ``state`` -- its step's and, on a state of several tokens per sequence,
-        its prompt's -- and every tensor a recorded step of it reads or writes at a fixed address beside the state's own:
-        the cursors' ids and rows, the kept-count row, the kept rows, the pair."""
-        tables = (state.table, state.table.single)
+        its prompt's, and those of its drafter's cache where the passes of a drafter are recorded -- and every tensor a
+        recorded step of it reads or writes at a fixed address beside the state's own: the cursors' ids and rows, the
+        kept-count row, the kept rows, the pair."""
+        tables = [state.table, state.table.single]
+        draft = getattr(state.draft, "table", None)
+        if draft is not None:
+            tables += [draft, draft.single]
         cursors = [table.cursor for table in tables if table is not None and table.cursor is not None]
         held = [t for cursor in cursors for t in (cursor.ids, cursor.positions, cursor.slots, cursor.lengths)]
         if state.pair is not None:
@@ -2742,12 +3043,18 @@ class _StandInGraph:
         self.body, self.out = body, tuple(torch.zeros_like(t) for t in out)  # what a recorded pass returns holds nothing yet
         return self.out
 
+    def instantiate(self):
+        if self.launchable is None:
+            self.launchable = type(self).inside
+
     def replay(self):
         assert not self.released, "a released sequence is not replayed"
+        self.instantiate()  # a sequence that was not made launchable where it was recorded is, in front of its first launch
         self.replays += 1  # the launch is issued, whatever the pass then does
         session = type(self).session
         state = session.state
         host = (state.position, state.hidden, state.greedy, state.verify_steps, session._calls)
+        python, rows = session.python_calls, session._draft_rows  # a replay launches no block from Python
         accounts = [cursor.position for cursor in self.on]
         for cursor in self.on:
             cursor.on = True
@@ -2761,6 +3068,7 @@ class _StandInGraph:
             if self.slots_on:
                 state.slots.on = False
             state.position, state.hidden, state.greedy, state.verify_steps, session._calls = host
+            session.python_calls, session._draft_rows = python, rows
         for kept, new in zip(self.out, out):
             kept.copy_(new)
 
@@ -2772,7 +3080,7 @@ class _StandInGraph:
 
 
 @contextlib.contextmanager
-def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False, **more):
+def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False, passes=False, **more):
     """Inside: a session of the tiny model on the CPU whose step is recorded and replayed through ``_StandInGraph``: the
     reference stack with every block said to be held by a recorded sequence, and an attention preparation that asks
     for a paged cache with its tables and READS them the way an adapter to a kernel does -- the rows ``at`` and
@@ -2785,7 +3093,12 @@ def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False
 
     ``follow``: the two stand-ins compute with what they READ and hold nothing -- the position of the rows, the count of
     the row -- as a kernel does.  For the planted faults: a wrong row then moves the bytes of the step, where the
-    default raises at the first wrong row."""
+    default raises at the first wrong row.  ``follow="all"``: so does the attention preparation of the drafter's
+    passes, on the rows of the drafter's cache; its lengths are still held to the rows it read.
+
+    ``passes``: whether the drafter's plans say that a recorded sequence can hold their calls.  ``False`` leaves one
+    block of the drafter's one-row plan saying no, the form in which the verify step is recorded and the drafter's
+    passes are launched from Python: a plan on a fallback row, an installation that declines the capture."""
     import model_samples
     from model_samples import loop, providers
     from model_samples.qwen_dense import QwenDenseDrafter
@@ -2811,6 +3124,13 @@ def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False
             _, lengths = cache.attended(position)
             if follow and cache.table is session.state.table:  # a verify step of the session: at the position its rows name
                 return chain(self, qkv, cache, int(positions[0, 0]), params)
+            drafts = getattr(session.state.draft, "table", None)
+            if (
+                follow == "all" and drafts is not None and (cache.table is drafts or cache.table is drafts.single)
+            ):  # a pass of the drafter, as a kernel reads it
+                at = int(positions[0, 0])
+                assert lengths.tolist() == [at + cache.tokens] * cache.sequences, f"the lengths of the drafter's rows at {at}: {lengths.tolist()}"
+                return chain(self, qkv, cache, at, params)
             # a step's rows stand sequence by sequence; a window of the cache (a check runs some sequences alone) keeps its own slots
             rows = [(cache.first + i, t) for i in range(cache.sequences) for t in range(cache.tokens)]
             assert positions.tolist() == [[position + t for _, t in rows]] * 3, f"the position rows at {position}: {positions.tolist()}"
@@ -2829,8 +3149,14 @@ def _recording(monkeypatch, sequences=1, capacity=80, capture=True, follow=False
 
         stand_in.__call__, recurrent.__call__ = reads_the_rows, reads_the_count
         session.plan_table()
-        session.load()
-        yield session, Graph
+        if not passes and session.draft_plan is not None:
+            session.draft_plan["draft.silu_mul"].captures = False
+        try:
+            session.load()
+            yield session, Graph
+        finally:
+            if not passes and session.draft_plan is not None:
+                del session.draft_plan["draft.silu_mul"].captures
 
 
 def _prompts(session, length, seed=2):
@@ -2838,6 +3164,7 @@ def _prompts(session, length, seed=2):
     return [torch.randint(0, session.model.geometry.vocab, (length,), generator=generator) for _ in range(session.sequences)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sequences", [1, 3])
 def test_a_recorded_request_is_the_request_launched_from_python(monkeypatch, sequences):
     """A session that records its step (``Session(capture=True)``) against the same session launched from Python, on the
@@ -2883,6 +3210,7 @@ def test_a_recorded_request_is_the_request_launched_from_python(monkeypatch, seq
         assert session.recorded is None and graphs.built[2].released
 
 
+@pytest.mark.cpu_only_test
 def test_a_replay_past_the_capacity_is_refused_and_launches_nothing(monkeypatch):
     """The capacity test stands in front of every replay: a recorded sequence runs no Python, so the test a step launched
     from Python makes is made by the session.  The step past the capacity is the ``ValueError`` of a session launched
@@ -2905,6 +3233,7 @@ def test_a_replay_past_the_capacity_is_refused_and_launches_nothing(monkeypatch)
         assert session.state.position == 20 and graph.replays == 40
 
 
+@pytest.mark.cpu_only_test
 def test_a_replayed_step_feeds_what_it_is_handed(monkeypatch):
     """``Session.step(ids)`` feeds ``ids``.  A recorded sequence feeds on its own buffer, which its last launch but three
     writes with the ids it chose, and a replayed step returns that buffer: handed it back the session copies nothing,
@@ -2949,6 +3278,7 @@ def test_a_replayed_step_feeds_what_it_is_handed(monkeypatch):
         assert _same(eager.record.logits[:9], logits)
 
 
+@pytest.mark.cpu_only_test
 def test_a_replayed_step_feeds_the_returned_ids_as_they_were_changed_in_place(monkeypatch):
     """The tensor a replayed step returns is the buffer the next replay's lookup reads, so ids CHANGED IN PLACE in it and
     handed back are the ids the step is fed: changed through the tensor itself, through an alias of its memory whose
@@ -3008,6 +3338,7 @@ def test_a_replayed_step_feeds_the_returned_ids_as_they_were_changed_in_place(mo
         assert _same(session.record.inputs[5], want[0]) and _same(session.record.logits[5], want[2]) and read == want[3]
 
 
+@pytest.mark.cpu_only_test
 def test_the_cursor_follows_the_states_position_in_front_of_every_replay(monkeypatch):
     """One host integer says where the cursor's rows stand, and every replay holds it against the state's position: where
     the two differ the rows are set from the tables first.  So replays behind steps launched from Python, behind a
@@ -3050,6 +3381,7 @@ def test_the_cursor_follows_the_states_position_in_front_of_every_replay(monkeyp
         assert again[0] == want[0] and cursor.position == 72
 
 
+@pytest.mark.cpu_only_test
 def test_the_first_replay_behind_a_prompt_pass_sets_the_cursor(monkeypatch):
     """A session that records its step and feeds its prompt in prompt passes.  A pass is launched from Python and leaves
     the cursor of the recorded step alone -- the ids buffer, the position rows and the host integer that says where
@@ -3137,6 +3469,7 @@ def test_the_first_replay_behind_a_prompt_pass_sets_the_cursor(monkeypatch):
             session.step(ids)
 
 
+@pytest.mark.cpu_only_test
 def test_a_recorded_step_is_replayed_on_its_own_state_alone(monkeypatch):
     """A recorded sequence writes the memory of the state it was recorded on, and remembers that state: a replay on another
     is a ``ValueError`` that launches nothing.  A session whose state was exchanged without a reset -- the traced pass
@@ -3156,6 +3489,7 @@ def test_a_recorded_step_is_replayed_on_its_own_state_alone(monkeypatch):
         assert session.recorded.cursor is other.table.cursor and other.table.cursor is not own.table.cursor
 
 
+@pytest.mark.cpu_only_test
 def test_a_declined_capture_leaves_the_session_as_it_was(monkeypatch):
     """The net under the plan's data: a pass that the installation refuses.  The session is as it was -- the host position,
     the count of block calls, what a step left on the state, every byte of the state -- no sequence is kept, the reason
@@ -3213,26 +3547,34 @@ def _stream(monkeypatch, prompt, new):
     return [ids[0] for ids in chosen]
 
 
-def _speculated(session, prompt, stream, schedule, between=None):
+def _speculated(session, prompt, stream, schedule, between=None, unforced=False):
     """A prompt and one step of speculative decoding per entry of ``schedule`` -- how many drafted tokens the step is drafted
     to keep --, as a run's loop makes them: ``speculate`` on forced drafts, the ONE host read of the pair, the greedy
     rule on the host, ``accept``.  ``between(index)`` runs in front of step ``index``.  Returns what a test compares,
     by line: the pairs as the host read them, the kept counts, the tokens, the record (windows, chosen ids, logits, the
     drafter's proposals), the prompt's record, what the state stands on, the drafter's whole pool, the last
     final-norm rows.  The drafts of a step follow the tokens the walk has produced, as far as the plain stream
-    reaches: a walk that was moved back (a restored snapshot) drafts from the stream's end."""
+    reaches: a walk that was moved back (a restored snapshot) drafts from the stream's end.
+
+    A session of several sequences is fed the prompt and the drafts in every sequence: one count for the set.
+    ``unforced``: the steps verify what the drafter proposed -- the window as the passes left it -- and keep what the
+    greedy rule keeps of it; ``schedule`` then says how many steps."""
     from model_samples import sampling, tie_out
 
-    k, vocab = session.draft_tokens, session.model.geometry.vocab
-    produced = list(session.read(session.prefill([prompt])))
+    k, vocab, rows = session.draft_tokens, session.model.geometry.vocab, session.sequences
+    produced = list(session.read(session.prefill([prompt] * rows)))[:1]
+    session.python_behind_prompt = session.python_calls  # the block calls launched from Python up to the first step
     pairs, counts = [], []
     for index, length in enumerate(schedule):
         if between is not None:
             between(index)
-        drafts = tie_out.forced_drafts(stream[min(len(produced), len(stream) - k - 1) :], length, k, vocab)
-        pair = session.read(session.speculate(torch.tensor([drafts], dtype=torch.int32)))
-        ((window, greedy),) = pair
-        counts.append(sampling.accepted(window, greedy))
+        force = None
+        if not unforced:
+            drafts = tie_out.forced_drafts(stream[min(len(produced), len(stream) - k - 1) :], length, k, vocab)
+            force = torch.tensor([drafts] * rows, dtype=torch.int32)
+        pair = session.read(session.speculate(force))
+        window, greedy = pair[0]
+        counts.append(sampling.accepted([window for window, _ in pair], [chosen for _, chosen in pair]))
         session.accept(counts[-1])
         produced += greedy[: counts[-1] + 1]
         pairs.append(pair)
@@ -3265,18 +3607,20 @@ def _differ(mine, theirs) -> set:
     return {name for name in mine if not equal(mine[name], theirs[name])}
 
 
-def _walk(monkeypatch, k, schedule, capture, between=None, requests=1, **more):
+def _walk(monkeypatch, k, schedule, capture, between=None, requests=1, unforced=False, other=False, **more):
     """One walk of ``schedule`` at ``k`` draft tokens behind the prompt of ``PROMPT`` tokens -> ``(lines, session facts)``.
     ``requests``: the walk is made that many times on ONE state, a reset in place between two; the lines and the facts
-    are the last request's.  ``between(session, request, index)`` runs in front of step ``index`` of a request."""
+    are the last request's.  ``between(session, request, index)`` runs in front of step ``index`` of a request.
+    ``unforced``: as ``_speculated``.  ``other``: every request behind the first is on a prompt of its own."""
     new = 1 + sum(count + 1 for count in schedule) + k + 1
-    prompt = _prompts_of(PROMPT)
-    stream = _stream(monkeypatch, prompt, new)
+    prompts = [_prompts_of(PROMPT, seed=2 + (request if other else 0)) for request in range(requests)]
+    streams = [_stream(monkeypatch, prompt, new) for prompt in prompts[: requests if other else 1]] * (1 if other else requests)
     with _recording(monkeypatch, capacity=PROMPT + new + k + 2, capture=capture, draft_tokens=k, drafter=True, **more) as (session, graphs):
         for request in range(requests):
             if request:
                 session.reset(fresh=False)
-            lines = _speculated(session, prompt, stream, schedule, None if between is None else (lambda index: between(session, request, index)))
+            step = None if between is None else (lambda index: between(session, request, index))
+            lines = _speculated(session, prompts[request], streams[request], schedule, step, unforced)
         session.read_tail()
         facts = dict(
             handed=list(session.handed),
@@ -3287,6 +3631,9 @@ def _walk(monkeypatch, k, schedule, capture, between=None, requests=1, **more):
             position=session.state.position,
             reasons=(session.python_reason, session.prompt_reason),
             pairs=[[list(row) for row in pair[0]] for pair in session.pairs_read],
+            drafted=session.drafted,
+            draft_reason=session.draft_reason,
+            python=(session.python_behind_prompt, session.python_calls),
         )
     return lines, facts
 
@@ -3297,6 +3644,7 @@ def _prompts_of(length, seed=2):
     return torch.randint(0, _tiny_model().geometry.vocab, (length,), generator=torch.Generator().manual_seed(seed))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k", [1, 2, 3, 4, 5])
 def test_a_recorded_speculative_request_is_the_request_launched_from_python(monkeypatch, k):
     """A session with a drafter that records its verify step and its prompt's decode step (``Session(capture=True)``)
@@ -3327,6 +3675,7 @@ def test_a_recorded_speculative_request_is_the_request_launched_from_python(monk
     assert facts["pairs"] == [[list(row) for row in pair[0]] for pair in got["pair"]], "the session kept every pair it was handed to read"
 
 
+@pytest.mark.cpu_only_test
 def test_the_keep_rule_on_the_device_is_the_rule_of_the_host_read():
     """``sampling.kept_on_device`` forms, from the tensors of a verify step, the count ``sampling.accepted`` returns from
     their host read: every kept count of every sequence, the smallest of the set.  And what a recorded verify step
@@ -3351,6 +3700,7 @@ def test_the_keep_rule_on_the_device_is_the_rule_of_the_host_read():
     assert rows.dtype == torch.int32 and rows.tolist() == [10] * 4
 
 
+@pytest.mark.cpu_only_test
 def test_the_cursor_of_a_verify_step_holds_the_rows_of_every_token():
     """``Cursor`` on a table of several tokens per sequence: an ids buffer of the step's rows, the rows of the step that
     starts at its position, moved on by a count on the device (``advance(by=)``) with the host's account left to its
@@ -3429,6 +3779,7 @@ def _plant(monkeypatch, fault):
         raise AssertionError(fault)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "fault, fails, tail",
     [
@@ -3481,6 +3832,7 @@ def _moved_back(at, to):
     return between
 
 
+@pytest.mark.cpu_only_test
 def test_the_tail_of_a_recorded_verify_step_is_judged_behind_a_replay_alone(monkeypatch):
     """``Session.read_tail`` behind a request whose LAST step was launched from Python (a tap on step 11 of 12): the walk
     is the walk launched from Python in every line, and the buffers of the verify step hold what the last replay left,
@@ -3529,6 +3881,7 @@ HAND_OVERS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("behind", sorted(HAND_OVERS))
 def test_a_replay_that_does_not_follow_a_replay_is_handed_the_run_by_the_hosts_account(monkeypatch, behind):
     """What a recorded verify step reads at fixed addresses has ONE writer outside a recording, in front of every replay
@@ -3560,6 +3913,7 @@ def test_a_replay_that_does_not_follow_a_replay_is_handed_the_run_by_the_hosts_a
     assert skipped == [step for kind, step, what in handed[2:] if what == "window token 0"] and "logits" in _differ(got, want)
 
 
+@pytest.mark.cpu_only_test
 def test_a_hand_over_that_writes_every_time_hides_a_wrong_keep_and_fails_its_count(monkeypatch):
     """Why the writes of the hand-over are counted: a writer that wrote every buffer in front of every replay repairs a
     cursor that the step's own launches moved wrongly -- the walk is then equal in every line -- and the count of its
@@ -3573,6 +3927,428 @@ def test_a_hand_over_that_writes_every_time_hides_a_wrong_keep_and_fails_its_cou
     assert not facts["parts"]["position rows"], "behind the request the rows stand one too far"
 
 
+# ---------------------------------------------------------------------- the drafter's passes as recorded sequences
+#: what the one writer outside a recording writes in a request whose drafter's passes are replays too: in front of the
+#: first step the verify step's two, the drafter's one-token rows and the two inputs of its first pass; in front of the
+#: second the rows of the drafter's first pass at the rows of a verify step; behind it nothing
+DRAFTED_STEPS = FIRST_STEP + [
+    ("draft", 0, "drafter rows of one token"),
+    ("draft", 0, "first row and first id"),
+    ("draft", 1, "drafter rows of a verify step"),
+]
+
+
+def _drafted_walk(monkeypatch, k, schedule, **more):
+    """``_walk`` of a session that records its drafter's passes beside its verify step."""
+    return _walk(monkeypatch, k, schedule, capture=True, passes=True, **more)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 2, 3, 4, 5])
+def test_a_request_whose_drafter_passes_are_replays_is_the_request_launched_from_python(monkeypatch, k):
+    """A session with a drafter whose plans say that a recorded sequence can hold their calls records the drafter's
+    passes too -- those of a step behind a verify step and those of the first step behind a prompt -- against the same
+    session launched from Python, on the host through a stand-in sequence, at every draft-token count that is
+    recorded: the prompt of 58 tokens and 64 steps on forced drafts by the schedule of ``tie_out.kept_schedule``,
+    across the end of the first page.  Equal byte for byte in every line of the walk, the drafter's proposals and its
+    whole pool among them.
+
+    A step is then two replays and launches NO block from Python: the count of block calls launched from Python does
+    not move between the first step and the last.  Per request the passes of a first step are replayed once and
+    those of a step behind a verify step in every other step; neither reason is set.  The rows a pass reads stand
+    where the host's integers stand in every pass (the stand-in holds them), and behind the request the two cursors
+    of the drafter's cache are held to arithmetic from host integers with the verify step's (``read_tail``).  The one
+    writer outside a recording wrote in front of the first two steps and nothing behind them."""
+    from model_samples import tie_out
+
+    schedule = tie_out.kept_schedule(k, 64)
+    want, eager = _walk(monkeypatch, k, schedule, capture=False)
+    assert want["kept"] == schedule and not eager["drafted"] and eager["python"][1] > eager["python"][0]
+    got, facts = _drafted_walk(monkeypatch, k, schedule)
+    assert _differ(got, want) == set()
+    assert facts["mixed"] and facts["drafted"] and facts["reasons"] == ("", "") and facts["draft_reason"] == ""
+    assert facts["replays"] == [64, PROMPT, 63, 1], "the verify step, the prompt's step, the passes of a step, the passes of a first step"
+    assert facts["python"][1] == facts["python"][0], "no block call of a step was launched from Python"
+    assert facts["tail"] == (True, True, facts["position"]) and all(facts["parts"].values()) and len(facts["parts"]) == 7
+    assert facts["handed"] == DRAFTED_STEPS
+    # the form in which the drafter's plan says no: the same lines, and every pass of every step launched from Python
+    mixed, said = _walk(monkeypatch, k, schedule, capture=True)
+    assert _differ(mixed, want) == set() and said["mixed"] and not said["drafted"] and said["replays"] == [64, PROMPT]
+    assert said["python"][1] - said["python"][0] == 64 * k * 18 and said["draft_reason"].startswith("draft.silu_mul is served by ")
+    assert said["draft_reason"].endswith(", which a recorded launch sequence cannot hold") and said["handed"] == FIRST_STEP
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 3, 5])
+def test_the_rows_of_a_recorded_drafter_pass_stand_where_the_hosts_integers_stand(monkeypatch, k):
+    """The cursors of the drafter's cache over two requests on ONE state (a session with a drafter serves one sequence):
+    every pass of every replay is handed the rows of the position the host's integers name -- the position, slot and
+    length rows, which the stand-in holds at each read, and which a step launched from Python selects from the tables
+    by a host integer.  The second request is handed over at its first two steps as the first, with the prompt's
+    rows and the kept count the first request left; the walk is the walk launched from Python in every line."""
+    walk = [0, k, 1, 0, k, k, 0, 1] if k > 1 else [0, 1, 0, 1]  # ends on a kept count other than 0
+    want, _ = _walk(monkeypatch, k, walk, capture=False, requests=2)
+    got, facts = _drafted_walk(monkeypatch, k, walk, requests=2)
+    assert _differ(got, want) == set() and facts["drafted"]
+    assert facts["replays"] == [2 * len(walk), 2 * PROMPT, 2 * (len(walk) - 1), 2]
+    assert all(facts["parts"].values()) and len(facts["parts"]) == 7
+    assert facts["handed"] == [("prompt", 0, "position rows"), FIRST_STEP[0], ("verify", 0, "kept count"), FIRST_STEP[1], *DRAFTED_STEPS[2:]]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 3, 5])
+def test_an_unforced_request_holds_the_window_the_recorded_passes_wrote(monkeypatch, k):
+    """A request that verifies what the drafter proposed (no forced drafts): the last launch of the recorded passes
+    copies the proposals into the window of the verify step, and no copy from Python stands behind it.  The windows,
+    the pairs and the logits of every step are those of the request launched from Python, with every other line."""
+    steps = [k] * 16
+    want, _ = _walk(monkeypatch, k, steps, capture=False, unforced=True)
+    got, facts = _drafted_walk(monkeypatch, k, steps, unforced=True)
+    assert _differ(got, want) == set() and facts["drafted"] and facts["replays"] == [16, PROMPT, 15, 1]
+    assert [window[1:] for window in got["windows"].tolist()] == got["proposals"].flatten(1).tolist(), "the window holds the drafter's own proposals"
+
+
+def _plant_drafter(monkeypatch, fault):
+    """Plant one wrong loop in what the recorded passes of a drafter and their hand-over do: nothing a step launched from
+    Python runs."""
+    from model_samples import loop, state
+
+    session = loop.Session
+
+    def table(single):
+        tables = loop.LaunchGraph.session.state.draft.table  # of the session the stand-in sequences belong to
+        return tables.single if single else tables
+
+    advance = state.Cursor.advance
+    if fault == "the drafter goes on from row 0":
+        monkeypatch.setattr(session, "_kept_row", lambda self, rows: rows.index_select(0, self.state.kept_base))
+    elif fault == "the drafter's rows not moved":
+        monkeypatch.setattr(state.Cursor, "advance", lambda self, by=None: None if by is not None and self.table is table(False) else advance(self, by))
+    elif fault == "the drafter's row not set":
+        monkeypatch.setattr(session, "_row_from", lambda self, wide, row: None)
+    elif fault == "the drafter's row not moved behind a pass":
+        monkeypatch.setattr(state.Cursor, "advance", lambda self, by=None: None if by is None and self.table is table(True) else advance(self, by))
+    elif fault == "the drafter's row one length too long":
+        row_from = session._row_from
+        monkeypatch.setattr(session, "_row_from", lambda self, wide, row: (row_from(self, wide, row), row.lengths.add_(1)) and None)
+    elif fault == "the drafter's rows moved once more behind the passes":
+        into = session._into_window
+
+        def moved(self, drafts):
+            cursor = table(False).cursor
+            if cursor.on:  # the passes of a step behind a verify step: the rows of their first pass, behind the row that was set from them
+                advance(cursor, torch.ones((), dtype=torch.int64))
+            return into(self, drafts)
+
+        monkeypatch.setattr(session, "_into_window", moved)
+    elif fault == "the window copy one token off":
+        monkeypatch.setattr(session, "_into_window", _one_off)
+    elif fault in ("the drafter's rows not handed over", "pass-0 inputs not handed over", "the inputs of a first step not handed over"):
+        hand_over = session._hand_over_draft
+
+        def skips(self, made):
+            state_, verify = self.state, made.verify
+            if fault == "the drafter's rows not handed over" and made.wide is not None:
+                made.wide.position = state_.position - (state_.accepted + 1)  # the account alone
+            if fault == "pass-0 inputs not handed over" and made.wide is not None:
+                state_.hidden, state_.greedy = verify.hidden, verify.next_ids  # the writer then finds nothing to write: the rows of the last replay
+            if fault == "the inputs of a first step not handed over" and made.wide is None and self.handed_before:
+                made.row.set(state_.position - 1)
+                return
+            hand_over(self, made)
+
+        session.handed_before = False
+        monkeypatch.setattr(session, "_hand_over_draft", skips)
+    elif fault == "a hand-over of the drafter that writes in front of every replay":
+        hand_over = session._hand_over_draft
+
+        def always(self, made):
+            for cursor in (made.wide, made.row):
+                if cursor is not None:
+                    cursor.position = -1
+            hand_over(self, made)
+
+        monkeypatch.setattr(session, "_hand_over_draft", always)
+    else:
+        raise AssertionError(fault)
+
+
+def _one_off(session, drafts):
+    proposals = torch.stack(drafts, dim=1)
+    session.recorded.cursor.ids.view(session.sequences, session.tokens)[:, 1:].copy_(proposals.roll(1, dims=1))
+    return proposals
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "fault, fails, tail",
+    [
+        ("the drafter goes on from row 0", {"proposals", "pool"}, set()),
+        ("the drafter's rows not moved", {"proposals", "pool"}, {"drafter rows of a verify step"}),
+        ("the drafter's row not set", {"proposals", "pool"}, {"drafter rows of one token"}),
+        ("the drafter's row not moved behind a pass", {"proposals", "pool"}, {"drafter rows of one token"}),
+        ("the drafter's rows not handed over", {"proposals", "pool"}, {"drafter rows of a verify step"}),
+    ],
+)
+def test_a_planted_fault_of_the_recorded_drafter_passes_fails_its_own_line(monkeypatch, fault, fails, tail):
+    """Five wrong loops of the recorded passes of a drafter, each planted in what the recorded pass or its hand-over runs
+    and a step launched from Python does not, against the same walk launched from Python -- with stand-ins that
+    compute with the rows they READ, as a kernel does.  A drafter that goes on from row 0 of the step before where
+    tokens were kept, rows that are not moved on by the kept count, a one-token row that is not set from them or not
+    moved behind a pass, and rows that are not handed over in front of the second step: each fails the drafter's
+    PROPOSALS and its POOL, and none fails a line of the verify step, whose drafts are forced.  Behind the request the
+    rows of the two cursors, held to arithmetic from host integers, name what each fault left wrong.  Without a
+    fault the walk is equal in every line."""
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False, follow="all")
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    assert _differ(got, want) == set() and all(facts["parts"].values()) and facts["drafted"], "the walk without a fault"
+    _plant_drafter(monkeypatch, fault)
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    differ = _differ(got, want)
+    assert fails <= differ, f"{fault}: the lines that differ are {sorted(differ)}"
+    assert not differ & {"pair", "kept", "tokens", "windows", "ids", "logits", "standing", "prompt"}, f"{fault}: {sorted(differ)}"
+    assert {name for name, held in facts["parts"].items() if not held} >= tail, facts["parts"]
+    assert facts["tail"][:2] != (True, True) or not tail
+
+
+@pytest.mark.cpu_only_test
+def test_a_drafter_row_with_a_wrong_length_is_refused_where_it_is_read(monkeypatch):
+    """The lengths row of the drafter's one-token rows -- one position per sequence where the wide pass holds its tokens:
+    a row one too long is read by the first pass behind it, and the stand-in, which holds the lengths to the rows it
+    read as a kernel's bounds do, refuses it there."""
+    _plant_drafter(monkeypatch, "the drafter's row one length too long")
+    with pytest.raises(AssertionError, match="the lengths of the drafter's rows at"):
+        _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+
+
+@pytest.mark.cpu_only_test
+def test_a_window_copy_one_token_off_fails_the_unforced_request_alone(monkeypatch):
+    """Why one request is not forced: the last launch of the recorded passes writes the window.  With that copy one token
+    off, a request on forced drafts is equal in every line -- the forced tokens are copied over the window -- and the
+    request that verifies the drafter's own proposals fails its WINDOWS, and what follows from them."""
+    steps = [3] * 12
+    forced, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False)
+    want, _ = _walk(monkeypatch, 3, steps, capture=False, unforced=True)
+    _plant_drafter(monkeypatch, "the window copy one token off")
+    got, _ = _drafted_walk(monkeypatch, 3, FAULT_WALK)
+    assert _differ(got, forced) == set(), "forced drafts hide the window the passes wrote"
+    got, _ = _drafted_walk(monkeypatch, 3, steps, unforced=True)
+    assert {"windows", "pair", "logits"} <= _differ(got, want)
+
+
+#: what the writer writes for the drafter where a replay of its passes does not follow one, behind the first two steps
+DRAFT_HAND_OVERS = {
+    # the steps 5 to 8 launched from Python (a tap): the passes of step 9 read the rows the step from Python left
+    "steps launched from Python": (
+        dict(between=_taps(5, 8)),
+        [("draft", 9, "drafter rows of a verify step"), ("draft", 9, "pass-0 inputs")],
+        "pass-0 inputs not handed over",
+    ),
+    # a snapshot in front of step 6, restored in front of step 10: the state stands on the snapshot's own copies
+    "a restored snapshot": (
+        dict(between=_moved_back(10, 6)),
+        [("draft", 10, "drafter rows of a verify step"), ("draft", 10, "pass-0 inputs")],
+        "pass-0 inputs not handed over",
+    ),
+    # two requests on ONE state, the second on ANOTHER prompt: the two inputs of a first step are those of this prompt
+    "a reset in place": (dict(requests=2, other=True), [], "the inputs of a first step not handed over"),
+}
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("behind", sorted(DRAFT_HAND_OVERS))
+def test_the_recorded_drafter_passes_are_handed_what_a_step_from_python_left(monkeypatch, behind):
+    """What the recorded passes of a drafter read at fixed addresses has ONE writer outside a recording
+    (``Session._hand_over_draft``).  Behind steps launched from Python and behind a restored snapshot the state does
+    not stand on the tensors of the recorded verify step, and the first pass is handed that step's final-norm rows
+    and chosen ids (``pass-0 inputs``) with its rows; behind a reset in place, on another prompt, the first pass of
+    the first step is handed this prompt's last row and first token, which no account of the host can tell from the
+    last prompt's.  The replayed walk is the walk launched from Python in every line and the writer wrote exactly
+    that, counted.  With that one write skipped (a planted fault) the drafter's PROPOSALS differ."""
+    more, handed, fault = DRAFT_HAND_OVERS[behind]
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False, follow="all", **more)
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all", **more)
+    assert _differ(got, want) == set() and all(facts["parts"].values())
+    drafted = [entry for entry in facts["handed"] if entry[0] == "draft"]
+    assert drafted == DRAFTED_STEPS[2:] + handed, drafted
+    _plant_drafter(monkeypatch, fault)
+    if behind == "a reset in place":
+        from model_samples import loop
+
+        monkeypatch.setattr(loop.Session, "handed_before", True)  # the first request of the planted walk writes too: one skip is enough
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all", **more)
+    assert "proposals" in _differ(got, want), sorted(_differ(got, want))
+
+
+@pytest.mark.cpu_only_test
+def test_a_drafter_hand_over_that_writes_every_time_hides_a_wrong_move_and_fails_its_count(monkeypatch):
+    """Why the writes for the drafter are counted too.  Rows of the first pass that the passes' own launches move one
+    position too far fail the drafter's PROPOSALS in the step behind.  A writer that set the drafter's rows in front
+    of every replay repairs them -- the walk is then equal in every line -- and the count of its writes is the line
+    that fails: one a step where the session's own writer writes in front of the first two.  Behind the request the
+    rows stand one too far."""
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False, follow="all")
+    _plant_drafter(monkeypatch, "the drafter's rows moved once more behind the passes")
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    assert {"proposals", "pool"} <= _differ(got, want) and not facts["parts"]["drafter rows of a verify step"]
+    _plant_drafter(monkeypatch, "a hand-over of the drafter that writes in front of every replay")
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, follow="all")
+    assert _differ(got, want) == set(), "the wrong move is repaired in front of every replay: no line of the walk sees it"
+    drafted = [entry for entry in facts["handed"] if entry[0] == "draft"]
+    assert len(drafted) == len(FAULT_WALK) + 1 and drafted != DRAFTED_STEPS[2:]
+    assert not facts["parts"]["drafter rows of a verify step"], "behind the request the rows stand one too far"
+
+
+@pytest.mark.cpu_only_test
+def test_the_block_calls_of_the_recorded_passes_are_those_of_the_wiring(monkeypatch):
+    """The recorded passes make the block calls of ``wiring.draft``, in its order, with its operands' rows: the calls of
+    every step of a walk whose passes are replays -- as the stand-in sequence runs them -- against the calls of the
+    same walk launched from Python, name by name, pass by pass, row count by row count."""
+    from model_samples import loop
+    from model_samples.qwen_dense import wiring
+
+    calls, draft_call = [], loop.Session._draft_call
+
+    def logged(self, name, index, *operands):
+        calls.append((name, index, int(operands[0].shape[0]) if isinstance(operands[0], torch.Tensor) else None))
+        return draft_call(self, name, index, *operands)
+
+    def from_the_first_step(session, request, index):
+        if index == 0:
+            calls.clear()
+
+    monkeypatch.setattr(loop.Session, "_draft_call", logged)
+    _walk(monkeypatch, 3, FAULT_WALK, capture=False, between=from_the_first_step)
+    python = list(calls)
+    _, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK, between=from_the_first_step)
+    assert facts["drafted"] and calls == python and len(python) == len(FAULT_WALK) * 3 * 18
+    assert [name for name, index, _ in python[:18]] == [name for name, _ in wiring.DRAFT_BODY + wiring.DRAFT_HEAD]
+
+
+@pytest.mark.cpu_only_test
+def test_the_recorded_drafter_passes_go_with_the_verify_step_they_read(monkeypatch):
+    """The recorded passes read the tensors of the recorded verify step they were recorded against and write its window:
+    they hold that step, are replayed beside it alone -- a replay against another recorded verify step, or on another
+    state, is a ``ValueError`` in front of the launch and launches nothing -- and are released with it."""
+    with _recording(monkeypatch, capacity=40, draft_tokens=3, drafter=True, passes=True) as (session, graphs):
+        verify, drafted, first = session.recorded, session.recorded_draft, session.recorded_draft_first
+        assert drafted.verify is verify and first.verify is verify and drafted.state is session.state
+        assert (drafted.kind, first.kind, drafted.passes, drafted.calls, first.calls) == ("draft", "draft_first", 3, 54, 54)
+        assert drafted.tail == (3, 12) and first.tail == (2, 9), "3k + 6 and 3k + 2 launches beside the blocks' at three draft tokens"
+        assert set(session.pool_of) == {"verify", "prompt", "draft", "draft_first"}
+        built = list(graphs.built)
+        with pytest.raises(ValueError, match="recorded verify step is another one"):
+            drafted.replay(session.state, object())
+        with pytest.raises(ValueError, match="state is another one"):
+            first.replay(object(), verify)
+        assert [graph.replays for graph in built] == [0, 0, 0, 0] and drafted.replays == first.replays == 0
+        session.reset(fresh=True)  # the state goes: every recorded sequence of it is released, the passes with the verify step
+        assert all(graph.released for graph in built) and session.recorded is None
+        assert session.recorded_draft is None and session.recorded_draft_first is None
+        session.read(session.prefill(_prompts(session, 6)))
+        session.speculate()
+        assert session.recorded_draft is not None and session.recorded_draft.verify is session.recorded and len(graphs.built) == 8
+
+
+@pytest.mark.cpu_only_test
+def test_a_closed_session_holds_nothing_of_the_passes_its_last_step_replayed(monkeypatch):
+    """What the last step replayed for its drafter's passes is the recorded sequence itself, with the tensors its pass
+    returned -- the final-norm rows, the logits, the proposals -- and the recorded verify step it reads.  It is
+    released with the sequences: behind ``close`` the session answers ``draft_passes`` with ``None`` at once, before
+    any reset, where a kept reference would hold tensors of a released sequence's pool."""
+    from model_samples import sampling
+
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, graphs):
+        session.read(session.prefill([_prompts_of(4)]))
+        for _ in range(2):
+            ((window, greedy),) = session.read(session.speculate())
+            session.accept(sampling.accepted(window, greedy))
+        rows, logits = session.draft_passes
+        assert session.drafted and len(rows) == len(logits) == 2, "the passes of the last step were a replay: their rows and logits, pass by pass"
+        session.close()
+        assert all(graph.released for graph in graphs.built) and session.recorded is None and session.recorded_draft is None
+        assert session.draft_passes is None, "what the last step replayed goes with the sequences, before any reset"
+
+
+@pytest.mark.cpu_only_test
+def test_a_traced_pass_puts_back_the_passes_the_last_step_of_the_run_replayed(monkeypatch):
+    """The traced pass runs its steps launched from Python on a state of its own, and a step launched from Python has
+    replayed no pass.  Behind the pass the run's own state and record are the session's again, and so is what the
+    last step of the run replayed for its drafter's passes: ``draft_passes`` answers with the tensors it answered
+    with in front of the pass, their bytes unchanged, and ``read_tail`` judges the two cursors of the drafter's
+    cache beside the verify step's parts, as it did in front of the pass.  (A stand-in for the profiler runs the
+    steps: the CPU has no kernel activity records.)"""
+    from model_samples import loop, sampling
+
+    def stand_in(step, count, device=None, records=None):
+        for index in range(count):
+            step(index)
+        return None, "a stand-in ran the steps"
+
+    monkeypatch.setattr(loop, "trace_steps", stand_in)
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, graphs):
+        session.read(session.prefill([_prompts_of(4)]))
+        for _ in range(3):
+            ((window, greedy),) = session.read(session.speculate())
+            session.accept(sampling.accepted(window, greedy))
+        rows, logits = session.draft_passes
+        bytes_of = [t.clone() for t in (*rows, *logits)]
+        tail, parts = session.read_tail(), dict(session.tail_parts)
+        assert session.drafted and tail == (True, True, session.state.position) and all(parts.values())
+        assert {loop.DRAFT_ROWS, loop.DRAFT_ROW} <= set(parts) and len(parts) == 7, "the two cursors of the drafter's cache are judged"
+        state, replays, python = session.state, [graph.replays for graph in graphs.built], session.python_calls
+        session.trace(2)
+        assert session.python_calls > python and [graph.replays for graph in graphs.built] == replays, "the traced steps: launched from Python, no replay"
+        assert session.state is state and session.drafted, "the run's own state is the session's again, and its report says its passes were a replay"
+        assert session.draft_passes is not None, "what the last step of the run replayed is the session's again behind the traced pass"
+        again = (*session.draft_passes[0], *session.draft_passes[1])
+        assert len(again) == 4 and all(a is b for a, b in zip(again, (*rows, *logits))), "the tensors the recorded pass returned, pass by pass"
+        assert all(_same(a, b) for a, b in zip(again, bytes_of)), "no traced step wrote them"
+        assert session.read_tail() == tail and session.tail_parts == parts, "the tail is judged in every part it was judged in"
+        session.close()
+        assert session.draft_passes is None, "and it still goes with the sequences"
+
+
+@pytest.mark.cpu_only_test
+def test_a_declined_capture_of_the_drafter_passes_leaves_them_launched_from_python(monkeypatch):
+    """An installation that declines the capture of the drafter's passes: the verify step and the prompt's step stay
+    recorded, both sequences of the passes are released, the passes are launched from Python with the sentence that
+    says so -- its own reason, beside the verify step's empty one -- and the walk is the walk launched from Python."""
+    from model_samples import loop
+
+    want, _ = _walk(monkeypatch, 3, FAULT_WALK, capture=False)
+    record, made = _StandInGraph.record, []
+
+    def declines_the_third(self, body):
+        made.append(self)
+        if len(made) == 3:
+            raise RuntimeError("the capture ended with an error.  More words")
+        return record(self, body)
+
+    monkeypatch.setattr(_StandInGraph, "record", declines_the_third)
+    got, facts = _drafted_walk(monkeypatch, 3, FAULT_WALK)
+    assert _differ(got, want) == set() and facts["mixed"] and not facts["drafted"] and facts["reasons"] == ("", "")
+    assert facts["draft_reason"] == "the capture of the drafter's passes was declined on this installation (the capture ended with an error)"
+    assert facts["replays"] == [len(FAULT_WALK), PROMPT, 0] and made[2].released and facts["handed"] == FIRST_STEP
+    assert loop.DRAFT_KINDS == {"draft": "the drafter's passes", "draft_first": "the drafter's passes of a first step"}
+
+
+@pytest.mark.cpu_only_test
+def test_a_capacity_below_the_second_warm_up_step_leaves_the_passes_launched_from_python(monkeypatch):
+    """The load runs the drafter's first pass at the rows of a verify step before it records it: a second warm-up step,
+    which needs the positions of a prompt token and two steps.  A session built for fewer records its verify step and
+    says why its drafter's passes are launched from Python; one position more and they are recorded."""
+    with _recording(monkeypatch, capacity=5, draft_tokens=3, drafter=True, passes=True) as (session, _):
+        assert session.recorded is not None and session.recorded_draft is None and session.python_reason == ""
+        assert session.draft_reason == (
+            "the drafter's first pass runs at the rows of a verify step before it is recorded, in a second warm-up step, which needs 6 positions; "
+            "this session was built for 5"
+        )
+    with _recording(monkeypatch, capacity=6, draft_tokens=3, drafter=True, passes=True) as (session, _):
+        assert session.draft_reason == "" and session.recorded_draft is not None and session.recorded_draft_first is not None
+
+
+@pytest.mark.cpu_only_test
 def test_a_replayed_verify_step_holds_the_count_it_is_told_to_the_pair_the_session_read(monkeypatch):
     """Behind a replayed verify step the kept count is the device's already.  ``Session.accept`` is the host's record of
     it: a ``ValueError`` where the session was not handed the pair to read (``Session.read`` of the tensor
@@ -3627,6 +4403,7 @@ def test_a_replayed_verify_step_holds_the_count_it_is_told_to_the_pair_the_sessi
         assert session.state.position == 6 and verify.replays == replays
 
 
+@pytest.mark.cpu_only_test
 def test_an_edit_of_the_pair_a_caller_was_returned_moves_neither_the_count_nor_the_history(monkeypatch):
     """``Session.read`` returns its caller a list of its own.  The count ``Session.accept`` holds behind a replayed
     verify step, and the pairs the checks read (``pairs_read``), are of what the device wrote: a caller that edits the
@@ -3665,6 +4442,7 @@ def test_an_edit_of_the_pair_a_caller_was_returned_moves_neither_the_count_nor_t
         assert session.state.position == 5 + kept == session.recorded.cursor.position and session.record.accepted == [kept]
 
 
+@pytest.mark.cpu_only_test
 def test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it_did_not(monkeypatch):
     """What a session with a drafter that replays its verify step prints: the ONE line behind the load -- what each of
     its two recorded sequences holds, and what stays launched from Python with its count of block calls --; the
@@ -3687,7 +4465,11 @@ def test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it
         verify = r"verify step recorded: by the plan \d+ launches of its blocks, then the token choice, 2 copies of the pair the host reads and "
         verify += r"12 launches that form the kept count and move the step on by it" + unstated + "replayed once per step; "
         fed = r"prompt step recorded: by the plan \d+ launches of its blocks, then the token choice, 1 copy of the chosen ids and 3 position updates"
-        assert re.fullmatch(verify + fed + unstated + "replayed once per prompt token; " + re.escape(python), line), line
+        why = "; the drafter's passes are not recorded: " + session.draft_reason  # the plan of this session's drafter says no (``_recording``)
+        assert session.draft_reason.startswith("draft.silu_mul is served by ") and session.draft_reason.endswith(
+            ", which a recorded launch sequence cannot hold"
+        )
+        assert re.fullmatch(verify + fed + unstated + "replayed once per prompt token; " + re.escape(python + why), line), line
         stated = {"launches": 40, "held": 19, "lookup": 1, "recording_only": 0, "token_choice": 2, "copies": 2, "updates": 12}
         session.recorded.launches = stated
         assert session.recorded.text() == (
@@ -3762,6 +4544,252 @@ def test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it
         assert steps.endswith(f" | {session._report.calls_per_step} block calls per step")
 
 
+@pytest.mark.cpu_only_test
+def test_a_run_whose_drafter_passes_were_replays_says_what_each_sequence_holds(monkeypatch):
+    """What a session that replays its drafter's passes beside its verify step prints: the ONE line behind the load --
+    what each of its four recorded sequences holds, and the one part that stays launched from Python, with its count --;
+    the report's steps line, which names both replays and the block calls of a step launched from Python (none); and
+    the lines of the recorded step under the checks: the tail with the rows of the drafter's cache, and what the
+    writer outside the recordings wrote -- in front of the first two steps, a write behind them failing the line."""
+    from model_samples import perf_draft, sampling, tie_out
+
+    sample = _sample_script(monkeypatch)
+    schedule, prompt = [0, 2, 1], _prompts_of(6)
+    new = 1 + sum(count + 1 for count in schedule) + 3
+    stream = _stream(monkeypatch, prompt, new)
+    unstated = r" \(this installation does not state what the recorded sequence holds\); "
+    blocks = r"by the plan \d+ launches of its blocks on kernel rows, then PyTorch's own for the other blocks, "
+    steady = r"drafter's passes recorded \(2 passes of 18 block calls\): " + blocks
+    steady += r"3 of the loop's own \(the row of the kept token, the proposals side by side, their copy into the window\) and 9 position updates"
+    first = r"drafter's passes of a first step recorded \(2 passes of 18 block calls\): " + blocks
+    first += r"2 of the loop's own \(the proposals side by side, their copy into the window\) and 6 position updates"
+    python = (
+        "launched from Python: one pass of the drafter of 15 block calls in front of every prompt token but the first, and no block call of a step "
+        "(--no-capture launches every block of every step from Python)"
+    )
+    with _recording(monkeypatch, capacity=6 + new + 4, draft_tokens=2, drafter=True, passes=True) as (session, _):
+        line = sample._draft_launch_line(session, "native")
+        assert line.startswith("verify step recorded: ") and "replayed once per step; prompt step recorded: " in line
+        ends = steady + unstated + "replayed once per step, in front of the verify step; " + first + unstated
+        ends += "replayed once per request, in front of its first verify step; " + re.escape(python)
+        assert re.search("replayed once per prompt token; " + ends + "$", line), line
+        session.recorded_draft.launches = {"launches": 70, "held": 40, "lookup": 2, "own": 16}
+        assert session.recorded_draft.text() == (
+            "drafter's passes recorded (2 passes of 18 block calls): 70 launches, as the CUDA runtime states the recorded sequence -- 40 of the plan's "
+            "block launches held kernel by kernel, 2 of its lookups, 16 of PyTorch's own for the other blocks, 3 of the loop's own (the row of the kept "
+            "token, the proposals side by side, their copy into the window) and 9 position updates -- replayed once per step, in front of the verify step"
+        )
+        session.recorded_draft.launches = None
+        _speculated(session, prompt, stream, schedule)
+        position = session.state.position
+        session.read_tail()
+        held, said = tie_out.recorded_speculative(session)
+        pair = (
+            "  recorded step     the 3 verify steps were replays of the recorded verify step, each behind ONE replay of the drafter's recorded passes: "
+            "the pair the host read of every step is the window the step was fed and the ids it chose    PASS"
+        )
+        tail = (
+            "                    behind the request the window's token 0, the kept-count row, the kept rows and the position rows, and the rows of the "
+            f"drafter's cache where its passes left them, stood at position {position}    PASS"
+        )
+        wrote = (
+            "                    in front of the replays the session wrote position rows (verify step 0), window token 0 (verify step 0), drafter rows "
+            "of one token (draft step 0), first row and first id (draft step 0), drafter rows of a verify step (draft step 1)"
+        )
+        assert held and said[:3] == [pair, tail, wrote + ", and nothing behind the second step    PASS"]
+        steps = next(text for text in session.report().text().splitlines() if text.startswith("steps (3) "))
+        assert steps.endswith(
+            " | the drafter's passes as one replay of their recorded sequence, then the verify step as one replay of the recorded verify step, "
+            "and one host read per step (0 block calls launched from Python)"
+        )
+        session.handed.append(("draft", 2, "drafter rows of a verify step"))  # a write behind the second step fails the line
+        late = wrote + ", drafter rows of a verify step (draft step 2); behind the second step: drafter rows of a verify step in front of draft step 2    FAIL"
+        assert tie_out.recorded_speculative(session) == (False, [*said[:2], late, said[3]])
+        session.handed.pop()
+        session.tail_parts["drafter rows of one token"] = False
+        off = f"                    behind the request, at position {position}, these did NOT hold what the request left: drafter rows of one token    FAIL"
+        assert tie_out.recorded_speculative(session) == (False, [said[0], off, *said[2:]])
+        # the performance mode's request on this session: what its steps launched from Python, by the session's count, and its launch path
+        session.reset(fresh=False, recorded=False)
+        made = perf_draft.request(session, prompt, 8, sampling.accepted)
+        assert (made.from_python, made.late) == (0, 0) and len(made.kept) >= 2 and session.drafted
+        assert perf_draft.launch_path(session, [made], forced=False) == ("captured", perf_draft.CAPTURED, [])
+        scheduled = perf_draft.CAPTURED + ", and the copy of the scheduled tokens into the window, launched from Python between the two replays"
+        assert perf_draft.launch_path(session, [made], forced=True) == ("captured", scheduled, [perf_draft.FORCED])
+        made.late = 2
+        assert perf_draft.launch_path(session, [made], forced=False)[2] == [
+            "the writer outside the recordings wrote behind the second step of a timed request (2 writes)"
+        ]
+    # the form in which the drafter's plan says no: the count of the passes' block calls, and the reason, in the mode's sentence
+    with _recording(monkeypatch, capacity=6 + new + 4, draft_tokens=2, drafter=True) as (session, _):
+        session.reset(fresh=False, recorded=False)
+        made = perf_draft.request(session, prompt, 8, sampling.accepted)
+        assert made.from_python == len(made.kept) * 36 and made.late == 0 and session.mixed and not session.drafted
+        path, note, reasons = perf_draft.launch_path(session, [made, made], forced=False)
+        calls = 2 * made.from_python
+        assert path == "python" and reasons == [f"launched from Python: {calls} block calls of the steps of the timed requests"]
+        assert note == (
+            f"{calls} block calls of the steps of the timed requests were launched from Python ({session.draft_reason}); the verify step is one replay.  "
+            "The time between two host reads holds the interpreter's path between those launches: no figure of this report is a controlled figure"
+        )
+    # ... and a session that records no step: the whole step, in the sentence the mode has always printed
+    with _recording(monkeypatch, capacity=6 + new + 4, capture=False, draft_tokens=2, drafter=True) as (session, _):
+        made = perf_draft.request(session, prompt, 8, sampling.accepted)
+        assert made.from_python == len(made.kept) * session._report.calls_per_step
+        assert perf_draft.launch_path(session, [made], forced=False) == ("python", perf_draft.FROM_PYTHON, ["launched from Python"])
+
+
+def _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=1, warmup=1, steps=4):
+    """The performance mode with draft tokens on a session that records its drafter's passes, as the program hands it
+    over: behind the checked request and behind the checks of that request, which leave a fresh state and no recorded
+    sequence.  One timed request; the counts are the shortest the mode takes.  Returns ``(the report's data, seen,
+    sequences)``: ``seen`` holds, per request in the run's order, ``(kind, steps, the replays of the four sequences
+    behind it, the pairs the session holds for the checks behind it)``, and ``sequences`` the stand-ins of the mode's
+    four recorded sequences, in the order the session records them -- the verify step, the prompt's step, the passes
+    of a step behind a verify step, the passes of a first step.  While a request runs the stand-ins are told its kind
+    (``inside``)."""
+    from model_samples import Environment, perf, perf_draft, sampling
+
+    prompt, seen, live = _prompts_of(6), [], []
+    with _recording(monkeypatch, capacity=6 + steps + 1 + drafted + 2, draft_tokens=drafted, drafter=True, passes=True) as (session, graphs):
+        real = perf_draft.request
+
+        def request(*args, **more):
+            kind = args[5] if len(args) > 5 else more.get("kind", "timed")
+            graphs.inside = kind
+            try:
+                made = real(*args, **more)
+            finally:
+                graphs.inside = _StandInGraph.inside
+            live[:] = [graph for graph in graphs.built if not graph.released]
+            seen.append((kind, len(made.kept), [graph.replays for graph in live], len(session.pairs_read)))
+            return made
+
+        monkeypatch.setattr(perf_draft, "request", request)
+        checked = request(session, prompt, steps + 1, sampling.accepted, None, "checked")
+        session.reset(fresh=True)  # what the checks of the checked request leave: every recorded sequence went with its state
+        outcome = perf_draft.run(
+            session,
+            prompt,
+            (checked.ids, checked.kept),
+            perf.Protocol(warmup, steps, 1),
+            sampling.accepted,
+            lambda *lines, **more: None,
+            name="a-checkpoint",
+            facts=_facts(),
+            environment=Environment("1.36.0", "1.36.0", True, "0123456789ab", "2.13.0", "4.8.0"),
+            report=str(tmp_path / "report.json"),
+            held=True,
+            judged=0,
+            traced_steps=2,
+            source="the seeded prompt",
+        )
+        session.close()
+    return outcome.data, seen, live
+
+
+@pytest.mark.cpu_only_test
+def test_a_short_warm_up_leaves_no_recorded_sequence_to_be_made_launchable_inside_a_timed_request(monkeypatch, tmp_path):
+    """The mode at its shortest counts: 1 draft token, a warm-up request of one new token behind the first, one timed
+    request of four.  The warm-up request is then ONE step, the first behind its prompt: it replays the prompt's step,
+    the verify step and the passes of a first step, and never the passes of a step behind a verify step -- their
+    first replay is the second step of the timed request.  A build that keeps a recorded sequence makes its launchable
+    form at the first replay unless it is asked before, which is work inside the request that replays first.  The
+    session asks for both sequences of the drafter's passes where it records them, so each of the mode's four
+    sequences is launchable before the first timed request starts."""
+    data, seen, sequences = _mode_on_recorded_passes(monkeypatch, tmp_path)
+    assert [made[0] for made in seen] == ["checked", "warm-up", "timed", "traced"]
+    assert data["protocol"]["launch_path"] == "captured" and data["checks"]["timed_requests"] == "PASS", "the timed request was replays, of the checked tokens"
+    _, steps, (verify, prompt, steady, first), _ = seen[1]
+    assert (steps, verify, prompt, steady, first) == (1, 1, 6, 0, 1), "the warm-up request never replays the passes of a step behind a verify step"
+    _, steps, (_, _, steady, first), _ = seen[2]
+    assert steps >= 2 and (steady, first) == (steps - 1, 2), "the timed request does, from its second step on"
+    assert [graph.launchable for graph in sequences] == ["warm-up"] * 4, "no recorded sequence is made launchable inside a timed request"
+
+
+@pytest.mark.cpu_only_test
+def test_a_launch_sequence_asks_pytorch_for_its_launchable_form_once_where_the_build_keeps_it(monkeypatch):
+    """``LaunchGraph.instantiate`` on PyTorch's own class.  The case above runs on ``_StandInGraph``, which stands in for
+    the whole of ``LaunchGraph``: it holds where the session asks, and cannot see whether the class then asks PyTorch
+    for anything.  Here ``torch.cuda.CUDAGraph`` is a stub that lists what it is asked, and the capture context and the
+    two stream calls around a recording are stand-ins that need no device.  On a build that keeps the recorded sequence
+    (its graph takes ``keep_graph=True``), ``instantiate()`` behind ``record()`` asks the graph for its launchable form
+    once, and the first replay finds it made; on a build that does not keep it the form exists where the capture ended,
+    and the graph is asked for nothing."""
+    from model_samples import loop
+
+    for keeps in (True, False):
+        asked = []
+
+        class Graph:  # in the place of torch.cuda.CUDAGraph: a build that keeps no sequence does not know the keyword
+            def __init__(self, **options):
+                if options and not keeps:
+                    raise TypeError(f"CUDAGraph.__new__() got an unexpected keyword argument '{next(iter(options))}'")
+                self.options = options
+
+            def capture_begin(self):
+                asked.append("capture begins")
+
+            def capture_end(self):
+                asked.append("capture ends")
+
+            def instantiate(self):
+                asked.append("instantiate")
+
+            def replay(self):
+                asked.append("replay")
+
+        @contextlib.contextmanager
+        def capture(graph):  # in the place of torch.cuda.graph: the launches inside are recorded on ``graph``
+            graph.capture_begin()
+            yield
+            graph.capture_end()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "CUDAGraph", Graph)
+            patch.setattr(torch.cuda, "graph", capture)
+            patch.setattr(torch.cuda, "current_stream", lambda device=None: "the stream that was current")
+            patch.setattr(torch.cuda, "set_stream", lambda stream: asked.append("stream put back"))
+            graph = loop.LaunchGraph(torch.device("cuda:0"))
+            assert graph.kept is keeps and graph.graph.options == ({"keep_graph": True} if keeps else {})
+            assert graph.record(lambda: "what the pass returned") == "what the pass returned"
+            assert asked == ["capture begins", "capture ends"], "a recording alone asks for no launchable form"
+            graph.instantiate()
+            assert asked[2:] == (
+                ["instantiate"] if keeps else []
+            ), "asked once behind the recording where the build keeps the sequence, never where it does not"
+            graph.replay()
+            assert asked[2:] == (["instantiate", "replay"] if keeps else ["replay"]), "the first replay finds the form made and asks for nothing more"
+
+
+@pytest.mark.cpu_only_test
+def test_a_request_that_keeps_nothing_for_the_checks_keeps_no_history_of_the_pairs_the_host_read(monkeypatch, tmp_path):
+    """The pairs the host read of the replayed verify steps of a request (``Session.pairs_read``) are what the checks of
+    that request read (``tie_out.recorded_speculative``).  A request whose steps keep nothing for the checks -- the
+    warm-up request and the timed requests of the performance mode, ``reset(recorded=False)`` -- holds none of them:
+    nothing but the step runs inside a timed request.  The checked request and the traced request, which record, hold
+    the pair of every step.  The pair of the step that waits for its count stays with the session in either form:
+    ``accept`` holds the count it is told to it."""
+    from model_samples import sampling
+
+    data, seen, _ = _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=2, warmup=2, steps=7)
+    assert data["protocol"]["launch_path"] == "captured" and data["checks"]["timed_requests"] == "PASS", "every request was replays, of the checked tokens"
+    held = {kind: (steps, pairs) for kind, steps, _, pairs in seen}
+    assert set(held) == {"checked", "warm-up", "timed", "traced"} and all(steps >= 1 for steps, _ in held.values())
+    assert held["warm-up"][1] == 0 and held["timed"][1] == 0, "a request that keeps nothing for the checks holds no pair behind it"
+    assert held["checked"][0] == held["checked"][1] and held["traced"][0] == held["traced"][1], "a request that records holds the pair of every step"
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, _):
+        session.reset(fresh=False, recorded=False)
+        session.read(session.prefill([_prompts_of(4)]))
+        ((window, greedy),) = session.read(session.speculate())
+        kept = sampling.accepted(window, greedy)
+        with pytest.raises(ValueError, match=f"which kept {kept} drafted token{'' if kept == 1 else 's'} by the greedy rule and moved on by that count"):
+            session.accept((kept + 1) % 3)
+        session.accept(kept)
+        assert session.pairs_read == [] and session.state.position == 5 + kept and session.drafted
+        session.close()
+
+
 def test_only_a_step_whose_kept_count_is_its_own_and_whose_plan_says_so_is_recorded(monkeypatch):
     """Whether a session records its step is decided before the load, from what the session is and from its plan's data:
     a session that was not asked launches from Python; one that was asked does where its step is neither the plain
@@ -3815,6 +4843,7 @@ def test_only_a_step_whose_kept_count_is_its_own_and_whose_plan_says_so_is_recor
     assert set(loop.NOT_PLAIN) == {"tokens", "draft_tokens", "many", "on_demand", "device"}
 
 
+@pytest.mark.cpu_only_test
 def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
     """``census.recorded_launches``: the nodes of a recorded sequence, as the CUDA runtime states them, against the block
     calls of the step.  Every exact kernel that is not PyTorch's own is there as often as the plan launches it; what is
@@ -3874,6 +4903,7 @@ def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
         assert session.recorded is None and graphs.built[-1].released and session.python_reason == ""
 
 
+@pytest.mark.cpu_only_test
 def test_the_page_says_what_is_refused_where_a_step_is_recorded():
     """What the family README says a recording refuses is what ``census.recorded_launches`` refuses, on constructed
     nodes whose token choice is two launches, as on a GPU.  A kernel the plan names that is missing and a sequence
@@ -3919,6 +4949,7 @@ def test_the_page_says_what_is_refused_where_a_step_is_recorded():
     assert "A launch too few is refused" not in page
 
 
+@pytest.mark.cpu_only_test
 def test_what_only_a_recording_holds_is_counted_by_name_when_the_step_is_recorded(monkeypatch):
     """``census.recorded_launches`` with a row that states what only a recording holds, on the recorded step of the dense
     sample's default run as the CUDA runtime stated its 27 nodes on a compute-capability-10.0 GPU (the names of the
@@ -4057,6 +5088,7 @@ def test_what_only_a_recording_holds_is_counted_by_name_when_the_step_is_recorde
         )
 
 
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_replayed_run_launch_its_steps_again_from_python(monkeypatch):
     """``tie_out.run_checks`` on a run whose steps were replays.  Its first line is ``recorded step``: the replayed steps
     launched again from Python from a fresh state, ids and logits byte for byte, with the positions that were
@@ -4168,6 +5200,7 @@ def test_the_checks_of_a_replayed_run_launch_its_steps_again_from_python(monkeyp
     )
 
 
+@pytest.mark.cpu_only_test
 def test_the_report_of_a_replayed_run_and_how_far_its_recomputation_reaches(monkeypatch):
     """The report of a run whose steps were replays, on constructed stamps: the first-token line counts replayed steps, the
     step line names the replay with the launches of the recorded sequence -- or the recorded step, where the
@@ -4233,6 +5266,7 @@ def test_the_report_of_a_replayed_run_and_how_far_its_recomputation_reaches(monk
     assert sample._record_steps(False, False, 58, 64) is None and sample._record_steps(True, True, 58, 64) is None
 
 
+@pytest.mark.cpu_only_test
 def test_the_memory_sentence_counts_what_a_recorded_step_keeps(monkeypatch):
     """``QwenDense.recorded_step_bytes``: what a recorded sequence keeps in a pool of its own, in whole blocks of PyTorch's
     allocator -- 2 MiB, and for the logits of a step 20 MiB from 1 MiB on, their own size in blocks of 2 MiB where that
@@ -4288,9 +5322,31 @@ def test_the_memory_sentence_counts_what_a_recorded_step_keeps(monkeypatch):
     assert needs[1] - needs[0] == full.recorded_step_bytes(4) == 22 * mib
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("k", [1, 3, 4, 5])
+def test_the_memory_sentence_counts_what_the_recorded_passes_of_a_drafter_keep(monkeypatch, k):
+    """A session that records its drafter's passes keeps four recorded sequences, each with a pool of its own, and its
+    run prints what each took beside what the plan counted.  The count holds all four: the verify step and the
+    prompt's step by the model's arithmetic, and the two sequences of the passes by the drafter's -- those of a step
+    behind a verify step at the rows of that step, those of a first step at one row per sequence
+    (``QwenDenseDrafter.recorded_passes_bytes``: one block of 2 MiB, two from five rows of the first pass on).  A
+    session whose passes are launched from Python counts its two steps alone."""
+    mib = 1 << 20
+    with _recording(monkeypatch, capacity=24, draft_tokens=k, drafter=True, passes=True) as (session, _):
+        steps = session.model.recorded_step_bytes(k + 1) + session.model.recorded_step_bytes(1)
+        assert set(session.pool_of) == {"verify", "prompt", "draft", "draft_first"} and steps == 4 * mib
+        assert session._recorded_bytes() == steps + (2 if k < 4 else 4) * mib + 2 * mib, "the two sequences of the passes are counted with the two steps"
+        assert [session.drafter.recorded_passes_bytes(rows) // mib for rows in (1, 2, 3, 4, 5, 6)] == [2, 2, 2, 2, 4, 4]
+        session.close()
+    with _recording(monkeypatch, capacity=24, draft_tokens=k, drafter=True) as (session, _):
+        assert session.draft_reason and set(session.pool_of) == {"verify", "prompt"} and session._recorded_bytes() == 4 * mib
+        session.close()
+
+
+@pytest.mark.cpu_only_test
 def test_a_state_holds_the_two_tables_only_where_a_block_of_its_sessions_plans_reads_them(monkeypatch):
-    """One adapter of the closed list reads the page table and the lengths (``Block.attended_tables``): the library's paged
-    decode attention.  A state of a run without such a block holds neither: its tables, its bytes and the memory
+    """Two adapters of the closed list read the page table and the lengths (``Block.attended_tables``): the library's paged
+    decode attention, and the block that serves the attention layer of a prompt pass.  A state of a run without such a block holds neither: its tables, its bytes and the memory
     sentence of its run do not follow the run's maximum length.  A session whose plans have a block that says so -- in its step's plan or in its prompt's, a part of a block that
     several rows serve included -- builds its state with both, for the session's maximum length; the family's
     arithmetic counts them to the byte and the memory sentence holds that count.  Such a block in a session whose
@@ -4302,7 +5358,15 @@ def test_a_state_holds_the_two_tables_only_where_a_block_of_its_sessions_plans_r
     from model_samples.state import DecodeState
 
     reading = [key for key, factory in providers.factories().items() if getattr(factory, "attended_tables", False)]
-    assert providers.BlockBase.attended_tables is False and blocks.BySite.attended_tables is False and reading == ["flashinfer.decode_attention"]
+    assert (
+        providers.BlockBase.attended_tables is False
+        and blocks.BySite.attended_tables is False
+        and reading
+        == [
+            "fe.gated_attention_block_extend",
+            "flashinfer.decode_attention",
+        ]
+    )
     tiny = _paged_model()
     text = TextIO.synthetic(tiny.geometry.vocab)
     kinds, shapes = tiny.geometry.layer_kinds, tiny.state_shapes()
@@ -4397,6 +5461,7 @@ def _nbytes(tensors) -> int:
     return sum(tensor.numel() * tensor.element_size() for tensor in tensors)
 
 
+@pytest.mark.cpu_only_test
 def test_what_the_checks_hold_per_row_term_by_term():
     """``check_row_terms`` against tensors built here, on the CPU, in the shapes the helper layer builds them -- a record, a
     state on plain caches, the pool of a linear-attention layer and what the judge of the fused step forms over it -- at
@@ -4521,6 +5586,7 @@ def _judged_with_what_is_alive(sequences, steps=7):
     return session, checks, alive
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sequences", [2, 5])
 def test_the_count_is_what_is_alive_at_the_judge_of_the_fused_step(sequences):
     """What the memory sentence rests on, on the thing itself: at the first judged call of the fused linear-attention step
@@ -4557,6 +5623,7 @@ def test_the_count_is_what_is_alive_at_the_judge_of_the_fused_step(sequences):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_the_reference_session_of_a_count_is_released_when_its_checks_return(monkeypatch):
     """Of a run of several counts the memory sentence takes the checks of ONE count, the one that holds the most: it rests
     on the checks of a count dropping what they held when they return.  Held here on the thing itself: two counts on one
@@ -4653,6 +5720,7 @@ def _sentences(monkeypatch, model, free=200 * GIB, cc=(10, 0)):
     return sentence
 
 
+@pytest.mark.cpu_only_test
 def test_the_memory_sentence_counts_what_the_checks_hold_for_every_sequence_beyond_the_first(monkeypatch):
     """The sentence of the seeded default request (the two-layer model, 58 positions) on stated facts of compute capability
     10.0.  One sequence: the sentence it was.  Several: the need holds what the checks of the run hold for every
@@ -4694,6 +5762,7 @@ def test_the_memory_sentence_counts_what_the_checks_hold_for_every_sequence_beyo
     assert sentence("reference", 1024) == "this stack needs about 7.0 GiB on this GPU; 200.0 GiB are free", "its state, and nothing of a check"
 
 
+@pytest.mark.cpu_only_test
 def test_the_rows_part_of_a_run_and_its_clause_in_every_form_of_the_sentence(monkeypatch):
     """What a run adds for its checks, session by session: of several counts the largest part and of every other session its
     record; a session that verifies behind its prompt by its rows; nothing for a session of one sequence, with a drafter
@@ -4772,6 +5841,7 @@ def test_the_rows_part_of_a_run_and_its_clause_in_every_form_of_the_sentence(mon
     assert plan.memory(4 * GIB, "", 0, 0, beyond) == "this stack needs about 4.0 GiB on this GPU; 6.0 GiB are free", "no byte of the checks: no clause"
 
 
+@pytest.mark.cpu_only_test
 def test_the_plan_hands_the_count_the_sessions_recorded_steps_and_its_references(monkeypatch):
     """What ``Session.plan_table`` hands the family's count are the session's own integers -- the steps it records and the
     reference stacks its checks replay -- held where a run with a checkpoint stands and no other case looks: the
@@ -4807,6 +5877,7 @@ def test_the_plan_hands_the_count_the_sessions_recorded_steps_and_its_references
     assert kept.plan_table([], 2) != kept.plan_table([], 1) != session().plan_table([], 1), "three sentences"
 
 
+@pytest.mark.cpu_only_test
 def test_an_override_takes_the_row_of_the_runs_stack_where_it_names_the_same_call(monkeypatch, capsys):
     """``--provider BLOCK=KEY`` selects the first declared row of the key that serves the run -- and, where that row is of
     another stack, the row of the run's own stack that names the same call: equal in every field but its stacks and its
@@ -4909,6 +5980,7 @@ def _step_of(planned, model):
     return tuple(int(n) for n in counted.groups()), dict(Counter(name for name, row in served if row.fallback))
 
 
+@pytest.mark.cpu_only_test
 def test_the_plan_of_a_step_stack_by_stack():
     """What the provider table plans for a step, read from the plan alone.  ``native`` on compute capability 10.0 at 148 SMs has
     every block on a kernel -- no call on a fallback row, at one token per sequence and at six -- and the rows in which

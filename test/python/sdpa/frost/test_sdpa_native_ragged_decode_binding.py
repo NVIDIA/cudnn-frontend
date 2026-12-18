@@ -34,6 +34,7 @@ def _fixture(dtype="bfloat16", i64=False, stats="NH", rank=3, total=None):
     return s, facts, frames, combined
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("length_form", [1, 2], ids=["ordinary", "prefix"])
 @pytest.mark.parametrize("has_sink", [False, True])
 def test_ragged_declared_lengths_match_reference_and_rebind(length_form, has_sink):
@@ -79,6 +80,7 @@ def _equal(s, facts, workspace=0x100000, stream=17):
     return actual
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("i64", [False, True])
 @pytest.mark.parametrize("stats", [None, "NH", "HN"])
@@ -94,6 +96,7 @@ def test_ragged_frames_match_python_and_rebind_every_port(dtype, i64, stats, ran
     assert frames == [current[0]] and combined == [current[1]]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("i64", [False, True])
 @pytest.mark.parametrize("role", ["ragged_q", "ragged_o", "ragged_lse"])
 @pytest.mark.parametrize("change", ["missing", "dtype", "alignment", "device", "span", "size", "stride"])
@@ -122,6 +125,7 @@ def test_ragged_bad_offsets_rejected_before_either_launch_after_warmup(i64, role
     _equal(s, facts)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "o", "lse"])
 @pytest.mark.parametrize("stats", ["NH", "HN"])
 def test_ragged_capacities_are_observed_after_geometry_cache_warmup(role, stats):
@@ -141,6 +145,7 @@ def test_ragged_capacities_are_observed_after_geometry_cache_warmup(role, stats)
             assert frames == combined == []
 
 
+@pytest.mark.cpu_only_test
 def test_ragged_empty_output_skips_offsets_and_kv_validation():
     s, facts, frames, combined = _fixture()
     facts = {role: facts[role] for role in ("q", "o", "lse")}
@@ -150,6 +155,7 @@ def test_ragged_empty_output_skips_offsets_and_kv_validation():
     assert frames == combined == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "o"])
 def test_ragged_unknown_producer_span_is_rejected(role):
     s, facts, frames, combined = _fixture()
@@ -162,6 +168,7 @@ def test_ragged_unknown_producer_span_is_rejected(role):
     assert frames == combined == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("stats", [None, "NH", "HN"])
 def test_ragged_declared_total_requires_final_capacity_and_clamps_query(stats):
     s, facts, frames, combined = _fixture(stats=stats, total=2)
@@ -175,6 +182,7 @@ def test_ragged_declared_total_requires_final_capacity_and_clamps_query(stats):
     assert frames == combined == []
 
 
+@pytest.mark.cpu_only_test
 def test_ragged_wide_token_table_strides_and_per_port_divisors():
     s, facts, _, _ = _fixture(i64=True)
     token_strides = (2**33, 2**33 + 1)
