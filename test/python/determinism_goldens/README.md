@@ -9441,6 +9441,45 @@ at K=512 passed for all three dtypes and both tie directions. Memcheck reported
 driver API errors during compilation, so the SM100 sanitizer result is inconclusive.
 SM107 and SM12x interval coverage remains unverified.
 
+### Standalone DSA Top-K without workspace
+
+When `num_cols <= top_k`, the PyTorch plan and wrapper copy each eligible
+interval and pad empty slots. This forward-only operation has no backward
+API. The L0 tests in `deepseek_sparse_attention/cutedsl/test_DSA_indexer_top_k.py`
+cover the following cases.
+
+| Test | Coverage | Cases |
+| --- | --- | ---: |
+| `test_indexer_top_k_zero_scratch` | FP32, FP16 and BF16, prefix and offset bounds, three tie policies, indices with and without values | 18 |
+| `test_indexer_top_k_zero_scratch_cache_boundary` | Widths 513, 514, 513 at K=513 in one compile bucket | 1 |
+
+The interval reference checks original column IDs, signed zeros and padding.
+Eight launches with fresh outputs and concurrent work check replay. The
+wrapper checks isolated, reordered and duplicated groups of three rows,
+including a 204-row batch. CUDA Graph replay uses changed scores and bounds.
+
+The comparison used the selector on `develop` at `1e6a3a521` with its required
+workspace. Its three offset cases with values matched the input and output
+hashes of the B300 cuDNN 9.19.0 records. Each runtime used its own temporary
+baseline for strict checks with cuDNN 9.20.0, PyTorch 2.12.1+cu130 and CuTe
+DSL 4.8.0 (CUDA 13.4 compiler). Run from `test/python` with `GOLDENS` set to
+the baseline directory for the runtime.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$GOLDENS"
+suite=deepseek_sparse_attention/cutedsl/test_DSA_indexer_top_k.py
+python -m pytest -s -q -rs -m L0 "$suite" -k zero_scratch
+python -m pytest -s -q -rs -m "L0 or L1" "$suite"
+```
+
+| Compute capability | Focused L0 | Full L0/L1 | Compute Sanitizer memcheck on focused L0 |
+| --- | --- | --- | --- |
+| SM100 | 19 passed, 201 deselected | 211 passed, 9 skipped | 19 passed, zero errors |
+| SM103 (B300) | 19 passed, 201 deselected | 211 passed, 9 skipped | 19 passed, zero errors |
+
+The nine skipped cases require SM120 or SM121. Zero-workspace coverage on
+SM90, SM107, SM120 and SM121 remains unverified.
+
 ### DSA BF16 indexer: 48 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_indexer_determinism.py`.
