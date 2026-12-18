@@ -3762,6 +3762,10 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert all(
         any(part.startswith("FlashInfer ") for part in parts) == with_library for parts in counted
     ), "the library is counted under a table of a pass that names its row"
+    # the whole line, as the table that was read names it: with the head's quantise entry (one sequence, the stacks of the entries) or without it
+    entries = (False, True) if with_row and stack in ("native", "fe-entries") else (False,)
+    whole = {_pass_providers(with_row, with_library, with_entry) for with_entry in entries}
+    assert all(" | ".join(parts) in whole for parts in counted), "the whole line under a table of a pass: its kernel rows, its chains, what CI does not verify"
     again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the row in the passes the run's checks feed again
     assert len(again) == (len(counts) if with_row else 0) and all(line.endswith("    PASS") for line in again), again
     said = [line for line in lines if line.startswith("[00] pass check: ")]
