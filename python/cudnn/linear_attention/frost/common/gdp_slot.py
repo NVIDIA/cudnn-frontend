@@ -26,8 +26,8 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
                      count of tokens it keeps
     int64 held       the count that call left the slot at; the window word counts while the slot still holds it (a
                      call without counts that brings tokens moves the slot on, and then a window call starts at the
-                     count the slot holds, with a count of 1).  A call without counts that restarts the slot
-                     at position 0 writes the window word invalid, so the count it reaches cannot revive the pair
+                     count the slot holds, with a count of 1).  A call without counts that brings tokens to
+                     position 0 writes the window word invalid, so the count it reaches cannot revive the pair
     48 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
@@ -129,6 +129,29 @@ def slot_binding_refusal(open_chunk, address: int, pool, per_sequence, sequences
     for port, buffer in per_sequence:
         if len(buffer.shape) != 1 or int(buffer.shape[0]) != sequences:
             return f"{port} must be bound as [N] = [{sequences}] (one per sequence), got {[int(extent) for extent in buffer.shape]}"
+    return None
+
+
+ITEM_BYTES = {"UINT8": 1, "INT8": 1, "HALF": 2, "BFLOAT16": 2, "INT32": 4, "FLOAT": 4, "INT64": 8}
+
+
+def byte_span(address: int, buffer, item: int):
+    """The ``[lo, hi)`` bytes a bound buffer of ``item``-byte elements addresses (strides in elements, none negative)."""
+    reach = 0
+    for extent, step in zip(buffer.shape, buffer.stride()):
+        if int(extent) == 0:
+            return address, address
+        reach += (int(extent) - 1) * int(step)
+    return address, address + (reach + 1) * item
+
+
+def slot_overlap_refusal(written, read):
+    """Why a slot call cannot run on these buffers, or ``None``: the kernels write the slot rows and the state pool
+    while they read every other operand.  Entries are ``(port, (lo, hi))``."""
+    for i, (name, (lo, hi)) in enumerate(written):
+        for other, (other_lo, other_hi) in written[i + 1 :] + read:
+            if lo < other_hi and other_lo < hi:
+                return f"{name} is written by the slot kernels and must not share bytes with {other}"
     return None
 
 

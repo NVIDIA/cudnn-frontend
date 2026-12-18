@@ -563,7 +563,7 @@ class CompiledGdn:
             regions.append(("tinv_rows", layout.add(rows * 16), "int32", (rows, 4)))
             regions.append(("tinv_row_count", layout.add(4), "int32", (1,)))
         if self.open_chunk:
-            from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, WINDOW_STEP_TOKENS, slot_operand_refusal, slot_tables
+            from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, ITEM_BYTES, WINDOW_STEP_TOKENS, slot_operand_refusal, slot_tables
             from .common.thd import SEQ_PLAN_FIELDS
             from .kernel.gdp_open_chunk_f16 import MAX_SEQS, PHASES
 
@@ -582,6 +582,7 @@ class CompiledGdn:
             refusal = slot_operand_refusal(ports, B, HK, int(v.dim[-2]), HO)
             if refusal:  # a plan built past the engine's gate
                 raise ValueError(f"{self.plan_name}: {refusal}")
+            self.slot_items = {port: ITEM_BYTES.get(t.get_data_type().name, 8) for port, t in node.inputs.items() if t is not None}
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
             # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
@@ -930,7 +931,7 @@ class CompiledGdn:
         (``kernel/gdp_window_step_f16.py``); any other call is ``enter``, the forwards of the
         phases its shape allows (each over the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the
         step regions to the new position."""
-        from .common.gdp_slot import FORMAT_STEP, format_word, slot_binding_refusal
+        from .common.gdp_slot import FORMAT_STEP, byte_span, format_word, slot_binding_refusal, slot_overlap_refusal
         from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
         from .kernel import gdp_open_chunk_f16 as slot_kernels
 
@@ -938,6 +939,11 @@ class CompiledGdn:
             raise ValueError(f"{self.plan_name}: open_chunk writes each sequence's state to the pool, so final_state must be bound to the initial_state buffer")
         per_sequence = (("positions", positions), ("state_indices", state_indices)) + ((("num_accepted_tokens", accepted),) if self.window else ())
         refusal = slot_binding_refusal(open_chunk, data_ptr(open_chunk), pool, per_sequence, self.num_seqs, self.slot_bytes)
+        if refusal is None:
+            bound = dict(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu, a_log=a_log, dt_bias=dt_bias, **dict(per_sequence))
+            spans = [(port, byte_span(data_ptr(buffer), buffer, self.slot_items.get(port, 8))) for port, buffer in bound.items() if buffer is not None]
+            written = [("open_chunk", byte_span(data_ptr(open_chunk), open_chunk, 1)), ("initial_state", byte_span(data_ptr(pool), pool, 4))]
+            refusal = slot_overlap_refusal(written, spans)
         if refusal:
             raise ValueError(f"{self.plan_name}: {refusal}")
         slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))

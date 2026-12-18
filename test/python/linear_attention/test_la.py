@@ -5595,9 +5595,15 @@ def test_gdp_open_chunk_window_refusals(backend):
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("restart", ["prefill", "steps", "step then prefill"])
-def test_gdp_open_chunk_window_ends_at_a_restart_without_counts(backend, restart):
+def test_gdp_open_chunk_window_ends_at_a_restart_without_counts(backend, monkeypatch, restart):
     """Calls without counts that restart a slot and bring it to the count its last window call left end that window: a
-    count taken from it is refused, a count of 1 at the held count serves, and the window that call opens leads on."""
+    count taken from it is refused, a count of 1 at the held count serves, and the window that call opens leads on.
+    The one-token restart is the step kernel's, the longer one the slot forward's."""
+    from cudnn.linear_attention.frost.kernel import gdp_step_f16 as step_kernels
+
+    stepped, run_step = [], step_kernels.run_step
+    monkeypatch.setattr(step_kernels, "run_step", lambda *args, fill, **kw: (fill or stepped.append(1), run_step(*args, fill=fill, **kw))[1])
+    clear_caches()
     case = step_case(seq_lens=[40], H=2)
     state = random_state(case)
     whole = slot_run(case, state, [[40]])
@@ -5606,6 +5612,7 @@ def test_gdp_open_chunk_window_ends_at_a_restart_without_counts(backend, restart
         slots = new_slots(case, 1)
         slots[0][0] = state[0]
         window_call(case, slots, index, [list(range(6))], [0], [1])
+        stepped.clear()
         if restart == "prefill":
             window_call(case, slots, index, [list(range(6))], [0])
         elif restart == "steps":
@@ -5614,6 +5621,8 @@ def test_gdp_open_chunk_window_ends_at_a_restart_without_counts(backend, restart
         else:
             window_call(case, slots, index, [[0]], [0])
             window_call(case, slots, index, [list(range(1, 6))], [1])
+        assert bool(stepped) == (restart != "prefill"), "the kernel of the restart"
+        stepped.clear()
         if stale:
             late = window_call(case, slots, index, [[4, 5]], [4], [4])[0]
             assert torch.isnan(late.float()).all(), "a count taken from the window in front of the restart"
@@ -5690,8 +5699,9 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
                 select_plan(direct_slot_graph(case, **{**good, **change}), "gdp_step_frost")
             with pytest.raises(ValueError, match=message):
                 build_gdn(direct_slot_graph(case, **{**good, **change}))
-    for change in (dict(chunk=[3, size - 64]), dict(positions=[1])):  # an ordinary slot graph is held to the same rows
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: "):
+    select_plan(direct_slot_graph(case, **{**good, "counts": None}), "gdp_step_frost")  # an ordinary slot graph is held to the same rows
+    for change, message in ((dict(chunk=[3, size - 64]), "open_chunk must be uint8"), (dict(positions=[1]), "positions must be int32 or int64")):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=f"GdpStepFrostEngine: {message}"):
             select_plan(direct_slot_graph(case, **{**good, "counts": None, **change}), "gdp_step_frost")
 
     # the op's own graph with its metadata checks off: what a caller of the graph API binds
@@ -5716,6 +5726,15 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
         op("gdp")(*rows, cu, case.n, positions=at, num_accepted_tokens=counts[:1], **kw)
     with pytest.raises(ValueError, match=r"positions must be bound as \[N\] = \[2\]"):
         op("gdp")(*rows, cu, case.n, positions=at[:1], num_accepted_tokens=counts, **kw)
+    wide = torch.zeros(2 * size + 64, dtype=torch.uint8, device="cuda")
+    for rows_view in (wide.as_strided((2, size), (size - 16, 1)), wide[8 : 8 + 2 * size].view(2, size)):  # rows that share bytes; rows off alignment
+        with pytest.raises(ValueError, match="open_chunk must be bound as"):
+            op("gdp")(*rows, cu, case.n, positions=at * 0, num_accepted_tokens=counts, **{**kw, "open_chunk": rows_view})
+    assert not wide.any(), "rows the call cannot serve are not written"
+    with pytest.raises(ValueError, match="open_chunk is written by the slot kernels and must not share bytes with num_accepted_tokens"):
+        op("gdp")(*rows, cu, case.n, positions=at, num_accepted_tokens=slots[1][1, 64:72].view(torch.int32), **kw)
+    with pytest.raises(ValueError, match="initial_state is written by the slot kernels and must not share bytes with positions"):
+        op("gdp")(*rows, cu, case.n, positions=slots[0].view(-1)[:4].view(torch.int64), num_accepted_tokens=counts, **kw)
     short = torch.full((2, size - 64), SLOT_FILL, dtype=torch.uint8, device="cuda")
     for extra in ({"num_accepted_tokens": counts}, {}):
         with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="open_chunk must be uint8"):
