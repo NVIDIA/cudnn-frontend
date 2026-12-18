@@ -109,7 +109,11 @@ def device_positions(positions, state_indices, cu_seqlens, total, device, long_s
             + (
                 ""
                 if long_sequences
-                else " for this call's dtypes, gate form and head counts" if long_rows else " in rows of this size (a longer one takes rows of gated_delta_product_open_chunk_size(..., long_sequences=True))"
+                else (
+                    " for this call's dtypes, gate form and head counts"
+                    if long_rows
+                    else " in rows of this size (a longer one takes rows of gated_delta_product_open_chunk_size(..., long_sequences=True))"
+                )
             )
             + f", got {int((host + cu[1:] - cu[:-1]).max())}"
         )

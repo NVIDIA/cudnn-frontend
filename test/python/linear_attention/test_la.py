@@ -4836,7 +4836,18 @@ def test_gdp_open_chunk_cuts_match_one_call(backend, length):
 @pytest.mark.parametrize(
     "cuts",
     [[8192], [8191, 8193], [777, 8192, 8969], [10240], [8100, 10300], [8128, 8256], [8222], [8192, 8222], [10250], [10240, 10250]],
-    ids=["on-the-first", "around-the-first", "three-calls", "on-the-second", "block-ends", "blocks", "few-past-the-first", "first-then-few", "few-past-the-second", "second-then-few"],
+    ids=[
+        "on-the-first",
+        "around-the-first",
+        "three-calls",
+        "on-the-second",
+        "block-ends",
+        "blocks",
+        "few-past-the-first",
+        "first-then-few",
+        "few-past-the-second",
+        "second-then-few",
+    ],
 )
 def test_gdp_open_chunk_sequence_past_the_first_boundary(backend, cuts):
     """A sequence of more than 8192 tokens over a slot.  One call through the slot returns the bytes of the call
