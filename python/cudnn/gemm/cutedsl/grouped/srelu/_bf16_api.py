@@ -108,6 +108,16 @@ class Bf16SreluLaunchMixin:
             raise ValueError(f"{name} descriptor mismatch: expected shape/stride {sample.shape}/{sample.stride}, got {desc.shape}/{desc.stride}")
         return desc
 
+    @staticmethod
+    def _check_live_binding(tensor, name: str, alignment: Optional[int] = 16) -> None:
+        if tensor is None:
+            return
+        # Raw pointers ignore the lazy sign bit, which is absent from the cached metadata.
+        if is_torch_tensor(tensor) and tensor.is_neg():
+            raise ValueError(f"{name} is a negative view. Call resolve_neg() before passing it to the BF16 kernel.")
+        if alignment is not None and get_data_ptr(tensor) % alignment:
+            raise ValueError(f"{name} data pointer must be {alignment}-byte aligned")
+
     def _record_pointer_stream(self, b_ptrs: torch.Tensor, current_stream: cuda.CUstream) -> None:
         # The helper kernel reads b_ptrs on the launch stream: keep the caching allocator from
         # handing its memory out before that read, whichever stream the caller frees it on.
@@ -179,9 +189,8 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
 
         self._init_launch_state()
         self.a_desc = self._make_tensor_desc(sample_a, name="sample_a", canonical=True)
-        # sample_c=None: no C output. The kernel then takes D's descriptor in C's place and never stores it.
-        self.generate_c = sample_c is not None
-        self.c_desc = self._make_tensor_desc(sample_c if self.generate_c else sample_d, name="sample_c", canonical=True)
+        self.c_desc = self._make_tensor_desc(sample_c, name="sample_c", canonical=True)
+        self.generate_c = self.c_desc is not None
         self.d_desc = self._make_tensor_desc(sample_d, name="sample_d", canonical=True)
         self.padded_offsets_desc = self._make_tensor_desc(sample_padded_offsets, name="sample_padded_offsets", canonical=True)
         self.prob_desc = self._make_tensor_desc(sample_prob, name="sample_prob", canonical=True)
@@ -219,7 +228,6 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
 
     def check_support(self) -> bool:
         for desc, name in (
-            (self.c_desc, "sample_c"),
             (self.d_desc, "sample_d"),
             (self.padded_offsets_desc, "sample_padded_offsets"),
             (self.prob_desc, "sample_prob"),
@@ -254,13 +262,16 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
         if k <= 0 or k % 8 != 0:
             raise ValueError(f"K must be a positive multiple of 8 (16-byte TMA rows), got {k}")
 
-        self._expect_shape(self.c_desc, (tensor_m, n, 1), "sample_c")
+        if self.generate_c:
+            self._expect_shape(self.c_desc, (tensor_m, n, 1), "sample_c")
+            self._expect_stride(self.c_desc, (n, 1, tensor_m * n), "sample_c")
+            self._check_dtype(self.c_desc, cutlass.BFloat16, "sample_c")
+            self._expect_device(self.c_desc, self.a_desc.device, "sample_c")
         self._expect_shape(self.d_desc, (tensor_m, n, 1), "sample_d")
         self._expect_shape(self.padded_offsets_desc, (self.expert_cnt,), "sample_padded_offsets")
         self._expect_shape(self.prob_desc, (tensor_m, 1, 1), "sample_prob")
 
         self._expect_stride(self.a_desc, (k, 1, tensor_m * k), "sample_a")
-        self._expect_stride(self.c_desc, (n, 1, tensor_m * n), "sample_c")
         self._expect_stride(self.d_desc, (n, 1, tensor_m * n), "sample_d")
         self._expect_stride(self.padded_offsets_desc, (1,), "sample_padded_offsets")
         self._expect_stride(self.prob_desc, (1, 1, 1), "sample_prob")
@@ -269,14 +280,12 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
         if self.weight_mode == MoEWeightMode.DENSE:
             self._check_dtype(self.b_desc, cutlass.BFloat16, "sample_b")
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
-        self._check_dtype(self.c_desc, cutlass.BFloat16, "sample_c")
         self._check_dtype(self.d_desc, cutlass.BFloat16, "sample_d")
         self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
 
         device = self.a_desc.device
         for desc, name in (
-            (self.c_desc, "sample_c"),
             (self.d_desc, "sample_d"),
             (self.padded_offsets_desc, "sample_padded_offsets"),
             (self.prob_desc, "sample_prob"),
@@ -368,7 +377,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
             )
 
         a_fake = compact_bf16(k)
-        c_fake = compact_bf16(n)
+        c_fake = compact_bf16(n) if self.generate_c else None
         d_fake = compact_bf16(n)
         # One FP32 prob per row is read with scalar loads, so 4-byte alignment is all the kernel assumes.
         prob_fake = cute.runtime.make_fake_tensor(dtype=cutlass.Float32, shape=(cute.sym_int(divisibility=pad), 1, 1), stride=(1, 1, 1), assumed_align=4)
@@ -418,7 +427,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
 
         def tensor_api(
             a_tensor: torch.Tensor,
-            c_tensor: torch.Tensor,
+            c_tensor: Optional[torch.Tensor],
             d_tensor: torch.Tensor,
             padded_offsets: torch.Tensor,
             prob_tensor: torch.Tensor,
@@ -446,20 +455,21 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
     def validate_live_operands(self, a_tensor, c_tensor, d_tensor, padded_offsets, prob_tensor, b_tensor, b_ptrs) -> None:
         """Every metadata-only execute check; execute() memoizes it on the operands' metadata."""
         a_desc = self._validate_live_tensor(a_tensor, self.a_desc, "a_tensor", dynamic_m=True)
-        c_desc = self._validate_live_tensor(c_tensor, self.c_desc, "c_tensor", dynamic_m=True)
         d_desc = self._validate_live_tensor(d_tensor, self.d_desc, "d_tensor", dynamic_m=True)
         prob_desc = self._validate_live_tensor(prob_tensor, self.prob_desc, "prob_tensor", dynamic_m=True)
         self._validate_live_tensor(padded_offsets, self.padded_offsets_desc, "padded_offsets")
 
         tensor_m, k, _ = a_desc.shape
-        n = c_desc.shape[1]
+        n = d_desc.shape[1]
         if tensor_m % MoEGroupedGemmSreluBf16Kernel.FIX_PAD_SIZE != 0:
             raise ValueError(f"a_tensor M dimension must be a multiple of {MoEGroupedGemmSreluBf16Kernel.FIX_PAD_SIZE}, got {tensor_m}")
-        self._expect_shape(c_desc, (tensor_m, n, 1), "c_tensor")
+        if self.generate_c:
+            c_desc = self._validate_live_tensor(c_tensor, self.c_desc, "c_tensor", dynamic_m=True)
+            self._expect_shape(c_desc, (tensor_m, n, 1), "c_tensor")
+            self._expect_stride(c_desc, (n, 1, tensor_m * n), "c_tensor")
         self._expect_shape(d_desc, (tensor_m, n, 1), "d_tensor")
         self._expect_shape(prob_desc, (tensor_m, 1, 1), "prob_tensor")
         self._expect_stride(a_desc, (k, 1, tensor_m * k), "a_tensor")
-        self._expect_stride(c_desc, (n, 1, tensor_m * n), "c_tensor")
         self._expect_stride(d_desc, (n, 1, tensor_m * n), "d_tensor")
         self._expect_stride(prob_desc, (1, 1, 1), "prob_tensor")
         if tensor_m * max(n, k) >= _INT32_LIMIT:
@@ -509,12 +519,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
 
         if (c_tensor is None) == self.generate_c:
             raise ValueError("c_tensor must be given exactly when the API was built with sample_c")
-        if c_tensor is None:
-            c_tensor = d_tensor  # descriptor stand-in; the kernel compiled without the C store never writes it
-        operands = (a_tensor, c_tensor, d_tensor, padded_offsets, prob_tensor, b_tensor, b_ptrs)
-        validate_once(self._validated_signatures, self.validate_live_operands, operands)
 
-        # Per call: data pointers change even when the metadata does not.
         for tensor, name in (
             (a_tensor, "a_tensor"),
             (c_tensor, "c_tensor"),
@@ -523,10 +528,11 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
             (prob_tensor, "prob_tensor"),
             (b_tensor, "b_tensor"),
         ):
-            if tensor is not None and get_data_ptr(tensor) % 16 != 0:
-                raise ValueError(f"{name} data pointer must be 16-byte aligned")
-        if b_ptrs is not None and get_data_ptr(b_ptrs) % 8 != 0:
-            raise ValueError("b_ptrs data pointer must be 8-byte aligned")
+            self._check_live_binding(tensor, name)
+        self._check_live_binding(b_ptrs, "b_ptrs", 8)
+        self._check_live_binding(workspace, "workspace", None)
+        operands = (a_tensor, c_tensor, d_tensor, padded_offsets, prob_tensor, b_tensor, b_ptrs)
+        validate_once(self._validated_signatures, self.validate_live_operands, operands)
 
         # The caller-owned scratch contract (R2) holds whatever M is, so it is checked before the
         # empty-input return.
@@ -547,7 +553,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
         tensor_m, k, _ = get_shape(a_tensor)
         if tensor_m == 0:
             return
-        n = get_shape(c_tensor)[1]
+        n = get_shape(d_tensor)[1]
         # After the empty-input return: the padded-offsets check rejects a last offset of 0, which
         # every M == 0 call has.
         debug_validate_offsets(padded_offsets, expert_cnt=self.expert_cnt, limit=tensor_m, mode="padded", stream=current_stream)
@@ -561,7 +567,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
         with device_context(self.a_desc.device):
             self._compiled_kernel(
                 mn1_view(a_tensor, tensor_m, k),
-                mn1_view(c_tensor, tensor_m, n),
+                mn1_view(c_tensor, tensor_m, n) if self.generate_c else None,
                 mn1_view(d_tensor, tensor_m, n),
                 padded_offsets,
                 row_scalar_view(prob_tensor, tensor_m),

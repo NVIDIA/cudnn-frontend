@@ -16,7 +16,7 @@
 For expert ``e``, padded routed row ``m`` and output column ``n``:
 
     Z_acc  = sum_k A[m, k] * B_e[n, k]      BF16 operands, FP32 tcgen05 accumulation
-    Z_save = bf16_rn(Z_acc)                 always written (output ``c``)
+    Z_save = bf16_rn(Z_acc)                 stored only when ``generate_c=True``
     z_in   = Z_acc                          act_input == "acc"   (default)
            = float(Z_save)                  act_input == "saved"
     u      = max(z_in, 0) * fp32(1 / s)     NaN propagates; exact division when s is a power of 2
@@ -293,7 +293,7 @@ class MoEGroupedGemmSreluBf16Kernel:
     Organisation (unchanged from the BF16 GLU kernel): warps 0-3 epilogue, warp 4 MMA,
     warp 5 TMA loads, warp 6 persistent MoE tile scheduler. The epilogue walks the
     accumulator in independent 128 x 32 subtiles; per subtile it TMA-stores
-    C = bf16(acc) (``z_save``) and then D = bf16(A * p) (``h``).
+    optional C = bf16(acc) (``z_save``) and then D = bf16(A * p) (``h``).
 
     :note: Constraints:
         - MMA tiler M 128 (1-CTA) or 256 (2-CTA), MMA tiler N a multiple of 32 up to 256
@@ -446,8 +446,6 @@ class MoEGroupedGemmSreluBf16Kernel:
         self.clamp_scale = _scale_key(clamp_scale)
         self.act_input = act_input
         self.tanh_mode = tanh_mode
-        # False skips the C (Z_save) store: a forward that no backward reads (recompute's no-grad pass).
-        # The C descriptor is still built, from the D tensor the caller passes in its place.
         self.generate_c = generate_c
 
     def _setup_attributes(self):
@@ -493,7 +491,6 @@ class MoEGroupedGemmSreluBf16Kernel:
         (
             self.num_acc_stage,
             self.num_ab_stage,
-            self.num_c_stage,
             self.num_d_stage,
             self.num_tile_stage,
         ) = self._compute_stages(
@@ -502,8 +499,7 @@ class MoEGroupedGemmSreluBf16Kernel:
             self.a_dtype,
             self.b_dtype,
             self.epi_tile,
-            self.c_dtype,
-            self.c_layout,
+            self.generate_c,
             self.d_dtype,
             self.d_layout,
             self.num_smem_capacity,
@@ -519,7 +515,6 @@ class MoEGroupedGemmSreluBf16Kernel:
         # Compute A/B/C/D shared memory layout
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage)
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage)
-        self.c_smem_layout_staged = sm100_utils.make_smem_layout_epi(self.c_dtype, self.c_layout, self.epi_tile, self.num_c_stage)
         self.d_smem_layout_staged = sm100_utils.make_smem_layout_epi(self.d_dtype, self.d_layout, self.epi_tile, self.num_d_stage)
 
     @staticmethod
@@ -529,41 +524,29 @@ class MoEGroupedGemmSreluBf16Kernel:
         a_dtype,
         b_dtype,
         epi_tile,
-        c_dtype,
-        c_layout,
+        generate_c,
         d_dtype,
         d_layout,
         num_smem_capacity,
         occupancy,
     ):
-        """Compute pipeline stages.
-
-        Same budget rule as the BF16 GLU kernel. GLU stages one 128 x 64 C buffer and one
-        128 x 32 D buffer (16 KB + 8 KB = 24 KB in BF16); this kernel stages two 128 x 32 C and
-        two 128 x 32 D buffers (4 x 8 KB = 32 KB), because every subtile issues two TMA stores and
-        with a single stage each store had to finish reading shared memory before the next
-        subtile could proceed. A 256 x 256 2-CTA tile still keeps 6 A/B stages (32 KB each) in
-        227 KB.
-        """
+        """Budget two 128 x 32 shared-memory stages for each requested BF16 output."""
         num_acc_stage = 2
-        num_c_stage = 2
         num_d_stage = 2
         num_tile_stage = 2
 
         a_smem_layout_stage_one = sm100_utils.make_smem_layout_a(tiled_mma, mma_tiler_mnk, a_dtype, 1)
         b_smem_layout_stage_one = sm100_utils.make_smem_layout_b(tiled_mma, mma_tiler_mnk, b_dtype, 1)
-        c_smem_layout_stage_one = sm100_utils.make_smem_layout_epi(c_dtype, c_layout, epi_tile, 1)
         d_smem_layout_stage_one = sm100_utils.make_smem_layout_epi(d_dtype, d_layout, epi_tile, 1)
 
         ab_bytes_per_stage = cute.size_in_bytes(a_dtype, a_smem_layout_stage_one) + cute.size_in_bytes(b_dtype, b_smem_layout_stage_one)
         mbar_helpers_bytes = 1024
         sinfo_bytes = 4 * 4 * num_tile_stage
-        c_bytes = cute.size_in_bytes(c_dtype, c_smem_layout_stage_one) * num_c_stage
         d_bytes = cute.size_in_bytes(d_dtype, d_smem_layout_stage_one) * num_d_stage
 
-        epi_bytes = c_bytes + d_bytes
+        epi_bytes = 2 * d_bytes if generate_c else d_bytes
         num_ab_stage = (num_smem_capacity // occupancy - (mbar_helpers_bytes + epi_bytes + sinfo_bytes)) // ab_bytes_per_stage
-        return num_acc_stage, num_ab_stage, num_c_stage, num_d_stage, num_tile_stage
+        return num_acc_stage, num_ab_stage, num_d_stage, num_tile_stage
 
     def get_desc_workspace_bytes(self) -> int:
         """Return descriptor workspace size in bytes."""
@@ -646,7 +629,7 @@ class MoEGroupedGemmSreluBf16Kernel:
                 sched_counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # Rows (cluster tiles) per raster band: None picks it per compiled GEMM (resolve_raster_group) and 0 keeps short side
     # first everywhere. Tests and experiments override it.
@@ -662,7 +645,7 @@ class MoEGroupedGemmSreluBf16Kernel:
         b_stride_size: cutlass.Int64,  # Ignored for dense mode
         b_major_mode: cutlass.Constexpr,  # Ignored for dense mode
         workspace_ptr,
-        c: cute.Tensor,
+        c: Optional[cute.Tensor],
         d: cute.Tensor,
         padded_offsets: cute.Tensor,
         prob: cute.Tensor,
@@ -674,14 +657,12 @@ class MoEGroupedGemmSreluBf16Kernel:
         Dense mode: ``b`` is a 3-D cute.Tensor (N, K, L). Discrete mode: ``b`` is a
         cute.Pointer to a device int64[] array of per-expert base addresses; ``n``, ``k``,
         ``b_stride_size`` and ``b_major_mode`` describe the uniform per-expert layout.
-        ``c`` receives bf16(Z_acc), ``d`` the weighted clamped sReLU of the accumulator.
+        Optional ``c`` receives bf16(Z_acc), ``d`` the weighted clamped sReLU of the accumulator.
         """
         self.a_dtype = a.element_type
         self.b_dtype = a.element_type
-        self.c_dtype = c.element_type
         self.d_dtype = d.element_type
         self.a_major_mode = LayoutEnum.from_tensor(a).mma_major_mode()
-        self.c_layout = LayoutEnum.from_tensor(c)
         self.d_layout = LayoutEnum.from_tensor(d)
 
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
@@ -691,9 +672,13 @@ class MoEGroupedGemmSreluBf16Kernel:
 
         if cutlass.const_expr(self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
-        # C and D share the T2R/R2S copies, so they must have the same type and layout.
-        if cutlass.const_expr(self.c_dtype != self.d_dtype):
-            raise TypeError(f"C and D types must match: {self.c_dtype} != {self.d_dtype}")
+        if cutlass.const_expr(self.generate_c != (c is not None)):
+            raise ValueError("c must be passed exactly when generate_c=True")
+        if cutlass.const_expr(self.generate_c):
+            if cutlass.const_expr(c.element_type != self.d_dtype):
+                raise TypeError(f"C and D types must match: {c.element_type} != {self.d_dtype}")
+            if cutlass.const_expr(LayoutEnum.from_tensor(c) != self.d_layout):
+                raise ValueError("C and D layouts must match")
 
         self._setup_attributes()
 
@@ -739,12 +724,12 @@ class MoEGroupedGemmSreluBf16Kernel:
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
         self.num_tma_load_bytes = (a_copy_size + b_copy_size) * atom_thr_size
 
-        # Setup TMA store for C (z_save)
-        c_smem_layout = cute.slice_(self.c_smem_layout_staged, (None, None, 0))
-        tma_atom_c, tma_tensor_c = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), c, c_smem_layout, self.epi_tile)
-
-        # Setup TMA store for D (h)
+        # Both outputs use the same subtile layout and independent storage.
         d_smem_layout = cute.slice_(self.d_smem_layout_staged, (None, None, 0))
+        tma_atom_c = None
+        tma_tensor_c = None
+        if cutlass.const_expr(self.generate_c):
+            tma_atom_c, tma_tensor_c = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), c, d_smem_layout, self.epi_tile)
         tma_atom_d, tma_tensor_d = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), d, d_smem_layout, self.epi_tile)
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
@@ -786,6 +771,8 @@ class MoEGroupedGemmSreluBf16Kernel:
         # Define shared storage for kernel
         SchedulerStorage = MoEPersistentTileScheduler.make_storage_struct(self.num_tile_stage, self.use_dynamic_sched)
 
+        sC_size = cute.cosize(self.d_smem_layout_staged.outer) if self.generate_c else 0
+
         @cute.struct
         class SharedStorage:
             ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
@@ -795,7 +782,7 @@ class MoEGroupedGemmSreluBf16Kernel:
             tmem_holding_buf: cutlass.Int32
             # (EPI_TILE_M, EPI_TILE_N, STAGE)
             sC: cute.struct.Align[
-                cute.struct.MemRange[self.c_dtype, cute.cosize(self.c_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.d_dtype, sC_size],
                 self.buffer_align_bytes,
             ]
             sD: cute.struct.Align[
@@ -832,7 +819,6 @@ class MoEGroupedGemmSreluBf16Kernel:
             self.cluster_layout_vmnk,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
-            self.c_smem_layout_staged,
             self.d_smem_layout_staged,
             self.epi_tile,
             self.sched_params,
@@ -869,8 +855,8 @@ class MoEGroupedGemmSreluBf16Kernel:
         mA_mkl: cute.Tensor,
         tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,
-        tma_atom_c: cute.CopyAtom,
-        mC_mnl: cute.Tensor,
+        tma_atom_c: Optional[cute.CopyAtom],
+        mC_mnl: Optional[cute.Tensor],
         tma_atom_d: cute.CopyAtom,
         mD_mnl: cute.Tensor,
         padded_offsets: cute.Tensor,
@@ -879,7 +865,6 @@ class MoEGroupedGemmSreluBf16Kernel:
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
-        c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         d_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         epi_tile: cute.Tile,
         sched_params: MoESchedulerParams,
@@ -902,7 +887,8 @@ class MoEGroupedGemmSreluBf16Kernel:
             cpasync.prefetch_descriptor(tma_atom_a)
             if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
                 cpasync.prefetch_descriptor(tma_atom_b)
-            cpasync.prefetch_descriptor(tma_atom_c)
+            if cutlass.const_expr(self.generate_c):
+                cpasync.prefetch_descriptor(tma_atom_c)
             cpasync.prefetch_descriptor(tma_atom_d)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
@@ -990,7 +976,8 @@ class MoEGroupedGemmSreluBf16Kernel:
         # Setup smem tensor A/B/C/D
         #
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
-        sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
+        if cutlass.const_expr(self.generate_c):
+            sC = storage.sC.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         sD = storage.sD.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
@@ -1349,8 +1336,9 @@ class MoEGroupedGemmSreluBf16Kernel:
 
             tiled_copy_t2r, tTR_tAcc_base, tTR_rAcc = self.epilog_tmem_copy_and_partition(epi_tidx, tCtAcc_base, tCgD_shape, epi_tile, use_2cta_instrs)
 
-            tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.c_dtype)
-            tiled_copy_r2s, tRS_rC, tRS_sC = self.epilog_smem_copy_and_partition(tiled_copy_t2r, tTR_rC, epi_tidx, sC)
+            if cutlass.const_expr(self.generate_c):
+                tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.d_dtype)
+                _, tRS_rC, tRS_sC = self.epilog_smem_copy_and_partition(tiled_copy_t2r, tTR_rC, epi_tidx, sC)
             tTR_rD = cute.make_rmem_tensor(tTR_rAcc.shape, self.d_dtype)
             tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_copy_and_partition(tiled_copy_t2r, tTR_rD, epi_tidx, sD)
 
@@ -1359,10 +1347,10 @@ class MoEGroupedGemmSreluBf16Kernel:
             acc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_acc_stage)
 
             # Threads/warps participating in the TMA store pipelines
-            c_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
-            c_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_c_stage, producer_group=c_producer_group)
-            d_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
-            d_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=d_producer_group)
+            producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
+            if cutlass.const_expr(self.generate_c):
+                c_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=producer_group)
+            d_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=producer_group)
 
             tile_info_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_tile_stage)
 
@@ -1388,28 +1376,26 @@ class MoEGroupedGemmSreluBf16Kernel:
                 )
                 epi_ext.update_expert_info(padded_offsets, epi_work_tile_info.expert_idx)
 
-                # Per-expert C/D tensors via extension (domain offset by the expert's first row)
-                real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
-                real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
-
-                # local_tile + partition on per-expert tensors
+                # Both outputs use the same tile coordinates relative to the expert's first row.
                 thr_mma_epi_loop = tiled_mma.get_slice(mma_tile_coord_v)
-                gC_mnl_loop = cute.local_tile(real_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
-                tCgC_loop = thr_mma_epi_loop.partition_C(gC_mnl_loop)
-                _, bSG_sC, bSG_gC_partitioned = epilog_gmem_copy_and_partition(epi_tidx, tma_atom_c, tCgC_loop, epi_tile, sC)
-                gD_mnl_loop = cute.local_tile(real_d, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
-                tCgD_loop = thr_mma_epi_loop.partition_C(gD_mnl_loop)
-                _, bSG_sD, bSG_gD_partitioned = epilog_gmem_copy_and_partition(epi_tidx, tma_atom_d, tCgD_loop, epi_tile, sD)
-
-                # Slice to per-expert tile coords (L=0, domain already offset)
                 epi_mma_tile_coord = (
                     epi_work_tile_info.tile_m_idx // cute.size(tiled_mma.thr_id.shape),
                     epi_work_tile_info.tile_n_idx,
                     cutlass.Int32(0),
                 )
-                bSG_gC = bSG_gC_partitioned[(None, None, None, *epi_mma_tile_coord)]
+                if cutlass.const_expr(self.generate_c):
+                    real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
+                    gC_mnl_loop = cute.local_tile(real_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
+                    tCgC_loop = thr_mma_epi_loop.partition_C(gC_mnl_loop)
+                    _, bSG_sC, bSG_gC_partitioned = epilog_gmem_copy_and_partition(epi_tidx, tma_atom_c, tCgC_loop, epi_tile, sC)
+                    bSG_gC = bSG_gC_partitioned[(None, None, None, *epi_mma_tile_coord)]
+                    bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
+
+                real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
+                gD_mnl_loop = cute.local_tile(real_d, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
+                tCgD_loop = thr_mma_epi_loop.partition_C(gD_mnl_loop)
+                _, bSG_sD, bSG_gD_partitioned = epilog_gmem_copy_and_partition(epi_tidx, tma_atom_d, tCgD_loop, epi_tile, sD)
                 bSG_gD = bSG_gD_partitioned[(None, None, None, *epi_mma_tile_coord)]
-                bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
                 bSG_gD = cute.group_modes(bSG_gD, 1, cute.rank(bSG_gD))
 
                 #
@@ -1453,7 +1439,7 @@ class MoEGroupedGemmSreluBf16Kernel:
                         # C = Z_save = bf16_rn(Z_acc)
                         #
                         acc_vec_c = tiled_copy_r2s.retile(tTR_rAcc).load()
-                        tRS_rC.store(acc_vec_c.to(self.c_dtype))
+                        tRS_rC.store(acc_vec_c.to(self.d_dtype))
                         cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, epi_buffer)])
                         # Fence and barrier to make sure shared memory store is visible to TMA store
                         cute.arch.fence_proxy("async.shared", space="cta")
@@ -1517,10 +1503,11 @@ class MoEGroupedGemmSreluBf16Kernel:
             #
             # Wait for C/D stores to complete
             #
-            c_pipeline.producer_tail()
+            if cutlass.const_expr(self.generate_c):
+                c_pipeline.producer_tail()
             d_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,
