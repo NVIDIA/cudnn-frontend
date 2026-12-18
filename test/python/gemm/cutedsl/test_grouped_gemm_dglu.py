@@ -89,6 +89,7 @@ def _apply_grouped_gemm_cfg_overrides(cfg, cfg_overrides=None):
     return cfg
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_dglu_blockscaled_discrete_records_pointer_streams(monkeypatch):
     from cudnn.gemm.cutedsl.grouped.dglu._blockscaled_api import GroupedGemmDgluBlockScaledAPI
@@ -142,6 +143,7 @@ def test_grouped_gemm_dglu_blockscaled_discrete_records_pointer_streams(monkeypa
     assert recorded == [(b_ptrs, stream), (sfb_ptrs, stream)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_cudnn_all_excludes_module_implementation_helpers():
     unexpected_names = {

@@ -37,6 +37,7 @@ def _inputs(rows, hidden, dtype, seed, device):
     return adversarial(rows, hidden, dtype, seed, device), weight(hidden, dtype, seed + 1, device)
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_model_matches_the_exact_conversion():
     """The vectorized oracle of :func:`quantize_tensor` is the exact ``cvt.rn.satfinite`` model on midpoints, the
     saturation boundary, infinities and subnormals of both formats (host only)."""

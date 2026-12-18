@@ -32,6 +32,7 @@ class _T:
         return self.name
 
 
+@pytest.mark.cpu_only_test
 def test_variant_pack_tables_are_built_once():
     x, y, dup_a, dup_b = _T(1, "x"), _T(2, "y"), _T(3, "same"), _T(4, "same")
     binding = ga.NormBinding({"x": x, "y": y, "a": dup_a, "b": dup_b, "unused": None})

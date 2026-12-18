@@ -25,7 +25,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 GIB = 2**30

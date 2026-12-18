@@ -1654,6 +1654,7 @@ def _thd_mx_adapter(b=2, h=2, hkv=None, s_max=256, *, tiles_q=None, tiles_kv=Non
 _TOTALS = dict(max_total_seq_len_q=400, max_total_seq_len_kv=400)
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_claim_thd_with_declared_totals():
     """The MXFP8 row claims THD with declared totals (its body carries the THD arm now: packed operands, the per-sequence
     tile-padded scale factors, the SF pad pre-pass) and bottom-right at ANY S_q, keeps declining the dense padding graph (it
@@ -1667,6 +1668,7 @@ def test_capabilities_claim_thd_with_declared_totals():
     assert not c.amax_dgrad, "no amax in the MXFP8 row, THD or dense"
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_plan_facts_are_in_the_constructors_own_signature():
     """The engines' lowering forwards a plan-time fact to the adapter only when it appears in the constructor's OWN signature; the
     MXFP8 ctor re-declares the THD facts and ``external_delta`` next to its own keyword surface."""
@@ -1682,6 +1684,7 @@ def test_mxfp8_thd_plan_facts_are_in_the_constructors_own_signature():
     assert SdpaBwdDslSm107Mxfp8._THD_SUPPORTED is True
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_requires_declared_totals():
     """THD without ``max_total_seq_len_*`` is DECLINED, not silently mis-sized (the kv-blocked workspace, the packed delta, the SF
     staging copies and the partials are fixed at build time from the packed token capacity)."""
@@ -1690,6 +1693,7 @@ def test_mxfp8_thd_requires_declared_totals():
     assert _thd_mx_adapter(**_TOTALS).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_refuses_the_dense_length_flags():
     """THD carries its lengths in the metadata buffer: ``seq_kv_lens_present`` / ``seq_q_lens_present`` with THD are refused (two
     sources of truth drift apart) -- while per-batch kv lengths alone are served on this row and per-batch Q lengths declined for
@@ -1701,6 +1705,7 @@ def test_mxfp8_thd_refuses_the_dense_length_flags():
     assert _thd_mx_adapter(**_TOTALS).check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_thd_host_helpers_keep_their_forms():
     """The THD columnwise dequant kernel (``_dequant_mxfp8_to_bf16_thd``, a ``@cute.kernel``) traces two helpers that must stay
@@ -1720,6 +1725,7 @@ def test_thd_host_helpers_keep_their_forms():
     assert forms["_thd_delta_geometry"] == [] and forms["_dq_launches"] == [], "plan-time int arithmetic stays plain Python"
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_serves_the_external_delta(monkeypatch):
     """A caller's delta is SERVED under THD on the MXFP8 row exactly as on the other two: the plan fact passes ``check_support``;
     its contract is the packed head-major ``[1, H_q, ceil128(T_q)]`` fp32 layout in TRUE units (bitwise the row's own ``dot_do_o``
@@ -1776,6 +1782,7 @@ def test_mxfp8_thd_serves_the_external_delta(monkeypatch):
     assert own_calls[0][1]["external_delta"] is False and ext_calls[0][1]["external_delta"] is True and own_calls[0][0][7] != ext_calls[0][0][7]
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_execute_requires_both_lengths(monkeypatch):
     """A THD plan's execute needs ``seq_q_lens`` AND ``seq_kv_lens`` -- refused typed before compile, ahead of the operand checks."""
     api = _thd_mx_adapter(**_TOTALS)
@@ -1790,6 +1797,7 @@ def test_mxfp8_thd_execute_requires_both_lengths(monkeypatch):
         api.execute(*([None] * 9), seq_q_lens=lens, **extras)
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_sf_shape_pin_and_packed_tile_count_rejects():
     """The packed scale-factor contract at plan BUILD (TensorDescs, no device): every SF desc must hold WHOLE packed tile rows
     (``H * 1024`` bytes per 128-token tile across the side's heads), and ``sf_v`` keeps its ROWWISE shape pin in the packed forms
@@ -1903,6 +1911,7 @@ def test_thd_mxfp8_execute_refuses_a_mismatched_or_oversized_packed_sf_count():
     assert not launches, "a refused packed scale-factor binding must not launch"
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_scratch_plan_is_the_packed_carve(ds_policy):
     """The THD workspace of the MXFP8 row, in carve order: the packed head-major delta, ONE head chunk of the kv-BLOCKED dS workspace
     (bf16 under P-c; the e4m3 ``ds_dk`` payload under P-b), the metadata + the main kernel's ``10 + B`` tensor maps (five clamped
@@ -1971,6 +1980,7 @@ def test_mxfp8_thd_scratch_plan_is_the_packed_carve(ds_policy):
     assert api.scratch_workspace_bytes() - ext.scratch_workspace_bytes() == ws_align(math.prod(plan["delta"][0]) * 4)
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_stage3_records_are_the_thd_arm_of_each_policy(ds_policy):
     """The adapter's THD stage-3 records: under P-c the base THD arm (bf16 renderings over the bf16 dS, ``thd_varlen`` +
     ``thd_rows_kv``, EPI_NONE, ``causal_shift`` 0 with the per-sequence diagonal read from the metadata, the window KEPT, dQ's
@@ -2004,6 +2014,7 @@ def test_mxfp8_thd_stage3_records_are_the_thd_arm_of_each_policy(ds_policy):
     assert (dk.causal_mode, dq.causal_mode) == (CAUSAL_K_NONE, CAUSAL_K_NONE) and not dk.thd_causal_bottom_right and dk.thd_varlen and dq.thd_varlen
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_mxfp8_thd_host_is_a_sibling_artifact_with_the_packed_sf_pre_pass():
     """Source pins on the MXFP8 THD host: a SIBLING artifact (``host_mxfp8_thd`` / ``compile_host_mxfp8_thd``, like ``host_f16_thd``)

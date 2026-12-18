@@ -12,7 +12,7 @@ from cudnn.sdpa.fwd import config_sm80, engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 K_PREFETCH, D256, WIDE = "sdpa_fwd_sm80_f16_k_prefetch", "sdpa_fwd_sm80_d256_kv_prefetch", "sdpa_fwd_sm80_wide_cooperative"
 OFFERED = {half.LEGACY_ROW: 20508, K_PREFETCH: 20546, D256: 20547, WIDE: 20548}

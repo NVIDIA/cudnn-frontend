@@ -70,6 +70,7 @@ def _host_runtime_slots(module, values):
     return [values[name] for name, p in inspect.signature(module._host).parameters.items() if "Constexpr" not in str(p.annotation)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_f16_routes_to_the_sm107_sibling(flavor):
     """Every f16 flavor has a Rubin sibling, and Blackwell keeps the SM100 one."""
@@ -77,6 +78,7 @@ def test_f16_routes_to_the_sm107_sibling(flavor):
     assert "sm100" in _load(flavor, rubin=False).__name__
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rubin", [True, False], ids=["sm107", "sm100"])
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_f16_host_entries_carry_only_record_reproducible_defaults(flavor, rubin):
@@ -113,6 +115,7 @@ _DTYPE_FAMILIES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_sm107_descriptor_version_matches_the_smem_budget(flavor, kind, load_kw):
@@ -150,6 +153,7 @@ _O_STORE_LEVERS = ("O_STORE_STREAM", "O_EPI_PIPELINE")
 _D512 = (512, 512)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
 def test_sm107_d512_o_store_levers_are_module_constants(kind, load_kw):
@@ -211,6 +215,7 @@ def _source_lines(mod):
         return _code_lines(fh.read())
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d512_2x2_routes_to_the_rubin_sibling():
     """mma_2x2=True on the Rubin line loads the sm107 2x2 sibling; the role-split module keeps its file, and the SM100
     line keeps its own 2x2 sibling (two records -> two module cache keys, both coexist in one process)."""
@@ -222,6 +227,7 @@ def test_sm107_d512_2x2_routes_to_the_rubin_sibling():
     assert mod.CFG.CGA_M == 4 and mod.KV_SHARE == 2 and mod.CFG.TILE_M == 64
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d512_2x2_config_pins_and_ledger():
     """The Rubin 2x2 Cfg: the SM100 record with exactly the five arch deltas (3/3 rings, STAGES_KV 3, DESC_VERSION 1,
     the 320 KiB budget line, the pair-wide O-empty gate), every arrival count re-derived, and the validator raising on
@@ -270,6 +276,7 @@ def test_sm107_d512_2x2_config_pins_and_ledger():
     assert make_cfg_d512(TemplateParams()) == make_cfg_d512(TemplateParams(mma_2x2=False))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [1, 6, 12, 64, 128])
 @pytest.mark.parametrize("splits", [1, 2, 8])
 @pytest.mark.parametrize("dtype", [2, 3])
@@ -287,6 +294,7 @@ def test_sm107_d512_2x2_packed_split_records(group, splits, dtype):
             make_sm100(params)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [6, 64, 128])
 @pytest.mark.parametrize("splits", [1, 8])
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
@@ -331,6 +339,7 @@ def test_sm107_d512_packed_split_graph_and_adapter_contract(monkeypatch, group, 
         assert engines.mismatch(caps, dataclasses.replace(facts, **changed), knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d512_2x2_descriptor_version_matches_the_smem_budget():
     """Same assertion as test_sm107_descriptor_version_matches_the_smem_budget, on the 2x2 module: (512, 512) is in
     _NEEDS_DESC_V1 and the module's own constant (what every SmemTile reads) agrees with the Cfg's layout-derived value."""
@@ -339,6 +348,7 @@ def test_sm107_d512_2x2_descriptor_version_matches_the_smem_budget():
     assert mod.DESC_VERSION == want == mod.CFG.DESC_VERSION, f"{mod.__name__}: DESC_VERSION={mod.DESC_VERSION}, expected {want}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_d512_2x2_cross_pair_waits_poll_with_the_shared_shape():
     """Cross-pair-released barriers of the 2x2 module are polled (``POLL_CROSS_PAIR_WAITS``, a correctness constant) with the
@@ -353,6 +363,7 @@ def test_sm107_d512_2x2_cross_pair_waits_poll_with_the_shared_shape():
     assert "mbarrier.test_wait.parity.acquire.cta" in ptx and f"nanosleep.u32 {POLL_SLEEP_NS}" in ptx and "try_wait" not in ptx
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_d512_2x2_levers_are_module_constants():
     """The three measured levers plus SPIN_RING_WAITS are bool module constants of the 2x2 module, each defined exactly
@@ -383,6 +394,7 @@ def test_sm107_d512_2x2_levers_are_module_constants():
     assert mod._O_SUBTILES_PER_CHUNK == 1 and mod.TMA_O_ITERS_HOST == 8
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
     """The pre-folded softmax scale on the 2x2 module (TemplateParams.softmax_scale_prefolded, graph.sdpa attn_scale_prefolded;
@@ -411,6 +423,7 @@ def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
         _load(_D512, rubin=False, **_D512_2X2_KW, softmax_scale_prefolded=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_sm107_f16_thd_specialization_matches_the_ported_flavors(flavor):
     """A THD config must TRACE for a ported f16 flavor and be REFUSED for the
@@ -430,6 +443,7 @@ def test_sm107_f16_thd_specialization_matches_the_ported_flavors(flavor):
             _load(flavor, rubin=True, seq_kv_lens_present=True, thd_varlen=1)
 
 
+@pytest.mark.cpu_only_test
 def test_rubin_f16_never_picks_a_flavor_it_has_no_kernel_for():
     """The adapter must narrow the f16 candidate pool BY ARCH LINE, or a graph
     picks a flavor with no Rubin module and dies with a KeyError inside module
@@ -539,6 +553,7 @@ def _half_mismatch(facts, knobs=None):
     return engines.mismatch(_caps(name), facts, knobs)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_row_owns_the_rubin_lane():
     """Each explicit owner retains its architecture boundary."""
     from cudnn.sdpa.fwd import engines
@@ -549,6 +564,7 @@ def test_sm107_f16_row_owns_the_rubin_lane():
     assert "SM100-106" in engines.mismatch(sm100, _f16_facts(device_cc=(10, 7)))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [(32, 32), (64, 64), (128, 128), (192, 128), (256, 256), (512, 512)])
 def test_sm107_f16_accepts_every_native_shape(d):
     from cudnn.sdpa.fwd import engines
@@ -556,6 +572,7 @@ def test_sm107_f16_accepts_every_native_shape(d):
     assert _half_mismatch(_f16_facts(d_qk=d[0], d_v=d[1])) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_accepts_both_dtypes():
     """A frozenset field is one claim PER MEMBER -- exercise bf16, not just the
     fp16 the suite happens to default to."""
@@ -567,6 +584,7 @@ def test_sm107_f16_accepts_both_dtypes():
         assert _half_mismatch(_f16_facts(dtype=dt, dtype_o=dt)) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "feature",
     [
@@ -586,6 +604,7 @@ def test_sm107_f16_accepts_the_measured_feature_set(feature):
     assert _half_mismatch(_f16_facts(**feature)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_serves_d192_on_its_native_kernel():
     """d192xd128 is a NATIVE f16 Rubin flavor (``sm107/d192_f16_multi_q/kernel.py``
     -- the d128 body with ``make_cfg_d192``), not an envelope ride.
@@ -604,6 +623,7 @@ def test_sm107_f16_serves_d192_on_its_native_kernel():
     assert _half_mismatch(_f16_facts(d_qk=192, d_v=128)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_thd_is_served_on_every_flavor():
     """THD retains its exact validated shapes; dense D32 and D576 stay declined.
 
@@ -625,6 +645,7 @@ def test_sm107_f16_thd_is_served_on_every_flavor():
         assert why is not None and "THD" in why, (d_qk, d_v, why)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_split_coverage_and_pack_gqa_gate():
     """Dense and packed split admission retains the unwired feature boundaries."""
     from cudnn.sdpa.fwd import engines
@@ -673,6 +694,7 @@ def test_sm107_f16_split_coverage_and_pack_gqa_gate():
         assert _half_mismatch(sink, dataclasses.replace(knobs, split_kv=2)) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_dense_d128_shared_legs_admission():
     """Issue #1472: preserve the cc 10.7 dense D128 half admission for packed native prefill at CGA2 and shared decode
     at CGA1. The pre-folded scale retains its existing unpacked domain; dense D256 PackGQA stays declined,
@@ -696,6 +718,7 @@ def test_sm107_dense_d128_shared_legs_admission():
     assert supported_cgas_for((128, 128), fp8=False, device_cc=(10, 7)) == (1, 2)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype_name", ["HALF", "BFLOAT16"])
 @pytest.mark.parametrize("group", [2, 4, 8, 16])
 def test_sm107_paged_d256_pack_gqa_support_contract(dtype_name, group):
@@ -746,6 +769,7 @@ def test_sm107_paged_d256_pack_gqa_support_contract(dtype_name, group):
         assert engines.mismatch(blackwell_caps, blackwell, dataclasses.replace(knobs, cga=1)) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype_name", ["HALF", "BFLOAT16"])
 @pytest.mark.parametrize("group", [2, 4, 6, 8, 12, 16])
 @pytest.mark.parametrize("cga", [1, 2])
@@ -779,6 +803,7 @@ def _fp8_owner(shape):
     }.get(shape, "sdpa_fwd_prefill_sm107_fp8")
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_fp8_pack_gqa_serves_native_split_flavors():
     """All native FP8 flavors pack and split; THD packing remains declined."""
     from cudnn.sdpa.fwd import engines
@@ -797,6 +822,7 @@ def test_sm107_fp8_pack_gqa_serves_native_split_flavors():
     assert engines.mismatch(caps, dataclasses.replace(d512, thd=True, padded=True), engines.SdpaFwdKnobs(pack_gqa=True)) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_fp8_paged_sink_declines():
     """The paged + sink lift is the HALF row's: the Rubin per-tensor FP8 row has no paged capability, so a paged
     THD + sink FP8 graph on cc 10.7 keeps its typed decline (the fp8 row's `paged_kv=not rubin_row`)."""
@@ -806,6 +832,7 @@ def test_sm107_fp8_paged_sink_declines():
     assert why is not None and "paged" in why, why
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", ["fp8", "mxfp8"])
 def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeypatch):
@@ -836,6 +863,7 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
     assert len(captured) == len(flavors)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_rows_carry_the_padded_stats_trim():
     """Every Rubin template carries the per-batch seq_len_q trim (padded q
     rows write LSE=-inf, O=0), so the rows serve dense padded Stats and the
@@ -847,6 +875,7 @@ def test_sm107_rows_carry_the_padded_stats_trim():
     assert not hasattr(engines.Capabilities, "dense_seq_q_trim")
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_rows_serve_natural_scheduling_only():
     """The ROW-WIDE floor of every Rubin row stays NATURAL-only: every LPT
     variant is claimed per flavor (`sched_policies_by_d_shape`) where it is
@@ -878,6 +907,7 @@ def test_sm107_rows_serve_natural_scheduling_only():
     }, "MXFP8 claims LPT and LPT_L2 exactly where its kernels thread the decode inputs"
 
 
+@pytest.mark.cpu_only_test
 def test_sched_points_falls_back_along_the_preference_order():
     """A row whose heuristic primary is outside its DOMAIN must fall back along
     the same preference order, not drop to NATURAL -- and must not list a policy
@@ -932,6 +962,7 @@ def test_sched_points_falls_back_along_the_preference_order():
     assert len(widened_points) == len(set(widened_points)), widened_points
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_rows_claim_optional_stats():
     """INVERTED 2026-09-08: every Rubin kernel now const_expr's its LSE store
     out on a None ``lse_tensor`` and ``compile(has_lse=False)`` binds no dummy
@@ -943,6 +974,7 @@ def test_sm107_rows_claim_optional_stats():
         assert _caps(row).lse_optional is True, row
 
 
+@pytest.mark.cpu_only_test
 def test_rubin_mxfp8_forward_row_exists():
     """The Rubin MXFP8 row (slot 16) and Blackwell both have a d512 kernel.
     INVERTED 2026-09-09: d192xd128 gained a
@@ -991,6 +1023,7 @@ def test_rubin_mxfp8_forward_row_exists():
     assert _caps("sdpa_fwd_prefill_sm100_mxfp8").sm_hi == 106
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_mxfp8_split_coverage():
     """split_kv > 1 on the cc 10.7 MXFP8 row: the d128 body with half outputs, dense or causal; the rest declines typed."""
@@ -1013,6 +1046,7 @@ def test_sm107_mxfp8_split_coverage():
     assert engines.mismatch(caps, _mxfp8_facts(s_kv=4096)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
     """The cc 10.7 MXFP8 row serves the SM100 paged MXFP8 pool contract (#1214) on d128 / d256 with DENSE queries:
     F8_128x4 descale pools paging with K/V, page_size % 128, the sink / causal / bottom-right / SWA / padding masks,
@@ -1068,6 +1102,7 @@ def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
     assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (256, 256), (512, 512)})
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
     """ACCEPT side of the 2026-09-09 d192 addition, one case PER DTYPE MEMBER of
     each row's frozenset -- a row listing two dtypes is making two claims, and a
@@ -1088,6 +1123,7 @@ def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
             assert engines._selected_d_shape(caps, facts) == (192, 128), (row, dt)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d192_mxfp8_single_cta_stays_inside_the_descriptor_window():
     """The MXFP8 d192x128 kernel declares the O slab after the scale-factor slabs and the ones tile, so its single-CTA
     build keeps every tcgen05 operand inside the version-0 window; the row lists cga1 for the dense unsplit MHA causal
@@ -1130,6 +1166,7 @@ def _quant_facts(**kw):
     return ga.SdpaGraphFacts(**base)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_ones_tile_stays_inside_the_v0_descriptor_window():
     """The row-sum "ones" tile is allocated LAST and read as an MMA operand, so
     its OFFSET -- not its size -- has to stay under 256 KiB while DESC_VERSION
@@ -1174,6 +1211,7 @@ def test_sm107_ones_tile_stays_inside_the_v0_descriptor_window():
         _load((192, 128), rubin=True, fp8=True, pertensor=True, dtype_qkv=_E4M3, dtype_o=_BF16, cta_mma=1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_mxfp8_tmem_map_fills_the_rubin_allocation_exactly():
     """The row-sum (Sigma) columns took the 32 TMEM columns the scale-factor
@@ -1227,6 +1265,7 @@ def test_sm107_mxfp8_tmem_map_fills_the_rubin_allocation_exactly():
 # restored everywhere; only the flavors validated under LPT are ADVERTISED.
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_advertises_lpt_only_for_the_validated_d_shape():
     """D128/D192/D256 serve LPT; the row-wide default stays NATURAL-only.
@@ -1251,6 +1290,7 @@ def test_sm107_advertises_lpt_only_for_the_validated_d_shape():
         assert SCHED_LPT_L2 not in engines.effective_sched_policies(caps, _f16_facts(d_qk=shape[0], d_v=shape[1]))
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_fp8_advertises_lpt_only_for_the_validated_d_shape():
     """D128/D192/D256/D512 serve LPT; the row-wide floor stays NATURAL.
     LPT_L2 needs qh_per_kh / seqlen_kv at every decode call site: D128
@@ -1271,6 +1311,7 @@ def test_sm107_fp8_advertises_lpt_only_for_the_validated_d_shape():
         assert SCHED_LPT_L2 not in engines.effective_sched_policies(caps, _f16_facts(d_qk=shape[0], d_v=shape[1], **fp8)), shape
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_fp8_lpt_knob_is_honored_or_ineligible_per_d_shape():
     """Requesting LPT on the FP8 row: accepted at D128/D192/D256/D512.
@@ -1295,6 +1336,7 @@ def test_sm107_fp8_lpt_knob_is_honored_or_ineligible_per_d_shape():
         assert why is not None and "sched_policy" in why, shape
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_lpt_knob_is_honored_or_ineligible_per_d_shape():
     """Explicit LPT is honored on qualified flavors, never silently downgraded."""
@@ -1310,6 +1352,7 @@ def test_sm107_lpt_knob_is_honored_or_ineligible_per_d_shape():
         assert why is not None and "sched_policy" in why
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("depth", [2, 3, 4])
 def test_sm107_d256_desc_version_follows_the_stages_kv_layout(depth):
@@ -1330,6 +1373,7 @@ def test_sm107_d256_desc_version_follows_the_stages_kv_layout(depth):
     assert int(kern._needs_desc_v1(cfg)) == want, f"STAGES_KV={depth} must select desc_version {want}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("bad_depth", [0, 1, 5])
 def test_sm107_d256_rejects_an_out_of_domain_stages_kv(bad_depth):
@@ -1360,6 +1404,7 @@ def test_sm107_d256_rejects_an_out_of_domain_stages_kv(bad_depth):
         make_cfg_d256(_ParamsWithStagesKv(stages_kv=bad_depth))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_d256_stages_kv_defaults_when_the_attribute_is_absent():
     """The accept side of the test above: a plain TemplateParams (no
@@ -1372,6 +1417,7 @@ def test_sm107_d256_stages_kv_defaults_when_the_attribute_is_absent():
     assert cfg.STAGES_KV == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_thd_stats_padded_is_appended_to_the_public_signature():
     """The adapters' constructors are public and not keyword-only; an old
@@ -1477,6 +1523,7 @@ def _mxfp8_facts(**kw):
     return _f16_facts(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=True, **kw)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_mxfp8_advertises_lpt_and_lpt_l2_per_d_shape():
     """INVERTED 2026-09-14 (the row was NATURAL-only): d128 and d192x128 claim
@@ -1503,6 +1550,7 @@ def test_sm107_mxfp8_advertises_lpt_and_lpt_l2_per_d_shape():
         assert heuristics._sched_points(caps, _mxfp8_facts(d_qk=shape[0], d_v=shape[1], causal=True)) == [SCHED_NATURAL], shape
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_mxfp8_sched_knob_is_honored_or_ineligible_per_d_shape():
     """Requesting LPT or LPT_L2 on the MXFP8 row: ACCEPTED at d128 and
@@ -1592,6 +1640,7 @@ def test_mxfp8_sched_policies_are_bit_identical_to_natural(d_qk, d_v, causal, b,
             assert torch.equal(lses[pol], lses[SCHED_NATURAL]), f"policy {pol}: LSE must be bit-identical to NATURAL"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_causal_ranking_picks_the_policy_by_gqa_and_wave_count():
     """The Rubin causal rule (heuristics._sched_points, 2026-09-14), pinned on
@@ -1703,6 +1752,7 @@ def test_mxfp8_stats_is_the_exact_softmax_lse(d_qk, d_v, causal):
     ), f"Stats is not the exact log-sum-exp: max |dLSE| {err.max().item():.3e}, rms {err.pow(2).mean().sqrt().item():.3e} (quantized-sum LSE reads ~1e-3..1e-2)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_sm107_stats_log2_specializes_every_dtype_and_flavor(flavor, kind, load_kw):
@@ -1831,6 +1881,7 @@ def _mxfp8_gate_facts(**kw):
 # --- Rows / mismatch -----------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_rows_claim_exactly_d256():
     """All three Rubin d256 rows (f16/bf16, per-tensor FP8, block-scale MXFP8)
     claim the gate at EXACTLY (256, 256) -- and nothing else does.  The exact-dims rule is deliberate (plan S7 Q6): a d=200 graph rides the
@@ -1884,6 +1935,7 @@ def test_sm107_gate_rows_claim_exactly_d256():
     assert _half_mismatch(_f16_facts(d_qk=128, d_v=128)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_accepts_every_dtype_member():
     """A frozenset field is one claim PER MEMBER (contract rule 9).  f16 row:
     HALF and BFLOAT16, gate dtype == Q's.  FP8 row: every input dtype x every O
@@ -1943,6 +1995,7 @@ def test_sm107_gate_accepts_every_dtype_member():
     assert why is not None and "gate dtype" in why, why
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_declines_the_interactions():
     """Gate x THD is REACHABLE (the f16 row serves THD at d256), gate x paged
     is REACHABLE (paged is wired on d256), so both must be declined by the gate
@@ -2054,6 +2107,7 @@ def test_gate_check_support_admits_the_slab_column_gate_at_batch_one_token(monke
         plan((token_pitch, 260, token_pitch, 1), 4).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_epilogue_gate_is_not_a_knob():
     """The gate is a graph FACT (the tail is there or it is not), never a tuning
     axis: the knob vocabulary has no such field and the heuristics cannot
@@ -2066,6 +2120,7 @@ def test_epilogue_gate_is_not_a_knob():
     assert TemplateParams.__dataclass_fields__["epilogue_gate"].default is False
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_gate_row_matches_the_adapter_twin():
     """Rule 8b': a row decline has a STANDALONE-WRAPPER twin, and the two must
@@ -2096,6 +2151,7 @@ def test_sm107_gate_row_matches_the_adapter_twin():
 # --- Config / template -----------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_template_loads_for_d256_only():
     """The config backstop behind the rows: a gated (256, 256) module loads on
     BOTH dtype families with ``CFG.EPILOGUE_GATE == 1``; every other flavor
@@ -2163,6 +2219,7 @@ def test_sm107_gate_template_loads_for_d256_only():
             _load(_D256, rubin=True, epilogue_gate=True, thd_varlen=True, **quant_kw)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_off_is_the_default_module():
     """Gate on/off are TWO coexisting specializations of one template, and
     gate-off is the module every pre-gate caller already loads: same
@@ -2180,6 +2237,7 @@ def test_sm107_gate_off_is_the_default_module():
         assert on.__file__ == off.__file__, "one template file, two specializations"
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_smem_tally():
     """The gate adds ONE 64 KiB staging tile (TILES_Q x TILE_M x TILE_O x 2 B,
     NOT divided by CTA_MMA -- each CTA of a cga2 pair gates its own full-width
@@ -2227,6 +2285,7 @@ def test_sm107_gate_smem_tally():
         make_cfg_d256(_ParamsWithStagesKv(stages_kv=3, epilogue_gate=True, dtype_qkv=_E4M3, dtype_o=_BF16_OUT, cta_mma=1))
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_desc_version_unchanged():
     """The gate tile is allocated AFTER every MMA operand (sQO, sK, sV) and is
     never an MMA / UTCCP operand itself, so it cannot move an operand across
@@ -2255,6 +2314,7 @@ def test_sm107_gate_desc_version_unchanged():
         assert int(on._needs_desc_v1(replace(on.CFG, STAGES_KV=4))) == 1, kw
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_kernel_signatures_are_append_only():
     """The f16 kernel is an explicit pointer/int host: the gate is a MODULE specialization
     (TemplateParams.epilogue_gate -> CFG.EPILOGUE_GATE), its slot (``gate_ptr`` + runtime
@@ -2327,6 +2387,7 @@ def test_sm107_gate_kernel_signatures_are_append_only():
     assert off.CFG.EPILOGUE_GATE == 0 and "gate_ptr" in inspect.signature(off._host).parameters
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_gate_seams_are_named_once():
     """Every splice in all three kernels is marked ``# == EPILOGUE_FUSION_SEAM(<name>) ==``
@@ -2849,6 +2910,7 @@ def test_sm107_gate_lpt_is_bitwise_natural():
 # ============================================================================
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_thd_gate_descriptor_is_wired_through_every_layer(monkeypatch):
     """Every layer names the SAME fact: the config backstop admits ``thd_varlen + epilogue_gate`` on the f16/bf16 d256
@@ -3195,6 +3257,7 @@ def test_sm107_thd_gate_keyless_sequence_is_exactly_zero_and_a_zero_length_seque
 # ============================================================================
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_shared_d256_body_gate_is_wired_through_every_layer():
     """Every layer names the SAME fact: config_sm100 admits ``epilogue_gate`` on the half d256 record (paged / THD / PackGQA; the
@@ -3233,11 +3296,22 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    # the gate descriptor and the origins, then the bias / kv_mask operands appended after them
-    assert list(kparams)[-6:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"]
+    # the gate descriptor and the origins, then the bias / kv_mask operands and the NVFP4 scale views appended after them
+    assert list(kparams)[-8:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "sf_k_tensor", "sf_v_tensor"]
     assert kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
-    assert hparams[-6:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "o_scale", "stream"]
+    assert hparams[-10:] == [
+        "gate_ptr",
+        "gate_strides",
+        "thd_origin_ptrs",
+        "thd_origin_specs",
+        "o_scale",
+        "sf_k_ptr",
+        "sf_v_ptr",
+        "sf_k_strides",
+        "sf_v_strides",
+        "stream",
+    ]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
@@ -3541,6 +3615,7 @@ def test_paged_thd_gate_keyless_sequence_is_exactly_zero_and_a_padded_entry_owns
 # ============================================================================
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_gate_row_reaches_the_lowering_with_the_ctor_kwargs():
     """The MXFP8 row's claim is not decorative: the same ``_epilogue_gate_ctor_kwargs``
     that hands the FP8 row its ``sample_gate`` / ``has_amax_o`` does so for MXFP8
@@ -3581,6 +3656,7 @@ def test_sm107_mxfp8_gate_row_reaches_the_lowering_with_the_ctor_kwargs():
     _ = cudnn  # imported for symmetry with the sibling tests
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_gate_template_geometry_and_desc_version():
     """The gated MXFP8 module: gate ON is a separate specialization of the same
     file, GATE geometry derives from GATE_BPE (4 bf16 subtiles of 64, 64 KiB per
@@ -3606,6 +3682,7 @@ def test_sm107_mxfp8_gate_template_geometry_and_desc_version():
         assert on.FROST_SOURCE_DIGEST != off.FROST_SOURCE_DIGEST
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_gate_smem_tally_and_sf_root_guard():
     """PR-B D7 in numbers.  The tally gains the four SF slabs (6 KiB at depth 2,
     named in the validator's message) on top of the gate's 64 KiB; the two
@@ -4094,6 +4171,7 @@ _SM107_MASK_SASS_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, d, dtype_o, mask, isetp_max, pred_spill_max, spill_max", _SM107_MASK_SASS_ROWS)
 def test_sm107_masked_softmax_sass_is_register_to_predicate(tmp_path, quant, d, dtype_o, mask, isetp_max, pred_spill_max, spill_max):
@@ -4109,6 +4187,7 @@ def test_sm107_masked_softmax_sass_is_register_to_predicate(tmp_path, quant, d, 
     print(f"\nsm107 {quant} d={d} {mask} sm_107a SASS: {stats}")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, d, dtype_o, fsetp_max, spill_max", _SM107_SASS_PIN_ROWS)
 def test_sm107_fp8_epilogue_and_scheduler_sass_pins(tmp_path, quant, d, dtype_o, fsetp_max, spill_max):
@@ -4204,6 +4283,7 @@ _SM107_O_STORE_SASS_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, dtype_o, reg_measured", _SM107_O_STORE_SASS_ROWS)
 def test_sm107_d512_o_store_path_sass_pins(tmp_path, quant, dtype_o, reg_measured):
@@ -4235,6 +4315,7 @@ _SM107_2X2_SASS_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, dtype_o, reg_measured, stl_measured, ldl_measured", _SM107_2X2_SASS_ROWS)
 def test_sm107_d512_2x2_sass_pins(tmp_path, quant, dtype_o, reg_measured, stl_measured, ldl_measured):
@@ -4310,6 +4391,7 @@ _SM107_WAIT_FORM_PIN_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, d_qk, d_v, dtype_o, spin, n_syncs, n_usyncs, n_sleep", _SM107_WAIT_FORM_PIN_ROWS)
 def test_sm107_ring_wait_form_sass_pins(tmp_path, quant, d_qk, d_v, dtype_o, spin, n_syncs, n_usyncs, n_sleep):
@@ -5107,6 +5189,7 @@ def test_mxfp8_d192x128_masked_leading_tile_keeps_rows_with_later_keys_finite(pr
         assert lse_err <= 1e-4, f"LSE max err {lse_err} vs oracle (natural log)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_softmax_lever_config_backstops_follow_the_flavor_tables():
     """Config-level backstop (no GPU): every cc10.7 flavor accepts softmax_f16 / softmax_scale_prefolded exactly when
@@ -5157,6 +5240,7 @@ def test_softmax_lever_config_backstops_follow_the_flavor_tables():
         c100.make_cfg_d128(c100.TemplateParams(dtype_qkv=e4m3, dtype_o=bf16, softmax_scale_prefolded=True))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "flavor, extra, fold_sites, fused_sites, raw_max, raw_shift, scaled_max, scaled_shift",
@@ -5235,6 +5319,7 @@ def test_prefolded_scale_declines_the_single_cta_half_legs_on_the_adapter(monkey
         assert _gate_api(d=d, d_v=d_v, **plain, **kw).check_support(), (d, d_v, kw)
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 def test_rubin_d128_prefill_packing_loads_the_native_body():
     """Packed/unpacked prefill and paged THD use the native pipeline; dense decode keeps its shared body."""
@@ -5283,6 +5368,7 @@ def test_rubin_shared_dense_legs_decline_the_prefolded_scale_on_the_adapter(monk
         _gate_api(**common, thd=True, seq_kv_lens_present=True, cga=1, split_kv=1, softmax_scale_prefolded=True, scale_softmax=None).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_arms_tag_reads_the_module_constants_and_the_stats_gate():
     """api_dsl.softmax_arms_of is the detector the cc 10.7 test_mhas_v2 sweeps assert against (frost_routing.LAST_ARMS):
     it must name the exponent arm, the fold, and the fused shift+convert ONLY on a stats-less build (the Stats
@@ -5569,6 +5655,7 @@ _D512_LEVER_ARMS = [("half", False), ("half", True), ("float", True)]
 _D512_LEVER_ARM_IDS = ["half", "half+fold", "float+fold"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("dtype_qkv", [_E4M3, 1], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("f16, prefolded", [(False, False), (True, False), (False, True), (True, True)], ids=["float", "half", "float+fold", "half+fold"])
@@ -6034,6 +6121,7 @@ def test_d256_fp8_half_softmax_two_cta_build(with_stats, monkeypatch):
         _check_d256_fp8(out, lse, ref_o, ref_lse, keyless, with_stats=with_stats, tag=f"cga2/{precision}/stats={with_stats}")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d256_fp8_softmax_tail_is_one_helper_at_four_sites():
@@ -6113,6 +6201,7 @@ _D256_FOLD_SHIFT_BLOCK = re.compile(
 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_d256_half_fold_arm_is_wired_in_every_softmax_copy():
     """Source pin (no GPU) for kernels/sm107/d256_f16_lookahead/kernel.py: the softmax body is inlined four times, and the pre-folded
@@ -6683,6 +6772,7 @@ def test_d256_mxfp8_softmax_levers_padded_kv_and_zero_length_sequence(precision,
     _d256_mxfp8_lever_check(out, lse, ref_o, ref_lse, keyless, with_stats)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d256_mxfp8_softmax_tail_is_shared_by_every_segment():
@@ -6790,6 +6880,7 @@ _D256_PTX_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("f16, fold, has_lse, dtype_qkv", _D256_PTX_ROWS)
 def test_d256_mxfp8_softmax_lever_arms_reach_the_ptx(tmp_path, f16, fold, has_lse, dtype_qkv):
@@ -7154,6 +7245,7 @@ _HALF_PREFOLD_PTX_PROBE = textwrap.dedent("""
     """)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("d_qk, d_v", _HALF_PREFOLD_TWINS)
 def test_half_prefolded_scale_drops_the_shift_multiply(tmp_path, d_qk, d_v):
@@ -7592,6 +7684,7 @@ def _d512_half_fold_ptx_counts(tmp_path, params: dict, tag: str) -> dict:
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("spec", sorted(_D512_HALF_FOLD_SASS_SPECS))
 def test_d512_half_prefolded_scale_ptx_drops_the_per_score_multiply(tmp_path, spec):
@@ -7603,6 +7696,7 @@ def test_d512_half_prefolded_scale_ptx_drops_the_per_score_multiply(tmp_path, sp
     assert base["FUSED_SHIFT_CVT"] == fold["FUSED_SHIFT_CVT"] == 0, "no f16 exponent arm exists in the half d512 body"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("spec", sorted(_D512_HALF_FOLD_SASS_SPECS))
 def test_d512_half_prefolded_scale_sass_drops_the_per_score_multiply(tmp_path, spec):
@@ -7637,6 +7731,7 @@ _D512_FP8_HALF_D = 512
 _D512_FP8_KERNEL_FILE = os.path.join("sm107", "d512_fp8_role_split", "kernel.py")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype_qkv, tag", [(0, "e4m3"), (1, "e5m2")], ids=["e4m3", "e5m2"])
@@ -8001,6 +8096,7 @@ _SM107_D512_FP8_HALF_SASS_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("has_lse, f32_ex2_min, fadd2, reg_measured, spill_max", _SM107_D512_FP8_HALF_SASS_ROWS)
 def test_sm107_d512_fp8_half_softmax_sass_pins(tmp_path, has_lse, f32_ex2_min, fadd2, reg_measured, spill_max):
@@ -8143,6 +8239,7 @@ class TestNativeDenseStrides:
     test_gate_permutations = staticmethod(_native_gate_permutations)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("dims", [(192, 128), (160, 96)])
@@ -8171,6 +8268,7 @@ def test_native_d192_paged_admission_boundaries(thd, packed, dims):
     assert engines.mismatch(_caps("sdpa_fwd_sm107_d128_multi_q"), facts, split) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd,cga,splits", [(False, 2, 1), (True, 1, 2), (True, 2, 1)])
 def test_native_d192_pack_dense_and_thd_boundaries(thd, cga, splits):
     from cudnn.sdpa.fwd import engines
@@ -8182,6 +8280,7 @@ def test_native_d192_pack_dense_and_thd_boundaries(thd, cga, splits):
     assert (_half_mismatch(facts, dataclasses.replace(knobs, pack_gqa=True)) is None) == (not thd)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "group,sq,packed,tile_n,cga,prefolded,expected",
     [
@@ -8219,6 +8318,7 @@ def test_native_d64_unsplit_selects_single_q(monkeypatch, group, sq, packed, til
     assert mod.CFG.TILE_K == mod.CFG.TILE_O == 64
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("operand", ["bias", "kv_mask"])
 def test_native_d64_unsplit_preserves_score_operands(monkeypatch, operand):
     from test_sdpa_bias_sm107 import _api
@@ -8238,6 +8338,7 @@ def test_native_d64_unsplit_preserves_score_operands(monkeypatch, operand):
     assert mod.CFG.BIAS_MODE if operand == "bias" else mod.CFG.KV_MASK_FORM
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_dsl
 class TestD192LptContract:
@@ -8362,6 +8463,7 @@ def _gate_trace_compiles(tmp_path, cells, loader):
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_thd_gate_renderings_trace_compile(tmp_path):
     """The dense gated, ungated THD and gated THD renderings of the cc 10.7 d256 body trace-compile for sm_107a, and the gate
@@ -8374,6 +8476,7 @@ def test_sm107_thd_gate_renderings_trace_compile(tmp_path):
     assert got[("sm_107a", "thd")] != got[("sm_107a", "thd_gated")]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L1
 def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_path):
@@ -8391,6 +8494,7 @@ def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_
         assert got[("sm_107a", tag)] != got[("sm_107a", f"gated_{tag}")], tag
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("owner", ["standalone", "shared_single_q"])
 def test_dense_paged_decode_tile_keeps_the_divisor_pack(monkeypatch, owner):
     """Dense paged half D128 at CGA 1 loads the SM100 single-Q decode tile here (the shared single-Q owner, or the

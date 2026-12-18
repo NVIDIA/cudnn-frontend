@@ -12,7 +12,7 @@ from cudnn.sdpa.fwd.kernels.sm107 import mid_half_contract as mid, small_half_co
 from cudnn.sdpa.fwd.kernels.sm107.shared_half_contract import SINGLE_Q, LOOKAHEAD as SHARED_LOOKAHEAD
 from sdpa.frost.test_sdpa_fwd_sm107_small_implementation_contract import facts, biased
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize(

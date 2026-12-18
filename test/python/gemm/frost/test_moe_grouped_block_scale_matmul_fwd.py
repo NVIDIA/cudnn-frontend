@@ -54,6 +54,7 @@ pytestmark = pytest.mark.L0
 _WEIGHT_TEMPLATE = "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py"
 
 
+@pytest.mark.cpu_only_test
 def test_moe_swap_ab_lowers_internal_operation():
     from cudnn.gemm.frost.fusion_ir import MoeSwapAbSpec, swap_ab
     from cudnn.gemm.frost.graph_analyzer import swap_ab_binding
@@ -78,6 +79,7 @@ def test_moe_swap_ab_lowers_internal_operation():
     assert analyze(graph) == chain
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cta_n", (32, 64))
 def test_moe_swap_ab_preserves_block_scale_tile_constraints(cta_n, monkeypatch):
     """Keep the transformed MoE scale layout within supported tile geometry."""
@@ -113,6 +115,7 @@ def test_moe_block_scale_resident_sf_multi_mma_m(combo, swap_ab, cta_m, cta_n, c
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", range(8, 128, 8))
 @pytest.mark.parametrize("swap_ab", [False, True])
 def test_moe_block_scale_narrow_n_support(width, swap_ab):
@@ -541,6 +544,7 @@ def test_e2e_moe_swap_ab_graph_coordinates_and_public_replay(aligned):
     assert (raw_m[: 2 * ldm * N].view(N, 2 * ldm)[:, 2 * S :] == 0xAB).all()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kwargs,message",
     [
@@ -1166,6 +1170,7 @@ def test_moe_weight_sf_runtime_stride(family, swap_ab, combo, public, cudnn_hand
         cudnn.set_stream(cudnn_handle, old_stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("swap_ab", [False, True])
 @pytest.mark.parametrize("bad,match", [("reorder", "reorder=NONE"), ("shape", "linear scale shape"), ("stride", "row stride"), ("weight", "mma type")])
 def test_gather_block_scale_rejects_sf_layout(bad, match, swap_ab):
@@ -1187,6 +1192,7 @@ def test_gather_block_scale_rejects_sf_layout(bad, match, swap_ab):
         C.probe_chain(analyze(g), replace(by_name(_CFG_1CTA), swap_ab=swap_ab))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "block_size,sf_k,match",
     [
@@ -1209,6 +1215,7 @@ def test_gather_block_scale_analyzer_rejects_bad_scale_metadata(block_size, sf_k
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("case", ["dequant_output", "block_size", "pointwise_shape"])
 def test_gather_block_scale_native_validation(case):
     from cudnn.graph_types import NodeType
@@ -1230,6 +1237,7 @@ def test_gather_block_scale_native_validation(case):
     assert not g._is_validated
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_moe_grouped_block_scale_matmul_fwd() -> None:
     E, S, N, K = 2, 1024, 256, 512
     chain = analyze(_build_graph(E, S, N, K, num_groups=4))
@@ -1243,6 +1251,7 @@ def test_analyzer_detects_moe_grouped_block_scale_matmul_fwd() -> None:
     assert chain.output_dtype == "bf16"
 
 
+@pytest.mark.cpu_only_test
 def test_build_graph_keeps_one_sided_dtype_overrides_independent() -> None:
     """An override on one MMA operand must not change the other's combo default."""
     shape = dict(E=2, S=256, N=128, K=256, num_groups=2, combo="mxfp4")
@@ -1255,6 +1264,7 @@ def test_build_graph_keeps_one_sided_dtype_overrides_independent() -> None:
     assert (b_mixed.matmul.a_dtype, b_mixed.matmul.b_dtype) == ("fp4_e2m1", "fp8_e4m3")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fake_a", [True, False], ids=["raw_fp8_token", "raw_fp8_weight"])
 def test_analyzer_normalizes_one_sided_moe_dequant(fake_a) -> None:
     kwargs = dict(E=2, S=256, N=128, K=256, num_groups=2, combo="mxfp4")
@@ -1274,6 +1284,7 @@ def test_analyzer_normalizes_one_sided_moe_dequant(fake_a) -> None:
     C._check_block_scale_supported(chain, "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_one_sided_moe_dequant_does_not_expand_registry_cases() -> None:
     chain = analyze(
         _build_graph(
@@ -1292,11 +1303,13 @@ def test_one_sided_moe_dequant_does_not_expand_registry_cases() -> None:
         C._check_block_scale_supported(chain, "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_offset_dtype_int64() -> None:
     chain = analyze(_build_graph(2, 1024, 256, 512, num_groups=4, offset_dt=cudnn.data_type.INT64))
     assert chain.moe.offset_dtype == "int64"
 
 
+@pytest.mark.cpu_only_test
 @requires_sm100_tree
 @pytest.mark.L0
 def test_moe_block_scale_tma_store_uses_rank2_output_descriptor() -> None:
@@ -1318,6 +1331,7 @@ def test_moe_block_scale_tma_store_uses_rank2_output_descriptor() -> None:
     assert chain.has_moe and chain.has_block_scale
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_moe_grouped_block_scale_matmul_fwd_reduction() -> None:
     chain = analyze(
         _build_graph(
@@ -1358,6 +1372,7 @@ def _segmented_row_quant_graph(*, axis=-1, scale_dim=_SEGMENTED_SCALE_DIM_M2816_
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("axis", [-1, 2])
 def test_analyzer_accepts_explicit_segmented_row_scale_capacity(axis) -> None:
     chain = analyze(_segmented_row_quant_graph(axis=axis))
@@ -1369,6 +1384,7 @@ def test_analyzer_accepts_explicit_segmented_row_scale_capacity(axis) -> None:
     assert quant.grouped_by_moe
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "scale_dim,message",
     [
@@ -1384,6 +1400,7 @@ def test_segmented_row_quant_rejects_invalid_capacity(scale_dim, message) -> Non
         analyze(_segmented_row_quant_graph(scale_dim=scale_dim))
 
 
+@pytest.mark.cpu_only_test
 def test_segmented_row_quant_requires_f8_128x4() -> None:
     with pytest.raises(ValueError, match="requires F8_128x4"):
         analyze(_segmented_row_quant_graph(reorder=False))
@@ -1965,6 +1982,7 @@ def test_e2e_mixed_mxfp8_mxfp4_sm120(fp8_on_a, swap_ab, K, padded) -> None:
     _run_e2e_mixed(fp8_on_a, _SM120_BS_CFG, K=K, swap_ab=swap_ab, check_sm120_source=True, padded_e2m1=padded)
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_padded_e2m1_sides_rule() -> None:
     """The renderer's per-side form choice (no GPU): packed unless the chain opts
     in; opted in, a mixed pair's e2m1 side is padded at K % 128 == 0 only, never
@@ -2084,6 +2102,7 @@ def test_moe_tma_extent_rejection_names_graph_operands(family, case, expected) -
     assert calls == []
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_mixed_pair_smem_footprint_budgets_packed_rows() -> None:
     """The sm120 SMEM footprint check (multi_gemm_smem_bytes) sizes the packed e2m1
     side of a mixed pair at its real 64-byte row, as multi_gemm_ab_stages does and
@@ -2596,6 +2615,7 @@ def test_e2e_reduction_epilogue_strided_output(mode, red_dims, red_stride) -> No
     )
 
 
+@pytest.mark.cpu_only_test
 def test_moe_grouped_block_scale_matmul_fwd_reduction_rejects_int32() -> None:
     g = _build_graph(
         2,
@@ -2698,6 +2718,7 @@ _SM107_CFG = "CONFIG_sm100_128x256x128_128x256x64_cluster2x1"
 _SM107_CFG_1CTA = "CONFIG_sm100_128x256x128_128x256x64_cluster1x1"
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_template_selection_and_arch_gate(monkeypatch) -> None:
     from cudnn.gemm.frost import compiler as C
     from cudnn.gemm.frost.kernel_registry import TEMPLATES, select_template
@@ -2777,6 +2798,7 @@ _SM120_BS_CFG = _SM120_BS_CFGS[0]
 _SM100_BS_CFG = "CONFIG_sm100_128x128x128_128x128x32_cluster1x1_1ctamma"
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_moe_block_scale_template_is_registered_in_the_sm120_tree() -> None:
     """Registry wiring: one MoE block-scale template of the sm120 family, rendered
     by the sm120 tree only, and the auto path targets it on an SM 12.x part."""
@@ -2891,6 +2913,7 @@ _SM120_BS_512x16 = "CONFIG_sm120_512x16x128_16x16x32_cluster1x1_warps8x1"
 _SM120_BS_32x384 = "CONFIG_sm120_32x384x128_16x16x32_cluster1x1_warps1x8"
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_moe_block_scale_k_major_tile_fits_one_tma_box() -> None:
     """The sm120 MoE block-scale templates load a K-major token or weight as one
     [cta_k, CTA extent] TMA box per stage, as the dense one does: above 256 rows
