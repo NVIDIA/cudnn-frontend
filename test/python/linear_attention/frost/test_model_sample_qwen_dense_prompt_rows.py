@@ -23,10 +23,12 @@ weights, two layers:
   the CPU at tiny widths); no cell holds them to decode steps on a device.
 * **the sample's stack** -- the same prompt as one pass, twelve decode steps on the kernels of the stack behind it under
   the run's own checks, and the pass against the eight smaller ones.  Where every block of a pass is a reference
-  chain on this stack too, all seven lines are gated byte for byte.  Where the recurrence of a linear-attention layer
-  runs on cuDNN Frontend's operation (the kernel row of a pass, on compute capability 10.0) they are too: both sides
-  are fed with the chain's result going on, the row is judged in its band at every call of both sizes, and the one
-  pass as the run makes it is held to the smaller ones on the line ``hand-over``.
+  chain on this stack too, all seven lines are gated byte for byte.  Where a kernel row serves a block of a pass (on
+  compute capability 10.0: the recurrence of a linear-attention layer on cuDNN Frontend's operation, and the
+  attention layer on ``cudnn.GatedAttentionBlockFwd`` -- ``BLOCK_CLASSES``) they are too: both sides are fed with
+  the chain's result going on, every kernel row is judged in its band at every call of both sizes, and the one pass
+  as the run makes it is held to the smaller ones on the line ``hand-over`` -- and, with the block, by its ids on
+  the line ``next token``, one more gated line.
 * **against decode steps** (``L1``) -- the pass of 8,192 rows held directly to 8,192 decode steps of the reference stack
   on the same load, the form the smaller passes are held in; and four sequences of 2,048 tokens against eight passes
   of 256.
@@ -42,6 +44,8 @@ last pass.  With the GPU to itself a cell still declines by its own ``SKIP`` whe
 Every cell prints its run's lines to the test's captured output (``-rP`` shows them for a passing cell): the measured
 peak and the seconds of a pass are read there.  They are functional figures, not a time to first token of record."""
 
+import re
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -55,6 +59,11 @@ pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclu
 
 LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 BYTE_LINES = LINES[2:]
+#: the classes on which a row of the gated attention block serves the attention layer of a pass of the sample's stack (the cells
+#: of the block in ``test_model_sample_qwen_dense``): there the pass against smaller passes is held by the ids and by the block's
+#: own lines.  A list of this module's own, on purpose not read from the row: on a class the row names and this list does not,
+#: the cell of the sample's stack fails until it has run there and the class is added here
+BLOCK_CLASSES = ((10, 0),)
 
 ROWS_PROGRAM = """
 import faulthandler, sys, time
@@ -147,10 +156,13 @@ else:
     passed = own.ok and passed
     unobserved = own.unobserved
 # the pass against smaller passes, both fed from a fresh state: both sides go on with reference chains (a kernel row of a pass is judged
-# on lines of its own), so every line is gated
+# on lines of its own), so every line is gated: seven.  Where a row of the gated attention block serves the attention layer of a side -- read
+# from the rows of the plans both sides resolved -- the ids of the larger passes as the run feeds them are a gate of their own: one more
 sizes = tie_out.pass_size_checks(session, smaller, prompts)
 say(sizes.text())
-passed = passed and sizes.ok and sizes.judged == 7
+on_the_block = any(row.band in tie_out.EXACT_IDS_BANDS for side in (session, smaller) for plan in side.pass_plans.values() for _, _, _, row, _ in plan.parts())
+judged = 7 + on_the_block
+passed = hold("lines of the two pass sizes", sizes.ok and sizes.judged == judged, f"{{sizes.judged}} lines gated, {{judged}} by the plans of the passes") and passed
 if decode is not None:
     # ... and against the decode steps of its tokens
     against = tie_out.prompt_checks(session, decode, prompts)
@@ -224,6 +236,30 @@ def _held_byte_for_byte(out, first, header):
         assert lines[name].endswith("    PASS"), lines[name]
     assert all("byte-identical    PASS" in lines[name] for name in BYTE_LINES), [lines[name] for name in BYTE_LINES]
     return lines
+
+
+def _held_on_the_block(lines):
+    """Of the lines of a run whose passes of both sizes run their attention layer on the gated attention block, what the
+    comparison of the two sizes holds of the block: the ids of the one pass as the run makes it, at the one part end
+    both sides share, are those of the smaller passes (``next token``); and the block of either side, every call
+    inside the band of its row: its four cosines above 0.999 (the branch, the gated output, the key rows and the
+    value rows it wrote), the pool rows, the rest of the pool and the 8-bit operand byte for byte.  One call of the
+    larger pass, eight of the smaller ones.  -> those three lines by name."""
+    chosen = [line for line in lines if line.startswith("  next token  ")]
+    assert chosen == [
+        "  next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, are those of the smaller passes    PASS"
+    ], chosen
+    start = next(index for index, line in enumerate(lines) if line.startswith("prompt passes against smaller prompt passes ("))
+    served = [  # of the comparison of the two sizes: behind its first line
+        line for index, line in enumerate(lines) if index > start and area.PASS_ROW_LINE.match(line) and line.startswith("    attention.prompt ")
+    ]
+    assert [area._block_calls(line) for line in served] == [1, 8], served
+    for line in served:
+        assert line.endswith("[band: attention_block_extend]  PASS"), line
+        assert "the pool rows of a call those its attention read; the rest of the pool untouched; the 8-bit operand the cast of the gated output; " in line
+        cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", line)]  # the branch, the gated output, the key rows, the value rows
+        assert len(cosines) == 4 and min(cosines) > 0.999, line
+    return {"next token": chosen[0], "block of the larger passes": served[0], "block of the smaller passes": served[1]}
 
 
 def _refusals(out):
@@ -426,9 +462,13 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     fed again by its route, every provider block of the steps against the reference stack, the tokens, the kernels of
     the traced steps; the report names the route and the one part.  The pass itself is held byte for byte against
     the same prompt in eight passes of 1,024 rows of a second session of this stack: no part is a decode step and both
-    sides go on with reference chains, so all seven lines are gated.  Where the recurrence of the pass runs on cuDNN
-    Frontend's operation -- the run's own table of a pass names the row -- the comparison judges it in its band at
-    every call of both sizes and holds the one pass as the run makes it to the smaller ones (``hand-over``)."""
+    sides go on with reference chains, so all seven lines are gated.  Where a kernel row serves a block of the pass --
+    the run's own table of a pass names it -- the comparison judges it in its band at every call of both sizes and
+    holds the one pass as the run makes it to the smaller ones (``hand-over``): the recurrence of a linear-attention
+    layer on cuDNN Frontend's operation, and on the classes of ``BLOCK_CLASSES`` the attention layer too, one call of
+    ``cudnn.GatedAttentionBlockFwd`` a pass of either size -- the one pass of 8,192 rows over 128 pages of the cache
+    -- with the ids of the one pass held to the smaller passes' on a gated line of their own
+    (``_held_on_the_block``)."""
     area._needs_the_library()
     out = _largest_pass("native", 1, 8192)
     lines = out.splitlines()
@@ -444,15 +484,27 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
     header = "prompt passes against smaller prompt passes (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens against 8 x 1,024 tokens; 2 layers)"
     compared = _held_byte_for_byte(out, "prompt passes against smaller prompt passes (", header)
-    # the kernel row of a pass, where the run's table of a pass names it: judged at both sizes, and the pass as the run makes it handed over
+    # the kernel rows of a pass, where the run's table of a pass names them: judged at both sizes, and the pass as the run makes it handed over
+    with_row, on_the_block = area._pass_has_the_kernel_row(lines), area._pass_has_the_block(lines)
+    assert on_the_block == (
+        tuple(torch.cuda.get_device_capability()) in BLOCK_CLASSES
+    ), "the plan of a pass names the block on the classes of this module's list"
+    rows = with_row + area._pass_has_the_library_row(lines) + on_the_block  # ... and the library's row of the out-projection, at both sizes
     of_sides = [line for line in lines if line.startswith("  blocks of a pass  ")]
     handed = [line for line in lines if line.startswith("  hand-over  ")]
-    if area._pass_has_the_kernel_row(lines):
-        assert len(of_sides) == 2 and all(line.endswith("    PASS") for line in of_sides), of_sides
+    if rows:
+        counted = f"  blocks of a pass  {rows} of {rows} kernel row{'s' if rows > 1 else ''} of the passes of up to "
+        assert len(of_sides) == 2 and all(line.startswith(counted) and line.endswith("    PASS") for line in of_sides), of_sides
         assert " of up to 8,192 tokens per sequence inside their bands " in of_sides[0] and " of up to 1,024 tokens per sequence inside " in of_sides[1]
         assert len(handed) == 1 and handed[0].endswith("    PASS") and "the ids behind 1 of 1 part ends both sides share equal; " in handed[0], handed
     else:
         assert of_sides == [] and handed == [], "a pass of reference chains alone has no kernel row to judge"
+    if on_the_block:  # the attention layer of both sizes on the gated attention block: its lines, and the ids of the one pass
+        compared.update(_held_on_the_block(lines))
+    else:
+        assert not any(line.startswith(("  next token  ", "    attention.prompt ")) for line in lines), "no row of the block serves this pass"
+    gated = [line for line in lines if line.startswith("[rows] lines of the two pass sizes: ")]
+    assert gated == [f"[rows] lines of the two pass sizes: {7 + on_the_block} lines gated, {7 + on_the_block} by the plans of the passes    PASS"], gated
     _refusals(out)
     observed = [line for line in lines if line.startswith("  kernels  ")]
     frost_routing.measured(

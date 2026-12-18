@@ -41,7 +41,7 @@ from ..weights import (
     quantize_fp8_per_row,
     quantize_nvfp4,
 )
-from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype
+from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype, attention_rows
 
 BF16 = torch.bfloat16
 
@@ -158,12 +158,10 @@ def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tenso
 def attention_prepare(qkv: torch.Tensor, cache, position: int, p, eps: float, acc):
     """Split the in-projection's row into query, gate, key and value, norm query and key per head, rotate both, and insert key and
     value at ``position`` of the layer's cache (``cache.write``).  The row is ``[q | gate]`` per query head, then the keys, then
-    the values.  Returns ``(q [rows, heads, D] bf16, gate [rows, heads * D] bf16)``."""
-    rows, H, HK, D = qkv.shape[0], p.heads, p.kv_heads, p.head_dim
-    q_gate = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-    q, gate = q_gate[..., :D], q_gate[..., D:]
-    k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-    v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+    the values -- or, written on codes a load kept in a provider's band order, in that order, which it carries
+    (``attention_rows``).  Returns ``(q [rows, heads, D] bf16, gate [rows, heads * D] bf16)``."""
+    rows, H, D = qkv.shape[0], p.heads, p.head_dim
+    q, gate, k, v = attention_rows(qkv, H, p.kv_heads, D)
     cos, sin = rope_cos_sin(position, p.rotary_dim, p.rope_theta, qkv.device)
     q = rotate(rms_norm(q.float(), p.q_norm, eps, acc), cos, sin)
     k = rotate(rms_norm(k.float(), p.k_norm, eps, acc), cos, sin)
@@ -225,11 +223,8 @@ def attention_prepare_rounded(qkv: torch.Tensor, cache, position: int, tokens: i
     and the value rows, in the step's row order, and the position and the tokens per sequence of the call."""
     from types import SimpleNamespace
 
-    rows, H, HK, D = qkv.shape[0], p.heads, p.kv_heads, p.head_dim
-    q_gate = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-    q, gate = q_gate[..., :D], q_gate[..., D:]
-    k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-    v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+    rows, H, D = qkv.shape[0], p.heads, p.head_dim
+    q, gate, k, v = attention_rows(qkv, H, p.kv_heads, D)
     pairs = [rope_cos_sin(position + token, p.rotary_dim, p.rope_theta, qkv.device) for token in range(tokens)]
     cos = torch.stack([pair[0] for pair in pairs]).repeat(rows // tokens, 1)[:, None]  # row (sequence, token): the position of its token
     sin = torch.stack([pair[1] for pair in pairs]).repeat(rows // tokens, 1)[:, None]
@@ -694,6 +689,23 @@ def attention_prompt(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantize
     qh, gate = attention_prepare_tokens(row, cache, position, tokens, p, eps, acc)
     attended = attention_tokens(qh, cache, position, tokens, acc)
     return linear(gate_quantize(attended, gate, out_quant), out_proj, acc)
+
+
+def attention_prompt_stages(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantized, cache, position: int, tokens: int, eps: float, acc):
+    """:func:`attention_prompt` with what it forms on the way: ``(branch, terms)``, the branch byte for byte that function's.
+    ``terms`` keeps the gated attention output ``[rows, heads x D]`` bf16 before its 8-bit cast (the expression of
+    :func:`gate_quantize`) and the code bytes of that cast, with the position, the tokens per sequence and the
+    sequences of the call: what a block that serves the whole layer in one call is judged with beside its branch."""
+    from types import SimpleNamespace
+
+    row = linear(q, in_proj, acc)
+    qh, gate = attention_prepare_tokens(row, cache, position, tokens, p, eps, acc)
+    attended = attention_tokens(qh, cache, position, tokens, acc)
+    gated = (attended.float() * torch.sigmoid(gate.float()).to(BF16).float()).to(BF16)
+    codes = quantize(gated, out_quant)
+    terms = SimpleNamespace(gated=gated, codes=codes.codes, position=int(position), tokens=int(tokens), sequences=int(row.shape[0]) // int(tokens))
+    terms.scale = float(out_quant.scale)
+    return linear(codes, out_proj, acc), terms
 
 
 class _Reference(BlockBase):
@@ -1185,3 +1197,22 @@ class AttentionPrompt(_Reference):
 
     def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
         return attention_prompt(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+
+
+class AttentionPromptStages(_Reference):
+    """An attention layer of a prompt pass as the reference chain forms it, kept stage by stage: the twin of a block that
+    serves the whole layer in one call (``cudnn.GatedAttentionBlockFwd``).  The branch is the chain's; ``terms`` holds
+    the gated attention output before its 8-bit cast and the codes of that cast, which the band of such a block is
+    judged with beside the branch and the rows of the cache (``tie_out``: ``attention_block_extend``)."""
+
+    entry = "torch_ref.attention_prompt with its stages"
+    kernels = PYTORCH_CHAIN_WITH_MULTIPLY
+    state_args = (5,)
+    terms = None
+
+    def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+        out, self.terms = attention_prompt_stages(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+        return out
+
+    def compared(self, out):
+        return (out, self.terms.gated, self.terms.codes)

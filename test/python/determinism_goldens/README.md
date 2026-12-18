@@ -25,6 +25,20 @@ sequence, so batched quantization gives each sequence its own bytes); each run p
 Not covered: goldens for either path, concurrent-load replay and warm stress for MXFP8 D64, and byte equality across split
 counts (not promised).
 
+### QSA selector on Hopper (2026-12-17)
+
+`qsa_select_forward` with `deterministic=True` was tested on 128 queries after 65,536 cached tokens
+and 129 queries after 32,643 cached tokens. In the latter case only the last query sees the single
+key in the final tile. All candidate scores and selected (block ID, score) pairs matched bitwise
+across eight runs and with a 517-token neighbor. The test sorts pairs by ID since the API leaves
+slot order unspecified. It also checks the scores and selection against an FP64 reference.
+The selector has no backward API.
+
+On H200 (SM90, PyTorch 2.13.0+cu130, cuDNN 9.20, CuTe DSL 4.8.0), both cases passed in BF16,
+FP16 and E4M3 (6 passed). From `test/python`, run
+`pytest -m L0 gated_attention_block/cutedsl/test_qsa_select.py -k test_qsa_select_sm90_chunk_is_bitwise_stable_across_key_splits`.
+SM100, SM103 and SM107 were not tested.
+
 ### dSink of the FROST backward (2026-12-15 PT)
 
 `sdpa/frost/test_sdpa_bwd_dsink_repeat.py::test_frost_dsink_repeats_and_matches_fp64` (L0, 4 cells) builds a
