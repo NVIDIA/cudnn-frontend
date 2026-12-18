@@ -350,6 +350,57 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
     assert loaded("fe-entries", {block: chain}).stored_layouts() == {}, "the stack of the entries alone: no weight is kept in a row order of its own"
 
 
+@pytest.mark.parametrize("prompt", [26, 8192 + 26], ids=["a short prompt", "a short tail behind a full pass"])
+def test_a_prompt_behind_a_steps_override_of_the_gate_up_onto_the_copys_row_is_fed_on_the_chain(monkeypatch, prompt):
+    """A step's override of the gate / up block onto the library's multiply over a bf16 copy (``--provider
+    mlp.gate_up=cublas.bf16_dequantized+torch_ref.silu_mul_quantize``): the step is on the named row and the full chunk
+    on the chain by its rows, so the load keeps no 4-bit codes of the weight (``stored_weights``).  The table still
+    has the entry's rows for a pass of 2 to 64 rows.  A prompt of 26 tokens alone, and a prompt of 8,218 tokens -- one
+    full chunk and a remainder of 26, planned at its first pass behind the load and behind the full pass -- feed
+    every part on the chain: the block of each part, called in the order a run feeds the parts on what such a load
+    holds of the weight (a bf16 copy and no stored codes), computes its rows, where the entry would stop at the
+    weight; the forms the session checks before a step hold with the plans of the parts among its plans; and what a
+    run says served the passes names the block under its chains, for every pass alike.  Stated device facts, no load."""
+    from model_samples import Session, TextIO, blocks, loop
+    from model_samples.providers import Quant
+    from model_samples.qwen_dense import QwenDense
+    from model_samples.weights import BlockScaledTensor, dequantize, quantize_nvfp4
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
+    over_a_copy = "cublas.bf16_dequantized+torch_ref.silu_mul_quantize"
+    torch.manual_seed(13)
+    width = 64
+    copy = dequantize(quantize_nvfp4(torch.randn(128, width) * width**-0.5, 6.5 * width**-0.5 / (448 * 6)))
+    assert getattr(copy, "stored", None) is None
+
+    for stack in ("fe-entries", "native"):
+        session = Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides={block: over_a_copy})
+        session.plan_table()
+        assert (session.plan.rows[block].key, session.pass_plans[session.pass_chunk].rows[block].key) == (over_a_copy, chain), stack
+        assert any(row.key == entry for row in session.pass_model.provider_table[block]), "the table of a pass still has the entry's rows"
+        # what its load keeps: the forms and the layouts its plans name -- no 4-bit codes of the gate / up weight
+        session.weights = SimpleNamespace(stored=session.stored_weights(), uncopied=session.uncopied_weights(), laid_out=tuple(session.stored_layouts()))
+        assert block not in session.weights.stored and block not in session.weights.laid_out, stack
+        parts = session.prompt_parts(prompt)
+        assert session.pass_chunk == 8192 and loop.parts_text(parts) == {26: "26 tokens", 8192 + 26: "8,192 + 26 tokens"}[prompt]
+        for _, tokens in parts:  # in the order a run feeds them: the full pass first, the remainder behind it
+            part = session.pass_plan(tokens)
+            operands = (quantize_nvfp4(torch.randn(tokens, width), 8.0 / (448 * 6)), copy, Quant("nvfp4", 32.0 / (448 * 6)))
+            codes = part[block](*operands)  # the entry stops here, at a weight with no stored 4-bit codes
+            assert isinstance(codes, BlockScaledTensor) and tuple(codes.shape) == (tokens, 64), (stack, tokens)
+            assert part.rows[block].key == chain and not getattr(part[block], "stored_weights", False), f"{stack}: the part of {tokens} tokens is on the chain"
+        assert session.pass_plans[26].overridden == (), "the stack's own choice for the short part, not a selected row"
+        session._check_forms()  # every form a block of the session's plans reads is one the load kept
+        fed = session.fed_blocks(parts)
+        assert block in fed["chains"] and not any(label.startswith(block) for label in fed["kernels"] + fed["copies"]), f"{stack}: named as every pass ran it"
+        assert block in loop.pass_fallbacks(fed), "the block of every pass on a fallback row: the time of that prompt is no figure of record"
+
+
 # ---------------------------------------------------------------------- what served the passes of a prompt
 def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
     """The gate / up entry serves a pass of 2 to 64 rows and the chain every pass above them.  The full chunk's plan -- the
