@@ -59,7 +59,7 @@ def _cutlass_in_dtype(torch_dtype):
 def _compute_scale_and_inv(amax: Float32, encode: Float32):
     """Compute E4M3 block scale and matching FP32 reciprocal for NVFP4 (max=6.0)."""
     scaled = (amax * encode) * cute.arch.rcp_approx(Float32(6.0))
-    scale_e4m3 = cute.math.min(scaled, Float32(448.0)).to(cutlass.Float8E4M3FN)
+    scale_e4m3 = Float32(cute.math.min(scaled, Float32(448.0))).to(cutlass.Float8E4M3FN)
     widened = scale_e4m3.to(Float32)
     inv = Float32(0.0)
     if widened > Float32(0.0):
@@ -85,7 +85,7 @@ def _compute_scale_and_inv_split(amax: Float32, encode: Float32, eff_enc: Float3
         ((amax * Float32(512.0)) * eff_enc) * cute.arch.rcp_approx(Float32(6.0)),
         (amax * encode) * cute.arch.rcp_approx(Float32(6.0)),
     )
-    scale_e4m3 = cute.math.min(scaled, Float32(448.0)).to(cutlass.Float8E4M3FN)
+    scale_e4m3 = Float32(cute.math.min(scaled, Float32(448.0))).to(cutlass.Float8E4M3FN)
     widened = scale_e4m3.to(Float32)
     inv = Float32(0.0)
     if widened > Float32(0.0):
