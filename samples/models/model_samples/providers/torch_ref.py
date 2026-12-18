@@ -543,16 +543,20 @@ def gate_up_bound(qx, weight: Dequantized, rows_per_chunk: int = 4096):
     return value, error, gate, up
 
 
-def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
+def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
     """The causal conv of one token of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are
     ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, SiLU,
     one more rounding.  Moves the history of every slot on by the token, in place, and returns ``[rows, channels]`` in
-    ``acc``, every value a bf16 value."""
+    ``acc``, every value a bf16 value.  ``rounded=False`` leaves that last rounding to the caller and returns the SiLU's
+    values as they stand in front of it: for a pass that rounds the values of many tokens in one call of
+    :func:`round_bf16`, which is elementwise.  The history moves on all the same."""
     idx = slot_ids.long()
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
     conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
-    c = round_bf16(F.silu(conv)).to(acc)
+    c = F.silu(conv)
+    if rounded:
+        c = round_bf16(c).to(acc)
     history = slots.conv_storage
     for tap in range(history.shape[1] - 1):
         history[idx, tap] = history[idx, tap + 1]
@@ -579,10 +583,12 @@ def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -
     return round_bf16(F.silu(total)).transpose(1, 2).flatten(0, 1)
 
 
-def gdn_gates(hidden, p, acc) -> torch.Tensor:
+def gdn_gates(hidden, p, acc, rounded: bool = True) -> torch.Tensor:
     """The beta / alpha projection of the normed hidden rows: ``[rows, 2 V]`` in ``acc``, the beta logits first, every value
-    rounded to bf16."""
-    return round_bf16(hidden.to(acc) @ p.ba_weight.to(acc).T).to(acc)
+    rounded to bf16.  ``rounded=False`` leaves that rounding to the caller and returns the products as they stand in
+    front of it (:func:`gdn_conv`)."""
+    ba = hidden.to(acc) @ p.ba_weight.to(acc).T
+    return round_bf16(ba).to(acc) if rounded else ba
 
 
 def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:
