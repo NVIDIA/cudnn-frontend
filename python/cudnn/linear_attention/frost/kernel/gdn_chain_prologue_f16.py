@@ -178,7 +178,7 @@ def frost_gdn_chain_prologue(
             first_x,
             chain_seqs,
             seed_indices,
-            cutlass.Int32(k.shape[0]) // cutlass.Int32(expand_num) if cutlass.const_expr(anchored and place is None) else None,
+            cutlass.Int32(k.shape[0]) * cutlass.Int32(k_slots) // cutlass.Int32(expand_num) if cutlass.const_expr(anchored and place is None) else None,
         )
         if tidx == cutlass.Int32(0):
             main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)

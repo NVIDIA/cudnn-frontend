@@ -5062,6 +5062,7 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     import types
 
     import cudnn
+    from cudnn.linear_attention.ops import gdp
 
     held = recorded_graph(monkeypatch)
     case = step_case(seq_lens=[8300], H=2)
@@ -5070,20 +5071,23 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     slot_run(case, state, [[8300]], slots=(pool, chunk))
     small = torch.full((2, la_ops.gated_delta_product_open_chunk_size(case.H, case.HV, case.HK)), SLOT_FILL, dtype=torch.uint8, device="cuda")
     kept = pool.clone(), chunk.clone()
-    with pytest.raises(ValueError, match="open_chunk holds"):
+    with pytest.raises(ValueError, match="open_chunk is"):
         execute_recorded(held, [(chunk, small)])
     capsule = types.SimpleNamespace(__dlpack__=small.__dlpack__, __dlpack_device__=small.__dlpack_device__)
-    with pytest.raises(ValueError, match="open_chunk (holds|is)"):
+    with pytest.raises(ValueError, match="open_chunk is"):
         execute_recorded(held, [(chunk, capsule)])
-    with pytest.raises(ValueError, match="_state holds"):
+    with pytest.raises(ValueError, match="_state is"):
         execute_recorded(held, [(pool, pool[:1])])
+    o_slots = next(tensor for tensor in held["pack"].values() if tuple(tensor.shape) == (8300, case.HO, case.V))
+    with pytest.raises(ValueError, match="O is"):
+        execute_recorded(held, [(o_slots, o_slots[:8000])])
     assert bool((small == SLOT_FILL).all()) and torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1])
 
     original = cudnn.pygraph
     monkeypatch.setattr(cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
     other = step_case(seq_lens=[8313], H=2)
     o = step_fwd(other, random_state(other), call_invariant=True)[0]
-    with pytest.raises(ValueError, match="O holds"):
+    with pytest.raises(ValueError, match="O is"):
         execute_recorded(held, [(o, o[:8000])])
     (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
     uid = getattr(port, "uid", port)
@@ -5093,6 +5097,24 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     more = torch.empty(8400, *o.shape[1:], dtype=o.dtype, device="cuda")
     with pytest.raises(ValueError, match="shape override"):
         execute_recorded(held, [(o, more)], override_uids=[uid], override_shapes=[list(more.shape)], override_strides=[list(more.stride())])
+    wide = torch.empty(o.shape[0], 2 * o.shape[1], o.shape[2], dtype=o.dtype, device="cuda")
+    with pytest.raises(ValueError, match="shape override"):
+        execute_recorded(held, [(o, wide)], override_uids=[uid], override_shapes=[list(o.shape)], override_strides=[list(wide.stride())])
+    gdp.fprop_cache.pop(next(key for key, (graph, _) in gdp.fprop_cache.items() if graph is held["graph"]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_token_major_rows_past_the_first_boundary(backend):
+    """Token-major k / v / beta (the column slices of a joint buffer, its token stride) in a call past 8192 tokens: the
+    bytes of the expanded rows."""
+    case = step_case(seq_lens=[8400, 100], H=2)
+    state = random_state(case)
+    want = step_fwd(case, state, call_invariant=True)
+    k_tm, v_tm, beta_tm, *_ = token_major_views(case)
+    q, _, _, g, _ = thd_tensors(case)
+    got = op("gdp")(q, k_tm, v_tm, g, beta_tm, case.cu, case.n, initial_state=state, batch_invariant=True, call_invariant=True, output_final_state=True)[:2]
+    assert_bitwise("o", got[0], want[0])
+    assert_bitwise("final_state", got[1], want[1])
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -5105,11 +5127,11 @@ def test_gdp_call_invariant_offsets_that_do_not_partition_a_long_call(backend):
     want = step_fwd(case, state, call_invariant=True)
     q, k, v, g, beta = thd_tensors(case)
     kw = dict(batch_invariant=True, call_invariant=True)
-    for bad in ([0, 9600, 0, 9600], [0, 9000, 4000, 9600], [0, 9000, 9300, 10**6]):
-        cu = torch.tensor(bad, dtype=torch.int32, device="cuda")
+    for bad in ([0, 9600, 0, 9600], [0, 9000, 4000, 9600], [0, 9000, 9300, 10**6], [-5, 9000, 9300, 9600], [0, 9000, 9300, 2**32 + 9600]):
+        cu = torch.tensor(bad, dtype=torch.int64 if max(bad) > 2**31 else torch.int32, device="cuda")
         op("gdp")(q, k, v, g, beta, cu, case.n, initial_state=state, output_final_state=True, **kw)
         torch.cuda.synchronize()
-        if bad[-1] == 9600:
+        if any(a > b for a, b in zip(bad, bad[1:])):
             pool, chunk = new_slots(case, 3, long=True)
             slots = dict(initial_state=pool, state_indices=torch.arange(3, dtype=torch.int32, device="cuda"), open_chunk=chunk)
             o = op("gdp")(q, k, v, g, beta, cu, case.n, positions=torch.zeros(3, dtype=torch.int64, device="cuda"), **slots, **kw)[0]
