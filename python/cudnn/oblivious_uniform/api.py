@@ -17,7 +17,8 @@ from typing import Any, Optional
 
 import torch
 
-from cudnn._torch_stream import caller_stream
+from cudnn._api import cudnn_api, kernel_range
+from cudnn._torch_stream import as_torch_stream, caller_stream
 from cudnn.frost import buffers as _frost_buffers
 
 from .reference import param_id_to_signed_int64, resolve_bounds, seed_to_uint64, uint64_to_signed_int64
@@ -65,6 +66,8 @@ def _require_cutedsl(cc: tuple[int, int]) -> None:
     error = _frost_buffers.cutedsl_requirement_error(_OP_NAME, floor=_frost_buffers.CUTEDSL_MIN_VERSION, require_installed=True)
     if error is None:
         error = _frost_buffers.cutedsl_arch_requirement_error(cc)
+    if error is None:
+        error = _frost_buffers.cutedsl_compiler_requirement_error(cc)
     if error is not None:
         raise ImportError(error)
 
@@ -91,11 +94,8 @@ def _resolve_raw_stream(stream: Optional[Any], device_index: int) -> int:
         if stream < 0 or stream == 2:
             raise ValueError(f"{_OP_NAME}: invalid raw CUDA stream handle {stream}.")
         return stream
-    if hasattr(stream, "cuda_stream"):
-        raw = int(stream.cuda_stream)
-        if raw == 2:
-            raise ValueError(f"{_OP_NAME}: cudaStreamPerThread sentinel (2) is not supported; pass a concrete stream.")
-        return raw
+    if isinstance(stream, torch.cuda.Stream):
+        return int(as_torch_stream(stream, device_index).cuda_stream)
     if _CUDA_DRIVER is not None and isinstance(stream, _CUDA_DRIVER.CUstream):
         raw = int(stream)
         if raw == 2:
@@ -144,6 +144,7 @@ def _resolve_hot_entry(device_index: int, dtype: torch.dtype) -> tuple[Any, bool
     return entry
 
 
+@cudnn_api(stability="experimental", name="cudnn.utils.oblivious_uniform")
 def oblivious_uniform(
     out: torch.Tensor,
     low: float = 0.0,
@@ -155,7 +156,7 @@ def oblivious_uniform(
     stream: Optional[Any] = None,
     _grid_size: Optional[int] = None,
 ) -> torch.Tensor:
-    """Fill ``out`` in place with hardware-oblivious uniform samples in ``[low, high)``.
+    """Fill ``out`` in place with uniform samples in ``[dtype(low), dtype(high))``.
 
     Unlike PyTorch's ``Tensor.uniform_()``, which binds Philox streams to CUDA thread
     indices and therefore embeds the GPU's SM count into the initial weights,
@@ -164,13 +165,20 @@ def oblivious_uniform(
     The resulting bytes are identical across GPU models, SM counts, launch grids,
     tensor reshapes, and sharded ``offset`` partitions.
 
+    Requires SM80 or newer and a supported CuTe DSL. Warm up each device and
+    dtype before CUDA graph capture. The write is asynchronous. Keep the buffer
+    alive and order other uses on the selected stream. This initializer has no
+    backward operation. Use ``torch.no_grad()`` for tensors that require gradients.
+
     Args:
         out: Contiguous CUDA tensor of dtype ``float32``, ``bfloat16``, ``float16``,
             or ``float64`` to fill in place. Any rank (including 0-D scalars and empty
-            tensors) and arbitrary element counts or alignments are supported natively
-            without hidden copies or allocations.
+            tensors) and element-aligned storage offsets are supported. Negative
+            views are rejected.
         low: Inclusive lower bound of the uniform distribution (default ``0.0``).
         high: Exclusive upper bound of the uniform distribution (default ``1.0``).
+            Bounds must be finite, ordered and representable within the output
+            dtype's range. The span must be finite in the computation dtype.
             When ``dtype(low) == dtype(high)``, every element is set to ``dtype(low)``.
         seed: 64-bit integer seed (signed ``[-2^63, 2^63 - 1]`` or unsigned
             ``[0, 2^64 - 1]``, default ``0``).
@@ -180,8 +188,11 @@ def oblivious_uniform(
         offset: Non-negative global logical element offset (default ``0``). Useful for
             sharded initialization (TP / FSDP / ZeRO) so each shard matches the
             corresponding slice of the unsharded tensor bit-for-bit.
+            ``offset + out.numel()`` must fit in a signed 64-bit integer.
         stream: Optional CUDA stream (``torch.cuda.Stream``, ``cuda.CUstream``, or
-            raw integer handle). Defaults to ``torch.cuda.current_stream(out.device)``.
+            raw integer handle) on the output device. Defaults to
+            ``torch.cuda.current_stream(out.device)``. The per-thread default
+            stream sentinel (2) is unsupported.
 
     Returns:
         The input tensor ``out``, filled in place.
@@ -277,11 +288,12 @@ def oblivious_uniform(
         num_ctas = _grid_size
 
     stream_arg = raw_stream if takes_raw else _CUDA_DRIVER.CUstream(raw_stream)
-    if _get_device() == device_index:
-        launch_fn(out_ptr, numel, offset, seed_i64, param_i64, low_c, scale_c, max_val, num_ctas, stream_arg)
-    else:
-        with torch.cuda.device(device_index):
+    with kernel_range("oblivious_uniform"):
+        if _get_device() == device_index:
             launch_fn(out_ptr, numel, offset, seed_i64, param_i64, low_c, scale_c, max_val, num_ctas, stream_arg)
+        else:
+            with torch.cuda.device(device_index):
+                launch_fn(out_ptr, numel, offset, seed_i64, param_i64, low_c, scale_c, max_val, num_ctas, stream_arg)
 
     if not out.is_inference():
         _inc_version(out)

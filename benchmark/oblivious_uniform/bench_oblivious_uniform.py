@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Benchmark ``cudnn.ops.oblivious_uniform`` against ``torch.Tensor.uniform_()``.
+"""Benchmark ``cudnn.utils.oblivious_uniform`` against ``torch.Tensor.uniform_()``.
 
 Measures both GPU kernel time (via CUDA events) and effective write bandwidth (GB/s)
 across small, medium, large, and non-power-of-two shapes for FP32, BF16, FP16, and FP64.
@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import torch
 import cudnn
-
 
 DEFAULT_SHAPES: tuple[tuple[int, ...], ...] = (
     (64,),
@@ -72,7 +71,7 @@ def main() -> None:
 
             torch_us = _bench_us(lambda: t.uniform_(-1.0, 1.0), args.warmup, iters)
             obliv_us = _bench_us(
-                lambda: cudnn.ops.oblivious_uniform(t, -1.0, 1.0, seed=42, param_id="bench.weight"),
+                lambda: cudnn.utils.oblivious_uniform(t, -1.0, 1.0, seed=42, param_id="bench.weight"),
                 args.warmup,
                 iters,
             )

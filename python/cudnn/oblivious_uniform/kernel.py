@@ -787,7 +787,7 @@ class _ObliviousUniformF32Kernel:
                     f = _u32_to_f32_uniform(u, low, scale, max_val)
                     _store_f32(tail_ptr + (Int64(k) << Int64(2)), f)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _ObliviousUniformHalfKernel:
@@ -897,7 +897,7 @@ class _ObliviousUniformHalfKernel:
                     f = _u32_to_f32_uniform(u, low, scale, max_val)
                     _store_half_from_f32(out_ptr + (elem_i << Int64(1)), f, self.is_bfloat16)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _ObliviousUniformF64Kernel:
@@ -1015,7 +1015,7 @@ class _ObliviousUniformF64Kernel:
                 d = _u32x2_to_f64_uniform(r0, r1, low, scale, max_val)
                 _store_f64(body_ptr + (n_groups << Int64(4)), d)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Oblivious uniform initialization (2026-12-19)
+
+From `test/python`, run `python -m pytest -m L0 oblivious_uniform/cutedsl/test_oblivious_uniform.py`.
+`cudnn.utils.oblivious_uniform` mutates a tensor in place and has no backward
+operation or batch axis. A shard identifies its first
+logical element by `offset`. The suite compares bytes across eight executions
+with fresh buffers and concurrent GPU work, reshapes, grid sizes, shard
+boundaries and shifted storage. It also checks signed-zero cache order and
+an independent CPU reference for FP16, BF16, FP32 and FP64.
+
+For a separate cross-device check, 132,113 elements starting one element
+into the output buffer at logical offset `2**34 + 3` matched the CPU
+reference byte for byte on both GPUs with grid sizes 1, 127 and 1024.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 153 passed |
+| B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 153 passed |
+
 ### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
 
 Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):

@@ -1,6 +1,6 @@
 # Oblivious Uniform Initialization
 
-**Experimental.** `cudnn.ops.oblivious_uniform` fills a contiguous CUDA floating-point tensor in place with uniform samples in `[low, high)` whose values are bound to logical element indices rather than CUDA thread or grid topology.
+**Experimental.** `cudnn.utils.oblivious_uniform` fills a contiguous CUDA floating-point tensor in place with uniform samples in `[low, high)` whose values are bound to logical element indices rather than CUDA thread or grid topology.
 
 ## Motivation
 
@@ -8,7 +8,7 @@
 
 Standard CUDA Philox initializers (such as PyTorch's `Tensor.uniform_()`) bind Philox subsequences to CUDA thread IDs and stride by the launch grid size, which scales with the GPU's SM count (108 SMs on A100, 132 on H100/H200, 148 on B200/B300, 152 on GB200/GB300). As a result, initializing the same model with the same seed on two GPUs with different SM counts yields different initial weights and leaves a hardware SM-count fingerprint in checkpoints.
 
-`cudnn.ops.oblivious_uniform` eliminates this dependency by deriving every element's random stream strictly from `(seed, param_id, offset + elem_index)` using Philox4x32-10:
+`cudnn.utils.oblivious_uniform` eliminates this dependency by deriving every element's random stream strictly from `(seed, param_id, offset + elem_index)` using Philox4x32-10:
 
 ```text
 key     = (lo32(seed_u64), hi32(seed_u64))
@@ -25,7 +25,7 @@ Because neither `threadIdx`, `blockIdx`, `gridDim`, nor SM count enters the coun
 
 ## Requirements
 
-- CuTe DSL >= 4.8.0 (`nvidia-cutlass-dsl[cu13]>=4.8.0`). Older versions decline with an `ImportError` naming the required version before importing kernel modules.
+- CuTe DSL >= 4.8.0 (`nvidia-cutlass-dsl[cu13]>=4.8.0`). SM107 also requires a DSL compiler built with CUDA 13.4 or newer. Older versions decline with an `ImportError` naming the required version before importing kernel modules.
 - CUDA GPU with compute capability SM80 or newer (Ampere, Ada, Hopper, Blackwell, Rubin).
 
 ## Usage
@@ -35,7 +35,7 @@ import torch
 import cudnn
 
 w = torch.empty(4096, 4096, dtype=torch.bfloat16, device="cuda")
-cudnn.ops.oblivious_uniform(
+cudnn.utils.oblivious_uniform(
     w,
     low=-0.02,
     high=0.02,
@@ -48,12 +48,12 @@ cudnn.ops.oblivious_uniform(
 
 ```python
 full = torch.empty(8192, dtype=torch.float32, device="cuda")
-cudnn.ops.oblivious_uniform(full, -1.0, 1.0, seed=42, param_id="embed.weight")
+cudnn.utils.oblivious_uniform(full, -1.0, 1.0, seed=42, param_id="embed.weight")
 
 shard0 = torch.empty(3000, dtype=torch.float32, device="cuda")
 shard1 = torch.empty(5192, dtype=torch.float32, device="cuda")
-cudnn.ops.oblivious_uniform(shard0, -1.0, 1.0, seed=42, param_id="embed.weight", offset=0)
-cudnn.ops.oblivious_uniform(shard1, -1.0, 1.0, seed=42, param_id="embed.weight", offset=3000)
+cudnn.utils.oblivious_uniform(shard0, -1.0, 1.0, seed=42, param_id="embed.weight", offset=0)
+cudnn.utils.oblivious_uniform(shard1, -1.0, 1.0, seed=42, param_id="embed.weight", offset=3000)
 
 assert torch.equal(full, torch.cat([shard0, shard1]))
 ```
@@ -70,7 +70,7 @@ assert torch.equal(full, torch.cat([shard0, shard1]))
 
 ## Statistical Distribution vs. `torch.Tensor.uniform_()`
 
-Both `torch.Tensor.uniform_()` and `cudnn.ops.oblivious_uniform` use Philox4x32-10 and draw from `Uniform[low, high)`. Measured on 16M samples per dtype on SM100 over `[0.0, 1.0)`:
+Both `torch.Tensor.uniform_()` and `cudnn.utils.oblivious_uniform` use Philox4x32-10 and draw from `Uniform[low, high)`. Measured on 16M samples per dtype on SM100 over `[0.0, 1.0)`:
 
 | Dtype | Implementation | Mean (ideal `0.5`) | Variance (ideal `0.08333`) | `P(x == 0.0)` | `P(x == prev(1.0))` | 2-sample KS (1M) |
 | --- | --- | ---: | ---: | ---: | ---: | --- |

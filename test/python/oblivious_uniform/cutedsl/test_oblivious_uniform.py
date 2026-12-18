@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for ``cudnn.ops.oblivious_uniform`` (hardware-oblivious uniform weight init)."""
+"""Tests for ``cudnn.utils.oblivious_uniform`` (hardware-oblivious uniform weight init)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from cudnn.frost import buffers as frost_buffers
+from determinism_utils import assert_bitwise, assert_replays
 from cudnn.oblivious_uniform.reference import (
     fma_rn_f32,
     oblivious_uniform_element,
@@ -34,6 +35,8 @@ def _require_gpu_and_dsl() -> None:
     err = frost_buffers.cutedsl_requirement_error("oblivious_uniform", require_installed=True)
     if err is None:
         err = frost_buffers.cutedsl_arch_requirement_error(cc)
+    if err is None:
+        err = frost_buffers.cutedsl_compiler_requirement_error(cc)
     if err is not None:
         pytest.skip(err)
 
@@ -43,6 +46,7 @@ def _require_gpu_and_dsl() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_philox4x32_10_known_answer_vectors():
     """Verify Philox4x32-10 against Salmon et al. / Random123 official KAT vectors."""
     assert philox4x32_10(0, 0, 0, 0, 0, 0) == (0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8)
@@ -60,6 +64,7 @@ def test_philox4x32_10_known_answer_vectors():
     )
 
 
+@pytest.mark.cpu_only_test
 def test_param_id_hashing_is_deterministic():
     """String param_ids map via SHA-256 (independent of PYTHONHASHSEED)."""
     h1 = param_id_to_uint64("model.layers.0.self_attn.q_proj.weight")
@@ -72,6 +77,7 @@ def test_param_id_hashing_is_deterministic():
     assert param_id_to_uint64((1 << 64) - 1) == (1 << 64) - 1
 
 
+@pytest.mark.cpu_only_test
 def test_fma_rn_f32_exact_midpoints():
     """Verify Boldo-Melquiond round-to-odd FMA matches exact Fraction arithmetic on ties."""
     from fractions import Fraction
@@ -99,6 +105,7 @@ def test_fma_rn_f32_exact_midpoints():
 
 
 @pytest.mark.parametrize("dtype", _ALL_DTYPES)
+@pytest.mark.cpu_only_test
 def test_reference_scalar_matches_vectorized(dtype):
     """Pure-Python scalar reference and vectorized PyTorch reference agree bit-for-bit."""
     tag = {torch.float32: "float32", torch.bfloat16: "bfloat16", torch.float16: "float16", torch.float64: "float64"}[dtype]
@@ -131,55 +138,69 @@ def test_subfloor_cutedsl_declines_before_importing_kernel(monkeypatch):
         api_mod.oblivious_uniform(x)
 
 
+@pytest.mark.cpu_only_test
+def test_sm107_declines_old_compiler_before_kernel_import(monkeypatch):
+    """An available DSL target still needs a compiler that supports it."""
+    import cudnn.oblivious_uniform.api as api
+
+    monkeypatch.setattr(api, "_device_meta", lambda _: ((10, 7), 1))
+    monkeypatch.setattr(frost_buffers, "cutedsl_requirement_error", lambda *args, **kwargs: None)
+    monkeypatch.setattr(frost_buffers, "cutedsl_arch_requirement_error", lambda cc: None)
+    monkeypatch.setattr(frost_buffers, "cutedsl_compiler_version", lambda: (13, 3))
+    monkeypatch.setattr(api, "_runtime_modules", lambda: pytest.fail("imported kernels before checking the compiler"))
+    with pytest.raises(ImportError, match=r"CUDA 13\.4.*CUDA 13\.3"):
+        api._resolve_hot_entry(0, torch.float32)
+
+
 def test_input_validation_errors():
     """Invalid arguments fail loudly before launch (Rules 1 & 2)."""
     import cudnn
 
     with pytest.raises(TypeError, match="torch.Tensor"):
-        cudnn.ops.oblivious_uniform([1.0, 2.0])  # type: ignore[arg-type]
+        cudnn.utils.oblivious_uniform([1.0, 2.0])  # type: ignore[arg-type]
 
     cpu_t = torch.empty(16, dtype=torch.float32, device="cpu")
     with pytest.raises(ValueError, match="CUDA tensor"):
-        cudnn.ops.oblivious_uniform(cpu_t)
+        cudnn.utils.oblivious_uniform(cpu_t)
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
     int_t = torch.empty(16, dtype=torch.int32, device="cuda")
     with pytest.raises(TypeError, match="float32"):
-        cudnn.ops.oblivious_uniform(int_t)
+        cudnn.utils.oblivious_uniform(int_t)
 
     non_contig = torch.empty(8, 8, dtype=torch.float32, device="cuda").t()
     with pytest.raises(ValueError, match="contiguous"):
-        cudnn.ops.oblivious_uniform(non_contig)
+        cudnn.utils.oblivious_uniform(non_contig)
 
     f32 = torch.empty(16, dtype=torch.float32, device="cuda")
     with pytest.raises(ValueError, match="low <= high"):
-        cudnn.ops.oblivious_uniform(f32, low=2.0, high=1.0)
+        cudnn.utils.oblivious_uniform(f32, low=2.0, high=1.0)
     with pytest.raises(ValueError, match="finite"):
-        cudnn.ops.oblivious_uniform(f32, low=0.0, high=float("inf"))
+        cudnn.utils.oblivious_uniform(f32, low=0.0, high=float("inf"))
     with pytest.raises(ValueError, match="finite"):
-        cudnn.ops.oblivious_uniform(f32, low=float("nan"), high=1.0)
+        cudnn.utils.oblivious_uniform(f32, low=float("nan"), high=1.0)
     with pytest.raises(ValueError, match="offset"):
-        cudnn.ops.oblivious_uniform(f32, offset=-1)
+        cudnn.utils.oblivious_uniform(f32, offset=-1)
     with pytest.raises(TypeError, match="seed"):
-        cudnn.ops.oblivious_uniform(f32, seed=True)  # type: ignore[arg-type]
+        cudnn.utils.oblivious_uniform(f32, seed=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="low"):
-        cudnn.ops.oblivious_uniform(f32, low=False, high=1.0)  # type: ignore[arg-type]
+        cudnn.utils.oblivious_uniform(f32, low=False, high=1.0)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="high"):
-        cudnn.ops.oblivious_uniform(f32, low=0.0, high=True)  # type: ignore[arg-type]
+        cudnn.utils.oblivious_uniform(f32, low=0.0, high=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="param_id"):
-        cudnn.ops.oblivious_uniform(f32, param_id=1.5)  # type: ignore[arg-type]
+        cudnn.utils.oblivious_uniform(f32, param_id=1.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="64 bits"):
-        cudnn.ops.oblivious_uniform(f32, seed=1 << 64)
+        cudnn.utils.oblivious_uniform(f32, seed=1 << 64)
 
     grad_t = torch.empty(16, dtype=torch.float32, device="cuda", requires_grad=True)
     with pytest.raises(RuntimeError, match="requires grad"):
-        cudnn.ops.oblivious_uniform(grad_t)
+        cudnn.utils.oblivious_uniform(grad_t)
 
     fp16_t = torch.empty(16, dtype=torch.float16, device="cuda")
     with pytest.raises(ValueError, match="finite range"):
-        cudnn.ops.oblivious_uniform(fp16_t, low=-100000.0, high=100000.0)
+        cudnn.utils.oblivious_uniform(fp16_t, low=-100000.0, high=100000.0)
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +241,7 @@ def test_gpu_matches_cpu_reference_bitexact(dtype, shape):
     import cudnn
 
     out = torch.full(shape, float("nan"), dtype=dtype, device="cuda")
-    ret = cudnn.ops.oblivious_uniform(out, -0.02, 0.02, seed=20261211, param_id="layers.0.mlp.w1")
+    ret = cudnn.utils.oblivious_uniform(out, -0.02, 0.02, seed=20261211, param_id="layers.0.mlp.w1")
     assert ret is out
     ref = oblivious_uniform_reference(shape, -0.02, 0.02, dtype=dtype, seed=20261211, param_id="layers.0.mlp.w1", device="cpu")
     assert torch.equal(out.cpu(), ref)
@@ -246,7 +267,7 @@ def test_bounds_and_degenerate_ranges(dtype, low, high):
 
     shape = (4099,)
     out = torch.full(shape, float("nan"), dtype=dtype, device="cuda")
-    cudnn.ops.oblivious_uniform(out, low, high, seed=7, param_id=99)
+    cudnn.utils.oblivious_uniform(out, low, high, seed=7, param_id=99)
     ref = oblivious_uniform_reference(shape, low, high, dtype=dtype, seed=7, param_id=99, device="cpu")
     out_cpu = out.cpu()
     assert torch.equal(out_cpu, ref)
@@ -270,12 +291,12 @@ def test_topology_invariance_across_simulated_sm_counts(dtype):
     shape = (1024, 515)
     grid_sizes = (1, 2, 7, 108, 132, 148, 152, 256, 1024)
     baseline = torch.empty(shape, dtype=dtype, device="cuda")
-    cudnn.ops.oblivious_uniform(baseline, -1.0, 1.0, seed=42, param_id="embed.weight", _grid_size=grid_sizes[0])
+    cudnn.utils.oblivious_uniform(baseline, -1.0, 1.0, seed=42, param_id="embed.weight", _grid_size=grid_sizes[0])
 
     for grid in grid_sizes[1:]:
         candidate = torch.full(shape, float("nan"), dtype=dtype, device="cuda")
-        cudnn.ops.oblivious_uniform(candidate, -1.0, 1.0, seed=42, param_id="embed.weight", _grid_size=grid)
-        assert torch.equal(candidate, baseline), f"mismatch for dtype={dtype} at grid_size={grid}"
+        cudnn.utils.oblivious_uniform(candidate, -1.0, 1.0, seed=42, param_id="embed.weight", _grid_size=grid)
+        assert_bitwise({"out": candidate}, {"out": baseline}, f"{dtype} grid_size={grid}")
 
 
 @pytest.mark.parametrize("dtype", _ALL_DTYPES)
@@ -287,11 +308,11 @@ def test_shape_invariance(dtype):
     numel = 65536
     shapes = [(numel,), (256, 256), (16, 64, 64), (2, 8, 32, 128)]
     ref = torch.empty(shapes[0], dtype=dtype, device="cuda")
-    cudnn.ops.oblivious_uniform(ref, -0.5, 0.5, seed=999, param_id="fc.weight")
+    cudnn.utils.oblivious_uniform(ref, -0.5, 0.5, seed=999, param_id="fc.weight")
     for shp in shapes[1:]:
         t = torch.empty(shp, dtype=dtype, device="cuda")
-        cudnn.ops.oblivious_uniform(t, -0.5, 0.5, seed=999, param_id="fc.weight")
-        assert torch.equal(t.reshape(-1), ref)
+        cudnn.utils.oblivious_uniform(t, -0.5, 0.5, seed=999, param_id="fc.weight")
+        assert_bitwise({"out": t.reshape(-1)}, {"out": ref}, str(shp))
 
 
 @pytest.mark.parametrize("dtype", _ALL_DTYPES)
@@ -301,24 +322,28 @@ def test_sharded_offset_and_unaligned_views(dtype):
     import cudnn
 
     total = 4111
-    full = torch.empty(total, dtype=dtype, device="cuda")
-    cudnn.ops.oblivious_uniform(full, -1.0, 1.0, seed=123, param_id="sharded.weight")
+
+    def fill():
+        out = torch.empty(total, dtype=dtype, device="cuda")
+        return {"out": cudnn.utils.oblivious_uniform(out, -1.0, 1.0, seed=123, param_id="sharded.weight")}
+
+    full = assert_replays(fill)
 
     # 1. Fresh aligned buffers with arbitrary odd/non-multiple-of-8 offsets.
     cuts = [0, 1, 3, 6, 13, 257, 1000, 2049, 4108, total]
     shards = []
     for start, end in zip(cuts[:-1], cuts[1:]):
         shard = torch.full((end - start,), float("nan"), dtype=dtype, device="cuda")
-        cudnn.ops.oblivious_uniform(shard, -1.0, 1.0, seed=123, param_id="sharded.weight", offset=start)
+        cudnn.utils.oblivious_uniform(shard, -1.0, 1.0, seed=123, param_id="sharded.weight", offset=start)
         shards.append(shard)
-    assert torch.equal(full, torch.cat(shards))
+    assert_bitwise({"out": torch.cat(shards)}, full, "shards")
 
     # 2. Misaligned slices inside a single allocation (unaligned data_ptr).
     buf = torch.full((total + 17,), float("nan"), dtype=dtype, device="cuda")
     for shift in (1, 2, 3, 5, 7):
         view = buf[shift : shift + total]
-        cudnn.ops.oblivious_uniform(view, -1.0, 1.0, seed=123, param_id="sharded.weight", offset=0)
-        assert torch.equal(view, full)
+        cudnn.utils.oblivious_uniform(view, -1.0, 1.0, seed=123, param_id="sharded.weight", offset=0)
+        assert_bitwise({"out": view}, full, f"shift={shift}")
 
 
 @pytest.mark.parametrize("dtype", _ALL_DTYPES)
@@ -329,7 +354,7 @@ def test_large_64bit_offset(dtype):
 
     large_offset = (1 << 33) + 7
     out = torch.empty(67, dtype=dtype, device="cuda")
-    cudnn.ops.oblivious_uniform(out, -1.0, 1.0, seed=(1 << 63) + 17, param_id=(1 << 63) + 29, offset=large_offset)
+    cudnn.utils.oblivious_uniform(out, -1.0, 1.0, seed=(1 << 63) + 17, param_id=(1 << 63) + 29, offset=large_offset)
     ref = oblivious_uniform_reference(
         (67,),
         -1.0,
@@ -352,8 +377,8 @@ def test_distribution_statistics_and_independence(dtype):
     n = 1 << 20
     a = torch.empty(n, dtype=dtype, device="cuda")
     b = torch.empty(n, dtype=dtype, device="cuda")
-    cudnn.ops.oblivious_uniform(a, 0.0, 1.0, seed=1, param_id="param_a")
-    cudnn.ops.oblivious_uniform(b, 0.0, 1.0, seed=1, param_id="param_b")
+    cudnn.utils.oblivious_uniform(a, 0.0, 1.0, seed=1, param_id="param_a")
+    cudnn.utils.oblivious_uniform(b, 0.0, 1.0, seed=1, param_id="param_b")
 
     assert (a >= 0.0).all()
     assert (a < 1.0).all()
@@ -379,7 +404,7 @@ def test_compile_key_is_shape_and_value_generic(monkeypatch):
 
     # Warm up float32 once.
     warm = torch.empty(64, dtype=torch.float32, device="cuda")
-    cudnn.ops.oblivious_uniform(warm, 0.0, 1.0, seed=0, param_id=0)
+    cudnn.utils.oblivious_uniform(warm, 0.0, 1.0, seed=0, param_id=0)
 
     def _forbid_compile(*args, **kwargs):
         raise AssertionError("unexpected recompile on warm (device, dtype)")
@@ -393,7 +418,7 @@ def test_compile_key_is_shape_and_value_generic(monkeypatch):
         ((100003,), -10.0, 10.0, 4, "c", 100),
     ]:
         t = torch.empty(shape, dtype=torch.float32, device="cuda")
-        cudnn.ops.oblivious_uniform(t, low, high, seed=seed, param_id=pid, offset=off)
+        cudnn.utils.oblivious_uniform(t, low, high, seed=seed, param_id=pid, offset=off)
 
 
 def test_execute_allocates_nothing_and_never_synchronizes():
@@ -403,16 +428,17 @@ def test_execute_allocates_nothing_and_never_synchronizes():
 
     x = torch.empty(65536, dtype=torch.bfloat16, device="cuda")
     # Warm up specialization.
-    cudnn.ops.oblivious_uniform(x, -1.0, 1.0, seed=1, param_id="warm")
+    cudnn.utils.oblivious_uniform(x, -1.0, 1.0, seed=1, param_id="warm")
     torch.cuda.synchronize()
 
     alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+    previous = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         for i in range(3):
-            cudnn.ops.oblivious_uniform(x, -1.0, 1.0, seed=i, param_id=f"layer.{i}")
+            cudnn.utils.oblivious_uniform(x, -1.0, 1.0, seed=i, param_id=f"layer.{i}")
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(previous)
     alloc_after = torch.cuda.memory_stats()["allocation.all.allocated"]
     assert alloc_after == alloc_before
 
@@ -424,17 +450,20 @@ def test_cuda_graph_capture_and_replay():
 
     x = torch.empty(32768, dtype=torch.bfloat16, device="cuda")
     # Warm up before capture.
-    cudnn.ops.oblivious_uniform(x, -0.02, 0.02, seed=77, param_id="graph.weight")
+    cudnn.utils.oblivious_uniform(x, -0.02, 0.02, seed=77, param_id="graph.weight")
     expected = x.clone()
 
     x.fill_(float("nan"))
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        cudnn.ops.oblivious_uniform(x, -0.02, 0.02, seed=77, param_id="graph.weight")
+    try:
+        with torch.cuda.graph(g):
+            cudnn.utils.oblivious_uniform(x, -0.02, 0.02, seed=77, param_id="graph.weight")
 
-    x.fill_(float("nan"))
-    g.replay()
-    torch.cuda.synchronize()
+        x.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+    finally:
+        g.reset()
     assert torch.equal(x, expected)
 
 
@@ -445,13 +474,14 @@ def test_explicit_side_stream_and_per_thread_sentinel_rejection():
 
     s = torch.cuda.Stream()
     x = torch.empty(16384, dtype=torch.float32, device="cuda")
-    cudnn.ops.oblivious_uniform(x, -1.0, 1.0, seed=5, param_id="side", stream=s)
+    s.wait_stream(torch.cuda.current_stream())
+    cudnn.utils.oblivious_uniform(x, -1.0, 1.0, seed=5, param_id="side", stream=s)
     s.synchronize()
     ref = oblivious_uniform_reference((16384,), -1.0, 1.0, dtype=torch.float32, seed=5, param_id="side", device="cpu")
     assert torch.equal(x.cpu(), ref)
 
     with pytest.raises(ValueError, match="2"):
-        cudnn.ops.oblivious_uniform(x, stream=2)
+        cudnn.utils.oblivious_uniform(x, stream=2)
 
 
 def test_nn_parameter_under_no_grad_and_version_bump():
@@ -462,7 +492,7 @@ def test_nn_parameter_under_no_grad_and_version_bump():
     p = torch.nn.Parameter(torch.empty(256, 256, dtype=torch.bfloat16, device="cuda"))
     v_before = p._version
     with torch.no_grad():
-        cudnn.ops.oblivious_uniform(p, -0.02, 0.02, seed=11, param_id="linear.weight")
+        cudnn.utils.oblivious_uniform(p, -0.02, 0.02, seed=11, param_id="linear.weight")
     assert p._version == v_before + 1
     ref = oblivious_uniform_reference((256, 256), -0.02, 0.02, dtype=torch.bfloat16, seed=11, param_id="linear.weight")
     assert torch.equal(p.detach().cpu(), ref)
@@ -482,7 +512,7 @@ def test_compiled_cache_disk_reload(tmp_path):
     code_populate = (
         "import torch, cudnn\n"
         "x = torch.empty(4096, dtype=torch.bfloat16, device='cuda')\n"
-        "cudnn.ops.oblivious_uniform(x, -1.0, 1.0, seed=17, param_id='reload')\n"
+        "cudnn.utils.oblivious_uniform(x, -1.0, 1.0, seed=17, param_id='reload')\n"
         "torch.cuda.synchronize()\n"
     )
     r1 = subprocess.run([sys.executable, "-c", code_populate], env=env, capture_output=True, text=True)
@@ -495,7 +525,7 @@ def test_compiled_cache_disk_reload(tmp_path):
         "def _forbid(*a, **kw): raise AssertionError('cute.compile called on disk cache hit')\n"
         "cute.compile = _forbid\n"
         "x = torch.empty(4096, dtype=torch.bfloat16, device='cuda')\n"
-        "cudnn.ops.oblivious_uniform(x, -1.0, 1.0, seed=17, param_id='reload')\n"
+        "cudnn.utils.oblivious_uniform(x, -1.0, 1.0, seed=17, param_id='reload')\n"
         "ref = oblivious_uniform_reference((4096,), -1.0, 1.0, dtype=torch.bfloat16, seed=17, param_id='reload')\n"
         "assert torch.equal(x.cpu(), ref)\n"
         "assert compiled_cache.stats()['hits'] >= 1, compiled_cache.stats()\n"
@@ -511,10 +541,13 @@ def test_multi_gpu_device_preservation():
         pytest.skip("requires at least 2 CUDA GPUs")
     import cudnn
 
-    torch.cuda.set_device(0)
-    t1 = torch.empty(8192, dtype=torch.float32, device="cuda:1")
-    cudnn.ops.oblivious_uniform(t1, -1.0, 1.0, seed=31, param_id="gpu1")
-    assert torch.cuda.current_device() == 0
+    with torch.cuda.device(0):
+        t1 = torch.full((8192,), float("nan"), dtype=torch.float32, device="cuda:1")
+        with pytest.raises(ValueError, match="stream must be on cuda:1"):
+            cudnn.utils.oblivious_uniform(t1, stream=torch.cuda.default_stream(0))
+        assert t1.isnan().all()
+        cudnn.utils.oblivious_uniform(t1, -1.0, 1.0, seed=31, param_id="gpu1")
+        assert torch.cuda.current_device() == 0
     ref = oblivious_uniform_reference((8192,), -1.0, 1.0, dtype=torch.float32, seed=31, param_id="gpu1")
     assert torch.equal(t1.cpu(), ref)
 
@@ -544,15 +577,15 @@ def test_signed_zero_bounds_independent_of_cache_order(dtype, int_dtype):
         api_mod._BOUNDS_CACHE.clear()
         resolve_bounds.cache_clear()
         cold_neg = torch.empty(64, dtype=dtype, device="cuda")
-        cudnn.ops.oblivious_uniform(cold_neg, *neg_pair, seed=19, param_id="zero_order")
+        cudnn.utils.oblivious_uniform(cold_neg, *neg_pair, seed=19, param_id="zero_order")
 
         # Warm positive-zero first, then call negative-zero.
         api_mod._BOUNDS_CACHE.clear()
         resolve_bounds.cache_clear()
         warm_pos = torch.empty(64, dtype=dtype, device="cuda")
-        cudnn.ops.oblivious_uniform(warm_pos, *pos_pair, seed=19, param_id="zero_order")
+        cudnn.utils.oblivious_uniform(warm_pos, *pos_pair, seed=19, param_id="zero_order")
         after_pos = torch.empty(64, dtype=dtype, device="cuda")
-        cudnn.ops.oblivious_uniform(after_pos, *neg_pair, seed=19, param_id="zero_order")
+        cudnn.utils.oblivious_uniform(after_pos, *neg_pair, seed=19, param_id="zero_order")
 
         ref = oblivious_uniform_reference((64,), *neg_pair, dtype=dtype, seed=19, param_id="zero_order")
         # Compare integer bit views because torch.equal treats +0.0 == -0.0.
