@@ -50,6 +50,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     FP8_KV_TILES as _SM90_FP8_KV_TILES,
     D64_FP8 as _SM90_D64_FP8,
     MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
+    MULTI_Q_THD_GEOMETRY as _SM90_MULTI_Q_THD_GEOMETRY,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
     D128_CLAIM_WORKSPACE_BYTES as _SM90_D128_CLAIM_WORKSPACE_BYTES,
@@ -6512,6 +6513,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             # head dims keep the D512 body and meet its tile refusal below ("tiles other than 64/64").
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
         tile_m, tile_n = _sm90_flavor_tiles(self.flavor)
+        persistent_thd = self.thd and self.flavor in _SM90_MULTI_Q_THD_GEOMETRY and not (self.batch_invariant or self._fp8)
+        if persistent_thd:
+            tile_n = _SM90_MULTI_Q_THD_GEOMETRY[self.flavor][0]
 
         ragged_th = False
         if self.kv_scale_th and self.thd and not self.paged:
@@ -6800,10 +6804,13 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # D128 only, read at call time (the module constants above); causal plans as D128_PERSISTENT_CAUSAL_WALK says.
         persistent, causal_walk = _sm90_d128_persistence(self.flavor, band["causal"])
         if self.seq_q_lens_present or self.seq_kv_lens_present or self._fp8:
-            # Runtime lengths can make any item empty. The dedicated D128
-            # persistent loop requires KV work in every item; use its existing
-            # one-tile pipeline, which owns and writes empty output rows too. FP8 has only the one-tile pipeline.
+            # Dense runtime lengths, batch-invariant THD and FP8 keep one tile per CTA.
             persistent, causal_walk = False, 0
+        if persistent_thd:
+            # THD setup publishes the live tile count and reseeds the claim counter on every replay.
+            persistent = True
+            max_units = b * h_q * ((s_q + tile_m - 1) // tile_m)
+            self._not_implemented_error_if(max_units + self._persistent_ctas(self.q_desc.device) >= 2**31, "SM90 THD claims must fit positive Int32")
         # A causal record of the walk's rule walks NATURAL unless the caller pinned an order: the stride it may keep
         # then runs a group's Q tiles in one round (D128_PERSISTENT_CAUSAL_WALK's comment). The one-tile record keeps
         # the order above (causal_sched), which a routed plan takes back.
@@ -6811,6 +6818,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if causal_walk and self.sched_policy is None:
             sched = SCHED_NATURAL
         self.params = Sm90TemplateParams(
+            runtime_scale=getattr(selected_kernel, "runtime_scale", False),
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.q_desc.dtype] if self._fp8 else DTYPE_BF16 if self.q_desc.dtype == torch.bfloat16 else DTYPE_FP16,
             head_tile=next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
             **band,
@@ -6830,7 +6838,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
             # D192/V128 has only the overlapped loop; D128's overlap switch is read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D192_128_FLAVOR
+            intra_wg_overlap=persistent_thd
+            or self.flavor == _SM90_D192_128_FLAVOR
             or (self.flavor in _SM90_MULTI_Q_GEOMETRY and _SM90_MULTI_Q_GEOMETRY[self.flavor][2] and D128_INTRA_WG_OVERLAP and not self.batch_invariant),
             # D128 only: the persistent-loop switch and, on a causal plan, its walk. The class's D128 placement is the
             # one-tile v1 loop.
@@ -7016,6 +7025,16 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # A batch-invariant split's Stats region holds its (ms, L) slabs.
         return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v, stats_slabs=2 if self.batch_invariant else 1)
 
+    @property
+    def runtime_scale_sign(self) -> bool:
+        return self.params.runtime_scale
+
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The Hopper host takes signed attn_scale in natural units."""
+        if not self.runtime_scale_sign:
+            raise ValueError("this plan takes a static attn_scale only")
+        return float(scale)
+
     def _persistent_ctas(self, device) -> int:
         """The persistent D128 grid cap: the SMs the plan may use (_device_sm_count: the build's green-context
         partition, else the device). One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of SMEM), and a CTA with no
@@ -7188,17 +7207,22 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self._logger.debug("execute completed")
 
     def _thd_plan(self):
-        """Describe fixed-batch metadata and tensor maps in caller workspace."""
+        """Reserve maps for the full envelope, with a bounded initial wave for persistent THD."""
         from cudnn.frost.tile_dsl.thd import THD_MAPS_OFF
 
         b = self.batch_size
+        persistent = getattr(self._k_mod, "THD_PERSISTENT", False)
+        rows = _SM90_FLAVOR_TILES[_SM90_D128_FLAVOR][0] if persistent else _SM90_TILE_M
+        units = b * self.h_q * ((self.s_q_max + rows - 1) // rows)
+        if persistent:
+            units = min(units, self._persistent_ctas(self.q_desc.device))
         return SimpleNamespace(
             q=self._thd_decl(self.q_desc),
             k=self._thd_decl(self.k_desc),
             v=self._thd_decl(self.v_desc),
             o=self._thd_decl(self.o_desc),
-            units=b * self.h_q * ((self.s_q_max + _SM90_TILE_M - 1) // _SM90_TILE_M),
-            cga_tile_m=_SM90_TILE_M,
+            units=units,
+            cga_tile_m=rows,
             n_q_lens=b + int(self.cu_seq_q_lens),
             n_kv_lens=b + int(self.cu_seq_kv_lens),
             lens_form=int(self.cu_seq_q_lens) | (int(self.cu_seq_kv_lens) << 1),

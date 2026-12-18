@@ -732,6 +732,9 @@ class Capabilities:
     # Independent physical pool capacities are separate from shared H/page geometry.
     independent_paged_pool_counts: bool = False
 
+    def band_for(self, facts: "ga.SdpaGraphFacts") -> "band.BandSupport":
+        return self.thd_band if facts.thd and self.thd_band is not None else self.band
+
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
         if self.band is None:
@@ -836,6 +839,8 @@ class Capabilities:
     # The kv_descales granularities the row also applies over ragged (nonpaged THD) K / V, each scale tensor carrying its
     # K / V tensor's ragged offsets. APPENDED after bi_classes (append-only contract above).
     ragged_kv_descales: frozenset = frozenset()
+    # A THD specialization may support a different mask set from the dense body.
+    thd_band: Optional["band.BandSupport"] = None
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -856,15 +861,17 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
         D192_128_FLAVOR,
         FLAVOR_TILES,
         MULTI_Q_GEOMETRY,
+        MULTI_Q_THD_GEOMETRY,
         d128_graph_decline,
         d192_128_graph_decline,
         multi_q_graph_decline,
     )
 
     shape = (facts.d_qk, facts.d_v)
-    d192 = shape == D192_128_FLAVOR
-    wide = shape in MULTI_Q_GEOMETRY and shape != D128_FLAVOR
-    tile_m, tile_n = FLAVOR_TILES[shape if d192 or wide else D128_FLAVOR]
+    d192 = shape == D192_128_FLAVOR and not facts.thd
+    geometry = MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY
+    wide = shape in geometry and (facts.thd or shape != D128_FLAVOR)
+    tile_m, tile_n = (128, geometry[shape][0]) if wide else FLAVOR_TILES[shape if d192 else D128_FLAVOR]
     if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
         name = "D192/V128" if d192 else f"D{shape[0]} multi-Q" if wide else "D128"
         return f"SM90's {name} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
@@ -1236,7 +1243,11 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     A complete assignment additionally checks the final O store's layout.
     Runtime geometry still has to fit the compiled binder's per-call contract.
     """
-    if capabilities.sm_lo == 90 and facts.shape_overrides:
+    if (
+        capabilities.sm_lo == 90
+        and facts.shape_overrides
+        and not (capabilities.implementation == _sm90_d128_owner.NAME and facts.thd and not facts.has_paged_kv and (split_kv or 1) == 1)
+    ):
         return "SM90 prepared launch retains fixed graph geometry; shape/stride overrides are unsupported"
     if capabilities.sm_lo not in (90, 100, 107, 120):
         return "this engine has no prepared shape/stride override executor"
@@ -3269,7 +3280,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     # first reported reason -- part of the contract -- is unchanged.
     # band.BandSupport.decline() is the same decision in a single call.
     band_facts = band.BandFacts.from_sdpa_facts(facts)
-    band_support = capabilities.band
+    band_support = capabilities.band_for(facts)
     for fact, cap, label in (
         (facts.has_bias, capabilities.bias, "bias"),
         (facts.has_dropout, capabilities.dropout, "dropout"),
@@ -7027,7 +7038,7 @@ def _sm90_spec() -> EngineSpec:
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
             zero_scale=True,
-            # The SM90 rows decline a runtime attn_scale (support/sm90.md).
+            # Only the multi-Q owner enables a runtime attn_scale for nonpaged THD.
             dynamic_scale=False,
             sm_lo=90,
             sm_hi=90,
@@ -7101,7 +7112,9 @@ def _sm90_specs():
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
     from .kernels.sm90.d128_f16_multi_q.host_fp8 import lower as fp8_lower
     from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
-    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY
+    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
+
+    geometries = MULTI_Q_GEOMETRY | MULTI_Q_THD_GEOMETRY
 
     legacy = _sm90_spec().capabilities
     specs = []
@@ -7136,32 +7149,34 @@ def _sm90_specs():
             shapes, tiles_n = frozenset({shape}), ()
             if owner is _sm90_d128_owner:
                 # The multi-Q body's wide geometries, each on its own KV tile (config_sm90.MULTI_Q_GEOMETRY).
-                shapes = frozenset(MULTI_Q_GEOMETRY)
-                tiles_n = tuple((key, frozenset({geometry[0]})) for key, geometry in sorted(MULTI_Q_GEOMETRY.items()))
+                shapes = frozenset(geometries)
+                tiles_n = tuple((key, frozenset({geometry[0]})) for key, geometry in sorted(geometries.items()))
             capabilities = replace(
                 capabilities,
                 d_shapes=shapes,
                 d_pad_multiple=0,
                 d_envelope_floors=(),
                 tile_ms=frozenset({tile_m}),
-                tile_ns=frozenset({tile_n} | {geometry[0] for geometry in MULTI_Q_GEOMETRY.values()} if owner is _sm90_d128_owner else {tile_n}),
+                tile_ns=frozenset({tile_n} | {geometry[0] for geometry in geometries.values()} if owner is _sm90_d128_owner else {tile_n}),
                 tile_ns_by_d_shape=tiles_n,
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
                 # The D192/V128 body splits dense KV for the shared combine.
                 split_kv_supported=owner is _sm90_d192_128_owner,
                 split_d_shapes=shapes if owner is _sm90_d192_128_owner else capabilities.split_d_shapes,
-                # The exact D128 owner serves nonpaged THD (config_sm90.D128_PINNED_ONLY keeps it pin-only); its wide geometries decline it.
+                # The multi-Q owner checks dense and pinned THD shapes separately.
                 thd=owner is _sm90_d128_owner,
+                dynamic_scale=owner is _sm90_d128_owner,
                 cu_seq_len=owner is _sm90_d128_owner,
                 right_band_widening=False,
                 swa=False,
+                thd_band=band.BandSupport.full_masks() if owner is _sm90_d128_owner else None,
                 padded=owner in (_sm90_d128_owner, _sm90_d192_128_owner),
                 paged_kv=False,
-                sink=False,
-                score_max=False,
-                score_sum_exp=False,
-                score_stats_thd=False,
+                sink=owner is _sm90_d128_owner,
+                score_max=owner is _sm90_d128_owner,
+                score_sum_exp=owner is _sm90_d128_owner,
+                score_stats_thd=owner is _sm90_d128_owner,
                 # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.
                 bias=owner is _sm90_d128_owner,
                 bias_io_dtype_only=owner is _sm90_d128_owner,
@@ -7169,7 +7184,14 @@ def _sm90_specs():
                 band=None,
                 declaration_check=owner.declaration_mismatch,
             )
-        specs.append(EngineSpec(owner.NAME, capabilities, partial(lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs)))
+        specs.append(
+            EngineSpec(
+                owner.NAME,
+                capabilities,
+                partial(lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs),
+                packed_hn_stats_override=owner is _sm90_d128_owner,
+            )
+        )
     # The batch-invariant class: the three-warpgroup body's domain (every head dim, dense, THD and paged KV, PackGQA,
     # sinks, windows), unsplit and unbiased; _sm90_bi_owner.mismatch holds the rest.
     three_wg = next(spec.capabilities for spec in specs if spec.name == _sm90_three_wg_owner.NAME)
@@ -7208,6 +7230,15 @@ def _sm90_specs():
     fp8 = replace(
         d128,
         implementation=_sm90_d128_fp8_owner.NAME,
+        band=None,
+        thd_band=None,
+        dynamic_scale=False,
+        right_band_widening=False,
+        swa=False,
+        sink=False,
+        score_max=False,
+        score_sum_exp=False,
+        score_stats_thd=False,
         d_shapes=frozenset(FP8_KV_TILES),
         dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
