@@ -1386,6 +1386,11 @@ class MoEGroupedGemmSreluBf16Kernel:
                     epi_work_tile_info.tile_n_idx,
                     cutlass.Int32(0),
                 )
+                # A singleton N tile can have zero stride. Suppress out-of-range writes
+                # while every CTA still participates in the pipelines and barriers.
+                is_valid_output_tile = cutlass.Boolean(True)
+                if cutlass.const_expr(self.cluster_shape_mn[1] > 1):
+                    is_valid_output_tile = epi_work_tile_info.tile_n_idx * self.cta_tile_shape_mnk[1] < cute.size(mD_mnl.shape[1])
                 bSG_sC, bSG_gC = None, None
                 if cutlass.const_expr(self.generate_c):
                     real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
@@ -1449,7 +1454,8 @@ class MoEGroupedGemmSreluBf16Kernel:
                         cute.arch.fence_proxy("async.shared", space="cta")
                         named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         if warp_idx == self.epilog_warp_id[0]:
-                            cute.copy(tma_atom_c, bSG_sC[(None, epi_buffer)], bSG_gC[(None, subtile_idx)])
+                            if is_valid_output_tile:
+                                cute.copy(tma_atom_c, bSG_sC[(None, epi_buffer)], bSG_gC[(None, subtile_idx)])
                             c_pipeline.producer_commit()
                             c_pipeline.producer_acquire()
                         named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
@@ -1475,7 +1481,8 @@ class MoEGroupedGemmSreluBf16Kernel:
                     cute.arch.fence_proxy("async.shared", space="cta")
                     named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                     if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(tma_atom_d, bSG_sD[(None, epi_buffer)], bSG_gD[(None, subtile_idx)])
+                        if is_valid_output_tile:
+                            cute.copy(tma_atom_d, bSG_sD[(None, epi_buffer)], bSG_gD[(None, subtile_idx)])
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
                     named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
