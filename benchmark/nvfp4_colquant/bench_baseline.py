@@ -218,3 +218,7 @@ def run_one(name, m_list, args):
     t_b = time_ms(run_te, args.warmup, args.iters)
     print(f"(b) TE col quant  : median {t_b[0]:.4f} ms (min {t_b[1]:.4f} max {t_b[2]:.4f})  {2 * gb / t_b[0]:.2f} TB/s (bf16 read + write-equivalent)")
     print(f"(c) unfused total : {t_a[0] + t_b[0]:.4f} ms; bf16 d_srelu write+read = {2 * gb:.2f} GB")
+
+
+if __name__ == "__main__":
+    main()

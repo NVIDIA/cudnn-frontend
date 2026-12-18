@@ -372,8 +372,8 @@ required together; do not pass `sample_d_srelu` with them.
 - `rht_norm_const_tensor` is read on the device, so no host synchronization is needed. Per-expert token counts are the padded ones
   (`m_aligned == 256`); padded rows are processed like any other row.
 - `rht_amax_tensor` is the exact per-expert maximum of `|RHT(d_row)|`, rounded through BF16 like the transform's output. Initialize it to
-  `-inf` (the wrapper does). It is computed by four additional warps (the kernel then launches 512 threads) and adds roughly a fifth to the
-  kernel's time on GB300. If the exact value is not needed, `4 * amax_tensor` (the pre-RHT amax) is a valid upper bound for the
+  `-inf` (the wrapper does). It is computed by four additional warps (the kernel then launches 512 threads) and adds roughly 10-25 % to the
+  kernel's time on GB300, depending on the software stack (`benchmark/nvfp4_colquant/README.md`). If the exact value is not needed, `4 * amax_tensor` (the pre-RHT amax) is a valid upper bound for the
   orthonormal 16-point transform and costs nothing.
 - Requires `mma_tiler_mn == (256, 256)`, NVFP4 `A`/`B` with `float8_e4m3fn` scales and `sf_vec_size == 16`, `bfloat16` `d`, no `dbias` and no
   MXFP8 `sfd` outputs. Torch only (no JAX entry). The kernel launches 384 threads instead of 256 (512 with `generate_rht_amax`).
