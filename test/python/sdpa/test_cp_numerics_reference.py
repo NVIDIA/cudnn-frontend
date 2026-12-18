@@ -114,6 +114,7 @@ def _soundness_budget(dtype: torch.dtype, reference: torch.Tensor) -> float:
 # ===========================================================================
 
 
+@pytest.mark.cpu_only_test
 class TestR0ReferenceOracle:
     """FP64 only. ``expected`` = monolithic attention; ``actual`` = the merge."""
 
@@ -297,6 +298,7 @@ class TestR0ReferenceOracle:
 # ===========================================================================
 
 
+@pytest.mark.cpu_only_test
 class TestR1FixtureContract:
     @pytest.mark.L0
     @pytest.mark.parametrize("cp_size", [1, 2, 4])
@@ -430,6 +432,7 @@ class TestR1FixtureContract:
 
 
 class TestR1TeFidelity:
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     @pytest.mark.parametrize("cp_size", [1, 2, 4])
     def test_te_lane_matches_fp64_oracle_approximately(self, cp_size: int) -> None:
@@ -453,6 +456,7 @@ class TestR1TeFidelity:
             f"merge error {max_abs:.6e} exceeds the precision-derived budget {budget:.6e}; " "report the raw ULP/abs/rel numbers instead of widening this bound"
         )
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     def test_te_lane_is_not_bitwise_equal_to_the_fp64_reference(self) -> None:
         """State the negative explicitly: R1 is approximate, so the bitwise
@@ -463,6 +467,7 @@ class TestR1TeFidelity:
         mismatches = _bitwise_mismatches(actual, rounded)
         assert mismatches > 0, "a bitwise-identical result would mean the fixture is degenerate, not that R1 passed"
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     @pytest.mark.parametrize("cp_size", [2, 4])
     def test_te_lane_is_bitwise_deterministic(self, cp_size: int) -> None:
@@ -472,6 +477,7 @@ class TestR1TeFidelity:
         second = _merge_all_ranks(fixture)
         assert _bitwise_mismatches(first, second) == 0
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     @pytest.mark.parametrize("cp_size", [2, 4])
     def test_multirank_reassembly_is_bitwise_stable(self, cp_size: int) -> None:
@@ -493,6 +499,7 @@ class TestR1TeFidelity:
             replay[rank] = out.reshape(header.batch, 2 * header.chunk_len, header.num_heads, header.head_dim)
         assert _bitwise_mismatches(first, ts.restore_global_order(replay, header.cp_size, header.chunk_len)) == 0
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     def test_empty_chunk_partial_is_absorbed_without_nan(self) -> None:
         fixture = _require_fixture("cp_p2_f32_s128_causal_empty")
@@ -506,6 +513,7 @@ class TestR1TeFidelity:
         max_abs = float((actual.to(torch.float64) - expected).abs().max().item())
         assert max_abs <= _soundness_budget(actual.dtype, expected), f"empty-chunk merge drift {max_abs:.6e}"
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     def test_all_empty_row_produces_nan_in_te_helpers(self) -> None:
         """The documented behavioural difference, stated rather than papered over.
@@ -525,6 +533,7 @@ class TestR1TeFidelity:
         assert torch.isneginf(reference.lse).all()
         assert torch.equal(reference.out, torch.zeros_like(reference.out))
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.host_only(80)
     @pytest.mark.L0
     def test_te_helpers_are_transcribed_not_simplified(self) -> None:
@@ -542,6 +551,7 @@ class TestR1TeFidelity:
         second = inspect.getsource(tea.flash_attn_fwd_second_half_out_correction)
         assert "select(seq_dim, 1)" in second and "view(*softmax_lse.shape[:-1], 2, -1)" in second
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     def test_reduced_precision_fixtures_record_the_accumulator_they_ran(self) -> None:
         """`accumulator_dtype` is part of the contract, so it may not drift.
@@ -578,6 +588,7 @@ class TestR1TeFidelity:
         missing = [k for k, v in result.items() if v is False]
         assert not missing, f"pinned TE source no longer contains: {missing}"
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     def test_compiled_lane_is_close_to_eager_but_not_bitwise_identical(self) -> None:
         """TE's ``@jit_fuser`` is ``torch.compile``, so the fuser mode is part of
@@ -607,6 +618,7 @@ class TestR1TeFidelity:
 # ===========================================================================
 
 
+@pytest.mark.cpu_only_test
 class TestR1EmulatorLane:
     @pytest.mark.L0
     def test_emulator_is_close_to_the_oracle_too(self) -> None:
@@ -668,6 +680,7 @@ class TestR1EmulatorLane:
 
 
 class TestR2Preconditions:
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     def test_actual_attention_refuses_without_pinned_te(self) -> None:
         """The R2 lane must fail closed, not fall back to a look-alike."""
@@ -680,6 +693,7 @@ class TestR2Preconditions:
         assert isinstance(why, str) and why, "a refusal must always carry a reason"
         assert "transformer_engine" in why or "--te-repo" in why
 
+    @pytest.mark.cpu_only_test
     @pytest.mark.L0
     def test_runner_returns_unverified_exit_for_an_unverified_backend(self, tmp_path, monkeypatch) -> None:
         """A downgraded backend must reach the shell, not only the JSON.
@@ -745,6 +759,7 @@ def _lane_source() -> str:
     return pathlib.Path(_HERE, "cp_numerics", "actual_attention.py").read_text()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_uses_te_supported_mask_types() -> None:
@@ -764,6 +779,7 @@ def test_r2_lane_uses_te_supported_mask_types() -> None:
     assert "mask = drop.view(" not in source, "the lane expresses the mask through the mask type, not a built mask"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_records_and_requires_the_fused_backend() -> None:
@@ -789,6 +805,7 @@ def test_r2_lane_records_and_requires_the_fused_backend() -> None:
     assert "str(flash_backend)" in source and "int(flash_backend)" not in source
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_keeps_the_fixture_row_axis() -> None:
@@ -804,6 +821,7 @@ def test_r2_lane_keeps_the_fixture_row_axis() -> None:
     assert "q_rows_kept" not in source
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_is_syntactically_importable_without_a_gpu() -> None:

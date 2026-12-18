@@ -38,12 +38,14 @@ def _run(src, gate, dst, *, h, d, rows_per_group=2):
     torch.cuda.synchronize()
 
 
+@pytest.mark.cpu_only_test
 def test_moved_bytes_counts_the_gate_operand():
     t, h, d = 8192, 32, 256
     assert moved_bytes(t, h, d, has_gate=True) == 3 * t * h * d * 2
     assert moved_bytes(t, h, d, has_gate=False) == 2 * t * h * d * 2
 
 
+@pytest.mark.cpu_only_test
 def test_validate_shape_rejects():
     with pytest.raises(ValueError, match="multiple of 8"):
         validate_shape(250, 128)

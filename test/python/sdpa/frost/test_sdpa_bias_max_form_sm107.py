@@ -60,6 +60,7 @@ def _params(**kw):
     return TemplateParams(**kw)
 
 
+@pytest.mark.cpu_only_test
 def test_template_params_and_cfg_are_appended():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -82,6 +83,7 @@ def test_template_params_and_cfg_are_appended():
     assert c.sm107_bias_max_form_default(0, 2) == 0 and c.sm107_bias_max_form_default(0, 3) == 0 and c.sm107_bias_max_form_default(0, 0) == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d, kw", [(32, dict(kv_mask_form=1)), (32, dict(bias_mode=1))], ids=["d32_mask", "d32_bias_res"])
 def test_config_factory_accepts_the_hardware_form_on_every_served_arm(d, kw):
     """The default form (the kv_mask-only arm) and the option (with a bias): a pure instruction-stream axis of the record (the other
@@ -95,6 +97,7 @@ def test_config_factory_accepts_the_hardware_form_on_every_served_arm(d, kw):
     assert dataclasses.replace(cfg, BIAS_MAX_FORM=0) == base
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw, needle",
     [
@@ -113,6 +116,7 @@ def test_config_factory_declines_the_hardware_form_where_it_is_not_served(kw, ne
         c.make_cfg_d32(_params(**kw))
 
 
+@pytest.mark.cpu_only_test
 def test_pick_default_seam_and_request(monkeypatch):
     from cudnn.sdpa.fwd import config_sm107 as c
 
@@ -131,6 +135,7 @@ def test_pick_default_seam_and_request(monkeypatch):
     assert c.sm107_bias_max_form_pick(0, 2) == 0 and c.sm107_bias_max_form_pick(1, 3) == 0 and c.sm107_bias_max_form_pick(0, 0) == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_adapter_kwarg_is_appended_and_declines_typed():
     import inspect
@@ -179,6 +184,7 @@ def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _HW_ARMS)
 def test_hardware_renderings_drop_the_tree_keep_the_split_and_spill_no_more(tmp_path, arm):

@@ -175,6 +175,7 @@ def _parse(lines):
 # Tier 1 checks the memory order and destination of each arrive.
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("form_name", list(FORMS))
 def test_sm107a_release_arrive_ptx_form_and_no_gpu_drain(tmp_path, form_name):

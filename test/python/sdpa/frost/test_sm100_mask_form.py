@@ -22,7 +22,7 @@ from frost_test_utils import MASK_SASS_OPCODE_COUNTS, requires_dsl, run_sass_pro
 from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module, supported_cgas_for
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams, canonicalize_d192_lowering
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 _E4M3, _BF16 = 0, 2
 

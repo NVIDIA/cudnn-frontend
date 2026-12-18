@@ -415,6 +415,9 @@ class TemplateParams:
     # (APPENDED) The runtime count is chosen on the device from the live lengths (launch count 0 means "choose"). A pinned
     # count compiles without that code, so pinned plans keep the runtime_split kernel unchanged.
     device_split: bool = False
+    # (APPENDED) The batch-invariant D256 split's chunks per CTA pair: > 1 walks that many consecutive absolute chunks, each
+    # stored raw at its own partial. 1 renders every record byte-identically.
+    bi_walk_chunks: int = 1
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -453,8 +456,8 @@ def _validate_params(
     if k.dtype_qkv not in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"{flavor}: DTYPE_QKV must be E4M3/E5M2/BF16/FP16 (0..3); got {k.dtype_qkv}")
     fp8 = k.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
-    # The batch-invariant D256 lookahead pair widens FP8 K/V (not NVFP4) in its load warp.
-    lookahead_fp8_kv = flavor == "d256" and k.batch_invariant and k.cta_mma == 2 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
+    # The batch-invariant D256 lookahead pair widens FP8 and NVFP4 K/V in its load and store warps.
+    lookahead_fp8_kv = flavor == "d256" and k.batch_invariant and k.cta_mma == 2 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)
     mixed_kv_flavor = flavor == "d128" or (flavor == "d64" and k.batch_invariant and k.cta_mma == 1) or lookahead_fp8_kv
     if k.dtype_kv != -1 and not (mixed_kv_flavor and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)):
         raise ValueError(
@@ -476,6 +479,8 @@ def _validate_params(
     # The 2-Q body also runs the prefill-optimized class at D64 on a CTA pair.
     prefill_pair_d64 = flavor == "d64" and k.batch_invariant == 2 and k.cta_mma == 2
     bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256") or slotted_d128 or prefill_pair_d64
+    if k.bi_walk_chunks != 1 and not (flavor == "d256" and k.batch_invariant == 1 and k.split_kv > k.bi_walk_chunks > 1):
+        raise ValueError(f"{flavor}: bi_walk_chunks walks the batch-invariant D256 split (1 < bi_walk_chunks < split_kv)")
     if k.runtime_split and not (k.thd_varlen and k.split_kv > 1 and not k.batch_invariant):
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
@@ -488,7 +493,7 @@ def _validate_params(
     if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):
         raise ValueError(
             f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V), 2-Q (D128; D64 in the prefill-optimized class; half K/V) and "
-            "lookahead (D256, half or FP8 K/V) bodies"
+            "lookahead (D256, half, FP8 or NVFP4 K/V) bodies"
         )
     if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):
         raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over half K/V")
