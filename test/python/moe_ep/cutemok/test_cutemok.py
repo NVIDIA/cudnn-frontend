@@ -316,7 +316,7 @@ def test_forward_backward(group, case):
     output, schedule, saved = forward
     assert isinstance(forward, TupleDict) and list(forward.keys()) == ["output", "schedule", "forward_context"]
 
-    def backward(active_plan, ctx):
+    def backward(active_plan, ctx, fused_grads=None):
         result = cutemok_backward(
             d_output,
             x,
@@ -327,7 +327,7 @@ def test_forward_backward(group, case):
             ctx,
             plan=active_plan,
             config=config,
-            main_grads=main_grads,
+            main_grads=main_grads if fused_grads is None else fused_grads,
             main_grad_storage_tables=tables,
             swiglu_limit=limit,
         )
@@ -338,6 +338,16 @@ def test_forward_backward(group, case):
         return list(result)[:8]
 
     grads = backward(plan, saved)
+    if is_split:
+        from unittest import mock
+
+        bad_grads = (torch._neg_view(main_grads[0]), *main_grads[1:])
+        args = (config, plan.workspace_for(TOKENS), schedule, saved, d_output, x, router_weights, *backward_shared, *backward_routed)
+        with mock.patch.object(functional._device_ops(config), "barrier_all", side_effect=AssertionError("early barrier")):
+            with pytest.raises(NotImplementedError, match="main_grads: negative view"):
+                backward(plan, saved, fused_grads=bad_grads)
+            with pytest.raises(NotImplementedError, match="main_grads: negative view"):
+                functional.backward(*args, main_grads=bad_grads, main_grad_storage_tables=tables, swiglu_limit=limit)
     expected_output, expected_grads = _reference(x, top_experts, router_weights, shared, routed, d_output, limit)
     _check(f"{case}: output", expected_output, output, tolerance)
     for name, expected, actual in zip(GRADIENT_NAMES, expected_grads, grads, strict=True):
@@ -616,13 +626,15 @@ def test_quantized_input_before_communication(group, gated):
         for grad, activation, name in ((neg_dy, x, "grad_output"), (dy, neg_x, "x")):
             with pytest.raises(NotImplementedError, match=f"{name}: negative view"):
                 cutemok_backward(grad, activation, rw, *bsh, *brt, schedule, ctx, **kwargs)
+            with pytest.raises(NotImplementedError, match=f"{name}: negative view"):
+                functional.backward(config, view, schedule, ctx, grad, activation, rw, *bsh, *brt, shared_output_gate_weight=gate)
         if gated:
             with pytest.raises(NotImplementedError, match="shared_output_gate_weight: negative view"):
                 cutemok_backward(dy, x, rw, *bsh, *brt, schedule, ctx, plan=plan, config=config, shared_output_gate_weight=torch._neg_view(gate))
+            with pytest.raises(NotImplementedError, match="shared_output_gate_main_grad: negative view"):
+                backward_call(ctx, shared_output_gate_main_grad=torch._neg_view(torch.zeros_like(gate, dtype=torch.float32)))
         with pytest.raises(NotImplementedError, match="negative view"):
             CuteMoKSplitWeight.from_experts([routed[0][0], torch._neg_view(routed[0][1])])
-            with pytest.raises(NotImplementedError, match=f"{name}: negative view"):
-                functional.backward(config, view, schedule, ctx, grad, activation, rw, *bsh, *brt, shared_output_gate_weight=gate)
         with pytest.raises(TypeError, match="x_shared_quantized"):
             forward_call(column_only)
         for bad in ((None, *xq[1:]), (xq[0], None, *xq[2:])):
