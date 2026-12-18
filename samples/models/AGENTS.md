@@ -381,6 +381,18 @@ does not hold is printed as not known and ignored, so a new name for one of them
       of one prompt differ, with the passes it is said of. While a block of a pass is on a fallback row -- a
       reference chain, a library call over a copy -- a time on the route is no figure of record, and the run says
       so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
+    - A session with a drafter feeds its prompt on the route part by part: in front of every part the drafter's
+      pass over the position in front of it (`Session._fill`) -- in front of the prompt pass, which writes its own
+      last row into the buffer that row stands in --, behind a pass ONE call of the drafter over the positions of
+      the part but the last (`QwenDenseDrafter.write`: the calls of a draft pass up to its cache write,
+      `wiring.draft_write`, `DRAFT_WRITE`) on the final-norm rows the pass hands back
+      (`prompt_pass(every_row=True)`), and a part of one token as the decode step of the prompt on the prompt's
+      decode plan. It is served where every plan the prompt runs is reference chains alone -- read from the plans --
+      and the drafter's cache is one buffer per sequence, and is `RouteRefused` by name elsewhere. Its check is
+      `tie_out.drafted_prompt_checks`, whose other side feeds through decode steps and whose decode-step side shares
+      no call of the drafter with the routed one (`wiring.draft_pass` is left as it is: a defect in a shared prefix
+      would be wrong alike on both routes). The program refuses the flag beside draft tokens until a run holds that
+      comparison in its own verdict. Detector: `test/python/misc/test_model_samples_prompt_drafts.py`.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on

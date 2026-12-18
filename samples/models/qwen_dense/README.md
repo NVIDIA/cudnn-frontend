@@ -2846,11 +2846,37 @@ recurrent states is printed and never gated.
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more sequences than the
 rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built with `pass_rows=1024`);
 a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
-a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of
+a session with draft tokens and no drafter; a session with a drafter whose prompt would run a block that is not a
+reference chain, or whose drafter's cache is in pages (below); a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a
 prompt behind the first step; a token stream of such a run (`tie_out.Stream.of`: its record starts behind the
 prompt); a pass check of a session on route `decode-step`. The program prints the session's refusal as `[00] ERROR
 --prompt-route prompt-pass: ...` before anything is planned, and refuses the flag beside draft tokens as a usage error.
+
+**A session with a drafter on the route** (`Session(prefill="prompt-pass", draft_tokens=, drafter=)`; the helper
+layer, not the program). The drafter's cache of a prompt holds one key and one value per position in front of the
+last, each made from the final-norm row of that position and the token that follows it. On route `decode-step` a
+pass of the drafter at one row writes it in front of every prompt step. On the route the session feeds part by part:
+in front of every part that pass over the position in front of it -- in front of the prompt pass, which writes its
+own last row into the buffer the row before stands in; a part of two tokens or more as ONE prompt pass, which hands
+back the final-norm rows of all its rows (`QwenDense.prompt_pass(every_row=True)`), and behind it ONE call of the
+drafter over the positions of the part but the last (`QwenDenseDrafter.write`, `wiring.draft_write`: the six calls
+of a draft pass up to its cache write -- a prompt position has no proposal); a part of one token as the decode step
+of the prompt, on the prompt's decode plan. A prompt of 8,192 tokens is then one pass and one call of the drafter at
+8,191 rows in place of 8,192 decode steps and 8,191 passes of the drafter.
+
+It is served where every plan the prompt runs -- the passes, the decode step of a part of one token, the drafter's
+-- is reference chains alone, which is read from the plans (no row whose band is not `same`) and not from the name of
+the stack, and where the drafter's cache is one buffer per sequence: a kernel row of the drafter serves the two row
+counts of a step, a pool of pages has the tables of those two, and neither has run at the rows of a part. Elsewhere
+the session is refused where its plans are resolved (`RouteRefused`), by the block and the row, and feeds its prompt
+on route `decode-step`. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
+`decode-step`, on one load -- the parts, the position, what every layer stands on, the last row, the first new token,
+the drafter's cache behind the prompt with zeros from the last prompt position on, the window, the greedy ids, the
+kept count and the drafter's proposals of every step behind the prompt, and the drafter's cache at the end --, gated
+byte for byte where both ran reference chains alone and reported elsewhere. The checks of a run
+(`tie_out.run_checks`, `tie_out.speculative_checks`) feed a prompt through decode steps and refuse such a session by
+name.
 
 **The performance mode on the route** (`--perf --prompt-route prompt-pass`). Every request feeds its prompt in passes,
 so the time to first token is the route's; the definition of the statistic is the one of every run. The judged
@@ -2871,7 +2897,9 @@ add + RMSNorm + quantise, both halves of the MLP, the block of an attention laye
 of a linear-attention layer and its in-projection in a pass of more than 32 rows are reference chains. Those rows on
 another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run of each row there. A prompt longer
 than one pass in one call of the operation. Any time of a kernel row in a pass: the rows were run for what they
-compute. A pass in a recorded sequence. The route with draft tokens. A default that follows the prompt's length.
+compute. A pass in a recorded sequence. The route with draft tokens in the program, on a provider stack or with a
+drafter's cache in pages, and any time of it; draft tokens of the caller behind passes. A default that follows the
+prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 
