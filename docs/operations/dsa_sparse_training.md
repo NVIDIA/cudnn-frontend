@@ -1,6 +1,6 @@
 # Cake sparse-attention training
 
-`cudnn.ops.dsa_sparse_forward` and `dsa_sparse_backward` launch the native
+`cudnn.ops.dsa.sparse_forward` and `sparse_backward` launch the native
 Miles Cake fast sparse-attention stages. They require SM100/103/107, CUDA
 13.4 or newer, PyTorch, and TVM FFI. The first call builds its native stages.
 They do not require CuTe DSL.
@@ -17,12 +17,12 @@ repeatedly. An all-hole row has zero output and negative-infinity LSE.
 The default score scale is `1/sqrt(576)` with RoPE and `1/16` without RoPE.
 
 ```python
-from cudnn.ops import dsa_sparse_forward, dsa_sparse_backward
+from cudnn.ops.dsa import sparse_forward, sparse_backward
 
-out, lse, residual = dsa_sparse_forward(q, kv, indices,
-                                      q_rope=q_rope, k_rope=k_rope)
-grads = dsa_sparse_backward(q, kv, indices, out, lse, residual, grad_out,
-                           q_rope=q_rope, k_rope=k_rope)
+out, lse, residual = sparse_forward(q, kv, indices,
+                                  q_rope=q_rope, k_rope=k_rope)
+grads = sparse_backward(q, kv, indices, out, lse, residual, grad_out,
+                       q_rope=q_rope, k_rope=k_rope)
 ```
 
 Forward returns a `TupleDict` with `out` (BF16), natural-log `lse` (FP32),
@@ -33,7 +33,7 @@ key gradients are BF16. Key reductions use FP32 atomics. Deterministic mode
 raises before allocation or launch (warn-only mode warns and runs).
 
 Supply every output and `workspace` to avoid allocations after warmup.
-`dsa_sparse_workspace_size(Tq,Tk,K,rope=True,backward=False)` reports bytes;
+`sparse_workspace_size(Tq,Tk,K,rope=True,backward=False)` reports bytes;
 the workspace is a contiguous CUDA uint8 vector aligned to 256 bytes.
 A backward-size workspace also serves forward. Every writable buffer must
 be disjoint from inputs and other writable buffers. The adapter uses one
