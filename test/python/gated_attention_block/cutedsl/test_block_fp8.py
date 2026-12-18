@@ -279,7 +279,7 @@ def test_fp8_fusions_are_both_or_neither(kw):
     assert "fuse_gate" in str(ei.value) and "fuse_norm_rope" in str(ei.value)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_quantspec_validation():
     with pytest.raises(ValueError, match="positive"):
         QuantSpec(descale_h=0.0, descale_w_qkvg=1.0, descale_w_o=1.0, scale_q=1.0, scale_k=1.0, scale_v=1.0, scale_o=1.0).validate()

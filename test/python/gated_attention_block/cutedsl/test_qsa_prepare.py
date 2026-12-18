@@ -509,7 +509,7 @@ def _chain(geom, **kw) -> _Chain:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("t", [1, 3, 16, 97, 2048])
 @pytest.mark.parametrize("geom", [_GEOM_FN, _GEOM_SMALL, _GEOM_D128], ids=["fn", "small", "d128"])
 def test_prepare_warp_counts_cover_every_row_of_every_arm(t, geom):
@@ -523,7 +523,7 @@ def test_prepare_warp_counts_cover_every_row_of_every_arm(t, geom):
     assert prepare_warp_counts(t, h_q=geom["h_q"], h_kv=geom["h_kv"], d=geom["d"]) == (attn, 0, 0)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d, rope, page, threads, d_i, match",
     [
@@ -539,7 +539,7 @@ def test_validate_prepare_shape_rejects(d, rope, page, threads, d_i, match):
         validate_prepare_shape(d, rope, page, threads, d_i)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_validate_prepare_shape_accepts_the_served_geometries():
     for g in (_GEOM_FN, _GEOM_SMALL, _GEOM_D128):
         validate_prepare_shape(g["d"], g["rope"], 16, 128, 128)
@@ -567,7 +567,7 @@ def test_compile_rejects_unsupported_declarations():
         )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_moved_bytes_counts_the_rows_of_every_arm():
     t, h_q, h_kv, d = 16, 24, 2, 256
     base = (2 * t * h_q + 5 * t * h_kv) * d * 2 + t * 4
@@ -791,7 +791,7 @@ def _make_block(geom_kw, batch, seq_len, dtype=BF16, qsa=None, **blk_kw):
     return blk, inp, out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_fuse_prepare_declaration_rows():
     """The knob's rows, typed and naming the knob: a non-bool, no write-through to fold, together with ``fuse_norm_rope``,
     the out-of-place layout, the packed and the paged forms, the e4m3 KV cache; and the knob accepted on the in-place bf16 block
@@ -846,7 +846,7 @@ _ROPE_DIM_ZERO_DECLINE = (
 )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("qk_norm", [True, False], ids=["rmsnorm_only", "no_norm_no_rope"])
 def test_fuse_prepare_declines_every_rope_dim_zero_geometry(qk_norm):
     """``rope_dim=0`` under the knob is ONE typed ``ValueError`` naming the zero-width RoPE table operands, with and without ``qk_norm``
@@ -893,7 +893,7 @@ def _assert_prepare_compiles_with_pdl(stage, expected, monkeypatch):
     assert [kw["use_pdl"] for kw in seen] == [expected, expected], seen
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("band", [False, True], ids=["dense", "qsa_band"])
 def test_fuse_prepare_builds_one_stage_in_place_of_two_and_keeps_the_carve(band, monkeypatch):
     """With the knob the stage list carries ``qsa_prepare`` in the norm + RoPE slot and neither ``qk_norm_rope`` nor

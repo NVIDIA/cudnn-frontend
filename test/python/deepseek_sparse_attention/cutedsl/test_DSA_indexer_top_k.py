@@ -361,7 +361,7 @@ def test_DSA_indexer_top_k_sm120_default_spill(dtype):
     check_ref_indexer_top_k(input_values, seq_lens, top_k, 1, result["indices"], result["values"], True, tie_break=1)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_indexer_top_k_deterministic_compact_index_storage():
     """Determinism widens indices only for a colliding bitonic sentinel."""
@@ -412,7 +412,7 @@ def test_DSA_indexer_top_k_deterministic_compact_index_storage():
     assert bitonic_boundary.index_sentinel == 0xFFFFFFFF
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "rows,num_cols,top_k,expected",

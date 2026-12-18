@@ -126,7 +126,7 @@ class _Capture:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_shared_helper_names_route_and_remedy_and_the_grouped_gemm_delegates_to_it(monkeypatch):
     """Host-only (no device): the status query is stubbed to 'capturing'.  The shared refusal names the ROUTE (``what``) and a
     REMEDY (the default one: compile at warm-up / one eager execute on the capture stream) and never the grouped GEMM's env var;
@@ -196,7 +196,7 @@ def test_build_proj_gemm_is_refused_under_capture_before_any_cudnn_graph_exists(
             build_proj_gemm(m=256, k=512, n=512, dtype=torch.bfloat16, label="cap_test")
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_capture_safe_refuses_the_graph_route_at_compile_time_before_any_backend_call():
     """The serving declaration cannot end on the graph route: a shape the forced tile does not divide (``n=224``) is a typed
     ``NotImplementedError`` naming the way out, and ``pin_frost=False`` (the graph route by request) a ``ValueError`` -- both raised

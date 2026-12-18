@@ -34,8 +34,8 @@ Run from `test/python` so `pytest.ini` and `conftest.py` apply:
 ```bash
 cd test/python
 pytest                       # pytest.ini addopts default to -m L0 (smoke) --tb=short --no-header
-pytest -m "L0 and host_only_test"  # CPU runner, no GPU or driver required
-pytest -m "L0 and not host_only_test"  # GPU portion of L0
+pytest -m "L0 and cpu_only_test"  # CPU runner, no GPU or driver required
+pytest -m "L0 and not cpu_only_test"  # GPU portion of L0
 pytest -m L1                 # levels L0..L4; higher = larger sweeps
 pytest -n 4                  # pytest-xdist; mind marker gpu_exclusive for tests that need the GPU alone
 pytest -m smoke sdpa/frost   # the SMOKE tier: one cell per code path, marked from tiers/smoke_<arch>.txt (tiers/README.md)
@@ -75,7 +75,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 - `PYTORCH_CUDA_ALLOC_CONF` is set at the very top, **before any torch import** (torch reads it once at allocator init). Do not move it or import torch in a plugin that loads earlier.
 - `import transformer_engine` (in try/except) happens **before** `import cudnn`; the other order conflicts. Preserve it.
 - Keep CUDA queries and GPU allocations out of module scope in files that contain CPU-only tests.
-- The selectors `host_only_test` and `L0 and host_only_test` bypass CUDA setup. Directory collection imports only test files that contain `pytest.mark.host_only_test`. Other selectors require a GPU.
+- The selectors `cpu_only_test` and `L0 and cpu_only_test` bypass CUDA setup. Directory collection imports only test files that contain `pytest.mark.cpu_only_test`. Other selectors require a GPU.
 - Custom CLI options exist (`--dryrun`, `--repro`, `--seed`, `--perf`, per-op overrides like `--b/--s_q`, `--nsa-*`, `--dsa-*`); check `pytest_addoption` before adding one.
 - **Crash isolation** (`# Crash isolation` block): `pytest_cmdline_main` injects `-n1 --max-worker-restart=100000`, so a segfault, poisoned CUDA context or hang kills one xdist worker, which is replaced. After every test `pytest_runtest_logfinish` probes the context with `torch.cuda.synchronize()`. A per-test `faulthandler.dump_traceback_later(exit=True)` deadline (`CUDNN_TEST_TIMEOUT`, default 1500 s, `0` disables) covers the probe; it is a C watchdog because a hung driver call holds the GIL. Not injected under `-n<N>`, `-s`, `--pdb`, `--collect-only`, or `CUDNN_TEST_NO_ISOLATION=1`; then a dead context stops the run via `pytest.exit`. Killing a worker does not stop a kernel it left running; the next worker can block behind it.
 - **`cudnn_handle` executes on its own `cudaStreamNonBlocking` stream**, which never waits for torch's stream. A warm graph build no longer synchronizes the device, so `graph.execute` right after `torch.randn` can read inputs that are not written yet. Call `torch.cuda.synchronize()` before executing on torch-produced tensors. Detector: enqueue `torch.cuda._sleep(6_000_000_000)` before the input fills; a racing test then reads zero outputs (`test_sdpa_stats_log2.py`).
@@ -133,11 +133,11 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 ### General
 
-- **CPU-only Python tests.** Mark every test that runs all its checks without a GPU or CUDA driver with `@pytest.mark.host_only_test` in addition to its level marker. Use a class or module marker only if every case qualifies. Run `pytest -m host_only_test` on a CPU runner and confirm that the new cases pass without skipping.
+- **CPU-only Python tests.** Mark every test that runs all its checks without a GPU or CUDA driver with `@pytest.mark.cpu_only_test` in addition to its level marker. Use a class or module marker only if every case qualifies. Run `pytest -m cpu_only_test` on a CPU runner and confirm that the new cases pass without skipping.
 
 - Do not pin PTX, SASS or module hashes or exact mnemonic counts. Assert a kernel-scoped ordering or register-balance property whose violation can cause wrong output or a hang. Detect pins by searching for `md5`, `hashlib` or `sha` near `ptx`, `sass` or `cubin`, and `== <integer>` on mnemonic counts.
 
-- Mark every test that only compiles, disassembles or inspects generated code (PTX, SASS, cubin, registers or instructions) and never launches a kernel with `@pytest.mark.host_only(owner_cc)`. Keep this owner marker even when the test also has `@pytest.mark.host_only_test`. Collection rejects compile/disassembly helper use without a launch or an owner marker.
+- Mark every test that only compiles, disassembles or inspects generated code (PTX, SASS, cubin, registers or instructions) and never launches a kernel with `@pytest.mark.host_only(owner_cc)`. Keep this owner marker even when the test also has `@pytest.mark.cpu_only_test`. Collection rejects compile/disassembly helper use without a launch or an owner marker.
 
 - **A regression test must be seen RED.** Restore the old line, confirm the test fails, restore the fix.
 - Gate on capability: skip via `check_support()` failures, `cudnn.backend_version()`, `torch.cuda.get_device_capability()`. Architecture-specific adjustments use device capability, not engine-name suffixes.

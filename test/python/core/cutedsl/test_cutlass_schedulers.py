@@ -13,7 +13,7 @@ cutlass = pytest.importorskip("cutlass", minversion="4.6.2")
 from cutlass._mlir import ir
 from cutlass.cutlass_dsl import extract_mlir_values, new_from_mlir_values
 
-pytestmark = [pytest.mark.L0, pytest.mark.filterwarnings("error::DeprecationWarning"), pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.filterwarnings("error::DeprecationWarning"), pytest.mark.cpu_only_test]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[4] / "python" / "cudnn"
 

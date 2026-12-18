@@ -653,7 +653,7 @@ def cudnn_handle():
 
 def pytest_ignore_collect(collection_path, config):
     # GPU modules can allocate tensors at import, before pytest applies -m.
-    if _host_only and collection_path.match("test_*.py") and b"pytest.mark.host_only_test" not in collection_path.read_bytes():
+    if _host_only and collection_path.match("test_*.py") and b"pytest.mark.cpu_only_test" not in collection_path.read_bytes():
         return True
 
 
@@ -664,7 +664,7 @@ def pytest_configure(config):
     _stderr_fd = os.dup(sys.__stderr__.fileno())
     _FROST_RUN_ID = _frost_routing_run_id()
     _FROST_ROUTING_DIR = _frost_routing_dir(_FROST_RUN_ID)
-    _host_only = config.option.markexpr in ("host_only_test", "L0 and host_only_test")
+    _host_only = config.option.markexpr in ("cpu_only_test", "L0 and cpu_only_test")
     if _host_only:
         print(f"Test run id: {_FROST_RUN_ID}")
         return

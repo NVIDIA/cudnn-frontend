@@ -35,7 +35,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 LA, FA = "linear_attention", "full_attention"

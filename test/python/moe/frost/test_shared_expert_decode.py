@@ -55,7 +55,7 @@ REPO = Path(__file__).resolve().parents[4]
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config
 # ---------------------------------------------------------------------------------------------------------------------------
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_default_cfg_pins_k_split_per_geometry_at_one_wave():
     """K_SPLIT is a function of the geometry alone (the slice order of every output element never moves with T): 8 at both validated
     geometries -- clusters of eight, 256 CTAs either way: two row-pair groups per CTA at I 256 (32 KB of W each, two CTAs per SM at every
@@ -110,7 +110,7 @@ def _cfg(g, k_split, tiles, **kw):
     return kcfg.make_cfg(GEOM=g, K_SPLIT=k_split, TOKEN_TILES=tiles, X_BULK_ROWS=bulk, **kw)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_geometry_validates_and_holds_plain_ints():
     g = kcfg.Geometry(8192, 256)
     assert isinstance(g.HIDDEN, int) and g == kcfg.Geometry(8192, 256) and "8192" in g.describe()
@@ -119,7 +119,7 @@ def test_geometry_validates_and_holds_plain_ints():
             kcfg.Geometry(*bad)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fold", (True, False), ids=("cluster-fold", "launch2-fold"))
 @pytest.mark.parametrize("g", GEOMETRIES, ids=_gid)
 @pytest.mark.parametrize("k_split", (1, 2, 4, 8))
@@ -147,7 +147,7 @@ def test_gate_partition_tiles_hidden_for_every_cfg(g, k_split, tiles, fold):
         assert kcfg.make_cfg(GEOM=g, K_SPLIT=k_split, TOKEN_TILES=tiles, N_GROUPS=n, X_BULK_ROWS=cfg.X_BULK_ROWS).GATE_PARTS == cfg.GATE_PARTS
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("bulk", (True, False), ids=("bulk-rows", "ring"))
 @pytest.mark.parametrize("g", GEOMETRIES, ids=_gid)
 @pytest.mark.parametrize("k_split", (1, 2, 4, 8))
@@ -178,7 +178,7 @@ def test_smem_tables_fit_and_every_pitch_covers_the_banks(g, k_split, tiles, bul
             assert cfg.X_STAGES_EFF == cfg.X_CHUNKS, "the whole slice is resident when it fits"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_default_form_figures_of_record():
     """The default forms' figures of record (the kernel module's SMEM table quotes these): I 256 / K_SPLIT 8 / N_GROUPS 2: 81,328 B at one tile
     (w_s 33,024, x_s 16 x 2,064, red_s / mail_s 7,168, gmail_s 896, 48 B of mbarriers; two CTAs per SM) and 113,072 B at two tiles; the
@@ -231,7 +231,7 @@ def test_default_form_figures_of_record():
     assert big.co_resident_ctas1 == 2 and big.SMEM1_BUDGET_BYTES == kcfg.SM100_SMEM_PER_SM_BYTES // 2 - kcfg.SMEM_CTA_RESERVE_BYTES
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_one_wave_rule_is_the_form_axis_and_a_two_wave_default_is_the_typed_error():
     """N_GROUPS 0 picks the smallest group count that fits one wave; an explicit N_GROUPS is kept (a knob arm may choose two waves); a part
     too small for one wave under the rule declines by name."""
@@ -246,7 +246,7 @@ def test_one_wave_rule_is_the_form_axis_and_a_two_wave_default_is_the_typed_erro
         kcfg.default_cfg(sm_count=64)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_barrier_ledger_constants_and_the_ring_walk():
     """The barrier-table constants with their derivation (the W, x and kred ledgers of every form), and the pure-Python ring ledger for every
     (X_CHUNKS, X_STAGES) the ring cfgs produce: chunk i has landed before iteration i, and a stage is refilled only by the iteration after its
@@ -287,7 +287,7 @@ def test_barrier_ledger_constants_and_the_ring_walk():
         kcfg.ring_ledger(8, 1)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "overrides, token",
     [
@@ -330,7 +330,7 @@ def test_cfg_knobs_validate_by_name(overrides, token):
         kcfg.make_cfg(**overrides)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_token_tiles_form_and_the_24_ceiling():
     assert [kcfg.token_tiles_for(t) for t in (1, 6, 16, 17, 24)] == [1, 1, 1, 2, 2]
     with pytest.raises(NotImplementedError, match="24"):
@@ -340,7 +340,7 @@ def test_token_tiles_form_and_the_24_ceiling():
     assert kcfg.form_for(kcfg.CFG, 6) is kcfg.CFG and kcfg.form_for(kcfg.CFG, 24).TOKEN_TILES == 2 and kcfg.form_for(kcfg.CFG, 24).N_GROUPS_EFF == 2
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_part_readings_validate():
     assert kcfg.part_readings(*SM100_READING) == dict(SMEM_PER_SM_BYTES=SM100_READING[0], SMEM_OPTIN_BYTES=SM100_READING[1], SM_COUNT=148)
     assert kcfg.part_readings(*SM100_READING, 152)["SM_COUNT"] == 152
@@ -359,7 +359,7 @@ def call_check(ops, device_cc=(10, 3), **kw):
     return entry.check_support(ops["x"], ops["w_gate_up"], ops["w_down"], ops["w_gate"], kw.pop("out", None), device_cc=device_cc, **kw)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks_at_both_geometries():
     for g in GEOMETRIES:
         for t in (1, 16, 17, 24):
@@ -371,7 +371,7 @@ def test_served_operands_pass_the_host_checks_at_both_geometries():
     assert call_check(dict(ops, w_gate=ops["w_gate"].view(1, -1))) == 2
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation, exc, token",
     [
@@ -399,7 +399,7 @@ def test_typed_declines_name_the_operand(mutation, exc, token):
         call_check(ops, out=ops.get("out"))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_geometry_by_name():
     for g in (kcfg.Geometry(8192, 512), kcfg.Geometry(8192, 64), kcfg.Geometry(4096, 256), kcfg.Geometry(16384, 256)):
         with pytest.raises(NotImplementedError, match="validated"):
@@ -411,7 +411,7 @@ def test_declines_an_unserved_geometry_by_name():
     assert entry.resolve_geometry(None, kcfg.CFG_TP16) == GEOMETRIES[1] and entry.resolve_geometry(None) == kcfg.DEFAULT_GEOMETRY
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     ops = make_operands(2)
     for cc in ((9, 0), (12, 0), (12, 1), (11, 0), (13, 0)):
@@ -423,13 +423,13 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert entry.SUPPORTED_CC_RANGES == ((100, 109),)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="CUDA tensors only"):
         call_check(make_operands(2), device_cc=None)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = make_operands(2)
     with pytest.raises(ValueError, match="every operand must live on one device"):
@@ -438,7 +438,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
         entry.check_binding(ops["x"], ops["w_gate_up"], ops["w_down"].to("meta"), ops["w_gate"])
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_host_entry_keeps_the_cc10_readings_and_a_given_cfg_overrides_the_pick():
     k = entry.SharedExpertDecode("cpu")
     assert k.cfg == kcfg.CFG and k.readings == SM100_READING and k.sm_count is None and k.geometry == kcfg.DEFAULT_GEOMETRY
@@ -451,7 +451,7 @@ def test_host_entry_keeps_the_cc10_readings_and_a_given_cfg_overrides_the_pick()
         entry.SharedExpertDecode("cpu", geometry=GEOMETRIES[1], cfg=arm)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_entry_resolves_both_forms_at_construction_and_declines_by_type():
     """A config the entry admits serves the WHOLE band: both forms (T <= 16, 17 .. 24) are validated at construction, so no launch ever
     meets a decline.  A ring config at K_SPLIT 8 under the one-wave rule (two waves at two tiles on every served part) is a ``ValueError`` at
@@ -473,7 +473,7 @@ def test_entry_resolves_both_forms_at_construction_and_declines_by_type():
         k.cfg_for(25)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_pdl_launch_knobs_apply_on_top_of_the_pick():
     k = entry.SharedExpertDecode("cpu", pdl=True)
     assert (k.cfg.PDL, k.cfg.PDL_PAIR, k.cfg.PDL_RELEASE) == (True, False, False)
@@ -484,7 +484,7 @@ def test_pdl_launch_knobs_apply_on_top_of_the_pick():
     assert entry.SharedExpertDecode("cpu").launch_fields(kcfg.CFG) == {}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     """The same key for T 1 .. 16 (one form), another for 17 .. 24 (two m-tiles); the strides and the config are in it, T is not."""
     k = entry.SharedExpertDecode("cpu")
@@ -498,7 +498,7 @@ def test_compile_key_is_plan_time_only():
         k.cfg_for(25)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_scratch_and_out_buffer_are_recorded_before_a_launch_can_find_them(monkeypatch):
     """The records of the entry's two allocations, on stand-ins (no device).  The scratch of a form: ``act`` and ``gate_part``
     are zero-filled and only THEN an event is recorded on the stream that is current at that moment, with the byte range of
@@ -549,7 +549,7 @@ def _pair_intercepted(monkeypatch, *outs):
     return s, k, ops, init_order.pending_of(k.device)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_call_orders_the_pair_behind_a_pending_record_over_what_its_launches_write(monkeypatch):
     """The wiring, on stand-ins with the pair's ONE host call intercepted (no device): IN FRONT of it and on the LAUNCH stream,
     a call is ordered behind a pending record of its device over the bytes its two launches WRITE -- the scratch of the form
@@ -592,7 +592,7 @@ def test_a_call_orders_the_pair_behind_a_pending_record_over_what_its_launches_w
     assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the pair alone"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     """The steady state, on stand-ins with the pair intercepted (no device): while the entry's device holds no record a call
     -- with the entry-owned buffer or with a caller-owned ``out`` -- reads the truth of the device's records and nothing else
@@ -626,7 +626,7 @@ def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     assert not [t for t in viewed if t is scratch["act"] or t is scratch["gate_part"]], "a view of the scratch was built again"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     from cudnn.frost import buffers
 
@@ -638,7 +638,7 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert entry._dsl_version_error() is None
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     import importlib
 
@@ -648,7 +648,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
     assert "SharedExpertDecode" in cudnn._LAZY_OPTIONAL_IMPORTS and "SharedExpertDecode" in cudnn._OPTIONAL_DEPENDENCY_INSTALL_HINTS
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_import_cudnn_does_not_import_the_kernel_or_torch():
     """The lazy boundary: a fresh interpreter importing cudnn loads neither the moe package's kernel modules nor the DSL."""
     import subprocess
@@ -659,7 +659,7 @@ def test_import_cudnn_does_not_import_the_kernel_or_torch():
     assert out.strip() == "[]", out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_docs_rows_exist_for_the_api():
     """The determinism status page carries the API's row (SM90 unsupported; SM100/103 supported -- replay and batch invariance verified on
     cc 10.0 and cc 10.3, so the cell carries no limit; SM107 supported -- verified on cc 10.7) and the goldens README its suite section;
@@ -676,7 +676,7 @@ def test_docs_rows_exist_for_the_api():
     assert "shared_expert_decode" in (REPO / "docs" / "operations" / "overview.md").read_text()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_order_model_matches_the_fp64_reference_in_band():
     """The readable order model is a faithful spec of the function (fp32, the documented trees) -- within the band of the fp64 reference."""
     ops = make_operands(6, seed=3)

@@ -17,7 +17,7 @@ from determinism_utils import assert_bitwise, assert_replays, snapshot
 from gnn._mha_test_utils import _reference_mha_simple, _require_gnn_mha, _tolerances
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_gnn_mha_simple_reference_uses_fp64_intermediates():
     graph = CscGraph(torch.tensor([0, 2], dtype=torch.int32), torch.tensor([0, 1], dtype=torch.int32), num_src_nodes=2)

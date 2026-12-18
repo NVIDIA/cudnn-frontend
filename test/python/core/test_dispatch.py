@@ -118,7 +118,7 @@ def _pin(g, name):
     return g
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_ranked_list_carries_claiming_engines_and_the_backend(monkeypatch):
     """The ranked list carries the python engines that CLAIM the graph, merged
     with the backend's own entries; a declining engine is absent."""
@@ -328,7 +328,7 @@ class _RejectingLowering:
         return b""
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("call", ["key", "serialize"])
 def test_a_rejected_lowering_is_not_reused(monkeypatch, call):
     """A python-native validator accepted the graph, so the backend's rejection
@@ -369,7 +369,7 @@ def test_unexpected_engine_exception_propagates(monkeypatch):
         g.create_execution_plans()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_no_python_engine_plan_list_is_backend_only():
     """With no python engine claiming it, every ranked entry is a backend one
     and the selected plan reports no python engine."""
@@ -752,7 +752,7 @@ def test_an_empty_plan_list_names_every_side(monkeypatch):
     assert not g._planning_done
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_decline_reasons_splits_the_decliners_from_the_accepters():
     from unittest.mock import Mock
 
@@ -835,7 +835,7 @@ def _family(name):
     return next(f for f in MANIFEST if f.name == name)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_every_manifest_engine_declares_runtime_compilation():
     """Every in-tree python engine JIT-compiles in build_plans(), so deselect_behavior_notes([RUNTIME_COMPILATION]) must bar
     all of them; one that inherits BaseEngine's empty notes slips through (review on #1962)."""
@@ -887,7 +887,7 @@ def test_note_filters_reach_python_plans(monkeypatch):
     assert idx not in g._barred_indices(), "engine declares no numerical notes"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_barred_note_advances_the_walk(monkeypatch):
     """Barring by note must change which plan RUNS, not just _barred_indices()."""
     import cudnn
@@ -954,7 +954,7 @@ def test_every_at_index_path_applies_the_exclusions(monkeypatch):
         g.get_workspace_size_plan_at_index(i)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_note_filter_set_before_planning_reaches_the_backend(monkeypatch):
     """The backend's note filters mark indices into engine_configs
     (plans.h::filter_behavior_notes), so one forwarded while that list is empty
@@ -978,7 +978,7 @@ def test_a_note_filter_set_before_planning_reaches_the_backend(monkeypatch):
     assert fake.calls == ["create_execution_plans", "create_execution_plans", "deselect_behavior_notes"], fake.calls
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_cuda_graph_capture_declines_a_python_plan(monkeypatch):
     """populate/update_cuda_graph record the BACKEND's plan. On a python plan
     they used to reach __getattr__ and report "graph not lowered yet", which
@@ -993,7 +993,7 @@ def test_cuda_graph_capture_declines_a_python_plan(monkeypatch):
             getattr(g, name)(None, {}, None, None)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_key_says_which_op_has_no_backend_lowering():
     """key() is the backend's cache key, so it needs a lowered graph. For a
     python_only op that will never happen — say so instead of raising
@@ -1015,7 +1015,7 @@ def test_key_says_which_op_has_no_backend_lowering():
         g.key()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_opt_in_families_are_withheld_by_default(monkeypatch):
     """An ``opt_in=True`` family is offered only with the env flag set.
 
@@ -1033,7 +1033,7 @@ def test_opt_in_families_are_withheld_by_default(monkeypatch):
     assert family.offered_ids() == {"frost_gemm": family.engine_id}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_sole_implementation_families_are_never_gated(monkeypatch):
     """An engine that is the ONLY implementation of its op must not be gated —
     the backend has no lowering for GDN/KDA/GDN2 nodes, so withholding those
@@ -1048,7 +1048,7 @@ def test_sole_implementation_families_are_never_gated(monkeypatch):
         assert family.offered_ids() == default_ids, f"{name} must offer only default engines without the opt-in flag"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("value,offered", [("1", True), ("true", True), ("on", True), ("0", False), ("", False), ("no", False)])
 def test_opt_in_flag_spellings(monkeypatch, value, offered):
     from cudnn.engines import manifest
@@ -1086,7 +1086,7 @@ def test_a_missing_optional_dependency_declines_rather_than_raising(monkeypatch)
     assert _marked(c)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_classification_is_a_partition():
     """Every node type names exactly ONE family, so "two families claimed this
     graph" is not a case that can arise — it is a lookup, not N competing
@@ -1098,7 +1098,7 @@ def test_classification_is_a_partition():
         assert family in known, f"{node_type} names {family!r}, which is not a family"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_graph_spanning_two_families_belongs_to_neither(monkeypatch):
     """A matmul and an sdpa in one graph is not a gemm graph and not an sdpa
     graph. No in-tree family serves that shape; the backend is the only
@@ -1122,7 +1122,7 @@ def test_a_graph_spanning_two_families_belongs_to_neither(monkeypatch):
     assert manifest.family_for(Fake(["CONV_DGRAD", "CONV_WGRAD"])) is None
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_classification_does_not_depend_on_the_machine(monkeypatch):
     """What kind of graph this is cannot depend on which machine is asking.
 
@@ -1143,7 +1143,7 @@ def test_classification_does_not_depend_on_the_machine(monkeypatch):
     assert manifest.family_for(Fake()) is family, "the opt-in state does not change what the graph IS"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_family_id_blocks_are_disjoint():
     """A family IS its id block: two families sharing one id would make the
     engine an autotune result names ambiguous."""
@@ -1159,7 +1159,7 @@ def test_family_id_blocks_are_disjoint():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_every_engine_spec_has_a_manifest_slot():
     """The manifest assigns ids, so an engine added without a slot would simply
     never be built -- silently. Catch that here rather than at runtime.
@@ -1191,7 +1191,7 @@ def _spec_names(module: str) -> set:
     return {s.name for s in importlib.import_module(module).ENGINE_SPECS}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_declared_analyzers_are_importable():
     """``analyzer`` is a pair of strings so matching stays import-free — which
     means a typo in it survives until something tries to rank that family."""
@@ -1297,7 +1297,7 @@ def test_ranking_and_engine_read_the_same_record(monkeypatch):
     assert len(_PROBE_CALLS) == 1, "one graph, one parse"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_facts_are_recomputed_when_the_graph_grows(monkeypatch):
     """Facts describe the graph AS READ; a graph that gained a node since is a
     different graph."""
@@ -1394,7 +1394,7 @@ def test_backend_check_support_decline_does_not_abort_the_walk(monkeypatch):
     g.execute({C: torch.empty(2, 2)})
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_backend_check_support_decline_still_raises_when_it_is_the_only_plan():
     """...but with nothing else in the list, the decline is the answer."""
     import cudnn
@@ -1437,7 +1437,7 @@ def test_execute_time_handle_reaches_a_lazily_built_python_plan(monkeypatch):
     assert seen == [h], f"build_plan saw {seen}, execute was given a cudnn.Handle"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_backend_runtime_error_is_not_a_decline(monkeypatch):
     """A CUDA/handle/backend-API failure arrives as RuntimeError. Reading it as
     'the backend declines' would silently run a python engine on a failing
@@ -1457,7 +1457,7 @@ def test_backend_runtime_error_is_not_a_decline(monkeypatch):
         g.backend_plan_entries()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_pinned_plan_that_was_deselected_raises(monkeypatch):
     """select_plan() and deselect_engines() contradicting each other is a caller
     error, not a licence to run a third plan."""
@@ -1494,7 +1494,7 @@ def test_the_arch_probe_survives_a_missing_cuda_python():
         builtins.__import__ = real
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_replayed_backend_entry_addresses_the_plan_it_replayed(monkeypatch):
     """``create_execution_plan`` APPENDS in C++ and ``build_plans`` short-circuits
     once a candidate exists, so a replayed entry must be addressed by the index it
@@ -1553,7 +1553,7 @@ def test_create_execution_plan_freezes_the_graph(monkeypatch):
         g.matmul(torch.randn(2, 3), torch.randn(3, 2))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_frontend_bug_during_lowering_is_not_a_decline(monkeypatch):
     """'The backend cannot represent this graph' is a routing answer; an
     AssertionError from our own translator is a bug, and hiding it behind a
@@ -1621,7 +1621,7 @@ def test_the_ranking_output_is_the_plan_list_position_for_position(monkeypatch):
     assert len(made) == 1, "the backend's ranked list was queried twice in one planning pass"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_opensource_delegating_entry_outranks_the_concrete_plans(monkeypatch):
     """``Graph::build_plans`` builds the OSS engine BEFORE engine_configs and
     returns as soon as it succeeds. Ranking the delegating entry after the
@@ -1649,7 +1649,7 @@ def test_the_opensource_delegating_entry_outranks_the_concrete_plans(monkeypatch
     assert ids[0] == BACKEND_HEURISTIC_ENGINE_ID, f"the OSS entry must rank first, got {ids}"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_backend_entries_are_queried_once_per_graph(monkeypatch):
     """A second C++ create_execution_plans() APPENDS to the same plan list, so
     asking the backend twice reports every plan twice. The ranking and the marker
@@ -1661,7 +1661,7 @@ def test_backend_entries_are_queried_once_per_graph(monkeypatch):
     assert g.backend_plan_entries() is first
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_at_index_build_honours_the_exclusions(monkeypatch):
     """deselect_engines() / deselect_workspace_greater_than() are properties of
     the plan, not of the walk: the list is never filtered (indices stay stable),
@@ -1697,7 +1697,7 @@ def test_at_index_build_honours_the_workspace_cap(monkeypatch):
         g.build_plan_at_index(idx)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_behaviour_notes_reject_a_negative_index(monkeypatch):
     """Python indexing would quietly answer for the LAST plan; every other
     at-index API rejects it."""
@@ -1707,7 +1707,7 @@ def test_behaviour_notes_reject_a_negative_index(monkeypatch):
         g.get_behavior_notes_for_plan_at_index(-1)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_python_only_op_never_asks_the_backend():
     """GDN/KDA have no cuDNN node at all, which is knowable from the IR. Asking
     anyway cost a lowering that must fail on every such graph and logged an
@@ -1734,6 +1734,7 @@ def test_a_python_only_op_never_asks_the_backend():
     assert "GDN" in str(g._backend_declined)
 
 
+@pytest.mark.cpu_only_test
 def test_frost_opt_in_does_not_leak_out_of_the_frost_suites():
     """The frost conftests opt in per test, not at collection: a module-level
     env write would turn every later test in the same process into an opt-in
@@ -1743,7 +1744,7 @@ def test_frost_opt_in_does_not_leak_out_of_the_frost_suites():
     assert not manifest.opt_in_engines_enabled(), "CUDNN_FRONTEND_ENABLE_FROST_ENGINES leaked into the default-path tests"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_at_index_queries_answer_from_the_unified_list(monkeypatch):
     """get_engine_and_knobs_at_index() must describe the plan the caller just
     saw at that index — forwarding a unified index to C++ reported the backend's
@@ -1776,7 +1777,7 @@ def test_create_execution_plan_appends_a_python_plan(monkeypatch):
     g.execute({C: torch.empty(2, 2)})
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("chained", [False, True])
 def test_backend_decline_does_not_retain_graph_frames(monkeypatch, caplog, chained):
     """A saved backend diagnostic must not retain the graph through exception frames,
@@ -1826,7 +1827,7 @@ def test_backend_decline_does_not_retain_graph_frames(monkeypatch, caplog, chain
             gc.enable()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_build_all_visits_plans_before_a_pinned_selection(monkeypatch):
     """ALL builds the whole list while preserving the explicit selection."""
     import cudnn
@@ -1845,7 +1846,7 @@ def test_build_all_visits_plans_before_a_pinned_selection(monkeypatch):
     assert g._plan_index == python_index
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("pin_python", [False, True])
 def test_build_all_tolerates_only_unpinned_declines(monkeypatch, pin_python):
     import cudnn
@@ -1873,7 +1874,7 @@ def test_build_all_tolerates_only_unpinned_declines(monkeypatch, pin_python):
         assert g._is_built and g._plan_index == selected
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_build_all_does_not_reuse_a_selection_above_the_workspace_cap(monkeypatch):
     import cudnn
     from cudnn.engines.base import PlanConfig
@@ -2055,7 +2056,7 @@ def test_a_cached_plan_is_capped_by_the_gpu_it_was_built_for(monkeypatch):
         g.build_plan_at_index(idx)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_device_cap_reaches_the_backend_graph(monkeypatch):
     """The lowered C++ graph gets the same cap, so the backend's own plan walk skips a plan the GPU cannot hold."""
 
@@ -2081,7 +2082,7 @@ def test_the_device_cap_reaches_the_backend_graph(monkeypatch):
     assert lowered.calls[-1] == ("workspace cap", 1 << 40)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("pin_python", [False, True])
 def test_build_all_skips_a_deselected_other_plan(monkeypatch, pin_python):
     import cudnn
@@ -2131,7 +2132,7 @@ def test_behavior_notes_follow_plan_configuration_and_selection(monkeypatch):
     assert {0, 1}.issubset(g._barred_indices())
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "entries, want",

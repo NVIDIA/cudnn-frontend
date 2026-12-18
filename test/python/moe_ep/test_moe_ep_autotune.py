@@ -61,7 +61,7 @@ def _patch_common_inference_dependencies(
     patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_autotune_core_contracts(monkeypatch):
     import cudnn.moe_ep._autotune as autotune_module
@@ -212,7 +212,7 @@ def test_autotune_core_contracts(monkeypatch):
         assert latency == 5.0
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_dedup_candidate_keys_use_effective_mode():
     from dataclasses import replace
@@ -241,7 +241,7 @@ def test_training_dedup_candidate_keys_use_effective_mode():
         assert _training_prepare_signature(implicit_config) == _training_prepare_signature(explicit_config)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_autotune_lifecycle_state_excludes_rank_local_device(monkeypatch):
     import cudnn.moe_ep._autotune as autotune_module
@@ -297,7 +297,7 @@ def test_autotune_lifecycle_state_excludes_rank_local_device(monkeypatch):
         op.close()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_autotune_api_transactions(monkeypatch):
     import cudnn.moe_ep._autotune as autotune_module

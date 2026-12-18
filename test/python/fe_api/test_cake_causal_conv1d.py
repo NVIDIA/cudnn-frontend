@@ -16,14 +16,14 @@ from cudnn.causal_conv1d_cake.api import CausalConv1dPlan, _geometry
 pytestmark = pytest.mark.L0
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dims", [(0, 8, 1), (1, 7, 1), (1, 8, 2), (True, 8, 1), (2**31, 8, 1)])
 def test_invalid_geometry(dims):
     with pytest.raises(ValueError):
         _geometry(*dims)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_vendor_hashes():
     root = Path(__file__).resolve().parents[3] / "python/cudnn/_cake/_vendor"
     record = json.loads((root / "VENDORED_CAUSAL_CONV1D.json").read_text())

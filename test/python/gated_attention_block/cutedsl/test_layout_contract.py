@@ -23,7 +23,7 @@ from cudnn.gated_attention_block import (
     qkvg_from_hf,
 )
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 # One full-attention layer of Qwen3.5-397B at TP=1.

@@ -506,7 +506,7 @@ def _schema():
     return native._OrderedBindingSchema([1], layout, False)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ordered_schema_reentry_keeps_the_original_snapshot():
     schema = _schema()
@@ -523,7 +523,7 @@ def test_ordered_schema_reentry_keeps_the_original_snapshot():
     assert len(previous[0]) == len(current[0]) == 1
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ordered_schema_metadata_validation_does_not_depend_on_cache_state():
     schema = _schema()
@@ -542,7 +542,7 @@ def test_ordered_schema_metadata_validation_does_not_depend_on_cache_state():
             schema.read([None], [1], {}, None, [1], [range(1, 2)], [[1]])
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ordered_override_uids_remain_strict():
     schema = _schema()

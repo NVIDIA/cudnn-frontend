@@ -285,7 +285,7 @@ def test_a_missing_poison_launch_is_reported_never_dropped(monkeypatch):
         ws.assert_warm_stress(FakeKernel().case(), validation=VALIDATED, warm=4, poisoned=4, flush_mib=0)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_launch_counts_and_rate_bounds():
     assert ws.launches_for(1e-3) == 2995 and ws.launches_for(0.05) == 59 and ws.launches_for(0.01) == 299
     assert ws.launches_for(1e-3, 0.99) == 4603
@@ -318,7 +318,7 @@ def _ptx(body):
     return _PTX_HEAD + body + "\n    ret;\n}\n"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_release_dependence_follows_the_address_to_the_loads():
     dependent = _ptx("""
@@ -338,7 +338,7 @@ def test_release_dependence_follows_the_address_to_the_loads():
     assert sites[0].parameter == "kernel_param_1" and sites[0].loads == 2 and sites[0].loaded_registers == 6
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_release_dependence_sees_a_dropped_value_a_visible_zero_and_a_guard():
     # one vector left out of the fold (or cancelled by the compiler): fewer loaded registers reach the arrive
@@ -372,7 +372,7 @@ def test_release_dependence_sees_a_dropped_value_a_visible_zero_and_a_guard():
     assert len(found) == 1 and not found[0].dependent and found[0].loaded_registers == 0
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("words", [7, 8])
 def test_release_dependence_counts_tmem_words_before_reuse(words):

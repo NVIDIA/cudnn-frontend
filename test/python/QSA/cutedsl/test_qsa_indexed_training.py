@@ -170,7 +170,7 @@ def test_indexed_contract_rejection(supported_gpu):
         qsa_indexed_forward(q, torch.cat((k, k[:4])), v, indices)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_indexed_exports_are_lazy():
     code = """import sys
 import cudnn

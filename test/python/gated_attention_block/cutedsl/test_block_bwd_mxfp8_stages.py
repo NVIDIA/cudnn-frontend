@@ -110,7 +110,7 @@ def _hand_built_block_scale_plan(m: int, k: int, n: int, label: str) -> ProjGemm
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @needs_fp8
 def test_mxfp8_gemm_stage_declines_are_typed():
     """The block-scale stage is served in ONE form; every other declaration is typed and names its field.  The served form:
@@ -243,7 +243,7 @@ def _fp4_stage_kw(row: str) -> dict:
 _FP4_STAGE_CASES = [("B8_dh", "mixed"), ("B2_do_gated", "mixed"), ("B2_do_gated", "nvfp4")]
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @needs_fp4
 def test_fp4_gemm_stage_rows_are_typed():
     """The block-scale stage serves the fp4 weight modes' two dgrad rows next to the MXFP8 one -- :attr:`_GemmStage.BLOCK_SCALE_ROWS`:
@@ -297,7 +297,7 @@ def test_fp4_gemm_stage_rows_are_typed():
         _QkvGateDgrad(m=m8, k=k8, n=n8, dtype=_FP8, label="b8", mma_tile_k_bytes=64, out_dtype=torch.bfloat16, alpha=True, w_dtype=_E2M1).check_support()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @needs_fp4
 def test_fp4_gemm_stage_compile_forwards_the_fp4_declaration(monkeypatch):
     """``compile()`` hands ``build_proj_gemm`` the fp4 rows' declarations as given -- the mixed row's ``w_dtype=e2m1`` at the defaults
@@ -373,7 +373,7 @@ def test_fp4_gemm_stage_execute_matches_fp64_through_the_blobs(stage, row):
     print(f"\n{stage} {row}: {plan.tile_config_name}, route {plan.route}, workspace {plan.workspace_bytes} B")
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @needs_fp8
 def test_mxfp8_gemm_stage_compile_forwards_the_block_scale_declaration(monkeypatch):
     """``compile()`` hands ``build_proj_gemm`` the block-scale declaration as given -- ``block_scale=True``, ``w_dtype=None``,

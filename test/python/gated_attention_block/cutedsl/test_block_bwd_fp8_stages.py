@@ -136,7 +136,7 @@ def _cuda_device() -> torch.device:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_fp8_gemm_stage_declines_are_typed():
     """The e4m3 stage is served in ONE form; every other declaration is typed and names its field: e4m3 without ``alpha``,
     an e4m3 / half / unset ``out_dtype``, ``mma_tile_k_bytes`` unset or not a tcgen05 K width, ``K % 16 != 0`` on a dgrad
@@ -180,7 +180,7 @@ def test_fp8_gemm_stage_declines_are_typed():
         st.execute(None, None, None, None, stream=0, alpha=torch.zeros(1))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_fp8_gemm_stage_expected_tile_is_derived_from_the_forced_config():
     """``expected_tile_config_name()``: the forced K32 config's name for a bf16 stage and for an e4m3 stage at 32, its
     64-byte-MMA-K twin at 64 -- the GEMM suite's own spelling of both -- and ``None`` where the forced tile does not apply;
@@ -531,7 +531,7 @@ def test_sdpa_bwd_fp8_stage_binds_the_dead_o_without_a_slot():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_fp64_attention_never_hands_cublas_a_batch_of_one_head():
     """The oracle's fp64 attention runs its q heads in passes; a pass over ONE head is the one form cuBLAS's fp64 GEMM choice
     does not reproduce bit for bit (``O`` moves by 1 ulp, measured on Rubin).  Two guards, both pure Python: the auto rule

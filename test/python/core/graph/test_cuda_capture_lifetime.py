@@ -120,7 +120,7 @@ def test_handle_less_graph_borrows_default_handle(monkeypatch):
     assert _pygraph._default_backend_handle() == _pygraph._default_backend_handle()  # cached per thread/device
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("free_raises", [False, True])
 def test_device_buffer_finalizer_restores_capture_mode(monkeypatch, free_raises):
     """Restore the caller's mode even if the driver binding raises during free."""
@@ -196,6 +196,6 @@ def test_cuda_graph_retention_option(retention, cudnn_handle):
     assert loaded.get_cuda_graph_retention() == mode
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_cuda_graph_retention_enum():
     assert {m.name for m in cudnn.cuda_graph_retention.__members__.values()} == {"PER_GRAPH", "NONE"}

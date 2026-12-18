@@ -179,7 +179,7 @@ def test_eager_backward_reuses_compilation():
             np.testing.assert_allclose(np.asarray(actual, dtype=np.float32), np.asarray(original, dtype=np.float32) * factor, atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_import_isolation():
     script = """
 import sys

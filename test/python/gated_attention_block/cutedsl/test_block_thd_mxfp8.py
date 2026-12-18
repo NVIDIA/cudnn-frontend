@@ -243,7 +243,7 @@ def _dense_mx_training(geom_kw, batch, seq_len):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_sf_slot_bytes_packed_is_the_quantizers_capacity_count():
     """``_sf_slot_bytes_packed`` IS ``kernels/quantize_mxfp8.sf_bytes_packed`` (one source): ``H * n_cap * 1024`` at d=256 with
     ``n_cap = (T + 127 * B) // 128`` -- at ``(300, 128, 200)`` 7 tiles per head against the dense ``(1, T)`` count's 5 (short by
@@ -263,7 +263,7 @@ def test_sf_slot_bytes_packed_is_the_quantizers_capacity_count():
     assert _sf_slots(g, 1, t, b) == [("sf_q", g.h_q * 7 * 1024), ("sf_k", g.h_kv * 7 * 1024), ("sf_v", g.h_kv * 7 * 1024)]
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_quantize_mxfp8_stage_packed_contract_is_typed_both_ways():
     """The stage's packed fields: ``packed=True`` needs ``num_sequences >= 1`` and the SDPA layouts only (no canonical blob, no
     transposed store); a dense stage refuses ``num_sequences`` / ``cu_seqlens``; ``sf_bytes()`` (and the dual arm's second blob) is

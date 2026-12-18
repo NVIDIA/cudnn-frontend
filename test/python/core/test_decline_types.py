@@ -21,7 +21,7 @@ import cudnn
 from cudnn.engines.base import decline_types
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_device_probes_decline_when_no_driver(monkeypatch):
     from cudnn import _device
@@ -39,7 +39,7 @@ def test_device_probes_decline_when_no_driver(monkeypatch):
             pass
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("probe", ["_sm_smem_budget_bytes_of", "_l2_swizzle_budget_bytes_of"])
 def test_tile_config_probes_decline_when_unavailable(monkeypatch, probe):
@@ -58,7 +58,7 @@ def test_tile_config_probes_decline_when_unavailable(monkeypatch, probe):
         fn.cache_clear()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_decline_types_are_what_build_plans_skips():
     """The tuple is the contract; keep it and the walk in agreement."""

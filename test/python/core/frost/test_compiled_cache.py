@@ -26,7 +26,7 @@ def _fresh_memo():
     cc.clear_memo()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_manifest_names_every_dependency_and_is_deterministic():
     m = cc.environment_manifest()
     for field in (
@@ -47,7 +47,7 @@ def test_manifest_names_every_dependency_and_is_deterministic():
     assert cc.environment_manifest() == m  # same process, same answer
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_manifest_separates_the_pdl_opt_out(monkeypatch):
     """Kernel modules read the PDL opt-out when they load, so a kernel compiled under it must not serve a process without it."""
     from cudnn.frost.pdl import ENV_DISABLE
@@ -63,7 +63,7 @@ def test_manifest_separates_the_pdl_opt_out(monkeypatch):
     assert {k: v for k, v in on.items() if k != "pdl"} == {k: v for k, v in off.items() if k != "pdl"}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_manifest_refuses_a_process_whose_pdl_reads_disagree(monkeypatch):
     """A kernel constant read the opt-out before it changed: this process holds objects of both policies, so its manifest is
     unknown and the persistent cache neither serves nor stores them."""
@@ -95,7 +95,7 @@ def test_portable_manifest_keeps_only_what_every_object_depends_on(monkeypatch):
     assert cc.environment_manifest(portable=True) != portable
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_entry_location_is_the_content_hash_of_manifest_and_key(tmp_path):
     m = {"schema": cc._SCHEMA, "cudnn_frontend": "1.30.0", "cutlass_dsl": "4.7.1"}
     a = cc._entry_dir(tmp_path, m, "k1")
@@ -106,7 +106,7 @@ def test_entry_location_is_the_content_hash_of_manifest_and_key(tmp_path):
     assert a.parts[-3] == cc._SCHEMA
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_cache_dir_override_and_env(tmp_path, monkeypatch):
     monkeypatch.setenv(cc._ENV_DIR, str(tmp_path / "from_env"))
     assert cc.get_cache_dir() == tmp_path / "from_env"
@@ -118,7 +118,7 @@ def test_cache_dir_override_and_env(tmp_path, monkeypatch):
     assert cc.get_cache_dir() == tmp_path / "from_env"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_disabled_or_uncacheable_compiles_as_before(monkeypatch):
     import cutlass.cute as cute
 
@@ -133,7 +133,7 @@ def test_disabled_or_uncacheable_compiles_as_before(monkeypatch):
     assert len(calls) == 3 and cc.stats()["bypassed"] == 3
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_an_environment_that_cannot_identify_itself_persists_nothing(monkeypatch, tmp_path):
     import cutlass.cute as cute
 
@@ -148,7 +148,7 @@ def test_an_environment_that_cannot_identify_itself_persists_nothing(monkeypatch
     assert cc.stats()["bypassed"] == 1 and not list(tmp_path.rglob("*"))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_foreign_or_corrupt_entry_is_a_miss(tmp_path):
     cc.reset_stats()
     entry = tmp_path / "e"
@@ -163,7 +163,7 @@ def test_a_foreign_or_corrupt_entry_is_a_miss(tmp_path):
     assert cc.stats()["invalid"] == 1  # only the key mismatch is worth a warning; the others are plain misses
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_record_carries_the_in_process_calling_convention():
     """A kernel's runtime signature is its Python signature MINUS constexpr and
     env-stream parameters; the record must say what the DSL's wrapper said."""
@@ -209,7 +209,7 @@ def test_the_record_carries_the_in_process_calling_convention():
     assert cc._rebuild_wrapper(lambda *a: None, None) is None  # an entry from before the record carried a spec is a miss
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_constexpr_dataclasses_do_not_change_the_reloaded_runtime_abi():
     import inspect
     from dataclasses import dataclass
@@ -247,7 +247,7 @@ def test_constexpr_dataclasses_do_not_change_the_reloaded_runtime_abi():
     assert cc._wrapper_spec_of(compiled, (Config(), 7), {"stream": 11}) is None
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_template_key_joins_the_digest_with_plain_arguments_only():
     g = {"FROST_SOURCE_DIGEST": "abc123"}
     key = cc.template_key(g, {"b": 2, "qh": 8, "lse_stride": (1, 2, 3), "flag": True, "opt": None}, "compile")
@@ -271,7 +271,7 @@ def test_template_key_joins_the_digest_with_plain_arguments_only():
     assert "cutlass" in cc.template_key(g, {"io_dtype": cutlass.BFloat16}, "compile")  # a dtype CLASS names itself
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_loader_digests_the_file_and_the_params(tmp_path):
     from dataclasses import dataclass
 
@@ -293,7 +293,7 @@ def test_the_loader_digests_the_file_and_the_params(tmp_path):
     assert c.FROST_SOURCE_DIGEST not in (a.FROST_SOURCE_DIGEST, b.FROST_SOURCE_DIGEST)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_manifest_carries_the_source_tree_not_a_commit(tmp_path):
     """An edit anywhere in the package -- committed or not -- lands in another
     environment directory; a wheel hashes the same every process."""
@@ -313,7 +313,7 @@ def test_the_manifest_carries_the_source_tree_not_a_commit(tmp_path):
     assert cc.environment_manifest()["cudnn_source"] == cc.source_tree_digest(pathlib.Path(cudnn.__file__).resolve().parent)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_prune_retires_dead_environments_oldest_first_and_keeps_the_current_one(tmp_path, monkeypatch):
     """Every edited checkout (and every CI commit) mints an environment that is
     never hit again; a persistent home would grow by hundreds of MB per commit.
@@ -390,7 +390,7 @@ def _fake_compile(monkeypatch, calls):
     monkeypatch.setattr(cute, "compile", lambda fn, *a, **k: calls.append((fn, a, k)) or object())
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_memo_hands_out_the_same_object_without_a_second_compile(monkeypatch):
     """A second compile of the same (cache_key, symbol, options) in one process returns the
     very object the first produced -- no trace, no compile -- with the on-disk cache OFF."""
@@ -405,7 +405,7 @@ def test_the_memo_hands_out_the_same_object_without_a_second_compile(monkeypatch
     assert cc.memo_enabled()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_refuse_compiles_raises_on_every_compile_path_but_serves_the_memo(monkeypatch, tmp_path):
     calls = []
     _fake_compile(monkeypatch, calls)
@@ -425,7 +425,7 @@ def test_refuse_compiles_raises_on_every_compile_path_but_serves_the_memo(monkey
     assert cc.compile_cached(lambda: None, cache_key="after", options="") is not None and len(calls) == 2
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_memo_sits_in_front_of_an_enabled_on_disk_cache(monkeypatch, tmp_path):
     """With the files ON, the second call never reaches them."""
     calls, loads = [], []
@@ -446,7 +446,7 @@ def test_the_memo_sits_in_front_of_an_enabled_on_disk_cache(monkeypatch, tmp_pat
     assert cc.stats()["misses"] == 1 and cc.stats()["hits"] == 0 and cc.stats()["memo_hits"] == 1
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_memo_keys_on_cache_key_symbol_and_options(monkeypatch):
     calls = []
     _fake_compile(monkeypatch, calls)
@@ -463,7 +463,7 @@ def test_the_memo_keys_on_cache_key_symbol_and_options(monkeypatch):
     assert len(calls) == 5 and cc.stats()["memo_hits"] == 1
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_memo_keys_on_the_device_a_build_targets(monkeypatch):
     """A compiled object bakes device-derived constants (SM count, L2, SMEM budget): a build
     scoped to another device is another kernel, exactly as the manifest names the device."""
@@ -483,7 +483,7 @@ def test_the_memo_keys_on_the_device_a_build_targets(monkeypatch):
     assert len(calls) == 2 and {k[:2] for k in cc._MEMO} == {(0, 0), (1, 0)}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_memo_keys_on_the_live_device_as_well_as_the_one_a_build_targets(monkeypatch):
     """A ``build_device(1)`` scope entered while device 0 is the live CUDA device bakes device-1
     constants into an object created under context 0 (where an engine that does not switch
@@ -515,7 +515,7 @@ def test_the_memo_keys_on_the_live_device_as_well_as_the_one_a_build_targets(mon
     assert {k[:2] for k in cc._MEMO} == {(1, 0), (1, 1), (0, 0)} and cc.stats()["memo_hits"] == 2
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_kernel_without_a_key_is_never_memoised(monkeypatch):
     calls = []
     _fake_compile(monkeypatch, calls)
@@ -526,7 +526,7 @@ def test_a_kernel_without_a_key_is_never_memoised(monkeypatch):
     assert cc.stats()["bypassed"] == 2 and cc.stats()["memo_hits"] == 0
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_memo_switch_turns_it_off(monkeypatch):
     calls = []
     _fake_compile(monkeypatch, calls)
@@ -549,7 +549,7 @@ def test_the_memo_switch_turns_it_off(monkeypatch):
     assert c is cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi") and len(calls) == 3
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_failed_compile_is_not_memoised(monkeypatch):
     import cutlass.cute as cute
 
@@ -570,7 +570,7 @@ def test_a_failed_compile_is_not_memoised(monkeypatch):
     assert len(attempts) == 2 and cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi") is obj and len(attempts) == 2
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_clear_memo_forgets_without_invalidating_what_callers_hold(monkeypatch):
     calls = []
     _fake_compile(monkeypatch, calls)
@@ -583,7 +583,7 @@ def test_clear_memo_forgets_without_invalidating_what_callers_hold(monkeypatch):
     assert cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi") is b
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_memo_is_safe_under_concurrent_compiles(monkeypatch):
     """Threads racing on an empty slot may each compile once, but every one of them leaves
     with the one object the memo kept, and the memo holds exactly one object per key."""
@@ -636,7 +636,7 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     return entry
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(tmp_path, monkeypatch):
     """The memo is per tier: a kernel first compiled environment-keyed and then requested portable reaches the portable
     directory too, so a plan recorded under each tier carries an entry."""
@@ -667,7 +667,7 @@ def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(t
         cc.set_cache_dir(None)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, monkeypatch):
     manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "cuda_driver": "13020"}
     monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))
@@ -691,7 +691,7 @@ def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, mo
         cc.set_cache_dir(None)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_record_entries_collects_only_persisted_entries(tmp_path, monkeypatch):
     manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
     monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))
@@ -711,7 +711,7 @@ def test_record_entries_collects_only_persisted_entries(tmp_path, monkeypatch):
         cc.set_cache_dir(None)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_manifest_separates_bound_compiler_and_arch_override(monkeypatch, tmp_path):
     from cudnn.frost import buffers
 
@@ -727,7 +727,7 @@ def test_manifest_separates_bound_compiler_and_arch_override(monkeypatch, tmp_pa
     assert len(set(entries)) == 3
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_in_process_memo_separates_forced_architecture(monkeypatch):
     monkeypatch.setattr(cc, "_compile_persistent", lambda *a, **k: object())
     monkeypatch.setattr(cc, "_record", lambda *a, **k: None)

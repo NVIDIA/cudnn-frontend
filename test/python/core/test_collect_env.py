@@ -15,7 +15,7 @@ def report():
     return collect_env_info()
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sections_present(report):
     for section in (
@@ -32,7 +32,7 @@ def test_sections_present(report):
         assert isinstance(report[section], dict)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_report_has_frontend_version(report):
     import cudnn
@@ -40,7 +40,7 @@ def test_report_has_frontend_version(report):
     assert report["cuDNN Frontend"]["cudnn-frontend"] == cudnn.__version__
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_report_has_loaded_backend(report):
     import cudnn
@@ -48,7 +48,7 @@ def test_report_has_loaded_backend(report):
     assert str(cudnn.backend_version()) in report["cuDNN Frontend"]["cudnn backend (loaded)"]
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_format_report(report):
     text = format_report(report)
@@ -56,7 +56,7 @@ def test_format_report(report):
     assert "==== Relevant Packages ====" in text
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_json_serializable(report):
     json.dumps(report)

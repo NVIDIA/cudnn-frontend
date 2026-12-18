@@ -35,7 +35,7 @@ def decoder_nodes():
     return branch.orelse[1:]
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("row", ROWS)
 def test_triangular_producer_consumer_offsets(row):
     # NumPy scalars retain the kernel's signed widths, including intermediates.
@@ -52,7 +52,7 @@ def test_triangular_producer_consumer_offsets(row):
     assert state["_off"] == expected
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("blocks", [1, 512, 1024, 1025, 2048])
 def test_triangular_tile_decoder(blocks):
     code = compile(ast.Module(body=decoder_nodes(), type_ignores=[]), "<tile decoder>", "exec")

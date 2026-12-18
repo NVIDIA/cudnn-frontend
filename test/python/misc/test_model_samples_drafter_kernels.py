@@ -54,7 +54,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 #: a launch of the lookup as the profiler names it: PyTorch's index-select kernel, its template arguments left out

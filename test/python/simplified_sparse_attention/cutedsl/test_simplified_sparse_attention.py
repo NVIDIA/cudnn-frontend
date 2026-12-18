@@ -149,7 +149,7 @@ def test_host_threads_share_stream(monkeypatch, key_length, stream_mode):
         assert_bitwise(result, reference)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_lazy_imports():
     subprocess.run(
         [
@@ -191,7 +191,7 @@ assert "cudnn.simplified_sparse_attention.cutedsl.kernels.phase1_dense_indexer_k
     )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", ["a_major", "b_major", "c_major"])
 def test_dense_tensor_layout_rejected_before_allocation(monkeypatch, name):
     from cudnn.simplified_sparse_attention.cutedsl.kernels.dense_gemm_sm100 import prepare_tensors
@@ -206,7 +206,7 @@ def test_dense_tensor_layout_rejected_before_allocation(monkeypatch, name):
         prepare_tensors((16, 32, 64, 1), cutlass.BFloat16, cutlass.BFloat16, **layouts)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("unroll,threads,blocks,expected", [(0, 512, 4, 2), (0, 1024, 2, 2), (0, 256, 1, 4), (1, 512, 4, 1), (8, 512, 4, 8)])
 @pytest.mark.parametrize("local_indices", [False, True])
 def test_prefill_constructor_settings(unroll, threads, blocks, expected, local_indices):
@@ -226,7 +226,7 @@ def test_prefill_constructor_settings(unroll, threads, blocks, expected, local_i
     assert kernel.subtract_row_start_on_output is local_indices
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_old_dsl_fails_before_kernel_import(monkeypatch):
     from cudnn.frost import buffers
 
@@ -235,7 +235,7 @@ def test_old_dsl_fails_before_kernel_import(monkeypatch):
         simplified_sparse_attention_reserve(128, 256, 512)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_jax_old_dsl_allows_inspection_but_rejects_execution():
     pytest.importorskip("jax")
     script = """
@@ -302,7 +302,7 @@ def test_selected_support_reference():
     check_reference(inputs, actual, backward=True)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_filtered_runtime_declines_before_allocation(monkeypatch):
     from cudnn.simplified_sparse_attention.cutedsl.kernels import indexer_forward_topk_fused_tcgen05 as fused
 

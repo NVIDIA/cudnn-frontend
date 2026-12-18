@@ -9,7 +9,7 @@ import pytest
 
 from cudnn.frost import pdl
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @dataclass(frozen=True)

@@ -267,7 +267,7 @@ def _step_kv_lens(n_blocks_max, rows, batch=4):
 # --------------------------------------------------------------------------------------------- host cells
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_query_row_map_is_a_bijection_and_the_head_sum_geometry_follows_the_head_count():
     """The (s, h) -> (m-tile, padded row) map the kernel loads its A fragments by: every (s, h) lands on exactly one padded row, every
     other padded row is a padding row (``row_of`` None), the inverse agrees; the heads of one query sit on the lane's two rows
@@ -317,7 +317,7 @@ def test_query_row_map_is_a_bijection_and_the_head_sum_geometry_follows_the_head
     assert sp.keys_per_warp is fd.keys_per_warp and sp.THREADS == fd.THREADS == 128 and sp.INDEX_HEAD_DIM == D
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_default_units_is_one_everywhere_and_the_rule_keeps_its_arguments():
     """The knob's default (fit on the 2026-10-21 decode ranking): ONE unit per warp on every cell -- the function keeps the step's key
     count, the SM count and the rows per sequence for a refit; the one-argument call still resolves."""
@@ -327,7 +327,7 @@ def test_default_units_is_one_everywhere_and_the_rule_keeps_its_arguments():
     assert fd.default_units_per_warp(8) == 1 and fd.default_units_per_warp(32768, 32) == 1 and fd.UNITS_DEFAULT in fd.UNITS_PER_WARP_CHOICES
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_validate_params_rejects_outside_the_envelope_and_accepts_inside():
     with pytest.raises(ValueError, match="s_q x h_i"):
         fd.validate_params(h_i=4, s_q=17, page_size=16, units_per_warp=1)
@@ -360,7 +360,7 @@ def test_validate_params_rejects_outside_the_envelope_and_accepts_inside():
         fd.validate_params(h_i=h_i, s_q=s_q, page_size=page, units_per_warp=units)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_moved_bytes_counts_the_streamed_rows_and_the_written_logits():
     """Two sequences of two rows: the compressed rows of a sequence are counted once (its last row's count), the logits per row."""
     n = fd.moved_bytes([9, 10, 0, 0], s_q=2, h_i=4, n_blocks_max=64, page_size=16, units_per_warp=1)
@@ -375,7 +375,7 @@ def test_moved_bytes_counts_the_streamed_rows_and_the_written_logits():
         fd.moved_bytes([1, 2, 3], s_q=2, h_i=4, n_blocks_max=64, page_size=16)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_compile_site_keys_on_the_module_digest():
     """The persistent compiled-plan cache needs a key: the kernel module names its own source identity (``FROST_SOURCE_DIGEST``, the
     file's sha256 prefix, the neighbours' line), so ``template_key`` yields one for the compile site -- ``None`` would send every compile

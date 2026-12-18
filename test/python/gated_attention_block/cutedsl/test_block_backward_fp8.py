@@ -238,7 +238,7 @@ _MX_EXECUTE_KWARGS = ("h_t", "h_t_sf", "w_qkvg_t", "w_qkvg_t_sf")
 _FP4_EXECUTE_KWARGS = ("w_o_t", "w_o_t_sf")  # the fp4 weight modes' appended pair, after the MXFP8 artifacts
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_fp8_surface_is_an_appended_keyword_only_tail():
     """Host, no GPU: the quantized backward's parameters are the LAST parameters of ``__init__``, ``execute`` and the convenience
     wrapper -- the fp8 tail directly followed by the MXFP8 backward's four appended artifacts and the fp4 weight modes' two on
@@ -469,7 +469,7 @@ _LAUNCH_EXPECTATIONS = [
 ]
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_fp8_launch_formula_reproduces_the_declared_counts():
     """Host, no GPU: the formula over the matrix cells' facts (c = 1, one dQ launch per chunk under the single-launch dQ
     rendering, no zero-fill at the plain causal / dense cells) gives the declared counts -- 15 at the bitwise cell (norm,
@@ -937,7 +937,7 @@ def _floored_flip_fixture(flip_cols: tuple = (7, 4000), *, t: int = 5, seed: int
     return res, {"dqkvg8": codes}, {"dw_qkvg": ref64}, flip_ev
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_fp8_floored_row_budget_guard_rejects_a_corrupted_row():
     """The tiny-``T`` form's mutation pin (host, no device).  At the row budget's FLOOR the count bound is not asserted, so the
     attribution conditions alone would accept ANY error in a flip-touched row: two legitimate single-step flips (``_floored_flip_fixture``)
@@ -1438,7 +1438,7 @@ def _run_sdpa_flip_form(f, what_suffix="(the bf16 bound form)") -> float:
     )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @_SDPA_FLIP_MATRIX
 def test_sdpa_stage_flip_form_accepts_one_proven_flip(kind, capsys):
     """The control, with its RED half: one planted e4m3 midpoint flip (``x = 12.5``, codes ``+12 -> +13``, step ``+1 x flip_unit``) times an
@@ -1462,7 +1462,7 @@ def test_sdpa_stage_flip_form_accepts_one_proven_flip(kind, capsys):
     assert re.search(r"the residual after it 0\.[0-9]+ \(0 cells outside after\)", out), out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @_SDPA_FLIP_MATRIX
 def test_sdpa_stage_flip_form_catches_nothing_new_below_the_bound(kind, capsys):
     """An operand row of amplitude 0.25 keeps the same flip INSIDE the bound (0 d-rows outside): the form returns exactly what
@@ -1478,7 +1478,7 @@ def test_sdpa_stage_flip_form_catches_nothing_new_below_the_bound(kind, capsys):
     assert "flip-structured" not in out and "%%%%" not in out, out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @_SDPA_FLIP_MATRIX
 @pytest.mark.parametrize(
     "off_midpoints, said",
@@ -1496,7 +1496,7 @@ def test_sdpa_stage_flip_form_rejects_a_row_with_no_near_midpoint_intermediate(k
     assert "is NOT one flipped fp8 intermediate" in out and said in out, out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @_SDPA_FLIP_MATRIX
 def test_sdpa_stage_flip_form_rejects_three_flips(kind, capsys):
     """Three flips of the planted code: the one-flip candidate leaves a two-flip residual -- twice the visible term -- so the row fails
@@ -1508,7 +1508,7 @@ def test_sdpa_stage_flip_form_rejects_three_flips(kind, capsys):
     assert "which predicts the row to max |residual| / tol = " in out, out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_sdpa_stage_flip_form_rejects_a_fraction_of_a_flip_by_the_fit_alone(capsys):
     """dV, the finest step (``1 / 2^FP8_SCALE_S_LOG2``): 1.6 flips of the planted code with the 0.6-flip residual HIDDEN inside the bound and
     inside bf16's rounding on every cell (the precondition), so the tolerance and the rounding conditions both hold and ONLY the
@@ -1521,7 +1521,7 @@ def test_sdpa_stage_flip_form_rejects_a_fraction_of_a_flip_by_the_fit_alone(caps
     assert re.search(r"which fits the row as 1\.6[0-9] flips of itself", out), out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @_SDPA_FLIP_MATRIX
 def test_sdpa_stage_flip_form_rejects_a_flip_touched_row_with_a_corrupted_cell(kind, capsys):
     """A legitimate flip plus 0.05 of garbage on three cells of its row: the proof's tolerance condition fails on those cells -- a flip
@@ -1533,7 +1533,7 @@ def test_sdpa_stage_flip_form_rejects_a_flip_touched_row_with_a_corrupted_cell(k
     assert "which predicts the row to max |residual| / tol = " in out, out
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @_SDPA_FLIP_MATRIX
 def test_sdpa_stage_flip_form_residual_guard_rejects_what_a_permissive_proof_accepts(kind, monkeypatch, capsys):
     """Condition (4) stands on its own.  With the proof REPLACED by one that attributes every bad row to the planted flip whatever the
@@ -1554,7 +1554,7 @@ def test_sdpa_stage_flip_form_residual_guard_rejects_what_a_permissive_proof_acc
         _run_sdpa_flip_form(f_bad, "(permissive proof, corrupted row)")
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @_SDPA_FLIP_MATRIX
 def test_sdpa_stage_flip_form_holds_the_row_budget_floor(kind, capsys):
     """Two legitimate flips in two d-rows at the row budget's FLOOR (32 d-rows x 32 keys: ``1e-5 x rows x keys < 1``, budget 1): the
@@ -1574,7 +1574,7 @@ def test_sdpa_stage_flip_form_holds_the_row_budget_floor(kind, capsys):
     assert "%%%%" not in capsys.readouterr().out  # no proof ran
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_both_sdpa_stage_pins_take_the_flip_structured_form():
     """The dense and the packed suites hold the SDPA stage's bf16 output to ONE form: each stage block calls
     ``_assert_sdpa_stage_flip_structured`` with ``kind=`` and ``keys=``, and no plain ``_assert_grad_close`` on the ``(the bf16 bound

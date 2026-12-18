@@ -153,7 +153,7 @@ def _assert_gather(cx: _Cache, kv_lens, t, kbar, label):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d, elem_bytes, pool, threads, match",
     [
@@ -169,7 +169,7 @@ def test_validate_gather_shape_rejects(d, elem_bytes, pool, threads, match):
         validate_gather_shape(d, elem_bytes, pool, threads)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_validate_gather_shape_accepts_the_indexer_geometry_and_the_report_values_are_distinct():
     validate_gather_shape(_D, 2, _POOL, 128)
     validate_gather_shape(_D, 1, _POOL, 128)
@@ -177,7 +177,7 @@ def test_validate_gather_shape_accepts_the_indexer_geometry_and_the_report_value
     assert moved_bytes(32768, _D) == 2 * 32768 * _D * 2 and moved_bytes(10, _D, elem_bytes=1) == 2 * 10 * _D
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_compile_rejects_unsupported_cache_dtypes():
     with pytest.raises(ValueError, match="bf16 / f16 or torch.float8_e4m3fn"):
         compile_qsa_kbar_gather(dtype=torch.float32)

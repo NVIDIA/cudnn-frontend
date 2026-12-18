@@ -12,7 +12,7 @@ import pytest
 import cudnn
 import cudnn._plan_serdes as ps
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _sdpa_graph(**extra):

@@ -208,7 +208,7 @@ def test_declaration_facts_of_the_e4m3_mode(s_q):
     assert dense.kv_cache_e4m3 and isinstance(dense._cache_write, _QuantizedCacheWrite) and dense.qsa is None
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_carve_without_the_attribute_is_byte_identical_and_the_e4m3_slots_append():
     g, _ = _geom(GEOM_SMALL)
     base = _plan_workspace(g, 2, 4, BF16, False, False, True)
@@ -224,7 +224,7 @@ def test_the_carve_without_the_attribute_is_byte_identical_and_the_e4m3_slots_ap
         _plan_workspace(g, 2, 4, BF16, False, False, False, upcast_items=4)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_typed_declines_of_the_e4m3_mode():
     """Every decline by name, device-free (the declaration never touches the device); the mirror images included."""
     dec = _declare
@@ -398,7 +398,7 @@ def test_execute_form_checks_of_the_e4m3_mode():
             plain.execute(mk(B, s_q, g.d_model), **dict(common, block_ids=per_token_ids, slot_mapping=None, kv_lens=None, k_scale=one, v_scale=one))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_envelope_names_the_pool_dtypes():
     """``decode.kv_cache_dtypes``: the activation dtype always; e4m3 on a QsaSpec geometry with bf16 activations only."""
     g, _ = _geom(GEOM_SMALL)

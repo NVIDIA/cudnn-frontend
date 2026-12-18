@@ -148,6 +148,7 @@ def _build_one_sided_block_scale_graph(*, fake_a, raw_dt, scaled_dt, sf_dt, bloc
     return g, A, B, SF, C
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_rejects_virtual_quantizer_outputs():
     """The GEMM consumes explicit packed inputs; it never hides a producer."""
     m = n = k = 128
@@ -355,6 +356,7 @@ _SUPPORTED_BS_CASES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("a_dt,sf_dt,b_dt,bs", _SUPPORTED_BS_CASES)
 def test_block_scale_matmul_gate_accepts_supported(a_dt, sf_dt, b_dt, bs):
     from cudnn.gemm.frost.compiler import _check_block_scale_supported
@@ -387,6 +389,7 @@ def test_block_scale_matmul_gate_accepts_mixed_mxfp8_mxfp4(a_dt, b_dt, monkeypat
     assert assigned64["b_smem_dtype"] == C.DTYPE_TO_CUTLASS[_DTYPE_FROM_CUDNN[b_dt]]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fake_a", [True, False], ids=["raw_fp8_a", "raw_fp8_b"])
 def test_one_sided_dequant_normalizes_to_existing_block_scale_case(fake_a):
     g, A, B, SF, C_out = _build_one_sided_block_scale_graph(
@@ -411,6 +414,7 @@ def test_one_sided_dequant_normalizes_to_existing_block_scale_case(fake_a):
     C._check_block_scale_supported(chain, "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_one_sided_dequant_does_not_expand_the_registry_cases():
     # Normalizing raw FP8 x NVFP4 creates a full per-side key, but that key is
     # intentionally absent from _BLOCK_SCALE_CASES.  The fake mark must not
@@ -494,6 +498,7 @@ def test_one_sided_dequant_e2e(fake_a, scaled_kind, config_name):
     torch.testing.assert_close(out.float().view(M, N), a_ref @ b_ref.T, rtol=2e-2, atol=2e-1)
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_gate_rejects_mismatches():
     from cudnn.gemm.frost.compiler import _check_block_scale_supported
 
@@ -521,6 +526,7 @@ def test_block_scale_matmul_gate_rejects_mismatches():
         )
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_gate_rejects_wrong_arch(monkeypatch):
     """The nvfp4 COMBO is arch-free (it exists on the whole sm100 family and
     is not an MMA_GPU_ARCH_SPECIAL_CASES entry); a wrong-family GPU is
@@ -537,6 +543,7 @@ def test_block_scale_matmul_gate_rejects_wrong_arch(monkeypatch):
 # Analyzer pattern matching (no GPU)
 
 
+@pytest.mark.cpu_only_test
 def test_analyze_detects_nvfp4_block_scale_matmul():
     chain = analyze(_build_nvfp4_graph(128, 256, 256, block_size=16))
     assert chain.has_block_scale
@@ -557,6 +564,7 @@ def test_analyze_detects_nvfp4_block_scale_matmul():
     assert bs.sf_dtype_a == "fp8_e4m3" and bs.sf_dtype_b == "fp8_e4m3"
 
 
+@pytest.mark.cpu_only_test
 def test_analyze_detects_mxfp8_block_scale_matmul():
     chain = analyze(
         _build_nvfp4_graph(
@@ -576,6 +584,7 @@ def test_analyze_detects_mxfp8_block_scale_matmul():
     assert bs.sf_scale_format == 1
 
 
+@pytest.mark.cpu_only_test
 def test_analyze_detects_mxfp4_block_scale_matmul():
     chain = analyze(_build_nvfp4_graph(128, 256, 256, block_size=32, sf_dt=cudnn.data_type.FP8_E8M0))
     bs = chain.block_scale
@@ -584,6 +593,7 @@ def test_analyze_detects_mxfp4_block_scale_matmul():
     assert bs.mma_block_scale_kind == "MXF4NVF4"
 
 
+@pytest.mark.cpu_only_test
 def test_plain_matmul_has_no_block_scale_matmul():
     g = cudnn.pygraph(
         io_data_type=cudnn.data_type.BFLOAT16,
@@ -938,6 +948,7 @@ def _narrow_n_config(width, *, m_blocks=1, cluster="1x1", swap=False, mma_k=32):
     return f"CONFIG_sm100_{128 * m_blocks}x{width}x128_128x{width}x{mma_k}_cluster{cluster}_1ctamma" + ("_swapAB" if swap else "")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", range(8, 128, 8))
 def test_narrow_n_geometry(width):
     """Admit every supported eight-column step as a real block-scale geometry."""
@@ -1054,6 +1065,7 @@ def test_narrow_n_replay_changed_extents_and_capture(shape_flag, monkeypatch):
     torch.testing.assert_close(out[0], (ref * 2).half(), atol=2e-1, rtol=2e-2)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", [16, 32, 64, 96])
 def test_narrow_n_pair_mma_stays_declined(width):
     """Keep narrow scale-factor geometry restricted to supported CTA-group modes."""
@@ -1298,6 +1310,7 @@ def test_cluster_splitk_mixed_width_k_tiles_after_swap():
     assert plan._compiled.config.cluster_k_reduce and plan.workspace_bytes == 0
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_splitk_auto_select_and_quant_reject():
     from cudnn.gemm.frost.graph_analyzer import analyze_with_binding
 
@@ -1847,6 +1860,7 @@ def test_block_scale_matmul_reduction_strided_output(mode, red_dims, red_stride,
     )
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_reduction_rejects_int32():
     g = _build_block_scale_reduction_graph(
         128,
@@ -2081,6 +2095,7 @@ def test_block_scale_sf_rule_is_on_the_instruction_tile() -> None:
     assert "mma_tile_m % 128" in str(e.value)
 
 
+@pytest.mark.cpu_only_test
 def test_catalog_has_sm103_geometries():
     sm103 = [c for c in CATALOG if c.pipeline == "sm103"]
     # 2 cta_n × (15 single-CTA clusters + 10 even-M CTA-pair clusters).
@@ -2093,6 +2108,7 @@ def test_catalog_has_sm103_geometries():
     assert by_name(_CFG_128).geometry_name == "128x128x384_128x128x48_cluster1x1_1ctamma"
 
 
+@pytest.mark.cpu_only_test
 def test_config_families():
     """Validate the family-specific geometry constraints without changing requested axes."""
 
@@ -2148,6 +2164,7 @@ def test_config_families():
     assert all(isinstance(c, ConfigSm100) for c in CATALOG if c.pipeline == "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_validate_block_scale_config_arch_fork():
     """Apply the correct K-tile constraints for each block-scale pipeline."""
     validate_block_scale_config(by_name(_CFG_128), 16, 768)
@@ -2189,6 +2206,7 @@ def _bs_chain(combo="nvfp4", M=256, N=256, K=1536):
     return _build_nvfp4_graph(M, N, K, block_size=bs, sf_dt=sf_dt, a_dt=a_dt)
 
 
+@pytest.mark.cpu_only_test
 def test_select_template_dispatches_on_config_arch():
     """Select templates by the config family while preserving graph compatibility."""
     chain = analyze(_bs_chain())
@@ -2233,6 +2251,7 @@ def test_select_template_dispatches_on_config_arch():
         select_template(chain, imposter)
 
 
+@pytest.mark.cpu_only_test
 def test_sm103_template_rejects_mxfp8(_pretend_sm103):
     """mxfp8 is absent from the sm103 family's MMA_TYPE_SUPPORT existence set
     (the K=48B UTCOMMA has no fp8 variant) — expressed as data, not code."""
@@ -2242,6 +2261,7 @@ def test_sm103_template_rejects_mxfp8(_pretend_sm103):
     assert reason is not None and "sm103" in reason and "does not support" in reason
 
 
+@pytest.mark.cpu_only_test
 def test_sm103_template_accepts_fp4(_pretend_sm103):
     tmpl = next(t for t in TEMPLATES if t.pipeline == "sm103" and t.graph_type is GraphType.BLOCK_SCALE_MATMUL)
     for combo in ("nvfp4", "mxfp4"):
@@ -2250,6 +2270,7 @@ def test_sm103_template_accepts_fp4(_pretend_sm103):
         assert tmpl.accepts(chain, by_name(_CFG_256)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_mma_gpu_arch_special_cases(monkeypatch):
     """Most combos are arch-free (template family gate decides); the rare
     instruction-level exceptions live in MMA_GPU_ARCH_SPECIAL_CASES — int8
@@ -2277,12 +2298,14 @@ def test_mma_gpu_arch_special_cases(monkeypatch):
     assert kr.mma_arch_reject(bf16_chain, kr.GraphType.MATMUL, "sm100") is None
 
 
+@pytest.mark.cpu_only_test
 def test_jit_rejects_wrong_active_arch(monkeypatch):
     monkeypatch.setattr(C, "_current_arch", lambda: 100)
     with pytest.raises(NotImplementedError, match=r"103 <= SM < 110.*sm_100"):
         jit_from_cudnn_graph(_bs_chain(), **_sm103_kw(_CFG_128))
 
 
+@pytest.mark.cpu_only_test
 def test_sm103_rejects_multi_mma_m():
     """The sm103 chunk pipeline has NOT been adapted to a CTA tile spanning
     several MMA instructions along M: it miscomputes (A reads unwritten SMEM in
@@ -2311,6 +2334,7 @@ def test_sm103_multi_mma_m_is_declined_not_miscomputed():
         jit_from_cudnn_graph(_bs_chain(), **_sm103_kw("CONFIG_sm103_256x128x384_128x128x48_cluster1x1"))
 
 
+@pytest.mark.cpu_only_test
 def test_tma_alignment_unified():
     """ONE alignment rule for every pipeline: contiguous extent × elem bits
     must be a multiple of 128 (the TMA 16-byte stride encode)."""
@@ -2573,6 +2597,7 @@ def _sm107_kw(config_name, cta_group=1):
     return dict(config=dataclasses.replace(by_name(config_name), cta_group=cta_group))
 
 
+@pytest.mark.cpu_only_test
 def test_catalog_carries_both_mma_k_widths():
     """The 64-byte MMA K is a geometry AXIS of the sm100 family, crossed over the
     same M / N / cluster enumeration as the 32-byte one — not a family of its own."""
@@ -2594,6 +2619,7 @@ def test_catalog_carries_both_mma_k_widths():
     assert all(c.cta_tile_k_bytes % c.mma_tile_k_bytes == 0 for c in CATALOG)
 
 
+@pytest.mark.cpu_only_test
 def test_a_pipeline_that_fixes_its_k_width_still_does():
     """Folding sm107 in widened sm100 to {32, 64}; it did not make the axis free
     for families whose MMA instruction dictates it."""
@@ -2633,6 +2659,7 @@ def test_a_pipeline_that_fixes_its_k_width_still_does():
         cfg(ConfigSm100, "sm100", 128, 48)
 
 
+@pytest.mark.cpu_only_test
 def test_k64_geometry_pairs_with_the_sm100_template(_pretend_sm107):
     """The 64-byte MMA-inst K is a geometry axis of the sm100 family, not a
     family of its own — both widths render from the same template."""
@@ -2646,6 +2673,7 @@ def test_k64_geometry_pairs_with_the_sm100_template(_pretend_sm107):
     assert select_template(chain, sm100_cfg).file == "sm100_block_scale_matmul.py"
 
 
+@pytest.mark.cpu_only_test
 def test_k64_is_rejected_on_older_blackwell(monkeypatch):
     """The width is SILICON: the gate reads the ACTIVE arch, not the family."""
     monkeypatch.setattr(C, "_current_arch", lambda: 100)
@@ -2931,6 +2959,7 @@ def test_e5m3_quant_epilogue(config_name, scale_reorder):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_e5m3_quant_rejects_off_sm107(monkeypatch):
     """...and off sm_107 it declines cleanly rather than emitting PTX ptxas
     would reject."""
@@ -2978,6 +3007,7 @@ def test_sm107_mxfp8_m_major_a_n_major_b(config_name):
     test_mxfp8_m_major_a_n_major_b(config_name, 256, 256, 512)
 
 
+@pytest.mark.cpu_only_test
 def test_auto_path_takes_the_64_byte_mma_k_on_10_7(monkeypatch):
     """The auto path picks the 64-byte block-scale MMA on the silicon that
     issues it. It is a K-WIDTH choice inside one pipeline, not a family choice:
@@ -3041,6 +3071,7 @@ def _e5m3_graph(M, N, K, block_size, **kw):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_e5m3_analyzer_reads_the_scale_dtype(block_size):
     bs = analyze(_e5m3_graph(256, 256, 512, block_size)).block_scale
@@ -3050,6 +3081,7 @@ def test_e5m3_analyzer_reads_the_scale_dtype(block_size):
     assert bs.sf_scale_format == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "sf_dt,sf_name", [(cudnn.data_type.FP8_E4M3, "fp8_e4m3"), (cudnn.data_type.FP8_E8M0, "fp8_e8m0"), (cudnn.data_type.FP8_E5M3, "fp8_e5m3")]
 )
@@ -3119,6 +3151,7 @@ def test_fp4_all_scale_block_corners_numerics(config_name, sf_dt, sf_name, block
     torch.testing.assert_close(c[0], (a_s @ b_s.t()).to(torch.float16), atol=2e-1, rtol=2e-2)
 
 
+@pytest.mark.cpu_only_test
 def test_gpu_gated_cases_are_narrowed_everywhere():
     """The load-bearing invariant behind putting the GPU-gated fp4 cases in the
     ordinary case sets: EVERY one of them, on EVERY pipeline that carries it,
@@ -3150,6 +3183,7 @@ def test_gpu_gated_cases_are_narrowed_everywhere():
     assert not bad, f"GPU-gated cases missing their {_GPU_GATED_RANGES} narrowing: {bad}"
 
 
+@pytest.mark.cpu_only_test
 def test_dtype_and_mma_arch_gates_are_independent():
     """A narrow DTYPE and a narrow MMA INSTRUCTION are separate facts that happen
     to share a range today. Keep both: the dtype's range can widen on a later
@@ -3167,6 +3201,7 @@ def test_dtype_and_mma_arch_gates_are_independent():
                 assert MMA_GPU_ARCH_SPECIAL_CASES.get(key) == _GPU_GATED_RANGES, f"{key} lost its independent MMA-instruction narrowing"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sf_name,block_size", sorted(_GPU_GATED_FP4_CASES))
 @pytest.mark.parametrize("pipeline", ["sm100", "sm103"])
 def test_gpu_gated_cases_reject_off_sm107(pipeline, sf_name, block_size, monkeypatch):
@@ -3186,6 +3221,7 @@ def test_gpu_gated_cases_reject_off_sm107(pipeline, sf_name, block_size, monkeyp
         assert f"sm_{arch}" in reason and "107 <= SM < 110" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_dtype_gated_scales_reject_off_sm107(block_size, monkeypatch):
     """The dtype gate bites wherever the dtype is NAMED — it reads the chain, so
@@ -3308,6 +3344,7 @@ def _sm120_bs_template():
     return tmpl
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_block_scale_registry_wiring():
     """The sm120 block-scale template: registered under the dense template's
     class, own MMA-type table, routed to by the config family alone; fp4 stays
@@ -3374,6 +3411,7 @@ def test_sm120_block_scale_registry_wiring():
     assert tmpl._extra_reject(chain_mn, cfg) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fake_a", [True, False], ids=["raw-a", "raw-b"])
 def test_sm120_rejects_one_sided_mxfp8_without_identity_scale(fake_a):
     """The normalized MMA key stays generic, but sm120 cannot yet materialize
@@ -3405,6 +3443,7 @@ def test_sm120_rejects_one_sided_mxfp8_without_identity_scale(fake_a):
             jit_from_cudnn_graph(g, config=by_name(_SM120_BS_128))
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_block_scale_config_rules():
     """validate_block_scale_config_sm120: the CTA tile is a multiple or a divisor
     of the 128-row SF block, and the K row is one 128-byte span. Whether the SF
@@ -3428,6 +3467,7 @@ def test_sm120_block_scale_config_rules():
     assert "divisor of 128" in _sm120_bs_template()._config_reject(chain, by_name("CONFIG_sm120_128x192x128_16x16x32_cluster1x1_warps4x2"))
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_block_scale_k_major_tile_fits_one_tma_box():
     """A K-major operand is one [cta_k, CTA extent] TMA box per stage, and
     cuTensorMapEncodeTiled refuses a box dimension above 256 when the host stub
@@ -3796,6 +3836,7 @@ def test_sm100_mxfp8_partial_scale_block_call_is_refused():
     _check_mxfp8_partial_scale_block_call_is_refused(_SM100_BS_128)
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_analyze_graph_declines_signed_negative_scale():
     """Host-only, so every lane runs it: the sm120 tree's ``_analyze_graph`` declines
     ``is_negative_scale=True`` on either operand's E4M3 scales before any architecture-dependent
@@ -3838,6 +3879,7 @@ def test_sm120_block_scale_declines_signed_negative_scale():
         assert not any(g.get_plan_name_at_index(i).startswith("frost_gemm") for i in range(g.get_execution_plan_count()))
 
 
+@pytest.mark.cpu_only_test
 def test_sm100_analyze_graph_declines_signed_negative_scale():
     """Host-only: the sm100 tree's ``_analyze_graph`` declines ``is_negative_scale=True`` on either
     operand's E4M3 scales, as the sm120 tree does. The same graph without it, and a flagged E8M0
@@ -4210,6 +4252,7 @@ def test_sm120_block_scale_refuses_sf_declared_for_another_problem_size(route):
         torch.testing.assert_close(out, ref, atol=2e-1, rtol=2e-2, msg=lambda m, s=tuple(sf.shape), r=sf_rows: f"SF {s}, SF override rows {r}: {m}")
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_block_scale_sf_check_leaves_an_empty_call_to_the_launch_path():
     """The execute-time check above judges where the template would read the declared scale factors at the call's size.
     A call with no row, no column or no whole scale block along K (K below the block size) reads none, so the check

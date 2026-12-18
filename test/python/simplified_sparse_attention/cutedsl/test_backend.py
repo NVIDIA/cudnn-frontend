@@ -12,7 +12,7 @@ import torch
 
 from cudnn.simplified_sparse_attention.cutedsl import backend as cute_backend
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize(

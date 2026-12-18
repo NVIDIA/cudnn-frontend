@@ -5,7 +5,7 @@
 
 import pytest
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("name", ["hstu_attention_forward", "hstu_attention_backward", "hstu_lmsd_forward", "hstu_lmsd_backward"])

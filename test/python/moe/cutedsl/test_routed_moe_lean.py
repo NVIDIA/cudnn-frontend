@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_lean_sources_have_no_unproved_placeholders():
     project = Path(__file__).with_name("lean")

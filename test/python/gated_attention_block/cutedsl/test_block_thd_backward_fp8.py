@@ -656,7 +656,7 @@ def test_thd_fp8_backward_declines_an_mxquantspec():
     assert "external_delta" not in msg, msg
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_thd_fp8_floored_m_form_guard_rejects_a_corrupted_row():
     """The (M) layer's tiny-``T`` form has the dense suite's magnitude guard (host, no device): on ``_floored_flip_fixture``'s inputs --
     two legitimate single-step ``dqkvg8`` flips, exactly their two ``dW_qkvg`` rows outside the bf16 bound at a row budget of one --

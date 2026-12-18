@@ -174,7 +174,7 @@ def _run_training(geom_kw, batch, seq_len, *, save_mode, seq_lens=None, with_pre
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_saved_slab_views_are_strided_views_of_the_slab():
     """``(q_pre, gate, k_pre, v)`` as ``[B, S, heads, D]`` VIEWS: same storage, token stride ``n_qkvg``, head stride
     ``d_head``, storage offsets at ``qkvg_offsets`` -- and each equals the plain column slice of the ``[B, S, N]`` slab.
@@ -398,7 +398,7 @@ _SNAPSHOT = {
 }
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arm", list(_SNAPSHOT_ARMS))
 @pytest.mark.parametrize("shape", list(_SNAPSHOT_SHAPES))
 def test_workspace_layout_is_byte_identical_without_want_saved(shape, arm):
@@ -413,7 +413,7 @@ def test_workspace_layout_is_byte_identical_without_want_saved(shape, arm):
     assert lay == _plan_workspace(geom, b, s, torch.bfloat16, False, False, inplace, want_saved=False, saved_gate_copy=False, **kw)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shape", list(_SNAPSHOT_SHAPES))
 def test_workspace_layout_under_want_saved(shape):
     """``want_saved`` on the bf16 out-of-place layout: ``o`` is gone (the SDPA writes ``saved.o``), ``o_gated`` is
@@ -1058,7 +1058,7 @@ def _quant_oracle_out(r):
     return gated_attention_block_mxfp8_reference(r.inp, rg, descale_w_o=r.spec.descale_w_o, scale_o=r.spec.scale_o)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shape", list(_SNAPSHOT_SHAPES))
 @_FAMILY
 def test_workspace_layout_under_want_saved_quantized(shape, family):

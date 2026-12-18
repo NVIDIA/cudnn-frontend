@@ -54,7 +54,7 @@ from cudnn.gemm.frost.kernel_registry import select_template
 from cudnn.gemm.frost.sm100 import compiler as C100
 from cudnn.gemm.frost.tile_config import CATALOG, by_name
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # max(optin 227 KiB, oversized 327 KiB) -- what tile_config._sm_smem_budget_bytes_of
 # reports on cc 10.7, and the budget every failing GPU test was sized against.

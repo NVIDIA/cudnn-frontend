@@ -175,7 +175,7 @@ def test_sm90_blk128_rejects_old_dsl_before_kernel_import(monkeypatch):
         ops.block_sparse_attention_forward(q, k, v, ids, count, sparse_block_size=128)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(("seqlen_k", "expected"), [(4 * 64, False), (4 * 64 - 1, True)])
 def test_sm100_blk64_detects_partial_kv_tail(seqlen_k, expected):
@@ -187,7 +187,7 @@ def test_sm100_blk64_detects_partial_kv_tail(seqlen_k, expected):
     assert interface._sm100_blk64_has_partial_kv_tail(k, v) is expected
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_static_compile_key_tracks_tensor_type():
     import_bsa()
@@ -232,7 +232,7 @@ def test_sm120_blk64_builds_static_compile_key(monkeypatch):
         )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("heads", "seqlen", "count", "expected_splits"),
@@ -292,7 +292,7 @@ def test_sm100_blk64_auto_split_counts_stay_valid(monkeypatch):
                 assert splits in {1, 2, 4, 8, 16}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm100_blk64_split_workspace_fallback(monkeypatch):
     import_bsa()
@@ -472,7 +472,7 @@ def test_backward_sm90_blk128_zeroes_workspace_before_csr_build(monkeypatch, buc
         torch.testing.assert_close(got.double(), expected, atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("num_q_blocks", [1, 2999, 3000, 4097, 8192, 65536])
 def test_backward_sm100_blk64_auto_bucket_is_a_valid_choice(num_q_blocks):
@@ -487,7 +487,7 @@ def test_backward_sm100_blk64_auto_bucket_is_a_valid_choice(num_q_blocks):
 # ---- Sage FP8 forward
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_fp8_public_exports_do_not_eagerly_import_quantizer():
     private_module = "cudnn.block_sparse_attention._fp8_quant"
@@ -504,7 +504,7 @@ def test_fp8_public_exports_do_not_eagerly_import_quantizer():
     assert private_module not in sys.modules
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("version", "expected"),
@@ -521,7 +521,7 @@ def test_fp8_cutedsl_version_parser(monkeypatch, version, expected):
     assert interface._cutlass_dsl_version() == expected
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_cutedsl_version_parse_is_memoised_per_version_string(monkeypatch):
     """The entry points gate on the DSL version before every launch, so a version string is parsed once and then
@@ -544,7 +544,7 @@ def test_cutedsl_version_parse_is_memoised_per_version_string(monkeypatch):
     assert memo == {"4.9.3+cu13": (4, 9, 3), "4.10.0": (4, 10, 0)}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("version", ("4.5.0", "4.6.0"))
 def test_fp8_blk64_dsl_gate_precedes_quantizer_import(monkeypatch, version):
@@ -588,7 +588,7 @@ def test_fp8_sm120_per_token_dsl_gate(monkeypatch):
         ops.block_sparse_attention_fp8_forward(q, q, q, indices, sparse_block_size=128, k_quant_block_size=1)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_fp8_interface_quantizes_before_private_launch(monkeypatch):
     interface = importlib.import_module("cudnn.block_sparse_attention._interface")
@@ -879,7 +879,7 @@ def test_fp8_quantized_inputs_require_fully_contiguous_bhsd():
         )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("heads", "seqlen_q", "topk", "expected_splits"),
@@ -941,7 +941,7 @@ def test_fp8_sm100_blk64_auto_split_uses_workspace_fallback(monkeypatch):
         )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_fp8_split_workspace_estimate_uses_bf16_output_size():
     import_bsa()

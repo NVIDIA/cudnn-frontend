@@ -11,7 +11,7 @@ import pytest
 
 import cudnn
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def test_handle_skips_backend_call_when_unchanged(monkeypatch):

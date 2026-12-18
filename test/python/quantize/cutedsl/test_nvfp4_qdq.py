@@ -82,7 +82,7 @@ def _internal_amax(xs: list[torch.Tensor]) -> torch.Tensor:
     )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_nvfp4_qdq_exposed_through_semantic_ops_namespace():
     expected = ("nvfp4_qdq_forward", "nvfp4_qdq_grouped_forward")

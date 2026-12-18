@@ -90,7 +90,7 @@ def test_head_jit_gradient(data):
     np.testing.assert_array_equal(forward(-x), -expected)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_public_exports():
     from cudnn.ops import mhc
 
@@ -106,7 +106,7 @@ def test_public_exports():
         assert getattr(mhc, name) is getattr(api, name)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_validation_before_native_load(monkeypatch):
     monkeypatch.setattr(api, "_build", lambda *a: pytest.fail("invalid input reached native loader"))
     with pytest.raises(ValueError, match="x\\[T,4,H\\]"):

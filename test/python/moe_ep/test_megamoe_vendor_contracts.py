@@ -4,7 +4,7 @@
 import pytest
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_combine_push_requires_packed_byte_rows():
     import cutlass
@@ -26,7 +26,7 @@ def test_combine_push_requires_packed_byte_rows():
         role.validate_src_pool(make_fake_tensor(cutlass.BFloat16, (2, width), (width, 1)))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "ring_blocks,gated_warps,release_percent,reject",
@@ -78,7 +78,7 @@ def test_token_comm_ring_requires_an_ungated_retirement_path(ring_blocks, gated_
         TokenCommNonDeterministic(problem, impl)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_padded_route_pool_counts_repeated_experts():
     from cudnn.moe_ep._megamoe_backend.cutedsl_src.helpers.utils import worst_case_padded_rows

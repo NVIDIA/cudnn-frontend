@@ -182,7 +182,7 @@ _ROWS = {"fp8": (_fp8_backward_graph, "SDPA_FP8_BWD"), "mxfp8": (_mxfp8_backward
 # --------------------------------------------------------------------------- tier 1: the python graph + the analyzer (no device)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("row", sorted(_ROWS))
 def test_declared_totals_are_analyzer_facts(row):
     """The ragged quantized backward node records the two totals and ``graph_analyzer`` reports them as facts -- what the
@@ -201,7 +201,7 @@ def test_declared_totals_are_analyzer_facts(row):
     assert facts.max_total_seq_len_kv == _T_KV
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("row", sorted(_ROWS))
 def test_omitting_the_totals_keeps_the_old_facts(row):
     """Without the kwargs nothing changes: the node carries no such params and the facts read None (infer from geometry)."""
@@ -216,7 +216,7 @@ def test_omitting_the_totals_keeps_the_old_facts(row):
     assert facts.thd and facts.max_total_seq_len_q is None and facts.max_total_seq_len_kv is None
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("row", sorted(_ROWS))
 def test_totals_on_a_dense_graph_are_refused_by_the_python_validator(row, monkeypatch):
     """The totals describe a packed layout; on a dense graph the SDPA family's python-native validator refuses them (the
@@ -235,7 +235,7 @@ def test_totals_on_a_dense_graph_are_refused_by_the_python_validator(row, monkey
 # --------------------------------------------------------------------------- tier 2: the binding signature (no device)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("method", ["sdpa_fp8_backward", "sdpa_mxfp8_backward"])
 def test_bindings_take_the_totals_as_trailing_keywords(method):
     """Append-only public signature: the two totals come LAST, after ``dSink_token``, defaulting to None -- positional callers

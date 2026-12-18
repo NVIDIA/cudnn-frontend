@@ -65,7 +65,7 @@ _CROSS_DEVICE = [
 ]
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "cc,declined",
     [((8, 0), _GATE), ((9, 0), None), ((10, 0), None), ((10, 3), None), ((11, 0), _NO_TARGET), ((12, 0), _GATE), ((12, 1), _GATE)],
@@ -84,7 +84,7 @@ def test_score_recompute_capability_gate(monkeypatch, cc, declined):
         api._check_score_arch(_score_plan())
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("by_ordinal,declined", _CROSS_DEVICE)
 def test_score_recompute_gate_follows_the_operand_device(monkeypatch, by_ordinal, declined):
     try:

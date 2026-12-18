@@ -359,7 +359,7 @@ def test_qk_norm_flag_and_weights_must_agree():
     decl(geom_off, None, None)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_qk_norm_off_with_rope_dim_zero_is_refused_at_the_geometry():
     """No norm and no RoPE would make stage (2)+(3) an identity copy: refuse, do not launch."""
     with pytest.raises(ValueError, match="identity copy"):
@@ -404,7 +404,7 @@ def test_qk_norm_execute_checks_weights_against_the_geometry_both_ways():
             blk.execute(inp["h"], inp["w_qkvg"], w, None, inp["cos"], inp["sin"], inp["w_o"], out, ws)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_bwd_declaration_contracts_fire_first():
     """The backward's four declaration-time contracts are typed ValueErrors that
     fire BEFORE anything else in ``__init__`` -- pinned in the stub era so a later

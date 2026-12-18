@@ -631,7 +631,7 @@ def test_declines_a_shared_memory_need_above_the_device_limit(monkeypatch):
         topk_mod.compile_qsa_topk_decode(cols_cap=2048, top_k=K, threads_per_cta=1024)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_geometry_refusals_name_the_rule():
     """The served knob domains (reject side): a cluster size other than 1 names the follow-up, a thread count outside the domain, a
     list width outside ``[1, 2048]``, a capacity that is not a power of two or not whole rounds, a register tile past ``MAX_EPT``."""
@@ -786,7 +786,7 @@ _FACADE_PROBE = textwrap.dedent("""
     """)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_the_facade_declines_a_too_old_dsl_by_version_without_importing_the_kernel_module():
     """Rule 7 at the entry a caller hits: in a fresh process whose DSL discovery is modeled as the public 4.6.2 wheel, the DSL-free
     facade raises the typed ``NotImplementedError`` naming the version -- not the bare ``ModuleNotFoundError`` the kernel module's own
@@ -861,7 +861,7 @@ def _render(tmp_path, threads, use_pdl, cap, cluster_ctas):
     return {m.group(1): int(m.group(2)) for m in re.finditer(r"COUNT (\S+) (\d+)", proc.stdout)}
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("threads,use_pdl,cap", [(1024, False, 32768), (1024, True, 8192), (512, False, 32768)])
 def test_sm_107a_rendering_of_the_single_cta_form_carries_the_tables_structure(tmp_path, threads, use_pdl, cap):
     """A host trace-compile for sm_107a (no GPU): the single-CTA form holds NO cluster barrier, NO DSMEM access, NO mbarrier, NO
@@ -895,7 +895,7 @@ def test_sm_107a_rendering_of_the_single_cta_form_carries_the_tables_structure(t
     ), counts  # two load paths (the row as wide as the capacity / narrower), the count
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cluster_ctas,use_pdl", [(8, False), (16, True)])
 def test_sm_107a_rendering_of_the_cluster_form_carries_the_exchange_structure(tmp_path, cluster_ctas, use_pdl):
     """The cluster form: exactly two relaxed cluster barriers (the mbarrier-init publish and the exit drain) and NO release arrive (a

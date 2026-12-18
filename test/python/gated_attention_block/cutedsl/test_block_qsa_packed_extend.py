@@ -292,7 +292,7 @@ def test_packed_sparse_extend_declaration_facts_and_the_envelope(fuse_gate, cu, 
     assert here.extend.served is (_cc() == _SM107 and here.cutedsl_ok)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_packed_sparse_extend_typed_declines_equal_the_envelope_row_by_row(monkeypatch):
     """Every ``thd_paged_*`` row is reachable at declaration with EXACTLY the text the envelope publishes for it (one spelling: the
     constructor raises what ``serving_envelope`` lists), each a REAL declaration that differs from the served form in the one knob the row
@@ -356,7 +356,7 @@ _VERDICT_GEOMETRIES = (
 )
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", [BF16, F16], ids=["bf16", "f16"])
 def test_packed_sparse_extend_verdict_equals_the_declaration_per_geometry(dtype, monkeypatch):
     """The envelope's EXTEND verdict IS the declaration's outcome for every QsaSpec geometry the packed form decides by the geometry alone:

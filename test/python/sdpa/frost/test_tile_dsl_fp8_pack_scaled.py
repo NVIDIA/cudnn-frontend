@@ -235,6 +235,7 @@ def _sass_or_skip(proc, lines):
 N_PAIRS = N_PACK // 2 + 1  # the 16-pack's eight cvts + the pair twin
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("e5m2", [False, True], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("fused", [True, False], ids=["fused", "unfused"])
@@ -266,6 +267,7 @@ _PROVENANCE_PINS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("src_name,fused", list(_PROVENANCE_PINS), ids=[f"{s}-{'fused' if f else 'unfused'}" for s, f in _PROVENANCE_PINS])
 def test_sm107a_sass_pins_per_scale_byte_provenance(tmp_path, src_name, fused):
@@ -280,6 +282,7 @@ def test_sm107a_sass_pins_per_scale_byte_provenance(tmp_path, src_name, fused):
     print(f"\n[{src_name} {'fused' if fused else 'unfused'}] sm_107a SASS: {stats}")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_kernel_parameter_scale_byte_still_ices_ptxas(tmp_path):
     """THE TRIPWIRE of the provenance rule (``pointwise.py`` header): a scale byte that is a KERNEL PARAMETER (``ld.param``,
@@ -305,6 +308,7 @@ def test_kernel_parameter_scale_byte_still_ices_ptxas(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_fused_arm_is_refused_at_trace_time_for_a_non_rubin_target(tmp_path):
     """``fused=True`` under ``--gpu-arch sm_100a`` must fail in the HELPER, at trace time, with a message that names the
@@ -323,6 +327,7 @@ def test_fused_arm_is_refused_at_trace_time_for_a_non_rubin_target(tmp_path):
     assert proc2.returncode == 0, f"fused=False must compile for sm_100a (the portable FMUL arm):\n{proc2.stdout[-2000:]}\n{proc2.stderr[-2000:]}"
 
 
+@pytest.mark.cpu_only_test
 def test_constant_scale_byte_out_of_range_is_refused():
     """A compile-time constant outside the byte, or above e8m0_rcp's e <= 253 in the FMUL arm, is a typed refusal at trace
     time -- no kernel needed (the check runs before any IR is emitted)."""

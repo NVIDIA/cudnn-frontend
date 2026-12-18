@@ -33,7 +33,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0, pytest.mark.host_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 REPO = Path(__file__).resolve().parents[3]
 MODELS = REPO / "samples" / "models"  # the helper layer, the sample's program and, beside it, serving_options.py

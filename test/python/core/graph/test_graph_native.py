@@ -14,7 +14,7 @@ from cudnn._pygraph import pygraph, GraphContext
 pytestmark = pytest.mark.L0
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 class TestTensor:
     """Tests for Tensor."""
 
@@ -59,7 +59,7 @@ class TestTensor:
         assert t.uid_assigned
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 class TestNode:
     """Tests for Node class."""
 
@@ -95,7 +95,7 @@ class TestNode:
         assert repr(node) == "Node('mm1', MATMUL)"
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 class TestMatmulInference:
     """Tests for matmul dimension inference."""
 
@@ -139,7 +139,7 @@ class TestMatmulInference:
         assert c.stride == [32, 1]
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 class TestRowMajorStride:
     """Tests for stride computation."""
 
@@ -159,19 +159,19 @@ class TestRowMajorStride:
 class Testpygraph:
     """Tests for pygraph."""
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_creation(self):
         g = pygraph()
         assert len(g.nodes) == 0
         assert len(g.tensors) == 0
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_with_context(self):
         g = pygraph(io_data_type="HALF", compute_data_type="FLOAT")
         assert g.context.io_data_type == "HALF"
         assert g.context.compute_data_type == "FLOAT"
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_tensor_creation(self):
         g = pygraph()
         t = g.tensor(dim=[8, 64, 128], name="my_tensor")
@@ -180,7 +180,7 @@ class Testpygraph:
         assert t.stride == [8192, 128, 1]
         assert "my_tensor" in g.tensors
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_uid_ownership(self):
         """The IR owns the uid namespace: user-specified uids are reserved (auto
         allocation skips them). The SAME collision rule applies at creation as
@@ -201,7 +201,7 @@ class Testpygraph:
         with pytest.raises(ValueError, match="user-assigned"):
             g.tensor(dim=[2, 2], uid=2, name="dup_user")  # user-user collides
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_matmul(self):
         g = pygraph()
         A = g.tensor(dim=[8, 64, 128], name="A")
@@ -213,7 +213,7 @@ class Testpygraph:
         assert g.nodes[0].name == "mm1"
         assert C.is_virtual
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_matmul_inputs_outputs(self):
         g = pygraph()
         A = g.tensor(dim=[8, 64, 128], name="A")
@@ -226,24 +226,24 @@ class Testpygraph:
         assert node.outputs["C"] is C
         assert node.params["padding"] == 0.0
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_find_tensor_by_name(self):
         g = pygraph()
         t = g.tensor(dim=[8, 64], name="test")
         assert g.find_tensor("test") is t
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_find_tensor_by_uid(self):
         g = pygraph()
         t = g.tensor(dim=[8, 64], name="test")
         assert g.find_tensor(t.uid) is t
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_find_tensor_not_found(self):
         g = pygraph()
         assert g.find_tensor("nonexistent") is None
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_inspect(self):
         g = pygraph(io_data_type="HALF")
         A = g.tensor(dim=[8, 64], name="A")
@@ -257,7 +257,7 @@ class Testpygraph:
         assert info["nodes"][0]["params"]["padding"] == 0.0
         assert "A" in info["tensors"]
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_auto_naming(self):
         g = pygraph()
         A = g.tensor(dim=[8, 64], name="A")
@@ -276,7 +276,7 @@ class Testpygraph:
         g.matmul(A, B)
         g.validate()
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_pointwise_add(self):
         g = pygraph()
         A = g.tensor(dim=[8, 64], name="A")
@@ -287,7 +287,7 @@ class Testpygraph:
         assert g.nodes[0].node_type == NodeType.POINTWISE
         assert "mode" in g.nodes[0].params
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_relu(self):
         g = pygraph()
         X = g.tensor(dim=[8, 64], name="X")
@@ -313,7 +313,7 @@ class Testpygraph:
                 # dims are tuples — compare by value
                 assert list(node.outputs["OUT_0"].dim) == [4, 8], op
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_all_structured_builders(self):
         """Every op in _STRUCTURED_OPS builds a first-class node: named ports
         (== C++ kwargs), attrs stored verbatim, declared outputs — via both
@@ -340,7 +340,7 @@ class Testpygraph:
                     assert node.params[ak] == attrs[ak], op
                 assert len(outs) == len(spec["outputs"]), op
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_structured_out_dims(self):
         """out_dims sets output dims for shapes cuDNN cannot infer (reduction)."""
         g = pygraph()
@@ -348,7 +348,7 @@ class Testpygraph:
         R = g.reduction(A, mode="ADD_SENTINEL", out_dims=[1, 4, 1])
         assert R.dim == [1, 4, 1] and R.stride == [4, 1, 1]
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_batchnorm_peer_stats_ports(self):
         """List inputs (peer_stats) become indexed ports + a count param."""
         g = pygraph()
@@ -359,7 +359,7 @@ class Testpygraph:
         assert node.params["_n_peer_stats"] == 2
         assert "peer_stats_0" in node.inputs and "peer_stats_1" in node.inputs
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_pointwise_scalar_attrs(self):
         """Ops with scalar attributes store them in params (introspectable)."""
         g = pygraph()
@@ -374,7 +374,7 @@ class Testpygraph:
         assert sw.params == {"mode": "swish", "swish_beta": 1.5}
         assert gi.params == {"mode": "gen_index", "axis": 1}
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_chaining(self):
         g = pygraph()
         A = g.tensor(dim=[8, 64, 128], name="A")
@@ -388,7 +388,7 @@ class Testpygraph:
         assert len(g.nodes) == 3
         assert [n.node_type for n in g.nodes] == [NodeType.MATMUL, NodeType.POINTWISE, NodeType.POINTWISE]
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_get_node(self):
         g = pygraph()
         A = g.tensor(dim=[8, 64], name="A")
@@ -399,7 +399,7 @@ class Testpygraph:
         assert node.name == "mm1"
         assert g.get_node("nonexistent") is None
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_sdpa_inference(self):
         """Test SDPA forward inference mode."""
         g = pygraph()
@@ -418,7 +418,7 @@ class Testpygraph:
         assert stats is None  # classic API returns [O, None] in inference mode
         assert O.dim == [2, 8, 128, 64]  # q dims with v's head dim
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     @pytest.mark.parametrize("is_inference", [True, False])
     def test_sdpa_legacy_is_inference(self, is_inference):
         """The deprecated is_inference keyword still selects whether Stats is produced."""
@@ -433,7 +433,7 @@ class Testpygraph:
         assert ("Stats" in g.nodes[0].outputs) is not is_inference
         assert (stats is None) is is_inference
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_sdpa_training(self):
         """Test SDPA forward training mode (returns stats)."""
         g = pygraph()
@@ -516,7 +516,7 @@ if __name__ == "__main__":
 class TestReviewSemantics:
     """Review items 3 + 4: SDPA port direction; graph-owned identity mutation."""
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_sdpa_output_direction(self):
         """dBias & co. are outputs of the node, not inputs (review item 3)."""
         g = pygraph()
@@ -527,7 +527,7 @@ class TestReviewSemantics:
         assert "dBias" in node.outputs and node.outputs["dBias"] is dbias
         assert "dBias" not in node.inputs
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_tensor_rename_reindexes(self):
         g = pygraph()
         a = g.tensor(dim=[2, 2], name="old")
@@ -538,7 +538,7 @@ class TestReviewSemantics:
         with pytest.raises(ValueError, match="ambiguous"):
             g.find_tensor("other")
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_set_uid_steals_auto_uid_and_rejects_user_dup(self):
         """Classic parity: user set_uid wins over an auto-assigned holder (which
         is silently renumbered); two USER uids colliding is an error."""
@@ -555,7 +555,7 @@ class TestReviewSemantics:
         with pytest.raises(ValueError, match="user-assigned"):
             C.set_uid(B.uid)
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_tensor_dict_key_stable_across_mutation(self):
         """Identity-based hashing: a Tensor used as a dict key survives
         uid/name mutation (review item 4)."""
@@ -593,7 +593,7 @@ class TestReviewSemantics:
         assert A.get_name() == "A"
         A.set_name("A")  # a no-op rename stays legal, as a no-op re-uid does
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_mxfp8_dsink_is_output(self):
         """Follow-up item 4: mxfp8_backward dSink_token is an output port."""
         g = pygraph()
@@ -677,7 +677,7 @@ class TestReviewSemantics:
         # the inspection surface stays readable for engines
         assert list(node.inputs) == ["A", "B"] and list(C.dim) == [1, 2, 2]
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_mutation_after_validate_revalidates(self, monkeypatch):
         """Review round 5: a graph that is still mutable after validate() must
         have _is_validated cleared by a mutation, so stale inference never
@@ -718,14 +718,14 @@ class TestReviewSemantics:
         g.create_execution_plans()
         assert g._frozen
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_tensor_scalar_is_graph_owned(self):
         g = pygraph()
         s = g.tensor_scalar(1.5, scalar_type="FLOAT_SENTINEL")
         s.set_name("renamed_scalar")
         assert g.find_tensor("renamed_scalar") is s
 
-    @pytest.mark.host_only_test
+    @pytest.mark.cpu_only_test
     def test_duplicate_names_are_classic_labels(self):
         """Classic parity: tensor names are debug labels — duplicates are legal
         (pycudnnTest builds two tensors both named 'weight'). uid is the
@@ -746,7 +746,7 @@ class TestReviewSemantics:
             g.find_tensor("X")
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("op", ["layernorm", "rmsnorm", "instancenorm", "layernorm_backward", "rmsnorm_backward", "instancenorm_backward"])
 def test_adaptive_norm_flag_requires_bool(op):
     with pytest.raises(TypeError, match="adaptive must be a bool"):

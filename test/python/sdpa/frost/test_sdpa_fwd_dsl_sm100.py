@@ -3678,7 +3678,7 @@ class TestD64ThdPackedUnsplit:
 
 @pytest.mark.L0
 @requires_dsl
-@pytest.mark.skipif(not 100 <= _SM <= 106, reason="SM100-family entry; native SM107 entry owns Rubin")
+@pytest.mark.skipif(_SM is None or not 100 <= _SM <= 106, reason="SM100-family entry; native SM107 entry owns Rubin")
 class TestSplitCombineZeroWeight:
     """The fixed-order combine excludes zero-weight payloads before multiplication."""
 

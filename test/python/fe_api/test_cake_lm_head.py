@@ -98,7 +98,7 @@ def test_capture_and_contract(available, monkeypatch):
     assert calls == []
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dims", [(0, 512, 512), (4097, 512, 512), (17, 256, 512), (17, 512, 255), (17, 512, 2**31)])
 def test_unsupported(dims):
     with pytest.raises(NotImplementedError):

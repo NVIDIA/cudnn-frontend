@@ -144,7 +144,7 @@ def _assert_three_equal(got, want):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", sorted(GEOMS))
 def test_qkvg_from_vllm_is_bitwise_qkvg_from_hf_at_tp1(name):
     g = GEOMS[name]
@@ -168,7 +168,7 @@ def test_qkvg_from_vllm_is_bitwise_qkvg_from_hf_at_tp1(name):
     assert torch.equal(w_q_norm, (1.0 + hf.q_norm.float()).to(torch.bfloat16)) and torch.equal(w_k_norm, (1.0 + hf.k_norm.float()).to(torch.bfloat16))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, tp", [("32_2", 2), ("32_2", 4), ("32_2", 8), ("24_2", 2), ("24_2", 4)])
 def test_qkvg_from_vllm_at_the_rank_slices(name, tp):
     """Every rank of ``tp``: the twin on the rank's merged weight equals ``qkvg_from_hf`` on the rank's HF slices bitwise, equals the
@@ -190,7 +190,7 @@ def test_qkvg_from_vllm_at_the_rank_slices(name, tp):
         assert torch.equal(got[1], w_q_norm_tp1) and torch.equal(got[2], w_k_norm_tp1)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_qkvg_from_vllm_projects_the_values_the_serving_stack_projects():
     """fp64, CPU: ``h @ W^T`` through the merged weight, split as the serving layer splits it (``[2 q | kv | kv]``, the Q block viewed per
     head and chunked into q / gate), equals ``h @ W_qkvg^T`` cut at the block's offsets, band by band."""
@@ -214,7 +214,7 @@ def test_qkvg_from_vllm_projects_the_values_the_serving_stack_projects():
     torch.testing.assert_close(out_block[:, o_v:], v_out, **tol)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_qkvg_from_vllm_takes_a_non_contiguous_merged_weight():
     """A column slice of a wider buffer is a legitimate load-time input (the row cuts and the per-head view only split the row axis)
     and gives the contiguous result bitwise."""
@@ -240,7 +240,7 @@ class _GeometryWithNormOffset(GatedAttentionBlockGeometry):
     norm_weight_offset: float = 1.0
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("offset", [0.0, 1.0])
 def test_qkvg_from_vllm_norm_form_is_derived_from_the_geometry(offset):
     """The norm weights take exactly the form ``qkvg_from_hf`` hands over: ``(1 + w)`` at offset 0.0 (no field, or 0.0), ``w`` as is at
@@ -263,7 +263,7 @@ def test_qkvg_from_vllm_norm_form_is_derived_from_the_geometry(offset):
         qkvg_from_vllm(merged, w, w, _GeometryWithNormOffset(d_model=256, h_q=4, h_kv=2, d_head=64, rope_dim=16, norm_weight_offset=0.5))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_qkvg_from_vllm_carries_the_indexer_band_in_both_forms():
     """Under ``index_band`` the indexer projection arrives as ``index_qk_proj_weight`` (the HF loader's arm) or appended to the merged
     weight's rows (a stack that packs the indexer into the QKV GEMM); the two are bitwise, both are bitwise ``qkvg_from_hf``; giving
@@ -299,7 +299,7 @@ def test_qkvg_from_vllm_carries_the_indexer_band_in_both_forms():
         qkvg_from_vllm(merged[:-1], w_n, w_n, g, act_dtype=torch.float32)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_qkvg_from_vllm_rejects():
     g = GEOM_SMALL
     d, hq, hkv, dm = g.d_head, g.h_q, g.h_kv, g.d_model
@@ -352,7 +352,7 @@ def _e4m3_layer(name: str):
     return hf, codes, codes[:rows_q], codes[rows_q : rows_q + rows_kv], codes[rows_q + rows_kv :], scale
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", sorted(GEOMS))
 def test_qkvg_from_vllm_permutes_e4m3_codes_as_bytes_and_keeps_the_per_tensor_scale(name):
     """A merged ``qkv_proj.weight`` of e4m3 CODES (one per-tensor scale): ``qkvg_from_vllm`` / ``qkvg_from_hf`` return e4m3 codes, contiguous --
@@ -385,7 +385,7 @@ def test_qkvg_from_vllm_permutes_e4m3_codes_as_bytes_and_keeps_the_per_tensor_sc
     assert torch.equal(w8_r.view(torch.uint8), _shard_of_the_tp1_weight(w8, g, g_r, 1, kv_rank).view(torch.uint8))
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_qkvg_from_vllm_refuses_mixed_e4m3_and_16_bit_projections_and_keeps_the_band_arm():
     """e4m3 codes beside 16-bit values are refused by name (one per-tensor scale covers every projection of an FP8 checkpoint); the indexer
     band's fifth band permutes as bytes too (appended rows or the separate argument), bitwise."""
@@ -414,7 +414,7 @@ def test_qkvg_from_vllm_refuses_mixed_e4m3_and_16_bit_projections_and_keeps_the_
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_qkvg_from_vllm_is_exported_lazily():
     """``import cudnn`` leaves the block's package unimported; ``cudnn.gated_attention_block.qkvg_from_vllm`` then resolves it on first
     attribute access (a fresh interpreter, so this process's imports cannot mask the order); the name is in the package's ``__all__``."""

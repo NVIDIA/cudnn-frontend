@@ -13,7 +13,7 @@ from cudnn.deepseek_sparse_attention.cake import sparse as api
 pytestmark = pytest.mark.L0
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_vendor_files():
     source_root = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "_cake"
     wheel_root = Path(api.__file__).resolve().parents[2] / "_cake"
@@ -27,7 +27,7 @@ def test_vendor_files():
             assert hashlib.sha1(f"blob {len(wheel_data)}\0".encode() + wheel_data).hexdigest() == expected
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rope", [False, True])
 def test_workspace_matches_native(rope):
     b = api._backend()
@@ -41,7 +41,7 @@ def test_workspace_matches_native(rope):
         api.dsa_sparse_workspace_size(0, 17, 8)
 
 
-@pytest.mark.host_only_test
+@pytest.mark.cpu_only_test
 def test_cpu_rejected_before_native_load(monkeypatch):
     monkeypatch.setattr(api, "_backend", lambda: pytest.fail("CPU input reached native loader"))
     with pytest.raises(ValueError, match="CUDA"):
