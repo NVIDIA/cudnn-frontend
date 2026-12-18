@@ -238,12 +238,13 @@ class DraftWrite:
     A plan of the call is resolved for ``(sequences, R)``, ``R`` the rows per sequence of the call: the tokens of a
     part of a prompt but the last.  Its rows do not tell the call from a pass: behind a part of two tokens it has one
     row per sequence, behind a part of the tokens of a verify step and one the rows of that step -- the two row
-    counts the passes of a step run at, on the rows of the drafter's own table.  Whoever makes the call says so."""
+    counts the passes of a step run at, on the rows of the drafter's own table.  Whoever makes the call says so.
+    The rows of a call at most are those of the table's rows (``configs.DRAFT_WRITE_ROWS``): a call of more is declined
+    where its plan is resolved, and the view holds no bound beside them."""
 
     provider_table = configs.DRAFT_WRITE_PROVIDERS
     regimes = configs.REGIMES
     table_source = "model_samples/qwen_dense/configs.py"
-    max_rows = configs.DRAFT_WRITE_ROWS  # of a call: sequences x rows per sequence
 
     def __init__(self, drafter: "QwenDenseDrafter"):
         self.drafter, self.geometry, self.name = drafter, drafter.geometry, drafter.name

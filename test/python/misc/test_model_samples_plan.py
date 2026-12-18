@@ -431,7 +431,8 @@ def test_the_drafters_call_behind_a_prompt_pass_its_table_and_its_plans():
     assert isinstance(call, DraftWrite) and call.drafter is drafter and call.geometry is drafter.geometry and call.norm_eps == drafter.norm_eps
     assert call.provider_table is table and table is not drafter.provider_table and call.regimes is configs.REGIMES
     assert call.table_source == "model_samples/qwen_dense/configs.py" and not hasattr(call, "checked_stacks")
-    assert (configs.DRAFT_WRITE_ROWS, call.max_rows, configs.PASS_ROWS) == (8191, 8191, 8192)
+    # the rows of a call at most are those of its table's rows, where a call of more is declined (below): the view has no field for them
+    assert (configs.DRAFT_WRITE_ROWS, configs.PASS_ROWS) == (8191, 8192) and not hasattr(call, "max_rows")
 
     # the calls of the call: those of a pass up to its cache write, under pass 0, at the call sites they have in a pass
     assert call.wiring() == drafter.wiring()[:6] == tuple((block, 0) for block, _ in wiring.DRAFT_WRITE) and len(call.wiring()) == drafter.write_calls() == 6
