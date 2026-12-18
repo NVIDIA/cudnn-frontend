@@ -81,7 +81,8 @@ def geometry(facts) -> Geometry:
     geometries = MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY
     if shape not in geometries:
         return Geometry()
-    return Geometry(kv_tile=geometries[shape][0], flavor=shape, runtime_scale=facts.dynamic_scale)
+    # THD compiles the signed runtime-scale body; dense keeps the constant plan's kernel (positive scale only).
+    return Geometry(kv_tile=geometries[shape][0], flavor=shape, runtime_scale=facts.dynamic_scale and facts.thd)
 
 
 def mismatch(facts, knobs):
@@ -99,8 +100,6 @@ def mismatch(facts, knobs):
 
 
 def declaration_mismatch(facts):
-    if facts.dynamic_scale and not facts.thd:
-        return "runtime attn_scale requires nonpaged THD on this engine"
     # Common band and storage diagnostics run before graph-only body limits.
     # Pack/split are already refused by this owner's declared knob domains.
     from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, multi_q_graph_decline
