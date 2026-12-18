@@ -246,6 +246,17 @@ def test_srelu_bf16_without_c_output_keeps_d(discrete, act_input):
 
 
 @pytest.mark.L0
+def test_srelu_bf16_cluster_tail_without_c():
+    """Only the first cluster column owns D. A second store could overwrite ones with zeros."""
+    problem = make_problem([256], 256, 256, discrete=True, identity=True)
+    a = problem["a"].fill_(1)
+    prob = torch.ones((256, 1, 1), device="cuda", dtype=torch.float32)
+    c, d = run_srelu(problem, prob, clamp_scale=None, generate_c=False, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 2))
+    assert c is None
+    assert_values_equal("D", d, a)
+
+
+@pytest.mark.L0
 def test_moe_raster_group_is_admissible_and_narrows_with_k():
     """The per-GEMM band width: an explicit override wins, the static scheduler and a run-time K keep the default, and
     under the dynamic scheduler the band is a positive row count that never widens as K grows."""
@@ -603,6 +614,7 @@ def test_srelu_bf16_wrapper_reuses_one_plan_across_runtime_values(monkeypatch):
 
 DESCRIPTOR_TILINGS = [
     pytest.param((256, 256), (2, 1), False, id="2cta-static"),
+    pytest.param((256, 256), (2, 2), False, id="2cta-cluster-tail"),
     pytest.param((128, 128), (1, 1), False, id="1cta-static"),
     pytest.param((256, 256), (2, 1), True, id="2cta-dynamic"),
 ]
