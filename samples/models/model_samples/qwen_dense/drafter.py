@@ -28,7 +28,9 @@ draft vocabulary drawn from that seed instead of a file.
 
 **The draft pass.**  One pass is 18 block calls (``wiring()``; the provider table ``configs.DRAFTER_PROVIDERS``): the body,
 15 calls that end in the final norm (``body``), and the head, 3 calls (``propose``).  The calls themselves, in order, are
-``wiring.py`` beside this file; the methods here refuse what a pass cannot take and call them.  ``rows`` rows of a step,
+``wiring.py`` beside this file; the methods here refuse what a pass cannot take and call them.  The first six calls of
+the body, to the one that writes the cache, are all a prompt position needs of a pass -- it has no proposal --, and
+``write`` makes them over the rows of a part of a prompt that was fed in one prompt pass.  ``rows`` rows of a step,
 sequence by sequence:
 
 ========================= ================================================== ===========================================
@@ -323,6 +325,11 @@ class QwenDenseDrafter:
     def calls_per_pass(self) -> int:
         return len(BODY) + len(HEAD)
 
+    def write_calls(self) -> int:
+        """How many calls of a pass, from its first, write the drafter's cache: the calls of ``write``, which run at the rows
+        of a prompt part but the last of every sequence."""
+        return len(wiring.DRAFT_WRITE)
+
     def body_calls(self) -> int:
         """How many calls of a pass, from its first, are its body: they run at the rows the pass is handed -- every row of a
         verify step for the first pass behind one -- and the calls behind them, the head, at one row per sequence."""
@@ -432,6 +439,25 @@ class QwenDenseDrafter:
         self._check_pass(cache, hidden, ids, position)
         self._copies(weights)  # behind the two sentences of the pass: rows that do not fit are named first
         return wiring.draft_pass(call, weights, cache, self._attention(weights), hidden, ids, position, index)
+
+    def write(self, call, weights: DrafterWeights, cache: Union[KvCache, PagedKvCache], hidden, ids, position: int) -> None:
+        """The cache write of a prompt part, 6 block calls -- those of ``body`` from its first to the one that writes the
+        cache: ``hidden`` ``[rows, hidden]`` bf16, the model's final-norm rows at consecutive prompt positions of every
+        sequence, and ``ids`` ``[rows]`` int32, the prompt token that follows each, on the device.  Row ``t`` of a
+        sequence stands at ``position + t``, where its key and value are written into ``cache``; nothing is handed
+        back and nothing is read from the device.  The call leaves in the cache what ``rows / sequences`` calls of
+        ``body`` at one row per sequence leave there: the key and the value of a row read no other row, and what
+        ``body`` computes behind the write -- the row a proposal is made from -- is not used of a prompt position.  A
+        session that feeds its prompt in passes makes this call once behind every pass, over the positions of the
+        part but the last of every sequence: the pass over that one needs the token that follows it.
+
+        Refused in front of the first call, as ``body`` refuses them: rows that are not a whole number per sequence,
+        ids that are not one per row, a call that would write past the cache, a pool of pages handed a row count it
+        has no tables for (``PagedKvCache.for_pass``), a load without its copies.  The block calls themselves are
+        ``wiring.draft_write``."""
+        self._check_pass(cache, hidden, ids, position)
+        self._copies(weights)
+        wiring.draft_write(call, weights, cache, self._attention(weights), hidden, ids, position)
 
     def propose(self, call, weights: DrafterWeights, rows, index: int = 0):
         """The head of one pass, 3 block calls: the final-norm rows of one row per sequence ``[sequences, hidden]`` bf16 ->
