@@ -611,11 +611,10 @@ Not covered here: SM107 runtime execution in the author's environment (marked un
 
 ### BF16 grouped GEMM sReLU forward
 
-The standalone forward run at `06cb1b927` reproduced the results of the
-earlier combined run at `f7d97a187` (forward sources from `e27b37f98`).
-Six replay cases compared D with and without C on the same large batch.
-D matched byte for byte for both rounding modes with plain squared-ReLU
-and both tanh modes. Both runs used CuTe DSL 4.8.0 and the CUDA 13.4 compiler.
+Standalone forward at `2c4de8b14` reproduced the results at `06cb1b927` and
+`f7d97a187` with CuTe DSL 4.8.0 and the CUDA 13.4 compiler. Six replay cases
+checked D with and without C on the same large batch. D matched byte for
+byte for both rounding modes with plain squared-ReLU and both tanh modes.
 
 | GPU | Torch / CUDA / cuDNN | L0 forward |
 | --- | --- | --- |
