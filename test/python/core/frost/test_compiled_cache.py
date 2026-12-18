@@ -300,6 +300,41 @@ def test_the_manifest_carries_the_source_tree_not_a_commit(tmp_path):
     assert cc.environment_manifest()["cudnn_source"] == cc.source_tree_digest(pathlib.Path(cudnn.__file__).resolve().parent)
 
 
+def test_the_source_digest_follows_a_linked_package_directory(tmp_path):
+    """A subpackage linked in from a checkout -- a working tree inside an installed
+    wheel -- is source: an edit there lands in another environment directory, and
+    the linked tree hashes the same as a real copy."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "kernel.py").write_text("TILE = 64\n")
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("x = 1\n")
+    (pkg / "linked").symlink_to(checkout, target_is_directory=True)
+    (pkg / "linked_again").symlink_to(checkout, target_is_directory=True)  # not a cycle: hashed twice, like two copies
+    (checkout / "loop").symlink_to(pkg, target_is_directory=True)  # a cycle: the walk must still end
+    before = cc.source_tree_digest(pkg)
+    (checkout / "kernel.py").write_text("TILE = 128\n")  # a kernel edited in the checkout, no version bump
+    after = cc.source_tree_digest(pkg)
+    assert after != before
+    copy = tmp_path / "copy"
+    (copy / "linked").mkdir(parents=True)
+    (copy / "a.py").write_text("x = 1\n")
+    (copy / "linked" / "kernel.py").write_text("TILE = 128\n")
+    (copy / "linked_again").mkdir()
+    (copy / "linked_again" / "kernel.py").write_text("TILE = 128\n")
+    assert after == cc.source_tree_digest(copy)
+
+
+def test_the_source_digest_matches_py_by_the_platforms_case_rule(tmp_path):
+    """Where ``*.py`` matches without case (Windows), ``kernel.PY`` imports as
+    source: the digest takes the same files ``rglob("*.py")`` takes."""
+    (tmp_path / "kernel.PY").write_text("TILE = 64\n")
+    before = cc.source_tree_digest(tmp_path)
+    (tmp_path / "kernel.PY").write_text("TILE = 128\n")
+    assert (cc.source_tree_digest(tmp_path) != before) == any(tmp_path.rglob("*.py"))
+
+
 def test_prune_retires_dead_environments_oldest_first_and_keeps_the_current_one(tmp_path, monkeypatch):
     """Every edited checkout (and every CI commit) mints an environment that is
     never hit again; a persistent home would grow by hundreds of MB per commit.
