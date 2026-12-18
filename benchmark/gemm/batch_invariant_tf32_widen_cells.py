@@ -79,8 +79,9 @@ def sweep(args):
     from cudnn.gemm.batch_invariant import _schedule as S
 
     # Pin a record and a widen through the schedule's own entry points; the cache keys neither, so it is cleared per leg.
+    # A pinned leg also skips the router decode placement, which takes its shapes before either entry point is reached.
     forced = {}
-    pick, place = S._pick, S._place_widen
+    pick, place, decode = S._pick, S._place_widen, S._router_decode
 
     def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen=""):
         if "knobs" in forced and widen == forced.get("widen"):
@@ -89,6 +90,7 @@ def sweep(args):
 
     S._pick = _pick
     S._place_widen = lambda m, n, k, b_major, chunks, sm_count: forced.get("widen") or place(m, n, k, b_major, chunks, sm_count)
+    S._router_decode = lambda *args: None if forced else decode(*args)
 
     def force(**kw):
         forced.clear()
