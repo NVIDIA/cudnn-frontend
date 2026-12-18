@@ -1866,9 +1866,11 @@ def gated_delta_product(
             next token and drafts behind it, and the slot's next window call names in ``num_accepted_tokens[i]`` how
             many of those tokens are kept, the first included (at least 1), so its ``positions[i]`` is the window's
             position plus that count.  Behind a call without ``num_accepted_tokens`` (a prefill, a decode step) the
-            count is 1 and the position the count the slot holds.  The call drops the tokens the slot holds behind
+            count is 1 and the position the count the slot holds: 1 serves any call that starts at the count the
+            slot holds, where nothing is dropped.  The call drops the tokens the slot holds behind
             ``positions[i]`` and runs its own from there, with the bytes one call over the kept sequence gives; it
-            may hold any number of tokens, and a sequence it brings none keeps its slot as it is, drafts included.
+            may hold any number of tokens, and a sequence it brings none (with a position and count the slot would
+            accept) keeps its slot as it is, drafts included; at position 0 it restarts the slot.
             A call without ``num_accepted_tokens`` then continues at the count the slot holds.  Tokens are droppable
             while the slot's 64-token block is open: :func:`gated_delta_product_window_limit` is the most tokens a
             window may hold for every draft to stay so.  A count that does not lead to the position, a position

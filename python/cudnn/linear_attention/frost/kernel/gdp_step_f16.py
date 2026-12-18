@@ -48,7 +48,6 @@ from cudnn.frost.tile_dsl.tma import ld_shared_v4, st_global, st_shared_v4
 from ..common.rowwise_inverse import rowwise_inverse_64x64
 from ..common.gdp_slot import (
     BLOCK_TOKENS,
-    HEADER_WINDOW,
     INVALID_POSITION,
     KEY_DIM,
     STEP_BETA,
@@ -1185,8 +1184,6 @@ def frost_gdp_step(
             # the other heads' thread blocks read the format word: it changes only with an accepted call
             if good:
                 stg_b64(a_row + I64(8), word)
-                if length > I32(0):
-                    stg_b64(a_row + I64(HEADER_WINDOW), position + I64(length - I32(1)))
         # a larger call: behind its stores the block leaves its sequence's number, and the later of two on one slot finds the other's
         if n_seqs > SCAN_SEQS:
             claimed = exchange(a_step + I64(STEP_CLAIM), I64(b))

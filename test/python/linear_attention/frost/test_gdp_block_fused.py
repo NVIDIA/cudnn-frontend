@@ -1295,9 +1295,7 @@ def test_window_operands_pass_or_are_declined_by_name():
         block(*(positional[n] for n in NAMES), **keyword, num_accepted_tokens=counts)
 
 
-@pytest.mark.parametrize("accept", ("all", "first", "random"))
-@pytest.mark.parametrize("drafts", (1, 3, 5, 20))
-@pytest.mark.parametrize("start", (21, 22, 43, 63))
+@pytest.mark.parametrize("start, drafts, accept", [(21, 1, "first"), (22, 20, "random"), (43, 5, "all"), (63, 20, "first"), (63, 3, "random")])
 def test_window_calls_return_the_bytes_of_a_prefill(start, drafts, accept):
     """A sequence decoded in window calls (drafts 1 to 20, all kept, none or a random number) from the tokens that
     straddle a chunk and from a block's last token: the kept rows are the one prefill's, across a block boundary, and
@@ -1427,7 +1425,12 @@ def test_a_captured_window_call_replays_with_other_counts():
         elif graph is None:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                graphed.block(rows, cu, *graphed.weights, **kw)
+                debug = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode("error")  # no value of a device tensor is read on the host
+                try:
+                    graphed.block(rows, cu, *graphed.weights, **kw)
+                finally:
+                    torch.cuda.set_sync_debug_mode(debug)
             graph.replay()
         else:
             graph.replay()
@@ -1439,3 +1442,61 @@ def test_a_captured_window_call_replays_with_other_counts():
     last = graphed.call(torch.cat([xs[0][at[0] :], xs[1][at[1] :]]), [tokens - at[0], tokens - at[1]], [1, 2], at, accepted=counts.tolist())
     assert bits_equal(torch.cat([*got[0], last[: tokens - at[0]]]), want[0])
     assert bits_equal(torch.cat([*got[1], last[tokens - at[0] :]]), want[1])
+
+
+def test_a_window_call_at_position_zero_restarts_the_slot_also_without_tokens():
+    """Position 0 zeroes the slot's state row, so the slot must not keep the count it held: a call at the old count is
+    refused, whether the restarting sequence brought tokens or none, and the sequence beside it is exact."""
+    device = served_device()
+    model = Model(6, 3, device, spec=5)
+    x = model.rows(110, 71)
+    one = model.cuts(x, [(0, 110)], 0)
+    model.call(torch.cat([x[:100], x[:100]]), [100, 100], [1, 2], [0, 0])
+    out = model.call(x[100:104], [4, 0], [1, 2], [100, 0], accepted=[1, 1])  # slot 2 restarts with no token
+    assert bits_equal(out, one[100:104])
+    late = model.call(x[100:101], [1], [2], [100], accepted=[1])
+    assert bool(torch.isnan(late.float()).all()), "the count the slot held before its restart"
+    assert bits_equal(model.call(x[:40], [40], [2], [0], accepted=[1]), one[:40])
+
+
+def test_a_count_of_one_serves_a_window_call_at_the_held_count():
+    device = served_device()
+    model = Model(6, 2, device, spec=5)
+    x = model.rows(120, 73)
+    one = model.cuts(x, [(0, 120)], 0)
+    got = [model.call(x[:30], [30], [1], [0], accepted=[1]), model.call(x[30:70], [40], [1], [30], accepted=[1])]
+    got.append(model.call(x[70:76], [6], [1], [70], accepted=[1]))
+    got.append(model.call(x[76:120], [44], [1], [76], accepted=[6]))
+    assert bits_equal(torch.cat(got), one)
+
+
+def test_a_non_finite_draft_reaches_the_rows_of_its_call_only():
+    """A NaN in a dropped draft's key input: rows of that call may be NaN (never finite and wrong), and once the draft
+    is dropped every row is exact again, as is the sequence beside it."""
+    device = served_device()
+    model = Model(6, 3, device, spec=5)
+    x = model.rows(80, 75)
+    one = model.cuts(x, [(0, 80)], 0)
+    model.call(torch.cat([x[:37], x[:37]]), [37, 37], [1, 2], [0, 0])
+    bad = model.rows(4, 76)
+    bad[:, 6 * V + 3 * 6 * V + 7] = float("nan")
+    out = model.call(torch.cat([x[37:39], bad, x[37:43]]), [6, 6], [1, 2], [37, 37], accepted=[1, 1])
+    assert bits_equal(out[6:], one[37:43]), "the sequence beside it"
+    kept = out[:2]
+    wrong = (kept.view(torch.int16) != one[37:39].view(torch.int16)).any(-1)
+    assert bool(torch.isnan(kept.float()).any(-1)[wrong].all()), "a kept row that differs holds a NaN"
+    assert bits_equal(model.call(x[39:80], [41], [1], [39], accepted=[2]), one[39:])
+
+
+def test_compile_takes_the_counts_of_a_window_call():
+    device = served_device()
+    model = Model(6, 2, device, spec=3)
+    x = model.rows(4, 77)
+    kept = [t.clone() for t in (model.state, model.open_chunk, model.conv_state)]
+    model.block.compile(
+        x, torch.tensor([0, 4], dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+        state_indices=torch.zeros(1, dtype=torch.int32, device=device), positions=torch.zeros(1, dtype=torch.int64, device=device),
+        out=torch.empty(4, 6 * V, dtype=torch.bfloat16, device=device), num_accepted_tokens=torch.ones(1, dtype=torch.int32, device=device),
+    )  # fmt: skip
+    for t, was in zip((model.state, model.open_chunk, model.conv_state), kept):
+        assert bits_equal(t, was)

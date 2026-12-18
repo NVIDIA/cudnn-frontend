@@ -5,6 +5,7 @@
 checks of the slot operands that need no value from the device.  The row layout is ``frost/common/gdp_slot.py``'s; the
 engine reads and writes the slots on the device (``frost/kernel/gdp_open_chunk_f16.py``, ``frost/kernel/gdp_step_f16.py``)."""
 
+import numbers
 from typing import Optional
 
 import torch
@@ -138,8 +139,8 @@ def window_limit(positions):
             raise TypeError(f"gated_delta_product_window_limit: positions must be integers, got {positions.dtype}")
         held = positions % BLOCK_TOKENS
         return torch.where(held == BLOCK_TOKENS - 1, BLOCK_TOKENS, BLOCK_TOKENS - 1 - held).to(positions.dtype)
-    if isinstance(positions, bool) or (not isinstance(positions, int) and not hasattr(positions, "__iter__")):
+    if isinstance(positions, numbers.Integral) and not isinstance(positions, bool):
+        return slot_window_limit(int(positions))
+    if isinstance(positions, bool) or not hasattr(positions, "__iter__"):
         raise TypeError(f"gated_delta_product_window_limit: positions must be an int, a sequence of ints or an integer tensor, got {type(positions).__name__}")
-    if isinstance(positions, int):
-        return slot_window_limit(positions)
     return [slot_window_limit(int(position)) for position in positions]

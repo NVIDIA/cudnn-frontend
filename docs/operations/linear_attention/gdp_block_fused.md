@@ -62,7 +62,7 @@ assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.i
 
 ## Window calls (speculative decoding)
 
-A window call brings each sequence its next token and draft tokens behind it, and returns `out` for all of them. The sequence's next window call says how many of those tokens the verifier kept: `num_accepted_tokens[i]`, an int32 count per sequence as in the fused GDN verify step (`GdnVerifyFused`), the window's first token included, so at least 1. That call starts at the window's position plus the count, drops what the slot holds behind that position and runs its own tokens from there. Where nothing is dropped the count is the window's token count. Behind a call without `num_accepted_tokens` (a prefill, a decode step) the count is 1. There is no separate rollback call, and a kept token's bytes are those of every other cut of the sequence.
+A window call brings each sequence its next token and draft tokens behind it, and returns `out` for all of them. The sequence's next window call says how many of those tokens the verifier kept: `num_accepted_tokens[i]`, an int32 count per sequence as in the fused GDN verify step (`GdnVerifyFused`), the window's first token included, so at least 1. That call starts at the window's position plus the count, drops what the slot holds behind that position and runs its own tokens from there. Where nothing is dropped the count is the window's token count, and 1 serves as well: a call that starts at the count the slot holds drops nothing. Behind a call without `num_accepted_tokens` (a prefill, a decode step) the count is 1. There is no separate rollback call, and a kept token's bytes are those of every other cut of the sequence.
 
 ```python
 from cudnn.linear_attention import gated_delta_product_window_limit
@@ -101,7 +101,7 @@ Two bounds decide how far a window call may step back, and both are the caller's
 - A draft can be dropped while the 64-token block that holds it is open. `gated_delta_product_window_limit(positions)` is the most tokens a window at each position may hold for every draft to stay droppable: `63 - positions % 64`, and 64 where the window's first token is a block's last. A window that holds more is served, but its drafts in front of the new block boundary can no longer be dropped.
 - `conv_state` holds the inputs of the drafts: `[n_slots, 3 + num_spec_tokens, 704 H]` (`GdpBlockFused.conv_state_rows(num_spec_tokens)`, 0 to 20 drafts), read from the buffer on every call. A window call may start at most `num_spec_tokens` tokens behind the count the slot holds.
 
-A window call that starts further back than either bound allows, one whose count does not lead from the slot's last call to its position, and a call without `num_accepted_tokens` behind tokens the slot holds are refused on the device like a position that does not match: NaN rows for that sequence, the slot refused until a call at position 0. A window call may hold any number of tokens (a prefill from the kept position is one), and a sequence it brings no token keeps its slot as it is, drafts included. Calls with and without `num_accepted_tokens` mix on one slot; a three-row `conv_state` serves window calls that drop nothing.
+A window call that starts further back than either bound allows, one whose count does not lead from the slot's last call to its position, and a call without `num_accepted_tokens` behind tokens the slot holds are refused on the device like a position that does not match: NaN rows for that sequence, the slot refused until a call at position 0. A window call may hold any number of tokens (a prefill from the kept position is one), and a sequence it brings no token keeps its slot as it is, drafts included, when its position and count are ones the slot would accept (they are checked all the same; at position 0 the slot restarts). Calls with and without `num_accepted_tokens` mix on one slot; a three-row `conv_state` serves window calls that drop nothing.
 
 A window call replays the open block from the state at its start, so its cost grows with the tokens the block holds; it is not the one-token step, whatever its shape. It can be captured in a CUDA graph and replayed with other positions, counts and rows.
 
@@ -185,7 +185,7 @@ A call on slots launches three stages on torch's current stream of the entry's d
 
 In a window call `pre` also passes each sequence's count on to the recurrence, as 0 (which the recurrence refuses) where the call starts further behind the slot's count than `conv_state` holds inputs for, and the recurrence runs its replay of the open block followed by the fill of the one-token step's rows, also when every sequence holds one token.
 
-The six operand tensors between the stages and the recurrence's own output and workspace are allocated per call through torch.
+The six operand tensors between the stages (seven in a window call, with the counts `pre` passes on) and the recurrence's own output and workspace are allocated per call through torch.
 
 On a long call a prep thread walks a run of up to eight consecutive rows and keeps the three rows in front in registers. The run length is a function of the call's token count alone, and the output bytes are the same for every run length.
 

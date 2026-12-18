@@ -5392,14 +5392,8 @@ def window_feed(case, state, starts, drafts, accepts, *, slots=None, indices=Non
     return torch.cat([piece for pieces in outs for piece in pieces]), slots[0][rows].clone(), live_rows(case, slots[1][rows], lengths), *slots
 
 
-# a window of one token has nothing to drop: it runs with every token kept only
-WINDOW_WALKS = [
-    (start, drafts, accept)
-    for start in (0, 21, 22, 43, 63, 85)
-    for drafts in (0, 1, 5, 20)
-    for accept in ("all", "first", "random")
-    if drafts or accept == "all"
-]
+# (first position, drafts per window, drafts kept): the sweep over all of them runs outside the L0 lane
+WINDOW_WALKS = [(0, 0, "all"), (0, 5, "random"), (21, 1, "first"), (22, 20, "random"), (43, 5, "all"), (63, 20, "first"), (63, 3, "random"), (85, 20, "random")]
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -5486,6 +5480,26 @@ def test_gdp_open_chunk_window_call_keeps_the_slot_of_an_idle_sequence(backend):
     got = slots[0].clone(), live_rows(case, slots[1], lengths)
     assert_bitwise("pool rows", got[0], whole[1])
     assert_bitwise("open_chunk rows", got[1], whole[2])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_window_count_of_one_at_the_held_count(backend):
+    """A window call that starts at the count the slot holds drops nothing, so a count of 1 serves it whatever the call in
+    front was: a prefill made as a window call, its second part, a window whose tokens were all kept."""
+    length = 120
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]])
+    slots = new_slots(case, 1)
+    slots[0][0] = state[0]
+    index = torch.zeros(1, dtype=torch.int32, device="cuda")
+    span = lambda a, b: [list(range(a, b))]  # noqa: E731
+    outs = [window_call(case, slots, index, span(0, 30), [0], [1])[0]]
+    outs.append(window_call(case, slots, index, span(30, 70), [30], [1])[0])
+    outs.append(window_call(case, slots, index, span(70, 76), [70], [1])[0])
+    outs.append(window_call(case, slots, index, span(76, length), [76], [6])[0])
+    got = torch.cat(outs), slots[0][:1].clone(), live_rows(case, slots[1][:1], [length])
+    assert_slot_bitwise("counts of one at the held count", got, whole)
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

@@ -9,7 +9,7 @@ boundary of the sequence.  A slot therefore keeps the fp32 state at the sequence
 pool row) and, in one row of the uint8 ``open_chunk`` buffer, the inputs of the tokens behind that boundary (at most 63)
 and what a one-token call needs of the open 64-row chunk.  A call of several tokens replays the open tokens together with
 its own from the boundary state; a call of one token per sequence continues the open chunk (``kernel/gdp_step_f16.py``).
-A window call (``num_accepted_tokens``) starts ``num_accepted_tokens`` tokens behind the header's window word and drops
+A window call (``num_accepted_tokens``) starts ``num_accepted_tokens`` tokens behind the row's window word and drops
 the tokens the slot holds behind that position (:func:`window_limit` bounds the drafts that stay droppable); a sequence
 it brings no token keeps its slot as it is.
 
@@ -17,14 +17,15 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
 
     int64 position   tokens the slot holds (a negative value: the slot is invalid)
     int64 format     layout version, head counts and dtypes of the rows below, whether the step regions are kept
-    int64 window     the first token of the slot's last call when that was a window call, else its last token: the
-                     next window call starts behind it by the count of tokens it keeps (at least one)
-    int64 reserved
     k     [64, 3, HK, 128]  io dtype
     v     [64, 3, HV, 64]   io dtype
     beta  [64, 3, HO]       4 bytes per value reserved; the call's beta dtype
     g     [64, HO]          4 bytes per value reserved; the call's g dtype
     step  [HO, STEP_BYTES]  per head, the open chunk of the one-token step (``STEP_*`` offsets)
+    int64 window     the first token of the slot's last window call, or the last token of its last call of several
+                     tokens without counts (a one-token step does not move it): a window call starts behind it by the
+                     count of tokens it keeps, or at the count the slot holds with a count of 1
+    56 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
 
@@ -48,8 +49,8 @@ from typing import NamedTuple
 
 BLOCK_TOKENS = 64
 STEPS, KEY_DIM, VALUE_DIM = 3, 128, 64
-HEADER_BYTES = 32
-HEADER_WINDOW = 16  # byte offset of the window word
+HEADER_BYTES = 16
+TAIL_BYTES = 64  # the window word and reserved bytes behind the step regions
 IO_BYTES = 2
 GATE_BYTES = 4
 INVALID_POSITION = -1
@@ -78,6 +79,7 @@ class SlotTables(NamedTuple):
     beta: int
     g: int
     step: int
+    window: int
     size: int
 
 
@@ -87,7 +89,8 @@ def slot_tables(heads_k: int, heads_v: int, heads_o: int) -> SlotTables:
     beta = v + BLOCK_TOKENS * STEPS * heads_v * VALUE_DIM * IO_BYTES
     g = beta + BLOCK_TOKENS * STEPS * heads_o * GATE_BYTES
     step = g + BLOCK_TOKENS * heads_o * GATE_BYTES
-    return SlotTables(k, v, beta, g, step, step + heads_o * STEP_BYTES)
+    window = step + heads_o * STEP_BYTES
+    return SlotTables(k, v, beta, g, step, window, window + TAIL_BYTES)
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:
@@ -114,7 +117,7 @@ def live_bytes(position: int, heads_k: int, heads_v: int, heads_o: int, step: bo
     tables = slot_tables(heads_k, heads_v, heads_o)
     held = position % BLOCK_TOKENS
     rows = held * STEPS
-    spans = [(0, HEADER_WINDOW)]  # the window word tells of the last call, not of the sequence
+    spans = [(0, HEADER_BYTES)]  # the window word behind the tables tells of the last call, not of the sequence
     spans.append((tables.k, rows * heads_k * KEY_DIM * IO_BYTES))
     spans.append((tables.v, rows * heads_v * VALUE_DIM * IO_BYTES))
     spans.append((tables.beta, rows * heads_o * beta_bytes))
