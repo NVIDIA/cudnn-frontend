@@ -334,8 +334,8 @@ These are the block-scaled backend's tensors; the BF16 backend's are listed in
   - NaN pre-activations propagate to `D` on the BF16 backend in every mode; the block-scaled
     kernel maps them to +0, clamped or not
 - `act_input: str`
-  - BF16 only: `"acc"` (default) takes the activation from the FP32 accumulator, `"saved"` from
-    the stored BF16 `C`; see [BF16 backend](#bf16-backend)
+  - On BF16, `"acc"` (default) uses the FP32 accumulator. `"saved"` rounds it to BF16
+    before evaluating the activation, even when `generate_c=False`. See [BF16 backend](#bf16-backend).
   - The block-scaled backend accepts only `"acc"`
 - `generate_c: bool` (wrapper only, default `True`)
   - BF16 only: `False` neither allocates nor writes `C`, and the wrapper returns
@@ -357,7 +357,7 @@ Returns a `TupleDict` with keys:
 
 Tuple unpacking order is: `(c_tensor, d_tensor, d_col_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor)`.
 
-On the BF16 backend only `c_tensor` and `d_tensor` are set; the other four are `None`.
+The BF16 backend returns `d_tensor` and, when `generate_c=True`, `c_tensor`. All other values are `None`.
 
 ---
 
@@ -469,7 +469,7 @@ and raise `ValueError` on BF16, as do the class's `sample_sfa`, `sample_sfb`, `s
 `sample_bias`, `sample_d_col`, `sample_sfd_row`, `sample_sfd_col`, `sample_amax` and
 `sample_norm_const`. In dense mode the wrapper also rejects `n` and `b_dtype`. Through the class
 API pass `sfa_tensor=None` and `alpha_tensor=None` to `execute()` and leave its other block-scaled
-arguments unset. The wrapper returns `c_tensor` and `d_tensor`; the other keys are `None`.
+arguments unset.
 
 ### BF16 constraints
 

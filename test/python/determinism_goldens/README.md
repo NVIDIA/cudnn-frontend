@@ -611,6 +611,20 @@ Not covered here: SM107 runtime execution in the author's environment (marked un
 
 ### BF16 grouped GEMM sReLU forward
 
+The forward sources from `e27b37f98` were tested in the combined tree at
+`f7d97a187`. Six replay cases compare D with and without C on the same large
+batch. D matched byte for byte for both rounding modes with plain squared-ReLU
+and both tanh modes.
+CuTe DSL 4.8.0 with the CUDA 13.4 compiler gave the following results.
+
+| GPU | Torch / CUDA / cuDNN | L0 forward |
+| --- | --- | --- |
+| GB300 (SM103) | 2.13.0a0 / 13.3 / 9.24 | 13 passed including six strict goldens |
+| GB200 (SM100) | 2.12.0a0 / 13.2 / 9.25 | 7 passed, six goldens skipped for missing runtime `02064ae6225c8dcd` |
+
+From `test/python`, run `python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0`
+with `CUBLAS_WORKSPACE_CONFIG=:4096:8`. The GB300 run also set `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"`.
+
 Independent forward-slice validation (2026-11-23) at `64729ac5` on GB300
 (SM103, 152 SMs): **85 functional passes** and **7 non-golden determinism
 passes**, including explicit-stream capture and warm stress. This source
