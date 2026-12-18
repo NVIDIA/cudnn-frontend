@@ -133,7 +133,7 @@ _LAZY_EXPORTS = {
 }
 
 # Op families are subpackages; they resolve lazily like the ops above.
-_FAMILIES = ("dsa", "mhc", "nsa")
+_FAMILIES = ("dsa", "mhc", "nsa", "sampling")
 
 __all__ = [*_LAZY_EXPORTS, *_FAMILIES]
 

@@ -237,8 +237,27 @@ for module in ("cudnn.deepseek_sparse_attention.qsa_training",
 """)
 
 
+@pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="the sampling operations require torch")
+def test_sampling_ops_are_public_through_cudnn_ops_only():
+    """API convention 5: the batch-invariant sampling ops resolve from the ``cudnn.ops.sampling`` family alone, not flat in
+    ``cudnn.ops``; their package exports the receipts and the error class, not a second entry point."""
+    _modules("""
+import cudnn.ops
+import cudnn.sampling.batch_invariant as package
+from cudnn.sampling.batch_invariant import api
+
+assert "sampling" in cudnn.ops.__all__
+for name in ("softmax_forward", "log_softmax_forward", "log_probs_forward"):
+    assert getattr(cudnn.ops.sampling, name) is getattr(api, name), name
+    assert name in cudnn.ops.sampling.__all__ and name not in cudnn.ops.__all__ and not hasattr(cudnn.ops, name), name
+    assert name not in package.__all__ and not hasattr(package, name), name
+for name in ("softmax_fingerprint", "log_softmax_fingerprint", "log_probs_fingerprint", "BatchInvariantUnsupportedError"):
+    assert hasattr(package, name), name
+""")
+
+
 @pytest.mark.L0
-@pytest.mark.parametrize("module", ["cudnn.ops", "cudnn.ops.norm", "cudnn.experimental.ops"])
+@pytest.mark.parametrize("module", ["cudnn.ops", "cudnn.ops.norm", "cudnn.ops.sampling", "cudnn.experimental.ops"])
 def test_importing_norm_op_packages_pulls_no_framework(module):
     imported = _imported_by(f"import cudnn\nimport {module}")
     _assert_absent(imported, f"import {module}")
@@ -256,6 +275,12 @@ def test_importing_norm_op_packages_pulls_no_framework(module):
         "cudnn.linear_attention.batch_invariant.gdn.spec",
         "cudnn.linear_attention.batch_invariant.kda",
         "cudnn.linear_attention.batch_invariant.kda.spec",
+        "cudnn.sampling",
+        "cudnn.sampling.batch_invariant",
+        "cudnn.sampling.batch_invariant.classes",
+        "cudnn.sampling.batch_invariant.schedule",
+        "cudnn.sampling.batch_invariant.spec",
+        "cudnn.sampling.batch_invariant.sterm",
     ],
 )
 def test_importing_batch_invariant_quantization_pulls_no_framework(module):
