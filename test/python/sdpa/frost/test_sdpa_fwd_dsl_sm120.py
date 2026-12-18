@@ -613,6 +613,130 @@ def test_sdpa_fwd_dsl_sm120_graph_api(dtype: torch.dtype, is_causal: bool):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@torch_fork_set_rng(seed=120256)
+def test_dsl_sm120_d256_output_replay(dtype):
+    """An incomplete row group and a half-live final column group still need all four lanes."""
+    from determinism_utils import assert_bitwise, assert_replays
+
+    _require_dsl()
+    q = _bhsd(2, 12, 67, 256, dtype)
+    k = _bhsd(2, 2, 137, 256, dtype)
+    v = _bhsd(2, 2, 137, 248, dtype)
+    lengths = torch.tensor([59, 67], dtype=torch.int32, device="cuda")
+    kv_lengths = torch.tensor([93, 137], dtype=torch.int32, device="cuda")
+    kwargs = dict(scale=256**-0.5, is_causal=True, seq_q_lens=lengths, seq_kv_lens=kv_lengths)
+
+    def run():
+        # The eight padding elements after each V-width row catch stores past column 247.
+        buf = torch.full((2, 67, 12, 256), 2048.0, dtype=dtype, device="cuda")
+        out = buf[..., :248].transpose(1, 2)
+        o, stats = _run_dsl_graph(q, k, v, o_gpu=out, q_tile=64, kv_tile=64, pack_gqa=True, explicit_plan=True, return_stats=True, **kwargs)
+        assert (buf[..., 248:] == 2048).all()
+        return {"o": o, "lse": stats.squeeze(-1)}
+
+    result = assert_replays(run)
+    ref, lse = _ref_sdpa_full(q, k, v, return_stats=True, **kwargs)
+    torch.testing.assert_close(result["o"].float(), ref, atol=0.1, rtol=5e-2)
+    torch.testing.assert_close(result["lse"], lse, atol=2e-2, rtol=2e-2)
+    assert torch.count_nonzero(result["o"][0, :, 59:]) == 0
+    for x in (q, k, v, lengths, kv_lengths):
+        x[1].zero_()
+    assert_bitwise({name: x[:1] for name, x in run().items()}, {name: x[:1] for name, x in result.items()}, "neighbor changed")
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group("gpu_exclusive")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_dsl_sm120_d256_paged_refill_warm(dtype):
+    from test_sdpa_fwd_paged_sm120 import _case, _check
+    from warm_stress import StressCase, assert_warm_stress
+
+    g, nodes, bufs, workspace, o_storage, stats_storage = _case(
+        dtype, 2, 256, True, False, h=16, sq=2048, dims=(256, 256), tile_m=128, tile_n=64, explicit_plan=True, independent_tables=True
+    )
+    pack = {nodes[name]: tensor for name, tensor in bufs.items()}
+
+    def execute():
+        g.execute(pack, workspace)
+
+    execute()
+    _check(bufs, 256)
+    # Request zero has 259 live keys across five KV tiles. Request one has no keys.
+    assert_warm_stress(
+        StressCase(
+            "SM120 D256 paged K/V refills",
+            execute,
+            {"o_storage": o_storage, "stats_storage": stats_storage},
+            thread_blocks=2 * 16 * (2048 // 128),
+            refills_per_launch=4,
+        ),
+        warm=256,
+        poisoned=256,
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype,tile_m,page", [(torch.bfloat16, 128, 16), (torch.float16, 64, 32)])
+@torch_fork_set_rng(seed=120257)
+def test_dsl_sm120_d256_paged_thd_refill(dtype, tile_m, page):
+    """Exercise repeated K and V barrier phases with independent page tables and partial final pages."""
+    _require_dsl()
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
+    from determinism_utils import assert_replays
+
+    q_lens, kv_lens = [131, 67], [327, 193]
+    ql, kl = (torch.tensor(lengths, dtype=torch.int32, device="cuda") for lengths in (q_lens, kv_lens))
+    q = _bhsd(2, 8, max(q_lens), 256, dtype)
+    blocks = math.ceil(max(kv_lens) / page)
+    k, v = (_bhsd(2 * blocks, 2, page, 256, dtype) for _ in range(2))
+    kt, vt = (torch.randperm(2 * blocks, device="cuda", dtype=torch.int32).view(2, blocks) for _ in range(2))
+    out = torch.empty_like(q)
+    lse = torch.empty(2, max(q_lens), 8, device="cuda")
+    api = SdpaFwdDslSm120(
+        q,
+        k,
+        v,
+        out,
+        lse.transpose(1, 2),
+        thd=True,
+        is_causal=True,
+        causal_bottom_right=True,
+        seq_kv_lens_present=True,
+        paged_page_size=page,
+        paged_max_seq_len_kv=page * blocks,
+        tile_m=tile_m,
+        tile_n=64,
+        pack_gqa=False,
+        split_kv=1,
+    )
+    assert api.check_support()
+    api.compile()
+    ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
+    total = sum(q_lens)
+
+    def run():
+        out.fill_(-123)
+        stats = lse.fill_(-123).view(-1, 8)
+        api.execute(q, k, v, out, stats, seq_q_lens=ql, seq_kv_lens=kl, block_table=kt, block_table_v=vt, workspace=ws)
+        packed = out.transpose(1, 2).view(-1, 8, 256)
+        assert (packed[total:] == -123).all() and (stats[total:] == -123).all()
+        return {"o": packed[:total], "lse": stats[:total]}
+
+    actual = assert_replays(run)
+    qflat = q.transpose(1, 2).view(-1, 8, 256)
+    offset = 0
+    for b, (nq, nk) in enumerate(zip(q_lens, kv_lens)):
+        qs = qflat[offset : offset + nq].transpose(0, 1).unsqueeze(0)
+        ks, vs = (pool[table[b].long()].transpose(0, 1).reshape(1, 2, -1, 256)[:, :, :nk] for pool, table in ((k, kt), (v, vt)))
+        ref, stats = _ref_sdpa_full(qs, ks, vs, scale=256**-0.5, is_causal=True, causal_bottom_right=True, return_stats=True)
+        torch.testing.assert_close(actual["o"][offset : offset + nq].float(), ref[0].transpose(0, 1), atol=0.1, rtol=5e-2)
+        torch.testing.assert_close(actual["lse"][offset : offset + nq], stats[0].T, atol=2e-2, rtol=2e-2)
+        offset += nq
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=1)
 def test_dsl_sm120_graph_api_padded_gqa():
     """Execute a padded GQA graph through the same Unified SDPA path as SM100."""
@@ -1927,7 +2051,7 @@ def test_dsl_sm120_paged_decode_async_warm(dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("head_dim,kv_tile", [(128, 64), (512, 32)], ids=["d128", "d512"])
+@pytest.mark.parametrize("head_dim,kv_tile", [(128, 64), (256, 64), (512, 32)], ids=["d128", "d256", "d512"])
 @torch_fork_set_rng(seed=7)
 def test_dsl_sm120_pack_gqa_dead_rows_never_store(head_dim: int, kv_tile: int):
     """A packed tile's dead rows map onto the next tile's first token (row r -> token r // G). Under LPT every

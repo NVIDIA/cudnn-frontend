@@ -303,6 +303,13 @@ arbitrary user callbacks.
 
 SM120 / SM121: `pygraph.sdpa` with numerical note `BATCH_INVARIANT` is supported on the RTX PRO 6000 (cc 12.0) for the tested configurations, FP16 or BF16 at D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); cc 12.1 (GB10) is unverified. `pygraph.sdpa_backward` with `use_deterministic_algorithm` on the FROST SM120 FP16/BF16 fused body repeats bitwise on the RTX PRO 6000 for the tested configurations, a negative `attn_scale` included, with batch isolation verified at the negative scale ([SM120 fused backward with a negative attn_scale](../../test/python/determinism_goldens/README.md#sm120-fp16bf16-fused-backward-with-a-negative-attn_scale-2026-12-14-pt)). The other rows were not run on SM120 / SM121.
 
+On GeForce RTX 5090 (SM120), FP16 and BF16 `pygraph.sdpa` with packed GQA,
+causal padding and D256/V248 replayed O and LSE bitwise. Changing the second
+batch element left the first unchanged. This [D256 output check](../../test/python/determinism_goldens/README.md#sm120-d256-forward-output)
+covers a fixed 64 × 64 plan. Paged THD D256/V256 also replayed O and LSE on
+SM120 with 16-row pages (BF16) and 32-row pages (FP16) in the tested
+bottom-right causal plans. SM121 remains unverified.
+
 On SM89 (GeForce RTX 4090), the FP16 width-four `cudnn.ops.causal_conv1d_update`
 passed replay, batch-isolation, and golden checks for both output and state.
 On SM90 (GH200) the same checks pass, and the golden records equal the SM89
