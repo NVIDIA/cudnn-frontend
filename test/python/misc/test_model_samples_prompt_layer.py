@@ -595,6 +595,12 @@ def test_the_twin_keeps_the_chains_gate_values_token_by_token(monkeypatch):
     generator = torch.Generator().manual_seed(5)
     for tensor in (x, z, hidden, params.conv_weight, params.ba_weight, slots.state[1:], slots.conv_storage[1:]):
         tensor.copy_(torch.randn(tensor.shape, generator=generator).to(tensor.dtype))
+    # one gate value a cast through fp32 rounds the other way: 1 + 2**-8 + 2**-30 stands above the midpoint of two bf16 values by less
+    # than half an fp32 unit (the beta logit of the first value head, in the first row of the pass)
+    hidden[0].zero_()
+    hidden[0, :3] = torch.tensor([1.0, 2.0**-8, 2.0**-30]).to(hidden.dtype)
+    params.ba_weight[0].zero_()
+    params.ba_weight[0, :3] = 1.0
     real, handed = torch_ref.gdn_gates, []
 
     def counted(rows, p, acc):
@@ -609,6 +615,7 @@ def test_the_twin_keeps_the_chains_gate_values_token_by_token(monkeypatch):
     monkeypatch.setattr(torch_ref, "gdn_gates", real)
     by_token = torch.stack([real(hidden.unflatten(0, (2, 8))[:, t], params, twin.acc) for t in range(8)], dim=1).flatten(0, 1).to(torch.bfloat16)
     assert twin.gate_values.shape == (16, 2 * params.value_heads) and twin.gate_values.dtype == torch.bfloat16 and _same(twin.gate_values, by_token)
+    assert twin.acc != torch.float64 or twin.gate_values[0, 0].item() == 1.0078125, "the kept value is rounded once: a cast through fp32 gives 1.0"
     assert _same(block._gate_values(hidden, params), twin.gate_values), "one call over the rows of the pass: the same bytes on this host"
 
 
