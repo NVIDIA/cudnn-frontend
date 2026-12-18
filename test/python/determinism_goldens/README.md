@@ -4,6 +4,27 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
+
+Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):
+`TestNativeSmallMidFp8Paged::test_d192_replay_and_batch_invariance` runs `pygraph.sdpa_fp8` with E4M3 Q/K/V, BF16 O, Stats
+and Amax_O over page-16 HND pools with reversed V page tables, S_q 4, GQA 4/2 packed whole, split 2. Each sequence is
+quantized once; O and Stats bytes replay over fresh buffers and stay unchanged alone, reordered, duplicated and with changed
+neighbours, including a 129-sequence batch; every run also passes the float reference. `test_d192_refilled_ring_warm_stress`
+refills the four-slot K/V ring four times per work item at 640 thread blocks (above the control's three per SM).
+
+MXFP8 D64 (engine 20565's D64 flavor): `test_sdpa_fwd_mxfp8_sm100.py::test_mxfp8_d64_window_replay_and_batch_invariance`
+runs MHA 4/4, S 640, top-left window 128, BF16 O and Stats. Five sequences drawn from a CPU generator; a sequence keeps its O
+and Stats bytes across plan rebuilds and alone, reordered, duplicated and with changed neighbours (E8M0 blocks never cross a
+sequence, so batched quantization gives each sequence its own bytes); each run passes the float reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GR100 (SM107, 212 SMs) | cuDNN 9.27.0, CuTe DSL 4.8.1, torch 2.15 (Rubin image) | `pytest -m "L0 or L1" "sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged" sdpa/test_softmax_knobs.py sdpa/frost/test_sdpa_fwd_sm107_mxfp8_contract.py`; `pytest -m L0 sdpa/frost/test_sdpa_fwd_mxfp8_sm100.py sdpa/frost/test_sdpa_fwd_sm107_mxfp8_explicit_engines.py sdpa/frost/test_sdpa_fwd_paged_mxfp8_sm107.py` | 266 passed; 285 passed, 136 skipped (arch and THD scope skips) |
+
+Not covered: goldens for either path, concurrent-load replay and warm stress for MXFP8 D64, and byte equality across split
+counts (not promised).
+
 ### dSink of the FROST backward (2026-12-15 PT)
 
 `sdpa/frost/test_sdpa_bwd_dsink_repeat.py::test_frost_dsink_repeats_and_matches_fp64` (L0, 4 cells) builds a
@@ -9441,6 +9462,45 @@ at K=512 passed for all three dtypes and both tie directions. Memcheck reported
 driver API errors during compilation, so the SM100 sanitizer result is inconclusive.
 SM107 and SM12x interval coverage remains unverified.
 
+### Standalone DSA Top-K without workspace
+
+When `num_cols <= top_k`, the PyTorch plan and wrapper copy each eligible
+interval and pad empty slots. This forward-only operation has no backward
+API. The L0 tests in `deepseek_sparse_attention/cutedsl/test_DSA_indexer_top_k.py`
+cover the following cases.
+
+| Test | Coverage | Cases |
+| --- | --- | ---: |
+| `test_indexer_top_k_zero_scratch` | FP32, FP16 and BF16, prefix and offset bounds, three tie policies, indices with and without values | 18 |
+| `test_indexer_top_k_zero_scratch_cache_boundary` | Widths 513, 514, 513 at K=513 in one compile bucket | 1 |
+
+The interval reference checks original column IDs, signed zeros and padding.
+Eight launches with fresh outputs and concurrent work check replay. The
+wrapper checks isolated, reordered and duplicated groups of three rows,
+including a 204-row batch. CUDA Graph replay uses changed scores and bounds.
+
+The comparison used the selector on `develop` at `1e6a3a521` with its required
+workspace. Its three offset cases with values matched the input and output
+hashes of the B300 cuDNN 9.19.0 records. Each runtime used its own temporary
+baseline for strict checks with cuDNN 9.20.0, PyTorch 2.12.1+cu130 and CuTe
+DSL 4.8.0 (CUDA 13.4 compiler). Run from `test/python` with `GOLDENS` set to
+the baseline directory for the runtime.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$GOLDENS"
+suite=deepseek_sparse_attention/cutedsl/test_DSA_indexer_top_k.py
+python -m pytest -s -q -rs -m L0 "$suite" -k zero_scratch
+python -m pytest -s -q -rs -m "L0 or L1" "$suite"
+```
+
+| Compute capability | Focused L0 | Full L0/L1 | Compute Sanitizer memcheck on focused L0 |
+| --- | --- | --- | --- |
+| SM100 | 19 passed, 201 deselected | 211 passed, 9 skipped | 19 passed, zero errors |
+| SM103 (B300) | 19 passed, 201 deselected | 211 passed, 9 skipped | 19 passed, zero errors |
+
+The nine skipped cases require SM120 or SM121. Zero-workspace coverage on
+SM90, SM107, SM120 and SM121 remains unverified.
+
 ### DSA BF16 indexer: 48 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_indexer_determinism.py`.
@@ -9493,6 +9553,18 @@ with both the CUDA 12.9 and CUDA 13.4 DSL compiler flavors. SM103 is unverified 
 
 See the [API-by-dtype results](#api-and-datatype-results) and
 [SM100 indexer failures](#indexer-failures-sm100) below.
+
+### SM90 dense indexer backward with a partial K tile
+
+With PyTorch 2.12.1+cu130 and CuTe DSL 4.8.0 on SM90, all three cases passed
+with `pytest -m L0 deepseek_sparse_attention/cutedsl/test_DSA_dense_indexer_backward.py -k sm90_dense_indexer_backward_partial_k`.
+Both shapes check dQ, dWeights, dK and the overwritten index scores against
+an exact reference. These inputs do not establish general dK repeatability or batch invariance.
+
+| B | Queries | Keys | dK | Check |
+| ---: | ---: | ---: | --- | --- |
+| 512 | 1 | 127 | BF16 and FP32 | Eight bytewise replays of a single partial tile |
+| 1 | 512 | 400 | FP32 | Warm stress with a partial tile refilling the first stage |
 
 ### DSA FP8/MXFP8 indexer: 34 cases
 
@@ -15019,6 +15091,19 @@ Branch `yanxu/i3085-sm90-score-outputs-thd`. Other GPUs unverified.
 ```
 cd test/python
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py   # 2 passed
+```
+
+The same L0 suite now pins engine 20541 for FP16 and BF16 nonpaged THD at D64, D128,
+D192/V128 and D256. Fresh storage, concurrent GPU work, changed batch order and
+neighbours exercise O, Stats and both score tensors. These forward graphs have no
+FROST backward. There are no new goldens.
+
+NVIDIA H200, PyTorch 2.14.1+cu130, CUDA toolkit 13.2, cuDNN 93000,
+CuTe DSL 4.8.0 (CUDA 13.4 compiler). Other configurations are unverified.
+
+```
+cd test/python
+python -m pytest -s -q sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py -x   # 10 passed across both engines
 ```
 
 ### Canonical GLU and dGLU activation parity on B300 - 2026-12-09

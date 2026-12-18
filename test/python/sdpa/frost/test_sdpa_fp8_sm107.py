@@ -919,6 +919,105 @@ def test_sm107_mxfp8_thd_check_support_declines_typed(monkeypatch):
 
 
 @pytest.mark.cpu_only_test
+def test_sm107_standalone_adapter_lowers_the_owner_geometry(monkeypatch):
+    """The standalone wrapper lowers what the graph owners record (rule 8b'), on a fake cc 10.7 device: MXFP8 D64 (20565)
+    defaults to and accepts only two CTAs and admits the pre-folded scale; per-tensor FP8 paged D192/V128 (20561) runs the
+    D128-family body at its D192 flavor, two CTAs only."""
+    import dataclasses
+
+    import torch
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, _sm100_kernel_choice, supported_cgas_for
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.config import make_cfg_d192_paged
+    from test_sdpa_fwd_dsl_sm107 import _desc, _fake_cc
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+
+    assert supported_cgas_for((64, 64), fp8=True, device_cc=(10, 7), pertensor=False) == (2,)
+    for prefolded in (False, True):
+        api = _mxfp8_api(64, softmax_scale_prefolded=prefolded)
+        assert api.check_support()
+        assert api.template_params().cta_mma == 2
+    with pytest.raises(ValueError, match="cga"):
+        _mxfp8_api(64, cga=1).check_support()
+
+    e4m3 = torch.float8_e4m3fn
+    pool = _desc((64, 2, 16, 192), e4m3, "k")
+
+    def paged(cga, window=None):
+        return SdpaFwdDslSm100(
+            _desc((2, 8, 4, 192), e4m3, "q"),
+            pool,
+            dataclasses.replace(pool, shape=(64, 2, 16, 128), stride=(16 * 2 * 128, 128, 2 * 128, 1), name="v"),
+            _desc((2, 8, 4, 128), torch.bfloat16, "o"),
+            None,
+            is_causal=True,
+            causal_bottom_right=True,
+            seq_kv_lens_present=True,
+            paged_page_size=16,
+            paged_max_seq_len_kv=512,
+            window_size_left=window,
+            pertensor_fp8=True,
+            dtype_o=torch.bfloat16,
+            cga=cga,
+        )
+
+    for cga, window in ((None, None), (None, 127), (2, 127)):
+        api = paged(cga, window)
+        assert api.check_support()
+        filename, params, _ = _sm100_kernel_choice((192, 128), api.template_params(), fp8=True, pertensor=True, rubin=True)
+        assert filename == "sm107/d128_fp8_multi_q/kernel.py"
+        assert (params.d_flavor, params.cta_mma, params.paged_kv) == (192, 2, True)
+        cfg, _ = make_cfg_d192_paged(params)
+        assert (cfg.TILE_K, cfg.TILE_O) == (192, 128)
+    with pytest.raises(ValueError, match="cga"):
+        paged(1).check_support()
+
+
+@pytest.mark.host_only(107)
+def test_sm107_standalone_adapter_compiles_the_owner_body():
+    """compile() on cc 10.7, with no graph selection injected, builds the bodies the owners lower: MXFP8 D64 at two CTAs with the
+    pre-folded scale traced, and per-tensor FP8 paged D192/V128 on the D128-family file at its D192 flavor."""
+    import dataclasses
+
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the SM107 bodies compile on cc 10.7 only")
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from test_sdpa_fwd_dsl_sm107 import _desc
+
+    api = _mxfp8_api(64, softmax_scale_prefolded=True)
+    assert api.check_support()
+    api.compile()
+    assert api._k_mod.__file__.endswith("sm107/d128_mxfp8_multi_q/kernel.py"), api._k_mod.__file__
+    assert (api._k_mod.CFG.TILE_K, api._k_mod.CFG.CTA_MMA, api._k_mod.SCALE_PREFOLDED) == (64, 2, 1)
+
+    e4m3 = torch.float8_e4m3fn
+    pool = _desc((64, 2, 16, 192), e4m3, "k")
+    api = SdpaFwdDslSm100(
+        _desc((2, 8, 4, 192), e4m3, "q"),
+        pool,
+        dataclasses.replace(pool, shape=(64, 2, 16, 128), stride=(16 * 2 * 128, 128, 2 * 128, 1), name="v"),
+        _desc((2, 8, 4, 128), torch.bfloat16, "o"),
+        None,
+        is_causal=True,
+        causal_bottom_right=True,
+        seq_kv_lens_present=True,
+        paged_page_size=16,
+        paged_max_seq_len_kv=512,
+        pertensor_fp8=True,
+        dtype_o=torch.bfloat16,
+    )
+    assert api.check_support()
+    api.compile()
+    assert api._k_mod.__file__.endswith("sm107/d128_fp8_multi_q/kernel.py"), api._k_mod.__file__
+    assert (api._k_mod.CFG.TILE_K, api._k_mod.CFG.TILE_O, api._k_mod.CFG.CTA_MMA, api._k_mod.CFG.PAGED_KV) == (192, 128, 2, 1)
+
+
+@pytest.mark.cpu_only_test
 def test_fp8_envelope_mismatch_rules():
     """Honest eligibility for the fp8 envelope: mismatch() admits dense d80 on
     the d128 rows of both arch lines, enforces d % 16, and keeps THD
@@ -2665,7 +2764,7 @@ class TestNativeD512Fp8Paged:
 
 @requires_rubin
 class TestNativeSmallMidFp8Paged:
-    """The D64/D128 multi-Q and D256 single-Q bodies over page pools, through the shared paged FP8 harness."""
+    """The D64/D128/D192xD128 multi-Q and D256 single-Q bodies over page pools, through the shared paged FP8 harness."""
 
     from test_sdpa_fwd_paged_sm100 import (
         test_paged_graph_fp8_matches_reference as _reference,
@@ -2694,18 +2793,118 @@ class TestNativeSmallMidFp8Paged:
     test_replay_and_batch_invariance = staticmethod(_determinism)
 
     @pytest.mark.L0
-    @pytest.mark.parametrize("d", [128, 256])
+    @pytest.mark.parametrize("d", [128, 192, 256])
     def test_half_softmax(self, d):
         import cudnn
         from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
 
-        _run_graph_fp8(3, 8, 2, d, 16, 5, [65, 0, 33], True, s_q=2, causal="bottom_right", softmax_precision=cudnn.data_type.HALF)
+        d_v = 128 if d == 192 else d
+        _run_graph_fp8(3, 8, 2, d, 16, 5, [65, 0, 33], True, s_q=2, causal="bottom_right", softmax_precision=cudnn.data_type.HALF, d_v=d_v)
 
     @pytest.mark.L0
     def test_d96_envelope(self):
         from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
 
         _run_graph_fp8(2, 8, 2, 96, 16, 4, [50, 33], False, s_q=4)
+
+    @staticmethod
+    def _d192_sinks(h, sink):
+        return torch.linspace(-4.0, 4.0, h, device="cuda", dtype=torch.float32).view(1, h, 1, 1) if sink else None
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("split", [1, 4])
+    @pytest.mark.parametrize("sink", [False, True], ids=["nosink", "sink"])
+    def test_d192_window_decode(self, split, sink):
+        """D192/V128 pools run the D128-family body at its D192 flavor (cga2): GQA 16:4 windowed decode, split and unsplit."""
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(
+            3,
+            16,
+            4,
+            192,
+            64,
+            256,
+            [16000, 300, 9000],
+            True,
+            d_v=128,
+            s_q=1,
+            causal="bottom_right",
+            window_left=128,
+            sinks=self._d192_sinks(16, sink),
+            explicit_split=split,
+            out_dt=torch.bfloat16,
+            stats=True,
+        )
+
+    @pytest.mark.L0
+    def test_d192_default_walk(self):
+        """Unpinned: the D192/V128 FP8 owner is ranked first over pools and serves the graph."""
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(
+            8,
+            16,
+            4,
+            192,
+            64,
+            64,
+            [4000, 100, 513, 2048, 1, 0, 3000, 64],
+            True,
+            d_v=128,
+            s_q=1,
+            causal="bottom_right",
+            window_left=128,
+            sinks=self._d192_sinks(16, True),
+            pin=False,
+            stats=False,
+        )
+
+    @pytest.mark.L1
+    @pytest.mark.parametrize("page_size", [16, 32, 64, 128, 256])
+    @pytest.mark.parametrize("hnd", [False, True], ids=["NHD", "HND"])
+    def test_d192_pages(self, page_size, hnd):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(5, 8, 2, 192, page_size, -(-1100 // page_size), [300, 77, 0, 1, 1024], hnd, d_v=128, stats=True)
+
+    @pytest.mark.L1
+    @pytest.mark.parametrize("align", ["top_left", "bottom_right"])
+    @pytest.mark.parametrize("out_dt", [torch.float8_e4m3fn, torch.float16], ids=["e4m3", "f16"])
+    @pytest.mark.parametrize("pack", [False, True], ids=["unpacked", "packed"])
+    def test_d192_causal_mtp(self, align, out_dt, pack):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(6, 16, 2, 192, 32, 128, [0, 1, 17, 130, 1000, 4065], True, d_v=128, s_q=4, causal=align, out_dt=out_dt, explicit_pack=pack, stats=True)
+
+    @pytest.mark.L0
+    def test_d192_replay_and_batch_invariance(self):
+        from test_sdpa_fp8_d512_paged_determinism import _check_replay_and_batch_invariance, _runner
+
+        run, _ = _runner(d=192, d_v=128, page=16, split=2, hnd=True, in_key="e4m3", dtype=torch.bfloat16)
+        _check_replay_and_batch_invariance(run)
+
+    @pytest.mark.L0
+    @pytest.mark.gpu_exclusive
+    @pytest.mark.xdist_group("gpu_exclusive")
+    def test_d192_refilled_ring_warm_stress(self):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+        from warm_stress import StressCase, assert_warm_stress
+
+        b = 160
+        g, vp, ws, bufs, _ = _run_graph_fp8(b, 8, 2, 192, 64, 32, [2048] * b, True, d_v=128, s_q=4, explicit_pack=True, explicit_split=1, return_case=True)
+        # Sixteen KV tiles traverse the four-slot ring four times within each work item.
+        assert_warm_stress(
+            StressCase(
+                "SM107 D192/V128 FP8 page pools",
+                lambda: g.execute(vp, ws),
+                {"o": bufs["o"].transpose(1, 2), "stats": bufs["lse"], "amax_o": bufs["amax_o"]},
+                thread_blocks=b * 2 * 2,
+                refills_per_launch=4,
+            ),
+            warm=256,
+            poisoned=256,
+        )
 
 
 # D512 backward is included by this explicitly selected SM107 CI file.
