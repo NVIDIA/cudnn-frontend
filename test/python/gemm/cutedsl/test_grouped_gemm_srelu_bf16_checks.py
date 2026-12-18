@@ -8,6 +8,8 @@ import torch
 
 from gemm.cutedsl.test_grouped_gemm_srelu_bf16_utils import assert_dprob_within_bound
 
+pytestmark = pytest.mark.cpu_only_test
+
 
 @pytest.mark.L0
 @pytest.mark.parametrize("operand", ["candidate", "reference", "bound"])
