@@ -1306,11 +1306,11 @@ def test_a_traced_pass_feeds_the_prompt_by_the_route(monkeypatch):
 @pytest.mark.L0
 def test_what_the_route_refuses():
     """Each refusal is a ``ValueError`` that names what is asked, in front of the first block call.  Where the session is
-    built: more sequences than a pass of one page has rows for (the sentence names route ``decode-step``), draft tokens,
-    a session of several tokens per sequence, a family without a prompt pass.  At ``prefill``: an empty prompt, prompts
-    of several lengths, a prompt behind the first step, a prompt past the capacity.  At the pass itself
-    (``QwenDense.prompt_pass``): fewer than two tokens, more rows than a pass has, ids that are not ``sequences x
-    tokens`` rows, a chunk past the capacity, a state behind a verify step."""
+    built: more sequences than a pass of one page has rows for (the sentence names route ``decode-step``), draft tokens
+    without a drafter, a session of several tokens per sequence, a family without a prompt pass.  At ``prefill``: an
+    empty prompt, prompts of several lengths, a prompt behind the first step, a prompt past the capacity.  At the pass
+    itself (``QwenDense.prompt_pass``): fewer than two tokens, more rows than a pass has, ids that are not ``sequences
+    x tokens`` rows, a chunk past the capacity, a state behind a verify step."""
     from model_samples import Session, TextIO
     from model_samples.qwen_dense import QwenDense
     from model_samples.state import DecodeState
@@ -1324,7 +1324,10 @@ def test_what_the_route_refuses():
             dict(sequences=17, pass_rows=GATED_ROWS),
             r"at 1,024 rows a pass at most: it serves 1 to 16 sequences; got sequences=17",
         ),
-        "draft tokens": (dict(draft_tokens=2), "route prompt-pass is not built for a session with draft tokens"),
+        "draft tokens without a drafter": (
+            dict(draft_tokens=2),
+            r"feeds the prompt of a session with draft tokens where the session has a drafter \(drafter=\)",
+        ),
         "several tokens per sequence": (dict(tokens=3), "a session of 3 tokens per sequence feeds no prompt"),
     }
     for what, (more, sentence) in built.items():
