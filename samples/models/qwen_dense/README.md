@@ -1418,6 +1418,7 @@ chains, the blocks that take or form one scale per row:
 These four rows name the GPU classes of `configs.DRAFT_ROW_SCALED_CLASSES`, each by its name, one line a class:
 
 - compute capability 10.0
+- compute capability 10.3
 - compute capability 10.7
 
 On a class of compute capability 10.x that is not in this list those blocks are their chains, and on 12.x every block

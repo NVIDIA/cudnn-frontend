@@ -624,7 +624,7 @@ DRAFT_HEAD_IDS_MULTIPLE = 8
 #: the GPU classes the drafter's kernel rows of the entries that take or form one scale per row name -- the norm pair, the
 #: five multiplies, the two norm + quantise calls and the gate.  Each class stands here by its name, never as ``cc10.x``
 #: for the classes in between: a kernel row names a class it has been run on, not one its entry would accept
-DRAFT_ROW_SCALED_CLASSES = ("cc10.0", "cc10.7")
+DRAFT_ROW_SCALED_CLASSES = ("cc10.0", "cc10.3", "cc10.7")
 
 #: the blocks of one pass of the checkpoint's drafter.  The first pass of a step behind a verify step runs at sequences x
 #: tokens rows and every other pass at one row per sequence, and one row of this table serves a block at both row counts: a
