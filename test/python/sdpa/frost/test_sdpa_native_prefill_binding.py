@@ -71,6 +71,7 @@ def _prefill_fixture(dq, dv, paged, split, dtype, hnd=False, arch="sm100"):
     return s, facts, frames, combined
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dq,dv", _WIDTHS)
 @pytest.mark.parametrize("paged,hnd", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("split", [1, 4])
@@ -95,6 +96,7 @@ def test_prefill_native_frames_match_actual_host_and_python(dq, dv, paged, hnd, 
     assert len(frames) == 2 and len(combined) == (2 if split > 1 else 0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "k", "v", "o"])
 @pytest.mark.parametrize("split", [1, 4])
 def test_prefill_asymmetric_width_and_current_span_reject_before_launch(role, split):

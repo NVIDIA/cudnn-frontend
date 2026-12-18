@@ -730,6 +730,7 @@ _BWD_BUCKETS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_r128_dispatch_boundaries():
     """Schedule selection flips exactly at the documented nb_total bucket boundaries."""
@@ -756,6 +757,7 @@ def test_r128_dispatch_boundaries():
             assert bwd_small == bwd_default, (coff, d)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_r128_dispatch_expected_schedules():
     """Every shipped (config, nb_total bucket) selects exactly the audited schedule."""
@@ -1292,6 +1294,7 @@ def test_sm90_ratio2_unmeasured_plan_keeps_base_schedule(monkeypatch, determinis
     assert plan._rows_per_cta == 8
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("nb_total,expected_rows", [(65535, 8), (65536, 24)])
 def test_ratio4_deterministic_workspace_includes_hierarchical_stage(nb_total, expected_rows):

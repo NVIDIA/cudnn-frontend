@@ -125,10 +125,11 @@ Dense (padded, non-THD) half queries over paged K/V on the SM120 prefill body (p
 ``_sm120_paged_dense_q_lead`` (study sm120_paged_dense_q_20261213, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN
 9.24.0.43 / 9.30.0.22, eng8 / eng11 leading): half K/V matching Q, bottom-right causal, equal D64 / D128 heads, pages of
 16 / 32 / 64 tokens, caches of 1k-64k, and b * h_q 64-row query tiles within one wave of SMs; D128 also needs 256 query rows (shorter ran up to 1.65x).
-Past one wave FROST still won most cells, by the tile and packing the plan picks: on 188-SM parts, bf16 D64 graphs past 16
-query rows on the 128-key tile key on the first FROST plan's query tile and packing (``placement_table._sm120_dense_q_plan``) and
-the entries of study sm120_dense_q_plan_20261215 answer them; this rule decides the rest (D128, f16, other SM counts, off-tile
-caches, and D64 MHA plans on the 128-row tile).
+Past one wave FROST still won most cells, by the tile and packing the plan picks: on 188-SM parts, D64 graphs past 16 query rows
+and D128 from 256 on the 128-key tile key on the first FROST plan's query tile and packing (``placement_table._sm120_dense_q_plan``)
+and the entries of studies sm120_dense_q_plan_20261215 / _v2_20261217 answer the classes they timed (f16 those of v2); this rule
+decides the rest (other SM counts, off-tile caches, D128 plans other than the unpacked 128-row GQA tile, D64 f16 plans on the 64-row
+tile).
 168-cell lattice (b 1 / 8, heads 32/8, 64/8, 32/32, 8/1, s_q 16-4096, KV 1k-32k): 36 led at geomean 0.58, worst 0.67 / 0.71;
 56-cell seeded holdout (bf16 / f16, groups 1-16, b 1-16, pages 16-64, ragged caches, KV 2k-64k): 10 led at geomean 0.56, worst
 0.71 / 0.82 (9.24 / 9.30).

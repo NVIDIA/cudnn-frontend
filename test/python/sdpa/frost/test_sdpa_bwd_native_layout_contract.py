@@ -16,7 +16,7 @@ from cudnn.sdpa.bwd.engines import _sm100_dense_layout_mismatch
 from cudnn.sdpa.bwd.prepared_sm100 import native_io_layout, native_io_strides
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 ROLES = ("q", "k", "v", "o", "do", "dq", "dk", "dv")
 
 

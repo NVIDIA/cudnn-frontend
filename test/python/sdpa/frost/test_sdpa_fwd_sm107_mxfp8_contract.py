@@ -13,7 +13,7 @@ from cudnn.sdpa.fwd.config_sm107 import SM107_EPILOGUE_GATE_SHAPES, SM107_MXFP8_
 from cudnn.sdpa.fwd.kernels.sm107 import mxfp8_contract as mx
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OWNERS = {
     (128, 128): "sdpa_fwd_sm107_d128_mxfp8_multi_q",

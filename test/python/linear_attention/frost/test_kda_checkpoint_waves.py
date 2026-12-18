@@ -104,6 +104,7 @@ def test_checkpoint_waves_bitwise_and_capture(monkeypatch, dtype, safe, dim, div
         cudnn.destroy_handle(handle)
 
 
+@pytest.mark.cpu_only_test
 def test_checkpoint_wave_capacity_policy():
     gib = 1024**3
     budget = kda_engine._KDA_CHECKPOINT_WAVE_BYTES
