@@ -151,8 +151,10 @@ class CompiledGdn:
     the prefill over the pieces as independent sequences).  The chunk factor T comes from the T pass in chain
     plans and in ``call_invariant`` plans.  A ``call_invariant`` plan runs uncut items while its call holds at most
     ``ANCHOR_HI`` tokens and otherwise the chain over the anchored piece table (``piece_chain.anchor_slots``: fixed token
-    positions of a sequence, so the bytes do not depend on the batch), with chain H of a sequence's first slot continuing
-    its initial state.  A ``call_invariant`` GDP node with the
+    positions of a sequence, so the bytes do not depend on the batch).  With fp32 states that plan is split: a sequence's
+    first slot runs as the uncut item, and the chain behind it starts from the state that item stored.  With states of
+    another type, and for one sequence past ``ANCHOR_SWITCH`` tokens that does not fill the device, chain H of a
+    sequence's first slot continues its initial state.  A ``call_invariant`` GDP node with the
     ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
     ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device.
     A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
@@ -164,6 +166,7 @@ class CompiledGdn:
     def __init__(self, node, kernel_module):
         from .common.piece_chain import (
             ANCHOR_HI,
+            ANCHOR_SWITCH,
             DV_SPLIT_TILES,
             anchor_capacity,
             anchor_inner_capacity,
@@ -177,6 +180,7 @@ class CompiledGdn:
             piece_capacity,
             piece_table_layout,
             ragged_pieces,
+            split_table_words,
         )
         from cuda.bindings.driver import CUstream
 
@@ -281,6 +285,15 @@ class CompiledGdn:
         self.anchored = self.call_invariant and not self.open_chunk and self.q_rows > ANCHOR_HI
         if self.call_invariant:
             self.pieces = anchor_slots(0, self.q_rows) if self.anchored else 0
+        # the split form carries a sequence's state from its first slot to the chain in fp32 (a final state has the seed's type)
+        final_type = node.outputs["final_state"].get_data_type() if self.has_final_state else None
+        fp32_states = ("initial_state" not in node.inputs or node.inputs["initial_state"].get_data_type().name == "FLOAT") and (
+            final_type is None or final_type.name == "FLOAT"
+        )
+        # a first piece runs apart where the device is full or the pieces behind it are short (the same bytes either way)
+        full = self.q_rows * HO >= ANCHOR_HI * self.num_sm
+        self.apart_end = (1 << 31) - 1 if full else ANCHOR_SWITCH
+        self.split_first = self.anchored and fp32_states and (full or B > 1 or self.q_rows <= ANCHOR_SWITCH)
         self.chain = self.pieces > 0
         self.dv_split = not self.chain and dv_split
         self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
@@ -446,7 +459,15 @@ class CompiledGdn:
             if not self.output_piece_transitions:
                 regions.append(("state_m", layout.add(summaries * HO * K * K * 4), "float32", (summaries, HO, K, K)))
             if not self.output_piece_states:
-                regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
+                # the split form: one entry state per slot that is not its sequence's first
+                entries = summaries if self.split_first else self.num_pieces
+                regions.append(("state_x", layout.add(entries * HO * V * K * 4), "float32", (entries, HO, V, K)))
+            if self.split_first:
+                words = split_table_words(num_seqs=B, pieces=self.num_pieces, chains=summaries)
+                regions += [
+                    ("split_tables", layout.add(words * 4, align=16), "int32", (words,)),
+                    ("work_items_first", layout.add(B * HO * WORK_ITEM_FIELDS * 4, align=16), "int32", (B * HO, WORK_ITEM_FIELDS)),
+                ]
         else:
             # a sequence plan's forward keeps a second set of maps behind the first (the rows behind a sequence's first block)
             self.tensormap_words = (2 if self.open_chunk else 1) * (tensormap_workspace_bytes(kernel_module, B, self.num_householder) // 8)
@@ -637,13 +658,13 @@ class CompiledGdn:
                 rest, inner = self.rest_pieces, anchor_inner_capacity(num_seqs=B, total_tokens=self.q_rows)
                 rest_words = tensormap_workspace_bytes(kernel_module, rest, self.num_householder) // 8
                 rest_fused_words = tensormap_workspace_bytes(rest_summary_module, rest, self.num_householder) // 8
-                off_rest_scheduler = layout.add(24)
+                off_rest_scheduler = layout.add(32)
                 table = piece_table_layout(B, rest, HO, capacity=rest)
                 off_rest_table = layout.add(table.nbytes)
                 regions += [
                     ("rest_scheduler_prefill", off_rest_scheduler, "int32", (2,)),
                     ("rest_scheduler_h", off_rest_scheduler + 8, "int32", (2,)),
-                    ("rest_scheduler_all", off_rest_scheduler, "int32", (6,)),
+                    ("rest_scheduler_all", off_rest_scheduler, "int32", (8,)),
                     ("rest_tensormaps", layout.add(rest_words * 8), "int64", (rest_words,)),
                     ("rest_work_items", layout.add(rest * HO * WORK_ITEM_FIELDS * 4), "int32", (rest * HO, WORK_ITEM_FIELDS)),
                     ("rest_fused_tensormaps", layout.add(rest_fused_words * 8), "int64", (rest_fused_words,)),
@@ -654,6 +675,13 @@ class CompiledGdn:
                     ("rest_summary_count", off_rest_table + table.summary_count, "int32", (1,)),
                     ("rest_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                     ("rest_place", layout.add(rest * 4, align=16), "int32", (rest,)),
+                    (
+                        "rest_split_tables",
+                        layout.add(split_table_words(num_seqs=B, pieces=rest, chains=rest) * 4, align=16),
+                        "int32",
+                        (split_table_words(num_seqs=B, pieces=rest, chains=rest),),
+                    ),
+                    ("rest_work_items_first", layout.add(B * HO * WORK_ITEM_FIELDS * 4, align=16), "int32", (B * HO, WORK_ITEM_FIELDS)),
                     ("rest_state_h", layout.add(inner * HO * V * K * 4), "float32", (inner, HO, V, K)),
                     ("rest_state_m", layout.add(inner * HO * K * K * 4), "float32", (inner, HO, K, K)),
                     ("rest_state_x", layout.add(rest * HO * V * K * 4), "float32", (rest, HO, V, K)),
@@ -757,6 +785,7 @@ class CompiledGdn:
             lead += ("context_inv_q", "context_inv_k") if self.output_normalized_rows else (None, None)
             self.chain_lead = itemgetter(*(positions.get(name, absent) for name in lead))
             self.chain_scalars = (int(self.pieces), int(self.n_heads_out), int(self.num_seqs), int(self.checkpoint or 0), float(self.scale), 0, 0)
+            self.chain_split = itemgetter(*(positions.get(name, absent) if self.split_first else absent for name in ("split_tables", "work_items_first")))
         if self.tail is not None:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
             if self.has_context:
@@ -839,6 +868,7 @@ class CompiledGdn:
                 None,
                 None,
                 0,
+                *self.chain_split(merged),
             )
             return
         k = views[self.index_k]
@@ -1156,7 +1186,14 @@ class CompiledGdn:
                 final_indices=region["oc_rows"],
                 checkpoints=None,
             )
-            carried = dict(tail_enable=region["oc_enable_rest"], seq_plan=region["oc_plan_rest"], place=region["rest_place"], slot_long=slot["long"])
+            carried = dict(
+                tail_enable=region["oc_enable_rest"],
+                seq_plan=region["oc_plan_rest"],
+                place=region["rest_place"],
+                slot_long=slot["long"],
+                split_tables=region["rest_split_tables"],
+                work_items_first=region["rest_work_items_first"],
+            )
             if self.rest_launch is None:
                 self.rest_launch = self.build_chain_forward(
                     **rest,
@@ -1180,6 +1217,7 @@ class CompiledGdn:
                     stream=stream,
                     anchored=True,
                     call_invariant_rows=True,
+                    apart_end=self.apart_end,
                 )
             self.run_chain_forward(
                 self.rest_launch,
@@ -1242,6 +1280,8 @@ class CompiledGdn:
             checkpoints=state_checkpoints,
             lead_buffers=lead_buffers,
             l2norm_eps=self.qk_l2norm_eps,
+            split_tables=region.get("split_tables"),
+            work_items_first=region.get("work_items_first"),
         )
         if self.chain_launch is None:
             self.chain_launch = self.build_chain_forward(

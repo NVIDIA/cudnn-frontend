@@ -4647,12 +4647,17 @@ def test_gdp_call_invariant_anchored_schedule():
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-@pytest.mark.parametrize("seq_lens", [[10400, 300], [12288], [8193, 64, 8192]], ids=["two-boundaries", "ends-on-a-boundary", "one-token-past"])
+@pytest.mark.parametrize(
+    "seq_lens",
+    [[10400, 300], [12288], [8193, 64, 8192], [33000, 70]],
+    ids=["two-boundaries", "ends-on-a-boundary", "one-token-past", "both-plan-forms"],
+)
 def test_gdp_call_invariant_sequence_past_the_first_boundary(backend, seq_lens):
     """A sequence of more than 8192 tokens runs by the anchored schedule.  In a packed call every sequence returns the
     bytes it returns alone; its first 8192 tokens are those of a call over them alone; the tokens from there to the next
     boundary are those of a call that starts from that call's final state; the whole matches the reference; and the
-    pool form returns the functional form's bytes."""
+    pool form returns the functional form's bytes.  One sequence past 32768 tokens alone takes the plan form that
+    summarizes its first piece, and in a packed call the split form."""
     from cudnn.linear_attention.frost.common.piece_chain import ANCHOR_HI, anchor_boundary
 
     case = step_case(seq_lens=seq_lens, H=2)

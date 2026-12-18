@@ -84,7 +84,7 @@ from cudnn.frost.tile_dsl.handover import acquired_zero, poll_then_acquire, rele
 from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero, softplus
 
 from .host import get_dtype
-from .thd import SEQ_PLAN_STORE
+from .thd import SEQ_PLAN_POSITION, SEQ_PLAN_QO_TOKENS, SEQ_PLAN_STORE
 from .tail import gate_body
 from cudnn.frost.device import current_device
 from cudnn.frost.pdl import graph_pdl_default
@@ -92,6 +92,7 @@ from cudnn.frost.pdl import graph_pdl_default
 USE_PDL = graph_pdl_default()
 
 WORK_ITEM_FIELDS = 10
+FIRST_PIECE_TOKENS = 8192  # piece_chain.ANCHOR_HI
 WORK_ITEM_FINAL_DST = 8
 WORK_ITEM_DSTATE_DST = 9
 WALK_WINDOW_CHUNKS = 1088  # chunk window the walk prefix-sums per boundary; the cap is what the snap search leaves of it
@@ -1049,6 +1050,15 @@ def piece_item_bounds(
 
 
 @cute.jit
+def runs_apart(mSeqPlan, seq, apart_end: cutlass.Constexpr[int]):
+    """Whether the first slot of sequence ``seq`` of a carried piece table runs as an item of its own (the split form): the
+    sequence stands inside the schedule's first piece and ends at or below token ``apart_end``."""
+    position = cutlass.Int32(mSeqPlan[seq, SEQ_PLAN_POSITION])
+    end = position + cutlass.Int32(mSeqPlan[seq, SEQ_PLAN_QO_TOKENS])
+    return (position < cutlass.Int32(FIRST_PIECE_TOKENS)) and (end <= cutlass.Int32(apart_end))
+
+
+@cute.jit
 def item_sequence(mRowBase, item):
     """The sequence that owns row ``item`` of a piece table with the row bases ``mRowBase``."""
     lo = cutlass.Int32(0)
@@ -1081,6 +1091,7 @@ def write_item(
     first_slot: cutlass.Constexpr[int] = 0,
     mSeqPlan=None,
     table_slot: cutlass.Constexpr[int] = 0,
+    apart_end: cutlass.Constexpr[int] = 0,
 ):
     """Final-table row ``dst`` from source item ``src``: the walk's staged row, (``gen``) the
     synthesized uncut item ``(0, nc, 0, nc)``, or (``chain``) the piece item regenerated from
@@ -1089,14 +1100,29 @@ def write_item(
     the sequence ends on a block boundary.  ``table_slot`` (a summary table over the anchored slots): a piece item's
     ``final_dst`` word is ``slot - sequence``, its index among the slots that are not their sequence's last (1: the
     table holds no last slot).  2: the table holds the last slots too; such an item's word is ``-(sequence + 1)`` and it
-    runs the slot's whole 64-token blocks only."""
+    runs the slot's whole 64-token blocks only.  3 (a table of first slots): an item stores only where its sequence has a
+    second slot.  4, 5, 6 (the split carried form, :func:`runs_apart` by ``mSeqPlan`` and ``apart_end``): a first slot
+    that runs apart is empty in the summary table (4, otherwise as 2) and in the main table (5), where it stores nothing,
+    and every other first slot is empty in the table of first slots (6)."""
     if cutlass.const_expr(chain):
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
             b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src, expand_num, first_head_lo, first_slot
         )
-        if cutlass.const_expr(table_slot != 0):
+        if cutlass.const_expr(table_slot == 3):
+            owner = item_sequence(mRowBase, src)
+            final_dst = final_dst if cutlass.Int32(mSlotRows[owner + 1]) - cutlass.Int32(mSlotRows[owner]) > n_heads_out else cutlass.Int32(-1)
+        if cutlass.const_expr(table_slot >= 4):
+            apart = runs_apart(mSeqPlan, item_sequence(mRowBase, src), apart_end)
+            empty = (dstate_dst >= cutlass.Int32(0)) and apart
+            if cutlass.const_expr(table_slot == 6):
+                empty = not apart
+            row_end = row_start if empty else row_end
+            num_chunks = cutlass.Int32(0) if empty else num_chunks
+            if cutlass.const_expr(table_slot != 4):
+                final_dst = cutlass.Int32(-1) if empty else final_dst
+        if cutlass.const_expr(table_slot == 1 or table_slot == 2 or table_slot == 4):
             inner = slot - (item_sequence(mRowBase, src))
-            if cutlass.const_expr(table_slot == 2):
+            if cutlass.const_expr(table_slot == 2 or table_slot == 4):
                 block_rows = cutlass.Int32(b_t * expand_num)
                 whole = ((row_end - row_start) // block_rows) * block_rows
                 row_end = row_end if final_dst < cutlass.Int32(0) else row_start + whole
@@ -1211,6 +1237,7 @@ def order_body(
     first_slot: cutlass.Constexpr[int] = 0,
     mSeqPlan: cute.Tensor | None = None,
     table_slot: cutlass.Constexpr[int] = 0,
+    apart_end: cutlass.Constexpr[int] = 0,
 ):
     """Bitonic-sort the staged items by ``compute_end - compute_start``,
     longest first, into ``work_items``; with ``gen`` synthesize the uncut item
@@ -1260,6 +1287,7 @@ def order_body(
                 first_slot,
                 mSeqPlan,
                 table_slot,
+                apart_end,
             )
             i = i + cutlass.Int32(n_threads)
     else:
@@ -1321,6 +1349,7 @@ def order_body(
                     first_slot,
                     mSeqPlan,
                     table_slot,
+                    apart_end,
                 )
                 i2 = i2 + cutlass.Int32(n_threads)
         else:
@@ -1372,6 +1401,7 @@ def order_body(
                         first_slot,
                         mSeqPlan,
                         table_slot,
+                        apart_end,
                     )
 
 
