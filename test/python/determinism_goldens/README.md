@@ -15225,19 +15225,28 @@ python -m pytest sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py -m "L0 or L1"
 
 `sdpa_bwd_sm100_d256_fp8` (20641, cc 10.0 / 10.3) runs the D256 MXFP8 chain with per-tensor scales. `test_sdpa_bwd_d256_fp8_sm100.py`
 checks it against the FP32 per-tensor FP8 reference for E4M3, FP16 and BF16 gradients over MHA, GQA and MQA shapes with ragged
-tails, causal and unmasked. Each graph runs twice into outputs and workspace filled with 0xFF and must give the same dQ / dK / dV / amax
+tails, causal and unmasked, including unmasked graphs whose S_kv or S_q ends inside a tile. Each graph runs twice into outputs and workspace filled with 0xFF and must give the same dQ / dK / dV / amax
 bytes. `test_replay_batch_and_golden` runs H_q 2, H_kv 1, S_q 17, S_kv 33, causal: each of three sequences alone, then reordered and
 duplicated batches (up to 129 sequences) replayed three times over NaN outputs and a 0xFF workspace, which must match the
 per-sequence bytes (amax as their maximum); a changed neighbour leaves sequence 0's bytes unchanged, eagerly and under CUDA Graph
-capture; and the goldens below. `test_refilled_stage` runs the warm-stress harness on a B=16, GQA 8/4, S_q 257, S_kv 385 plan.
+capture; and the goldens below. `test_tail_rows_stay_out_of_amax` draws positive Q and negative K, so every in-range score
+is negative and a zero-filled row past S_kv or S_q would get P > 1; the four amaxes must match the reference.
+`test_non_reciprocal_s_scales` declares `descale_s` as 2 and 0.25 times `1 / scale_s`: the graph's dS uses the unscaled P, so
+only dV moves. `test_kv_tail_golden` records B=2, H_q 4, H_kv 2, S_q 128, S_kv 200, unmasked, BF16 gradients. `test_refilled_stage` runs the warm-stress harness on a B=16, GQA 8/4, S_q 257, S_kv 385 plan.
 Goldens were recorded into a new directory per
 runtime and then checked with `CUDNN_DETERMINISM_GOLDENS` set. The dQ / dK / dV / amax hashes are the same on the 68-SM DRIVE P2021, B200 and B300; only the runtime records differ.
 
+Masking tail rows on every tile and dropping `scale_s * descale_s` from the dS multiplier left the three earlier goldens
+byte-identical on all three runtimes (strict check before re-recording); the kv-tail golden was added. Before the fix, the
+negative-score cases gave amax_dK 89824 against 4.99 (S_q 256, S_kv 129) and the short-Q random case amax_dQ 527.6 against 1.08
+(S_q 128, S_kv 200); a non-reciprocal `descale_s` doubled dQ. The MXFP8 row on the same kernels (20625) gave byte-identical
+dQ / dK / dV before and after on seven shapes covering K tails, a short Q and a causal tail.
+
 | GPU | Runtime | Result |
 | --- | --- | --- |
-| DRIVE P2021 (cc 10.0, 68 SMs) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | 25 passed; 3 goldens recorded (`7e4799ac8e754656`) |
-| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 25 passed, check 25 passed (`4454e0954b1dcfc7`); `test_sdpa_bwd_d512_fp8.py` + `test_sdpa_bwd_mxfp8_sm100.py` L0 177 passed, 7 skipped |
-| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 25 passed, check 25 passed (`7638ce16d5c43edb`); `test_sdpa_bwd_d512_fp8.py` + `test_sdpa_bwd_mxfp8_sm100.py` L0 177 passed, 7 skipped |
+| DRIVE P2021 (cc 10.0, 68 SMs) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | 37 passed under the strict check; 4 goldens (`7e4799ac8e754656`); D512 FP8, MXFP8 sm100, runtime-scale, SM107 FP8 harness, heuristics, analyzer and tiers L0 972 passed, 191 skipped |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 37 passed, check 37 passed (`4454e0954b1dcfc7`); D512 FP8, MXFP8 sm100 and runtime-scale L0 188 passed, 11 skipped |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 37 passed, check 37 passed (`7638ce16d5c43edb`); D512 FP8, MXFP8 sm100 and runtime-scale L0 188 passed, 11 skipped |
 
 From `test/python`:
 
