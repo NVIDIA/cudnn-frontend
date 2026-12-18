@@ -355,7 +355,14 @@ def test_mxfp4_bf16_checkpoint_validation():
     assert isinstance(host, cudnn.ops.MoEWeightsW4A16)
     for name in ("w1i", "s1t", "w2", "s2t"):
         assert torch.equal(getattr(host, name), getattr(gpu, name).cpu()), name
-    rebuilt = cudnn.ops.MoEWeightsW4A16(gpu.w1i, gpu.s1t, gpu.w2, gpu.s2t, gpu.gated, gpu.act, gpu.params)
+
+    # An adapter can restore the single K tile with stride 1 while retaining contiguity.
+    def restore_tile(words):
+        view = words.squeeze(1).unsqueeze(-1).transpose(1, 2)
+        assert view.is_contiguous() and view.stride(1) == 1
+        return view
+
+    rebuilt = cudnn.ops.MoEWeightsW4A16(gpu.w1i, restore_tile(gpu.s1t), gpu.w2, restore_tile(gpu.s2t), gpu.gated, gpu.act, gpu.params)
     fn = forward("mxfp4_bf16")
     assert_bitwise(fn(x, rebuilt, ids, scales), fn(x, gpu, ids, scales), "reconstructed weights")
     with pytest.raises(TypeError, match="block_scales"):

@@ -141,7 +141,11 @@ def _launch(rows, codes, words, out, counts, cfg, chain):
     k256 = rows.shape[1] % (2 * K_ALIGN) == 0 and cfg.tile_n <= K256_MAX_TOKEN_TILE
     kernel = get_compiled_swapped_w4a16(cfg, chain, k256)
     grid = _bf16.launch_grid(rows.device, cfg, out.shape[0], e, n)
-    kernel(rows.unsqueeze(-1), codes.view(*codes.shape).permute(1, 2, 0), words.permute(2, 1, 0), out, counts, grid)
+    # Contiguous views may have arbitrary singleton strides. Restore the aligned
+    # pitches promised to TMA for a single expert or a single K tile.
+    codes = codes.view(*codes.shape).permute(1, 2, 0)
+    words = words.view(*words.shape).permute(2, 1, 0)
+    kernel(rows.unsqueeze(-1), codes, words, out, counts, grid)
 
 
 def fused_moe_w4a16(x, ids, scales, w, out, *, plan, finalize, w_round, num_experts):
