@@ -51,7 +51,7 @@ Inside a family:
 
 Families: `dsa` (DeepSeek sparse attention, including the CSA/HCA compressor),
 `nsa` (native sparse attention), `mhc` (manifold-constrained hyper-connections),
-`sampling` (softmax, log-softmax and token log-probabilities over logits) and
+`sampling` (softmax, log-softmax, token log-probabilities and token draws) and
 `gnn`.
 
 ## Rules

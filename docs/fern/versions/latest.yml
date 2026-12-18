@@ -329,6 +329,9 @@ navigation:
           - page: Batch-invariant softmax, log-softmax and token log-probabilities
             path: ../../operations/sampling/batch_invariant_softmax.md
             slug: batch_invariant_softmax
+          - page: Batch-invariant token sampling
+            path: ../../operations/sampling/batch_invariant_sampling.md
+            slug: batch_invariant_sampling
       - page: Slice
         path: ../../operations/Slice.md
         slug: operations/Slice
