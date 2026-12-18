@@ -1124,8 +1124,9 @@ def test_the_id_of_a_record_is_the_first_patterns_whatever_was_asked_before_it()
     alone: a copy by its kind or by the name of a replayed copy node, else the id of the first pattern of
     ``census.FAMILIES`` that names the kernel, else none.  Held on records asked one behind the other in three
     orders: names that agree in their head and differ in their id, a name and its cut, a long name and a twin that
-    differs behind its 250th character, a name in another case, and every name as a kernel record and as a copy
-    record -- a kept answer of one must never stand for the other."""
+    differs behind its 250th character, a name in another case, a name with a blank in front of it and one with a blank
+    behind it, and every name as a kernel record and as a copy record -- a kept answer of one must never stand for the
+    other."""
     from model_samples import census
 
     def read_out(record):
@@ -1138,6 +1139,8 @@ def test_the_id_of_a_record_is_the_first_patterns_whatever_was_asked_before_it()
         ENGINE,
         ENGINE[:-1],
         ENGINE.upper(),
+        f" {ENGINE}",
+        f"{ENGINE} ",
         AROUND,
         "cudnn_kernel_cutlass_frost_gdn_decode_fused_x",
         "cudnn_kernel_cutlass_frost_gdn_decode_fuse",
@@ -1168,6 +1171,8 @@ def test_the_id_of_a_record_is_the_first_patterns_whatever_was_asked_before_it()
         "gdn_forward",
         "gdn_forward",
         "",
+        "",
+        "gdn_forward",
         "cudnn_fe",
         "gdn_decode_fused",
         "gdn_forward",

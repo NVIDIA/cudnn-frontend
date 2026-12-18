@@ -301,7 +301,9 @@ def _kernel_id(name: str) -> str:
     """:func:`canonical` of a kernel record of this name.  The id is a function of the name alone, so the patterns are
     searched once per distinct name of the process and the answer is kept -- of a kernel's name, nothing of a prompt: a
     traced prompt pass repeats a few dozen names over hundreds of thousands of records, and its check asks the id of each
-    record up to four times."""
+    record up to four times.  The kept answers outlive a replacement of :data:`FAMILIES` or :data:`COPY_NODE`: code that
+    replaces either (a test with stand-ins for the patterns) asks names of its own or drops them
+    (``_kernel_id.cache_clear()``)."""
     if COPY_NODE.match(name):
         return COPY
     for kernel_id, pattern in FAMILIES:
