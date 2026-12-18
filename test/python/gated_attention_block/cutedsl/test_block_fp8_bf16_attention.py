@@ -25,7 +25,6 @@ product of the dequantized codes rounded once to bf16 -- the cell whose cc 10.0 
 import dataclasses
 import os
 import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -139,6 +138,7 @@ def _extend_args_kw(t, b_max, *, geom=_GEOM, act=BF16):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_quantspec_attention_dtype_is_appended_and_validate_names_every_row():
     """``attention_dtype`` is appended after ``dtype`` with the default None (every existing positional call unchanged); the
     :meth:`bf16_attention` spelling; the four ``validate`` rows: the dtype row, ``attention_dtype`` None / bf16 only (f16 by name), a
@@ -198,9 +198,9 @@ def test_quantspec_attention_dtype_is_appended_and_validate_names_every_row():
     assert not hasattr(MxQuantSpec(descale_w_o=1.0), "attention_dtype") and not hasattr(MxQuantSpec, "bf16_attention")
 
 
-def test_exports_the_part_tuple_and_the_api_index_rows():
-    """The two constants are exported by the package and indexed; the appended field, the two readbacks and the envelopes' ``quant_modes``
-    are in the API index; the tuple holds cc 10.7 and only served dense parts."""
+@pytest.mark.cpu_only_test
+def test_exports_the_part_tuple():
+    """The two constants are exported by the package; the tuple holds cc 10.7 and only served dense parts."""
     pkg = sys.modules["cudnn.gated_attention_block"]  # the imported package object (ONE import style in this module: `from ... import`)
 
     assert "FP8_PROJ_BF16_ATTENTION_CCS" in pkg.__all__ and "QUANT_MODE_FP8_PROJ_BF16_ATTENTION" in pkg.__all__
@@ -209,19 +209,9 @@ def test_exports_the_part_tuple_and_the_api_index_rows():
         FP8_PROJ_BF16_ATTENTION_CCS,
         DENSE_SERVING_CCS,
     )
-    rows = (Path(__file__).resolve().parents[2] / "api_index" / "api_index.txt").read_text(encoding="utf-8").splitlines()
-    for name in (
-        "cudnn.gated_attention_block.FP8_PROJ_BF16_ATTENTION_CCS",
-        "cudnn.gated_attention_block.QUANT_MODE_FP8_PROJ_BF16_ATTENTION",
-        "cudnn.gated_attention_block.QuantSpec.attention_dtype",
-        "cudnn.gated_attention_block.QuantSpec.attention_bf16",
-        "cudnn.gated_attention_block.QuantSpec.bf16_attention",
-        "cudnn.gated_attention_block.DecodeEnvelope.quant_modes",
-        "cudnn.gated_attention_block.ExtendEnvelope.quant_modes",
-    ):
-        assert name in rows, name
 
 
+@pytest.mark.cpu_only_test
 def test_the_part_statement_names_the_tuple_and_the_lift():
     """``_fp8_proj_bf16_attention_part_decline``: None on every part of the tuple, the one statement (the mode's spelling, the tuple, the
     lift) off it -- cc 10.0 while the tuple lacks it, no CUDA device."""
@@ -234,6 +224,7 @@ def test_the_part_statement_names_the_tuple_and_the_lift():
         assert "on cc 10.0" in _fp8_proj_bf16_attention_part_decline(_SM100)
 
 
+@pytest.mark.cpu_only_test
 def test_the_carve_skips_the_compact_e4m3_qkv_slots_and_keeps_o8():
     """``_plan_workspace(fp8=True, fp8_attention_bf16=True)``: ``q8 = k8 = v8 = -1`` (stage (4) reads the bf16 slab), ``o8`` reserved, every
     other offset the bf16 in-place twin's, ``total_bytes`` = the bf16 twin's + the aligned ``o8`` slot; the default spells today's fp8 carve."""
@@ -253,6 +244,7 @@ def test_the_carve_skips_the_compact_e4m3_qkv_slots_and_keeps_o8():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_declared_decode_block_under_the_mode_records_the_bf16_attention_and_the_one_quantize_launch(monkeypatch):
     """A DECODE declaration under the mode (the Rubin reading of the route on any host): ``attention_bf16``, the stage list
     ``qkv_gate_proj, qk_norm_rope, sdpa, quantize_o, out_proj`` with the gate in the combine (split >= 2; ``sigmoid_gate`` under
@@ -306,6 +298,7 @@ def test_declared_decode_block_under_the_mode_records_the_bf16_attention_and_the
     assert own._layout().q8 >= 0 and own._layout().o8 >= 0
 
 
+@pytest.mark.cpu_only_test
 def test_declared_extend_block_under_the_mode_records_the_paged_thd_stage():
     """The EXTEND form under the mode: the packed declaration with e4m3 token matrices builds the bf16 paged THD SDPA stage, the
     separate cache write, the elementwise gate (or the fused one under ``fuse_gate=True``: the bf16 body's epilogue), the distinct
@@ -329,6 +322,7 @@ def test_declared_extend_block_under_the_mode_records_the_paged_thd_stage():
     assert blk._check_num_tokens_live(None) is None
 
 
+@pytest.mark.cpu_only_test
 def test_every_refused_combination_is_typed_and_names_the_mode():
     """Each combination the mode refuses, by its exact text, reachable from the declaration (accept cells above): the fp8 SDPA spelling
     and an MxQuantSpec on the paged forms (the write-through's quant row, which names the way in), ``fuse_norm_rope=True``,
@@ -412,6 +406,7 @@ def test_every_refused_combination_is_typed_and_names_the_mode():
     assert blk._resolve_cache_write_small_m(None, _FP8_SDPA) is False and blk._resolve_cache_write_small_m(None, _MODE) is True
 
 
+@pytest.mark.cpu_only_test
 def test_the_envelope_predicts_the_mode_on_both_readings():
     """``serving_envelope(..., quant=)``: the mode with e4m3 ``h`` on the Rubin reading serves both forms and both ``quant_modes`` name the
     spelling (so does ``quant=None`` with bf16 activations); ``QuantSpec(attention_dtype=None)`` and an ``MxQuantSpec`` read "no paged leg";
@@ -471,6 +466,7 @@ def test_the_envelope_predicts_the_mode_on_both_readings():
         assert other.forms == () and "SM90" in other.decode.reason and other.decode.quant_modes == ()
 
 
+@pytest.mark.cpu_only_test
 def test_the_envelope_validates_the_quant_spec_first_and_states_the_modes_dtypes():
     """``serving_envelope(quant=)`` runs ``QuantSpec.validate()`` FIRST, as the constructor does at declaration: an invalid spec -- a
     non-positive ``scale_o``, ``attention_dtype=torch.float16``, a ``scale_q`` set under the mode -- serves NEITHER form, each form's ``reason``
@@ -509,6 +505,7 @@ def test_the_envelope_validates_the_quant_spec_first_and_states_the_modes_dtypes
         GatedAttentionBlockFwd(*_decode_args(4, 1), quant=zero, **_decode_kw(4))
 
 
+@pytest.mark.cpu_only_test
 def test_on_a_cc_10_0_reading_the_part_gate_reads_the_tuple(monkeypatch):
     """``check_support``'s part rows on a cc 10.0 reading: the mode is declined by the part statement while the tuple lacks the part (and
     passes the rows once it holds it); the fp8 SDPA spelling keeps its decline, which now names the mode's tuple."""

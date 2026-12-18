@@ -30,6 +30,12 @@ def mismatch(facts, knobs):
     reason = _class.mismatch(facts, knobs)
     if reason is not None:
         return reason
+    return placement_mismatch(facts, knobs)
+
+
+def placement_mismatch(facts, knobs):
+    """The placement's rules on a graph its architecture's class serves; shared with the Rubin row, which runs this body
+    too."""
     if (facts.d_qk, facts.d_v) != (64, 64):
         return "the batch-invariant quadrant placement serves exact D64"
     if facts.thd:
@@ -57,5 +63,5 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     if knobs.sched_policy is None:
         knobs = replace(knobs, sched_policy=0)
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
-    geometry = Geometry(d_flavor=64, head_dim=128, early_q=True)
+    geometry = Geometry(d_flavor=64, head_dim=128, early_q=True, use_pdl=_class.pdl_form(facts, knobs.split_kv))
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

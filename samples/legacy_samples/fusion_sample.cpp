@@ -2629,11 +2629,11 @@ run_bn_conv_gen_stat(int64_t* xTensorDim,
                             .build();
         std::cout << biasDesc.describe() << std::endl;
 
-        // Define the activation descriptor
+        // Define the activation descriptor. A plain ReLU: the CPU reference in test_list.cpp applies relu() without a
+        // slope.
         auto actDesc = cudnn_frontend::PointWiseDescBuilder()
                            .setMode(CUDNN_POINTWISE_RELU_FWD)
                            .setComputeType(CUDNN_DATA_FLOAT)
-                           .setReluLowerClipSlope(0.01)  // leaky relu
                            .build();
         std::cout << actDesc.describe() << std::endl;
         std::cout << "Creating OPs " << std::endl;

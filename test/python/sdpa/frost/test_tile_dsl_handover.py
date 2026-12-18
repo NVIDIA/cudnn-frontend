@@ -117,7 +117,7 @@ _PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
                 mOut[tidx + cutlass.Int32(LANES)] = chunk[0] + chunk[1] + chunk[2] + chunk[3]
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit
@@ -145,7 +145,7 @@ _PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
         if not ptxs:
             print("FAIL no ptx landed in", dump, os.listdir(dump)); sys.exit(3)
         ptx = open(ptxs[0]).read()
-        symbol, ptx = ptx_entry(ptx, "cudnn_kernel_probe")
+        symbol, ptx = ptx_entry(ptx, "cudnn_kernel_cutlass_probe")
         for key, pat in (("RELEASE_ADD", "atom.global.release.add"), ("ACQ_REL", "acq_rel"), ("ATOM", "atom."), ("LD_ACQUIRE_GPU", "ld.acquire.gpu.global"),
                          ("LD_RELAXED_GPU", "ld.relaxed.gpu.global"), ("LD_ACQUIRE", "ld.acquire"), ("NANOSLEEP", "nanosleep.u32 1000;"), ("VOTE_ALL", "vote.sync.all"),
                          ("FENCE_PROXY_ASYNC_GLOBAL", "fence.proxy.async.global")):
@@ -234,6 +234,7 @@ def test_writer_contributes_one_credit_per_lane(tmp_path):
         check_credits(True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_release_add_and_poll_then_acquire_ptx(handover):
     """Check GPU-scope release, relaxed polling and acquire, with proxy fencing for async readers."""
@@ -246,6 +247,7 @@ def test_release_add_and_poll_then_acquire_ptx(handover):
     assert ptx["LD_RELAXED_GPU"] >= 1, f"the poll is a relaxed load at GPU scope -- {ptx}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_release_add_is_one_reduction_per_warp_behind_the_stores(handover):
     """All payload stores precede the optional proxy fence, GPU release barrier and atomic reduction."""
@@ -271,6 +273,7 @@ def test_release_add_is_one_reduction_per_warp_behind_the_stores(handover):
         assert not fences, "no proxy fence without async_reader"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_poll_then_acquire_is_strong_polls_and_one_invalidating_load_in_front_of_the_data_loads(handover):
     """The payload loads follow a strong word load with an invalidation and depend on its acquired value."""
@@ -304,6 +307,7 @@ def test_poll_then_acquire_is_strong_polls_and_one_invalidating_load_in_front_of
     ), "the data loads' address takes a value from the acquire load (consumed_zero / acquired_zero): no load can be formed in front of it"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_timer_sleep_is_a_counted_loop_of_timer_sleeps(tmp_path):
     """``timer_sleep(n)``: ``nanosleep.u32 1000`` in a loop that counts to ``n`` in a PTX register."""

@@ -31,6 +31,7 @@ from ..backend_utils import (
     rubin_single_group_offsets_kwarg,
     streaming_kernel_options,
     streaming_needs_static_shapes,
+    validate_workspace_aliases,
 )
 from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import (
@@ -61,7 +62,6 @@ from cudnn.cpp_launcher import launch
 from cudnn._torch_stream import as_torch_stream
 from cudnn.api_base import APIBase, ceil_div, is_power_of_2
 from cudnn.frost.workspace import Workspace, align_up
-from ._workspace import validate_workspace_aliases
 
 
 def _get_rubin_kernel():
@@ -550,8 +550,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         n_out = 2 * n
         if self.glu_layout == "gate_then_up":
-            if self.act_func != "dswiglu":
-                raise NotImplementedError("gate_then_up dGLU currently supports dswiglu only")
+            if self._is_rubin_kernel and self.act_func != "dswiglu":
+                raise NotImplementedError("Rubin gate_then_up dGLU currently supports dswiglu only")
             if self._is_rubin_kernel and (self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512):
                 raise NotImplementedError("Rubin gate_then_up dGLU requires tile N=256 without M512 B-reuse")
             canonical_mxfp8 = self.a_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 32 and self.sfa_desc.dtype == torch.float8_e8m0fnu

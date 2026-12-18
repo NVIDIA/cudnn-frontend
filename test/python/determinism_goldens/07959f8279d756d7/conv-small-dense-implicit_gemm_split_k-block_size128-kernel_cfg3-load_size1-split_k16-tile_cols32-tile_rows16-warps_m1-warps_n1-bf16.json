@@ -1,0 +1,71 @@
+{
+  "inputs": {
+    "bias": {
+      "dtype": "torch.bfloat16",
+      "sha256": "346bc5300e295e25ba7f8707010c2dda1adaf3a7a0320dc85e7ada17a4ad1560",
+      "shape": [
+        1,
+        24,
+        1,
+        1
+      ]
+    },
+    "image": {
+      "dtype": "torch.bfloat16",
+      "sha256": "4de386065f4acc8ebf64438fa7ee4910b9e612f44dc0090774f395014143519e",
+      "shape": [
+        2,
+        256,
+        7,
+        9
+      ]
+    },
+    "residual": {
+      "dtype": "torch.bfloat16",
+      "sha256": "87a82f83d056381a805d4946a1b0f1804a2248b2bb59d1e0a5a8ec7d614d3ccd",
+      "shape": [
+        2,
+        24,
+        7,
+        9
+      ]
+    },
+    "weight": {
+      "dtype": "torch.bfloat16",
+      "sha256": "c98b28e5b3dc754174d976b0196095074219a92037d1f50e4ac02472657559d6",
+      "shape": [
+        24,
+        256,
+        3,
+        3
+      ]
+    }
+  },
+  "outputs": {
+    "y": {
+      "dtype": "torch.bfloat16",
+      "sha256": "8b79c48b4129000dcce93aebf7cf2ceef4b378253c8c2e0bba8b95565c0a03ae",
+      "shape": [
+        2,
+        24,
+        7,
+        9
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 92900,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "sm": [
+      9,
+      0
+    ],
+    "sm_count": 132,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.15.post2"
+  },
+  "schema": 1
+}

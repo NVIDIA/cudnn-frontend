@@ -111,3 +111,23 @@ def tma_producer_loop(
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     ab_producer.tail()
+
+
+@cute.jit
+def stream_operand(k_tile_cnt, tile_sched, producer, atom, src, dst, dim: cutlass.Constexpr):
+    """Unicast one operand of a workspace split. B can stream while the converters prepare A."""
+    tile = tile_sched.initial_work_tile_info()
+    while tile.is_valid_tile:
+        coord = tile.tile_idx
+        tiles = src[(None, coord[dim], None, coord[2])]
+        producer.reset()
+        peek = producer.try_acquire()
+        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+            stage = producer.acquire_and_advance(peek)
+            cute.copy(atom, tiles[(None, stage.count)], dst[(None, stage.index)], tma_bar_ptr=stage.barrier)
+            peek = cutlass.Boolean(1)
+            if stage.count + 1 < k_tile_cnt:
+                peek = producer.try_acquire()
+        tile_sched.advance_to_next_work()
+        tile = tile_sched.get_current_work()
+    producer.tail()

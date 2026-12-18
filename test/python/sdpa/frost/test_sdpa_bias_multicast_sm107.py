@@ -84,6 +84,7 @@ def _s13_rubin(monkeypatch):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_the_pick_returns_the_multicast_form_on_request_only():
     """Never by itself (no Capabilities row moves); on request / the seam only where the pair item's cga1 ring fits."""
     from cudnn.sdpa.fwd import config_sm107 as c
@@ -98,6 +99,7 @@ def test_the_pick_returns_the_multicast_form_on_request_only():
     assert c.sm107_bias_mode_pick(64, 1, 512, pair=False, request=_MCAST) == 0, "no ring at the 64-wide tile's cga1 one-batch-entry item"
 
 
+@pytest.mark.cpu_only_test
 def test_config_factory_derives_the_multicast_cfg_and_raises_on_each_coupling():
     """Every multicast field follows the form; each coupling moved alone raises with the failure it would produce (frost-kernels s5
     "bind the couplings"; an unreachable count is a hang at every shape)."""
@@ -151,6 +153,7 @@ def test_config_factory_derives_the_multicast_cfg_and_raises_on_each_coupling():
         c.make_cfg_d32(TemplateParams(dtype_qkv=2, cta_mma=1, bias_mode=1, n_chunk=4, bias_stages=2))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_the_ring_bars_count_both_ctas_releases():
     """``mb_bias_ring_empty`` init = 8 own + 8 peer = 16 on the multicast ring: the kernel passes BIAS_EMPTY_ARRIVERS x BIAS_MCAST_CTAS (8 x 2;
@@ -178,6 +181,7 @@ def test_the_ring_bars_count_both_ctas_releases():
     assert "init_count=ring_empty_count, producer=Producer.THREAD" in src
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_field_is_appended():
     """The Cfg gains ONE appended field (``BIAS_MCAST_CTAS``, default 1: the multicast seams fold OUT of the cga1 ring)."""
     from cudnn.sdpa.fwd import config_sm107 as c
@@ -221,6 +225,7 @@ _CELLS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _CELLS, ids=[c[0] for c in _CELLS])
 def test_row_serves_the_multicast_ring_on_the_seam_and_declines_typed(name, fkw, kkw, accept, _pins):
     from cudnn.sdpa.fwd import engines
@@ -302,6 +307,7 @@ def test_adapter_check_support_is_the_rows_twin(_s13_rubin, kw, accept, want):
     assert (params.bias_mode, params.bias_stages, params.cta_mma, params.n_chunk >= 2) == want, params
 
 
+@pytest.mark.cpu_only_test
 def test_the_multicast_ring_is_the_pair_rings_measured_default_at_d32():
     """The pick (ONE arithmetic for the row, the heuristics and the adapter) returns the multicast ring where the PAIR item would run its
     cga1 ring at D 32 -- the pair's resident block does not hold S_kv -- and the caller vouches for GLOBAL lengths and the NATURAL
@@ -347,6 +353,7 @@ def _spy_row_picks(monkeypatch):
     return seen
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "s, padded, want_global, want_mode",
     [
@@ -412,6 +419,7 @@ def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", list(_STREAMED_RECORD_ARMS))
 def test_streamed_renderings_fold_out_the_multicast(tmp_path, arm):
@@ -425,6 +433,7 @@ def test_streamed_renderings_fold_out_the_multicast(tmp_path, arm):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, extra, stages",
@@ -461,7 +470,7 @@ mod.compile(d_qk=d, d_v=d, has_lse=True, lse_kind="dense", has_bias=bool(mod.CFG
 ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
 if not ptxs:
     print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-_, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel__kernel")
+_, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel_cutlass__kernel")
 pats = {
     "MCAST": r"cp\.async\.bulk\.tensor\.\dd\.shared::cluster\.global\.tile\.mbarrier::complete_tx::bytes\.multicast::cluster",
     "CTA_GROUP2": r"cta_group::2",
@@ -477,6 +486,7 @@ for k, p in pats.items():
 """
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("mode", [2, _MCAST], ids=["cga1_ring", "multicast"])
 def test_ptx_carries_the_cta_group_1_multicast_form_on_the_multicast_rendering_only(tmp_path, mode):

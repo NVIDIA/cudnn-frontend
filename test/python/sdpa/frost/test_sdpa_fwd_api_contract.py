@@ -12,6 +12,7 @@ import torch
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDsl, SdpaFwdDslSm80, SdpaFwdDslSm100, SdpaFwdDslSm120
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("fp8", [False, True])
 def test_compile_parameter_names_reused_across_plans_and_refreshed_for_new_entry(monkeypatch, fp8):
@@ -45,6 +46,7 @@ def test_compile_parameter_names_reused_across_plans_and_refreshed_for_new_entry
     assert inspected == [compile_entry, replacement]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_new_constructor_parameters_follow_the_legacy_positional_prefix():
     """New optional operands must not change legacy positional bindings."""
@@ -83,6 +85,7 @@ def test_pv_bf16_rejects_unsupported_architectures(monkeypatch, api_cls, device_
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
@@ -95,6 +98,7 @@ def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
     assert "V_SF_EXPECT_BYTES = 0 if CFG.PV_BF16 else" in source
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_hybrid_execute_elides_v_scale_factor_dummy(monkeypatch):
     """Hybrid execution specializes away the unused V scale-factor operand."""
@@ -103,6 +107,7 @@ def test_hybrid_execute_elides_v_scale_factor_dummy(monkeypatch):
     assert arguments["sf_v_ptr"] is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
     """sdpa_mxfp8's scale_o is optional. A graph that declares none must get the
@@ -178,6 +183,7 @@ def _prepared_mxfp8_compile_arguments(monkeypatch, *, pv_bf16=False):
     return captured
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("api_cls", [SdpaFwdDslSm100, SdpaFwdDslSm120], ids=["sm100", "sm120"])
 def test_block_scaled_o_keyword_reaches_every_lowering_that_advertises_it(api_cls):
@@ -281,6 +287,7 @@ def _compile_fp8_host(kernel, cache_key, amax_prescaled):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("amax_prescaled", [False, True])
 def test_uncacheable_fp8_hosts_do_not_reuse_another_kernel(fp8_host_compiler, amax_prescaled):
@@ -295,6 +302,7 @@ def test_uncacheable_fp8_hosts_do_not_reuse_another_kernel(fp8_host_compiler, am
     assert not cache._MEMO
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_identified_fp8_hosts_reuse_only_their_amax_variant(fp8_host_compiler):
     calls, cache = fp8_host_compiler
@@ -305,4 +313,7 @@ def test_identified_fp8_hosts_reuse_only_their_amax_variant(fp8_host_compiler):
     assert _compile_fp8_host(kernel, "fp8-test-digest", False) is ordinary
     assert _compile_fp8_host(kernel, "fp8-test-digest", True) is prescaled
     assert len(calls) == 2 and cache.stats()["memo_hits"] == 2
-    assert {key[2] for key in cache._MEMO} == {"fp8-test-digest", "fp8-test-digest:amax_prescaled"}
+    assert {part for key in cache._MEMO for part in key if isinstance(part, str) and part.startswith("fp8-test-digest")} == {
+        "fp8-test-digest",
+        "fp8-test-digest:amax_prescaled",
+    }

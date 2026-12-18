@@ -15,19 +15,42 @@ import pytest
 import torch
 
 import cudnn
-from frost_test_utils import _SM, requires_dsl, select_engine
+from frost_test_utils import _SM, offers_engine, requires_dsl, select_engine
 
 LENGTHS = (130, 67)  # ragged, off the 128-key tile
 HQ, HKV = 4, 2
 CASES = (
-    # (direction, engine, device ccs, head dim)
-    ("fwd", "sdpa_fwd_sm100_d128_multi_q", (100,), 128),
-    ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100,), 256),
-    ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
-    ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512),
-    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
-    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
+    # (direction, engine, device ccs, head dim, signs the row refuses at execute: "-" negative, "0" zero)
+    ("fwd", "sdpa_fwd_sm100_d128_multi_q", (100, 103), 128, ""),
+    ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100, 103), 256, ""),
+    ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512, ""),
+    ("fwd", "sdpa_fwd_sm100_d512_role_split", (100, 103), 512, "-0"),
+    ("fwd", "sdpa_fwd_sm107_d128_multi_q", (107,), 128, "-0"),
+    ("fwd", "sdpa_fwd_sm107_d256_lookahead", (107,), 256, "-0"),
+    ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512, ""),
+    ("fwd", "sdpa_fwd_sm120_f16_general", (120,), 128, "-0"),
+    ("fwd", "sdpa_fwd_sm120_d256_all_compute", (120,), 256, "-0"),
+    ("fwd", "sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, "-0"),
+    ("fwd", "sdpa_fwd_sm90_d128_multi_q", (90,), 128, ""),
+    ("fwd", "sdpa_fwd_sm90_f16_three_wg", (90,), 512, "-0"),
+    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, ""),
+    ("bwd", "sdpa_bwd_sm100_d256", (100, 103), 256, ""),
+    ("bwd", "sdpa_bwd_sm100_d128_accumulation", (100, 103, 107), 128, "-0"),
+    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, ""),
+    ("bwd", "sdpa_bwd_sm107_d512", (107,), 512, ""),
+    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, "-0"),
+    ("bwd", "sdpa_bwd_sm89", (89,), 64, ""),
+    ("bwd", "sdpa_bwd_sm80_f16_two_subgroup", (80,), 128, ""),
 )
+
+
+# Backward rows whose THD dQ reduction over KV tiles has one fixed order: their dQ is byte-compared with the static plan.
+# Other rows may reduce dQ through FP32 atomics in any order; their dQ is checked against the reference only.
+ORDERED_DQ = frozenset({"sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d256"})
+
+# Rows whose runtime-scale kernel applies a negative sign differently from the constant plan's compiled negative mode: a
+# negative value is checked against the reference only. A positive value is still byte-compared.
+SIGNED_BODY = frozenset({"sdpa_fwd_sm90_d128_multi_q"})
 
 
 def _scales(d):
@@ -138,10 +161,17 @@ def _dtype(buf):
 
 
 def _build(g, engine):
+    """Build the plan of row ``engine``: its ranked entry, or an explicit plan where the heuristics rank another row first."""
+    from cudnn.engines import manifest
+
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(g, engine)
+    if offers_engine(g, engine):
+        select_engine(g, engine)
+    else:
+        g.create_execution_plan(next(e for e in manifest.engines_for(g) if e.name == engine).engine_id, {})
+        g.select_plan(g.get_execution_plan_count() - 1)
     g.check_support()
     g.build_plans()
     return torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
@@ -165,8 +195,8 @@ def _check(got, ref, case):
 
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[c[1] for c in CASES])
-def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
+@pytest.mark.parametrize("direction, engine, sms, d, refused", CASES, ids=[c[1] for c in CASES])
+def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refused):
     if _SM not in sms:
         pytest.skip(f"{engine}: the runtime scale is admitted on sm_{sms}; have sm_{_SM}")
     case = _Thd(d, direction == "bwd")
@@ -184,12 +214,18 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
             stats[0].copy_(ref["o"].to(torch.bfloat16))
             stats[1].copy_(ref["lse"].unsqueeze(-1))
         pack[scale_t] = torch.tensor([scale], dtype=torch.float32)
+        if (scale < 0 and "-" in refused) or (scale == 0 and "0" in refused):
+            # A sign the row's constant admission refuses: refused at execute, never computed.
+            with pytest.raises(ValueError, match="attn_scale"):
+                _run(g, pack, out, ws)
+            continue
         got = _run(g, pack, out, ws)
         _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")
-        if scale != 0.0:
+        if scale > 0.0 or (scale < 0.0 and engine not in SIGNED_BODY):
             gs, ps, os_, _ = case.graph(scale, stats)
             got_static = _run(gs, ps, os_, _build(gs, engine))
-            for name in got:
+            _check(got_static, ref, f"{engine} static scale {scale:+.4f}")
+            for name in (n for n in got if not (direction == "bwd" and n == "dq" and engine not in ORDERED_DQ)):
                 assert torch.equal(
                     got[name].view(torch.uint8), got_static[name].view(torch.uint8)
                 ), f"{engine} scale {scale}: {name} differs from the static plan"
@@ -222,13 +258,22 @@ PACKED_LAYOUTS = {
     "sbh3d": ("sbh3d",) * 3,
 }
 PACKED_ROWS = (
-    # (engine, device ccs serving it, ccs where it also takes a runtime scale, head dim)
-    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), (100,), 64),
-    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), (100,), 96),
-    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), (100,), 128),
-    ("sdpa_fwd_sm100_d256_lookahead", (100, 103), (100,), 256),
-    ("sdpa_fwd_sm100_d512_2x2", (100, 103), (100, 103), 512),
-    ("sdpa_fwd_sm107_d512_2x2", (107,), (107,), 512),
+    # (engine, device ccs serving it, head dim, sequence length)
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 64, 256),
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 96, 256),
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 128, 256),
+    ("sdpa_fwd_sm100_d128_single_q", (100, 103), 128, 256),
+    ("sdpa_fwd_sm100_d64_quadrant", (100, 103), 64, 32),  # at most 32 live Q rows
+    ("sdpa_fwd_sm100_d256_lookahead", (100, 103), 256, 256),
+    ("sdpa_fwd_sm100_d512_2x2", (100, 103), 512, 256),
+    ("sdpa_fwd_sm107_d128_multi_q", (107,), 128, 256),
+    ("sdpa_fwd_sm107_d512_2x2", (107,), 512, 256),
+    ("sdpa_fwd_sm120_f16_general", (120,), 128, 256),
+    ("sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, 256),
+    ("sdpa_fwd_sm90_d64_one_wg", (90,), 64, 256),
+    ("sdpa_fwd_sm90_d128_multi_q", (90,), 128, 256),
+    ("sdpa_fwd_sm90_d128_multi_q", (90,), 256, 256),
+    ("sdpa_fwd_sm90_f16_three_wg", (90,), 512, 256),
 )
 
 
@@ -253,9 +298,19 @@ def _packed_operands(layout, b, s, h, d):
     return bound, views
 
 
-def _check_packed_layout(layout, engine, sms, runtime_sms, d, runtime, b=2, s=256, h=4):
-    if _SM not in sms or (runtime and _SM not in runtime_sms):
-        pytest.skip(f"{engine}: serves sm_{sms}, a runtime scale on sm_{runtime_sms}; have sm_{_SM}")
+def _check_packed_layout(layout, engine, sms, d, s, runtime, b=2, h=4):
+    if _SM not in sms:
+        pytest.skip(f"{engine}: serves sm_{sms}; have sm_{_SM}")
+    o, ref = _run_packed_layout(layout, engine, d, runtime, b, s, h)
+    err = (o.float() - ref).abs().max().item()
+    assert torch.isfinite(o).all() and err <= 0.02 * ref.abs().max().item() + 2e-3, f"{engine} {layout}: max error {err:.3e}"
+    if runtime:
+        static, _ = _run_packed_layout(layout, engine, d, False, b, s, h)
+        assert torch.equal(o.view(torch.uint8), static.view(torch.uint8)), f"{engine} {layout}: the runtime scale differs from the static plan"
+
+
+def _run_packed_layout(layout, engine, d, runtime, b, s, h):
+    """O of one packed-layout graph (the (B, H, S, D) view) and its FP32 reference."""
     torch.manual_seed(0)
     (q, k, v, o), views = _packed_operands(layout, b, s, h, d)
     g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -275,11 +330,10 @@ def _check_packed_layout(layout, engine, sms, runtime_sms, d, runtime, b=2, s=25
     g.execute(pack, ws)
     torch.cuda.synchronize()
     ref = torch.nn.functional.scaled_dot_product_attention(*(t.float() for t in views[:3]), is_causal=True, scale=scale)
-    err = (views[3].float() - ref).abs().max().item()
-    assert torch.isfinite(views[3]).all() and err <= 0.02 * ref.abs().max().item() + 2e-3, f"{engine} {layout}: max error {err:.3e}"
+    return views[3], ref
 
 
-_PACKED_IDS = [f"{row[0]}-d{row[3]}" for row in PACKED_ROWS]
+_PACKED_IDS = [f"{row[0]}-d{row[2]}" for row in PACKED_ROWS]
 
 
 @requires_dsl
@@ -311,22 +365,24 @@ def test_packed_qkv_views_bind_as_declared_other_layouts(layout, row, runtime):
 def test_packed_qkv_views_bind_as_declared_when_heads_equal_sequence_length(layout, row, runtime):
     """With H == S a (B, S, H, D) slice has the shape of its (B, H, S, D) declaration; the declaration still names the
     axes."""
-    _check_packed_layout(layout, *row, runtime, b=1, s=256, h=256)
+    _check_packed_layout(layout, *row, runtime, b=1, h=row[3])
 
 
 @requires_dsl
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "engine, d, admitted",
-    [("sdpa_fwd_sm100_d128_multi_q", 128, False), ("sdpa_fwd_sm100_d256_lookahead", 256, False), ("sdpa_fwd_sm100_d512_2x2", 512, True)],
+    "engine, d, behind_backend",
+    [("sdpa_fwd_sm100_d128_multi_q", 128, True), ("sdpa_fwd_sm100_d256_lookahead", 256, True), ("sdpa_fwd_sm100_d512_2x2", 512, False)],
 )
-def test_cc103_runtime_scale_admission_follows_the_gate(engine, d, admitted):
-    """On cc 10.3 the SM100 forward rows admit the runtime scale only where their cc 10.3 gate passed. Decided from the graph
-    facts with the device cc set to 10.3, so a part without cc 10.3 checks it too."""
+def test_cc103_runtime_scale_is_admitted_and_placed(engine, d, behind_backend):
+    """On cc 10.3 every SM100 forward row admits a runtime scale; placement ranks the backend ahead of the D128 multi-Q and
+    D256 lookahead rows for it. Decided from the graph facts with the device cc set to 10.3, so a part without cc 10.3
+    checks it too."""
     import copy
 
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+    from cudnn.sdpa.fwd.placement import TRAIL, place
 
     if _SM not in (100, 103, 107):
         pytest.skip("the runtime scale rows are SM100 / SM103 / SM107")
@@ -336,8 +392,6 @@ def test_cc103_runtime_scale_admission_follows_the_gate(engine, d, admitted):
     facts = copy.copy(ga.analyze(g))
     object.__setattr__(facts, "device_cc", (10, 3))
     spec = next(s for s in ENGINE_SPECS if s.name == engine)
-    reason = mismatch(spec.capabilities, facts)
-    if admitted:
-        assert reason is None, f"{engine} on cc 10.3: {reason!r}"
-    else:
-        assert "attn_scale" in (reason or ""), f"{engine} on cc 10.3: {reason!r}"
+    assert mismatch(spec.capabilities, facts) is None, f"{engine} on cc 10.3"
+    if behind_backend:
+        assert place(spec, facts) == TRAIL, f"{engine} on cc 10.3"
