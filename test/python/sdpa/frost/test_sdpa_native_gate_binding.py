@@ -36,6 +36,7 @@ def _execute(s, facts, roles, workspace=0x50000000, stream=17):
     return s.native.execute(prep._native_pack_from_facts(facts, roles), tuple(range(len(roles))), stream, workspace=workspace)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", _KINDS)
 def test_native_gate_actual_host_frames_and_changed_pointers(kind):
@@ -55,6 +56,7 @@ def test_native_gate_actual_host_frames_and_changed_pointers(kind):
         assert frames.pop() == expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", _KINDS)
 @pytest.mark.parametrize("bad", ["missing", "device", "dtype", "null", "alignment", "batch", "seq", "stride", "span", "address"])

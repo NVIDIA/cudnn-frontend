@@ -47,6 +47,7 @@ _SUPPORTED_FORWARD_INSTANCES = (
 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_attention_forward_check_support_rejects_cpu_inputs():
     try:
@@ -145,6 +146,7 @@ def test_DSA_sparse_attention_forward_rejects_stream_from_another_device(monkeyp
         interface_sm100.sparse_attention_forward_sm100(q, kv, topk_idxs, current_stream=stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_attention_forward_reference_preserves_duplicate_slots_and_sentinels():
     q = torch.tensor([[[1.0, 0.0], [0.5, -0.25]]], dtype=torch.float32)
@@ -183,6 +185,7 @@ def test_DSA_sparse_attention_forward_reference_preserves_duplicate_slots_and_se
     assert torch.isposinf(empty_lse).all()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_attention_forward_reference_sink_changes_only_out():
     torch.manual_seed(7)

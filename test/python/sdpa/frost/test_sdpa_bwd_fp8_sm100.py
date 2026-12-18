@@ -67,6 +67,7 @@ def _mismatch(monkeypatch, cc=_SM100_CC, row=False, **kw):
     return engines.mismatch(next(s for s in engines.ENGINE_SPECS if s.name == owner).capabilities, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_registered():
     c = _spec().capabilities
     assert c.is_fp8 and not c.is_mxfp8
@@ -81,6 +82,7 @@ def test_engine_is_registered():
     assert specs["sdpa_bwd_sm100_d128_fp8_pair"].deterministic and not specs["sdpa_bwd_sm100_d128_fp8_accumulation"].deterministic
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [_SM100_CC, _SM103_CC], ids=["sm100", "sm103"])
 def test_row_admits_dense_d128_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc) is None
@@ -95,6 +97,7 @@ def test_row_admits_dense_d128_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc, request_amax=()) is None
 
 
+@pytest.mark.cpu_only_test
 def test_cc107_admits_both_bodies(monkeypatch):
     assert _mismatch(monkeypatch, cc=_SM107_CC) is None
     assert _mismatch(monkeypatch, cc=_SM107_CC, hkv=1, grad_dtypes=(cudnn.data_type.BFLOAT16,) * 3) is None
@@ -102,6 +105,7 @@ def test_cc107_admits_both_bodies(monkeypatch):
     assert _mismatch(monkeypatch, cc=_SM107_CC, d=64, left_bound=127) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [_SM100_CC, _SM103_CC, _SM107_CC], ids=["sm100", "sm103", "sm107"])
 def test_deterministic_request_takes_the_pair(monkeypatch, cc):
     from cudnn.sdpa import graph_analyzer
@@ -122,6 +126,7 @@ def test_deterministic_request_takes_the_pair(monkeypatch, cc):
         assert quantized_contract.select_d128_fp8(facts) == quantized_contract.D128_FP8_PAIR, kw
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,needle",
     [

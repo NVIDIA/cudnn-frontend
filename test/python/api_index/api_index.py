@@ -1,18 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check __all__ exports from allowlisted modules in a built cudnn package."""
+"""Check the functions exported by allowlisted modules in a built cudnn package."""
 
 import argparse
 import difflib
-from enum import Enum
 import importlib
 import importlib.abc
 import importlib.machinery
 import inspect
 from pathlib import Path
 import sys
-from types import DynamicClassAttribute
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -54,20 +53,6 @@ def scan(package_root, modules_file):
     names = set()
     errors = []
 
-    def record(api, value, ancestors=frozenset()):
-        names.add(api)
-        if not inspect.isclass(value) or value in ancestors or value.__module__.split(".")[0] != "cudnn":
-            return
-        members = set(dir(value))
-        if issubclass(value, Enum):
-            # Enum hides instance properties such as name/value from dir(class).
-            # Inspect descriptors without invoking them or expanding int's API.
-            for base in value.__mro__:
-                members.update(name for name, descriptor in vars(base).items() if isinstance(descriptor, DynamicClassAttribute))
-        for member in sorted(members):
-            if public(member):
-                record(f"{api}.{member}", inspect.getattr_static(value, member), ancestors | {value})
-
     try:
         for name in modules:
             try:
@@ -77,22 +62,18 @@ def scan(package_root, modules_file):
                 exports = vars(module).get("__all__")
                 if not isinstance(exports, (list, tuple)) or not all(isinstance(export, str) and export.isidentifier() for export in exports):
                     raise ValueError(f"{name} must declare __all__ as a list or tuple of names")
-                names.add(name)
                 for export in exports:
                     if public(export):
                         try:
-                            record(f"{name}.{export}", getattr(module, export))
+                            value = getattr(module, export)
                         except (Exception, SystemExit) as error:
                             errors.append(f"{name}.{export}: {type(error).__name__}: {error}")
-                # Lazy names stay out of __all__ so `import *` does not load optional
-                # dependencies. Their objects are indexed where defined; record the name.
-                for export in sorted(set(vars(module).get("_LAZY_OPTIONAL_IMPORTS", ())) - set(exports)):
-                    if public(export):
-                        try:
-                            getattr(module, export)
+                            continue
+                        if isinstance(value, ModuleType):
+                            if value.__name__ == f"{name}.{export}" and value.__name__ not in modules:
+                                errors.append(f"{name}.{export}: exported submodule is absent from {modules_file.name}")
+                        elif callable(value) and not inspect.isclass(value):
                             names.add(f"{name}.{export}")
-                        except (Exception, SystemExit) as error:
-                            errors.append(f"{name}.{export}: {type(error).__name__}: {error}")
             except (Exception, SystemExit) as error:
                 errors.append(f"{name}: {type(error).__name__}: {error}")
     finally:

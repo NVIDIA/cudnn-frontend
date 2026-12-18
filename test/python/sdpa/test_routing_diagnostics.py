@@ -13,6 +13,7 @@ from sdpa.helpers import note_frost_routing
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("selected", [0, 2])
 def test_native_routing_reports_selected_plan(selected, capsys, monkeypatch):
     names = ["eng5_k24=2", "eng7_k24=1", "eng9_k24=3"]
@@ -29,6 +30,7 @@ def test_native_routing_reports_selected_plan(selected, capsys, monkeypatch):
     assert frost_routing.LAST_ARMS is None
 
 
+@pytest.mark.cpu_only_test
 def test_python_routing_keeps_its_engine_and_knobs(capsys, monkeypatch):
     engine = SimpleNamespace(name="sdpa_bwd_sm100_mxfp8")
     graph = SimpleNamespace(selected_engine=engine, _selected_plan_config=SimpleNamespace(knobs={"tile_m": 128}))

@@ -210,12 +210,14 @@ def _tail_sf_bytes(t: int, block: int):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_fp4_max_rcp_is_fp32_one_sixth():
     """The scale is ONE fp32 multiply by fp32(1/6) on both sides: the kernel's register constant and the oracle's tensor."""
     assert FP4_MAX_RCP_BITS == E2M1_MAX_RCP_BITS == 0x3E2AAAAB == _f32_bits(1.0 / 6.0)
     assert torch.tensor(1.0 / E2M1_GRID[-1], dtype=torch.float32).view(torch.int32).item() == 0x3E2AAAAB
 
 
+@pytest.mark.cpu_only_test
 def test_e2m1_rne_table_on_every_midpoint():
     """Nearest on ``{0, .5, 1, 1.5, 2, 3, 4, 6}``, ties to the EVEN code, saturate at 6, sign in bit 3."""
     mids = {0.25: 0, 0.75: 2, 1.25: 2, 1.75: 4, 2.5: 4, 3.5: 6, 5.0: 6}
@@ -228,6 +230,7 @@ def test_e2m1_rne_table_on_every_midpoint():
     assert torch.equal(unpack_e2m1(packed), torch.tensor(E2M1_GRID + tuple(-v for v in E2M1_GRID)))
 
 
+@pytest.mark.cpu_only_test
 def test_e4m3_scale_floor_corners():
     """``2^-9`` (``E4M3_MIN_SUBNORMAL_BITS``) is e4m3's smallest nonzero: one binade below rounds to ZERO -- the
     infinite-encode-scale hazard the NVFP4 floor exists for.  The oracle's zero block therefore scales at 0x01."""
@@ -241,6 +244,7 @@ def test_e4m3_scale_floor_corners():
     assert e.tolist() == [[0x00], [0x00]] and int(codes.max()) == 0
 
 
+@pytest.mark.cpu_only_test
 def test_formats_are_the_two_kernel_registry_pairs():
     assert FORMATS == {"nvfp4": (16, True), "mxfp4": (32, False)}
     assert SF_TORCH_DTYPES == {"nvfp4": torch.float8_e4m3fn, "mxfp4": torch.float8_e8m0fnu}
@@ -255,6 +259,7 @@ def test_formats_are_the_two_kernel_registry_pairs():
         fp4_format(_NamedFormat("NVFP4", 32))  # a format enum drifting from the kernel is a typed error, not a silent pick
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fmt", FORMAT_NAMES)
 def test_sf_blob_algebra_is_the_gemm_contract(fmt):
     """The blob is sized by ``proj_gemm.sf_blob_bytes`` -- rows padded to 128, scale columns to 4 -- and a head's
@@ -274,6 +279,7 @@ def test_sf_blob_algebra_is_the_gemm_contract(fmt):
     assert ELEMS_PER_LANE == 16 and SF_TILE_ROWS == 128
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fmt", FORMAT_NAMES)
 @pytest.mark.parametrize("t", [128, 384, 1000, 4096])
 def test_sf_byte_formula_matches_the_oracle_blob(fmt, t):
@@ -300,6 +306,7 @@ def test_sf_byte_formula_matches_the_oracle_blob(fmt, t):
     assert torch.equal(mx_unswizzle_sf_rowwise(blob, t, K, block), e)
 
 
+@pytest.mark.cpu_only_test
 def test_validate_shape_declines_what_the_lanes_cannot_cover():
     for block in (16, 32):
         validate_shape(256, 256, block)
@@ -330,6 +337,7 @@ def test_validate_shape_declines_what_the_lanes_cannot_cover():
         validate_shape(256, 256, 64)
 
 
+@pytest.mark.cpu_only_test
 def test_compile_declines_bad_inputs_before_tracing():
     with pytest.raises(ValueError, match="bf16/f16"):
         compile_quantize_fp4(dtype_in=torch.float32, h=2, d=256, fmt=FMT_NVFP4)
@@ -343,6 +351,7 @@ def test_compile_declines_bad_inputs_before_tracing():
         run_quantize_fp4(QuantizeFp4Recipe(torch.bfloat16, 2, 256, FMT_NVFP4), None, None, None, stream=0)
 
 
+@pytest.mark.cpu_only_test
 def test_missing_torch_storage_dtype_is_a_typed_decline(monkeypatch):
     """A torch without ``float4_e2m1fn_x2`` (or the format's scale dtype) imports the module fine and gets a
     ``ValueError`` naming the torch version and the missing dtype from compile AND run -- not an ``AttributeError``
@@ -365,6 +374,7 @@ def test_missing_torch_storage_dtype_is_a_typed_decline(monkeypatch):
     check_torch_fp4_dtypes(FMT_NVFP4)  # the other format's dtypes are untouched
 
 
+@pytest.mark.cpu_only_test
 def test_recipe_derives_its_format_facts():
     r = QuantizeFp4Recipe(torch.bfloat16, H, D, FMT_NVFP4, compiled=object())
     assert (r.block, r.sf_e4m3, r.sf_torch_dtype, r.k, r.threads_per_cta) == (16, True, torch.float8_e4m3fn, K, DEFAULT_THREADS_PER_CTA)
@@ -372,6 +382,7 @@ def test_recipe_derives_its_format_facts():
     assert (r.block, r.sf_e4m3, r.sf_torch_dtype) == (32, False, torch.float8_e8m0fnu)
 
 
+@pytest.mark.cpu_only_test
 def test_run_declines_a_mismatched_binding_before_the_device():
     """Every host check that guards a wild write fires on CPU tensors too (before the ``is_cuda`` check), so it is
     pinned without a device.  The recipe carries a stand-in artifact: no check below may reach it."""
@@ -407,6 +418,7 @@ def test_run_declines_a_mismatched_binding_before_the_device():
         run_quantize_fp4(r32, x, dst4, sf.view(torch.float8_e4m3fn), stream=0)
 
 
+@pytest.mark.cpu_only_test
 def test_stage_check_support_declines_before_compile():
     """``_QuantizeFp4`` (api.py, built by no pipeline yet): the typed declines fire at declaration, never at launch."""
     geom = GatedAttentionBlockGeometry(**_GEOM)

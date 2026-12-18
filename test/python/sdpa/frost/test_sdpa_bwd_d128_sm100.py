@@ -43,6 +43,7 @@ def _reason(monkeypatch, cc=(10, 0), **kw):
     return None if None in reasons else reasons[0]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -65,6 +66,7 @@ def test_dense_graph_accepts(monkeypatch, kw):
     assert _reason(monkeypatch, **kw) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,token",
     [
@@ -84,6 +86,7 @@ def test_dense_graph_declines(monkeypatch, kw, token):
     assert reason is not None and token.lower() in reason.lower(), reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("port", ["q", "k", "dq", "dv"])
 def test_padded_bshd_port_is_declined(monkeypatch, port):
     from cudnn.sdpa import graph_analyzer as ga
@@ -102,6 +105,7 @@ def test_padded_bshd_port_is_declined(monkeypatch, port):
     assert reason is not None and "compact BSHD" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_strided_stats_is_declined(monkeypatch):
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import mismatch
@@ -112,6 +116,7 @@ def test_strided_stats_is_declined(monkeypatch):
     assert "stats" in mismatch(_spec().capabilities, ga.analyze(graph)).lower()
 
 
+@pytest.mark.cpu_only_test
 def test_older_extension_declines_before_compilation(monkeypatch):
     from cudnn import _pybind_module
     from cudnn.frost import device
@@ -124,6 +129,7 @@ def test_older_extension_declines_before_compilation(monkeypatch):
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,token",
     [

@@ -76,6 +76,8 @@ def _run_padded_full(
     d_qk=None,
     d_v=None,
     stats_log2=False,
+    multi_q=False,
+    packed_kv=False,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -104,6 +106,9 @@ def _run_padded_full(
     tot = {port: max(geom[p][1] for p in (("q", "o") if port in ("q", "o", "stats") else ("k", "v"))) for port in geom}
     heads = {"q": h_q, "o": h_q, "k": h_kv, "v": h_kv}
     s_max_q, s_max_kv = max(lens_q), max(lens_kv)
+    if multi_q:
+        # The plan is a prefill. A live one-token sequence can still run within its envelope.
+        s_max_q = max(2, s_max_q)
 
     packed, stor = {}, {}
     for port in ("q", "k", "v"):
@@ -119,6 +124,9 @@ def _run_padded_full(
             buf[geom[port][0][i] : geom[port][0][i] + n] = packed[port][cu : cu + n]
             cu += n
         stor[port] = buf
+    if packed_kv:
+        # TE's T2HD views share backing storage and a bucketed total can exceed its capacity.
+        stor["k"], stor["v"] = torch.stack((stor["k"], stor["v"]), dim=1).unbind(1)
     stor["o"] = torch.full((tot["o"] + s_max_q + slack, h_q, dims["o"]), _SENTINEL, device=dev, dtype=dtype)
 
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -161,7 +169,7 @@ def _run_padded_full(
             x.set_ragged_offset_multiplier(ts)
 
     for port, s_max in (("q", s_max_q), ("k", s_max_kv), ("v", s_max_kv)):
-        ts = heads[port] * dims[port]
+        ts = stor[port].stride(0)
         t[port] = g.tensor(name=port, dim=[b, heads[port], s_max, dims[port]], stride=[s_max * ts, dims[port], ts, 1], data_type=io)
         ragged(port, t[port], ts)
         vp[t[port]] = stor[port]
@@ -188,6 +196,8 @@ def _run_padded_full(
         sq, skv = g.tensor_like(slq), g.tensor_like(slk)
         vp[sq], vp[skv] = slq, slk
         lens_kw = dict(seq_len_q=sq, seq_len_kv=skv)
+    if packed_kv:
+        lens_kw.update(max_total_seq_len_q=1024, max_total_seq_len_kv=1024)
     sink_kw, sink_t = {}, None
     if sink:
         sink_t = torch.randn(1, h_q, 1, 1, generator=torch.Generator(device=dev).manual_seed(seed + 1), device=dev, dtype=torch.float32)
@@ -233,7 +243,15 @@ def _run_padded_full(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, "sdpa_fwd_sm90_f16_three_wg")
+    if multi_q:
+        from cudnn.engines.manifest import family_for
+
+        engine = family_for(g).offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
+        g.create_execution_plan(engine, {cudnn.knob_type.TILE_M: 128})
+        g.select_plan(g.get_execution_plan_count() - 1)
+        assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == engine
+    else:
+        _select_engine(g, "sdpa_fwd_sm90_f16_three_wg")
     g.check_support()
     g.build_plans()
     workspace = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -243,7 +261,14 @@ def _run_padded_full(
     except Exception as e:  # noqa: BLE001  a built plan that fails is never a decline
         raise ExecuteFailed(f"{type(e).__name__}: {e}") from e
     if handles:
-        return packed, stor, geom, SimpleNamespace(g=g, vp=vp, workspace=workspace, ro=ro_by_port, ts=ts_by_port, slq=slq, slk=slk, sink=sink_t)
+        return (
+            packed,
+            stor,
+            geom,
+            SimpleNamespace(
+                g=g, vp=vp, workspace=workspace, ro=ro_by_port, ts=ts_by_port, slq=slq, slk=slk, sink=sink_t, scale=vp[attn_scale] if runtime_scale else None
+            ),
+        )
     return packed, stor, geom, None
 
 
@@ -404,12 +429,15 @@ def test_sm90_thd_score_outputs_masked(mask):
     _check(_LENS_Q, _LENS_KV, packed, stor, geom, mask, stats="token_major", scores="token_major")
 
 
-def test_sm90_thd_score_outputs_keyless_rows():
+@pytest.mark.parametrize("multi_q", [False, True])
+def test_sm90_thd_score_outputs_keyless_rows(multi_q):
     """Rows without a visible key (bottom-right causal with more queries than keys, and a sequence with no keys)
     store score_max = -inf and score_sum_exp = 0, and Stats stays score_max + ln(score_sum_exp)."""
     lens_q, lens_kv = [130, 64, 7], [130, 20, 0]
     pads = {"q": [5, 0, 9], "o": [5, 0, 9], "k": [3, 11, 0], "v": [3, 11, 0], "stats": [2, 7, 0]}
-    packed, stor, geom = _run_padded(lens_q, lens_kv, pads, mask="causal_br", gap="nan", stats="token_major", scores="token_major")
+    packed, stor, geom = _run_padded(
+        lens_q, lens_kv, pads, mask="causal_br", gap="nan", stats="token_major", scores="token_major", multi_q=multi_q, d_qk=128 if multi_q else None
+    )
     assert torch.isneginf(_score_rows(stor["score_max"], "token_major", geom["stats"][0][1], 44)).all()
     _check_scores(lens_q, lens_kv, packed, stor, geom, "causal_br", "token_major", "token_major", ())
 
@@ -504,3 +532,36 @@ def test_sm90_thd_cuda_graph_replay_reads_new_offsets():
         _check(lens_q, lens_kv, packed_b, stor, geom_b, "none", stats="token_major")
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize(
+    "d,dv,mask,sink,scores",
+    [(256, 256, "swa_br", True, None), (192, 128, "band_swa", False, None), (64, 64, "band_br", True, None), (128, 128, "causal", False, "head_major")],
+)
+def test_sm90_multi_q_thd_padded(d, dv, mask, sink, scores):
+    """Partial tiles, distinct origins, NaN gaps and an optional score-only binding."""
+    q, kv = [385, 77, 13], [421, 302, 96]
+    pads = {"q": [5, 3, 9], "k": [7, 13, 0], "v": [3, 11, 0], "o": [9, 0, 9], "stats": [2, 7, 0]}
+    stats = None if scores else "token_major"
+    packed, stor, geom, bound = _run_padded_full(
+        q, kv, pads, h_q=4, h_kv=2, d_qk=d, d_v=dv, multi_q=True, dtype=torch.bfloat16, mask=mask, stats=stats, sink=sink, scores=scores, handles=True
+    )
+    _check(q, kv, packed, stor, geom, mask, stats=stats, scores=scores, sinks=bound.sink)
+
+
+def test_sm90_multi_q_runtime_scale():
+    """Change the sign and magnitude on one compiled graph with an empty sequence."""
+    lens = [131, 0, 19]
+    packed, stor, geom, bound = _run_padded_full(lens, lens, {}, d_qk=128, multi_q=True, stats="token_major", runtime_scale=True, handles=True, packed_kv=True)
+    for scale in (0.125, -0.25, 0.0):
+        bound.scale.fill_(scale)
+        bound.g.execute(bound.vp, bound.workspace)
+        start = 0
+        for count in lens:
+            if count:
+                sl = slice(start, start + count)
+                q, k, v = (packed[p][sl].transpose(0, 1).double() for p in ("q", "k", "v"))
+                scores = (q @ k.transpose(-2, -1)) * scale
+                torch.testing.assert_close(stor["o"][sl].transpose(0, 1).double(), torch.softmax(scores, -1) @ v, atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(stor["stats"][sl].t().double(), torch.logsumexp(scores, -1), atol=1e-3, rtol=1e-4)
+            start += count
