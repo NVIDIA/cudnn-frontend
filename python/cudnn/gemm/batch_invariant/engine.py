@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass
 
-from cudnn import behavior_note, data_type, numerical_note, tensor_reordering
+from cudnn import behavior_note, data_type, knob_type, numerical_note, tensor_reordering
 from cudnn.datatypes import _dlpack_code_bits, _library_type
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import device as devices
@@ -27,20 +27,16 @@ class GemmKnobs:
     widen: str | None = None
 
     def to_public(self) -> dict:
-        import cudnn
-
         if self.widen is None:
             return {}
-        return {cudnn.knob_type.A_WIDEN: next(v for v, w in _WIDENS.items() if w == self.widen)}
+        return {knob_type.A_WIDEN: next(v for v, w in _WIDENS.items() if w == self.widen)}
 
     @classmethod
     def from_public(cls, public: dict) -> "GemmKnobs":
-        import cudnn
-
-        unknown = [k for k in public if k != cudnn.knob_type.A_WIDEN]
+        unknown = [k for k in public if k != knob_type.A_WIDEN]
         if unknown:
             raise NotImplementedError(f"batch_invariant_gemm takes only the A_WIDEN knob, got {unknown}")
-        value = int(public[cudnn.knob_type.A_WIDEN])
+        value = int(public[knob_type.A_WIDEN])
         if value not in _WIDENS:
             raise NotImplementedError(f"batch_invariant_gemm: A_WIDEN must be one of {sorted(_WIDENS)}, got {value}")
         return cls(widen=_WIDENS[value])
