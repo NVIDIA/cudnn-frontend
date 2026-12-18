@@ -976,6 +976,7 @@ class MoEGroupedGemmSreluBf16Kernel:
         # Setup smem tensor A/B/C/D
         #
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
+        sC = None
         if cutlass.const_expr(self.generate_c):
             sC = storage.sC.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         sD = storage.sD.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
@@ -1336,6 +1337,7 @@ class MoEGroupedGemmSreluBf16Kernel:
 
             tiled_copy_t2r, tTR_tAcc_base, tTR_rAcc = self.epilog_tmem_copy_and_partition(epi_tidx, tCtAcc_base, tCgD_shape, epi_tile, use_2cta_instrs)
 
+            tRS_rC, tRS_sC = None, None
             if cutlass.const_expr(self.generate_c):
                 tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.d_dtype)
                 _, tRS_rC, tRS_sC = self.epilog_smem_copy_and_partition(tiled_copy_t2r, tTR_rC, epi_tidx, sC)
@@ -1348,6 +1350,7 @@ class MoEGroupedGemmSreluBf16Kernel:
 
             # Threads/warps participating in the TMA store pipelines
             producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
+            c_pipeline = None
             if cutlass.const_expr(self.generate_c):
                 c_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=producer_group)
             d_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=producer_group)
@@ -1383,6 +1386,7 @@ class MoEGroupedGemmSreluBf16Kernel:
                     epi_work_tile_info.tile_n_idx,
                     cutlass.Int32(0),
                 )
+                bSG_sC, bSG_gC = None, None
                 if cutlass.const_expr(self.generate_c):
                     real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
                     gC_mnl_loop = cute.local_tile(real_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
