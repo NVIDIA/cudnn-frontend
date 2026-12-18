@@ -18,7 +18,7 @@ import pytest
 
 import cudnn
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _B, _H, _S, _D = 2, 4, 16, 64
 

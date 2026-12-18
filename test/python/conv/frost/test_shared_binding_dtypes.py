@@ -56,6 +56,7 @@ def test_epilogue_bindings_use_their_declared_byte_spans(monkeypatch, role, case
         assert not launches
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "dtype,name,width",
     [(cudnn.data_type.FLOAT, "float32", 4), (cudnn.data_type.DOUBLE, "float64", 8), (cudnn.data_type.INT8, "int8", 1)],

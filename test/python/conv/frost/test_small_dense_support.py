@@ -65,6 +65,7 @@ def test_split_k_declines_odd_output_channels(config):
         SELECTOR.validate(facts_for(co=25), config)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", ["image", "weight", "output"])
 def test_noncompact_layout_declines(name):
     assert_channels_last_required(FAMILY, name)

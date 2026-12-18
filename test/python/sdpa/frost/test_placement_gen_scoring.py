@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.cpu_only_test
+
 _GEN = Path(__file__).resolve().parents[4] / "benchmark" / "placement_gen" / "gen.py"
 
 

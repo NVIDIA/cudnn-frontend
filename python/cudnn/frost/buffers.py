@@ -621,14 +621,18 @@ def cutedsl_state():
         except (ImportError, ValueError):
             spec = None
         installed = spec is not None
-        owner = _loaded_dsl_owner(spec.origin) if installed else None
-        version = None
-        for dist in (owner,) if owner else _DSL_DISTS:
+        versions = {}
+        for dist in _DSL_DISTS:
             try:
-                version = (dist, importlib.metadata.version(dist))
-                break
+                versions[dist] = importlib.metadata.version(dist)
             except importlib.metadata.PackageNotFoundError:
-                pass
+                continue
+
+        # Only overlapping installs need a RECORD scan. Keep the public floor if ownership is ambiguous.
+        selected = next(iter(versions), None)
+        if installed and len(versions) > 1:
+            selected = _loaded_dsl_owner(spec.origin, versions[_DSL_DISTS[0]]) or selected
+        version = (selected, versions[selected]) if selected else None
         _DSL_STATE = (installed, version)
     return _DSL_STATE
 
@@ -665,7 +669,7 @@ def _dsl_record(dist, package):
     return out
 
 
-def _loaded_dsl_owner(origin):
+def _loaded_dsl_owner(origin, public_version):
     """The distribution in ``_DSL_DISTS`` whose recorded files are the ``cutlass`` package at ``origin``, or None.
 
     Overlapping installs can leave metadata from both distributions. Only files recorded by both with different
@@ -685,7 +689,7 @@ def _loaded_dsl_owner(origin):
         public_dist = _DSL_DISTS[0]
         payload_dist = public_dist + "-libs-base"
         try:
-            if importlib.metadata.version(payload_dist) == importlib.metadata.version(public_dist):
+            if importlib.metadata.version(payload_dist) == public_version:
                 payload = _dsl_record(payload_dist, package)
                 if any(path in records[public_dist] and records[public_dist][path][0] != entry[0] for path, entry in payload.items()):
                     return None

@@ -1126,6 +1126,7 @@ def test_sdpa_random_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("side,seq_lens,minimum,default_capacity", [
     ("q", [], 256, 320),
@@ -1153,6 +1154,7 @@ def test_ragged_capacity_uses_effective_seq_lens(side, seq_lens, minimum, defaul
         cfg.fill_derived_fields()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ragged_stride_gaps_stable_under_stride_overrides():
     """The seeded per-tensor token and head gaps must not depend on which strides
@@ -1265,6 +1267,7 @@ def test_sdpa_physical_origins_backend_L0(request, cudnn_handle):
     _exec_physical_origin_case(cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_physical_origin_pack_reference_and_repro():
     """A wrong compact interpretation must disagree even in the host oracle."""
@@ -1290,6 +1293,7 @@ def test_physical_origin_pack_reference_and_repro():
         assert torch.isnan(packed[~live]).all(), port
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("port", ["q", "k", "v", "o", "stats"])
 def test_physical_origin_capacity_covers_each_port(port):
@@ -1303,6 +1307,7 @@ def test_physical_origin_capacity_covers_each_port(port):
     assert getattr(cfg, field) >= cfg.ragged_origin_rows[port][-1]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("rows", [[0, 16, 192, 224], [0, 64, 160], [0, -1, 160, 224]])
 def test_physical_origin_rejects_invalid_storage(rows):
@@ -1399,6 +1404,7 @@ def _run_te_case(cfg, request, cudnn_handle, monkeypatch):
     exec_sdpa_every_plan(cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("layout", [name for name in _TE_LAYOUT_IDS if name not in ("thd",)])
 def test_te_layout_strides_are_views_of_fused_buffers(layout):
@@ -1422,6 +1428,7 @@ def test_te_layout_strides_are_views_of_fused_buffers(layout):
         assert te_natural_view(layout, declared).shape == natural.shape and te_natural_view(layout, declared).stride() == natural.stride(), name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("seed", range(16))
 def test_padded_origin_rows_differ_from_length_prefix(seed):
