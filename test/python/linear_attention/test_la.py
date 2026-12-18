@@ -5403,7 +5403,7 @@ def test_gdp_open_chunk_window_walk_matches_one_call(backend, start, drafts, acc
     naming how many were kept) returns, for the kept tokens, the bytes of the one ``call_invariant`` call over it, and
     leaves that call's slot: with every draft kept, none, or a random number, from a first window on the tokens that
     straddle a 64-row chunk (21, 22, 43), on a block's last token (63) and in a later block, across a block boundary.
-    A window of no draft is a one-token call that replays."""
+    A window of no draft is a one-token call on the window's route."""
     case = step_case(seq_lens=[start + 70], H=2)
     state = random_state(case)
     whole = slot_run(case, state, [[start + 70]])
@@ -5453,6 +5453,28 @@ def test_gdp_open_chunk_window_then_steps_and_prefill(backend):
     outs.append(window_call(case, slots, index, span(44, length), [44], [2])[0])  # a prefill from the kept position
     got = torch.cat(outs), slots[0][:1].clone(), live_rows(case, slots[1][:1], [length])
     assert_slot_bitwise("windows, steps and a prefill", got, whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 6])
+def test_gdp_open_chunk_window_routes_agree(backend, monkeypatch, H):
+    """A window call of few tokens steps them from its position and a longer one replays the open block: the same
+    schedules forced down either route (windows cut back to their first token, to a random one, and a packed batch,
+    across the tokens that straddle a 64-row chunk and a block boundary) return the one call's rows and leave the
+    same pool rows and live slot bytes."""
+    from cudnn.linear_attention.frost.common import gdp_slot
+
+    lengths = [100, 90, 80]
+    case = step_case(seq_lens=lengths, H=H)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    for route, bound in (("loop", 1 << 20), ("replay", 0)):
+        monkeypatch.setattr(gdp_slot, "WINDOW_STEP_TOKENS", bound)
+        clear_caches()
+        for accepts in (["first"] * 3, ["random"] * 3, ["all", "first", "random"]):
+            got = window_feed(case, state, [15, 0, 40], [7, 3, 5], accepts)
+            assert_slot_bitwise(f"{route} route, {accepts}", got, whole)
+    clear_caches()
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -5566,9 +5588,15 @@ def test_gdp_open_chunk_window_refusals(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-def test_gdp_open_chunk_window_graph_replay(backend):
-    """A captured window call replays with other positions, counts and rows: the graph holds no value of them, and no
-    synchronization or host read-back happens while it is captured."""
+@pytest.mark.parametrize("route", ["loop", "replay"])
+def test_gdp_open_chunk_window_graph_replay(backend, monkeypatch, route):
+    """A captured window call replays with other positions, counts and rows, on the route that steps the tokens and on
+    the one that replays the open block: the graph holds no value of them, and no synchronization or host read-back
+    happens while it is captured."""
+    from cudnn.linear_attention.frost.common import gdp_slot
+
+    monkeypatch.setattr(gdp_slot, "WINDOW_STEP_TOKENS", 8 if route == "loop" else 0)
+    clear_caches()
     lengths = [60, 60]
     case = step_case(seq_lens=lengths, H=2)
     state = random_state(case)

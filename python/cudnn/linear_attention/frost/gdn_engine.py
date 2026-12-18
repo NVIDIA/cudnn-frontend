@@ -627,7 +627,7 @@ class CompiledGdn:
             self.phase_launches = {}
             # the one-token step and the fill behind a longer call: bf16 rows, plain gates, one head count
             self.step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
-            self.step_call = self.step_served and tokens == B and not self.window  # a window call replays, whatever its shape
+            self.step_call = self.step_served and tokens == B and not self.window  # a window call has routes of its own
             # a short window call steps its tokens from the position it names; a long one replays the open block
             self.window_step = self.step_served and self.window and tokens <= WINDOW_STEP_TOKENS * B
             self.step_launch = None

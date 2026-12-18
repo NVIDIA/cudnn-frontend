@@ -12,7 +12,7 @@ block (``gdp_open_chunk_f16.py``).  Two launches:
   blocks of the loop rewrite those words.
 * the loop is the step kernel's, per (sequence, head): a head whose step rows stand at the position, or further on in
   the same 64-row chunk, goes on from them (a token never reads the rows behind it); one that stands in a later chunk
-  rebuilds its rows from the slot's tables first, as the fill does.  It then steps the window's tokens, stores their
+  rebuilds its rows from the pool row and the slot's tables first, as the fill does.  It then steps the window's tokens, stores their
   rows in the slot and writes the header and the window words.  A sequence the call brings no token keeps its slot.
 
 The step kernel's file is not changed by this one: a call without counts compiles what it compiled before.
@@ -200,6 +200,12 @@ def frost_gdp_window_step(
     rows_held = start * I32(STEPS)
     ahead = (region > position) and ((region >> I64(6)) == (position >> I64(6)))
     usable = (region == position) or (ahead and ((I32(region & I64(BLOCK_TOKENS - 1)) * I32(STEPS)) // I32(64) == rows_held // I32(64)))
+    # one thread's reading for the whole block: another block of a slot named twice may store the count meanwhile
+    sUsable = cutlass.Array(I32, 4, space=cutlass.AddressSpace.smem, alignment=16)
+    if tidx == 0:
+        sUsable[0] = I32(1) if usable else I32(0)
+    nvvm.barrier_cta_sync()
+    usable = sUsable[0] != I32(0)
     moves = good and ((length > I32(0)) or (position == I64(0)))
     if moves:
         if position == I64(0):
@@ -280,8 +286,8 @@ def frost_gdp_window_step(
             stg_b64(a_step + I64(STEP_POSITION), after)
             if head == 0:
                 stg_b64(a_row, after)
+                stg_b64(a_row + I64(8), word)
                 if good:
-                    stg_b64(a_row + I64(8), word)
                     stg_b64(a_row + I64(tables.window), position)
                     stg_b64(a_row + I64(tables.window + 8), after)
         # a larger call: behind its stores the block leaves its sequence's number, and the later of two on one slot finds the other's
