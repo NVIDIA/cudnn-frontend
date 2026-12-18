@@ -9494,6 +9494,18 @@ with both the CUDA 12.9 and CUDA 13.4 DSL compiler flavors. SM103 is unverified 
 See the [API-by-dtype results](#api-and-datatype-results) and
 [SM100 indexer failures](#indexer-failures-sm100) below.
 
+### SM90 dense indexer backward with a partial K tile
+
+With PyTorch 2.12.1+cu130 and CuTe DSL 4.8.0 on SM90, all three cases passed
+with `pytest -m L0 deepseek_sparse_attention/cutedsl/test_DSA_dense_indexer_backward.py -k sm90_dense_indexer_backward_partial_k`.
+Both shapes check dQ, dWeights, dK and the overwritten index scores against
+an exact reference. These inputs do not establish general dK repeatability or batch invariance.
+
+| B | Queries | Keys | dK | Check |
+| ---: | ---: | ---: | --- | --- |
+| 512 | 1 | 127 | BF16 and FP32 | Eight bytewise replays of a single partial tile |
+| 1 | 512 | 400 | FP32 | Warm stress with a partial tile refilling the first stage |
+
 ### DSA FP8/MXFP8 indexer: 34 cases
 
 `deepseek_sparse_attention/cutedsl/test_DSA_indexer_fp8_determinism.py` adds
