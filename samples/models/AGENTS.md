@@ -431,7 +431,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       `wiring.draft_write`, `DRAFT_WRITE`) on the final-norm rows the pass hands back
       (`prompt_pass(every_row=True)`), and a part of one token as the decode step of the prompt on the prompt's
       decode plan. It is served where every plan the prompt runs is reference chains alone -- read from the plans --
-      and the drafter's cache is one buffer per sequence, and is `RouteRefused` by name elsewhere. Its check is
+      and is `RouteRefused` by name elsewhere. The drafter's cache is taken in either layout: the call asks the
+      cache how a call takes it that writes through the accessors (`cache.for_write`), and a pool of pages, whose
+      tables hold the rows of the two row counts of a step, takes the rows of a part without them -- held to one
+      buffer per sequence at calls of 1, 2, 63, 64, 65 and 8,191 rows. Its check is
       `tie_out.drafted_prompt_checks`, whose other side feeds through decode steps: there every prompt position is
       written by `wiring.draft_pass`, on the route the positions of a part but the last by `wiring.draft_write`,
       which is written out beside `draft_pass` and not factored out of it (a shared prefix would be wrong alike on
@@ -708,6 +711,10 @@ quantise; the key `fe.row_quantize_fp8_decode` is new). The detectors are host t
   with tables for the two row counts of a pass. The wiring asks the cache how a pass takes it (`cache.for_pass`), and
   whatever reads the cache outside a block goes through the accessors (`keys`, `values`, `tensors`; `cache_bytes` for
   the memory sentence). Detector: `test_the_drafters_cache_is_a_pool_of_pages_where_a_block_of_its_plans_asks_for_one`.
+  A call whose blocks write through the accessors and read no table -- the drafter's call behind a prompt pass --
+  asks `cache.for_write`: a pool then stands at any row count, and refuses, by the count, a block that asks it for
+  the rows of its tables (`at`, `attended`). Detector:
+  `test_the_drafters_call_behind_a_prompt_pass_writes_a_pool_of_pages_as_it_writes_the_plain_cache`.
 - The lines that write the passes out at one row hold bytes only over blocks that give the same bytes at any row
   count. The preparation's kernel and the chain do; a kernel that states no such equality between its row counts
   needs those lines run at the session's launch shape first.

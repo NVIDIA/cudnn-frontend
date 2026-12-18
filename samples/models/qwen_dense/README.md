@@ -1461,7 +1461,8 @@ What differs between the sites (`configs.DRAFT_PROJECTION_SITES`, `configs.DRAFT
 prompt set, with no position of its own. With `page=` it is a pool of pages of that many positions with tables of
 its own (`tokens=`: the rows per sequence of the first pass behind a verify step), which a session builds where a
 block of the drafter's plans asks for one; a pass takes either layout at its own rows per sequence
-(`cache.for_pass(rows / sequences)`), and a pool refuses a row count it has no tables for. The attention of a row
+(`cache.for_pass(rows / sequences)`), and a pool refuses a row count it has no tables for; the call behind a prompt
+pass, which writes through the accessors alone, takes either at any row count (`cache.for_write`). The attention of a row
 reads every position of its sequence from 0 to its
 own, so a position in front that no pass wrote is read as those zeros and nothing refuses it: filling the cache over
 a prompt, one body pass per position, is the caller's. A session with the drafter does it in `prefill`. A step
@@ -3097,10 +3098,14 @@ of the prompt, on the prompt's decode plan. A prompt of 8,192 tokens is then one
 
 It is served where every plan the prompt runs -- the passes, the decode step of a part of one token, the drafter's
 -- is reference chains alone, which is read from the plans (no row whose band is not `same`) and not from the name of
-the stack, and where the drafter's cache is one buffer per sequence: a kernel row of the drafter serves the two row
-counts of a step, a pool of pages has the tables of those two, and neither has run at the rows of a part. Elsewhere
-the session is refused where its plans are resolved (`RouteRefused`), by the block and the row, and feeds its prompt
-on route `decode-step`. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
+the stack: a kernel row of the drafter serves the two row counts of a step and has not run at the rows of a part.
+Elsewhere the session is refused where its plans are resolved (`RouteRefused`), by the block and the row, and feeds
+its prompt on route `decode-step`. The drafter's cache is taken in either layout. A pool of pages has the position
+and slot rows of the two row counts of a step; the call behind a pass has the rows of a part, writes through the
+accessors of the cache and reads no table, so it takes the pool at its own rows without them
+(`PagedKvCache.for_write`), and a block that asked such a pool for the rows of its tables would be refused by the
+count. At calls of 1, 2, 63, 64, 65 and 8,191 rows the pool holds, read through the accessors, the bytes of one
+buffer per sequence. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
 `decode-step`, on one load -- the parts, the position, what every layer stands on, the last row, the first new token,
 the drafter's cache behind the prompt with zeros from the last prompt position on, the window, the greedy ids, the
 kept count and the drafter's proposals of every step behind the prompt, and the drafter's cache at the end --, gated
@@ -3133,8 +3138,9 @@ capability 10.0 -- 10.3 and 10.7 wait for a run of each row there, and a class t
 uncovered, not passing. A prompt longer than one pass in one call of the operation. Any time of a kernel row in a
 pass: the rows were run for what they compute. The working memory of the block in the memory
 sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded
-sequence. The route with draft tokens in the program, on a provider stack or with a drafter's cache in pages, and
-any time of it; draft tokens of the caller behind passes. A default that follows the prompt's length.
+sequence. The route with draft tokens in the program or on a provider stack, and any time of it; the drafter's cache
+in pages on the route on a GPU -- the row that asks for one is a kernel row, so the pool was held at the rows of a
+part on the host alone; draft tokens of the caller behind passes. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 

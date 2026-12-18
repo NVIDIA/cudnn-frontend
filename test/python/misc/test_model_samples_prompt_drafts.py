@@ -15,7 +15,8 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
 * the comparison (``tie_out.drafted_prompt_checks``) over prompts in one pass, in two and three parts, with a part of
   one token at the end, at the start and in the middle, in several ``prefill`` calls, at a drafter call of exactly the
   rows of a verify step, with the steps scheduled to keep every count and on the drafter's own proposals; the same
-  with the model's attention cache in pages on the routed side;
+  with the model's attention cache in pages on the routed side, and with the drafter's own cache a pool of pages
+  there -- at calls of the drafter of 1, 2, 63, 64, 65 and 8,191 rows, held to the plain cache of the other side;
 * ONE pass of 8,192 rows with ONE call of the drafter of 8,191 rows against 8,192 decode steps and 8,191 passes of the
   drafter at one row, and the same prompt in passes of 1,024 rows;
 * the same comparison with a second session on the route on its other side, one that feeds SMALLER passes: the form the
@@ -29,7 +30,7 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
 * a wrong loop for each thing the drafter is handed: it fails the line of the drafter's cache, and the model's lines
   stay as they were;
 * what the route refuses of a session with draft tokens, by name: no drafter, a block of a plan of the prompt that is
-  not a reference chain, a drafter's cache in pages -- and what it refused before and still does;
+  not a reference chain -- and what it refused before and still does; a drafter's cache in pages is served;
 * what the comparison refuses, where its lines are reported and not gated, and the two checks of a run that feed a
   prompt through decode steps and say so by name.
 
@@ -79,8 +80,17 @@ CASES = {
     "64 + 7: the second drafter call of the rows of a verify step": ((LA, FA, LA), (71,), 5, 64, [(0, 64), (64, 7)]),
     "a first call of one token": ((LA, FA, LA), (1, 69), 3, None, [(0, 1), (1, 63), (64, 6)]),
     "a call of one token in the middle": ((LA, FA, LA), (64, 1, 5), 3, None, [(0, 64), (64, 1), (65, 5)]),
+    # the rows of the drafter's call a pool of pages is held to the plain cache at: 2, a count the tables of a pool have no rows
+    # for; 63, 64 and 65, around a page of 64 positions; and one row, behind a part of two tokens
+    "3 tokens: a drafter call of 2 rows": ((LA, FA, LA), (3,), 3, None, [(0, 3)]),
+    "64 tokens: a drafter call of 63 rows": ((LA, FA, LA), (64,), 3, None, [(0, 64)]),
+    "65 tokens: a drafter call of 64 rows": ((LA, FA, LA), (65,), 3, None, [(0, 65)]),
+    "66 tokens: a drafter call of 65 rows": ((LA, FA, LA), (66,), 3, None, [(0, 66)]),
+    "64 + 2: a second drafter call of one row": ((LA, FA, LA), (66,), 3, 64, [(0, 64), (64, 2)]),
 }
 FIRST_SIX = list(CASES)[:6]
+#: the cases whose routed side is run a second time on a pool of pages of the drafter's own
+POOL_CASES = [name for name in CASES if name in FIRST_SIX or "drafter call" in name]
 
 
 def _model(kinds=(LA, FA, LA)):
@@ -109,6 +119,21 @@ def _paged_model_cache(session):
 
     def paged(tokens, model=None, *rest, **more):
         if model is not None and model is session.drafter:
+            return resolve(tokens, model, *rest, **more)
+        with _a_block_asks_for_a_page():
+            return resolve(tokens, model, *rest, **more)
+
+    session._resolve = paged
+
+
+def _paged_drafter_cache(session):
+    """Every plan of the drafter of ``session`` -- not yet planned -- is resolved with a block that asks for an attention
+    cache in pages and reads its page table and lengths: the drafter's cache is a pool of pages with its tables, and
+    the model's state stays as its own plans ask."""
+    resolve = session._resolve
+
+    def paged(tokens, model=None, *rest, **more):
+        if model is None or "draft.attention.prepare" not in model.provider_table:
             return resolve(tokens, model, *rest, **more)
         with _a_block_asks_for_a_page():
             return resolve(tokens, model, *rest, **more)
@@ -226,6 +251,29 @@ def test_draft_tokens_behind_prompt_passes_on_a_paged_cache_of_the_model(name):
     _all_pass(tie_out.drafted_prompt_checks(built.routed, built.decode, built.calls, NEW, built.stream))
 
 
+@pytest.mark.parametrize("name", POOL_CASES)
+def test_draft_tokens_behind_prompt_passes_on_a_pool_of_pages_of_the_drafter(name):
+    """The same comparison with the DRAFTER's cache of the routed session a pool of pages -- the layout a kernel that
+    writes the drafter's cache keeps it in, with the position and slot rows of a verify step's tokens and of one --
+    and one buffer per sequence on the other side.  The call behind a pass has the rows of the part but one: 1, 2,
+    63, 64, 65 and more, the row counts of the tables among them, and the pool takes each through its accessors
+    (``PagedKvCache.for_write``).  Read through the accessors, the pool holds behind the prompt and behind the last
+    step what the plain cache of the decode steps holds, and every proposal is the same; the model's state stays in
+    the layout its own plans ask for."""
+    from model_samples import tie_out
+    from model_samples.state import KvCache, PagedKvCache
+
+    built = _case(name, prepare=lambda decode, routed: _paged_drafter_cache(routed))
+    routed, decode = built.routed, built.decode
+    assert isinstance(routed.state.draft, PagedKvCache) and isinstance(decode.state.draft, KvCache)
+    assert (routed.cache_page(drafter=True), routed.cache_page(), decode.cache_page(drafter=True)) == (PAGE, None, None)
+    assert (routed.state.draft.tokens, routed.state.draft.table.tokens, routed.state.draft.page) == (built.drafted + 1, built.drafted + 1, PAGE)
+    assert all(isinstance(layer, KvCache) for layer, kind in zip(routed.state.layers, routed.model.geometry.layer_kinds) if kind == FA)
+    written = _calls_of_the_drafter(routed)
+    _all_pass(tie_out.drafted_prompt_checks(routed, decode, built.calls, NEW, built.stream))
+    assert written == [(position, tokens - 1) for position, tokens in built.parts if tokens > 1], "one call behind every pass, of its rows but one"
+
+
 @pytest.mark.parametrize("pass_rows, fed", [(None, "8,192 tokens"), (1024, "8 x 1,024 tokens")], ids=["one pass of 8,192 rows", "eight passes of 1,024 rows"])
 def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_8192_decode_steps_leave(pass_rows, fed):
     """A prompt of 8,192 tokens of one sequence.  As ONE pass of 8,192 rows with ONE call of the drafter of 8,191 rows behind
@@ -331,17 +379,22 @@ def test_draft_tokens_behind_prompt_passes_are_those_behind_smaller_prompt_passe
     _all_pass(tie_out.drafted_prompt_checks(smaller, built.decode, built.calls, NEW, built.stream))
 
 
-def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_eight_passes_of_1024_rows_leave():
+@pytest.mark.parametrize("pool", [False, True], ids=["one buffer per sequence", "a pool of pages"])
+def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_eight_passes_of_1024_rows_leave(pool):
     """The call the GPU cell of the largest pass with a drafter makes (``test_model_sample_qwen_dense_prompt_rows.py``), here
     on the CPU at the tiny widths: a prompt of 8,192 tokens of one sequence as ONE pass of 8,192 rows with ONE call of
     the drafter of 8,191 rows behind it, against the same prompt in eight passes of 1,024 rows of a second session on
     the load, each behind the drafter's pass over the position in front of it and in front of its call of 1,023 rows.
     Every line is exact; no decode step of the prompt runs on either side, which is what lets the cell run where the
-    8,192 decode steps of the test above cost too much."""
+    8,192 decode steps of the test above cost too much.  ``pool``: the drafter's cache of the session that feeds the
+    one pass is a pool of pages, the other's stays one buffer per sequence -- the call of 8,191 rows writes 128 pages
+    of the pool but one position, and the steps behind it write the last page."""
     from model_samples import tie_out
+    from model_samples.state import KvCache, PagedKvCache
 
-    built = _sessions((LA, FA, LA), (8192,), 3, new=12, plain_route=ROUTE)
+    built = _sessions((LA, FA, LA), (8192,), 3, new=12, plain_route=ROUTE, prepare=(lambda decode, routed: _paged_drafter_cache(routed)) if pool else None)
     smaller = _beside(built, 1024)
+    assert (type(built.routed.state.draft), type(smaller.state.draft)) == (PagedKvCache if pool else KvCache, KvCache)
     written, written_smaller = _calls_of_the_drafter(built.routed), _calls_of_the_drafter(smaller)
     checks = tie_out.drafted_prompt_checks(built.routed, smaller, built.calls, 12, built.stream)
     _all_pass(checks)
@@ -838,30 +891,41 @@ def test_the_route_refuses_a_part_whose_pass_would_run_a_kernel_row_in_front_of_
     assert session.state.position == 64 and record.parts == [(0, 64)]
 
 
-def test_the_route_refuses_a_session_whose_drafters_cache_is_in_pages():
-    """A drafter's cache in pages has the position and slot tables of the two row counts of a step and none for the rows of
-    a part: where a block of the drafter's passes asks for one, the route is refused by name where the plans are
-    resolved.  The same session on route ``decode-step`` is built with that cache; and a paged cache of the MODEL is
-    no refusal -- a pass takes its token-0 form."""
-    from model_samples import loop
+def test_the_route_serves_a_session_whose_drafters_cache_is_a_pool_of_pages():
+    """Where a block of the drafter's passes asks for a cache in pages, the session on the route is built with that pool,
+    as the same session on route ``decode-step`` is: the layout is not asked where the plans are resolved.  The
+    pool has the position and slot rows of the two row counts of a step; the call behind a pass has the rows of a
+    part and writes through the accessors of the cache, so the positions of the prompt but the last are written and
+    none behind them.  A paged cache of the MODEL is its own plans' matter on either route, and both may be paged."""
     from model_samples.state import KvCache, PagedKvCache
 
     session = _routed()
-    with _a_block_asks_for_a_page():
-        with pytest.raises(loop.RouteRefused) as error:
-            session.resolve()
-    said = str(error.value)
-    assert "feeds the prompt of a session with a drafter whose cache is one buffer per sequence: draft.attention.prepare of the drafter's passes" in said
-    assert f"asks for a cache in pages of {PAGE} positions" in said and said.endswith("such a session feeds its prompt on route decode-step")
+    _paged_drafter_cache(session)
+    session.load()
+    cache = session.state.draft
+    assert isinstance(cache, PagedKvCache) and (cache.page, cache.tokens, cache.table.tokens, cache.table.first_token().tokens) == (PAGE, 4, 4, 1)
+    assert session._paged(drafter=True) == {"page": PAGE, "max_model_len": 100} and cache.table.blocks is not None
+    assert isinstance(session.state.layers[1], KvCache) and session.cache_page() is None, "the model's state is its own plans'"
+    prompt = torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))
+    written = _calls_of_the_drafter(session)
+    session.prefill([prompt])
+    assert written == [(0, 69)] and session.state.position == 70
+    keys = cache.keys(100, torch.bfloat16)
+    assert bool(keys[:, :, :69].float().abs().sum(-1).ne(0).all()) and not keys[:, :, 69:].any(), "the prompt's positions but the last, across a page border"
     on_steps = _routed(prefill="decode-step")
-    with _a_block_asks_for_a_page():
-        on_steps.resolve()
+    _paged_drafter_cache(on_steps)
     on_steps.load()
     assert isinstance(on_steps.state.draft, PagedKvCache)
     paged = _routed()
     _paged_model_cache(paged)
     paged.load()
     assert isinstance(paged.state.layers[1], PagedKvCache) and isinstance(paged.state.draft, KvCache)
+    both = _routed()
+    with _a_block_asks_for_a_page():
+        both.resolve()
+    both.load()
+    assert isinstance(both.state.layers[1], PagedKvCache) and isinstance(both.state.draft, PagedKvCache)
+    assert both.state.draft.pool is not both.state.layers[1].pool and both.state.draft.table is not both.state.table
 
 
 # ---------------------------------------------------------------------- the comparison: what it refuses, what it reports

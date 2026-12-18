@@ -435,7 +435,8 @@ class QwenDenseDrafter:
         cache; a pool of pages has the tables of the two row counts it was built for.  ``ValueError`` for rows that are not a
         whole number per sequence, for ids that are not one per row, and for a pass that would write past the cache;
         and, raised by the cache in front of the first call (``PagedKvCache.for_pass``), for a pool of pages that is
-        handed a pass of a row count it has no tables for.  The block calls themselves are ``wiring.draft_pass``."""
+        handed a pass of a row count it has no tables for (the call behind a prompt pass, ``write``, takes a pool at
+        any).  The block calls themselves are ``wiring.draft_pass``."""
         self._check_pass(cache, hidden, ids, position)
         self._copies(weights)  # behind the two sentences of the pass: rows that do not fit are named first
         return wiring.draft_pass(call, weights, cache, self._attention(weights), hidden, ids, position, index)
@@ -451,10 +452,14 @@ class QwenDenseDrafter:
         session that feeds its prompt in passes makes this call once behind every pass, over the positions of the
         part but the last of every sequence: the pass over that one needs the token that follows it.
 
+        The cache is taken as a call takes it that writes through its accessors (``cache.for_write(rows / sequences)``):
+        a plain cache at any row count, and a pool of pages too -- at the two counts its tables have rows for as a
+        pass takes it, at any other without rows of its tables, where a block that would read one is refused by
+        name.  Both layouts hold the same bytes behind the call, read through their accessors.
+
         Refused in front of the first call, as ``body`` refuses them: rows that are not a whole number per sequence,
-        ids that are not one per row, a call that would write past the cache, a pool of pages handed a row count it
-        has no tables for (``PagedKvCache.for_pass``), a load without its copies.  The block calls themselves are
-        ``wiring.draft_write``."""
+        ids that are not one per row, a call that would write past the cache, a load without its copies.  The block
+        calls themselves are ``wiring.draft_write``."""
         self._check_pass(cache, hidden, ids, position)
         self._copies(weights)
         wiring.draft_write(call, weights, cache, self._attention(weights), hidden, ids, position)

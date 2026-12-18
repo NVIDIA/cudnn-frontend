@@ -65,8 +65,9 @@ front of it, at one row -- it reads the row the part before left, so it runs in 
 own last row into the same buffer --, a pass hands over the final-norm rows of all its rows, and ONE call of the
 drafter behind it writes the drafter's cache at the positions of the part but the last (``drafter.write``); a part of
 one token is the decode step of the prompt, on the prompt's decode plan.  Such a session is served where every plan
-its prompt runs -- of its passes, of that decode step, of the drafter -- is reference chains alone and the drafter's
-cache is one buffer per sequence, which is read from the plans when they are resolved.  Draft tokens without a
+its prompt runs -- of its passes, of that decode step, of the drafter -- is reference chains alone, which is read
+from the plans when they are resolved; the drafter's cache is taken in either layout, since that call writes a pool
+of pages through the accessors of the cache as it writes one buffer per sequence.  Draft tokens without a
 drafter, a session of several tokens per sequence and more sequences than a pass of one page has rows for are
 refused by name where the session is built, as is a prompt behind the first step.
 
@@ -197,10 +198,10 @@ class RouteRefused(ValueError):
     """What route ``prompt-pass`` does not serve.  Refused where a session is built and before anything is planned: a family
     without a prompt pass, draft tokens without a drafter, a session of several tokens per sequence, a count of
     sequences whose page no longer fits the rows of a pass.  Refused where the plans of a session with a drafter are
-    resolved, before anything is loaded: a block of the prompt that is not a reference chain, a drafter's cache in
-    pages (``Session.resolve``; a part of another size than the full chunk where its plan is resolved, in front of
-    the first launch of its ``prefill`` call).  A ``ValueError`` of its own type: a caller that names the route in
-    front of the sentence catches this, and no other refusal of the constructor."""
+    resolved, before anything is loaded: a block of the prompt that is not a reference chain (``Session.resolve``; a
+    part of another size than the full chunk where its plan is resolved, in front of the first launch of its
+    ``prefill`` call).  A ``ValueError`` of its own type: a caller that names the route in front of the sentence
+    catches this, and no other refusal of the constructor."""
 
 
 def prompt_chunks(position: int, tokens: int, chunk: int, page: int) -> List[tuple]:
@@ -906,24 +907,17 @@ class Session:
         """What route ``prompt-pass`` serves of a session with a drafter, read from the plans its prompt runs -- the pass of a
         full chunk, the decode step of a part of one token, the drafter's passes -- and refused by name where it does
         not hold (``RouteRefused``).  Every block of those plans is the reference chain itself: no row whose band
-        against the reference is not ``same``, whatever the stack is called and whatever was overridden.  And the
-        drafter's cache is one buffer per sequence.  The drafter's call behind a pass has the rows of the part but
-        one, where a kernel row of the drafter's table serves the two row counts of a step and a pool of pages has
-        the tables of those two; and what the drafter reads of a pass is held to the decode steps of the same tokens
-        byte for byte, which a kernel row of a pass or of a decode step does not leave.  The plan of a part of
-        another size is asked where it is resolved (``pass_plan``)."""
+        against the reference is not ``same``, whatever the stack is called and whatever was overridden.  What the
+        drafter reads of a prompt fed in passes -- the rows a pass hands over, its own cache at the prompt's
+        positions -- is held to the decode steps of the same tokens byte for byte, which a kernel row of a pass, of a
+        decode step or of a pass of the drafter does not leave, and no band is declared for it.  The layout of the
+        drafter's cache is not asked: the call behind a pass writes a pool of pages through its accessors, at the
+        rows of a part, as it writes one buffer per sequence.  The plan of a part of another size is asked where
+        it is resolved (``pass_plan``)."""
         self._on_chains(self.pass_plans[self.pass_chunk], f"a prompt pass of {self.pass_chunk:,} tokens per sequence")
         self._on_chains(self.prefill_plan, "the decode step of a part of one token")
         for plan in (self.draft_plan, *([self.draft_first_plan] if self.draft_first_plan is not None else [])):
             self._on_chains(plan, "the drafter's passes")
-            for label, _, _, _, block in plan.parts():
-                page = getattr(block, "cache_page", None)
-                if page is not None:
-                    raise RouteRefused(
-                        f"route {PROMPT_PASS} feeds the prompt of a session with a drafter whose cache is one buffer per sequence: {label} of the "
-                        f"drafter's passes asks for a cache in pages of {page} positions, which has the tables of the two row counts of a step "
-                        "and none for the rows of a part; such a session feeds its prompt on route decode-step"
-                    )
 
     @staticmethod
     def _on_chains(plan: blocks.Plan, whose: str) -> None:
@@ -1400,7 +1394,9 @@ class Session:
 
     def draft_cache(self):
         """A zero cache of the drafter's own for this session's sequences: as many positions as the model's, in the layout
-        the blocks of the drafter's plans ask for, with the tables of the two row counts a pass of this session has."""
+        the blocks of the drafter's plans ask for, with the tables of the two row counts a pass of this session has.
+        The drafter's call behind a prompt pass has the rows of a part and takes either layout at them, through the
+        accessors alone (``for_write`` of the cache)."""
         return self.drafter.state(self.sequences, self.capacity, self.device, tokens=self.tokens, **self._paged(drafter=True))
 
     def _kept(self) -> dict:
