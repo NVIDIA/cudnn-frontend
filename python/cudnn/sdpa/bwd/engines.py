@@ -2559,7 +2559,8 @@ def _sm107_d256_envelope_spec() -> EngineSpec:
     The ``sdpa_bwd_sm100_d256`` chain and capabilities on these parts (``SdpaBwdDslSm107D256Envelope``): the 2x2 main
     kernel at profile 1 on the (256, 256) geometry with tensor maps at the real widths, both stage-3 GEMMs at the
     (256, 256) tile. Every pair with ``d_qk`` and ``d_v`` up to 256 in multiples of 8 except (256, 256) (``sdpa_bwd_sm107``) and
-    (192, 128) (``sdpa_bwd_sm107_d192``). Listed after the rows native to a pair and after the backend's plans.
+    (192, 128) (``sdpa_bwd_sm107_d192``). Sink / dSink: the shared dSink pass (``dsink_pass``). Listed after the rows
+    native to a pair and after the backend's plans.
     """
     return EngineSpec(
         name="sdpa_bwd_sm107_d256_envelope",
@@ -2586,6 +2587,9 @@ def _sm107_d256_envelope_spec() -> EngineSpec:
             layouts=frozenset({"bshd", "dense_flex"}),
             bias=True,
             bias_strided=True,
+            sink=True,
+            dsink=True,
+            dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107_D256_ENVELOPE),
     )
