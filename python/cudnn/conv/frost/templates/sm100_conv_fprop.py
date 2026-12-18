@@ -729,6 +729,7 @@ def _kernel(
                         num=t2r_inst_repx,
                         offset=t2r_ld_offset,
                     )
+                    prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
                     # Apply the user-supplied epilogue_op (constexpr fn) on the FP32
                     # accumulator before casting to the output dtype (defaults to
                     # identity).

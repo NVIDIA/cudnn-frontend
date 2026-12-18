@@ -471,6 +471,7 @@ def _kernel(
                     num=epi_datapath.ldtm_repx,
                     offset=epi_datapath.ldtm_offset,
                 )
+                prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
                 # Release the accumulator slot immediately after every register
                 # loaded from it has been read (Rule 11), before SMEM staging
                 # and TMA stores so the MMA warp can reuse the slot early.
