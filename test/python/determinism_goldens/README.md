@@ -117,6 +117,31 @@ partial tiles, a changed neighbour) before the golden step. The replays also sub
 Not covered: goldens (the three cells skip at the golden step), SM103, split, paged and FP8 graphs (they do not take
 this pack), and a measurement that the second-stream work overlaps the replays.
 
+### FROST GDN and GDP state-update residuals (2026-12-19)
+
+The cancellation cases in `test_gdn_frost_fp32_residual.py` cover GDN forward, summary and backward,
+plus GDP backward with K=V=64 and two Householder updates per token.
+With a single active update, the GDP final-state coordinate is exactly
+`1 - 1/512` and its derivative with respect to the active beta is `-1/256`
+with either saved or recomputed checkpoints.
+
+Run from `test/python` with `python -m pytest -o addopts= linear_attention/frost/test_gdn_frost_fp32_residual.py`
+and `python -m pytest -m L0 linear_attention/frost/test_gdn_determinism.py linear_attention/frost/test_gdp_determinism.py`.
+The determinism suites check replay and batch invariance for outputs, final
+state and gradients. The four skips per GPU are missing runtime-specific forward
+and backward goldens. No records were regenerated.
+
+For `gdp_step_frost`, the open-chunk replay includes a one-token call between
+prefill calls. All paths keep the same packed BF16 subtraction so splitting a
+sequence preserves the output bytes. Both GPUs also passed the five split,
+one-token and fill cases selected by `python -m pytest linear_attention/test_la.py
+-k 'gdp_open_chunk_one_token_calls_match_one_call or gdp_open_chunk_every_split_of_a_block or gdp_open_chunk_fill_leaves_the_slot_of_the_steps'`.
+
+| GPU | Runtime | Cancellation | GDN determinism | GDP determinism |
+| --- | --- | --- | --- | --- |
+| SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 38 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
+| B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 38 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
+
 ### Fused GDP block (2026-12-14)
 
 `linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters

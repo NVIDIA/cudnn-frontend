@@ -174,6 +174,7 @@ from cudnn.frost.tile_dsl.pointwise import (
     opaque_f32_zero,
     sigmoid,
     softplus2,
+    sub_f16x2,
 )
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor, swizzle_xor_128b
 from cudnn.frost.tile_dsl.tma import (
@@ -2924,7 +2925,12 @@ def compute1_warp_group(
                             )
                             for j in cutlass.range_constexpr(16):
                                 s0, s1 = fmul2(k_state_vec[2 * j], k_state_vec[2 * j + 1], cumprod_vals[2 * j], cumprod_vals[2 * j + 1])
-                                v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
+                                if cutlass.const_expr(cfg.call_invariant_rows):
+                                    # Match the packed residual in the one-token and fill kernels in gdp_step_f16.
+                                    k_state_word = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
+                                    v_frag[half][j] = sub_f16x2(v_frag[half][j], k_state_word, cfg.io_dtype)
+                                else:
+                                    v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
                     for half in cutlass.range_constexpr(dv_halves):
                         nvvm.tcgen05_st(
                             "16x128b",

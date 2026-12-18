@@ -1731,6 +1731,10 @@ def gated_delta_product(
     aligned outer strides); ``dk`` / ``dv`` / ``dbeta`` come back in the
     input's shape.
 
+    For BF16, ``gdp_frost`` forms the state-update residual
+    ``V - K_decay @ S`` in FP32 before rounding it once, including when
+    backward regenerates it. FP16 retains packed residual arithmetic.
+
     ``num_householder == 1`` is exactly ``gated_delta_net``.  Dtypes are
     kernel-native and strict (callers convert).  ``g`` is float32, bfloat16
     or float16 and ``dG`` comes back in the same dtype.  ``beta`` and

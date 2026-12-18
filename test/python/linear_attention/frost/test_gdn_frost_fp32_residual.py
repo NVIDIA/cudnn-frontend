@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FROST cancellation regressions for BF16 GDN residuals, forward and backward."""
+"""FROST cancellation regressions for BF16 GDN and GDP residuals, forward and backward."""
 
 import pytest
 import torch
 
-from cudnn.linear_attention.ops import gated_delta_net, gated_delta_net_summary
+from cudnn.linear_attention.ops import gated_delta_net, gated_delta_net_summary, gated_delta_product
 
 from linear_attention.test_la import frost_la_unavailable
 
@@ -17,7 +17,7 @@ if requirement_error:
 pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
 
-def cancellation_inputs(dim_k, dim_v, active, *, tokens=33):
+def cancellation_inputs(dim_k, dim_v, active, *, tokens=33, num_householder=1):
     """Exactly representable inputs whose FP32 state projection is a BF16 midpoint.
 
     With unit decay, ``P = k @ state = 1 + 1/256`` rounds to BF16 1.  Subtracting
@@ -27,12 +27,13 @@ def cancellation_inputs(dim_k, dim_v, active, *, tokens=33):
     """
     q = torch.zeros(tokens, 1, dim_k, dtype=torch.bfloat16, device="cuda")
     q[..., 0] = 1
-    k = torch.zeros_like(q)
+    updates = tokens * num_householder
+    k = torch.zeros(updates, 1, dim_k, dtype=torch.bfloat16, device="cuda")
     k[active, :, 0], k[active, :, 1] = 1, 1 / 256
-    v = torch.zeros(tokens, 1, dim_v, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros(updates, 1, dim_v, dtype=torch.bfloat16, device="cuda")
     v[active] = 1
     gate = torch.zeros(tokens, 1, dtype=torch.float32, device="cuda")
-    beta = torch.full((tokens, 1), 0.5, dtype=torch.bfloat16, device="cuda")
+    beta = torch.full((updates, 1), 0.5, dtype=torch.bfloat16, device="cuda")
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     seed = torch.zeros(1, 1, dim_v, dim_k, device="cuda")
     seed[..., :2] = 1
@@ -113,3 +114,27 @@ def test_backward_retains_projection_residual(checkpoint):
     (d_beta,) = torch.autograd.grad(final_state[0, 0, 0, 0], (leaves[4],))
     torch.testing.assert_close(d_beta[active, 0].float(), torch.tensor(-1 / 256, device="cuda"), rtol=0, atol=0)
     assert torch.count_nonzero(torch.cat((d_beta[:active], d_beta[active + 1 :]))) == 0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("checkpoint", [0, 64], ids=["recompute", "saved"])
+def test_gdp_v64_backward_retains_projection_residual(checkpoint):
+    """The GDP V64 backward must recover the same residual as the shared forward."""
+    active = 17
+    args, seed, expected = cancellation_inputs(64, 64, active, tokens=32, num_householder=2)
+    beta = args[4].requires_grad_()
+    result = gated_delta_product(
+        *args,
+        num_householder=2,
+        initial_state=seed,
+        output_final_state=True,
+        batch_invariant=True,
+        checkpoint_every_n_tokens=checkpoint,
+        plan_name="gdp_frost",
+    )
+    final_state = result[1]
+    torch.testing.assert_close(final_state, expected.float(), rtol=0, atol=0)
+    (d_beta,) = torch.autograd.grad(final_state[0, 0, 0, 0], beta)
+    expected_grad = torch.zeros_like(beta)
+    expected_grad[active] = -1 / 256
+    torch.testing.assert_close(d_beta, expected_grad, rtol=0, atol=0)
