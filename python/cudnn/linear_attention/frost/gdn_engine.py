@@ -942,7 +942,8 @@ class CompiledGdn:
         if refusal is None:
             bound = dict(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu, a_log=a_log, dt_bias=dt_bias, **dict(per_sequence))
             spans = [(port, byte_span(data_ptr(buffer), buffer, self.slot_items.get(port, 8))) for port, buffer in bound.items() if buffer is not None]
-            written = [("open_chunk", byte_span(data_ptr(open_chunk), open_chunk, 1)), ("initial_state", byte_span(data_ptr(pool), pool, 4))]
+            written = [("open_chunk", open_chunk, 1), ("initial_state", pool, 4), ("O", o, self.slot_items["q"])]
+            written = [(port, byte_span(data_ptr(buffer), buffer, item)) for port, buffer, item in written]
             refusal = slot_overlap_refusal(written, spans)
         if refusal:
             raise ValueError(f"{self.plan_name}: {refusal}")

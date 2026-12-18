@@ -5603,6 +5603,7 @@ def test_gdp_open_chunk_window_ends_at_a_restart_without_counts(backend, monkeyp
 
     stepped, run_step = [], step_kernels.run_step
     monkeypatch.setattr(step_kernels, "run_step", lambda *args, fill, **kw: (fill or stepped.append(1), run_step(*args, fill=fill, **kw))[1])
+    monkeypatch.setattr(importlib.import_module("cudnn.cpp_launcher"), "HOT_CALLS", sys.maxsize)  # every call runs the op's Python
     clear_caches()
     case = step_case(seq_lens=[40], H=2)
     state = random_state(case)
@@ -5671,6 +5672,7 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
     """A graph built on ``graph.gdp`` runs none of the op's operand checks: the engine's gate and the plan decline, by
     name and before a launch, slot rows of another size or dtype or count than the pool's rows, and positions or
     accepted counts that are not one per sequence; a buffer bound smaller than its declaration is declined at the call."""
+    from cudnn.linear_attention.frost.common.gdp_slot import slot_overlap_refusal
     from cudnn.linear_attention.frost.gdn_engine import build_gdn
     from cudnn.linear_attention.ops import gdp as gdp_ops
     from cudnn.linear_attention.ops.common import select_plan
@@ -5705,6 +5707,7 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
             select_plan(direct_slot_graph(case, **{**good, "counts": None, **change}), "gdp_step_frost")
 
     # the op's own graph with its metadata checks off: what a caller of the graph API binds
+    monkeypatch.setattr(importlib.import_module("cudnn.cpp_launcher"), "HOT_CALLS", sys.maxsize)  # every call runs the op's Python
     monkeypatch.setattr(gdp_ops, "check_accepted", lambda *args, **kw: None)
     monkeypatch.setattr(gdp_ops, "check_open_chunk", lambda *args, **kw: None)
     state = random_state(case)
@@ -5735,6 +5738,10 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
         op("gdp")(*rows, cu, case.n, positions=at, num_accepted_tokens=slots[1][1, 64:72].view(torch.int32), **kw)
     with pytest.raises(ValueError, match="initial_state is written by the slot kernels and must not share bytes with positions"):
         op("gdp")(*rows, cu, case.n, positions=slots[0].view(-1)[:4].view(torch.int64), num_accepted_tokens=counts, **kw)
+    spans = [("open_chunk", (0, 100)), ("initial_state", (100, 300)), ("O", (300, 320))]  # the three written buffers, back to back
+    assert slot_overlap_refusal(spans, [("q", (320, 400))]) is None
+    assert "open_chunk is written by the slot kernels and must not share bytes with O" in slot_overlap_refusal([*spans[:2], ("O", (96, 116))], [])
+    assert "O is written by the slot kernels and must not share bytes with q" in slot_overlap_refusal(spans, [("q", (319, 400))])
     short = torch.full((2, size - 64), SLOT_FILL, dtype=torch.uint8, device="cuda")
     for extra in ({"num_accepted_tokens": counts}, {}):
         with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="open_chunk must be uint8"):
