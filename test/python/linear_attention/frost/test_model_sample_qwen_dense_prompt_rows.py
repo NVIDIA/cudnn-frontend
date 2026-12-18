@@ -43,7 +43,7 @@ import frost_routing  # noqa: E402
 from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa: E402
 
 # the GPU alone, from setup to teardown (the protocol lock of conftest.py), and one group where tests are distributed by group
-pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+pytestmark = [pytest.mark.gpu_exclusive(own_device=True), pytest.mark.xdist_group(name="gpu_exclusive")]
 
 LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 BYTE_LINES = LINES[2:]
