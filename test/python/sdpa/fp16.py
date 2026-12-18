@@ -1511,7 +1511,7 @@ KNOWN_ISSUES = [
     KnownIssue("#3194", r"^eng(10|11|18)_", r"mismatches", lambda cfg, cc: _sm100_line(cc) and _paged_tail_rows(cfg, cc)),
     KnownIssue("#3194", r"^eng(9|11)_", r"mismatches", lambda cfg, cc: not _sm100_line(cc) and _paged_tail_rows(cfg, cc), or_fixed=True),
     # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V. Fixed backends
-    # zero-fill those pages, and no version tells them apart: TEMPORARY, accept either outcome until every tested
+    # do not read those pages, and no version tells them apart: TEMPORARY, accept either outcome until every tested
     # backend carries the fix, then drop this entry.
     KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant, or_fixed=True),
     # The unwritten rows past seq_len_kv inside the last live page are promised by the batch-invariant class only;
