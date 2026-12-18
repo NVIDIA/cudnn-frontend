@@ -120,6 +120,8 @@ def frost_gdn_chain_prologue(
     summary_skip: cutlass.Constexpr[int] = 0,
     anchored: cutlass.Constexpr[bool] = False,
     positions: Optional[cute.Tensor] = None,
+    seq_plan: Optional[cute.Tensor] = None,
+    place: Optional[cute.Tensor] = None,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -153,6 +155,8 @@ def frost_gdn_chain_prologue(
             CHAIN_MIN_PIECES if cutlass.const_expr(tail and length_rule) else 2,
             anchored,
             positions,
+            seq_plan,
+            place,
         )
         if tidx == cutlass.Int32(0):
             main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)
@@ -236,7 +240,7 @@ def frost_gdn_chain_prologue(
                 mSlotRows=main_rows,
                 first_head_lo=head_floor,
                 first_slot=int(summary_skip < 0),
-                table_slot=anchored,
+                table_slot=(2 if place is not None else 1) if anchored else 0,
             )
         if cutlass.const_expr(series_items is not None):
             gen_interval_items(
@@ -281,7 +285,7 @@ def frost_gdn_chain_prologue(
                     checkpoint_row_base = checkpoint_row_base + (seq_len + checkpoint_every_n - cutlass.Int32(1)) // checkpoint_every_n
                 seq_b = seq_b + cutlass.Int32(1)
         if cutlass.const_expr(tinv_words is not None):
-            gdn_tinv_f16.build_descs_body(widx, base_k, base_tinv, tinv_words, cu_pieces, k, tinv, n_pieces, b_t, expand_num, k_slots=k_slots)
+            gdn_tinv_f16.build_descs_body(widx, base_k, base_tinv, tinv_words, cu_pieces, k, tinv, n_pieces, b_t, expand_num, k_slots=k_slots, place=place)
         if cutlass.const_expr(tinv_rows is not None):
             if widx == 26:
                 gdn_tinv_f16.emit_tinv_rows(b_t, expand_num, cu_pieces, tinv_rows, tinv_row_count, tidx % cutlass.Int32(32))
@@ -302,6 +306,7 @@ def frost_gdn_chain_prologue(
                 k_slots=k_slots,
                 v_slots=v_slots,
                 piece_seq=piece_seq,
+                place=place,
             )
         if cutlass.const_expr(recompute_h_words is not None):
             gdn_recompute_f16.build_descs_body(
@@ -392,6 +397,7 @@ def frost_gdn_chain_prologue(
                 v_slots=v_slots,
                 checkpoint_after_block=checkpoint_after_block,
                 checkpoint_row_base=checkpoint_row_base,
+                place=place,
             )
         if cutlass.const_expr(bprop_summary_words is not None):
             gdn_bprop_summary_f16.build_descs_body(
@@ -555,6 +561,8 @@ def chain_prologue(
     summary_skip: cutlass.Constexpr[int] = 0,
     anchored: cutlass.Constexpr[bool] = False,
     positions=None,
+    seq_plan=None,
+    place=None,
 ) -> None:
     swizzle_128b = tma.TensorMapSwizzle.s128b
     head_floor = cutlass.Int32(0)
@@ -761,6 +769,8 @@ def chain_prologue(
         summary_skip,
         anchored,
         positions,
+        seq_plan,
+        place,
     ).launch(grid=(1, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 

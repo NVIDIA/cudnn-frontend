@@ -347,7 +347,8 @@ def frost_gdp_open_chunk_enter(
                     mPlan[PHASE_REST, b, SEQ_PLAN_V] = rest_token * cutlass.Int64(mV.stride[0])
                     mPlan[PHASE_REST, b, SEQ_PLAN_QO] = rest_token
                     mPlan[PHASE_REST, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_rest)
-                    mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = none
+                    # SEQ_PLAN_POSITION: where the rest starts in its sequence, for the piece table of a long call
+                    mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = (position + cutlass.Int64(appended)) if count_rest > cutlass.Int32(0) else none
                     mPlan[PHASE_REST, b, SEQ_PLAN_STORE] = one if count_rest >= cutlass.Int32(BLOCK_TOKENS) else none
         carry_slot = carry_slot + nvvm.shfl_sync(0xFFFFFFFF, incl_slot, 31, 31, kind=nvvm.Shfl.IDX)
         carry_rest = carry_rest + nvvm.shfl_sync(0xFFFFFFFF, incl_rest, 31, 31, kind=nvvm.Shfl.IDX)

@@ -1822,7 +1822,8 @@ def gated_delta_product(
             launches follow from its shapes alone, so it can be captured in a CUDA graph and replayed at other
             positions.  Requires ``state_indices`` and ``positions``; the pool is always written, and neither it nor
             the buffer may share bytes with another operand of the call (``ValueError``).  A call holds 1 to
-            4096 sequences and a sequence over a slot at most 8192 tokens; q and k are normalized by the caller
+            4096 sequences; a sequence over a slot may pass 8192 tokens, cut by the schedule of ``call_invariant``
+            with the open piece kept in the buffer row; q and k are normalized by the caller
             (``use_qk_l2norm_in_kernel=False``).
         positions: with ``open_chunk``, the tokens each sequence has consumed before this call: ``[N]`` integers.  A
             CUDA int32 or int64 tensor is used as it is and checked on the device, with no host work; a CPU tensor or
@@ -1832,7 +1833,7 @@ def gated_delta_product(
             against the count the slot holds; on a mismatch (another sequence's slot, a skipped or repeated call,
             other head counts or dtypes) the sequence's rows of ``O`` are NaN and the slot stays invalid, every later
             call on it returning NaN, until a call at position ``0`` restarts it.  A position on the device that is
-            negative or would take the sequence past 8192 tokens, a ``state_indices`` entry outside the pool, and two
+            negative or would take the sequence past the slot's token range, a ``state_indices`` entry outside the pool, and two
             sequences of one call that name one slot (both of them) are refused the same way.  The state row of an
             invalid slot is unspecified.
 

@@ -1188,6 +1188,64 @@ def frost_gdp_fill(
 frost_gdp_fill.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 
 
+@cute.kernel
+def frost_gdp_fold(
+    log_gate: cutlass.Constexpr[bool],
+    heads: cutlass.Constexpr[int],
+    mPos: cute.Tensor,
+    mCu: cute.Tensor,
+    mIdx: cute.Tensor,
+    mHeader: cute.Tensor,
+    mSlotBeta: cute.Tensor,
+    mSlotG: cute.Tensor,
+    mPool: cute.Tensor,
+    mGood: cute.Tensor,
+    row_bytes: cutlass.Int64,
+    n_pool: cutlass.Int32,
+) -> None:
+    """Behind the forward of a several-token call's open block: where the call closed that block, the slot's tables hold
+    its 64 tokens and the pool row its end state; ``close_block`` folds it into the long region."""
+    if cutlass.const_expr(USE_PDL):
+        wait_on_dependent_grids()
+    tidx = I32(cute.arch.thread_idx()[0])
+    bidx = I32(cute.arch.block_idx()[0])
+    b = bidx // heads
+    head = bidx - b * heads
+    tables = slot_tables(heads, heads, heads)
+    sK = cutlass.Array(BF16, 64 * KEY_DIM, space=cutlass.AddressSpace.smem, alignment=16)
+    sT = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
+    sY = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
+    sM = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
+
+    slot = I64(mIdx[b])
+    slot_ok = (slot >= I64(0)) and (slot < I64(n_pool))
+    row = slot if slot_ok else I64(0)
+    a_row = mHeader.iterator.toint() + row * row_bytes
+    a_step = a_row + I64(tables.step) + I64(head) * I64(STEP_BYTES)
+    a_long = a_row + I64(tables.long) + I64(head) * I64(LONG_BYTES)
+    a_slot_k = a_row + I64(tables.k)
+    a_slot_v = a_row + I64(tables.v)
+    a_pool = mPool.iterator.toint() + (row * I64(mPool.stride[0]) + I64(head) * I64(mPool.stride[1])) * I64(4)
+    pool_row_bytes = I64(mPool.stride[2]) * I64(4)
+    slot_beta = mSlotBeta.iterator.raw_ptr() + row * (row_bytes // I64(mSlotBeta.element_type.width // 8))
+    slot_g = mSlotG.iterator.raw_ptr() + row * (row_bytes // I64(mSlotG.element_type.width // 8))
+    position = I64(mPos[b])
+    length = I32(mCu[b + I32(1)]) - I32(mCu[b])
+    opened = I32(position & I64(BLOCK_TOKENS - 1))
+    end = I32(position) - opened + I32(BLOCK_TOKENS)
+    closed = (I32(mGood[b]) != I32(0)) and (opened > I32(0)) and (opened + length >= I32(BLOCK_TOKENS)) and (end >= I32(LONG_FROM))
+    if closed:
+        # the block's betas as fp32, where the factor's scaling reads them
+        for u in cutlass.range_constexpr(2):
+            if tidx + 128 * u < BLOCK_TOKENS * STEPS:
+                st_global(a_step + I64(STEP_BETA + (tidx + 128 * u) * 4), (slot_beta + I64((tidx + 128 * u) * heads + head)).load().to(F32), F32)
+        nvvm.barrier_cta_sync()
+        close_block(log_gate, heads, tidx, head, end, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes, a_long, sK, sT, sY, sM)
+
+
+frost_gdp_fold.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+
+
 @cute.jit
 def refuse_rows(mO, mCu, b, head, nan):
     """NaN in ``head``'s rows of ``O`` for sequence ``b``, written by the calling thread; nothing where the sequence lies
@@ -1432,6 +1490,63 @@ def step_host(
             scale,
             nan,
         ).launch(grid=(num_ctas, 1, 1), block=(THREADS, 1, 1), stream=stream, use_pdl=USE_PDL, min_blocks_per_mp=CTAS_PER_SM)
+
+
+@cute.jit
+def fold_host(
+    log_gate: cutlass.Constexpr[bool],
+    heads: cutlass.Constexpr[int],
+    mPos: cute.Tensor,
+    mCu: cute.Tensor,
+    mIdx: cute.Tensor,
+    mHeader: cute.Tensor,
+    mSlotBeta: cute.Tensor,
+    mSlotG: cute.Tensor,
+    mPool: cute.Tensor,
+    mGood: cute.Tensor,
+    row_units: cutlass.Int32,
+    n_pool: cutlass.Int32,
+    num_ctas: cutlass.Int32,
+    stream: cuda.CUstream,
+) -> None:
+    frost_gdp_fold(log_gate, heads, mPos, mCu, mIdx, mHeader, mSlotBeta, mSlotG, mPool, mGood, cutlass.Int64(row_units) * cutlass.Int64(16), n_pool).launch(
+        grid=(num_ctas, 1, 1), block=(THREADS, 1, 1), stream=stream, use_pdl=USE_PDL, min_blocks_per_mp=CTAS_PER_SM
+    )
+
+
+FOLD_BUFFERS = ("positions", "cu_seqlens", "state_indices", "header", "slot_beta", "slot_g", "pool", "good")
+
+
+def fold_views(buffers):
+    return [
+        from_dlpack(buffers[name], assumed_align=16 if name in ALIGNED else int(buffers[name].element_size())).mark_layout_dynamic() for name in FOLD_BUFFERS
+    ]
+
+
+def build_fold(buffers, *, log_gate, heads, device, stream):
+    """Compile (cached per static config: gate domain, head count, dtypes, ranks, device) the fold launch over ``buffers``
+    (``FOLD_BUFFERS``)."""
+    disk_key = ("fold", bool(log_gate), int(heads), tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in FOLD_BUFFERS))
+    key = (*disk_key, int(device))
+    if key not in step_cache:
+        step_cache[key] = compile_cached(
+            fold_host,
+            bool(log_gate),
+            int(heads),
+            *fold_views(buffers),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cutlass.Int32(1),
+            cuda.CUstream(int(stream)),
+            cache_key=repr((__name__, disk_key)),
+            symbol="frost_la_gdp_fold_f16",
+            options="--enable-tvm-ffi --opt-level 2",
+        )
+    return step_cache[key]
+
+
+def run_fold(compiled, buffers, *, row_bytes, n_pool, num_ctas, stream) -> None:
+    cpp_launcher.launch(compiled, *(buffers[name] for name in FOLD_BUFFERS), int(row_bytes) // 16, int(n_pool), int(num_ctas), cuda.CUstream(int(stream)))
 
 
 STEP_BUFFERS = ("positions", "cu_seqlens", "state_indices", "header", "q", "k", "v", "gate", "beta", "slot_beta", "slot_g", "pool", "o")

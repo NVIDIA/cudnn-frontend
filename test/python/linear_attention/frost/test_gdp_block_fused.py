@@ -402,6 +402,24 @@ def test_prefill_equals_chunked_prefill_equals_decode(heads):
         assert bits_equal(got, one[: cuts[-1][1]]), label
 
 
+def test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary():
+    """A sequence past 8192 tokens: the recurrence cuts it at the anchored schedule's boundaries, and the block's calls
+    on a slot (cut on and around them, one token per call across them) and its stateless call return the same bytes."""
+    device = served_device()
+    model = Model(6, 4, device)
+    tokens = 10400
+    x = model.rows(tokens, 5)
+    one = model.cuts(x, [(0, tokens)], 0)
+    assert bool(torch.isfinite(one.float()).all())
+    assert bits_equal(model.stateless(x, [tokens]), one), "stateless"
+    for label, cuts, slot in (
+        ("cut on and around the boundaries", [(0, 8191), (8191, 8192), (8192, 10239), (10239, 10241), (10241, tokens)], 1),
+        ("one token per call over the first boundary", [(0, 8150)] + [(t, t + 1) for t in range(8150, 8260)] + [(8260, tokens)], 2),
+        ("one token per call over the second boundary", [(0, 10200)] + [(t, t + 1) for t in range(10200, 10300)] + [(10300, tokens)], 3),
+    ):
+        assert bits_equal(model.cuts(x, cuts, slot), one), label
+
+
 @pytest.mark.parametrize("heads", (6, 24))
 def test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots(heads):
     """The call without slot operands (every sequence whole, from a zero state): one sequence against the prefill and

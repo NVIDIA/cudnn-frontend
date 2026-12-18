@@ -4830,6 +4830,60 @@ def test_gdp_open_chunk_cuts_match_one_call(backend, length):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize(
+    "cuts",
+    [[8192], [8191, 8193], [777, 8192, 8969], [10240], [8100, 10300], [8128, 8256]],
+    ids=["on-the-first", "around-the-first", "three-calls", "on-the-second", "block-ends", "blocks"],
+)
+def test_gdp_open_chunk_sequence_past_the_first_boundary(backend, cuts):
+    """A sequence of more than 8192 tokens over a slot.  One call through the slot returns the bytes of the call
+    without one; fed in calls cut on, in front of and behind the boundaries of the anchored schedule it returns the
+    same bytes and leaves the same pool row and live slot bytes, the long region (the open piece's start state and
+    summaries) included."""
+    length = 10400
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    plain = step_fwd(case, state, call_invariant=True)
+    whole = slot_run(case, state, [[length]])
+    assert_bitwise("one call through a slot vs without one", whole[0], plain[0])
+    boundary = length // 64 * 64
+    assert_bitwise("pool row vs the state at the last 64-token boundary", whole[1], step_fwd(window(case, 0, boundary), state, call_invariant=True)[1])
+    assert_slot_bitwise(f"cuts {cuts}", slot_run(case, state, [[cut] for cut in cuts] + [[length]]), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("span", [(8150, 8260), (10200, 10300)], ids=["first-boundary", "second-boundary"])
+def test_gdp_open_chunk_one_token_calls_across_a_boundary(backend, span):
+    """One token per call from a prefill in front of a boundary of the anchored schedule to behind it, then the rest in
+    one call: the one call's bytes, pool row and live slot bytes.  The step folds each block it closes past the first
+    piece into the slot's summaries and writes the chain's state on the boundary."""
+    length = 10400
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]])
+    lo, hi = span
+    schedule = [[lo]] + [[t] for t in range(lo + 1, hi + 1)] + [[length]]
+    assert_slot_bitwise(f"one token per call over tokens {lo}..{hi}", slot_run(case, state, schedule), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_packed_sequences_past_the_first_boundary(backend):
+    """Sequences at different positions of the anchored schedule in one call (one crossing the first boundary, one
+    ending on it, one short, one behind the second boundary) return the bytes each returns alone and leave its slot."""
+    seq_lens = [8300, 8192, 300, 10300]
+    case = step_case(seq_lens=seq_lens, H=2)
+    state = random_state(case)
+    plain = step_fwd(case, state, call_invariant=True)
+    packed = slot_run(case, state, [[8191, 8100, 63, 10239], seq_lens])
+    assert_bitwise("packed slot calls vs the call without slots", packed[0], plain[0])
+    bounds = case.cu.tolist()
+    for i, length in enumerate(seq_lens):
+        solo = slot_run(window(case, bounds[i], bounds[i + 1]), state[i : i + 1], [[length]])
+        assert_bitwise(f"sequence {i} pool row", packed[1][i : i + 1], solo[1])
+        assert_bitwise(f"sequence {i} open_chunk row", packed[2][i : i + 1], solo[2])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_state_only_resume_differs_inside_a_block(backend):
     """The control of the slot tests: a resume from the state alone returns the one call's bytes when it starts at a
     64-token boundary and other bytes when it starts inside a block, where only the slot's open tokens restore them."""
@@ -4922,9 +4976,11 @@ def test_gdp_open_chunk_device_positions_and_refusals(backend):
     state = random_state(case)
     whole = slot_run(case, state, [lengths])
     assert_slot_bitwise("device positions", slot_run(case, state, [[30, 1], [64, 2], [65, 70], lengths], on_device=True), whole)
+    from cudnn.linear_attention.frost.common.gdp_slot import MAX_TOKENS
+
     slots = new_slots(case, 3)
     spare = slots[0][2].clone(), slots[1][2].clone()
-    far = torch.tensor([0, 8192], dtype=torch.int64, device="cuda")
+    far = torch.tensor([0, MAX_TOKENS], dtype=torch.int64, device="cuda")
     o = slot_run(case, state, [lengths], slots=slots, positions={0: far})[0]
     assert_bitwise("the sequence beside a position past the limit", o[:100], whole[0][:100])
     assert torch.isnan(o[100:].float()).all(), "a position past the limit"
@@ -5319,7 +5375,9 @@ def test_gdp_open_chunk_buffers_apart_from_the_operands(backend):
 def test_gdp_open_chunk_declines_by_name(backend):
     """``open_chunk`` outside what ``gdp_step_frost`` serves is declined by name and the slot is not written: without
     ``call_invariant`` (both engines), over a state pool that is not fp32, with operands that are not a slot's, and for
-    a sequence longer than the 8192 tokens the engine runs without a chain of pieces."""
+    a sequence past the slot's token range."""
+    from cudnn.linear_attention.frost.common.gdp_slot import MAX_TOKENS
+
     case = step_case(seq_lens=[70])
     state = random_state(case)
     pool, chunk = new_slots(case, 1)
@@ -5345,7 +5403,7 @@ def test_gdp_open_chunk_declines_by_name(backend):
     with pytest.raises(ValueError, match="positions must be"):
         op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=[0, 0], **kw)
     with pytest.raises(ValueError, match="open_chunk serves sequences of at most"):
-        op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=[8192], **kw)
+        op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=[MAX_TOKENS], **kw)
     assert_bitwise("pool after the declines", pool, held[0])
     assert_bitwise("open_chunk after the refusals", chunk, held[1])
 

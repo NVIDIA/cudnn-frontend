@@ -34,6 +34,8 @@ from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 
 from ..common import l2norm
+from ..common.gdp_slot import LONG_BYTES, LONG_H, LONG_M, LONG_X
+from ..common.thd import SEQ_PLAN_FIELDS, SEQ_PLAN_POSITION
 from ..common.host import get_dtype, family_slots
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from . import gdn_chain_prologue_f16, gdn_prefill_f16, gdn_summary_f16, gdn_tinv_f16
@@ -157,7 +159,29 @@ def chain_forward_host(
     l2norm_inv_k: Optional[cute.Tensor] = None,
     l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
     anchored: cutlass.Constexpr[bool] = False,
+    seq_plan: Optional[cute.Tensor] = None,
+    place: Optional[cute.Tensor] = None,
+    slot_long: Optional[cute.Tensor] = None,
+    row_units: cutlass.Int32 = 0,
 ) -> None:
+    # the carried form (a slot call's tokens behind the open block): the plan places them and holds their positions, the
+    # seed is the state pool, and the slots' long regions hold the open pieces
+    positions = None
+    long_x = None
+    long_h = None
+    long_m = None
+    if cutlass.const_expr(place is not None):
+        positions = cute.make_tensor(seq_plan.iterator + SEQ_PLAN_POSITION, cute.make_layout((num_seqs,), stride=(SEQ_PLAN_FIELDS,)))
+        row_words = row_units * cutlass.Int32(4)
+        long_x = cute.make_tensor(
+            slot_long.iterator + LONG_X // 4, cute.make_layout((num_seqs, heads_out, dim_v, dim_k), stride=(row_words, LONG_BYTES // 4, dim_k, 1))
+        )
+        long_h = cute.make_tensor(
+            slot_long.iterator + LONG_H // 4, cute.make_layout((num_seqs, heads_out, dim_v, dim_k), stride=(row_words, LONG_BYTES // 4, dim_k, 1))
+        )
+        long_m = cute.make_tensor(
+            slot_long.iterator + LONG_M // 4, cute.make_layout((num_seqs, heads_out, dim_k, dim_k), stride=(row_words, LONG_BYTES // 4, dim_k, 1))
+        )
     if cutlass.const_expr(fold_update is not None):
         launch_state_chain(
             heads_out,
@@ -280,16 +304,27 @@ def chain_forward_host(
         cu_full=cu_full,
         batch_base=batch_base,
         tail_enable=tail_enable,
-        summary_skip=1,
+        summary_skip=0 if place is not None else 1,
         anchored=anchored,
+        positions=positions,
+        seq_plan=seq_plan,
+        place=place,
     )
     gdn_tinv_f16.host(tinv_cfg, False, k, tinv_words, gate, a_log, dt_bias, beta, cu_pieces, tinv, tinv_rows, tinv_row_count, stream)
     # anchored: a sequence's seed is its first slot's start state, which chain H of that slot continues
     summary_seed = None
     summary_seed_indices = None
-    if cutlass.const_expr(anchored and has_seed):
+    if cutlass.const_expr(anchored and has_seed and place is None):
         summary_seed = seed
         summary_seed_indices = seed_indices
+    chain_seed = seed
+    summary_pool = None
+    chain_start = None
+    if cutlass.const_expr(place is not None):
+        summary_seed_indices = seed_indices
+        summary_pool = seed
+        chain_seed = long_x
+        chain_start = seed
     gdn_summary_f16.host(
         summary_cfg,
         k,
@@ -309,7 +344,38 @@ def chain_forward_host(
         summary_words,
         stream,
         summary_seed_indices,
+        summary_pool,
+        long_h,
+        long_m,
+        positions,
     )
+    if cutlass.const_expr(place is not None):
+        # the sequences' last slots, behind every other slot: they store to the long regions the first launch read its seeds from
+        gdn_summary_f16.host(
+            summary_cfg,
+            k,
+            v,
+            gate,
+            a_log,
+            dt_bias,
+            cu_pieces,
+            tinv,
+            None,
+            None,
+            state_h_summary,
+            state_m_summary,
+            work_items_summary,
+            summary_count,
+            cute.make_tensor(scheduler_all.iterator + 4, cute.make_layout((2,), stride=(1,))),
+            summary_words,
+            stream,
+            summary_seed_indices,
+            summary_pool,
+            long_h,
+            long_m,
+            positions,
+            cutlass.Int32(1),
+        )
     launch_state_chain(
         heads_out,
         dim_v,
@@ -326,7 +392,7 @@ def chain_forward_host(
         state_h_chain,
         state_m_chain,
         state_x_chain,
-        seed,
+        chain_seed,
         None,
         None,
         main_rows,
@@ -335,8 +401,10 @@ def chain_forward_host(
         stream,
         mTailEnable=tail_enable,
         first_head_lo=first_head_lo,
-        seed_start=anchored and has_seed,
-        mSummaryRows=summary_rows if cutlass.const_expr(anchored) else None,
+        seed_start=anchored and has_seed and place is None,
+        inner_slots=anchored,
+        mStart=chain_start,
+        mPos0=positions,
     )
     gdn_prefill_f16.host(
         prefill_cfg,
@@ -388,6 +456,7 @@ def build_configs(
     skip_first_m=False,
     call_invariant_rows=False,
     summary_seed=None,
+    slot_carry=False,
 ):
     tinv_cfg = gdn_tinv_f16.build_cfg(
         io_dtype,
@@ -406,10 +475,11 @@ def build_configs(
         io_dtype,
         summary_dtype,
         max_active_clusters=num_sm,
-        use_initial_state=summary_seed is not None,
-        state_table=bool(summary_seed),
-        seq_seeds=bool(summary_seed),
-        seq_slots=summary_seed is not None,
+        use_initial_state=summary_seed is not None or slot_carry,
+        state_table=bool(summary_seed) and not slot_carry,
+        seq_seeds=bool(summary_seed) and not slot_carry,
+        seq_slots=summary_seed is not None or slot_carry,
+        slot_carry=bool(slot_carry),
         log_gate=log_gate,
         safe_gate=safe_gate,
         d_k=d_k,
@@ -438,6 +508,7 @@ def build_configs(
         v_slots=v_slots,
         beta_slots=beta_slots,
         call_invariant_rows=bool(call_invariant_rows),
+        block_store=bool(slot_carry),
     )
     return tinv_cfg, summary_cfg, prefill_cfg
 
@@ -504,13 +575,21 @@ def build_chain_forward(
     compile_host=None,
     anchored=False,
     call_invariant_rows=False,
+    seq_plan=None,
+    place=None,
+    slot_long=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, checkpoint and final-state presence, seed dtype,
     chain rows, device) the chain forward launch over the buffers of one plan; ``pieces``, ``heads_out`` and ``num_seqs`` are
     launch arguments, and so is ``l2norm_eps`` (the q/k normalize's additive epsilon, absent from the key).  The placeholders
     repeat the marks of the standalone modules' builds so every kernel compiles as it does there.  ``anchored``: the piece
     table of the anchored schedule (``piece_chain.anchor_slots``); ``call_invariant_rows``: the chunk factor and the
-    prefill of the call-invariant rows (``gdn_prefill_f16.build_cfg``)."""
+    prefill of the call-invariant rows (``gdn_prefill_f16.build_cfg``).  ``seq_plan``, ``place`` and ``slot_long`` (the
+    first slot's long region as fp32 ``[HO, LONG_BYTES // 4]``): the carried form for a slot call's tokens behind the open
+    block, with ``seed`` the state pool and ``seed_indices`` / ``final_indices`` the sequences' pool rows."""
+    slot_carry = place is not None
+    if slot_carry and not (anchored and call_invariant_rows and seed is not None and seed_indices is not None and final_state is not None and tail_enable is not None):
+        raise ValueError("the carried chain forward is anchored, call-invariant, and seeded from and stored to the state pool by indices under an enable word")
     _HQ, DK = q.shape[1], q.shape[2]
     DV = v.shape[-1]
     HO = gate.shape[1]
@@ -574,6 +653,7 @@ def build_chain_forward(
         bool(l2norm_skip_k),
         bool(anchored),
         bool(call_invariant_rows),
+        slot_carry,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
@@ -596,10 +676,11 @@ def build_chain_forward(
             k_slots=k_slots,
             v_slots=v_slots,
             beta_slots=beta_slots,
-            skip_first_m=anchored or (not has_seed and composed is None),
+            skip_first_m=(anchored and not slot_carry) or (not has_seed and composed is None),
             call_invariant_rows=call_invariant_rows,
             # anchored: chain H starts from each sequence's seed (a zero state without one), the state the first slot's prefill starts from
             summary_seed=has_seed if anchored else None,
+            slot_carry=slot_carry,
         )
 
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
@@ -704,6 +785,10 @@ def build_chain_forward(
             from_dlpack(l2norm_inv_k, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_k is not None else None,
             float(l2norm_eps),
             bool(anchored),
+            from_dlpack(seq_plan, assumed_align=16).mark_layout_dynamic(leading_dim=1) if slot_carry else None,
+            from_dlpack(place, assumed_align=4).mark_layout_dynamic() if slot_carry else None,
+            from_dlpack(slot_long, assumed_align=16).mark_layout_dynamic(leading_dim=1) if slot_carry else None,
+            cutlass.Int32(0),
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
@@ -762,6 +847,10 @@ def run_chain_forward(
     tail_enable=None,
     lead_buffers=(None,) * 8,
     l2norm_eps=l2norm.L2_NORM_EPS,
+    seq_plan=None,
+    place=None,
+    slot_long=None,
+    row_units=0,
 ) -> None:
     """Replay the chain forward: one crossing into the DSL for the five launches.  The plan validated the contract at build,
     so nothing here raises."""
@@ -780,6 +869,10 @@ def run_chain_forward(
         tail_enable,
         *lead_buffers,
         float(l2norm_eps),
+        seq_plan,
+        place,
+        slot_long,
+        int(row_units),
     )
 
 

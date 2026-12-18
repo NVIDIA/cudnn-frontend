@@ -56,6 +56,8 @@ from cudnn.frost.tile_dsl.tma import (
 )
 from cudnn.frost.pdl import graph_pdl_default
 
+from .thd import SEQ_PLAN_QO
+
 USE_PDL = graph_pdl_default()
 
 CHAIN_MIN_PIECES = 3
@@ -236,15 +238,16 @@ def anchor_boundary(position: int) -> int:
     return max(ANCHOR_HI, (position // step + 1) * step)
 
 
-def anchor_slots(position: int, length: int) -> int:
+def anchor_slots(position: int, length: int, carried: bool = False) -> int:
     """Slots the anchored piece table gives ``length`` tokens that start at token ``position`` of their sequence: one, one more
     per boundary inside them, and an empty last slot where they end on a boundary past the first (its entry state is the
-    state behind that boundary)."""
+    state behind that boundary).  ``carried`` (a slot's tokens, whose open piece is carried on): also where they end on
+    the first boundary."""
     end = int(position) + int(length)
     slots, boundary = 1, anchor_boundary(position)
     while boundary < end:
         slots, boundary = slots + 1, anchor_boundary(boundary)
-    return slots + int(boundary == end and int(length) > 0 and end > ANCHOR_HI)
+    return slots + int(boundary == end and int(length) > 0 and (end > ANCHOR_HI or carried))
 
 
 def anchor_summary_capacity(*, total_tokens: int) -> int:
@@ -253,10 +256,19 @@ def anchor_summary_capacity(*, total_tokens: int) -> int:
     return int(total_tokens) // ANCHOR_LO + 1
 
 
-def anchor_capacity(*, num_seqs: int, total_tokens: int) -> int:
-    """Shape-only slot capacity of an anchored table whose sequences start at any positions: one slot per sequence and
-    one behind every summarized slot."""
+def anchor_capacity(*, num_seqs: int, total_tokens: int, carried: bool = False) -> int:
+    """Shape-only slot capacity of an anchored table: one slot per sequence and one behind every summarized slot.
+    ``carried``: the sequences start at any positions, so each may also cross one boundary with few tokens (at least a
+    64-token block: a sequence starts on one) and end on one."""
+    if carried:
+        return 2 * int(num_seqs) + min(int(num_seqs), int(total_tokens) // 64) + anchor_summary_capacity(total_tokens=total_tokens)
     return int(num_seqs) + anchor_summary_capacity(total_tokens=total_tokens)
+
+
+def anchor_inner_capacity(*, num_seqs: int, total_tokens: int) -> int:
+    """Shape-only count of the slots of a ``carried`` table that are not their sequence's last: the ones the state chain
+    reads a summary of."""
+    return min(int(num_seqs), int(total_tokens) // 64) + anchor_summary_capacity(total_tokens=total_tokens)
 
 
 # ---- piece table ----------------------------------------------------------------------------------
@@ -357,7 +369,7 @@ def anchor_next(position):
 
 
 @cute.jit
-def anchor_last(position, length):
+def anchor_last(position, length, carried: cutlass.Constexpr[bool] = False):
     """Index of the last slot of :func:`anchor_slots`."""
     end = position + length
     last = cutlass.Int32(0)
@@ -365,7 +377,9 @@ def anchor_last(position, length):
     while boundary < end:
         last = last + cutlass.Int32(1)
         boundary = anchor_next(boundary)
-    closes = (boundary == end) and (length > cutlass.Int32(0)) and (end > cutlass.Int32(ANCHOR_HI))
+    closes = (boundary == end) and (length > cutlass.Int32(0))
+    if cutlass.const_expr(not carried):
+        closes = closes and (end > cutlass.Int32(ANCHOR_HI))
     return last + cutlass.Int32(1) if closes else last
 
 
@@ -388,6 +402,8 @@ def piece_table_body(
     min_slots: cutlass.Constexpr[int] = 2,
     anchored: cutlass.Constexpr[bool] = False,
     mPos0: cute.Tensor | None = None,
+    mSeqPlan: cute.Tensor | None = None,
+    mPlace: cute.Tensor | None = None,
 ):
     """Piece table of one CTA (every thread calls; CTA barriers inside).  The wave is ``num_seqs * pieces`` slots and every
     slot spans ``span = ceil(total_chunks / wave)`` chunks (units rounded up); thread ``b`` owns sequence ``b``, taking
@@ -402,7 +418,10 @@ def piece_table_body(
     for the consumers that size the slots from its shape.  The length rule permits a capacity smaller than the wave
     without changing any sequence's split.  ``anchored``: a sequence's slots end at the boundaries of the anchored schedule
     (:func:`anchor_slots`), counted from its start position ``mPos0[b]`` (0 without it), whatever the batch holds.
-    Deterministic, no host sync."""
+    ``mPlace`` (with ``mSeqPlan``, the sequence plan of ``common/thd.py``): the carried form for a slot call's tokens.
+    ``mCu`` counts each sequence's tokens and ``mPlace[slot]`` receives the call token its rows start at (the plan's
+    ``SEQ_PLAN_QO`` on); every slot is summarized but the one of a sequence that stays inside the first piece, a
+    sequence's last one included (the open piece it leaves).  Deterministic, no host sync."""
     num_warps = cutlass.const_expr(n_threads // 32)
     sWarpMain = cutlass.Array(cutlass.Int32, num_warps, space=cutlass.AddressSpace.smem, alignment=16)
     sWarpSummary = cutlass.Array(cutlass.Int32, num_warps, space=cutlass.AddressSpace.smem, alignment=16)
@@ -466,12 +485,14 @@ def piece_table_body(
         if cutlass.const_expr(anchored):
             if cutlass.const_expr(mPos0 is not None):
                 position = cutlass.Int32(mPos0[b if valid else num_seqs - cutlass.Int32(1)])
-            last = anchor_last(position, length)
+            last = anchor_last(position, length, mPlace is not None)
         else:
             span_tokens, last = piece_span(pieces, unit_chunks, b_t, expand_num, length_rule, length, span_chunks, min_slots)
         rows = (last + cutlass.Int32(1)) * cutlass.Int32(heads_out)
         rows_main = rows if valid else cutlass.Int32(0)
         rows_summary = rows if (valid and last > cutlass.Int32(0)) else cutlass.Int32(0)
+        if cutlass.const_expr(mPlace is not None):
+            rows_summary = rows if (valid and (last > cutlass.Int32(0) or position >= cutlass.Int32(ANCHOR_HI))) else cutlass.Int32(0)
         # ---- summary skip -------------------------------------------------------------------------
         if cutlass.const_expr(summary_skip != 0):
             rows_summary = rows_summary - cutlass.Int32(heads_out) if rows_summary > cutlass.Int32(0) else cutlass.Int32(0)
@@ -514,6 +535,8 @@ def piece_table_body(
                     boundary = anchor_next(boundary)
                 offset = offset if offset < length64 else length64
                 mCuPieces[slot_base + j] = start + offset.to(cutlass.Int32)
+                if cutlass.const_expr(mPlace is not None):
+                    mPlace[slot_base + j] = cutlass.Int32(mSeqPlan[b, SEQ_PLAN_QO]) + offset.to(cutlass.Int32)
                 j = j + cutlass.Int32(1)
             mMainRows[b] = row_base
             mSummaryRows[b] = running_summary + warp_base_summary + incl_summary - rows_summary
@@ -528,6 +551,9 @@ def piece_table_body(
     tail = total_slots + tidx
     while tail < cutlass.Int32(mCuPieces.shape[0]):
         mCuPieces[tail] = batch_end
+        if cutlass.const_expr(mPlace is not None):
+            if tail < cutlass.Int32(mPlace.shape[0]):
+                mPlace[tail] = cutlass.Int32(0)
         tail = tail + cutlass.Int32(n_threads)
     if tidx == 0:
         mMainRows[num_seqs] = running_main
@@ -563,6 +589,24 @@ def load_summary_store_state(h_addr, x_addr, state_values, width: cutlass.Conste
         )
 
 
+@cute.jit
+def fp32_row_address(mT, seq, head, row, col):
+    """Address of element ``[seq, head, row, col]`` of an fp32 state table."""
+    offset = (
+        cutlass.Int64(seq) * cutlass.Int64(mT.stride[0]) + cutlass.Int64(head) * cutlass.Int64(mT.stride[1]) + cutlass.Int64(row) * cutlass.Int64(mT.stride[2])
+    )
+    return mT.iterator.toint() + (offset + cutlass.Int64(col)) * cutlass.Int64(4)
+
+
+@cute.jit
+def fp32_row(mT, seq, head, row, col, count: cutlass.Constexpr[int]):
+    """``count`` (2, or a multiple of 4) fp32 values of row ``[seq, head, row]`` of a state table from column ``col``."""
+    addr = fp32_row_address(mT, seq, head, row, col)
+    if cutlass.const_expr(count == 2):
+        return list(ld_global_v2(addr, cutlass.Float32))
+    return [x for q in range(count // 4) for x in ld_global_v4(addr + cutlass.Int64(16 * q), cutlass.Float32)]
+
+
 @cute.kernel
 def frost_state_chain(
     heads_out: cutlass.Int32,
@@ -592,7 +636,9 @@ def frost_state_chain(
     head_divisor: cutlass.Constexpr[int] = 1,
     head_phase: cutlass.Int32 = 0,
     seed_start: cutlass.Constexpr[bool] = False,
-    mSummaryRows: cute.Tensor | None = None,
+    inner_slots: cutlass.Constexpr[bool] = False,
+    mStart: cute.Tensor | None = None,
+    mPos0: cute.Tensor | None = None,
 ):
     """CTA ``(seq, h, c)`` chains rows ``[c * rows, (c + 1) * rows)`` of the state and, under ``emit_summary``, the matching
     rows of the running M product.  Eight warps (two row groups times four k slices, lane ``l`` owning ``K / 32`` columns);
@@ -610,8 +656,12 @@ def frost_state_chain(
     Internal FP32 H and X may be exactly the same view: each lane reads its H
     vector before writing X. Partial overlaps and aliasing M are not supported.
     ``seed_start``: the seed is the first slot's entry state only, and the walk starts from zero (the first slot's H holds
-    the state its summary continued from the seed), so the second slot's entry is ``H_0``.  ``mSummaryRows`` (the piece
-    table's summary row bases): H and M hold one row per summarized slot, a sequence's from ``summary_rows[seq] // HO``."""
+    the state its summary continued from the seed), so the second slot's entry is ``H_0``.  ``inner_slots``: H and M
+    hold one row per slot that is not its sequence's last, slot ``s`` of sequence ``seq`` at ``s - seq``.  ``mStart``
+    with ``mPos0`` (the carried form of a slot call, fp32 rows by ``mSeedIndices``): the first slot's entry state is
+    ``mStart``'s row; the walk starts from ``mSeed``'s row, the state at the start of the open piece, or from zero as
+    under ``seed_start`` for a sequence whose position ``mPos0[seq]`` lies in the first piece; and the last slot's entry
+    state of a sequence of several slots goes to ``mSeed``'s row too, the start of the piece the call leaves open."""
     K = cutlass.const_expr(dim_k)
     V = cutlass.const_expr(dim_v)
     HO = heads_out
@@ -666,8 +716,11 @@ def frost_state_chain(
         filled = (cutlass.Int32(mMainRows[seq + 1]) - row_base) // cutlass.Int32(HO)
         count = filled if filled > cutlass.Int32(0) else cutlass.Int32(1)
     summary_base = seq_base
-    if cutlass.const_expr(mSummaryRows is not None):
-        summary_base = cutlass.Int32(mSummaryRows[seq]) // cutlass.Int32(HO)
+    if cutlass.const_expr(inner_slots):
+        summary_base = seq_base - seq
+    first_piece = cutlass.Boolean(False)
+    if cutlass.const_expr(mStart is not None):
+        first_piece = cutlass.Int32(mPos0[seq]) < cutlass.Int32(ANCHOR_HI)
 
     sWalk = cutlass.Array(cutlass.Float32, rows * K, space=cutlass.AddressSpace.smem, alignment=16)
     if cutlass.const_expr(emit_summary):
@@ -680,6 +733,7 @@ def frost_state_chain(
     cur = cutlass.Array(cutlass.Float32, walk_own_rows * cols_per_lane)
     cur_product = cutlass.Array(cutlass.Float32, max(1, product_own_rows) * cols_per_lane)
     piece_h = cutlass.Array(cutlass.Float32, walk_own_rows * cols_per_lane)
+    start = cutlass.Array(cutlass.Float32, walk_own_rows * cols_per_lane)
 
     one_piece = seq < cutlass.Int32(0)
     if cutlass.const_expr(mMainRows is not None and not (has_tail or emit_summary)):
@@ -721,6 +775,8 @@ def frost_state_chain(
                             seed_vals = [x for word in seed_words for x in f16x2_to_f32(word, dtype=mSeed.element_type)]
                     else:
                         seed_vals = [cutlass.Float32(0.0)] * cols_per_lane
+                    if cutlass.const_expr(mStart is not None):
+                        seed_vals = fp32_row(mStart, seed_seq, h, row0 + seed_row, col0, cols_per_lane)
                     for c in cutlass.range_constexpr(cols_per_lane):
                         cur[rr * cols_per_lane + c] = seed_vals[c]
                     if cutlass.const_expr(mComposed is not None):
@@ -784,6 +840,11 @@ def frost_state_chain(
                         seed_vals = [x for word in seed_words for x in f16x2_to_f32(word, dtype=mSeed.element_type)]
                 else:
                     seed_vals = [cutlass.Float32(0.0)] * cols_per_lane
+                if cutlass.const_expr(mStart is not None):
+                    seed_vals = [cutlass.Float32(0.0) if first_piece else seed_vals[c] for c in range(cols_per_lane)]
+                    start_vals = fp32_row(mStart, seed_seq, h, row0 + seed_row, col0, cols_per_lane)
+                    for c in cutlass.range_constexpr(cols_per_lane):
+                        start[rr * cols_per_lane + c] = start_vals[c]
                 for c in cutlass.range_constexpr(cols_per_lane):
                     cur[rr * cols_per_lane + c] = seed_vals[c]
                 if cutlass.const_expr(mComposed is not None):
@@ -877,6 +938,8 @@ def frost_state_chain(
                         if cutlass.const_expr(emit_states):
                             x_addr = x_row_addrs[rr] + x_slot_off
                             x_vals = [cur[rr * cols_per_lane + c] for c in range(cols_per_lane)]
+                            if cutlass.const_expr(mStart is not None):
+                                x_vals = [start[rr * cols_per_lane + c] if i == cutlass.Int32(0) else x_vals[c] for c in range(cols_per_lane)]
                             if cutlass.const_expr(cols_per_lane == 2):
                                 h_vals = list(load_summary_store_state(h_addr, x_addr, x_vals, 2))
                             else:
@@ -1030,6 +1093,9 @@ def frost_state_chain(
                             if cutlass.const_expr(zero_entry):
                                 for c in cutlass.range_constexpr(cols_per_lane):
                                     part[c] = part[c] if i > cutlass.Int32(0) else cutlass.Float32(0.0)
+                            if cutlass.const_expr(mStart is not None):
+                                for c in cutlass.range_constexpr(cols_per_lane):
+                                    part[c] = part[c] if (i > cutlass.Int32(0) or not first_piece) else cutlass.Float32(0.0)
                             for c in cutlass.range_constexpr(0, cols_per_lane, 2):
                                 total[c], total[c + 1] = fadd2(total[c], total[c + 1], part[c], part[c + 1])
                         for c in cutlass.range_constexpr(cols_per_lane):
@@ -1075,6 +1141,15 @@ def frost_state_chain(
                     else:
                         for q in cutlass.range_constexpr(cols_per_lane // 4):
                             st_global_v4(x_addr + cutlass.Int64(16 * q), x_vals[4 * q : 4 * q + 4], cutlass.Float32)
+                    if cutlass.const_expr(mStart is not None):
+                        # the piece the call leaves open starts from this state
+                        open_row = row0 + row_group * cutlass.Int32(walk_group_rows) + k_warp * cutlass.Int32(walk_own_rows) + cutlass.Int32(rr)
+                        open_addr = fp32_row_address(mSeed, seed_seq, h, open_row, col0)
+                        if cutlass.const_expr(cols_per_lane == 2):
+                            st_global_v2(open_addr, x_vals, cutlass.Float32)
+                        else:
+                            for q in cutlass.range_constexpr(cols_per_lane // 4):
+                                st_global_v4(open_addr + cutlass.Int64(16 * q), x_vals[4 * q : 4 * q + 4], cutlass.Float32)
 
             # ---- epilogue -----------------------------------------------------------------------------
             if cutlass.const_expr(has_tail):
@@ -1161,7 +1236,9 @@ def launch_state_chain(
     head_divisor: cutlass.Constexpr[int] = 1,
     head_phase: cutlass.Int32 = 0,
     seed_start: cutlass.Constexpr[bool] = False,
-    mSummaryRows: cute.Tensor | None = None,
+    inner_slots: cutlass.Constexpr[bool] = False,
+    mStart: cute.Tensor | None = None,
+    mPos0: cute.Tensor | None = None,
 ) -> None:
     slices = cutlass.const_expr(dim_v // rows)
     grid = (num_seqs, heads_out // head_divisor, slices)
@@ -1195,7 +1272,9 @@ def launch_state_chain(
         head_divisor,
         head_phase,
         seed_start,
-        mSummaryRows,
+        inner_slots,
+        mStart,
+        mPos0,
     ).launch(grid=grid, block=(CHAIN_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
