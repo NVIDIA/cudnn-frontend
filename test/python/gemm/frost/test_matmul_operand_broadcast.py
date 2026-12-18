@@ -83,6 +83,7 @@ def _config(swapped=False, cta_group=1, split=1):
     return replace(by_name(f"CONFIG_sm100_128x128x64_128x128x32_cluster{cta_group}x1_{cta_group}ctamma"), swap_ab=swapped, split_k_slices=split)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("prefix", ((), (1,), (2, 3)))
 @pytest.mark.parametrize(
@@ -111,6 +112,7 @@ def test_frost_operand_aux_abi_is_shared_across_consumers(side, order, mode, swa
     ast.parse(epilogue_codegen.generate_mainloop(chain, operand))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("side,aux_stride,swapped", list(product(("a", "b"), (1, 2), (False, True))))
 def test_frost_operand_per_k_optimization_falls_back_for_mn_major(side, aux_stride, swapped):
@@ -128,6 +130,7 @@ def test_frost_operand_per_k_optimization_falls_back_for_mn_major(side, aux_stri
     ast.parse(epilogue_codegen.generate_mainloop(chain, operand))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_operand_aux_abi_reconciles_both_operands():
     """A's legacy per-K candidate shares storage with B's mapped per-N use."""
@@ -295,6 +298,7 @@ compiled = cute.compile(entry, fake_data, fake_u, fake_data, cutlass.Int64(0), c
         torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("steps", ("transpose_reshape", "reshape_transpose", "consecutive"))
 def test_frost_operand_broadcast_composed_views(steps):
@@ -333,6 +337,7 @@ def test_frost_operand_broadcast_composed_views(steps):
             assert source[coords] == expected[batch, row, k]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "stride,shape,m,k,error",

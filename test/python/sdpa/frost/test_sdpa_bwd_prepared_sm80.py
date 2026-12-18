@@ -322,7 +322,8 @@ def test_standalone_first_execute_is_prepared(d, hk, causal, features, monkeypat
     case = _case(d, hk=hk, causal=causal, features=features)
     api = _adapter(case)
     assert api._use_d64 == (d == 64)
-    assert api.scratch_workspace_bytes() == case.workspace.numel()
+    # Standalone scratch comes from its own query; the graph's workspace is the graph's (its sink handling may differ).
+    workspace = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
 
     def forbidden(*args, **kwargs):
         raise AssertionError("first standalone execute attempted compilation or a tensor view")
@@ -331,7 +332,7 @@ def test_standalone_first_execute_is_prepared(d, hk, causal, features, monkeypat
         p.setattr(cute, "compile", forbidden)
         for name in ("view", "reshape", "transpose", "as_strided", "contiguous"):
             p.setattr(torch.Tensor, name, forbidden)
-        _execute_adapter(api, case.bufs, case.workspace)
+        _execute_adapter(api, case.bufs, workspace)
     _check(case)
 
 

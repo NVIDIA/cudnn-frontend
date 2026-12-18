@@ -30,8 +30,10 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 # Adapted from NVIDIA/cutlass examples/python/CuTeDSL/hopper/dense_gemm_persistent.py.
-# Local changes: command line, reference check and the FP8/INT8 dtype tables removed; BF16 operands and 16/32 wide N tiles accepted.
-"""Persistent dense wgmma GEMM, ``C[m, n, l] = sum_k A[m, k, l] B[n, k, l]``, accumulated K-ascending in one FP32 register tile."""
+# Local changes: command line, reference check and the FP8/INT8 dtype tables removed; BF16 operands and 16/32 wide N tiles
+# accepted; per-K-tile FP32 promotion and a per-tensor scale epilogue for FP8.
+"""Persistent dense wgmma GEMM, ``C[m, n, l] = sum_k A[m, k, l] B[n, k, l]``, accumulated K-ascending in one FP32 register tile
+(with ``promote``, one ``add.rn`` per 128-element K tile), optionally times a per-tensor scale product."""
 
 import math
 from typing import Optional, Tuple, Type
@@ -42,6 +44,7 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.hopper_helpers as sm90_utils
+from cutlass.cute.math import RoundingMode
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 
@@ -93,6 +96,7 @@ class HopperWgmmaGemmPersistentKernel:
         cluster_shape_mn: tuple[int, int],
         swizzle_size: int,
         raster_along_m: bool,
+        promote: bool = False,
     ):
         """
         Initializes the configuration for a Hopper dense GEMM kernel.
@@ -106,9 +110,13 @@ class HopperWgmmaGemmPersistentKernel:
         :type tile_shape_mn: Tuple[int, int]
         :param cluster_shape_mn: Cluster dimensions (M,N) for parallel processing
         :type cluster_shape_mn: Tuple[int, int]
+        :param promote: each K tile's wgmma chain starts from zero and is added to the FP32 register accumulator with
+            ``add.rn`` (FP8 wgmma accumulates with reduced internal precision)
+        :type promote: bool
         """
 
         self.acc_dtype = acc_dtype
+        self.promote = promote
 
         self.cluster_shape_mn = cluster_shape_mn
         self.swizzle_size = swizzle_size
@@ -117,8 +125,9 @@ class HopperWgmmaGemmPersistentKernel:
         # K dimension is deferred in _setup_attributes
         self.tile_shape_mnk = (*tile_shape_mn, 1)
         # For large tile size, using two warp groups is preferred because using only one warp
-        # group may result in register spill
-        self.atom_layout_mnk = (2, 1, 1) if self.tile_shape_mnk[0] > 64 and self.tile_shape_mnk[1] > 128 else (1, 1, 1)
+        # group may result in register spill; the promoted K tile holds a second accumulator, so it splits any 128-row tile
+        wide = self.tile_shape_mnk[1] > 128 or promote
+        self.atom_layout_mnk = (2, 1, 1) if self.tile_shape_mnk[0] > 64 and wide else (1, 1, 1)
         self.num_mcast_ctas_a = None
         self.num_mcast_ctas_b = None
         self.is_a_mcast = False
@@ -233,6 +242,8 @@ class HopperWgmmaGemmPersistentKernel:
         c: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
+        scale_a: Optional[cute.Tensor] = None,
+        scale_b: Optional[cute.Tensor] = None,
     ):
         """Execute the GEMM operation in steps:
         - Setup static attributes
@@ -334,6 +345,8 @@ class HopperWgmmaGemmPersistentKernel:
             self.b_smem_layout_staged,
             self.epi_smem_layout_staged,
             tile_sched_params,
+            scale_a,
+            scale_b,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -359,6 +372,8 @@ class HopperWgmmaGemmPersistentKernel:
         b_smem_layout_staged: cute.ComposedLayout,
         epi_smem_layout_staged: cute.ComposedLayout,
         tile_sched_params: utils.PersistentTileSchedulerParams,
+        scale_a: Optional[cute.Tensor],
+        scale_b: Optional[cute.Tensor],
     ):
         """
         GPU device kernel performing the batched GEMM computation.
@@ -500,6 +515,7 @@ class HopperWgmmaGemmPersistentKernel:
         tCgC = thr_mma.partition_C(gC_mnl)
         acc_shape = tCgC.shape[:3]
         accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
+        k_tile_sum = cute.make_rmem_tensor(acc_shape, self.acc_dtype) if self.promote else None
 
         k_tile_cnt = cute.size(gA_mkl, mode=[3])
 
@@ -618,6 +634,10 @@ class HopperWgmmaGemmPersistentKernel:
                 producer_group=tma_store_producer_group,
             )
 
+            scale = None
+            if cutlass.const_expr(scale_a is not None):
+                scale = cute.math.mul(scale_a[0], scale_b[0], rounding=RoundingMode.NEAREST_EVEN)
+
             while work_tile.is_valid_tile:
                 tile_coord_mnl = work_tile.tile_idx
                 gC_mnl_slice = gC_mnl[(None, None, *tile_coord_mnl)]
@@ -629,59 +649,75 @@ class HopperWgmmaGemmPersistentKernel:
                 tiled_mma.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, True)
                 cute.nvgpu.warpgroup.fence()
 
-                for k_tile in range(prologue_mma_cnt):
-                    # Wait for TMA copies to complete
-                    mainloop_pipeline.consumer_wait(mainloop_consumer_read_state)
-                    # WGMMA
-                    for k_block_idx in cutlass.range_constexpr(num_k_blocks):
-                        k_block_coord = (
-                            None,
-                            None,
-                            k_block_idx,
-                            mainloop_consumer_read_state.index,
-                        )
-                        cute.gemm(
-                            tiled_mma,
-                            accumulators,
-                            tCrA[k_block_coord],
-                            tCrB[k_block_coord],
-                            accumulators,
-                        )
+                if cutlass.const_expr(self.promote):
+                    # K tiles in ascending order: the tile's wgmma chain from zero, then one add.rn into the accumulator
+                    for k_tile in range(k_tile_cnt):
+                        mainloop_pipeline.consumer_wait(mainloop_consumer_read_state)
+                        cute.nvgpu.warpgroup.fence()
+                        for k_block_idx in cutlass.range_constexpr(num_k_blocks):
+                            tiled_mma.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, k_block_idx != 0)
+                            k_block_coord = (None, None, k_block_idx, mainloop_consumer_read_state.index)
+                            cute.gemm(tiled_mma, k_tile_sum, tCrA[k_block_coord], tCrB[k_block_coord], k_tile_sum)
+                        cute.nvgpu.warpgroup.commit_group()
+                        cute.nvgpu.warpgroup.wait_group(0)
+                        mainloop_pipeline.consumer_release(mainloop_consumer_read_state)
+                        mainloop_consumer_read_state.advance()
+                        accumulators.store(accumulators.load() + k_tile_sum.load())
 
-                    cute.nvgpu.warpgroup.commit_group()
-                    mainloop_consumer_read_state.advance()
+                else:
+                    for k_tile in range(prologue_mma_cnt):
+                        # Wait for TMA copies to complete
+                        mainloop_pipeline.consumer_wait(mainloop_consumer_read_state)
+                        # WGMMA
+                        for k_block_idx in cutlass.range_constexpr(num_k_blocks):
+                            k_block_coord = (
+                                None,
+                                None,
+                                k_block_idx,
+                                mainloop_consumer_read_state.index,
+                            )
+                            cute.gemm(
+                                tiled_mma,
+                                accumulators,
+                                tCrA[k_block_coord],
+                                tCrB[k_block_coord],
+                                accumulators,
+                            )
 
-                for k_tile in range(prologue_mma_cnt, k_tile_cnt):
-                    # Wait for TMA copies to complete
-                    mainloop_pipeline.consumer_wait(mainloop_consumer_read_state)
-                    # WGMMA
-                    for k_block_idx in cutlass.range_constexpr(num_k_blocks):
-                        k_block_coord = (
-                            None,
-                            None,
-                            k_block_idx,
-                            mainloop_consumer_read_state.index,
-                        )
-                        cute.gemm(
-                            tiled_mma,
-                            accumulators,
-                            tCrA[k_block_coord],
-                            tCrB[k_block_coord],
-                            accumulators,
-                        )
+                        cute.nvgpu.warpgroup.commit_group()
+                        mainloop_consumer_read_state.advance()
 
-                    cute.nvgpu.warpgroup.commit_group()
-                    # Wait on the wgmma barrier for WGMMA to complete
-                    cute.nvgpu.warpgroup.wait_group(k_pipe_mmas)
+                    for k_tile in range(prologue_mma_cnt, k_tile_cnt):
+                        # Wait for TMA copies to complete
+                        mainloop_pipeline.consumer_wait(mainloop_consumer_read_state)
+                        # WGMMA
+                        for k_block_idx in cutlass.range_constexpr(num_k_blocks):
+                            k_block_coord = (
+                                None,
+                                None,
+                                k_block_idx,
+                                mainloop_consumer_read_state.index,
+                            )
+                            cute.gemm(
+                                tiled_mma,
+                                accumulators,
+                                tCrA[k_block_coord],
+                                tCrB[k_block_coord],
+                                accumulators,
+                            )
 
-                    mainloop_pipeline.consumer_release(mainloop_consumer_release_state)
-                    mainloop_consumer_release_state.advance()
-                    mainloop_consumer_read_state.advance()
+                        cute.nvgpu.warpgroup.commit_group()
+                        # Wait on the wgmma barrier for WGMMA to complete
+                        cute.nvgpu.warpgroup.wait_group(k_pipe_mmas)
 
-                cute.nvgpu.warpgroup.wait_group(0)
-                for k_tile in range(prologue_mma_cnt):
-                    mainloop_pipeline.consumer_release(mainloop_consumer_release_state)
-                    mainloop_consumer_release_state.advance()
+                        mainloop_pipeline.consumer_release(mainloop_consumer_release_state)
+                        mainloop_consumer_release_state.advance()
+                        mainloop_consumer_read_state.advance()
+
+                    cute.nvgpu.warpgroup.wait_group(0)
+                    for k_tile in range(prologue_mma_cnt):
+                        mainloop_pipeline.consumer_release(mainloop_consumer_release_state)
+                        mainloop_consumer_release_state.advance()
 
                 # Epilogue
                 tCgC_for_tma_partition = cute.zipped_divide(gC_mnl_slice, self.epi_tile)
@@ -707,6 +743,8 @@ class HopperWgmmaGemmPersistentKernel:
 
                     # Type conversion
                     acc_vec = tRS_rD.load()
+                    if cutlass.const_expr(scale is not None):
+                        acc_vec = acc_vec * scale
                     tRS_rD_out.store(acc_vec.to(self.c_dtype))
 
                     # Copy from D registers to shared memory
@@ -741,7 +779,7 @@ class HopperWgmmaGemmPersistentKernel:
 
             tma_store_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @staticmethod
     def _compute_stages(

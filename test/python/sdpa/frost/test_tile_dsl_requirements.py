@@ -19,7 +19,7 @@ import sys
 
 import pytest
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # Runs in a fresh interpreter: the blocker and the substituted version state must not leak into the test process.
 _BELOW_FLOOR_PROBE = r"""

@@ -315,6 +315,7 @@ def _sink_decode_facts(**over):
     return SdpaGraphFacts(**base)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [64, 128, 256, 512])
 def test_sm120_split_sink_is_eligible_on_half_and_exact_fp8_d128(d):
     """The graph admits qualified D128 FP8; a direct sink-folding template still declines the pair."""
@@ -338,6 +339,7 @@ def test_sm120_split_sink_is_eligible_on_half_and_exact_fp8_d128(d):
         validate_params(TemplateParams(dtype_qkv=DTYPE_E4M3, has_sink=True, split_kv=4), allowed_dtypes=(DTYPE_E4M3,))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("over", [dict(), dict(h_q=32, h_kv=8, d_qk=128, d_v=128, s_kv=65536), dict(h_q=16, h_kv=2, d_qk=256, d_v=256, s_kv=16384)])
 def test_sm120_sink_sets_carry_the_split_choice(monkeypatch, over):
     """The half row hands a sink graph to the split chooser (mocked) and carries its answer, and every set it proposes

@@ -128,6 +128,7 @@ def warmup_forward_host(
     workspace: cute.Tensor,
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
+    level_order: Optional[cute.Tensor] = None,
     fold_rows: cutlass.Constexpr[int] = 0,
     fold_update: Optional[cute.Tensor] = None,
     fold_transition: Optional[cute.Tensor] = None,
@@ -263,6 +264,10 @@ def warmup_forward_host(
         gate_sms=gate_sms,
         gate_chain_pieces=ragged_gate_pieces,
         gate_tail=tail_prefill_cfg is not None,
+        level_blocks=prefill_cfg.max_active_clusters if cutlass.const_expr(prefill_cfg.level_plan) else 0,
+        level_order=level_order,
+        level_group=prefill_cfg.level_group,
+        level_pool_rows=seed_indices if cutlass.const_expr(prefill_cfg.level_plan) else None,
     )
     mamba2_prefill_f16.host(
         prefill_cfg,
@@ -291,6 +296,7 @@ def warmup_forward_host(
         dt_max,
         workspace,
         stream,
+        level_order,
     )
     if cutlass.const_expr(tail_summary_cfg is not None):
         mamba2_chain_forward_f16.chain_forward_host(
@@ -452,9 +458,14 @@ def build_warmup_forward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    level_plan=False,
+    level_group=1,
+    level_order=None,
     compile_host=None,
 ):
-    """Compile (cached per static config) the warmup or uncut forward launch over the buffers of one plan."""
+    """Compile (cached per static config) the warmup or uncut forward launch over the buffers of one plan.  ``level_plan``: the uncut prologue writes the levelled table and the prefill runs it."""
+    if level_plan and (split or item_limit_word is not None):
+        raise ValueError("a level plan has no split table and no tail: its prologue takes no item-limit word")
     _HQ, DK = q.shape[1], q.shape[2]
     _HV, DV = v.shape[1], v.shape[2]
     facts = split_k.split_table_facts(
@@ -512,6 +523,7 @@ def build_warmup_forward(
             if ragged_pieces
             else None
         ),
+        (True, int(level_group)) if level_plan else False,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_forward_cache:
@@ -533,6 +545,8 @@ def build_warmup_forward(
             store_pre_gate=o_pre is not None,
             d_k=DK,
             d_v=DV,
+            level_plan=bool(level_plan),
+            level_group=level_group,
         )
 
         gate_table_placeholder = None
@@ -727,6 +741,7 @@ def build_warmup_forward(
             from_dlpack(workspace, assumed_align=128).mark_layout_dynamic(),
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
+            from_dlpack(level_order, assumed_align=4).mark_layout_dynamic() if level_plan else None,
             fold_rows,
             *fold_placeholders,
             *tail_constexprs,
@@ -782,6 +797,7 @@ def run_warmup_forward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    level_order=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue and prefill launches."""
     cpp_launcher.launch(
@@ -829,6 +845,7 @@ def run_warmup_forward(
         workspace,
         cuda.CUstream(int(stream)),
         item_limit_word,
+        level_order,
         *fold_buffers,
         *tail_scalars,
         *tail_buffers,

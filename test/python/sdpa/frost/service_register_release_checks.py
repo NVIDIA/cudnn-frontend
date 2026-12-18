@@ -16,7 +16,7 @@ from frost_test_utils import arch_known_to_the_dsl
 
 def _service_entries(ptx):
     """Select the template's named _kernel (optionally prefixed by its engine name), excluding reset/unscale helpers."""
-    return [entry for entry in re.split(r"\.visible\s+\.entry\s+", ptx)[1:] if re.match(r"cudnn_(?:sdpa_fwd_\w+_)?kernel__kernel_", entry)]
+    return [entry for entry in re.split(r"\.visible\s+\.entry\s+", ptx)[1:] if re.match(r"cudnn_(?:sdpa_fwd_\w+_)?kernel_cutlass__kernel_", entry)]
 
 
 def _assert_service_guard(entry, first_warp, n_warps):

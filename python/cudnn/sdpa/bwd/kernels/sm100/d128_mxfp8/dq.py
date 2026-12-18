@@ -248,6 +248,8 @@ def dq_kernel(
     amax_dq: Int64,
     g: cutlass.Constexpr,
     rz_arg: Int32,  # the release-zero (Rule 11): the host passes the literal 0; its only use is release_zero()
+    c1_rt: Float32,  # attn_scale * log2(e) and -log2(attn_scale) of a runtime-scale build (unused otherwise)
+    nl2s_rt: Float32,
 ):
     NHQ, GRP, NB, P_UPH, P_NUNITS, P_NKT, SEQ, S_ALLOC = g.nhq, g.grp, g.nb, g.p_uph, g.p_nunits, g.p_nkt, g.seq, g.s_alloc
     TAIL, CAUSAL, AMAX = g.tail, g.causal, g.amax
@@ -465,7 +467,12 @@ def dq_kernel(
         cq = (warp - Uint32(_G.P_W0)) >> 2  # which 32-key block of the 128-key tile
         r = quad * Uint32(32) + lane  # query row within the block == TMEM lane
         trow = (quad * Uint32(32)) << 16  # TMEM address of this lane quadrant (the allocation starts at column 0)
-        c1 = Float32(g.c1)
+        if cutlass.const_expr(g.runtime_scale):
+            c1 = c1_rt
+            nl2s = nl2s_rt
+        else:
+            c1 = Float32(g.c1)
+            nl2s = Float32(g.neg_log2_scale)
         tsfds = trow + Uint32(_G.TB_SFDS) + Uint32(2) * cq + quad
         is_l0 = Uint32(lane == 0)
 
@@ -483,7 +490,7 @@ def dq_kernel(
         k = Int32(0)
         while p >= 0:
             # p*scale = 2^(s*C1 + nLb)
-            nlb = _neg_ftz(_fma_ftz(stv, Float32(_G.LOG2E), Float32(g.neg_log2_scale)))
+            nlb = _neg_ftz(_fma_ftz(stv, Float32(_G.LOG2E), nl2s))
             ndl = _neg_ftz(dlv)
             nkt = _unit_nkt(g, p)
             qb = _unit_pair(g, p) * Uint32(2) + crank  # causal: this rank's query block
@@ -594,4 +601,4 @@ def dq_kernel(
         cute.arch.griddepcontrol_wait()
 
 
-dq_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dq_kernel.set_name_prefix("cudnn")

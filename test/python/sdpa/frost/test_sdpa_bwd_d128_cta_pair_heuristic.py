@@ -78,6 +78,7 @@ def _select(mode, s_max, form, **over):
 
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_cta_pair_config_is_the_truth():
     """Every number the heuristic reads is ONE named constant of the contract module (G10 config-as-truth): the typed domain and its
@@ -112,6 +113,7 @@ def test_cta_pair_config_is_the_truth():
     assert "smallest S where the pair body won" in source
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_field_is_typed_and_the_record_defaults_are_pinned():
     """``cta_pair`` is a typed op-level field: ``None`` resolves to the default ``auto``; anything outside the domain declines BY NAME (a
     ValueError naming the field and the domain); the adapter reader prefixes the engine name; the shipping class defaults to ``auto``, the
@@ -135,6 +137,7 @@ def test_cta_pair_field_is_typed_and_the_record_defaults_are_pinned():
     assert not hasattr(p, "datapath_2cta"), "the bool reader is folded into cta_pair_resolution"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("s_max, body", _SELECTION_TABLE)
 @pytest.mark.parametrize("form", _BATCHES)
 def test_cta_pair_auto_selects_by_the_longest_sequence(s_max, body, form):
@@ -151,6 +154,7 @@ def test_cta_pair_auto_selects_by_the_longest_sequence(s_max, body, form):
         assert "seq" in res.reason and str(c.cta_pair_min_seq((10, 0))) in res.reason
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_auto_reads_both_q_and_kv_extents():
     """A lopsided batch (one side below the threshold) falls to the measured-safe one-CTA body: the rule is the conjunction."""
     c = _contract()
@@ -159,6 +163,7 @@ def test_cta_pair_auto_reads_both_q_and_kv_extents():
     assert _select("auto", 16384, "uniform", s_q_max=8192, s_kv_max=16384).body == c.PAIR_BODY
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_auto_falls_back_by_named_predicate():
     """Each predicate the pair needs sends ``auto`` to the one-CTA body with the predicate NAMED in the reason: the layout (a form outside
     ``CTA_PAIR_LAYOUTS``: neither the packed chain nor its dense twin), the admitted parts (cc 10.0 / 10.3 / 10.7: Hopper, SM120 and a part of
@@ -196,6 +201,7 @@ def test_cta_pair_auto_falls_back_by_named_predicate():
         assert res.body == c.PAIR_BODY and res.cc == cc and f"cc {cc}" in res.reason, (cc, res)
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_on_declines_by_name_and_ignores_the_s_rule():
     """``on`` forces the pair body at ANY S (the threshold is the heuristic's, not a support predicate) and declines BY NAME when a pair predicate
     fails: the decline text names the predicate (layout / cc / cluster) and the value seen.  Dense is a served layout: ``on`` selects the pair."""
@@ -217,6 +223,7 @@ def test_cta_pair_on_declines_by_name_and_ignores_the_s_rule():
         _select("on", 16384, "uniform", max_active_pairs=0)
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_off_is_the_one_cta_body_at_every_s_without_probing():
     """``off`` never consults a device predicate: the one-CTA body at every S, on every part, with the probe never called."""
     c = _contract()
@@ -230,6 +237,7 @@ def test_cta_pair_off_is_the_one_cta_body_at_every_s_without_probing():
             assert res.body == c.ONE_CTA_BODY and res.token == "pair=off:1cta" and res.cluster_admitted is None, res
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_selector_is_typed_on_its_inputs():
     with pytest.raises(ValueError, match="cta_pair must be one of"):
         _select("bogus", 8192, "uniform")
@@ -247,6 +255,7 @@ def _fake_api(mode, s=16384, thd=True, device="cpu"):
     return api
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_resolution_records_the_device_facts_on_the_instance(monkeypatch):
     """``resolve_cta_pair_body`` reads the declared S_q / S_kv, the device's cc (None off CUDA) and the cached occupancy admission, records the
     resolution on the adapter instance and returns it through ``cta_pair_resolution``; the token is ``pair=<mode>:<body>``."""
@@ -267,6 +276,7 @@ def test_cta_pair_resolution_records_the_device_facts_on_the_instance(monkeypatc
         p.resolve_cta_pair_body(_fake_api("bogus"))
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_dispatch_falls_back_under_auto_and_reraises_under_on(monkeypatch):
     """The grouped dispatch: ``auto`` that selected the pair runs the pair body's own support predicates and, when one declines, serves the
     one-CTA body with the decline recorded in the reason; ``on`` re-raises that decline unchanged (by name); ``off`` never touches the pair
@@ -309,6 +319,7 @@ def test_cta_pair_dispatch_falls_back_under_auto_and_reraises_under_on(monkeypat
         assert api._cta_pair.body == c.PAIR_BODY and api._cta_pair.pair_map == c.CTA_PAIR_BODY == "s_tail"
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_dispatch_gates_the_dsl_before_the_occupancy_probe(monkeypatch):
     """A missing or too-old CuTe DSL is the grouped chain's typed decline (NotImplementedError naming the floor and the installed version) at
     ``check_support``, BEFORE the dispatch runs the cluster occupancy probe: the probe imports the DSL (``cutlass.utils.HardwareInfo``), so an
@@ -338,6 +349,7 @@ def test_cta_pair_dispatch_gates_the_dsl_before_the_occupancy_probe(monkeypatch)
             assert not getattr(api, "_is_supported", False)
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_probe_failures_are_named_in_the_cluster_decline(monkeypatch):
     """The occupancy query's OWN failures (the DSL present and new enough; the query raising from inside the DSL or the driver) are never an
     exception out of ``check_support``: the device admits no pair, the ``cluster`` predicate declines by name with the query's text -- under
@@ -370,6 +382,7 @@ def test_cta_pair_probe_failures_are_named_in_the_cluster_decline(monkeypatch):
     p._PROBE_FAILURES.clear()
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_support_validates_the_pair_fields_by_name(monkeypatch):
     """The pair body's ``check_support`` resolves EVERY typed field of the body (``mask_form``, ``warp_roles``, ``diag_2cta``, ``debug_clk``,
     ``dkv_accum``) and the role shape's cross-field rule, so a value outside a domain is a ValueError BY NAME and an unbuilt combination a typed
@@ -422,6 +435,7 @@ def _grouped_ok(api):
     return True
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)], ids=["cc10.0", "cc10.3", "cc10.7"])
 def test_cta_pair_admits_every_part_of_the_sm100_line(monkeypatch, cc):
     """RED-first (the sm103 CI lane, cc 10.3, failed every pair-body row with the typed decline; cc 10.7 added the same way): with the device cc
@@ -442,6 +456,7 @@ def test_cta_pair_admits_every_part_of_the_sm100_line(monkeypatch, cc):
     assert p.check_support_selected(api) is True and api._cta_pair.body == c.PAIR_BODY and api._cta_pair.cc == cc, api._cta_pair
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(8, 0), (11, 0), (12, 0)], ids=["cc8.0", "cc11.0", "cc12.0"])
 def test_pair_body_helper_skips_on_a_typed_cc_decline(monkeypatch, cc):
     """RED-first (the sm80 / sm120 CI lanes): the suite's pair-body construction (``d128_2cta_test_utils.make_adapter_2cta``) maps the library's
@@ -460,6 +475,7 @@ def _cpu_case(s=256, lens=None):
     return make_case(lens, lens, hq=4, hkv=2, thd=True, dtype=torch.bfloat16, causal=True, device="cpu")
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_real_adapter_declines_typed_off_cuda():
     """The shipping adapter on CPU descriptors: a bad ``cta_pair`` declines BY NAME before any support check; ``on`` declines naming the cc
     predicate (no CUDA device); ``off`` and ``auto`` reach the one-CTA grouped THD path, whose own decline names Q's device -- so the dispatch
@@ -481,6 +497,7 @@ def test_cta_pair_real_adapter_declines_typed_off_cuda():
         assert api._cta_pair.body == "1cta" and api._cta_pair.mode == mode
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_on_requires_grouped_heads_typed():
     """``on`` on an MHA declaration declines by name (the MHA path has no pair body) -- through the direct 2-CTA entry, whose class pins ``on``."""
     from d128_thd_test_utils import declaration as mha_declaration
@@ -494,6 +511,7 @@ def test_cta_pair_on_requires_grouped_heads_typed():
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_token_and_prose_name_the_predicates():
     """The decline texts and the reasons are stable tokens a driver pins by value (R4): the predicate names are the ones the tracker row lists."""
     c = _contract()
@@ -504,6 +522,7 @@ def test_cta_pair_token_and_prose_name_the_predicates():
     assert res.reason.startswith("cta_pair=auto: the pair body (")
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_dense_layout_form_is_typed():
     """The dense twin's typed plumbing (config = truth): the layout form domain and its Constexpr codes, the derivation from the ``thd`` flag,
     the implementation token per layout, the synthesized stats origin spec, the packed-view capacities of a dense declaration -- and the setup
@@ -536,6 +555,7 @@ def test_cta_pair_dense_layout_form_is_typed():
         host.compile_host_grouped_2cta((1, 8, 2, False), (None,) * 9, c.DENSE_ORIGIN_DTYPES, cutlass.BFloat16, True, 100, layout="dense")
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_dense_dispatch_selects_the_pair_and_records_the_dense_form(monkeypatch):
     """A dense declaration (``thd`` False) at S >= ``CTA_PAIR_MIN_SEQ[cc]`` on cc 10.0 with a cluster admitted: ``auto`` selects the pair, the pair's
     support records the dense form -- the packed-view capacities B*S on both sides, the Stats pitch S_q, the synthesized stats origin spec,
@@ -624,6 +644,7 @@ def _dense_geometry(*, b=2, hq=4, hkv=2, s=256, pad_batch=False):
     return geometry
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)], ids=["cc10.0", "cc10.3", "cc10.7"])
 def test_cta_pair_dense_declaration_dispatches_through_the_real_checks(monkeypatch, cc):
     """RED-first (the pair body declined every dense declaration "requires THD"): the shipping adapter's REAL ``check_support`` on a dense compact-BSHD
@@ -655,6 +676,7 @@ def test_cta_pair_dense_declaration_dispatches_through_the_real_checks(monkeypat
             assert api.scratch_workspace_bytes() == dense_workspace_layout(b, hq, s, s)[1]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over, text",
     [
@@ -689,6 +711,7 @@ def test_cta_pair_dense_pair_declines_by_name(monkeypatch, over, text):
     assert api._cta_pair.body == c.ONE_CTA_BODY and "pair body declined" in api._cta_pair.reason, api._cta_pair
 
 
+@pytest.mark.cpu_only_test
 def test_cta_pair_dense_graph_declaration_at_the_threshold_selects_the_pair(monkeypatch, compiler_version):
     """The graph API's plan-time hook, host-side (the engine row's declaration check: ``graph_analyzer.analyze`` -> ``engines.mismatch`` ->
     ``heuristics.recommend``, the eligibility suite's recipe) on a dense compact-BSHD BF16 GQA ``sdpa_backward`` graph at the 8K bar shape (B 4,
@@ -762,7 +785,7 @@ def _kernels(api, case, workspace):
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    return [n for n in names if n.startswith("cudnn_kernel_")]
+    return [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
 
 
 def test_cta_pair_on_declines_by_name_off_the_measured_part():

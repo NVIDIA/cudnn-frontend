@@ -28,7 +28,7 @@ from frost_test_utils import requires_dsl
 from cudnn.sdpa.fwd.api_dsl import _EXP2_FMA_SPLIT_CC, _EXP2_FMA_SPLIT_DECODE_KERNELS, _EXP2_FMA_SPLIT_KERNELS, _exp2_fma_split_for, _quant_kind
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # Every cc the SM100-family adapter admits (api_dsl.check_support: cc 10.0 / 10.3 Blackwell, 10.7 Rubin), plus
 # the SM120 line and a hypothetical later sm10x part -- only the MEASURED cc may switch the split on.

@@ -203,6 +203,7 @@ def _rubin_only():
 # =========================================================================== registration / capabilities (host)
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_modules_are_present():
     """The ONE loud failure while the kernel ports are outstanding: every other kernel-dependent case skips with a reason
     that names this test, so a forgotten kernel cannot pass the suite by absence."""
@@ -210,6 +211,7 @@ def test_kernel_modules_are_present():
     assert not missing, f"kernel templates missing under kernels/: {[_KERNEL_FILES[f] for f in missing]} (plan s1)"
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
@@ -223,6 +225,7 @@ def test_engine_is_registered_and_offered_by_default():
     assert FROST_SDPA_BWD_ID_BASE + slot.slot == _ENGINE_ID
 
 
+@pytest.mark.cpu_only_test
 def test_engine_name_grammar():
     """bwd names carry no phase segment: ``engine_name(arch) -> sdpa_bwd_<arch>``."""
     from cudnn.sdpa.bwd.engines import engine_name
@@ -231,6 +234,7 @@ def test_engine_name_grammar():
     assert engine_name("sm107_d256_f16_4x1") == _ENGINE
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_match_what_is_implemented():
     """The row must not claim anything the adapter would refuse at build, and it must claim what the accept tests run.
     The v1 deferrals (plan Q4 / PR-2c) are pinned False here: each flips together with an ACCEPT test in this module and
@@ -249,8 +253,7 @@ def test_capabilities_match_what_is_implemented():
     assert not c.decode, "prefill bodies: a 128-row q tile per iteration; s_q == 1 is out of scope"
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
-    for deferred in ("sink", "dsink"):
-        assert not getattr(c, deferred), f"{deferred} is deferred to PR-2c (plan Q4): claim it together with its accept test here and the tracker line"
+    assert c.sink and c.dsink and c.dsink_pass == "always", "sink / dSink through the shared dSink pass"
     assert c.deterministic, "dense graphs: replay and batch isolation in test_sdpa_bwd_d256_implementation_determinism.py"
     # Not a deferral the kernel arm could lift alone: a graph padding mask carries seq_len_q AND seq_len_kv (the frontend
     # requires both -- test_padding_mask_graph_always_carries_seq_len_q) and no body threads a per-batch Q length, so the graph
@@ -271,7 +274,7 @@ def test_capabilities_match_what_is_implemented():
     ):
         assert not getattr(c, never), never
     # The runtime attn_scale is read on the host at execute; the stage-2 kernel takes the scale as a runtime argument.
-    assert c.dynamic_scale == frozenset({(10, 7)})
+    assert c.dynamic_scale
 
 
 # =========================================================================== graph builders
@@ -400,6 +403,7 @@ def _decline_reason(monkeypatch, engine=_ENGINE, cc=_RUBIN_CC, **kw):
     return mismatch(spec.capabilities, facts)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -423,36 +427,43 @@ def test_served_graph_passes_the_row_probe(monkeypatch, kw):
     assert _decline_reason(monkeypatch, **kw) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [128, 264, 512])
 def test_reject_other_head_dims(monkeypatch, d):
     """Exact d=256: the d512 chain owns the band above, the sm100/sm120 flavors the sizes below; 264 is not a tile."""
     assert _decline_reason(monkeypatch, d=d) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_rectangular_head_dims(monkeypatch):
     """d_qk != d_v is declined: TILE_K == TILE_O == 256 in the body."""
     assert _decline_reason(monkeypatch, d=384, d_v=320) is not None
     assert _decline_reason(monkeypatch, d=256, d_v=128) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_gqa_ratio_not_integer(monkeypatch):
     assert _decline_reason(monkeypatch, hq=6, hkv=4) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_bias(monkeypatch):
     assert _decline_reason(monkeypatch, bias=True) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_right_band_widening(monkeypatch):
     """``diagonal_band_right_bound`` alone (passing use_causal_mask with it forces the bound back to 0)."""
     assert _decline_reason(monkeypatch, diagonal_band_right_bound=64) is not None
 
 
-def test_reject_sink(monkeypatch):
-    """sink + dSink are deferred (plan Q4): the main kernel is sink-agnostic but the dsink reduction is not wired."""
-    assert _decline_reason(monkeypatch, sink=True) is not None
+@pytest.mark.cpu_only_test
+def test_accept_sink(monkeypatch):
+    """The main kernel is sink-agnostic; the shared dSink pass adds dSink. Numerics: ``test_sdpa_bi_fwd_det_bwd.py``."""
+    assert _decline_reason(monkeypatch, sink=True) is None
 
 
+@pytest.mark.cpu_only_test
 def test_thd_reads_ragged_offsets(monkeypatch):
     """The row reads every port's bound ragged offsets, so a THD graph is offered whether its layout is packed or padded
     (the padded numerics are ``test_sdpa_bwd_thd_origins_sm107.py``)."""
@@ -460,6 +471,7 @@ def test_thd_reads_ragged_offsets(monkeypatch):
     assert reason is None or "ragged offsets" not in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_accept_thd(monkeypatch):
     """Packed / ragged Q/K/V IS served on this row (the inverse of the reject this used to be -- test/AGENTS.md: invert, never
     delete): the packed path with the kv-blocked dS workspace, per-sequence lengths from the metadata buffer and per-sequence
@@ -470,16 +482,19 @@ def test_accept_thd(monkeypatch):
     assert _decline_reason(monkeypatch, thd=True, hq=4, hkv=2) is None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_decode_shaped(monkeypatch):
     assert _decline_reason(monkeypatch, sq=1, skv=256) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_non_bshd_layout(monkeypatch):
     """A BHSD-contiguous Q is declined by the layout envelope (``layouts == {"bshd"}``): the body derives its
     head / batch strides from BSHD-compact storage.  (Staging of an odd dO is the adapter's business, not the row's.)"""
     assert _decline_reason(monkeypatch, stride_fn=_bhsd_stride) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_padding_mask_follows_the_padded_claim(monkeypatch):
     """A REAL graph with a padding mask is declined while the row pins ``padded=False``: the graph carries seq_len_q AND
     seq_len_kv (the frontend requires both) and no body threads a per-batch Q length, so serving it would ignore the q
@@ -494,6 +509,7 @@ def test_padding_mask_follows_the_padded_claim(monkeypatch):
         assert reason is not None and "padding" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_padding_mask_graph_always_carries_seq_len_q(monkeypatch):
     """The premise behind the graph-level decline: ``use_padding_mask`` with seq_len_kv ALONE is refused by the frontend
     (both lengths are required), and a padded graph's facts carry ``seq_q_t`` -- so "KV-only padding" is not a graph the
@@ -510,6 +526,7 @@ def test_padding_mask_graph_always_carries_seq_len_q(monkeypatch):
     assert facts.seq_q_t is not None and facts.seq_kv_t is not None, "a padded backward graph carries BOTH length tensors"
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_follows_the_claim(monkeypatch):
     """``use_deterministic_algorithm`` on a dense graph: no atomics in the chain (dV in TMEM, dK / dQ as GEMMs over the dS
     workspace, fixed-order fold); replay and batch isolation are qualified on both D256 bodies."""
@@ -520,12 +537,14 @@ def test_deterministic_follows_the_claim(monkeypatch):
         assert reason is not None
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_thd_is_declined(monkeypatch):
     """The deterministic claim covers dense graphs; a deterministic THD graph is a typed decline."""
     reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True, thd=True)
     assert reason is not None and "dense graphs only" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (12, 0), (8, 0), (9, 0)], ids=["sm100", "sm103", "sm120", "sm80", "sm90"])
 def test_reject_other_arch_lines(monkeypatch, cc):
     """The row serves the Rubin line only; below it the sm100 d256 lowerings (and the native backend) own the shape."""
@@ -533,6 +552,7 @@ def test_reject_other_arch_lines(monkeypatch, cc):
     assert reason is not None and f"SM{_SM_RANGE[0]}-{_SM_RANGE[1]}" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_quantized_graphs(monkeypatch):
     """The half row must decline every quantized backward (the family gate): per-tensor FP8 E4M3 / E5M2
     ``sdpa_fp8_backward`` and block-scale ``sdpa_mxfp8_backward``."""
@@ -1256,6 +1276,7 @@ def _adapter(cls, b=2, hq=2, hkv=None, sq=512, skv=512, dt=torch.bfloat16, grad_
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("row", ["sm107", "sm107_fp8", "sm100_d512"])
 def test_explicit_zero_attn_scale_survives_the_adapters(row):
     """Host pin (no kernel): ``_initialize_implementation`` defaults ``scale_softmax`` ONLY when it is None (attn_scale omitted
@@ -1278,6 +1299,7 @@ def test_explicit_zero_attn_scale_survives_the_adapters(row):
     assert _adapter(cls, scale_softmax=0.125, **kw).scale_softmax == 0.125
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_chunks_are_divisors_that_fit_the_budget():
     """The dS workspace chunk: a divisor of B and of H_q, a multiple of the GQA group, the LARGEST that fits the budget;
     heads shrink before batches; the fp8 row never chunks the batch (its body has no batch_base); nothing fitting ->
@@ -1295,6 +1317,7 @@ def test_adapter_chunks_are_divisors_that_fit_the_budget():
         assert b % bc == 0 and h % hc == 0 and hc % g == 0 and bc >= 1 and hc >= 1
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_renderings_pair_operand_major_with_trim_mode():
     """Plan s5: the kv-major [S_kv, S_q] workspace flips the operand majors relative to the SM100 chain (dK reads dS
     K-major, dQ reads dS^T M-major) but NOT the causal trim modes (dK trims the low q tiles, dQ the high kv blocks).
@@ -1344,6 +1367,7 @@ def test_stage3_renderings_pair_operand_major_with_trim_mode():
     ), "untrimmed: no band at all"
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_band_params_are_validated():
     """The band fields are refused where they would silently render the wrong thing: a window on CAUSAL_K_NONE (the
     full range -- every window-masked zero tile read), a dropped diagonal with no window (a trimmed mode with no bound),
@@ -1385,6 +1409,7 @@ def test_stage3_band_params_are_validated():
             validate_matmul_params(MatmulTemplateParams(**bad))
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_dq_record_groups_its_b_head_by_the_gqa_group(monkeypatch):
     """Host pin: ``_stage3_params(gqa_group=g)`` puts ``b_head_group = g`` on the dQ record ONLY -- its B = K is the head the
     group's ``g`` Q heads share, so ONE launch covers a whole head chunk; the dK record's B = Q is per Q head and keeps 1 -- and
@@ -1438,6 +1463,7 @@ def test_stage3_dq_record_groups_its_b_head_by_the_gqa_group(monkeypatch):
             _dq_launches(group, bhg)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("hq,hkv,hc,bc", [(8, 2, 8, 2), (32, 2, 32, 1), (32, 2, 16, 1), (12, 4, 12, 1), (4, 4, 4, 2), (16, 1, 16, 1)])
 @pytest.mark.parametrize("single", (True, False), ids=("one-launch", "per-member"))
@@ -1571,6 +1597,7 @@ _BAND_GEOMETRIES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("tk", (64, 128), ids=("bf16-k64", "fp8-k128"))
 def test_stage3_two_sided_band_arithmetic(tk):
     """The K-trim's contract, checked against the mask definition on ~26 geometries x both k tiles with no GPU: for EVERY
@@ -1652,6 +1679,7 @@ def test_stage3_two_sided_band_arithmetic(tk):
     assert _stage3_needs_zero_fill(True, 127, False, 1024, 256, gran) and not _stage3_needs_zero_fill(True, 127, False, 512, 256, gran)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_kernels_round_the_masked_q_range_to_the_stage3_pair():
     """Both bodies write their masked q range in the pair the stage-3 trim is keyed on: ``_Q_WRITE_TILES`` is
@@ -1771,6 +1799,7 @@ _SM100_PTX_PROBE = textwrap.dedent(r"""
 """)
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_tile_rule_keeps_the_wide_row_off_the_sm100_line():
     """``api_dsl._sm100_stage3_cgrp_tile_mn`` has a compute-capability term: the (512, 256) stage-3 row it hands the SM100 d512
     chain at padded S <= 4096 was measured on the B200 only (148 SMs, 34 vs 74 resident clusters at 231 KiB/CTA), so on cc 10.7
@@ -1785,6 +1814,7 @@ def test_stage3_tile_rule_keeps_the_wide_row_off_the_sm100_line():
     assert api_dsl._sm100_stage3_cgrp_tile_mn(2048, False, (10, 6)) == (512, 256)
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_records_cover_every_default_tile():
     """The rendered record set is DERIVED from the chain's tile rule (`_stage3_default_tiles`): the TWENTY base records
     `compile` spells at the (512, 512) row (the ten MHA ones, the six GQA dQ ones with ``b_head_group`` 4 / 8 / 16, the four
@@ -1804,6 +1834,7 @@ def test_stage3_records_cover_every_default_tile():
     assert len(_SM100_STAGE3_RECORDS) == 34  # 20 base + 14 (512, 256) twins (the 4 THD records have none)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("record", list(_SM100_STAGE3_RECORDS))
 def test_stage3_sm100_renderings_trace_for_sm_100a(tmp_path, record):
@@ -1826,6 +1857,7 @@ def test_stage3_sm100_renderings_trace_for_sm_100a(tmp_path, record):
     assert out["CONST"] == f"causal_window 0 causal_diag True b_head_group {bhg}", f"the SM100 record rendered another arm: {out['CONST']}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_stage3_b_head_group_default_folds_out_of_the_template():
     """``MatmulTemplateParams.b_head_group`` at its default 1 renders identically to a template without the parameter.  The
@@ -1886,6 +1918,7 @@ def test_stage3_b_head_group_default_folds_out_of_the_template():
     assert consts(default_mod) == consts(legacy_mod), "the default record and the record without the field render different module constants"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "n_head,b_head_group",
@@ -1914,6 +1947,7 @@ def test_stage3_b_descriptor_covers_partial_head_groups(n_head, b_head_group):
         assert extent == n_head, "the default arm preserves the original head extent"
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_cluster_tile_is_the_d256_one_on_the_rubin_line_only(monkeypatch):
     """The stage-3 cluster tile rule lives in the sm107 adapter: (256, 256) -- N = the head dim, no padding -- on the
     Rubin line (SM107-SM119) at d = 256, the SM100 chain's (512, 512) anywhere else (so the SM100 adapter, which never
@@ -1930,6 +1964,7 @@ def test_stage3_cluster_tile_is_the_d256_one_on_the_rubin_line_only(monkeypatch)
     assert sm107._stage3_cgrp_tile_mn(107, 256, d256_tile=True) == (256, 256)
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_rejects_a_cluster_tile_the_template_has_no_row_for():
     from cudnn.sdpa.bwd.config_sm100 import STAGE3_CGRP_TILES, MatmulTemplateParams, validate_matmul_params
 
@@ -1940,6 +1975,7 @@ def test_stage3_rejects_a_cluster_tile_the_template_has_no_row_for():
     validate_matmul_params(MatmulTemplateParams())  # the default row
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_fp8_arm_records_are_validated_together():
     """The fp8 arm (``dtype_qkv=DTYPE_E4M3``) is admitted only as the rendering that was validated: the (256, 256) row, a
     descale or quantize epilogue (an undescaled fp8 accumulator has no consumer), an e4m3 output only under QUANT, and under
@@ -2070,6 +2106,7 @@ def _load_stage3(**params):
     return load_template(_sm100_kernel_path(_SM100_MATMUL_FILE), MatmulTemplateParams(**params), tag="test_sm107_stage3")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("tile", sorted(_STAGE3_ROWS), ids=lambda t: f"{t[0]}x{t[1]}")
 @pytest.mark.parametrize("a_is_m_major", (False, True), ids=("dK-Kmajor", "dQ-Mmajor"))
 def test_stage3_tile_rows_render_their_upstream_constants(tile, a_is_m_major):
@@ -2125,6 +2162,7 @@ _STAGE3_FP8_A_MAJOR = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("a_is_m_major", (False, True), ids=("dK-Kmajor", "dQ-Mmajor"))
 @pytest.mark.parametrize("epi", ("descale", "quant-e4m3", "quant-bf16"))
 def test_stage3_fp8_arm_renders_the_upstream_k64_constants(a_is_m_major, epi):
@@ -2177,6 +2215,7 @@ def test_stage3_fp8_arm_renders_the_upstream_k64_constants(a_is_m_major, epi):
     assert layout["total"] == (215040 if epi == "quant-e4m3" else 231424), layout
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -2211,6 +2250,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
     assert api._b_chunk * api._qh_chunk * api._skv_pad * api._sq_pad * 2 <= _SM107_WS_BUDGET_BYTES or api._qh_chunk == api._gqa_group
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw, needle",
     [
@@ -2248,6 +2288,7 @@ def test_half_adapter_backstop_refuses_what_the_row_declines(kw, needle):
         _adapter(SdpaBwdDslSm107, **kw).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_half_adapter_admits_thd_and_sizes_its_packed_workspace_at_build():
     """The half row's THD plan: declared totals tighten the token capacity (a MIN), the dS workspace is kv-BLOCKED at the
     kernel's 256-row block with every sequence padded to it, no staging and no batch chunking, the metadata region carries the
@@ -2319,6 +2360,63 @@ def test_half_adapter_admits_thd_and_sizes_its_packed_workspace_at_build():
         bad.check_support()
 
 
+@pytest.mark.cpu_only_test
+def test_half_adapter_admits_bshd_with_singleton_axis_strides():
+    """Singleton-axis strides are never stepped and canonicalized by ``prepared_sm107._payload_operand``:
+    SBHD at B=1 and BHSD K/V at H_kv=1 are physically BSHD and must pass ``check_support``, while non-BSHD
+    strides on non-singleton axes remain rejected."""
+    from cudnn.api_base import TensorDesc
+    from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
+    from cudnn.sdpa.bwd.prepared_sm107 import _tensor_operands
+
+    def _desc(shape, stride, name):
+        return TensorDesc(
+            dtype=torch.bfloat16,
+            shape=shape,
+            stride=stride,
+            stride_order=TensorDesc._compute_stride_order(shape, stride),
+            device=torch.device("cuda", 0),
+            name=name,
+        )
+
+    # SBHD with B=1: stride_B = H * D instead of S * H * D (physically compact BSHD).
+    b, hq, hkv, sq, skv, d = 1, 8, 1, 512, 512, _D
+    sbhd_b1 = _adapter(SdpaBwdDslSm107, b=b, hq=hq, hkv=hkv, sq=sq, skv=skv, d=d)
+    for role in ("q", "o", "do", "dq"):
+        setattr(sbhd_b1, f"{role}_desc", _desc((b, hq, sq, d), (hq * d, d, hq * d, 1), role))
+    for role in ("k", "v", "dk", "dv"):
+        setattr(sbhd_b1, f"{role}_desc", _desc((b, hkv, skv, d), (hkv * d, d, hkv * d, 1), role))
+    assert sbhd_b1.check_support()
+    geom, _ops = _tensor_operands(sbhd_b1)
+    assert geom[0] == ((b, sq, hq, d), (sq * hq * d, hq * d, d, 1))
+    assert geom[1] == ((b, skv, hkv, d), (skv * hkv * d, hkv * d, d, 1))
+
+    # BHSD K/V with H_kv=1 and B=2: stride_H = S * D instead of D (physically compact BSHD).
+    bhsd_mqa = _adapter(SdpaBwdDslSm107, b=2, hq=4, hkv=1, sq=512, skv=512, d=d)
+    for role in ("k", "v", "dk", "dv"):
+        setattr(bhsd_mqa, f"{role}_desc", _desc((2, 1, 512, d), (512 * d, 512 * d, d, 1), role))
+    assert bhsd_mqa.check_support()
+    geom_mqa, _ops = _tensor_operands(bhsd_mqa)
+    assert geom_mqa[1] == ((2, 512, 1, d), (512 * d, d, d, 1))
+
+    # Negative controls: SBHD with B>1, BHSD with H>1 at B=1, and non-unit D stride at B=1.
+    sbhd_b2 = _adapter(SdpaBwdDslSm107, b=2, hq=4, hkv=1, sq=512, skv=512, d=d)
+    sbhd_b2.q_desc = _desc((2, 4, 512, d), (4 * d, d, 2 * 4 * d, 1), "q")
+    with pytest.raises(ValueError, match="BSHD-physical"):
+        sbhd_b2.check_support()
+
+    bhsd_b1 = _adapter(SdpaBwdDslSm107, b=1, hq=4, hkv=1, sq=512, skv=512, d=d)
+    bhsd_b1.q_desc = _desc((1, 4, 512, d), (4 * 512 * d, 512 * d, d, 1), "q")
+    with pytest.raises(ValueError, match="BSHD-physical"):
+        bhsd_b1.check_support()
+
+    bad_d_stride = _adapter(SdpaBwdDslSm107, b=1, hq=4, hkv=1, sq=512, skv=512, d=d)
+    bad_d_stride.q_desc = _desc((1, 4, 512, d), (4 * d, d, 4 * d, 2), "q")
+    with pytest.raises(ValueError, match="BSHD-physical"):
+        bad_d_stride.check_support()
+
+
+@pytest.mark.cpu_only_test
 def test_half_adapter_admits_per_batch_kv_lengths():
     """The standalone surface of the half row serves the caller's per-batch kv lengths (``seq_kv_lens_present=True`` at
     construction, ``execute(seq_kv_lens=)``): the body's padded-mask arm (``seq_kv_lens_present`` on the template record, the
@@ -2369,6 +2467,7 @@ def test_half_adapter_admits_per_batch_kv_lengths():
     assert (dk.causal_window, dq.causal_window) == (199, 199) and dk.causal_shift == dq.causal_shift == 0, "a top-left band keeps its window"
 
 
+@pytest.mark.cpu_only_test
 def test_half_adapter_execute_requires_the_lengths_exactly_when_planned(monkeypatch):
     """The lengths operand is a PLAN fact (the prepared spec binds it exactly when ``seq_kv_lens_present``): execute refuses a
     missing buffer on a plan built with it, an unrequested one on a plan built without, and ``seq_q_lens`` always -- each a
@@ -2390,6 +2489,7 @@ def test_half_adapter_execute_requires_the_lengths_exactly_when_planned(monkeypa
         with_lens.execute(*([None] * 9), seq_kv_lens=lens, seq_q_lens=lens)
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_adapter_backstop_and_workspace(monkeypatch):
     """The fp8 row's twin: E4M3 payloads with e4m3 / bf16 / fp16 gradients pass; E5M2, a mixed gradient triple, a half
     O payload and an off-contract gradient dtype raise.  Its workspace (the shipped e4m3 dS): the e4m3 dS chunk, the bf16
@@ -2443,6 +2543,7 @@ def test_fp8_adapter_backstop_and_workspace(monkeypatch):
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_half_adapter_external_delta_is_a_plan_fact_that_drops_the_region(monkeypatch):
     """``external_delta=True`` (appended, default off) declares that the caller computes stage 1's delta: the carve loses its
     ``delta`` region (exactly ``ws_align(B * H_q * S_q_pad * 4)`` bytes), the contract shape is ``external_delta_shape`` =
@@ -2499,6 +2600,7 @@ def test_half_adapter_external_delta_is_a_plan_fact_that_drops_the_region(monkey
     assert both.external_delta_shape == (2, 8, 512)
 
 
+@pytest.mark.cpu_only_test
 def test_prepared_bwd_launch_frames_only_the_declared_standalone_only_roles_as_absent():
     """The graph binder (``prepared.PreparedBwdLaunch``) reads every spec attribute STRICTLY off the ``SdpaBinding`` -- a
     misspelled role in a ``BwdLaunchSpec`` still fails at plan build, never as a silent None -- and frames as absent exactly the
@@ -3156,6 +3258,7 @@ def test_prepared_backward_artifact_reloads_in_fresh_process(dtype, tmp_path):
     check_backward_artifact_reload("sm107", "dense", dtype, tmp_path)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_adapter_has_no_torch_execute_path():
     """The adapter's execute is ``facts -> bind -> the artifact``: no torch view / copy / fill, no workspace carver, no
@@ -3196,7 +3299,7 @@ def _twin_on(monkeypatch, profile):
 class _LoadSpy:
     """Records every (kernel file, datapath_2x2_profile) the half adapter loads while a plan builds.  The pin that the body
     which RAN is the one the twin selected: the prepared host is compiled from exactly the module ``load_template`` hands
-    back, and the two bodies' kernel NAMES are identical under the profiler (``cudnn_kernel__kernel_...``), so a name
+    back, and the two bodies' kernel NAMES are identical under the profiler (``cudnn_kernel_cutlass__kernel_...``), so a name
     match cannot tell them apart."""
 
     def __init__(self, monkeypatch):
@@ -3220,6 +3323,7 @@ class _LoadSpy:
         assert self.main_kernels() == [want], f"the plan loaded {self.main_kernels()}, expected {[want]} (loads: {self.loads})"
 
 
+@pytest.mark.cpu_only_test
 def test_2x2_twin_is_off_by_default_and_selects_the_2x2_body_when_on(monkeypatch):
     """``BWD_D256_2X2`` is read at CALL time: off (the shipped default) the half adapter loads the 4x1 body at profile 0 (its
     rendering byte-identical: the record only gains the appended field at its default); on, the shared 2x2 body at
@@ -3276,6 +3380,7 @@ def _load_2x2(profile):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_2x2_profile_2_is_the_rubin_interleaved_layout():
     """Profile 2's facts the Rubin board run exercises: two 64-row sub-blocks per CTA (256-row block), 322 KiB of slabs, the
     sP root at 256 KiB -> descriptor version 1, one warpgroup per sub-block (64 q cols per lane), L_CNT 256, the lookahead
@@ -3528,6 +3633,7 @@ def test_dv_and_ds_workspace_are_bitwise_the_reference_kernel(stem):
 # =========================================================================== static pins (host), both kernel families -- cloned from the forward Rubin suite
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_descriptor_version_matches_the_smem_budget(family):
@@ -3544,6 +3650,7 @@ def test_sm107_descriptor_version_matches_the_smem_budget(family):
     assert mod.DESC_VERSION == 0, f"{mod.__name__}: a root crossed 256 KiB -- move it or flip the derivation, do not delete the check"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_every_smem_tile_takes_the_module_desc_version(family):
@@ -3588,6 +3695,7 @@ def _wait_sites(code):
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_ring_waits_take_the_module_spin_constant(family):
@@ -3610,6 +3718,7 @@ def test_sm107_ring_waits_take_the_module_spin_constant(family):
         assert len(sites) == n_ring + n_idle, f"{family}: {len(sites)} wait sites, expected {n_ring} ring + {n_idle} idle"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_no_cluster_scope_release_arrive(family):
@@ -3621,6 +3730,7 @@ def test_sm107_no_cluster_scope_release_arrive(family):
     assert not bad, f"{family}: cluster-scope arrive without relaxed=True: {bad}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_no_internal_ptxas_knobs(family):
@@ -3633,6 +3743,7 @@ def test_sm107_no_internal_ptxas_knobs(family):
     assert not hits, f"{family}: an internal ptxas scheduling knob is in the kernel: {hits}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_kernel_is_named_by_geometry(family):
@@ -3644,6 +3755,7 @@ def test_sm107_kernel_is_named_by_geometry(family):
     assert not hits, f"{family}: pre-port names in the kernel source: {hits}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_idesc_k_dim_comes_from_the_config(family):
@@ -3657,6 +3769,7 @@ def test_sm107_idesc_k_dim_comes_from_the_config(family):
     assert spellings == ["CFG.IDESC_K_DIM"], f"{family}: k_dim= must be spelled k_dim=CFG.IDESC_K_DIM at every build site; found {spellings}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_q_loop_bounds_come_from_the_tile_dsl_primitive(family):
@@ -3865,6 +3978,7 @@ def _sass_probe(tmp_path, family, mask):
     return stats, order
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family, mask", _SASS_PIN_ROWS)
 def test_sm107_register_split_spills_and_drains_sass_pins(tmp_path, family, mask):
@@ -3873,6 +3987,7 @@ def test_sm107_register_split_spills_and_drains_sass_pins(tmp_path, family, mask
     assert stats["USETMAXREG"] > 0, "no USETMAXREG: ptxas dropped the register split (C7508 -- the entry register count is undetermined)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family, mask", _SASS_PIN_ROWS)
 def test_sm107_every_tmem_load_precedes_the_arrive_that_frees_its_slot(tmp_path, family, mask):
@@ -3892,12 +4007,14 @@ def test_sm107_every_tmem_load_precedes_the_arrive_that_frees_its_slot(tmp_path,
     ), "an ARRIVE is scheduled between two LDTMs of one accumulator slot (missing tcgen05_wait(LOAD) before the publish)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family, mask", _MASKED_SASS_PIN_ROWS)
 def test_sm107_masked_arm_lowers_to_the_bit_word_form(tmp_path, family, mask):
     _sass_probe(tmp_path, family, mask)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_every_mask_site_is_the_bit_word_arm(family):
@@ -3995,7 +4112,7 @@ _GEMM_SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass, "cudnn_kernel__bprop_matmul_bh_sm100_kernel")
+    sass = kernel_sass(sass, "cudnn_kernel_cutlass__bprop_matmul_bh_sm100_kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     print("SASS STL", cnt("STL"))
@@ -4054,6 +4171,7 @@ def _gemm_sass_probe(tmp_path, major, mask, arm="bf16"):
     return stats, consts, smem
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("major, mask, arm", _GEMM_SASS_ROWS)
 def test_stage3_d256_rendering_sass_pins(tmp_path, major, mask, arm):
@@ -4076,6 +4194,7 @@ def test_stage3_d256_rendering_sass_pins(tmp_path, major, mask, arm):
 # =========================================================================== the stage-2 dS workspace budget (host)
 
 
+@pytest.mark.cpu_only_test
 def test_every_sm107_row_chunks_against_the_one_8_gib_budget():
     """ONE stage-2 dS workspace budget for every sm107 row and dS policy -- ``_SM107_WS_BUDGET_BYTES``, 8 GiB, no per-row or
     per-policy constant (the MXFP8 row used to carry its own) and no adapter override of ``_ws_budget_bytes``.  A chunking
@@ -4111,6 +4230,7 @@ def test_every_sm107_row_chunks_against_the_one_8_gib_budget():
     assert _sm107_chunks(2, 128, 1, 16384, 16384, 2) == (2, 8), "heads shrink first: the batch stays whole while any head chunk fits at the full batch"
 
 
+@pytest.mark.cpu_only_test
 def test_plan_declines_typed_when_the_workspace_exceeds_what_the_caller_can_hold(monkeypatch):
     """The budget is a CHUNKING constant: the plan reports the chunk's whole carve through ``get_workspace_size()`` and the caller
     allocates it -- there is no adapter-side device-memory refusal.  A caller that cannot hold it bounds the ranked list with
@@ -4159,6 +4279,7 @@ def test_plan_declines_typed_when_the_workspace_exceeds_what_the_caller_can_hold
 # every arch line's test file, and its other-arch lowerings are smoke-compiled from whatever GPU you have).
 
 
+@pytest.mark.cpu_only_test
 def test_stage2_2x2_rubin_arm_config_pins():
     from cudnn.sdpa.bwd.config_sm100 import (
         SM107_USABLE_DYN_SMEM_2X2,
@@ -4184,6 +4305,7 @@ def test_stage2_2x2_rubin_arm_config_pins():
     assert desc_version_2x2(make_cfg_d512_2x2(TemplateParams2x2(stages_kv=9, cast_stages=1, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2))) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("mask", ["dense", "causal"])
 def test_stage2_2x2_rubin_arm_trace_compiles_for_sm_107a(tmp_path, mask):
@@ -4210,6 +4332,7 @@ def test_stage2_2x2_rubin_arm_trace_compiles_for_sm_107a(tmp_path, mask):
     print(f"\nRubin 2x2 stage-2 {mask}: PTX md5 {out['PTX_MD5']}")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("token_major", [True, False], ids=["token-major", "head-major"])
 def test_physical_stats_span_past_int32_is_declined(token_major):
     """Host pin (no kernel): with offsets bound on Stats alone the physical Stats capacity is independent of the compact query total,

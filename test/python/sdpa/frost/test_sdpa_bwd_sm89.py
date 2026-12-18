@@ -22,6 +22,7 @@ def _spec(name):
     return next(s for s in ENGINE_SPECS if s.name == name)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("name,engine_id", [(ENGINE, ENGINE_ID), (D64_ENGINE, D64_ENGINE_ID)])
 def test_rows_preserve_the_sm80_domain_with_fixed_ada_owners(name, engine_id):
@@ -52,6 +53,7 @@ def test_fixed_d64_owner_rebind_replay(dtype, sq, skv):
     _check(_case(64, hk=4, dtype=dtype, causal=False, layout="bshd", sq=sq, skv=skv, engine=D64_ENGINE))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("dims,tile", [((64, 64), 64), ((128, 128), 64), ((192, 128), 32), ((256, 256), 32)])
 def test_tiles_fit_the_ada_shared_memory_budget(dims, tile):

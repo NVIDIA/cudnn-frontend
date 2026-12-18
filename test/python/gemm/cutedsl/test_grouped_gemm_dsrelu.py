@@ -955,6 +955,7 @@ def test_grouped_gemm_dsrelu_deterministic_dbias_zero_tokens(request):
     assert outputs["dprob_tensor"].shape[1:] == (1, 1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_assert_close_quantized_accepts_only_midpoint_ties():
     """A one-ulp disagreement passes only where the unrounded value sits on the midpoint between the two codes."""
@@ -2369,6 +2370,7 @@ def test_grouped_gemm_dsrelu_tanh_clamp_scale_validation(request):
             _run_dsrelu_case(case, tanh_clamp_scale=bad)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @torch_fork_set_rng(seed=101)
 @pytest.mark.parametrize("tanh_clamp_scale", [None, 16.0, 32.0], ids=["unclamped", "clamp16", "clamp32"])

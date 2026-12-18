@@ -10,7 +10,7 @@ import torch
 from cudnn.sdpa.fwd import api_dsl
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 
 class _ReachedWorkspace(Exception):

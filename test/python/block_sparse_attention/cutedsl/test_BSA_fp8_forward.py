@@ -489,6 +489,24 @@ def test_sm100_blk64_matches_reference(batch, heads):
     assert (difference.mean() / reference.abs().mean().clamp_min(1e-8)).item() < 0.04
 
 
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2026)
+def test_sm100_blk64_batched_fp8_replay():
+    """The full batch fills the grid. Check forward replay and sampled rows independently of the split order."""
+    from determinism_utils import assert_replays
+
+    ops = import_bsa(families=(10, 11), min_cutedsl=(4, 6, 1), feature="Sage FP8 blk64")
+    q, k, v = (torch.randn(2, 4, s, 128, device="cuda", dtype=torch.bfloat16) * 0.5 for s in (4096, 8192, 8192))
+    # All 128 blocks are live, so each sampled row has a dense reference.
+    ids = torch.arange(128, device="cuda", dtype=torch.int32).expand(2, 4, 64, 128).contiguous()
+    out = assert_replays(lambda: ops.block_sparse_attention_fp8_forward(q, k, v, ids, sparse_block_size=64))["o_tensor"]
+    scores = (q[:, :, ::64].float() @ k.float().transpose(-1, -2)) * 128**-0.5
+    ref = scores.softmax(-1) @ v.float()
+    error = (out[:, :, ::64].float() - ref).abs()
+    assert error.max().item() < 0.2
+    assert (error.mean() / ref.abs().mean().clamp_min(1e-8)).item() < 0.04
+
+
 # ---- SM100/SM103 blk128
 
 
@@ -976,6 +994,7 @@ def _compile_variants():
         cute.compile(kernel, *args, options=f"--gpu-arch {os.environ['CUTE_DSL_ARCH']} --enable-tvm-ffi")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
 def test_sm100_blk128_offline_compile(arch):
@@ -994,6 +1013,7 @@ def test_sm100_blk128_offline_compile(arch):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_blk128_quantizer_offline_compile():
     from cudnn.block_sparse_attention import _interface
