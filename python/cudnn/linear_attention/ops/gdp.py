@@ -1869,7 +1869,8 @@ def gated_delta_product(
             raise ValueError("gated_delta_product: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
         if open_chunk is not None:
             long_rows = open_chunk.dim() == 2 and open_chunk.shape[1] == open_chunk_size(q.shape[1], v.shape[-2], k.shape[-2], True)
-            positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows)
+            stepped = q.dtype == torch.bfloat16 and not safe_gate and not use_beta_sigmoid_in_kernel and q.shape[1] == v.shape[-2] == k.shape[-2]
+            positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows and stepped, long_rows)
             if q.shape[0] == 0:
                 return q.new_empty(0, max(q.shape[1], v.shape[-2]), v.shape[-1]), initial_state
         o, state_checkpoints = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(

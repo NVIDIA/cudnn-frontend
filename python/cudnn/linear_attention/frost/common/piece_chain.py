@@ -258,10 +258,10 @@ def anchor_summary_capacity(*, total_tokens: int) -> int:
 
 def anchor_capacity(*, num_seqs: int, total_tokens: int, carried: bool = False) -> int:
     """Shape-only slot capacity of an anchored table: one slot per sequence and one behind every summarized slot.
-    ``carried``: the sequences start at any positions, so each may also cross one boundary with few tokens (at least a
-    64-token block: a sequence starts on one) and end on one."""
+    ``carried``: the sequences start at any block boundary, so each may also reach one schedule boundary with as few as
+    64 tokens; boundaries are at least ``ANCHOR_LO`` tokens apart."""
     if carried:
-        return 2 * int(num_seqs) + min(int(num_seqs), int(total_tokens) // 64) + anchor_summary_capacity(total_tokens=total_tokens)
+        return int(num_seqs) + min(int(num_seqs), int(total_tokens) // 64) + anchor_summary_capacity(total_tokens=total_tokens)
     return int(num_seqs) + anchor_summary_capacity(total_tokens=total_tokens)
 
 

@@ -567,14 +567,15 @@ class CompiledGdn:
         if self.tinv_pass:
             from .kernel import gdn_tinv_f16 as tinv_module
 
-            # rows of the long size (common/gdp_slot.py): a slot call's tokens behind the open block run the carried chain of
-            # pieces over these tables too
+            # rows of the long size: the tokens behind the open block run the carried chain over these tables too
             self.long_slots = False
             if self.open_chunk:
                 from .common.gdp_slot import slot_tables as long_tables
 
                 self.long_slots = int(node.inputs["open_chunk"].dim[-1]) == long_tables(HK, int(v.dim[-2]), HO, True).size
-            self.rest_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows, carried=True) if self.long_slots else 0
+            step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
+            carried = self.long_slots and self.q_rows >= 2 and not (step_served and self.q_rows == B)
+            self.rest_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows, carried=True) if carried else 0
             factor_pieces = max(self.num_pieces, self.rest_pieces)
             rows = tinv_module.tinv_rows(factor_tokens, factor_pieces, self.expand_num, self.b_t)
             if not self.output_chunk_factors:
@@ -629,7 +630,7 @@ class CompiledGdn:
             regions.append(
                 ("oc_beta_single", layout.add(single_tokens * self.expand_num * HO * beta_bytes), self.beta_name, (single_tokens * self.expand_num, HO))
             )
-            if self.phase_tokens[1] and self.long_slots:
+            if self.rest_pieces:
                 # the carried chain of pieces over the tokens behind the open block (run_open_chunk)
                 from .kernel import gdn_summary_f16 as rest_summary_module
 
@@ -1021,8 +1022,7 @@ class CompiledGdn:
                     self.step_launch = step_kernels.build_step(step, fill=False, long_rows=self.long_slots, **build)
                 step_kernels.run_step(self.step_launch, step, fill=False, **step_launch)
                 return
-        # the slot's k / v rows are dense and token-major: a call whose rows lie the same way runs one forward, unless the
-        # tokens behind the open block run a chain of pieces (rows of the long size)
+        # dense token-major k / v rows run one forward, unless the rest runs the carried chain (rows of the long size)
         single = not self.long_slots and all(dense_rows(rows) for rows in (k, v))
         buffers = dict(
             positions=positions,

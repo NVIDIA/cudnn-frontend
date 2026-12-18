@@ -80,10 +80,11 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
             check_buffers_disjoint(written, read, what=f"the slot kernels of {name}")
 
 
-def device_positions(positions, state_indices, cu_seqlens, total, device, long_sequences=False) -> torch.Tensor:
+def device_positions(positions, state_indices, cu_seqlens, total, device, long_sequences=False, long_rows=False) -> torch.Tensor:
     """``positions`` as an int32 or int64 ``[N]`` tensor on ``device``.  A CUDA tensor is passed through and checked on the
     device alone.  Host values (a sequence or a CPU tensor) are checked here against ``cu_seqlens``, which is read back
-    (one synchronization), and copied.  ``long_sequences``: the buffer's rows are of the long size."""
+    (one synchronization), and copied.  ``long_sequences``: the plan serves sequences past the first piece (rows of the
+    long size, ``long_rows``, and a plan of the one-token step)."""
     name = "gated_delta_product"
     if positions is None:
         raise ValueError(f"{name}: open_chunk requires positions (the tokens each sequence has consumed)")
@@ -105,7 +106,11 @@ def device_positions(positions, state_indices, cu_seqlens, total, device, long_s
     if N and int((host + cu[1:] - cu[:-1]).max()) > limit:
         raise ValueError(
             f"{name}: open_chunk serves sequences of at most {limit} tokens"
-            + ("" if long_sequences else " in rows of this size (a longer one takes rows of gated_delta_product_open_chunk_size(..., long_sequences=True))")
+            + (
+                ""
+                if long_sequences
+                else " for this call's dtypes, gate form and head counts" if long_rows else " in rows of this size (a longer one takes rows of gated_delta_product_open_chunk_size(..., long_sequences=True))"
+            )
             + f", got {int((host + cu[1:] - cu[:-1]).max())}"
         )
     return host.to(device)

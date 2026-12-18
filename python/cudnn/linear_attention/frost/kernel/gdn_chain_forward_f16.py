@@ -164,8 +164,7 @@ def chain_forward_host(
     slot_long: Optional[cute.Tensor] = None,
     row_units: cutlass.Int32 = 0,
 ) -> None:
-    # the carried form (a slot call's tokens behind the open block): the plan places them and holds their positions, the
-    # seed is the state pool, and the slots' long regions hold the open pieces
+    # the carried form: the plan places the tokens and holds their positions; seeds are the pool and the long regions
     positions = None
     long_x = None
     long_h = None

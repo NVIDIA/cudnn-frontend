@@ -4835,8 +4835,8 @@ def test_gdp_open_chunk_cuts_match_one_call(backend, length):
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize(
     "cuts",
-    [[8192], [8191, 8193], [777, 8192, 8969], [10240], [8100, 10300], [8128, 8256]],
-    ids=["on-the-first", "around-the-first", "three-calls", "on-the-second", "block-ends", "blocks"],
+    [[8192], [8191, 8193], [777, 8192, 8969], [10240], [8100, 10300], [8128, 8256], [8222], [8192, 8222], [10250], [10240, 10250]],
+    ids=["on-the-first", "around-the-first", "three-calls", "on-the-second", "block-ends", "blocks", "few-past-the-first", "first-then-few", "few-past-the-second", "second-then-few"],
 )
 def test_gdp_open_chunk_sequence_past_the_first_boundary(backend, cuts):
     """A sequence of more than 8192 tokens over a slot.  One call through the slot returns the bytes of the call
@@ -4884,6 +4884,17 @@ def test_gdp_open_chunk_packed_sequences_past_the_first_boundary(backend):
         solo = slot_run(window(case, bounds[i], bounds[i + 1]), state[i : i + 1], [[length]], long=True)
         assert_bitwise(f"sequence {i} pool row", packed[1][i : i + 1], solo[1])
         assert_bitwise(f"sequence {i} open_chunk row", packed[2][i : i + 1], solo[2])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_spaced_rows_past_the_first_boundary(backend):
+    """k and v passed as views of wider rows over slots of the long size: the bytes of the dense rows."""
+    length = 10400
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]], long=True)
+    assert_slot_bitwise("spaced rows, one call", slot_run(case, state, [[length]], long=True, spaced=True), whole)
+    assert_slot_bitwise("spaced rows, cut calls", slot_run(case, state, [[8100], [8190], [10300], [length]], long=True, spaced=True), whole)
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
