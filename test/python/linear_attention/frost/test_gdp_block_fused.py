@@ -1370,7 +1370,9 @@ def test_a_window_call_the_slot_cannot_serve_is_refused():
         one = model.cuts(x, [(0, 120)], 0)
         model.call(torch.cat([x[:30], x[:30]]), [30, 30], [1, 2], [0, 0])
         model.call(torch.cat([x[30 : 30 + window]] * 2), [window, window], [1, 2], [30, 30], accepted=[1, 1])
-        out = model.call(torch.cat([x[30 + window : 34 + window], x[position : position + 4]]), [4, 4], [1, 2], [30 + window, position], accepted=[window, accepted])
+        out = model.call(
+            torch.cat([x[30 + window : 34 + window], x[position : position + 4]]), [4, 4], [1, 2], [30 + window, position], accepted=[window, accepted]
+        )
         assert bits_equal(out[:4], one[30 + window : 34 + window]), "the sequence beside it"
         if good:
             assert bits_equal(out[4:], one[position : position + 4])
@@ -1405,7 +1407,15 @@ def test_a_captured_window_call_replays_with_other_counts():
     positions = torch.tensor(at, dtype=torch.int64, device=device)
     counts = torch.ones(2, dtype=torch.int32, device=device)
     out = torch.empty(2 * width, 6 * V, dtype=torch.bfloat16, device=device)
-    kw = dict(state=graphed.state, open_chunk=graphed.open_chunk, conv_state=graphed.conv_state, state_indices=index, positions=positions, out=out, num_accepted_tokens=counts)
+    kw = dict(
+        state=graphed.state,
+        open_chunk=graphed.open_chunk,
+        conv_state=graphed.conv_state,
+        state_indices=index,
+        positions=positions,
+        out=out,
+        num_accepted_tokens=counts,
+    )
     graph = None
     for step in range(8):
         keep = [(step + i) % width + 1 for i in range(2)]

@@ -5392,18 +5392,24 @@ def window_feed(case, state, starts, drafts, accepts, *, slots=None, indices=Non
     return torch.cat([piece for pieces in outs for piece in pieces]), slots[0][rows].clone(), live_rows(case, slots[1][rows], lengths), *slots
 
 
+# a window of one token has nothing to drop: it runs with every token kept only
+WINDOW_WALKS = [
+    (start, drafts, accept)
+    for start in (0, 21, 22, 43, 63, 85)
+    for drafts in (0, 1, 5, 20)
+    for accept in ("all", "first", "random")
+    if drafts or accept == "all"
+]
+
+
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-@pytest.mark.parametrize("accept", ["all", "first", "random"])
-@pytest.mark.parametrize("drafts", [0, 1, 5, 20])
-@pytest.mark.parametrize("start", [0, 21, 22, 43, 63, 85])
+@pytest.mark.parametrize("start, drafts, accept", WINDOW_WALKS, ids=[f"{start}-{drafts}-{accept}" for start, drafts, accept in WINDOW_WALKS])
 def test_gdp_open_chunk_window_walk_matches_one_call(backend, start, drafts, accept):
     """A sequence decoded in window calls (its next token and up to ``drafts`` drafts per call, the following call
     naming how many were kept) returns, for the kept tokens, the bytes of the one ``call_invariant`` call over it, and
     leaves that call's slot: with every draft kept, none, or a random number, from a first window on the tokens that
     straddle a 64-row chunk (21, 22, 43), on a block's last token (63) and in a later block, across a block boundary.
     A window of no draft is a one-token call that replays."""
-    if drafts == 0 and accept != "all":
-        pytest.skip("a window of one token has nothing to drop")
     case = step_case(seq_lens=[start + 70], H=2)
     state = random_state(case)
     whole = slot_run(case, state, [[start + 70]])

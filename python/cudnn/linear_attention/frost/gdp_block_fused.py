@@ -150,9 +150,22 @@ def _rows_ok(t, width: int) -> bool:
 
 
 def check_binding(
-    heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, device=None,
+    heads,
+    x,
+    cu_seqlens,
+    conv_weight,
+    a_log,
+    dt_bias,
+    norm_weight,
+    state,
+    open_chunk,
+    conv_state,
+    state_indices,
+    positions,
+    out,
+    device=None,
     num_accepted_tokens=None,
-) -> Tuple[int, int]:  # fmt: skip
+) -> Tuple[int, int]:
     """The binding checks, run before every compile and every launch: ``TypeError`` for a non-tensor or a dtype,
     ``ValueError`` for a device, shape, stride, alignment or an overlap of a written buffer, ``NotImplementedError``
     for an operand of a call on slots that requires grad.  Returns ``(tokens,
@@ -404,9 +417,22 @@ def _bump_each(rows) -> None:
 
 @cpp_launched
 def block_call(
-    x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, heads: int, device_index: int,
+    x,
+    cu_seqlens,
+    conv_weight,
+    a_log,
+    dt_bias,
+    norm_weight,
+    state,
+    open_chunk,
+    conv_state,
+    state_indices,
+    positions,
+    out,
+    heads: int,
+    device_index: int,
     num_accepted_tokens=None,
-):  # fmt: skip
+):
     """One call of the block on the current stream of device ``device_index``; returns ``out``.  Everything it does
     follows from its arguments' metadata, so the C++ launcher replays a signature's later calls.  ``num_accepted_tokens``
     makes it a window call."""
@@ -444,7 +470,9 @@ def block_call(
     )  # fmt: skip
     rows = (buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"])
     # the op's own checks of its slot operands, in front of the first launch: a call it would decline writes no slot
-    check_open_chunk(open_chunk, positions, *rows, state, state_indices, STEPS, False, (("cu_seqlens", cu_seqlens), ("num_accepted_tokens", num_accepted_tokens)))
+    check_open_chunk(
+        open_chunk, positions, *rows, state, state_indices, STEPS, False, (("cu_seqlens", cu_seqlens), ("num_accepted_tokens", num_accepted_tokens))
+    )
     stream = torch.cuda.current_stream(device).cuda_stream
     compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream, window=window)
     _phase.at = "launch"
