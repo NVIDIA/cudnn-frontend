@@ -181,7 +181,7 @@ def test_sm100_d256_row_lists_ahead_of_the_d192_half_row_on_dense_graphs(monkeyp
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (10, 7), (11, 0)], ids=["cc10.0", "cc10.3", "cc10.6", "cc10.7", "cc11.0"])
 def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row, and dense grouped also lists the pair. The D256 row's head-pair
-    envelope lists after them on its own line (cc 10.0-10.6 and Thor), and alone for a grouped FP16 graph."""
+    envelope lists after them on its own line (cc 10.0-10.6 and Thor), and after the pair alone for a grouped FP16 graph."""
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS, PAIR_CCS
 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
@@ -197,7 +197,7 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta + pair if cc in ACCUMULATION_CCS else []) + envelope
     assert ((10, 7) in ACCUMULATION_CCS) and ((10, 6) not in ACCUMULATION_CCS)  # the admitted parts are named, the envelope's hypothetical ccs are not
     half_grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED)
-    assert [(p.engine_id, p.knobs) for p in half_grouped] == envelope
+    assert [(p.engine_id, p.knobs) for p in half_grouped] == pair + envelope
 
 
 @pytest.mark.parametrize(
@@ -298,7 +298,8 @@ def test_sm100_quantized_bodies_are_offered_by_default_and_bounded_outside_their
     def order(**over):
         plans = heuristics.propose("A", _facts(**{**base, **over}), _OFFERED)
         assert [p.engine_id for p in plans if tag(p) == "frost"], ("no quantized body admits the graph", over)
-        return [tag(p) for p in plans]
+        tags = [tag(p) for p in plans]
+        return [t for i, t in enumerate(tags) if i == 0 or t != tags[i - 1]]  # a row's bodies list together
 
     lead, trail = ["frost"], ["backend", "last_resort", "frost"]
     in_box = (dict(h_kv=1), dict(), dict(h_kv=1, causal=False), dict(d_qk=64, d_v=64, window_left=127))
@@ -419,3 +420,32 @@ def test_thd_lead_boxes_on_capacity_shaped_declarations(monkeypatch, d, cc):
     at_k, below = order(k), order(k - 1)
     assert at_k[0] == "backend" and "frost" in at_k, at_k
     assert below[0] == "frost", below
+
+
+def _order(plans):
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+
+    return ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in plans]
+
+
+def test_sm100_fp8_d64_gqa_leads_on_the_measured_part_only(monkeypatch):
+    """Unwindowed D64 GQA on the per-tensor FP8 row leads on cc 10.0 without a determinism request: with E4M3 gradients the row's
+    first body (accumulation) runs ahead of the backend on causal squares and mask-free graphs; with FP16 gradients the pair does on
+    mask-free graphs only, where the conditions hold. cc 10.3 and a deterministic request keep the backend first."""
+    from cudnn.sdpa.bwd import heuristics
+
+    monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    e4m3 = cudnn.data_type.FP8_E4M3
+    base = _facts(device_cc=(10, 0), dtype=e4m3, dtype_o=e4m3, is_fp8=True, d_qk=64, d_v=64, b=8, h_q=32, h_kv=8, s_q=1024, s_kv=1024)
+    assert _order(heuristics.propose("A", base, _OFFERED))[:2] == [20623, 20622]
+    for other in (dataclasses.replace(base, device_cc=(10, 3)), dataclasses.replace(base, deterministic=True)):
+        assert _order(heuristics.propose("A", other, _OFFERED))[0] == "backend"
+    half = dataclasses.replace(base, dtype_o=cudnn.data_type.HALF, causal=False, s_q=256, s_kv=512)
+    assert heuristics._sm100_fp8_d64_gqa_leads(half) and _order(heuristics.propose("A", half, _OFFERED))[0] == 20622
+    for trail in (dataclasses.replace(half, b=1, s_q=16384, s_kv=16384), dataclasses.replace(half, causal=True, s_kv=256)):
+        assert not heuristics._sm100_fp8_d64_gqa_leads(trail) and _order(heuristics.propose("A", trail, _OFFERED))[0] == "backend"
+    # Off the key tile the FP16-gradient lead needs enough key tiles: 88 trails, 96 leads.
+    below, above = (dataclasses.replace(half, b=1, s_q=256, s_kv=s_kv) for s_kv in (1281, 1409))
+    assert _order(heuristics.propose("A", below, _OFFERED))[0] == "backend"
+    assert _order(heuristics.propose("A", above, _OFFERED))[0] == 20622
