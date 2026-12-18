@@ -460,6 +460,10 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   test assumes one name sequence per step for a plan with chains.
 - Read the profiler's exported trace event by event (it grows with launches). A copy inside a launch graph captured
   before the first profiler pass may appear as a kernel record: count a copy by either spelling.
+- Ask the id of a kernel name once (`census.canonical` keeps one answer per name): a traced pass repeats a few dozen
+  names over hundreds of thousands of launch records, and its check asks the id of a record up to four times. Hold
+  the cost of a check by a count of its work, never by a time. Detector:
+  `test_the_kernel_check_of_a_traced_pass_searches_the_patterns_once_a_kernel_name` (`test_model_samples_prompt_op.py`).
 - Write the call log after the call, from the object called. Fail an entry row that names no form field.
 - A new adapter adds its kernel's pattern in front of the generic cuDNN Frontend pattern; a host test holds every exactly
   judged kernel id to a pattern of its own. A pattern names every kernel its operator launches over the row counts a stack

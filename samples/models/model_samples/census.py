@@ -94,6 +94,7 @@ This module imports nothing beyond the standard library.
 from __future__ import annotations
 
 import difflib
+import functools
 import hashlib
 import json
 import re
@@ -295,15 +296,24 @@ def copy_name(name: str) -> bool:
     return name.startswith(("Memcpy", "Memset")) or bool(COPY_NODE.match(name))
 
 
+@functools.lru_cache(maxsize=None)
+def _kernel_id(name: str) -> str:
+    """:func:`canonical` of a kernel record of this name.  The id is a function of the name alone, so the patterns are
+    searched once per distinct name of the process and the answer is kept -- of a kernel's name, nothing of a prompt: a
+    traced prompt pass repeats a few dozen names over hundreds of thousands of records, and its check asks the id of each
+    record up to four times."""
+    if COPY_NODE.match(name):
+        return COPY
+    for kernel_id, pattern in FAMILIES:
+        if pattern.search(name):
+            return kernel_id
+    return ""
+
+
 def canonical(record: Launch) -> str:
     """The canonical id of a record: ``"copy"`` for a copy, the id of the first pattern of :data:`FAMILIES` that names the
     kernel, ``""`` for a kernel no pattern names."""
-    if record.kind == COPY or COPY_NODE.match(record.name):
-        return COPY
-    for kernel_id, pattern in FAMILIES:
-        if pattern.search(record.name):
-            return kernel_id
-    return ""
+    return COPY if record.kind == COPY else _kernel_id(record.name)
 
 
 # ---------------------------------------------------------------------------------------------------------- the trace
