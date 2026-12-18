@@ -2788,7 +2788,8 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "replayed, and so are the drafter's passes where their blocks can be recorded.",
         "with draft tokens the verify step and the prompt's decode step too",
         "python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT",
-        "Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's, and no run was made there.",
+        "Compute capability 10.0 has run with draft tokens, and compute capability 10.3 and 10.7 with the checkpoint on the stack native alone: "
+        "the figures of their other stacks and of compute capability 12.x are the plan's, and no run was made for them.",
         "a run with draft tokens: --draft-tokens or --speculative-config makes the run one; no other flag does",
         "The generated text goes to standard output; every other line of a run goes to standard error.",
         "samples/models/qwen_dense/README.md",

@@ -57,8 +57,9 @@ compute capability 10.0, 10.3 and 10.7 and about 64 GiB on compute capability 12
 library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0, 10.3 and 10.7:
 the model as a
 plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks
-multiply on.  Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's,
-and no run was made there.
+multiply on.  Compute capability 10.0 has run with draft tokens, and compute capability 10.3 and 10.7 with the
+checkpoint on the stack native alone: the figures of their other stacks and of compute capability 12.x are the plan's,
+and no run was made for them.
 The generated text goes to standard output; every other line of a run goes to standard error.
 The checkpoint, the memory, the checks, a request body field by field, what a run with draft tokens proves per stack,
 the speculative configuration key by key and every flag: samples/models/qwen_dense/README.md
