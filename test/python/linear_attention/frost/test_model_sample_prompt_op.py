@@ -356,6 +356,7 @@ def _kept(out, sequences, cases):
     return "; ".join(kept)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass():
     """Without a GPU: the two lines of a run that count the kernel rows of its passes are held to the count of the run's own
