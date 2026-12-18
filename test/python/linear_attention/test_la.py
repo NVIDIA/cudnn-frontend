@@ -5877,6 +5877,16 @@ def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend
             execute(scrubbing_dlpack(whole[0].data_ptr(), extents, released, bits=bits))
     with pytest.raises(ValueError, match="reports a size too large to count"):
         execute(scrubbing_dlpack(whole[0].data_ptr(), (2**62,), released))
+    from cudnn import _pybind_module as native_mod
+
+    packed = lambda count, steps: native_mod.make_operand_buffer(whole[0].data_ptr(), [count], 17, 4, 0, steps)  # noqa: E731
+    for steps in ([], [1]):  # 4-bit elements through the native reader: half a byte each
+        with pytest.raises(ValueError, match=f"train_states storage holds {2 * count} bytes"):
+            execute(packed(4 * count, steps))
+        with pytest.raises(ValueError, match="train_states must be bound to a contiguous, 16-byte aligned float32 buffer"):
+            execute(packed(8 * count, steps))
+    with pytest.raises(ValueError, match=f"train_states storage holds {31 * count // 8} bytes"):  # the declared extents, 31 bits each
+        execute(native_mod.make_operand_buffer(whole[0].data_ptr(), list(shape), 0, 31, 0, []))
     assert bool((whole == TRAIN_FILL).all()), "a refused execute wrote behind the producer"
     for producer in (dlpack_only, cai_only):
         execute(producer(whole[0]))

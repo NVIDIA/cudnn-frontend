@@ -217,10 +217,12 @@ span_of(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
 }
 
 // Slots from the base to one past the highest addressed slot (a zero or negative stride adds none; empty strides are
-// compact); false when the count does not fit in int64.
+// compact); false when an extent is negative or the count does not fit in int64.
 bool
 forward_span_of(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride, int64_t &span) {
     const int64_t limit = std::numeric_limits<int64_t>::max();
+    for (int64_t extent : shape)
+        if (extent < 0) return false;
     for (int64_t extent : shape)
         if (extent == 0) return span = 0, true;
     span = 1;
@@ -237,11 +239,33 @@ forward_span_of(const std::vector<int64_t> &shape, const std::vector<int64_t> &s
     return true;
 }
 
+// Element count; false when an extent is negative or the count does not fit in int64.
+bool
+checked_numel_of(const std::vector<int64_t> &shape, int64_t &count) {
+    count = 1;
+    for (int64_t extent : shape) {
+        if (extent < 0) return false;
+        if (extent == 0) return count = 0, true;
+        if (count > std::numeric_limits<int64_t>::max() / extent) return false;
+        count *= extent;
+    }
+    return true;
+}
+
+// Bytes of a storage slot whose dtype fills whole bytes (fp4 x 2 lanes is one), else 0: never re-described.
 int64_t
-numel_of(const std::vector<int64_t> &shape) {
-    int64_t n = 1;
-    for (int64_t extent : shape) n *= extent;
-    return n;
+whole_slot_bytes(DLDataType dtype) {
+    const int64_t bits = static_cast<int64_t>(dtype.bits) * dtype.lanes;
+    return bits % 8 == 0 ? bits / 8 : 0;
+}
+
+// Whole bytes that `slots` packed slots of the dtype fill; false with no stated width or a count past int64.
+bool
+packed_bytes_of(int64_t slots, DLDataType dtype, int64_t &bytes) {
+    const int64_t bits = static_cast<int64_t>(dtype.bits) * dtype.lanes;
+    if (bits <= 0 || slots < 0 || slots > std::numeric_limits<int64_t>::max() / bits) return false;
+    bytes = slots * bits / 8;
+    return true;
 }
 
 // Whether two layouts address the same elements in another axis order: equal (extent, stride) pairs over the
@@ -434,6 +458,12 @@ class OperandBuffer {
     const DLTensor &
     tensor() const {
         return tensor_;
+    }
+
+    // What the producer behind this view held (-1: unknown), whatever the view was described as since.
+    int64_t
+    producer_bytes() const {
+        return operand_.observed_bytes;
     }
 
     int64_t
@@ -835,11 +865,15 @@ class VariantPackNative {
         operand.filled = true;
         {
             // A span that does not fit is no evidence of capacity: report none.
-            int64_t elems       = 0;
-            const int64_t bytes = (static_cast<int64_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
-            const bool fits     = forward_span_of(operand.shape, operand.stride, elems) && bytes > 0 &&
-                              elems <= std::numeric_limits<int64_t>::max() / bytes;
-            operand.observed_bytes = fits ? elems * bytes : 0;
+            int64_t elems = 0, bytes = 0;
+            const bool fits =
+                forward_span_of(operand.shape, operand.stride, elems) && packed_bytes_of(elems, t.dtype, bytes);
+            operand.observed_bytes = fits ? bytes : 0;
+            // A view a pack handed out holds no more than the producer it was read from.
+            if (api->dltensor_from_py_object_no_sync == buffer_dltensor_from_py_object) {
+                const int64_t held = py::cast<OperandBuffer *>(buffer)->producer_bytes();
+                if (held >= 0) operand.observed_bytes = std::min(operand.observed_bytes, held);
+            }
         }
         operand.observed_device_type = static_cast<int32_t>(t.device.device_type);
         operand.observed_device_id   = t.device.device_id;
@@ -924,9 +958,9 @@ class VariantPackNative {
                 ("variant-pack operand " + std::to_string(index) + " has no buffer to re-describe").c_str());
         }
         if (dtype_bits > 0) {
-            const int64_t own_bytes  = (static_cast<int64_t>(operand.dtype.bits) * operand.dtype.lanes + 7) / 8;
+            const int64_t own_bytes  = whole_slot_bytes(operand.dtype);
             const int64_t want_bytes = (static_cast<int64_t>(dtype_bits) * dtype_lanes + 7) / 8;
-            if (own_bytes == want_bytes) {
+            if (own_bytes > 0 && own_bytes == want_bytes) {
                 operand.dtype = DLDataType{static_cast<uint8_t>(dtype_code),
                                            static_cast<uint8_t>(dtype_bits),
                                            static_cast<uint16_t>(dtype_lanes)};
@@ -1030,14 +1064,15 @@ class VariantPackNative {
             // BYTES, not slots: a uint8 view spanning as many slots as a bf16
             // declaration covers half its bytes. A width the producer did not
             // spell (bits == 0) never qualifies.
-            const int64_t own_bytes = (static_cast<int64_t>(operand.dtype.bits) * operand.dtype.lanes + 7) / 8;
+            const int64_t own_bytes = whole_slot_bytes(operand.dtype);
             if (own_bytes <= 0) continue;
             if (want.preserve_extent) {
                 if (own_bytes == want.slot_bytes && want.dtype.bits > 0) operand.dtype = want.dtype;
                 if (want.shape.size() == 3 && operand.shape.size() != 3) {
-                    const int64_t elements = numel_of(operand.shape);
-                    const int64_t batches  = want.shape[0];
-                    if (operand_contiguous(i) && batches > 0 && elements % batches == 0) {
+                    int64_t elements      = 0;
+                    const int64_t batches = want.shape[0];
+                    if (checked_numel_of(operand.shape, elements) && operand_contiguous(i) && batches > 0 &&
+                        elements % batches == 0) {
                         const int64_t per_batch = elements / batches;
                         operand.ndim            = 3;
                         operand.shape           = {batches, per_batch, 1};
@@ -1074,10 +1109,11 @@ class VariantPackNative {
                 described.push_back(i);
                 continue;
             }
-            const int64_t own_span =
-                operand.stride.empty() ? numel_of(operand.shape) : span_of(operand.shape, operand.stride);
-            if (own_span != numel_of(operand.shape)) continue;
-            if (own_span * own_bytes < want.span * want.slot_bytes) continue;
+            // Only a dense buffer is its element count in slots: a strided one keeps its own description.
+            int64_t own_count = 0, own_total = 0;
+            if (!checked_numel_of(operand.shape, own_count) || (own_count > 0 && !operand_contiguous(i))) continue;
+            if (!packed_bytes_of(own_count, operand.dtype, own_total) || own_total < want.span * want.slot_bytes)
+                continue;
             operand.ndim   = static_cast<int32_t>(want.shape.size());
             operand.shape  = want.shape;
             operand.stride = want.stride;
@@ -1392,11 +1428,12 @@ read_buffer_extent_with_device(py::handle buffer, DLDevice *device) {
     // A byte count is only a byte RANGE when the buffer is dense; a carve
     // bounds-checked against a strided one would write outside the allocation.
     if (!is_dense(t)) return py::none();
-    int64_t numel = 1;
-    for (int d = 0; d < t.ndim; d++) numel *= t.shape[d];
-    const int64_t itemsize = (static_cast<int64_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
+    // A buffer whose bytes cannot be counted holds none.
+    int64_t numel = 0, bytes = 0;
+    const std::vector<int64_t> shape(t.shape, t.shape + t.ndim);
+    if (!checked_numel_of(shape, numel) || !packed_bytes_of(numel, t.dtype, bytes)) bytes = 0;
     if (device) *device = t.device;
-    return py::make_tuple(reinterpret_cast<int64_t>(static_cast<char *>(t.data) + t.byte_offset), numel * itemsize);
+    return py::make_tuple(reinterpret_cast<int64_t>(static_cast<char *>(t.data) + t.byte_offset), bytes);
 }
 
 py::object
