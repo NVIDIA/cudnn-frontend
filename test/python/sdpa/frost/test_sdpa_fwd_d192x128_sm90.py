@@ -296,23 +296,38 @@ def test_d192x128_engine_declines_what_it_does_not_serve(extra):
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", _DTYPES, ids=["fp16", "bf16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+@pytest.mark.parametrize("runtime", [False, True], ids=["static", "runtime"])
 @torch_fork_set_rng(seed=11)
-def test_d192x128_graph_api_offers_and_serves_the_engine(dtype, causal):
+def test_d192x128_graph_api_offers_and_serves_the_engine(dtype, causal, runtime):
     """Through the public graph API alone (no pinned family, no monkeypatch), a dense (192, 128) graph's ranked plans include
-    this engine, and selecting that plan runs it and matches the reference."""
+    this engine, and selecting that plan runs it and matches the reference. A runtime (pass-by-value) attn_scale writes the
+    static plan's bytes; a runtime value <= 0 is refused at execute."""
+    o = _graph_api_o(dtype, causal, runtime)
+    if runtime:
+        assert torch.equal(o.view(torch.uint8), _graph_api_o(dtype, causal, False).view(torch.uint8)), "runtime scale differs from the static plan"
+
+
+def _graph_api_o(dtype, causal, runtime):
     import cudnn
     from cudnn.engines import manifest
 
     engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_OWNER]
     io = {torch.float16: cudnn.data_type.HALF, torch.bfloat16: cudnn.data_type.BFLOAT16}[dtype]
     b, h_q, h_kv, s = 2, 8, 2, 640
+    torch.manual_seed(11)  # the static and runtime plans of one case see the same inputs
     q, k, v = _inputs(b, h_q, h_kv, s, s, dtype)
     o = torch.full((b, s, h_q, _DV), float("nan"), dtype=dtype, device="cuda").transpose(1, 2)
 
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     tq, tk, tv = (g.tensor_like(t) for t in (q, k, v))
-    to, _ = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, attn_scale=_SCALE, use_causal_mask=causal, generate_stats=False)
+    pack = {tq: q, tk: k, tv: v}
+    scale = _SCALE
+    if runtime:
+        scale = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        pack[scale] = torch.full((1, 1, 1, 1), _SCALE, dtype=torch.float32)
+    to, _ = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, attn_scale=scale, use_causal_mask=causal, generate_stats=False)
     to.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride()))
+    pack[to] = o
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
@@ -324,6 +339,12 @@ def test_d192x128_graph_api_offers_and_serves_the_engine(dtype, causal):
     g.check_support()
     g.build_plans()
     workspace = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
-    g.execute({tq: q, tk: k, tv: v, to: o}, workspace)
+    g.execute(pack, workspace)
     torch.cuda.synchronize()
     _check(o, None, q, k, v, is_causal=causal)
+    if runtime:
+        for bad in (-_SCALE, 0.0):
+            pack[scale] = torch.full((1, 1, 1, 1), bad, dtype=torch.float32)
+            with pytest.raises(ValueError, match="attn_scale"):
+                g.execute(pack, workspace)
+    return o

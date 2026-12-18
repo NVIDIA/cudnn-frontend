@@ -894,6 +894,7 @@ def test_split_domains_match_the_wired_lowerings():
         "sdpa_fwd_sm100_bi",
         "sdpa_fwd_sm100_bi_quad",
         "sdpa_fwd_sm100_bi_swap",
+        "sdpa_fwd_sm100_bi_lookahead",
         "sdpa_fwd_sm107_bi",
         "sdpa_fwd_sm107_bi_quad",
         "sdpa_fwd_sm107_bi_swap",
