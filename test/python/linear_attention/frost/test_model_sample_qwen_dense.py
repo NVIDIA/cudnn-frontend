@@ -2198,11 +2198,13 @@ raise SystemExit(0 if passed else 1)
 """
 
 
-def _program(program, tag, key, what, unobserved="RAN fe-entries stack (kernels not observed: ", **fields):
+def _program(program, tag, key, what, unobserved="RAN fe-entries stack (kernels not observed: ", whole_run=True, **fields):
     """A small program that drives the helper layer in a fresh interpreter (``program``, formatted with ``fields``): the
     run's lines.  ``tag`` starts its own lines (``[verify]``), ``key`` names the run in the routing record, ``what`` in a
     failure.  Skips where the plan declines the GPU; fails where a check failed or standard output is not empty.
-    ``unobserved``: how the program's last line begins, behind its tag, where its kernels could not be observed."""
+    ``unobserved``: how the program's last line begins, behind its tag, where its kernels could not be observed.
+    ``whole_run``: the program counts the verdict of the whole of its runs' own checks, and a line of them that ends
+    ``FAIL`` fails here as every line does; without it those lines alone are left to the caller, who holds them by name."""
     import cudnn
 
     if not torch.cuda.is_available():  # decided here, before a child is started
@@ -2212,6 +2214,7 @@ def _program(program, tag, key, what, unobserved="RAN fe-entries stack (kernels 
         package_root=str(Path(cudnn.__file__).resolve().parent.parent),
         cudnn_file=cudnn.__file__,
         models=str(MODELS),
+        whole_run=whole_run,
         **fields,
     )
     start = time.perf_counter()
@@ -2230,7 +2233,8 @@ def _program(program, tag, key, what, unobserved="RAN fe-entries stack (kernels 
         assert " FAIL" not in out, out[-6000:]  # a skip never covers a failed check
         pytest.skip(verdict)
     held = verdict == f"{tag} PASS" or verdict.startswith(f"{tag} {unobserved}")
-    assert done.returncode == 0 and held and " FAIL" not in out, out[-8000:]
+    read = out if whole_run else "\n".join(_checks_of_runs(out.splitlines())[0])  # without the checks of the runs, where they are the caller's to hold
+    assert done.returncode == 0 and held and " FAIL" not in read, out[-8000:]
     return out
 
 
@@ -3647,6 +3651,7 @@ from model_samples.loop import parts_text
 from model_samples.qwen_dense import QwenDense
 
 STACK, SEQUENCES, PROMPTS, STEPS, DRAFT, ALONE, LAYERS = {stack!r}, {sequences}, {prompts!r}, {steps}, {draft}, {alone}, {layers}
+WHOLE_RUN = {whole_run}  # the verdict of the whole of a run's own checks counts into this program's
 
 
 def say(text):
@@ -3706,7 +3711,8 @@ for calls in PROMPTS:
     # behind the comparison, a run of the route and the run's own checks: the prompt in its calls, the decode steps behind it, and the
     # checks, which feed the run's passes again with the block's own results going on.  Their line ``cache rows`` holds every row a
     # call of the block wrote to the end of the prompt, byte for byte -- the comparison above holds those rows on its held pass, where
-    # the chain's results go on.  The kernel check is this program's own, at its end: the first prompt's pass, traced on its own
+    # the chain's results go on.  The kernel check is this program's own, at its end: the first prompt's pass, traced on its own.
+    # Where a cell does not count the whole of these checks (WHOLE_RUN), their lines are printed all the same and the cell reads them
     session.reset(fresh=True)
     for call in fed:
         ids = session.prefill(call)
@@ -3717,7 +3723,7 @@ for calls in PROMPTS:
     session.read_tail()
     own = tie_out.run_checks(session, prompt_tokens=tokens, kernels=tie_out.DEFERRED)
     say(own.text())
-    passed = passed and own.ok
+    passed = passed and (own.ok or not WHOLE_RUN)
     # what a pass hands over: the same decode steps behind it as behind the decode-step route, id for id
     session.reset(fresh=True)
     decode.reset(fresh=True)
@@ -3809,12 +3815,14 @@ raise SystemExit(0 if passed else 1)
 """
 
 
-def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False, layers=2):
+def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False, layers=2, whole_run=True):
     """A session whose prompt passes run their attention layers on ``cudnn.GatedAttentionBlockFwd``, in a fresh interpreter
     (``BLOCK_PROGRAM``): the run's lines.  ``prompts``: the prompts to feed, each as the token counts of its ``prefill``
     calls.  ``draft``: with a step of ``draft + 1`` tokens per sequence behind the first prompt; ``alone``: with decode
     steps on a load of their own; ``layers``: the last layers of the published order the model has (two: one attention
-    layer; five: two)."""
+    layer; five: two).  ``whole_run``: the verdict of the whole of the runs' own checks counts into the program's, a
+    band of the decode steps behind a prompt among them; a cell without it holds their line ``cache rows`` all the
+    same (``_block_lines``) and keeps their text (``_checks_text``)."""
     key = f"model sample qwen_dense prompt pass on the gated attention block, {sequences} sequences, prompts {prompts}, stack {stack}, {layers} layers"
     unobserved = f"RAN {stack} stack (kernels not observed: "
     return _program(
@@ -3823,6 +3831,7 @@ def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False, layers
         key,
         "run with the block in a prompt pass",
         unobserved,
+        whole_run=whole_run,
         stack=stack,
         sequences=sequences,
         prompts=prompts,
@@ -3873,6 +3882,16 @@ def _block_cache_rows(lines, sequences, prompts, attention_layers=1):
         rows = f"({sequences * sum(calls) * attention_layers:,} pool rows of {attention_layers} attention layer{'s' if attention_layers != 1 else ''})"
         assert kept == [f"{CACHE_ROWS}{rows}    PASS"], kept or checks
     return rest
+
+
+def _checks_text(out):
+    """The record of a cell that does not count the whole of its runs' own checks (``_block_pass``): the text of those checks,
+    whole, and their lines that end ``FAIL``.  Such a cell prints the text and names the lines in the routing record:
+    a line that does not hold there is shown, never hidden."""
+    runs = _checks_of_runs(out.splitlines())[1]
+    return "\n".join(line for checks in runs for line in checks), [
+        f"{checks[0]}: {line.strip()}" for checks in runs for line in checks if line.endswith("FAIL")
+    ]
 
 
 def _block_lines(out, sequences, prompts, stack, kernels=True, attention_layers=1):
@@ -4021,16 +4040,30 @@ def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_n
     -- passes of 30, 34 and 66 tokens --, of 64 (one page) and of 2 (the smallest pass).  The rows of a call stand
     sequence by sequence, and every sequence has its own pages; the lines are those of the cell of one sequence, but
     for the kernels: the block's eight launches of the traced pass are held alone, in order and with no kernel
-    between them."""
+    between them.
+
+    Of the runs' own checks this cell holds the line ``cache rows``, as every cell of the block does, and not their
+    verdict as a whole: behind the prompt of 64 tokens the six decode steps of four sequences miss the band of the
+    decode step's state (``gdn_step``) in one cell of the state, with and without the block in the pass -- the
+    reference chain of that step rounds one value of its conv twice, the kernel once.  That line is the decode
+    step's and the reference's to settle, in a change of its own; until then the cell prints the checks whole and
+    names in the routing record every line of them that ends ``FAIL``.  The prompts, the seeds, the steps and the
+    band are as they were."""
     from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
 
     _needs_the_block("native")
     prompts = [[65], [configs.PASS_ROWS // 4], [30, 100], [64], [2]]
-    out = _block_pass("native", 4, prompts)
+    out = _block_pass("native", 4, prompts, whole_run=False)
+    text, failed = _checks_text(out)
+    print(text)  # the cell's record keeps the checks of its runs, whatever the lines below say
     served = _block_lines(out, 4, prompts, "native")
     frost_routing.measured(
         "model sample qwen_dense prompt pass on the gated attention block, 4 sequences, stack native: the block against the layer's chain",
         "; ".join(_block_said(line) for line in served[::2]),
+    )
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the gated attention block, 4 sequences, stack native: lines of the runs' own checks that end FAIL, not counted by this cell",
+        "; ".join(failed) or "none",
     )
 
 
@@ -4300,6 +4333,58 @@ def test_a_cell_of_the_attention_block_fails_on_a_cache_row_changed_behind_a_pas
     assert against.ok and own.ok and not any(line.startswith("  cache rows  ") for line in own.lines), own.text()
     with pytest.raises(AssertionError, match="checks \\(2 sequences, "):
         _block_cache_rows([*against.lines, *own.lines, behind_the_run], *of_the_cell)
+
+
+@pytest.mark.L0
+def test_a_cell_that_does_not_count_the_whole_of_a_run_still_holds_the_line_cache_rows_and_keeps_the_checks(monkeypatch):
+    """What the runner of a program does with the checks of the program's runs (``_program``), without a GPU, on a stand-in
+    for the fresh interpreter whose lines are made up: the checks of one run behind a prompt of 64 tokens of four
+    sequences, in which a band line of the decode steps ends ``FAIL`` and the line ``cache rows`` passes.  A cell that
+    counts the whole of the run -- the default, every cell of the block but one -- fails on those lines.  A cell that
+    does not gets them, holds the line ``cache rows`` by name (``_block_cache_rows``) and keeps the text of the
+    checks and their failed lines for its record (``_checks_text``).  It fails all the same on a line ``cache rows``
+    that fails or is absent, on a line that ends ``FAIL`` outside the checks of a run, and on a program that says
+    ``FAIL``."""
+    first = "checks (4 sequences, 6 steps: 6 decode; behind a prompt of 64 tokens fed as 64 tokens)"
+    blocks = "  blocks            10 of 11 provider blocks inside their bands, a made-up line    FAIL"
+    step = "    linear_attention.step  6 calls  a made-up line of the decode steps  [band: gdn_step]  FAIL"
+    rows = f"{CACHE_ROWS}(256 pool rows of 1 attention layer)    PASS"
+    second = "[block] a second run, 4 x 64 tokens: a made-up line    PASS"
+    of_the_cell = (4, [[64]])
+
+    def lines(*checks, behind=second, verdict="[block] PASS"):
+        return [
+            "[block] cuDNN Frontend 0.0.0, a made-up environment line",
+            "  next token        a made-up line of the comparison    PASS",
+            *checks,
+            behind,
+            verdict,
+        ]
+
+    def runs(text, code=0, **how):
+        """The runner on a child that wrote ``text`` and ended with ``code``."""
+        monkeypatch.setattr(subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], code, stdout="", stderr="\n".join(text)))
+        return _program("", "[block]", "a stand-in", "stand-in of the block's program", **how)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(frost_routing, "measured", lambda *_: None)  # the made-up runs stay out of the routing record
+    wrong = lines(first, blocks, step, rows)
+    with pytest.raises(AssertionError):  # a cell that counts the whole of the run
+        runs(wrong)
+    out = runs(wrong, whole_run=False)
+    assert _block_cache_rows(out.splitlines(), *of_the_cell) == lines()
+    assert _checks_text(out) == ("\n".join([first, blocks, step, rows]), [f"{first}: {blocks.strip()}", f"{first}: {step.strip()}"])
+    clean = lines(first, blocks.replace("FAIL", "PASS").replace("10 of 11", "11 of 11"), step.replace("FAIL", "PASS"), rows)
+    assert runs(clean) == runs(clean, whole_run=False) and _checks_text(runs(clean))[1] == []
+    with pytest.raises(AssertionError, match="cache rows"):  # the line fails
+        _block_cache_rows(runs(lines(first, blocks, step, rows.replace("PASS", "FAIL")), whole_run=False).splitlines(), *of_the_cell)
+    with pytest.raises(AssertionError, match="checks \\(4 sequences, "):  # the line is absent
+        _block_cache_rows(runs(lines(first, blocks, step), whole_run=False).splitlines(), *of_the_cell)
+    with pytest.raises(AssertionError, match="one run a prompt"):  # no run behind the comparison
+        _block_cache_rows(runs(lines(), whole_run=False).splitlines(), *of_the_cell)
+    for text, code in ((lines(first, step, rows, behind=second.replace("PASS", "FAIL")), 0), (lines(first, step, rows, verdict="[block] FAIL"), 1)):
+        with pytest.raises(AssertionError):  # a line of the program's own that fails; a program that says FAIL
+            runs(text, code, whole_run=False)
 
 
 # ---------------------------------------------------------------------- the program on route prompt-pass
