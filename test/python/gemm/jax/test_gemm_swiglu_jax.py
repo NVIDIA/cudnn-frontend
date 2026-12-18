@@ -34,6 +34,7 @@ def swiglu_block_ref(ab12_ref, n):
     return ab12_ref[:, input_idx] * (gate * sigmoid)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_swiglu_block_ref_large_gates(dtype):

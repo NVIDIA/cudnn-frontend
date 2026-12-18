@@ -14,7 +14,7 @@ pytest.importorskip("cudnn._jax", exc_type=ImportError)
 from cudnn.frost import device
 from cudnn.linear_attention import jax_api
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @dataclass(frozen=True)

@@ -59,6 +59,7 @@ def _native_pack(facts):
     return pack
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d,dv,split,dtype,output",
     [
@@ -84,6 +85,7 @@ def test_native_fp8_matches_actual_host_and_python(d, dv, split, dtype, output):
             assert combined.pop() == combine
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "d_qk,d_v,block_output",
@@ -101,6 +103,7 @@ def test_native_fp8_wide_binding_rejects_unsupported_contracts(d_qk, d_v, block_
         cudnn._pybind_module._SdpaDenseBinder(spec)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "role,kind", [(r, k) for r in prep._QUANT_ROLES for k in ("dtype", "device", "null", "alignment", "shape", "span", "workspace")] + [("amax_o", "q_alias")]
 )
@@ -166,6 +169,7 @@ def test_native_fp8_graph_rebinds_scales_and_replays(d, dv, split, output, monke
     graph.reset()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("missing", prep._QUANT_ROLES)
 @pytest.mark.parametrize("split", [1, 4])
 def test_native_fp8_omitted_scalars_use_current_workspace(missing, split, monkeypatch):

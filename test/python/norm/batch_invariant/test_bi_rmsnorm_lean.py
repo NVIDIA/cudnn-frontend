@@ -21,6 +21,7 @@ import rmsnorm_lean_cases
 LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_generated_cases_are_current():
     with open(rmsnorm_lean_cases.CASES_PATH) as f:

@@ -17,6 +17,7 @@ from cudnn.gemm.frost.fusion_ir import Axis, FusionOp, IndexExpr, IndexMap
 from cudnn.gemm.frost.graph_analyzer import matrix_axis_index
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("shape", [(3, 4), (2, 3, 4), (2, 3, 3, 4), (2, 1, 3, 3, 4), (1, 2, 1, 3, 3, 4)])
 def test_frost_logical_index_coordinate_grid(shape):
@@ -33,6 +34,7 @@ def test_frost_logical_index_coordinate_grid(shape):
         assert expressions[axis].evaluate({coordinate: 1001}) == 1001
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("shape,axis", [((), 0), ((2,), 0), ((2, 0), 0), ((2, 3), -1), ((2, 3), 2), ((1 << 62, 4, 2, 3), 0)])
 def test_frost_logical_index_invalid_geometry(shape, axis):
@@ -41,6 +43,7 @@ def test_frost_logical_index_invalid_geometry(shape, axis):
         matrix_axis_index(shape, axis)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "op,value,operand",
@@ -59,6 +62,7 @@ def test_frost_logical_index_invalid_expression(op, value, operand):
         IndexExpr(op, value, operand)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_logical_index_composition_and_validation():
     """Pin structural substitution, constant simplification and Int64 bounds."""
@@ -86,6 +90,7 @@ def test_frost_logical_index_composition_and_validation():
         FusionOp("gen_index", index_expr=IndexExpr.coordinate(Axis.GROUP))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("axis", [1, 2])
 def test_frost_logical_index_legacy_ir(axis):
@@ -98,6 +103,7 @@ def test_frost_logical_index_legacy_ir(axis):
     assert legacy == mapped
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("axis", [Axis.M, Axis.N, Axis.BATCH])
 def test_frost_index_fragment_uniformity_is_layout_owned(axis):
@@ -113,6 +119,7 @@ def test_frost_index_fragment_uniformity_is_layout_owned(axis):
     assert _render_index_expr(expr.floor_div(3).modulo(5), {axis: "coordinate"}) == "((cutlass.Int64(coordinate) // 3) % 5)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "axes", [(), ((Axis.M, ()),), ((Axis.M, ("r",)), (Axis.M, ("r",))), ((Axis.M, ("r",)), (Axis.N, ("c", "c + 1"))), (("M", ("r",)),), ((Axis.M, ("",)),)]
@@ -123,6 +130,7 @@ def test_frost_index_fragment_invalid_coordinates(axes):
         _FragmentCoordinates(axes)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_index_fragment_rejects_missing_axis_or_vector_size():
     """Reject expressions or vector sizes incompatible with the caller fragment."""
@@ -276,6 +284,7 @@ compiled = cute.compile(entry, fake_aux, fake_output, options="--enable-tvm-ffi"
     torch.testing.assert_close(output, torch.zeros_like(output), atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("shape,target", [((2, 3, 4), (2, 12)), ((2, 1, 3, 4), (4, 6)), ((1, 6), (2, 3))])
 def test_frost_index_map_reshape_and_composition(shape, target):
@@ -299,6 +308,7 @@ def test_frost_index_map_reshape_and_composition(shape, target):
     assert mapping.compose(IndexMap.identity(target)) == mapping
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_index_map_broadcast_and_arithmetic():
     """Broadcast need not be invertible; constant arithmetic remains exact Int64."""

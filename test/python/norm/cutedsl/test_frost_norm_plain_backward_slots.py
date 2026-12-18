@@ -60,6 +60,7 @@ def test_plain_route_gradients(variant, dtype, rows, cols):
         assert err <= 3e-2, f"{what}: rel {err:.2e}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_plain_route_slot_count_does_not_follow_every_row_count():
     """The slot count is a compile-key value: it must not change with each new row count (one JIT compile per batch)."""

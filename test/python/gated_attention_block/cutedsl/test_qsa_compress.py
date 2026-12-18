@@ -260,6 +260,7 @@ def _sentinel(batch, nb, dtype):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d, rope_dim, pool, threads, match",
     [
@@ -275,11 +276,13 @@ def test_validate_compress_shape_rejects(d, rope_dim, pool, threads, match):
         validate_compress_shape(d, rope_dim, pool, threads)
 
 
+@pytest.mark.cpu_only_test
 def test_validate_compress_shape_accepts_the_indexer_geometry():
     validate_compress_shape(_D, _ROPE, _POOL, 128)
     validate_compress_shape(_D, 0, 1, 128)
 
 
+@pytest.mark.cpu_only_test
 def test_moved_bytes_is_pool_plus_one_rows_per_block():
     # 8192 blocks x (4 rows in + 1 row out) x 256 B = 10 MiB at S = 32768.
     assert moved_bytes(1, 32768, _D) == 8192 * 5 * _D * 2 == 10 * 1024 * 1024
@@ -287,6 +290,7 @@ def test_moved_bytes_is_pool_plus_one_rows_per_block():
     assert moved_bytes(2, 3, _D) == 0
 
 
+@pytest.mark.cpu_only_test
 def test_compile_rejects_unsupported_dtypes():
     with pytest.raises(ValueError, match="bf16/f16"):
         compile_qsa_compress(dtype=torch.float32, d=_D, rope_dim=_ROPE)
