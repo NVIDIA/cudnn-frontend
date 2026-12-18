@@ -331,7 +331,7 @@ class SparseScoreRecomputeSm90:
         storage = smem.allocate(SharedStorage)
 
         mbar_Q_ptr = storage.mbar_Q.data_ptr()
-        if warp_idx == 0:
+        if tidx == 0:
             cute.arch.mbarrier_init(mbar_Q_ptr, 1)
         cute.arch.sync_threads()
 
