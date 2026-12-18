@@ -13,7 +13,7 @@ from cudnn.graph_types import NodeType
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace, WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze, to_buffer_dtype
-from .engine import check_layouts_compact, cutile_la_gate, expect_table
+from .engine import check_layouts_compact, cutile_la_gate, expect_table, require_tileiras
 
 GATE_LOWER_BOUND_RANGE = (-5.0, 0.0)
 
@@ -69,6 +69,8 @@ class KdaCuTilePlan(CompiledPlan):
         ]
         if node.params.get("use_beta_sigmoid", False):
             regions.append(("beta_sig", layout.add(total * HV * 4), f32, (total, HV)))
+        if node.params.get("safe_gate", False) and to_buffer_dtype(g.get_data_type()) != f32:
+            regions.append(("g_cast", layout.add(total * HV * K * 4), f32, (total, HV, K)))
         if self.is_bwd:
             regions.append(("o", layout.add(total * HV * V * isz), io, (total, HV, V)))
         if l2norm:
@@ -253,4 +255,5 @@ class KdaCuTileEngine(BaseEngine):
             raise NotImplementedError(f"KdaCuTileEngine: gate_lower_bound must be in [{low}, {high}) (chunk_kda log-gate floor), got {gate_lower_bound}")
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
+        require_tileiras("KdaCuTileEngine")  # a replayed (engine_id, knobs) record reaches here without check_support
         return KdaCuTilePlan(graph)

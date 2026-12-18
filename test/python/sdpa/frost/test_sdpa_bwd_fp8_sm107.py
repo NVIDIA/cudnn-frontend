@@ -248,6 +248,7 @@ def test_graph_declines_cleanly_until_a_row_serves_it():
 # =========================================================================== registration / capabilities (host)
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
@@ -263,6 +264,7 @@ def test_engine_is_registered_and_offered_by_default():
     assert FROST_SDPA_BWD_ID_BASE + slot.slot == _ENGINE_ID
 
 
+@pytest.mark.cpu_only_test
 def test_engine_name_grammar():
     """``engine_name`` grows an ``fp8=`` arm like the forward's (plan s7); until it does the literal name is the contract."""
     import inspect
@@ -276,6 +278,7 @@ def test_engine_name_grammar():
     assert _spec().name == _ENGINE
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_match_what_is_implemented():
     """The row must not claim anything the adapter would refuse at build, and it must claim the contract it implements.
     The v1 deferrals (plan Q4 / PR-2c) are pinned False: each flips with its accept test here and a tracker line."""
@@ -324,6 +327,7 @@ def _decline_reason(monkeypatch, engine=_ENGINE, cc=_RUBIN_CC, **kw):
     return mismatch(spec.capabilities, facts)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -363,29 +367,35 @@ def test_served_graph_passes_the_row_probe(monkeypatch, kw):
     assert _decline_reason(monkeypatch, **kw) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [128, 192, 512])
 def test_reject_other_head_dims(monkeypatch, d):
     assert _decline_reason(monkeypatch, d=d) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_rectangular_head_dims(monkeypatch):
     assert _decline_reason(monkeypatch, d=256, d_v=128) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_gqa_ratio_not_integer(monkeypatch):
     assert _decline_reason(monkeypatch, h=6, hkv=4) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_e5m2_payloads(monkeypatch):
     """E4M3 only: the pre-port body has no E5M2 arm and config_sm107 raises on it -- the row must decline first."""
     assert _decline_reason(monkeypatch, fp8=_E5M2) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_gradient_dtype_mismatch(monkeypatch):
     """dQ / dK / dV share one dtype (``uniform_out_dtype``)."""
     assert _decline_reason(monkeypatch, grad_dtypes=(_FP8, _BF16, _FP8)) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_half_gradients_follow_the_out_dtypes_domain(monkeypatch):
     """bf16 gradients on the fp8 graph (what the backend allows on Blackwell) are served iff the row lists BFLOAT16 in
     ``out_dtypes`` -- the pre-quantization output the bitwise A/B against the pre-port kernel uses (config_sm107
@@ -397,23 +407,28 @@ def test_half_gradients_follow_the_out_dtypes_domain(monkeypatch):
         assert reason is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_half_o_payload(monkeypatch):
     """O is an FP8 PAYLOAD (it carries descale_o); a half O breaks payload uniformity."""
     assert _decline_reason(monkeypatch, o_dtype=_BF16) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_right_band_widening(monkeypatch):
     assert _decline_reason(monkeypatch, causal=False, right_bound=16) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_sink(monkeypatch):
     assert _decline_reason(monkeypatch, sink=True) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_decode_shaped(monkeypatch):
     assert _decline_reason(monkeypatch, s=1, skv=256, causal=False) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_non_bshd_layout(monkeypatch):
     assert _decline_reason(monkeypatch, stride_fn=_bhsd) is not None
 
@@ -422,6 +437,7 @@ _BR_RAGGED_SQ_SHAPES = [(500, 1024), (300, 1000), (129, 256)]
 _BR_RAGGED_SQ_IDS = ["500x1024", "300x1000", "129x256"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sq,skv", _BR_RAGGED_SQ_SHAPES, ids=_BR_RAGGED_SQ_IDS)
 def test_reject_bottom_right_with_ragged_s_q(monkeypatch, sq, skv):
     """Bottom-right causal with ``S_q % 128 != 0`` is DECLINED on this row, not served: the fp8 body derives the diagonal
@@ -451,6 +467,7 @@ def test_reject_bottom_right_with_ragged_s_q(monkeypatch, sq, skv):
     assert mismatch(_spec(_HALF_ENGINE).capabilities, facts) is None
 
 
+@pytest.mark.cpu_only_test
 def test_bottom_right_alignment_claim_mirrors_the_adapter_pad():
     """``Capabilities.bottom_right_s_q_multiple`` MIRRORS the body's ABI (frost-engine-contract s8b': a row field that mirrors
     adapter / body data is pinned per row): the fp8 body threads ``seqlen_q_real`` now, so the fp8 row claims any S_q like the half
@@ -462,6 +479,7 @@ def test_bottom_right_alignment_claim_mirrors_the_adapter_pad():
     assert _spec(_HALF_ENGINE).capabilities.bottom_right_s_q_multiple == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sq,skv", _BR_RAGGED_SQ_SHAPES, ids=_BR_RAGGED_SQ_IDS)
 def test_fp8_adapter_admits_bottom_right_with_ragged_s_q(sq, skv):
     """The adapter's own ``check_support`` ADMITS bottom-right causal at a ragged S_q (the body derives the diagonal and the
@@ -480,6 +498,7 @@ def test_fp8_adapter_admits_bottom_right_with_ragged_s_q(sq, skv):
     assert _adapter(SdpaBwdDslSm107Fp8, sq=sq, skv=skv, b=1, hq=2, dt=_T_E4M3, grad_dt=_T_E4M3, is_causal=True).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_padding_mask_follows_the_padded_claim(monkeypatch):
     """A graph padding mask carries ``seq_len_q`` and ``seq_len_kv`` by construction (the frontend requires both); the fp8
     body takes ONE uniform real kv length (``seqlen_kv_real``) and no per-batch Q length, so the row declines the graph form
@@ -492,6 +511,7 @@ def test_padding_mask_follows_the_padded_claim(monkeypatch):
         assert reason is not None
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_adapter_admits_per_batch_kv_lengths():
     """The fp8 body's padded-mask arm reads ``seq_kv_lens[b]`` now (its appended ``seq_kv_lens_tensor`` operand, the f16 body's
     ``_resolve_seqlen_kv``), so the adapter ADMITS a plan built with ``seq_kv_lens_present=True`` like the half row
@@ -509,6 +529,7 @@ def test_fp8_adapter_admits_per_batch_kv_lengths():
     assert _adapter(SdpaBwdDslSm107Fp8, dt=_T_E4M3, grad_dt=_T_E4M3, thd=True, max_total_seq_len_q=1024, max_total_seq_len_kv=1024).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_follows_the_claim(monkeypatch):
     reason = _decline_reason(monkeypatch, deterministic=True)
     if _spec().capabilities.deterministic:
@@ -517,12 +538,14 @@ def test_deterministic_follows_the_claim(monkeypatch):
         assert reason is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (12, 0), (9, 0)], ids=["sm100", "sm103", "sm120", "sm90"])
 def test_reject_other_arch_lines(monkeypatch, cc):
     reason = _decline_reason(monkeypatch, cc=cc)
     assert reason is not None and f"SM{_SM_RANGE[0]}-{_SM_RANGE[1]}" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_foreign_quantization_families(monkeypatch):
     """The fp8 row declines the half ``sdpa_backward`` and the block-scale ``sdpa_mxfp8_backward`` (the family gate)."""
     from cudnn.sdpa import graph_analyzer as ga
@@ -2162,6 +2185,7 @@ def test_causal_bottom_right_ragged_s_q_is_served(ds_knob, sq, skv):
 # --------------------------------------------------------------------------- the GQA fold rounds ONCE: fp32 per-Q-head partials (host) + one fold / one setup launch
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_gqa_partials_are_fp32_on_the_e4m3_chain_and_bf16_otherwise(monkeypatch, ds_knob):
     """Under GQA the fp8 row's per-Q-head dK / dV partials are fp32 on the e4m3-dS chain -- the main kernel is loaded at
     ``dtype_o = DTYPE_FP32`` (dV_true stored UNROUNDED) and the dK record's ``EPI_DESCALE`` output is fp32 -- so the fold's
@@ -2200,6 +2224,7 @@ def test_fp8_gqa_partials_are_fp32_on_the_e4m3_chain_and_bf16_otherwise(monkeypa
     assert sum(ws_align(math.prod(s) * dt.itemsize) for n, (s, dt) in plan_gqa.items() if n in ("dv_part", "dk_part")) == ws_align(bytes_part // 2) * 2
 
 
+@pytest.mark.cpu_only_test
 def test_fp32_dv_partial_config_fits_the_rubin_cap_only_with_the_e4m3_ds_ring():
     """``dtype_o = DTYPE_FP32`` on the fp8 body: the dV staging aliasing K + V grows to 128 KiB (``BPE_O = 4``, 32-element 128-B
     rows, 8 TMA subtiles), 322 KiB of slabs -- 1 KiB under the 325 KiB usable -- with every tcgen05 descriptor root where it
@@ -2226,6 +2251,7 @@ def test_fp32_dv_partial_config_fits_the_rubin_cap_only_with_the_e4m3_ds_ring():
         cfg.make_cfg_d256_bwd(cfg.TemplateParams(dtype_qkv=DTYPE_BF16, dtype_o=DTYPE_FP32), cfg.FAMILY_F16)
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_fp32_output_is_the_descale_or_block_scale_partial_only():
     """The stage-3 template's fp32 D is a per-Q-head true-unit partial and nothing else: ``validate_matmul_params`` admits
     ``dtype_out = DTYPE_FP32`` with ``EPI_DESCALE`` on the per-tensor fp8 arm and with ``EPI_NONE`` on the BLOCK-SCALE arm (whose MMA
@@ -2334,7 +2360,7 @@ for c in cands:
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
 sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-sass = kernel_sass(sass, "cudnn_kernel_fold_quant_pair_kernel")
+sass = kernel_sass(sass, "cudnn_kernel_cutlass_fold_quant_pair_kernel")
 def cnt(pat):
     rx = re.compile(pat)
     return sum(1 for ln in sass if rx.search(ln))
@@ -2344,6 +2370,7 @@ for key, pat in (("LDG128", r"LDG\\.E\\.128"), ("LDG64", r"LDG\\.E\\.64"), ("LDG
 """
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_fold_pass_geometry_is_one_aligned_load_per_partial_on_a_persistent_grid():
     """The helpers the fold hosts size their launch with: one 16-byte load per partial per thread (4 fp32 / 8 bf16 elements), work
     items of ``threads x vec`` elements, and a persistent CTA count capped at ``FOLD_QUANT_CTAS_PER_SM`` CTAs of 256 threads per SM
@@ -2368,6 +2395,7 @@ def test_fp8_fold_pass_geometry_is_one_aligned_load_per_partial_on_a_persistent_
     assert C.fold_quant_pair_ctas(1, 1, 204) == (1, 1)
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_prepared_host_compile_takes_the_device_sm_count_without_a_default():
     """The two fp8 host-compile entries size the fold passes' persistent grid on ``sm_count`` -- the device's multiprocessor count,
     a plan fact the caller reads from the device and folds into the cache key.  A placeholder default would compile a CORRECT
@@ -2409,6 +2437,7 @@ def _assert_fold_amax_handoff(body):
     assert phase == "published", "missing cross-warp handoff to global amax"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_fp8_fold_pass_sass_reads_128_bit_vectors_and_folds_one_atomic_per_cta(tmp_path):
     """Compile and disassemble the FP8 fold for the paired dK/dV gradient outputs."""
@@ -2427,7 +2456,7 @@ def test_fp8_fold_pass_sass_reads_128_bit_vectors_and_folds_one_atomic_per_cta(t
     assert proc.returncode == 0, f"sm_107a trace-compile of fold_quant_pair_host failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
     out = proc.stdout.splitlines()
     ptx = next(dump.glob("*.ptx")).read_text()
-    _, body = ptx_entry(ptx, "cudnn_kernel_fold_quant_pair_kernel")
+    _, body = ptx_entry(ptx, "cudnn_kernel_cutlass_fold_quant_pair_kernel")
     _assert_fold_amax_handoff(body)
     # Remove one CTA sync at a time. The other output arm must not mask the missing handoff.
     for barrier in _CTA_SYNC.finditer(body):
@@ -2645,6 +2674,7 @@ def test_native_d192_fp8_backward_rebind_and_replay(ds_knob, grad_dtype, shape, 
     verify(snapshot(refreshed))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "dims,accepted", [((192, 128), True), ((256, 256), True), ((128, 128), False), ((192, 192), False), ((256, 128), False), ((256, 192), False)]
 )

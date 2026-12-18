@@ -12,6 +12,8 @@
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant nvfp4_b32 [--residual] --hidden 4096
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --pdl --impls cudnn_bi flashinfer --rows 1 64
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant fp8_1x128 --residual --fp32-sum --hidden 4096
+    python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --heads 32 --hidden 128 --rows 1 64 4096
+    python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --gemma [--residual --fp32-sum] --hidden 4096
 
 Implementations:
 
@@ -44,8 +46,16 @@ codes with FP32 scales laid out by column at a column stride of the row count ro
 is also an output; with ``--residual`` the sum is written over the residual, and ``flashinfer`` is
 ``fused_add_rmsnorm_fp8_block_quant``, which normalizes the FP32 sum as the cuDNN graphs do with ``--fp32-sum``.
 
-All implementations of one hidden size share the weight and the rows; each row count takes the
-leading rows. Every call is captured ``--calls`` times into one CUDA graph, which is replayed
+With ``--heads N`` the rows are QK-norm head views: X is the leading N heads of each token of a fused projection of
+``N + 2 * max(N // 4, 1)`` heads of ``--hidden`` elements (the query heads of a grouped-query QKV projection), each row
+count is a token count, and Y is packed; ``flashinfer`` is ``flashinfer.norm.rmsnorm`` over the same 3-D view.
+
+With ``--gemma`` the scale is zero-centered, ``1 + w``: the cuDNN graphs scale by the virtual FP32 sum of the weight
+and a graph constant 1, and ``flashinfer`` is ``gemma_rmsnorm`` (also over head views) or ``gemma_fused_add_rmsnorm``.
+FlashInfer has no Gemma op with a quantization.
+
+All implementations of one hidden size share the weight and the rows, and those of one row count every
+other buffer (updated in place by each in turn); each row count takes the leading rows. Every call is captured ``--calls`` times into one CUDA graph, which is replayed
 ``--replays`` times per round; rounds visit the implementations in rotating order and the report
 gives the median time per call, the median of the per-round ratios to ``cudnn_bi``, and the
 coefficient of variation of each implementation across rounds. Lock the SM and memory clocks before
@@ -75,6 +85,24 @@ _PDL = False
 _FP32_SUM = False
 
 
+#: ``--gemma``: the graphs scale by ``1 + w`` in FP32, the zero-centered scale of Gemma models.
+_GEMMA = False
+
+
+def _scale(graph, w, lead):
+    """The rmsnorm scale of a graph over the weight ``w`` viewed with ``lead`` unit axes, and its bindings: the weight, or
+    with ``--gemma`` the virtual FP32 sum of the weight and a graph constant 1."""
+    view = w.view(*lead, -1)
+    wt = graph.tensor_like(view)
+    if not _GEMMA:
+        return wt, {wt: view}
+    ones = [1] * view.dim()
+    one = graph.tensor_scalar(1.0, cudnn.scalar_type.RUNTIME_PARAM).set_dim(ones).set_stride(ones).set_data_type(cudnn.data_type.FLOAT)
+    scale = graph.add(wt, one)
+    scale.set_data_type(cudnn.data_type.FLOAT).set_dim(list(view.shape)).set_stride(list(view.stride()))
+    return scale, {wt: view}
+
+
 def _residual_sum(graph, xt, rt, x):
     """``(the norm's input, the stored sum)`` of the residual add of ``xt`` and ``rt``."""
     total = graph.add(xt, rt)
@@ -89,10 +117,12 @@ def _residual_sum(graph, xt, rt, x):
 def _graph(x, w, out, eps, batch_invariant):
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt = graph.tensor_like(x)
-    wt = graph.tensor_like(w.view(1, -1))
-    et = graph.tensor_like(torch.full((1, 1), eps, dtype=torch.float32), name="epsilon")
+    lead = [1] * (x.dim() - 1)
+    wt, w_bindings = _scale(graph, w, lead)
+    eps_cpu = torch.full((1, *lead), eps, dtype=torch.float32)
+    et = graph.tensor_like(eps_cpu, name="epsilon")
     y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=et, enable_pdl=_PDL and batch_invariant)
-    y.set_output(True).set_data_type(out.dtype)
+    y.set_output(True).set_data_type(out.dtype).set_dim(list(out.shape)).set_stride(list(out.stride()))
     if batch_invariant:
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build([cudnn.heur_mode.A])
@@ -100,21 +130,22 @@ def _graph(x, w, out, eps, batch_invariant):
     if batch_invariant and engine != "batch_invariant_rmsnorm":
         raise RuntimeError(f"BATCH_INVARIANT selected {engine!r}")
     workspace = torch.empty(graph.get_workspace_size(), device=x.device, dtype=torch.uint8)
-    bindings = {xt: x, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32), y: out}
+    bindings = {xt: x, **w_bindings, et: eps_cpu, y: out}
     return engine, partial(graph.execute, bindings, workspace)
 
 
 def _flashinfer(x, w, out, eps):
     import flashinfer
 
-    return "flashinfer", partial(flashinfer.norm.rmsnorm, x, w, eps, out=out, enable_pdl=_PDL)
+    norm = flashinfer.norm.gemma_rmsnorm if _GEMMA else flashinfer.norm.rmsnorm
+    return "flashinfer", partial(norm, x, w, eps, out=out, enable_pdl=_PDL)
 
 
 def _add_graph(x, residual, w, eps, batch_invariant):
     """``residual = x + residual; x = rmsnorm(residual)`` in place, as one graph."""
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt, rt = graph.tensor_like(x), graph.tensor_like(residual)
-    wt = graph.tensor_like(w.view(1, -1))
+    wt, w_bindings = _scale(graph, w, [1])
     et = graph.tensor_like(torch.full((1, 1), eps, dtype=torch.float32), name="epsilon")
     total, stored = _residual_sum(graph, xt, rt, x)
     y, _ = graph.rmsnorm(
@@ -128,14 +159,15 @@ def _add_graph(x, residual, w, eps, batch_invariant):
     if batch_invariant and engine != "batch_invariant_rmsnorm":
         raise RuntimeError(f"BATCH_INVARIANT selected {engine!r}")
     workspace = torch.empty(graph.get_workspace_size(), device=x.device, dtype=torch.uint8)
-    bindings = {xt: x, rt: residual, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32), stored: residual, y: x}
+    bindings = {xt: x, rt: residual, **w_bindings, et: torch.full((1, 1), eps, dtype=torch.float32), stored: residual, y: x}
     return engine, partial(graph.execute, bindings, workspace)
 
 
 def _flashinfer_add(x, residual, w, eps):
     import flashinfer
 
-    return "flashinfer", partial(flashinfer.norm.fused_add_rmsnorm, x, residual, w, eps, enable_pdl=_PDL)
+    norm = flashinfer.norm.gemma_fused_add_rmsnorm if _GEMMA else flashinfer.norm.fused_add_rmsnorm
+    return "flashinfer", partial(norm, x, residual, w, eps, enable_pdl=_PDL)
 
 
 def _quant_graph(x, residual, w, q, scale, eps, batch_invariant, op="mul_rcp"):
@@ -143,10 +175,10 @@ def _quant_graph(x, residual, w, q, scale, eps, batch_invariant, op="mul_rcp"):
     ``residual = x + residual`` (in place) instead."""
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt = graph.tensor_like(x)
-    wt = graph.tensor_like(w.view(1, -1))
+    wt, w_bindings = _scale(graph, w, [1])
     et = graph.tensor_like(torch.full((1, 1), eps, dtype=torch.float32), name="epsilon")
     st = graph.tensor_like(scale.view(1, 1))
-    bindings = {xt: x, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32), st: scale.view(1, 1)}
+    bindings = {xt: x, **w_bindings, et: torch.full((1, 1), eps, dtype=torch.float32), st: scale.view(1, 1)}
     norm_input = xt
     if residual is not None:
         rt = graph.tensor_like(residual)
@@ -170,6 +202,9 @@ def _quant_graph(x, residual, w, q, scale, eps, batch_invariant, op="mul_rcp"):
 
 def _flashinfer_quant(x, residual, w, q, scale, eps):
     import flashinfer
+
+    if _GEMMA:
+        raise RuntimeError("FlashInfer has no Gemma RMSNorm with a quantization")
 
     if residual is None:
         return "flashinfer", partial(flashinfer.norm.rmsnorm_quant, q, x, w, scale, eps, enable_pdl=_PDL)
@@ -220,9 +255,9 @@ def _block_graph(x, residual, w, q, scale, eps, batch_invariant, recipe):
     block, code_dtype, sf_dtype = _BLOCK[recipe]
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt = graph.tensor_like(x)
-    wt = graph.tensor_like(w.view(1, -1))
+    wt, w_bindings = _scale(graph, w, [1])
     et = graph.tensor_like(torch.full((1, 1), eps, dtype=torch.float32), name="epsilon")
-    bindings = {xt: x, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32)}
+    bindings = {xt: x, **w_bindings, et: torch.full((1, 1), eps, dtype=torch.float32)}
     norm_input = xt
     if residual is not None:
         rt = graph.tensor_like(residual)
@@ -268,6 +303,9 @@ def _block_graph(x, residual, w, q, scale, eps, batch_invariant, recipe):
 
 def _flashinfer_block(x, residual, w, q, scale, eps, recipe):
     import flashinfer
+
+    if _GEMMA:
+        raise RuntimeError("FlashInfer has no Gemma RMSNorm with a quantization")
 
     if recipe == "mxfp8":
         raise RuntimeError("FlashInfer has no fused RMSNorm + MXFP8")
@@ -321,7 +359,7 @@ def _add_graph_fp32(x, residual, w, y, eps):
     """``residual = x + residual`` in place, then an FP32 Y of its RMSNorm, under the note."""
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt, rt = graph.tensor_like(x), graph.tensor_like(residual)
-    wt = graph.tensor_like(w.view(1, -1))
+    wt, w_bindings = _scale(graph, w, [1])
     et = graph.tensor_like(torch.full((1, 1), eps, dtype=torch.float32), name="epsilon")
     total, stored = _residual_sum(graph, xt, rt, x)
     yt, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=total, scale=wt, bias=None, epsilon=et, enable_pdl=_PDL)
@@ -329,7 +367,7 @@ def _add_graph_fp32(x, residual, w, y, eps):
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build([cudnn.heur_mode.A])
     workspace = torch.empty(graph.get_workspace_size(), device=x.device, dtype=torch.uint8)
-    bindings = {xt: x, rt: residual, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32), stored: residual, yt: y}
+    bindings = {xt: x, rt: residual, **w_bindings, et: torch.full((1, 1), eps, dtype=torch.float32), stored: residual, yt: y}
     return graph.selected_engine.name, partial(graph.execute, bindings, workspace)
 
 
@@ -403,7 +441,7 @@ def _time(graph, calls, replays):
 def _check_rows(x, w, out, eps):
     """Run a sample of rows as a batch of their own and compare the bytes with the full batch's."""
     rows = torch.linspace(0, x.shape[0] - 1, min(x.shape[0], 16)).long().unique().to(x.device)
-    alone, alone_out = x[rows].contiguous(), torch.empty((len(rows), x.shape[1]), dtype=out.dtype, device=out.device)
+    alone, alone_out = x[rows].contiguous(), torch.empty((len(rows), *x.shape[1:]), dtype=out.dtype, device=out.device)
     _graph(alone, w, alone_out, eps, batch_invariant=True)[1]()
     torch.cuda.synchronize()
     if not torch.equal(alone_out.view(torch.uint8), out[rows].contiguous().view(torch.uint8)):
@@ -440,12 +478,16 @@ def main():
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--pdl", action="store_true", help="launch with programmatic dependent launch")
     parser.add_argument("--fp32-sum", action="store_true", help="with --residual, the cuDNN graphs normalize the FP32 sum")
+    parser.add_argument("--heads", type=int, help="normalize QK-norm head views of this many heads per token (no residual or --quant)")
+    parser.add_argument("--gemma", action="store_true", help="scale by 1 + w in FP32 (Gemma's zero-centered scale)")
     parser.add_argument("--csv")
     args = parser.parse_args()
-    global _PDL, _FP32_SUM
-    _PDL, _FP32_SUM = args.pdl, args.fp32_sum
+    global _PDL, _FP32_SUM, _GEMMA
+    _PDL, _FP32_SUM, _GEMMA = args.pdl, args.fp32_sum, args.gemma
     if (args.y_out or args.both_sf_layouts) and args.quant not in _BLOCK or args.quant == "fp8_1x128" and args.both_sf_layouts:
         parser.error("--y-out and --both-sf-layouts take a block-scaled --quant with scale bytes (fp8_1x128 always stores Y)")
+    if args.heads and (args.residual or args.quant):
+        parser.error("--heads takes neither --residual nor --quant")
 
     if args.quant in _BLOCK:
         makers = {
@@ -483,8 +525,9 @@ def main():
         order = ["cudnn_bi"] + [name for name in order if name != "cudnn_bi"]
 
     dtype = _TORCH[args.dtype]
-    op = ("add_rmsnorm" if args.residual else "rmsnorm") + (f"_{args.quant}" if args.quant else "")
+    op = ("gemma_" if args.gemma else "") + ("add_rmsnorm" if args.residual else "rmsnorm") + (f"_{args.quant}" if args.quant else "")
     op += ("_y_out" if args.y_out else "") + ("_both_sf_layouts" if args.both_sf_layouts else "")
+    op += f"_qk{args.heads}" if args.heads else ""
     # The FP8 divisor, or the NVFP4 global scale (FlashInfer's convention: the codes decode as q * sf / gs).
     scale = torch.full((1,), 448.0 * 6 / 8 if args.quant in NVFP4_RECIPES else 0.37, dtype=torch.float32, device="cuda")
     records = []
@@ -492,25 +535,32 @@ def main():
     print(f"time per call in us (ratio = time / cudnn_bi time; cv = across {args.rounds} rounds)\n{header}")
     for hidden in args.hidden:
         gen = torch.Generator(device="cuda").manual_seed(hidden)
-        x_all = torch.randn((max(args.rows), hidden), device="cuda", generator=gen).mul_(3).to(dtype)
-        w = torch.rand((hidden,), device="cuda", generator=gen).add_(0.5).to(dtype)
+        if args.heads:
+            fused = args.heads + 2 * max(args.heads // 4, 1)
+            x_all = torch.randn((max(args.rows), fused, hidden), device="cuda", generator=gen).mul_(3).to(dtype)[:, : args.heads]
+        else:
+            x_all = torch.randn((max(args.rows), hidden), device="cuda", generator=gen).mul_(3).to(dtype)
+        w = torch.rand((hidden,), device="cuda", generator=gen).add_(0.5)
+        w = (w - 1.0 if args.gemma else w).to(dtype)  # a zero-centered weight lies around 0
         r_all = torch.randn((max(args.rows), hidden), device="cuda", generator=gen).mul_(3).to(dtype) if args.residual else None
         for rows in sorted(args.rows):
             x = x_all[:rows]
             calls, engines = {}, {}
-            for name in order:
-                # In place, each implementation updates buffers of its own.
-                if args.quant:
-                    residual = r_all[:rows].clone() if args.residual else None
-                    if args.quant in _BLOCK:
-                        q = _block_buffers(x, args.quant, args.y_out, args.both_sf_layouts)
-                    else:
-                        q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
-                    buffers = (x.clone(), residual, q)
-                elif args.residual:
-                    buffers = (x.clone(), r_all[:rows].clone())
+            # One set of buffers for every implementation, so that none reads or writes memory placed apart from the
+            # others' (a launch of few rows takes as long as its loads and stores take to reach their L2 slices). In
+            # place, the implementations update the same buffers.
+            if args.quant:
+                residual = r_all[:rows].clone() if args.residual else None
+                if args.quant in _BLOCK:
+                    q = _block_buffers(x, args.quant, args.y_out, args.both_sf_layouts)
                 else:
-                    buffers = (x, torch.empty_like(x))
+                    q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+                buffers = (x.clone(), residual, q)
+            elif args.residual:
+                buffers = (x.clone(), r_all[:rows].clone())
+            else:
+                buffers = (x, torch.empty(x.shape, dtype=x.dtype, device=x.device))
+            for name in order:
                 try:
                     if args.quant:
                         engines[name], call = makers[name](buffers[0], buffers[1], w, buffers[2], scale, args.eps)

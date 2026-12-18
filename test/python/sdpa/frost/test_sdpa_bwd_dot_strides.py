@@ -168,6 +168,6 @@ def test_backward_dot_other_arch_lowering(arch, alignment, layout, tmp_path):
     pitch = 257 if layout == "compact" else 384
     _compile((2, 257, 4, 256), [(pitch * 1024, 1024, 256, 1)] * 2, torch.bfloat16, 256, alignment, arch, tmp_path)
     ptx = "\n".join(path.read_text() for path in tmp_path.rglob("*.ptx"))
-    assert ptx and "cudnn_kernel_dot_do_o_kernel" in ptx
+    assert ptx and "cudnn_kernel_cutlass_dot_do_o_kernel" in ptx
     vector_load = re.search(r"ld\.global(?:\.[a-z0-9]+)*\.v4\.b32", ptx)
     assert bool(vector_load) == (alignment == 16)

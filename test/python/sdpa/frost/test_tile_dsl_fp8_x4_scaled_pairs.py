@@ -74,7 +74,7 @@ _PROBE_SRC = textwrap.dedent('''
             st_global(mPairRef.iterator.toint() + pair64 + cutlass.Int64(4), q23, cutlass.Int32)
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit
@@ -137,6 +137,7 @@ def _write_probe(tmp_path):
     return probe_py
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107a_form(tmp_path):
     """Compile the requested primitive specialization for its target and retain its disassembly for diagnostics."""

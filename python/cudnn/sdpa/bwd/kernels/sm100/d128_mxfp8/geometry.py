@@ -11,9 +11,13 @@ from typing import Dict, Sequence, Tuple
 
 # The row's admission limits, shared by its declaration check (engines.py) and its support check (the adapter):
 # - the nvidia-cutlass-dsl floor (Rule 7): 4.8.1, the version (cu13 flavor) every result of this row was measured with;
-# - the attn_scale range: logit magnitude grows with the scale and P's precision follows it (exp2 of fp32 scores);
+# - the attn_scale range: logit magnitude grows with the scale and P's precision follows it (exp2 of fp32 scores); below
+#   MIN_SCALE the scaled intermediates (P * scale out of the dQ kernel's exp2, prep's delta * -scale / 256) fall under FP32's
+#   normal range and the flush-to-zero arithmetic zeroes them (dQ is all zeros once max(P) * scale < 2^-126); max(P) >=
+#   1 / S >= 2^-31 keeps P * scale >= 2^-95 at MIN_SCALE;
 # - the kernels' int32 row index: B * H_q * S_ALLOC rows (S rounded up to 256 per head) must fit.
 CUTEDSL_FLOOR = (4, 8, 1)
+MIN_SCALE = 2.0**-64
 MAX_SCALE = 2.0**12
 MAX_ROWS = 2**31 - 1
 
@@ -172,6 +176,9 @@ class Geometry:
     neg_log2_scale: float  # float32 value of -log2(attn_scale)
     amax: bool
     causal: bool
+    # The attn_scale constants (c1, c2, ndelta_scale, neg_log2_scale) are launch arguments (``scale_args``) and the two
+    # scale fields above are placeholders, so one build serves every scale.
+    runtime_scale: bool = False
 
     @property
     def nhq(self) -> int:
@@ -255,9 +262,17 @@ class Geometry:
         return self.nb
 
 
-def geometry(seq: int, b: int, h_q: int, h_kv: int, scale: float, amax: bool, causal: bool) -> Geometry:
+def geometry(seq: int, b: int, h_q: int, h_kv: int, scale: float, amax: bool, causal: bool, runtime_scale: bool = False) -> Geometry:
+    if runtime_scale:
+        scale = 1.0
     s32 = f32(scale)
-    return Geometry(int(seq), int(b), int(h_q), int(h_kv), s32, f32(-math.log2(float(scale))), bool(amax), bool(causal))
+    return Geometry(int(seq), int(b), int(h_q), int(h_kv), s32, f32(-math.log2(float(scale))), bool(amax), bool(causal), bool(runtime_scale))
+
+
+def scale_args(scale: float) -> Tuple[float, float, float, float]:
+    """(c1, c2, ndelta_scale, neg_log2_scale) of attn_scale: the float32 values a constant-scale build compiles in."""
+    g = geometry(1, 1, 1, 1, scale, False, False)
+    return g.c1, g.c2, g.ndelta_scale, g.neg_log2_scale
 
 
 def workspace_bytes(g: Geometry) -> int:

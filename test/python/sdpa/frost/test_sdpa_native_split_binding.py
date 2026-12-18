@@ -41,6 +41,7 @@ def _equal(s, facts, workspace=0x100000, stream=17):
     return actual
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("paged,hnd", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("lse,lengths", [(False, False), (True, True)])
@@ -56,6 +57,7 @@ def test_native_split_frames_match_python_and_rebind(dtype, paged, hnd, lse, len
     assert frames == [second[0]] and combined == [second[1]]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "k", "v", "o", "lse", "seq_q_lens", "seq_kv_lens", "block_table", "block_table_v"])
 @pytest.mark.parametrize("change", ["short", "misaligned", "wrong_dtype", "wrong_device", "missing"])
 def test_native_split_rejects_before_either_launch_after_warmup(role, change):
@@ -80,6 +82,7 @@ def test_native_split_rejects_before_either_launch_after_warmup(role, change):
     assert frames == combined == []
 
 
+@pytest.mark.cpu_only_test
 def test_native_split_strided_outputs_wide_tables_and_fixed_query_geometry():
     s, facts, frames, combined = _split_fixture(paged=True, d=256, sq=4)
     # The scalar combine accepts a half-aligned base and covering D-contiguous
@@ -102,6 +105,7 @@ def test_native_split_strided_outputs_wide_tables_and_fixed_query_geometry():
     assert frames == combined == []
 
 
+@pytest.mark.cpu_only_test
 def test_native_split_scale_override_is_call_local():
     s, facts, frames, combined = _split_fixture()
     original = tuple(s.template)
@@ -227,6 +231,7 @@ def test_standalone_split_requires_caller_workspace_without_allocating(native, m
         graph.reset()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "k", "v", "o", "lse", "seq_q_lens", "seq_kv_lens", "block_table", "block_table_v"])
 @pytest.mark.parametrize("observed", [False, True])
 @pytest.mark.parametrize("offset", [0, -16])
@@ -247,6 +252,7 @@ def test_native_split_workspace_alias_rejects_before_either_launch(role, observe
     assert frames == combined == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("paged", [False, True])
 def test_native_split_disjoint_slices_of_one_allocation(paged):
     import ctypes

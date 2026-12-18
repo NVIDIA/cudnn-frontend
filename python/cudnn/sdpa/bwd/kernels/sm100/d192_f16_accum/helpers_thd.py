@@ -69,7 +69,7 @@ def delta_zero_thd_d192_kernel(
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
 
 
-delta_zero_thd_d192_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+delta_zero_thd_d192_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -111,7 +111,7 @@ def cast_dq_thd_d192_kernel(
             _cast_group_vector(dq_accum, dq_out, origins, dq_origin, batch, start, row, head, column + 128, io_dtype)
 
 
-cast_dq_thd_d192_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+cast_dq_thd_d192_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -62,6 +62,7 @@ def _n_chunk(monkeypatch):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_pair_block_is_derived_and_doubles_the_budget():
     """One arithmetic for the row, the adapter and the factory: the 128-row block holds twice the kv columns of the 256-row one at the
     same operands; the one-batch-entry numbers are untouched."""
@@ -79,6 +80,7 @@ def test_pair_block_is_derived_and_doubles_the_budget():
         assert c.sm107_bias_resident_s_kv_max(d, cga) == s_max
 
 
+@pytest.mark.cpu_only_test
 def test_pair_form_predicate_and_the_chunk_rule():
     from cudnn.sdpa.fwd import config_sm107 as c
 
@@ -127,6 +129,7 @@ _CELLS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _CELLS, ids=[c[0] for c in _CELLS])
 def test_row_serves_the_pair_budget_and_keeps_the_one_batch_entry_cells(name, fkw, kkw, accept):
     from cudnn.sdpa.fwd import engines
@@ -141,6 +144,7 @@ def test_row_serves_the_pair_budget_and_keeps_the_one_batch_entry_cells(name, fk
         assert "resident bias block" in why and ("pair item" in why or "one-batch-entry" in why), (name, why)
 
 
+@pytest.mark.cpu_only_test
 def test_heuristics_pick_cga1_for_a_pair_eligible_d64_bias_at_s_kv_256():
     """The pair's 3-tile cga1 block holds S_kv 256 at the 64-wide tile, so a batch-broadcast bias no longer needs the cga2 width the
     one-batch-entry item took before the pair item existed; a per-batch bias still lands on cga2."""
@@ -153,6 +157,7 @@ def test_heuristics_pick_cga1_for_a_pair_eligible_d64_bias_at_s_kv_256():
     assert {p.knobs.cga for p in plans if p.engine_id in {offered[row] for row in _s13._ROWS}} == {2}
 
 
+@pytest.mark.cpu_only_test
 def test_config_factory_derives_the_pair_block_and_raises_on_each_coupling():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -249,6 +254,7 @@ def test_adapter_declines_n_chunk_without_a_bias(_s13_rubin):
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_template_params_and_cfg_are_appended():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -292,6 +298,7 @@ def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, extra, tiles",

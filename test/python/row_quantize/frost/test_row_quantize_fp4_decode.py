@@ -83,7 +83,9 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 pytestmark = [pytest.mark.L0]
 
 ROWS = (1, 2, 3, 6, 8, 64, 129, 1024)
-SYMBOL = "cudnn_kernel_frost_row_quantize_fp4_"
+#: the largest row count of the cells that run every scale, launch arm and replay; also the rows of a slab the reference runs on
+WAVE_ROWS = 1024
+SYMBOL = "cudnn_kernel_cutlass_frost_row_quantize_fp4_"
 THREADS = WIDTH // BLOCK
 
 
@@ -94,11 +96,12 @@ def _cfg(arm=(None, None), width=WIDTH):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_config_constants_and_tables():
     """The limits, the derived launch quantities, the layout arithmetic and the two EMPTY tables (no shared-memory buffer, no
     synchronization object).  ``MAX_ROWS x MAX_WIDTH`` stays inside the signed 32-bit element index: an invariant of the constants,
     which is why no call declines on it."""
-    assert (kcfg.BLOCK, kcfg.WARP, kcfg.WIDTH_STEP, kcfg.MAX_WIDTH, kcfg.MAX_ROWS) == (16, 32, 512, 16384, 1024)
+    assert (kcfg.BLOCK, kcfg.WARP, kcfg.WIDTH_STEP, kcfg.MAX_WIDTH, kcfg.MAX_ROWS) == (16, 32, 512, 16384, 8192)
     assert kcfg.SERVED_WIDTH == (WIDTH,) and all(kcfg.validate_width(w) == w for w in kcfg.SERVED_WIDTH)
     assert kcfg.MAX_ROWS * kcfg.MAX_WIDTH <= kcfg.ROW_ADDRESS_LIMIT == 2**31 - 1
     assert (kcfg.SF_TILE_ROWS, kcfg.SF_ATOM_COLS, kcfg.SF_ATOM_BYTES, kcfg.SM_THREADS) == (128, 4, 512, 2048)
@@ -110,8 +113,8 @@ def test_config_constants_and_tables():
         assert wide.THREADS * kcfg.BLOCK == width and wide.THREADS <= 1024 and wide.THREADS % kcfg.WARP == 0 and wide.SF_ATOMS * 4 == wide.SF_BLOCKS
     assert kcfg.smem_table(cfg) == () and kcfg.barrier_ledger(cfg) == {}
     assert sum(kcfg.barrier_ledger(cfg).values()) == 0, "SUM(issuing lanes) == the count of every barrier: there is none"
-    assert [kcfg.scale_rows(r) for r in (1, 127, 128, 129, 256, 257, 1024)] == [128, 128, 128, 256, 256, 384, 1024]
-    assert entry.scale_rows is kcfg.scale_rows and all(scale_rows(r) == kcfg.scale_rows(r) for r in range(1, 1025))
+    assert [kcfg.scale_rows(r) for r in (1, 127, 128, 129, 256, 257, 1024, 8191, 8192)] == [128, 128, 128, 256, 256, 384, 1024, 8192, 8192]
+    assert entry.scale_rows is kcfg.scale_rows and all(scale_rows(r) == kcfg.scale_rows(r) for r in range(1, kcfg.MAX_ROWS + 1))
     index = scale_byte_index(300)  # the layout written out in the test helpers, not through the package
     for row in (0, 1, 31, 32, 63, 64, 95, 96, 127, 128, 129, 255, 256, 299):
         assert [kcfg.scale_byte_offset(cfg, row, block) for block in range(BLOCKS)] == index[row].tolist(), row
@@ -119,6 +122,7 @@ def test_config_constants_and_tables():
     assert whole == list(range(256 * BLOCKS)), "two whole bands: the layout is a bijection onto the scale buffer's bytes"
 
 
+@pytest.mark.cpu_only_test
 def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_symbol():
     texts = {str(_cfg(arm)) for arm in LAUNCH_ARMS}
     assert len(texts) == len(LAUNCH_ARMS)
@@ -127,6 +131,7 @@ def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_
     assert _cfg((True, False)).LAUNCH_ARM == "wait" and _cfg().LAUNCH_ARM == "plain"
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_knobs_validate_by_name():
     """Construction declines, by type and by name, without torch: the width's structure, the served set, the launch knobs."""
     for width in ("5120", 5120.0, None, True):
@@ -159,9 +164,9 @@ def test_cfg_knobs_validate_by_name():
             kcfg.validate_rows(rows)
     with pytest.raises(ValueError, match="rows must be at least 1, got 0"):
         kcfg.validate_rows(0)
-    with pytest.raises(NotImplementedError, match="serves at most 1024 rows per call; got 1025"):
-        kcfg.validate_rows(1025)
-    assert kcfg.validate_rows(1) == 1 and kcfg.validate_rows(1024) == 1024
+    with pytest.raises(NotImplementedError, match="serves at most 8192 rows per call; got 8193"):
+        kcfg.validate_rows(8193)
+    assert kcfg.validate_rows(1) == 1 and kcfg.validate_rows(8191) == 8191 and kcfg.validate_rows(8192) == 8192
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -180,8 +185,9 @@ def _check(ops, **kw):
     return entry.check_support(_cfg(), ops["x"], ops["scale"], ops.get("codes"), ops.get("scales"), **kw)
 
 
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks():
-    for rows in (1, 3, 128, 129, 1024):
+    for rows in (1, 3, 128, 129, 1024, 8191, 8192):
         for own in (True, False):
             for extra in (0, 5):
                 assert _check(_host_operands(rows, own, extra), device_cc=(10, 0)) == rows
@@ -244,7 +250,7 @@ def _mutations():
         "x-3d": (dict(base, x=base["x"].reshape(1, 3, WIDTH)), ValueError, r"x must be \[rows, 5120\]"),
         "x-other-width": (dict(base, x=torch.zeros(3, 4096, dtype=BF16)), ValueError, r"x must be \[rows, 5120\].*got \(3, 4096\)"),
         "zero-rows": (dict(base, x=base["x"][:0]), ValueError, "at least one row"),
-        "rows-above-the-ceiling": (_host_operands(kcfg.MAX_ROWS + 1, own=False), NotImplementedError, "serves at most 1024 rows per call; got 1025"),
+        "rows-above-the-ceiling": (_host_operands(kcfg.MAX_ROWS + 1, own=False), NotImplementedError, "serves at most 8192 rows per call; got 8193"),
         "scale-two-elements": (dict(base, scale=torch.ones(2)), ValueError, r"scale must be one fp32 element \(0-d or \[1\]\); got \(2,\)"),
         "scale-empty": (dict(base, scale=torch.ones(0)), ValueError, "scale must be one fp32 element"),
         "codes-too-few-rows": (dict(base, codes=base["codes"][:2]), ValueError, r"codes must be \[>= 3, 2560\]; got \(2, 2560\)"),
@@ -283,6 +289,7 @@ def _mutations():
     return cases
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_typed_declines_name_the_operand(name):
     """One mutation per decline: the type, and a message that names the operand and what it must be.  Every decline is raised by
@@ -294,6 +301,7 @@ def test_typed_declines_name_the_operand(name):
         entry.check_binding(_cfg(), ops["x"], ops["scale"], ops.get("codes"), ops.get("scales"))
 
 
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_operands()
     with pytest.raises(ValueError, match=r"every operand must live on one device, the entry's \(cuda:0\); x is on cpu"):
@@ -303,6 +311,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
     assert entry.check_binding(_cfg(), ops["x"], ops["scale"], ops["codes"], ops["scales"], device="cpu") == 3
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_operand_that_overlaps_an_entry_owned_output():
     """An output the call does not pass is the entry's own buffer of the row count, and a tensor an earlier call returned can come
     back as an operand: a ``scale`` that lives inside the entry-owned ``codes`` (or ``scales``) is declined by name BEFORE the compile
@@ -325,6 +334,7 @@ def test_declines_an_operand_that_overlaps_an_entry_owned_output():
     assert not k.compiled
 
 
+@pytest.mark.cpu_only_test
 def test_compile_and_outputs_decline_a_bad_row_count():
     k = make_entry("cpu")
     for method in (k.compile, k.outputs):
@@ -334,7 +344,7 @@ def test_compile_and_outputs_decline_a_bad_row_count():
         for rows in (0, -3):
             with pytest.raises(ValueError, match="rows must be at least 1"):
                 method(rows)
-        with pytest.raises(NotImplementedError, match="serves at most 1024 rows per call; got 1025"):
+        with pytest.raises(NotImplementedError, match="serves at most 8192 rows per call; got 8193"):
             method(kcfg.MAX_ROWS + 1)
     with pytest.raises(TypeError, match="rows must be an int"):
         k.outputs(None)
@@ -344,6 +354,7 @@ def test_compile_and_outputs_decline_a_bad_row_count():
     assert not k.compiled and not k.buffers, "a declined compile allocates nothing"
 
 
+@pytest.mark.cpu_only_test
 def test_outputs_records_the_initialization_before_the_pair_is_published(monkeypatch):
     """The record of a pair's initialization, on stand-ins (no device): under the entry's device ``codes`` is allocated,
     ``scales`` is zero-filled, and only THEN the event is recorded on the stream that is current at that moment -- with the byte
@@ -387,6 +398,7 @@ def _launch_intercepted(monkeypatch):
     return s, k, init_order.pending_of(k.device)
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_orders_its_launch_behind_a_pending_record_over_any_output_it_writes(monkeypatch):
     """The wiring, on stand-ins with the launch intercepted (no device): IN FRONT of the launch and on the LAUNCH stream, a call
     is ordered behind a pending record of its device over the bytes of an output it WRITES -- passed, or the entry's own of
@@ -419,6 +431,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_any_output_it_wri
     assert got == ordered and not another.buffers, "a passed output, by an entry that holds no pair"
 
 
+@pytest.mark.cpu_only_test
 def test_a_launch_is_ordered_by_the_bytes_it_writes_of_its_resolved_outputs(monkeypatch):
     """WHICH bytes a call is ordered by, on stand-ins with the launch intercepted (no device), HOWEVER the tensor reached the
     call: the code bytes of the live rows (rows past the call's are not written) and the whole padded scale bands of the
@@ -461,6 +474,7 @@ def test_a_launch_is_ordered_by_the_bytes_it_writes_of_its_resolved_outputs(monk
     written("the scale bytes of a pair as the call's codes", over_scales, mine["scales"], taller=("codes", "scales"))
 
 
+@pytest.mark.cpu_only_test
 def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     """The steady state, on stand-ins with the launch intercepted (no device): while the entry's device holds no record a call
     -- with the entry-owned pair or with caller-owned outputs -- reads the truth of the device's records and nothing else of
@@ -492,6 +506,7 @@ def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     assert s.calls == [("launch", 100), ("launch", 100)], "without a record of the device: the launch alone"
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     ops = _host_operands()
     for cc in ((9, 0), (8, 0), (8, 9), (12, 0), (12, 1), (11, 0)):
@@ -502,11 +517,13 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert entry.SUPPORTED_CC_RANGES == ((100, 109),) and entry.DSL_FLOOR == (4, 8, 0) and entry.SM107_MIN_COMPILER == (13, 4)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="serves CUDA tensors only; the operands are on cpu"):
         _check(_host_operands())
 
 
+@pytest.mark.cpu_only_test
 def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
     """The capability decline a CALLER reaches: an entry's calls run the binding checks, and the part is gated in ``compile()``.  On
     MODELLED part facts (an entry for ``cuda:0`` with the device's compute capability patched: no device is touched) ``compile()``,
@@ -536,6 +553,7 @@ def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
         assert not k.compiled and not k.buffers
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     """One key per entry whatever the row count; it changes with each field of the config."""
     k = make_entry("cpu", (True, None))
@@ -544,16 +562,17 @@ def test_compile_key_is_plan_time_only():
     for change in (dict(PDL_RELEASE=False), dict(PDL=False, PDL_RELEASE=False), dict(WIDTH=2048)):
         keys.add((replace(k.cfg, **change),))
     assert len(keys) == 4
-    with pytest.raises(NotImplementedError, match="at most 1024 rows"):
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
         k.cfg_for(kcfg.MAX_ROWS + 1)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the launch facts (cudnn.frost.launch_facts) -- the symbol of the compiled form, the form as plain data, the launch shape
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm, arm_id):
-    """EVERY served row count, 1 .. 1024, per launch arm: one thread block per row of ``width / 16`` threads and NO shared memory;
+    """EVERY served row count, 1 .. 8192, per launch arm: one thread block per row of ``width / 16`` threads and NO shared memory;
     the form is the config's fields -- nothing else, because the compile key is the config alone."""
     k = make_entry("cpu", arm)
     want_form = asdict(k.cfg)
@@ -566,6 +585,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm,
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(kcfg.MAX_ROWS), "nothing is compiled: no symbol"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     k = make_entry("cpu", (True, None))
     form = k.form_for(7)
@@ -576,12 +596,13 @@ def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
         for rows in (0, -1):
             with pytest.raises(ValueError, match="rows must be at least 1"):
                 fact(rows)
-        with pytest.raises(NotImplementedError, match="at most 1024 rows.*got 1025"):
-            fact(1025)
+        with pytest.raises(NotImplementedError, match="at most 8192 rows.*got 8193"):
+            fact(8193)
         for rows in (1.0, "1", None, True):
             with pytest.raises(ValueError, match="rows must be an int"):
                 fact(rows)
-        fact(1024)
+        fact(8191)
+        fact(8192)
 
 
 class _CompiledStandIn:
@@ -592,6 +613,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
     k = make_entry("cpu")
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(kcfg.MAX_ROWS)
@@ -607,6 +629,7 @@ def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the DSL gates (installed -> version floor -> the part's target -> the compiler that assembles it)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     from cudnn.frost import buffers
 
@@ -617,6 +640,7 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert entry._dsl_version_error() is None
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_missing_dsl(monkeypatch):
     from cudnn.frost import buffers
 
@@ -625,6 +649,7 @@ def test_declines_a_missing_dsl(monkeypatch):
         assert "requires nvidia-cutlass-dsl >= 4.8.0" in msg and "not installed" in msg
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     """A version floor does not guarantee the part's target: with the version gate passed and a DSL whose target list lacks ``sm_107a``
     cc 10.7 is declined naming the target and the DSL found, cc 10.3 is admitted.  The version gate runs first: the target probe
@@ -645,6 +670,7 @@ def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     assert "found 4.7.0" in entry._dsl_error((10, 7))
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
     """cc 10.7 under a DSL whose compiler is the CUDA 12 toolchain flavour: declined BEFORE JIT, naming the compiler found and the one
     required.  cc 10.0 / 10.3 are served by both flavours."""
@@ -666,6 +692,7 @@ def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: exports, the import boundary, where the kernel's instructions come from
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     import importlib
 
@@ -681,6 +708,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
             module.NoSuchName
 
 
+@pytest.mark.cpu_only_test
 def test_reference_separates_the_scale_associations():
     """WHY the reference's scale list holds three constructed scales.  The scale byte is a function of (block maximum, global scale)
     alone, and a bf16 block maximum has 32,640 finite non-negative patterns.  Counted over all of them, per global scale: how many
@@ -703,6 +731,7 @@ def test_reference_separates_the_scale_associations():
         assert bool((definition[1:] >= definition[:-1]).all()), "the scale byte is monotone in the block maximum"
 
 
+@pytest.mark.cpu_only_test
 def test_operand_builders_enumerate_what_they_state():
     """The two enumerating operands, on the host.  ``all_maxima_operand``: 102 rows, block ``k`` has the bf16 pattern ``k`` as its
     maximum magnitude, at element ``k % 16``, for every finite pattern.  ``code_domain_operand`` under the non-power-of-two plain
@@ -902,7 +931,7 @@ def _assert_addresses(ptx, what):
     and eight elements on; the 64-bit store at byte ``row x width / 2 + 8 t`` of the codes; the byte store at the position of
     block scale ``(row, t)`` in the 128 x 4 layout WRITTEN OUT in the test helpers (``scale_byte_index``) -- and what that store
     writes is the E4M3 convert's code.  A row-major scale index, a dropped band term or another quarter of the atom FAILS here."""
-    rows = kcfg.MAX_ROWS
+    rows = kcfg.MAX_ROWS  # the row ceiling: the largest element, code and scale index a served call forms
     accesses = ptx_global_accesses(ptx, rows, THREADS)
     assert sorted(a["op"] for a in accesses) == ["ld.global.b32", "ld.global.v4.b32", "ld.global.v4.b32", "st.global.b8", "st.global.v2.b32"], what
     lost = [a["op"] for a in accesses if a["param"] is None]
@@ -957,6 +986,7 @@ def _assert_arm_sites(ops, lines, wait, release, what):
     assert ("griddepcontrol.launch_dependents" in ops) == release, what
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7)), ("sm_120a", None)))
 def test_rendering_pins_the_convention(arch, cc, tmp_path):
@@ -972,7 +1002,7 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
     100 characters; four kernel parameters.  THE DEPENDENT-LAUNCH SITES (``_assert_arm_sites``): the wait sits in the entry block,
     behind the scale's load and in front of the first read of the row and of every store; the release is the very next instruction.
     THE ADDRESSES (``_assert_addresses``): the byte every global load and store addresses, evaluated from the PTX for every
-    (row, block) of a 1024-row call -- the scale byte at its position in the 128 x 4 layout written out in the test helpers.
+    (row, block) of an 8192-row call -- the scale byte at its position in the 128 x 4 layout written out in the test helpers.
     The three arms differ ONLY in the ``griddepcontrol`` blocks.
 
     With an nvdisasm that decodes the cubin, also the compiled kernel: two ``MUFU.RCP`` and one multiply between them, all three
@@ -1079,6 +1109,7 @@ def _arm_bodies(tmp_path, arch):
     return _RENDERED_BODIES[arch]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch, cc", (("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_of_a_claimed_target_is_the_sm_100a_text(arch, cc, tmp_path):
     """The kernel is arch-portable PTX: from its entry on (the ``.target`` line sits in the header in front of it) the rendering
@@ -1129,6 +1160,7 @@ _LAYOUT_PROBE = textwrap.dedent("""
     """)
 
 
+@pytest.mark.cpu_only_test
 def test_scale_positions_are_those_a_block_scaled_fp4_multiply_reads(tmp_path):
     """THE LAYOUT, position by position, on the host (the DSL's layout algebra at trace time of a host function, in a fresh
     process: nothing is assembled or launched and no device is needed).  A block-scaled FP4 multiply of this library builds the
@@ -1167,6 +1199,7 @@ def test_scale_positions_are_those_a_block_scaled_fp4_multiply_reads(tmp_path):
     assert same == [[0, 0], [0, 1], [0, 2], [0, 3]], f"a row-major index names the layout's byte at {same}"
 
 
+@pytest.mark.cpu_only_test
 def test_wiring_reader_refuses_a_miswired_kernel():
     """The reader of the compiled kernel's wiring can FAIL: on a correct disassembly of the kernel's shape every fact holds, and each
     of ten one-line changes -- swapped nibbles of one code byte, the two stored words exchanged, the first reciprocal taken of the
@@ -1267,7 +1300,7 @@ def test_wiring_reader_refuses_a_miswired_kernel():
 
 
 def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
-    """The launch arguments the ENTRY builds from CUDA tensors -- of 1 row and of 1024 rows -- compile to the PTX text of the
+    """The launch arguments the ENTRY builds from CUDA tensors -- of 1 row and of 8192 rows -- compile to the PTX text of the
     fake-tensor rendering pinned above, byte for byte, the kernel symbol and its parameter block included: the kernel the entry
     ships is the pinned one whatever row count it is compiled at (no extent of an operand enters it).  Compile-only, for
     ``sm_100a`` (a target both compiler flavours assemble): any CUDA device serves; nothing is launched."""
@@ -1279,7 +1312,7 @@ def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
     arm = (True, None)
     texts = []
     # one fresh process per rendering: inside one process the DSL serves the second binding from its own compile cache and keeps no file
-    for tag, spec in (("fake", _spec(arm)), ("rows1", _spec(arm, "bind", 1)), ("rows1024", _spec(arm, "bind", kcfg.MAX_ROWS))):
+    for tag, spec in (("fake", _spec(arm)), ("rows1", _spec(arm, "bind", 1)), (f"rows{kcfg.MAX_ROWS}", _spec(arm, "bind", kcfg.MAX_ROWS))):
         sub = tmp_path / tag
         sub.mkdir()
         _, kept, rejected = _render(sub, "sm_100a", [spec])
@@ -1355,6 +1388,32 @@ def test_matches_the_reference(bits):
     frost_routing.measured(
         f"FP4 row quantization, reference cells under {scale_id(bits)}", f"{two} of {elements} elements have a two-code bracket; 0 outside it"
     )
+
+
+@pytest.mark.parametrize("rows", (kcfg.MAX_ROWS, kcfg.MAX_ROWS - 1), ids=lambda rows: f"rows{rows}")
+def test_matches_the_reference_at_the_row_ceiling(rows):
+    """ONE call at the row ceiling and ONE call one row below it (8192 rows: 64 whole scale bands and the last served element
+    index; 8191 rows: a padded row in the last band), structured operands, the wait + release arm, entry-owned outputs.  The call is
+    held to the reference of ``test_matches_the_reference`` slab by slab of 1024 rows (the reference is row-wise; a slab's block
+    scales are the whole bands that hold its rows): every block scale bitwise through the layout, every code inside the two-code
+    bracket, the padded row of the last band zero.  Then the same operands 1024 rows per call: every code byte and every block
+    scale of the one call is the byte of those calls, so the row count moved nothing."""
+    dev = _device_or_skip()
+    k = _entry(dev, (True, None))
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    x = make_operands(rows, dev, seed=13 + rows, kind="structured")
+    assert k.launch_shape_for(rows).grid == (rows, 1, 1)
+    whole = _snap(k, x, scale)
+    assert tuple(whole["codes"].shape) == (rows, WIDTH // 2) and tuple(whole["scales"].shape) == (scale_rows(rows), BLOCKS)
+    for begin in range(0, rows, WAVE_ROWS):
+        end = min(rows, begin + WAVE_ROWS)
+        bands = whole["scales"][begin : begin + scale_rows(end - begin)]
+        assert_reference(whole["codes"][begin:end], bands, x[begin:end], scale, label=f"rows {begin} .. {end - 1} of ONE call of {rows} rows")
+    pieces = [_snap(k, x[b : b + WAVE_ROWS], scale) for b in range(0, rows, WAVE_ROWS)]
+    assert torch.equal(torch.cat([piece["codes"] for piece in pieces]), whole["codes"]), f"the codes of ONE call of {rows} rows against {len(pieces)} calls"
+    chunked = torch.cat([scale_bytes_of_rows(piece["scales"], piece["codes"].shape[0]) for piece in pieces])
+    assert torch.equal(chunked, scale_bytes_of_rows(whole["scales"], rows)), f"the block scales of ONE call of {rows} rows against {len(pieces)} calls"
+    assert len(k.compiled) == 1, "the compiled kernel of every other row count served the ceiling"
 
 
 @pytest.mark.parametrize("bits", SCALE_BITS, ids=[scale_id(b) for b in SCALE_BITS])
@@ -1577,7 +1636,7 @@ def test_wait_holds_every_read_behind_a_predecessor_that_released_early():
     import frost_routing
     from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
 
-    rows = kcfg.MAX_ROWS
+    rows = WAVE_ROWS
     new = make_operands(rows, dev, seed=67)
     stale = make_operands(rows, dev, seed=68)
     x = stale.clone()

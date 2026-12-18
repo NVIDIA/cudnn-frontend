@@ -93,6 +93,7 @@ def _native_then_pin(g, engine):
     g.build_plans()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm80_engines_registered():
     from cudnn.sdpa.bwd.engine import FrostSdpaBwdEngines
@@ -110,6 +111,7 @@ def test_sm80_engines_registered():
     assert is_python_engine(fwd[_FWD].engine_id) and is_python_engine(bwd[_BWD].engine_id)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_probe_rejects_unsupported_features():
     """A dropout graph must leave the SM80 forward engine ineligible for a
@@ -132,6 +134,7 @@ def test_probe_rejects_unsupported_features():
     assert reason is not None and "dropout" in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_direction_cross_rejection():
     """The fwd engine must reject sdpa_backward graphs and vice versa."""

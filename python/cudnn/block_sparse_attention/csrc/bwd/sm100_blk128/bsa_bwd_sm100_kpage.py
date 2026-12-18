@@ -450,7 +450,8 @@ class BlockSparseAttnBackwardSm100KPage:
             assert self.dk_dtype.width == 32
             assert self.dv_dtype.width == 32
 
-        mdQaccum, mdK, mdV = [assume_tensor_aligned(t) for t in (mdQaccum, mdK, mdV)]
+        # The FP32 stats rows are padded to 128 elements for bulk copies.
+        mLSE, mdPsum, mdQaccum, mdK, mdV = [assume_tensor_aligned(t) for t in (mLSE, mdPsum, mdQaccum, mdK, mdV)]
 
         QO_layout_transpose = [1, 3, 2, 0]
         mQ, mdO = [layout_utils.select(t, mode=QO_layout_transpose) for t in (mQ, mdO)]

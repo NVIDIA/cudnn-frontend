@@ -811,6 +811,53 @@ def test_sdpa_fwd_paged_thd_prefill_frost_sm120_L0(env_info, test_no, request, c
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general")
 
 
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.L0
+def test_sdpa_fwd_paged_thd_short_gqa_packed_frost_sm120_L0(env_info, d, request, cudnn_handle):
+    """A short THD prefill over a 16-token page pool on SM120: 64 query heads over 8 KV heads, 16 sequences of 1-64 ragged query
+    tokens (partial packed tiles, a one-token sequence) over 64-4096 keys, bottom-right causal. The general tile must serve it
+    with the GQA group packed into each Q tile."""
+    _require_frost_sm120()
+
+    seq_len_q = [64, 63, 1, 2, 17, 32, 33, 48, 64, 5, 16, 15, 40, 64, 9, 31]
+    seq_len_kv = [4096, 4095, 64, 4000, 1025, 1024, 777, 512, 513, 300, 2047, 129, 256, 2048, 100, 3072]
+    test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
+    test.cfg = ExecConfig(
+        data_type=torch.bfloat16,
+        rng_data_seed=3120 + d,
+        rng_geom_seed=3120 + d,
+        is_alibi=False,
+        is_infer=True,
+        is_paged=True,
+        is_bias=False,
+        is_block_mask=False,
+        is_padding=True,
+        is_cu_seq_len=False,
+        is_ragged=True,
+        is_dropout=False,
+        is_determin=False,
+        batches=len(seq_len_q),
+        d_qk=d,
+        d_v=d,
+        s_q=max(seq_len_q),
+        s_kv=max(seq_len_kv),
+        h_q=64,
+        h_k=8,
+        h_v=8,
+        block_size=16,
+        diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        left_bound=None,
+        right_bound=0,
+        seq_len_q=seq_len_q,
+        seq_len_kv=seq_len_kv,
+        implementation=cudnn.attention_implementation.AUTO,
+    )
+    test.cfg.fill_derived_fields()
+    test.showConfig((request.node.name, 2), request)
+
+    _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general", knobs={"pack_gqa": True})
+
+
 PARTIAL_PACK_PINNED_S_Q = [1, 2]
 
 
@@ -1079,6 +1126,7 @@ def test_sdpa_random_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("side,seq_lens,minimum,default_capacity", [
     ("q", [], 256, 320),
@@ -1106,6 +1154,7 @@ def test_ragged_capacity_uses_effective_seq_lens(side, seq_lens, minimum, defaul
         cfg.fill_derived_fields()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ragged_stride_gaps_stable_under_stride_overrides():
     """The seeded per-tensor token and head gaps must not depend on which strides
@@ -1218,6 +1267,7 @@ def test_sdpa_physical_origins_backend_L0(request, cudnn_handle):
     _exec_physical_origin_case(cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_physical_origin_pack_reference_and_repro():
     """A wrong compact interpretation must disagree even in the host oracle."""
@@ -1243,6 +1293,7 @@ def test_physical_origin_pack_reference_and_repro():
         assert torch.isnan(packed[~live]).all(), port
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("port", ["q", "k", "v", "o", "stats"])
 def test_physical_origin_capacity_covers_each_port(port):
@@ -1256,6 +1307,7 @@ def test_physical_origin_capacity_covers_each_port(port):
     assert getattr(cfg, field) >= cfg.ragged_origin_rows[port][-1]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("rows", [[0, 16, 192, 224], [0, 64, 160], [0, -1, 160, 224]])
 def test_physical_origin_rejects_invalid_storage(rows):
@@ -1270,7 +1322,7 @@ def test_physical_origin_rejects_invalid_storage(rows):
 # [.., 2|3, H, D] K/V or QKV records, token-major Stats. Each case runs EVERY offered plan with the opt-in FROST rows
 # on (exec_sdpa_every_plan): a wrong row behind a non-default plan is still reachable through autotuning or a pin.
 _TE_LENS = ([33, 65, 17], [47, 147, 80])
-_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
+_TE_LAYOUT_IDS = ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
 
 
 def _te_ragged(layout):
@@ -1352,6 +1404,7 @@ def _run_te_case(cfg, request, cudnn_handle, monkeypatch):
     exec_sdpa_every_plan(cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("layout", [name for name in _TE_LAYOUT_IDS if name not in ("thd",)])
 def test_te_layout_strides_are_views_of_fused_buffers(layout):
@@ -1375,6 +1428,7 @@ def test_te_layout_strides_are_views_of_fused_buffers(layout):
         assert te_natural_view(layout, declared).shape == natural.shape and te_natural_view(layout, declared).stride() == natural.stride(), name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("seed", range(16))
 def test_padded_origin_rows_differ_from_length_prefix(seed):
@@ -1461,8 +1515,8 @@ def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, requ
 @pytest.mark.L1
 @pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
 @pytest.mark.parametrize("scale", ["const", "runtime"])
-@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
-@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("layout", ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
+@pytest.mark.parametrize("d", [64, 128, 256, 512])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
 def test_sdpa_te_dense_head_dims_L1(dtype, d, layout, scale, train, request, cudnn_handle, monkeypatch):
     """TE's dense graphs on interleaved records across head dims, bound as TE binds them (natural shape)."""
@@ -3391,6 +3445,7 @@ def test_sdpa_fwd_dense_mtp_decode_tile_sink_keyless_rows_frost_L0(env_info, req
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
 def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle):
     """Packed-THD decode whose whole-buffer size exceeds INT32_MAX elements.
 
@@ -3404,8 +3459,9 @@ def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle
     128 heads x d_qk=192 x 90,800 packed KV tokens = 2.23e9 > 2^31. K alone is
     4.4 GiB -- that size is the bug's precondition, not a knob.
     """
-    if torch.cuda.get_device_properties(0).total_memory < 16 * 2**30:
-        pytest.skip("needs a >4 GiB packed K buffer (plus V and reference)")
+    # Peak is about 8.4 GiB. Other processes on the card (CUDA contexts, other pipelines) can still hold memory.
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("needs 10 GiB free: a >4 GiB packed K buffer plus V and reference")
     seq_len_kv = [11400] * 4 + [11300] * 4  # 90,800 tokens; each K token is 128*192 elements
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     test.cfg = ExecConfig(
@@ -4275,7 +4331,8 @@ def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn
     test.showConfig(test_no, request)
     with _must_run(request):
         _exec_cc107(test, request, cudnn_handle, "half")
-    if cfg.with_sink_token and cfg.left_bound is not None and not request.config.option.dryrun:
+    # A random-plan draw (cfg.plan_pin) serves its own knobs; only the heuristic walk owes an unsplit plan here.
+    if cfg.with_sink_token and cfg.left_bound is not None and not cfg.plan_pin and not request.config.option.dryrun:
         assert frost_routing.LAST_PLAN[1].split_kv in (None, 1), frost_routing.LAST_PLAN
 
 
@@ -4872,7 +4929,7 @@ _P6A_DECLINES = {
     "d192x128_pools": (dict(d=192, d_v=128), "d128, d256 kernel flavors only"),
     "d512_pools": (dict(d=512, d_v=512), "d128, d256 kernel flavors only"),
     "sf_o_over_pools": (dict(sf_o=True), "block-scaled O"),
-    "d64": (dict(d=64), "exact native shapes"),  # control: green before and after
+    "d64": (dict(d=64), "d128, d256 kernel flavors only"),  # 20565 serves dense D64 only
     "bhsd_queries": (dict(bhsd_q=True, s_q=4), None),  # native-layout positive control
     "prefolded_scale": (dict(prefolded=True), "paged-KV kernel bodies"),  # control
 }
@@ -5913,7 +5970,7 @@ _P1_DECLINE_CASES = {  # id: (graph kwargs, expectation, the row's reason -- unr
     "paged_page64":  (dict(page=64, sq=8),                 "decline",      _P1_ROW_PAGE),  # pools page in 128-row atoms: 64 declines on the row AND the backend
     "paged_page128": (dict(page=128, sq=8),                "frost",        _P1_ROW_PAGE),  # P6a: the row serves page-128 F8_128x4 pools with dense queries
     "thd":           (dict(thd=True),                      "frost_absent", _P1_ROW_THD_LEG),  # d128 THD: the THD-shape clause (d256 only since #1488); the backend may plan it and NaNs / hangs at execute, so never executed
-    "d64":           (dict(d=64, dv=64),                   "frost_absent", _P1_ROW_EXACT),
+    "d64":           (dict(d=64, dv=64),                   "frost",        None),  # 20565's D64 flavor
     "d200":          (dict(d=200, dv=200),                 "frost_absent", _P1_ROW_EXACT),
     "sq1_bhsd":      (dict(sq=1, bshd=False, stats=False), "frost",        None),  # native layout, backend remains guarded
     "sq1_unaligned_k": (dict(sq=1, stats=False, unaligned_k=True), "guard", _P1_ROW_LAYOUT),  # both the native row and the backend (guarded or not) decline

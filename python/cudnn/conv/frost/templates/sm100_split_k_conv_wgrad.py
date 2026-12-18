@@ -55,7 +55,6 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.experimental import primitives as prims
 import cutlass.experimental.cuda as cuda
-from cudnn._cutlass_compat import setmaxregister_decrease, setmaxregister_increase
 from cudnn._cutlass_helpers import static_persistent_tile_scheduler as scheduler
 from cudnn.frost.device import build_target, device_context, shared_memory_per_block_optin
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
@@ -68,15 +67,15 @@ from cudnn.gemm.frost.kernel_templates.split_k_reduction_epilogue_fusion import 
 
 from ..tile_config import ConvTileConfig
 from .epilogue import get_epilogue_op
-from .sm100_common import _EpiDatapath, _c_smem_swizzle, _mma_kind_for_dtype, _to_tensor_map_swizzle
-from .sm100_conv_wgrad import (
+from .sm100_common import (
     DEFAULT_CONFIG,
-    OperandLayout,
+    MNMajorOperandLayout,
     _ALLOCATOR_WARP_ID,
     _BITS_PER_BYTE,
     _EPI_REG_COUNT,
     _EPI_SYNC_BAR_ID,
     _EPI_THREADS,
+    _EpiDatapath,
     _MAX_AB_STAGES,
     _MAX_SWIZZLE_BYTES,
     _MBAR_WAIT_TIMEOUT,
@@ -103,10 +102,13 @@ from .sm100_conv_wgrad import (
     _TMEM_COLS,
     _TMA_WARP_ID,
     _WARP_SIZE,
+    _c_smem_swizzle,
+    _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_wgrad_epi_datapath,
-    check_config,
+    _select_wide_epi_datapath as _select_wgrad_epi_datapath,
+    _to_tensor_map_swizzle,
 )
+from .sm100_conv_wgrad import check_config
 from cudnn.frost.pdl import graph_pdl_default
 
 # The engine enforces 16-byte channel alignment on X and dW, so C is always a
@@ -155,8 +157,8 @@ def _kernel(
     release_arg: cutlass.Int32,
     config: cutlass.Constexpr[ConvTileConfig],
     ab_dtype: cutlass.Constexpr[Type[Numeric]],
-    a_layout: cutlass.Constexpr[OperandLayout],
-    b_layout: cutlass.Constexpr[OperandLayout],
+    a_layout: cutlass.Constexpr[MNMajorOperandLayout],
+    b_layout: cutlass.Constexpr[MNMajorOperandLayout],
     epi_datapath: cutlass.Constexpr[_EpiDatapath],
     ab_stages: cutlass.Constexpr[int],
     split_k_slices: cutlass.Constexpr[int],
@@ -241,7 +243,7 @@ def _kernel(
 
     # ======================== TMA producer warp =============================
     if warp_idx == _TMA_WARP_ID:
-        setmaxregister_decrease(_NON_EPI_REG_COUNT)
+        cute.arch.setmaxregister_decrease(_NON_EPI_REG_COUNT)
         prims.griddepcontrol("wait")
         ab_stage_idx = 0  # index into the operand ring
         ab_empty_phase = 1  # parity of the empty-barrier phase being awaited; flips when the ring wraps
@@ -312,10 +314,20 @@ def _kernel(
                     ab_empty_phase ^= 1
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
+        # The group leader's MMA warp multicasts every stage release into both
+        # CTAs, so stay resident until each stage's final release has landed.
+        if cutlass.const_expr(config.use_2cta_instrs):
+            for _ in cutlass.range_constexpr(ab_stages):
+                while not prims.mbarrier_try_wait_parity(ab_empty_mbar.subview(ab_stage_idx), ab_empty_phase, time_limit=_MBAR_WAIT_TIMEOUT):
+                    pass
+                ab_stage_idx += 1
+                if ab_stage_idx == ab_stages:
+                    ab_stage_idx = 0
+                    ab_empty_phase ^= 1
 
     # =========================== MMA warp ==================================
     elif warp_idx == _MMA_WARP_ID:
-        setmaxregister_decrease(_NON_EPI_REG_COUNT)
+        cute.arch.setmaxregister_decrease(_NON_EPI_REG_COUNT)
         # Waits for the TMEM token the allocator warp (epilogue warp 0) publishes.
         # Named barrier 1 is a 5-warp subset barrier (warps 0-4), never an
         # all-CTA one, so it uses the non-aligned form.
@@ -411,7 +423,7 @@ def _kernel(
 
     # ========================= Epilogue warps ==============================
     elif warp_idx < _NUM_EPI_WARPS:
-        setmaxregister_increase(_EPI_REG_COUNT)
+        cute.arch.setmaxregister_increase(_EPI_REG_COUNT)
         # This warp's position in the (M sub-band, N band) grid. Each warp owns
         # a disjoint warp_rows x subtile_n slice of smem_c and issues its own
         # TMA store into partials_map, so no intra-loop CTA barrier is needed.
@@ -535,7 +547,7 @@ def _kernel(
             prims.tcgen05_dealloc(prims.make_tmem_ptr(tmem_raw_addr, cutlass.Float32), _TMEM_COLS, group=cta_group)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 class _SplitKWgradKernel:
@@ -562,8 +574,8 @@ class _SplitKWgradKernel:
         reduction_per_stage = config.cta_tile_k(ab_dtype.width)  # reduction pixels per stage
         # A (dY) tiles the K-out channels; B (X) tiles the C-in channels, split
         # over the CTA group.
-        self.a_layout = OperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-        self.b_layout = OperandLayout(
+        self.a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
+        self.b_layout = MNMajorOperandLayout(
             config.cta_tile_n // config.cta_group,
             reduction_per_stage,
             ab_dtype.width,
@@ -721,8 +733,8 @@ def compile(
     device, target = build_target()
     smem_capacity_bytes = shared_memory_per_block_optin(device)
     reduction_per_stage = config.cta_tile_k(ab_dtype.width)
-    a_layout = OperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-    b_layout = OperandLayout(
+    a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
+    b_layout = MNMajorOperandLayout(
         config.cta_tile_n // config.cta_group,
         reduction_per_stage,
         ab_dtype.width,

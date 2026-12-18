@@ -520,7 +520,7 @@ def run_gdn_fwd(
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
     ) + (has_context, bool(output_context))
     if cache_key not in fprop_cache:
-        fprop_cache[cache_key] = build_fprop_graph(
+        built = build_fprop_graph(
             total,
             N,
             H,
@@ -553,7 +553,8 @@ def run_gdn_fwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
         )
-        select_plan(fprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        fprop_cache[cache_key] = built
 
     graph, t = fprop_cache[cache_key]
 
@@ -1113,7 +1114,7 @@ def run_gdn_bwd(
         checkpoint_after_block=bool(checkpoint_after_block),
     ) + (has_context, has_context and bool(context_from_forward))
     if cache_key not in bprop_cache:
-        bprop_cache[cache_key] = build_bprop_graph(
+        built = build_bprop_graph(
             total,
             N,
             H,
@@ -1145,7 +1146,8 @@ def run_gdn_bwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             context_from_forward=has_context and bool(context_from_forward),
         )
-        select_plan(bprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        bprop_cache[cache_key] = built
 
     graph, t = bprop_cache[cache_key]
 
@@ -1610,8 +1612,9 @@ def gated_delta_net(
             ``use_qk_l2norm_in_kernel``; a zero-size tensor is none.
         output_context: also return, as the last value, the uint8 context this forward leaves
             for the backward of the same tokens: the normalized q / k rows under
-            ``use_qk_l2norm_in_kernel`` and the chunk factors of a chained forward (zero-size
-            when the plan keeps neither).  Autograd gives it to the backward, which then does
+            ``use_qk_l2norm_in_kernel``, the chunk factors of a chained forward and, without
+            ``checkpoint_every_n_tokens``, the states its pieces start from (zero-size
+            when the plan keeps none).  Autograd gives it to the backward, which then does
             not recompute them; ``torch.ops.cudnn.gated_delta_net_bwd`` takes it as ``context``
             with ``context_from_forward=True``.  Cannot combine with ``context``.
 
@@ -1895,7 +1898,7 @@ def run_gdn_summary(
         gate_domain=gate_domain,
     ) + (bool(output_context),)
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_gdn_summary_graph(
+        built = build_gdn_summary_graph(
             total,
             N,
             HK,
@@ -1919,7 +1922,8 @@ def run_gdn_summary(
             dt_bias_dtype=torch_dtype_to_cudnn(dt_bias.dtype) if dt_bias is not None else None,
             output_context=bool(output_context),
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 
@@ -2197,7 +2201,7 @@ def run_gdn_summary_bwd(
         q_shape=tuple(q.shape),
     ) + (bool(output_context), int(checkpoint_every_n_tokens))
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_gdn_summary_bwd_graph(
+        built = build_gdn_summary_bwd_graph(
             total,
             N,
             HQ,
@@ -2224,7 +2228,8 @@ def run_gdn_summary_bwd(
             output_context=bool(output_context),
             checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 

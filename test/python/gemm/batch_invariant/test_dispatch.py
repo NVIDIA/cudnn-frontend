@@ -15,11 +15,13 @@ from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_gemm_manifest_slot():
     family = next(row for row in manifest.MANIFEST if row.name == "frost_gemm")
     assert family.slots["batch_invariant_gemm"].slot == 1
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
     """The bf16 chunk count is a power of two of whole MMA steps, grows with K, and keeps every chunk's chain within
     CHAIN_MAX_K on weights of at most CHAIN_MAX_N columns."""
@@ -33,6 +35,25 @@ def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
             capped = n > S.CHAIN_MAX_N or c == S.SPLIT_MAX_CHUNKS or k // (2 * c) < S.SPLIT_MIN_KC or k % (32 * c)
             assert k // c <= S.CHAIN_MAX_K or capped, (n, k, c)
             previous = c
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("family", ["sm_100", "sm_103"])
+def test_batch_invariant_bf16_decode_placement_spreads_the_weight(family):
+    """At decode a bf16 weight streams on 1-CTA tiles with no N cluster, at the narrowest tile whose CTAs fit one wave."""
+    from cudnn.gemm.batch_invariant import _schedule as S
+    from cudnn.gemm.batch_invariant._knobs import TILES_N
+
+    part = S.PART_TABLE[family]
+    cap = dict(part.capacity)
+    for n in (2048, 4096, 4608, 5120, 6400, 8704, 10240, 16384):
+        for k in (2048, 4608, 8192, 16384):
+            if S.chunks_for(n, k) != 1:
+                continue
+            want = min(t for t in TILES_N if -(-n // t) <= cap[1])
+            for m in (1, 8, 32, 64):
+                knobs = S._pick(m, n, k, "k", "bf16", 1, part, part.sm_count, part.l2_bytes, cap)
+                assert (knobs.cluster_n, knobs.use_2cta_instrs, knobs.tile_n) == (1, False, want), (n, k, m, knobs)
 
 
 def _sm100_host(monkeypatch):
@@ -108,21 +129,43 @@ def test_batch_invariant_note_declines_fp32_output_from_fp16_inputs(monkeypatch)
         graph.create_execution_plans()
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_declines_an_unsupported_matmul(monkeypatch):
     monkeypatch.delenv(manifest._ENABLE_ENV, raising=False)
     graph = pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    graph.matmul(graph.tensor([3, 32]), graph.tensor([32, 8])).set_output(True)
+    graph.matmul(graph.tensor([3, 32]), graph.tensor([32, 8], data_type=cudnn.data_type.BFLOAT16)).set_output(True)
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="batch_invariant_gemm.*BF16"):
         graph.create_execution_plans()
 
 
+def test_batch_invariant_fp32_weight_declares_down_conversion(monkeypatch):
+    """An FP32 weight is read as TF32: the plan carries DOWN_CONVERT_INPUTS, and deselecting that note declines it."""
+    _sm100_host(monkeypatch)
+    graph = pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    graph.matmul(graph.tensor([5, 2048], data_type=cudnn.data_type.BFLOAT16), graph.tensor([2048, 128], stride=[1, 2048])).set_output(True)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.create_execution_plans()
+    assert cudnn.numerical_note.DOWN_CONVERT_INPUTS in graph._notes_of(graph._plans[0], "numerical")
+
+    graph = pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    graph.matmul(graph.tensor([5, 2048], data_type=cudnn.data_type.BFLOAT16), graph.tensor([2048, 128], stride=[1, 2048])).set_output(True)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.deselect_numeric_notes([cudnn.numerical_note.DOWN_CONVERT_INPUTS])
+    graph.create_execution_plans()
+    assert set(range(len(graph._plans))) <= graph._barred_indices()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        graph.build_plans()
+
+
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_rejects_native_graph():
     graph = cudnn._pybind_module.backend_graph(handle=0)
     with pytest.raises(ValueError, match="BATCH_INVARIANT"):
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_distinguishes_the_graph_cache_key():
     graph = pygraph()
     graph._lowered_graph = SimpleNamespace(key=lambda: 721075, get_execution_plan_count=lambda: 0)

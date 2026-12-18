@@ -53,7 +53,7 @@ _L0_STRIDE = frozenset({("t1-tl-mha", 2), ("t1-tl-mha", 3), ("t8-br-gqa", 2), ("
 _L0_CLAIM = frozenset({"t8-br-gqa", "t32-tl-gqa"})
 # pc1-causal and pw-causal-bias carry the claim ring's and the bias slots' release-dependence pins; the wide-head cases are
 # the only register and spill gate of their geometries.
-_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias", "d192-ov", "d256-v1"})
+_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias", "d192-ov", "d256-ov"})
 _L0_WATCHDOG = frozenset({"pa"})
 
 
@@ -246,7 +246,7 @@ def test_multi_q_wide_runs_only_where_its_tile_is_pinned(d):
 @pytest.mark.parametrize(
     "extra",
     [
-        dict(thd=True),
+        dict(thd=True, has_paged_kv=True, page_size=64),
         dict(has_paged_kv=True, page_size=64),
         dict(window_left=64),
         dict(has_sink=True),
@@ -255,13 +255,12 @@ def test_multi_q_wide_runs_only_where_its_tile_is_pinned(d):
         dict(s_q=1),
         dict(d_qk=200, d_v=200),
     ],
-    ids=["thd", "paged", "window", "sink", "band", "dropout", "decode", "d200"],
+    ids=["paged-thd", "paged", "window", "sink", "band", "dropout", "decode", "d200"],
 )
 @pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
 def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
     """The multi-Q engine admits a dense wide graph on its own tile and declines every feature the body does not
     implement, so those graphs keep their previous plan; PackGQA, split-KV and a 128-key tile decline too."""
-    import cudnn
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
@@ -282,8 +281,9 @@ def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
 @torch_fork_set_rng(seed=0)
 def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
-    """Through the public graph API: the ranked plans of an exact wide graph do not include the multi-Q engine (placement
-    does not offer it yet), and an explicit TILE_M=128 / TILE_N=64 record selects it and matches the reference."""
+    """Through the public graph API: outside the D256 lead domain (config_sm90.multi_q_d256_lead) the ranked plans of an
+    exact wide graph do not include the multi-Q engine, and an explicit TILE_M=128 / TILE_N=64 record selects it and
+    matches the reference."""
     from cudnn.engines import manifest
 
     engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
@@ -314,8 +314,51 @@ def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
     _check(o, None, q, k, v, scale=d**-0.5, is_causal=causal, bottom_right=causal)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (4, 16, 16, 4096, 4096, False),
+        (4, 16, 16, 4096, 4096, True),
+        (2, 32, 4, 8192, 8192, True),
+        (8, 16, 16, 2048, 2048, False),
+        (1, 2, 2, 4096, 4096, False),
+        (4, 16, 16, 2048, 8192, True),
+        (2, 8, 2, 640, 640, True),
+    ],
+    ids=["dense-4k", "causal-4k", "gqa-causal-8k", "dense-2k", "few-tiles", "chunk", "short"],
+)
+def test_multi_q_d256_ranks_first_exactly_in_its_lead_domain(shape):
+    """Placement and the SM90 row's knob sets read one predicate (config_sm90.multi_q_d256_lead): inside it the graph
+    API's first plan is the multi-Q engine on its 128 x 64 tile; outside it the engine is not ranked at all."""
+    from cudnn.engines import manifest
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_d256_lead
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    b, h_q, h_kv, s_q, s_kv, causal = shape
+    d = 256
+    engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
+    q = torch.empty(b, s_q, h_q, d, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    kv = torch.empty(b, s_kv, h_kv, d, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = (g.tensor_like(t) for t in (q, kv, kv))
+    to, _ = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, attn_scale=d**-0.5, use_causal_mask=causal, generate_stats=False)
+    to.set_output(True).set_dim(list(q.shape)).set_stride(list(q.stride()))
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    facts = SdpaGraphFacts(
+        b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d, causal=causal, bottom_right=causal, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0)
+    )
+    if multi_q_d256_lead(facts):
+        assert g.plans[0].engine_id == engine_id and "TILE_M=128" in names[0] and "TILE_N=64" in names[0], names[:3]
+    else:
+        assert all(p.engine_id != engine_id for p in g.plans), names[:3]
+
+
 # The wide geometries' K/V ring under warm stress (Rule 11's run-time detector): 128 Q tiles over 2048 keys, so each
-# tile walks 32 key tiles through a ring of one (D256) or two (D192) stages and refills it about 30 times per launch.
+# tile walks 32 key tiles through a ring of two stages and refills it 30 times per launch.
 _WIDE_STRESS = (2, 16, 4, 512, 2048)
 
 
@@ -1881,6 +1924,8 @@ _SASS_PROBE = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + te
     b, h_q, h_kv, s_q, s_kv = case["shape"]
     order = {"sched_policy": case["sched"]} if "sched" in case else {}
     bias = {"has_bias": True} if case.get("bias") else {}
+    if case.get("thd"):
+        order.update(thd_varlen=True, seq_kv_lens_present=True, thd_origins=((32, 1),) * 5)
     params = dataclasses.replace(TemplateParams(dtype_qkv=DTYPE_BF16, causal=case["causal"], has_lse=True, qh_per_kh=h_q // h_kv, **order, **bias), **fields)
     mod = _load_kernel_template("sm90/d128_f16_multi_q/kernel.py", params, tag="sass_sm90_d128")
     print("SWITCHES", *(int(getattr(mod, name.upper())) for name in sorted(fields)))
@@ -1894,10 +1939,12 @@ _SASS_PROBE = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + te
             # The stride's deal the record takes (causal_stride_snake): 1 deals odd rounds in reverse.
             deal = mod.causal_stride_snake((b, h_q, h_kv, s_q, s_kv), bottom_right, params.sched_policy, params.qh_per_kh, case["ctas"], 2)
             print("DEAL", int(deal))
-    d = case.get("dims", [128, 128])[0]
+    d, dv = case.get("dims", [128, 128])
     q, kv = (s_q * h_q * d, d, h_q * d, 1), (s_kv * h_kv * d, d, h_kv * d, 1)
     persistent = {"persistent_ctas": case["ctas"]} if fields["persistent"] else {}
-    mod.compile(b, h_q, h_kv, s_q, s_kv, q, kv, kv, q, (h_q * s_q, s_q, 1), d_qk=d, d_v=d, **persistent)
+    v, o = (s_kv * h_kv * dv, dv, h_kv * dv, 1), (s_q * h_q * dv, dv, h_q * dv, 1)
+    stats = (h_q * s_q, 1, h_q) if params.thd_varlen else (h_q * s_q, s_q, 1)
+    mod.compile(b, h_q, h_kv, s_q, s_kv, q, kv, v, o, stats, d_qk=d, d_v=dv, **persistent)
     cubins = sorted(glob.glob(os.path.join(dump, "**", "*.cubin"), recursive=True), key=os.path.getmtime)
     ptxs = sorted(glob.glob(os.path.join(dump, "**", "*.ptx"), recursive=True), key=os.path.getmtime)
     if not cubins or not ptxs:
@@ -2001,7 +2048,9 @@ _SASS_PROBE = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + te
 # 13.4 V13.4.92, CuTe DSL 4.8.0); the test holds every new compile to that, within SPILL_TOLERANCE.
 _SPILL_PIN = {"STL": 0, "LDL": 0}
 # Compile causal and dense bodies under each supported scheduler, including the one-tile stride and chunked prefill.
+_SASS_THD = {"thd64": (64, 64), "thd128": (128, 128), "thd192": (192, 128), "thd256": (256, 256)}
 _SASS_CASES = {
+    **{case: ("pa", True) for case in _SASS_THD},
     "v1": ("v1", True),
     "ov": ("ov", True),
     "pa-dense": ("pa", False),
@@ -2019,10 +2068,11 @@ _SASS_CASES = {
     "d192-ov": ("ov", True),
     "d256-v1": ("v1", True),
     "d256-ov": ("ov", True),
+    "d256-pa-dense": ("pa", False),
 }
-# The wide-head geometries (config_sm90.MULTI_Q_GEOMETRY) on the probe's causal body: each shipped record (D192 overlapped,
-# D256 v1) at L0, and D256's overlapped loop. Held to the rules every case is held to; no body counts are pinned.
-_SASS_DIMS = {"d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256)}
+# The wide-head geometries (config_sm90.MULTI_Q_GEOMETRY) on the probe's causal body: each shipped record (the overlapped
+# loop) at L0, and D256's v1 loop and persistent dense loop (its O stages in Q, which it releases after the O store). Held to the rules every case is held to; no body counts are pinned.
+_SASS_DIMS = {**_SASS_THD, "d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256), "d256-pa-dense": (256, 256)}
 # The bias records (has_bias, the bias in the probe's bf16): the one-tile kernels and the persistent loop's dense and
 # paired-walk bodies on the probe's shapes, each held to the rules every case is held to and to the bias slots' Rule 11
 # rendering pin (_assert_bias_release_rendering). A bias record keeps the static schedules (no claim counter).
@@ -2072,19 +2122,20 @@ def _assert_claim_release_rendering(case, switches, dump):
 
     ptxs = sorted(dump.rglob("*.ptx"), key=os.path.getmtime)
     assert ptxs, f"{case}: no PTX dumped into {dump}"
-    ptx = ptxs[-1].read_text(encoding="utf-8", errors="replace")
+    # Register names can repeat between the setup and attention entries. Trace only the latter.
+    module = ptxs[-1].read_text(encoding="utf-8", errors="replace")
+    symbol, ptx = ptx_entry(module, "cudnn_sdpa_fwd_sm90_d128_multi_q")
     sites = warm_stress.release_dependence(ptx)
     helper = [site for site in sites if re.search(r"mbarrier\.arrive\.shared::cta\.b64\s+_\s*,", site.text)]
     listing = "\n".join(f"  line {s.line}: dependent={s.dependent} loaded registers={s.loaded_registers} param={s.parameter} :: {s.text}" for s in sites)
-    if not switches["causal_claim"]:
+    if not switches["causal_claim"] and case not in _SASS_THD:
         assert not helper and not any(site.dependent for site in sites), f"{case}: a release-zero arrive on a record without the claim ring:\n{listing}"
         return
     assert helper, f"{case}: no tile_dsl.consume arrive in the claim record's PTX:\n{listing}"
     assert all(site.text.startswith("@%p") for site in helper), f"{case}: the id ring's EMPTY arrive must be the elected (predicated) form:\n{listing}"
     warm_stress.assert_release_dependence(ptx, sites=len(helper), words=1)
-    entry = re.search(r"\.entry\s+(\w+)", ptx)
-    indices = [int(i) for i in re.findall(rf"\b{re.escape(entry.group(1))}_param_(\d+)\b", ptx)] if entry else []
-    last = f"{entry.group(1)}_param_{max(indices)}" if indices else None
+    indices = [int(i) for i in re.findall(rf"\b{re.escape(symbol)}_param_(\d+)\b", module)]
+    last = f"{symbol}_param_{max(indices)}" if indices else None
     assert last is not None and all(site.parameter == last for site in helper), f"{case}: the mask is not the kernel's last parameter ({last}):\n{listing}"
 
 
@@ -2110,7 +2161,7 @@ def _assert_bias_release_rendering(case, dump):
 
 
 @pytest.mark.host_only(90)
-@pytest.mark.parametrize("case", [pytest.param(c, marks=_level(c in _L0_SASS)) for c in _SASS_CASES])
+@pytest.mark.parametrize("case", [pytest.param(c, marks=_level(c in _L0_SASS or c in _SASS_THD)) for c in _SASS_CASES])
 def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case):
     """The register partition and spill budget apply to every scheduler and body. Subset barriers must
     be safe for warp-role branches. Claim and bias ring releases depend on the values read from their stages."""
@@ -2124,7 +2175,9 @@ def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case
     shape, ctas = _SASS_SHAPES.get(case, (_SASS_SHAPE, _SASS_CTAS))
     order = {"sched": _SASS_ORDERS[case]} if case in _SASS_ORDERS else {}
     dims = {"dims": _SASS_DIMS[case]} if case in _SASS_DIMS else {}
-    arg = json.dumps({"switches": switches, "causal": causal, "ctas": ctas, "shape": shape, **order, "bias": case in _SASS_BIAS, **dims})
+    arg = json.dumps(
+        {"switches": switches, "causal": causal, "ctas": ctas, "shape": shape, **order, "bias": case in _SASS_BIAS, "thd": case in _SASS_THD, **dims}
+    )
     proc = subprocess.run([sys.executable, "-c", _SASS_PROBE, str(dump), arg, _ptxas() or "-", *cands], capture_output=True, text=True, timeout=1800)
     assert proc.returncode == 0, f"sm_90a trace-compile of the D128 template ({case}) failed:\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
     if case in _SASS_BIAS:

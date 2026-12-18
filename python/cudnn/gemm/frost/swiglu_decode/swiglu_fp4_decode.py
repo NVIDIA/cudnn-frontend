@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host entry of the gate / up product of an FP4 MLP for decode rows (``kernel/swiglu_fp4_decode_nvfp4.py``): validation with typed
+"""Host entry of the gate / up product of an FP4 MLP for decode rows and, as a grid of token tiles in one launch, for the rows of a
+prompt (``kernel/swiglu_fp4_decode_nvfp4.py``): validation with typed
 declines, the plan-time compile, the launch and the load-time row interleave.  No DSL import at module level -- the CuTe DSL is
 imported inside :meth:`SwigluFp4Decode.compile` after the version / architecture / compiler / name gate (python/cudnn/AGENTS.md
 Rule 7), so a host without it can still construct the entry and run its declines.  The binding checks (:func:`check_binding`: type,
 dtype, device, shape, byte count, contiguity and alignment of every operand) run before EVERY launch, compile-cache hits included: a
 compiled DSL entry accepts a tensor of another dtype, footprint or device silently, so the host is a launch's only guard.
 
-The op, for ``T`` = 1 .. 64 token rows (``H`` = hidden, ``I`` = intermediate)::
+The op, for ``T`` = 1 .. 8,192 token rows (``H`` = hidden, ``I`` = intermediate)::
 
     gate[t, c] = bf16(alpha * sum_k activation[t, k] * weight[row_gate(c), k])       up[t, c] likewise with row_up(c)
     v[t, c]    = bf16(silu(gate[t, c]) * up[t, c])
@@ -21,11 +22,19 @@ device, never on the host; ``out`` ``[T, I / 2]`` and ``out_scale`` are caller-o
 in tiles of 64 gate + 64 up channels: :func:`interleave_gate_up` builds that layout once per weight, at load time.  fp32 accumulation
 in one fixed order per element; the rounding chain is in the kernel module's docstring.
 
-NUMERICS.  There is no numerics knob: no split, no reduction across rows.  A row's bytes are the same alone and among up to 64 rows,
-at every token tile and under every ``Cfg`` field.  The token tile is therefore a performance pick by the row count (the narrowest of
-8 / 16 / 32 / 64 that holds the rows, not below the constructor config's ``TOKEN_TILE``).
+NUMERICS.  There is no numerics knob: no split, no reduction across rows.  A row's bytes are the same alone and among any served
+number of rows, at every token tile and under every ``Cfg`` field.  The token tile is therefore a performance pick by the row count
+(the narrowest of 8 / 16 / 32 / 64 that holds the rows, not below the constructor config's ``TOKEN_TILE``).
 
-Served (declined otherwise, by name): the validated geometries, rows 1 .. 64, contiguous operands with aligned storage on the entry's
+ROWS.  Up to 64 rows (``ONE_TILE_ROWS``) a call is ONE token tile.  A call of 65 .. 8,192 rows (``MAX_ROWS``, the largest row count
+the entry is validated at) is ONE launch too: a grid of ``ceil(rows / 64)`` token tiles on the compiled form of the 64-token tile,
+dealt with the weight tiles to the same persistent thread blocks, so its bytes are those of the same rows handed over in calls of
+64 and no row count compiles anything new.  The two scale operands then span ``ceil(rows / 128)`` scale-atom bands, and
+``activation_scale`` and ``out_scale`` must hold all of them (checked before every launch: the kernel reads and writes every band
+of the call).  The form is the one measured for 64 rows and is NOT measured for more: it is here so that a prompt's rows have this
+entry's bytes in one call, not as a statement about its speed.  More than ``MAX_ROWS`` rows are declined by name.
+
+Served (declined otherwise, by name): the validated geometries, rows 1 .. 8,192, contiguous operands with aligned storage on the entry's
 device, a compute capability 10.x part, a CuTe DSL >= 4.8.0 compiling with CUDA 13.4 or later that has the part's target and the
 names the kernel is written on.  ``out`` / ``out_scale`` overlapping an input is undefined (not checked).
 
@@ -81,6 +90,7 @@ from .kernel.swiglu_fp4_decode_config import (
     form_of,
     grid,
     part_readings,
+    scale_bands,
     smem_bytes,
     token_tile_for,
     validate_cfg,
@@ -253,12 +263,13 @@ def check_binding(
     want = 2 * i * h // SF_VEC
     if weight_scale.numel() != want:
         raise ValueError(f"{NAME}: weight_scale must hold exactly {want} bytes (one per weight row and {SF_VEC} columns); got {weight_scale.numel()}")
+    bands = scale_bands(rows)  # one up to 128 rows; the kernel reads / writes every band the rows span
     for name, width in (("activation_scale", h), ("out_scale", i)):
-        want = SF_ATOM_ROWS * width // SF_VEC
+        want = bands * SF_ATOM_ROWS * width // SF_VEC
         if tensors[name].numel() < want:
             raise ValueError(
-                f"{NAME}: {name} must hold at least {want} bytes (rows padded to {SF_ATOM_ROWS}: one scale-atom band of {width // SF_VEC} bytes per row); "
-                f"got {tensors[name].numel()}"
+                f"{NAME}: {name} must hold at least {want} bytes (rows padded to {SF_ATOM_ROWS}: {bands} scale-atom band{'s' if bands > 1 else ''} of "
+                f"{width // SF_VEC} bytes per row for {rows} rows); got {tensors[name].numel()}"
             )
     for name, t in tensors.items():
         if not t.is_contiguous():
@@ -341,8 +352,8 @@ class SwigluFp4Decode:
 
     ``geometry``: the weight's ``Geometry(HIDDEN, INTERMEDIATE)`` (None = the config's, else the default).  ``cfg``: a whole ``Cfg``
     of performance knobs; its ``GEOM`` must equal ``geometry`` when both are given, and its ``TOKEN_TILE`` is a FLOOR -- a row count
-    runs the narrowest token tile that holds it, not below the floor.  ``pdl``: the launch knob of the module docstring (None = the
-    config's field, off by default).
+    runs the narrowest token tile that holds it, not below the floor; more than 64 rows run a grid of 64-token tiles on the form of
+    the 64-token tile.  ``pdl``: the launch knob of the module docstring (None = the config's field, off by default).
 
     The device is resolved to a concrete CUDA ordinal at construction and every operand of every launch must live on exactly it; the
     part's readings replace the config's.  An entry built for a non-CUDA device (host tests) keeps the config's readings; it
@@ -404,7 +415,9 @@ class SwigluFp4Decode:
 
     def cfg_for(self, rows: int) -> Cfg:
         """The form a row count runs: the entry's config at the narrowest token tile that holds the rows, not below the config's own
-        ``TOKEN_TILE``.  ``ValueError`` for a malformed row count, ``NotImplementedError`` past 64 rows (raised on every call)."""
+        ``TOKEN_TILE``; at the 64-token tile for every row count above 64 (a grid of token tiles: the same form, hence the same
+        compiled kernel, as 64 rows).  ``ValueError`` for a malformed row count, ``NotImplementedError`` past ``MAX_ROWS`` rows
+        (raised on every call)."""
         form = self.forms[token_tile_for(rows, self.floor)]
         check_rows_fit(form, rows)
         return form
@@ -428,11 +441,11 @@ class SwigluFp4Decode:
         return plain_form(self.cfg_for(rows))
 
     def launch_shape_for(self, rows: int) -> LaunchShape:
-        """``(grid, block, shared memory)`` of the launch of ``rows``: persistent thread blocks along z, one per 128 weight rows up
-        to the grid cap; 192 threads; the shared memory of the form's token tile (the operand rings, the staging ring and the
-        barriers: what the launch reserves)."""
+        """``(grid, block, shared memory)`` of the launch of ``rows``: persistent thread blocks along z, one per work tile (128
+        weight rows of one token tile; one token tile up to 64 rows, ``ceil(rows / 64)`` above) up to the grid cap; 192 threads; the
+        shared memory of the form's token tile (the operand rings, the staging ring and the barriers: what the launch reserves)."""
         cfg = self.cfg_for(rows)
-        return LaunchShape(grid(cfg), (THREADS_PER_CTA, 1, 1), smem_bytes(cfg))
+        return LaunchShape(grid(cfg, rows), (THREADS_PER_CTA, 1, 1), smem_bytes(cfg))
 
     def compile(self, rows: Optional[int] = None) -> None:
         """Plan-time compile: the form of one row count, or EVERY form of the entry when ``rows`` is None (so that no launch of a

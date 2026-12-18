@@ -28,7 +28,7 @@ import pytest
 
 from frost_test_utils import arch_known_to_the_dsl, requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 
 def _develop_rs(n, kind, accumulate_bit, transpose_bit):
@@ -129,7 +129,7 @@ _PROBE_SRC = textwrap.dedent('''
             st_global(mOut.iterator.toint() + (tid * c.shape[0] + i).to(cutlass.Int64) * cutlass.Int64(4), c[i], cutlass.Float32)
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit

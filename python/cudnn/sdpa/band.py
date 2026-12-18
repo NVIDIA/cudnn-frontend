@@ -120,6 +120,18 @@ REASON_LEFT_WINDOW = REASON_LEFT[LEFT_WINDOW]
 REASON_ANCHOR_WITHOUT_DIAGONAL = "bottom-right alignment requires a causal upper bound (plain or right-widened)"
 
 
+def bound_limit_reason(band: "BandFacts") -> Optional[str]:
+    """The decline for a band bound the kernels' Int32 band arithmetic cannot hold (``MASK_BOUND_LIMIT``), or None."""
+    # Imported here: loading this module must not load the tile_dsl package (core/test_import_boundaries.py).
+    from cudnn.frost.tile_dsl.constants import MASK_BOUND_LIMIT
+
+    if band.right_bound is not None and band.right_bound >= MASK_BOUND_LIMIT:
+        return f"diagonal_band_right_bound ({band.right_bound}) must be < 2**30"
+    if band.left_window is not None and band.left_window >= MASK_BOUND_LIMIT:
+        return f"diagonal_band_left_bound ({band.left_window + 1}) must be <= 2**30"
+    return None
+
+
 def window_right_reason(window_right) -> str:
     """The decline sentence for a left window paired with a right mode the row does not pair it with."""
     return f"a {LABEL_LEFT_WINDOW} is served with a {' or '.join(LABEL_RIGHT[m] for m in sorted(window_right))} only"

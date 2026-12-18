@@ -12,11 +12,11 @@ except ImportError:
     from cutlass.cute import AddressSpace
 
 try:
-    from cutlass.tensor_utils import LayoutEnum
+    from cutlass.tensor_utils import LayoutEnum, TensorMapManager, TensorMapUpdateMode
 except ModuleNotFoundError as error:
     if error.name != "cutlass.tensor_utils":
         raise
-    from cutlass.utils import LayoutEnum
+    from cutlass.utils import LayoutEnum, TensorMapManager, TensorMapUpdateMode
 
 try:
     from cutlass.memory import SmemAllocator, TmemAllocator, get_num_tmem_alloc_cols, get_smem_capacity_in_bytes
@@ -36,3 +36,20 @@ from cutlass.cute import FastDivmodDivisorV2 as FastDivmodDivisor
 from cutlass.cute import fast_divmod_create_divisor_v2 as fast_divmod_create_divisor
 from cutlass.cute.arch import setmaxregister_decrease, setmaxregister_increase
 from cutlass.cute.nvgpu import OperandMajorMode
+
+__all__ = [
+    "AddressSpace",
+    "Arch",
+    "FastDivmodDivisor",
+    "LayoutEnum",
+    "OperandMajorMode",
+    "SmemAllocator",
+    "TensorMapManager",
+    "TensorMapUpdateMode",
+    "TmemAllocator",
+    "fast_divmod_create_divisor",
+    "get_num_tmem_alloc_cols",
+    "get_smem_capacity_in_bytes",
+    "setmaxregister_decrease",
+    "setmaxregister_increase",
+]
