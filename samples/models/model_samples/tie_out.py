@@ -78,6 +78,19 @@ launches them at, and holds
 the session's passes to them: ``drafter cache`` and ``draft proposals`` -- what a step hands its passes, not the
 arithmetic of a block, which both runs share.
 
+**A session with a drafter that feeds its prompt in prompt passes** (``Session(draft_tokens=k, drafter=,
+prefill="prompt-pass")``) fills the drafter's cache of a part by ONE call of the drafter behind the pass, where the
+default route makes one pass of the drafter per prompt token.  ``drafted_prompt_checks`` holds such a session against a
+session of the same draft tokens and drafter on the default route: the same prompt, then the same steps of speculative
+decoding.  Behind the prompt the model's state, the last rows, the first new token and the drafter's cache -- every
+position in front of the last prompt position byte for byte, every position from there on against the zeros of a reset
+cache --, and of every step the window, the greedy ids, the kept count and the drafter's proposals, then the drafter's
+cache at the end.  The two runs call the drafter by two functions of the wiring (the six calls up to the cache write
+over the rows of a part, the body of a pass at one row), so the lines hold the call behind a pass to the passes it
+stands for.  With a second session on the route on its other side, built for fewer rows a pass, the same lines hold a
+larger pass and its one call to smaller passes with theirs.  The checks above feed the prompt of a session with draft
+tokens through decode steps and refuse such a session by name.
+
 Bands: ``bf16_rounding`` / ``bf16_unit`` = every element finite and within one bf16 unit of the reference, the unit taken at
 the larger magnitude and not below 2**-8 of the tensor's largest value (a multiply that rounds its unscaled sum to bf16 and the
 scaled result again differs from the once-rounded reference by one unit on a share of its elements); ``bf16_rounding_row`` =
@@ -308,7 +321,7 @@ import torch
 
 from . import census
 from .blocks import GIB, call_site, scoped
-from .loop import DRAFT_ROW, DRAFT_ROWS, PROMPT_PASS, REFERENCE, Session, parts_text
+from .loop import DRAFT_ROW, DRAFT_ROWS, PROMPT_PASS, REFERENCE, Session, off_reference, parts_text
 from .sampling import accepted, margin
 from .timing import trace_steps
 from .weights import OnDemand
@@ -1716,6 +1729,11 @@ def _verdict(ok: bool) -> str:
 DEFERRED = "DEFERRED"
 
 
+#: what a check that feeds the prompt of a session with draft tokens through decode steps says of one that fed it in passes
+DRAFTED_ROUTE = (
+    "{what} feeds the prompt of a session with draft tokens through decode steps, and this session fed its prompt in prompt passes "
+    f"(route {PROMPT_PASS}): tie_out.drafted_prompt_checks holds such a session against one on route decode-step"
+)
 #: under ``replay`` and ``tokens`` of a run whose prompt was fed in prompt passes: what those two lines did not look at
 PASSES_NOT_HELD = (
     "the prompt's passes: fed again by the route in the replay and by the reference stack, so a pass is not held to decode steps here "
@@ -1963,6 +1981,8 @@ def run_checks(
     if positions is not None and session.draft_tokens is not None:
         raise ValueError("judged positions are steps of a decode run; a session built with draft_tokens= has two kinds of step")
     session._closed("run_checks")
+    if session.drafter is not None and session.prefill_route == PROMPT_PASS:
+        raise ValueError(DRAFTED_ROUTE.format(what="run_checks"))
     main = session.record
     steps = last = min(main.count, main.inputs.shape[0])  # ``steps``: of the reference stack's own pass; ``last``: the steps replayed here
     if max_steps is not None:
@@ -3196,6 +3216,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
         raise ValueError("speculative_checks compares two sessions of the same sequences on one load (share=), both loaded")
     session._closed("speculative_checks")
+    if session.prefill_route == PROMPT_PASS:
+        raise ValueError(DRAFTED_ROUTE.format(what="speculative_checks"))
     S, T, vocab = session.sequences, session.tokens, session.model.geometry.vocab
     ran, ran_prompt = session.record, session.prompt_record  # the session's own run: what it recorded of its steps
     steps = min(ran.count, ran.inputs.shape[0])
@@ -3598,4 +3620,340 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
             ok, gated = ok and ids_ok, gated + 1
     session.reset(fresh=True)
     smaller.reset(fresh=True)
+    return Checks(lines, ok, gated)
+
+
+# ---------------------------------------------------------------------- draft tokens behind a prompt fed in passes
+@dataclass
+class _DraftedRun:
+    """One side of ``drafted_prompt_checks``: what its prompt left, as copies, and the steps it ran behind it."""
+
+    parts: list  # the parts the prompt was fed in, and the tokens of the calls it came in (route prompt-pass; else empty)
+    calls: list
+    position: int  # behind the prompt
+    kept: int
+    standing: list  # per layer what the next step starts from (``DecodeState.standing``)
+    hidden: Optional[torch.Tensor]  # the final-norm row of the last prompt token of every sequence
+    greedy: torch.Tensor  # the ids behind the prompt as the state keeps them, and as ``prefill`` returned them
+    first: torch.Tensor
+    logits: Optional[torch.Tensor]  # ... and their logits, where the prompt's record holds its last row
+    cache: tuple  # the keys and the values of every position of the drafter's cache, behind the prompt
+    block_calls: int  # the block calls of the prompt
+    steps: list = field(default_factory=list)  # per step: (window, greedy ids, kept count, the drafter's proposals)
+    scheduled: list = field(default_factory=list)  # per step the count it was scheduled to keep
+    end: tuple = ()  # the drafter's cache behind the last step
+
+
+def _whole_cache(cache) -> tuple:
+    """Copies of the keys and the values of every position of a drafter's cache, through its accessors: either layout."""
+    return (cache.keys(cache.capacity, torch.bfloat16).clone(), cache.values(cache.capacity, torch.bfloat16).clone())
+
+
+def _drafted_run(session: Session, calls: Sequence[Sequence[torch.Tensor]], new: int, stream: Optional[Sequence[int]]) -> _DraftedRun:
+    """One side of ``drafted_prompt_checks``, by the session's own methods: ``calls`` fed from a fresh state (``prefill``),
+    what the prompt left, and steps of speculative decoding (``speculate``, the host read, ``sampling.accepted``,
+    ``accept``) until the run has ``new`` new tokens, the prompt's first among them.  ``stream``: the drafted tokens
+    of every step are scheduled from it (``forced_drafts``), the lengths 0, 1, .., ``draft_tokens`` in turn."""
+    session.reset(fresh=True)
+    for call in calls:
+        first = session.prefill(call)
+    state, record = session.state, session.prompt_record
+    last = record.count - 1
+    run = _DraftedRun(
+        list(record.parts),
+        list(record.calls),
+        state.position,
+        state.accepted,
+        [tuple(t.clone() for t in layer) for layer in state.standing()],
+        None if state.hidden is None else state.hidden.clone(),
+        state.greedy.clone(),
+        first.clone(),
+        record.logits[last].clone() if 0 <= last < record.logits.shape[0] else None,
+        _whole_cache(state.draft),
+        session._calls,
+    )
+    drafted, vocab, done = session.draft_tokens, session.model.geometry.vocab, 1
+    while done < new:
+        force = None
+        if stream is not None:
+            run.scheduled.append(len(run.scheduled) % (drafted + 1))
+            force = torch.tensor([forced_drafts(stream[done:], run.scheduled[-1], drafted, vocab)], dtype=torch.int32, device=session.device)
+        ((window, greedy),) = session.read(session.speculate(force))
+        kept = accepted(window, greedy)
+        session.accept(kept)
+        run.steps.append((window, greedy, kept, session.record.proposals[session.record.count - 1].flatten().tolist()))
+        done += kept + 1
+    run.end = _whole_cache(session.state.draft)
+    return run
+
+
+def _off_chains(session: Session, route: str) -> str:
+    """What of a session with a drafter ran off the reference chains, by the plans it resolved: ``""`` where every block of
+    its verify step, of its prompt's decode step, of its drafter's passes and of the passes it fed is the chain
+    itself, else the first block that is not, with its plan."""
+    plans = [("the verify step", session.plan), ("the prompt's decode step", session.prefill_plan), ("the drafter's passes", session.draft_plan)]
+    plans += [("the drafter's first pass behind a verify step", session.draft_first_plan)] if session.draft_first_plan is not None else []
+    plans += [(f"a prompt pass of {tokens:,} tokens", plan) for tokens, plan in session.pass_plans.items()]
+    for whose, plan in plans:
+        off = off_reference(plan)
+        if off:
+            return f"{off[0]} of {whose} of the session on {route} is not a reference chain"
+    return ""
+
+
+def _alike(pairs, what: str, on_kernels: str) -> Tuple[bool, str]:
+    """One byte line of ``drafted_prompt_checks`` over ``pairs`` of (the routed side's tensor, the other side's, where):
+    ``(ok, the text with its verdict)``.  Where ``on_kernels`` names nothing both runs were reference chains alone and
+    the line is gated byte for byte; where it names a block the line is REPORTED with that reason and never prints
+    PASS.  On every stack a tensor that is not there on one side, is of another shape or dtype, or holds a value that
+    is not finite fails the line by name."""
+
+    def at(named) -> str:
+        return f" at {named[0]}" if named[0] else ""
+
+    misshapen = [where for a, b, where in pairs if a is None or b is None or a.shape != b.shape or a.dtype != b.dtype]
+    if misshapen:
+        return False, f"{what} are not of one shape{at(misshapen)}    FAIL"
+    astray = [where for a, b, where in pairs if any(t.is_floating_point() and not bool(torch.isfinite(t).all()) for t in (a, b))]
+    if astray:
+        return False, f"{what} hold a value that is not finite{at(astray)}    FAIL"
+    wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
+    if on_kernels:
+        return True, f"{what} {f'differ{at(wrong)}' if wrong else 'byte-identical'} (not gated: {on_kernels})    REPORTED"
+    if wrong:
+        return False, f"{what} differ{at(wrong)}    FAIL"
+    return True, f"{what} byte-identical    PASS"
+
+
+def _written_behind(cache: tuple, position: int) -> Optional[int]:
+    """The first position from ``position`` on at which a drafter's cache (its keys and its values, ``_whole_cache``) holds
+    a byte that is not zero; ``None`` where it holds the zeros of a reset cache there."""
+    found = [int(index) for half in cache for index in (half[:, :, position:].contiguous().view(torch.int16) != 0).any(-1).any(1).any(0).nonzero()[:1]]
+    return position + min(found) if found else None
+
+
+def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Tensor], new: int, stream: Optional[Sequence[int]] = None) -> Checks:
+    """Draft tokens behind a prompt fed in prompt passes against draft tokens behind the same prompt fed through decode
+    steps: ``session`` on route ``prompt-pass``, ``decode`` on route ``decode-step``, both built with the same
+    ``draft_tokens=`` and with a drafter, for the same one sequence on one load (``share=``), both loaded.  Each is
+    fed ``prompts`` from a fresh state by its own ``prefill`` -- as ``prompt_checks`` takes them: one list of one
+    prompt per sequence, or several such lists, a prompt in several calls -- and then runs steps of speculative
+    decoding by its own methods (``speculate``, the one host read, ``sampling.accepted``, ``accept``) until it has
+    ``new`` new tokens, the first of them the prompt's.  What the session on the route leaves and does is held to
+    the other's, each item on a line of its own:
+
+    * **parts** -- the parts the prompt was fed in are those of the route's rule for its calls, written out a second
+      time from host integers (as in ``prompt_checks``).
+    * **position** -- behind the prompt both states stand at the prompt's length, on token 0 of their state.
+    * **model state** -- behind the prompt, what every layer stands on (``DecodeState.standing``): the recurrent state
+      and the history taps of a linear-attention layer, the keys and the values of an attention layer up to the
+      position, read position by position -- a paged cache is held to a plain one.
+    * **last rows** -- the final-norm row of the last prompt token of every sequence, which the first pass of the first
+      step reads: a pass's own where the last part is a pass.
+    * **first new token** -- the ids behind the prompt, as ``prefill`` returned them and as the state keeps them, and
+      their logits where both prompt records hold their last row.
+    * **drafter cache, prompt** -- behind the prompt and in front of the first step: the keys and the values of the
+      positions in front of the last prompt position, through the accessors of the cache; and every position from
+      the last prompt position on against the zeros of a reset cache, on both sides -- the pass over the last prompt
+      position is the first pass of the first step, so a write behind the prompt fails the line wherever it lands,
+      on every stack.  The line sees what the drafter's call behind a pass and its pass in front of a part were
+      handed: which rows, which tokens, which positions, and which calls were made on them.
+    * **windows**, **greedy ids**, **kept counts**, **draft proposals** -- of every step behind the prompt, by the host
+      reads of the two runs and by their records: the window that was verified, the greedy id behind each of its
+      tokens, the count the greedy rule kept, the drafter's own proposals.  A proposal reads the drafter's whole
+      cache of its sequence.  On seeded weights the tokens and the kept counts do not move with a wrong cache -- a
+      seeded drafter's tokens are rarely kept -- and the proposals do: that line and the two of the cache are the
+      ones that hold the drafter's side of a prompt.
+    * **drafter cache, end** -- behind the last step, the keys and the values of every position.
+    * **acceptance** -- with ``stream``: every step of both runs kept the count it was scheduled to keep, and every
+      count from 0 to ``draft_tokens`` was kept at least once.
+    * **block calls** -- REPORTED: the block calls each run made for the prompt.
+
+    ``stream``: the new tokens a plain run of the same prompt produced, the first new token first, ``new + draft_tokens
+    - 1`` of them or more.  With it the drafted tokens of every step are scheduled as the seeded run of the sample
+    schedules them (:func:`forced_drafts` on the tokens behind those the run has; the lengths 0, 1, ..,
+    ``draft_tokens`` in turn), so the steps keep every count; the drafter proposes all the same, and its proposals
+    are what the line holds.  Without it the drafted tokens are the drafter's own.
+
+    The integer lines (parts, position) are gated on every stack.  The others are gated -- byte for byte, id for id --
+    where both sessions ran reference chains alone, which is read from the plans they resolved (the verify step's,
+    the prompt's decode step's, the drafter's, the passes') and not from the name of a stack; elsewhere they are
+    REPORTED with what is equal and the reason, and never print PASS: no band is declared for a drafter's cache or
+    for a draft across the two routes, and none is taken from a run.  On every stack a line fails by its own name
+    where a tensor it compares is of another shape on the two sides or holds a value that is not finite.
+    ``Checks.judged`` is the number of gated lines.  Both sessions are left reset.
+
+    **Against smaller passes.**  ``decode`` may be on route ``prompt-pass`` too, built for fewer rows a pass
+    (``Session(pass_rows=)``): the same lines then hold the passes of ``session``, each with its one call of the
+    drafter, to the smaller passes of ``decode`` with theirs -- the form in which the largest pass is held where the
+    decode steps of its tokens cost too much (``pass_size_checks`` is that form for a session without a drafter).
+    The line ``parts`` holds the parts of both sides to the route's rule for their own chunk, and the lines name the
+    larger and the smaller passes.  What this form sees is what depends on the SIZE of a pass and of the drafter's
+    call behind it -- a buffer or an index that ends below the rows of the call -- and what the call does otherwise
+    than the drafter's pass in front of a part, which writes the last position of every smaller pass.  What it
+    cannot see is an error both sizes share, as rows a pass hands on wrong alike at every size; the comparison
+    against decode steps at the smaller size holds that.
+
+    Refused, each a ``ValueError`` in front of the first reset: sessions on other routes than the two, or a second
+    session on route ``prompt-pass`` whose passes are not smaller, or a prompt the rule cuts into the same parts for
+    both (a pass would be held to itself); sessions without a drafter or of two draft-token counts, of other
+    sequences or on two loads; fewer than two new tokens (no step would run); a run that would verify past the
+    capacity of either session; a record of either that keeps fewer steps than the run takes at most (the proposals
+    are read from it); a ``stream`` too short for the schedule."""
+    smaller = decode.prefill_route == PROMPT_PASS  # the other side on the route too: the same prompt in smaller passes
+    if session.prefill_route != PROMPT_PASS or (smaller and not decode.pass_chunk < session.pass_chunk):
+        raise ValueError(
+            f"drafted_prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step, or with one on route {PROMPT_PASS} "
+            "that feeds SMALLER passes (build that one with a smaller pass_rows=)"
+        )
+    # how the lines name the two sides, their routes and what fed their prompts
+    their_route = f"route {PROMPT_PASS} in smaller passes" if smaller else "route decode-step"
+    mine_fed, theirs_fed = ("the larger passes", "the smaller passes") if smaller else ("the passes", "the decode steps")
+    if session.drafter is None or decode.drafter is None or session.draft_tokens != decode.draft_tokens:
+        raise ValueError(
+            "drafted_prompt_checks compares two sessions with a drafter (drafter=) built with the same draft_tokens=; got "
+            f"draft_tokens={session.draft_tokens!r}{'' if session.drafter is not None else ' without a drafter'} on route {PROMPT_PASS} and "
+            f"draft_tokens={decode.draft_tokens!r}{'' if decode.drafter is not None else ' without a drafter'} on {their_route}"
+        )
+    if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
+        raise ValueError("drafted_prompt_checks compares two sessions of the same sequences on one load (share=), both loaded")
+    if isinstance(new, bool) or not isinstance(new, int) or new < 2:
+        raise ValueError(
+            f"drafted_prompt_checks holds the steps behind the prompt: new is the new tokens of each run, the prompt's first among them, from 2; got {new!r}"
+        )
+    calls = [list(prompts)] if isinstance(prompts[0], torch.Tensor) else [list(call) for call in prompts]
+    asked, drafted = sum(int(call[0].numel()) for call in calls), session.draft_tokens
+    # the parts of either side on the route by its rule, written out a second time: what each must feed, and what the two must not share
+    tokens_of_calls = [int(call[0].numel()) for call in calls]
+    wanted = _parts_of(tokens_of_calls, session.pass_chunk, session.pass_model.page)
+    other_wanted = _parts_of(tokens_of_calls, decode.pass_chunk, decode.pass_model.page) if smaller else None
+    if wanted == other_wanted:
+        raise ValueError(
+            f"drafted_prompt_checks holds the passes of a session to SMALLER passes: a prompt of {asked} tokens is fed as {parts_text(wanted)} by both "
+            "sessions, so a pass would be held to itself (feed a longer prompt, or build the second with a smaller pass_rows=)"
+        )
+    reach = asked + new + drafted - 1  # the last step starts at position asked + new - 2 at most and feeds draft_tokens + 1 tokens
+    for side, route in ((session, f"route {PROMPT_PASS}"), (decode, their_route)):
+        if side.capacity < reach:
+            raise ValueError(
+                f"drafted_prompt_checks runs {new} new tokens behind a prompt of {asked} tokens at {drafted} draft tokens a step, up to position "
+                f"{reach - 1}; the session on {route} was built for {side.capacity} positions per sequence"
+            )
+        if side.record_steps < new - 1:
+            raise ValueError(
+                f"drafted_prompt_checks reads the drafter's proposals of every step from the record: a run of {new} new tokens takes up to "
+                f"{new - 1} steps and the session on {route} keeps {side.record_steps} (record_steps)"
+            )
+    if stream is not None and len(stream) < new + drafted - 1:
+        raise ValueError(
+            f"drafted_prompt_checks schedules the drafted tokens of every step from the tokens a plain run produced behind those the run has: "
+            f"{new} new tokens at {drafted} draft tokens a step need a stream of {new + drafted - 1} tokens; this one has {len(stream)}"
+        )
+    mine = _drafted_run(session, calls, new, stream)
+    theirs = _drafted_run(decode, calls, new, stream)
+    on_kernels = _off_chains(session, f"route {PROMPT_PASS}") or _off_chains(decode, their_route)
+    layers, steps = len(session.model.geometry.layer_kinds), len(theirs.steps)
+    said = "scheduled to keep 0, 1, .. in turn" if stream is not None else "on the drafter's own proposals"
+    lines = [
+        f"draft tokens behind prompt passes against draft tokens behind {'smaller prompt passes' if smaller else 'decode steps'} "
+        f"({session.sequences} sequence{'s' if session.sequences > 1 else ''}, "
+        f"a prompt of {asked:,} tokens fed as {parts_text(mine.parts)}{f' against {parts_text(theirs.parts)}' if smaller else ''}; "
+        f"{drafted} draft tokens a step, {new} new tokens in {steps} steps {said}; {layers} layers)"
+    ]
+
+    def line(name: str, text: str) -> None:
+        lines.append(f"  {name:<24}{text}")
+
+    parts_ok = mine.parts == wanted and mine.calls == tokens_of_calls
+    of_rule = f"the parts are those of the route's rule for {len(calls)} call{'s' if len(calls) > 1 else ''}, from host integers"
+    if smaller:  # each side's parts are those of the rule for its own chunk
+        parts_ok = parts_ok and theirs.parts == other_wanted and theirs.calls == tokens_of_calls
+        of_rule = (
+            f"the parts of both sides are those of the route's rule for {len(calls)} call{'s' if len(calls) > 1 else ''}, at up to {session.pass_chunk:,} "
+            f"and up to {decode.pass_chunk:,} tokens per sequence a pass, from host integers"
+        )
+    line("parts", f"{of_rule}    {_verdict(parts_ok)}")
+    position_ok = mine.position == theirs.position == asked and mine.kept == theirs.kept == 0
+    line(
+        "position",
+        f"behind {asked:,} prompt tokens the state of {mine_fed} stands at {mine.position:,} on token {mine.kept} of its state, {theirs_fed}' at "
+        f"{theirs.position:,} on token {theirs.kept}    {_verdict(position_ok)}",
+    )
+    pairs = [(a, b, f"layer {i}") for i, (own, other) in enumerate(zip(mine.standing, theirs.standing)) for a, b in zip(own, other)]
+    state_ok, text = _alike(
+        pairs, f"what the {layers} layers stand on behind the prompt (states, history taps, cached keys and values up to the position)", on_kernels
+    )
+    line("model state", text)
+    hidden_ok, text = _alike([(mine.hidden, theirs.hidden, "")], "the final-norm row of the last prompt token of every sequence", on_kernels)
+    line("last rows", text)
+    pairs = [(mine.first, theirs.first, "the ids prefill returned"), (mine.greedy, theirs.greedy, "the ids the state keeps")]
+    if mine.logits is not None and theirs.logits is not None:
+        pairs.append((mine.logits, theirs.logits, "the logits of the ids"))
+    token_ok, text = _alike(pairs, "the ids behind the prompt, as prefill returned them and as the state keeps them,", on_kernels)
+    line("first new token", text)
+    # the drafter's cache behind the prompt: the positions in front of the last prompt position, then the zeros behind them
+    front = max(asked - 1, 0)
+    pairs = [(a[:, :, :front], b[:, :, :front], f"a {half}") for half, a, b in zip(("key", "value"), mine.cache, theirs.cache)]
+    cache_ok, text = _alike(pairs, f"the keys and the values of the {front:,} positions in front of the last prompt position", on_kernels)
+    written = [
+        (route, at)
+        for route, at in ((f"route {PROMPT_PASS}", _written_behind(mine.cache, front)), (their_route, _written_behind(theirs.cache, front)))
+        if at is not None
+    ]
+    if cache_ok and written:  # on every stack: the pass over the last prompt position is the first pass of the first step
+        cache_ok, text = False, f"the drafter's cache was WRITTEN behind the prompt, at position {written[0][1]:,} on {written[0][0]}    FAIL"
+    elif cache_ok:
+        verdict = text.rsplit("    ", 1)[1]
+        text = f"{text.rsplit('    ', 1)[0]}; every position from {front:,} on holds the zeros of a reset cache    {verdict}"
+    line("drafter cache, prompt", text)
+
+    def of_steps(index: int, what: str) -> Tuple[bool, str]:
+        """The line of one item of every step: the routed run's against the other's, step by step."""
+        equal = sum(int(a[index] == b[index]) for a, b in zip(mine.steps, theirs.steps))
+        differs = next((j for j, (a, b) in enumerate(zip(mine.steps, theirs.steps)) if a[index] != b[index]), None)
+        ok = len(mine.steps) == steps and equal == steps
+        text = f"{what} of {equal} of {steps} steps equal to those behind {theirs_fed}"
+        if len(mine.steps) != steps:
+            text += f" (the run behind {mine_fed} took {len(mine.steps)} steps)"
+        elif differs is not None:
+            text += f" (the first that differs is step {differs})"
+        if on_kernels:
+            return True, f"{text} (not gated: {on_kernels})    REPORTED"
+        return ok, f"{text}    {_verdict(ok)}"
+
+    stepped = []
+    for name, index, what in (
+        ("windows", 0, "the windows"),
+        ("greedy ids", 1, "the greedy ids"),
+        ("kept counts", 2, "the kept counts"),
+        ("draft proposals", 3, f"the {drafted} proposals of the drafter"),
+    ):
+        ok, text = of_steps(index, what)
+        stepped.append(ok)
+        line(name, text)
+    pairs = [(a, b, f"a {half}") for half, a, b in zip(("key", "value"), mine.end, theirs.end)]
+    end_ok, text = _alike(pairs, "behind the last step the keys and the values of every position of the drafter's cache", on_kernels)
+    line("drafter cache, end", text)
+    ok = parts_ok and position_ok and state_ok and hidden_ok and token_ok and cache_ok and all(stepped) and end_ok
+    gated = 2 + (0 if on_kernels else 9)
+    if stream is not None:
+        counts = [[step[2] for step in run.steps] for run in (mine, theirs)]
+        as_scheduled = all(kept == run.scheduled for kept, run in zip(counts, (mine, theirs)))
+        never = [str(count) for count in range(drafted + 1) if any(count not in kept for kept in counts)]
+        text = f"the steps of both runs kept the counts they were scheduled to keep ({', '.join(str(count) for count in counts[1])})"
+        if not as_scheduled:
+            text = "a step did not keep the count it was scheduled to keep: " + "; ".join(
+                f"{route} kept {', '.join(str(count) for count in kept)}" for route, kept in zip((f"route {PROMPT_PASS}", their_route), counts)
+            )
+        text += f"; every count from 0 to {drafted} was kept at least once" if not never else f"; never kept: {', '.join(never)}"
+        acceptance_ok = as_scheduled and not never
+        if on_kernels:
+            line("acceptance", f"{text} (not gated: {on_kernels})    REPORTED")
+        else:
+            line("acceptance", f"{text}    {_verdict(acceptance_ok)}")
+            ok, gated = ok and acceptance_ok, gated + 1
+    fed_in, fed_through = ("fed in the larger passes", "in the smaller passes") if smaller else ("fed in passes", "through decode steps")
+    line("block calls", f"the prompt took {mine.block_calls:,} block calls {fed_in} and {theirs.block_calls:,} {fed_through}    REPORTED")
+    session.reset(fresh=True)
+    decode.reset(fresh=True)
     return Checks(lines, ok, gated)

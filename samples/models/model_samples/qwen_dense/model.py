@@ -1061,11 +1061,13 @@ class QwenDense:
         return next_ids, logits
 
     # ------------------------------------------------------------------ one prompt pass
-    def prompt_pass(self, call, weights: Weights, state, ids, tokens: int):
+    def prompt_pass(self, call, weights: Weights, state, ids, tokens: int, every_row: bool = False):
         """One prompt pass: a chunk of ``tokens`` tokens of every sequence at once.  ``ids`` ``[sequences x tokens]`` int32 on
         the device, sequence by sequence -> ``(next ids [sequences] int32, logits [sequences, vocabulary])`` behind the
         last token of every sequence.  ``call(block, layer, *operands)`` runs one block of the pass's plan
-        (``prompt()``).
+        (``prompt()``).  With ``every_row`` the final-norm rows of every row of the pass are handed back as a third
+        result, ``[sequences x tokens, hidden]`` bf16, sequence by sequence: what a drafter writes its cache of the
+        part from.  They are the pass's own tensor and no buffer of the state: the next pass does not write them.
 
         The chunk stands at the state's position, and the pass leaves the state where ``tokens`` decode steps over the
         same ids leave it: every linear-attention layer's recurrent state and history in the slot of its sequence, the
@@ -1107,4 +1109,4 @@ class QwenDense:
         state.pass_hidden.copy_(normed.unflatten(0, (state.sequences, tokens))[:, -1])
         state.hidden, state.greedy = state.pass_hidden, next_ids
         state.position = position + tokens
-        return next_ids, logits
+        return (next_ids, logits, normed) if every_row else (next_ids, logits)
