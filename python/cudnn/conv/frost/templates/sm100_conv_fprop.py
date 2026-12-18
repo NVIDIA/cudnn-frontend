@@ -41,6 +41,7 @@ import cutlass.utils as utils
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from cudnn.frost.device import build_target, device_context
+from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 
 from .epilogue import get_unary_epilogue_op
 from .sm100_common import _select_epi_datapath, _c_smem_swizzle, _to_tensor_map_swizzle, _mma_kind_for_dtype
@@ -102,8 +103,13 @@ def _kernel(
     tma_c_desc: cutlass.GridConstant[cuda.TensorMap],
     epilogue_op: cutlass.Constexpr,
     padded_plane_flags,
+    release_arg: cutlass.Int32,
 ) -> None:
     """Implicit-GEMM fprop kernel: TMA load + tcgen05 MMA + TMA store."""
+
+    # Rule 11 release-zero: host passes literal 0; single use is inside
+    # consume_then_arrive* to prove TMEM registers are read before acc_empty arrive.
+    release_zero_mask = release_zero(release_arg)
 
     # Warp / thread / cluster identity
     warp_idx = cute.arch.warp_idx()
@@ -216,8 +222,10 @@ def _kernel(
         )
 
     # mbarrier_init: one warp / one lane initializes every barrier.
-    # arrive_count for acc_empty is (4 epilogue warps) × (2 CTAs if 2cta else 1).
-    num_acc_empty_arrives = len(epilogue_warp_ids) * (2 if use_2cta_instrs else 1)
+    # arrive_count for acc_empty: every epilogue lane arrives once per subtile
+    # via consume_then_arrive*.
+    _subtile_cnt = (mma_tiler[1] // _epi.warp_n_count) // _epi.subtile_n
+    num_acc_empty_arrives = len(epilogue_warp_ids) * cute.arch.WARP_SIZE * _subtile_cnt * _atom_thr
     if warp_idx == 0:
         if prims.elect_sync():
             prims.mbarrier_init(tmem_dealloc_mbar_ptr, cute.arch.WARP_SIZE)
@@ -491,6 +499,7 @@ def _kernel(
                         time_limit=10000000,
                     ):
                         pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 # Per-stage TMEM pointer. A TMEM Pointer holds a packed i32
                 # address token (col in bits [0:16), row in [16:32)); adding an
@@ -730,6 +739,24 @@ def _kernel(
                         offset=t2r_ld_offset,
                     )
                     prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                    # Release the accumulator slot after TMEM load completion and
+                    # register consumption (Rule 11), before SMEM staging and TMA
+                    # stores so the MMA warp can reuse the slot early.
+                    if cutlass.const_expr(use_2cta_instrs):
+                        leader_cta_rank = (cta_rank_in_cluster // _atom_thr) * _atom_thr
+                        consume_then_arrive_on_peer(
+                            acc_empty_mbar_ptr_stage,
+                            leader_cta_rank,
+                            t2r_rmem,
+                            release_zero_mask,
+                        )
+                    else:
+                        consume_then_arrive(
+                            acc_empty_mbar_ptr_stage,
+                            t2r_rmem,
+                            release_zero_mask,
+                        )
                     # Apply the user-supplied epilogue_op (constexpr fn) on the FP32
                     # accumulator before casting to the output dtype (defaults to
                     # identity).
@@ -792,21 +819,6 @@ def _kernel(
                         prims.cp_async_bulk_wait_group(num_c_stage - 1, read=True)
 
                     prims.barrier_cta_sync(epilog_sync_bar_id, thread_count=threads_in_epilogue)
-
-                # Signal acc_empty back to the group leader's mbarrier. In 2cta the
-                # mbar lives in the even-rank leader's SMEM and arrive_count was set
-                # to (4 epi warps * 2 CTAs); the per-group leader rank is
-                # (rank // _atom_thr) * _atom_thr (degrades to 0 for the single
-                # group, 2 for group 1, etc.). In 1cta _atom_thr=1 so this is the
-                # CTA's own rank (count 4, own mbar).
-                if prims.elect_sync():
-                    leader_cta_rank = (cta_rank_in_cluster // _atom_thr) * _atom_thr
-                    mbar_cluster_ptr = prims.mapa(acc_empty_mbar_ptr_stage, leader_cta_rank)
-                    prims.mbarrier_arrive(
-                        mbar_cluster_ptr,
-                        count=1,
-                        scope=prims.MemScope.CLUSTER,
-                    )
 
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
@@ -1488,6 +1500,7 @@ class _FpropKernel:
             tma_c_desc,
             epilogue_op,
             padded_plane_flags,
+            cutlass.Int32(0),
         ).launch(
             grid=grid,
             block=[p.threads_per_cta, 1, 1],
