@@ -2056,29 +2056,25 @@ ENGINE_KERNEL = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"  # a k
 LIBRARY_KERNEL = "nvjet_sm100_qqtst_64x8_128x16_4x1_v_bz_TNT"  # the library's 8-bit multiply of an out-projection of a pass, by a name of its family
 
 
-#: the kernels of the block that the block's own modules define: the family the census gives the stage, the module under
-#: the package's ``kernels`` folder, the kernel function
-BLOCK_KERNEL_MODULES = (
-    ("attention_block_qk_norm_rope", "qk_norm_rope_tma.py", "frost_qk_norm_rope_tma"),
-    ("attention_block_cache_write", "cache_write.py", "frost_cache_write"),
-    ("attention_block_gate", "elementwise.py", "frost_elementwise_gate"),
-    ("attention_block_quantize_fp8", "quantize.py", "frost_quantize_fp8"),
+#: the kernels of the block that the block's own modules define: the family the census gives the stage, and the head of
+#: the kernel's symbol -- the prefix every kernel of the package is given, ``_kernel_cutlass_``, the kernel function
+BLOCK_KERNEL_HEADS = (
+    ("attention_block_qk_norm_rope", "cudnn_kernel_cutlass_frost_qk_norm_rope_tma_"),
+    ("attention_block_cache_write", "cudnn_kernel_cutlass_frost_cache_write_"),
+    ("attention_block_gate", "cudnn_kernel_cutlass_frost_elementwise_gate_"),
+    ("attention_block_quantize_fp8", "cudnn_kernel_cutlass_frost_quantize_fp8_"),
 )
 
 
 @pytest.mark.cpu_only_test
 def test_the_census_names_the_blocks_own_kernels_as_their_modules_name_them():
     """The block states no kernel symbols, so the census holds each of its stages by the head of its kernel's name, and
-    the kernel check of a pass runs only on a GPU the block serves.  This holds the heads on any host.  A symbol starts
-    with the prefix the kernel's module sets, ``_kernel_``, the word ``cutlass`` unless the module drops it, and the name
-    of the kernel function: each is read from the one line of the module that sets the prefix.  That head is in the
-    family the census gives the stage, and it is the head of the launch this module's traces use for the stage.  A
-    module that names its kernel another way fails here by its file.  Seen red on the tree before its commit: four
-    kernels of the block had the word ``cutlass`` back in their symbol, and every cell of a pass on the block failed
-    its kernel check, on the device alone."""
-    import re
-
-    import cudnn.gated_attention_block as package
+    the kernel check of a pass runs only on a GPU the block serves.  This holds the heads on any host, on launch
+    records: a symbol that starts with the head of a stage's kernel is in the family the census gives the stage, and
+    that head is the head of the launch this module's traces use for the stage.  How a kernel's module spells its
+    symbol is not read here: the repository's source checker keeps the word ``cutlass`` in every kernel symbol of
+    the package (``scripts/check_python_invariants.py``, rule ``cutlass-symbol``), and the names a device launches
+    are held by the kernel check of a pass."""
     from model_samples import census
     from model_samples.census import Launch
 
@@ -2086,16 +2082,10 @@ def test_the_census_names_the_blocks_own_kernels_as_their_modules_name_them():
         return census.canonical(Launch(name, "kernel", 0.0, 0.5))
 
     launches = {family_of(name): name for name in BLOCK_LAUNCHES}
-    for family, module, function in BLOCK_KERNEL_MODULES:
-        source = (Path(package.__file__).resolve().parent / "kernels" / module).read_text()
-        lines = re.findall(rf"^{function}\.set_name_prefix\((.*)\)$", source, flags=re.MULTILINE)
-        assert len(lines) == 1, f"{module}: one line sets the symbol prefix of {function}; found {lines}"
-        prefix = re.match(r"""["'](\w+)["']""", lines[0])
-        assert prefix, f"{module}: the symbol prefix of {function} is a literal; the line passes {lines[0]}"
-        head = f"{prefix.group(1)}_kernel_{'' if 'remove_cutlass_symbol=True' in lines[0] else 'cutlass_'}{function}_"
+    for family, head in BLOCK_KERNEL_HEADS:
         read, held = family_of(head + "tensorptrbf16"), launches.get(family, "")
-        assert read == family, f"{module}: a symbol of {function} starts with {head}; the census reads it as {read!r}, not as {family}"
-        assert held.startswith(head), f"the launch of {family} in this module's traces is no symbol of {function} ({head}...): {held!r}"
+        assert read == family, f"a symbol that starts with {head} is read by the census as {read!r}, not as {family}"
+        assert held.startswith(head), f"the launch of {family} in this module's traces does not start with {head}: {held!r}"
 
 
 def _traced(sites, change=None):
