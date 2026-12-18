@@ -26,7 +26,8 @@ def test_routed_moe_lean():
     lake = shutil.which("lake") or Path.home() / ".elan/bin/lake"
     if not Path(lake).is_file():
         pytest.skip("Lean toolchain (elan / lake) not installed")
-    from cudnn.moe.batch_invariant import spec, spec_fp8, spec_nvfp4
+    from cudnn.moe.batch_invariant import mterm, spec, spec_fp8, spec_nvfp4
+    from cudnn.moe.batch_invariant.spec_w4a16 import W4A16_TOKEN_TILES, w4a16_knobs
     from cudnn.quantize.batch_invariant.qterm import TermAlgebra, sexpr
 
     project = Path(__file__).with_name("lean")
@@ -44,4 +45,19 @@ def test_routed_moe_lean():
         "mx": spec.act_elem(fp, x, "relu2", hw=spec.hw_arith_applies("relu2", False)),
         "combine": fp.cvt_out(fold.canonical(fp), "bf16"),
     }
-    assert dict(line.split(" ", 1) for line in result.stdout.splitlines()) == {name: sexpr(term) for name, term in terms.items()}
+    expected = {name: sexpr(term) for name, term in terms.items()}
+
+    # The W4A16 accumulator leaves already include the decoded expert weights.
+    alg = mterm.TermAlgebra()
+    g, u = alg.leaf("g", 0, 0), alg.leaf("u", 0, 0)
+    w4a16 = {
+        "gemm2": alg.cvt_out(alg.leaf("acc2", 0, 0), "bf16"),
+        "gemm1_swiglu": spec.glu_elem(alg, g, u),
+        "gemm1_gelu_tanh": spec.glu_elem(alg, g, u, "gelu_tanh"),
+        "gemm1_situ_kimi": spec.glu_elem(alg, g, u, "situ", params=(4.0, 25.0, None)),
+        "gemm1_relu2": spec.act_elem(alg, u, "relu2"),
+        "gemm1_identity": spec.act_elem(alg, u, "identity"),
+    }
+    expected.update({f"w4a16_{name}": mterm.sexpr(term) for name, term in w4a16.items()})
+    expected.update({f"w4a16_tile_{tn}": w4a16_knobs(tn).lean() for tn in W4A16_TOKEN_TILES})
+    assert dict(line.split(" ", 1) for line in result.stdout.splitlines()) == expected

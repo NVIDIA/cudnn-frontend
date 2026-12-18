@@ -15,6 +15,7 @@ from typing import Any
 _OPTIONAL_DEPENDENCY_INSTALL_HINT = "Install with 'pip install nvidia-cudnn-frontend[cutedsl]'"
 
 _LAZY_EXPORTS = {
+    "MoEWeightsW4A16": ("cudnn.moe.batch_invariant.api_w4a16", "MoEWeightsW4A16"),
     "moe_prepare_weights": ("cudnn.moe.batch_invariant.api", "moe_prepare_weights"),
     "moe_forward": ("cudnn.moe.batch_invariant.api", "moe_forward"),
     "gated_delta_net_forward": ("cudnn.linear_attention.batch_invariant.gdn.api", "gated_delta_net_forward"),

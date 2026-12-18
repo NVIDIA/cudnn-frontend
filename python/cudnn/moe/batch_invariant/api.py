@@ -3,6 +3,8 @@
 
 """Batch-invariant expert FFNs for logits or precomputed routing, on SM100, SM103 and SM107."""
 
+from contextlib import nullcontext
+
 import torch
 
 from cudnn._tupledict import TupleDict
@@ -41,17 +43,21 @@ def moe_prepare_weights(
     intermediate="per_token",
     intermediate_scales=None,
     device=None,
+    block_scales=None,
 ):
     """Prepare expert weights for reuse across batches. fc1 is [E, 2I, H] (up then gate) or [E, I, H], fc2 is [E, H, I].
 
-    recipe is bf16, fp8_per_tensor, nvfp4, mxfp4, or mxfp4_mxfp8 (weight then activation).
+    recipe is bf16, fp8_per_tensor, nvfp4, mxfp4, mxfp4_mxfp8 or mxfp4_bf16 (weight then activation).
+    For mxfp4_bf16 supply floating weights (converted to BF16 per expert) or packed uint8 weights with the last dimension halved
+    and block_scales=(fc1_scales, fc2_scales), uint8 UE8M0 with one byte per 32 elements along K.
+    H and I must be multiples of 128. Gated FC1 stores up rows first, then gate rows.
     FP8 requires hidden_states_scale_global and intermediate_scale_global, both encoding multipliers.
     NVFP4 accepts global_scales=(fc1_scales, fc2_scales), intermediate="per_token" or "static", and
     intermediate_scales for the static recipe. FP4 weights may be packed onto an explicit CUDA device.
     The returned weight object fixes the activation and numerical recipe of moe_forward. Only batch_invariant=True is served.
     """
     require_batch_invariant(batch_invariant)
-    if recipe not in ("bf16", "fp8_per_tensor", "nvfp4", "mxfp4", "mxfp4_mxfp8"):
+    if recipe not in ("bf16", "fp8_per_tensor", "nvfp4", "mxfp4", "mxfp4_mxfp8", "mxfp4_bf16"):
         raise ValueError(f"unsupported MoE recipe {recipe!r}")
     if not isinstance(fc1, torch.Tensor) or not isinstance(fc2, torch.Tensor):
         raise TypeError("fc1 and fc2 must be torch.Tensor expert weights")
@@ -59,7 +65,9 @@ def moe_prepare_weights(
         raise ValueError("fc1 and fc2 must be nonempty rank-three expert weights")
     if gated and fc1.shape[1] % 2:
         raise ValueError("gated fc1 must have an even number of up and gate rows")
-    fp4 = recipe in ("nvfp4", "mxfp4", "mxfp4_mxfp8")
+    fp4 = recipe in ("nvfp4", "mxfp4", "mxfp4_mxfp8", "mxfp4_bf16")
+    if block_scales is not None and recipe != "mxfp4_bf16":
+        raise ValueError("block_scales applies only to mxfp4_bf16")
     if fc1.device != fc2.device:
         raise ValueError("fc1 and fc2 must be on the same device")
     if not fp4 and device is not None:
@@ -72,8 +80,20 @@ def moe_prepare_weights(
         raise ValueError("fp8_per_tensor requires hidden_states_scale_global and intermediate_scale_global")
     pack_device = fc1.device if device is None else torch.device(device)
     fc1, fc2 = fc1.detach(), fc2.detach()
-    with torch.no_grad(), _device(pack_device):
+    # A packed checkpoint only needs a layout change and can stay on the host.
+    host_checkpoint = block_scales is not None and pack_device.type == "cpu"
+    if host_checkpoint:
+        from cudnn.frost.buffers import cutedsl_requirement_error
+
+        error = cutedsl_requirement_error("batch-invariant MoE", require_installed=True)
+        if error is not None:
+            raise ImportError(error)
+    with torch.no_grad(), nullcontext() if host_checkpoint else _device(pack_device):
         common = dict(gated=gated, act=activation, params=activation_params)
+        if recipe == "mxfp4_bf16":
+            from .api_w4a16 import MoEWeightsW4A16
+
+            return MoEWeightsW4A16._prepare(fc1, fc2, block_scales=block_scales, device=pack_device, **common)
         if recipe == "bf16":
             from ._bf16 import MoEWeights
 
@@ -208,7 +228,7 @@ def moe_forward(
 ):
     """Run the expert FFNs of a routed MoE layer on [T,H] with weights from moe_prepare_weights, whose recipe selects the path.
     Supply [T,k] ids and weights or routing_logits=[T,E] and top_k. packed=True uses BF16 routing-weight rounding.
-    bf16: BF16 input; local_expert_offset and num_experts select a local shard, and finalize=False returns GEMM2 rows,
+    bf16 and mxfp4_bf16: BF16 input; local_expert_offset and num_experts select a local shard, and finalize=False returns GEMM2 rows,
     expert weights and the flat token-slot map (-1 for dropped slots).
     fp8_per_tensor: the encoded E4M3 [T,H] matrix.
     nvfp4, mxfp4, mxfp4_mxfp8: BF16 [T,H] or a prepared activation tuple (codes, block_scales[, per_token_scale]);
@@ -220,16 +240,16 @@ def moe_forward(
         packed=packed, routing_logits=routing_logits, top_k=top_k, routing_method=routing_method, routing_bias=routing_bias, routing_scale=routing_scale
     )
     kind = type(weights).__name__
-    if kind == "MoEWeights":
+    if kind in ("MoEWeights", "MoEWeightsW4A16"):
         if sf_layout is not None:
-            raise ValueError("sf_layout applies only to FP4 weights")
+            raise ValueError("sf_layout applies only to FP4 or MXFP8 activation packs")
         return bf16_forward(
             input, weights, topk_ids, topk_weights, finalize=finalize, local_expert_offset=local_expert_offset, num_experts=num_experts, **routing
         )
     if kind not in ("MoEWeightsE4M3", "MoEWeightsFp4"):
         raise TypeError("weights must come from moe_prepare_weights")
     if finalize is not True or local_expert_offset != 0 or num_experts is not None:
-        raise ValueError("finalize, local_expert_offset and num_experts apply only to bf16 weights")
+        raise ValueError("finalize, local_expert_offset and num_experts apply only to bf16 and mxfp4_bf16 weights")
     if kind == "MoEWeightsFp4":
         return fp4_forward(input, weights, topk_ids, topk_weights, sf_layout=sf_layout, **routing)
     if sf_layout is not None:
@@ -262,10 +282,22 @@ def bf16_forward(
     with _device(input.device):
         from ._bf16 import _check_fused_inputs, fused_moe, MoEWeights
 
+        kind = MoEWeights
+        if not isinstance(weights, MoEWeights):
+            from .api_w4a16 import MoEWeightsW4A16, fused_moe_w4a16
+
+            if not isinstance(weights, MoEWeightsW4A16):
+                raise TypeError("weights must come from moe_prepare_weights")
+            weights.validate()
+            # Raw device pointers do not carry PyTorch's lazy sign bit.
+            for operand in (input, topk_ids, topk_weights, routing_logits, routing_bias, routing_scale):
+                if isinstance(operand, torch.Tensor) and operand.is_neg():
+                    raise ValueError("mxfp4_bf16 requires resolved inputs, call resolve_neg() on negative views")
+            kind = MoEWeightsW4A16
         ids, scales, dtype, plan = _inputs(
             input,
             weights,
-            MoEWeights,
+            kind,
             topk_ids,
             topk_weights,
             packed,
@@ -277,13 +309,17 @@ def bf16_forward(
             local_expert_offset,
             num_experts,
         )
-        T, _, _, _, _, _ = _check_fused_inputs("fused_moe", input, ids, scales, None, weights.hidden_size, torch.bfloat16, 8, "bf16")
+        T, _, _, _, _, output = _check_fused_inputs("fused_moe", input, ids, scales, None, weights.hidden_size, torch.bfloat16, 8, "bf16")
         if T == 0:
-            output = torch.empty_like(input, memory_format=torch.contiguous_format)
             if finalize:
                 return TupleDict(output=output)
             return TupleDict(gemm2_output=output, expert_weights=scales.to(dtype), expanded_idx_to_permuted_idx=ids.reshape(-1))
-        res = fused_moe(input, ids, scales, weights, finalize=finalize, return_intermediates=not finalize, w_round=packed, plan=plan)
+        if kind is MoEWeights:
+            res = fused_moe(input, ids, scales, weights, out=output, finalize=finalize, return_intermediates=not finalize, w_round=packed, plan=plan)
+        else:
+            res = fused_moe_w4a16(
+                input, ids, scales, weights, output, plan=plan, finalize=finalize, w_round=packed, num_experts=num_experts or weights.num_experts
+            )
         if finalize:
             return TupleDict(output=res)
         _, state = res

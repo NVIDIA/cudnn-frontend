@@ -84,7 +84,16 @@ from cudnn.gemm.batch_invariant._quantized.operands import ACC_DTYPE, BAR_TMEM_A
 from cudnn.moe.batch_invariant._gemm.generator import TILES_N_NARROW, Knobs
 from cudnn.moe.batch_invariant._gemm.spec import MMA_K_OF, SF_ATOM_KBLOCKS
 from cudnn.moe.batch_invariant import spec_nvfp4 as Q
-from cudnn.moe.batch_invariant.blocks.epilogue import BAR_EPI_JOIN, GROUP, GroupedChain, GroupedEpilogueBlock, MoeF32, fragment_offsets, sf_byte_offset
+from cudnn.moe.batch_invariant.blocks.epilogue import (
+    BAR_EPI_JOIN,
+    GROUP,
+    GroupedChain,
+    GroupedEpilogueBlock,
+    MoeF32,
+    fragment_offsets,
+    select_f32,
+    sf_byte_offset,
+)
 from cudnn.moe.batch_invariant.blocks.operands import PipelineCpAsyncUmma, operands_for, swap_sf_producer_loop, xch_smem_bytes
 from cudnn.moe.batch_invariant.blocks.scheduler import MAX_E, GroupScheduler, build_group_tables, build_group_tables_dual
 from cudnn.moe.batch_invariant import pdl
@@ -220,7 +229,7 @@ class SwappedGroupedGemm:
         assert isinstance(chain, GroupedEpilogueBlock), chain
         self.in_fmt = chain.in_fmt
         self.operands = operands_for(self.in_fmt, chain=chain)  # the body reads the dense packing
-        assert is_swapped_record(knobs, self.in_fmt), (
+        assert self.takes_record(knobs), (
             "the swapped body takes the narrow swapped records of the format (128 or 64 weight rows x its narrow token " "tiles, 1-CTA)",
             knobs,
             self.in_fmt,
@@ -268,6 +277,10 @@ class SwappedGroupedGemm:
         self.mma_warp = len(self.epilogue_warps) + (1 if bs else 0)
         self.tma_warp = self.mma_warp + 1
         self.threads = 32 * (self.tma_warp + 1)
+
+    def takes_record(self, knobs: Knobs) -> bool:
+        """Subclasses can accept other tile sizes without changing the dense records."""
+        return is_swapped_record(knobs, self.in_fmt)
 
     @cute.jit
     def __call__(
@@ -1691,6 +1704,8 @@ def swapped_epilogue_loop(
     subtile=None,
     mSrc: cute.Tensor = None,
     k_div: Int32 = None,
+    split_pairs: cutlass.Constexpr = False,
+    ilp: cutlass.Constexpr = 1,
 ):
     """The transposed group-masked epilogue (``subtile``: this warpgroup's one token subtile of the tile when several
     warpgroups split the tile's columns, the accumulator released once every warp has arrived; None: one warpgroup takes
@@ -1713,6 +1728,7 @@ def swapped_epilogue_loop(
     pair = chain.pair
     paired_cvt = chain.paired_cvt
     static_q = chain.static_quant
+    assert not (split_pairs and (paired_cvt or static_q or bool(chain.operands))), chain
     per_row = chain.per_row_scale
     n_blocks = pcols = Int32(0)
     if cutlass.const_expr(static_q):
@@ -1789,10 +1805,11 @@ def swapped_epilogue_loop(
             # the gate accumulators of the up rows: lane + 8 (rows 16q + 8 + r sit 8 lanes below rows 16q + r in the 128-row
             # layout), or the thread's own second row (the 64-row layout)
             gate = None
+            split = split_pairs and pair and not two_rows and not per_row
             if cutlass.const_expr(pair):
                 if cutlass.const_expr(two_rows):
                     gate = [tTR_rAcc[partner[v]] if partner[v] is not None else tTR_rAcc[v] for v in range(nv)]
-                else:
+                elif cutlass.const_expr(not split):
                     gate = [cute.arch.shuffle_sync_down(tTR_rAcc[v], offset=8) for v in range(nv)]
                 is_up = (wrow % Int32(2 * GROUP)) < Int32(GROUP)
                 out_col = n_tile * Int32(tile_m // 2) + (wrow // Int32(2 * GROUP)) * Int32(GROUP) + wrow % Int32(GROUP)
@@ -1840,6 +1857,29 @@ def swapped_epilogue_loop(
                             mOut[(prow, byte_col)] = (word & Uint32(0xFF)).to(Uint8)
                         if sf_lane & (bcol < n_blocks):
                             mOutSf[sf_byte_offset(prow + shift, bcol, pcols)] = sf_byte.to(Uint8)
+            elif cutlass.const_expr(split):
+                h = nv // 2
+                gsel = (wrow % Int32(2 * GROUP)) // Int32(GROUP)
+                # the pair's validity is the up row's (out_col is the pair's one output column)
+                ok_n = (n_glob - gsel * Int32(GROUP)) < N
+                for q0 in cutlass.range_constexpr(0, h, ilp):
+                    qs = list(range(q0, min(q0 + ilp, h)))
+                    first = min(min(cols[q], cols[q + h]) for q in qs)
+                    if col0 + Int32(first) < rows_left:  # warp-uniform: some column of the group is a live token
+                        vals = []
+                        for q in qs:
+                            lo, hi = tTR_rAcc[q], tTR_rAcc[q + h]
+                            # The two threads holding a gated pair split the token columns in half.
+                            # Exchange the missing operand, then run each column's usual FP32 chain.
+                            r_lo = cute.arch.shuffle_sync_bfly(lo, offset=GROUP)
+                            r_hi = cute.arch.shuffle_sync_bfly(hi, offset=GROUP)
+                            up_v = select_f32(is_up, lo, r_hi)
+                            gt_v = select_f32(is_up, r_lo, hi)
+                            vals.append(chain.elem(MoeF32, up_v, gt_v, alpha_e, inv))
+                        for i, q in enumerate(qs):
+                            j = col0 + Int32(cols[q]) + gsel * Int32(cols[q + h] - cols[q])
+                            if ok_n & (j < rows_left):
+                                mOut[(row0 + j, out_col)] = vals[i]
             elif cutlass.const_expr(paired_cvt):
                 outs = ups if cutlass.const_expr(pair) else list(range(nv))
                 assert len(outs) % 2 == 0, offs
@@ -1895,6 +1935,9 @@ def swapped_epilogue_loop(
                         )
                         if store_ok & (n_glob + Int32(rows[v]) < N):
                             mOut[(row0 + j, out_col + Int32(rows[v]))] = val
+        if cutlass.const_expr(split_pairs):
+            # A partial W4A16 tile can skip all arithmetic after the accumulator read.
+            cute.arch.fence_view_async_tmem_load()
         with cute.arch.elect_one():
             acc_pipeline.consumer_release(acc_state)
         acc_state.advance()
