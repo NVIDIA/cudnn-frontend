@@ -361,11 +361,12 @@ of the GPU test that hold it run where the library is installed.
 
 A run with draft tokens on the stack `native` records launch sequences on the state of its session with the
 drafter, behind the warm-up: the verify step, replayed once per step of speculative decoding, and the decode step of
-its prompt on token 0 of that state, replayed once per prompt token. On compute capability 10.0, where every block of
-a draft pass is on a kernel row or is PyTorch's own, the `k` passes of the drafter of a step are recorded too, as
-two sequences: those of a step behind a verify step and those of the first step behind a prompt, each replayed in
-front of the verify step. A step is then two replays and one host read, and no block call of it is launched from
-Python; the one pass of 15 block calls in front of every prompt token but the first stays launched from Python.
+its prompt on token 0 of that state, replayed once per prompt token. On a GPU class the drafter's four row-scaled
+kernel rows name (the list in "The checkpoint's drafter"), where every block of a draft pass is on a kernel row or
+is PyTorch's own, the `k` passes of the drafter of a step are recorded too, as two sequences: those of a step behind
+a verify step and those of the first step behind a prompt, each replayed in front of the verify step. A step is
+then two replays and one host read, and no block call of it is launched from Python; the one pass of 15 block calls
+in front of every prompt token but the first stays launched from Python.
 Where blocks of the drafter run on reference chains the passes are NOT recorded: they are launched from Python,
 block call by block call, in front of every replay -- `k` passes of 18 block calls. The run says all of it in the
 one line behind its load (`verify step recorded: ...; prompt step recorded: ...; drafter's passes recorded ...`, or
