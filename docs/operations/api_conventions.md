@@ -23,6 +23,19 @@ cudnn.ops.<op_name>_<direction>_standalone    # no framework
 Each name is a function exported from `cudnn.ops` or from one of its families.
 Ops are imperative: forward and backward are separate calls.
 
+## Helpers
+
+A helper supports an op without being its forward or backward call: a workspace
+size, a weight or metadata preparation, a state reset. Name it
+`<op_name>_<what>` and export it next to its op. A helper has no direction:
+
+```
+cudnn.ops.gqa_attention_workspace_size
+cudnn.ops.moe_prepare_weights
+cudnn.ops.kimi_delta_attention_reset_state
+cudnn.ops.dsa.det_prepare_segments
+```
+
 ## Families
 
 A family groups related ops under `cudnn.ops.<family>`:
