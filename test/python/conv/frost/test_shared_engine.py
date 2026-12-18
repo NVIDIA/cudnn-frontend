@@ -483,6 +483,7 @@ def test_new_plan_reloads_artifact_without_process_memo(monkeypatch, tmp_path):
     torch.testing.assert_close(list(pack.values())[-1], expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least two CUDA devices")
 def test_compile_context_is_per_plan_device_and_foreign_launch_declines(monkeypatch):
     from types import SimpleNamespace
     from cudnn.conv.frost import engine_base
