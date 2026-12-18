@@ -41,7 +41,7 @@ def _forward_scale(amax, encode, bf16_input: cutlass.Constexpr):
             (amax * cutlass.Float32(512.0)) * eff_enc * cutlass.Float32(1.0 / 6.0),
             (amax * cutlass.Float32(1.0 / 6.0)) * encode,
         )
-    rounded = cute.math.min(scaled_max, cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
+    rounded = cutlass.Float32(cute.math.min(scaled_max, cutlass.Float32(448))).to(cutlass.Float8E4M3FN)
     scale = rounded.to(cutlass.Float32)
     inv = cutlass.Float32(0)
     if scale != cutlass.Float32(0):
@@ -226,7 +226,9 @@ class PackTile:
                 packed.store(((vals.load() * pre_scale) * inv).to(cutlass.Float4E2M1FN))
                 word = cute.recast_tensor(packed, cutlass.Int64)[0]
             else:
-                rounded = cute.math.min(div_rn_f32(amax * encode, opaque_f32_bits(_FP4_MAX_BITS)), cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
+                rounded = cutlass.Float32(cute.math.min(div_rn_f32(amax * encode, opaque_f32_bits(_FP4_MAX_BITS)), cutlass.Float32(448))).to(
+                    cutlass.Float8E4M3FN
+                )
                 global_tile = (tile_base[0].to(cutlass.Int32) + tile_offset + tile) if cutlass.const_expr(self.sr) else (tile_offset + tile)
                 word = _backward_payload(
                     vals,
@@ -460,7 +462,7 @@ def _encode_block(
     if cutlass.const_expr(rht):
         rht16_inplace(values, rht_sign_mask)
     maximum = cute.math.abs(values.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
-    scale = cute.math.min(div_rn_f32(maximum * norm, opaque_f32_bits(_FP4_MAX_BITS)), cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
+    scale = cutlass.Float32(cute.math.min(div_rn_f32(maximum * norm, opaque_f32_bits(_FP4_MAX_BITS)), cutlass.Float32(448))).to(cutlass.Float8E4M3FN)
     return _backward_payload(values, norm, scale.to(cutlass.Float32), sr=sr, rng_state=rng_state, c0=c0, c1=c1, k1_const=k1_const), scale
 
 
