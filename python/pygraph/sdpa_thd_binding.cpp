@@ -539,6 +539,14 @@ class SdpaThdBinder {
         }
         unit_rows_  = cga_tile_m_;
         unit_heads_ = qh_;
+        // A whole GQA group the tile does not divide: each unit covers fewer tokens than cga_tile_m / G.
+        if (py::hasattr(spec, "unit_geometry") && !spec.attr("unit_geometry").is_none()) {
+            const auto unit = py::cast<std::array<int64_t, 2>>(spec.attr("unit_geometry"));
+            if (unit[0] <= 0 || unit[1] <= 0 || qh_ % unit[1] || unit[1] % kh_)
+                invalid("invalid native THD unit geometry");
+            unit_rows_  = unit[0];
+            unit_heads_ = unit[1];
+        }
         if (py::hasattr(spec, "wave_geometry") && !spec.attr("wave_geometry").is_none()) {
             const auto geometry = py::cast<std::array<int64_t, 3>>(spec.attr("wave_geometry"));
             const int64_t rows = geometry[0], heads = geometry[1], limit = geometry[2];
@@ -1309,6 +1317,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_nonpaged_d192_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_initial_waves", [](py::object) { return true; })
         .def_prop_ro_static("supports_initial_wave_geometry", [](py::object) { return true; })
+        .def_prop_ro_static("supports_thd_unit_geometry", [](py::object) { return true; })
         .def_prop_ro_static("supports_stats_stride_override", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_sm90_paged_packed_split", [](py::object) { return true; })

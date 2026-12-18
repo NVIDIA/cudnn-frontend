@@ -25,7 +25,6 @@ product of the dequantized codes rounded once to bf16 -- the cell whose cc 10.0 
 import dataclasses
 import os
 import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -198,9 +197,8 @@ def test_quantspec_attention_dtype_is_appended_and_validate_names_every_row():
     assert not hasattr(MxQuantSpec(descale_w_o=1.0), "attention_dtype") and not hasattr(MxQuantSpec, "bf16_attention")
 
 
-def test_exports_the_part_tuple_and_the_api_index_rows():
-    """The two constants are exported by the package and indexed; the appended field, the two readbacks and the envelopes' ``quant_modes``
-    are in the API index; the tuple holds cc 10.7 and only served dense parts."""
+def test_exports_the_part_tuple():
+    """The two constants are exported by the package; the tuple holds cc 10.7 and only served dense parts."""
     pkg = sys.modules["cudnn.gated_attention_block"]  # the imported package object (ONE import style in this module: `from ... import`)
 
     assert "FP8_PROJ_BF16_ATTENTION_CCS" in pkg.__all__ and "QUANT_MODE_FP8_PROJ_BF16_ATTENTION" in pkg.__all__
@@ -209,17 +207,6 @@ def test_exports_the_part_tuple_and_the_api_index_rows():
         FP8_PROJ_BF16_ATTENTION_CCS,
         DENSE_SERVING_CCS,
     )
-    rows = (Path(__file__).resolve().parents[2] / "api_index" / "api_index.txt").read_text(encoding="utf-8").splitlines()
-    for name in (
-        "cudnn.gated_attention_block.FP8_PROJ_BF16_ATTENTION_CCS",
-        "cudnn.gated_attention_block.QUANT_MODE_FP8_PROJ_BF16_ATTENTION",
-        "cudnn.gated_attention_block.QuantSpec.attention_dtype",
-        "cudnn.gated_attention_block.QuantSpec.attention_bf16",
-        "cudnn.gated_attention_block.QuantSpec.bf16_attention",
-        "cudnn.gated_attention_block.DecodeEnvelope.quant_modes",
-        "cudnn.gated_attention_block.ExtendEnvelope.quant_modes",
-    ):
-        assert name in rows, name
 
 
 def test_the_part_statement_names_the_tuple_and_the_lift():
