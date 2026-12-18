@@ -27,6 +27,7 @@ def _fixture(d=128, amax=True):
     return s, facts, frames, combined, roles
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("d", [128, 192])
 @pytest.mark.parametrize("amax", [False, True])
@@ -45,6 +46,7 @@ def test_native_pv_bf16_actual_host_frame(d, amax):
         assert combined == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["sf_q", "sf_k"])
 @pytest.mark.parametrize("bad", ["missing", "device", "alignment", "span", "hole", "overlap", "workspace", "amax", "address"])
 def test_native_pv_bf16_current_sf_rejected_before_writes(role, bad, monkeypatch):
@@ -70,6 +72,7 @@ def test_native_pv_bf16_current_sf_rejected_before_writes(role, bad, monkeypatch
     assert frames == combined == writes == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("bad", ["sf_v", "scale_o", "descale_v", "fp8_v", "v_span", "v_address"])
 def test_native_pv_bf16_rejects_dead_operands_and_wrong_width(bad):
     s, facts, frames, combined, roles = _fixture()

@@ -13,7 +13,7 @@ from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm100.d512_f16_contract import ROLE_SPLIT, TWO_BY_TWO, explicit_geometry
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = {"sdpa_fwd_prefill_sm100": 20511, ROLE_SPLIT: 20521, TWO_BY_TWO: 20522}
 

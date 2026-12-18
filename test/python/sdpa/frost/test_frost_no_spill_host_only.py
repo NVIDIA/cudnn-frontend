@@ -22,7 +22,7 @@ import sys
 import pytest
 from frost_test_utils import arch_known_to_the_dsl, cubin_frames, requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 _PROBE = r"""
 import json, sys

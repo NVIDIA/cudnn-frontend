@@ -26,6 +26,7 @@ def biased(d=64, **kw):
     return facts(d, **values)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", [MULTI_Q, BATCH_PAIR])
 @pytest.mark.parametrize("d", [32, 64])
 @pytest.mark.parametrize("tile_n", [64, 128])
@@ -54,6 +55,7 @@ def test_fixed_body_preserves_complete_local_configuration(name, d, tile_n, with
     assert new.SOFTMAX_WARPGROUPS == g.softmax_wgs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name,folder", [(MULTI_Q, "d128_f16_multi_q"), (BATCH_PAIR, "small_f16_batch_pair")])
 @pytest.mark.parametrize("sq", [128, 256, 384, 512])
 def test_explicit_host_keeps_work_item_across_default_selection_boundaries(monkeypatch, name, folder, sq):
@@ -73,6 +75,7 @@ def test_explicit_host_keeps_work_item_across_default_selection_boundaries(monke
     assert g.configure_params(legacy.TemplateParams(n_chunk=0 if name == BATCH_PAIR else 4)).n_chunk == g.n_chunk
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "changes", [dict(b=1), dict(has_bias=False), dict(bias_dim=(4, 32, 128, 512)), dict(thd=True), dict(has_paged_kv=True), dict(has_epilogue_gate=True)]
 )
@@ -80,11 +83,13 @@ def test_pair_declines_incompatible_declarations(changes):
     assert mismatch(BATCH_PAIR, replace(biased(), **changes), None)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("changes", [dict(cga=2), dict(pack_gqa=True), dict(split_kv=3), dict(warp_spec_cfg=1), dict(tile_m=64)])
 def test_pair_declines_conflicting_public_knobs(changes):
     assert mismatch(BATCH_PAIR, biased(), SdpaFwdKnobs(**changes))
 
 
+@pytest.mark.cpu_only_test
 def test_paged_d192_and_shared_single_q_boundaries():
     assert mismatch(MULTI_Q, facts(192), SdpaFwdKnobs(cga=2))
     f = facts(192, has_paged_kv=True, padded=True)
@@ -99,6 +104,7 @@ def test_paged_d192_and_shared_single_q_boundaries():
     assert mismatch(MULTI_Q, facts(64, thd=True), SdpaFwdKnobs(cga=1, split_kv=3))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("qdtype,kvdtype", [("HALF", "FP8_E4M3"), ("BFLOAT16", "FP8_E5M2")])
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("paged", [False, True])
@@ -127,6 +133,7 @@ def test_mixed_kv_packed_split_has_one_fixed_owner(qdtype, kvdtype, thd, paged, 
         assert reason is None, reason
 
 
+@pytest.mark.cpu_only_test
 def test_three_group_chunk_and_padding_are_preserved():
     f = biased(32, s_kv=4096)
     k = SdpaFwdKnobs(tile_n=64)
@@ -139,6 +146,7 @@ def test_three_group_chunk_and_padding_are_preserved():
     assert padded.n_chunk % 2 == tail.n_chunk % 2 == 0
 
 
+@pytest.mark.cpu_only_test
 def test_geometry_rejects_opposite_work_item():
     with pytest.raises(ValueError, match="other work-item"):
         Geometry(MULTI_Q, 64, 1, 128, n_chunk=2)
@@ -146,6 +154,7 @@ def test_geometry_rejects_opposite_work_item():
         Geometry(BATCH_PAIR, 64, 1, 128, n_chunk=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", [MULTI_Q, BATCH_PAIR])
 def test_common_lowering_fixes_work_item_before_adapter_support(monkeypatch, name):
     from cudnn.sdpa.fwd import engines
@@ -270,6 +279,7 @@ def test_paged_thd_pack_gates_move_together(monkeypatch, d, pack_rule):
     assert (row is None) == (wrapper is None) == eligible == pack_rule, (row, wrapper, eligible)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d, packs_first", [(192, True), (232, False), (512, True)])
 def test_paged_thd_pack_default_order_stays_on_measured_widths(monkeypatch, d, packs_first):
     """Rubin paged THD orders the packed set first only at the measured head pairs; another lookahead envelope width

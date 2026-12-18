@@ -111,6 +111,7 @@ def test_bf16_words_to_e4m3_words_is_bitwise_the_torch_cast_incl_the_saturation_
     print(f"bf16 -> e4m3 words: {n} rows x 8 elements bitwise the torch cast (saturation band, midpoints, subnormals included)")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_helper_is_the_documented_chain_and_the_callers_import_it():
     """Static: the helper's PTX widens bf16 by a bit move (``mov.b32 f, {0, l}``), rounds with ``cvt.rn.satfinite.e4m3x2.f32`` -- never

@@ -447,6 +447,7 @@ def _special_rows_4over6(device, m, k, dtype, seed, max_row=True):
     return x.to(dtype=dtype, device=device)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_4over6_classes_fingerprints_and_dispatcher():
     assert S.class_fingerprint(S.Variant(False, Recipe("mae"))) == "nvfp4quant-bfed5b4dae7e5206"
@@ -512,6 +513,7 @@ def test_4over6_classes_fingerprints_and_dispatcher():
     assert worst == 512 * 64 + 2048
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_4over6_table_reconstruction_identity():
     sfds = sorted({fp32.to_fp8(v, "e4m3") for v in (0.0, 2.0**-9, 2.0**-6, 0.3, 0.5, 1.0, 1.5, 7.0, 100.0, 448.0, 1e6)})

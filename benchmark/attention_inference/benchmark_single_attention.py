@@ -875,7 +875,7 @@ def setup_b12x(args, dtype):
         # Kimi K3 absorbed record (the module is K3-specific: head_dim=576).
         from b12x.attention import dense_mla
 
-        if args.kv_cache_dtype != "bfloat16":
+        if args.kv_cache_dtype == "fp8_e4m3":
             raise NotImplementedError("fp8 record not wired for b12x dense_mla in this harness")
 
         pages, page_table, cache_seqlens = _b12x_paging(b, skv, args.page_size)
@@ -981,7 +981,7 @@ def setup_b12x(args, dtype):
 def setup_flash_mla(args, dtype):
     import flash_mla
 
-    if args.kv_cache_dtype != "bfloat16":
+    if args.kv_cache_dtype == "fp8_e4m3":
         raise NotImplementedError("fp8 KV not wired for flash_mla in this harness")
 
     b, hq = args.batch_size, args.num_q_heads
@@ -1016,7 +1016,7 @@ def setup_flash_mla(args, dtype):
 def setup_flash_attention_4(args, dtype):
     import flash_attn.cute.interface as fa4
 
-    if args.kv_cache_dtype != "bfloat16" or args.has_sink:
+    if args.kv_cache_dtype == "fp8_e4m3" or args.has_sink:
         raise NotImplementedError("fp8 KV / sinks not wired for fa4 in this harness")
 
     b, hq, hkv = args.batch_size, args.num_q_heads, args.num_kv_heads
@@ -1092,7 +1092,7 @@ def main():
     p.add_argument("--sm_scale", type=float, default=None)
     p.add_argument("--page_size", type=int, default=64)
     p.add_argument("--data_type", choices=["bfloat16", "float16"], default="bfloat16")
-    p.add_argument("--kv_cache_dtype", choices=["bfloat16", "fp8_e4m3"], default="bfloat16")
+    p.add_argument("--kv_cache_dtype", choices=["bfloat16", "float16", "fp8_e4m3"], default="bfloat16", help="either 16-bit choice keeps K/V in --data_type")
     p.add_argument("--has_sink", action="store_true", help="per-head attention sinks")
     p.add_argument("--num_iterations", type=int, default=20)
     p.add_argument("--num_warmup_iterations", type=int, default=5)

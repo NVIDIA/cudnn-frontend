@@ -12,6 +12,7 @@ from linear_attention.test_la import frost_la_unavailable
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
 
+@pytest.mark.cpu_only_test
 def test_forward_state_arena_policy():
     from cudnn.linear_attention.frost.kda_engine import _forward_head_divisor
 

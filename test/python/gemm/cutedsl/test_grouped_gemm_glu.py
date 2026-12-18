@@ -161,6 +161,7 @@ def test_grouped_gemm_glu_forward_matches_sm100_wrapper(discrete, dynamic, glu_l
 
 
 @pytest.mark.L0
+@pytest.mark.cpu_only_test
 def test_grouped_gemm_glu_forward_rejects_cpu_and_non_torch_inputs():
     """cudnn.ops.grouped_gemm_glu_forward takes CUDA torch tensors: CPU tensors and other frameworks raise ValueError."""
     numpy = pytest.importorskip("numpy")
