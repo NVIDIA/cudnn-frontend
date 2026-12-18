@@ -24,9 +24,11 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
     step  [HO, STEP_BYTES]  per head, the open chunk of the one-token step (``STEP_*`` offsets)
     int64 window     the first token of the slot's last window call: the next window call starts behind it by the
                      count of tokens it keeps
-    int64 held       the count that call left the slot at; the window word counts while the slot still holds it (any
-                     call without counts moves the slot on, and then a window call starts at the count the slot holds,
-                     with a count of 1)
+    int64 held       the count that call left the slot at; the window word counts while the slot still holds it (a
+                     call without counts that brings tokens moves the slot on, and then a window call starts at the
+                     count the slot holds, with a count of 1).  Calls without counts do not write the pair: a slot
+                     they restart and bring to that same count again admits a count taken from the old pair, with
+                     the bytes of the sequence the positions describe
     48 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
@@ -52,7 +54,7 @@ from typing import NamedTuple
 BLOCK_TOKENS = 64
 STEPS, KEY_DIM, VALUE_DIM = 3, 128, 64
 HEADER_BYTES = 16
-TAIL_BYTES = 64  # the window word and reserved bytes behind the step regions
+TAIL_BYTES = 64  # the window and held words and reserved bytes behind the step regions
 IO_BYTES = 2
 GATE_BYTES = 4
 INVALID_POSITION = -1
