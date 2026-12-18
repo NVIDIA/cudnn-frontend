@@ -5733,6 +5733,51 @@ def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
     cudnn.pygraph().gdp(*tensors, train_states=series, num_householder=n, batch_invariant=True, call_invariant=True)
 
 
+def scrubbing_dlpack(ptr, shape, released, strides=None, bits=32):
+    """A DLPack-only float CUDA producer of ``bits`` per element whose deleter zeroes its record, as a freeing exporter
+    would leave it."""
+    import ctypes
+    from cudnn.frost import buffers
+
+    new_capsule = ctypes.pythonapi.PyCapsule_New
+    new_capsule.restype, new_capsule.argtypes = ctypes.py_object, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    record = buffers._DLManagedTensor()
+    extents = (ctypes.c_int64 * len(shape))(*shape)
+    steps = (ctypes.c_int64 * len(shape))(*strides) if strides is not None else None
+
+    @buffers._DELETER_T
+    def scrub(_record):
+        released.append(1)
+        ctypes.memset(ctypes.addressof(record), 0, ctypes.sizeof(record))
+
+    def export(stream=None, **_kwargs):
+        t = record.dl_tensor
+        t.data, t.ndim, t.byte_offset = ptr, len(shape), 0
+        t.device.device_type, t.device.device_id = 2, 0
+        t.dtype.code, t.dtype.bits, t.dtype.lanes = 2, bits, 1
+        t.shape = ctypes.cast(extents, ctypes.POINTER(ctypes.c_int64))
+        t.strides = ctypes.cast(steps, ctypes.POINTER(ctypes.c_int64)) if steps is not None else None
+        record.deleter = scrub
+        return new_capsule(ctypes.addressof(record), b"dltensor", None)
+
+    return SimpleNamespace(__dlpack__=export, __dlpack_device__=lambda: (2, 0), keep=(record, extents, steps, scrub))
+
+
+def test_dlpack_geometry_reads_nothing_after_the_release():
+    """Every field of a DLPack record is taken before its deleter runs: the width that sizes the producer too."""
+    from cudnn._pygraph import _forward_span
+    from cudnn.frost import buffers
+
+    released = []
+    geometry = buffers._dlpack_geometry(scrubbing_dlpack(4096, (2, 3, 4), released))
+    assert released == [1]
+    assert (geometry.ptr, geometry.shape, geometry.strides, geometry.itembits) == (4096, (2, 3, 4), None, 32)
+    assert (geometry.device_id, geometry.device_type) == (0, 2)
+    assert _forward_span(geometry.shape, (12, 4, 1)) * geometry.itembits // 8 == 96
+    geometry = buffers._dlpack_geometry(scrubbing_dlpack(4096, (2, 3, 4), released, strides=(0, 4, 1)))
+    assert released == [1, 1] and (geometry.strides, geometry.itembits) == ((0, 4, 1), 32)
+
+
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("gate", [False, True])
 def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend, monkeypatch, gate):
@@ -5822,11 +5867,23 @@ def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend
         execute(duck)
     with pytest.raises(ValueError, match="reports a negative size"):
         execute(SimpleNamespace(__cuda_array_interface__=dict(row.__cuda_array_interface__, shape=(-1,), strides=None)))
+    released = []
+    with pytest.raises(ValueError, match="train_states storage holds 65536 bytes"):
+        execute(scrubbing_dlpack(row.data_ptr(), tuple(row.shape), released))
+    assert released == [1]
+    count = whole[0].numel()
+    for bits, extents, held in ((0, shape, 0), (4, shape, count // 2), (4, (4 * count,), 2 * count)):
+        with pytest.raises(ValueError, match=f"train_states storage holds {held} bytes"):
+            execute(scrubbing_dlpack(whole[0].data_ptr(), extents, released, bits=bits))
+    with pytest.raises(ValueError, match="reports a size too large to count"):
+        execute(scrubbing_dlpack(whole[0].data_ptr(), (2**62,), released))
     assert bool((whole == TRAIN_FILL).all()), "a refused execute wrote behind the producer"
     for producer in (dlpack_only, cai_only):
         execute(producer(whole[0]))
         assert not bool((whole[0] == TRAIN_FILL).all()) and bool((whole[1] == TRAIN_FILL).all())
         whole.fill_(TRAIN_FILL)
+    execute(scrubbing_dlpack(whole[0].data_ptr(), shape, released))
+    assert not bool((whole[0] == TRAIN_FILL).all()) and bool((whole[1] == TRAIN_FILL).all())
     with pytest.raises(ValueError, match="train_states must be on cuda"):
         execute(torch.full(shape, TRAIN_FILL))
 

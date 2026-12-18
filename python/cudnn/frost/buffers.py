@@ -390,17 +390,21 @@ def _dlpack_geometry(buf) -> Optional[BufferGeometry]:
             capsule = dl()
     raw = _PyCapsule_GetPointer(capsule, b"dltensor")
     mt = ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)).contents
-    t = mt.dl_tensor
-    shape = tuple(t.shape[i] for i in range(t.ndim))
-    strides = tuple(t.strides[i] for i in range(t.ndim)) if t.strides else None
-    dtype = _CODE_BITS.get((t.dtype.code, t.dtype.bits)) if t.dtype.lanes == 1 else None
-    ptr = (t.data or 0) + t.byte_offset
-    device_id, device_type = t.device.device_id, t.device.device_type
-    # release: mark the capsule consumed and run its deleter
-    _PyCapsule_SetName(capsule, b"used_dltensor")
-    if mt.deleter:
-        mt.deleter(ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)))
-    return BufferGeometry(int(ptr), shape, strides, dtype, int(device_id), int(device_type), t.dtype.bits * t.dtype.lanes)
+    release = ctypes.cast(mt.deleter, ctypes.c_void_p).value
+    try:
+        t = mt.dl_tensor
+        shape = tuple(int(t.shape[i]) for i in range(t.ndim))
+        strides = tuple(int(t.strides[i]) for i in range(t.ndim)) if t.strides else None
+        dtype = _CODE_BITS.get((t.dtype.code, t.dtype.bits)) if t.dtype.lanes == 1 else None
+        itembits = int(t.dtype.bits) * int(t.dtype.lanes)
+        ptr = int(t.data or 0) + int(t.byte_offset)
+        device_id, device_type = int(t.device.device_id), int(t.device.device_type)
+    finally:
+        # the deleter may free the record: nothing is read from it past this point
+        _PyCapsule_SetName(capsule, b"used_dltensor")
+        if release:
+            _DELETER_T(release)(ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)))
+    return BufferGeometry(ptr, shape, strides, dtype, device_id, device_type, itembits)
 
 
 def is_contiguous(shape, strides) -> bool:

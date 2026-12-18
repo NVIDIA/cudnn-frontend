@@ -2932,6 +2932,8 @@ class pygraph:
             ptr, tensor, (dev_type, dev_id), observed = self._describe_observed(data, order[i])
             if (observed is not None and observed < 0) or any(extent < 0 for extent in tensor.dim):
                 raise ValueError(f"the buffer for tensor uid {order[i]} reports a negative size")
+            if observed is not None and observed >= 2**63:
+                raise ValueError(f"the buffer for tensor uid {order[i]} reports a size too large to count")
             native.set_operand(
                 i,
                 ptr,
@@ -3185,8 +3187,8 @@ class pygraph:
             device = (geometry.device_type, geometry.device_id)
         # data_type is None for a dtype with no cuDNN enum (fp4 and friends)
         tensor = describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(geometry.dtype))
-        whole_bytes = geometry.itembits and geometry.itembits % 8 == 0  # a sub-byte element has no width to count in
-        observed = _forward_span(tensor.dim, tensor.stride) * (geometry.itembits // 8) if whole_bytes else None
+        # whole bytes of the span's bits: packed sub-byte elements share a byte, and no stated width holds nothing
+        observed = _forward_span(tensor.dim, tensor.stride) * geometry.itembits // 8
         return ptr, tensor, device, observed
 
     @staticmethod
