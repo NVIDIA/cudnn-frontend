@@ -52,6 +52,7 @@ def _case(
     record=None,
     output_batch_stride=0,
     page_size=0,
+    runtime_scale=False,
 ):
     dv = d if dv is None else dv
     torch.manual_seed(827)
@@ -121,7 +122,13 @@ def _case(
         t = g.tensor_like(sink)
         buffers["sinks"], tensors["sinks"], vp[t] = sink, t, sink
         kwargs["sink_token"] = t
-    o, lse, _, am = g.sdpa_fp8(q=tensors["q"], k=tensors["k"], v=tensors["v"], attn_scale=1 / math.sqrt(d), generate_stats=stats, **kwargs)
+    attn_scale = 1 / math.sqrt(d)
+    if runtime_scale:
+        # TransformerEngine's form: a pass-by-value FP32 scalar, read on the host at execute.
+        value = torch.full((1, 1, 1, 1), attn_scale, dtype=torch.float32)
+        attn_scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True, name="attn_scale")
+        tensors["attn_scale"], vp[attn_scale] = attn_scale, value
+    o, lse, _, am = g.sdpa_fp8(q=tensors["q"], k=tensors["k"], v=tensors["v"], attn_scale=attn_scale, generate_stats=stats, **kwargs)
     out_type = {
         torch.bfloat16: cudnn.data_type.BFLOAT16,
         torch.float16: cudnn.data_type.HALF,

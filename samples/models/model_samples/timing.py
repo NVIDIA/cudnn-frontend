@@ -314,6 +314,9 @@ class Report:
         self.mixed: Optional[tuple] = None
         #: ... and whether the decode steps of its prompt were replays of the recorded prompt step
         self.prompt_replayed = False
+        #: ... and, where the drafter's passes of a step were ONE replay of their recorded sequence too, the launches of that
+        #: sequence as the installation states it (0: not stated); ``None`` where the passes were launched from Python
+        self.drafted: Optional[int] = None
 
     def text(self) -> str:
         prefix = "reduced model: " if self.reduced else ""
@@ -361,6 +364,15 @@ class Report:
             if self.replayed:  # one launch of the recorded sequence: the block calls of a step are inside it
                 made = (
                     "one replay" + (f" of {self.launches} launches" if self.launches is not None else " of the recorded step") + " and one host read per step"
+                )
+            elif self.mixed is not None and self.drafted is not None:  # both parts of the step are one launch of a recorded sequence each
+                held, calls = self.mixed
+                made = (
+                    "the drafter's passes as one replay"
+                    + (f" of {self.drafted} launches" if self.drafted else " of their recorded sequence")
+                    + ", then the verify step as one replay"
+                    + (f" of {held} launches" if held is not None else " of the recorded verify step")
+                    + f", and one host read per step ({calls} block calls launched from Python)"
                 )
             elif self.mixed is not None:  # the verify step is one launch of its recorded sequence; the drafter's passes are not
                 held, calls = self.mixed
