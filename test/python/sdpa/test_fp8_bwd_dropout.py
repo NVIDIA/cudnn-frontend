@@ -8,17 +8,17 @@ custom mask itself, or the rng_dump of an FP16 forward with the same seed and of
 the logsumexp Stats, so only the backward is under test. Skipping M on the dQ/dK path, or scaling the row sum D by
 1 - p, puts dQ and dK well above the FP8 rounding error that TOL allows.
 
-A custom mask must be served on SM100, SM103 and SM107 (cuDNN 9.19+, which the FP8 backward there requires). There
-the custom-mask backward is also checked for byte replay and batch invariance under use_deterministic_algorithm.
-MXFP8 shares the graph but has no masked reference here, so its custom-mask backward must decline, as must a custom
-mask with bottom-right causal masking. A decline elsewhere must come from the dropout check itself.
+A custom mask must be served on SM100, SM103 and SM107 (cuDNN 9.19+, which the FP8 backward there requires). No
+deterministic config serves a custom mask there, so use_deterministic_algorithm with one must decline; byte replay and
+batch invariance of the custom-mask backward are therefore not covered. MXFP8 shares the graph but has no masked
+reference here, so its custom-mask backward must decline, as must a custom mask with bottom-right causal masking. A
+decline elsewhere must come from the dropout check itself.
 """
 
 import pytest
 import torch
 
 import cudnn
-from determinism_utils import assert_bitwise, assert_replays, snapshot
 from sdpa.mxfp8 import generate_graph_bwd
 
 DT = cudnn.data_type
@@ -205,32 +205,11 @@ def test_fp8_bwd_dropout_declines_or_masks_dq_dk_low_p(mask_source):
 
 
 @pytest.mark.L0
-def test_fp8_bwd_custom_dropout_replay_and_batch_invariance():
+def test_fp8_bwd_custom_dropout_deterministic_request_declines():
     if not _must_serve("custom"):
         pytest.skip("custom-mask FP8 backward is served on SM100/SM103/SM107 with cuDNN 9.19+")
-    P = 0.5
-    seqs = [_inputs(1, P, seed=s) for s in (1, 2, 3)]
-    refs = [_reference(x, P) for x in seqs]
-    run1, run3 = _bwd_graph(1, P, "custom", deterministic=True), _bwd_graph(3, P, "custom", deterministic=True)
-
-    def packed(order):
-        data = {n: torch.cat([seqs[i][n] for i in order]) for n in seqs[0]}
-        return data, torch.cat([refs[i][0] for i in order]), torch.cat([refs[i][1] for i in order])
-
-    data, o, stats = packed((0, 1, 2))
-    together = assert_replays(lambda: run3(data, o, stats))
-    for name in ("dq", "dk", "dv"):
-        rel = _rel(together[name], torch.cat([r[2][name] for r in refs]))
-        assert rel < TOL, f"{name}: rms relative error {rel:.3f} against the masked reference"
-
-    grads = ("dq", "dk", "dv")  # amax is a whole-batch maximum, so it is compared across replays only
-    for i in range(3):
-        alone = snapshot(run1(seqs[i], refs[i][0], refs[i][1]))
-        assert_bitwise({n: alone[n] for n in grads}, {n: together[n][i : i + 1] for n in grads}, f"sequence {i} alone vs packed")
-    data, o, stats = packed((2, 0, 1))
-    reordered = snapshot(run3(data, o, stats))
-    for pos, i in enumerate((2, 0, 1)):
-        assert_bitwise({n: reordered[n][pos : pos + 1] for n in grads}, {n: together[n][i : i + 1] for n in grads}, f"sequence {i} reordered")
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="custom dropout mask on Blackwell is served only by non-deterministic"):
+        _bwd_graph(1, 0.5, "custom", deterministic=True)
 
 
 @pytest.mark.L0

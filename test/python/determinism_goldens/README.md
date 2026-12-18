@@ -15641,6 +15641,10 @@ python -m pytest sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py -m "L0 or L1"
 
 ## FP8 backward with a custom dropout mask — 2026-12-15 (PT)
 
+Superseded by the [2026-12-17 record](#backend-fp8-backward-under-use_deterministic_algorithm--2026-12-17-pt): the
+deterministic config does not build with a custom mask, so the runs below were served by the heuristics' config, which
+carries no determinism guarantee. `use_deterministic_algorithm` with a custom mask now declines.
+
 `pygraph.sdpa_fp8_backward` with a custom dropout mask is served on cc 10.0 / 10.3 / 10.7 by the backend FP8 backward under
 `use_deterministic_algorithm` (eng5, and eng17 on cc 10.7). `test_fp8_bwd_dropout.py::test_fp8_bwd_custom_dropout_replay_and_batch_invariance`
 covers D128, H=2, S=256, p=0.5 and three sequences with independent data and masks:
@@ -15663,6 +15667,36 @@ From `test/python`:
 
 ```bash
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest sdpa/test_fp8_bwd_dropout.py -m "L0 or L1" -rs
+```
+
+## Backend FP8 backward under use_deterministic_algorithm — 2026-12-17 (PT)
+
+`pygraph.sdpa_fp8_backward` and `sdpa_mxfp8_backward` on the backend FP8 backward, cc 10.x. `use_deterministic_algorithm`
+admits only the deterministic bprop config (engine 5 on cc 10.0 / 10.3, engine 17 on cc 10.7, `STAGES 2`); off cc 10.x a
+deterministic request declines. `test_sdpa_fp8_bwd_determinism.py` covers D128, H_q 4 / H_kv 2 (GQA), S 512, causal, with
+FP8 (E4M3 gradients) and MXFP8 (BF16 gradients, unit E8M0 scales):
+
+- every backend plan of a deterministic request carries `STAGES 2`, and an unset request still lists that config;
+- the B=3 problem on the pinned backend plan replays byte-identical dQ / dK / dV and amax under concurrent GPU work;
+- each sequence alone (B=1), packed (B=3) and reordered gives byte-identical dQ / dK / dV;
+- each B=3 gradient is within 0.08 rms relative error of an fp32 reference.
+
+amax is a whole-batch maximum, so it is compared across replays only. No golden was added. A custom dropout mask has no
+deterministic config, and `test_fp8_bwd_dropout.py` checks that the request declines.
+
+| GPU | Runtime | Result (the files below, `-m L0`) |
+| --- | --- | --- |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0 | 578 passed, 652 skipped, 13 xfailed |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0 | 577 passed, 652 skipped, 14 xfailed |
+| Rubin (cc 10.7) | torch 2.14.1+cu130, cuDNN 9.29.0 | 584 passed, 645 skipped, 6 xfailed |
+| H200 (cc 9.0) | torch 2.14.1+cu130, cuDNN 9.30.0 (dev build) | 94 passed, 1149 skipped; the deterministic request declines |
+
+From `test/python`:
+
+```bash
+python -m pytest -m L0 sdpa/test_sdpa_fp8_bwd_determinism.py sdpa/test_fp8_bwd_dropout.py sdpa/test_fp8_dropout_sm90_decline.py \
+    sdpa/graph/test_mxfp8_bwd_amax.py sdpa/frost/test_sdpa_bwd_heuristics.py sdpa/graph/suites/bprop/test_bprop_fp8.py \
+    sdpa/graph/suites/bprop/test_bprop_mxfp8.py
 ```
 
 ## SM100 kernel pairs without a deterministic request — 2026-12-17 (PT)
