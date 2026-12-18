@@ -537,10 +537,13 @@ full and partial 64-token chunks, empty documents inside nonempty packs,
 sequence isolation/reordering/duplication, changed neighbors, fresh-buffer
 replay, and concurrent work. The forward suite also covers unfloored log gates
 of -16 and -91, including ragged packing, nonzero initial state and replay.
-For backward, the tested finite steep gates include -16 and -91 and a
-single-channel spike of -1e8. Replay and batch checks cover all gradients,
-including the initial-state gradient. Backward with a log gate of negative
-infinity remains unverified. This row applies only to the pinned CUDA provider;
+For backward, the tested finite steep gates include -16 and -91, a
+single-channel spike of -1e8, and tile/chunk boundaries with mixed channels.
+Replay and batch checks cover all gradients, including nonzero initial- and
+final-state gradients. Public autograd is qualified for these finite-gate
+configurations with BF16 Q/K/V, FP32 gates/beta/state and K=V=128. Backward
+with a log gate of negative infinity remains unverified. No graph-admission or
+runtime-rejection path is added. This row applies only to the pinned CUDA provider;
 FP16 and grouped-head backward are outside its contract. BF16 P was replaced
 by FP32 P in the backward state-gradient addition, so its output hashes change.
 Packing P into MMA tiles and prefetching it asynchronously preserve those
