@@ -2444,7 +2444,14 @@ def _sm100_paged_gqa_prefill(facts) -> bool:
         and facts.window_left is None
         and not (facts.has_sink or facts.right_band_widening)
         and facts.k_t is not None
-        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+        and (
+            facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+            or (
+                facts.device_cc == (10, 3)
+                and facts.v_t is not None
+                and (facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]) == (facts.v_t.get_stride()[2] < facts.v_t.get_stride()[1])
+            )
+        )
     )
 
 
@@ -2468,7 +2475,7 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and facts.window_left is None
         and not (facts.has_sink or facts.right_band_widening)
         and facts.k_t is not None
-        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+        and (facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1] or facts.device_cc == (10, 3))
     )
 
 

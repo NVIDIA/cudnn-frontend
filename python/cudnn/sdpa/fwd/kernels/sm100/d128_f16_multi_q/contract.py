@@ -60,6 +60,11 @@ class Geometry:
 def mismatch(facts, knobs):
     if not in_domain(facts):
         return "small-head half multi-Q requires supported dtypes and exact D32/D64/D128 on SM100/SM103"
+    if facts.has_paged_kv and facts.k_t is not None and facts.v_t is not None:
+        k_hnd = facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+        v_hnd = facts.v_t.get_stride()[2] < facts.v_t.get_stride()[1]
+        if k_hnd != v_hnd:
+            return "half multi-Q requires matching K and V paged pool layouts (NHD or HND)"
     if facts.thd and knobs is not None and (knobs.split_kv or 1) > 1:
         return "THD split-KV requires the single-Q implementation"
     if knobs is not None and (knobs.cga not in (None, 1, 2) or knobs.tile_m not in (None, 128)):
