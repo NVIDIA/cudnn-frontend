@@ -230,6 +230,7 @@ def batches_without_the_chain_tail():
 # ---------------------------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shapes", TABLE_SHAPES)
 def test_levelled_table_is_the_line_of_groups_cut_at_even_borders(shapes):
     """Both tables -- the work items and the order entries -- of every measured cell, and of every shape of a sweep the
@@ -241,6 +242,7 @@ def test_levelled_table_is_the_line_of_groups_cut_at_even_borders(shapes):
         assert split_k.level_table(n_tiles, chunks, num_sms, group) == line_layout(n_tiles, chunks, num_sms, group), (n_tiles, chunks, num_sms, group)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shapes", TABLE_SHAPES)
 def test_levelled_table_keeps_the_order(shapes):
     """One setting row above one waiting row per level word, the word inside the level words, every setting row with a
@@ -277,6 +279,7 @@ def word_set_twice(parts, order, word, setting, waiting):
     return parts, [word if row == order.index(0) else entry for row, entry in enumerate(order)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("edit", [waiterless, waiter_first, chunkless_setter, word_outside, word_set_twice], ids=lambda edit: edit.__name__)
 def test_table_gate_refuses_a_table_that_breaks_the_order(edit):
@@ -306,6 +309,7 @@ SHAPE_REFUSALS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("refusal", list(SHAPE_REFUSALS))
 def test_shape_rule_refuses(refusal):
@@ -315,6 +319,7 @@ def test_shape_rule_refuses(refusal):
     assert not split_k.level_plan_shape(*refused)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_shape_rule_asks_the_table_gate(monkeypatch):
     """The rule takes a shape only with a table that keeps the order: a measured cell whose table lost one setting row
@@ -344,6 +349,7 @@ ADMISSION_BATCHES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("batches", ADMISSION_BATCHES)
 def test_admission_takes_every_measured_cell_and_refuses_the_refused_cells(batches):
     """Every measured cell is a shape the table can be laid out for and is admitted, every cell of ``REFUSED_CELLS`` is
@@ -368,6 +374,7 @@ def test_admission_takes_every_measured_cell_and_refuses_the_refused_cells(batch
                     assert refusal in (None, "cost") and (refusal is None) == split_k.level_plan_pays(n_tiles, chunks, sms, group, B_T), line_of(facts)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_cost_model_prices_the_plans_in_chunk_times():
     """The model's measure: the uncut table costs ``ceil(tiles / SMs)`` rounds of a tile, the levelled table a thread
@@ -401,6 +408,7 @@ ADMISSION_REFUSALS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("unit", [2, 3])
 def test_levelled_table_cuts_at_block_ends(unit):
@@ -422,6 +430,7 @@ def test_levelled_table_cuts_at_block_ends(unit):
     assert gdn_engine.level_plan_refusal(gdn_prefill_f16, facts._replace(rows=facts.rows + facts.num_seqs)) == "lengths" or unit > 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("refusal", list(ADMISSION_REFUSALS))
 def test_admission_refuses(refusal):
@@ -431,6 +440,7 @@ def test_admission_refuses(refusal):
     assert gdn_engine.level_plan_refusal(gdn_prefill_f16, cell_facts(**change)) == reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_levelled_table_is_priced_against_the_tail():
     """Where the engine's own plan runs a batch's last partial wave as a tail, the levelled table is priced against that
@@ -463,6 +473,7 @@ def test_admission_is_asked_for_the_plan_the_chain_rule_leaves(monkeypatch):
         assert plan.level_plan == (plan.level_refusal is None), batch
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_level_form_is_the_build_configs_seed_copy(monkeypatch):
     """The geometry of a level plan has one source: the form is taken exactly where ``build_cfg`` takes the seed copy."""
@@ -483,6 +494,7 @@ def test_level_form_is_the_build_configs_seed_copy(monkeypatch):
     assert asked == [(128, 128)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_test_knobs_are_inert_without_the_test_switch(monkeypatch):
     """A build without ``LEVEL_TEST`` orders its cut tiles and takes neither a delay, a count nor a batch the cost model
@@ -522,6 +534,7 @@ def test_test_knobs_are_inert_without_the_test_switch(monkeypatch):
     assert build().level_reload_count and build().level_wait == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_build_that_holds_a_row_sets_its_word():
     """The load warp of a level build holds a tile's second item for a level word; a compute group that would not compile
@@ -653,6 +666,7 @@ HAND_OUTS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("hand_outs", HAND_OUTS)
 def test_no_hand_out_of_a_levelled_table_waits_for_ever(hand_outs):
     """Every hand-out of a measured cell's rows ends, with every block running and with one, two or half of them: a

@@ -66,6 +66,7 @@ def _pin(g, name):
     return g
 
 
+@pytest.mark.cpu_only_test
 def test_engine_family_is_in_the_manifest():
     """The SDPA fwd family ships in the library's static table — discovery is
     the library's job, not a registration call the user has to make."""

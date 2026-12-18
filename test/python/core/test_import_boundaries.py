@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _HEAVY = ("torch", "jax", "jaxlib", "cutlass", "nvidia_cutlass_dsl")
 

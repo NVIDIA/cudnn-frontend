@@ -4,6 +4,27 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
+
+Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):
+`TestNativeSmallMidFp8Paged::test_d192_replay_and_batch_invariance` runs `pygraph.sdpa_fp8` with E4M3 Q/K/V, BF16 O, Stats
+and Amax_O over page-16 HND pools with reversed V page tables, S_q 4, GQA 4/2 packed whole, split 2. Each sequence is
+quantized once; O and Stats bytes replay over fresh buffers and stay unchanged alone, reordered, duplicated and with changed
+neighbours, including a 129-sequence batch; every run also passes the float reference. `test_d192_refilled_ring_warm_stress`
+refills the four-slot K/V ring four times per work item at 640 thread blocks (above the control's three per SM).
+
+MXFP8 D64 (engine 20565's D64 flavor): `test_sdpa_fwd_mxfp8_sm100.py::test_mxfp8_d64_window_replay_and_batch_invariance`
+runs MHA 4/4, S 640, top-left window 128, BF16 O and Stats. Five sequences drawn from a CPU generator; a sequence keeps its O
+and Stats bytes across plan rebuilds and alone, reordered, duplicated and with changed neighbours (E8M0 blocks never cross a
+sequence, so batched quantization gives each sequence its own bytes); each run passes the float reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GR100 (SM107, 212 SMs) | cuDNN 9.27.0, CuTe DSL 4.8.1, torch 2.15 (Rubin image) | `pytest -m "L0 or L1" "sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged" sdpa/test_softmax_knobs.py sdpa/frost/test_sdpa_fwd_sm107_mxfp8_contract.py`; `pytest -m L0 sdpa/frost/test_sdpa_fwd_mxfp8_sm100.py sdpa/frost/test_sdpa_fwd_sm107_mxfp8_explicit_engines.py sdpa/frost/test_sdpa_fwd_paged_mxfp8_sm107.py` | 266 passed; 285 passed, 136 skipped (arch and THD scope skips) |
+
+Not covered: goldens for either path, concurrent-load replay and warm stress for MXFP8 D64, and byte equality across split
+counts (not promised).
+
 ### Batch-invariant softmax, log-softmax and token log-probabilities (`lse.row`, 2026-12-16)
 
 The [determinism suite](../sampling/cutedsl/test_batch_invariant_sampling_determinism.py), the [class suite](../sampling/cutedsl/test_batch_invariant_sampling.py), the [kernel-rule suite](../sampling/cutedsl/test_batch_invariant_sampling_kernel_rules.py) and the [Lean 4 conformance model](../sampling/cutedsl/test_sampling_lean.py) cover `cudnn.ops.sampling.softmax_forward`, `cudnn.ops.sampling.log_softmax_forward` and `cudnn.ops.sampling.log_probs_forward` with `batch_invariant=True`: BF16, FP16 and FP32 logits; no temperature, a scalar temperature and a per-row temperature tensor; the softmax in the logits dtype and in FP32; the FP32 and the 16-bit log-softmax rows; one and `K` token ids per row, with and without the per-row log-sum-exp; and caller-owned and in-place outputs. Class `lse.row` is forward-only by contract; backward gradients are not exposed.
@@ -692,7 +713,24 @@ the V tail zeroing fails the byte comparison (NaN rows).
 | B200 (SM100, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py determinism_goldens` | 808 passed, 22 skipped |
 | B300 (SM103, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | same | 806 passed, 24 skipped |
 
-Not covered: per-(token, KV head) scales and NVFP4 K/V at D256, bias or key masks with FP8 K/V at D256 (declined), SM90 D256.
+Not covered: per-(token, KV head) scales at D256, bias or key masks with FP8 K/V at D256 (declined), SM90 D256. NVFP4 K/V at D256: see below.
+
+### SM100 / SM103 batch-invariant forward with NVFP4 K/V at D256 (2026-12-15 PT)
+
+Engine 20574's lookahead pair takes FP4_E2M1 K/V with E4M3 block scales at D256: each raw slab holds packed e2m1 bytes,
+and the load warp stages the tile's block scales beside it, zero for a dead key. `sdpa/frost/test_sdpa_fwd_bi.py` runs
+`test_nvfp4_kv_phases_agree[256]` (every phase, storage form and V-scale layout stores the dense prefill's bytes, within
+tolerance of FP64 over the dequantized, descaled K / V), `test_nvfp4_kv_decodes_every_code_and_scale[256]` (all 16 E2M1
+codes under every positive finite E4M3 scale) and `test_low_bit_kv_skips_pages_before_the_window[nvfp4-256-*]` (NaN codes
+and scales in the pages before the window). RED control on B200: with the scales of pages before the window read instead
+of zero-filled, the page-16 case stores different O bytes at (request 0, token 511).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` | 219 passed, 31 skipped |
+| B300 (SM103, 148 SMs) | same | same | 219 passed, 31 skipped |
+
+Not covered: per-(token, KV head) scales at D256, ragged K/V (declined for NVFP4 at every head dim), SM90 D256.
 
 ### SM100 / SM103 FP8 K/V at D256: two raw slabs, the strided widening and a second widening warp (2026-12-14 PT)
 
@@ -9515,6 +9553,18 @@ with both the CUDA 12.9 and CUDA 13.4 DSL compiler flavors. SM103 is unverified 
 See the [API-by-dtype results](#api-and-datatype-results) and
 [SM100 indexer failures](#indexer-failures-sm100) below.
 
+### SM90 dense indexer backward with a partial K tile
+
+With PyTorch 2.12.1+cu130 and CuTe DSL 4.8.0 on SM90, all three cases passed
+with `pytest -m L0 deepseek_sparse_attention/cutedsl/test_DSA_dense_indexer_backward.py -k sm90_dense_indexer_backward_partial_k`.
+Both shapes check dQ, dWeights, dK and the overwritten index scores against
+an exact reference. These inputs do not establish general dK repeatability or batch invariance.
+
+| B | Queries | Keys | dK | Check |
+| ---: | ---: | ---: | --- | --- |
+| 512 | 1 | 127 | BF16 and FP32 | Eight bytewise replays of a single partial tile |
+| 1 | 512 | 400 | FP32 | Warm stress with a partial tile refilling the first stage |
+
 ### DSA FP8/MXFP8 indexer: 34 cases
 
 `deepseek_sparse_attention/cutedsl/test_DSA_indexer_fp8_determinism.py` adds
@@ -15042,6 +15092,19 @@ cd test/python
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py   # 2 passed
 ```
 
+The same L0 suite now pins engine 20541 for FP16 and BF16 nonpaged THD at D64, D128,
+D192/V128 and D256. Fresh storage, concurrent GPU work, changed batch order and
+neighbours exercise O, Stats and both score tensors. These forward graphs have no
+FROST backward. There are no new goldens.
+
+NVIDIA H200, PyTorch 2.14.1+cu130, CUDA toolkit 13.2, cuDNN 93000,
+CuTe DSL 4.8.0 (CUDA 13.4 compiler). Other configurations are unverified.
+
+```
+cd test/python
+python -m pytest -s -q sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py -x   # 10 passed across both engines
+```
+
 ### Canonical GLU and dGLU activation parity on B300 - 2026-12-09
 
 Slurm runs used one NVIDIA B300 SXM6 AC (SM103) per compiler lane, with
@@ -15432,3 +15495,17 @@ SM100. NCHW inference no longer applies the training-only geometry bounds; wide
 inference tests passed. These results add no native SM107/SM103, mixed-device,
 NCHW TMEM-sharing or performance qualification. The existing determinism support
 rows remain unchanged.
+
+## CuTe MoK BF16 routed FC1 on SM103 — 2026-12-17
+
+`test_forward_backward[bf16]` checks width 3 (four columns, one partial group)
+against the default width 8 for the output and all eight gradients, byte for byte.
+EP1 passed 32 cases and skipped the multi-rank barrier. EP4 passed all 33 on each rank.
+GB300, driver 580.173.02, PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4,
+cuDNN 92600, CuTe DSL 4.8.0. From `test/python` on `190a5469a` plus this change:
+
+```bash
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+python3 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
+python3 -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
+```

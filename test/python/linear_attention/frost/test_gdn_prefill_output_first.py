@@ -75,6 +75,7 @@ REFUSED = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("rows", [FIRST_ROWS, FIRST_ROWS + 1, MID_ROWS, LAST_ROWS - 1, LAST_ROWS])
 def test_selection_takes_one_sequence_inside_the_row_range(rows):
@@ -82,6 +83,7 @@ def test_selection_takes_one_sequence_inside_the_row_range(rows):
     assert output_first_refusal(TAKEN._replace(rows=rows)) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("change, reason", REFUSED)
 def test_selection_refuses(change, reason):
@@ -99,12 +101,14 @@ def build_cfg(**change):
     return gdn_prefill_f16.build_cfg(cutlass.BFloat16, cutlass.Float32, **call)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_build_config_carries_the_order():
     assert build_cfg().output_first
     assert not build_cfg(output_first=False).output_first
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "change",
@@ -126,6 +130,7 @@ def test_build_config_refuses_the_order_outside_its_builds(change):
         build_cfg(**change)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_kernel_refuses_the_order_without_a_state_stage_per_chunk():
     """The kernel's own guard, which compute group 1 calls while the kernel is traced: ``build_cfg`` refuses the order

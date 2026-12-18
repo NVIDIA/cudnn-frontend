@@ -17,6 +17,7 @@ _WIDE = (192, 128)
 requires_hopper = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires SM90 (cc 9.0)")
 
 
+@pytest.mark.cpu_only_test
 def test_geometry():
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.bwd.kernels.sm90 import bprop_f16 as kernel
@@ -41,6 +42,7 @@ def test_geometry():
             load_template(kernel.__file__, bad, tag=f"test_sm90_bad_head_dim_{len(bad)}_{bad[0]}_{bad[1]}")
 
 
+@pytest.mark.cpu_only_test
 def test_engine_row_and_placement(monkeypatch):
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
@@ -67,6 +69,7 @@ def test_engine_row_and_placement(monkeypatch):
     assert _ENGINE in family.offered_ids()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("b,hq,hkv", [(65536, 1, 1), (1, 65536, 65536)], ids=["batch", "heads"])
 def test_declaration_declines_grid_limits(b, hq, hkv):
     import cudnn
@@ -85,6 +88,7 @@ def test_declaration_declines_grid_limits(b, hq, hkv):
     assert _sm90_declaration_mismatch(facts(b=min(b, 65535), h_q=min(hq, 65535), h_kv=min(hkv, 65535)), version) is None
 
 
+@pytest.mark.cpu_only_test
 def test_unaligned_pitch_declined_when_ranking(monkeypatch):
     """A non-overlapping Q whose head pitch is 258 bytes has no TMA tile: the row declines it from the graph's facts, before
     any plan is built. The device is faked as cc 9.0 so the pitch, not the arch gate, answers."""
@@ -597,6 +601,7 @@ def test_sequence_lengths_share_one_compiled_artifact(monkeypatch):
         assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8)), f"{name} differs from the S-specialized artifact"
 
 
+@pytest.mark.cpu_only_test
 def test_group_split_choice():
     """The split divides the head ratio, leaves MHA alone and splits an under-filled GQA grid."""
     from cudnn.sdpa.bwd.d128_contract import relay_group_splits

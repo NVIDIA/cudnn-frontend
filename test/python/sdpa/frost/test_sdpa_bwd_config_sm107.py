@@ -86,7 +86,7 @@ from cudnn.sdpa.bwd.config_sm107 import (
 )
 from cudnn.sdpa.fwd.config_sm107 import _d256_mxfp8_sf_sizes
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _KiB = 1024
 _FAMILIES = [FAMILY_F16, FAMILY_FP8, FAMILY_MXFP8]

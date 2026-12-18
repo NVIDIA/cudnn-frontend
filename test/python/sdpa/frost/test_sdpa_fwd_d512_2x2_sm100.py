@@ -50,6 +50,7 @@ def _kernels_dir():
 # ---------------------------------------------------------------------------------------------------- host-only: Cfg pins
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_config_default_arm_is_unchanged():
     """A record without the field (or with it False) builds the role-split CfgD512, dataclass-equal."""
@@ -62,6 +63,7 @@ def test_config_default_arm_is_unchanged():
     assert c0.READ_TILE_ARRIVERS == 25 and c0.TILE_M == 128
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_two_by_two_host_slots_match_role_split():
@@ -89,6 +91,7 @@ def test_two_by_two_host_slots_match_role_split():
     assert runtime_slots("sm107/d512_f16_2x2/kernel.py") == rubin_parent[:-2] + ["table_v_strides", *rubin_parent[-2:]]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_config_2x2_pins_and_ledger_formulas():
     """The 2x2 Cfg: geometry, register split, and every mbarrier arrival-count formula (P3) re-derived from the
@@ -132,6 +135,7 @@ def test_config_2x2_pins_and_ledger_formulas():
         _validate_cfg_d512_2x2(replace(cfg, O_EMPTY_ARRIVERS=32))  # the per-CTA gate the review's FATAL-1 found
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_config_2x2_rejects_off_contract_records():
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams, make_cfg_d512, make_cfg_d512_2x2
@@ -168,6 +172,7 @@ _ARRIVE_SITE_PINS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_kernel_source_arrive_sites_match_the_ledger():
@@ -212,6 +217,7 @@ def _bars_constructor_calls(src):
     return calls
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_two_by_two_cross_pair_waits_poll():
@@ -273,6 +279,7 @@ _ROLE_SPLIT_PROBE = forward_sass_probe_source("""
     """)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 @pytest.mark.parametrize("spec", sorted(_ROLE_SPLIT_SPECS))
@@ -311,6 +318,7 @@ _2X2_SPECS = {"dense": {}, "causal": {"window_right": 0}}
 _2X2_PINS = {"dense": {"STL": 0, "LDL": 0}, "causal": {"STL": 0, "LDL": 0}}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 @pytest.mark.parametrize("spec", sorted(_2X2_SPECS))

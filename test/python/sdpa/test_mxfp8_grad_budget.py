@@ -8,7 +8,7 @@ import torch
 
 from sdpa.mxfp8 import assert_close_mxfp8_grad, compare_amax
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _outputs():
