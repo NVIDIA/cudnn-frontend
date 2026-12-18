@@ -4556,6 +4556,39 @@ def test_the_cell_of_four_sequences_holds_the_blocks_line_of_every_run_by_name(s
     assert kept["the block in the passes the runs' own checks feed again"].count("branch cosine >= ") == len(prompts), kept
 
 
+@pytest.mark.L0
+def test_the_lines_of_a_cell_of_the_attention_block_hold_the_line_cache_rows_of_every_run():
+    """What every cell of the block reads of its program's lines (``_block_lines``) holds the line ``cache rows`` of every run
+    the program made, without a GPU, on made-up lines of a program of one sequence with two prompts
+    (``_made_up_block_run``): the reader the cells call, not the holder of that line on its own.  The lines hold as
+    they are, and what is returned are the block's lines of the comparisons, two a prompt.  With the line ``cache
+    rows`` of ONE run on ``FAIL``, absent, doubled or of another count of rows, and with a prompt whose run has no
+    checks, the same reader fails, by that line or by the run."""
+    prompts, parts = [[65], [40, 90]], [[65], [40, 24, 66]]
+
+    def read(checks=lambda index, run: run):
+        return _block_lines("\n".join(_made_up_block_run(1, prompts, parts, checks)), 1, prompts, "native")
+
+    assert [_block_calls(line) for line in read()] == [1, 1, 3, 3]
+    row = "  cache rows  "
+    wrong = {
+        "the line fails": (_in_the_checks(row, lambda line: [line[: -len("PASS")] + "FAIL"], at=1), "cache rows"),
+        "the line is absent": (_in_the_checks(row, lambda line: [], at=1), "checks (1 sequence, "),
+        "the line stands twice": (_in_the_checks(row, lambda line: [line, line], at=1), "cache rows"),
+        "the line counts other rows": (_in_the_checks(row, lambda line: [line.replace("(130 pool rows", "(131 pool rows")], at=1), "cache rows"),
+        "a prompt whose run has no checks": (lambda index, run: run if index == 0 else [], "one run a prompt"),
+    }
+    held = []
+    for what, (checks, said) in wrong.items():
+        try:
+            read(checks)
+        except AssertionError as error:
+            assert said in str(error), f"{what}: the lines fail by another line\n{error}"
+            continue
+        held.append(what)
+    assert not held, f"the lines of a cell hold although, in the checks of one run, {held}"
+
+
 # ---------------------------------------------------------------------- the program on route prompt-pass
 ROUTED = ["--prompt-route", "prompt-pass"]  # what makes a run feed its prompt in prompt passes; the default feeds decode steps
 SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequence count the route serves
