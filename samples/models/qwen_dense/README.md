@@ -3164,7 +3164,7 @@ uncovered, not passing. A prompt longer than one pass in one call of the operati
 pass: the rows were run for what they compute. The working memory of the block in the memory
 sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded
 sequence. The route with draft tokens in the program or on a provider stack, and any time of it; the drafter's cache
-in pages on the route on a GPU -- the row that asks for one is a kernel row, so the pool was held at the rows of a
+in pages on the route on a GPU -- the rows that ask for one are kernel rows, so the pool was held at the rows of a
 part on the host alone; draft tokens of the caller behind passes. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
