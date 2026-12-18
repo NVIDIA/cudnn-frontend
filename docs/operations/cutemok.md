@@ -15,8 +15,9 @@ and from Cake MoK (`cudnn.moe_ep.cake`).
 Requirements: SM100 or SM103 (B200, B300, GB200, GB300); `nvidia-cutlass-dsl[cu13]
 >= 4.8.0` in its cu13 build (a lower version or the cu12 build is declined with an
 error naming it); PyTorch 2.9 or later built for CUDA 13; an initialized NCCL
-process group of 1, 4, 8, 16, 32 or 64 ranks whose GPUs share PyTorch symmetric
-memory.
+process group of 1, 2, 4, 8, 16, 32 or 64 ranks whose GPUs share PyTorch symmetric
+memory. With multiple ranks, PyTorch must provide multicast addresses for the
+route buffer and the barrier counter.
 
 ```python
 import cudnn
