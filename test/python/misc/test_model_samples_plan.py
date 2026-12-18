@@ -4262,9 +4262,10 @@ def _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=1, warmup=1, steps=4
     over: behind the checked request and behind the checks of that request, which leave a fresh state and no recorded
     sequence.  One timed request; the counts are the shortest the mode takes.  Returns ``(the report's data, seen,
     sequences)``: ``seen`` holds, per request in the run's order, ``(kind, steps, the replays of the four sequences
-    behind it)``, and ``sequences`` the stand-ins of the mode's four recorded sequences, in the order the session
-    records them -- the verify step, the prompt's step, the passes of a step behind a verify step, the passes of a
-    first step.  While a request runs the stand-ins are told its kind (``inside``)."""
+    behind it, the pairs the session holds for the checks behind it)``, and ``sequences`` the stand-ins of the mode's
+    four recorded sequences, in the order the session records them -- the verify step, the prompt's step, the passes
+    of a step behind a verify step, the passes of a first step.  While a request runs the stand-ins are told its kind
+    (``inside``)."""
     from model_samples import Environment, perf, perf_draft, sampling
 
     prompt, seen, live = _prompts_of(6), [], []
@@ -4279,7 +4280,7 @@ def _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=1, warmup=1, steps=4
             finally:
                 graphs.inside = _StandInGraph.inside
             live[:] = [graph for graph in graphs.built if not graph.released]
-            seen.append((kind, len(made.kept), [graph.replays for graph in live]))
+            seen.append((kind, len(made.kept), [graph.replays for graph in live], len(session.pairs_read)))
             return made
 
         monkeypatch.setattr(perf_draft, "request", request)
@@ -4314,13 +4315,40 @@ def test_a_short_warm_up_leaves_no_recorded_sequence_to_be_made_launchable_insid
     session asks for both sequences of the drafter's passes where it records them, so each of the mode's four
     sequences is launchable before the first timed request starts."""
     data, seen, sequences = _mode_on_recorded_passes(monkeypatch, tmp_path)
-    assert [kind for kind, _, _ in seen] == ["checked", "warm-up", "timed", "traced"]
+    assert [made[0] for made in seen] == ["checked", "warm-up", "timed", "traced"]
     assert data["protocol"]["launch_path"] == "captured" and data["checks"]["timed_requests"] == "PASS", "the timed request was replays, of the checked tokens"
-    _, steps, (verify, prompt, steady, first) = seen[1]
+    _, steps, (verify, prompt, steady, first), _ = seen[1]
     assert (steps, verify, prompt, steady, first) == (1, 1, 6, 0, 1), "the warm-up request never replays the passes of a step behind a verify step"
-    _, steps, (_, _, steady, first) = seen[2]
+    _, steps, (_, _, steady, first), _ = seen[2]
     assert steps >= 2 and (steady, first) == (steps - 1, 2), "the timed request does, from its second step on"
     assert [graph.launchable for graph in sequences] == ["warm-up"] * 4, "no recorded sequence is made launchable inside a timed request"
+
+
+def test_a_request_that_keeps_nothing_for_the_checks_keeps_no_history_of_the_pairs_the_host_read(monkeypatch, tmp_path):
+    """The pairs the host read of the replayed verify steps of a request (``Session.pairs_read``) are what the checks of
+    that request read (``tie_out.recorded_speculative``).  A request whose steps keep nothing for the checks -- the
+    warm-up request and the timed requests of the performance mode, ``reset(recorded=False)`` -- holds none of them:
+    nothing but the step runs inside a timed request.  The checked request and the traced request, which record, hold
+    the pair of every step.  The pair of the step that waits for its count stays with the session in either form:
+    ``accept`` holds the count it is told to it."""
+    from model_samples import sampling
+
+    data, seen, _ = _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=2, warmup=2, steps=7)
+    assert data["protocol"]["launch_path"] == "captured" and data["checks"]["timed_requests"] == "PASS", "every request was replays, of the checked tokens"
+    held = {kind: (steps, pairs) for kind, steps, _, pairs in seen}
+    assert set(held) == {"checked", "warm-up", "timed", "traced"} and all(steps >= 1 for steps, _ in held.values())
+    assert held["warm-up"][1] == 0 and held["timed"][1] == 0, "a request that keeps nothing for the checks holds no pair behind it"
+    assert held["checked"][0] == held["checked"][1] and held["traced"][0] == held["traced"][1], "a request that records holds the pair of every step"
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, _):
+        session.reset(fresh=False, recorded=False)
+        session.read(session.prefill([_prompts_of(4)]))
+        ((window, greedy),) = session.read(session.speculate())
+        kept = sampling.accepted(window, greedy)
+        with pytest.raises(ValueError, match=f"which kept {kept} drafted token{'' if kept == 1 else 's'} by the greedy rule and moved on by that count"):
+            session.accept((kept + 1) % 3)
+        session.accept(kept)
+        assert session.pairs_read == [] and session.state.position == 5 + kept and session.drafted
+        session.close()
 
 
 def test_only_a_step_whose_kept_count_is_its_own_and_whose_plan_says_so_is_recorded(monkeypatch):

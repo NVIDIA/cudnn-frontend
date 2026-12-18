@@ -826,7 +826,8 @@ class Session:
         #: what the one writer outside a recording wrote in front of the replays of the present request, in order:
         #: ``(kind of step, its index in the request, which buffer)`` (``_hand_over``); a reset empties it
         self.handed: List[tuple] = []
-        #: the pairs the host read of the replayed verify steps of the present request (``read``), in order
+        #: the pairs the host read of the replayed verify steps of the present request (``read``), in order, for its checks:
+        #: none of a request whose steps keep nothing for the checks (``reset(recorded=False)``)
         self.pairs_read: List[list] = []
         #: of ``read_tail`` behind a request whose verify steps were replays: what it held, by name
         self.tail_parts: Optional[dict] = None
@@ -2567,12 +2568,14 @@ class Session:
     def read(self, ids: torch.Tensor) -> List[int]:
         """The one host read of a step: the chosen ids, 4 bytes per sequence -- or the pair of a step of speculative decoding
         (``speculate``), 8 bytes per token of a sequence.  The list is the caller's own: of the pair of a replayed step
-        the session keeps two copies, one for the count ``accept`` holds and one for the checks, so an edit of what is
-        returned moves neither."""
+        the session keeps a copy for the count ``accept`` holds and, in a request that keeps its steps for the checks,
+        a second one for them (``pairs_read``), so an edit of what is returned moves neither.  A request that keeps
+        nothing for the checks (``reset(recorded=False)``: a timed request) holds the one pair and no history."""
         tokens = ids.tolist()
         if self._replayed_open and self.state is not None and ids is self.state.pair:  # the pair of a replayed step: kept for ``accept``
             self._pair_read = [[list(row) for row in sequence] for sequence in tokens]
-            self.pairs_read.append([[list(row) for row in sequence] for sequence in tokens])
+            if self.record.inputs.shape[0]:  # ... and for the checks of a request that records its steps
+                self.pairs_read.append([[list(row) for row in sequence] for sequence in tokens])
         if not self._report.clock.ids and not self._report.clock.launch:
             self._report.prefill_seconds = now() - self._prefill_start
         else:
