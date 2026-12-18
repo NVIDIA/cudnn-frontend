@@ -32,7 +32,7 @@ class GdpFrostEngine(BaseEngine):
         frost_la_gate("GdpFrostEngine", facts, "GDP")
         if facts.call_invariant:
             raise NotImplementedError("GdpFrostEngine: call_invariant is served by gdp_step_frost, not by this engine")
-        if facts.has_open_chunk:
+        if facts.has_open_chunk or facts.has_num_accepted_tokens:
             raise NotImplementedError("GdpFrostEngine: open_chunk is served by gdp_step_frost under call_invariant, not by this engine")
         if facts.d_qk not in (64, 128):
             raise NotImplementedError(f"GdpFrostEngine: q/k head dim must be 64 or 128, got {facts.d_qk}")
@@ -73,6 +73,8 @@ def step_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(f"{engine}: open_chunk requires positions and rows normalized by the caller (use_qk_l2norm off)")
     if facts.has_open_chunk and not facts.overwrite_initial_state:
         raise NotImplementedError(f"{engine}: open_chunk requires overwrite_initial_state: the state pool receives each sequence's state")
+    if facts.has_num_accepted_tokens and not (facts.has_open_chunk and facts.num_accepted_tokens_dtype == cudnn.data_type.INT32):
+        raise NotImplementedError(f"{engine}: num_accepted_tokens are the int32 counts of a window call on open_chunk slots")
 
 
 class GdpStepFrostEngine(BaseEngine):

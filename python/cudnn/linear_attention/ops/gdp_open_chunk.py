@@ -10,7 +10,8 @@ from typing import Optional
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
-from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, MAX_SEQUENCES, STEPS, VALUE_DIM, slot_tables
+from ..frost.common.gdp_slot import BLOCK_TOKENS, DTYPE_CODES, KEY_DIM, MAX_SEQUENCES, STEPS, VALUE_DIM, slot_tables
+from ..frost.common.gdp_slot import window_limit as slot_window_limit
 
 
 def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None) -> int:
@@ -107,3 +108,38 @@ def device_positions(positions, state_indices, cu_seqlens, total, device) -> tor
             f"got {int((host + cu[1:] - cu[:-1]).max())}"
         )
     return host.to(device)
+
+
+def check_accepted(num_accepted_tokens, open_chunk, state_indices) -> None:
+    """Validate the accepted counts of a window call from their metadata: an int32 ``[N]`` tensor, contiguous, on the
+    slots' device.  Their values are checked on the device, against each slot's header."""
+    name = "gated_delta_product"
+    if open_chunk is None or state_indices is None:
+        raise ValueError(f"{name}: num_accepted_tokens are the counts of a window call on open_chunk slots, so open_chunk is required")
+    if not isinstance(num_accepted_tokens, torch.Tensor):
+        raise TypeError(f"{name}: num_accepted_tokens must be a torch.Tensor, got {type(num_accepted_tokens).__name__}")
+    if num_accepted_tokens.dtype != torch.int32:
+        raise TypeError(f"{name}: num_accepted_tokens must be torch.int32, got {num_accepted_tokens.dtype}")
+    N = state_indices.shape[0]
+    if num_accepted_tokens.dim() != 1 or num_accepted_tokens.shape[0] != N or not num_accepted_tokens.is_contiguous():
+        raise ValueError(
+            f"{name}: num_accepted_tokens must be a contiguous [N] = [{N}] tensor (one count per sequence), "
+            f"got {tuple(num_accepted_tokens.shape)} with strides {tuple(num_accepted_tokens.stride())}"
+        )
+    if num_accepted_tokens.device != open_chunk.device:
+        raise ValueError(f"{name}: num_accepted_tokens must be on the slots' device ({open_chunk.device}); got {num_accepted_tokens.device}")
+
+
+def window_limit(positions):
+    """``63 - positions % 64``, and 64 where that is 0 tokens behind a block's last token: see
+    :func:`cudnn.linear_attention.gated_delta_product_window_limit`."""
+    if isinstance(positions, torch.Tensor):
+        if positions.is_floating_point() or positions.dtype == torch.bool:
+            raise TypeError(f"gated_delta_product_window_limit: positions must be integers, got {positions.dtype}")
+        held = positions % BLOCK_TOKENS
+        return torch.where(held == BLOCK_TOKENS - 1, BLOCK_TOKENS, BLOCK_TOKENS - 1 - held).to(positions.dtype)
+    if isinstance(positions, bool) or (not isinstance(positions, int) and not hasattr(positions, "__iter__")):
+        raise TypeError(f"gated_delta_product_window_limit: positions must be an int, a sequence of ints or an integer tensor, got {type(positions).__name__}")
+    if isinstance(positions, int):
+        return slot_window_limit(positions)
+    return [slot_window_limit(int(position)) for position in positions]
