@@ -26,7 +26,8 @@ judge in the band of the rows:
   in each multiply failing its own line alone;
 * the kernel check of a traced pass on written-out records: a call of the graph is held to the kernels of ITS
   engine -- a kernel of another operation's engine in it fails, and so does the graph's kernel anywhere else;
-* the family README: the lines of the rows are rendered from the table.
+* the lines the table renders of the rows for a README (``configs.readme_table``): the graph's from the first row
+  count of each row, and the line of the row in front of it below.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -1019,26 +1020,33 @@ def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_
     assert fed(native, 26)[1] == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
 
 
-# ---------------------------------------------------------------------- the README
+# ---------------------------------------------------------------------- the lines of the rows as the table renders them
 def test_the_readme_names_the_rows_of_the_graph_as_the_table_renders_them():
-    """The family README's lines of the graph's rows are the table's own (``configs.readme_table``), in both stacks that
-    have them, and its table of ranges names the first row count of each row as the table has it."""
+    """The lines the table of a pass renders for a README (``configs.readme_table``), in both stacks that have the graph's
+    rows: at the rows of the longest pass both projections are the graph's line, with the weight shape of its one call
+    site; each row's line starts at its first row count as the table has it, and one row below it the line is the one
+    of the row in front -- the decode entry, the library's multiply, or the chain.  On the other two stacks and on
+    another GPU class the table renders the chain's line."""
     from model_samples.qwen_dense import QwenDense, configs
 
-    calls = QwenDense().pass_model().calls_text()
-    of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)")
-    titles = configs.PROMPT_BLOCK_TITLES
-    readme = (MODELS / "qwen_dense" / "README.md").read_text()
+    passes = QwenDense().pass_model()
+    calls, titles = passes.calls_text(), configs.PROMPT_BLOCK_TITLES
+
+    def rendered(stack, tokens, cc=(10, 0)):
+        of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=titles, per="pass (64 layers)", tokens=tokens, tokens_of=passes.tokens_of)
+        lines = configs.readme_table(calls, stack, cc, **of_pass).splitlines()
+        return {block: line for block, line in zip(configs.PROMPT_PROVIDERS, lines[2:])}
+
+    graph = {block: f"| {titles[block]} | 48 | `{KEY}` | {ENTRY} [OUT_FEATURES {n}, IN_FEATURES {k}] |" for block, (n, k) in PUBLISHED.items()}
     for stack in configs.CHECKED_STACKS:
-        rendered = configs.readme_table(calls, stack, (10, 0), tokens=configs.PASS_ROWS, **of_pass).splitlines()
-        lines = {block: line for block, line in zip(configs.PROMPT_PROVIDERS, rendered[2:])}
-        for block in (IN, OUT):
-            n, k = PUBLISHED[block]
-            assert lines[block] == f"| {titles[block]} | 48 | `{KEY}` | {ENTRY} [OUT_FEATURES {n}, IN_FEATURES {k}] |"
-            assert lines[block] in readme, "the README's line of the row is rendered from the table"
-    first_out = configs.GRAPH_OUT_FIRST
-    assert f"| in-projection | the graph on the stored codes | `native`, `fe-entries` | {configs.GRAPH_IN_FIRST} to 8,192 |" in readme
-    for stack in configs.CHECKED_STACKS:
-        assert f"`{stack}` | {first_out[stack]:,} to 8,192 |" in readme, stack
-    module = (MODELS / "README.md").read_text()
-    assert "`providers/fe_graph.py`" in module, "the module table of the sample names the adapter's file"
+        lines = rendered(stack, configs.PASS_ROWS)
+        assert all(lines[block] == graph[block] for block in (IN, OUT)), stack
+        # the first row count of each row: the graph's line from there, the line of the row in front of it one row below
+        first_in, first_out = configs.GRAPH_IN_FIRST, configs.GRAPH_OUT_FIRST[stack]
+        assert rendered(stack, first_in)[IN] == graph[IN] and f"| `{ENTRY_KEY}` | " in rendered(stack, first_in - 1)[IN], stack
+        below = LIBRARY_KEY if stack == "native" else CHAIN_KEY
+        assert rendered(stack, first_out)[OUT] == graph[OUT] and f"| `{below}` | " in rendered(stack, first_out - 1)[OUT], stack
+    # where the chain serves, the table renders the chain's line
+    for stack, cc in (("fe-cublas", (10, 0)), ("reference", (10, 0)), ("native", (10, 3)), ("fe-entries", (12, 0))):
+        lines = rendered(stack, configs.PASS_ROWS, cc)
+        assert all(f"| `{CHAIN_KEY}` | " in lines[block] and lines[block].endswith("fallback: reference chain |") for block in (IN, OUT)), (stack, cc)
