@@ -12,7 +12,7 @@ from cudnn.sdpa.fwd import config_sm120, engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm120 import half_exact_contract as exact
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = {exact.LEGACY_ROW: 20505, exact.ALL_COMPUTE: 20537, exact.KEY_GROUP: 20538, exact.GENERAL: 20544}
 IDS = {20537: exact.ALL_COMPUTE, 20538: exact.KEY_GROUP, 20544: exact.GENERAL}

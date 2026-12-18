@@ -12,7 +12,7 @@ import pytest
 from cudnn.sdpa.bwd import engines as bwd_engines
 from cudnn.sdpa.bwd.engines import Capabilities, EngineSpec, explicit_engine, mismatch, policy_name
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _lower(*args, **kwargs):

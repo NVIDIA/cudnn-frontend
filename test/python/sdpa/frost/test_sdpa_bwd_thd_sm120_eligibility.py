@@ -10,7 +10,7 @@ import cudnn
 from cudnn.sdpa.bwd import engines
 from test_sdpa_bwd_d128_thd_eligibility import compiler_version, facts as d128_facts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def facts(**overrides):

@@ -183,6 +183,7 @@ def _build_graph(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_dual_moe_grouped_block_scale_matmul_fwd() -> None:
     chain = analyze(_build_graph(2, 1024, 256, 512, 4, "nvfp4"))
     assert chain.has_moe and chain.has_block_scale and chain.is_multi_gemm
@@ -194,6 +195,7 @@ def test_analyzer_detects_dual_moe_grouped_block_scale_matmul_fwd() -> None:
     assert len(chain.outputs) == 1 and chain.outputs[0].source == "op_2"
 
 
+@pytest.mark.cpu_only_test
 def test_one_packed_token_carries_one_dequant() -> None:
     """The MoE builder dedups operands by the PACKED-DATA tensor exactly like the
     dense one, so two dequantizes of one token tensor would collapse onto the
@@ -227,6 +229,7 @@ def test_one_packed_token_carries_one_dequant() -> None:
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_dual_moe_grouped_block_scale_matmul_fwd_quant_epilogue() -> None:
     chain = analyze(_build_graph(2, 1024, 256, 512, 4, "nvfp4", quant_block=32))
     assert chain.has_moe and chain.has_block_scale and chain.is_multi_gemm
@@ -238,6 +241,7 @@ def test_analyzer_detects_dual_moe_grouped_block_scale_matmul_fwd_quant_epilogue
     assert [o.op for o in chain.ops] == ["swish", "mul", "mul"]
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_dual_moe_grouped_block_scale_matmul_fwd_reduction() -> None:
     chain = analyze(
         _build_graph(

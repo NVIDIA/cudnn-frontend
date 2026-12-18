@@ -227,6 +227,7 @@ def locality_columns(width):
     return sorted({0, width - 1, *boundary_columns(width), *(column for start in pass_starts(width) for column in (start - 1, start))})
 
 
+@pytest.mark.cpu_only_test
 def test_locality_columns_of_every_served_width():
     """On the host: the changed columns are the pass edges of each plan, as literals."""
     assert locality_columns(WIDTH) == [0, 8191, 8192, 16383, 16384, WIDTH - 1]
