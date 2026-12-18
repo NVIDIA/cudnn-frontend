@@ -154,10 +154,9 @@ def _decline_neg_view(name: str, value) -> None:
     if isinstance(value, torch.Tensor):
         if value.is_neg():
             raise NotImplementedError(f"{name}: negative views are not supported; call resolve_neg() first")
-    elif isinstance(value, tuple):
-        for item in value:
-            if isinstance(item, torch.Tensor) and item.is_neg():
-                raise NotImplementedError(f"{name}: negative views are not supported; call resolve_neg() first")
+    elif isinstance(value, (tuple, list, dict)):
+        for item in value.values() if isinstance(value, dict) else value:
+            _decline_neg_view(name, item)
 
 
 def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
@@ -2047,6 +2046,7 @@ def _backward(
         _validate_shared_output_gate_weight(shared_output_gate_weight, x)
         if gate is None or shared_output is None:
             raise ValueError("gated backward requires saved S/G from the original gated forward context")
+        _decline_neg_view("shared_output_gate_main_grad", shared_output_gate_main_grad)
         if shared_output_gate_main_grad is not None and (
             not isinstance(shared_output_gate_main_grad, torch.Tensor)
             or shared_output_gate_main_grad.dtype not in (torch.bfloat16, torch.float32)
@@ -2131,6 +2131,7 @@ def _backward(
         raise ValueError("split routed weights require fused main-grad accumulation")
     if (main_grad_storage_tables is not None) != (storage_tables is not None):
         raise ValueError("split routed weights require three split main-grad storage tables")
+    _decline_neg_view("main_grad_storage_tables", main_grad_storage_tables)
     routed_gate_weights, routed_up_weights, up_row_offset = _combined_fc1(routed_gate_weights, routed_up_weights)
     routed_down_weights = _routed_weight_payload(routed_down_weights)
     if storage_tables is not None and isinstance(routed_gate_weights, tuple):
@@ -2165,6 +2166,7 @@ def _backward(
                 raise ValueError("a combined FC1 main_grad has 2 * intermediate_size rows")
             main_grad_up_row_offset = rows // 2
         fused_main_grads = tuple(main_grads)
+        _decline_neg_view("main_grads", fused_main_grads)
 
     # Validate shared weight uniformity and prequantized input read/write overlap before touching the workspace.
     if has_shared:
@@ -3151,6 +3153,9 @@ def forward_execute(
         ("routed_up_weights", routed_up_weights),
         ("routed_down_weights", routed_down_weights),
         ("shared_output_gate_weight", shared_output_gate_weight),
+        ("context_out", context_out),
+        ("out", out),
+        ("scratch", scratch),
     ):
         _decline_neg_view(name, value)
     workspace = _plan_workspace(plan, x, "x", routed_gate_weights)
@@ -3274,6 +3279,11 @@ def backward_execute(
         ("routed_up_weights", routed_up_weights),
         ("routed_down_weights", routed_down_weights),
         ("shared_output_gate_weight", shared_output_gate_weight),
+        ("out", out),
+        ("d_router_weights_out", d_router_weights_out),
+        ("d_weights_out", d_weights_out),
+        ("d_w_output_gate_out", d_w_output_gate_out),
+        ("scratch", scratch),
     ):
         _decline_neg_view(name, value)
     workspace = _plan_workspace(plan, x, "x", routed_gate_weights)
