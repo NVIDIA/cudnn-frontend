@@ -55,6 +55,7 @@ def test_frost_thd_sm120_declines_outside_scope(overrides, token):
     assert token.lower() in reason(**overrides).lower()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -86,6 +87,7 @@ def test_frost_dense_sm120_eligibility_unchanged():
     assert engines.mismatch(row.capabilities, dense) == "this graph is owned by the explicit implementation engine sdpa_bwd_sm120_f16_fused"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "dims,served",
     [
@@ -105,6 +107,7 @@ def test_frost_dense_sm120_value_head_wider_than_query_head(dims, served):
     assert (engines.mismatch(next(s for s in engines.ENGINE_SPECS if s.name == owner).capabilities, dense) is None) == served
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [64, 256])
 def test_frost_dense_sm120_serves_zero_scale(d):
     dense = facts(device_cc=(12, 0), thd=False, padded=False, d_qk=d, d_v=d, h_kv=1, scale=0.0)
@@ -192,6 +195,7 @@ def test_wide_bounds_decline(overrides, token):
     assert token.lower() in reason(**args).lower()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative-scale", "zero-scale"])
 @pytest.mark.parametrize("dims", [(512, 512), (576, 512)])
 def test_wide_bounds_serve_scale_signs(scale, dims):
@@ -237,6 +241,7 @@ def test_wide_deterministic_relay_index_boundary():
         validate_bounds(65535, 32768, 1, 1, 1, 512, 512, 1, 1, 512**-0.5, True, True)
 
 
+@pytest.mark.cpu_only_test
 def test_frost_thd_sm120_deterministic_relay_index_boundary():
     from cudnn.sdpa.bwd.sm120_thd_contract import validate_bounds
 

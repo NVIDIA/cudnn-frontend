@@ -34,6 +34,7 @@ _D576 = {
 _ON_D576 = pytest.mark.skipif(_SM not in _ROWS and _SM not in _D576, reason="requires cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 10.7, 12.0 or 12.1")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "engine,cc", [("sdpa_bwd_sm80_f16_two_subgroup", (8, 0)), ("sdpa_bwd_sm89", (8, 6)), ("sdpa_bwd_sm89", (8, 9)), ("sdpa_bwd_sm90_f16_two_subgroup", (9, 0))]
 )
@@ -62,6 +63,7 @@ def test_wide_pair_admission(monkeypatch, engine, cc, d, dv, served):
     assert (reason is None) == served, reason
 
 
+@pytest.mark.cpu_only_test
 def test_cc_9_0_row_serves_every_pair_of_the_body(monkeypatch):
     """The cc 9.0 row runs the SM80 two-subgroup body from D8 up, D_V > D_QK included up to D256; other parts decline."""
     for d, dv in ((256, 256), (128, 128), (192, 128), (64, 128), (8, 256), (160, 160)):
@@ -71,6 +73,7 @@ def test_cc_9_0_row_serves_every_pair_of_the_body(monkeypatch):
     assert _decline_reason(monkeypatch, engine="sdpa_bwd_sm90_f16_two_subgroup", cc=(9, 0), d=512, d_v=512, bias=True) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "engine,cc", [("sdpa_bwd_sm80_f16_two_subgroup", (8, 0)), ("sdpa_bwd_sm89", (8, 6)), ("sdpa_bwd_sm89", (8, 9)), ("sdpa_bwd_sm90_f16_two_subgroup", (9, 0))]
 )
@@ -86,6 +89,7 @@ def test_wide_adapter_is_the_sm120_wide_body(engine, cc):
     assert cc in SM80_WIDE_PARTS + SM90_WIDE_PARTS
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
 @pytest.mark.parametrize(
     "d,dv,served",
@@ -114,6 +118,7 @@ def test_d576_row_admission(monkeypatch, cc, d, dv, served):
     assert (reason is None) == served, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(9, 0), (10, 6), (11, 0), (12, 0)])
 def test_d576_row_declines_other_parts(monkeypatch, cc):
     assert _decline_reason(monkeypatch, engine="sdpa_bwd_sm100_f16_two_subgroup", cc=cc, d=576, d_v=512) is not None
@@ -217,6 +222,7 @@ def test_wide_dense_nonpositive_scale_matches_fp64(dt, scale, d, causal, bottom_
     _dense_case(dt, d[0], d[1], causal, bottom_right, 2, hq, hkv, sq, sk, scale=scale)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "engine,cc",
     [

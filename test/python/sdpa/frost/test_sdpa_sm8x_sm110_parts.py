@@ -173,6 +173,7 @@ def test_dsl_target_requirement_names_the_part(monkeypatch):
     assert "SM107 requires a CuTe DSL build supporting sm_107a" in buffers.cutedsl_arch_requirement_error((10, 7))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("compiler,declined", [((13, 3), True), ((13, 4), False), ((14, 0), False), (None, False)])
 def test_cc_10_7_plans_need_a_dsl_compiler_with_the_target(monkeypatch, compiler, declined):
     """A cc 10.7 plan declines, by version, a DSL bound to a compiler below its floor; the public probe agrees."""

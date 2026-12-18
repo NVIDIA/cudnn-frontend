@@ -265,6 +265,7 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     assert all(p.mode is None and p.cpp_index is None for p in plans)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", sorted(_SM80_BODY_ROW), ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
 def test_sm80_body_row_lists_last_on_later_parts(monkeypatch, cc):
     """The SM80 two-subgroup body compiled for a later part lists once, after every row written for that part, with no

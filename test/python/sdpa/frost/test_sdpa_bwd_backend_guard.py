@@ -252,6 +252,7 @@ def test_ragged_backward_fix_version_detector(monkeypatch, request, cudnn_handle
 _NONPOSITIVE = dict(thd=False, d_qk=64, d_v=64, s_q=300, s_kv=300, scale=-0.1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "cc,over,engines",
     [
@@ -277,6 +278,7 @@ def test_nonpositive_scale_guard_arms(monkeypatch, cc, over, engines, scale):
     assert set(result) == engines and all("attn_scale <= 0" in reason for reason in result.values())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -299,6 +301,7 @@ def test_nonpositive_scale_guard_preserves_other_domains(monkeypatch, over):
     assert guard.backend_engine_guard(None, _facts(**{**_NONPOSITIVE, "device_cc": (10, 0), **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_nonpositive_scale_guard_version_bound(monkeypatch):
     facts = _facts(**{**_NONPOSITIVE, "device_cc": (10, 0)})
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
@@ -419,6 +422,7 @@ def test_nonpositive_scale_guard_is_current(monkeypatch):
 _DET_DENSE = dict(thd=False, deterministic=True, d_qk=192, d_v=96, s_q=300, s_kv=300, device_cc=(9, 0))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -441,6 +445,7 @@ def test_deterministic_dense_dq_guard_arms(monkeypatch, over):
     assert set(result) == {6} and all("deterministic" in reason for reason in result.values())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -469,6 +474,7 @@ def test_deterministic_dense_dq_guard_preserves_other_domains(monkeypatch, over)
     assert guard.backend_engine_guard(None, _facts(**{**_DET_DENSE, **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_dense_dq_guard_version_bound(monkeypatch):
     facts = _facts(**_DET_DENSE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)

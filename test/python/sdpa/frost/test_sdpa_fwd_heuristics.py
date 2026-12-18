@@ -109,6 +109,7 @@ def test_sm80_bodies_row_lists_last_on_later_parts(monkeypatch, cc):
         assert row not in [p.engine_id for p in recommend("A", _facts(device_cc=other), offered)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("cc", [(8, 0), (8, 9), (9, 0), (10, 0), (10, 7), (12, 0)], ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
 def test_thd_record_without_port_tensors_gets_no_sm80_kernel_row(monkeypatch, cc):
@@ -131,6 +132,7 @@ def test_thd_record_without_port_tensors_gets_no_sm80_kernel_row(monkeypatch, cc
     assert not ids & {offered[name] for name in sm80_thd_rows if name in offered}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_recommend_emits_multiple_complete_sets_per_engine():
     plans = recommend("A", _facts(), _OFFERED)

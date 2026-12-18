@@ -1565,6 +1565,7 @@ _NONPOSITIVE_SCALE = dict(
 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc, engines", [((9, 0), {9}), ((10, 0), {10}), ((10, 3), {10}), ((10, 7), {18, 10})])
 @pytest.mark.parametrize("scale", [0.0, -0.1])
 @pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
@@ -1576,6 +1577,7 @@ def test_nonpositive_scale_engine_guard_arms(monkeypatch, cc, engines, scale, dt
     assert set(excluded) == engines and all("attn_scale <= 0" in excluded[e] for e in engines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
@@ -1593,6 +1595,7 @@ def test_nonpositive_scale_engine_guard_leaves_other_graphs_alone(monkeypatch, o
     assert _bg._nonpositive_scale_engine_guard(None, _facts(**{**_NONPOSITIVE_SCALE, "device_cc": (10, 0), **over})) == {}
 
 
+@pytest.mark.cpu_only_test
 def test_nonpositive_scale_engine_guard_version_bound(monkeypatch):
     facts = _facts(**{**_NONPOSITIVE_SCALE, "device_cc": (10, 0)})
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)

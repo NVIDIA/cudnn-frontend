@@ -22,6 +22,7 @@ def _padded_sequence_pitch(shape):
     return [s * (h * d + 1), d, h * d + 1, 1]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("engine,cc,d,dv", [(_ENGINE, (10, 7), 128, 128), ("sdpa_bwd_sm100_d256", (10, 0), 64, 128)])
 def test_dense_pitch_is_checked_at_admission(monkeypatch, engine, cc, d, dv):
     """A dense port whose sequence pitch is not 16-byte aligned is declined by the row, before lowering."""
@@ -34,6 +35,7 @@ def test_dense_pitch_is_checked_at_admission(monkeypatch, engine, cc, d, dv):
     assert reason is not None and "16-byte outer pitches" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d,dv,served",
     [
@@ -62,11 +64,13 @@ def test_envelope_pair_admission(monkeypatch, d, dv, served, thd):
     assert (reason is None) == served, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3), (12, 0)])
 def test_other_architectures_decline(monkeypatch, cc):
     assert _decline_reason(monkeypatch, engine=_ENGINE, cc=cc, d=64, d_v=64) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_decode_declines_before_lowering(monkeypatch):
     from cudnn.frost import buffers
 
@@ -76,6 +80,7 @@ def test_decode_declines_before_lowering(monkeypatch):
     assert reason is not None and "decode" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_dense_bias_is_admitted_and_a_packed_bias_declines(monkeypatch):
     from cudnn.frost import buffers
 
@@ -85,6 +90,7 @@ def test_dense_bias_is_admitted_and_a_packed_bias_declines(monkeypatch):
     assert _decline_reason(monkeypatch, engine=_ENGINE, d=64, d_v=64, thd=True, bias=True) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_slot_is_offered_behind_the_backend_and_listed_last():
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
