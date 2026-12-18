@@ -8,7 +8,7 @@ import pytest
 import cudnn
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 
 @pytest.fixture(autouse=True)

@@ -179,6 +179,7 @@ def decode_range(s: dict, pool: torch.Tensor, slot: int, p: dict, start: int, st
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_supported_head_counts_and_cpu_rejection():
     assert [h for h in range(0, 34) if bi_spec.heads_supported(h)] == [*range(1, 11), 12, 16, 24, 32]
@@ -225,6 +226,7 @@ def test_rule7_dsl_floor_and_sm107_compiler_decline(monkeypatch):
         cudnn.ops.kimi_delta_attention_forward(x, x, x, x, b, batch_invariant=True, A_log=a_log, dt_bias=dt_bias)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_prefill_ptx_pins_consume_then_arrive_and_unaligned_subset_barriers(tmp_path):

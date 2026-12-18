@@ -21,6 +21,7 @@ from cudnn.linear_attention.batch_invariant.kda import spec
 import kda_lean_cases
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_lean_sources_have_no_unproved_placeholders():
     project = Path(__file__).with_name("lean")
@@ -33,6 +34,7 @@ def test_lean_sources_have_no_unproved_placeholders():
         assert not re.search(r"\b(sorry|admit|native_decide)\b", text), f"forbidden proof shortcut in {path.name}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_generated_cases_are_current():
     committed = kda_lean_cases.CASES_PATH.read_text(encoding="utf-8")
@@ -40,6 +42,7 @@ def test_generated_cases_are_current():
     assert len(kda_lean_cases.cases()) == len(kda_lean_cases.POSITIONS)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_spec_and_split_arithmetic():
     for p in range(0, 5000):

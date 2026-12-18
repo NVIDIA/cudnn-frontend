@@ -59,17 +59,22 @@ A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per 
 in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
 attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
-stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  One block
-has a row above its chain: the recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
+stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Three blocks
+have a row above their chain.  The recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
 public gated delta-rule operation in its default form (``fe.gated_delta_net+torch_ref.gdn_chains``) where the row was
 run, between the chain's own conv, beta / alpha projection and gated norm; an override of the block
 (``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  A second row below it is selected
 by an override alone (``linear_attention.prompt=fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``):
 the conv and the gated norm + quantise around that recurrence are then one call each of their own entries of cuDNN
-Frontend, and the beta / alpha projection, which has no entry, stays the chain's.
+Frontend, and the beta / alpha projection, which has no entry, stays the chain's.  The two projections of a
+linear-attention layer run on the decode step's own rows at the rows of a pass (``_step_rows``): the out-projection on the
+library's 8-bit multiply (``flashinfer.bmm_fp8``, stack ``native``, 2 to ``PASS_ROWS`` rows), the in-projection on
+``cudnn.Fp8ProjectionDecode`` (``fe.fp8_projection_decode``, 2 to 32 rows -- a pass of more rows keeps its chain).
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 from ..blocks import GIB, ProviderRow, Regime
 from ..census import form_text
@@ -875,6 +880,63 @@ def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
     return ProviderRow(*PASS_RANGE, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
 
 
+def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), tokens=(2, None), classes=("cc10.0",), keep=lambda row: True) -> list[ProviderRow]:
+    """The decode step's kernel rows of ``block`` as rows of a prompt pass, in the step's order: each is its row of
+    ``PROVIDERS`` in key, stack, band, form, call sites and widths, so a pass calls the entry as the step does and is held
+    to the step's band.  A fallback row of the step is no row of a pass: the chain of a pass is :func:`_pass_row`'s.
+
+    What a row of a pass states for itself: the GPU ``classes`` it has run on at the rows of a pass, its ``sequences`` and
+    ``tokens`` per sequence (the defaults: every pass, which has two tokens per sequence or more) and its rows.  Every row
+    keeps ITS OWN range, from ``first`` and to ``PASS_ROWS`` at most -- a plan takes the first row that holds the run and
+    does not ask the next one when that row's entry declines, so the rows of a block with one row per token tile must not
+    overlap.  ``last``: the last row count of the row, where the entry serves another count of rows than its row of the
+    step claims; only for a block with ONE kernel row.  ``keep``: which kernel rows of the step a pass takes.  No record
+    of the step is one of a pass, and no row of a pass is gated on batch invariance.  ``ValueError`` for a wrong table:
+    ``last`` where the block has not exactly one kernel row, and a row that is left without a row count."""
+    kept = [row for row in PROVIDERS[block] if not row.fallback and keep(row)]
+    if last is not None and len(kept) != 1:
+        raise ValueError(f"{block}: a last row count is for a block with exactly one kernel row, found {len(kept)}")
+    spans = [(max(first, row.rows[0]), min(last or row.rows[1] or PASS_ROWS, PASS_ROWS)) for row in kept]
+    few, most = sequences
+    among = "" if (few, most) == (1, None) else f", sequences {few:,}" + ("" if most == few else " or more" if most is None else f"-{most:,}")
+    rows = []
+    for row, (low, high) in zip(kept, spans):
+        if low > high:
+            raise ValueError(f"{block}: the row of {row.key} ends at {high:,} rows and is left without a row count where a pass row starts at {low:,}")
+        # as the step's rows say it: one row of several of an entry names the range of all of them, so a decline says what
+        # the entry serves in a pass, not one range of it
+        entry = [span for other, span in zip(kept, spans) if other.key == row.key]
+        whole = f" of {min(start for start, _ in entry):,}-{max(end for _, end in entry):,}" if len(entry) > 1 else ""
+        rows.append(
+            replace(
+                row,
+                classes=tuple(classes),
+                sequences=(few, most),
+                tokens=tuple(tokens),
+                rows=(low, high),
+                serves=f"rows {low:,}-{high:,}{whole}{among}",
+                measured=(),
+                batch_invariant=(),
+            )
+        )
+    return rows
+
+
+#: the in-projection of a linear-attention layer in a pass of 2 to 32 rows: the decode step's row of the FP8 projection
+#: entry, at the one call site a pass has (the attention layers' in-projection is inside ``attention.prompt``).  A pass
+#: of more rows is the chain's: the entry's kernel of record is one token tile of 32 rows.  Launch order: the row keeps
+#: the step's form -- a dependent of the norm in front, which it waits for right before it reads the 8-bit operand, and
+#: an early release of its successor.  Behind it stands the first launch of ``linear_attention.prompt``: on both of that
+#: block's rows a launch of PyTorch's own (the conv of the reference chain over the split rows), which carries no
+#: dependent-launch attribute and so starts when this kernel has ended -- the release changes nothing there
+_IN_PROJECTION_PASS_ROWS = _step_rows("projection.fp8.in")
+#: the out-projection of a linear-attention layer in a pass: the library's 8-bit multiply of the decode step, at every
+#: row count of a pass (``native``).  The step's rows of the FP8 projection entry for a verify step are not rows of a
+#: pass: no run picks them at these rows, so the other stacks keep the chain.  Launch order: as the step's row says --
+#: the library's kernel waits in front of its first load; in front of it stands the gated norm + quantise of the
+#: recurrence, PyTorch's own launches
+_OUT_PROJECTION_PASS_ROWS = _step_rows("projection.fp8.out", keep=lambda row: row.key == "flashinfer.bmm_fp8")
+
 #: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every block has a row that serves every stack and every
 #: GPU class: a reference chain, named as one in the table a run prints.  The two blocks a pass has and a step has not
 #: run the step's chains token by token at the step's own shapes, so what a pass leaves on the reference stack is what
@@ -883,7 +945,7 @@ def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
 PROMPT_PROVIDERS = {
     "embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "add_norm_quantize": [_pass_row("torch_ref.add_norm_quantize")],
-    "projection.fp8.in": [_pass_row("torch_ref.linear")],
+    "projection.fp8.in": [*_IN_PROJECTION_PASS_ROWS, _pass_row("torch_ref.linear")],
     "linear_attention.prompt": [
         # the recurrence of a whole pass in ONE call of cuDNN Frontend's public gated delta-rule operation, in its default
         # form: the row names no field, so the operation's own ranking serves the call and a later default of it reaches
@@ -918,7 +980,7 @@ PROMPT_PROVIDERS = {
         ),
         _pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token"),
     ],
-    "projection.fp8.out": [_pass_row("torch_ref.linear")],
+    "projection.fp8.out": [*_OUT_PROJECTION_PASS_ROWS, _pass_row("torch_ref.linear")],
     "mlp.gate_up": [_pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
     "mlp.down": [_pass_row("torch_ref.linear")],
     "attention.prompt": [_pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token")],
@@ -1021,13 +1083,15 @@ def readme_table(calls: dict, stack: str = "fe-cublas", cc=(10, 0), table=None, 
     decode step -- with the form its entry is called in.  ``table`` and ``titles`` name another provider table of the
     family and its block titles (the drafter's: ``DRAFTER_PROVIDERS``, ``DRAFTER_BLOCK_TITLES``), and ``per`` what its
     calls are counted over (``"pass"``).  ``tokens``: the tokens per sequence of the call the table is of, where it is
-    not a decode step -- a prompt pass of that many (a row is of the table where its tokens range holds them)."""
+    not a decode step -- a prompt pass of one sequence of that many (a row is of the table where its tokens range holds
+    them and it serves a pass of those rows: a block with one row per range of row counts shows the row of that pass)."""
     from ..providers import ENTRY_NAMES
 
     table, titles = PROVIDERS if table is None else table, BLOCK_TITLES if titles is None else titles
     lines = [f"| block | calls per {per} | provider key | entry [form] |", "|---|---|---|---|"]
     for block, rows in table.items():
-        row = next(r for r in rows if stack in r.stacks and r.serves_class(cc) and r.tokens[0] <= tokens and (r.tokens[1] is None or tokens <= r.tokens[1]))
+        of_call = [r for r in rows if stack in r.stacks and r.serves_class(cc) and r.tokens[0] <= tokens and (r.tokens[1] is None or tokens <= r.tokens[1])]
+        row = next(r for r in of_call if tokens == 1 or r.serves_run(1, tokens))
         forms = f" + one of {len(row.served)} forms, by call site" if row.sites else ""
         entry = ENTRY_NAMES[row.key] + form_text(row.form) + forms + (f", fallback: {row.fallback}" if row.fallback else "")
         lines.append(f"| {titles[block]} | {calls[block]} | `{row.key}` | {entry} |")

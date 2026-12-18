@@ -12,7 +12,7 @@ from cudnn.sdpa.bwd.d128_thd_contract import validate_stats_span
 from cudnn.sdpa.bwd.heuristics import recommend
 from test_sdpa_bwd_d128_thd_eligibility import compiler_version, reason
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("heads", [(2, 2), (4, 2)])

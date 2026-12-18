@@ -25,7 +25,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 GIB = 2**30
@@ -379,7 +379,9 @@ def test_the_mode_calls_a_run_controlled_only_where_no_block_call_of_a_step_was_
     same data with the observation of a run whose steps were two replays -- no block call from Python, nothing
     written behind the second step, the drafter's own proposals verified, every condition of the plain mode met --
     renders the screen of a controlled run: the record class without a reason, the launch path in its captured
-    sentence, the rate without ``(orientation)``.  One reason back, and it is an orientation figure again."""
+    sentence, the rate without ``(orientation)``.  One reason back, and it is an orientation figure again.  The
+    captured sentence says what the time between two host reads holds: two replays and one host read, and -- where
+    the timed requests verified scheduled tokens -- the copy of those tokens, which no recorded sequence holds."""
     from model_samples import perf, perf_draft
 
     outcome, said, events, report = _mode(monkeypatch, tmp_path, reduced=False, scheduled=False)
@@ -398,18 +400,50 @@ def test_the_mode_calls_a_run_controlled_only_where_no_block_call_of_a_step_was_
     path = screen.index(next(line for line in screen if line.startswith("launch path")))
     told = " ".join(" ".join(screen[path : screen.index(next(line for line in screen if line.startswith("scope ")))]).split())
     assert told == "launch path " + perf_draft.CAPTURED and "no block call of a step was launched from Python" in told
+    assert told.endswith(": the time between two host reads holds two replays and one host read")
     assert "            both parts of a step replayed, no block call from Python" in screen
     assert any(line.startswith("decode rate   ") for line in screen) and not any("(orientation)" in line for line in screen)
     captured["record"] = {**captured["record"], "class": "orientation", "reasons": [perf_draft.FORCED]}
+    scheduled = perf_draft.CAPTURED + ", and the copy of the scheduled tokens into the window, launched from Python between the two replays"
+    captured["protocol"]["launch_path_note"] = scheduled
     screen = perf_draft.screen(captured)
+    assert all(len(line) <= perf.WIDTH for line in screen), [line for line in screen if len(line) > perf.WIDTH]
     record = " ".join(" ".join(screen[1 : screen.index(next(line for line in screen if line.startswith("launch path")))]).split())
     assert record == "record class orientation, not a number of record: scheduled tokens verified in the place of the drafter's proposals"
+    path = screen.index(next(line for line in screen if line.startswith("launch path")))
+    told = " ".join(" ".join(screen[path : screen.index(next(line for line in screen if line.startswith("scope ")))]).split())
+    assert told == "launch path " + scheduled == "launch path " + perf_draft.CAPTURED + perf_draft.SCHEDULED_COPY
     assert any(line.startswith("decode rate (orientation)   ") for line in screen)
     # before the load the mode says what its session decided, and no more: no step recorded, its verify step alone, its drafter's passes too
     before = [perf_draft.line(perf.Protocol(1, 2, 1), 3, 4, recorded) for recorded in (None, False, True)]
     assert before[0] == perf_draft.line(perf.Protocol(1, 2, 1), 3, 4) and before[0].endswith("; every step is launched from Python")
     assert before[1].endswith("; a step is the drafter's passes launched from Python and one replay of the verify step, where this installation records it")
     assert before[2].endswith("; a step is two replays, of the drafter's passes and of the verify step, where this installation records them")
+
+
+def test_one_block_call_of_a_step_from_python_ends_the_captured_launch_path_of_a_recording_session():
+    """The launch path is formed from the count the timed requests observed, not from what the session recorded.  A
+    session that recorded its verify step and whose timed requests launched no block call of a step from Python is
+    ``captured``; the same session with block calls in ONE of its timed requests is ``python``, with their sum in the
+    sentence and as a reason, beside the session's own reason for them; so is a run without a timed request, which
+    observed nothing; and a session that recorded no step says that every step is launched from Python."""
+    from types import SimpleNamespace
+
+    from model_samples import perf_draft
+
+    session = SimpleNamespace(recorded=object(), draft_reason="a block of the drafter's plan is on a row a recorded sequence cannot hold")
+    replayed, partly = _made("timed", 1.000, [1.020, 1.040], [1, 2]), _made("timed", 2.000, [2.030, 2.060], [1, 2])
+    partly.from_python = 1872
+    assert perf_draft.launch_path(session, [replayed, replayed], forced=False) == ("captured", perf_draft.CAPTURED, [])
+    path, note, reasons = perf_draft.launch_path(session, [replayed, partly], forced=False)
+    assert path == "python" and reasons == ["launched from Python: 1,872 block calls of the steps of the timed requests"]
+    assert note == perf_draft.PARTLY.format(calls="1,872", why=session.draft_reason) and note.startswith("1,872 block calls of the steps of the timed ")
+    assert "(a block of the drafter's plan is on a row a recorded sequence cannot hold); the verify step is one replay" in note
+    scheduled = perf_draft.launch_path(session, [partly, partly], forced=True)
+    assert scheduled[0] == "python" and scheduled[2] == ["launched from Python: 3,744 block calls of the steps of the timed requests", perf_draft.FORCED]
+    assert perf_draft.launch_path(session, [], forced=False)[0] == "python", "a run without a timed request observed no step"
+    unrecorded = SimpleNamespace(recorded=None, draft_reason="")
+    assert perf_draft.launch_path(unrecorded, [replayed], forced=False) == ("python", perf_draft.FROM_PYTHON, ["launched from Python"])
 
 
 def test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_no_rate(monkeypatch, tmp_path):

@@ -96,6 +96,7 @@ def _params(**kw):
 
 
 # ============================================================================ host: the config pins the body's geometry
+@pytest.mark.cpu_only_test
 def test_lean_record_is_a_frozen_subclass_with_the_appended_seqlen_q_axis():
     """``TemplateParamsLean`` appends ``decode_seqlen_q`` (default 1) to the shared record as a SUBCLASS (the 2x2 pattern): the base record
     carries no new field, a base record renders the S_q 1 geometry, and the two records are different template digests."""
@@ -113,6 +114,7 @@ def test_lean_record_is_a_frozen_subclass_with_the_appended_seqlen_q_axis():
     assert make_cfg_d256_sparse_lean(base) == make_cfg_d256_sparse_lean(_params()) and make_cfg_d256_sparse_lean(base).S_Q == 1
 
 
+@pytest.mark.cpu_only_test
 def test_the_explicit_sub_tile_pin_survives_template_lowering():
     """An explicit ``sub_tiles_per_cta`` k is carried by the lean record (``TemplateParamsLean.sub_tiles_per_cta``) and read back by the
     config builder as THE k -- ``ceil(n_sub / split)`` is not invertible (top_k 32: k 4 and k 3 both give split 2; top_k 64: k 8 -> split 2 ->
@@ -153,6 +155,7 @@ def test_the_explicit_sub_tile_pin_survives_template_lowering():
         _route_adapter(tile_form="lean", top_k=512, split=33, sub_tiles_per_cta=4).check_support()  # ceil(65 / 4) = 17, not 33
 
 
+@pytest.mark.cpu_only_test
 def test_lean_config_pins_the_body_geometry():
     from cudnn.sdpa.fwd.config_sm107 import (
         LEAN_SPARSE_MAX_SEQLEN_Q,
@@ -267,6 +270,7 @@ def test_lean_config_pins_the_body_geometry():
 
 
 # ============================================================================ host: the kernel source pins
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_lean_kernel_source_pins():
     src = _lean_source()
@@ -379,6 +383,7 @@ def test_lean_kernel_source_pins():
         assert name in code, name
 
 
+@pytest.mark.cpu_only_test
 def test_lean_host_entry_has_no_defaulted_slot_ahead_of_stream():
     """frost-gotchas (PR #1649): a defaulted parameter ahead of ``stream`` breaks the compiled entry's call contract."""
     from cudnn.frost.template_loader import load_template
@@ -392,6 +397,7 @@ def test_lean_host_entry_has_no_defaulted_slot_ahead_of_stream():
     assert mod.EXPLICIT_ABI is True and mod.CFG.SPLIT == 65
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_shared_item_helper_carries_the_visible_set_and_the_tcgen05_module_calls_it():
     """The ONE helper for the visible set: the decode-form fragments live in ``_sparse_item_common.py`` (moved there with the lift) and the
@@ -575,6 +581,7 @@ _LEAN_RENDERINGS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("rendering", sorted(_LEAN_RENDERINGS))
 def test_lean_renderings_trace_compile_within_the_register_budget(tmp_path, rendering):
@@ -1432,6 +1439,7 @@ def _route_adapter(*, B=1, SQ=1, H=24, KH=2, top_k=512, split=1, SKV=8192, list_
     )
 
 
+@pytest.mark.cpu_only_test
 def test_tile_form_vocabulary_is_one_spelling_and_names_the_two_bodies():
     """The knob's vocabulary and the two bodies' ``kernel_template`` names live in the heuristics (DSL-free) and the adapter re-exports
     nothing else: ``("auto", "lean", "tcgen05")``, the module stems of the two kernel files; a bad value is a ``ValueError`` naming the
@@ -1452,6 +1460,7 @@ def test_tile_form_vocabulary_is_one_spelling_and_names_the_two_bodies():
     assert a.tile_form is None and a.kernel_template is None and a.tile_form_requested == "lean" and a.split_kv_requested == 1
 
 
+@pytest.mark.cpu_only_test
 def test_auto_pin_names_the_measured_part_and_the_placement_rule_sits_behind_it():
     """The AUTO pin: ``SPARSE_LEAN_TILE_DEFAULT_CCS`` names cc 10.7 (the gate measured the lean route end to end against the tcgen05 route on
     the 212-SM class; the table in the gate commit), so ``tile_form="auto"`` follows the placement rule there -- the lean tile at B 1 (2 CTAs
@@ -1493,6 +1502,7 @@ def test_auto_pin_names_the_measured_part_and_the_placement_rule_sits_behind_it(
         assert a.check_support() and a.tile_form == "tcgen05" and a.kernel_template == H.SPARSE_TILE_TCGEN05 and a.split_kv == 1 and a.sub_tiles_per_cta is None
 
 
+@pytest.mark.cpu_only_test
 def test_placement_rule_at_the_bound_both_sides_and_the_k_rule():
     """The dense rules from the configuration: ``LEAN_SPARSE_MAX_UNITS`` 4 CTAs per chunk = B x H_kv (B 2 x 2 KV heads in, B 3 out, at EVERY
     step width: B 1 and B 2 x S_q 1..4 in, B 4 x S_q 1 / 4 out -- the step's rows ride inside the CTA, so S_q is not in the bound),
@@ -1536,6 +1546,7 @@ def test_placement_rule_at_the_bound_both_sides_and_the_k_rule():
         assert auto() == "tcgen05" and auto(b=2) == "tcgen05"
 
 
+@pytest.mark.cpu_only_test
 def test_lean_tile_declines_by_name_on_the_adapter(monkeypatch):
     """An explicit ``tile_form="lean"`` where the body cannot serve the declaration is a typed decline naming the arm -- the heuristics'
     one statement (``sparse_lean_tile_decline``), raised by the adapter: THD, the top-left prefill form, no ``seq_kv_lens``, ``S_q`` past the
@@ -1620,6 +1631,7 @@ def test_lean_tile_declines_by_name_on_the_adapter(monkeypatch):
         assert a.check_support() and a.tile_form == "lean" and (a.split_kv, a.sub_tiles_per_cta) == want and a.kernel_template == H.SPARSE_TILE_LEAN, kw
 
 
+@pytest.mark.cpu_only_test
 def test_lean_route_builds_the_lean_record_with_the_step_rows():
     """The adapter on the lean body builds the lean tile's OWN record, ``TemplateParamsLean(decode_seqlen_q=S_q)`` -- the compile-time S_q axis:
     N_MT = ceil(S_q x G / 16) m16 tiles of 128 threads over ONE gathered sub-tile, so the rendering holds exactly the step's rows and the host
@@ -1644,6 +1656,7 @@ def test_lean_route_builds_the_lean_record_with_the_step_rows():
     assert type(pr) is TemplateParamsLean and pr.qsa_list_per_sequence and pr.decode_seqlen_q == 1
 
 
+@pytest.mark.cpu_only_test
 def test_split_bound_and_workspace_per_form():
     """The split bound is PER BODY (17 = ceil((top_k + 1) / 32) on the tcgen05 core, the lean splits on the lean tile) and so is the
     workspace: the same split-major slab formula (``_split_workspace_layout``) at each body's split -- 65 partials on the lean route at
@@ -1708,6 +1721,7 @@ def test_split_bound_and_workspace_per_form():
     assert fresh_core.scratch_workspace_bytes() == 0 and fresh_core.check_support() and fresh_core.scratch_workspace_bytes() == 0
 
 
+@pytest.mark.cpu_only_test
 def test_explicit_lean_is_admitted_on_the_blackwell_parts_for_measurement():
     """cc 10.0 / 10.3 (``SPARSE_LEAN_TILE_EXPLICIT_CCS``: B200 / GB200, B300) serve the EXPLICIT ``tile_form="lean"`` only -- the lean body is
     SM100-legal instruction for instruction and its config pins no Rubin-only size, so the admission is a host rule (2026-10-28, admitted for
@@ -1767,6 +1781,7 @@ def test_explicit_lean_is_admitted_on_the_blackwell_parts_for_measurement():
     assert H.sparse_tile_part_decline(device_cc=(10, 0), tile_form_requested="lean", sm_lo=107, sm_hi=119, explicit_lean_ccs=((10, 0),)) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_lean_kernel_carries_its_census_name_and_the_tcgen05_core_keeps_its_own():
     """The two bodies are told apart BY NAME in a launch census: the lean module names its kernel ``cudnn_sparse_lean`` (the profiler reads

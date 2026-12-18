@@ -31,7 +31,7 @@ from cudnn.sdpa.bwd import engines as bwd_engines
 from cudnn.sdpa.fwd import engines as fwd_engines
 
 # The default pytest.ini addopts is `-m L0`; mark the whole module so it runs.
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.fixture(autouse=True)

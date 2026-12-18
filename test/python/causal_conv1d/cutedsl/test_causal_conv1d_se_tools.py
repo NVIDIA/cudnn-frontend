@@ -11,7 +11,7 @@ import sys
 import pytest
 import torch
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 BENCH = Path(__file__).resolve().parents[4] / "benchmark/causal_conv1d_se"
 
 

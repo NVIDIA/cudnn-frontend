@@ -64,6 +64,7 @@ requires_served_arch = pytest.mark.skipif(
 # ---------------------------------------------------------------------------
 # GPU-free: the knob vocabulary and its typed declines, the affine fold, the model counts, the runner's pre-launch checks
 # ---------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -87,6 +88,7 @@ def test_accumulators_arm_declines_typed(kw):
         sub.validate_ln_dual_gemm_params(sub.LnDualGemmParams(**kw))
 
 
+@pytest.mark.cpu_only_test
 def test_re_read_ln_form_declines_the_transpose_prologue():
     """`ln_pass_form` "smem" / "smem_rolled" re-read operand 0's MN-major stage in every LayerNorm pass; the transpose form's K-major row writes
     overwrite channel rows other lanes still re-read (the register form reads everything before its LN_SYNC barrier), so the pair is a typed decline
@@ -97,6 +99,7 @@ def test_re_read_ln_form_declines_the_transpose_prologue():
         sub.validate_ln_dual_gemm_params(tail.tail_params(128, 128, has_bias=True, a0_prologue="mn_major", ln_pass_form=lnf))  # the served pair
 
 
+@pytest.mark.cpu_only_test
 def test_tail_params_is_the_accumulators_arm():
     p = tail.tail_params(128, 128, has_bias=True)
     sub.validate_ln_dual_gemm_params(p)
@@ -108,6 +111,7 @@ def test_tail_params_is_the_accumulators_arm():
         tail.build_tail(sub.LnDualGemmParams())  # a columns-arm params object is not the output stage
 
 
+@pytest.mark.cpu_only_test
 def test_stack_tail_biases_interleaves_per_128_block():
     c_z = 256
     bo = torch.arange(c_z, dtype=torch.float32)
@@ -122,6 +126,7 @@ def test_stack_tail_biases_interleaves_per_128_block():
     )
 
 
+@pytest.mark.cpu_only_test
 def test_y_shape_and_model_counts():
     assert tail.y_shape(128, 2, 217) == (128, 434, 224)
     assert tail.tail_flop(128, 128, 1, 512) == 2 * 512 * 512 * (128 * 128 + 128 * 128)
@@ -129,6 +134,7 @@ def test_y_shape_and_model_counts():
     assert tail.tail_bytes(128, 128, 1, 512) == tail.tail_bytes(128, 128, 1, 512, with_stats=False) + 512 * 512 * 8
 
 
+@pytest.mark.cpu_only_test
 def test_every_tcgen05_smem_descriptor_of_the_body_takes_the_module_desc_version_and_it_is_v1():
     """Both arms' operand rings end at 288 KiB (9 x 32 KiB; 6 x 48 KiB), so the last stages start past 262144 B, where a tcgen05 SMEM
     descriptor without the wide (15-bit) start-address field wraps (EXACTLY zero accumulators, no fault).  The body builds every ring-root
@@ -162,6 +168,7 @@ def _fake_plan(params):
     return SimpleNamespace(params=params, launch=_launch)
 
 
+@pytest.mark.cpu_only_test
 def test_tail_runner_declines_before_touching_the_artifact():
     p = tail.tail_params(128, 128, has_bias=True, want_stats=True)
     plan = _fake_plan(p)
@@ -257,6 +264,7 @@ def test_tail_runner_declines_before_touching_the_artifact():
 # ---------------------------------------------------------------------------
 # Rubin: the fp64 oracle (y from a torch model of the projection and the batched GEMM), the knob pins, the degenerate rows
 # ---------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_tail_runner_declines_a_row_tile_below_the_mn_major_box():
     """``k_block`` < 64 cannot serve the accumulators arm (its MN-major operand lands in 64-row boxes of ONE bi): a typed ValueError before the
     artifact, while 64 / 128 / 256 reach it; a malformed value (not a power of two) is the geometry's own ValueError."""
@@ -525,6 +533,7 @@ def test_ln_pass_form_and_epi_math_are_bitwise_equal_to_the_default_forms(n_res,
     assert torch.equal(outs[0][1], outs[1][1]), f"{ln_pass_form}/{epi_math} changed the statistics"
 
 
+@pytest.mark.cpu_only_test
 def test_register_split_hint_vocabulary_is_a_typed_decline():
     """`min_blocks_per_mp` admits 0 (the rendering as shipped) and 1 (ptxas honours the body's setmaxnreg split); 2 would cap the allocation at
     80 registers with the split impossible, a bool is not an int -- both a ValueError naming the axis, from the validator, before any build."""
