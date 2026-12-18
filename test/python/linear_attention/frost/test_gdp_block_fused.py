@@ -1271,6 +1271,7 @@ def test_a_captured_decode_call_replays():
 # ---- window calls (num_accepted_tokens) ----
 
 
+@pytest.mark.cpu_only_test
 def test_conv_state_rows_follow_the_drafts():
     assert [entry.conv_state_rows(n) for n in (0, 1, 5, 20)] == [3, 4, 8, 23]
     assert entry.GdpBlockFused.conv_state_rows() == 3 and entry.GdpBlockFused("cpu", 6).conv_state_rows(20) == 23
@@ -1282,6 +1283,7 @@ def test_conv_state_rows_follow_the_drafts():
             entry.conv_state_rows(bad)
 
 
+@pytest.mark.cpu_only_test
 def test_window_operands_pass_or_are_declined_by_name():
     conv = entry.conv_channels(6)
     positional, keyword = operands(lens=(5, 3))
