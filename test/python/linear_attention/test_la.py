@@ -5098,10 +5098,16 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     original = cudnn.pygraph
     monkeypatch.setattr(cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
     other = step_case(seq_lens=[8313], H=2)
-    o = step_fwd(other, random_state(other), call_invariant=True)[0]
+    o, final = step_fwd(other, random_state(other), call_invariant=True)
     try:
         with pytest.raises(ValueError, match="O is"):
             execute_recorded(held, [(o, o[:8000])])
+        with pytest.raises(ValueError, match="final_state must have its declared element type"):
+            execute_recorded(held, [(final, final.bfloat16())])
+        as_int16 = torch.ones(tuple(o.shape), dtype=torch.int16, device="cuda")
+        with pytest.raises(ValueError, match="Mismatched Tensor"):  # the engine checks an untyped output's width, the launch its type
+            execute_recorded(held, [(o, as_int16)])
+        assert bool((as_int16 == 1).all())
         (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
         own = dict(override_uids=[getattr(port, "uid", port)], override_shapes=[list(o.shape)], override_strides=[list(o.stride())])
         few = torch.ones(8000, *o.shape[1:], dtype=o.dtype, device="cuda")
@@ -5185,8 +5191,10 @@ def test_gdp_call_invariant_offsets_that_do_not_partition_a_long_call(backend, m
         pool, chunk = new_slots(small, 1, long=True)
         rows = pool.clone()
         slots = dict(initial_state=pool, state_indices=torch.zeros(1, dtype=torch.int32, device="cuda"), open_chunk=chunk)
-        op("gdp")(*thd_tensors(small), wrap, small.n, positions=torch.zeros(1, dtype=torch.int64, device="cuda"), **slots, **kw)
-        torch.cuda.synchronize()
+        o = op("gdp")(*thd_tensors(small), wrap, small.n, positions=torch.zeros(1, dtype=torch.int64, device="cuda"), **slots, **kw)[0]
+        guarded = torch.ones(tokens + 16, *o.shape[1:], dtype=o.dtype, device="cuda")
+        execute_recorded(held, [(o, guarded[8 : 8 + tokens])])
+        assert bool((guarded == 1).all()), f"offsets that wrap in 32 bits, {tokens} tokens: the output and the rows around it"
         assert torch.equal(pool, rows), f"offsets that wrap in 32 bits, {tokens} tokens: the pool row"
     again = step_fwd(case, state, call_invariant=True)
     assert_bitwise("the next call's o", again[0], want[0])

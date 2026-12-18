@@ -307,12 +307,12 @@ class CompiledGdn:
                 if shape and all(d >= 0 for d in shape):
                     self.declared[name] = (shape, tuple(_dlpack_code_bits(tensor.get_data_type())))
             self.declared.setdefault("O", ((self.q_rows, HO, V), (0, 0)))
-            # an output the graph gives no type: O has q's, a final state its seed's (fp32 without one)
+            # an output the graph gives no type has the width of q (O) or of the seed (a final state; fp32 without one)
             seed = node.inputs.get("initial_state")
             untyped = {"O": q.get_data_type(), "final_state": seed.get_data_type() if seed is not None else cudnn.data_type.FLOAT}
             for name, kind in untyped.items():
                 if name in self.declared and self.declared[name][1] == (0, 0):
-                    self.declared[name] = (self.declared[name][0], tuple(_dlpack_code_bits(kind)))
+                    self.declared[name] = (self.declared[name][0], (-1, _dlpack_code_bits(kind)[1]))
         self.row_families = None
         self.long_slots = False
         self.rest_pieces = 0
@@ -894,7 +894,10 @@ class CompiledGdn:
         described, native = variant_pack.graph_described, variant_pack.native
         for name, index, _, kind in self.shaped_ports:
             slot = slots[index]
-            if kind != (0, 0) and slot not in described and tuple(native.dtype(slot)) != kind:
+            if kind == (0, 0) or slot in described:
+                continue
+            bound = tuple(native.dtype(slot))
+            if bound[1] != kind[1] or (kind[0] >= 0 and bound != kind):  # an untyped output: its width alone
                 raise ValueError(f"{self.plan_name}: {name} must have its declared element type")
         if not overridden:
             return
@@ -915,9 +918,12 @@ class CompiledGdn:
             for name, index, shape, _ in self.shaped_ports:
                 if tuple(views[index].shape) != shape:
                     raise ValueError(f"{self.plan_name}: {name} is {list(views[index].shape)}, the plan was built for {list(shape)}")
-            ranks = ((self.index_k, 3), (self.index_v, 3), (self.index_beta, 2))
+            # the compiled launches read k and v by family; a slot plan reads beta, and its step call all three, by stride
+            ranks = ((self.index_k, 3), (self.index_v, 3), (self.index_beta, 2))[: 2 if self.open_chunk else 3]
             families = tuple(family_slots(views[index], self.expand_num, rank) for index, rank in ranks)
-            if self.row_families is None:
+            if self.open_chunk and self.step_call:
+                pass
+            elif self.row_families is None:
                 self.row_families = families
             elif families != self.row_families:  # the launches were compiled for the first call's row layout
                 raise ValueError(f"{self.plan_name}: the token strides of k, v and beta differ from those of the plan's first call")
