@@ -308,8 +308,9 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
-        # Act <-> RHT warps (only reached when generate_rht_col): the RHT warps arrive once they have loaded a
-        # subtile out of sD_srelu, the act warps wait before they may overwrite it.
+        # Act <-> RHT / amax warps (only reached when generate_rht_col): the RHT and amax warps arrive once they have loaded a
+        # subtile out of sD_srelu / sD; the act warps wait for the arrivals of the previous subtile before they write the
+        # buffer of the next one (the hand-off protocol is described in front of the RHT warps' code).
         self.epilog_lockstep_barrier = pipeline.NamedBarrier(
             barrier_id=5,
             num_threads=32 * (len(self.epilog_warp_id) + len(self.rht_warp_id) + len(self.amax_warp_id)),
@@ -2668,6 +2669,16 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         # ==============================================================
         # RHT warps: colwise 16-token RHT + NVFP4 quantization of the recomputed activation
         # ==============================================================
+        # Hand-off of the two subtile buffers (num_d_stage = 2; subtile j lives in buffer j % 2) between the act warps and the RHT / amax warps:
+        #   act warps   math of subtile j; epilog_lockstep_barrier sync (j > 0); STS into buffer j % 2; fence.proxy.async; pingpong commit.
+        #   RHT / amax  pingpong wait; LDS out of buffer j % 2 (the RHT warps then issue the dH1 TMA store of sD and wait until the store of
+        #               subtile j - 1 has read its buffer); epilog_lockstep_barrier arrive; use the registers; pingpong release.
+        # The sync of subtile j completes with the arrivals of subtile j - 1 and frees buffer j % 2 = (j - 2) % 2: loaded and used one iteration
+        # earlier, and read by the TMA store of j - 2 (the RHT warps arrive behind that wait). An arrive never frees the buffer its own loads came
+        # from (the next one does), so it may be issued while those loads are in flight. The pingpong release only bounds how far the act warps run
+        # ahead (num_pingpong_stage subtiles): they write a buffer before they acquire its pingpong slot, so it frees no shared memory.
+        # Keep it so: everything a thread loads from a buffer must be used inside the iteration that loaded it (no loaded register live across
+        # the loop back-edge). The compiler schedules that, so re-check the disassembly of these loops after touching them (Rule 11).
         if cutlass.const_expr(self.generate_rht_col):
             if warp_idx >= self.rht_warp_id[0] and warp_idx <= self.rht_warp_id[-1] and total_token > 0:
                 epi_tidx = tidx % 128
