@@ -4427,6 +4427,61 @@ def test_a_short_warm_up_leaves_no_recorded_sequence_to_be_made_launchable_insid
 
 
 @pytest.mark.cpu_only_test
+def test_a_launch_sequence_asks_pytorch_for_its_launchable_form_once_where_the_build_keeps_it(monkeypatch):
+    """``LaunchGraph.instantiate`` on PyTorch's own class.  The case above runs on ``_StandInGraph``, which stands in for
+    the whole of ``LaunchGraph``: it holds where the session asks, and cannot see whether the class then asks PyTorch
+    for anything.  Here ``torch.cuda.CUDAGraph`` is a stub that lists what it is asked, and the capture context and the
+    two stream calls around a recording are stand-ins that need no device.  On a build that keeps the recorded sequence
+    (its graph takes ``keep_graph=True``), ``instantiate()`` behind ``record()`` asks the graph for its launchable form
+    once, and the first replay finds it made; on a build that does not keep it the form exists where the capture ended,
+    and the graph is asked for nothing."""
+    from model_samples import loop
+
+    for keeps in (True, False):
+        asked = []
+
+        class Graph:  # in the place of torch.cuda.CUDAGraph: a build that keeps no sequence does not know the keyword
+            def __init__(self, **options):
+                if options and not keeps:
+                    raise TypeError(f"CUDAGraph.__new__() got an unexpected keyword argument '{next(iter(options))}'")
+                self.options = options
+
+            def capture_begin(self):
+                asked.append("capture begins")
+
+            def capture_end(self):
+                asked.append("capture ends")
+
+            def instantiate(self):
+                asked.append("instantiate")
+
+            def replay(self):
+                asked.append("replay")
+
+        @contextlib.contextmanager
+        def capture(graph):  # in the place of torch.cuda.graph: the launches inside are recorded on ``graph``
+            graph.capture_begin()
+            yield
+            graph.capture_end()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "CUDAGraph", Graph)
+            patch.setattr(torch.cuda, "graph", capture)
+            patch.setattr(torch.cuda, "current_stream", lambda device=None: "the stream that was current")
+            patch.setattr(torch.cuda, "set_stream", lambda stream: asked.append("stream put back"))
+            graph = loop.LaunchGraph(torch.device("cuda:0"))
+            assert graph.kept is keeps and graph.graph.options == ({"keep_graph": True} if keeps else {})
+            assert graph.record(lambda: "what the pass returned") == "what the pass returned"
+            assert asked == ["capture begins", "capture ends"], "a recording alone asks for no launchable form"
+            graph.instantiate()
+            assert asked[2:] == (
+                ["instantiate"] if keeps else []
+            ), "asked once behind the recording where the build keeps the sequence, never where it does not"
+            graph.replay()
+            assert asked[2:] == (["instantiate", "replay"] if keeps else ["replay"]), "the first replay finds the form made and asks for nothing more"
+
+
+@pytest.mark.cpu_only_test
 def test_a_request_that_keeps_nothing_for_the_checks_keeps_no_history_of_the_pairs_the_host_read(monkeypatch, tmp_path):
     """The pairs the host read of the replayed verify steps of a request (``Session.pairs_read``) are what the checks of
     that request read (``tie_out.recorded_speculative``).  A request whose steps keep nothing for the checks -- the
