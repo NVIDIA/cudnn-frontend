@@ -4914,6 +4914,34 @@ def test_gdp_open_chunk_spaced_rows_past_the_first_boundary(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("carried", ["row", "live-bytes"])
+@pytest.mark.parametrize(
+    "cuts",
+    [[4096], [8192], [9216], [8192, 10240], [9216, 10240, 10304], [64, 8128, 10368]],
+    ids=["first-piece", "on-the-first", "inside-a-piece", "boundaries", "mixed", "block-ends"],
+)
+def test_gdp_open_chunk_slot_moves_between_buffers(backend, cuts, carried):
+    """A sequence handed from one pair of slot buffers to another at 64-token cuts, as one rank of a context-parallel
+    run hands its span's end to the next: each span runs in buffers of its own that receive the slot's pool row and
+    its ``open_chunk`` row (the whole row, or its live bytes alone).  The spans' outputs joined, the last pool row and
+    the last live slot bytes are those of the one call over the sequence."""
+    length = 10400
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]], long=True)
+    outs, at, last = [], 0, None
+    for cut in cuts + [length]:
+        pool, chunk = new_slots(case, 1, long=True)
+        if at:
+            pool.copy_(last[3])
+            chunk.copy_(last[4] if carried == "row" else live_rows(case, last[4], [at]))
+        last = slot_run(case, None if at else state, [[cut]], slots=(pool, chunk), start=[at], long=True)
+        outs.append(last[0])
+        at = cut
+    assert_slot_bitwise(f"spans cut at {cuts}, slot carried by {carried}", (torch.cat(outs), last[1], last[2]), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_row_size_sets_the_token_range(backend):
     """The size of the buffer's rows says what a slot holds.  Rows of the default size refuse a sequence that would pass
     8192 tokens, on the host by name and on the device with NaN rows; rows of the long size take it, return the short
