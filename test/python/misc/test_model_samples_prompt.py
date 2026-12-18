@@ -386,16 +386,18 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
     """The prompt pass of a model as a plan sees it (``QwenDense.pass_model()``): a provider table of its own, resolved on stated
-    facts in every stack and for every GPU class to the same rows but one; every block has a reference chain but the
+    facts in every stack and for every GPU class to the same rows but two; every block has a reference chain but the
     lookup and the token choice, named as one on its row, and it is the block's last row; the two provider keys a
     pass added to the closed list; 421 block calls at the published 64 layers, where a decode step has 485; the rows
     of every call; and the table rendered from the data.  The rows above a chain are kernel rows, on compute
     capability 10.0 alone: that of the linear-attention block in the provider stacks (its own tests are
-    ``test_model_samples_prompt_op.py``) and those of the two projections of a linear-attention layer -- the
+    ``test_model_samples_prompt_op.py``), those of the two projections of a linear-attention layer -- the
     out-projection in the stack ``native``, the in-projection in ``native`` and ``fe-entries`` up to 32 rows (their own
-    tests are ``test_model_samples_prompt_projections.py``), and the decode step's row of the add + RMSNorm + quantise entry, which
-    serves the stacks of that row there (``test_model_samples_prompt_norm.py``); everywhere else the plan is the
-    chains' alone.  The model's own table and its calls are as they were."""
+    tests are ``test_model_samples_prompt_projections.py``) -- and the two of the block that serves the attention
+    layer, one sequence and four in the two checked stacks (``test_model_samples_prompt_block.py``) -- and the decode
+    step's row of the add + RMSNorm + quantise entry, which serves the stacks of that row there
+    (``test_model_samples_prompt_norm.py``); everywhere else the plan is the chains' alone.  The model's own table and
+    its calls are as they were."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -439,7 +441,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert len(rows) == 421 and rows[:-3] == (1024,) * 418 and rows[-3:] == (4, 4, 4)
     assert [block for block, _ in passes.wiring()[-3:]] == ["output_head.quantize", "output_head", "token_choice"]
 
-    # every row: every stack, any GPU class; a reference chain at up to 8,192 rows, named as one
+    # the last row of every block: every stack, any GPU class; a reference chain at up to 8,192 rows, named as one
+    block_key = "fe.gated_attention_block_extend"  # the two rows in front of the attention layer's chain (held in the block's own module)
     keys = {
         "embedding": "torch.index_select",
         "add_norm_quantize": "torch_ref.add_norm_quantize",
@@ -457,8 +460,13 @@ def test_the_prompt_plan_its_table_and_its_keys():
     entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... and the row an override reaches
     in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
     norm_key = "fe.add_norm_quant_decode"  # ... and the decode step's row of the add + RMSNorm + quantise, at the rows of a pass
-    above = {"linear_attention.prompt": [op_key, entries_key], "projection.fp8.in": [in_key], "projection.fp8.out": [out_key]}
-    above["add_norm_quantize"] = [norm_key]
+    above = {
+        "linear_attention.prompt": [op_key, entries_key],
+        "projection.fp8.in": [in_key],
+        "projection.fp8.out": [out_key],
+        "attention.prompt": [block_key, block_key],
+        "add_norm_quantize": [norm_key],
+    }
     norm_stacks = table["add_norm_quantize"][0].stacks
     assert norm_stacks == ("native", "fe-entries") and table["linear_attention.prompt"][0].stacks == configs.PROVIDER_STACKS
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
@@ -474,7 +482,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
             assert row.serves == "up to 8,192 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 8192)
             assert row.serves_run(1, 8192) and row.serves_run(16, 512) and row.serves_run(1, 2) and not row.serves_run(1, 8193) and not row.serves_run(129, 64)
     assert table["linear_attention.prompt"][-1].fallback == "reference chain, the decode step's token by token"
-    assert table["attention.prompt"][0].fallback == "reference chain, its preparation and core token by token"
+    assert table["attention.prompt"][-1].fallback == "reference chain, its preparation and core token by token"
     new = ("torch_ref.gdn_prompt", "torch_ref.attention_prompt")
     assert all(key in providers.KEYS and providers.ENTRY_NAMES[key] == key for key in new)
     assert [providers.factories()[key] for key in new] == [torch_ref.GdnPrompt, torch_ref.AttentionPrompt]
@@ -484,8 +492,13 @@ def test_the_prompt_plan_its_table_and_its_keys():
     # a dry plan in every stack: the same rows and, but for the stack's name, the same table -- on compute capability 10.0
     # the provider stacks apart, where the kernel rows serve their blocks; the overrides of those blocks give the chains' plan there
     tables = {}
-    chains = {"linear_attention.prompt": "torch_ref.gdn_prompt", "projection.fp8.in": "torch_ref.linear", "projection.fp8.out": "torch_ref.linear"}
-    chains["add_norm_quantize"] = "torch_ref.add_norm_quantize"
+    chains = {
+        "linear_attention.prompt": "torch_ref.gdn_prompt",
+        "projection.fp8.in": "torch_ref.linear",
+        "projection.fp8.out": "torch_ref.linear",
+        "attention.prompt": "torch_ref.attention_prompt",
+        "add_norm_quantize": "torch_ref.add_norm_quantize",
+    }
 
     def kernel_rows(stack, rows):
         """Block -> the key of its kernel row, where one serves a pass of ``rows`` rows on ``stack`` and compute capability 10.0."""
@@ -499,15 +512,33 @@ def test_the_prompt_plan_its_table_and_its_keys():
         return served
 
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
-        for cc, sequences, tokens in (((10, 0), 1, 1024), ((12, 0), 4, 256), ((8, 0), 16, 64), ((10, 0), 3, 7), ((10, 3), 4, 256)):
+        for cc, sequences, tokens in (
+            ((10, 0), 1, 1024),
+            ((12, 0), 4, 256),
+            ((8, 0), 16, 64),
+            ((10, 0), 3, 7),
+            ((10, 3), 4, 256),
+            ((10, 0), 4, 256),
+            ((10, 0), 8, 128),
+        ):
             on_chains = chains if cc == (10, 0) and stack != "reference" else {}
             resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, on_chains, model=passes, source=passes.table_source)
             assert {block: row.key for block, row in resolved.rows.items()} == keys and list(resolved) == list(table), (stack, cc)
             assert all(block.provider == "PyTorch" for block in resolved.values())
             assert all([k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"]) for name, block in resolved.items() if _is_chain(name))
-            if on_chains:  # ... and without the overrides those blocks are their kernel rows', every other block as it was
+            if on_chains:  # ... and without the overrides each kernel row serves its block where it says so, every other block as it was
                 served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
-                assert {block: row.key for block, row in served.rows.items()} == {**keys, **kernel_rows(stack, sequences * tokens)}, (stack, cc)
+                # the attention layer's block rows serve one sequence and four, in the two checked stacks; no row of it serves three or eight
+                on_block = sequences in (1, 4) and stack in configs.CHECKED_STACKS
+                # ... beside the rows of the recurrence and of the two projections, which follow the stack and the rows of the pass
+                on_rows = {**kernel_rows(stack, sequences * tokens), **({"attention.prompt": block_key} if on_block else {})}
+                assert {block: row.key for block, row in served.rows.items()} == {**keys, **on_rows}, (stack, cc, sequences)
+                assert all(block.provider == "PyTorch" for name, block in served.items() if name not in on_rows)
+                assert all(
+                    [k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"])
+                    for name, block in served.items()
+                    if _is_chain(name) and name not in on_rows
+                )
         text = plan(
             table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, chains if stack != "reference" else {}, model=passes, source=passes.table_source
         )
@@ -539,14 +570,24 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
-    # ... and on compute capability 10.0 the provider stacks' table differs from it in the lines of the kernel rows that serve a
-    # pass of 64 rows: the norm's in the stacks of its row, the linear-attention block's and, on the stack of the library, the out-projection's (the
-    # in-projection's row ends at 32 rows: a pass of 64 shows its chain)
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row that
+    # serves a pass of 64 rows: the norm's in the stacks of its row, the recurrence's in all three, the out-projection's on the
+    # stack of the library, the attention layer's in the two checked stacks (the in-projection's row ends at 32 rows: a pass
+    # of 64 shows its chain)
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
-        differs = [served[index] for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
-        of_rows = [f"| 129 | `{norm_key}` | "] * (stack in norm_stacks) + [f"| 48 | `{op_key}` | "] + [f"| 48 | `{out_key}` | "] * (stack == "native")
-        assert len(served) == 2 + 11 and len(differs) == len(of_rows) and all(cell in line for cell, line in zip(of_rows, differs)), stack
+        differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
+        kernel_lines = (
+            [f"| 129 | `{norm_key}` | "] * (stack in norm_stacks)
+            + [f"| 48 | `{op_key}` | "]
+            + ([f"| 48 | `{out_key}` | "] if stack == "native" else [])
+            + ([f"| 16 | `{block_key}` | "] if stack in configs.CHECKED_STACKS else [])
+        )
+        assert len(served) == 2 + 11 and len(differs) == len(kernel_lines), stack
+        assert all(line in served[index] for line, index in zip(kernel_lines, differs)), stack
+        # the first line that differs is the first kernel row of the table's order: the norm's in the stacks of its row, the recurrence's elsewhere
+        on_keys = [op_key] * (stack in norm_stacks) + ([out_key] if stack == "native" else []) + ([block_key] if stack in configs.CHECKED_STACKS else [])
+        assert [served[index].split("`")[1] for index in differs[1:]] == on_keys, stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass

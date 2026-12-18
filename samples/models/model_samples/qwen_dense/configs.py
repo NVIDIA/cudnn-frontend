@@ -59,8 +59,8 @@ A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per 
 in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
 attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
-stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Four blocks
-have a row above their chain.  The recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
+stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Five blocks
+have rows above their chain.  The recurrence of a linear-attention layer over a whole pass is one call of cuDNN Frontend's
 public gated delta-rule operation in its default form (``fe.gated_delta_net+torch_ref.gdn_chains``) where the row was
 run, between the chain's own conv, beta / alpha projection and gated norm; an override of the block
 (``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  A second row below it is selected
@@ -73,6 +73,10 @@ library's 8-bit multiply (``flashinfer.bmm_fp8``, stack ``native``, 2 to ``PASS_
 The residual add + RMSNorm +
 quantise is the decode step's kernel row at the rows of a pass (``_step_rows``): ``cudnn.AddNormQuantDecode``, one
 launch per call in the form of the call's site, at 2 to ``PASS_ROWS`` rows where that row was run.
+The attention layer runs on
+``cudnn.GatedAttentionBlockFwd`` where that block has run at the model's widths (``_block_row``: compute capability
+10.0, the stacks ``native`` and ``fe-entries``, one sequence and four); an override of the block
+(``attention.prompt=torch_ref.attention_prompt``) puts the layer back on its chain.
 """
 
 from __future__ import annotations
@@ -879,6 +883,41 @@ def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
     return ProviderRow(*PASS_RANGE, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
 
 
+#: the widths ``cudnn.GatedAttentionBlockFwd`` serves an attention layer of a prompt pass at: the published model's.  A
+#: checkpoint of the family with other widths keeps the layer on its reference chain
+BLOCK_WIDTHS = (("hidden", 5120), ("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64))
+
+
+#: the form ``cudnn.GatedAttentionBlockFwd`` is called in, under the block's own names: token rows of several sequences
+#: with their row starts, the attention cache a pool of pages of ``ATTENTION_PAGE`` positions read through a page table
+#: (the block's EXTEND form), 8-bit projections around a bf16 attention (the constructor of the block's ``QuantSpec``)
+BLOCK_FORM = (("thd", True), ("cu_seqlens", True), ("kv_source", "paged"), ("paged_kv_page_size", ATTENTION_PAGE), ("quant", "bf16_attention"))
+
+
+def _block_row(sequences: int, tokens: int) -> ProviderRow:
+    """A row of the attention layer of a prompt pass on ``cudnn.GatedAttentionBlockFwd``: its EXTEND form with 8-bit
+    projections and bf16 attention, one call per attention layer over a chunk of ``2`` to ``tokens`` tokens of each of
+    ``sequences`` sequences.  One row per sequence count the block has run at with these widths on this class; every
+    other shape stays on the reference chain below.  The block multiplies on the merged in-projection with its one
+    scale (``one_scale``): a load whose merge rule keeps one scale per weight row stays on the chain too."""
+    return ProviderRow(
+        ("cc10.0",),  # the class the block has run on at these widths and shapes
+        (sequences, sequences),
+        (2, tokens),
+        "fe.gated_attention_block_extend",
+        CHECKED_STACKS,
+        serves=(
+            f"{sequences} sequence{'s' if sequences > 1 else ''} x 2-{tokens:,} tokens, 24 heads of width 256 on 4 key / value heads, rotary width 64, "
+            f"pages of {ATTENTION_PAGE}"
+        ),
+        band="attention_block_extend",
+        form=BLOCK_FORM,
+        rows=(2, PASS_ROWS),
+        widths=BLOCK_WIDTHS,
+        one_scale=("full_attention.qkv",),
+    )
+
+
 def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), tokens=(2, None), classes=("cc10.0",), keep=lambda row: True) -> list[ProviderRow]:
     """The decode step's kernel rows of ``block`` as rows of a prompt pass, in the step's order: each is its row of
     ``PROVIDERS`` in key, stack, band, form, call sites and widths, so a pass calls the entry as the step does and is held
@@ -926,11 +965,15 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
 #: the rows of a step (1,024), the entry serves ``PASS_ROWS`` rows a launch, and the row is held at those rows by the GPU cells
 #: of the pass rows.  It keeps the step's early release at every site.  Behind a norm of a pass the next launch is the first
 #: of the block the wiring calls next -- the in-projection of a linear-attention layer, the block of an attention layer, the
-#: gate / up multiply, the head's quantise -- and in this table each of them is a reference chain: a launch of PyTorch, which
+#: gate / up multiply, the head's quantise -- and where that block is a reference chain it is a launch of PyTorch, which
 #: carries no dependent-launch attribute and starts once this kernel has ended.  A kernel row for one of those blocks has to
-#: state, as the step's rows do for their pairs, that its kernel waits in front of its first read of what the norm wrote
-#: (the one such row here: ``_IN_PROJECTION_PASS_ROWS`` below, in a pass of 2 to 32 rows -- there the in-projection is no chain but the
-#: step's own pair with this kernel: a dependent launch that waits for it right before it reads the 8-bit operand)
+#: state, as the step's rows do for their pairs, that its kernel waits in front of its first read of what the norm wrote.
+#: Two such rows stand here.  ``_IN_PROJECTION_PASS_ROWS`` below, in a pass of 2 to 32 rows: there the in-projection is no
+#: chain but the step's own pair with this kernel, a dependent launch that waits for it right before it reads the 8-bit
+#: operand.  And the rows of the gated attention block (``attention.prompt``, one sequence and four): the first kernel of a
+#: call is the block's multiply of the in-projection on that operand, a kernel of the package's matrix-multiply engine
+#: which, where the engine launches it as a dependent launch, waits at the head of every role that reads or writes global
+#: memory; what the adapter launches of PyTorch's in front of a call stands between the two where it runs
 _NORM_PASS_ROWS = _step_rows("add_norm_quantize", last=PASS_ROWS)
 #: the in-projection of a linear-attention layer in a pass of 2 to 32 rows: the decode step's row of the FP8 projection
 #: entry, at the one call site a pass has (the attention layers' in-projection is inside ``attention.prompt``).  A pass
@@ -993,7 +1036,14 @@ PROMPT_PROVIDERS = {
     "projection.fp8.out": [*_OUT_PROJECTION_PASS_ROWS, _pass_row("torch_ref.linear")],
     "mlp.gate_up": [_pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
     "mlp.down": [_pass_row("torch_ref.linear")],
-    "attention.prompt": [_pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token")],
+    # the layer in one call of the block where it has run: a full chunk at one sequence and at four.  The block writes the
+    # chunk's keys and values into the pool of pages the decode step's preparation and attention read next, and multiplies
+    # the in-projection in its own band order: the adapter asks the load for that (``Block.stored_operands``)
+    "attention.prompt": [
+        _block_row(1, PASS_ROWS),
+        _block_row(4, PASS_ROWS // 4),
+        _pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token"),
+    ],
     "output_head.quantize": [_pass_row("torch_ref.quantize")],
     "output_head": [_pass_row("torch_ref.linear")],
     "token_choice": [ProviderRow(*ANY, "torch.argmax", EVERY, serves="any")],

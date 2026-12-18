@@ -236,19 +236,35 @@ def _passes(sequences, cases, layers=LAYERS, which=""):
     return area._program(op.PASS_PROGRAM, "[op]", key, "run of prompt passes with the norms on the decode entry", **fields)
 
 
-def _a_pass_holds(out, sequences, calls, layers, kernel_rows):
-    """What a case of one pass shows: the seven lines byte for byte, ``kernel_rows`` kernel rows inside their bands, the entry
-    at every norm of the pass, the hand-over and the traced pass.  -> what the record keeps of it."""
+def _judged_rows(out, rows, linear=True):
+    """The count of kernel rows a pass of ``rows`` rows of a run is judged in, as the cells of the prompt route take it
+    (``area._pass_judged_rows``), read from the run's own table of a pass: the norm's row, the recurrence's, the gated
+    attention block where the table names it for the attention layer, and the in-projection's in a pass of up to 32
+    rows.  ``linear``: the model has a linear-attention layer.  One without it calls neither the recurrence nor its
+    projections: the table still names their rows, and no call is judged in them."""
+    lines = out.splitlines()
+    on_rows = tuple(block for block in area._pass_kernel_rows(lines) if linear or block != area.PASS_KERNEL_BLOCK)
+    assert BLOCK in on_rows, f"the run's table of a pass names the row of the norm's entry; its kernel rows: {on_rows}"
+    return area._pass_judged_rows(on_rows, area._pass_has_the_library_row(lines), "fe-entries", rows, area._pass_has_the_block(lines))
+
+
+def _a_pass_holds(out, sequences, calls, layers, linear=True):
+    """What a case of one pass shows: the lines of the held pass byte for byte, every kernel row of the plan of the pass inside
+    its band (the count of ``_judged_rows``; ``linear`` as there), the entry at every norm of the pass, the hand-over and
+    the traced pass.  -> what the record keeps of it."""
     (tokens,) = calls
     header, body, named = op._case(out, sequences, calls)
+    rows = op._kernel_rows(out)  # the names of the run's own table of a pass: the gated attention block among them where it serves the attention layer
+    kernel_rows = _judged_rows(out, sequences * tokens, linear)
     several = f"{sequences} sequence{'s' if sequences > 1 else ''}"
     assert body[0] == f"prompt passes against decode steps ({several}, a prompt of {tokens} tokens fed as {tokens:,} tokens; {layers} layers)", body[0]
-    assert header.endswith(": 7 lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
+    gated = 7 + (op.OTHER in rows)  # the seven lines of the held pass; and, with the gated attention block, the ids of the pass as the run makes it
+    assert header.endswith(f": {gated} lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held pass goes on with the chain's result behind every call of the entry"
-    rows = f"{kernel_rows} of {kernel_rows} kernel row{'s' if kernel_rows != 1 else ''}"
-    assert named["blocks of a pass"].startswith(f"  blocks of a pass  {rows} of the passes inside their bands against the fp64-accumulated reference chain, ")
+    said = f"{kernel_rows} of {kernel_rows} kernel row{'s' if kernel_rows != 1 else ''}"
+    assert named["blocks of a pass"].startswith(f"  blocks of a pass  {said} of the passes inside their bands against the fp64-accumulated reference chain, ")
     assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     assert len(judged) == 1, judged
@@ -257,6 +273,12 @@ def _a_pass_holds(out, sequences, calls, layers, kernel_rows):
     assert handed.endswith("    PASS"), handed
     equal = re.search(r"the ids behind (\d+) of (\d+) parts equal; ", handed)
     assert equal and int(equal.group(1)) == int(equal.group(2)) == 1, handed
+    op._the_other_row_holds(body, rows, [op.ATTENTION])  # the gated attention block, where it serves the one attention layer of either model: its line
+    if op.OTHER in rows:  # ... and the ids of the pass as the run makes it with the block's results going on: a gate of their own
+        chosen = "  next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps"
+        assert named["next token"] == f"{chosen}    PASS", named["next token"]
+    else:
+        assert "next token" not in named, named["next token"]
     # one traced pass: every call's launches are held to the row of its block -- the entry's one launch a call of the norm
     kernels = [line for line in body if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
@@ -267,14 +289,15 @@ def _a_pass_holds(out, sequences, calls, layers, kernel_rows):
 @pytest.mark.L0
 def test_a_prompt_pass_of_one_sequence_runs_its_norms_on_the_decode_entry():
     """One sequence, a prompt of 2 tokens -- the smallest pass -- and one of 1,024: each one pass of four layers, nine calls of
-    the entry at five of its six sites, beside the recurrence on its operation (two kernel rows) -- and, in the pass of 2
-    rows, beside the in-projection on the decode step's row, which a pass of up to 32 rows has (three)."""
+    the entry at five of its six sites, beside the recurrence on its operation and the attention layer on the gated
+    attention block -- and, in the pass of 2 rows, beside the in-projection on the decode step's row, which a pass of up
+    to 32 rows has.  The count of kernel rows is the plan's of each pass, read from the run's own table (``_judged_rows``)."""
     cases = [[2], [1024]]
     out = _passes(1, cases)
     assert f"the row of {BLOCK}: {KEY}, band {BAND}, form (('PDL', True), ('PDL_RELEASE', True))" in out, "the step's row, in the step's launch form"
     frost_routing.measured(
         "model sample qwen_dense prompt pass, the norms on the decode entry, 1 sequence: the passes",
-        "; ".join(_a_pass_holds(out, 1, calls, LAYERS, 3 if calls == [2] else 2) for calls in cases),
+        "; ".join(_a_pass_holds(out, 1, calls, LAYERS) for calls in cases),
     )
 
 
@@ -285,19 +308,21 @@ def test_a_prompt_pass_of_four_sequences_runs_its_norms_on_the_decode_entry():
     out = _passes(4, cases)
     frost_routing.measured(
         "model sample qwen_dense prompt pass, the norms on the decode entry, 4 sequences: the passes",
-        "; ".join(_a_pass_holds(out, 4, calls, LAYERS, 2) for calls in cases),
+        "; ".join(_a_pass_holds(out, 4, calls, LAYERS) for calls in cases),
     )
 
 
 @pytest.mark.L1
 def test_the_first_norm_of_a_model_that_starts_with_an_attention_layer_is_the_sixth_form():
     """A model of one layer, an attention layer: its first norm starts the residual stream at the site of an attention layer
-    -- the form no pass of the published order calls.  Three calls of the entry a pass, and no other kernel row."""
+    -- the form no pass of the published order calls.  Three calls of the entry a pass; the model calls neither the
+    recurrence nor its projections, so the only other kernel row judged is the gated attention block, where the run's
+    table names it for that layer."""
     cases = [[2], [64]]
     out = _passes(1, cases, layers=1, which=", one attention layer")
     frost_routing.measured(
         "model sample qwen_dense prompt pass, the norms on the decode entry, one attention layer: the passes",
-        "; ".join(_a_pass_holds(out, 1, calls, 1, 1) for calls in cases),
+        "; ".join(_a_pass_holds(out, 1, calls, 1, linear=False) for calls in cases),
     )
 
 
@@ -317,7 +342,9 @@ def test_the_longest_prompt_pass_with_its_norms_on_the_decode_entry_is_held_to_p
     full = int(found.group(1))
     count = full // SMALLER
     assert full % SMALLER == 0 and count > 1, "the longest pass is several passes of the smaller session"
-    assert f"[op] sizes 1 x {full} tokens: 7 lines gated by their bytes or integers" in lines, "both sides held: every line gated"
+    rows = op._kernel_rows(out)  # the names of the run's own table of a pass: the gated attention block among them where it serves the attention layer
+    gated = 7 + (op.OTHER in rows)  # the seven lines of the held passes; and, with the gated attention block, the ids of the one pass as the run makes it
+    assert f"[op] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers" in lines, "both sides held: every line gated"
     start = lines.index(
         f"prompt passes against smaller prompt passes (1 sequence, a prompt of {full} tokens fed as {full:,} tokens against {count} x {SMALLER:,} tokens; {LAYERS} layers)"
     )
@@ -328,16 +355,22 @@ def test_the_longest_prompt_pass_with_its_norms_on_the_decode_entry_is_held_to_p
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
-    rows = op._kernel_rows(lines)  # of the run's own table of a pass: the norm's row and the recurrence's on this stack
+    # the count on either line: the plan's of a pass of that size, as the cells of the route take it from the run's own table (``_judged_rows``)
     assert len(of_sides) == 2 and all(
-        op._every_row_inside(line, rows, f" of up to {size:,} tokens per sequence") for line, size in zip(of_sides, (full, SMALLER))
+        op._every_row_inside(line, _judged_rows(out, size), f" of up to {size:,} tokens per sequence") for line, size in zip(of_sides, (full, SMALLER))
     ), of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     assert len(judged) == 2, judged
     cosines = [_line_holds(line, calls=calls) for line, calls in zip(judged, (2 * LAYERS + 1, (2 * LAYERS + 1) * count))]
+    op._the_other_row_holds(body, rows, [op.ATTENTION, op.ATTENTION * count])  # the gated attention block, where it serves: its line per side
     handed = named["hand-over"]
     assert handed.endswith("    PASS"), handed
+    if op.OTHER in rows:  # the ids of the one pass as the run makes it with the block's results going on: a gate of their own
+        chosen = "  next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, are those of the smaller passes    PASS"
+        assert named["next token"] == chosen, named["next token"]
+    else:
+        assert "next token" not in named, named["next token"]
     frost_routing.measured(
         "model sample qwen_dense prompt pass, the norms on the decode entry, 1 sequence: the longest pass against smaller passes",
         f"{full:,} tokens against {count} x {SMALLER:,}: inside {BAND} at {2 * LAYERS + 1} and {(2 * LAYERS + 1) * count} calls, cosine of a row >= "

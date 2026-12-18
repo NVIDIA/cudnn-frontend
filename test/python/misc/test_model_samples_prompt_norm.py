@@ -366,7 +366,9 @@ def test_the_checks_of_a_pass_with_the_row():
         assert checks.ok and checks.judged == 7 and (checks.kernels, checks.unobserved) == ("", ""), checks.text()
         assert list(verdicts) == ["parts", "position", *BYTE_LINES, "blocks of a pass", "hand-over"]
         assert set(verdicts.values()) == {"PASS"} and all("byte-identical    PASS" in _line(checks, name) for name in BYTE_LINES)
-        assert _line(checks, "blocks of a pass").startswith("  blocks of a pass  1 of 1 kernel row of the passes inside their bands ")
+        on_rows = [name for name, row in passes.pass_plans[passes.pass_chunk].rows.items() if row.band != "same"]  # the kernel rows of the plan of the pass
+        count = f"{len(on_rows)} of {len(on_rows)} kernel row{'s' if len(on_rows) != 1 else ''}"  # every one of them inside its band, and no other count
+        assert BLOCK in on_rows and _line(checks, "blocks of a pass").startswith(f"  blocks of a pass  {count} of the passes inside their bands ")
         judged = _judged(checks)
         assert len(judged) == 1 and judged[0].split()[1:3] == [str(len(TINY_SITES)), "calls"] and judged[0].endswith(f"[band: {BAND}]  PASS"), judged
         bars = judged[0].split("; of a pass: ", 1)[1]
@@ -392,6 +394,7 @@ def test_a_held_pass_goes_on_with_the_chain_where_the_twin_returns_other_bytes()
         assert type(chain) is torch_ref.AddNormQuantize and type(block.twin(chain)) is torch_ref.AddNormQuantizeBracket
         # which twin's result a held pass goes on with: the recurrence's returns the chain's bytes and says so, this one does not
         assert torch_ref.GdnPromptRecurrence.returns_chain is True and not hasattr(torch_ref.AddNormQuantizeBracket, "returns_chain")
+        assert torch_ref.AttentionPromptStages.returns_chain is True, "the staged twin of an attention layer returns the chain's bytes too, and says so"
         generator = torch.Generator().manual_seed(3)
         branch = torch.randn((140, 64), generator=generator).to(torch.bfloat16)
         stream = torch.randn((140, 64), generator=generator).to(torch.bfloat16)

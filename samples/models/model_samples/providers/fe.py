@@ -225,8 +225,19 @@ import re
 
 from ..census import Facts, Kernel, RecordingOnly
 from ..state import PagedKvCache, RecurrentSlots, TokenSlots
-from ..weights import BLOCK, TILE_COLUMNS, TILE_ROWS, BlockScaledTensor, InterleavedBlockScaledTensor, ScaledTensor, TiledBlockScaledTensor, tile_scales
-from . import FP8_ROW, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, GdnParams, split_qkvz
+from ..weights import (
+    BLOCK,
+    TILE_COLUMNS,
+    TILE_ROWS,
+    BandOrderRows,
+    BandOrderWeight,
+    BlockScaledTensor,
+    InterleavedBlockScaledTensor,
+    ScaledTensor,
+    TiledBlockScaledTensor,
+    tile_scales,
+)
+from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, GdnParams, attention_rows, split_qkvz
 
 #: the files of the package this adapter runs, relative to the ``cudnn`` package: the source hash of ``check_environment``.
 #: The list is closed under one rule, to its fixed point: a module under ``frost/``, ``_torch_stream.py`` or ``_cutlass_*``
@@ -257,6 +268,18 @@ SOURCE_FILES = (
     "attention_prepare/frost/kernel/prepare_decode_config.py",
     "attention_prepare/frost/kernel/prepare_decode_f16.py",
     "gated_attention_block/cache_write_contract.py",  # the contract of the paged pools, which a call of the attention preparation runs
+    # ``cudnn.GatedAttentionBlockFwd`` in its EXTEND form with 8-bit projections: the block and its own kernels -- the multiply of
+    # the two projections, the norm and rotation, the cache write, the gate, the 8-bit cast.  Its attention is cuDNN
+    # Frontend's attention forward, whose files are not listed: the version of the package and the hash of the extension name them
+    "gated_attention_block/__init__.py",
+    "gated_attention_block/api.py",
+    "gated_attention_block/kernels/__init__.py",
+    "gated_attention_block/kernels/proj_gemm.py",
+    "gated_attention_block/kernels/qk_norm_rope.py",
+    "gated_attention_block/kernels/qk_norm_rope_tma.py",
+    "gated_attention_block/kernels/cache_write.py",
+    "gated_attention_block/kernels/elementwise.py",
+    "gated_attention_block/kernels/quantize.py",
     "norm/frost/add_norm_quant_decode.py",
     "norm/frost/kernel/add_norm_quant_decode_config.py",
     "norm/frost/kernel/add_norm_quant_decode_f16.py",
@@ -286,8 +309,11 @@ SOURCE_FILES = (
     # the multiply kernels
     "frost/__init__.py",
     "frost/buffers.py",
+    "frost/compiled_cache.py",
+    "frost/device.py",
     "frost/tile_dsl/__init__.py",
     "frost/tile_dsl/barrier.py",
+    "frost/tile_dsl/handles.py",
     "frost/tile_dsl/pointwise.py",
     "frost/tile_dsl/regtile.py",
     "frost/tile_dsl/requirements.py",
@@ -353,6 +379,10 @@ PREPARE_ARGUMENTS = {
     "PDL": "pdl",
     "PDL_RELEASE": "pdl_release",
 }
+#: the fields of the form of ``cudnn.GatedAttentionBlockFwd`` a provider row names, under the block's own names: the layout
+#: of its rows, of its lengths and of its attention cache, the page of that cache, and the precision -- the constructor of
+#: the block's ``QuantSpec`` that takes a layer's four scales.  A row names every one of them
+BLOCK_ARGUMENTS = ("thd", "cu_seqlens", "kv_source", "paged_kv_page_size", "quant")
 #: a field of the form of ``cudnn.RowQuantizeFp4Decode`` -- and of ``cudnn.RowQuantizeFp8Decode``, whose config has the same
 #: three fields -- a provider row names -> the constructor argument that sets it.  A row names all three: the row width, and
 #: the two launch knobs each by itself -- the release is never left to follow the wait
@@ -1245,6 +1275,51 @@ class GdnVerifyFusedBlock(EntryBlock):
         return ScaledTensor(out.view(torch.uint8).view(rows, -1), params.out_scale_value)
 
 
+def attention_block_geometry(model):
+    """The geometry ``cudnn.GatedAttentionBlockFwd`` is declared with for an attention layer of ``model``: its widths, the
+    rotary width, and the causal mask of a chunk that attends to the positions its sequence already holds."""
+    from cudnn.gated_attention_block import GatedAttentionBlockGeometry
+
+    g = model.geometry
+    return GatedAttentionBlockGeometry(
+        d_model=g.hidden,
+        h_q=g.attn_heads,
+        h_kv=g.attn_kv_heads,
+        d_head=g.attn_head_dim,
+        rope_dim=g.rotary_dim,
+        qk_norm_eps=float(getattr(model, "norm_eps", 1e-6)),
+        causal_bottom_right=True,
+    )
+
+
+def attention_band_order(merged, model) -> BandOrderWeight:
+    """The merged stored in-projection of an attention layer of ``model`` -- 8-bit codes with their one scale, ``[q | gate]``
+    per query head, then the keys, then the values -- in the band order ``cudnn.GatedAttentionBlockFwd`` multiplies on:
+    the queries of every head, the gates, the keys, the values.  Built once per weight, at load, by the block's own
+    helper (``cudnn.gated_attention_block.qkvg_from_vllm``: a permutation of the rows of code bytes, under the same
+    scale); nothing of a call lays a weight out.  The result states its way back to the checkpoint's order
+    (``BandOrderWeight.back``), which the load holds it to byte for byte before it keeps it."""
+    import torch
+    from cudnn.gated_attention_block import qkvg_from_vllm
+
+    if not isinstance(merged, ScaledTensor) or isinstance(merged.scale, torch.Tensor):
+        has = "one scale per weight row" if isinstance(merged, ScaledTensor) else type(merged).__name__
+        raise ValueError(f"cudnn.GatedAttentionBlockFwd multiplies on the merged 8-bit in-projection with its one scale; this weight has {has}")
+    g, device = model.geometry, merged.codes.device
+    H, HK, D = g.attn_heads, g.attn_kv_heads, g.attn_head_dim
+    unused = torch.zeros(D, dtype=torch.bfloat16, device=device)  # the helper also forms the two norm weights; the adapter makes its own, per layer
+    banded, _, _ = qkvg_from_vllm(merged.codes.view(torch.float8_e4m3fn), unused, unused, attention_block_geometry(model))
+    row = torch.arange(2 * H * D, dtype=torch.int64, device=device)
+    head, within = row // (2 * D), row % (2 * D)
+    back = torch.cat(
+        [
+            torch.where(within < D, head * D + within, H * D + head * D + within - D),  # a query row; a gate row
+            torch.arange(2 * H * D, 2 * (H + HK) * D, dtype=torch.int64, device=device),  # the keys and the values stay where they are
+        ]
+    )
+    return BandOrderWeight(banded.contiguous().view(torch.uint8), merged.scale, back)
+
+
 class AttentionPrepareDecodeBlock(EntryBlock):
     """``cudnn.AttentionPrepareDecode``: per row of a step ``q_out = rot(n(q, q_weight))``, the gate rows copied, and ``rot(n(k,
     k_weight))`` and the value row written into the two halves of the cache's pool at the row's slot -- ``n`` the RMSNorm of
@@ -1312,21 +1387,21 @@ class AttentionPrepareDecodeBlock(EntryBlock):
 
     def _operands(self, qkv, q_weight, k_weight, cos_sin, positions, k_pool, v_pool, slots) -> tuple:
         """The entry's operands for the rows ``qkv`` ``[rows, 2 heads x D + 2 key / value heads x D]`` of an in-projection --
-        per query head its row and its gate row side by side, then the key rows, then the value rows: four VIEWS of
-        them, nothing copied -- and the outputs of this call, which are its own: never the entry's pair, which its next
-        call of that row count overwrites.  A row of one position row is handed the first of the table's three."""
+        per query head its row and its gate row side by side, then the key rows, then the value rows, or the four bands
+        one after another where the rows say so (``attention_rows``): four VIEWS of them either way, nothing copied,
+        and the entry takes their strides per launch -- and the outputs of this call, which are its own: never the
+        entry's pair, which its next call of that row count overwrites.  A row of one position row is handed the first
+        of the table's three."""
         import torch
 
         g = self.model.geometry
-        rows, H, HK, D = int(qkv.shape[0]), g.attn_heads, g.attn_kv_heads, g.attn_head_dim
-        pairs = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-        k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-        v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+        rows, H, D = int(qkv.shape[0]), g.attn_heads, g.attn_head_dim
+        q, gate, k, v = attention_rows(qkv, H, g.attn_kv_heads, D)
         if dict(self.row.form)["POSITIONS"] != "3d":
             positions = positions[0]
         q_out = torch.empty((rows, H, D), dtype=torch.bfloat16, device=qkv.device)
         gate_out = torch.empty((rows, H, D), dtype=torch.bfloat16, device=qkv.device)
-        return (pairs[..., :D], pairs[..., D:], k, v, q_weight, k_weight, cos_sin, positions, k_pool, v_pool, slots, q_out, gate_out)
+        return (q, gate, k, v, q_weight, k_weight, cos_sin, positions, k_pool, v_pool, slots, q_out, gate_out)
 
     def _scratch(self, sequences: int, tokens: int):
         """``(entry, operands)`` on scratch tensors of the run's row count: rows of zeros, a pool of ONE page, the table of one
@@ -1394,6 +1469,452 @@ class AttentionPrepareDecodeBlock(EntryBlock):
             raise RuntimeError(f"cudnn.AttentionPrepareDecode declined the operands of this step: {error}") from error
         q_out, gate_out = operands[-2:]
         return q_out, gate_out.view(rows, -1)  # the tensors the entry wrote: the gates as the rows the gate block reads
+
+
+#: the declarations of ``cudnn.GatedAttentionBlockFwd`` of the process, one per (device ordinal, form, widths, sequences,
+#: tokens per sequence, layout of the pool and of the page table, launch stream): each with the workspace, the constant
+#: row starts and the buffers of the operands the adapter forms per call.  A declaration compiles once, and every
+#: session that launches on its stream shares it.  It holds what its launches write -- the workspace, the buffers, the
+#: scales of the layer it was last called for -- so it is ONE stream's: a stream runs the launches of its sessions in
+#: the order they were issued, and nothing orders the launches of two streams
+_BLOCKS: dict = {}
+
+
+def _ordinal(device) -> tuple:
+    """A device as the key of a cache of the process: its type and its ordinal -- of ``cuda`` without one, the current
+    device's, so ``cuda`` and ``cuda:0`` are one key."""
+    import torch
+
+    device = torch.device(device)
+    index = device.index
+    if index is None and device.type == "cuda":
+        index = torch.cuda.current_device()
+    return device.type, index
+
+
+def _stream(device):
+    """The stream a call on ``device`` launches on, as the key of a cache of the process: the handle of PyTorch's current
+    stream of the calling thread on that device; ``None`` off CUDA, where nothing is launched."""
+    import torch
+
+    device = torch.device(device)
+    return torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+
+
+class GatedAttentionExtendBlock(EntryBlock):
+    """``cudnn.GatedAttentionBlockFwd`` in its EXTEND form with 8-bit projections and bf16 attention: an attention layer of
+    a prompt pass in ONE call, from the 8-bit operand of its in-projection to its branch ``[rows, hidden]`` bf16 -- the
+    in-projection on the stored codes, the norm and the rotation of queries and keys, the keys and values of the chunk
+    written into the layer's pool of pages, the attention of every token over the positions its sequence holds up to
+    its own, the gate, its 8-bit cast and the out-projection on the stored codes.  The rows of a call stand sequence
+    by sequence, ``tokens`` per sequence; behind it the pool holds ``tokens`` positions more per sequence, where the
+    decode step's preparation and attention read them next.
+
+    The block is called in the form its row names (``BLOCK_ARGUMENTS``) and declared for the exact shape of a call --
+    ``sequences x tokens`` rows, no pad row -- on the session's own pool and page table, once per shape, layout and
+    launch stream (``_BLOCKS``); a plan makes the declaration and compiles it before the load, on scratch operands in
+    the layout the session's state will have: the pages of its capacity and the page-table row of the run's maximum
+    length (``first_use``, ``_layout``), so the first pass finds the declaration its plan made.  The scales of a
+    layer are the block's four per-tensor scalars, written before every call (``update_quant_scales``: three fills on
+    the launch stream).
+
+    A declaration is mutable -- its workspace, at several sequences the buffers of a call's rows, the scales it holds
+    -- so sessions share one only on ONE launch stream, PyTorch's current stream where the block is declared and
+    called (``_stream``): there a call's writes and its launches run in the order the calls were issued, one after
+    another.  Sessions on two streams have a declaration each, and a pass on another stream than its plan's declares
+    its own at its first call.
+
+    What the adapter hands the block beside the tensors of the call: the in-projection in the block's band order,
+    which the load keeps for it (``stored_operands``), and the out-projection's stored codes; per layer the two norm
+    weights as ``1 + w``, formed in fp32 and rounded to bf16 once; the cos / sin rows of the chunk's positions with
+    their halves side by side, from the state's table; the slots of the chunk's rows, the page table and the positions
+    every sequence holds behind the chunk, from the state's tables.  At one sequence the cos / sin rows and the slots
+    are views; at several the rows of the tables are copied sequence by sequence into buffers of the declaration,
+    one launch each."""
+
+    name = "GatedAttentionBlockFwd"
+    what = "the gated attention block with its paged EXTEND form and 8-bit projections"
+    #: one call of the block: eight launches, in this order -- the in-projection, the norm and rotation, the cache write, the
+    #: attention's setup, the attention, the gate, the 8-bit cast, the out-projection (the multiply's kernel a second time).
+    #: Held by name and place: the block states no symbols and no launch shape, and nothing is launched between the eight.
+    #: Beside them the adapter's own preparation of a call, PyTorch's: a layer's norm weights and the cos / sin rows of a
+    #: table once each, at several sequences the rows of the state's tables
+    kernels = (
+        Kernel("attention_block_fp8_matmul", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_qk_norm_rope", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_cache_write", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_attention_setup", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_attention", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_gate", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_quantize_fp8", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_fp8_matmul", "cuDNN FE", "exact", launches=1),
+        *PYTORCH_CHAIN,
+    )
+    first_version = "1.36.0"
+    cache_page = 64  # the block writes and reads a pool of pages of that many positions
+    attended_tables = True  # ... through the state's page table and lengths
+    state_args = (5,)
+    captures = False  # a pass is never recorded: the adapter writes the layer's scales and, at several sequences, its operand rows per call
+    _twin = None
+    _last = None  # the declaration that served the last call
+    _rotary = None  # (the state's cos / sin table, cos rows, sin rows): the rows with their halves side by side, built once per table
+    _norms = None  # id of a layer's parameters -> (the parameters, 1 + q norm, 1 + k norm)
+
+    def __init__(self, row, model, facts, options):
+        super().__init__(row, model, facts, options)
+        handed = getattr(model, "layer_weights", lambda block: {})("attention.prompt")
+        if set(handed) != {"in_proj", "out_proj"}:
+            raise ValueError(
+                f"provider row {row.key}: {self.entry} takes the two projections of an attention layer; this model names {sorted(handed) or 'none'}"
+            )
+        #: the stored weights the block multiplies on: the in-projection in its band order, the out-projection as the checkpoint has it
+        self.stored_operands = {handed["in_proj"]: lambda merged: attention_band_order(merged, self.model), handed["out_proj"]: None}
+
+    # ------------------------------------------------------------------ what the installation and the table must hold
+    def _check_package(self) -> None:
+        """As for every entry of this module, without the launch facts: the block states none, and the kernel check of a
+        pass holds its kernels by name, count and place."""
+        cudnn = self._cudnn()
+        if getattr(cudnn, self.name, None) is None:
+            raise NotImplementedError(
+                f"needs nvidia-cudnn-frontend with {self.what} (>= {self.first_version}); this is {cudnn.__version__}: install from the checkout (see README)"
+            )
+        import importlib.metadata as metadata
+
+        try:
+            installed = metadata.version("nvidia-cutlass-dsl")
+        except metadata.PackageNotFoundError:
+            installed = None
+        floor = ".".join(str(n) for n in DSL_FLOOR)
+        if installed is None or not serves_floor(installed, DSL_FLOOR):
+            raise NotImplementedError(f"{self.entry} needs nvidia-cutlass-dsl >= {floor}; this is {installed or 'not installed'}")
+
+    def _arguments(self) -> dict:
+        """The form the row names, as the block's constructor takes it.  A field this adapter cannot pass, a form that
+        leaves one of them to the block's own default, and a page other than the one this adapter tells the session to
+        build its state in are wrong tables."""
+        form = dict(self.row.form)
+        unknown = [name for name in form if name not in BLOCK_ARGUMENTS]
+        missing = [name for name in BLOCK_ARGUMENTS if name not in form]
+        if unknown or missing:
+            what = f"names {', '.join(unknown)}" if unknown else f"does not name {', '.join(missing)}"
+            raise ValueError(
+                f"provider row {self.row.key}: its form {what}; this adapter passes {', '.join(BLOCK_ARGUMENTS)} to {self.entry}, "
+                "and never leaves one of them to the block's own default"
+            )
+        if form["paged_kv_page_size"] != self.cache_page:
+            raise ValueError(
+                f"provider row {self.row.key}: its form says paged_kv_page_size {form['paged_kv_page_size']!r}; this adapter has the session build "
+                f"its attention cache in pages of {self.cache_page} positions"
+            )
+        return form
+
+    def _quant(self, scales: tuple):
+        """The block's precision for a layer's four scales: the constructor of its ``QuantSpec`` the row's form names."""
+        from cudnn.gated_attention_block import QuantSpec
+
+        make = getattr(QuantSpec, str(self._arguments()["quant"]), None)
+        if make is None:
+            raise ValueError(
+                f"provider row {self.row.key}: its form says quant {self._arguments()['quant']!r}, which is no constructor of the block's QuantSpec"
+            )
+        return make(*scales)
+
+    def check_support(self, sequences: int, tokens: int) -> None:
+        self._arguments()
+        self._check_package()
+        if tokens < 2:
+            raise ValueError(
+                f"the provider table is wrong: the row of {self.row.key} claims a call of {tokens} token per sequence; the block's EXTEND form starts at 2"
+            )
+
+    def twin(self, reference):
+        """The reference chain of a pass's attention layer, kept stage by stage: the block is judged at its branch, at the
+        gated attention output and at the pool rows it wrote (``tie_out``: ``attention_block_extend``)."""
+        from . import torch_ref
+
+        if self._twin is None:
+            self._twin = torch_ref.AttentionPromptStages(self.row if reference is None else reference.row, self.model, self.facts, self.options)
+        return self._twin
+
+    def serving(self):
+        """What served the last call: the fields of the row's form as the declaration that was called states them -- read
+        from that object, never from the row.  Before the first call nothing has served."""
+        import torch
+
+        if self._last is None:
+            return self.entry, ()
+        block = self._last.block
+        stated = {name: getattr(block, name, None) for name in BLOCK_ARGUMENTS}
+        held = stated["quant"]  # the QuantSpec of the declaration: its attention dtype says which constructor makes it
+        stated["quant"] = "bf16_attention" if getattr(held, "attention_dtype", None) is torch.bfloat16 else type(held).__name__
+        return self.entry, tuple(stated.items())
+
+    def launch_facts(self, rows: int, site: str = ""):
+        return None  # the block states no launch facts: its kernels are held by name
+
+    # ------------------------------------------------------------------ the declaration
+    def _layout(self, sequences: int, tokens: int) -> tuple:
+        """``(pages a sequence owns, entries of a page-table row)`` of the state the session of this plan builds, by the
+        state's own two rules (``state.PageTable``): the pages of the session's capacity (``options["capacity"]``) and
+        the page-table row of the run's maximum length (``options["max_model_len"]``).  A plan no session made states
+        neither: the layout of a state of ``tokens`` positions."""
+        from ..state import PageTable
+
+        capacity = int(self.options.get("capacity") or self.options.get("max_model_len") or tokens)
+        pages = PageTable.pages(self.cache_page, capacity)
+        return pages, PageTable.width(self.cache_page, pages, int(self.options.get("max_model_len") or capacity))
+
+    def _declared(self, device, sequences: int, tokens: int, k_pool, v_pool, blocks, scales: tuple):
+        """The declaration for ``sequences x tokens`` rows on a pool and a page table of this layout, for the stream the
+        caller launches on, compiled; built at its first use.  ``scales`` are those of the layer that asks first: every
+        call writes its own."""
+        import torch
+
+        g = self.model.geometry
+        form = self._arguments()
+        key = (
+            _ordinal(device),
+            tuple(form.items()),
+            (g.hidden, g.attn_heads, g.attn_kv_heads, g.attn_head_dim, g.rotary_dim, float(getattr(self.model, "norm_eps", 1e-6))),
+            sequences,
+            tokens,
+            (tuple(k_pool.shape), tuple(k_pool.stride()), tuple(v_pool.stride())),
+            (tuple(blocks.shape), tuple(blocks.stride())),
+            _stream(device),
+        )
+        made = _BLOCKS.get(key)
+        if made is not None:
+            return made
+        from types import SimpleNamespace
+
+        from cudnn.gated_attention_block import GatedAttentionBlockFwd
+
+        rows, bf16 = sequences * tokens, dict(dtype=torch.bfloat16, device=device)
+        codes = dict(dtype=torch.float8_e4m3fn, device=device)
+        width = 2 * (g.attn_heads + g.attn_kv_heads) * g.attn_head_dim
+        norm = torch.ones(g.attn_head_dim, **bf16)
+        samples = (  # read for their shape, dtype and strides alone
+            torch.empty((rows, g.hidden), **codes),
+            torch.empty((width, g.hidden), **codes),
+            norm,
+            norm,
+            torch.empty((rows, g.rotary_dim), **bf16),
+            torch.empty((rows, g.rotary_dim), **bf16),
+            torch.empty((g.hidden, g.attn_out), **codes),
+            torch.empty((rows, g.hidden), **bf16),
+        )
+        block = GatedAttentionBlockFwd(
+            *samples,
+            attention_block_geometry(self.model),
+            num_sequences=sequences,
+            max_seq_len=rows,
+            token_capacity=rows,
+            sample_k_cache=k_pool,
+            sample_v_cache=v_pool,
+            sample_block_table=blocks,
+            **{**form, "quant": self._quant(scales)},  # the form the row names, and nothing else that fixes the block's kernels
+        )
+        block.check_support()
+        block.compile()
+        made = SimpleNamespace(
+            block=block,
+            rows=rows,
+            workspace=torch.zeros(block.get_workspace_size(), dtype=torch.uint8, device=device),  # zeroed once, as the block's page asks
+            starts=(torch.arange(sequences + 1, dtype=torch.int32) * tokens).to(device),  # where the rows of each sequence start: constant
+            # at several sequences: the cos / sin rows and the slots of a call, sequence by sequence
+            cos=None if sequences == 1 else torch.empty((rows, g.rotary_dim), **bf16),
+            sin=None if sequences == 1 else torch.empty((rows, g.rotary_dim), **bf16),
+            slots=None if sequences == 1 else torch.empty(rows, dtype=torch.int64, device=device),
+            scales=None,  # of the layer whose scales the block holds
+        )
+        _BLOCKS[key] = made
+        return made
+
+    def _scratch(self, sequences: int, tokens: int):
+        """``(declaration, operands of one call)`` on scratch tensors in the layout of the run's state: rows of zeros, a pool
+        of zeros, the page table of ``state.PageTable`` and the slots of a chunk at position 0."""
+        import torch
+
+        from ..state import PageTable
+
+        g, device = self.model.geometry, torch.device(self.options.get("device", "cuda"))
+        pages, width = self._layout(sequences, tokens)
+        rows, bf16 = sequences * tokens, dict(dtype=torch.bfloat16, device=device)
+        pool = torch.zeros((sequences * pages, g.attn_kv_heads, self.cache_page, 2 * g.attn_head_dim), **bf16)
+        k_pool, v_pool = pool[..., : g.attn_head_dim], pool[..., g.attn_head_dim :]
+        column = torch.arange(width, dtype=torch.int32).clamp(max=pages - 1)
+        blocks = (torch.arange(sequences, dtype=torch.int32)[:, None] * pages + column).contiguous().to(device)
+        made = self._declared(device, sequences, tokens, k_pool, v_pool, blocks, (1.0, 1.0, 1.0, 1.0))
+        codes = dict(dtype=torch.float8_e4m3fn, device=device)
+        norm = torch.ones(g.attn_head_dim, **bf16)
+        slots = (torch.arange(sequences, dtype=torch.int64)[:, None] * (pages * self.cache_page) + torch.arange(tokens, dtype=torch.int64)).reshape(-1)
+        operands = (
+            torch.zeros((rows, g.hidden), **codes),
+            torch.zeros((2 * (g.attn_heads + g.attn_kv_heads) * g.attn_head_dim, g.hidden), **codes),
+            norm,
+            norm,
+            torch.ones((rows, g.rotary_dim), **bf16),
+            torch.zeros((rows, g.rotary_dim), **bf16),
+            torch.zeros((g.hidden, g.attn_out), **codes),
+            torch.empty((rows, g.hidden), **bf16),
+            made.workspace,
+        )
+        tables = dict(
+            seq_lens=made.starts,
+            k_cache=k_pool,
+            v_cache=v_pool,
+            slot_mapping=slots.to(device),
+            block_table=blocks,
+            kv_lens=torch.full((sequences,), tokens, dtype=torch.int32, device=device),
+        )
+        return made, operands, tables
+
+    def first_use(self, sequences: int, tokens: int) -> None:
+        """While the run is planned, on a real CUDA device: declare the block for the run's shape on scratch operands in the
+        layout of the run's state, and compile it.  The block gates the installed toolchain and the GPU there, so its
+        decline comes before the load: a ``NotImplementedError`` (a SKIP, in the block's own words) where the
+        installation does not meet a requirement this adapter can name (``_unmet``), a ``ValueError`` (an ERROR) for
+        any other decline -- then the declaration is this adapter's."""
+        import torch
+
+        if not self.facts.total_bytes or "device" not in self.options:  # a plan on stated device facts builds nothing
+            return
+        if torch.device(self.options["device"]).type not in self.first_use_devices:
+            return
+        try:
+            self._scratch(sequences, tokens)
+        except NotImplementedError as error:
+            if self._unmet():
+                raise
+            raise ValueError(self._declined(error, "its first use")) from None
+
+    def compile(self, sequences: int, tokens: int) -> None:
+        try:
+            made, operands, tables = self._scratch(sequences, tokens)  # declared while the run was planned (``first_use``): found, not built
+            if tokens > self._layout(sequences, tokens)[0] * self.cache_page:
+                # a chunk longer than the pages a sequence of this session owns: the session refuses it past its capacity, so
+                # no pass calls this declaration, and a launch of it would hand the block slots and lengths past its pool
+                return
+            made.block.execute(*operands, **tables)  # a launch of the compiled kernels at the run's shape, before the first pass
+            made.scales = None
+        except NotImplementedError as error:  # after the plan nothing skips: the sentence says whose the decline is
+            raise RuntimeError(self._declined(error, "its first launch")) from error
+
+    # ------------------------------------------------------------------ a call
+    def _scales(self, q, in_proj, out_quant, out_proj) -> tuple:
+        """The block's four per-tensor scales for a layer: what a code of the operand, of the in-projection and of the
+        out-projection stands for, and the fp32 reciprocal of the out-projection's input scale -- formed on the host as
+        the reference chain forms it, correctly rounded."""
+        import torch
+
+        reciprocal = torch.ones(1, dtype=torch.float32) / torch.tensor([float(out_quant.scale)], dtype=torch.float32)
+        return float(q.scale), float(in_proj.scale), float(out_proj.scale), float(reciprocal)
+
+    def _norm_weights(self, params) -> tuple:
+        """``1 + w`` of a layer's two norm weights, formed in fp32 and rounded to bf16 once: the form the block multiplies
+        by (its helper's rule for a weight stored as an offset).  Built once per layer."""
+        import torch
+
+        if self._norms is None:
+            self._norms = {}
+        held = self._norms.get(id(params))
+        if held is None or held[0] is not params:
+            held = self._norms[id(params)] = (params, *((1.0 + weight.float()).to(torch.bfloat16) for weight in (params.q_norm, params.k_norm)))
+        return held[1:]
+
+    def _rotary_rows(self, table) -> tuple:
+        """The state's cos / sin table as the block reads it: ``(cos, sin)`` ``[positions, rotary width]`` bf16, each row its
+        cosines (sines) twice, side by side -- the bytes of the state's table, which holds the cosines then the sines
+        of a position once.  Built once per table."""
+        import torch
+
+        if self._rotary is None or self._rotary[0] is not table.cos_sin:
+            half = table.cos_sin.shape[1] // 2
+            cos, sin = table.cos_sin[:, :half], table.cos_sin[:, half:]
+            self._rotary = (table.cos_sin, torch.cat([cos, cos], dim=1), torch.cat([sin, sin], dim=1))
+        return self._rotary[1:]
+
+    def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+        import torch
+
+        other = "the weights of this session were loaded for another plan (plan every session of a run before the first load: Session.plan_table)"
+        if not isinstance(cache, PagedKvCache) or cache.page != self.cache_page or cache.table.blocks is None:
+            has = (
+                f"pages of {cache.page} positions" + ("" if cache.table.blocks is not None else " without a page table")
+                if isinstance(cache, PagedKvCache)
+                else type(cache).__name__
+            )
+            raise ValueError(
+                f"{self.entry} writes and reads an attention cache that is a pool of pages of {self.cache_page} positions with its page table; this block "
+                f"is handed {has}: the session's state was built for another plan"
+            )
+        banded, stored = getattr(in_proj, "stored", None), getattr(out_proj, "stored", None)
+        if not isinstance(banded, BandOrderWeight):
+            raise ValueError(f"{self.entry} multiplies on the stored in-projection in its band order, and the load kept none: {other}")
+        if not isinstance(stored, ScaledTensor) or isinstance(stored, BandOrderWeight) or isinstance(stored.scale, torch.Tensor):
+            raise ValueError(f"{self.entry} multiplies on the stored out-projection with its one scale, and the load kept none: {other}")
+        if not isinstance(q, ScaledTensor) or isinstance(q.scale, torch.Tensor) or out_quant is None or out_quant.scale is None:
+            raise ValueError(f"{self.entry} takes static 8-bit codes with one scale for its operand and for the out-projection's input")
+        table = cache.table.first_token()
+        rows, device = int(q.codes.shape[0]), q.codes.device
+        sequences = rows // tokens
+        if tokens < 2 or rows != sequences * tokens or (cache.first, cache.sequences) != (0, sequences) or sequences != table.sequences:
+            raise ValueError(
+                f"{self.entry} is handed {rows} rows for {tokens} tokens per sequence of a cache of {cache.sequences} sequences: a call is a chunk of every sequence"
+            )
+        if not 0 <= position <= int(table.slots.shape[0]) - tokens:
+            raise IndexError(f"a chunk of {tokens} tokens at position {position} ends past the {int(table.slots.shape[0])} positions the state's tables hold")
+        blocks, lengths = table.blocks[:sequences], table.lengths[position + tokens - 1, :sequences]
+        scales = self._scales(q, banded, out_quant, stored)
+        try:
+            made = self._declared(device, sequences, tokens, cache.k_pool, cache.v_pool, blocks, scales)
+        except NotImplementedError as error:
+            raise RuntimeError(self._declined(error, "the declaration of this call")) from error
+        if made.scales != scales:  # another layer's: three fills on the launch stream, in front of the block's kernels
+            made.block.update_quant_scales(self._quant(scales))
+            made.scales = scales
+        cos, sin = self._rotary_rows(table)
+        if sequences == 1:  # the rows of the tables as they are: views
+            cos, sin, slots = cos[position : position + tokens], sin[position : position + tokens], table.slots[position : position + tokens, 0]
+        else:  # sequence by sequence: one copy each, into the declaration's buffers
+            made.cos.view(sequences, tokens, -1).copy_(cos[position : position + tokens])
+            made.sin.view(sequences, tokens, -1).copy_(sin[position : position + tokens])
+            made.slots.view(sequences, tokens).copy_(table.slots[position : position + tokens].t())
+            cos, sin, slots = made.cos, made.sin, made.slots
+        q_norm, k_norm = self._norm_weights(params)
+        out = torch.empty((rows, self.model.geometry.hidden), dtype=torch.bfloat16, device=device)  # this call's own
+        self._last = made
+        try:
+            made.block.execute(
+                q.codes.view(torch.float8_e4m3fn),
+                banded.codes.view(torch.float8_e4m3fn),
+                q_norm,
+                k_norm,
+                cos,
+                sin,
+                stored.codes.view(torch.float8_e4m3fn),
+                out,
+                made.workspace,
+                seq_lens=made.starts,
+                k_cache=cache.k_pool,
+                v_cache=cache.v_pool,
+                slot_mapping=slots,
+                block_table=blocks,
+                kv_lens=lengths,
+            )
+        except NotImplementedError as error:
+            raise RuntimeError(f"{self.entry} declined the operands of this pass: {error}") from error
+        return out
+
+    def compared(self, out):
+        """What the tie-out holds of a call: the branch, and the stages the block left in its workspace -- the gated attention
+        output, its 8-bit cast, and the key and value rows of the chunk as the attention read them (views; the tie-out
+        copies them before the next call)."""
+        import torch
+
+        views = self._last.block.stage_views(self._last.workspace)
+        return (out, views["gated"].flatten(1), views["gated_quantized"].view(torch.uint8).flatten(1), views["k"], views["v"])
 
 
 class AttentionGateQuantDecodeBlock(EntryBlock):
@@ -2248,12 +2769,15 @@ class RowArgmaxDecodeBlock(EntryBlock):
 class Fp8ProjectionDecodeBlock(EntryBlock):
     """``cudnn.Fp8ProjectionDecode``: ``out[t, n] = bf16(scale * sum_k activation[t, k] * weight[n, k])`` on the 8-bit codes
     of both operands, fp32 accumulation in a fixed order; one launch per call, from the entry instance of the call's site
-    (one per weight shape), in the form the row names."""
+    (one per weight shape), in the form the row names.  An output column is the product with one weight row, wherever that
+    row stands: the block multiplies on the codes in the row order the load kept, and rows written on a provider's band
+    order carry it to their reader (``weights.BandOrderRows``)."""
 
     name = "Fp8ProjectionDecode"
     what = "the FP8 projection decode step at these weight shapes"
     kernels = (Kernel("fp8_projection", "cuDNN FE", "exact", launches=1, shape="entry"),)  # one launch per call of the block
     stored_weights = True  # the weight is multiplied on its stored 8-bit codes: the loader keeps them for this block
+    any_row_order = True  # ... in the row order the load kept them: nothing of the kernel names a weight row
     _scales = None  # (activation scale, weight scale, device) -> the one-element fp32 tensor the kernel reads: built once per pair
     _site = ""  # of the last call
 
@@ -2433,7 +2957,12 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
             entry(stored.codes.view(torch.float8_e4m3fn), qx.codes.view(torch.float8_e4m3fn), scale, out)
         except NotImplementedError as error:
             raise RuntimeError(f"cudnn.Fp8ProjectionDecode declined the operands of this step: {error}") from error
-        return out
+        return stored.written(out) if isinstance(stored, BandOrderWeight) else out  # the rows say whose order their columns stand in
+
+    def compared(self, out):
+        """The rows with their columns in the checkpoint's order -- the order of the reference's rows, a multiply over the
+        bf16 copy: the rows themselves, unless they were written on codes in a provider's band order."""
+        return out.row_major() if isinstance(out, BandOrderRows) else out
 
 
 class SwigluFp4DecodeBlock(EntryBlock):

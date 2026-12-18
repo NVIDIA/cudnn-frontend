@@ -63,6 +63,25 @@ def _run(*, mask="none", **kw):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_sm90_fp8_runtime_scale_matches_constant(d, output_dtype):
+    """A pass-by-value attn_scale writes the constant plan's bytes (O, Stats, Amax_O); a runtime value <= 0 is refused at
+    execute (the kernel compiles the scale's sign)."""
+    outs = []
+    for runtime in (False, True):
+        g, vp, ws, bufs, tensors = _run(d=d, output_dtype=output_dtype, mask="top_left", runtime_scale=runtime)
+        _check(bufs, "top_left")
+        outs.append({name: bufs[name].clone() for name in ("o", "lse", "amax_o")})
+    for name, static in outs[0].items():
+        assert torch.equal(outs[1][name].view(torch.uint8), static.view(torch.uint8)), f"{name} differs from the constant plan"
+    for bad in (-(d**-0.5), 0.0):
+        vp[tensors["attn_scale"]] = torch.full((1, 1, 1, 1), bad, dtype=torch.float32)
+        with pytest.raises(ValueError, match="attn_scale"):
+            g.execute(vp, ws)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("mask", ["none", "top_left"])
