@@ -48,7 +48,7 @@ A prompt goes through the decode step, one step per prompt token, unless --promp
 passes.  A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds: with
 the 27B checkpoint about 51 GiB of bf16 copies more on the stack native.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
-recorded and replayed, the drafter's passes are launched from Python.  With --model it needs a draft vocabulary
+recorded and replayed, and so are the drafter's passes where their blocks can be recorded.  With --model it needs a draft vocabulary
 (--draft-vocab FILE):
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
 With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
@@ -153,8 +153,8 @@ def _arguments(argv):
         "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row and the row serves the row counts of the run, "
         "on native its attention core and its head are calls of FlashInfer as well, a block the table names no kernel for is a reference "
         "chain or PyTorch's own launches, and the printed table says which.  On native a run with draft tokens records "
-        "its verify step and the decode step of its prompt and replays them; the drafter's passes are launched from Python, and the run says "
-        "so with their count",
+        "its verify step and the decode step of its prompt and replays them, and the drafter's passes too where their blocks can be recorded; "
+        "passes that are launched from Python are named by the run with their count",
     )
     parser.add_argument(
         "--no-capture",
@@ -216,7 +216,7 @@ def _arguments(argv):
         metavar="N",
         help="draft N tokens a step, a whole number from 1 (5 in the commands of the README), and keep those the model would have chosen "
         "itself: speculative decoding for one request.  On the stack native the verify step and the prompt's decode step are recorded and "
-        "replayed, and the drafter's passes are launched from Python.  With --model the checkpoint's drafter, which needs "
+        "replayed, and so are the drafter's passes where their blocks can be recorded.  With --model the checkpoint's drafter, which needs "
         "--draft-vocab; without it the reduced seeded model with a seeded drafter, self-checking.  Beside --speculative-config the client's "
         "object is the one that is read, and the two must name one count",
     )
@@ -364,8 +364,8 @@ def _perf_flags(parser) -> None:
         help="the performance mode: one checked request, a warm-up request, timed requests with nothing but the step inside, then one traced "
         "request and the kernel check on it; prints the decode performance report and writes a report file. Implies one sequence count, the "
         "kernel check, forced steps with the end token ignored, and the text written once, after the report; not with --stack reference. "
-        "With --draft-tokens N: the decode rate at N draft tokens, every step launched from Python (the report says so); --perf-steps then "
-        "counts the new tokens of a request behind its first",
+        "With --draft-tokens N: the decode rate at N draft tokens; the report says what the steps of its timed requests launched from Python, "
+        "by a count; --perf-steps then counts the new tokens of a request behind its first",
     )
     for flag, (default, what) in PERF_COUNTS.items():
         parser.add_argument(flag, type=int, default=None, metavar="N", help=f"with --perf: {what} (default {default})")

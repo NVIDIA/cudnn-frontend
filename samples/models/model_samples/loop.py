@@ -81,6 +81,14 @@ over, and the checks of a run launch the recorded steps again from Python (``tie
 computed is held to that, ids and logits, byte for byte.  Every step with a tap or a call log, the traced pass and
 the checks' own passes are launched from Python.
 
+The passes of a drafter are recorded beside the verify step where the drafter's plans say so too
+(``Session.draft_recordable``): two sequences, the passes of a step behind a verify step and those of the first step
+behind a prompt (:class:`RecordedDraft`).  A step is then two replays and one host read.  The passes read the tensors
+of the recorded verify step and write its window, so they are recorded behind it, replayed beside it alone and
+released with it; what they read at fixed addresses is handed over by the same one writer, counted
+(``Session._hand_over_draft``).  A tap of the drafter's blocks launches the passes from Python, and
+``Session.python_calls`` counts the block calls a session launched from Python: what a report states of a step.
+
 The set of sequences is fixed before the first step: a sequence that reaches its end token stays in the batch, so the number of
 rows, and with it the kernel path, does not change inside a run.  A session keeps no state between two prompt sets other than
 what ``reset`` clears.
@@ -153,6 +161,22 @@ NOT_PLAIN = {
 VERIFY_TAIL = 9
 #: how a line names each kind of recorded step
 RECORDED_KINDS = {"decode": "the step", "verify": "the verify step", "prompt": "the prompt's decode step"}
+#: ... and the recorded passes of a drafter, by the step they are the passes of: every step behind a verify step, and the
+#: first step behind a prompt, whose first pass has one row per sequence
+DRAFT_KINDS = {"draft": "the drafter's passes", "draft_first": "the drafter's passes of a first step"}
+#: why the passes of a drafter are launched from Python where its plans say they could be recorded: a cache without
+#: position rows, and a capacity below the positions the load needs before it records them
+DRAFT_PLAIN_CACHE = (
+    "the drafter's cache of this session is a plain one -- no block of the drafter's plans asks for a pool of pages -- and a recorded pass "
+    "reads the position rows of a pool at fixed addresses"
+)
+DRAFT_CAPACITY = (
+    "the drafter's first pass runs at the rows of a verify step before it is recorded, in a second warm-up step, which needs {need} positions; "
+    "this session was built for {capacity}"
+)
+#: what the one writer outside a recording writes for the recorded passes of a drafter, by name (``Session.handed``)
+DRAFT_ROW, DRAFT_FIRST_INPUTS = "drafter rows of one token", "first row and first id"
+DRAFT_ROWS, DRAFT_INPUTS = "drafter rows of a verify step", "pass-0 inputs"
 
 
 class RouteRefused(ValueError):
@@ -299,6 +323,13 @@ class LaunchGraph:
         except BaseException:
             torch.cuda.set_stream(before)  # the context's exit raised before it put the stream back, or never ran
             raise
+
+    def instantiate(self) -> None:
+        """Make the launchable form of the recorded sequence, now.  A build that keeps the sequence itself (``kept``) makes
+        that form at the first replay otherwise, inside whatever that replay is part of; any other build has made it
+        where the recording ended."""
+        if self.kept:
+            self.graph.instantiate()
 
     def replay(self) -> None:
         self.graph.replay()
@@ -466,6 +497,80 @@ class Recorded:
         return (
             f"{what}: {held['launches']} launches, as the CUDA runtime states the recorded sequence -- {held['held']} of the plan's block "
             f"launches held kernel by kernel, the lookup, {named + ', ' if named else ''}{held['token_choice']} of the token choice, {behind} -- {per}"
+        )
+
+    def release(self) -> None:
+        self.graph.reset()
+
+
+class RecordedDraft:
+    """The drafter's passes of ONE step of speculative decoding recorded as a launch sequence: every pass of the step, the
+    row select between the first and the second, the moves of the drafter's cursors, the stack of the proposals and
+    their copy into the window of the verify step.  One replay stands where a step launched from Python makes
+    ``passes`` x the block calls of a pass.
+
+    ``kind``: ``"draft"``, the passes of a step behind a verify step -- the first at that step's rows, on the final-norm
+    rows and the chosen ids the recorded verify step left at their fixed addresses (``verify.hidden``,
+    ``verify.next_ids``), then the row of the kept token by ``state.kept_index``, and the later passes at one row per
+    sequence --; ``"draft_first"``, the passes of the first step behind a prompt, all at one row per sequence, the first
+    on the two buffers of the state (``DecodeState.first_hidden``, ``first_ids``).  ``wide`` and ``row``: the cursors
+    of the drafter's cache the passes stand on (``wide`` is ``None`` for a first step).  ``verify``: the recorded
+    verify step this sequence was recorded against -- it reads that step's tensors and writes its window, so it is
+    replayed beside that one alone and released with it.
+
+    ``proposals`` ``[sequences, passes]`` int32, ``rows`` (the final-norm rows of every pass) and ``logits`` (what the
+    token choice of every pass was handed) are the tensors the recorded pass returned: every replay writes them again
+    where the pass allocated them, and holding them keeps a later launch of the sequence from using their memory.
+    ``calls``: the block calls of the passes; ``called``: the blocks they called; ``launches``: what the sequence holds
+    as the CUDA runtime states it, held against the drafter's plans (``census.recorded_launches``), or ``None``;
+    ``tail``: ``(selects, moves)``, the launches of the sequence beside its blocks' -- the row select, the stack and
+    the window copy, and the adds and selects that move the cursors."""
+
+    def __init__(self, graph, state, verify, kind, wide, row, out, passes, calls, called, launches=None, seconds=0.0, pool_bytes=0, planned=0, tail=()):
+        self.graph, self.state, self.verify, self.kind, self.wide, self.row = graph, state, verify, kind, wide, row
+        self.passes = passes
+        self.proposals, self.rows, self.logits = out[0], tuple(out[1 : 1 + passes]), tuple(out[1 + passes : 1 + 2 * passes])
+        self.calls, self.called, self.launches, self.seconds, self.pool_bytes = calls, frozenset(called), launches, seconds, pool_bytes
+        self.planned, self.tail = planned, tuple(tail)
+        self.replays = 0
+
+    def replay(self, state: DecodeState, verify: Optional["Recorded"]) -> None:
+        """One replay.  The sequence writes the drafter's cache of the state it was recorded on, reads the tensors of the
+        verify step it was recorded against and writes that step's window: another state or another recorded verify
+        step -- one that was released -- is a ``ValueError`` and launches nothing."""
+        if state is not self.state:
+            raise ValueError(
+                "the recorded passes of a drafter are replayed on the state they were recorded on: this session's state is another one, "
+                "and a replay would write the first"
+            )
+        if verify is not self.verify:
+            raise ValueError(
+                "the recorded passes of a drafter read the tensors of the recorded verify step they were recorded against and write its window: "
+                "this session's recorded verify step is another one, and a replay would read memory that step no longer holds"
+            )
+        self.graph.replay()
+        self.replays += 1
+
+    def text(self) -> str:
+        """What the sequence holds, for the line a run prints behind its load."""
+        selects, moves = self.tail
+        first = self.kind == "draft_first"
+        what = "drafter's passes of a first step recorded" if first else "drafter's passes recorded"
+        per = "replayed once per request, in front of its first verify step" if first else "replayed once per step, in front of the verify step"
+        shape = f"{self.passes} pass{'es' if self.passes != 1 else ''} of {self.calls // self.passes} block calls"
+        behind = (
+            f"{selects} of the loop's own (" + ("" if first else "the row of the kept token, ") + "the proposals side by side, their copy into the window) "
+            f"and {moves} position updates"
+        )
+        if self.launches is None:
+            return (
+                f"{what} ({shape}): by the plan {self.planned} launches of its blocks on kernel rows, then PyTorch's own for the other blocks, {behind} "
+                f"(this installation does not state what the recorded sequence holds); {per}"
+            )
+        held = self.launches
+        return (
+            f"{what} ({shape}): {held['launches']} launches, as the CUDA runtime states the recorded sequence -- {held['held']} of the plan's block "
+            f"launches held kernel by kernel, {held['lookup']} of its lookups, {held['own']} of PyTorch's own for the other blocks, {behind} -- {per}"
         )
 
     def release(self) -> None:
@@ -725,10 +830,21 @@ class Session:
         self.python_reason = "" if self.capture else NOT_ASKED
         #: ... and the decode steps of the prompt of a session with a drafter
         self.prompt_reason = self.python_reason
+        #: of a session with a drafter: the recorded passes of a step behind a verify step and of the first step behind a
+        #: prompt, on the same state and against ``recorded``, with which they are released
+        self.recorded_draft: Optional[RecordedDraft] = None
+        self.recorded_draft_first: Optional[RecordedDraft] = None
+        #: ... and why the drafter's passes are launched from Python; "" while they are replayed, or will be
+        self.draft_reason = self.python_reason
+        #: the block calls this session launched from Python since its last reset: of its steps, of the drafter's passes and
+        #: of its prompt passes, a replay counting none.  A caller reads it at two moments of a request and holds the difference
+        self.python_calls = 0
+        self._drafted: Optional[RecordedDraft] = None  # what the last step replayed for its passes; None: launched from Python
         #: what the one writer outside a recording wrote in front of the replays of the present request, in order:
         #: ``(kind of step, its index in the request, which buffer)`` (``_hand_over``); a reset empties it
         self.handed: List[tuple] = []
-        #: the pairs the host read of the replayed verify steps of the present request (``read``), in order
+        #: the pairs the host read of the replayed verify steps of the present request (``read``), in order, for its checks:
+        #: none of a request whose steps keep nothing for the checks (``reset(recorded=False)``)
         self.pairs_read: List[list] = []
         #: of ``read_tail`` behind a request whose verify steps were replays: what it held, by name
         self.tail_parts: Optional[dict] = None
@@ -1359,14 +1475,22 @@ class Session:
 
     def _recorded_bytes(self) -> int:
         """What this session's recorded step adds to the need of a run, in bytes; 0 for a session that records none
-        (``recordable``) and for a family that states no such figure (``recorded_step_bytes``)."""
+        (``recordable``) and for a family that states no such figure (``recorded_step_bytes``).  A session with a
+        drafter counts every sequence it records, as its run lists them: the verify step, the prompt's decode step
+        and, where the drafter's passes are recorded, their two sequences by the drafter's own figure
+        (``recorded_passes_bytes``)."""
         count = getattr(self.model, "recorded_step_bytes", None)
         if not self.capture or count is None or self.recordable():
             return 0
         if self.drafter is None:
             return count(self.sequences)
         # two recordings: the verify step, at its rows, and -- where it is recorded -- the prompt's decode step
-        return count(self.sequences * self.tokens) + (0 if self.prompt_recordable() else count(self.sequences))
+        need = count(self.sequences * self.tokens) + (0 if self.prompt_recordable() else count(self.sequences))
+        passes = getattr(self.drafter, "recorded_passes_bytes", None)
+        if passes is not None and not self.draft_recordable():
+            # ... and two more: the passes of a step behind a verify step, whose first pass runs at that step's rows, and those of a first step
+            need += passes(self.sequences * self.tokens) + passes(self.sequences)
+        return need
 
     def _tables(self) -> str:
         """The served-by table of this session's step; for a session built with ``draft_tokens=`` the table of its verify
@@ -1448,11 +1572,16 @@ class Session:
             else:  # the step of such a session, behind that prompt step: the drafter's passes, the window, the verify step, the pair
                 self._calls = 0
                 self._speculative_step(None, 0)
+                if self.capture and not self.draft_recordable():
+                    # the passes are to be recorded: one more step, whose first pass runs at the rows of a verify step -- behind the
+                    # first step that pass has run at one row, and its blocks at the wider rows were compiled and never launched
+                    self._calls = 0
+                    self._speculative_step(None, 0)
         self._report.calls_per_step = self._calls
         self.draft_called.clear()  # the warm-up step called every block of the drafter's passes; no request has
         self.reset(fresh=True)
         if self.capture:  # the plan's data decides; the state the first request runs on is recorded here, as a stage of its own
-            self.python_reason = self.prompt_reason = self.recordable()
+            self.python_reason = self.prompt_reason = self.draft_reason = self.recordable()
             if not self.python_reason:
                 with self.stages.stage("capture"):
                     self.record_step()
@@ -1482,13 +1611,14 @@ class Session:
                 self.prompt_record.calls.clear()
         self.tail = self.tail_parts = None
         self.handed, self.pairs_read, self._replayed_open, self._pair_read = [], [], False, None
+        self._drafted = None
         if self.recorded is not None:
             self.recorded.chosen = False  # of a verify step: the window's token 0 is of the request that ended
         steps = self.record_steps if recorded else 0
         if self.record.inputs.shape[0] != steps:  # a request that keeps nothing, or the first one behind it that records again
             self.record, self.prompt_record = self._record(steps), self._prompt_record(steps)
         self._open = False
-        self._calls = 0
+        self._calls = self.python_calls = 0
         self._report.clock.launch.clear()
         self._report.clock.ids.clear()
 
@@ -1527,6 +1657,17 @@ class Session:
         if self.recorded_prompt is not None:
             self.recorded_prompt.release()
             self.recorded_prompt = None
+        self._release_drafts()
+
+    def _release_drafts(self) -> None:
+        """Drop the recorded passes of the drafter: they read the tensors of the recorded verify step, and go with it.  So
+        does what the last step replayed (``draft_passes``): it is one of them, and holds the tensors its pass returned."""
+        for name in ("recorded_draft", "recorded_draft_first"):
+            made = getattr(self, name)
+            if made is not None:
+                made.release()
+                setattr(self, name, None)
+        self._drafted = None
 
     def close(self) -> None:
         """Release the recorded step of a session that is done: the sequence and its pool go now, not when the session is
@@ -1553,7 +1694,7 @@ class Session:
             return self.python_reason
         self.python_reason = self.recordable()
         if self.python_reason:
-            self.prompt_reason = self.python_reason
+            self.prompt_reason = self.draft_reason = self.python_reason
             return self.python_reason
         self._release()  # of another state: a session holds one recorded step of each kind
         state = self.state
@@ -1565,7 +1706,7 @@ class Session:
             cursor = state.step_cursor()
             made = self._record_pass("verify", self.plan, self.tokens, cursor, self._verify_tail, (2, VERIFY_TAIL + cursor.launches()))
         if isinstance(made, str):
-            self.python_reason = self.prompt_reason = made
+            self.python_reason = self.prompt_reason = self.draft_reason = made
             return made
         self.recorded = made
         if self.drafter is not None:
@@ -1577,7 +1718,253 @@ class Session:
                     self.prompt_reason = made
                 else:
                     self.recorded_prompt = made
+            self._record_drafts()
         return ""
+
+    # ------------------------------------------------------------------ the recorded passes of the drafter
+    def draft_recordable(self) -> str:
+        """Whether the drafter's passes of this session's steps can be recorded as launch sequences beside its verify step:
+        ``""``, or why not, in one sentence.  Decided before anything is loaded: where the verify step is recorded
+        (``recordable``), every block of both plans of the drafter says a recorded sequence can hold its calls
+        (``Plan.recordable``), the drafter's cache is a pool of pages -- its position rows are what a recorded pass
+        reads at fixed addresses -- and the capacity holds the second warm-up step of the load, in which the first
+        pass runs at the rows of a verify step before it is recorded.  A session without a drafter has no passes."""
+        if self.drafter is None:
+            return "this session has no drafter"
+        reason = self.recordable()
+        for plan, _ in () if reason else self._draft_kinds():
+            reason = reason or plan.recordable()
+        if reason:
+            return reason
+        if self.cache_page(drafter=True) is None:
+            return DRAFT_PLAIN_CACHE
+        need = self.tokens + 2  # the prompt's step, then two steps that keep one token each: the second writes up to position tokens + 1
+        return DRAFT_CAPACITY.format(need=need, capacity=self.capacity) if self.capacity < need else ""
+
+    def _record_drafts(self) -> None:
+        """Record the drafter's passes behind the verify step that has just been recorded, where they can be
+        (``draft_recordable``): the passes of a step behind a verify step, then those of the first step behind a
+        prompt.  A pass the installation declines leaves both launched from Python, with its sentence
+        (``draft_reason``); the verify step and the prompt's step stay recorded."""
+        self.draft_reason = self.draft_recordable()
+        if self.draft_reason:
+            return
+        for kind, name in (("draft", "recorded_draft"), ("draft_first", "recorded_draft_first")):
+            try:
+                made = self._record_draft(kind)
+            except ValueError:  # a sequence that does not hold the launches of the drafter's plan: neither is kept, and the run is told
+                self._release_drafts()
+                self.draft_reason = f"{DRAFT_KINDS[kind]}, recorded, did not hold the launches of the drafter's plan"
+                raise
+            if isinstance(made, str):
+                self.draft_reason = made
+                self._release_drafts()
+                return
+            setattr(self, name, made)
+
+    def _kept_call(self, kept: list):
+        """``call`` of a recorded pass of the drafter: ``_draft_call``, which also keeps what the LAST call of every pass
+        is handed -- the logits its token choice reads -- by the count of the block calls of a pass, never by a name."""
+        per, made = self.drafter.calls_per_pass(), [0]
+
+        def call(name, index, *operands):
+            made[0] += 1
+            if made[0] % per == 0:
+                kept.append(operands[0])
+            return self._draft_call(name, index, *operands)
+
+        return call
+
+    def _draft_passes(self, wide: Cursor, row: Cursor) -> tuple:
+        """The passes of a step behind a verify step, as they are recorded: what ``_draft`` launches from Python, with
+        nothing selected by a host integer.  Pass 0 at the rows of the verify step, on the final-norm rows and the
+        chosen ids that step's recording holds at fixed addresses, the cache rows from ``wide``; the row of the kept
+        token of every sequence by ``state.kept_index``, which the verify step's own last launches wrote; ``wide``
+        moved on by the kept-count row, to where the next step's pass 0 starts; ``row`` set from the token-0 rows of
+        ``wide``; the later passes at one row on ``row``, each followed by its move; the proposals side by side; their
+        copy into the window behind its token 0.  Returns ``(proposals, the final-norm rows of every pass, the logits
+        of every pass)``, flat.
+
+        The positions the passes are handed are the cursors' host accounts, which name what the rows hold while the
+        pass is recorded; a replay runs no Python.  The account of ``row`` follows the count the kept-count row holds
+        as the host has it (``TokenSlots.held``): none kept on the state a step is recorded on, where the rows are
+        stand-ins -- ``wide`` at position 0, ``row`` at position 1."""
+        state, verify, drafter, weights, cache = self.state, self.recorded, self.drafter, self.draft_weights, self.state.draft
+        logits: list = []
+        call = self._kept_call(logits)
+        start = wide.position
+        rows = [drafter.body(call, weights, cache, verify.hidden, verify.next_ids, start, 0)]
+        last = self._kept_row(rows[0])
+        drafts = [drafter.propose(call, weights, last, 0)]
+        wide.advance(state.slots.kept1[0])  # by the tokens the step before kept, the first included: one count for every sequence
+        self._row_from(wide, row)
+        row.position = start + (state.slots.held or 0) + 1
+        for index in range(1, self.draft_tokens):
+            last = drafter.body(call, weights, cache, last, drafts[-1], row.position, index)
+            rows.append(last)
+            drafts.append(drafter.propose(call, weights, last, index))
+            row.advance()
+        return (self._into_window(drafts), *rows, *logits)
+
+    def _kept_row(self, rows: torch.Tensor) -> torch.Tensor:
+        """Of the final-norm rows of a first pass at the rows of a verify step, the row of the kept token of every
+        sequence: one gather by ``state.kept_index``, where a pass launched from Python takes a view by a host integer."""
+        return rows.index_select(0, self.state.kept_index)
+
+    def _row_from(self, wide: Cursor, row: Cursor) -> None:
+        """The one-token rows of the drafter's cache <- the rows of token 0 of every sequence of ``wide``: two gathers by
+        ``state.kept_base`` and, where the table has lengths, one subtraction -- a pass of one row holds one position
+        where the wide pass holds its tokens.  Three launches, each into the row it writes."""
+        torch.index_select(wide.positions, 1, self.state.kept_base, out=row.positions)
+        torch.index_select(wide.slots, 0, self.state.kept_base, out=row.slots)
+        if row.lengths is not None:
+            torch.sub(wide.lengths, self.tokens - 1, out=row.lengths)
+
+    def _into_window(self, drafts: list) -> torch.Tensor:
+        """The proposals of the passes side by side ``[sequences, passes]`` and their copy into the window of the recorded
+        verify step, behind its token 0: the last two launches of the recorded passes."""
+        proposals = torch.stack(drafts, dim=1)
+        self.recorded.cursor.ids.view(self.sequences, self.tokens)[:, 1:].copy_(proposals)
+        return proposals
+
+    def _draft_first_passes(self, row: Cursor) -> tuple:
+        """The passes of the first step behind a prompt, as they are recorded: every pass at one row per sequence, the
+        first on the two buffers of the state the one writer outside a recording fills (the prompt's last final-norm
+        row, the first new token), the cache rows from ``row``, which every pass moves on.  Returns as
+        ``_draft_passes``."""
+        state, drafter, weights = self.state, self.drafter, self.draft_weights
+        logits: list = []
+        call = self._kept_call(logits)
+        hidden, ids, rows, drafts = state.first_hidden, state.first_ids, [], []
+        for index in range(self.draft_tokens):
+            hidden = drafter.body(call, weights, state.draft, hidden, ids, row.position, index)
+            ids = drafter.propose(call, weights, hidden, index)
+            row.advance()
+            rows.append(hidden)
+            drafts.append(ids)
+        return (self._into_window(drafts), *rows, *logits)
+
+    def _record_draft(self, kind: str):
+        """The drafter's passes of one step recorded on the present state, against its recorded verify step -> the
+        :class:`RecordedDraft`, or -- a pass the installation declined -- the sentence that says so.
+
+        A recording pass launches and nothing runs, so the cursors stand at stand-in positions for it: position 0,
+        whose rows they are set to, and for the one-row passes behind a wide one the position behind it.  The host's
+        side of the pass is put back behind it: the cursors' accounts at the rows they hold, the count of block calls,
+        the blocks a pass called, the tap of a check."""
+        state, k, first = self.state, self.draft_tokens, kind == "draft_first"
+        what = DRAFT_KINDS[kind]
+        row = state.draft_row_cursor()
+        wide = None if first else state.draft_cursor()
+        cursors = [row] if first else [wide, row]
+        for cursor in cursors:
+            cursor.set(0)
+        if first:
+            state.draft_buffers(self.recorded.hidden.shape[1], self.recorded.hidden.dtype)
+        calls, python, called, rows, tap = self._calls, self.python_calls, set(self.draft_called), self._draft_rows, self.draft_tap
+        cuda = self.device.type == "cuda"
+        if cuda:
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+        reserved = torch.cuda.memory_reserved(self.device) if cuda else 0
+        graph = LaunchGraph(self.device)
+        body = (lambda: self._draft_first_passes(row)) if first else (lambda: self._draft_passes(wide, row))
+        started = now()
+        self.draft_tap = None
+        self.draft_called = set()
+        for cursor in cursors:
+            cursor.on = True
+        try:
+            out = graph.record(body)
+        except (RuntimeError, NotImplementedError, ValueError) as error:
+            if cuda:
+                torch.cuda.synchronize(self.device)
+            try:
+                graph.reset()
+            except RuntimeError:
+                pass  # a recording that never began holds nothing to release
+            words = (str(error).splitlines() or [type(error).__name__])[0].split(". ")[0].strip().rstrip(".")
+            return f"the capture of {what} was declined on this installation ({words[:160] or type(error).__name__})"
+        finally:  # the pass ran the passes' Python and no kernel: the host's side of it is put back, the rows hold position 0
+            made, names = self._calls - calls, self.draft_called
+            for cursor in cursors:
+                cursor.on, cursor.position = False, 0
+            self._calls, self.python_calls, self.draft_called, self._draft_rows = calls, python, called, rows
+            self.draft_tap = tap
+        seconds = now() - started
+        pool = max(torch.cuda.memory_reserved(self.device) - reserved, 0) if cuda else 0
+        # the launches beside the blocks': the stack and the window copy, and behind a wide pass the row of the kept token;
+        # then the moves -- an add per row of a cursor and pass, and behind a wide pass its adds and the rows set from it
+        moves = row.launches() * k if first else wide.launches() + row.launches() * k
+        tail = (2 if first else 3, moves)
+        sites = census.recorded_passes(self.draft_plan, self.drafter, k, None if first else self.draft_first_plan)
+        launches, differs, nodes = None, [], graph.nodes()
+        if nodes is not None:
+            held, differs = census.recorded_launches(nodes, sites, copies=tail[0], updates=tail[1])
+            launches = {"launches": held["launches"], "held": held["held"], "lookup": held["lookup"], "own": held["token_choice"]}
+        if differs:
+            graph.reset()
+            raise ValueError(f"the recorded passes of the drafter do not hold the launches of its plan ({what}): " + "; ".join(differs))
+        planned = sum(kernel.launches for site in sites for kernel in site.kernels if kernel.relation == "exact" and kernel.origin != "PyTorch")
+        self.pool_bytes.append(pool)
+        self.pool_of[kind] = max(self.pool_of.get(kind, 0), pool)
+        # launchable here, not at its first replay: the passes of a step behind a verify step are first replayed by the SECOND
+        # step of a request, which a request of one step does not have -- a warm-up of one new token behind the first
+        graph.instantiate()
+        return RecordedDraft(graph, state, self.recorded, kind, wide, row, out, k, made, names, launches, seconds, pool, planned, tail)
+
+    def _draft_replays(self) -> Optional[RecordedDraft]:
+        """The recorded passes the step that is about to run replays, or ``None``: its passes are launched from Python --
+        they are not recorded (``draft_reason``), or a check taps the blocks of the passes (``draft_tap``).  The first
+        step behind a prompt has its own sequence; every other step the sequence of a step behind a verify step --
+        told apart as a step launched from Python tells them apart, by the rows the step before left."""
+        if self.draft_reason or self.draft_tap is not None:
+            return None
+        return self.recorded_draft_first if int(self.state.hidden.shape[0]) == self.sequences else self.recorded_draft
+
+    def _hand_over_draft(self, made: RecordedDraft) -> None:
+        """In front of a replay of the drafter's passes: the one writer, outside a recording, of what they read at fixed
+        addresses, as ``_hand_over`` is of the verify step's -- from the host's account, where it differs, and counted
+        (``handed``).  A step behind a verify step: the rows of its first pass against the position that verify step
+        started at, and that step's final-norm rows and chosen ids where the state does not stand on the tensors of
+        the recorded verify step -- behind a step launched from Python, behind a restored snapshot.  The first step
+        behind a prompt: the row of its passes against the last prompt position, and the two buffers its first pass
+        reads, at EVERY such step -- no account of the host says that their bytes are those of this prompt."""
+        state, step = self.state, ("draft", self.record.count)
+        if made.kind == "draft_first":
+            if made.row.position != state.position - 1:
+                made.row.set(state.position - 1)
+                self.handed.append((*step, DRAFT_ROW))
+            state.first_hidden.copy_(state.hidden)
+            state.first_ids.copy_(state.greedy)
+            self.handed.append((*step, DRAFT_FIRST_INPUTS))
+            return
+        start = state.position - (state.accepted + 1)  # where the verify step in front started: its first row
+        if made.wide.position != start:
+            made.wide.set(start)
+            self.handed.append((*step, DRAFT_ROWS))
+        verify = made.verify
+        if state.hidden is not verify.hidden or state.greedy is not verify.next_ids:
+            verify.hidden.copy_(state.hidden)
+            verify.next_ids.copy_(state.greedy)
+            self.handed.append((*step, DRAFT_INPUTS))
+
+    def _replay_draft(self, made: RecordedDraft) -> torch.Tensor:
+        """The drafter's passes of a step as ONE replay -> the proposals, at their fixed address.  In front of it the
+        hand-over of what the sequence reads; behind it the host's accounts of the two cursors, which the sequence's
+        own launches moved: the wide one stands where this step's verify step starts, the row behind the last pass.
+        The count of block calls and the blocks a pass called are added as the passes launched from Python add them."""
+        state = self.state
+        self._hand_over_draft(made)
+        made.replay(state, self.recorded)
+        if made.wide is not None:
+            made.wide.position = state.position
+            made.row.position = state.position + self.draft_tokens - 1
+        else:
+            made.row.position = state.position - 1 + self.draft_tokens
+        self._calls += made.calls
+        self.draft_called |= made.called
+        return made.proposals
 
     @staticmethod
     def _decode_tail(cursor: Cursor, next_ids: torch.Tensor) -> None:
@@ -1624,6 +2011,7 @@ class Session:
         state, what = self.state, RECORDED_KINDS[kind]
         cursor.set(state.position)
         position, hidden, greedy, verified, calls = state.position, state.hidden, state.greedy, state.verify_steps, self._calls
+        python = self.python_calls
         cuda = self.device.type == "cuda"
         if cuda:  # what the sequence's own pool takes is read off PyTorch's reservation, the cache emptied on both sides
             torch.cuda.synchronize(self.device)
@@ -1657,7 +2045,7 @@ class Session:
                 slots.on = False
             made = self._calls - calls
             state.position, state.hidden, state.greedy, state.verify_steps = position, hidden, greedy, verified
-            self._calls, cursor.position = calls, position
+            self._calls, self.python_calls, cursor.position = calls, python, position
         seconds = now() - started
         pool = max(torch.cuda.memory_reserved(self.device) - reserved, 0) if cuda else 0
         launches, differs = None, []
@@ -1722,6 +2110,20 @@ class Session:
         passes of the drafter launched from Python (a session with a drafter)."""
         return self._report.mixed is not None
 
+    @property
+    def drafted(self) -> bool:
+        """Whether the last step of the request this session has run made its drafter's passes as ONE replay of their
+        recorded sequence, in front of the replay of its verify step."""
+        return self._report.mixed is not None and self._report.drafted is not None
+
+    @property
+    def draft_passes(self) -> Optional[tuple]:
+        """Of the last step, where its drafter's passes were a replay: ``(rows, logits)``, the final-norm rows of every
+        pass and what its token choice was handed, pass by pass, at the addresses the recorded pass allocated -- the
+        next replay writes them again, so a check copies what it keeps.  ``None`` where the passes were launched from
+        Python: a check reads those through ``draft_tap``."""
+        return None if self._drafted is None else (self._drafted.rows, self._drafted.logits)
+
     # ------------------------------------------------------------------ the recorded verify step
     def _hand_over(self) -> None:
         """In front of a replay of the verify step: the ONE writer, outside a recording, of what that step reads at fixed
@@ -1746,18 +2148,29 @@ class Session:
             self.handed.append((*step, "window token 0"))
 
     def _replay_verify(self, force: Optional[torch.Tensor]) -> torch.Tensor:
-        """One step of speculative decoding with its verify step as ONE replay: the drafter's passes, launched from
-        Python; what a step launched from Python has for free (``_hand_over``); the drafted tokens copied into the
-        window behind its token 0; the replay; -> the pair buffer of the state, which the sequence's own two copies
-        wrote in front of its keep.  The record holds what the record of a step launched from Python holds: the window
+        """One step of speculative decoding with its verify step as ONE replay -> the pair buffer of the state, which the
+        sequence's own two copies wrote in front of its keep.  Where the drafter's passes are recorded too
+        (``_draft_replays``), in this order: what a step launched from Python has for free (``_hand_over``, then the
+        drafter's part of it); the passes as ONE replay, whose last launch copies the proposals into the window behind
+        its token 0; the forced tokens over them, where the step is handed some; the record's copies; the replay of
+        the verify step.  Else the passes are launched from Python in front of the hand-over, and the drafted tokens
+        are copied into the window from Python.  The record holds what the record of a step launched from Python holds: the window
         as the lookup read it -- copied before the replay, whose last launches write the window's token 0 --, the
         logits and the chosen ids the replay left, the drafter's proposals.  The state is left as that step leaves it,
         and waits for its count (``accept``)."""
         recorded, record, state = self.recorded, self.record, self.state
-        proposals = self._draft()
-        self._hand_over()
         window = recorded.cursor.ids.view(self.sequences, self.tokens)
-        window[:, 1:].copy_(proposals if force is None else force)
+        drafted = self._draft_replays()
+        python = self.python_calls
+        if drafted is None:  # the passes launched from Python, block call by block call, then the writer and the window
+            proposals = self._draft()
+            self._hand_over()
+            window[:, 1:].copy_(proposals if force is None else force)
+        else:  # the writer, then the passes as ONE replay, whose last launch copies the proposals into the window
+            self._hand_over()
+            proposals = self._replay_draft(drafted)
+            if force is not None:
+                window[:, 1:].copy_(force)
         kept = record.count < record.inputs.shape[0]
         if kept:
             record.proposals[record.count].copy_(proposals)
@@ -1772,7 +2185,10 @@ class Session:
             record.accepted.append(None)
         record.count += 1
         self._calls += recorded.calls
-        self._report.mixed = (None if recorded.launches is None else recorded.launches["launches"], self._report.calls_per_step - recorded.calls)
+        self._report.mixed = (None if recorded.launches is None else recorded.launches["launches"], self.python_calls - python)
+        # the passes were a replay too: what that sequence holds, as the installation states it (0: not stated); else None
+        self._report.drafted = None if drafted is None else 0 if drafted.launches is None else drafted.launches["launches"]
+        self._drafted = drafted
         return state.pair
 
     def _feed_replayed(self, ids: torch.Tensor) -> torch.Tensor:
@@ -1838,6 +2254,10 @@ class Session:
         step, where the prompt was replayed, behind the prompt); and that position.  Every figure is held to arithmetic
         written out from host integers, never to a row of a table.  The parts are kept by name (``tail_parts``).
 
+        Where the passes of the last step were a replay too, two more parts: the rows of the drafter's first pass
+        stand where that step's verify step started, and its one-token rows behind the last pass -- the moves are the
+        sequence's own launches.
+
         The buffers of the verify step hold the end of the request only where its LAST step was a replay.  Behind a
         last step launched from Python (a tap of a check, a traced step) they hold what the last replay left, which
         the next replay is handed over from the host's account (``_hand_over``): those four parts are then not judged
@@ -1857,6 +2277,12 @@ class Session:
                 "kept rows": told and state.kept_index.tolist() == [sequence * self.tokens + kept for sequence in range(self.sequences)],
                 "position rows": told and cursor.position == state.position and cursor.holds(),
             }
+            drafted = self._drafted
+            if drafted is not None and drafted.state is state:
+                start = state.position - (kept + 1)  # where the last verify step started
+                if drafted.wide is not None:
+                    parts[DRAFT_ROWS] = told and drafted.wide.position == start and drafted.wide.holds()
+                parts[DRAFT_ROW] = told and drafted.row.position == start - 1 + self.draft_tokens and drafted.row.holds()
         prompt = self.recorded_prompt
         if self._report.prompt_replayed and prompt is not None and prompt.state is state and self.prompt_record is not None:
             fed = 0 if self.prompt_record.prompt is None else int(self.prompt_record.prompt.shape[1])
@@ -1864,7 +2290,8 @@ class Session:
         self.tail_parts = parts
         if last:
             ids = parts["window token 0"] and parts["kept count"] and parts["kept rows"]
-            self.tail = (ids, parts["position rows"] and parts.get("prompt position rows", True), state.position)
+            rows = parts["position rows"] and parts.get("prompt position rows", True) and parts.get(DRAFT_ROWS, True) and parts.get(DRAFT_ROW, True)
+            self.tail = (ids, rows, state.position)
         else:
             self.tail = (None, parts.get("prompt position rows"), state.position)
         return self.tail
@@ -1872,6 +2299,7 @@ class Session:
     # ------------------------------------------------------------------ run
     def _call(self, name: str, layer: int, *operands):
         self._calls += 1
+        self.python_calls += 1
         block = (self.plan if self._running is None else self._running)[name]  # of the plan of the step that is running
         if self.on_demand is not None:  # a weight the load kept without a bf16 copy: this session's blocks get one for this call
             operands = self.on_demand.operands(operands)
@@ -1923,6 +2351,7 @@ class Session:
         which makes the call and returns what the pass goes on with.  No call of a pass is logged: a traced pass
         feeds its prompt in front of its window."""
         self._calls += 1
+        self.python_calls += 1
         block = self._running[name]
         if self.on_demand is not None:  # the reference of a run's checks: a bf16 copy for this call where the load kept none
             operands = self.on_demand.operands(operands)
@@ -2001,6 +2430,7 @@ class Session:
         was resolved, and made its first launches, at them.  Handed to ``draft_tap`` where the checks of a run set one --
         a tap of the drafter's own plans, never the step's ``tap``, which is built on the model's."""
         self._calls += 1
+        self.python_calls += 1
         self.draft_called.add(name)
         if isinstance(operands[0], torch.Tensor):
             self._draft_rows = int(operands[0].shape[0])
@@ -2044,6 +2474,7 @@ class Session:
         2, tokens]`` of the window and the greedy id after each of its tokens.  The window and the pair are one
         concatenation each; nothing is read."""
         proposals = self._draft()
+        self._drafted = None
         last = self.state.greedy.view(self.sequences, -1)[:, self.state.accepted : self.state.accepted + 1]  # a view by a host integer
         window = torch.cat([last, proposals if force is None else force], dim=1)
         next_ids = self._advance(window.reshape(-1), accept, proposals)
@@ -2247,12 +2678,14 @@ class Session:
     def read(self, ids: torch.Tensor) -> List[int]:
         """The one host read of a step: the chosen ids, 4 bytes per sequence -- or the pair of a step of speculative decoding
         (``speculate``), 8 bytes per token of a sequence.  The list is the caller's own: of the pair of a replayed step
-        the session keeps two copies, one for the count ``accept`` holds and one for the checks, so an edit of what is
-        returned moves neither."""
+        the session keeps a copy for the count ``accept`` holds and, in a request that keeps its steps for the checks,
+        a second one for them (``pairs_read``), so an edit of what is returned moves neither.  A request that keeps
+        nothing for the checks (``reset(recorded=False)``: a timed request) holds the one pair and no history."""
         tokens = ids.tolist()
         if self._replayed_open and self.state is not None and ids is self.state.pair:  # the pair of a replayed step: kept for ``accept``
             self._pair_read = [[list(row) for row in sequence] for sequence in tokens]
-            self.pairs_read.append([[list(row) for row in sequence] for sequence in tokens])
+            if self.record.inputs.shape[0]:  # ... and for the checks of a request that records its steps
+                self.pairs_read.append([[list(row) for row in sequence] for sequence in tokens])
         if not self._report.clock.ids and not self._report.clock.launch:
             self._report.prefill_seconds = now() - self._prefill_start
         else:

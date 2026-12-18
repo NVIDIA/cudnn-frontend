@@ -351,21 +351,30 @@ its plan counted (`recorded step, memory in a pool of its own`). For the two rec
 the sentence counts this arithmetic twice -- at the rows of the verify step, sequences x tokens, and at the
 sequences of the prompt's step: 22 MiB + 2 MiB at one sequence and six tokens of the published model and
 2 MiB + 2 MiB for the two-layer model, which is what the two recordings of such a run took on compute capability
-10.0 (2026-12-16). The run prints what each recording took beside the count (`recorded steps, memory in pools of
-their own`).
+10.0 (2026-12-16). Where the drafter's passes are recorded too, the sentence counts their two sequences
+(`QwenDenseDrafter.recorded_passes_bytes`: one block of 2 MiB, two where the first pass of the sequence runs at five
+rows or more): 2 MiB for the passes of a first step, and for the passes of a step behind a verify step 2 MiB at 1
+to 3 draft tokens and 4 MiB at 4 and 5 -- what those recordings took at one sequence on compute capability 10.0
+(2026-12-17). The run prints what each recording took beside the count (`recorded steps, memory in pools of their
+own`).
 
 No CI lane of this repository runs a recorded step: the stack calls a library that the runners do not have. The cells
 of the GPU test that hold it run where the library is installed.
 
 ### The recorded verify step
 
-A run with draft tokens on the stack `native` records two launch sequences on the state of its session with the
+A run with draft tokens on the stack `native` records launch sequences on the state of its session with the
 drafter, behind the warm-up: the verify step, replayed once per step of speculative decoding, and the decode step of
-its prompt on token 0 of that state, replayed once per prompt token. The passes of the drafter are NOT recorded: they
-are launched from Python, block call by block call, in front of every replay -- `k` passes of 18 block calls in front
-of a verify step, one pass of 15 in front of every prompt token but the first. The run says all of it in the one line
-behind its load (`verify step recorded: ...; prompt step recorded: ...; launched from Python: the drafter's passes --
-...`), the `steps` line of its report names the replay and the block calls beside it, and no rate is printed.
+its prompt on token 0 of that state, replayed once per prompt token. On compute capability 10.0, where every block of
+a draft pass is on a kernel row or is PyTorch's own, the `k` passes of the drafter of a step are recorded too, as
+two sequences: those of a step behind a verify step and those of the first step behind a prompt, each replayed in
+front of the verify step. A step is then two replays and one host read, and no block call of it is launched from
+Python; the one pass of 15 block calls in front of every prompt token but the first stays launched from Python.
+Where blocks of the drafter run on reference chains the passes are NOT recorded: they are launched from Python,
+block call by block call, in front of every replay -- `k` passes of 18 block calls. The run says all of it in the
+one line behind its load (`verify step recorded: ...; prompt step recorded: ...; drafter's passes recorded ...`, or
+`...; launched from Python: the drafter's passes -- ...; the drafter's passes are not recorded: ...`), the `steps`
+line of its report names the replays and the block calls launched from Python beside them, and no rate is printed.
 `--no-capture` launches every block of every step from Python: the same kernels and the same tokens.
 
 A step launched from Python selects three things by a host integer: the row of the kept-count table the fused
@@ -2075,7 +2084,7 @@ the bytes were equal and, beside it, this statement.
 
 **What is not here.** Kernels for every block of the
 drafter: where no kernel row serves a block of its passes it is a reference chain -- on `native` four of the thirteen blocks on compute capability 10.3 and 10.7 and ten on 12.x, on `fe-entries` two on 10.0, six on 10.3 and 10.7 and ten on 12.x --, and an ordinary run with
-draft tokens prints no rate; the performance mode reports one as an orientation figure and says why. A drafter at more than one sequence. Without a drafter nothing decides how many tokens to keep:
+draft tokens prints no rate; the performance mode reports one, as an orientation figure wherever a step of its timed requests was launched from Python, and says why. A drafter at more than one sequence. Without a drafter nothing decides how many tokens to keep:
 the caller says it. One count
 per step for all sequences: a step that keeps another number of tokens per sequence needs a position per sequence
 in the attention blocks, which is not built. A decode step behind a keep: a session built with `draft_tokens=`
@@ -2091,8 +2100,8 @@ steps: the decode steps of its prompt are replayed in front of the traced window
 which the run says beside its kernel verdict; what they launch was compared with a plain session's step in the runs
 above, by the driver of those runs. In `fe-entries`, the attention core, the attention
 layers' out-projection and the MLP's down multiply, which `native` runs on the library's kernels. Recorded passes
-of the drafter: the verify step and the prompt's decode step are recorded and replayed, the drafter's passes are
-launched from Python. A verify step of more than eight tokens per sequence, of more than 16 sequences, or of more than 4 at six tokens
+of the drafter on a class where its blocks run on reference chains: the verify step and the prompt's decode step are
+recorded and replayed there, the drafter's passes are launched from Python. A verify step of more than eight tokens per sequence, of more than 16 sequences, or of more than 4 at six tokens
 and more: declined by name. The verify step
 has run on compute capability 10.0 and, in the GPU cells of this repository's tests (2026-12-15: steps of 6, 12 and
 24 rows on the stack `fe-entries`), on 10.3 and 10.7; every other class is uncovered, not passing. On 10.3 and 10.7
@@ -2174,7 +2183,7 @@ is an `ERROR` before the plan; left to its default, the count follows the schedu
 | `--model`, `--prompt`, `--messages`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in a plain run | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in a plain run |
 | `--no-capture` | recorded on `native` | launch every block of every step from Python: the verify step and the prompt's decode step too. The same kernels and the same tokens |
 | `--dump-census FILE` | -- | not with draft tokens: a usage error. A plain run writes the launch records of a decode step |
-| `--perf`, `--perf-warmup N`, `--perf-steps N`, `--perf-requests N`, `--perf-report FILE`, `--perf-clock-lock MHZ` | -- | the performance mode at this count of draft tokens (the sample README, "The performance mode": "With draft tokens"): the decode rate of the loop, every step launched from Python -- the mode records no step --, which the report says. `--perf-steps` counts the new tokens of a request behind its first. Not with `--stack reference`, `--force-tokens`, a limit flag, several prompts or `--perf-trace-records`; a flag of the mode without `--perf` is a usage error |
+| `--perf`, `--perf-warmup N`, `--perf-steps N`, `--perf-requests N`, `--perf-report FILE`, `--perf-clock-lock MHZ` | -- | the performance mode at this count of draft tokens (the sample README, "The performance mode": "With draft tokens"): the decode rate of the loop, in a report that states what the steps of its timed requests launched from Python, by a count. `--perf-steps` counts the new tokens of a request behind its first. Not with `--stack reference`, `--force-tokens`, a limit flag, several prompts or `--perf-trace-records`; a flag of the mode without `--perf` is a usage error |
 
 A usage error is printed on every host, before anything is imported, with exit code 2. An `ERROR` line of the run -- two
 counts, a `--sequences` other than 1 -- is printed by the run, which starts with its imports and the check that a CUDA
@@ -2396,7 +2405,7 @@ steps' on the same tokens, the first that differs kept token 17. The kernel chec
 sentence asked for about 32.2 GiB.
 
 **What is not here.** The whole drafter on kernels on every GPU: on `native` four of its thirteen blocks are reference chains on compute capability 10.3 and 10.7 and ten on 12.x, on `fe-entries` two on 10.0, six on 10.3 and 10.7 and ten on 12.x. More than one request: `--sequences` is
-accepted at 1. A controlled rate: the performance mode reports the decode rate of a count of draft tokens as an orientation figure and says why. A count or a position per sequence. A recorded pass of the drafter: its passes are launched from Python in front of the recorded verify step, and a run says so in one line, with their count. `--dump-census`. A text equal to a plain
+accepted at 1. A rate of record: the performance mode reports the decode rate of a count of draft tokens with the class its run observed of itself, and a number of record is the median of several controlled runs. A count or a position per sequence. A recorded pass of the drafter in front of a prompt token: that one pass is launched from Python, and a run says so in one line, with its count. `--dump-census`. A text equal to a plain
 run's on a checkpoint. Any GPU class but compute capability 10.0: a run with draft tokens has been made there only, and a class it has
 not run on is uncovered, not passing.
 
