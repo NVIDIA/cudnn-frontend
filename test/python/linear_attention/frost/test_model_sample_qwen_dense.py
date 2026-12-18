@@ -208,7 +208,7 @@ def _in_projection_class() -> bool:
 #: draft pass is on a reference chain on ``native``, so a run with draft tokens records its drafter's passes.  A list of this
 #: module's own, as the one above: on a class the rows name and this list does not, the cells of the runs with draft tokens
 #: fail at what they hold of the drafter until they have run there and the class is added here
-DRAFT_ROW_SCALED_CLASSES = ((10, 0),)
+DRAFT_ROW_SCALED_CLASSES = ((10, 0), (10, 7))
 
 
 def _row_scaled_class() -> bool:

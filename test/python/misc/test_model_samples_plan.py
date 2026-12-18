@@ -27,7 +27,7 @@ MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 GIB = 1024**3
 #: the GPU classes the drafter's four kernel rows of the entries that take or form one scale per row name: a list of this
 #: module's own, on purpose not read from the table, which the cases below hold to it class by class
-DRAFT_ROW_SCALED_CLASSES = ((10, 0),)
+DRAFT_ROW_SCALED_CLASSES = ((10, 0), (10, 7))
 #: the classes those cases resolve the drafter's table on, named by the rows or not: the list above decides what each expects
 DRAFT_PROBED_CLASSES = ((10, 0), (10, 1), (10, 3), (10, 7), (12, 0))
 
