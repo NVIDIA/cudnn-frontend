@@ -439,51 +439,54 @@ def test_sdpa_ragged_decode_stats(cudnn_handle, request, dtype, offset_dtype, us
     graph.validate()
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    # Pin a backend plan: a FROST pass cannot prove this native codegen regression.
+    # Pin backend plans: a FROST pass cannot prove this native codegen regression.
     backend_plans = [i for i in range(graph.get_execution_plan_count()) if is_backend_engine(graph.get_engine_and_knobs_at_index(i)[0])]
     if not backend_plans:
         pytest.skip("no unified backend plan on this device")
-    graph.select_plan(backend_plans[0])
     graph.check_support()
-    print("Ragged Stats backend plan:", graph.get_plan_name_at_index(backend_plans[0]))
-    selected_engine, _ = graph.get_engine_and_knobs_at_index(backend_plans[0])
-    if torch.cuda.get_device_capability() == (10, 7) and s_q == 1 and selected_engine in (10, 18):
-        # NVBug 6813175 affects the native 10X/107 engines (global indices 10/18): their ragged
-        # decode codegen emits a TMEM Stats round-trip wider than the ISA allows. The heuristic
-        # may instead select the working eng8 plan; that must run without this marker. A native
-        # 10/18 plan that builds successfully remains a strict XPASS so its fix is noticed.
-        request.node.add_marker(
-            pytest.mark.xfail(
-                strict=True,
-                raises=cudnn.cudnnGraphNotSupportedError,
-                reason="Selected native 10X/107 ragged-decode plan fails NVRTC (NVBug 6813175)",
-            )
-        )
-    graph.build_plans()
-    workspace = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device="cuda")
-    torch.cuda.synchronize()  # Inputs were created on the torch stream; the fixture handle owns another stream.
-    graph.execute(pack, workspace, handle=cudnn_handle)
-    torch.cuda.synchronize()
+    # The heuristic ranks eng8 first for decode, so the native 10X/107 decode emitters (global
+    # indices 10/18) are run explicitly. Before cuDNN 9.29 they fail NVRTC on ragged s_q == 1
+    # (NVBug 6813175).
+    plans = backend_plans[:1]
+    if s_q == 1 and cudnn.backend_version() >= 92900:
+        plans += [i for i in backend_plans[1:] if graph.get_engine_and_knobs_at_index(i)[0] in (10, 18)]
 
     # Independent fp64 reference; check O as well as every q head's Stats.
     kv_start = 0
-    stats_refs = []
+    o_refs, stats_refs = [], []
     for batch, kv_len in enumerate(kv_lengths):
         q_ref = q_gpu[batch * s_q : (batch + 1) * s_q].double().transpose(0, 1)
         k_ref = k_gpu[kv_start : kv_start + kv_len].double().transpose(0, 1).repeat_interleave(h_q // h_kv, dim=0)
         v_ref = v_gpu[kv_start : kv_start + kv_len].double().transpose(0, 1).repeat_interleave(h_q // h_kv, dim=0)
         scores = (q_ref @ k_ref.transpose(-1, -2)) * d**-0.5
-        o_ref = (scores.softmax(-1) @ v_ref).transpose(0, 1).to(dtype)
-        torch.testing.assert_close(o_gpu[batch * s_q : (batch + 1) * s_q], o_ref, atol=5e-3, rtol=1e-2)
+        o_refs.append((scores.softmax(-1) @ v_ref).transpose(0, 1).to(dtype))
         stats_refs.append(scores.logsumexp(-1).float().unsqueeze(-1))
         kv_start += kv_len
+
+    stats_failures = []
+    for index in plans:
+        name = graph.get_plan_name_at_index(index)
+        print("Ragged Stats backend plan:", name)
+        o_gpu.fill_(float("nan"))
+        stats_gpu.fill_(float("nan"))
+        graph.build_plan_at_index(index)
+        workspace = torch.empty(max(graph.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
+        torch.cuda.synchronize()  # Inputs were created on the torch stream; the fixture handle owns another stream.
+        graph.execute_plan_at_index(pack, workspace, index, handle=cudnn_handle)
+        torch.cuda.synchronize()
+        for batch, o_ref in enumerate(o_refs):
+            torch.testing.assert_close(o_gpu[batch * s_q : (batch + 1) * s_q], o_ref, atol=5e-3, rtol=1e-2, msg=lambda m: f"{name}: {m}")
+        try:
+            torch.testing.assert_close(stats_gpu, torch.stack(stats_refs), atol=1e-4, rtol=1e-4)
+        except AssertionError as e:
+            stats_failures.append(f"{name}: {e}")
 
     # Known issue on older backends (NVBug 6783545). Register only AFTER all O
     # checks, so an unrelated plan/build/output failure is never an expected failure.
     # A backport to an older version is an XPASS that asks us to retire this marker.
     if cudnn.backend_version() < 92700 and s_q == 1 and h_q > h_kv and ragged_stats:
         request.node.add_marker(pytest.mark.xfail(strict=True, raises=AssertionError, reason="cuDNN < 9.27: ragged decode GQA Stats (NVBug 6783545)"))
-    torch.testing.assert_close(stats_gpu, torch.stack(stats_refs), atol=1e-4, rtol=1e-4)
+    assert not stats_failures, "\n".join(stats_failures)
 
 
 # fmt: off
