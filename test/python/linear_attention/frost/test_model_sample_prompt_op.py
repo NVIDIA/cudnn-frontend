@@ -37,7 +37,8 @@ weights:
 The attention layer of these passes is on a kernel row too where a row of the gated attention block serves it -- the same
 GPU class, this stack, one sequence and four: every case of these cells there.  A pass then carries both kernel rows,
 and what counts the rows of a pass counts both (``_kernel_rows``, read from the run's own table of a pass): the line
-``blocks of a pass`` holds two rows, the block's beside the operation's, each judged in its band at every call; the
+``blocks of a pass`` holds the block's row beside the operation's (and beside the in-projection's, in a pass of at most 32
+rows: counted from the plans of the case's passes), each judged in its band at every call; the
 ids of the pass as the run makes it are held to the other side's on the line ``next token``, one more gated line;
 and the traced pass holds the block's kernels of a call in the order of its row with nothing between them.  One pass of
 these cells is not on the block there: the hand-over's pass on the state of a session of verify steps.  The block
@@ -105,7 +106,7 @@ assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{c
 import torch
 sys.path.insert(0, {models!r})
 import model_samples
-from model_samples import census, tie_out
+from model_samples import census, loop, tie_out
 from model_samples.qwen_dense import QwenDense
 
 SEQUENCES, CASES, LAYERS, BLOCK = {sequences}, {cases!r}, {layers}, {block!r}
@@ -150,6 +151,13 @@ for calls in CASES:
     against = tie_out.prompt_checks(session, plain, prompts, kernels=True)
     say(f"[op] case {{SEQUENCES}} x {{' + '.join(str(tokens) for tokens in calls)}} tokens: {{against.judged}} lines gated by their bytes or integers")
     say(against.text())
+    # the kernel rows of the plans of this case's passes, counted from those plans: what its line of the blocks of a pass is held to
+    position, sizes = 0, set()
+    for tokens in calls:
+        sizes.update(size for _, size in loop.prompt_chunks(position, tokens, session.pass_chunk, session.pass_model.page) if size > 1)
+        position += tokens
+    rows = sorted({{name for size in sizes for name, row in session.pass_plan(size).rows.items() if row.band != "same"}})
+    say(f"[op] case rows: the plans of its passes have {{len(rows)}} kernel rows ({{', '.join(rows)}})")
     say(f"[op] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
@@ -293,10 +301,17 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
-    # the operation at every layer and part, against the chain from the chain's own state
+    # the operation at every layer and part, against the chain from the chain's own state -- and beside its row that of the
+    # in-projection, where a part is a pass of at most 32 rows on compute capability 10.0, and that of the gated attention block,
+    # where it serves the attention layer: every kernel row of the plans of the case's passes, as the run counted them from
+    # those plans, inside its band -- and no other count
+    planned = re.search(r"^\[op\] case rows: the plans of its passes have (\d+) kernel rows \((.*)\)$", "\n".join(body), re.MULTILINE)
+    assert planned and BLOCK in planned.group(2).split(", "), "the run prints the kernel rows of the plans of the case's passes, the operation's among them"
+    planned_rows = planned.group(2).split(", ")
+    assert int(planned.group(1)) == len(planned_rows) and (OTHER in planned_rows) == (OTHER in rows), planned.group(0)
     assert named["blocks of a pass"].startswith(
-        f"  blocks of a pass  {_rows_text(rows)} inside their bands against the fp64-accumulated reference chain, "
-    ), "every kernel row of the pass, and no other"
+        f"  blocks of a pass  {_rows_text(planned_rows)} inside their bands against the fp64-accumulated reference chain, "
+    ), f"every kernel row of the plans of the case's passes, and no other: {named['blocks of a pass']}"
     assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     count = len(parts.split(" + ")) if " x " not in parts else int(parts.split(" x ")[0])

@@ -18,6 +18,7 @@ pytestmark = pytest.mark.L0
 _CUTEDSL_GEMM = Path(__file__).resolve().parents[4] / "python/cudnn/gemm/cutedsl"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("major,expected", [(8, False), (9, False), (10, True), (11, True), (12, False)])
 def test_has_tcgen05(major, expected):
     from cudnn.tensor_adapter import has_tcgen05
@@ -25,6 +26,7 @@ def test_has_tcgen05(major, expected):
     assert has_tcgen05(major) is expected
 
 
+@pytest.mark.cpu_only_test
 def test_no_cutedsl_gemm_gate_admits_cc12_by_threshold():
     """Every gate goes through has_tcgen05; a bare threshold on the capability would admit cc 12.x again."""
     bare = re.compile(r"(compute_capability|capability) *< *100|\bmajor *< *10\b")
@@ -39,6 +41,7 @@ def test_no_cutedsl_gemm_gate_admits_cc12_by_threshold():
     assert len(gated) >= 24, sorted(str(p.relative_to(_CUTEDSL_GEMM)) for p in gated)
 
 
+@pytest.mark.cpu_only_test
 def test_no_cutedsl_gemm_test_skip_admits_cc12_by_threshold():
     """The tests' own SM100 skips go through has_tcgen05 too. With a bare threshold a cc 12.x device passes the skip, and the
     API's check_support() then raises the gate's RuntimeError, so the test fails instead of being skipped."""

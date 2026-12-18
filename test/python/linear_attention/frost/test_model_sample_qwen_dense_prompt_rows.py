@@ -262,6 +262,7 @@ def _refusals(out):
     assert any("it serves 1 to 128 sequences; got sequences=129" in line for line in lines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_every_cell_of_this_module_takes_the_gpu_alone(request):
     """A host case, no GPU: every cell of this module that the session runs carries ``gpu_exclusive`` and its group, this one

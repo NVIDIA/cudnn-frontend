@@ -21,6 +21,7 @@ from . import lean_cases
 LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_generated_cases_are_current():
     with open(lean_cases.CASES_PATH) as f:
@@ -28,6 +29,7 @@ def test_generated_cases_are_current():
     assert committed == lean_cases.render(), "regenerate with: python gemm/batch_invariant/lean_cases.py (from test/python)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_every_served_shape_has_a_plan_at_every_batch_size():
     assert lean_cases.partially_declined() == []

@@ -15,6 +15,7 @@ from test_sdpa_bwd_d256_sm100 import _decline_reason
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
 @pytest.mark.parametrize("d,dv", [(192, 128), (256, 256)], ids=["d192", "d256"])
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "thd"])

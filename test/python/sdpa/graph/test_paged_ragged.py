@@ -18,6 +18,7 @@ from sdpa.graph.suites.registry import _model_post
 from sdpa.random_config import ExecConfig
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("block_size", [0, 64], ids=["packed-kv", "paged-kv"])
 @pytest.mark.parametrize("multiplier", [False, True])
@@ -67,6 +68,7 @@ def test_paged_generation_draws_packed_queries(spec):
         assert all(cfg.d_qk <= 128 and cfg.d_v <= 128 for cfg in configs if cfg.is_ragged)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_model_generation_can_page_packed_queries():
     cfg = ExecConfig(is_ragged=True)

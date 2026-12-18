@@ -128,6 +128,7 @@ def _ref(token, w0, w1, offsets, scale, S, N, num_experts, num_groups):
 # --- Analyzer (no GPU needed) ---
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_dual_moe_grouped_matmul_fwd() -> None:
     chain = analyze(_build_graph(9, 2000, 248, 520, 36))
     assert chain.has_moe and chain.is_multi_gemm
@@ -140,6 +141,7 @@ def test_analyzer_detects_dual_moe_grouped_matmul_fwd() -> None:
     assert len(chain.outputs) == 1 and chain.outputs[0].source == "op_2"
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_dual_moe_grouped_matmul_fwd_reduction() -> None:
     chain = analyze(
         _build_graph(
@@ -330,6 +332,7 @@ def _geglu_ref(token, w0, w1, bias0, bias1, offsets, S, N, E, num_groups, cmax=7
     return out
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_dual_moe_geglu() -> None:
     chain = analyze(_build_geglu_graph(9, 2000, 248, 520, 36))
     assert chain.has_moe and chain.is_multi_gemm and chain.num_gemms == 2

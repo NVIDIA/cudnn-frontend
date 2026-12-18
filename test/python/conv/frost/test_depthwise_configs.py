@@ -3,7 +3,8 @@
 
 import pytest
 import cudnn
-from depthwise_test_utils import assignments, facts_for
+from conv_family_test_utils import assert_config_roundtrip
+from depthwise_test_utils import FAMILY, assignments, facts_for
 
 pytestmark = pytest.mark.L0
 
@@ -12,9 +13,7 @@ pytestmark = pytest.mark.L0
 def test_explicit_config_roundtrip(knobs):
     from cudnn.conv.frost.depthwise_configs import SELECTOR
 
-    config = SELECTOR.schema.from_knobs(knobs)
-    assert SELECTOR.schema.to_knobs(config) == knobs
-    assert SELECTOR.schema.from_knobs({int(k): v for k, v in knobs.items()}) == config
+    config = assert_config_roundtrip(FAMILY.schema, knobs)
     SELECTOR.validate(facts_for(), config)
 
 
@@ -28,6 +27,7 @@ def test_bad_fast_config_is_always_rejected(stride):
         SELECTOR.validate(facts_for(stride=stride), config)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mutation", ["missing", "extra", "bool", "range", "variant"])
 def test_malformed_replay_is_rejected(mutation):
     from cudnn.conv.frost.depthwise_configs import SELECTOR
@@ -111,6 +111,7 @@ def test_depthwise_trails_without_applicable_placement_rules(monkeypatch):
     assert all(placement.position("conv_depthwise", facts, config) == placement.TRAIL for config in _fitted_candidates(facts))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("verdict", ["lead", "trail"])
 def test_depthwise_first_measured_candidate_transports_size_verdict(monkeypatch, verdict):
     from cudnn.conv.frost import placement
@@ -126,6 +127,7 @@ def test_depthwise_first_measured_candidate_transports_size_verdict(monkeypatch,
     assert seen == [facts]
 
 
+@pytest.mark.cpu_only_test
 def test_depthwise_unmeasured_candidate_skips_size_policy(monkeypatch):
     from cudnn.conv.frost import placement
 

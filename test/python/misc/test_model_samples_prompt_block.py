@@ -1887,6 +1887,7 @@ CHAIN_KERNEL = (
 GATHER_KERNEL = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int, unsigned int, 2, 2, -2, true>"  # a constructed name of the family
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
 ENGINE_KERNEL = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"  # a kernel of the engine of the operation that serves the recurrence of a pass
+LIBRARY_KERNEL = "nvjet_sm100_qqtst_64x8_128x16_4x1_v_bz_TNT"  # the library's 8-bit multiply of an out-projection of a pass, by a name of its family
 
 
 #: the kernels of the block that the block's own modules define: the family the census gives the stage, the module under
@@ -1933,9 +1934,10 @@ def test_the_census_names_the_blocks_own_kernels_as_their_modules_name_them():
 def _traced(sites, change=None):
     """The launch records of one traced pass over ``sites``, as a trace holds them: per call the kernels of its block -- the
     lookup's gather; the block's eight under their own names, in their order, behind a kernel of PyTorch's (what the
-    adapter prepares for a call); a kernel of the operation's engine between two of its chains'; a kernel of every
-    family a chain declares -- and behind every call the host read of the check.  ``change(calls)`` edits the names
-    of the calls before the records are made: a list of names per call, a name that starts with ``Mem`` a copy."""
+    adapter prepares for a call); the library's multiply, once, where the row of a projection names it; a kernel of the
+    operation's engine between two of its chains'; a kernel of every family a chain declares -- and behind every call
+    the host read of the check.  ``change(calls)`` edits the names of the calls before the records are made: a list
+    of names per call, a name that starts with ``Mem`` a copy."""
     from model_samples import census
     from model_samples.census import Launch
 
@@ -1944,6 +1946,9 @@ def _traced(sites, change=None):
         exact = [kernel for kernel in site.kernels if kernel.relation == "exact"]
         if site.block == "embedding":
             calls.append([GATHER_KERNEL])
+        elif exact and site.entry != BLOCK_ENTRY:  # a row of the decode step in a pass: the one kernel its library launches for a call
+            assert [kernel.id for kernel in exact] == ["cublaslt_fp8_gemm"], f"{site.name}: an exact row this module's traces have no launch for"
+            calls.append([LIBRARY_KERNEL])
         elif exact:
             calls.append([CHAIN_KERNEL, *BLOCK_LAUNCHES])
         elif any(kernel.relation == "engine" for kernel in site.kernels):
@@ -1964,10 +1969,12 @@ def _traced(sites, change=None):
 
 def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_attention_layer():
     """The kernel check of a prompt pass holds the launch records of every block call to the row of its block
-    (``census.TracedPass``).  On compute capability 10.0 a pass over the published layers has both kernel rows: 16
-    calls of the block -- eight launches each, under the block's own names, in the block's order, with nothing
-    between them, behind what the adapter prepares for the call -- and 48 calls of the operation that serves the
-    recurrence, each with a kernel of its engine; the lookup's gather; and the kernels of the chains around them.
+    (``census.TracedPass``).  On compute capability 10.0 a pass of 65 rows over the published layers has three kernel
+    rows on the stack ``native``: 16 calls of the block -- eight launches each, under the block's own names, in the
+    block's order, with nothing between them, behind what the adapter prepares for the call --, 48 calls of the
+    operation that serves the recurrence, each with a kernel of its engine, and 48 calls of the out-projection of a
+    linear-attention layer, each one launch of the library's 8-bit multiply (the in-projection's row ends at 32 rows:
+    its chain); the lookup's gather; and the kernels of the chains around them.
     The names of a trace on that class are the block's census entries.  A call of the block with a kernel missing,
     with a launch or a copy between two of its eight, with its kernels in another order, with the multiply launched
     once, a kernel no pattern names, one of its eight under a symbol of the package that no family of the block
@@ -1999,6 +2006,11 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     assert len(sites) == 421 and len(on_block) == 16 and all(site.entry == BLOCK_ENTRY and site.facts is None and not site.wrong for site in on_block)
     assert len(on_op) == 48 and all([kernel.relation for kernel in site.kernels] == ["engine", "fallback", "fallback"] for site in on_op)
     assert all([kernel.relation for kernel in site.kernels] == ["exact"] * 8 + ["fallback"] for site in on_block)
+    # ... and the out-projection of a linear-attention layer on the library's row of the stack: one exact kernel a call, beside the row's family
+    on_library = [site for site in sites if site.block == "projection.fp8.out"]
+    assert len(on_library) == 48 and all([kernel.id for kernel in site.kernels] == ["cublaslt_fp8_gemm", "cublas"] for site in on_library)
+    assert all([kernel.relation for kernel in site.kernels] == ["exact", "fallback"] and site.entry != BLOCK_ENTRY for site in on_library)
+    assert census.canonical(census.Launch(LIBRARY_KERNEL, "kernel", 0.0, 0.5)) == "cublaslt_fp8_gemm"
 
     def checked(change=None):
         traced = census.TracedPass.of(sites, _traced(sites, change))
@@ -2006,11 +2018,13 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
 
     held, status, sentences = checked()
     assert (status, sentences) == (census.PASS, []), sentences
-    # here every chain launches one kernel per family it declares: 356 chains, 225 of them with a multiply (two families)
-    chains = [site for site in sites if site.block not in ("attention.prompt", "linear_attention.prompt", "embedding")]
-    assert (len(chains), sum(len(site.kernels) for site in chains)) == (356, 356 + 225)
-    launches = 1 + 16 * 9 + 48 * 3 + 356 + 225
-    assert launches == 870 and held.summary() == (
+    # here every chain launches one kernel per family it declares: 308 chains, 177 of them with a multiply (two families) -- the 356 and 225
+    # of a pass of chains less the 48 calls of the out-projection, whose chain is a multiply
+    on_a_row = ("attention.prompt", "linear_attention.prompt", "projection.fp8.out", "embedding")
+    chains = [site for site in sites if site.block not in on_a_row]
+    assert (len(chains), sum(len(site.kernels) for site in chains)) == (356 - 48, 356 - 48 + 225 - 48)
+    launches = 1 + 16 * 9 + 48 * 3 + 48 + 308 + 177
+    assert launches == 822 and held.summary() == (
         f"of a prompt pass: 421 block calls with {launches} launches, each call's held to the row of its block by name; the exact kernels of 16 calls "
         "of several held in the order of their row, with nothing between them; 48 of 48 calls of an operation with an engine of its own launched its "
         "kernels"
