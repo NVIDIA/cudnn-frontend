@@ -2695,11 +2695,16 @@ class _StandInGraph:
     tensors the first pass returned (a replay writes where the recorded pass allocated) and takes the host's side of
     it back, which a replay never moves.  So a replay computes the step from the ids buffer and the cursor's rows, at
     fixed addresses, as a recorded sequence does.  ``session`` is set by the test; ``refuse`` makes the next pass raise
-    behind its last launch; ``stated`` is what ``nodes()`` answers; every graph that was built is in ``built``."""
+    behind its last launch; ``stated`` is what ``nodes()`` answers; every graph that was built is in ``built``.
+
+    As a build that keeps the recorded sequence, the stand-in makes the launchable form of a sequence where it is asked
+    to (``instantiate``) and, where it was not, at the first replay: ``launchable`` is what the test said was running
+    then (``inside``), ``None`` until then."""
 
     session = None
     refuse = None
     stated = None
+    inside = "outside every request"
     built: list = []
 
     @staticmethod
@@ -2708,6 +2713,7 @@ class _StandInGraph:
 
     def __init__(self, device):
         self.device, self.body, self.out, self.replays, self.released = device, None, None, 0, False
+        self.launchable = None
         type(self).built.append(self)
 
     @staticmethod
@@ -2746,8 +2752,13 @@ class _StandInGraph:
         self.body, self.out = body, tuple(torch.zeros_like(t) for t in out)  # what a recorded pass returns holds nothing yet
         return self.out
 
+    def instantiate(self):
+        if self.launchable is None:
+            self.launchable = type(self).inside
+
     def replay(self):
         assert not self.released, "a released sequence is not replayed"
+        self.instantiate()  # a sequence that was not made launchable where it was recorded is, in front of its first launch
         self.replays += 1  # the launch is issued, whatever the pass then does
         session = type(self).session
         state = session.state
@@ -4244,6 +4255,72 @@ def test_a_run_whose_drafter_passes_were_replays_says_what_each_sequence_holds(m
         made = perf_draft.request(session, prompt, 8, sampling.accepted)
         assert made.from_python == len(made.kept) * session._report.calls_per_step
         assert perf_draft.launch_path(session, [made], forced=False) == ("python", perf_draft.FROM_PYTHON, ["launched from Python"])
+
+
+def _mode_on_recorded_passes(monkeypatch, tmp_path, drafted=1, warmup=1, steps=4):
+    """The performance mode with draft tokens on a session that records its drafter's passes, as the program hands it
+    over: behind the checked request and behind the checks of that request, which leave a fresh state and no recorded
+    sequence.  One timed request; the counts are the shortest the mode takes.  Returns ``(the report's data, seen,
+    sequences)``: ``seen`` holds, per request in the run's order, ``(kind, steps, the replays of the four sequences
+    behind it)``, and ``sequences`` the stand-ins of the mode's four recorded sequences, in the order the session
+    records them -- the verify step, the prompt's step, the passes of a step behind a verify step, the passes of a
+    first step.  While a request runs the stand-ins are told its kind (``inside``)."""
+    from model_samples import Environment, perf, perf_draft, sampling
+
+    prompt, seen, live = _prompts_of(6), [], []
+    with _recording(monkeypatch, capacity=6 + steps + 1 + drafted + 2, draft_tokens=drafted, drafter=True, passes=True) as (session, graphs):
+        real = perf_draft.request
+
+        def request(*args, **more):
+            kind = args[5] if len(args) > 5 else more.get("kind", "timed")
+            graphs.inside = kind
+            try:
+                made = real(*args, **more)
+            finally:
+                graphs.inside = _StandInGraph.inside
+            live[:] = [graph for graph in graphs.built if not graph.released]
+            seen.append((kind, len(made.kept), [graph.replays for graph in live]))
+            return made
+
+        monkeypatch.setattr(perf_draft, "request", request)
+        checked = request(session, prompt, steps + 1, sampling.accepted, None, "checked")
+        session.reset(fresh=True)  # what the checks of the checked request leave: every recorded sequence went with its state
+        outcome = perf_draft.run(
+            session,
+            prompt,
+            (checked.ids, checked.kept),
+            perf.Protocol(warmup, steps, 1),
+            sampling.accepted,
+            lambda *lines, **more: None,
+            name="a-checkpoint",
+            facts=_facts(),
+            environment=Environment("1.36.0", "1.36.0", True, "0123456789ab", "2.13.0", "4.8.0"),
+            report=str(tmp_path / "report.json"),
+            held=True,
+            judged=0,
+            traced_steps=2,
+            source="the seeded prompt",
+        )
+        session.close()
+    return outcome.data, seen, live
+
+
+def test_a_short_warm_up_leaves_no_recorded_sequence_to_be_made_launchable_inside_a_timed_request(monkeypatch, tmp_path):
+    """The mode at its shortest counts: 1 draft token, a warm-up request of one new token behind the first, one timed
+    request of four.  The warm-up request is then ONE step, the first behind its prompt: it replays the prompt's step,
+    the verify step and the passes of a first step, and never the passes of a step behind a verify step -- their
+    first replay is the second step of the timed request.  A build that keeps a recorded sequence makes its launchable
+    form at the first replay unless it is asked before, which is work inside the request that replays first.  The
+    session asks for both sequences of the drafter's passes where it records them, so each of the mode's four
+    sequences is launchable before the first timed request starts."""
+    data, seen, sequences = _mode_on_recorded_passes(monkeypatch, tmp_path)
+    assert [kind for kind, _, _ in seen] == ["checked", "warm-up", "timed", "traced"]
+    assert data["protocol"]["launch_path"] == "captured" and data["checks"]["timed_requests"] == "PASS", "the timed request was replays, of the checked tokens"
+    _, steps, (verify, prompt, steady, first) = seen[1]
+    assert (steps, verify, prompt, steady, first) == (1, 1, 6, 0, 1), "the warm-up request never replays the passes of a step behind a verify step"
+    _, steps, (_, _, steady, first) = seen[2]
+    assert steps >= 2 and (steady, first) == (steps - 1, 2), "the timed request does, from its second step on"
+    assert [graph.launchable for graph in sequences] == ["warm-up"] * 4, "no recorded sequence is made launchable inside a timed request"
 
 
 def test_only_a_step_whose_kept_count_is_its_own_and_whose_plan_says_so_is_recorded(monkeypatch):

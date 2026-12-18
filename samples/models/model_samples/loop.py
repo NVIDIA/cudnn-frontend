@@ -307,6 +307,13 @@ class LaunchGraph:
             torch.cuda.set_stream(before)  # the context's exit raised before it put the stream back, or never ran
             raise
 
+    def instantiate(self) -> None:
+        """Make the launchable form of the recorded sequence, now.  A build that keeps the sequence itself (``kept``) makes
+        that form at the first replay otherwise, inside whatever that replay is part of; any other build has made it
+        where the recording ended."""
+        if self.kept:
+            self.graph.instantiate()
+
     def replay(self) -> None:
         self.graph.replay()
 
@@ -1790,6 +1797,9 @@ class Session:
         planned = sum(kernel.launches for site in sites for kernel in site.kernels if kernel.relation == "exact" and kernel.origin != "PyTorch")
         self.pool_bytes.append(pool)
         self.pool_of[kind] = max(self.pool_of.get(kind, 0), pool)
+        # launchable here, not at its first replay: the passes of a step behind a verify step are first replayed by the SECOND
+        # step of a request, which a request of one step does not have -- a warm-up of one new token behind the first
+        graph.instantiate()
         return RecordedDraft(graph, state, self.recorded, kind, wide, row, out, k, made, names, launches, seconds, pool, planned, tail)
 
     def _draft_replays(self) -> Optional[RecordedDraft]:
