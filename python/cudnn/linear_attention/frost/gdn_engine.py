@@ -1371,6 +1371,9 @@ class CompiledGdn:
         dense = (self.piece_bytes // 4, self.piece_bytes // (4 * self.n_heads_out), self.dim_k, 1)
         if tuple(open_piece.stride()) != dense or data_ptr(open_piece) % 16:  # the chain addresses its rows as fp32 by these strides
             raise ValueError(f"{self.plan_name}: open_piece must be dense and 16-byte aligned; got strides {list(open_piece.stride())}")
+        dense = (self.n_heads_out * self.dim_v * self.dim_k, self.dim_v * self.dim_k, self.dim_k, 1)
+        if tuple(state.stride()) != dense or data_ptr(state) % 16:
+            raise ValueError(f"{self.plan_name}: initial_state of a span call must be dense and 16-byte aligned; got strides {list(state.stride())}")
         (long_rows,) = self.piece_carve.carve(data_ptr(open_piece), self.piece_bytes, self.device)
         buffers = dict(
             positions=positions,

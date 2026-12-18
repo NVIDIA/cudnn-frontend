@@ -469,6 +469,7 @@ def stateless_call(
 
 SPAN_NAMES = ("state", "conv_state", "positions", "open_piece")
 OPEN_PIECE_ROWS = 256  # rows of K fp32 values per head: the open piece's start state and its two summaries
+MAX_SPAN_SEQUENCES = 4096  # sequences of one span call, as of one slot call (common/gdp_slot.py)
 
 
 def check_span_binding(heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, conv_state, positions, open_piece, out, device=None, saved=()):
@@ -697,7 +698,7 @@ class GdpBlockFused:
         # the sequences of a span call as slot indices; filled here, so no call writes it on its own stream
         self._rows_of = None
         if self.device_index >= 0 and torch.cuda.is_available():
-            self._rows_of = torch.arange(4096, dtype=torch.int32, device=self.device)
+            self._rows_of = torch.arange(MAX_SPAN_SEQUENCES, dtype=torch.int32, device=self.device)
             torch.cuda.synchronize(self.device)
         self.row_channels = row_channels(self.heads)
         self.out_channels = out_channels(self.heads)

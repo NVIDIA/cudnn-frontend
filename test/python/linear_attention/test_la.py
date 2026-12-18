@@ -5124,7 +5124,9 @@ def test_gdp_span_calls_backward_chains_the_default_op(backend, seq_lens, cuts):
     """The backward of a run of span calls is the caller's: per span, last to first, the default op's forward from the
     state the span was handed and its autograd backward, with the gradient of that state passed to the span in front
     as its final-state gradient.  The gradients summed over the spans are those of the default op's one call to the
-    tolerance of two forwards that round differently; no gradient flows through ``open_piece``."""
+    tolerance of two forwards that round differently, also in the tokens in front of each cut, where a chain that
+    drops the state gradient is far off; the gradient of the first span's state is the one call's.  No gradient
+    flows through ``open_piece``."""
     length = seq_lens[0]
     case = step_case(seq_lens=seq_lens, H=2)
     start = random_state(case)
@@ -5137,9 +5139,9 @@ def test_gdp_span_calls_backward_chains_the_default_op(backend, seq_lens, cuts):
     def leaves(a, b):
         return [t[a * r : b * r].detach().clone().requires_grad_(True) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
 
-    whole = leaves(0, length)
-    o, _ = op("gdp")(*whole, case.cu, n, initial_state=start, **kw)[:2]
-    want = torch.autograd.grad(o, whole, d_o)
+    whole, seed = leaves(0, length), start.clone().requires_grad_(True)
+    o, _ = op("gdp")(*whole, case.cu, n, initial_state=seed, **kw)[:2]
+    *want, want_state = torch.autograd.grad(o, [*whole, seed], d_o)
 
     handed, at = {0: start.clone()}, 0
     state, piece = new_carry(case, 1)
@@ -5148,27 +5150,44 @@ def test_gdp_span_calls_backward_chains_the_default_op(backend, seq_lens, cuts):
         span_call(case, [(0, at, cut)], state, piece, on_device=True)
         handed[cut] = state.clone()
         at = cut
-    got = [torch.zeros_like(t, dtype=torch.float32) for t in whole]
-    d_state = None
     edges = [0, *cuts, length]
-    for a, b in reversed(list(zip(edges[:-1], edges[1:]))):
-        rows = leaves(a, b)
-        seed = handed[a].clone().requires_grad_(True)
-        cu = torch.tensor([0, b - a], dtype=torch.int32, device="cuda")
-        o_r, final = op("gdp")(*rows, cu, n, initial_state=seed, **kw)[:2]
-        outs, grads = ([o_r], [d_o[a:b]]) if d_state is None else ([o_r, final], [d_o[a:b], d_state])
-        *d_rows, d_state = torch.autograd.grad(outs, [*rows, seed], grads)
-        for total, part, r in zip(got, d_rows, (1, n, n, 1, n)):
-            total[a * r : b * r] += part.float()
+
+    def chained(pass_state_gradient):
+        got = [torch.zeros_like(t, dtype=torch.float32) for t in whole]
+        d_state = None
+        for a, b in reversed(list(zip(edges[:-1], edges[1:]))):
+            rows = leaves(a, b)
+            seed = handed[a].clone().requires_grad_(True)
+            cu = torch.tensor([0, b - a], dtype=torch.int32, device="cuda")
+            o_r, final = op("gdp")(*rows, cu, n, initial_state=seed, **kw)[:2]
+            outs, grads = ([o_r], [d_o[a:b]]) if d_state is None or not pass_state_gradient else ([o_r, final], [d_o[a:b], d_state])
+            *d_rows, d_state = torch.autograd.grad(outs, [*rows, seed], grads)
+            for total, part, r in zip(got, d_rows, (1, n, n, 1, n)):
+                total[a * r : b * r] += part.float()
+        return got, d_state
+
+    def error(a, b):
+        return float((a - b.float()).norm() / b.float().norm())
+
+    def near_cuts(t, r):
+        return torch.cat([t[(cut - 8) * r : cut * r] for cut in cuts])
+
+    got, d_state = chained(True)
+    dropped, _ = chained(False)
     for name, a, b in zip(("q", "k", "v", "g", "beta"), got, want):
-        error = float((a - b.float()).norm() / b.float().norm())
-        assert error < 1e-2, f"d{name}: relative error {error:.3e} against the one call"
+        assert error(a, b) < 1e-2, f"d{name}: relative error {error(a, b):.3e} against the one call"
+    assert error(d_state, want_state) < 5e-2, f"d initial_state: relative error {error(d_state, want_state):.3e}"
+    for name, a, lost, b, r in zip(("k", "v"), got[1:3], dropped[1:3], want[1:3], (n, n)):
+        with_state, without = error(near_cuts(a, r), near_cuts(b, r)), error(near_cuts(lost, r), near_cuts(b, r))
+        assert (
+            with_state < 5e-2 and without > 4 * with_state
+        ), f"d{name} in the 8 tokens in front of each cut: {with_state:.3e} chained, {without:.3e} without the state gradient"
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_span_call_refusals(backend):
-    """What a span call refuses.  On the host, by name and before a kernel runs: positions that are negative or no
-    multiple of 64, a missing ``open_piece`` or ``initial_state``, ``state_indices``, a call without ``call_invariant``,
+    """What a span call refuses.  On the host, by name and before a kernel runs: positions that are negative, no
+    multiple of 64 or past the token range, q, g or beta off 16-byte alignment, a missing ``open_piece`` or ``initial_state``, ``state_indices``, a call without ``call_invariant``,
     ``open_piece`` without positions or beside ``open_chunk``, carry buffers of another shape, and a carry buffer that
     shares bytes with an operand.  On the device: such a position gives that sequence NaN rows and leaves the other
     sequences' bytes and the spare rows; offsets that do not partition the call's tokens give every row NaN."""
@@ -5222,6 +5241,13 @@ def test_gdp_span_call_refusals(backend):
         op("gdp")(q, k, v, inside_g, beta, case.cu, case.n, initial_state=shared[: state.numel()].view_as(state), positions=[0, 0], open_piece=piece, **kw)
     with pytest.raises(ValueError, match="alias"):
         op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=shared[64 : 64 + state.numel()].view_as(state), positions=[0, 0], open_piece=aliased, **kw)
+    for name, index in (("q", 0), ("g", 3), ("beta", 4)):
+        rows = [q, k, v, g, beta]
+        flat = torch.zeros(rows[index].numel() + 8, dtype=rows[index].dtype, device="cuda")
+        shift = 4 // rows[index].element_size()
+        rows[index] = flat[shift : shift + rows[index].numel()].view_as(rows[index]).copy_(rows[index])
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            op("gdp")(*rows, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=piece, **kw)
     assert_bitwise("states untouched by the refused calls", state, start)
     assert torch.isnan(piece).all()
 

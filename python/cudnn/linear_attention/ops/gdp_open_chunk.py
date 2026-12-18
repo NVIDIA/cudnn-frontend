@@ -153,7 +153,7 @@ def check_span(
             raise ValueError(f"{name}: {label} must be on q's device ({q.device}); got {tensor.device}")
     if positions.dtype not in (torch.int32, torch.int64) or positions.dim() != 1 or positions.shape[0] != N:
         raise ValueError(f"{name}: positions must be [N] = [{N}] non-negative int32 or int64 token counts, got {positions.dtype} {tuple(positions.shape)}")
-    for label, tensor in (("g", g), ("beta", beta)):  # the chain's launch takes them at this alignment
+    for label, tensor in (("q", q), ("g", g), ("beta", beta)):  # the chain's launch takes them at this alignment
         if tensor.data_ptr() % 16:
             raise ValueError(f"{name}: {label} of a span call must start at a 16-byte aligned address, got data_ptr % 16 = {tensor.data_ptr() % 16}")
     written = [("open_piece", open_piece), ("initial_state", initial_state)]
