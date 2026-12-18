@@ -982,8 +982,12 @@ def compute0_warp_group(
     if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
         channel_active = lane_idx < cutlass.Int32(channel_rows)
         channel_dim = cg0_warp * channel_rows + lane_idx % channel_rows
-    cg0_a_log_exp = cutlass.Float32(1.0)
-    cg0_dt_bias_value = cutlass.Float32(0.0)
+    # Keep the gate defaults and scale in registers for packed PTX.
+    gate_zero = opaque_f32_zero()
+    gate_one = gate_zero + cutlass.Float32(1.0)
+    gate_scale_log2 = gate_one * cutlass.Float32(cfg.gate_scale_log2)
+    cg0_a_log_exp = gate_one
+    cg0_dt_bias_value = gate_zero
     chunk_serial_base = cutlass.Int32(0)
     scheduler_state = PipelineState.start(phase=0)
     tile_idx = cutlass.Int32(bidx)
@@ -1024,7 +1028,7 @@ def compute0_warp_group(
                     if token_idx < batch_seqlen:
                         beta_value = mBeta[batch_start + token_idx, head_idx].to(cutlass.Float32)
                         if cutlass.const_expr(cfg.beta_sigmoid):
-                            beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                            beta_value = sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)
                     sBeta_raw[beta_stage * cfg.b_t + lane_idx] = beta_value
                 bars.mb_beta_ready[beta_stage].arrive()
 
@@ -1064,7 +1068,7 @@ def compute0_warp_group(
                     y0, y1 = fadd2(gate0, gate1, cg0_dt_bias_value, cg0_dt_bias_value)
                     z0, z1 = fmul2(cg0_a_log_exp, cg0_a_log_exp, y0, y1)
                     sig0, sig1 = sigmoid2(z0, z1)
-                    g_log0, g_log1 = fmul2(sig0, sig1, cutlass.Float32(cfg.gate_scale_log2), cutlass.Float32(cfg.gate_scale_log2))
+                    g_log0, g_log1 = fmul2(sig0, sig1, gate_scale_log2, gate_scale_log2)
                     gate0 = g_log0 if token_idx0 < batch_seqlen else cutlass.Float32(0.0)
                     gate1 = g_log1 if token_idx1 < batch_seqlen else cutlass.Float32(0.0)
                 else:

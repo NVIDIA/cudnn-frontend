@@ -211,6 +211,7 @@ class ThdLaunchSpec:
         "cga_tile_m",
         "wave_policy",
         "wave_geometry",
+        "unit_geometry",
         "total_q",
         "total_kv",
         "fixed_batch",
@@ -359,6 +360,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.cga_tile_m = int(plan.cga_tile_m)
     s.wave_policy = getattr(plan, "wave_policy", None)
     s.wave_geometry = getattr(plan, "wave_geometry", None)
+    s.unit_geometry = getattr(plan, "unit_geometry", None)
     s.total_q = None if plan.total_q is None else int(plan.total_q)
     s.total_kv = None if plan.total_kv is None else int(plan.total_kv)
     s.n_q_lens, s.n_kv_lens, s.lens_form = int(plan.n_q_lens), int(plan.n_kv_lens), int(plan.lens_form)
@@ -462,6 +464,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         raise NotImplementedError("cudnn.sdpa: this prepared THD launch requires runtime initial-wave binding; rebuild the extension")
     if s.wave_geometry is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_initial_wave_geometry", False):
         raise NotImplementedError("cudnn.sdpa: this prepared THD launch requires packed initial-wave geometry; rebuild the extension")
+    if s.unit_geometry is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_thd_unit_geometry", False):
+        raise NotImplementedError("cudnn.sdpa: this prepared THD launch requires a packed unit geometry; rebuild the extension")
     if s.origin_specs is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_physical_origins", False):
         raise NotImplementedError("physical THD origins require rebuilding the native extension")
     if s.origin_specs is not None and "thd_origin_caps" in s.index and not getattr(_pybind_module._SdpaThdBinder, "supports_physical_origin_caps", False):
@@ -778,9 +782,13 @@ class KvBlockScales:
         out = []
         for name, i, strides, span, ragged, kv_i in zip(self._names, self._index, self._strides, self._spans, self._ragged, self._kv_index):
             ptr = pack.native.pointer(i)
-            kind, _ = pack.observed_device(i)
+            kind, ordinal = pack.observed_device(i)
             if not ptr or kind == 1:
                 raise ValueError(f"cudnn.sdpa: {name} must be a device buffer")
+            # The native binders take these addresses raw, outside the device check of their Q / K / V roles; an address
+            # with no producer device (kind -1) stays accepted.
+            if kind == 2 and ordinal != pack.device:
+                raise ValueError(f"cudnn.sdpa: {name} must be on CUDA device {pack.device}; it is on CUDA device {ordinal}")
             have = pack.observed_bytes(i)
             if 0 <= have < span:
                 raise ValueError(f"cudnn.sdpa: {name} spans {have} bytes; its declared geometry needs {span}")
@@ -1312,7 +1320,6 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_o_scale=bool(getattr(api, "o_scale", False)),
                 # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
                 use_pdl=bool(getattr(api, "use_pdl", False)),
-                fixup_ctas=s.b * s.qh * s.s_q_max,
                 max_splits=s.split,
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
@@ -1337,7 +1344,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_scale_o_input=not (s.quant is not None and s.quant.sf_sizes),
                 gate=gate_in_combine,
                 dtype_gate=({"bfloat16": "bf16", "float16": "f16"}[gate_dtype] if gate_in_combine else None),
-                # The plan's programmatic-dependent-launch form reaches the combine too (the dense half entries; a split tile
+                # The plan's programmatic-dependent-launch form reaches the combine too (the sink-free dense entries; a split tile
                 # compiled with its griddepcontrol sites releases this pass early, and this pass waits before its first read).
                 **({"use_pdl": True} if getattr(api, "use_pdl", False) else {}),
                 decode_grid=decode_grid,
@@ -2208,7 +2215,8 @@ class PreparedDenseLaunch:
         indices = self._indices
         if indices is None:
             indices = self._prepare_indices(pack.index_of)
-        scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
+        natural = None if self._runtime_scale is None else read_runtime_scale(pack, self._scale_index)
+        scale = None if natural is None else self._runtime_scale(natural)
         if self._combine_gate_index is not None:
             # One native crossing for G's facts, bound to the gated combine for this launch (no sync, no allocation).
             self.spec.combine.gate.bind(facts_of_roles(pack, [self._combine_gate_index])[0])
@@ -2231,20 +2239,25 @@ class PreparedDenseLaunch:
             if bound is None:
                 return  # ragged-Q leg: no addressable token / empty producer -> no launch
             frame, combine_args = bound
-            self.spec.fn(*_with_scale(self.spec, frame, scale))
+            self.spec.fn(*_with_scale(self.spec, frame, scale, natural))
             if not self.spec.fused_split:
                 self.spec.combine.fn(*combine_args)
         else:
-            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int), scale))
+            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int), scale, natural))
 
 
-def _with_scale(spec, frame, scale_log2):
-    """The frame with an execute-time scale (the adapter's runtime_scale_arg units) and its 1 / scale for the bias arms."""
-    if scale_log2 is None:
+def _with_scale(spec, frame, scale, natural):
+    """The frame with an execute-time attn_scale: ``scale`` (the adapter's runtime_scale_arg units) in the log2 slot, or
+    ``natural`` where the host keeps natural units (the SM120 bias host), and 1 / attn_scale for the bias arms, as
+    the constant template computes them."""
+    if scale is None:
         return frame
-    frame[spec.index["scale_softmax_log2"]] = scale_log2
+    if "scale_softmax_log2" in spec.index:
+        frame[spec.index["scale_softmax_log2"]] = scale
+    else:
+        frame[spec.index["scale_softmax"]] = natural
     if "inv_scale_softmax" in spec.index:
-        frame[spec.index["inv_scale_softmax"]] = math.log2(math.e) / scale_log2 if scale_log2 != 0.0 else 1.0
+        frame[spec.index["inv_scale_softmax"]] = 1.0 / natural if natural != 0.0 else 1.0
     return frame
 
 

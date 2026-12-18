@@ -21,11 +21,17 @@ def _is_strict_int(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-def prepare_batch_invariant_moe_weights(
+def require_batch_invariant(batch_invariant):
+    if batch_invariant is not True:
+        raise ValueError(f"unsupported batch_invariant={batch_invariant!r}; expected batch_invariant=True")
+
+
+def moe_prepare_weights(
     fc1,
     fc2,
     *,
     recipe,
+    batch_invariant=False,
     gated=True,
     activation=None,
     activation_params=(),
@@ -42,8 +48,9 @@ def prepare_batch_invariant_moe_weights(
     FP8 requires hidden_states_scale_global and intermediate_scale_global, both encoding multipliers.
     NVFP4 accepts global_scales=(fc1_scales, fc2_scales), intermediate="per_token" or "static", and
     intermediate_scales for the static recipe. FP4 weights may be packed onto an explicit CUDA device.
-    The returned weight object belongs to its forward entry and fixes the activation and numerical recipe.
+    The returned weight object fixes the activation and numerical recipe of moe_forward. Only batch_invariant=True is served.
     """
+    require_batch_invariant(batch_invariant)
     if recipe not in ("bf16", "fp8_per_tensor", "nvfp4", "mxfp4", "mxfp4_mxfp8"):
         raise ValueError(f"unsupported MoE recipe {recipe!r}")
     if not isinstance(fc1, torch.Tensor) or not isinstance(fc2, torch.Tensor):
@@ -181,7 +188,56 @@ def _inputs(x, weights, kind, ids, scales, packed, logits, k, method, bias, fact
     return ids.contiguous(), scales.float().contiguous(), dtype, plan
 
 
-def batch_invariant_moe_bf16_forward(
+def moe_forward(
+    input,
+    weights,
+    topk_ids=None,
+    topk_weights=None,
+    *,
+    batch_invariant=False,
+    packed=False,
+    routing_logits=None,
+    top_k=None,
+    routing_method=None,
+    routing_bias=None,
+    routing_scale=None,
+    finalize=True,
+    local_expert_offset=0,
+    num_experts=None,
+    sf_layout=None,
+):
+    """Run the expert FFNs of a routed MoE layer on [T,H] with weights from moe_prepare_weights, whose recipe selects the path.
+    Supply [T,k] ids and weights or routing_logits=[T,E] and top_k. packed=True uses BF16 routing-weight rounding.
+    bf16: BF16 input; local_expert_offset and num_experts select a local shard, and finalize=False returns GEMM2 rows,
+    expert weights and the flat token-slot map (-1 for dropped slots).
+    fp8_per_tensor: the encoded E4M3 [T,H] matrix.
+    nvfp4, mxfp4, mxfp4_mxfp8: BF16 [T,H] or a prepared activation tuple (codes, block_scales[, per_token_scale]);
+    sf_layout disambiguates linear and 128x4 FP4 block scales.
+    Returns the finalized BF16 output [T,H]. Only batch_invariant=True is served.
+    """
+    require_batch_invariant(batch_invariant)
+    routing = dict(
+        packed=packed, routing_logits=routing_logits, top_k=top_k, routing_method=routing_method, routing_bias=routing_bias, routing_scale=routing_scale
+    )
+    kind = type(weights).__name__
+    if kind == "MoEWeights":
+        if sf_layout is not None:
+            raise ValueError("sf_layout applies only to FP4 weights")
+        return bf16_forward(
+            input, weights, topk_ids, topk_weights, finalize=finalize, local_expert_offset=local_expert_offset, num_experts=num_experts, **routing
+        )
+    if kind not in ("MoEWeightsE4M3", "MoEWeightsFp4"):
+        raise TypeError("weights must come from moe_prepare_weights")
+    if finalize is not True or local_expert_offset != 0 or num_experts is not None:
+        raise ValueError("finalize, local_expert_offset and num_experts apply only to bf16 weights")
+    if kind == "MoEWeightsFp4":
+        return fp4_forward(input, weights, topk_ids, topk_weights, sf_layout=sf_layout, **routing)
+    if sf_layout is not None:
+        raise ValueError("sf_layout applies only to FP4 weights")
+    return fp8_per_tensor_forward(input, weights, topk_ids, topk_weights, **routing)
+
+
+def bf16_forward(
     input,
     weights,
     topk_ids=None,
@@ -234,7 +290,7 @@ def batch_invariant_moe_bf16_forward(
         return TupleDict(gemm2_output=state["y"], expert_weights=scales.to(dtype), expanded_idx_to_permuted_idx=state["dest"].reshape(-1))
 
 
-def batch_invariant_moe_fp8_per_tensor_forward(
+def fp8_per_tensor_forward(
     input,
     weights,
     topk_ids=None,
@@ -261,7 +317,7 @@ def batch_invariant_moe_fp8_per_tensor_forward(
         return TupleDict(output=fused_moe_fp8(input, ids, scales, weights, w_round=packed, plan=plan))
 
 
-def batch_invariant_moe_fp4_forward(
+def fp4_forward(
     input,
     weights,
     topk_ids=None,

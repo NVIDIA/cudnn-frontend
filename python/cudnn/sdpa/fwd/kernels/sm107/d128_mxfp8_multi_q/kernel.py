@@ -42,6 +42,7 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.frost.tile_dsl.mask import _div_up
 from cutlass.base_dsl.typing import Pointer
 from cutlass.experimental.cuda import tensor_map as tmap
 import cuda.bindings.driver as _cuda_driver  # noqa: F401
@@ -56,13 +57,17 @@ from typing import NamedTuple
 # FROST_TEMPLATE_PARAMS before this body runs; the default keeps a plain
 # `import` usable as a standalone driver.
 from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
-from cudnn.sdpa.fwd.config_sm107 import TemplateParams, make_cfg_d128_mxfp8
+from cudnn.sdpa.fwd.config_sm107 import TemplateParams, make_cfg_d64_mxfp8, make_cfg_d128_mxfp8
 from cudnn.sdpa.fwd.kernels.sm107.d128_mxfp8_multi_q import contract as _implementation_contract
 
 TEMPLATE_NAME = _implementation_contract.TEMPLATE_NAME
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-CFG, _TMA = make_cfg_d128_mxfp8(PARAMS)
+# One pipeline, two head-dim geometries (TemplateParams.d_flavor), as sm100/d128_mxfp8_multi_q/kernel.py.
+_MAKE_CFG = {64: make_cfg_d64_mxfp8, 128: make_cfg_d128_mxfp8}
+if PARAMS.d_flavor not in _MAKE_CFG:
+    raise ValueError(f"prefill_d128_mxfp8 (sm107): d_flavor must be 64 or 128; got {PARAMS.d_flavor}")
+CFG, _TMA = _MAKE_CFG[PARAMS.d_flavor](PARAMS)
 # Paged KV (CFG.PAGED_KV): K/V and their F8_128x4 scale-factor pools are addressed through the block tables -- the page
 # id is the TMA batch coordinate of the K/V AND SF descriptors and the tile inside the page the SF tile coordinate (the
 # SM100 sibling's specialization, sm100/d128_mxfp8_multi_q/kernel.py); page -1 past a sequence's live pages is TMA-OOB zero
@@ -1159,7 +1164,7 @@ def _tmaldg_warp_group(
     n_pages_b = cutlass.Int32(0)
     first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
         first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
@@ -1366,7 +1371,7 @@ def _tmaldg_warp_group(
             kv_left = bounds_next.left
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
-                n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
                 first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2 drain — TMA warp cga2 drain at kernel exit (cga2-mma.md).

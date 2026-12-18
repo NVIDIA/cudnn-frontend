@@ -42,6 +42,7 @@ def _served(rows, mismatch, facts):
     return any(mismatch(c, facts) is None for c in rows)
 
 
+@pytest.mark.cpu_only_test
 def test_part_table():
     assert native_sm80.part_mismatch((8, 0), "x") is None and native_sm80.part_mismatch((8, 6), "x") is None and native_sm80.part_mismatch((8, 9), "x") is None
     assert "found SM87" in native_sm80.part_mismatch((8, 7), "x") and "found SM90" in native_sm80.part_mismatch((9, 0), "x")
@@ -50,6 +51,7 @@ def test_part_table():
     assert native_sm80.smem_budget_bytes((8, 0)) == A100 and native_sm80.smem_budget_bytes((8, 6)) == GA10X and native_sm80.smem_budget_bytes((9, 0)) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "dims,tile,fits_ga10x",
     [
@@ -69,6 +71,7 @@ def test_prefill_smem_model(dims, tile, fits_ga10x):
     assert used <= A100 and (used <= GA10X) == fits_ga10x, used
 
 
+@pytest.mark.cpu_only_test
 def test_backward_smem_model_and_levers():
     assert bwd_config.d64_smem_bytes() <= GA10X
     assert bwd_config.envelope_dims(100, 100) == (128, 128) and bwd_config.envelope_dims(160, 128) == (192, 128) and bwd_config.envelope_dims(600, 600) is None
@@ -86,6 +89,7 @@ def test_backward_smem_model_and_levers():
     assert bwd_config.resolved_levers(bwd_config.bwd_params_for_flavor("llama", d_qk=128, d_v=128, qo_stages=1, dq_smem_coalesce=False)) == (1, False)
 
 
+@pytest.mark.cpu_only_test
 def test_sm80_rows_admit_the_named_parts_only():
     fwd, bwd = _family(fwd_engines.ENGINE_SPECS, 80), _family(bwd_engines.ENGINE_SPECS, 80)
     assert fwd and bwd and all(c.sm_extra == frozenset({86, 89}) for c in fwd) and all(c.sm_extra == frozenset({86}) for c in bwd)
@@ -104,6 +108,7 @@ def test_sm80_rows_admit_the_named_parts_only():
     assert all("SM89" in bwd_engines.mismatch(c, _bwd_facts(device_cc=(8, 6))) for c in ada)
 
 
+@pytest.mark.cpu_only_test
 def test_sm80_backward_rows_decline_the_envelopes_that_cannot_fit():
     bwd = _family(bwd_engines.ENGINE_SPECS, 80)
     cc = (8, 6)
@@ -118,6 +123,7 @@ def test_sm80_backward_rows_decline_the_envelopes_that_cannot_fit():
         assert bwd_engines.mismatch(ada, _bwd_facts(device_cc=(8, 9), d_qk=d_qk, d_v=d_v)) is None, (d_qk, d_v)
 
 
+@pytest.mark.cpu_only_test
 def test_thor_rides_the_sm100_rows():
     thor = (11, 0)
     assert thor in fwd_engines._THD_ORIGIN_CCS
@@ -144,6 +150,7 @@ def test_thor_rides_the_sm100_rows():
         assert "requires SM" in bwd_engines.mismatch(_row(bwd_engines.ENGINE_SPECS, name), _bwd_facts(device_cc=thor)), name
 
 
+@pytest.mark.cpu_only_test
 def test_dsl_target_requirement_names_the_part(monkeypatch):
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(buffers, "_cutedsl_has_sm110", lambda: False)
@@ -155,6 +162,7 @@ def test_dsl_target_requirement_names_the_part(monkeypatch):
     assert "SM107 requires a CuTe DSL build supporting sm_107a" in buffers.cutedsl_arch_requirement_error((10, 7))
 
 
+@pytest.mark.cpu_only_test
 def test_sm80_policy_row_delegates_on_every_admitted_part():
     policy = _row(fwd_engines.ENGINE_SPECS, "sdpa_fwd_prefill_sm80")
     for cc in native_sm80.SM80_ROW_PARTS:

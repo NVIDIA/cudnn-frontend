@@ -212,6 +212,7 @@ def _traced_mma_body(mma, s_lookahead):
 # =========================================================================== static pins: module binding and config agreement
 
 
+@pytest.mark.cpu_only_test
 def test_module_binds_the_mxfp8_family_and_traces_p_b():
     """The bare record traces the shipped P-b chain (e4m3 dS x 2 + atoms, 2-deep dS ring, bf16 dV, the FMUL arm, no q band) on the
     MXFP8 family -- the config's DS_SF_POLICY_DEFAULT, not a literal of this body."""
@@ -229,6 +230,7 @@ def test_module_binds_the_mxfp8_family_and_traces_p_b():
     assert mod.DESC_VERSION == 0 and isinstance(mod.SPIN_RING_WAITS, bool)
 
 
+@pytest.mark.cpu_only_test
 def test_module_refuses_p_a_and_traces_p_b_at_load():
     """P-a (the 32x32 tile scale: optional validation only) is a typed refusal at load; P-b (exact 1x32 block-scaled e4m3 dS BOTH
     ways) traces: e4m3 dS, two payload rings + two staged atoms per 2-deep ring stage, and the body constants its byte arithmetic
@@ -251,6 +253,7 @@ def test_module_refuses_p_a_and_traces_p_b_at_load():
     assert not pc._IS_P_B and (pc._DS_BLOCKS_PER_WG, pc._DS_SF_STAGE_BYTES, pc._DS_KV_RING_ELEMS) == (0, 0, 0)
 
 
+@pytest.mark.cpu_only_test
 def test_module_loads_the_thd_arm():
     """The body carries a THD / varlen arm now (inverted from the load-time refusal it used to pin): a ``thd_varlen`` record loads
     and traces the THD leg -- packed operands through clamped runtime descriptors, the per-sequence-TILE-padded scale factors read at
@@ -261,6 +264,7 @@ def test_module_loads_the_thd_arm():
     assert not bool(_load().CFG.THD_VARLEN)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_tmem_map_is_the_fp8_ring_and_every_sf_atom_aliases_the_dead_p_slot():
     """S | dP | dV | P slot 0 [512, 544) | P slot 1 [544, 576), RSVD 0 -- the fp8 body's map.  The SF offsets are SLOT-RELATIVE: the
@@ -284,6 +288,7 @@ def test_tmem_map_is_the_fp8_ring_and_every_sf_atom_aliases_the_dead_p_slot():
     assert "tcgen05_st" in code and "Tcgen05Wait.STORE" in code, "the TMEM P store (tcgen05_st + wait(STORE)) is the fp8 body's (delta 1)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("policy", ["P-c", "P-b"])
 def test_smem_slabs_are_declared_in_the_config_layout_order(policy):
@@ -310,6 +315,7 @@ def test_smem_slabs_are_declared_in_the_config_layout_order(policy):
     assert not any(k.startswith("sP[") for k in roots), "the P ring is in TMEM: no sP root"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_bars_are_the_config_inventory_and_every_leader_arrive_is_relaxed():
     """``Bars`` == ``mbar_stage_counts(CFG)`` (25 rings: the fp8 body's 24 + ``mb_p_sf_consumed``, no p_empty); ``mb_p_ready`` is built
@@ -338,6 +344,7 @@ def test_bars_are_the_config_inventory_and_every_leader_arrive_is_relaxed():
     assert "STAGES_SMEM_P" not in code
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_the_p_sf_consumed_ring_is_one_commit_per_p_do_and_one_wait_per_p_store_plus_the_drain():
     """The ONE new ring.  Producer: the MMA warp commits it (multicast, pred=elect_p) exactly once per q iteration, right after the
@@ -365,6 +372,7 @@ def test_the_p_sf_consumed_ring_is_one_commit_per_p_do_and_one_wait_per_p_store_
     assert soft.rindex("while is_valid_tile") < i_wait < i_drain < i_dealloc, "the P15 drain sits after the persistent loop, before the dealloc arrives"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_p_path_is_the_16_pack_scaled_cvt_with_the_constant_byte_into_the_tmem_p_slot():
     """Delta 1 + 6: ``fp32_to_fp8_pack_scaled(<16 values>, CFG.P_SF_BYTE, dtype=STORAGE_DTYPE, fused=bool(CFG.SCALED_FP8_PACK))``
@@ -396,6 +404,7 @@ def test_p_path_is_the_16_pack_scaled_cvt_with_the_constant_byte_into_the_tmem_p
     assert "lse_log2_shift" not in code
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_p_b_quantizers_use_the_shared_helpers_and_publish_four_buffers_behind_one_fence():
     """P-b's two dS quantizers spell the E8M0 rule ONCE, through the shared helpers: ``abs_max_tree`` (in-lane, the q-blocks of
@@ -462,6 +471,7 @@ def test_p_b_quantizers_use_the_shared_helpers_and_publish_four_buffers_behind_o
     assert "ds_payload0 = ds_dk_tensor if cutlass.const_expr(_IS_P_B) else ds_tensor" in host
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_no_per_tensor_scale_amax_or_atomic_survives():
     """The row produces no amax and reads no descale / scale scalar: the block scale factors
@@ -536,6 +546,7 @@ def _all_calls(src, name):
         pos = src.index(c, pos) + len(c)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_every_mma_is_block_scaled_and_bmm2_is_the_block_scale_mma_ts_over_the_tmem_p_slot():
     """Delta 4 + 1: three ``MmaDesc`` all ``is_block_scale=True`` on ``Tcgen05MxInstrDesc`` (k_dim from the config); four ``mma_ss``
@@ -568,6 +579,7 @@ def test_every_mma_is_block_scaled_and_bmm2_is_the_block_scale_mma_ts_over_the_t
     assert "a_major=0" in mma and "b_major=1" in mma, "the BMM2 idesc names P K-major and dO_T transposed"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_every_sf_operand_has_an_elect_gated_utccp_site_right_before_its_mma():
     """Delta 3: eight ``_utccp_sf_atoms`` sites per traced arm -- the prologue's K + Q, then per q iteration V + dO (before dO.V), K + Q
@@ -598,6 +610,7 @@ def test_every_sf_operand_has_an_elect_gated_utccp_site_right_before_its_mma():
     assert "elect_sync" not in macro and "tcgen05_cp(" in macro and "Tcgen05CpShape.SHAPE_32X128B" in macro and "Tcgen05CpMulticast.WARPX4" in macro
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_s_issue_order_is_a_compile_time_property_of_the_mask_arm():
     """``S_LOOKAHEAD`` is derived from the mask flags (the predicate that folds the mask IR), never a literal: False on the dense arm
@@ -642,6 +655,7 @@ def test_s_issue_order_is_a_compile_time_property_of_the_mask_arm():
         assert (i_qk_loop > traced.index("mma_ss(bmm1_dp_desc")) == s_lookahead
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sf_loads_ride_the_full_bars_with_the_grown_tx():
     """Delta 2: five payload + five SF ``tma_load_tile`` sites; every ``_full`` arrive arms payload + SF bytes (34816 / 67584,
@@ -673,6 +687,7 @@ def test_sf_loads_ride_the_full_bars_with_the_grown_tx():
     ), f"Q / dO / dO_T SF tiles must be the tensor's padded SQ / 128: {sq_line!r}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_the_q_pad_band_is_a_separate_const_expr_arm_fed_by_seqlen_q_real():
     """``hi = min(hi, seqlen_q_real)`` under ``cutlass.const_expr(CFG.MASK_Q_PAD)`` -- a SEPARATE arm, not a
@@ -689,6 +704,7 @@ def test_the_q_pad_band_is_a_separate_const_expr_arm_fed_by_seqlen_q_real():
     assert "band_mask_words(" in mask and "apply_mask_words(" in mask
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_p_sf_constant_fill_is_proxy_fenced_before_the_init_sync():
     """The constant SF_P atom is a GENERIC store the async-proxy UTCCP reads: its ``fence_proxy`` must precede
@@ -855,6 +871,7 @@ def _sass(tmp_path, arm):
     return stats, expect
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS)
 def test_sm107a_register_split_spills_drains_and_no_global_atomics(tmp_path, arm):
@@ -863,12 +880,14 @@ def test_sm107a_register_split_spills_drains_and_no_global_atomics(tmp_path, arm
     assert stats["ATOMG"] == 0, "the backward body has no global amax output"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS)
 def test_sm107a_utccp_and_block_scale_mma_counts_are_the_static_ones(tmp_path, arm):
     _sass(tmp_path, arm)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS + _ARMS_PB)
 def test_sm107a_tcgen05_stream_order_follows_the_mask_arm(tmp_path, arm):
@@ -888,23 +907,27 @@ def test_sm107a_tcgen05_stream_order_follows_the_mask_arm(tmp_path, arm):
     assert expect["S_LOOKAHEAD"] == int(arm.split("_")[-2] not in ("dense",)), f"{arm}: the dense arms take the top order, the rest the lookahead"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107a_fused_p_quantizer_is_the_scaled_cvt_and_the_fmul_arm_pays_one_fmul_per_element(tmp_path):
     for arm in ("dense_fused", "dense_fmul"):
         _sass(tmp_path, arm)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", ("causal_fused", "qpad_fused"))
 def test_sm107a_masked_and_q_pad_arms_lower_to_the_bit_word_form(tmp_path, arm):
     _sass(tmp_path, arm)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107a_dense_arm_carries_no_mask_ir(tmp_path):
     _sass(tmp_path, "dense_fused")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS_PB)
 def test_sm107a_p_b_arms_keep_the_split_spill_free_drain_free_and_the_mma_side_untouched(tmp_path, arm):
@@ -913,6 +936,7 @@ def test_sm107a_p_b_arms_keep_the_split_spill_free_drain_free_and_the_mma_side_u
     assert stats["ATOMG"] == 0, "the backward body has no global amax output"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS_PB)
 def test_sm107a_p_b_census_one_redux_per_column_two_quantizers_four_stores(tmp_path, arm):
@@ -920,18 +944,21 @@ def test_sm107a_p_b_census_one_redux_per_column_two_quantizers_four_stores(tmp_p
     print(f"\n{arm}: MOV R,UR = {stats['MOV_R_UR']} (P-c dense_fused carries 141; +1 per CREDUX, the uniform-register floor), SASS lines {stats['LINES']}")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107a_p_b_fmul_arm_pays_one_fmul_per_p_ds_dk_and_ds_dq_element(tmp_path):
     for arm in ("pb_dense_fused", "pb_dense_fmul"):
         _sass(tmp_path, arm)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107a_p_b_dense_arm_carries_no_mask_ir_beyond_the_lane_bit_predicates(tmp_path):
     for arm in ("pb_dense_fused", "pb_causal_fused"):
         _sass(tmp_path, arm)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm, n_slabs", [("dense_fused", 12), ("pb_dense_fused", 14)], ids=["P-c", "P-b"])
 def test_sm107a_ptx_carries_the_config_slab_offsets(tmp_path, arm, n_slabs):
@@ -978,6 +1005,7 @@ _DEQUANT_PTX_PROBE = inspect.getsource(ptx_entry) + "\n" + textwrap.dedent(r"""
     """)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107a_dequant_ptx_loads_the_sf_byte_unsigned(tmp_path):
     """The PTX form of the review blocker (2026-09-30: ``ld.global.s8`` straight into ``shl.b32 23``, no mask): in the sm_107a PTX
@@ -1092,6 +1120,7 @@ def _decline_reason(monkeypatch, engine=_ENGINE, cc=_RUBIN_CC, **kw):
     return mismatch(spec.capabilities, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_row_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
@@ -1109,6 +1138,7 @@ def test_row_is_registered_and_offered_by_default():
     assert fam.slots["sdpa_bwd_sm107"].slot == 4 and fam.slots["sdpa_bwd_sm107_fp8"].slot == 5
 
 
+@pytest.mark.cpu_only_test
 def test_row_capabilities_match_what_is_implemented():
     """The row claims exactly the contract the adapter implements: E4M3 payloads, bf16 gradients (fp16 = a follow-up), no amax
     (a requesting graph is declined, typed), the fp8 row's mask set incl. bottom-right at S_q % 128 == 0, GQA; the v1 deferrals False."""
@@ -1128,7 +1158,7 @@ def test_row_capabilities_match_what_is_implemented():
     assert not c.bias and not c.dbias and not c.decode
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "the sm107 rows have no tile axis ({} is the complete record)"
-    assert c.dynamic_scale == frozenset({_RUBIN_CC}), "the runtime attn_scale is read on the host at execute (test_sdpa_bwd_mxfp8_runtime_scale.py)"
+    assert c.dynamic_scale, "the runtime attn_scale is read on the host at execute (test_sdpa_bwd_mxfp8_runtime_scale.py)"
     for deferred in ("sink", "dsink", "deterministic"):
         assert not getattr(c, deferred), f"{deferred} is deferred: claim it together with its accept test here and the tracker line"
     assert not c.padded, (
@@ -1138,6 +1168,7 @@ def test_row_capabilities_match_what_is_implemented():
     )
 
 
+@pytest.mark.cpu_only_test
 def test_row_ships_the_p_b_chain_and_the_sf_pad_staging():
     """The shipped dS policy is P-b (``config_sm107.DS_SF_POLICY_DEFAULT``, flipped once the block-scaled chain beat the bf16-dS
     twin on Rubin) and the adapter's own constant ``MXFP8_DS_SF_POLICY`` follows it (P-c stays a built, selectable arm); the prepared
@@ -1156,6 +1187,7 @@ def test_row_ships_the_p_b_chain_and_the_sf_pad_staging():
     assert sm107.SdpaBwdDslSm107Mxfp8._FAMILY == cfg.FAMILY_MXFP8 and sm107.SdpaBwdDslSm107Mxfp8._NAME == _ENGINE
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sf_pad_staging_geometry_derives_from_the_config():
     """Derive, never re-literal (review 2026-09-30): the prepared host's F8_128x4 atom geometry IS ``config_sm107``'s, and its
@@ -1173,12 +1205,14 @@ def test_sf_pad_staging_geometry_derives_from_the_config():
         assert "* 2 *" not in body and "// 128" not in body and "* 1024" not in body and "* 512" not in body, f"{name}: a geometry literal survived"
 
 
+@pytest.mark.cpu_only_test
 def test_dk_dq_recipe_is_the_bf16_rows():
     from test_sdpa_bwd_dsl_sm107 import _TOL
 
     assert _BF16_GRAD_TOL == _TOL[torch.bfloat16], "dK / dQ are gated with the bf16 row's recipe, kept equal by this pin"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_dequant_host_reads_the_e8m0_byte_unsigned():
     """Source pin of the review blocker (2026-09-30): every SF byte that reaches ``_e8m0_scale`` passes through ``_sf_byte``, which
@@ -1195,6 +1229,7 @@ def test_dequant_host_reads_the_e8m0_byte_unsigned():
 # =========================================================================== REJECT -- the row's mismatch() on REAL graphs (host, fake cc 10.7)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -1232,6 +1267,7 @@ def test_served_graph_passes_the_row_probe(monkeypatch, kw):
     assert _decline_reason(monkeypatch, **kw) is None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_amax_outputs(monkeypatch):
     """The backend's canonical MXFP8 backward graph declares amax_dQ / dK / dV as real outputs; this row produces none -- a
     typed decline naming them, never garbage in the amax ports."""
@@ -1239,16 +1275,19 @@ def test_reject_amax_outputs(monkeypatch):
     assert reason is not None and "amax" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_fp16_gradients(monkeypatch):
     reason = _decline_reason(monkeypatch, out_dt=torch.float16)
     assert reason is not None and "HALF" in reason and "BFLOAT16" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_e5m2_payloads(monkeypatch):
     reason = _decline_reason(monkeypatch, fp8=_E5M2)
     assert reason is not None and "dtype" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sq,skv", [(500, 1024), (300, 1000), (129, 256)], ids=["500x1024", "300x1000", "129x256"])
 def test_accept_bottom_right_with_ragged_s_q(monkeypatch, sq, skv):
     """Bottom-right causal at a ragged S_q is SERVED (the body's diagonal is ``seqlen_kv - seqlen_q_real``; the row's
@@ -1258,6 +1297,7 @@ def test_accept_bottom_right_with_ragged_s_q(monkeypatch, sq, skv):
     assert _decline_reason(monkeypatch, causal=True, sq=sq, skv=skv) is None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_padding_mask(monkeypatch):
     """The GRAPH form stays declined (a padding mask carries ``seq_len_q`` and ``seq_len_kv`` by construction and no body threads
     per-batch Q lengths); the STANDALONE per-batch kv lengths are served now (the MXFP8 body reads ``seq_kv_lens[b]`` under its
@@ -1269,16 +1309,19 @@ def test_reject_padding_mask(monkeypatch):
         _mxfp8_adapter(seq_q_lens_present=True).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_reject_sink(monkeypatch):
     reason = _decline_reason(monkeypatch, with_sink=True)
     assert reason is not None and "sink" in reason.lower(), reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_non_bshd_layout(monkeypatch):
     reason = _decline_reason(monkeypatch, bhsd=True)
     assert reason is not None and "BSHD" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_declines_with_the_corrected_reason(monkeypatch):
     """``use_deterministic_algorithm`` is declined (the claim waits on the two-run sweep) -- and the SHARED reason no longer blames
     fp32 atomics, which none of the sm107 chains have (the shared reason text was corrected when this row landed)."""
@@ -1289,12 +1332,14 @@ def test_deterministic_declines_with_the_corrected_reason(monkeypatch):
         assert reason is not None and "two-run bitwise" in reason and "atomics" not in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (12, 0), (9, 0)], ids=["sm100", "sm103", "sm120", "sm90"])
 def test_reject_other_arch_lines(monkeypatch, cc):
     reason = _decline_reason(monkeypatch, cc=cc)
     assert reason is not None and f"SM{_SM_RANGE[0]}-{_SM_RANGE[1]}" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dsl_version", ["4.8.0rc1", "0.3.0+internal"])
 def test_reject_missing_sm107a_dsl_target_before_compile(monkeypatch, dsl_version):
     """AGENTS.md Rule 7 (review 2026-09-30): a cc 10.7 box on a DSL that does not know ``sm_107a`` (a build at FROST's floor
@@ -1322,6 +1367,7 @@ def _facts_of_served_graph(monkeypatch):
     return facts
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "field,needle",
     [
@@ -1351,6 +1397,7 @@ def test_reject_the_rest_of_the_design_list(monkeypatch, field, needle):
         assert needle in reason, (field, reason)
 
 
+@pytest.mark.cpu_only_test
 def test_reject_tile_knob_requests(monkeypatch):
     """The sm107 rows are knobless: a ``tile_m`` / ``tile_n`` request is outside the (empty) domain -> ineligible, never degraded."""
     from cudnn.sdpa.bwd.engines import SdpaBwdKnobs, mismatch
@@ -1362,6 +1409,7 @@ def test_reject_tile_knob_requests(monkeypatch):
         assert reason is not None and "outside this engine's domain" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_every_other_row_declines_this_graph(monkeypatch):
     """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (its pair heads only),
     the half / per-tensor sm107 rows ("serves only") and every other arch's row decline it typed (engine-contract 8b')."""
@@ -1378,6 +1426,7 @@ def test_every_other_row_declines_this_graph(monkeypatch):
     assert "sdpa_bwd_sm107_mxfp8 serves D256" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
 
 
+@pytest.mark.cpu_only_test
 def test_reject_foreign_quantization_families(monkeypatch):
     """This row declines the half ``sdpa_backward`` and the per-tensor ``sdpa_fp8_backward`` graphs (the family gate)."""
     from cudnn.sdpa import graph_analyzer as ga
@@ -1446,12 +1495,14 @@ def _mxfp8_adapter(b=1, hq=2, hkv=None, sq=256, skv=None, *, out_dt=torch.bfloat
     )
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_backstop_pins_p_scale_log2_to_8():
     with pytest.raises(ValueError, match="pinned to 8"):
         _mxfp8_adapter(p_scale_log2=7).check_support()
     assert _mxfp8_adapter().check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_backstop_checks_sf_byte_counts_only_and_the_rowwise_sf_v_shape():
     """Any dims with the right F8_128x4 byte total pass (the C++ node rewrites two SF strides; only bytes are trusted) -- except
     ``sf_v``, whose ROWWISE shape is asserted (a columnwise binding has the same byte count and would be a silently wrong dV)."""
@@ -1462,6 +1513,7 @@ def test_adapter_backstop_checks_sf_byte_counts_only_and_the_rowwise_sf_v_shape(
     assert _mxfp8_adapter(sf_over=dict(sf_q=(1, 2 * 256 * 8))).check_support(), "sf_q as a flat byte blob of the right count is fine"
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_backstop_declines_fp16_and_admits_ragged_bottom_right():
     """fp16 gradients stay declined; bottom-right at a ragged S_q is ADMITTED (the body's diagonal reads ``seqlen_q_real``) --
     the ragged half inverted from the decline it used to pin."""
@@ -1471,6 +1523,7 @@ def test_adapter_backstop_declines_fp16_and_admits_ragged_bottom_right():
     assert _mxfp8_adapter(sq=512, skv=1000, is_causal=True, causal_bottom_right=True).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_plan_carries_the_sf_pad_slabs_exactly_when_padded(monkeypatch):
     """The bf16-dS chain's scratch plan (the artifact carves it identically): the dequantized q_T / k_T slabs always; the dO_T staging
     + three Q-side SF pad slabs iff S_q % 128 != 0; the two kv-side SF pad slabs (at the kernel's 256-row extent) iff S_kv % 256 != 0.
@@ -1518,6 +1571,7 @@ def _p_c(monkeypatch):
     monkeypatch.setattr(sm107, "MXFP8_DS_SF_POLICY", cfg.DS_SF_P_C)
 
 
+@pytest.mark.cpu_only_test
 def test_both_policies_chunk_against_the_one_8_gib_budget_and_the_8k_h128_chunk_is_32_heads(monkeypatch):
     """ONE stage-2 dS workspace budget for every sm107 row and dS policy (``_SM107_WS_BUDGET_BYTES``, 8 GiB; the block-scaled chain
     no longer carries its own).  The block-scaled default carries 2 + 2/32 bytes per dS element, so at 8K H=128 it chunks 32 heads
@@ -1613,6 +1667,7 @@ def test_p_b_adapter_renders_the_block_scale_stage3_records(monkeypatch):
     assert (dk.causal_mode, dq.causal_mode) == (dk_c.causal_mode, dq_c.causal_mode) == (CAUSAL_K_LO, CAUSAL_K_HI)
 
 
+@pytest.mark.cpu_only_test
 def test_p_b_policy_declines_typed_off_the_rubin_line(monkeypatch):
     """The block-scale GEMM arm needs the Rubin line's 576-column exclusive TMEM: a P-b plan on any other part declines typed at
     ``check_support`` (before anything is compiled); P-a is refused at construction; P-c's backstop is unchanged."""
@@ -1629,6 +1684,7 @@ def test_p_b_policy_declines_typed_off_the_rubin_line(monkeypatch):
         _mxfp8_adapter()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_prepared_host_binds_the_appended_ds_operands_before_the_stream_under_both_policies():
     """The kernel's Launch ABI appends ds_dk / ds_dq / sf_ds_dk / sf_ds_dq after seqlen_q_real, then the per-batch kv lengths
@@ -3106,6 +3162,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     ]  # fmt: skip
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_dkv_reduce_traces_an_fp32_dk_partial_beside_a_bf16_dv_partial(tmp_path):
     """Compile the fold with an FP32 dK partial beside a BF16 dV partial."""

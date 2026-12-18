@@ -27,7 +27,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seqlen-q", type=int, default=4096, help="number of query rows (default: 4096)")
     parser.add_argument("--seqlen-kv", type=int, default=5120, help="number of KV rows (default: 5120)")
-    parser.add_argument("--heads", "--nheads", dest="heads", type=int, default=64, choices=[64, 128], help="query heads (default: 64)")
+    parser.add_argument("--heads", "--nheads", dest="heads", type=int, default=64, choices=[64, 96, 128], help="query heads (default: 64)")
     parser.add_argument("--head-dim", type=int, default=512, choices=[512, 576], help="QK head dimension (default: 512)")
     parser.add_argument("--topk", "--k", dest="topk", type=int, default=640, help="logical sparse K (default: 640)")
     parser.add_argument(
@@ -53,11 +53,6 @@ def validate_args(args):
         raise ValueError("warmup must be nonnegative and repeat must be positive")
     if args.indexer_topk > args.topk:
         raise ValueError(f"indexer_topk ({args.indexer_topk}) must not exceed topk ({args.topk})")
-    if args.heads == 128:
-        if args.head_dim != 512:
-            raise ValueError("H128 supports only head_dim=512")
-        if args.indexer_topk == 2048:
-            raise ValueError("H128 supports indexer_topk only in {0, 512, 1024}")
 
 
 def make_inputs(args, device):

@@ -434,9 +434,10 @@ def _launch(
 ):
     """Build the kernel's views and launch it; traced inside :func:`host`, :func:`host_bias`, :func:`host_scores` or
     :func:`host_fp8` (``fp8``: the kernel's per-tensor scale tensors)."""
-    # Dense extents and the THD batch are fixed by this tile's scheduler. Packed
-    # capacities, strides, addresses, lengths and the unit envelope remain per-call.
-    _, _, _, sq, skv, _ = problem_size
+    # A persistent THD launch indexes metadata with the bound batch. Packed tensors still have a single plane.
+    live_b, _, _, sq, skv, _ = problem_size
+    dynamic_thd = kernel.thd_varlen and getattr(kernel, "persistent", False)
+    n_batch = live_b if dynamic_thd else kernel.b
     batch = 1 if kernel.thd_varlen else kernel.b
     caps = (sq, skv, skv, sq, sq)
     if cutlass.const_expr(kernel.thd_origins is not None):
@@ -454,17 +455,18 @@ def _launch(
     kv_batch = n_pages if kernel.page_size else batch
     # NVFP4 K/V: packed bytes, two values each.
     pack = 2 if cutlass.const_expr(getattr(kernel, "nvfp4_kv", False)) else 1
+    v_rows = kernel.page_size if kernel.page_size else caps[2]
     k = bhsd(k_ptr, kernel.h_kv, kv_rows, d_qk // pack, k_strides, kv_batch)
-    v = bhsd(v_ptr, kernel.h_kv, kernel.page_size if kernel.page_size else caps[2], d_v // pack, v_strides, kv_batch)
+    v = bhsd(v_ptr, kernel.h_kv, v_rows, d_v // pack, v_strides, kv_batch)
     o = bhsd(o_ptr, kernel.h_q, caps[3], d_v, o_strides, batch * kernel.split_kv)
-    # kv_scale_th: the per-key scales as (batch-or-page, row, head) views over K's row extents. NVFP4: the E4M3 block
-    # scales as (batch-or-page, row, head, D / 16) byte views.
+    # kv_scale_th: the per-key scales as (batch-or-page, row, head) views over K's / V's row extents (ragged: each
+    # port's token capacity). NVFP4: the E4M3 block scales as (batch-or-page, row, head, D / 16) byte views.
     th = {}
     if cutlass.const_expr(getattr(kernel, "kv_scale_th", False)):
         sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides = sf
         th = {
             "sf_k": cute.make_tensor(sf_k_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv), stride=sf_k_strides)),
-            "sf_v": cute.make_tensor(sf_v_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv), stride=sf_v_strides)),
+            "sf_v": cute.make_tensor(sf_v_ptr, cute.make_layout((kv_batch, v_rows, kernel.h_kv), stride=sf_v_strides)),
         }
     if cutlass.const_expr(getattr(kernel, "nvfp4_kv", False)):
         sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides = sf
@@ -476,7 +478,8 @@ def _launch(
     def stats_view(stats_ptr):
         strides = lse_strides
         if cutlass.const_expr(kernel.thd_varlen and not split_partials):
-            strides = (0, cutlass.Int64(kernel.thd_lse_head_stride), 1) if lse_head_major else (0, 1, kernel.h_q)
+            pitch = lse_ext if dynamic_thd else cutlass.Int64(kernel.thd_lse_head_stride)
+            strides = (0, pitch, 1) if lse_head_major else (0, 1, kernel.h_q)
         # A batch-invariant split's Stats slab holds (ms, L): twice the split-major planes.
         planes = batch * kernel.split_kv * (2 if cutlass.const_expr(getattr(kernel, "bi_split", False)) else 1)
         return cute.make_tensor(stats_ptr, cute.make_layout((planes, kernel.h_q, caps[4]), stride=strides))
@@ -500,14 +503,16 @@ def _launch(
     )
     thd_q_lens = thd_kv_lens = None
     if cutlass.const_expr(kernel.thd_varlen):
-        thd_q_lens = cute.make_tensor(thd_q_lens_ptr, cute.make_layout((kernel.b + (thd_lens_form & 1),), stride=(1,)))
-        thd_kv_lens = cute.make_tensor(thd_kv_lens_ptr, cute.make_layout((kernel.b + ((thd_lens_form >> 1) & 1),), stride=(1,)))
+        thd_q_lens = cute.make_tensor(thd_q_lens_ptr, cute.make_layout((n_batch + (thd_lens_form & 1),), stride=(1,)))
+        thd_kv_lens = cute.make_tensor(thd_kv_lens_ptr, cute.make_layout((n_batch + ((thd_lens_form >> 1) & 1),), stride=(1,)))
     offsets = [None] * 5
     if cutlass.const_expr(kernel.thd_origins is not None):
         # A plain range: this helper is traced inside the host, outside the DSL preprocessor.
         for port in range(5):
             if cutlass.const_expr(kernel.thd_origins[port] is not None):
-                offsets[port] = cute.make_tensor(thd_origin_ptrs[port], cute.make_layout((kernel.b + 1,), stride=(1,)))
+                offsets[port] = cute.make_tensor(thd_origin_ptrs[port], cute.make_layout((n_batch + 1,), stride=(1,)))
+    if dynamic_thd:
+        th["thd_schedule"] = (live_b, n_thd_units)
     if cutlass.const_expr(kernel.page_size > 0):
         table_shape = (kernel.b, (kernel.s_kv + kernel.page_size - 1) // kernel.page_size)
         table = cute.make_tensor(block_table_ptr, cute.make_layout(table_shape, stride=table_strides))
@@ -556,6 +561,7 @@ def _launch(
                 stream,
                 score_max=score_max,
                 score_sum_exp=score_sum_exp,
+                **th,
             )
         else:
             kernel(

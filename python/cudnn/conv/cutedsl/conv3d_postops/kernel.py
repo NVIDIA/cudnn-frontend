@@ -1330,7 +1330,7 @@ def _conv3d_postops_kernel(
             prims.tcgen05_dealloc(tmem_ptr, num_tmem_cols, group=_cta_group)
 
 
-_conv3d_postops_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_conv3d_postops_kernel.set_name_prefix("cudnn")
 
 
 def _coordinate_divisor(value, wide_index: bool):

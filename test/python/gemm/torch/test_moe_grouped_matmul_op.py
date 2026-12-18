@@ -76,6 +76,7 @@ def _fresh_handle_cache(monkeypatch, op):
     monkeypatch.setattr(op, "_cudnn_handles", {}, raising=False)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_handle_cache_is_thread_local_and_pinned_to_the_token_device(monkeypatch):
     """Each host thread gets its own handle, created on the token's GPU and bound to that thread's stream."""
@@ -138,6 +139,7 @@ def test_handle_cache_is_thread_local_and_pinned_to_the_token_device(monkeypatch
         assert {s for h, s in bindings if h == handle} == {stream}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_handle_cache_reuses_the_handles_of_exited_threads(monkeypatch):
     """Short-lived workers must not leave one native handle each behind: a finished thread's handle

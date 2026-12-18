@@ -12,7 +12,7 @@ from cudnn.sdpa.fwd import config_sm120, engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm120 import quantized_general_contract as quant
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 # owner, quantization flags, legacy id, owner id
 OWNERS = {"fp8": (quant.FP8, dict(is_fp8=True), 20507, 20542), "mxfp8": (quant.MXFP8, dict(is_mxfp8=True), 20518, 20543)}

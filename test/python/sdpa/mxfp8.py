@@ -102,6 +102,9 @@ class GraphBwdUid(IntEnum):
     dV_amax = 122
     sink_token = 123
     dSink_token = 124
+    dropout_mask = 125
+    dropout_scale = 126
+    dropout_scale_inv = 127
 
 # Helper to compare tensors with detailed output
 def compare_tensors(actual, expected, atol, rtol, tag, disp_elems=10):
@@ -366,7 +369,7 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
                        cudnn_itype=cudnn.data_type.FP8_E4M3,
                        cudnn_otype=cudnn.data_type.HALF,
                        left_bound=None, right_bound=None, diag_align=None,
-                       with_sink_token=False):
+                       with_sink_token=False, with_dropout_mask=False):
     # Compute padded dimensions for F8_128x4 scale factors
     s_qo_padded = ceil_div(s_qo, 128) * 128
     s_kv_padded = ceil_div(s_kv, 128) * 128
@@ -531,6 +534,12 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
         sink_token = graph_bwd.tensor(uid=GraphBwdUid.sink_token, dim=(1, h_q, 1, 1), stride=(h_q, 1, 1, 1), data_type=cudnn.data_type.FLOAT)
         dSink_token = graph_bwd.tensor(uid=GraphBwdUid.dSink_token, dim=(1, h_q, 1, 1), stride=(h_q, 1, 1, 1), data_type=cudnn.data_type.FLOAT)
 
+    dropout = None
+    if with_dropout_mask:
+        scalar = lambda uid: graph_bwd.tensor(uid=uid, dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT)
+        mask = graph_bwd.tensor(uid=GraphBwdUid.dropout_mask, dim=(b, h_q, s_qo, s_kv), stride=(h_q * s_qo * s_kv, s_qo * s_kv, s_kv, 1), data_type=cudnn.data_type.FLOAT)
+        dropout = (mask, scalar(GraphBwdUid.dropout_scale), scalar(GraphBwdUid.dropout_scale_inv))
+
     dQ, dK, dV, amax_dQ, amax_dK, amax_dV = graph_bwd.sdpa_mxfp8_backward(
         q=q, q_T=q_t, k=k, k_T=k_t, v=v,
         o_f16=o, dO_f16=dO_f16, dO=dO, dO_T=dO_t,
@@ -544,6 +553,7 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
         right_bound=right_bound,
         sink_token=sink_token,
         dSink_token=dSink_token,
+        dropout=dropout,
     )
 
     # Set output tensor properties

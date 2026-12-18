@@ -19,11 +19,12 @@ def _prepare_environment(
     *,
     cluster_size: int,
     context: str,
+    batch_invariant: bool = False,
 ) -> tuple[tuple[int, int], int]:
     require_megamoe_cutedsl()
     torch.cuda.set_device(device)
     capability = torch.cuda.get_device_capability(device)
-    architecture = architecture_for(capability)
+    architecture = architecture_for(capability, batch_invariant=batch_invariant)
 
     configured_architecture = os.environ.get("CUTE_DSL_ARCH")
     if configured_architecture is None:
@@ -35,7 +36,7 @@ def _prepare_environment(
 
     import cutlass.utils as utils
 
-    launch_cluster_count = int(utils.HardwareInfo().get_max_active_clusters(cluster_size))
+    launch_cluster_count = int(utils.HardwareInfo(device_id=device.index).get_max_active_clusters(cluster_size))
     if launch_cluster_count <= 0:
         raise RuntimeError(f"hardware occupancy query returned no launchable {architecture.name} clusters")
     return capability, launch_cluster_count

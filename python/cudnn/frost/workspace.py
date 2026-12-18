@@ -82,16 +82,16 @@ def carve_plan(owner: str, regions) -> "_pybind_module.WorkspaceCarve":
 
 
 def _cuda_pointer_device(ptr, owner):
-    # CAI and raw pointers carry no ordinal. Older driver bindings report
-    # ordinal zero for every pointer, so use the runtime's pointer attributes.
-    from cuda.bindings import runtime as cudart
+    # CAI and raw pointers carry no ordinal; the pointer's attributes give it.
+    from .._device import pointer_device
 
-    err, attrs = cudart.cudaPointerGetAttributes(ptr)
-    if err != cudart.cudaError_t.cudaSuccess:
-        raise ValueError(f"{owner}: cannot determine the workspace CUDA device: {err}")
-    if attrs.type not in (cudart.cudaMemoryType.cudaMemoryTypeDevice, cudart.cudaMemoryType.cudaMemoryTypeManaged):
+    try:
+        ordinal = pointer_device(ptr)
+    except RuntimeError as exc:
+        raise ValueError(f"{owner}: cannot determine the workspace CUDA device: {exc}") from exc
+    if ordinal < 0:
         raise ValueError(f"{owner}: workspace must be a CUDA device buffer")
-    return attrs.device
+    return ordinal
 
 
 def check_workspace_device(buffer, ptr, expected_device, owner):

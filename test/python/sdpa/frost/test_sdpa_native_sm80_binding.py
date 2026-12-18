@@ -64,6 +64,7 @@ def _pack(facts):
     return pack
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("features", [False, True])
 @pytest.mark.parametrize("wide", [0, 1, 2])
@@ -96,6 +97,7 @@ def test_sm80_actual_host_frame_matches_python(dtype, features, wide, scale, pla
     assert all(actual == expected for actual, expected in held)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", prep.ROLES[:9])
 @pytest.mark.parametrize("bad", ["missing", "dtype", "device", "cpu", "alignment", "short"])
 def test_sm80_revalidates_every_current_operand(role, bad):
@@ -118,6 +120,7 @@ def test_sm80_revalidates_every_current_operand(role, bad):
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", prep.ROLES[:9])
 def test_sm80_graph_storage_and_overrides_are_distinct(role):
     spec, facts, _ = _fixture()
@@ -133,6 +136,7 @@ def test_sm80_graph_storage_and_overrides_are_distinct(role):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["seq_q", "seq_kv", "sink", "stats", "bias"])
 @pytest.mark.parametrize("valid", [False, True])
 def test_sm80_standalone_carriers_keep_their_contract(role, valid):
@@ -156,6 +160,7 @@ def test_sm80_standalone_carriers_keep_their_contract(role, valid):
             spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)
 
 
+@pytest.mark.cpu_only_test
 def test_sm80_unknown_storage_and_checked_int64_ranges():
     spec, facts, frames = _fixture(features=False)
     unknown = {role: f._replace(dtype="", device=(-1, -1), span=-1, shape=(), strides=()) for role, f in facts.items()}

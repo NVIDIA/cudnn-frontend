@@ -8,6 +8,7 @@ import pytest
 from cudnn._experimental_warnings import _reset_experimental_api_warning_registry, lowering_graph_plan, warn_experimental_api_once
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_experimental_api_warning_emits_once_per_api(caplog):
     logger = logging.getLogger("cudnn.test.experimental")
@@ -28,6 +29,7 @@ def test_experimental_api_warning_emits_once_per_api(caplog):
         _reset_experimental_api_warning_registry()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_an_adapter_built_by_a_graph_plan_does_not_warn(caplog):
     from cudnn import api_base
