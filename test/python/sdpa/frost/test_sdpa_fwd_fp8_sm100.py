@@ -2316,7 +2316,7 @@ def test_fp8_negative_attn_scale(d_qk, d_v, mask):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(not 100 <= _SM < 107, reason="the SM100 D192 FP8 template")
+@pytest.mark.skipif(_SM is None or not 100 <= _SM < 107, reason="the SM100 D192 FP8 template")
 def test_fp8_d192_causal_probability_rounding():
     """A fixed two-key causal row straddles an E4M3 probability midpoint.
 
@@ -2350,7 +2350,7 @@ def test_fp8_d192_causal_probability_rounding():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(not 100 <= _SM < 107, reason="the SM100 D192 FP8 rotated-P template")
+@pytest.mark.skipif(_SM is None or not 100 <= _SM < 107, reason="the SM100 D192 FP8 rotated-P template")
 @pytest.mark.parametrize("mask", ["none", "causal"])
 @pytest.mark.parametrize("s_kv", [128, 256, 512])
 def test_fp8_d192_final_p1_reuse_under_mma_skew(monkeypatch, mask, s_kv):

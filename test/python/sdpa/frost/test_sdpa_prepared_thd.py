@@ -626,6 +626,7 @@ def test_empty_operands_never_launch_whatever_their_geometry():
     assert (bufs["lse"] == 7.0).all(), "nothing is written when nothing is addressable"
 
 
+@pytest.mark.cpu_only_test
 def test_padded_stats_accept_the_declared_view_or_contiguous_storage():
     """Padded Stats: the declared per-batch strides apply over the caller's storage. The declared
     (B, H, S) view, the same allocation as contiguous (B, S, H) or flat storage all bind; a strided
@@ -648,6 +649,7 @@ def test_padded_stats_accept_the_declared_view_or_contiguous_storage():
         )  # a gapped (B, H, S) view: neither the declaration nor storage
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 @pytest.mark.parametrize("rubin", [False, True], ids=["sm100", "sm107"])
 @pytest.mark.parametrize("flavor", [(128, 128), (192, 128), (256, 256), (512, 512)], ids=["d128", "d192x128", "d256", "d512"])
@@ -1311,6 +1313,7 @@ def test_dense_prepared_pins_extents_a_shape_dependent_lowering_read():
     assert not _plan(g2)._prepared.spec.shape_fixed
 
 
+@pytest.mark.cpu_only_test
 def test_dense_layout_rule_covers_every_tma_global_stride_and_the_lse_aliasing():
     """Host-side: the shared dense layout rule holds the batch stride to the 16-byte TMA rule like the seq
     and head strides (the DSL floors a misaligned stride to TMA units, so admission would mis-address);
@@ -1332,6 +1335,7 @@ def test_dense_layout_rule_covers_every_tma_global_stride_and_the_lse_aliasing()
     assert not prep_mod._covering((2, 8, 128), (8 * 128, 64, 1)), "head stride 64 aliases rows 64.. of the previous head"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k_hnd,v_hnd", [(False, False), (True, True), (False, True), (True, False)])
 def test_paged_pools_must_be_the_compiled_in_page_layout_kind(k_hnd, v_hnd):
     """Host-side: each runtime pool must retain its own declared in-page layout,

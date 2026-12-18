@@ -378,9 +378,12 @@ does not hold is printed as not known and ignored, so a new name for one of them
       mode (which also counts the passes that fed the prompt), in its report file -- is read from the plan of the
       pass (`Session.pass_blocks`,
       `loop.pass_blocks_text`), never written as a constant: a kernel row of a pass changes those sentences with
-      the table. While a block of a pass is on a fallback row -- a reference chain, a library call over a copy --
-      a time on the route is no figure of record, and the run says so (`perf.PASS_FALLBACK_ROWS`): the first
-      kernel row of a pass does not end that, the last fallback row does.
+      the table. Before the load that plan is the full chunk's, as the printed table of a pass is; what a run says
+      of a prompt it fed and timed is read from the plan of every part (`Session.fed_blocks`), never from the full
+      chunk's: a block with a row for a range of row counts is named on the row its pass ran, and where the passes
+      of one prompt differ, with the passes it is said of. While a block of a pass is on a fallback row -- a
+      reference chain, a library call over a copy -- a time on the route is no figure of record, and the run says
+      so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
@@ -398,6 +401,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       The row that also runs the conv and the gated norm on their entries: `test_model_samples_prompt_layer.py`
       (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
       GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
+      The rows of the two projections: `test/python/misc/test_model_samples_prompt_projections.py` holds the rows
+      against the step's, their ranges by rows, the cosine bar of a row-wise block and a distance on either side of
+      the band; `test/python/linear_attention/frost/test_model_sample_prompt_projections.py` runs the kernels.
 
 ## Checks, tests and kernels: lessons
 

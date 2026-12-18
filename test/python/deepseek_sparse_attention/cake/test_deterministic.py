@@ -13,6 +13,7 @@ from cudnn.deepseek_sparse_attention.cake import deterministic as api
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_vendor_files():
     source_root = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "_cake"
     wheel_root = Path(api.__file__).resolve().parents[2] / "_cake"
@@ -27,6 +28,7 @@ def test_vendor_files():
             assert hashlib.sha1(f"blob {len(wheel_data)}\0".encode() + wheel_data).hexdigest() == expected
 
 
+@pytest.mark.cpu_only_test
 def test_segments_stable_and_exclude_holes():
     ids = torch.tensor([[2, -1, 1, 2], [3, 9, 1, -3]], dtype=torch.int32)
     order, starts, counts = api.dsa_prepare_segments(ids, 4)
@@ -34,6 +36,7 @@ def test_segments_stable_and_exclude_holes():
     assert order.tolist() == [1, 5, 7, 2, 6, 0, 3, 4]
 
 
+@pytest.mark.cpu_only_test
 def test_cpu_rejected(monkeypatch):
     monkeypatch.setattr(api, "_entry", lambda *_: pytest.fail("CPU reached compiler"))
     with pytest.raises(ValueError, match="CUDA"):
