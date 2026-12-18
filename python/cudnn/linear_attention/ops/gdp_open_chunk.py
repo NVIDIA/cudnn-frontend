@@ -153,6 +153,9 @@ def check_span(
             raise ValueError(f"{name}: {label} must be on q's device ({q.device}); got {tensor.device}")
     if positions.dtype not in (torch.int32, torch.int64) or positions.dim() != 1 or positions.shape[0] != N:
         raise ValueError(f"{name}: positions must be [N] = [{N}] non-negative int32 or int64 token counts, got {positions.dtype} {tuple(positions.shape)}")
+    for label, tensor in (("g", g), ("beta", beta)):  # the chain's launch takes them at this alignment
+        if tensor.data_ptr() % 16:
+            raise ValueError(f"{name}: {label} of a span call must start at a 16-byte aligned address, got data_ptr % 16 = {tensor.data_ptr() % 16}")
     written = [("open_piece", open_piece), ("initial_state", initial_state)]
     read = [("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("positions", positions), *others]
     spans = [byte_span(t) for _, t in written + read if t is not None]
@@ -183,10 +186,10 @@ def span_positions(positions, cu_seqlens, total, device, long_sequences=False) -
     if int(cu[0]) != 0 or int(cu[-1]) != total or (N and int((cu[1:] - cu[:-1]).min()) < 0):
         raise ValueError(f"{name}: cu_seqlens must rise from 0 to the {total} tokens of q over {N} sequences")
     limit = MAX_TOKENS if long_sequences else LONG_FROM
-    if N and int((host + cu[1:] - cu[:-1]).max()) > limit:
+    if N and bool((host > limit - (cu[1:] - cu[:-1])).any()):  # no sum: a position near 2^63 would wrap
         raise ValueError(
             f"{name}: a span call serves sequences of at most {limit} tokens"
             + ("" if long_sequences else " for this call's dtypes, gate form and head counts")
-            + f", got {int((host + cu[1:] - cu[:-1]).max())}"
+            + f", got positions up to {int(host.max())}"
         )
     return host.to(device)

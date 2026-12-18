@@ -5115,6 +5115,57 @@ def test_gdp_span_call_repeats_follow_the_carry(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize(
+    "seq_lens, cuts",
+    [([12288], [8192, 10240]), ([8192], [4096]), ([12288], [9216, 11264]), ([10304], [8192, 8256])],
+    ids=["boundaries", "first-piece", "inside-later-pieces", "boundary-then-block"],
+)
+def test_gdp_span_calls_backward_chains_the_default_op(backend, seq_lens, cuts):
+    """The backward of a run of span calls is the caller's: per span, last to first, the default op's forward from the
+    state the span was handed and its autograd backward, with the gradient of that state passed to the span in front
+    as its final-state gradient.  The gradients summed over the spans are those of the default op's one call to the
+    tolerance of two forwards that round differently; no gradient flows through ``open_piece``."""
+    length = seq_lens[0]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    q, k, v, g, beta = thd_tensors(case)
+    n = case.n
+    set_seed(SEED + 11)
+    d_o = (torch.randn(length, case.HO, case.V, device="cuda") * 0.1).to(q.dtype)
+    kw = dict(batch_invariant=True, output_final_state=True)
+
+    def leaves(a, b):
+        return [t[a * r : b * r].detach().clone().requires_grad_(True) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+
+    whole = leaves(0, length)
+    o, _ = op("gdp")(*whole, case.cu, n, initial_state=start, **kw)[:2]
+    want = torch.autograd.grad(o, whole, d_o)
+
+    handed, at = {0: start.clone()}, 0
+    state, piece = new_carry(case, 1)
+    state.copy_(start)
+    for cut in cuts + [length]:
+        span_call(case, [(0, at, cut)], state, piece, on_device=True)
+        handed[cut] = state.clone()
+        at = cut
+    got = [torch.zeros_like(t, dtype=torch.float32) for t in whole]
+    d_state = None
+    edges = [0, *cuts, length]
+    for a, b in reversed(list(zip(edges[:-1], edges[1:]))):
+        rows = leaves(a, b)
+        seed = handed[a].clone().requires_grad_(True)
+        cu = torch.tensor([0, b - a], dtype=torch.int32, device="cuda")
+        o_r, final = op("gdp")(*rows, cu, n, initial_state=seed, **kw)[:2]
+        outs, grads = ([o_r], [d_o[a:b]]) if d_state is None else ([o_r, final], [d_o[a:b], d_state])
+        *d_rows, d_state = torch.autograd.grad(outs, [*rows, seed], grads)
+        for total, part, r in zip(got, d_rows, (1, n, n, 1, n)):
+            total[a * r : b * r] += part.float()
+    for name, a, b in zip(("q", "k", "v", "g", "beta"), got, want):
+        error = float((a - b.float()).norm() / b.float().norm())
+        assert error < 1e-2, f"d{name}: relative error {error:.3e} against the one call"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_span_call_refusals(backend):
     """What a span call refuses.  On the host, by name and before a kernel runs: positions that are negative or no
     multiple of 64, a missing ``open_piece`` or ``initial_state``, ``state_indices``, a call without ``call_invariant``,
@@ -5134,10 +5185,17 @@ def test_gdp_span_call_refusals(backend):
         state.copy_(start)
         return state, piece
 
+    state, piece = carry()
     for bad in ([32, 0], [-64, 0], [0, 1]):
         with pytest.raises(ValueError, match="multiples of 64"):
-            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=carry()[0], positions=bad, open_piece=carry()[1], **kw)
-    state, piece = carry()
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=bad, open_piece=piece, **kw)
+    for bad in ([2**31, 0], [0, 2**40], [2**63 - 64, 0]):
+        with pytest.raises(ValueError, match="at most"):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=bad, open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="open_piece"):
+        pool, chunk = new_slots(case, 2)
+        indices = torch.arange(2, dtype=torch.int32, device="cuda")
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=[0, 0], open_piece=piece, **kw)
     with pytest.raises(ValueError, match="span call"):
         op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], **kw)
     with pytest.raises(ValueError, match="span call"):
@@ -5155,47 +5213,41 @@ def test_gdp_span_call_refusals(backend):
     for wrong_state in (state[:1], state.double(), state.bfloat16()):
         with pytest.raises((ValueError, TypeError)):
             op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=wrong_state, positions=[0, 0], open_piece=piece, **kw)
-    shared = torch.zeros(piece.numel() + 64, device="cuda")
-    with pytest.raises(ValueError):
-        op("gdp")(
-            q,
-            k,
-            v,
-            shared[: g.numel()].view_as(g),
-            beta,
-            case.cu,
-            case.n,
-            initial_state=state,
-            positions=[0, 0],
-            open_piece=shared[: piece.numel()].view_as(piece),
-            **kw,
-        )
+    shared = torch.zeros(piece.numel() + state.numel() + 64, device="cuda")
+    aliased = shared[: piece.numel()].view_as(piece)
+    inside_g = shared[: g.numel()].view_as(g)
+    with pytest.raises(ValueError, match="alias"):
+        op("gdp")(q, k, v, inside_g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=aliased, **kw)
+    with pytest.raises(ValueError, match="alias"):
+        op("gdp")(q, k, v, inside_g, beta, case.cu, case.n, initial_state=shared[: state.numel()].view_as(state), positions=[0, 0], open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="alias"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=shared[64 : 64 + state.numel()].view_as(state), positions=[0, 0], open_piece=aliased, **kw)
     assert_bitwise("states untouched by the refused calls", state, start)
+    assert torch.isnan(piece).all()
 
-    for bad in (32, -64, 2**31 - 64, 2**40):
-        state, piece = new_carry(case, 4)
-        state[1:3].copy_(start)
-        spare = state.clone()
-        positions = torch.tensor([bad, 0], dtype=torch.int64, device="cuda")
-        o, _ = op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state[1:3], positions=positions, open_piece=piece[1:3], **kw)
-        assert torch.isnan(o[:200].float()).all(), bad
-        assert_bitwise(f"the other sequence beside position {bad}", o[200:], plain[200:])
-        for row in (0, 3):
-            assert_bitwise(f"spare state row {row}", state[row], spare[row])
-            assert torch.isnan(piece[row]).all()
-    for offsets in ([0, 200, 190], [0, 400, 330], [5, 200, 330], [0, 200, 329]):
-        state, piece = carry()
-        cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
-        o = torch.zeros_like(plain)
-        got, _ = op("gdp")(
-            q, k, v, g, beta, cu, case.n, initial_state=state, positions=torch.zeros(2, dtype=torch.int64, device="cuda"), open_piece=piece, **kw
-        )
-        covered = torch.zeros(330, dtype=torch.bool, device="cuda")
-        for lo, hi in zip(offsets[:-1], offsets[1:]):
-            if 0 <= lo < hi <= 330:
-                covered[lo:hi] = True
-        assert torch.isnan(got[covered].float()).all(), offsets
-        del o
+    other_state = step_fwd(window(sequence_window(case, 1, 2), 0, 128), start[1:2], call_invariant=True)[1]
+    for dtype in (torch.int64, torch.int32):
+        for bad in (32, -64, 2**31 - 64, 2**40, 2**63 - 64, -(2**63)):
+            if dtype == torch.int32 and abs(bad) >= 2**31:
+                continue
+            state, piece = new_carry(case, 4)
+            state[1:3].copy_(start)
+            spare = state.clone()
+            positions = torch.tensor([bad, 0], dtype=dtype, device="cuda")
+            o, _ = op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state[1:3], positions=positions, open_piece=piece[1:3], **kw)
+            assert torch.isnan(o[:200].float()).all(), bad
+            assert_bitwise(f"the other sequence beside position {bad}", o[200:], plain[200:])
+            assert_bitwise(f"the other sequence's state row beside position {bad}", state[2:3], other_state)
+            for row in (0, 3):
+                assert_bitwise(f"spare state row {row}", state[row], spare[row])
+                assert torch.isnan(piece[row]).all()
+    for offsets in ([0, 200, 190], [0, 400, 330], [5, 200, 330], [0, 200, 329], [0, -5, 330]):
+        for dtype in (torch.int32, torch.int64):
+            state, piece = carry()
+            cu = torch.tensor(offsets, dtype=dtype, device="cuda")
+            zeros = torch.zeros(2, dtype=torch.int64, device="cuda")
+            got, _ = op("gdp")(q, k, v, g, beta, cu, case.n, initial_state=state, positions=zeros, open_piece=piece, **kw)
+            assert torch.isnan(got.float()).all(), offsets
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

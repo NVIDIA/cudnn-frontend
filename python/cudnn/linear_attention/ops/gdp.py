@@ -551,7 +551,7 @@ def run_gdp_fwd(
         others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias))
         check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others)
     elif positions is not None:
-        others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias))
+        others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias), ("output", output))
         check_span(open_piece, positions, q, k, v, g, beta, initial_state, state_indices, N, n, use_qk_l2norm_in_kernel, others)
         if not call_invariant or final_state_out is None:
             raise ValueError("gated_delta_product: a span call (positions without open_chunk) requires call_invariant and writes initial_state in place")

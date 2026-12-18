@@ -15,7 +15,7 @@ position (a non-negative multiple of 64 that keeps the span inside the token ran
 plan (``common/thd.py``), its state rows (the call's own, in order), its token counts and the word that enables it.  A
 span whose position is refused runs from position 0 and ``leave`` fills its ``O`` rows with NaN; its state and
 ``open_piece`` rows are then unspecified.  Offsets that do not partition the call's tokens refuse every span: the
-chain launches without work and ``leave`` fills the rows of every span that lies inside the call.
+chain launches without work and ``leave`` fills every row of ``O``.
 
 Nothing here depends on the host knowing a position.
 """
@@ -79,7 +79,7 @@ def frost_gdp_span_enter(
         first = cutlass.Int64(mCu[b]) if whole else none
         length = (cutlass.Int64(mCu[b + cutlass.Int32(1)]) - first) if whole else none
         aligned = (position & cutlass.Int64(BLOCK_TOKENS - 1)) == none
-        in_range = (position >= none) and (position + length <= cutlass.Int64(max_tokens))
+        in_range = (position >= none) and (position <= cutlass.Int64(max_tokens) - length)
         good = whole and aligned and in_range
         mRows[b] = b
         mGood[b] = cutlass.Int32(1) if good else cutlass.Int32(0)
@@ -101,7 +101,9 @@ frost_gdp_span_enter.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 
 
 @cute.kernel
-def frost_gdp_span_leave(geometry: cutlass.Constexpr, mCu: cute.Tensor, mGood: cute.Tensor, mO: cute.Tensor, nan: cutlass.Float32) -> None:
+def frost_gdp_span_leave(
+    geometry: cutlass.Constexpr, mCu: cute.Tensor, mGood: cute.Tensor, mEnable: cute.Tensor, mO: cute.Tensor, nan: cutlass.Float32
+) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx = cutlass.Int32(cute.arch.thread_idx()[0])
@@ -112,21 +114,29 @@ def frost_gdp_span_leave(geometry: cutlass.Constexpr, mCu: cute.Tensor, mGood: c
     heads_o, d_v = geometry
     row_elems = cutlass.const_expr(heads_o * d_v)
     b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
+    if cutlass.Int32(mEnable[0]) == cutlass.Int32(0):
+        # offsets that do not partition the call: every row of the call, striped over the launch's threads
+        u = cutlass.Int64(bidx) * cutlass.Int64(BLOCK) + cutlass.Int64(tidx)
+        while u < cutlass.Int64(total) * cutlass.Int64(row_elems):
+            token = (u // cutlass.Int64(row_elems)).to(cutlass.Int32)
+            r = (u - cutlass.Int64(token) * cutlass.Int64(row_elems)).to(cutlass.Int32)
+            head = r // cutlass.Int32(d_v)
+            mO[token, head, r - head * cutlass.Int32(d_v)] = nan.to(mO.element_type)
+            u = u + cutlass.Int64(num_ctas) * cutlass.Int64(BLOCK)
+        b = n_seqs
     while b < n_seqs:
         lo_row = cutlass.Int64(mCu[b])
         hi_row = cutlass.Int64(mCu[b + cutlass.Int32(1)])
         if cutlass.Int32(mGood[b]) == cutlass.Int32(0):
-            # the caller's offsets: a refused span's rows inside the call are filled, whatever the other offsets are
             if (lo_row >= cutlass.Int64(0)) and (hi_row > lo_row) and (hi_row <= cutlass.Int64(total)):
                 first = lo_row.to(cutlass.Int32)
-                length = (hi_row - lo_row).to(cutlass.Int32)
-                u = at
-                while u < length * cutlass.Int32(row_elems):
-                    token = u // cutlass.Int32(row_elems)
-                    r = u - token * cutlass.Int32(row_elems)
+                u = cutlass.Int64(at)
+                while u < (hi_row - lo_row) * cutlass.Int64(row_elems):
+                    token = (u // cutlass.Int64(row_elems)).to(cutlass.Int32)
+                    r = (u - cutlass.Int64(token) * cutlass.Int64(row_elems)).to(cutlass.Int32)
                     head = r // cutlass.Int32(d_v)
                     mO[first + token, head, r - head * cutlass.Int32(d_v)] = nan.to(mO.element_type)
-                    u = u + step_items
+                    u = u + cutlass.Int64(step_items)
         b = b + num_ctas
 
 
@@ -156,13 +166,20 @@ def enter_host(
 
 @cute.jit
 def leave_host(
-    geometry: cutlass.Constexpr, mCu: cute.Tensor, mGood: cute.Tensor, mO: cute.Tensor, nan: cutlass.Float32, num_ctas: cutlass.Int32, stream: cuda.CUstream
+    geometry: cutlass.Constexpr,
+    mCu: cute.Tensor,
+    mGood: cute.Tensor,
+    mEnable: cute.Tensor,
+    mO: cute.Tensor,
+    nan: cutlass.Float32,
+    num_ctas: cutlass.Int32,
+    stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_span_leave(geometry, mCu, mGood, mO, nan).launch(grid=(num_ctas, 1, 1), block=(BLOCK, 1, 1), stream=stream, use_pdl=USE_PDL)
+    frost_gdp_span_leave(geometry, mCu, mGood, mEnable, mO, nan).launch(grid=(num_ctas, 1, 1), block=(BLOCK, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 ENTER_BUFFERS = ("positions", "cu_seqlens", "k", "v", "cu_out", "plan", "rows", "good", "enable")
-LEAVE_BUFFERS = ("cu_seqlens", "good", "o")
+LEAVE_BUFFERS = ("cu_seqlens", "good", "enable", "o")
 
 
 def build_span(buffers, *, steps, device, stream):

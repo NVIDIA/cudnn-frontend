@@ -694,7 +694,11 @@ class GdpBlockFused:
         self.batch_invariant = True
         self.call_invariant = True
         self.conv_channels = conv_channels(self.heads)
-        self._rows_of = {}
+        # the sequences of a span call as slot indices; filled here, so no call writes it on its own stream
+        self._rows_of = None
+        if self.device_index >= 0 and torch.cuda.is_available():
+            self._rows_of = torch.arange(4096, dtype=torch.int32, device=self.device)
+            torch.cuda.synchronize(self.device)
         self.row_channels = row_channels(self.heads)
         self.out_channels = out_channels(self.heads)
 
@@ -749,9 +753,11 @@ class GdpBlockFused:
         if self.device_index < 0:
             check_support(self.heads, *operands, None, None, None, None, None, out, device=self.device)
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
-        rows_of = self._rows_of.get(seqs)
-        if rows_of is None:
-            rows_of = self._rows_of[seqs] = torch.arange(seqs, dtype=torch.int32, device=self.device)
+        if self._rows_of is None:
+            raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built without a CUDA device")
+        if seqs > self._rows_of.shape[0]:
+            raise ValueError(f"{NAME}: a span call serves 1 to {self._rows_of.shape[0]} sequences, got {seqs}")
+        rows_of = self._rows_of[:seqs]
         written = (out, state, conv_state, open_piece, *rows)
         _phase.at = None
         try:

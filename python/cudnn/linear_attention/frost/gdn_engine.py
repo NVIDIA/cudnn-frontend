@@ -757,10 +757,19 @@ class CompiledGdn:
             from .common.thd import SEQ_PLAN_FIELDS
             from .kernel.gdp_span_f16 import MAX_SEQS
 
-            if self.b_t != BLOCK_TOKENS or self.use_qk_l2norm or B > MAX_SEQS or B < 1:
+            if self.b_t != BLOCK_TOKENS or not self.call_invariant or self.use_qk_l2norm or B > MAX_SEQS or B < 1:
                 raise ValueError(
                     f"{self.plan_name}: a span call runs call_invariant chunks of {BLOCK_TOKENS} rows for 1 to {MAX_SEQS} sequences on rows normalized by "
-                    f"the caller, got chunks of {self.b_t} rows, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
+                    f"the caller, got chunks of {self.b_t} rows, call_invariant={self.call_invariant}, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
+                )
+            carry_types = [node.inputs[name].get_data_type().name for name in ("initial_state", "open_piece") if name in node.inputs]
+            if carry_types != ["FLOAT", "FLOAT"]:
+                raise ValueError(f"{self.plan_name}: a span call takes fp32 initial_state and open_piece; got {carry_types}")
+            carry_dims = {name: [int(d) for d in node.inputs[name].dim] for name in ("initial_state", "positions", "open_piece") if name in node.inputs}
+            if carry_dims != {"initial_state": [B, HO, V, K], "positions": [B], "open_piece": [B, HO, LONG_BYTES // (4 * K), K]}:
+                raise ValueError(
+                    f"{self.plan_name}: a span call takes initial_state [{B}, {HO}, {V}, {K}], positions [{B}] and open_piece "
+                    f"[{B}, {HO}, {LONG_BYTES // (4 * K)}, {K}] (one row per sequence); got {carry_dims}"
                 )
             regions += [
                 ("oc_cu_rest", layout.add((B + 1) * 4), "int32", (B + 1,)),
@@ -1359,6 +1368,9 @@ class CompiledGdn:
 
         if final_state is None or data_ptr(final_state) != data_ptr(state):
             raise ValueError(f"{self.plan_name}: a span call writes each sequence's state in place, so final_state must be bound to the initial_state buffer")
+        dense = (self.piece_bytes // 4, self.piece_bytes // (4 * self.n_heads_out), self.dim_k, 1)
+        if tuple(open_piece.stride()) != dense or data_ptr(open_piece) % 16:  # the chain addresses its rows as fp32 by these strides
+            raise ValueError(f"{self.plan_name}: open_piece must be dense and 16-byte aligned; got strides {list(open_piece.stride())}")
         (long_rows,) = self.piece_carve.carve(data_ptr(open_piece), self.piece_bytes, self.device)
         buffers = dict(
             positions=positions,

@@ -579,9 +579,24 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
             x, cu, *model.weights, **{**good, "state": shared[: state.numel()].view_as(state), "open_piece": shared[64 : 64 + piece.numel()].view_as(piece)}
         )
     assert bits_equal(state, kept[0]) and bits_equal(conv_state, kept[1]) and bool(torch.isnan(piece).all())
-    out = span(model, x, lens, [32, 0], (state, conv_state, piece))
-    assert bool(torch.isnan(out[:200].float()).all())
-    assert bits_equal(out[200:], one[200:])
+    for bad in (32, -64, 2**40, 2**63 - 64):
+        out = span(model, x, lens, [bad, 0], span_carry(model, 2))
+        assert bool(torch.isnan(out[:200].float()).all()), bad
+        assert bits_equal(out[200:], one[200:]), bad
+
+
+def test_a_span_call_repeated_past_the_launcher_threshold_follows_its_carry():
+    """One span-call signature repeated 24 times, each from the rows the call in front left and at its own position:
+    the launcher's replays return each span's bytes and move the carry."""
+    device = served_device()
+    model = Model(6, 4, device, long=True)
+    tokens = 8192 + 24 * 64
+    x = model.rows(tokens, 6)
+    one = model.stateless(x, [tokens])
+    carry = span_carry(model, 1)
+    assert bits_equal(span(model, x[:8192], [8192], [0], carry), one[:8192])
+    for at in range(8192, tokens, 64):
+        assert bits_equal(span(model, x[at : at + 64], [64], [at], carry), one[at : at + 64]), at
 
 
 @pytest.mark.parametrize("heads", (6, 24))
