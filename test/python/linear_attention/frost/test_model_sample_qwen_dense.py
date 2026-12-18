@@ -3671,12 +3671,15 @@ def _pass_has_the_kernel_row(lines):
 
 def _pass_has_the_library_row(lines):
     """Whether a table of a pass among a run's lines names the library's 8-bit multiply in the row of the out-projection.  The
-    table of a step names it too, in every run of the sample's stack: a table of a pass is the one whose first line
-    states the tokens per sequence of the pass, and its rows are read up to the next table."""
+    table of a step names it too, in every run of the sample's stack, and so does the table of the kernels a run plans,
+    which a run prints behind its table of a pass: a table of a pass is the one whose first line states the tokens per
+    sequence of the pass, and its rows are the indented lines under that line, up to the first line that is not."""
     inside = False
     for line in lines:
         if line.startswith("served by ("):
             inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
         elif inside:
             columns = re.split(r"\s{2,}", line.strip())
             if columns[0] == PASS_OUT_BLOCK and any(column.startswith(PASS_OUT_ENTRY) for column in columns[1:]):
@@ -3845,6 +3848,14 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         assert f"  by provider: {_pass_providers(True, with_library, with_entry)}" in full[stack], full[stack]
     step = ["served by (decided before the load; stack native, 1 sequence, cc 10.0)", f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY}  any  none"]
     assert not _pass_has_the_library_row(step) and not _pass_has_the_library_row(chains[0]), "the row of a step, and the chain of another class"
+    # ... and what a run prints behind a table of a pass is no row of it: the table of the kernels it plans names the step's call of the same block
+    planned = [
+        "kernels, planned (decided before the load; stack native, 1 sequence, cc 10.3, 152 SMs)",
+        f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY} [BACKEND auto]",
+    ]
+    assert not _pass_has_the_library_row([*chains[0], *planned]), "a pass of chains with the kernel table of its step behind it"
+    assert _pass_has_the_library_row([*full["native"], *planned]), "the table of a pass decides: the sample's stack on compute capability 10.0"
+    assert not _pass_has_the_library_row([*full["fe-entries"], *planned]), "the table of a pass decides: the stack of the entries"
     for lines in chains:
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
         assert len(_passes_by_provider(lines, False)) == 1 and not _passes_by_provider(lines, True), lines
