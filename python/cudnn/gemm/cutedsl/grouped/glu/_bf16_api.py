@@ -175,6 +175,8 @@ class GroupedGemmGluBf16API(APIBase):
 
     @staticmethod
     def _validate_data_alignment(tensor: torch.Tensor, name: str) -> None:
+        if is_torch_tensor(tensor) and tensor.is_neg():
+            raise ValueError(f"{name} is a negative view; call resolve_neg() first")
         if get_data_ptr(tensor) % 16 != 0:
             raise ValueError(f"{name} data pointer must be 16-byte aligned")
 

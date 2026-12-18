@@ -2076,9 +2076,11 @@ def _check_sm90_dglu_arguments(args: dict) -> None:
         raise ValueError("vector_f32=True is not supported on SM90")
     if args["use_single_group_runtime_offsets"]:
         raise ValueError("use_single_group_runtime_offsets=True is not supported on SM90")
-    for name in ("streaming_signal_capacity", "streaming_signal_workspace", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp", "producer_is_pdl_primary"):
+    for name in ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp", "producer_is_pdl_primary"):
         if args[name] not in (None, False):
             raise ValueError(f"{name} is not supported on SM90")
+    if args["streaming_signal_workspace"] is not None:
+        raise ValueError("streaming_signal_workspace is not supported on SM90")
 
 
 grouped_gemm_dglu_backward.supports_canonical_layouts = True

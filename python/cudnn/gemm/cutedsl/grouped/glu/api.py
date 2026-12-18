@@ -28,6 +28,7 @@ from ..backend_utils import (
     backend_cache_key,
     block_scaled_sfd_tensors,
     row_major_layout,
+    _torch_stream_context,
     select_grouped_gemm_backend,
     wrapper_operand_meta,
     execute_with_wrapper_workspace,
@@ -1183,11 +1184,12 @@ def _glu_stride_order(tensor: torch.Tensor) -> Tuple[int, ...]:
     )
 
 
-def _glu_allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device):
+def _glu_allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device, current_stream=None):
     if framework == "torch":
         import torch
 
-        return torch.empty_strided(shape, stride, dtype=framework_dtype(dtype, "torch"), device=device)
+        with _torch_stream_context(current_stream, device):
+            return torch.empty_strided(shape, stride, dtype=framework_dtype(dtype, "torch"), device=device)
     import jax
     import jax.numpy as jnp
 
@@ -1226,7 +1228,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
     canonical = len(a_shape) == 2
 
     def _allocate_output(cols, dtype):
-        return _glu_allocate_output(framework, *row_major_layout(valid_m, cols, canonical), dtype, call.a_tensor.device)
+        return _glu_allocate_output(framework, *row_major_layout(valid_m, cols, canonical), dtype, call.a_tensor.device, call.current_stream)
 
     c_tensor = _allocate_output(n_full, call.c_dtype)
     d_tensor = _allocate_output(n_out, call.d_dtype)
@@ -1564,8 +1566,8 @@ def _grouped_gemm_glu_wrapper(
     if memo is not None and memo[0].backend is GroupedGemmBackend.BF16:
         api, framework, valid_m, n_full, n_out, memo_c_dtype, memo_d_dtype = memo
         canonical = len(get_shape(a_tensor)) == 2
-        c_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_full, canonical), memo_c_dtype, a_tensor.device)
-        d_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_out, canonical), memo_d_dtype, a_tensor.device)
+        c_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_full, canonical), memo_c_dtype, a_tensor.device, current_stream)
+        d_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_out, canonical), memo_d_dtype, a_tensor.device, current_stream)
         execute_with_wrapper_workspace(
             api,
             framework,
@@ -1926,7 +1928,6 @@ def _check_sm90_glu_arguments(args: dict) -> None:
         raise ValueError("scheduler_counter_tensor is not supported on SM90, whose kernel keeps its own tile counter")
     for name in (
         "streaming_signal_capacity",
-        "streaming_signal_workspace",
         "device_layout",
         "use_pdl",
         "launch_pdl_dependents_at_entry",
@@ -1935,6 +1936,8 @@ def _check_sm90_glu_arguments(args: dict) -> None:
     ):
         if args[name] not in (None, False):
             raise ValueError(f"{name} is not supported on SM90")
+    if args["streaming_signal_workspace"] is not None:
+        raise ValueError("streaming_signal_workspace is not supported on SM90")
 
 
 grouped_gemm_glu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS

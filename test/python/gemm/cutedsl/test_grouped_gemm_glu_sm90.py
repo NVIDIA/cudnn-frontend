@@ -241,6 +241,46 @@ def test_sm90_glu_rejects_unsupported_argument(parameter):
         run_glu(problem, **sm90_glu_rejection(problem, parameter))
 
 
+def test_sm90_glu_rejects_negative_view_warm():
+    # A negative view reads as its unresolved values; it is rejected on the cold call and on the memoized one.
+    problem = make_problem((256, 256), n=256, k=128)
+    run_glu(problem)
+    for name in ("a", "weights"):
+        with pytest.raises(ValueError, match="negative view"):
+            run_glu(dict(problem, **{name: torch._neg_view(problem[name])}))
+
+
+def test_sm90_glu_streaming_signal_workspace_tensor_rejected():
+    # A tensor workspace gets the parameter-specific ValueError, not an ambiguous truth value.
+    problem = make_problem((256, 256), n=256, k=256)
+    with pytest.raises(ValueError, match="streaming_signal_workspace"):
+        run_glu(problem, streaming_signal_workspace=torch.zeros(1024, dtype=torch.uint8, device="cuda"))
+
+
+def test_sm90_glu_outputs_allocated_on_launch_stream():
+    # C and D are allocated on the launch stream, cold and memoized, not on the ambient one.
+    from cuda.bindings import driver as cuda
+
+    problem = make_problem((256, 256), n=256, k=256)
+    launch = torch.cuda.Stream()
+    seen = []
+    real = torch.empty_strided
+
+    def spy(*args, **kwargs):
+        seen.append(torch.cuda.current_stream().cuda_stream)
+        return real(*args, **kwargs)
+
+    for _ in range(2):
+        del seen[:]
+        torch.empty_strided = spy
+        try:
+            run_glu(problem, current_stream=cuda.CUstream(launch.cuda_stream))
+        finally:
+            torch.empty_strided = real
+        torch.cuda.synchronize()
+        assert seen and all(handle == launch.cuda_stream for handle in seen)
+
+
 def test_sm90_glu_explicit_dynamic_sched_and_int64_offsets():
     # SM90 runs the dynamic scheduler only; use_dynamic_sched=True names it. int64 padded_offsets give the int32 bytes.
     problem = make_problem((256, 0, 512), n=512, k=256)
