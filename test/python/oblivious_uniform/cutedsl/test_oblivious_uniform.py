@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
+import enum
 import math
 
 import pytest
 import torch
 
 from cudnn.frost import buffers as frost_buffers
-from determinism_utils import assert_bitwise, assert_replays
+from determinism_utils import assert_bitwise, assert_replays, tensor_record
 from cudnn.oblivious_uniform.reference import (
     fma_rn_f32,
     oblivious_uniform_element,
@@ -87,7 +88,11 @@ def test_fma_rn_f32_exact_midpoints():
         val = Fraction(a) * Fraction(b) + Fraction(c)
         return struct.unpack("<f", struct.pack("<f", float(val)))[0]
 
-    # Exact FP32 midpoint ties where double rounding via naive float64 would fail.
+    # This subtraction nudges a midpoint down by less than a float64 ULP.
+    # Converting the exact sum to float64 first would round up on the FP32 tie.
+    assert fma_rn_f32(0.75, 1 + 2**-23, -(2**-60)) == 0.75 + 2**-24
+
+    # The sums below are exactly representable in float64.
     cases = [
         (1.0 + 2.0**-23, 1.0 + 2.0**-23, 2.0**-47),
         (1.0 + 2.0**-23, 1.0 - 2.0**-23, -(2.0**-24)),
@@ -150,6 +155,13 @@ def test_sm107_declines_old_compiler_before_kernel_import(monkeypatch):
     monkeypatch.setattr(api, "_runtime_modules", lambda: pytest.fail("imported kernels before checking the compiler"))
     with pytest.raises(ImportError, match=r"CUDA 13\.4.*CUDA 13\.3"):
         api._resolve_hot_entry(0, torch.float32)
+
+
+@pytest.mark.cpu_only_test
+def test_reversed_integer_bounds_before_float_conversion():
+    """Converting to float first would make the two endpoints compare equal."""
+    with pytest.raises(ValueError, match="low <= high"):
+        resolve_bounds(2**53 + 1, 2**53, "float64")
 
 
 def test_input_validation_errors():
@@ -258,6 +270,7 @@ def test_gpu_matches_cpu_reference_bitexact(dtype, shape):
         (-100.0, -50.0),
         (3.5, 3.5),
         (1.0, 1.0 + 1e-7),
+        (1.0, 1.0 + 3 * 2**-11 - 2**-30),  # FP32 rounds the upper bound to an FP16 midpoint.
     ],
 )
 def test_bounds_and_degenerate_ranges(dtype, low, high):
@@ -273,8 +286,9 @@ def test_bounds_and_degenerate_ranges(dtype, low, high):
     assert torch.equal(out_cpu, ref)
     assert torch.isfinite(out_cpu).all()
 
-    low_t = torch.tensor(low, dtype=dtype)
-    high_t = torch.tensor(high, dtype=dtype)
+    compute = torch.float64 if dtype == torch.float64 else torch.float32
+    low_t = torch.tensor(low, dtype=compute).to(dtype)
+    high_t = torch.tensor(high, dtype=compute).to(dtype)
     if low_t < high_t:
         assert (out_cpu >= low_t).all()
         assert (out_cpu < high_t).all()
@@ -315,6 +329,32 @@ def test_shape_invariance(dtype):
         assert_bitwise({"out": t.reshape(-1)}, {"out": ref}, str(shp))
 
 
+@pytest.mark.parametrize(
+    "dtype,expected_sha256",
+    [
+        (torch.float32, "4abf854aacb82241327cc0332a187b3f3461d9256f9192378b08667735f96d27"),
+        (torch.bfloat16, "c117c079f820c0bf64ab4fde92cfae1b4f5b0d7376c5a856d1f9126f9ab8077f"),
+        (torch.float16, "1c6bd5ed575c35666c21ff052755e970e4e3b6b906ef43a9ddf9242cd035d613"),
+        (torch.float64, "8f38b8e04c2f7fb4f300bd332b7367a41a0a693e9772667993a92b47c195e549"),
+    ],
+)
+def test_oblivious_uniform_golden(dtype, expected_sha256):
+    """All runtimes share a golden so a change in the common parameter hash cannot silently change weights."""
+    _require_gpu_and_dsl()
+    import cudnn
+
+    options = dict(low=-1.0, high=1.0, seed=123, param_id="sharded.weight", offset=5)
+
+    def fill():
+        out = torch.empty(37, dtype=dtype, device="cuda")
+        return {"out": cudnn.utils.oblivious_uniform(out, **options)}
+
+    actual = assert_replays(fill)["out"].cpu()
+    reference = oblivious_uniform_reference((37,), dtype=dtype, **options)
+    assert_bitwise({"out": actual}, {"out": reference}, "CPU reference")
+    assert tensor_record(actual)["sha256"] == expected_sha256
+
+
 @pytest.mark.parametrize("dtype", _ALL_DTYPES)
 def test_sharded_offset_and_unaligned_views(dtype):
     """Sharded offsets (aligned and unaligned) and unaligned pointer slices match full tensor bit-for-bit."""
@@ -352,7 +392,8 @@ def test_large_64bit_offset(dtype):
     _require_gpu_and_dsl()
     import cudnn
 
-    large_offset = (1 << 33) + 7
+    # Cross the carry into the high counter word even with four elements per group.
+    large_offset = (1 << 34) - 3
     out = torch.empty(67, dtype=dtype, device="cuda")
     cudnn.utils.oblivious_uniform(out, -1.0, 1.0, seed=(1 << 63) + 17, param_id=(1 << 63) + 29, offset=large_offset)
     ref = oblivious_uniform_reference(
@@ -482,6 +523,71 @@ def test_explicit_side_stream_and_per_thread_sentinel_rejection():
 
     with pytest.raises(ValueError, match="2"):
         cudnn.utils.oblivious_uniform(x, stream=2)
+
+
+def test_string_enum_uses_utf8_value():
+    """A str subclass can display a name different from the parameter's bytes."""
+    _require_gpu_and_dsl()
+    import cudnn
+
+    class Parameter(str, enum.Enum):
+        WEIGHT = "layer.weight"
+
+    out = torch.empty(17, device="cuda", dtype=torch.float32)
+    cudnn.utils.oblivious_uniform(out, param_id=Parameter.WEIGHT)
+    assert torch.equal(out.cpu(), oblivious_uniform_reference(out.shape, param_id=Parameter.WEIGHT.value))
+
+
+def test_fp64_subnormal_zero_sign():
+    """A negative FP64 result can round to -0.0 at the +0.0 upper clamp."""
+    _require_gpu_and_dsl()
+    import cudnn
+
+    tiny = math.ulp(0.0)
+    out = torch.empty(17, device="cuda", dtype=torch.float64)
+    cudnn.utils.oblivious_uniform(out, -tiny, tiny)
+    ref = oblivious_uniform_reference(out.shape, -tiny, tiny, dtype=torch.float64)
+    scalar = torch.tensor([oblivious_uniform_element(i, -tiny, tiny, "float64") for i in range(out.numel())], dtype=torch.float64)
+    assert torch.equal(out.cpu().view(torch.int64), ref.view(torch.int64))
+    assert torch.equal(scalar.view(torch.int64), ref.view(torch.int64))
+
+
+def test_inference_tensor_requires_inference_mode():
+    _require_gpu_and_dsl()
+    import cudnn
+
+    with torch.inference_mode():
+        out = torch.full((17,), 7.0, device="cuda")
+    with pytest.raises(RuntimeError, match="inference"):
+        cudnn.utils.oblivious_uniform(out)
+    assert (out == 7.0).all()
+    with torch.inference_mode():
+        cudnn.utils.oblivious_uniform(out)
+    assert torch.equal(out.cpu(), oblivious_uniform_reference(out.shape, dtype=out.dtype))
+
+
+@pytest.mark.parametrize("numel", [0, 17])
+def test_launch_validation_precedes_compilation(monkeypatch, numel):
+    """Invalid stream or grid arguments never reach the compiler or mutate the output."""
+    _require_gpu_and_dsl()
+    import cudnn.oblivious_uniform.api as api
+    from cuda.bindings import driver
+
+    out = torch.full((numel,), 7.0, device="cuda")
+    version = out._version
+    monkeypatch.setattr(api, "_HOT_CACHE", {})
+    monkeypatch.setattr(api, "_resolve_hot_entry", lambda *a: pytest.fail("compiled before validation"))
+    for bad in (-1, 2, 2**64, driver.CUstream(2)):
+        with pytest.raises(ValueError, match="stream"):
+            api.oblivious_uniform(out, stream=bad)
+    for bad in (0, 2**31):
+        with pytest.raises(ValueError, match="_grid_size"):
+            api.oblivious_uniform(out, _grid_size=bad)
+    monkeypatch.setattr(api, "_get_raw_stream", lambda device: 2)
+    with pytest.raises(ValueError, match="stream"):
+        api.oblivious_uniform(out)
+    assert out._version == version
+    assert (out == 7.0).all()
 
 
 def test_nn_parameter_under_no_grad_and_version_bump():

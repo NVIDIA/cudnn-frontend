@@ -45,8 +45,8 @@ _get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 _CUDA_DRIVER: Any = None
 _KERNEL_MODULE: Any = None
 _VERIFIED_DSL_STATE: Any = object()
-# (device_index, dtype) -> (launch_fn, takes_raw_stream, dtype_tag, elems_per_cta, cap_ctas, elem_size, keepalive)
-_HOT_CACHE: dict[tuple[int, torch.dtype], tuple[Any, bool, str, int, int, int, Any]] = {}
+# (device_index, dtype) -> (launch_fn, takes_raw_stream, elems_per_cta, cap_ctas, keepalive)
+_HOT_CACHE: dict[tuple[int, torch.dtype], tuple[Any, bool, int, int, Any]] = {}
 _BOUNDS_CACHE: dict[tuple[str, Any, Any], tuple[float, float, float]] = {}
 _PARAM_STR_CACHE: dict[str, int] = {}
 _BOUNDS_CACHE_MAX = 256
@@ -86,34 +86,29 @@ def _runtime_modules() -> tuple[Any, Any]:
 
 def _resolve_raw_stream(stream: Optional[Any], device_index: int) -> int:
     if stream is None:
-        if _get_raw_stream is not None:
-            return int(_get_raw_stream(device_index))
-        return caller_stream(device_index)
-    t = type(stream)
-    if t is int:
-        if stream < 0 or stream == 2:
-            raise ValueError(f"{_OP_NAME}: invalid raw CUDA stream handle {stream}.")
-        return stream
-    if isinstance(stream, torch.cuda.Stream):
-        return int(as_torch_stream(stream, device_index).cuda_stream)
-    if _CUDA_DRIVER is not None and isinstance(stream, _CUDA_DRIVER.CUstream):
-        raw = int(stream)
-        if raw == 2:
-            raise ValueError(f"{_OP_NAME}: cudaStreamPerThread sentinel (2) is not supported; pass a concrete stream.")
-        return raw
-    if isinstance(stream, int) and not isinstance(stream, bool):
-        if stream < 0 or stream == 2:
-            raise ValueError(f"{_OP_NAME}: invalid raw CUDA stream handle {stream}.")
-        return int(stream)
-    raise TypeError(f"{_OP_NAME}: stream must be None, torch.cuda.Stream, CUstream, or int; got {type(stream).__name__}.")
+        stream = _get_raw_stream(device_index) if _get_raw_stream is not None else caller_stream(device_index)
+    if type(stream) is not int:
+        if isinstance(stream, torch.cuda.Stream):
+            stream = as_torch_stream(stream, device_index).cuda_stream
+        elif isinstance(stream, int) and not isinstance(stream, bool):
+            stream = int(stream)
+        else:
+            from cuda.bindings import driver
+
+            if not isinstance(stream, driver.CUstream):
+                raise TypeError(f"{_OP_NAME}: stream must be None, torch.cuda.Stream, CUstream, or int; got {type(stream).__name__}.")
+            stream = int(stream)
+    if stream < 0 or stream > _U64_MAX or stream == 2:
+        raise ValueError(f"{_OP_NAME}: invalid raw CUDA stream handle {stream}.")
+    return stream
 
 
-def _resolve_hot_entry(device_index: int, dtype: torch.dtype) -> tuple[Any, bool, str, int, int, int, Any]:
+def _resolve_hot_entry(device_index: int, dtype: torch.dtype) -> tuple[Any, bool, int, int, Any]:
     global _VERIFIED_DSL_STATE
     info = _DTYPE_INFO.get(dtype)
     if info is None:
         raise TypeError(f"{_OP_NAME}: supports float32, bfloat16, float16, and float64; got {dtype}.")
-    dtype_tag, elem_size = info
+    dtype_tag, _ = info
     cc, sm_count = _device_meta(device_index)
     if cc[0] < _MIN_MAJOR_CC:
         raise NotImplementedError(f"{_OP_NAME}: requires SM80 or newer; found SM{cc[0]}{cc[1]}.")
@@ -138,7 +133,7 @@ def _resolve_hot_entry(device_index: int, dtype: torch.dtype) -> tuple[Any, bool
     takes_raw = spec.raw_launch is not None
     launch_fn = spec.raw_launch if takes_raw else spec.launch
     cap_ctas = max(1, sm_count * spec.max_ctas_per_sm)
-    entry = (launch_fn, takes_raw, dtype_tag, spec.elems_per_cta, cap_ctas, elem_size, spec)
+    entry = (launch_fn, takes_raw, spec.elems_per_cta, cap_ctas, spec)
     _VERIFIED_DSL_STATE = _frost_buffers._DSL_STATE
     _HOT_CACHE[(device_index, dtype)] = entry
     return entry
@@ -174,11 +169,13 @@ def oblivious_uniform(
         out: Contiguous CUDA tensor of dtype ``float32``, ``bfloat16``, ``float16``,
             or ``float64`` to fill in place. Any rank (including 0-D scalars and empty
             tensors) and element-aligned storage offsets are supported. Negative
-            views are rejected.
+            views are rejected. Inference tensors may only be filled inside
+            ``torch.inference_mode()``.
         low: Inclusive lower bound of the uniform distribution (default ``0.0``).
         high: Exclusive upper bound of the uniform distribution (default ``1.0``).
             Bounds must be finite, ordered and representable within the output
             dtype's range. The span must be finite in the computation dtype.
+            FP16 and BF16 bounds are rounded through FP32 on every host.
             When ``dtype(low) == dtype(high)``, every element is set to ``dtype(low)``.
         seed: 64-bit integer seed (signed ``[-2^63, 2^63 - 1]`` or unsigned
             ``[0, 2^64 - 1]``, default ``0``).
@@ -208,6 +205,9 @@ def oblivious_uniform(
         raise ValueError(f"{_OP_NAME}: out must be contiguous; got shape={tuple(out.shape)}, stride={tuple(out.stride())}.")
     if out.is_neg():
         raise ValueError(f"{_OP_NAME}: negative tensor views are not supported; pass a materialized buffer.")
+    inference = out.is_inference()
+    if inference and not torch.is_inference_mode_enabled():
+        raise RuntimeError(f"{_OP_NAME}: fill an inference tensor inside torch.inference_mode().")
     if out.requires_grad and _is_grad_enabled():
         raise RuntimeError(f"{_OP_NAME}: a tensor that requires grad cannot be filled in place while grad mode is enabled; wrap in torch.no_grad().")
 
@@ -222,19 +222,10 @@ def oblivious_uniform(
 
     dtype = out.dtype
 
-    # Fast cache lookup (validated against _DSL_STATE identity so Rule 7 monkeypatches always re-check).
-    entry = _HOT_CACHE.get((device_index, dtype)) if _frost_buffers._DSL_STATE is _VERIFIED_DSL_STATE else None
-    if entry is None:
-        # Validate dtype/bounds/seed/param_id before compiling so invalid calls never trigger JIT.
-        info = _DTYPE_INFO.get(dtype)
-        if info is None:
-            raise TypeError(f"{_OP_NAME}: supports float32, bfloat16, float16, and float64; got {dtype}.")
-        resolve_bounds(low, high, info[0])
-        seed_to_uint64(seed)
-        param_id_to_signed_int64(param_id)
-        entry = _resolve_hot_entry(device_index, dtype)
-
-    launch_fn, takes_raw, dtype_tag, elems_per_cta, cap_ctas, elem_size, _ = entry
+    info = _DTYPE_INFO.get(dtype)
+    if info is None:
+        raise TypeError(f"{_OP_NAME}: supports float32, bfloat16, float16, and float64; got {dtype}.")
+    dtype_tag, elem_size = info
 
     if (type(low) is float or type(low) is int) and (type(high) is float or type(high) is int):
         bkey = (dtype_tag, low, high)
@@ -266,25 +257,30 @@ def oblivious_uniform(
     else:
         param_i64 = param_id_to_signed_int64(param_id)
 
+    raw_stream = _resolve_raw_stream(stream, device_index)
+    if _grid_size is not None and (isinstance(_grid_size, bool) or not isinstance(_grid_size, int) or not 1 <= _grid_size < 2**31):
+        raise ValueError(f"{_OP_NAME}: _grid_size must be a positive int32; got {_grid_size!r}.")
+    if numel:
+        out_ptr = out.data_ptr()
+        if out_ptr & (elem_size - 1):
+            raise ValueError(f"{_OP_NAME}: out pointer 0x{out_ptr:x} is not aligned to element size ({elem_size} bytes).")
+
+    # Validate all launch arguments before compiling, even on a cold cache.
+    entry = _HOT_CACHE.get((device_index, dtype)) if _frost_buffers._DSL_STATE is _VERIFIED_DSL_STATE else None
+    if entry is None:
+        entry = _resolve_hot_entry(device_index, dtype)
     if numel == 0:
-        _resolve_raw_stream(stream, device_index)
-        if not out.is_inference():
+        if not inference:
             _inc_version(out)
         return out
 
-    raw_stream = _get_raw_stream(device_index) if (stream is None and _get_raw_stream is not None) else _resolve_raw_stream(stream, device_index)
-    out_ptr = out.data_ptr()
-    if out_ptr & (elem_size - 1):
-        raise ValueError(f"{_OP_NAME}: out pointer 0x{out_ptr:x} is not aligned to element size ({elem_size} bytes).")
-
+    launch_fn, takes_raw, elems_per_cta, cap_ctas, _ = entry
     if _grid_size is None:
         needed = (numel + elems_per_cta - 1) // elems_per_cta
         num_ctas = needed if needed < cap_ctas else cap_ctas
         if num_ctas < 1:
             num_ctas = 1
     else:
-        if isinstance(_grid_size, bool) or not isinstance(_grid_size, int) or _grid_size < 1:
-            raise ValueError(f"{_OP_NAME}: _grid_size must be a positive int; got {_grid_size!r}.")
         num_ctas = _grid_size
 
     stream_arg = raw_stream if takes_raw else _CUDA_DRIVER.CUstream(raw_stream)
@@ -295,7 +291,7 @@ def oblivious_uniform(
             with torch.cuda.device(device_index):
                 launch_fn(out_ptr, numel, offset, seed_i64, param_i64, low_c, scale_c, max_val, num_ctas, stream_arg)
 
-    if not out.is_inference():
+    if not inference:
         _inc_version(out)
     return out
 

@@ -108,17 +108,6 @@ def param_id_to_uint64(param_id: int | str) -> int:
 
 def param_id_to_signed_int64(param_id: int | str) -> int:
     """Fast host-side conversion of ``param_id`` directly to signed int64 for kernel launch."""
-    t = type(param_id)
-    if t is str:
-        return _hash_param_str_to_signed_i64(param_id)
-    if t is int:
-        if _I64_MIN <= param_id <= _I64_MAX:
-            return param_id
-        if _I64_MAX < param_id <= _U64_MAX:
-            return param_id - (1 << 64)
-        raise ValueError(f"oblivious_uniform: param_id must fit in 64 bits ([{_I64_MIN}, {_U64_MAX}]); got {param_id}.")
-    if isinstance(param_id, str):
-        return _hash_param_str_to_signed_i64(str(param_id))
     return uint64_to_signed_int64(param_id_to_uint64(param_id))
 
 
@@ -247,11 +236,15 @@ def resolve_bounds(low: float, high: float, dtype_tag: str) -> tuple[float, floa
         raise TypeError(f"oblivious_uniform: low must be a real number, got {type(low).__name__}.")
     if isinstance(high, bool) or not isinstance(high, (int, float)):
         raise TypeError(f"oblivious_uniform: high must be a real number, got {type(high).__name__}.")
-    low_f = float(low)
-    high_f = float(high)
+    try:
+        low_f = float(low)
+        high_f = float(high)
+    except OverflowError as exc:
+        raise ValueError("oblivious_uniform: low and high must be finite in the computation dtype.") from exc
     if not (math.isfinite(low_f) and math.isfinite(high_f)):
         raise ValueError(f"oblivious_uniform: low and high must be finite; got low={low}, high={high}.")
-    if low_f > high_f:
+    # Adjacent integer bounds can collapse to the same float above 2**53.
+    if low > high:
         raise ValueError(f"oblivious_uniform: requires low <= high; got low={low}, high={high}.")
 
     # Canonicalize signed zero (-0.0 -> +0.0) so bounds caching (which treats -0.0 == +0.0)
@@ -347,7 +340,7 @@ def oblivious_uniform_element(
         bits53 = ((w_hi >> 11) << 32) | w_lo
         u01 = float(bits53) * _INV_2_53
         val = fma_rn_f64(u01, scale_c, low_c)
-        return val if val < max_val else max_val
+        return min(val, max_val)
 
     group = global_index >> 2
     lane = global_index & 3

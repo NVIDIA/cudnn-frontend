@@ -6,7 +6,7 @@
 
 ![Hardware-dependent baseline vs. topology-independent oblivious uniform initialization](../../images/oblivious_uniform.jpg)
 
-Standard CUDA Philox initializers (such as PyTorch's `Tensor.uniform_()`) bind Philox subsequences to CUDA thread IDs and stride by the launch grid size, which scales with the GPU's SM count (108 SMs on A100, 132 on H100/H200, 148 on B200/B300, 152 on GB200/GB300). As a result, initializing the same model with the same seed on two GPUs with different SM counts yields different initial weights and leaves a hardware SM-count fingerprint in checkpoints.
+CUDA initializers such as PyTorch's `Tensor.uniform_()` bind Philox subsequences to CUDA thread IDs and stride by the launch grid size. Since the grid can vary with the GPU's SM count, the same seed can produce different weights on different GPUs.
 
 `cudnn.utils.oblivious_uniform` eliminates this dependency by deriving every element's random stream strictly from `(seed, param_id, offset + elem_index)` using Philox4x32-10:
 
@@ -60,12 +60,12 @@ assert torch.equal(full, torch.cat([shard0, shard1]))
 
 ## Contract
 
-- `out`: Contiguous, non-negative-view CUDA tensor of dtype `torch.float32`, `torch.bfloat16`, `torch.float16`, or `torch.float64` (any rank, including 0-D scalars and empty tensors). Filled in place and returned.
-- `low`, `high`: Finite scalars with `low <= high` within the representable finite range of `out.dtype` (and `high - low` finite in compute precision). Output values lie in `[dtype(low), dtype(high))` whenever `dtype(low) < dtype(high)`, or equal `dtype(low)` when `dtype(low) == dtype(high)`.
+- `out` must be a contiguous CUDA tensor of dtype `torch.float32`, `torch.bfloat16`, `torch.float16`, or `torch.float64`. Scalars, empty tensors and element-aligned storage offsets are supported. Negative views are rejected. The initializer fills and returns the same tensor. Use `torch.no_grad()` for parameters that require gradients and `torch.inference_mode()` for inference tensors.
+- `low` and `high` must be finite, ordered and within the output dtype's finite range. The span must be finite in compute precision. FP16 and BF16 bounds are rounded through FP32 on all hosts. After conversion to the output dtype, samples lie in `[low, high)` if the bounds differ. Equal bounds produce a constant tensor.
 - `seed`: 64-bit integer (`[-2^63, 2^64 - 1]`).
 - `param_id`: 64-bit integer or UTF-8 string (deterministically hashed via SHA-256 first 8 bytes, little-endian).
 - `offset`: Non-negative integer with `offset + out.numel() <= 2^63 - 1`.
-- `stream`: Optional CUDA stream (`torch.cuda.Stream`, `cuda.CUstream`, or integer handle). Defaults to `torch.cuda.current_stream(out.device)`.
+- `stream` accepts a PyTorch CUDA stream, a driver stream or a raw handle on the output device. The default is `torch.cuda.current_stream(out.device)`. The per-thread default sentinel (2) is unsupported. The write is asynchronous. Keep the buffer alive until the write completes and order other uses on the selected stream.
 - **Zero-allocation & capture-safe:** Once warmed up for `(device, dtype)`, `oblivious_uniform` performs zero device allocations, zero host-device synchronizations, and is safe inside `torch.cuda.graph` capture. One shape-generic kernel is compiled per `(device, dtype)` and persisted in the compiled plan cache.
 
 ## Statistical Distribution vs. `torch.Tensor.uniform_()`
