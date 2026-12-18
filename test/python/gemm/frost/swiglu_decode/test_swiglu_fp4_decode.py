@@ -64,6 +64,7 @@ FIGURES = {
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_geometry_validates_and_holds_plain_ints():
     g = Geometry(True + 5119, 17408)
     assert (g.HIDDEN, g.INTERMEDIATE, g.WEIGHT_ROWS, g.WEIGHT_TILES, g.K_BLOCKS) == (5120, 17408, 34816, 272, 10) and type(g.HIDDEN) is int
@@ -78,6 +79,7 @@ def test_geometry_validates_and_holds_plain_ints():
         kcfg.check_geometry(Geometry(4096, 17408))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("readings", [(228 * 1024, 227 * 1024, 148), (233472, 232448, 212)], ids=["sm100-reference", "modelled-212-sm-part"])
 def test_config_figures_of_record(readings):
     """The stage rule's mirror per token tile.  Its capacity is a constant, so the figures are the same on every part's readings."""
@@ -110,6 +112,7 @@ def test_config_figures_of_record(readings):
         assert kcfg.grid(cfg, tile) == kcfg.grid(cfg) and kcfg.work_tiles(cfg, tile) == 272 and kcfg.token_tiles(cfg, 1) == 1
 
 
+@pytest.mark.cpu_only_test
 def test_barrier_ledger_constants():
     """SUM(issuing lanes) == init for every mbarrier ring; every named barrier counts exactly the threads that reach it."""
     ledger = kcfg.barrier_ledger()
@@ -123,6 +126,7 @@ def test_barrier_ledger_constants():
     assert kcfg.EPILOGUE_WARPS == (0, 1, 2, 3) and (kcfg.MMA_WARP, kcfg.TMA_WARP) == (4, 5)
 
 
+@pytest.mark.cpu_only_test
 def test_token_tile_is_the_narrowest_that_holds_the_rows():
     want = {rows: next(t for t in TILES if rows <= t) for rows in range(1, 65)}
     assert {rows: kcfg.token_tile_for(rows) for rows in range(1, 65)} == want
@@ -137,6 +141,7 @@ def test_token_tile_is_the_narrowest_that_holds_the_rows():
             kcfg.token_tile_for(past)
 
 
+@pytest.mark.cpu_only_test
 def test_token_tile_floor_and_one_tile_per_call():
     assert [kcfg.token_tile_for(rows, 32) for rows in (1, 8, 9, 32, 33, 64)] == [32, 32, 32, 32, 64, 64]
     assert [kcfg.token_tile_for(rows, 64) for rows in (1, 64)] == [64, 64]
@@ -151,6 +156,7 @@ def test_token_tile_floor_and_one_tile_per_call():
         kcfg.check_rows_fit(form, 9)
 
 
+@pytest.mark.cpu_only_test
 def test_a_token_grid_is_the_64_token_tile_only_up_to_8192_rows():
     """More than one token tile per call: the 64-token form alone (a narrower tile's second tile would shift the activation scales
     by an odd tensor-memory column), ``ceil(rows / 64)`` token tiles, every weight tile once per token tile, the persistent grid
@@ -184,6 +190,7 @@ def test_a_token_grid_is_the_64_token_tile_only_up_to_8192_rows():
     assert kcfg.form_of(Cfg(PREWAIT_STAGES=0, MAX_CLUSTERS=37), 32) == Cfg(TOKEN_TILE=32, PREWAIT_STAGES=0, MAX_CLUSTERS=37)
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_has_no_numerics_field():
     """Every field of the config is a performance knob, a part reading or the geometry: nothing that could change an output byte."""
     names = [f.name for f in fields(Cfg)]
@@ -192,6 +199,7 @@ def test_cfg_has_no_numerics_field():
     assert Cfg() == Cfg(8, 2, True, 148, False, 227 * 1024, 228 * 1024, 148, G_DEFAULT)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "bad, exc, match",
     [
@@ -217,6 +225,7 @@ def test_cfg_knobs_validate_by_name(bad, exc, match):
         kcfg.validate_cfg(dict(TOKEN_TILE=8))
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_accepts_every_knob_value_of_its_domain():
     for tile in TILES:
         for prewait in (0, 2):
@@ -226,6 +235,7 @@ def test_cfg_accepts_every_knob_value_of_its_domain():
                         kcfg.validate_cfg(Cfg(TOKEN_TILE=tile, PREWAIT_STAGES=prewait, L2_EVICT_FIRST=evict, MAX_CLUSTERS=clusters, PDL=pdl))
 
 
+@pytest.mark.cpu_only_test
 def test_form_text_names_every_performance_field():
     """``str(cfg)`` heads the kernel symbol: two forms never share it, and it is short enough to sit in a symbol's first 100 characters
     behind the kernel's name."""
@@ -280,6 +290,7 @@ def _grid_host_ops(rows, activation_scale=None, out_scale=None, out=None):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rows", (129, 1000, 8191, 8192))
 def test_the_rows_of_a_token_grid_pass_the_host_checks_with_the_bands_they_span(rows):
     """65 .. 8,192 rows in one call: the binding checks pass with ``activation_scale`` and ``out_scale`` of ``ceil(rows / 128)``
@@ -301,6 +312,7 @@ def _misaligned(nbytes, offset=1):
     return torch.frombuffer(bytearray(nbytes + 64), dtype=torch.uint8, offset=offset, count=nbytes)
 
 
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks():
     for rows in (1, 3, 64, 65, 128):  # 65 .. 128 rows: a token grid inside ONE scale-atom band
         assert _check(_host_ops(rows=rows)) == rows
@@ -371,6 +383,7 @@ DECLINES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mutation, exc, match", DECLINES, ids=[d[2][:44].replace(" ", "_") for d in DECLINES])
 def test_typed_declines_name_the_operand(mutation, exc, match):
     ops = _host_ops()
@@ -382,6 +395,7 @@ def test_typed_declines_name_the_operand(mutation, exc, match):
         assert torch.equal(ops[name], t), name
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_geometry_and_compute_capability_by_name():
     with pytest.raises(NotImplementedError, match="serves hidden 5120, intermediate 17408 or hidden 5120, intermediate 128"):
         _check(_host_ops(Geometry(4096, 128)))
@@ -421,6 +435,7 @@ def _launch_intercepted(monkeypatch):
     return s, k, ops, init_order.pending_of(k.device)
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_orders_its_launch_behind_a_pending_record_over_an_output_it_writes(monkeypatch):
     """The entry owns no device memory, but ``out`` and ``out_scale`` can be buffers ANOTHER entry of the device allocated: it
     walks the device's records (``init_order.pending_of``).  The wiring, on stand-ins with the launch intercepted (no device):
@@ -449,6 +464,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_an_output_it_writ
     assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the launch alone"
 
 
+@pytest.mark.cpu_only_test
 def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     """The steady state, on stand-ins with the launch intercepted (no device): while the entry's device holds no record a
     call reads the truth of the device's records and nothing else of the ordering.  The ordering step and the range
@@ -469,6 +485,7 @@ def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     assert s.calls == [("launch", 100)], "without a record of the device: the launch alone"
 
 
+@pytest.mark.cpu_only_test
 def test_an_unserved_cuda_part_declines_at_construction_by_name(monkeypatch):
     for cc in ((12, 0), (9, 0), (8, 0)):
         with pytest.raises(NotImplementedError, match=rf"10\.x.*{cc[0]}\.{cc[1]}"):
@@ -477,6 +494,7 @@ def test_an_unserved_cuda_part_declines_at_construction_by_name(monkeypatch):
         assert _modelled_cuda_entry(monkeypatch, cc=cc).device_cc == cc
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_part_below_the_footprint(monkeypatch):
     """A part whose per-block shared memory cannot hold a form is a ``NotImplementedError`` at construction (a part fact): on a host
     entry through modelled readings in the config, on a CUDA entry through the part's own."""
@@ -489,6 +507,7 @@ def test_declines_a_part_below_the_footprint(monkeypatch):
     assert [kcfg.stages(f) for f in k.forms.values()] == [(5, 7), (4, 12), (4, 4), (3, 7)], "the stage rule does not read the part"
 
 
+@pytest.mark.cpu_only_test
 def test_constructor_declines_by_type_and_by_name():
     with pytest.raises(TypeError, match="cfg must be"):
         entry.SwigluFp4Decode("cpu", cfg=dict(TOKEN_TILE=8))
@@ -509,6 +528,7 @@ def test_constructor_declines_by_type_and_by_name():
         k.compile(3)
 
 
+@pytest.mark.cpu_only_test
 def test_compile_declines_by_name_before_the_kernel_module_is_imported(monkeypatch):
     """The DSL gate at the plan-time compile of a CUDA entry: not installed, below the floor, a missing name, a cc 10.7 part with a DSL
     that has no ``sm_107a`` target, a compiler the kernel is not qualified with -- each a ``NotImplementedError`` that names what is
@@ -545,6 +565,7 @@ def test_compile_declines_by_name_before_the_kernel_module_is_imported(monkeypat
     assert not k.compiled and not part107.compiled and k._kernel_module is None and part107._kernel_module is None
 
 
+@pytest.mark.cpu_only_test
 def test_a_form_that_fails_to_compile_leaves_the_earlier_forms_bound_to_the_kernel_module(monkeypatch):
     """``compile()`` of every form on a CUDA entry whose SECOND form raises: the first form stays in the compile cache, and the
     kernel module the launch path reads its operand views from is bound with it -- a caller that catches the error and serves the
@@ -573,6 +594,7 @@ def test_a_form_that_fails_to_compile_leaves_the_earlier_forms_bound_to_the_kern
     assert seen[2:] == [k.forms[16], k.forms[32], k.forms[64]] and list(k.compiled) == list(k.forms.values())
 
 
+@pytest.mark.cpu_only_test
 def test_compiler_gate_never_declines_on_a_value_it_cannot_read(monkeypatch):
     assert kcfg.QUALIFIED_MIN_COMPILER == (13, 4)
     for compiler in ((13, 3), (13, 0), (12, 9)):
@@ -584,6 +606,7 @@ def test_compiler_gate_never_declines_on_a_value_it_cannot_read(monkeypatch):
         assert entry.dsl_compiler_error() is None, compiler
 
 
+@pytest.mark.cpu_only_test
 def test_installed_dsl_provides_the_names_or_declines_by_name():
     """On the installed DSL the gate either passes (every probed name imports) or returns a message; it never raises."""
     msg = entry.dsl_error()
@@ -595,6 +618,7 @@ def test_installed_dsl_provides_the_names_or_declines_by_name():
 SCHEDULER_MODULE = "cudnn._cutlass_helpers.static_persistent_tile_scheduler"
 
 
+@pytest.mark.cpu_only_test
 def test_name_probe_covers_the_vendored_tile_scheduler(monkeypatch):
     """The kernel deals its work tiles with the tree's vendored static persistent tile scheduler and reads no scheduler name off
     ``cutlass.utils`` (the DSL has announced that its wheel's copy leaves, and that copy warns at every trace).  The probe imports
@@ -615,6 +639,7 @@ def test_name_probe_covers_the_vendored_tile_scheduler(monkeypatch):
     assert not k.compiled and k._kernel_module is None
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_module_reads_no_deprecated_name_off_a_dsl_module():
     """Every name the kernel module -- and the vendored tile scheduler it deals its work tiles with -- imports from a DSL module or
     reads off one resolves on the installed DSL without a ``DeprecationWarning``.  The DSL keeps a moved name as a warning alias for
@@ -658,6 +683,7 @@ _ENGINE_SKIP = re.compile(
 )
 
 
+@pytest.mark.cpu_only_test
 def test_no_decline_reads_as_an_engine_skip(monkeypatch):
     """This directory's conftest reports two engine messages as skips.  No decline of this entry may match them: a typed decline of a
     direct-call entry is a failure of the test that hit it, never a skip."""
@@ -683,6 +709,7 @@ def test_no_decline_reads_as_an_engine_skip(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the load-time row interleave
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("n, k", [(256, 5120), (384, 128)], ids=["two-tiles-hidden-5120", "three-tiles-hidden-128"])
 def test_interleave_gate_up_is_a_byte_permutation(n, k):
     """Against an index-built expectation: interleaved row ``r`` is natural row ``interleave_index(n)[r]`` -- the codes as they are, the
@@ -706,6 +733,7 @@ def test_interleave_gate_up_is_a_byte_permutation(n, k):
     assert w2.data_ptr() != weight.data_ptr() and s2.data_ptr() != scales.data_ptr(), "the results are new tensors"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "weight, scale, exc, match",
     [
@@ -732,6 +760,7 @@ def test_interleave_gate_up_declines(weight, scale, exc, match):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: forms, the compile key, the launch facts, the exports
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_entry_resolves_the_forms_at_construction():
     k = entry.SwigluFp4Decode("cpu")
     assert k.geometry == G_DEFAULT and k.pdl is False and k.floor == 8 and sorted(k.forms) == [8, 16, 32, 64]
@@ -751,6 +780,7 @@ def test_entry_resolves_the_forms_at_construction():
         kcfg.check_rows_fit(k.forms[8], 9)
 
 
+@pytest.mark.cpu_only_test
 def test_launch_pairs_and_the_pdl_knob():
     """All four (attribute, pre-wait) pairs are admitted; ``pdl`` overrides the config's field; both are part of the compile key."""
     keys = set()
@@ -764,6 +794,7 @@ def test_launch_pairs_and_the_pdl_knob():
     assert entry.SwigluFp4Decode("cpu", cfg=Cfg(PDL=True), pdl=False).cfg_for(64).PDL is False
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     k = entry.SwigluFp4Decode("cpu")
     assert len({k.key(rows) for rows in range(1, 9)}) == 1 and len({k.key(rows) for rows in range(1, 65)}) == 4
@@ -774,6 +805,7 @@ def test_compile_key_is_plan_time_only():
     assert k.key(3) != entry.SwigluFp4Decode("cpu", geometry=G_SMALL).key(3)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "arm",
     [dict(), dict(pdl=True), dict(cfg=Cfg(TOKEN_TILE=32, PREWAIT_STAGES=0, MAX_CLUSTERS=37)), dict(geometry=G_SMALL)],
@@ -791,6 +823,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm)
         assert k.kernel_symbols_for(rows) == (), "nothing is compiled on a host entry"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     k = entry.SwigluFp4Decode("cpu")
     a, b = k.form_for(3), k.form_for(3)
@@ -810,6 +843,7 @@ def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
             fact(served)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "arm",
     [dict(), dict(pdl=True), dict(cfg=Cfg(TOKEN_TILE=32, PREWAIT_STAGES=0, MAX_CLUSTERS=37)), dict(geometry=G_SMALL)],
@@ -830,6 +864,7 @@ def test_launch_facts_of_a_token_grid_equal_the_configuration_arithmetic(arm):
     assert k.launch_shape_for(64).grid == (1, 1, min(k.geometry.WEIGHT_TILES, k.cfg.MAX_CLUSTERS)), "one token tile: the weight tiles alone"
 
 
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     assert cudnn.SwigluFp4Decode is entry.SwigluFp4Decode
     gemm, pkg = importlib.import_module("cudnn.gemm"), importlib.import_module("cudnn.gemm.frost.swiglu_decode")
@@ -859,6 +894,7 @@ def loaded_files(stdout):
     return dict(line.split(" ", 2)[1:] for line in stdout.splitlines() if line.startswith("LOADED "))
 
 
+@pytest.mark.cpu_only_test
 def test_host_entry_and_decline_do_not_import_cutlass():
     """Building a host entry, reading its launch facts and running a decline loads neither the kernel module nor the DSL -- also not
     through the packages above the entry (an eager import anywhere in that chain would show here)."""
@@ -964,6 +1000,7 @@ _PASSES = {8: 1, 16: 1, 32: 2, 64: 2}
 _FIRST_ROUNDING = {8: 4, 16: 8, 32: 16, 64: 16}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_pins_the_convention(arch, cc, tmp_path):
     """Trace-compile the four token-tile forms (and the 8-token form without pre-wait stages) for a claimed target on this box -- fake

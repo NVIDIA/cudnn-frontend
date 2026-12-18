@@ -32,7 +32,7 @@ from cudnn import datatypes
 from cudnn.engines import manifest
 from cudnn.frost import buffers
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # The binder flags FlashInfer reads by name today (flashinfer/cudnn/prefill.py), then the rest the build declares.
 BINDER_FLAGS_READ_BY_FLASHINFER = ("supports_stats_stride_override", "supports_nonpaged_packed_split")

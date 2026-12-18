@@ -63,15 +63,18 @@ def grouped_implementations(facts) -> tuple[str, ...]:
     return (TWO_CTA_OWNER, ACCUMULATION_OWNER) if preferred.body == PAIR_BODY else (ACCUMULATION_OWNER, TWO_CTA_OWNER)
 
 
-def legal_implementations(facts, version) -> tuple[str, ...]:
-    """Return the existing default first and all admitted fixed bodies."""
+def legal_implementations(facts, version, grouped_accumulation=True) -> tuple[str, ...]:
+    """Return the existing default first and all admitted fixed bodies. ``grouped_accumulation`` says whether the
+    accumulation bodies admit a dense grouped graph; without them the pair alone serves it."""
     if facts.thd:
         return grouped_implementations(facts) if facts.h_q != facts.h_kv else (ACCUMULATION_OWNER,)
     scale = facts.d_qk**-0.5 if facts.scale is None else facts.scale
     natural = select_implementation(facts.device_cc, version, facts.b, facts.h_q, facts.s_q, facts.s_kv, scale, d_qk=facts.d_qk, d_v=facts.d_v)
     pair = pair_available(natural, facts.device_cc, facts.d_qk, facts.s_kv, facts.window_left)
     if facts.h_q != facts.h_kv:
-        return (PAIR_OWNER,) if facts.deterministic and pair else grouped_implementations(facts)
+        if facts.deterministic or not grouped_accumulation:
+            return (PAIR_OWNER,) if pair else grouped_implementations(facts)
+        return (*grouped_implementations(facts), PAIR_OWNER) if pair else grouped_implementations(facts)
     chosen = default_dense_implementation(natural, facts.device_cc, facts.d_qk, facts.s_kv, facts.window_left, facts.deterministic)
     if chosen == PAIR:
         return (PAIR_OWNER, RECOMPUTE_OWNER)

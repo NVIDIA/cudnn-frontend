@@ -11,7 +11,7 @@ import pytest
 from cudnn.engines.base import ExecutionContext
 from cudnn.linear_attention.frost import engine as frost_engine
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def setup_module():

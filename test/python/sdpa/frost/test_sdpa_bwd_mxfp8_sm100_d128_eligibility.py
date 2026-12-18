@@ -16,7 +16,7 @@ import pytest
 import cudnn
 import test_sdpa_bwd_mxfp8_sm100_d128 as row
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # B200 and B300 (148 SMs each): 74 two-CTA and 33 four-CTA clusters of a one-CTA-per-SM kernel (cudnn.frost.occupancy)
 _SM100_CLUSTERS = {2: 74, 4: 33}

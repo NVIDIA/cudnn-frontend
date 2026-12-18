@@ -540,6 +540,7 @@ def test_DSA_compressed_indexer_forward_thd_mxfp8_unit_scales_is_the_plain_e4m3_
             ), "the MXFP8 arm with unit scales and the bf16 kernel on the upcast values differ beyond a tie"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_indexer_forward_support_tables_are_the_shared_contract():
     """Host-only: the head-group set, the BF16 tile contract and the query-tail geometry bound every entry
@@ -1327,6 +1328,7 @@ def test_DSA_compressed_indexer_forward_thd_preallocated(precision, weight_dtype
     _check_fused_softmax(result["indices"], result["logits"], result["softmax"])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_compress_topk_cand_buffer_size_block_scaled_is_single_launch():
     """Block-scaled sizing never microbatches and admits the launch's query tail of up to ratio - 1 tokens past ratio * seqlen_k."""

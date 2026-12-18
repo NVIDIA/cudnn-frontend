@@ -136,6 +136,7 @@ def _sweep_inputs(dev="cpu") -> torch.Tensor:
     return torch.cat([ints, edges, frac_grid, uniform]).to(dev)
 
 
+@pytest.mark.cpu_only_test
 def test_exp2_emul_model_error_bound_holds_and_is_tight():
     """max |model / 2^x - 1| over the sweep is <= EXP2_EMUL_MAX_REL_ERR (8.8e-5) and >= 8.7e-5: the
     constant the docstring quotes is neither optimistic nor slack (the polynomial's worst fraction is
@@ -150,12 +151,14 @@ def test_exp2_emul_model_error_bound_holds_and_is_tight():
     assert rel >= 8.7e-5, f"model error {rel:.4e} is far below the documented bound -- re-measure and tighten EXP2_EMUL_MAX_REL_ERR"
 
 
+@pytest.mark.cpu_only_test
 def test_exp2_emul_model_integers_are_exact():
     """p(0) == 1.0 exactly, so every integer x in [-126, 8] evaluates to exactly 2^x."""
     x = torch.arange(-126, 9, dtype=torch.float32)
     assert torch.equal(exp2_emul_model(x).double(), torch.exp2(x.double()))
 
 
+@pytest.mark.cpu_only_test
 def test_exp2_emul_model_clamp_and_denormal_edge():
     """x <= -127 clamps to the -127 lane and reads exactly 0.0 (exponent field 0, zero mantissa);
     x in (-127, -126) puts a denormal bit pattern below 2^-126 in the output (NOT 2^x -- the exponent
@@ -264,6 +267,7 @@ _SASS_PROBE = textwrap.dedent("""
     """)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_exp2_emul_pair_sm100a_sass_has_no_mufu(tmp_path):
     """Compile the requested primitive specialization for its target and retain its disassembly for diagnostics."""
