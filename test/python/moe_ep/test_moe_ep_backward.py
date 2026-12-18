@@ -1421,6 +1421,37 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("fused", [False, True])
+def test_nvfp4_overlap_margin_failure_reaches_all_ranks(monkeypatch, fused):
+    from cudnn.moe_ep import MoeEpDataPathConfig, _backend, _nvfp4_compat
+
+    device = torch.device("cuda", 0)
+    config = _training_public_config(drop_on_overflow=False, physical_recv_pool_rows=1024)
+    op = MoeEp(replace(config, data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=fused)))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=device))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
+    monkeypatch.setattr(_nvfp4_compat, "require_nvfp4_cutedsl", lambda *args: None)
+    failures = []
+
+    def gather(output, value, *, group):
+        # Replay the failing rank's actual entry payload on the healthy peer.
+        if not failures:
+            assert isinstance(value, _backend._TrainingPreflightError)
+            failures.append(value)
+        output[:] = [failures[0], value]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "bad")
+    with pytest.raises(ValueError, match="CUDNNFE_CLUSTER_OVERLAP_MARGIN"):
+        op.prepare_training(device=device)
+    monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN")
+    with pytest.raises(RuntimeError, match="prepare_training entry.*rank 0.*CUDNNFE_CLUSTER_OVERLAP_MARGIN"):
+        op.prepare_training(device=device)
+    assert op._training_state is None
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format", None])
 def test_training_agreement_checks_effective_config(monkeypatch, mismatch):
     from cudnn import MoeEpTuningConfig

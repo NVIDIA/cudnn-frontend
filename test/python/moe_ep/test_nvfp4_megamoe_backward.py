@@ -516,6 +516,11 @@ def test_nvfp4_megamoe_autograd_record_guard_retain_graph_and_zero_sync_pack():
         reqs = op.prepare_training(device="cuda")
         rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, x.device)
 
+        # Forward must not clobber a packed tensor needed later by backward.
+        alias = bw0.w1_transpose.data.flatten()[: rec.fc1_a.numel()].view_as(rec.fc1_a)
+        with pytest.raises(ValueError, match=r"must not alias forward_record\.fc1_a"):
+            nvfp4_moe_ep_apply(x, topk_weights, w1, w2, topk_idx, op, forward_weights=fw0, backward_weights=bw0, forward_record=replace(rec, fc1_a=alias))
+
         # 1. Overlapping forwards sharing one forward_record (directly OR via shallow copy) must raise,
         # and rejecting a retry on record A must NOT drop a second live record B from tracking.
         rec_b = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, x.device)
@@ -627,10 +632,8 @@ def test_nvfp4_megamoe_deferred_wgrad_nonsquare_bundle_layouts():
             op.training_wgrad(operands, dw1=dw1_wrm)
 
         # 5. Tensor w1_norm aliasing a writable backward output must be rejected
-        from cudnn.moe_ep import MoeEpNvfp4BackwardWeights
-
         alias_norm = bout.fc1_wgrad_a.view(torch.float32).flatten()[:1].fill_(1.0)
-        bw_alias = MoeEpNvfp4BackwardWeights(bw.w1_transpose, bw.w2_transpose, alias_norm, bw.w2_norm)
+        bw_alias = replace(bw, w1_norm=alias_norm)
         with pytest.raises(ValueError, match="must not alias"):
             op.training_backward(dy, topk_idx, topk_weights, weights=bw_alias, forward_record=rec, out=bout, dw1=dw1_inline, dw2=dw2_inline)
 

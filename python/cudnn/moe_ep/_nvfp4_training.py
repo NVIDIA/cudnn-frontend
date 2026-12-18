@@ -810,7 +810,12 @@ class Nvfp4Training:
             if matrix.format is not MoeFormat.NVFP4 or matrix.axis != 2 or matrix.shape != shape or matrix.device != self.device:
                 raise ValueError(f"NVFP4 expert weights do not match prepared plan (expected K-packed shape {shape} on {self.device})")
             items[f"payload{idx}"], items[f"sf{idx}"] = matrix.data, matrix.scale
-        if not backward:
+        if backward:
+            for name in ("w1_norm", "w2_norm"):
+                value = getattr(weights, name)
+                if isinstance(value, torch.Tensor):
+                    items[f"weights.{name}"] = value
+        else:
             for name in _FORWARD_SCALES:
                 t = getattr(weights, name)
                 if t.device != self.device or t.dtype != torch.float32 or (t.numel() != 1 if name == "input_norm" else t.shape != (e,)):
@@ -965,13 +970,6 @@ class Nvfp4Training:
         # may overlap each other, but must never overlap any writable backward output or wgrad target.
         readonly_inputs = dict(saved, dy=dy, ids=ids, prob=prob, **weight_tensors)
         validate_readonly_against_outputs(readonly_inputs, out_targets)
-        readonly_norms: dict[str, torch.Tensor] = {}
-        if w1_norm_t:
-            readonly_norms["weights.w1_norm"] = weights.w1_norm
-        if w2_norm_t:
-            readonly_norms["weights.w2_norm"] = weights.w2_norm
-        if readonly_norms:
-            validate_readonly_against_outputs(readonly_norms, out_targets)
         if self.recompute_fc1:
             fw_tensors = self.check_weight(forward_weights, False)
             validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)

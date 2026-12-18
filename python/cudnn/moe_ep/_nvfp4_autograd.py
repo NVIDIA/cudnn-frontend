@@ -251,13 +251,14 @@ class MoeEpNvfp4Function(torch.autograd.Function):
                 buf = getattr(backward_out, f.name, None)
                 if isinstance(buf, torch.Tensor):
                     caller_targets[f"backward_out.{f.name}"] = buf
-        if caller_targets:
-            validate_readonly_against_outputs(
-                {"w1_master": w1_master, "w2_master": w2_master},
-                caller_targets,
-            )
         if (forward_weights is None) != (backward_weights is None):
             raise ValueError("supply both forward_weights and backward_weights together, or omit both to auto-quantize master weights")
+        if caller_targets:
+            readonly = {"w1_master": w1_master, "w2_master": w2_master}
+            if backward_weights is not None:
+                # The forward record is written before autograd saves the backward pack.
+                readonly.update(st.check_weight(backward_weights, backward=True))
+            validate_readonly_against_outputs(readonly, caller_targets)
         if forward_weights is None:
             fused = bool(op.config.data_path.nvfp4_fused_forward)
             forward_weights, backward_weights = MoeEpNvfp4ForwardWeights.from_master_2d(
@@ -410,6 +411,8 @@ def nvfp4_moe_ep_apply(
     Behavior & Contracts:
         - **Weights**: Either supply both ``forward_weights`` and ``backward_weights``, or
           omit both to auto-quantize ``w1_master`` / ``w2_master`` via 2D 16x16 block scaling.
+          Caller-owned output buffers must not overlap master weights or the backward
+          pack's payloads, scales, or tensor norms.
         - **Gradient targets**: When ``w1_main_grad`` and ``w2_main_grad`` are supplied
           (contiguous, 16-byte-aligned non-negative-view FP32 buffers), WGrad writes/accumulates
           directly into them and autograd returns ``None`` for ``grad_w1`` / ``grad_w2``.
