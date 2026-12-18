@@ -523,6 +523,8 @@ def frost_gdp_open_chunk_leave(
             else:
                 header.store((position + cutlass.Int64(length)) if good else cutlass.Int64(INVALID_POSITION))
                 (header + 1).store(word)
+                if good and (position == cutlass.Int64(0)) and (length > cutlass.Int32(0)):  # a restart ends the slot's window
+                    (header + window_word).store(cutlass.Int64(INVALID_POSITION))
         b = b + num_ctas
 
 

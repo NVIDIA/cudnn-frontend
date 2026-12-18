@@ -26,9 +26,8 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
                      count of tokens it keeps
     int64 held       the count that call left the slot at; the window word counts while the slot still holds it (a
                      call without counts that brings tokens moves the slot on, and then a window call starts at the
-                     count the slot holds, with a count of 1).  Calls without counts do not write the pair: a slot
-                     they restart and bring to that same count again admits a count taken from the old pair, with
-                     the bytes of the sequence the positions describe
+                     count the slot holds, with a count of 1).  A call without counts that restarts the slot
+                     at position 0 writes the window word invalid, so the count it reaches cannot revive the pair
     48 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
 
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
@@ -96,6 +95,41 @@ def slot_tables(heads_k: int, heads_v: int, heads_o: int) -> SlotTables:
     step = g + BLOCK_TOKENS * heads_o * GATE_BYTES
     window = step + heads_o * STEP_BYTES
     return SlotTables(k, v, beta, g, step, window, window + TAIL_BYTES)
+
+
+def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, heads_o: int):
+    """Why the declared slot operands are not a slot call's of ``sequences`` sequences, or ``None``.  ``ports`` maps a
+    port to its ``(dtype name, dims)``: the kernels index ``positions`` and ``num_accepted_tokens`` by sequence and write
+    a row of ``open_chunk`` through its last byte for every row of the state pool."""
+    size = slot_tables(heads_k, heads_v, heads_o).size
+    pool = ports.get("initial_state")
+    pool_rows = pool[1][0] if pool is not None and pool[1] else 0
+    dtype, dims = ports.get("open_chunk", (None, ()))
+    if dtype != "UINT8" or tuple(dims) != (pool_rows, size) or pool_rows < 1:
+        return f"open_chunk must be uint8 [N_pool, open_chunk_size] = [{pool_rows}, {size}] (one row per state pool row), got {dtype} {list(dims)}"
+    for port, wants in (("positions", ("INT32", "INT64")), ("state_indices", ("INT32", "INT64")), ("num_accepted_tokens", ("INT32",))):
+        if port not in ports:
+            continue
+        dtype, dims = ports[port]
+        if dtype not in wants or tuple(dims) != (sequences,):
+            return f"{port} must be {' or '.join(w.lower() for w in wants)} [N] = [{sequences}] (one per sequence of cu_seqlens), got {dtype} {list(dims)}"
+    return None
+
+
+def slot_binding_refusal(open_chunk, address: int, pool, per_sequence, sequences: int, size: int):
+    """Why the bound slot operands are not the ones the plan was built for, or ``None``: a buffer smaller than its
+    declaration keeps its own extents, and rows closer than their size would share bytes."""
+    shape, stride = open_chunk.shape, open_chunk.stride()
+    rows = int(pool.shape[0])
+    if len(shape) != 2 or int(shape[0]) != rows or int(shape[1]) != size or int(stride[1]) != 1 or int(stride[0]) < size or int(stride[0]) % 16 or address % 16:
+        return (
+            f"open_chunk must be bound as [N_pool, open_chunk_size] = [{rows}, {size}] rows of unit stride, 16-byte aligned and "
+            f"not overlapping, got {[int(extent) for extent in shape]} with strides {[int(step) for step in stride]} at address % 16 = {address % 16}"
+        )
+    for port, buffer in per_sequence:
+        if len(buffer.shape) != 1 or int(buffer.shape[0]) != sequences:
+            return f"{port} must be bound as [N] = [{sequences}] (one per sequence), got {[int(extent) for extent in buffer.shape]}"
+    return None
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:

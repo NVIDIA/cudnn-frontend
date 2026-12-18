@@ -12,14 +12,15 @@ three Householder steps). `linear_attention/frost/test_gdp_determinism.py::TestG
 three sequences prefilled to tokens 21, 43 and 63, decoded in windows of five drafts of which the next call keeps one,
 three or all tokens (a dropped draft is another token's rows), on permuted slots; the kept rows of four executions from
 fresh slots equal each other and the one `call_invariant` call over the batch. `linear_attention/test_la.py -k "window and gdp"`
-(20 cases): window walks from tokens 0, 21, 22, 43, 63 and 85 with 0 to 20 drafts against the one call's rows, pool
+(23 cases): window walks from tokens 0, 21, 22, 43, 63 and 85 with 0 to 20 drafts against the one call's rows, pool
 row and live slot bytes; a packed batch on permuted slots against each sequence alone; window calls mixed with
 one-token steps and a prefill from the kept position; a sequence a call brings no token; the refusals (a count that
 does not lead to the position, a position behind the held tokens, in front of the last call or of the last 64-token
-boundary, a count taken from a window in front of one-token steps, a restart without tokens); a captured call replayed
+boundary, a count taken from a window in front of one-token steps, a restart without tokens, a count taken from a
+window in front of calls without counts that restart the slot to the same count); a captured call replayed
 with other positions, counts and rows, on both routes of a window call (a call of at most 8 tokens per sequence on
 average steps its tokens with `gdp_window_step_f16.py`, a longer one replays the open block); the same schedules
-forced down either route against the one call (`test_gdp_open_chunk_window_routes_agree`, 2 and 6 heads). `linear_attention/frost/test_gdp_block_fused.py` (184 cases, the last group on window
+forced down either route against the one call (`test_gdp_open_chunk_window_routes_agree`, 2 and 6 heads). `linear_attention/frost/test_gdp_block_fused.py` (186 cases, the last group on window
 calls): the same properties through the block, where a kept token's convolution rows come from a slot of
 `3 + num_spec_tokens` rows; decode on a slot sized for windows against a three-row slot; a non-finite draft (rows of
 its call may be NaN, never finite and different; every row behind the call that drops it is exact).
@@ -27,11 +28,13 @@ its call may be NaN, never finite and different; every row behind the call that 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | B100 (SM100, 148 SMs) | CuTe DSL of the cu134 CI image, torch 2.15.0+cu134 | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 47 passed, 2 skipped |
-| B100 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "window and gdp"`; `-k "open_chunk and not window"`; `linear_attention/frost/test_gdp_block_fused.py` | 20 passed; 43 passed; 184 passed |
-| B300 (SM103, 148 SMs) | same | same three commands and the determinism file | 47 passed, 2 skipped; 20; 43; 184 |
-| R100 (SM107, 208 SMs) | same | same | 47 passed, 2 skipped; 20; 43; 184 |
+| B100 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "window and gdp"`; `-k "open_chunk and not window"`; `linear_attention/frost/test_gdp_block_fused.py` | 23 passed; 44 passed; 186 passed |
+| B300 (SM103, 148 SMs) | same | same three commands and the determinism file | 47 passed, 2 skipped; 23; 44; 186 |
+| R100 (SM107, 208 SMs) | same | same | 47 passed, 2 skipped; 23; 44; 186 |
 
-The window tests also pass under the C++ launcher's verify mode on the three devices. Not covered: stored goldens (the
+The window tests also pass under the C++ launcher's verify mode on the three devices. A graph built on `graph.gdp`
+whose slot rows, positions or counts are not a slot call's is declined by `gdp_step_frost` before a launch
+(`test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls`, among the 44). Not covered: stored goldens (the
 tests compare bytes within one device), FP16 rows, a draft that crosses a 64-token block boundary and is dropped
 afterwards (refused), GB200 / GB300.
 

@@ -1493,6 +1493,25 @@ def test_decode_steps_behind_a_window_end_its_count():
     assert bool(torch.isnan(out[4:].float()).all())
 
 
+@pytest.mark.parametrize("restart", ["prefill", "steps"])
+def test_a_restart_without_counts_ends_the_slots_window(restart):
+    """Calls without counts that restart a slot and bring it to the count its last window call left end that window: a
+    count taken from it is refused (slot 2), and a count of 1 at the held count serves (slot 1)."""
+    device = served_device()
+    model = Model(6, 3, device, spec=5)
+    x = model.rows(40, 81)
+    one = model.cuts(x, [(0, 40)], 0)
+    model.call(torch.cat([x[:6], x[:6]]), [6, 6], [1, 2], [0, 0], accepted=[1, 1])
+    if restart == "prefill":
+        model.call(torch.cat([x[:6], x[:6]]), [6, 6], [1, 2], [0, 0])
+    else:
+        for t in range(6):
+            model.call(torch.cat([x[t : t + 1]] * 2), [1, 1], [1, 2], [t, t])
+    out = model.call(torch.cat([x[6:10], x[4:8]]), [4, 4], [1, 2], [6, 4], accepted=[1, 4])
+    assert bits_equal(out[:4], one[6:10])
+    assert bool(torch.isnan(out[4:].float()).all())
+
+
 def test_a_count_of_one_serves_a_window_call_at_the_held_count():
     device = served_device()
     model = Model(6, 2, device, spec=5)

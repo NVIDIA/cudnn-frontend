@@ -75,6 +75,13 @@ def step_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(f"{engine}: open_chunk requires overwrite_initial_state: the state pool receives each sequence's state")
     if facts.has_num_accepted_tokens and not (facts.has_open_chunk and facts.num_accepted_tokens_dtype == cudnn.data_type.INT32):
         raise NotImplementedError(f"{engine}: num_accepted_tokens are the int32 counts of a window call on open_chunk slots")
+    if facts.has_open_chunk:
+        from .common.gdp_slot import slot_operand_refusal
+
+        ports = {port: (getattr(dtype, "name", None), dims) for port, dtype, dims in facts.slot_ports}
+        refusal = slot_operand_refusal(ports, facts.n_seq, facts.h_k, facts.h_v, facts.h_o)
+        if refusal:
+            raise NotImplementedError(f"{engine}: {refusal}")
 
 
 class GdpStepFrostEngine(BaseEngine):

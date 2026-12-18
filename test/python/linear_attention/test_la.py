@@ -5594,6 +5594,141 @@ def test_gdp_open_chunk_window_refusals(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("restart", ["prefill", "steps", "step then prefill"])
+def test_gdp_open_chunk_window_ends_at_a_restart_without_counts(backend, restart):
+    """Calls without counts that restart a slot and bring it to the count its last window call left end that window: a
+    count taken from it is refused, a count of 1 at the held count serves, and the window that call opens leads on."""
+    case = step_case(seq_lens=[40], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[40]])
+    index = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for stale in (True, False):
+        slots = new_slots(case, 1)
+        slots[0][0] = state[0]
+        window_call(case, slots, index, [list(range(6))], [0], [1])
+        if restart == "prefill":
+            window_call(case, slots, index, [list(range(6))], [0])
+        elif restart == "steps":
+            for token in range(6):
+                window_call(case, slots, index, [[token]], [token])
+        else:
+            window_call(case, slots, index, [[0]], [0])
+            window_call(case, slots, index, [list(range(1, 6))], [1])
+        if stale:
+            late = window_call(case, slots, index, [[4, 5]], [4], [4])[0]
+            assert torch.isnan(late.float()).all(), "a count taken from the window in front of the restart"
+            assert int(slots[1][0, :8].view(torch.int64)[0]) == -1, "the slot stays invalid"
+            continue
+        a = window_call(case, slots, index, [list(range(6, 10))], [6], [1])[0]
+        assert_bitwise("a count of 1 at the held count behind the restart", a, whole[0][6:10])
+        b = window_call(case, slots, index, [list(range(8, 12))], [8], [2])[0]
+        assert_bitwise("the window that call opened", b, whole[0][8:12])
+
+
+def direct_slot_graph(case, *, sequences, pool_rows, chunk, positions=None, counts=None, chunk_dtype=None, positions_dtype=None, counts_dtype=None):
+    """A ``graph.gdp`` slot graph declared port by port, as a caller of the graph API builds one: ``chunk``,
+    ``positions`` and ``counts`` are the declared dims of ``open_chunk``, ``positions`` and ``num_accepted_tokens``."""
+    from cudnn.linear_attention.ops.common import torch_dtype_to_cudnn
+
+    q, k, v, g, beta = thd_tensors(case)
+    total, kinds = q.shape[0], cudnn.data_type
+    graph = cudnn.pygraph()
+    port = lambda name, dims, dtype: graph.tensor([int(d) for d in dims], data_type=dtype, name=name)  # noqa: E731
+    ports = {name: port(name, t.shape, torch_dtype_to_cudnn(t.dtype)) for name, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta))}
+    ports["cu_seqlens"] = port("cu_seqlens", [sequences + 1], kinds.INT32)
+    ports["initial_state"] = port("initial_state", [pool_rows, case.HO, case.V, case.K], kinds.FLOAT)
+    ports["state_indices"] = port("state_indices", [sequences], kinds.INT32)
+    ports["open_chunk"] = port("open_chunk", chunk, chunk_dtype or kinds.UINT8)
+    ports["positions"] = port("positions", [sequences] if positions is None else positions, positions_dtype or kinds.INT64)
+    if counts is not None:
+        ports["num_accepted_tokens"] = port("num_accepted_tokens", counts, counts_dtype or kinds.INT32)
+    graph.gdp(
+        **ports,
+        num_householder=case.n,
+        scale=1.0,
+        output_final_state=True,
+        use_qk_l2norm=False,
+        batch_invariant=True,
+        overwrite_initial_state=True,
+        call_invariant=True,
+        name="gdp",
+    )
+    assert total == case.cu.tolist()[-1]
+    return graph
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls(backend, monkeypatch):
+    """A graph built on ``graph.gdp`` runs none of the op's operand checks: the engine's gate and the plan decline, by
+    name and before a launch, slot rows of another size or dtype or count than the pool's rows, and positions or
+    accepted counts that are not one per sequence; a buffer bound smaller than its declaration is declined at the call."""
+    from cudnn.linear_attention.frost.gdn_engine import build_gdn
+    from cudnn.linear_attention.ops import gdp as gdp_ops
+    from cudnn.linear_attention.ops.common import select_plan
+
+    case = step_case(seq_lens=[20, 20], H=2)
+    size = la_ops.gated_delta_product_open_chunk_size(case.H, case.HV, case.HK)
+    kinds = cudnn.data_type
+    good = dict(sequences=2, pool_rows=3, chunk=[3, size], counts=[2])
+    select_plan(direct_slot_graph(case, **good), "gdp_step_frost")
+    build_gdn(direct_slot_graph(case, **good))
+    declined = {
+        "open_chunk must be uint8": (
+            dict(chunk=[3, size - 64]),  # a row of the layout without the window words
+            dict(chunk=[3, size + 16]),
+            dict(chunk=[2, size]),
+            dict(chunk=[4, size]),
+            dict(chunk=[3 * size]),
+            dict(chunk_dtype=kinds.INT8),
+        ),
+        "num_accepted_tokens must be int32": (dict(counts=[1]), dict(counts=[3]), dict(counts=[2, 1])),
+        "positions must be int32 or int64": (dict(positions=[1]), dict(positions=[3]), dict(positions_dtype=kinds.FLOAT)),
+    }
+    for message, cases in declined.items():
+        for change in cases:
+            with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=f"GdpStepFrostEngine: {message}"):
+                select_plan(direct_slot_graph(case, **{**good, **change}), "gdp_step_frost")
+            with pytest.raises(ValueError, match=message):
+                build_gdn(direct_slot_graph(case, **{**good, **change}))
+    for change in (dict(chunk=[3, size - 64]), dict(positions=[1])):  # an ordinary slot graph is held to the same rows
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: "):
+            select_plan(direct_slot_graph(case, **{**good, "counts": None, **change}), "gdp_step_frost")
+
+    # the op's own graph with its metadata checks off: what a caller of the graph API binds
+    monkeypatch.setattr(gdp_ops, "check_accepted", lambda *args, **kw: None)
+    monkeypatch.setattr(gdp_ops, "check_open_chunk", lambda *args, **kw: None)
+    state = random_state(case)
+    indices = torch.arange(2, dtype=torch.int32, device="cuda")
+    span = lambda a, b: [list(range(a, b)), list(range(20 + a, 20 + b))]  # noqa: E731
+    slots = new_slots(case, 2)
+    slots[0][:] = state
+    window_call(case, slots, indices, span(0, 6), [0, 0], [1, 1])
+    held = slots[0].clone(), slots[1].clone()
+    q, k, v, g, beta = thd_tensors(case)
+    rows = [
+        t.view(-1, r, *t.shape[1:])[torch.tensor([6, 26], device="cuda")].flatten(0, 1) for t, r in ((q, 1), (k, case.n), (v, case.n), (g, 1), (beta, case.n))
+    ]
+    cu = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+    counts = torch.tensor([1, 1], dtype=torch.int32, device="cuda")
+    at = torch.tensor([6, 6], dtype=torch.int64, device="cuda")
+    kw = dict(initial_state=slots[0], state_indices=indices, open_chunk=slots[1], batch_invariant=True, call_invariant=True)
+    with pytest.raises(ValueError, match=r"num_accepted_tokens must be bound as \[N\] = \[2\]"):
+        op("gdp")(*rows, cu, case.n, positions=at, num_accepted_tokens=counts[:1], **kw)
+    with pytest.raises(ValueError, match=r"positions must be bound as \[N\] = \[2\]"):
+        op("gdp")(*rows, cu, case.n, positions=at[:1], num_accepted_tokens=counts, **kw)
+    short = torch.full((2, size - 64), SLOT_FILL, dtype=torch.uint8, device="cuda")
+    for extra in ({"num_accepted_tokens": counts}, {}):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="open_chunk must be uint8"):
+            op("gdp")(*rows, cu, case.n, positions=at * 0, **{**kw, "open_chunk": short}, **extra)
+    assert (short == SLOT_FILL).all(), "rows without the window words are not written"
+    assert_bitwise("pool after the declines", slots[0], held[0])
+    assert_bitwise("open_chunk after the declines", slots[1], held[1])
+    a, b = window_call(case, slots, indices, span(6, 9), [6, 6], [1, 1])
+    whole = slot_run(case, state, [[20, 20]])
+    assert_bitwise("the slots serve on behind the declines", torch.cat([a, b]), torch.cat([whole[0][6:9], whole[0][26:29]]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("route", ["loop", "replay"])
 def test_gdp_open_chunk_window_graph_replay(backend, monkeypatch, route):
     """A captured window call replays with other positions, counts and rows, on the route that steps the tokens and on

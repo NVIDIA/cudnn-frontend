@@ -563,7 +563,7 @@ class CompiledGdn:
             regions.append(("tinv_rows", layout.add(rows * 16), "int32", (rows, 4)))
             regions.append(("tinv_row_count", layout.add(4), "int32", (1,)))
         if self.open_chunk:
-            from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, WINDOW_STEP_TOKENS, slot_tables
+            from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, WINDOW_STEP_TOKENS, slot_operand_refusal, slot_tables
             from .common.thd import SEQ_PLAN_FIELDS
             from .kernel.gdp_open_chunk_f16 import MAX_SEQS, PHASES
 
@@ -574,6 +574,14 @@ class CompiledGdn:
                     f"{self.plan_name}: open_chunk runs call_invariant forwards of 1 to {MAX_SEQS} sequences on rows normalized by the caller, "
                     f"got call_invariant={self.call_invariant}, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
                 )
+            ports = {
+                port: (node.inputs[port].get_data_type().name, tuple(int(d) for d in node.inputs[port].dim or ()))
+                for port in ("open_chunk", "positions", "num_accepted_tokens", "initial_state", "state_indices")
+                if port in node.inputs
+            }
+            refusal = slot_operand_refusal(ports, B, HK, int(v.dim[-2]), HO)
+            if refusal:  # a plan built past the engine's gate
+                raise ValueError(f"{self.plan_name}: {refusal}")
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
             # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
@@ -922,12 +930,16 @@ class CompiledGdn:
         (``kernel/gdp_window_step_f16.py``); any other call is ``enter``, the forwards of the
         phases its shape allows (each over the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the
         step regions to the new position."""
-        from .common.gdp_slot import FORMAT_STEP, format_word
+        from .common.gdp_slot import FORMAT_STEP, format_word, slot_binding_refusal
         from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
         from .kernel import gdp_open_chunk_f16 as slot_kernels
 
         if final_state is None or data_ptr(final_state) != data_ptr(pool):
             raise ValueError(f"{self.plan_name}: open_chunk writes each sequence's state to the pool, so final_state must be bound to the initial_state buffer")
+        per_sequence = (("positions", positions), ("state_indices", state_indices)) + ((("num_accepted_tokens", accepted),) if self.window else ())
+        refusal = slot_binding_refusal(open_chunk, data_ptr(open_chunk), pool, per_sequence, self.num_seqs, self.slot_bytes)
+        if refusal:
+            raise ValueError(f"{self.plan_name}: {refusal}")
         slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))
         word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name)
         if self.step_served:
