@@ -749,7 +749,7 @@ def _d128_units(f, knobs):
 @pytest.mark.parametrize(
     "kwargs,reason",
     [
-        (dict(device_cc=(10, 3)), "verified on compute capability 10.0 only"),
+        (dict(device_cc=(10, 7)), "verified on compute capabilities 10.0 and 10.3 only"),
         (dict(d_flavor=64), "D128 flavor"),
         (dict(split_kv=1), "2 to 8"),
         (dict(split_kv=16), "2 to 8"),
@@ -813,6 +813,43 @@ def test_d128_rule_follows_the_recorded_rows(monkeypatch):
     monkeypatch.setattr(heur, "FUSED_SINGLE_Q_UNIT_BOUND", {})
     for cell in D128_GRID[:200]:
         assert all(not k.cluster_reduce for name, k in _plans(d128_facts(*cell[:4], heads=cell[4])) if name == single_q.NAME), cell
+
+
+def test_sm103_d128_dsm_cluster_contract_and_cost_model():
+    """SM103 DSM CLUSTER_K_REDUCE admits 2..16 splits across dense/paged and THD (including sinks and base-2 Stats), models GPC
+    active-cluster cliffs, and promotes DSM ahead of 2-launch Split-KV when latency leads or caller workspace is tight."""
+    base_sm103 = dict(device_cc=(10, 3), d_flavor=128, split_kv=8, sched_policy=0)
+    assert all(single_q.cluster_reduce_decline(**{**base_sm103, "split_kv": s}) is None for s in range(2, 17))
+    assert single_q.cluster_reduce_decline(**{**base_sm103, "thd": True, "sched_policy": 1, "has_sink": True, "stats_log2": True}) is None
+    assert "2 to 16" in single_q.cluster_reduce_decline(**{**base_sm103, "split_kv": 17})
+    assert "RAGGED_Q" in single_q.cluster_reduce_decline(**{**base_sm103, "thd": True, "ragged_q": True})
+    assert "ungated half-precision" in single_q.cluster_reduce_decline(**{**base_sm103, "gated": True})
+
+    # Measured SM103 (148 SMs) GPC cluster occupancy cliffs at 230,368 B dynamic SMEM.
+    assert [heur.sm103_max_active_clusters(148, c) for c in (2, 4, 8, 10, 12, 16)] == [74, 33, 15, 11, 7, 7]
+
+    # B=1, Q=16, KV=65536, H=32/8 (8 packed Q units): C=12/16 drop to 7 active clusters (2 waves), so the model picks C <= 10.
+    nhd_pool = SimpleNamespace(get_stride=lambda: (16 * 8 * 128, 128, 8 * 128, 1))
+    f_64k = d128_facts(b=1, s_q=16, s_kv=65536, cc=(10, 3), heads=(32, 8), thd=True, max_total_seq_len_q=16, k_t=nhd_pool, v_t=nhd_pool)
+    base_knobs = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, sched_policy=1, pack_gqa=True, split_kv=2, split_kv_runtime=True)
+    dsm_knobs, dsm_leads = heur.select_sm103_d128_dsm_plan(f_64k, base_knobs)
+    assert dsm_knobs is not None and dsm_knobs.cluster_reduce and 2 <= dsm_knobs.split_kv <= 10
+    assert dsm_leads
+
+    # At KV=131072 (8 units), unconstrained workspace prefers 2-launch Split-KV (S=16 fits 128 CTAs in 1 wave vs C=16's 7-cluster
+    # GPC cliff), whereas a tight 16 KiB workspace limit promotes DSM Cluster ahead of 2-launch Split-KV.
+    f_128k = dataclasses.replace(f_64k, s_kv=131072)
+    dsm_128k, leads_128k = heur.select_sm103_d128_dsm_plan(f_128k, base_knobs)
+    assert dsm_128k is not None and dsm_128k.cluster_reduce and not leads_128k
+
+    f_128k_tight = dataclasses.replace(f_128k, build_workspace_limit=16384)
+    dsm_tight, tight_leads = heur.select_sm103_d128_dsm_plan(f_128k_tight, base_knobs)
+    assert dsm_tight is not None and dsm_tight.cluster_reduce and tight_leads
+
+    # Multi-wave batch exceeding 2 cluster waves even at C=2 (256 units > 2 * 74) declines DSM and keeps 2-launch Split-KV.
+    f_heavy = dataclasses.replace(f_64k, b=16, s_q=64, max_total_seq_len_q=1024, s_kv=131072)
+    dsm_heavy, heavy_leads = heur.select_sm103_d128_dsm_plan(f_heavy, base_knobs)
+    assert dsm_heavy is None and not heavy_leads
 
 
 # --- the D128 FP8 swap-AB tile ----------------------------------------------------------------------------------------

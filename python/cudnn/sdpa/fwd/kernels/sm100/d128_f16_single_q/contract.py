@@ -15,30 +15,51 @@ KERNEL_FILE = "sm100/d128_f16_single_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm100"
 
 # The in-launch reduction of the split partials (the engine's CLUSTER_K_REDUCE knob; kernel.py compile(cluster_combine=True)): one
-# unit's chunks form one thread-block cluster and reduce with the separate pass's lean group, which holds 8 splits.
+# unit's chunks form one thread-block cluster and reduce either via the global-memory lean group (2..8 splits on cc 10.0) or, on
+# cc 10.3, via Blackwell Distributed Shared Memory (2..16 splits, including THD, sinks, and base-2 Stats).
 CLUSTER_REDUCE_SPLITS = (2, 8)
-# The compute capabilities the form has run on. Another part of the line stays declined until a device run exists for it.
-CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0),)
+DSM_CLUSTER_REDUCE_SPLITS = (2, 16)
+CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0), (10, 3))
+
+
+def dsm_cluster_enabled_for_cc(device_cc) -> bool:
+    """Whether ``CLUSTER_K_REDUCE=1`` uses Distributed Shared Memory (DSM) reduction instead of global-memory partials."""
+    return tuple(device_cc) == (10, 3)
 
 
 def cluster_reduce_decline(
-    *, device_cc, d_flavor, split_kv, sched_policy, thd=False, has_sink=False, stats_log2=False, gated=False, o_matches_qkv=True, uniform_kv=True, use_pdl=False
+    *,
+    device_cc,
+    d_flavor,
+    split_kv,
+    sched_policy,
+    thd=False,
+    has_sink=False,
+    stats_log2=False,
+    gated=False,
+    o_matches_qkv=True,
+    uniform_kv=True,
+    use_pdl=False,
+    ragged_q=False,
 ):
-    """Why ``CLUSTER_K_REDUCE=1`` is not served for this D128 single-Q plan, or None.
-
-    The one statement of the form's domain: the engine row (:func:`mismatch`), the heuristics' proposal and the standalone adapter's
-    support check all read it.  ``d_flavor`` is the kernel flavor the graph rides (64 or 128) and ``o_matches_qkv`` whether O is stored
-    in the Q/K/V half type.  A graph outside it keeps its two-launch and unsplit plans; only the request is declined."""
-    lo, hi = CLUSTER_REDUCE_SPLITS
-    if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
-        return "CLUSTER_K_REDUCE=1 on the D128 single-Q tile is verified on compute capability 10.0 only; it is unverified on this device"
+    """Why ``CLUSTER_K_REDUCE=1`` is not served for this D128 single-Q plan, or None."""
+    if ragged_q:
+        return "CLUSTER_K_REDUCE=1 is not wired on the RAGGED_Q single-token decode leg (served by the two-launch ragged combine)"
+    cc = tuple(device_cc)
+    if cc not in CLUSTER_REDUCE_VERIFIED_CCS:
+        return "CLUSTER_K_REDUCE=1 on the D128 single-Q tile is verified on compute capabilities 10.0 and 10.3 only; it is unverified on this device"
     if d_flavor != 128:
         return "CLUSTER_K_REDUCE=1 is implemented on the D128 flavor of the single-Q tile"
+    use_dsm = dsm_cluster_enabled_for_cc(cc)
+    lo, hi = DSM_CLUSTER_REDUCE_SPLITS if use_dsm else CLUSTER_REDUCE_SPLITS
     if not lo <= split_kv <= hi:
         return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
-    if sched_policy not in (None, 0):
+    if not (use_dsm and thd) and sched_policy not in (None, 0):
         return "CLUSTER_K_REDUCE=1 runs one unit per CTA on the natural grid (SCHED_POLICY=0)"
-    if thd or has_sink or stats_log2 or gated or not o_matches_qkv or not uniform_kv:
+    if use_dsm:
+        if gated or not o_matches_qkv or not uniform_kv:
+            return "DSM CLUSTER_K_REDUCE=1 requires ungated half-precision Q/K/V/O without independent low-bit K/V storage"
+    elif thd or has_sink or stats_log2 or gated or not o_matches_qkv or not uniform_kv:
         return (
             "CLUSTER_K_REDUCE=1 does not carry THD queries, a sink, base-2 Stats, an epilogue gate, a quantized output or FP8 K/V; "
             "the separate reduction pass folds those"
@@ -62,10 +83,12 @@ class Geometry:
     d_flavor: int = 128
     head_dim: int = 192
     early_q: bool = False
-    # The split count is a launch argument (TemplateParams.runtime_split): SM100/SM103 D128 THD split.
+    # The split count is a launch argument (TemplateParams.runtime_split): SM100/SM103 D128 THD split and DSM cluster.
     runtime_split: bool = False
     # SPLIT_KV_RUNTIME: the kernel chooses the count on the device (TemplateParams.device_split).
     device_split: bool = False
+    # Distributed Shared Memory (DSM) in-launch cluster reduction (TemplateParams.dsm_cluster).
+    dsm_cluster: bool = False
 
     @property
     def pack_gqa_requires_divisible(self):
@@ -84,7 +107,15 @@ class Geometry:
         )
 
     def configure_params(self, params):
-        if self.runtime_split and params.thd_varlen and params.split_kv > 1 and not params.batch_invariant:
+        if self.dsm_cluster and params.split_kv > 1 and not params.batch_invariant:
+            params = replace(
+                params,
+                split_kv=2 if self.runtime_split else params.split_kv,
+                runtime_split=self.runtime_split,
+                device_split=False,
+                dsm_cluster=True,
+            )
+        elif self.runtime_split and params.thd_varlen and params.split_kv > 1 and not params.batch_invariant:
             params = replace(params, split_kv=2, runtime_split=True, device_split=self.device_split)
         return replace(
             params,
@@ -102,12 +133,37 @@ class Geometry:
 def small_geometry(facts, knobs, *, d_flavor=None):
     """Local geometry of an already-selected single-Q implementation."""
     d_flavor = (64 if max(facts.d_qk, facts.d_v) <= 64 else 128) if d_flavor is None else d_flavor
-    early_q = facts.device_cc in ((10, 0), (10, 3)) and (not facts.thd or (facts.device_cc == (10, 0) and d_flavor == 128 and (knobs.split_kv or 1) > 1))
+    split_on = knobs is not None and (knobs.split_kv or 1) > 1
+    ragged_q = bool(facts.thd and facts.has_paged_kv and facts.s_q == 1)
+    dsm_cluster = bool(
+        knobs is not None
+        and knobs.cluster_reduce
+        and split_on
+        and d_flavor == 128
+        and not ragged_q
+        and dsm_cluster_enabled_for_cc(facts.device_cc)
+    )
+    early_q = facts.device_cc in ((10, 0), (10, 3)) and (
+        not facts.thd or dsm_cluster or (facts.device_cc == (10, 0) and d_flavor == 128 and split_on)
+    )
     # K/V side scales (NVFP4 block scales, per-key scales) keep the compile-time split count: _host_split binds no scale pointers.
     side_scales = facts.kv_block_descale_k_t is not None or facts.kv_descale_token_head
-    runtime_split = facts.device_cc in ((10, 0), (10, 3)) and facts.thd and d_flavor == 128 and (knobs.split_kv or 1) > 1 and not side_scales
-    device_split = runtime_split and bool(knobs.split_kv_runtime)
-    return Geometry(d_flavor=d_flavor, head_dim=128, early_q=early_q, runtime_split=runtime_split, device_split=device_split)
+    runtime_split = (
+        facts.device_cc in ((10, 0), (10, 3))
+        and d_flavor == 128
+        and split_on
+        and not side_scales
+        and ((facts.thd and not ragged_q) or dsm_cluster)
+    )
+    device_split = runtime_split and not dsm_cluster and bool(knobs is not None and knobs.split_kv_runtime)
+    return Geometry(
+        d_flavor=d_flavor,
+        head_dim=128,
+        early_q=early_q,
+        runtime_split=runtime_split,
+        device_split=device_split,
+        dsm_cluster=dsm_cluster,
+    )
 
 
 def mismatch(facts, knobs):
@@ -144,5 +200,6 @@ def mismatch(facts, knobs):
             gated=facts.has_epilogue_gate,
             o_matches_qkv=facts.dtype_o in (None, facts.dtype),
             uniform_kv=facts.uniform_dtype,
+            ragged_q=bool(facts.thd and facts.has_paged_kv and facts.s_q == 1),
         )
     return None

@@ -10,7 +10,6 @@ from cuda.bindings import driver as _cuda_driver
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached
 from cudnn.sdpa.fwd.kernels.sm100.split_combine import _host_ptr_packed
-from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
 
 
 @cute.jit
@@ -111,6 +110,7 @@ def host_independent_kv(
     thd_origin_specs: cutlass.Constexpr = None,
     paged_v_hnd: cutlass.Constexpr = None,
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
+    v_paged_hnd: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
     n_splits: cutlass.Int32 = None,
     split_rows: cutlass.Int32 = None,
@@ -178,6 +178,8 @@ def host_independent_kv(
     # ahead of it.
     # FP8 K/V's descale_v scales every split's partial O; the combine weighs the partials linearly.
     scale_kw = {"o_scale": o_scale} if cutlass.const_expr(o_scale is not None) else {}
+    if cutlass.const_expr(v_paged_hnd is not None):
+        scale_kw["v_paged_hnd"] = v_paged_hnd
     if cutlass.const_expr(sf_k_ptr is not None):
         # K/V side scales (NVFP4 block scales, per-key FP32 scales): every split reads its keys' scales.
         scale_kw.update(sf_k_ptr=sf_k_ptr, sf_v_ptr=sf_v_ptr, sf_k_strides=sf_k_strides, sf_v_strides=sf_v_strides)
@@ -214,11 +216,9 @@ def host_independent_kv(
         cutlass.Int32(b),
     )
     if cutlass.const_expr(device_splits):
-        if n_splits <= cutlass.Int32(0):
-            # The kernel's chosen count lives in the word after the partial Stats; the combine branches on it.
-            _combine(*combine[:5], cutlass.Int32(DEVICE_SPLIT_MAX), *combine[6:], -1, count_ptr)
-        else:
-            _combine(*combine, None)
+        # One reducer serves the entire device-split plan. Pass the launch count through.
+        # A nonpositive count asks the reducer to read the count published by attention.
+        _combine(*combine, -1, count_ptr)
     elif cutlass.const_expr(runtime_splits):
         _combine(*combine, None)
     else:
@@ -261,6 +261,7 @@ def host(
     gate_slots: cutlass.Constexpr[bool] = False,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    v_paged_hnd: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
     n_splits: cutlass.Int32 = None,
     split_rows: cutlass.Int32 = None,
@@ -307,6 +308,7 @@ def host(
         gate_slots,
         thd_origin_ptrs,
         thd_origin_specs,
+        v_paged_hnd=v_paged_hnd,
         o_scale=o_scale,
         n_splits=n_splits,
         split_rows=split_rows,
@@ -333,6 +335,7 @@ def compile_host(
     gate_slots=False,
     thd_origin_specs=None,
     paged_v_hnd=None,
+    v_paged_hnd=None,
     kv_dtype=None,
     o_scale=False,
     runtime_split=False,
@@ -390,6 +393,7 @@ def compile_host(
         ),
         thd_origin_specs=thd_origin_specs,
         **({"paged_v_hnd": paged_v_hnd, "table_v_strides": (cutlass.Int64(0), cutlass.Int64(0)) if cfg.PAGED_KV else None} if paged_v_hnd is not None else {}),
+        **({"v_paged_hnd": v_paged_hnd} if v_paged_hnd is not None else {}),
         o_scale=cutlass.Float32(1.0) if o_scale else None,
         n_splits=cutlass.Int32(0),
         split_rows=cutlass.Int32(0),
