@@ -25,7 +25,7 @@ from math import prod
 import re as _re
 import struct
 import sys
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence, Tuple
 
 from cudnn import _pybind_module
 
@@ -291,6 +291,19 @@ class DeviceBuffer(DeviceView):
             pass  # Interpreter teardown may already have unloaded CUDA / logging.
 
 
+class BufferGeometry(NamedTuple):
+    """What :func:`_dlpack_geometry` reads off a buffer. ``strides`` are in elements (None: dense row-major),
+    ``dtype`` is None for a dtype ``DTYPES`` does not name, and ``device_type`` / ``device_id`` are the DLPack device
+    (``kDLCUDA`` for a ``__cuda_array_interface__``)."""
+
+    ptr: int
+    shape: Tuple[int, ...]
+    strides: Optional[Tuple[int, ...]]
+    dtype: Optional[str]
+    device_id: int
+    device_type: int
+
+
 def probe(buf):
     """(ptr, shape, strides_in_elements_or_None, dtype_name, device_id) of a
     device buffer, via ``__cuda_array_interface__`` when available (torch,
@@ -303,16 +316,16 @@ def probe(buf):
     geometry = _dlpack_geometry(buf)
     if geometry is None:
         raise TypeError(f"buffer of type {type(buf).__name__} exposes neither __cuda_array_interface__ nor __dlpack__")
-    if geometry[3] is None:
+    if geometry.dtype is None:
         raise TypeError(f"unsupported buffer dtype for {type(buf).__name__}")
-    return geometry
+    return tuple(geometry[:5])
 
 
-def _dlpack_geometry(buf):
+def _dlpack_geometry(buf) -> Optional[BufferGeometry]:
     """``probe``'s reading, with its two declines made distinguishable.
 
     Returns None when the buffer exposes neither protocol — nothing but a
-    pointer will ever come out of it. Returns the 5-tuple with ``dtype_name``
+    pointer will ever come out of it. Returns the geometry with ``dtype``
     set to None when the buffer IS readable but its dtype has no name in
     ``DTYPES``; dim and stride are real in that case and worth keeping.
     """
@@ -330,7 +343,7 @@ def _dlpack_geometry(buf):
     ):
         ptr = buf.data_ptr() if buf.numel() else 0  # CAI's empty-buffer convention
         strides = None if buf.is_contiguous() else tuple(buf.stride())
-        return ptr, tuple(buf.shape), strides, "uint8", buf.device.index
+        return BufferGeometry(ptr, tuple(buf.shape), strides, "uint8", buf.device.index, _KDL_CUDA)
     try:
         # torch's property RAISES for dtypes CAI can't express (bf16) instead
         # of being absent — treat any failure as "no CAI" and use DLPack
@@ -348,7 +361,7 @@ def _dlpack_geometry(buf):
             strides = tuple(s // itemsize for s in strides_b) if strides_b else None
             dev = getattr(buf, "device", None)
             device_id = getattr(dev, "index", None) or 0
-            return int(ptr), tuple(cai["shape"]), strides, dtype, int(device_id)
+            return BufferGeometry(int(ptr), tuple(cai["shape"]), strides, dtype, int(device_id), _KDL_CUDA)
 
     dl = getattr(buf, "__dlpack__", None)
     if dl is None:
@@ -380,12 +393,12 @@ def _dlpack_geometry(buf):
     strides = tuple(t.strides[i] for i in range(t.ndim)) if t.strides else None
     dtype = _CODE_BITS.get((t.dtype.code, t.dtype.bits)) if t.dtype.lanes == 1 else None
     ptr = (t.data or 0) + t.byte_offset
-    device_id = t.device.device_id
+    device_id, device_type = t.device.device_id, t.device.device_type
     # release: mark the capsule consumed and run its deleter
     _PyCapsule_SetName(capsule, b"used_dltensor")
     if mt.deleter:
         mt.deleter(ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)))
-    return int(ptr), shape, strides, dtype, int(device_id)
+    return BufferGeometry(int(ptr), shape, strides, dtype, int(device_id), int(device_type))
 
 
 def is_contiguous(shape, strides) -> bool:
@@ -771,6 +784,34 @@ def cutedsl_arch_requirement_error(device_cc):
     found = "unknown version" if version is None else " ".join(version)
     major, minor = device_cc
     return f"SM{major}{minor} requires a CuTe DSL build supporting {target}; found {found} without that target"
+
+
+def cutedsl_compiler_version():
+    """CUDA compiler bound to this process's DSL, if the build reports it."""
+    try:
+        from cutlass.base_dsl.version_info import CUDA_VERSION
+
+        return int(CUDA_VERSION.major), int(CUDA_VERSION.minor)
+    except (ImportError, AttributeError):  # internal builds may not report a compiler version
+        return None
+
+
+def cutedsl_compiler_requirement_error(device_cc):
+    """Decline SM107 before JIT when the bound compiler lacks its native target.
+
+    An Arch enum entry alone is insufficient: DSL 4.8's cu12 flavor reports
+    CUDA 12.9 and refuses sm_107a inside compilation. Other devices retain
+    their existing compiler requirements and do not import the DSL here.
+    """
+    if device_cc != (10, 7):
+        return None
+    compiler = cutedsl_compiler_version()
+    if compiler is None or compiler >= (13, 4):
+        return None
+    return (
+        f"SM107 requires a CuTe DSL compiler with CUDA 13.4 or newer; found CUDA {compiler[0]}.{compiler[1]}. "
+        "Install 'nvidia-cutlass-dsl[cu13]' and run under a CUDA 13 driver."
+    )
 
 
 def cutedsl_primitives_error(what):

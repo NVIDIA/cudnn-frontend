@@ -90,7 +90,7 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 import cutlass.pipeline as pipeline
-from cudnn._cutlass_compat import SmemAllocator
+from cudnn.deepseek_sparse_attention.utils.sort import sort_cap, sort_query_rows, sort_smem_bytes
 
 from ._rank_common_sm100 import (
     RANK_M64_COMPACT_BYTES,
@@ -158,7 +158,6 @@ RANK_M64_MULT_SHIFT = 19
 RANK_M64_MULT_LIMIT = 1 << 11
 # Code of a repeated slot whose first slot carries the repeat count.
 RANK_M64_SKIP_CODE = -1
-RANK_M64_SORT_SENTINEL = 0x7FFFFFFF
 # Hot plane rows per hot slot, and position 0's sorted slots that may take them.
 RANK_M64_HOT_PLANES = 32
 RANK_M64_HOT_SHIFT = 5
@@ -523,99 +522,15 @@ class RankChainM64Reduction(ConflictRankReducerMixin):
         self, mTopkIdxs: cute.Tensor, mTopkLength: Optional[cute.Tensor], seqlen_kv: Int32, query: Int32, destination: cute.Pointer, tidx: Int32
     ):
         """Write one query's active rows ascending, -1 after (one CTA)."""
-        cap = self.rank_sort_cap()
-        smem = SmemAllocator()
-        keys = smem.allocate_tensor(Int32, cute.make_layout((cap,)), byte_alignment=16)
-        unsorted = smem.allocate_tensor(Int32, cute.make_layout((RANK_M64_THREADS // 32,)), byte_alignment=16)
-        topk = _rank_topk(mTopkIdxs, mTopkLength, query)
-        for position in cutlass.range(tidx, cap, RANK_M64_THREADS, unroll=1):
-            key = Int32(RANK_M64_SORT_SENTINEL)
-            if position < topk:
-                row = mTopkIdxs[position, (query, 0)]
-                if row >= Int32(0) and row < seqlen_kv:
-                    key = row
-            keys[position] = key
-        cute.arch.barrier()
-        inversion = cutlass.Boolean(False)
-        for position in cutlass.range(tidx + Int32(1), cap, RANK_M64_THREADS, unroll=1):
-            if keys[position - Int32(1)] > keys[position]:
-                inversion = cutlass.Boolean(True)
-        warp_inversions = Uint32(cute.arch.vote_ballot_sync(inversion))
-        if tidx % Int32(32) == Int32(0):
-            unsorted[tidx // Int32(32)] = Int32(0)
-            if warp_inversions != Uint32(0):
-                unsorted[tidx // Int32(32)] = Int32(1)
-        cute.arch.barrier()
-        any_unsorted = Int32(0)
-        for warp in cutlass.range_constexpr(RANK_M64_THREADS // 32):
-            any_unsorted = any_unsorted | unsorted[warp]
-        if any_unsorted != Int32(0):
-            self._rank_bitonic_sort(keys, tidx)
-        for position in cutlass.range(tidx, self.max_topk, RANK_M64_THREADS, unroll=1):
-            key = keys[position]
-            if key == Int32(RANK_M64_SORT_SENTINEL):
-                key = Int32(-1)
-            cute.arch.store(destination + Int64(position), key)
-
-    @cute.jit
-    def _rank_bitonic_sort(self, keys: cute.Tensor, tidx: Int32):
-        """Bitonic sort of ``rank_sort_cap()`` shared-memory keys (one CTA)."""
-        cap = self.rank_sort_cap()
-        per = cap // RANK_M64_THREADS
-        stages = cap.bit_length()
-        if cutlass.const_expr(per < 2):
-            for size_log in cutlass.range_constexpr(1, stages):
-                for stride_log in cutlass.range_constexpr(size_log - 1, -1, -1):
-                    stride = 1 << stride_log
-                    for pair in cutlass.range(tidx, cap // 2, RANK_M64_THREADS, unroll=1):
-                        low = (pair >> Int32(stride_log)) * Int32(2 * stride) + (pair & Int32(stride - 1))
-                        high = low + Int32(stride)
-                        a = keys[low]
-                        b = keys[high]
-                        if (low & Int32(1 << size_log)) == Int32(0):
-                            if a > b:
-                                keys[low] = b
-                                keys[high] = a
-                        else:
-                            if a < b:
-                                keys[low] = b
-                                keys[high] = a
-                    cute.arch.barrier()
-        else:
-            vals = cute.make_rmem_tensor((per,), Int32)
-            base = tidx * Int32(per)
-            for e in cutlass.range_constexpr(per):
-                vals[e] = keys[base + Int32(e)]
-            for size_log in cutlass.range_constexpr(1, stages):
-                size = 1 << size_log
-                for stride_log in cutlass.range_constexpr(size_log - 1, -1, -1):
-                    stride = 1 << stride_log
-                    if cutlass.const_expr(stride < per):
-                        for e in cutlass.range_constexpr(per):
-                            if cutlass.const_expr((e & stride) == 0):
-                                low = min(vals[e], vals[e + stride])
-                                high = max(vals[e], vals[e + stride])
-                                descending = (((base + Int32(e)) // Int32(size)) & Int32(1)) != Int32(0)
-                                vals[e] = high if descending else low
-                                vals[e + stride] = low if descending else high
-                    else:
-                        take_low = (((tidx // Int32(stride // per)) ^ (tidx // Int32(size // per))) & Int32(1)) == Int32(0)
-                        if cutlass.const_expr(stride < 32 * per):
-                            for e in cutlass.range_constexpr(per):
-                                other = cute.arch.shuffle_sync_bfly(vals[e], offset=stride // per)
-                                vals[e] = min(vals[e], other) if take_low else max(vals[e], other)
-                        else:
-                            cute.arch.barrier()
-                            for e in cutlass.range_constexpr(per):
-                                keys[base + Int32(e)] = vals[e]
-                            cute.arch.barrier()
-                            for e in cutlass.range_constexpr(per):
-                                other = keys[(base ^ Int32(stride)) + Int32(e)]
-                                vals[e] = min(vals[e], other) if take_low else max(vals[e], other)
-            cute.arch.barrier()
-            for e in cutlass.range_constexpr(per):
-                keys[base + Int32(e)] = vals[e]
-            cute.arch.barrier()
+        sort_query_rows(
+            mTopkIdxs[None, (query, 0)],
+            _rank_topk(mTopkIdxs, mTopkLength, query),
+            seqlen_kv,
+            cute.make_tensor(destination, cute.make_layout((self.max_topk,))),
+            tidx,
+            sort_cap(self.max_topk),
+            RANK_M64_THREADS,
+        )
 
     @cute.jit
     def rank_claim_ordinal(self, mdKV_acc: cute.Tensor, geometry, own: cute.Tensor, tidx: Int32) -> Int32:
@@ -793,10 +708,6 @@ class RankChainM64Reduction(ConflictRankReducerMixin):
                 plane_row = (relay >> Int32(RANK_M64_CHAIN_ROW_SHIFT)) & Int32(RANK_M64_CHAIN_MAX_PLANE_ROWS - 1)
                 cute.arch.store(semaphores + Int64(plane_row), tag + position + Int32(1), sem="release", scope="gpu")
 
-    def rank_sort_cap(self) -> int:
-        """Return the sort width (top-k width rounded up to a power of two)."""
-        return 1 << (int(self.max_topk) - 1).bit_length()
-
     def rank_setup_ctas(self) -> int:
         """Return a wave setup's CTAs."""
         return RANK_M64_WAVE_SETUP_CTAS
@@ -807,7 +718,7 @@ class RankChainM64Reduction(ConflictRankReducerMixin):
 
     def rank_setup_smem_bytes(self) -> int:
         """Return ``rank_setup_a``'s dynamic shared memory (the top-k sort)."""
-        return 4 * self.rank_sort_cap() + 128
+        return sort_smem_bytes(self.max_topk, RANK_M64_THREADS)
 
     @cute.jit
     def rank_parity(self, q_offset: Int32) -> Int32:
@@ -1306,12 +1217,12 @@ class RankChainM64Reduction(ConflictRankReducerMixin):
             for i in cutlass.range_constexpr(num_128_tiles):
                 for j in cutlass.range_constexpr(2):
                     dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                    out_row[dim_idx] = self.element_dtype(acc[2 * i + j])
+                    out_row[dim_idx] = mdKV.element_type(acc[2 * i + j])
             if cutlass.const_expr(not self.same_hdim_kv):
                 for j in cutlass.range_constexpr(2):
                     k = tidx // 2 + j * 16
                     dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                    out_row[dim_idx] = self.element_dtype(acc[2 * num_128_tiles + j])
+                    out_row[dim_idx] = mdKV.element_type(acc[2 * num_128_tiles + j])
 
     @cute.jit
     def launch_rank_fold_convert(self, mdKV_acc: cute.Tensor, mdKV: cute.Tensor, seqlen_kv: Int32, stream: cuda.CUstream):

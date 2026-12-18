@@ -42,10 +42,14 @@ def glu_bf16():
     return "glu_", dict(kwargs, prob_tensor=p["prob"].view(-1), c_dtype=torch.bfloat16, d_dtype=torch.bfloat16, generate_c=True)
 
 
-def dglu_bf16():
+def dglu_bf16(situ_beta1=None, situ_beta2=None):
     p = make_grouped_gemm_dglu_bf16_problem()
     kwargs = dict(a_tensor=p["a"].squeeze(-1), c_tensor=p["c"].squeeze(-1), sfa_tensor=None, padded_offsets=p["offsets"], alpha_tensor=p["alpha"])
     kwargs.update(beta_tensor=p["beta"], prob_tensor=p["prob"].view(-1), dprob_tensor=torch.zeros_like(p["dprob"]).view(-1), b_tensor=p["b_reference"])
+    if situ_beta1 is not None:
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            pytest.skip("BF16 dsituglu requires SM100/SM103")
+        kwargs.update(act_func="dsituglu", situ_beta1=situ_beta1, situ_beta2=situ_beta2)
     return "dglu_", dict(kwargs, d_dtype=torch.bfloat16)
 
 
@@ -75,6 +79,8 @@ CASES = {
     "gemm_bf16": gemm_bf16,
     "glu_bf16": glu_bf16,
     "dglu_bf16": dglu_bf16,
+    "dglu_bf16_situ_default": lambda: dglu_bf16(4.0, 25.0),
+    "dglu_bf16_situ_custom": lambda: dglu_bf16(2.0, 8.0),
     "wgrad_bf16": wgrad_bf16,
     "wgrad_bf16_accumulate": lambda: wgrad_bf16(accumulate=True),
     "glu_mxfp8": lambda: ("glu_", prepared_kwargs("glu")),
@@ -175,7 +181,58 @@ def test_outputs_are_allocated_on_the_launch_stream(case):
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     replayed_outputs = call(run, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {})
-    assert_same_outputs(replayed_outputs, call(plain, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {}))
+    expected = call(plain, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {})
+    try:
+        assert_same_outputs(replayed_outputs, expected)
+    except AssertionError as e:  # intermittent on CI only (GitHub #3187): leave the next failure root-causable
+        raise AssertionError(f"{e}\n{side_stream_replay_diagnosis(run, kwargs, side, replayed_outputs, expected)}") from e
+
+
+def side_stream_replay_diagnosis(run, kwargs, side, replayed, expected):
+    """Recording, stream and input state after a mismatching side-stream replay, then replays on fresh side streams with
+    every output's block poisoned first. A replay's outputs reuse cached blocks, so an output that matches may hold the
+    previous call's bytes; an output still poisoned afterwards was never written."""
+    from cuda.bindings import driver as cuda
+    import cudnn
+
+    rec = the_recording(run)
+    lines = [
+        f"torch {torch.__version__} cudnn-fe {cudnn.__version__} {torch.cuda.get_device_name()} sm_count {torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count}",
+        f"recording: outputs {rec.outputs} arenas {rec.arenas} side {rec.side} stream_arg {rec.stream_arg}",
+        f"streams: current {torch.cuda.current_stream().cuda_stream:#x} side {side.cuda_stream:#x} side idle {side.query()}",
+    ]
+    for name, t in kwargs.items():
+        if isinstance(t, torch.Tensor):
+            lines.append(f"input {name}: {tuple(t.shape)} {tuple(t.stride())} {t.dtype} {t.data_ptr():#x} byte sum {int(raw_bytes(t).sum(dtype=torch.int64))}")
+    for name, t in replayed.items():
+        if t is not None:
+            lines.append(f"replayed {name}: {t.flatten()[:8].tolist()} expected {expected[name].flatten()[:8].tolist()}")
+    for attempt in range(4):
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        poisoned = {}
+        for name, t in expected.items():
+            if t is None:
+                continue
+            on_side = any(on for shape, _, dtype, on in rec.outputs if tuple(shape) == tuple(t.shape) and dtype == t.dtype)
+            with torch.cuda.stream(s if on_side else torch.cuda.current_stream()):
+                block = torch.empty_like(t)
+                block.view(torch.uint8).fill_(0xFF)
+                poisoned[name] = block.data_ptr()
+                del block
+        out = run(**dict(kwargs, current_stream=cuda.CUstream(s.cuda_stream)))
+        s_idle = s.query()
+        torch.cuda.synchronize()
+        for name, t in out.items():
+            if t is None:
+                continue
+            got, want = raw_bytes(t), raw_bytes(expected[name])
+            unwritten = int(((got == 0xFF) & (want != 0xFF)).sum())
+            lines.append(
+                f"re-replay {attempt} {name}: equal {torch.equal(got, want)} poisoned block reused {t.data_ptr() == poisoned.get(name)} "
+                f"unwritten bytes {unwritten}/{got.numel()} stream idle at return {s_idle} head {t.flatten()[:4].tolist()}"
+            )
+    return "\n".join(lines)
 
 
 @pytest.mark.gpu_exclusive
@@ -211,3 +268,77 @@ def test_the_launcher_can_be_turned_off(monkeypatch):
     monkeypatch.setattr(cpp_launcher, "ENABLED", False)
     plain = launched_wrapper("glu_")[1]
     assert cpp_launcher.cpp_launched(plain) is plain
+
+
+@pytest.mark.parametrize("glu_layout", ["interleaved_32", "gate_then_up"])
+@pytest.mark.parametrize(
+    ("act_func", "first_scalars", "second_scalars"),
+    [
+        pytest.param(
+            "geglu",
+            dict(geglu_alpha=1.0, glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=0.0),
+            dict(geglu_alpha=1.0, glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=1.0),
+            id="bf16-geglu-linear-offset-replay",
+        ),
+        pytest.param(
+            "situglu",
+            dict(situ_beta1=2.0, situ_beta2=8.0),
+            dict(situ_beta1=4.0, situ_beta2=8.0),
+            id="bf16-situglu-nondefault-beta1-replay",
+        ),
+    ],
+)
+def test_glu_bf16_runtime_scalars_replay(act_func, first_scalars, second_scalars, glu_layout, monkeypatch):
+    """BF16 GLU C++ launcher replays identical scalars and re-records when runtime scalars change."""
+    cc = torch.cuda.get_device_capability()
+    if (act_func == "situglu" or glu_layout == "gate_then_up") and cc not in ((10, 0), (10, 3)):
+        pytest.skip("SiTU-GLU and gate_then_up geglu/situglu require SM100/SM103")
+
+    from cudnn import cpp_launcher
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+
+    # Require 2 per-signature calls (HOT_CALLS=3 -> 1 shape warmup + 2 per-signature calls) so a second
+    # compile-specializing signature on the same a_tensor.shape compiles on call 1 and records on call 2.
+    monkeypatch.setattr(cpp_launcher, "HOT_CALLS", 3)
+
+    p = make_grouped_gemm_glu_bf16_problem(scale=1.0)
+    base_kwargs = dict(
+        a_tensor=p["a"].squeeze(-1),
+        sfa_tensor=None,
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        b_tensor=p["b_reference"],
+        prob_tensor=p["prob"].view(-1),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+        act_func=act_func,
+        glu_layout=glu_layout,
+    )
+    run, plain = launched_wrapper("glu_")
+
+    first_kwargs = dict(base_kwargs, **first_scalars)
+    for _ in range(4):  # shape warmup, per-signature warmup, record, replay
+        first_replayed = call(run, first_kwargs, {})
+    assert len(run.recordings) == 1
+    assert all(type(rec).__name__ == "_Recording" for rec in run.recordings.values())
+    assert_same_outputs(first_replayed, call(plain, first_kwargs, {}))
+
+    second_kwargs = dict(base_kwargs, **second_scalars)
+    for _ in range(3):  # compile/warmup second scalar signature, record, replay
+        second_replayed = call(run, second_kwargs, {})
+    assert len(run.recordings) == 2
+    assert all(type(rec).__name__ == "_Recording" for rec in run.recordings.values())
+    assert_same_outputs(second_replayed, call(plain, second_kwargs, {}))
+    assert not torch.equal(raw_bytes(first_replayed["d_tensor"]), raw_bytes(second_replayed["d_tensor"]))
+
+    # Prove both signatures actually replay in C++ without falling back to Python execution.
+    def unexpected_python_exec(*args, **kwargs):
+        pytest.fail("Expected C++ launcher replay instead of Python wrapper execution")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(glu_api, "execute_with_wrapper_workspace", unexpected_python_exec)
+        first_again = call(run, first_kwargs, {})
+        second_again = call(run, second_kwargs, {})
+    assert_same_outputs(first_again, first_replayed)
+    assert_same_outputs(second_again, second_replayed)

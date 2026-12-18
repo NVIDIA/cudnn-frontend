@@ -12,7 +12,7 @@ encode      = 0  when value == 0,  else  rcp( value * rcp(scale) )
 code_j      = e2m1( x_j * encode )                    nearest-even on {0, 0.5, 1, 1.5, 2, 3, 4, 6}, saturating at +-6, sign kept
 ```
 
-`x` is `[rows, width]` bf16 with `rows` in 1 .. 1024 (a runtime argument) and `width` 5120 (fixed at construction). `scale` is
+`x` is `[rows, width]` bf16 with `rows` in 1 .. 8192 (a runtime argument) and `width` 5120 (fixed at construction). `scale` is
 the GLOBAL scale of the operand: one fp32 element (0-d or `[1]`), the reciprocal of the consuming multiply's static input
 scale. The call returns `(codes, scales)`: `codes` uint8 `[rows, width / 2]`, two codes per byte with the even element in the
 low nibble; `scales` `float8_e4m3fn` `[ceil(rows / 128) * 128, width / 16]`, one block scale per sixteen elements in the
@@ -24,7 +24,7 @@ It is a decode-step entry. Two neighbours of this library do related work and ar
 - [`cudnn.ops.nvfp4_block_scale_quantize_forward`](/operations/BlockScaling/nvfp4_block_scale_conversion) converts whole 128-row bands
   (`M` a multiple of 128) with a caller workspace and another rounding rule: it multiplies every element by the encode scale
   first and takes the block maximum of the products. Its bytes are not this entry's. Use it to convert a stored tensor; use
-  this entry for the rows of a decode step, 1 .. 1024 of them, inside a chain of dependent launches.
+  this entry for the rows of a decode step or of one prompt, 1 .. 8192 of them, inside a chain of dependent launches.
 - The NVFP4 form of [`cudnn.AddNormQuantDecode`](/operations/Normalizations/add_norm_quant_decode) writes the SAME codes and
   the same block scales for the bf16 rows it normalizes (the suite holds that equality by raw bytes): a caller whose rows come
   out of that step can take its codes directly; a caller whose rows come from elsewhere uses this entry.
@@ -46,7 +46,7 @@ implements as `cudnn.frost.tile_dsl.pointwise.nvfp4_block_scale_global`. Per blo
 
 What changes bytes: the sixteen values of a block and the value of `scale`. What never changes a byte: the row count, a row's
 position, the other rows, the other blocks of the row, `pdl`, `pdl_release`, and who owns an output. A row alone writes the
-bytes it writes inside a call of up to 1024 rows. A block scale's POSITION in the scale buffer follows the row index (the
+bytes it writes inside a call of up to 8192 rows. A block scale's POSITION in the scale buffer follows the row index (the
 layout); its value does not.
 
 Stated behaviours: a zero block has scale byte 0 and the codes of its signed zeros (0 for `+0`, 8 for `-0`); a block whose
@@ -93,7 +93,7 @@ call allocates nothing and reads no device memory to the host.
 
 | operand | dtype | shape | notes |
 | --- | --- | --- | --- |
-| `x` | bf16 | `[rows, width]`, rows 1 .. 1024 | read only |
+| `x` | bf16 | `[rows, width]`, rows 1 .. 8192 | read only |
 | `scale` | fp32 | one element (0-d or `[1]`) | the global scale; read before the wait under `pdl` |
 | `codes` (optional) | uint8 | `[>= rows, width / 2]` | two codes per byte, the even element in the low nibble |
 | `scales` (optional) | `float8_e4m3fn` | `[>= ceil(rows / 128) * 128, width / 16]` | the 128 x 4 scale layout over (rows, blocks) |
@@ -150,7 +150,7 @@ Everything the entry does not serve is declined by name: `TypeError` for a non-t
 `codes` uint8, `scales` `float8_e4m3fn`), a `width` that is not an `int`, a launch knob that is not a `bool` or `None`, or a
 `rows` of `compile` / `outputs` that is not an `int`; `ValueError` for a width outside the kernel's structure (a multiple of
 512 in 512 .. 16384), `pdl_release=True` without `pdl=True`, a shape, an alignment, a device mismatch, an overlap, or an
-empty call; `NotImplementedError` for a structurally valid width other than 5120, a row count above 1024, a non-contiguous
+empty call; `NotImplementedError` for a structurally valid width other than 5120, a row count above 8192, a non-contiguous
 operand, a compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or
 with a compiler that cannot assemble it). The operand checks import no DSL module and run before every compile and every
 launch; the architecture gate and the DSL gates run in `compile()`, before the kernel module is imported.
@@ -178,12 +178,12 @@ The entry states what a row count launches without launching it: three read-only
 
 | fact | answer |
 | --- | --- |
-| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_frost_row_quantize_fp4_w5120_wait_release_...`: the width and the launch arm -- so two forms never share a symbol |
+| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_...`: the width and the launch arm -- so two forms never share a symbol |
 | `form_for(rows)` | the form as plain data: the three fields of the entry's config (`WIDTH`, `PDL`, `PDL_RELEASE`). The compile key is the config alone, so nothing else is part of it. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per row, `width / 16` threads, no shared memory -- `((3, 1, 1), (320, 1, 1), 0)` for three rows. A profiler's kernel record of the launch reads the same three values |
 
-A row count outside 1 .. 1024 is a typed decline (`ValueError` for one that is not a positive `int`, `NotImplementedError`
-past 1024), and none of the three compiles, launches or touches device memory.
+A row count outside 1 .. 8192 is a typed decline (`ValueError` for one that is not a positive `int`, `NotImplementedError`
+past 8192), and none of the three compiles, launches or touches device memory.
 
 ## The kernel
 
@@ -197,7 +197,7 @@ barrier, no warp shuffle and no shared memory. The global scale is read in front
 | question | answer |
 | --- | --- |
 | device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets, and from the kernel's entry on the `sm_103a` and `sm_107a` renderings are the `sm_100a` text: cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. 9.0 and 12.x are declined by type |
-| rows | 1 .. 1024 per call (runtime argument); 1025 and up declined by name. Six thread blocks of 320 threads share an SM, so one scheduling wave holds 888 rows on a 148-SM part and 1,272 on a 212-SM part: the 1024-row call crosses a wave on a part of at most 170 SMs, and no served call does on a 212-SM part. The kernel holds no state between thread blocks |
+| rows | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens, a row per token: the one compiled kernel serves a decode step's row counts and a prompt's. Six thread blocks of 320 threads share an SM, so one scheduling wave holds 888 rows on a 148-SM part and 1,272 on a 212-SM part: the 1024-row call crosses a wave on a part of at most 170 SMs, the 8192-row call crosses six to nine on every part. The kernel holds no state between thread blocks. The suite runs 8192 and 8191 rows in one call |
 | width | 5120, fixed at construction; another multiple of 512 up to 16384 is declined by name |
 | forms | one kernel body; three launch arms (plain, wait, wait + release) |
 | dtypes | bf16 `x`; one fp32 `scale`; packed E2M1 `codes` (uint8); E4M3 `scales`; fp32 arithmetic |

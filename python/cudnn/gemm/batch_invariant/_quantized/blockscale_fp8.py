@@ -452,7 +452,8 @@ def blockscale_epilogue_loop(
                 scale_pipeline.consumer_wait(scale_state)  # the group's scales are in the ring
                 a4 = _vec4(sSFA, (irow, 0, scale_state.index)).load()  # this row's four block scales: one 16-byte read
                 b4 = _vec4(sSFB, (gsel * blk_per_group, 0, scale_state.index)).load()
-                consume_then_arrive(scale_pipeline.consumer_get_barrier(scale_state), (a4.ir_value(), b4.ir_value()), rz)
+                # Released after the group's folds: a release right after the loads waits for them on every hand-off.
+                scale_bar = scale_pipeline.consumer_get_barrier(scale_state)
                 scale_state.advance()
                 for jb in cutlass.range_constexpr(SCALE_GROUP):  # blocks ascending: the block fold digit
                     scale = CuteF32.mul(a4[jb], b4[jb])  # mul.rn(s_a[m, kb], s_b[n // 128, kb]), once
@@ -486,6 +487,7 @@ def blockscale_epilogue_loop(
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_state)  # one arrive per warp: the stage is free once all arrived
                     acc_state.advance()
+                consume_then_arrive(scale_bar, (a4.ir_value(), b4.ir_value()), rz)
             # Keep the last group's four scales in registers across the dynamically bounded tail.
             tail_scales = cute.make_rmem_tensor((SCALE_GROUP,), ACC_DTYPE)
             if k_tail > 0:
@@ -534,7 +536,8 @@ def blockscale_epilogue_loop(
                 scale_pipeline.consumer_wait(scale_state)  # block kb's scales are in the ring
                 scale_a = sSFA[(irow, scale_state.index)]
                 scale_b = sSFB[(gsel * blk_per_group, scale_state.index)]
-                consume_then_arrive(scale_pipeline.consumer_get_barrier(scale_state), (scale_a, scale_b), rz)
+                # Released after the block's fold: a release right after the loads waits for them on every hand-off.
+                scale_bar = scale_pipeline.consumer_get_barrier(scale_state)
                 scale = CuteF32.mul(scale_a, scale_b)
                 scale_state.advance()
                 acc_pipeline.consumer_wait(acc_state)  # block kb's fold is complete
@@ -567,6 +570,7 @@ def blockscale_epilogue_loop(
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_state)  # one arrive per warp: the stage is free once all arrived
                 acc_state.advance()
+                consume_then_arrive(scale_bar, (scale_a, scale_b), rz)
         # the chain (one cvt.rn) and the store of this group's half of the tile's fold, subtile by subtile
         if active:
             for k in cutlass.range_constexpr(per_group):
@@ -755,7 +759,7 @@ class BlockScaleFp8Gemm:
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(PROMO_WARPS)),
             defer_sync=True,
         )
-        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=THREADS_BS)
+        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(PROMO_WARPS) + 1))
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -851,8 +855,9 @@ class BlockScaleFp8Gemm:
         tile_sched = TileScheduler.create(tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim())
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         tmem.allocate(st.num_tmem_alloc_cols)
-        tmem.wait_for_alloc()
-        tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
+        # Only the promotion and MMA warps consume TMEM. The TMA warp can start its first transfer during allocation.
+        if warp_idx <= MMA_WARP_BS:
+            named_barrier_sync_unaligned(BAR_TMEM_ALLOC, tmem_alloc_barrier.num_threads)
 
         # --- roles
         if warp_idx == TMA_WARP_BS:
@@ -880,6 +885,7 @@ class BlockScaleFp8Gemm:
             )
         if warp_idx == MMA_WARP_BS:
             cute.arch.setmaxregister_decrease(UNIFORM_REGS)
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             blockscale_mma_loop(
                 self.lowering,
@@ -902,6 +908,7 @@ class BlockScaleFp8Gemm:
         )
         if warp_idx < NUM_PROMO_WARPS:
             cute.arch.setmaxregister_increase(PROMO_REGS)
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             blockscale_epilogue_loop(
                 st,
@@ -933,6 +940,6 @@ class BlockScaleFp8Gemm:
 
         cute.arch.sync_threads()
         tmem.relinquish_alloc_permit()
-        tmem.free(tmem_ptr)
+        tmem.free(tmem.retrieve_ptr(ACC_DTYPE))
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

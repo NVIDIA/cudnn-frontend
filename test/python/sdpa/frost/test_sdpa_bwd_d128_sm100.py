@@ -56,6 +56,8 @@ def _reason(monkeypatch, cc=(10, 0), **kw):
         dict(dt=torch.float16, hq=4, hkv=2, use_deterministic_algorithm=True),
         dict(sq=1, skv=65),
         dict(sq=257, skv=129),
+        dict(sink=True),
+        dict(sink=True, hq=4, hkv=2, use_deterministic_algorithm=True),
     ],
 )
 def test_dense_graph_accepts(monkeypatch, kw):
@@ -73,7 +75,6 @@ def test_dense_graph_accepts(monkeypatch, kw):
         (dict(diagonal_band_right_bound=8), "right-band"),
         (dict(padded=True), "padding mask"),
         (dict(bias=True), "bias"),
-        (dict(sink=True), "Sink"),
         (dict(hq=4, hkv=2, use_deterministic_algorithm=True, scale=-0.125), "positive"),
         (dict(thd=True, use_deterministic_algorithm=True), "deterministic"),
     ],

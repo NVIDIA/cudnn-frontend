@@ -17,17 +17,21 @@ from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
 pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
 CASES = [(torch.float16, 1, 8, 128, 128, 1), (torch.bfloat16, 1, 8, 128, 128, 4), (torch.float16, 2, 4, 80, 120, 1), (torch.bfloat16, 2, 4, 128, 128, 4)]
 IDS = ["fp16-q1-g8-split1", "bf16-q1-g8-split4", "fp16-q2-g4-d80-v120", "bf16-q2-g4-split4"]
-# Groups that do not divide the 128-row tile, past swap-AB's eight live rows: the single-Q tile packs them whole (dead tail rows).
+# Groups that do not divide the 128-row tile, past swap-AB's eight live rows (sixteen only for groups dividing its tile): the single-Q tile packs them whole (dead tail rows).
 WHOLE_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 13, 6, 128, 128, 4), (torch.bfloat16, 8, 3, 128, 128, 1)]
 WHOLE_IDS = ["bf16-q4-g10-split1", "fp16-q13-g6-split4", "bf16-q8-g3-split1"]
 # Windowed: below one wave of (batch, KV head) units the tile compiles its divisor form, from one wave on the whole group;
 # the batch-invariance orders straddle that boundary (1 vs 513 sequences on one KV head).
 BOUNDARY_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 2, 6, 128, 128, 4)]
 BOUNDARY_IDS = ["bf16-q4-g10-split1", "fp16-q2-g6-split4"]
+# Nine to sixteen packed rows of a group dividing the 16-row tile: swap-AB with sixteen live columns on one softmax group.
+LIVE16_CASES = [(torch.bfloat16, 2, 8, 128, 128, 1), (torch.float16, 4, 4, 128, 128, 4), (torch.bfloat16, 8, 2, 80, 120, 1)]
+LIVE16_IDS = ["bf16-q2-g8-split1", "fp16-q4-g4-split4", "bf16-q8-g2-d80-v120"]
 
 
 def _runner(dtype, sq, h, d, dv, split, window=73):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
 
     rng = torch.Generator().manual_seed(73199)
     page, blocks, pool = 16, 33, 47
@@ -107,14 +111,15 @@ def _runner(dtype, sq, h, d, dv, split, window=73):
             )
             api.check_support()
             api.compile()
-            if sq * h > 8:
+            live = d128_live_columns(sq, h, torch.cuda.get_device_capability())
+            if not live:
                 assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py")
                 whole = window is None or b >= torch.cuda.get_device_properties(0).multi_processor_count
                 assert api._k_mod.HEADS_PER_TILE == (h if whole else math.gcd(h, 128)), (b, api._k_mod.HEADS_PER_TILE)
             else:
                 assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
                 assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == 128
-                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == 8
+                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == live
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
@@ -195,6 +200,12 @@ def _replay_batch(run):
 @pytest.mark.parametrize("dtype,sq,h,d,dv,split", WHOLE_CASES, ids=WHOLE_IDS)
 def test_whole_group_replay_batch(dtype, sq, h, d, dv, split):
     run, _, _, _ = _runner(dtype, sq, h, d, dv, split, window=None)
+    _replay_batch(run)
+
+
+@pytest.mark.parametrize("dtype,sq,h,d,dv,split", LIVE16_CASES, ids=LIVE16_IDS)
+def test_live16_replay_batch(dtype, sq, h, d, dv, split):
+    run, _, _, _ = _runner(dtype, sq, h, d, dv, split)
     _replay_batch(run)
 
 

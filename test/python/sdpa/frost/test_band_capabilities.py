@@ -24,6 +24,7 @@ from typing import Optional
 import cudnn
 import pytest
 
+from cudnn.frost.tile_dsl.constants import MASK_BOUND_LIMIT
 from cudnn.sdpa import band
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.bwd import engines as bwd_engines
@@ -54,10 +55,18 @@ def _compiler_targets_available(monkeypatch):
 # (their flags equal their sibling's, which this matrix samples); test_sdpa_fwd_d512_mxfp8_implementation_contract pins the band.
 # The SM80 and SM89 D64 bodies likewise serve only the plain aligned corner their shared selector names;
 # test_sdpa_bwd_explicit_engines pins the selector and test_sdpa_bwd_sm89 pins the Ada owner.
-# The SM100 batch-invariant swap-AB and quadrant placements serve only decode steps of at most eight / 32 live rows, which
+# The SM100 / SM107 batch-invariant swap-AB and quadrant placements serve only decode steps of at most eight / 32 live rows, which
 # this matrix's dense baseline cannot sample; their masks are checked row for row against engine 20572 in test_sdpa_fwd_bi.py.
 _BAND_OWNED = frozenset(
-    {"sdpa_fwd_sm100_d512_mxfp8_retained_p", "sdpa_bwd_sm80_f16_d64", "sdpa_bwd_sm89_f16_d64", "sdpa_fwd_sm100_bi_swap", "sdpa_fwd_sm100_bi_quad"}
+    {
+        "sdpa_fwd_sm100_d512_mxfp8_retained_p",
+        "sdpa_bwd_sm80_f16_d64",
+        "sdpa_bwd_sm89_f16_d64",
+        "sdpa_fwd_sm100_bi_swap",
+        "sdpa_fwd_sm100_bi_quad",
+        "sdpa_fwd_sm107_bi_swap",
+        "sdpa_fwd_sm107_bi_quad",
+    }
 )
 
 
@@ -285,6 +294,10 @@ def _values(kind: str, caps, d_qk: int, d_v: int) -> dict:
         # Quadrant cooperation serves at most 32 live query rows. Keep the
         # baseline inside that domain before varying any mask axis.
         values["s_q"] = 32
+    if getattr(caps, "implementation", "") == "sdpa_fwd_sm100_bi_multi_q":
+        # The BI 2-Q placement serves more than one 128-row tile of packed query rows. A group of 8 keeps every
+        # sampled S_q above 16 inside that domain.
+        values["h_kv"] = 1
     if getattr(caps, "implementation", "") == "sdpa_fwd_sm100_d128_single_q" and (d_qk, d_v) == (192, 128):
         # D192 single-Q is THD-only; the same body also serves dense small heads.
         values.update(thd=True, padded=True)
@@ -648,7 +661,9 @@ def test_band_covers_kv_tail_is_the_band_x_geometry_rule():
             # Keep Q inside the body's live-query limit. An unmasked KV tail
             # is also uncovered and reaches the same tile-tail gate.
             uncovered = legal_facts(kind, caps, s_q=2, s_kv=s_kv, **band_unmasked())
-        covered = legal_facts(kind, caps, s_q=2, s_kv=s_kv, **band_causal_top_left())
+        # The BI 2-Q placement serves only more than one tile of packed rows.
+        covered_s_q = 32 if caps.implementation == "sdpa_fwd_sm100_bi_multi_q" else 2
+        covered = legal_facts(kind, caps, s_q=covered_s_q, s_kv=s_kv, **band_causal_top_left())
         reason = _probe(kind)(caps, uncovered)
         if uncovered.thd:
             # Packed per-sequence lengths mask their own tails. A scalar
@@ -699,6 +714,24 @@ def test_negative_right_bound_is_still_refused_by_the_forward_probe():
             # claim decides, so a row that serves widening still serves -1 (the
             # analyzer rejects the value before any engine runs).
             assert reason == (None if caps.right_band_widening else band.feature_reason(band.LABEL_RIGHT_FINITE)), spec.name
+
+
+def test_forward_probe_declines_band_bounds_past_the_mask_arithmetic():
+    # The kernels add band bounds to Int32 token coordinates; the probe refuses a bound that could wrap rather than
+    # letting the trace raise at plan build. The largest legal bounds stay admitted.
+    for kind, spec in _rows():
+        if kind != "fwd":
+            continue
+        caps = spec.capabilities
+        if caps.right_band_widening:
+            assert _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_right(MASK_BOUND_LIMIT - 1))) is None, spec.name
+            reason = _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_right(MASK_BOUND_LIMIT)))
+            assert reason is not None and "diagonal_band_right_bound" in reason, (spec.name, reason)
+        if declares(caps, right=band.RIGHT_CAUSAL, left_window=True):
+            sample = legal_facts(kind, caps, s_kv=128, **band_window(MASK_BOUND_LIMIT - 1, causal=True))
+            assert probe_matches(kind, caps, sample, None), (spec.name, _probe(kind)(caps, sample))
+            reason = _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_window(MASK_BOUND_LIMIT, causal=True)))
+            assert reason is not None and "diagonal_band_left_bound" in reason, (spec.name, reason)
 
 
 # ---------------------------------------------------------------------------

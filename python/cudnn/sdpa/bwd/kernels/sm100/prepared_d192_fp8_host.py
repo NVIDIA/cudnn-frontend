@@ -20,6 +20,7 @@ from cudnn.sdpa.bwd.kernels.sm100._prepared_d128_common import _io, thd_carve, t
 from cudnn.sdpa.bwd.kernels.bprop_chain_common import dot_do_o_host
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.helpers import delta_d192_fp8_host as delta_host, delta_thd_host
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair import contract as pair
+from cudnn.frost.pdl import graph_pdl_default
 
 EXP2_FMA_SPLIT_SMS = frozenset((100,))
 K64_SMS = frozenset((107,))
@@ -40,7 +41,8 @@ def _spec(dqk, dv, sm, mx, window):
     base = (int(dqk), int(dv), int(sm) in EXP2_FMA_SPLIT_SMS, bool(mx), int(window))
     if int(sm) in (120, 121):
         return base + ("sm120",)
-    return base + (SM107_LINE_PARAMS if int(sm) in K64_SMS and (int(dqk), int(dv)) == (192, 128) else ())
+    line = SM107_LINE_PARAMS[:2] + (SM107_LINE_PARAMS[2] if graph_pdl_default() else 0,)
+    return base + (line if int(sm) in K64_SMS and (int(dqk), int(dv)) == (192, 128) else ())
 
 
 def _pair_modules(spec):

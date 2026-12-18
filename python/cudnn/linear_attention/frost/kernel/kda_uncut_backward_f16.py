@@ -41,8 +41,9 @@ from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_
 from ..common.tail import gate_body
 from ..common.state_snapshot import snapshot_states
 from . import kda_bprop_f16, kda_bprop_summary_f16, kda_chain_backward_f16, kda_recompute_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 TAIL_BUFFERS = (
     "cu_pieces",
@@ -316,6 +317,7 @@ def uncut_backward_host(
     fold_composed: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
+    tail_has_piece_transitions: cutlass.Constexpr[bool] = False,
     tail_summary_cfg: cutlass.Constexpr = None,
     tail_transition_cfg: cutlass.Constexpr = None,
     tail_bwd_summary_cfg: cutlass.Constexpr = None,
@@ -366,6 +368,7 @@ def uncut_backward_host(
     tail_seed_row_base: Optional[cute.Tensor] = None,
     ragged_unit_chunks: cutlass.Constexpr[int] = 0,
     ragged_chain_rows: cutlass.Constexpr[int] = 0,
+    ragged_has_piece_transitions: cutlass.Constexpr[bool] = False,
     ragged_summary_cfg: cutlass.Constexpr = None,
     ragged_transition_cfg: cutlass.Constexpr = None,
     ragged_bwd_summary_cfg: cutlass.Constexpr = None,
@@ -585,7 +588,7 @@ def uncut_backward_host(
             False,
             tail_summary_cfg is not None,
             tail_series_cfg is not None,
-            False,
+            tail_has_piece_transitions,
             False,
             tail_summary_cfg,
             tail_transition_cfg,
@@ -674,7 +677,7 @@ def uncut_backward_host(
             True,
             ragged_summary_cfg is not None,
             ragged_series_cfg is not None,
-            False,
+            ragged_has_piece_transitions,
             False,
             ragged_summary_cfg,
             ragged_transition_cfg,
@@ -919,6 +922,7 @@ def build_uncut_backward(
     dstate_snapshot=None,
     tail=None,
     tail_chain_rows=0,
+    tail_has_piece_transitions=False,
     tail_scalars=(),
     tail_buffers=(),
     post_buffers=(None,) * 14,
@@ -926,6 +930,7 @@ def build_uncut_backward(
     ragged_pieces=0,
     ragged_unit_chunks=0,
     ragged_chain_rows=0,
+    ragged_has_piece_transitions=False,
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
@@ -946,7 +951,7 @@ def build_uncut_backward(
     gate_scale_log2 = float(gate_lower_bound) * kda_bprop_f16.LOG2_E
     gate_main = not log_gate and not safe_gate
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_buffers[0] is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(seed_checkpoints.dtype) if coarse else "none",
         str(cu_seqlens.dtype),
@@ -959,7 +964,6 @@ def build_uncut_backward(
         str(dstate_in.dtype) if dstate_in is not None else "none",
         composed is not None,
         dcomposed is not None,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -978,7 +982,12 @@ def build_uncut_backward(
         item_limit_word is not None,
         dstate_snapshot is not None,
         (
-            (int(tail.unit_chunks), int(tail_chain_rows), *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers))
+            (
+                int(tail.unit_chunks),
+                int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
+                *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers),
+            )
             if tail is not None
             else None
         ),
@@ -989,12 +998,14 @@ def build_uncut_backward(
                 int(ragged_pieces),
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 *(str(buffer.dtype) if buffer is not None else None for buffer in ragged_buffers),
             )
             if ragged_pieces
             else None
         ),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_backward_cache:
         recompute_cfg, bprop_cfg = build_configs(
             io_dtype,
@@ -1053,6 +1064,7 @@ def build_uncut_backward(
             tail_constexprs = (
                 int(tail.unit_chunks),
                 int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
                 tail_summary_cfg,
                 tail_transition_cfg,
                 tail_bwd_summary_cfg,
@@ -1126,7 +1138,7 @@ def build_uncut_backward(
         ragged_placeholders = ()
         if ragged_pieces:
             if tail is None:
-                tail_constexprs = (0, 0, None, None, None, None, None)
+                tail_constexprs = (0, 0, False, None, None, None, None, None)
                 tail_placeholders = [*(cutlass.Int32(0) for _ in range(5)), *([None] * len(TAIL_BUFFERS))]
             buffers = dict(zip(TAIL_BUFFERS, ragged_buffers))
             HO = gate.shape[1]
@@ -1153,6 +1165,7 @@ def build_uncut_backward(
             ragged_constexprs = (
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 ragged_summary_cfg,
                 ragged_transition_cfg,
                 ragged_bwd_summary_cfg,
@@ -1306,7 +1319,7 @@ def build_uncut_backward(
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_kda_uncut_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1715,7 +1728,7 @@ def build_uncut_summary_backward(
         dt_bias = None
     io_dtype = get_dtype(q.dtype)
     gate_dtype = get_dtype(gate.dtype)
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -1727,7 +1740,6 @@ def build_uncut_summary_backward(
         str(transition.dtype) if transition is not None else "none",
         transition_m is not None,
         int(transition_rows),
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1741,6 +1753,7 @@ def build_uncut_summary_backward(
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_summary_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
@@ -1846,7 +1859,7 @@ def build_uncut_summary_backward(
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", key)),
+            cache_key=repr((__name__, "summary", disk_key)),
             symbol="frost_la_kda_uncut_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

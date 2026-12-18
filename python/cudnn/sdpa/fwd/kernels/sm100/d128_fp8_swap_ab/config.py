@@ -62,15 +62,23 @@ def make_cfg_d128_fp8_decode(params: TemplateParams) -> Tuple[CfgD128Fp8Decode, 
         (not params.thd_varlen and not params.ragged_q, "THD queries use the prefill tile"),
         (not params.pv_bf16 and not params.softmax_f16, "FP8 P and FP32 softmax required"),
         (not params.dual_kv_stream, "dual_kv_stream selects the prefill pipeline"),
-        (params.decode_q_tile == 16, "a 16-column MMA tile is required"),
+        (params.decode_q_tile in (16, 32), "a 16- or 32-column MMA tile is required"),
         (getattr(params, "decode_head_dim", 0) == 128, "a physical D128 envelope is required"),
-        (getattr(params, "decode_live_columns", 0) == 8, "eight live softmax columns are required"),
-        (not params.pack_gqa or params.qh_per_kh <= 8, "the full packed head group must fit eight columns"),
+        (getattr(params, "decode_live_columns", 0) in (8, 16), "eight or sixteen live softmax columns are required"),
+        (params.decode_q_tile == 16 or params.decode_live_columns == 16, "a 32-column tile runs two full sixteen-column groups"),
+        (not params.pack_gqa or params.qh_per_kh <= getattr(params, "decode_live_columns", 0), "the full packed head group must fit the live columns"),
     )
     for ok, message in checks:
         if not ok:
             raise ValueError(f"d128 FP8 decode: {message}")
+    softmax_warps = 4 * (params.decode_q_tile // 16)
     cfg = CfgD128Fp8Decode(
+        N_Q=params.decode_q_tile,
+        SOFTMAX_WARPS=softmax_warps,
+        MMA_WARP_ID=softmax_warps,
+        TMALDG_WARP_ID=softmax_warps + 1,
+        TOTAL_WARPS=softmax_warps + 2,
+        THREADS_PER_CTA=32 * (softmax_warps + 2),
         DTYPE_QKV=params.dtype_qkv,
         DTYPE_O=dtype_o,
         BPE_O=bpe(dtype_o),
@@ -89,3 +97,15 @@ def make_cfg_d128_fp8_decode(params: TemplateParams) -> Tuple[CfgD128Fp8Decode, 
         PAGE_SIZE=int(params.page_size),
     )
     return cfg, _tma_iters(cfg)
+
+
+def paged_box_slot(tile, box, tile_n: int, page_size: int):
+    """Block-table slot of row box ``box`` (``min(page_size, tile_n)`` rows) of KV tile ``tile``, for ``tile >= 0``.
+
+    Counted in pages, never in tokens: a read-ahead tile past the last one is valid input, and its token offset
+    ``tile * tile_n`` leaves Int32 when the cache holds close to 2**31 keys. Works on Python ints and on Int32 values."""
+    if page_size <= tile_n:
+        assert tile_n % page_size == 0, (tile_n, page_size)
+        return tile * (tile_n // page_size) + box
+    assert page_size % tile_n == 0, (tile_n, page_size)
+    return tile // (page_size // tile_n)

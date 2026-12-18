@@ -221,6 +221,7 @@ def test_native_d512_domain_and_placement_are_preserved(head):
     assert place(spec, facts) == (LEAD if head == (512, 512) else TRAIL)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("dtype", [0, 1], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("case", ["dense-no-stats", "dense-log2-stats", "causal-tl-stats", "causal-br-no-stats", "zero-scale-stats", "negative-scale-stats"])
 def test_native_d64_cross_compiles_hopper_instructions(tmp_path, dtype, case):
@@ -228,6 +229,7 @@ def test_native_d64_cross_compiles_hopper_instructions(tmp_path, dtype, case):
     _cross_compile(tmp_path, dtype, case, "d64")
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("dtype", [0, 1], ids=["fp16", "bf16"])
 def test_native_d512_cross_compile_control(tmp_path, dtype):
     """The established large-head body still emits its own instruction geometry."""

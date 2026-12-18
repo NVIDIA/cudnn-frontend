@@ -65,6 +65,9 @@ from .kernels.bprop_sm100 import (
 
 FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 SOURCE_DIGESTS = (bprop_sm100.FROST_SOURCE_DIGEST,)
+_SM90_SOURCE_DIGEST = hashlib.sha256(
+    b"".join(Path(__file__).with_name("kernels").joinpath(name).read_bytes() for name in ("bprop_sm90.py", "_sm90_ops.py"))
+).hexdigest()[:16]
 _SM107_SOURCE_DIGEST = hashlib.sha256(Path(__file__).with_name("kernels").joinpath("bprop_sm107.py").read_bytes()).hexdigest()[:16]
 
 KV_PASS = 32768  # KV pass of the query-major kernel (tokens), so one pass's K/V blocks stay L2 resident
@@ -119,10 +122,10 @@ class LaunchPlan:
         T = int(seq_len)
         TQ = T if query_len is None else int(query_len)
         assert 1 <= TQ <= T, f"{TQ} queries for {T} K/V rows"
-        assert TQ == T or (seq_mode != SEQ_ORIGIN and not rubin), "queries behind other K/V rows need the SM100 kernels and SEQ_SINGLE or SEQ_CU"
+        assert TQ == T or (seq_mode != SEQ_ORIGIN and not rubin), "queries behind other K/V rows need the SM90/SM100 kernels and SEQ_SINGLE or SEQ_CU"
         Q0 = T - TQ
         assert hkv in (1, 2), f"{hkv} KV heads"
-        assert gq == GQ or (gq == 6 and hkv == 1), f"{gq} query heads per KV head with {hkv} KV heads"
+        assert gq in (8, GQ) or (gq == 6 and hkv == 1), f"{gq} query heads per KV head with {hkv} KV heads"
         assert 1 <= T <= max_packed_len(hkv, gq), f"sequence length {T} outside [1, {max_packed_len(hkv, gq)}]"
         assert not rubin or arch == 107, f"the SM107 kernels on SM{arch}"
         HKV = hkv
@@ -178,8 +181,8 @@ class LaunchPlan:
         nsq = 0 if not self.has_sparse else T - max(dense_cap if seq_mode == SEQ_SINGLE else DENSE_QUERIES_MAX, Q0)
         self.window_capacity = min(nsq, SPARSE_WINDOW_QUERIES)
         self.query_windows = tuple((lo, min(lo + SPARSE_WINDOW_QUERIES, nsq)) for lo in range(0, nsq, SPARSE_WINDOW_QUERIES))
-        # the query-major kernel's item is a query, or a pair of queries with one KV head
-        self.sparse_ctas = min(num_sms, (self.window_capacity + 1) // 2 if hkv == 1 else self.window_capacity)
+        # the query-major kernel's item is a query, or a pair of queries with one KV head on SM100+
+        self.sparse_ctas = min(num_sms, (self.window_capacity + 1) // 2 if (hkv == 1 and self.arch != 90) else self.window_capacity)
         # inverted index of the sparse queries: ranges of QR queries, one key per (range, block), one slot per pair
         self.num_ranges = (self.window_capacity + QR - 1) // QR
         assert self.num_ranges <= 2, "the key-major kernel walks the active keys of at most two ranges"
@@ -188,7 +191,7 @@ class LaunchPlan:
         self.keys_per_range = (T + 8) // 8 * 8
         self.num_keys = self.num_ranges * self.keys_per_range
         self.num_pairs = self.num_ranges * RANGE_PAIRS
-        self.key_name = f"key_skip{1 if T >= KEY_SKIP_MIN_T else 0}"
+        self.key_name = "key_skip0" if self.arch == 90 else f"key_skip{1 if T >= KEY_SKIP_MIN_T else 0}"
         self.key_ctas = num_sms
         # the sparse accumulators also take the lowest of a key tile's ordered dense bands
         self.sum_sparse = self.has_sparse or self.deterministic
@@ -317,11 +320,15 @@ def _fake(dtype, shape, sym, align=16):
 
 
 @lru_cache(maxsize=None)
-def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
+def _compile_args(dtype, hkv: int, gq: int, arch: int, rubin: bool, det: int) -> dict:
     """Storage-free kernel signatures, reused across plans. The shared cache owns the CUDA objects."""
     HQ = gq * hkv
-    key_host, dense_host = _sparse_key_host, _dpair_host
-    if rubin:
+    query_host, key_host, dense_host = _sparse_query_host, _sparse_key_host, _dpair_host
+    if arch == 90:
+        from .kernels import bprop_sm90
+
+        query_host, key_host, dense_host = bprop_sm90._sparse_query_host, bprop_sm90._sparse_key_host, bprop_sm90._dpair_host
+    elif rubin:
         from .kernels import bprop_sm107
 
         key_host, dense_host = bprop_sm107._sparse_key_host, bprop_sm107._dpair_host
@@ -425,7 +432,7 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
         "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "fill": lambda: (_fill_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "query": lambda: (
-            _sparse_query_host,
+            query_host,
             f_q,
             f_kv,
             f_kv,
@@ -482,22 +489,24 @@ def compile_kernels(plan: LaunchPlan, dtype) -> dict:
     Every extent is symbolic, so one set of artifacts serves all sequence lengths of a path on one architecture.
     """
     names = ["seq_scan", "seq_fill", "prep", "bitmap"]
+    dense_name = "dense" if (not plan.has_sparse or plan.arch == 90) else "dense_pdl"
     if plan.has_sparse:
-        names += ["window", "part", "scan", "fill", "query", plan.key_name, "dense_pdl", "fin_sparse"]
+        names += ["window", "part", "scan", "fill", "query", plan.key_name, dense_name, "fin_sparse"]
     else:
-        names += ["dense", "fin_sparse" if plan.sum_sparse else "fin"]
+        names += [dense_name, "fin_sparse" if plan.sum_sparse else "fin"]
     config = {
         "dtype": dtype,
         "hkv": plan.hkv,
         "gq": plan.gq,
         "arch": plan.arch,
         "sources": SOURCE_DIGESTS,
+        "sm90": _SM90_SOURCE_DIGEST if plan.arch == 90 else None,
         "sm107": _SM107_SOURCE_DIGEST if plan.rubin else None,
     }
     key = template_key(globals(), config, "compile_kernels")
     # only the dense pair kernel has an ordered form
     dense_key = template_key(globals(), {**config, "deterministic": True}, "compile_kernels") if plan.deterministic else key
-    args = _compile_args(dtype, plan.hkv, plan.gq, plan.rubin, int(plan.deterministic))
+    args = _compile_args(dtype, plan.hkv, plan.gq, plan.arch, plan.rubin, int(plan.deterministic))
     options = f"--enable-tvm-ffi --gpu-arch=sm_{plan.arch}a"
     return {
         name: compile_cached(*args[name], cache_key=dense_key if name.startswith("dense") else key, symbol=f"qsa_backward_{name}", options=options)
@@ -702,7 +711,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
                 stream,
             )
         # The dense grid backfills only the final key-major grid, so it launches once, after the windows.
-        fns["dense_pdl"](*dense_args, stream)
+        fns["dense" if plan.arch == 90 else "dense_pdl"](*dense_args, stream)
     else:
         fns["dense"](*dense_args, stream)
     fns["fin_sparse" if plan.sum_sparse else "fin"](*fin_args)
@@ -716,12 +725,12 @@ def dsl_cuda_major():
 
 
 def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, block_first, block_last, scale, arch, deterministic=False):
-    """``cudnn.ops.qsa_backward`` on SM100 / SM103 / SM107: the compacted selection through the launch sequence above."""
+    """``cudnn.ops.qsa_backward`` on SM90 / SM100 / SM103 / SM107: the compacted selection through the launch sequence above."""
     from cudnn.api_base import TupleDict, WorkspaceCarver
     from . import _metadata
 
     total, hkv = q.shape[0], k.shape[1]
-    if hkv == 1 and dsl_cuda_major() < 13:
+    if arch != 90 and hkv == 1 and dsl_cuda_major() < 13:
         # the one-KV-head key-major kernel crashes the CUDA 12 DSL compiler
         raise NotImplementedError(
             "QSA backward with one KV head requires the CUDA 13 build of CuTe DSL: install 'nvidia-cutlass-dsl[cu13]>=4.8.0' with a CUDA 13 compatible driver"

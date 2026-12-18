@@ -34,9 +34,11 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
-    if arch == "sm107" and body != "multi_q":
-        pytest.skip("cc 10.7 serves paged per-tensor FP8 D64 / D128 on its multi-Q body only")
-    if arch == "sm107" and d == 128 and cga != 2:
+    if arch == "sm107" and body == "swap_ab" and max(d, dv) <= 64:
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 D64 on its multi-Q body only")
+    if arch == "sm107" and body not in ("swap_ab", "multi_q"):
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 on its swap-AB and multi-Q bodies")
+    if arch == "sm107" and body == "multi_q" and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
 
     if arch == "sm100" and body == "swap_ab" and torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
@@ -140,7 +142,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                 cga=cga,
                 split_kv=split,
                 pack_gqa=True,
-                swap_ab=1 if body == "swap_ab" and max(d, dv) <= 64 else None,
+                swap_ab=1 if body == "swap_ab" and (max(d, dv) <= 64 or arch == "sm107") else None,
             )
             if body != "swap_ab":
                 # The fixed implementation record the graph engine binds before support: it owns the packing contract.
@@ -155,9 +157,13 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                     api._selected_kernel = {"dual_kv": DualKv(), "d256": D256()}.get(body) or MultiQ(d_flavor=d, cga=cga)
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{arch}/d128_fp8_{body}/kernel.py")
+            source = "sm100" if body == "swap_ab" else arch
+            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
-                assert api._k_mod.STAGES == 5 and api._k_mod.COLS == 8
+                # Nine or more packed rows fill sixteen live columns on cc 10.0 (D64: a group dividing 8, two groups past 16 rows).
+                wide = arch == "sm100" and torch.cuda.get_device_capability() == (10, 0) and sq * h > 8 and (max(d, dv) == 128 or 16 % h == 0)
+                n_q = 32 if wide and max(d, dv) <= 64 and sq * h > 16 else 16
+                assert (api._k_mod.STAGES, api._k_mod.COLS, api._k_mod.N_Q) == (5, 16 if wide else 8, n_q)
             assert api._amax_folded_out == (not amax)
             plans[b] = api
         api = plans[b]
@@ -179,6 +185,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                 **{name: t[name] for name in scales},
             )
 
+        launch.kernel_module = api._k_mod
         return launch, ws
 
     def run(order, capture=False):
@@ -254,6 +261,66 @@ def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split, cga):
     run([0, 1, 2, 3, 4], capture=True)
 
 
+@pytest.mark.parametrize("h", [5, 6, 7], ids=["g5", "g6", "g7"])
+def test_whole_group_swap_ab_replay_batch(h):
+    """A group that does not divide the eight-column unit packs whole on the swap-AB body through an explicit request."""
+    run, _, _, _, _ = _runner(torch.float8_e4m3fn, torch.bfloat16, 1, h, 128, 128, 4, True, True, False)
+    target = assert_replays(lambda: run([0]), repeats=2)
+    names = [name for name in target if name != "amax"]
+    actual = snapshot(run([1, 0, 2, 0]))
+    for row in (1, 3):
+        assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+
+
+@pytest.mark.parametrize(
+    "dtype,out_dtype,sq,h,split",
+    [
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, 2, 8, 1),
+        (torch.float8_e5m2, torch.bfloat16, 4, 4, 4),
+        (torch.float8_e4m3fn, torch.float16, 1, 16, 4),
+    ],
+    ids=["e4-e4-q2-g8", "e5-bf16-q4-g4-split4", "e4-f16-q1-g16-split4"],
+)
+def test_sixteen_live_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
+    """Nine to sixteen packed rows fill all sixteen live columns of the cc 10.0 paged D128 swap-AB body."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("sixteen live D128 swap-AB columns are cc 10.0 only")
+    run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, 128, 128, split, True, True, False)
+    target = assert_replays(lambda: run([0]), repeats=4)
+    names = [name for name in target if name != "amax"]
+    for order in ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 256 + [0] + [2] * 256):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
+
+
+@pytest.mark.parametrize(
+    "dtype,out_dtype,sq,h,split",
+    [
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, 4, 8, 1),
+        (torch.float8_e5m2, torch.bfloat16, 2, 8, 4),
+        (torch.float8_e4m3fn, torch.float16, 8, 4, 4),
+    ],
+    ids=["e4-e4-q4-g8", "e5-bf16-q2-g8-split4", "e4-f16-q8-g4-split4"],
+)
+def test_wide_d64_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
+    """Nine to thirty-two packed D64 rows on the cc 10.0 paged swap-AB body: sixteen live columns per group, two groups past
+    sixteen rows."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("wide D64 swap-AB columns are cc 10.0 only")
+    run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, 64, 64, split, True, True, False)
+    target = assert_replays(lambda: run([0]), repeats=4)
+    names = [name for name in target if name != "amax"]
+    for order in ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 256 + [0] + [2] * 256):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
+
+
 @pytest.mark.parametrize("dtype,out_dtype,sq,h,d,dv,split,amax,stats,log2", CASES, ids=IDS)
 def test_golden(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
     run, inputs, _, _, _ = _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2)
@@ -281,9 +348,11 @@ def test_warm_refill(dtype, d, sq):
     expected = {name: value if name == "amax" else value.expand((b,) + value.shape[1:]).contiguous() for name, value in reference.items()}
     assert_bitwise(outputs(t), expected, "stress batch invariance")
     # Five visited KV tiles issue five K loads and five V loads, refilling the
-    # five-slot ring within one CTA. Four CTA waves exercise the reuse order.
+    # five-slot ring within one CTA. Four CTA waves exercise the reuse order (one CTA per token unit, head group and split).
+    m = launch.kernel_module
+    ctas = b * -(-sq // m.Q_BOX_TOKENS) * (8 // m.HEADS_PER_TILE) * m.SPLIT_KV
     assert_warm_stress(
-        StressCase(f"FP8 D{d} Q{sq} five-slot decode", launch, outputs(t), thread_blocks=b * sq, refills_per_launch=5, reference=expected),
+        StressCase(f"FP8 D{d} Q{sq} five-slot decode", launch, outputs(t), thread_blocks=ctas, refills_per_launch=5, reference=expected),
         warm=256,
         poisoned=256,
     )

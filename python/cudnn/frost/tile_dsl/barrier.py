@@ -508,13 +508,16 @@ class MBarrier:
 
 @cute.jit
 def named_barrier_sync_unaligned(barrier_id: cutlass.Constexpr[int], thread_count: cutlass.Constexpr[int]):
-    """``barrier.sync id, n`` WITHOUT the aligned-CTA promise: the named barrier of a warp-role SUBSET.
+    """``barrier.sync id, n`` WITHOUT the aligned promise: a barrier whose participants reach it from different instructions.
 
     ``bar.sync`` -- what :func:`named_barrier_fence` emits and what the DSL's named-barrier helpers lower to by default -- is
-    ``barrier.sync.aligned``: it promises that EVERY thread of the CTA executes the same barrier instruction, even with an
-    explicit participant count.  A barrier reached only from a warp-role branch (the producer, MMA, epilogue or reduction
-    warps of a warp-specialized kernel) breaks that promise and is undefined; this is its form (the DSL's own unaligned
-    barrier op).  ``thread_count`` is the number of participating threads -- a positive multiple of 32, the same at every use
+    ``barrier.sync.aligned``: every participating thread must execute the same barrier instruction (the PTX ISA states this
+    for every thread of the CTA; warp-specialized kernels, CUTLASS's ``NamedBarrier`` included, apply it per participant,
+    and synccheck accepts that).  A barrier whose participants reach it from different instructions (a TMEM-allocation wait
+    shared by the MMA and epilogue warps of a warp-specialized kernel) breaks that promise and is undefined; this is its form
+    (the DSL's own unaligned barrier op).  A barrier that every participant reaches at one instruction under warp-uniform
+    control flow may stay aligned.
+    ``thread_count`` is the number of participating threads -- a positive multiple of 32, the same at every use
     of ``barrier_id`` -- and ``barrier_id`` one of the CTA's sixteen slots, kept disjoint from the kernel's other named
     barriers.  Like any barrier it synchronizes the participants and orders their memory accesses; it is not a scheduling
     fence (:func:`named_barrier_fence`) and it elects nobody.  Numerics tests pass with either form: pin ``barrier.sync`` in

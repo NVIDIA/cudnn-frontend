@@ -39,7 +39,7 @@ cudnn = pytest.importorskip("cudnn")
 import swiglu_fp4_decode_utils as U  # noqa: E402  (the operand builders, the reference and the device gate)
 from init_order_schedules import on_device, park, pooled, settled_records, spans_of, stand_ins, warm_fills  # noqa: E402, F401  (settled_records is a fixture)
 from launch_records import assert_facts_equal_the_launch  # noqa: E402
-from warm_stress import StressCase, assert_warm_stress, build_launchers, stress_validation  # noqa: E402
+from warm_stress import SENTINEL_BYTE, StressCase, assert_warm_stress, build_launchers, stress_validation, warm_stress  # noqa: E402
 
 from cudnn.frost import init_order  # noqa: E402
 from cudnn.frost.launch_facts import LaunchShape  # noqa: E402
@@ -107,6 +107,7 @@ def test_config_figures_of_record(readings):
         assert dict((name, size) for name, _, size in table)["sA"] == operand * 32768
         assert kcfg.grid(cfg) == (1, 1, 148) and kcfg.grid(replace(cfg, GEOM=G_SMALL)) == (1, 1, 2)
         assert kcfg.grid(replace(cfg, MAX_CLUSTERS=37)) == (1, 1, 37) and kcfg.grid(replace(cfg, MAX_CLUSTERS=1000)) == (1, 1, 272)
+        assert kcfg.grid(cfg, tile) == kcfg.grid(cfg) and kcfg.work_tiles(cfg, tile) == 272 and kcfg.token_tiles(cfg, 1) == 1
 
 
 def test_barrier_ledger_constants():
@@ -129,19 +130,57 @@ def test_token_tile_is_the_narrowest_that_holds_the_rows():
     for bad in (0, -1, 1.0, True, "4", None):
         with pytest.raises(ValueError, match="rows must be a positive int"):
             kcfg.token_tile_for(bad)
-    with pytest.raises(NotImplementedError, match="at most 64 rows per call"):
-        kcfg.token_tile_for(65)
+    assert (kcfg.ONE_TILE_ROWS, kcfg.MAX_ROWS) == (64, 8192)
+    assert [kcfg.token_tile_for(rows) for rows in (65, 127, 128, 129, 8191, 8192)] == [64] * 6, "more than one tile: a grid of 64-token tiles"
+    for past in (8193, 16384, 1 << 20):
+        with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+            kcfg.token_tile_for(past)
 
 
 def test_token_tile_floor_and_one_tile_per_call():
     assert [kcfg.token_tile_for(rows, 32) for rows in (1, 8, 9, 32, 33, 64)] == [32, 32, 32, 32, 64, 64]
     assert [kcfg.token_tile_for(rows, 64) for rows in (1, 64)] == [64, 64]
+    assert [kcfg.token_tile_for(rows, floor) for rows in (65, 8192) for floor in TILES] == [64] * 8, "a token grid runs the 64-token tile under every floor"
     with pytest.raises(ValueError, match="Cfg.TOKEN_TILE must be one of"):
         kcfg.token_tile_for(3, 12)
+    with pytest.raises(ValueError, match="Cfg.TOKEN_TILE must be one of"):
+        kcfg.token_tile_for(100, 12)
     form = kcfg.form_of(Cfg(), 8)
     assert kcfg.check_rows_fit(form, 8) == 8
-    with pytest.raises(ValueError, match="rows 9 exceed the token tile 8; the kernel runs one token tile per call"):
+    with pytest.raises(ValueError, match="rows 9 exceed the token tile 8; only the 64-token tile runs more than one token tile per call"):
         kcfg.check_rows_fit(form, 9)
+
+
+def test_a_token_grid_is_the_64_token_tile_only_up_to_8192_rows():
+    """More than one token tile per call: the 64-token form alone (a narrower tile's second tile would shift the activation scales
+    by an odd tensor-memory column), ``ceil(rows / 64)`` token tiles, every weight tile once per token tile, the persistent grid
+    capped as before; the scale operands span ``ceil(rows / 128)`` atom bands.  8,192 rows are accepted, 8,193 are the typed decline."""
+    wide = kcfg.form_of(Cfg(), 64)
+    assert [kcfg.check_rows_fit(wide, rows) for rows in (1, 64, 65, 8191, 8192)] == [1, 64, 65, 8191, 8192]
+    assert [kcfg.token_tiles(wide, rows) for rows in (1, 64, 65, 128, 129, 8191, 8192)] == [1, 1, 2, 2, 3, 128, 128]
+    assert [kcfg.work_tiles(wide, rows) for rows in (64, 65, 8192)] == [272, 544, 272 * 128]
+    assert [kcfg.grid(wide, rows) for rows in (64, 65, 8192)] == [(1, 1, 148)] * 3, "the default geometry sits at the grid cap from one token tile on"
+    small = replace(wide, GEOM=G_SMALL)
+    assert [kcfg.grid(small, rows) for rows in (1, 64, 65, 129, 4736, 4737, 8192)] == [(1, 1, n) for n in (2, 2, 4, 6, 148, 148, 148)]
+    assert kcfg.grid(replace(small, MAX_CLUSTERS=5), 8192) == (1, 1, 5) and kcfg.grid(replace(small, MAX_CLUSTERS=1000), 8192) == (1, 1, 256)
+    assert [kcfg.scale_bands(rows) for rows in (1, 64, 128, 129, 256, 257, 8191, 8192)] == [1, 1, 1, 2, 2, 3, 64, 64]
+    for tile in (8, 16, 32):
+        narrow = kcfg.form_of(Cfg(), tile)
+        assert kcfg.token_tiles(narrow, tile) == 1
+        for rows in (tile + 1, 65, 8192):
+            with pytest.raises(ValueError, match=f"rows {rows} exceed the token tile {tile}; only the 64-token tile runs more than one token tile per call"):
+                kcfg.check_rows_fit(narrow, rows)
+            with pytest.raises(ValueError, match="odd tensor-memory column"):
+                kcfg.grid(narrow, rows)
+    for form in (wide, kcfg.form_of(Cfg(), 8)):
+        for past in (8193, 1 << 20):
+            with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+                kcfg.check_rows_fit(form, past)
+            with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+                kcfg.grid(form, past)
+    for bad in (0, -1, 1.0, True):
+        with pytest.raises(ValueError, match="rows must be a positive int"):
+            kcfg.token_tiles(wide, bad)
     assert kcfg.form_of(Cfg(PREWAIT_STAGES=0, MAX_CLUSTERS=37), 32) == Cfg(TOKEN_TILE=32, PREWAIT_STAGES=0, MAX_CLUSTERS=37)
 
 
@@ -199,7 +238,7 @@ def test_form_text_names_every_performance_field():
     assert len(texts) == 7, "every performance field and the geometry change the text"
     assert str(replace(base, SM_COUNT=212, SMEM_OPTIN_BYTES=232448, SMEM_PER_SM_BYTES=233472)) == str(base), "a part reading is not a form"
     longest = str(Cfg(TOKEN_TILE=64, MAX_CLUSTERS=99999999, GEOM=G_DEFAULT))
-    assert len("cudnn_kernel_frost_swiglu_fp4_decode_") + len(longest) <= 100
+    assert len("cudnn_kernel_cutlass_frost_swiglu_fp4_dec_") + len(longest) <= 100
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -228,13 +267,42 @@ def _check(ops, **kw):
     return entry.check_support(*(ops[name] for name in ARG_ORDER), **kw)
 
 
+def _grid_host_ops(rows, activation_scale=None, out_scale=None, out=None):
+    """The row-dependent launch arguments of the small geometry at ``rows`` rows on the host (uninitialised storage: the binding
+    checks read metadata only): the activation, ``out`` and the two scale operands with the atom bands of the rows -- or with the
+    byte count / shape a cell names instead."""
+    bands = -(-rows // 128)
+    return dict(
+        activation=torch.empty(rows, 2560, dtype=torch.uint8),
+        activation_scale=torch.empty(bands * 128 * 320 if activation_scale is None else activation_scale, dtype=torch.uint8),
+        out=torch.empty((rows, 64) if out is None else out, dtype=torch.uint8),
+        out_scale=torch.empty(bands * 128 * 8 if out_scale is None else out_scale, dtype=torch.uint8),
+    )
+
+
+@pytest.mark.parametrize("rows", (129, 1000, 8191, 8192))
+def test_the_rows_of_a_token_grid_pass_the_host_checks_with_the_bands_they_span(rows):
+    """65 .. 8,192 rows in one call: the binding checks pass with ``activation_scale`` and ``out_scale`` of ``ceil(rows / 128)``
+    scale-atom bands (a larger buffer too); one byte short of them is declined by name -- the kernel reads and writes every band."""
+    ops = _host_ops()
+    ops.update(_grid_host_ops(rows))
+    assert _check(ops) == rows and _check(ops, geometry=G_SMALL) == rows
+    bands = -(-rows // 128)
+    ops.update(_grid_host_ops(rows, activation_scale=(bands + 1) * 128 * 320, out_scale=bands * 128 * 8 + 5))
+    assert _check(ops) == rows
+    for name, per_band in (("activation_scale", 128 * 320), ("out_scale", 128 * 8)):
+        short = dict(ops, **{name: torch.empty(bands * per_band - 1, dtype=torch.uint8)})
+        with pytest.raises(ValueError, match=f"{name} must hold at least {bands * per_band} bytes .* for {rows} rows"):
+            _check(short)
+
+
 def _misaligned(nbytes, offset=1):
     """A contiguous uint8 tensor whose storage starts one byte off an aligned address."""
     return torch.frombuffer(bytearray(nbytes + 64), dtype=torch.uint8, offset=offset, count=nbytes)
 
 
 def test_served_operands_pass_the_host_checks():
-    for rows in (1, 3, 64):
+    for rows in (1, 3, 64, 65, 128):  # 65 .. 128 rows: a token grid inside ONE scale-atom band
         assert _check(_host_ops(rows=rows)) == rows
     ops = _host_ops()
     ops["alpha"], ops["out_global_scale"] = torch.tensor(0.5), torch.tensor(3.0)  # 0-d scalars are one element
@@ -260,7 +328,28 @@ DECLINES = [
     (lambda o: o.update(activation=torch.zeros(3, 2000, dtype=torch.uint8)), ValueError, r"activation must be \[rows, 2560\]"),
     (lambda o: o.update(activation=torch.zeros(3 * 2560, dtype=torch.uint8)), ValueError, r"activation must be \[rows, 2560\]"),
     (lambda o: o.update(activation=torch.zeros(0, 2560, dtype=torch.uint8)), ValueError, "rows must be a positive int"),
-    (lambda o: o.update(activation=torch.zeros(65, 2560, dtype=torch.uint8)), NotImplementedError, "at most 64 rows per call"),
+    (lambda o: o.update(activation=torch.empty(8193, 2560, dtype=torch.uint8)), NotImplementedError, "at most 8192 rows per call; got 8193"),
+    (
+        lambda o: o.update(**_grid_host_ops(129, activation_scale=128 * 320)),
+        ValueError,
+        "activation_scale must hold at least 81920 bytes .*2 scale-atom bands of 320 bytes per row for 129 rows",
+    ),
+    (
+        lambda o: o.update(**_grid_host_ops(129, out_scale=128 * 8)),
+        ValueError,
+        r"out_scale must hold at least 2048 bytes \(rows padded to 128: 2 scale-atom bands of 8 bytes per row for 129 rows",
+    ),
+    (
+        lambda o: o.update(**_grid_host_ops(8192, out_scale=64 * 128 * 8 - 1)),
+        ValueError,
+        "out_scale must hold at least 65536 bytes .*64 scale-atom bands .* for 8192 rows",
+    ),
+    (
+        lambda o: o.update(**_grid_host_ops(8192, activation_scale=63 * 128 * 320)),
+        ValueError,
+        "activation_scale must hold at least 2621440 bytes .* for 8192 rows",
+    ),
+    (lambda o: o.update(**_grid_host_ops(300, out=(299, 64))), ValueError, r"out must be exactly \[300, 64\]"),
     (lambda o: o.update(out=torch.zeros(4, 64, dtype=torch.uint8)), ValueError, r"out must be exactly \[3, 64\]"),
     (lambda o: o.update(out=torch.zeros(3, 128, dtype=torch.uint8)), ValueError, r"out must be exactly \[3, 64\]"),
     (lambda o: o.update(alpha=torch.ones(2)), ValueError, "alpha must hold one fp32 element"),
@@ -648,13 +737,16 @@ def test_entry_resolves_the_forms_at_construction():
     assert k.geometry == G_DEFAULT and k.pdl is False and k.floor == 8 and sorted(k.forms) == [8, 16, 32, 64]
     assert [k.cfg_for(rows).TOKEN_TILE for rows in (1, 8, 9, 16, 17, 32, 33, 64)] == [8, 8, 16, 16, 32, 32, 64, 64]
     assert all(k.cfg_for(rows) is k.forms[kcfg.token_tile_for(rows)] for rows in range(1, 65)), "a served row count never resolves on the execute path"
+    assert all(k.cfg_for(rows) is k.forms[64] for rows in (65, 128, 129, 1000, 8191, 8192)), "a token grid runs the form of the 64-token tile"
     wide = entry.SwigluFp4Decode("cpu", cfg=Cfg(TOKEN_TILE=32))
-    assert sorted(wide.forms) == [32, 64] and [wide.cfg_for(rows).TOKEN_TILE for rows in (1, 9, 32, 33, 64)] == [32, 32, 32, 64, 64]
+    assert sorted(wide.forms) == [32, 64] and [wide.cfg_for(rows).TOKEN_TILE for rows in (1, 9, 32, 33, 64, 65, 8192)] == [32, 32, 32, 64, 64, 64, 64]
+    only = entry.SwigluFp4Decode("cpu", cfg=Cfg(TOKEN_TILE=64))
+    assert sorted(only.forms) == [64] and only.cfg_for(1) is only.cfg_for(8192)
     for bad in (0, -3, 2.0, True, None):
         with pytest.raises(ValueError, match="rows must be a positive int"):
             k.cfg_for(bad)
-    with pytest.raises(NotImplementedError, match="at most 64 rows per call"):
-        k.cfg_for(65)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+        k.cfg_for(8193)
     with pytest.raises(ValueError, match="one token tile per call"):
         kcfg.check_rows_fit(k.forms[8], 9)
 
@@ -675,6 +767,7 @@ def test_launch_pairs_and_the_pdl_knob():
 def test_compile_key_is_plan_time_only():
     k = entry.SwigluFp4Decode("cpu")
     assert len({k.key(rows) for rows in range(1, 9)}) == 1 and len({k.key(rows) for rows in range(1, 65)}) == 4
+    assert {k.key(rows) for rows in (65, 100, 1024, 8191, 8192)} == {k.key(64)}, "no row count of a token grid is a compile key: the 64-token form"
     assert k.key(3) == (k.cfg_for(3),) and all(isinstance(part, Cfg) for part in k.key(3)), "a config of plan-time facts; no row count, no pointer, no shape"
     assert k.key(3) != entry.SwigluFp4Decode("cpu", cfg=Cfg(L2_EVICT_FIRST=False)).key(3)
     assert k.key(3) != entry.SwigluFp4Decode("cpu", cfg=Cfg(MAX_CLUSTERS=37)).key(3)
@@ -709,10 +802,32 @@ def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
         for bad in (0, -1, 1.5, True, "3", None):
             with pytest.raises(ValueError, match="rows must be a positive int"):
                 fact(bad)
-        with pytest.raises(NotImplementedError, match="at most 64 rows per call"):
-            fact(65)
+        with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+            fact(8193)
         with pytest.raises(TypeError):
             fact()
+        for served in (64, 65, 8192):
+            fact(served)
+
+
+@pytest.mark.parametrize(
+    "arm",
+    [dict(), dict(pdl=True), dict(cfg=Cfg(TOKEN_TILE=32, PREWAIT_STAGES=0, MAX_CLUSTERS=37)), dict(geometry=G_SMALL)],
+    ids=["default", "pdl", "wide-tile-cap-37", "small"],
+)
+def test_launch_facts_of_a_token_grid_equal_the_configuration_arithmetic(arm):
+    """65 .. 8,192 rows: the form is the entry's 64-token form (whatever its floor), the launch its shared memory and 192 threads on a
+    persistent grid of one thread block per work tile -- every weight tile once per token tile of 64 rows -- up to the grid cap."""
+    k = entry.SwigluFp4Decode("cpu", **arm)
+    for rows in (65, 127, 128, 129, 1000, 4097, 8191, 8192):
+        cfg = k.cfg_for(rows)
+        assert cfg is k.forms[64] and k.key(rows) == k.key(64)
+        tiles = -(-rows // 64)
+        assert k.launch_shape_for(rows) == LaunchShape((1, 1, min(cfg.GEOM.WEIGHT_TILES * tiles, cfg.MAX_CLUSTERS)), (192, 1, 1), FIGURES[64][2])
+        form = k.form_for(rows)
+        assert form == k.form_for(64) and form["TOKEN_TILE"] == 64 and form["PDL"] is bool(arm.get("pdl", False))
+        assert k.kernel_symbols_for(rows) == (), "nothing is compiled on a host entry"
+    assert k.launch_shape_for(64).grid == (1, 1, min(k.geometry.WEIGHT_TILES, k.cfg.MAX_CLUSTERS)), "one token tile: the weight tiles alone"
 
 
 def test_cudnn_level_export_resolves_to_the_entry():
@@ -863,7 +978,7 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
     the cubin: no ``FFMA``, the two reciprocals of each pass predicated (the zero rule is a branch, not a select).  No trace raises
     a ``DeprecationWarning`` that is attributed to a file of the cudnn package (the kernel module, the tile library, the vendored
     tile scheduler): a deprecated DSL object in the kernel body shows here on the releases that warn, ahead of the one that drops
-    it.  A compile failure FAILS; a DSL that does not serve the target SKIPS with the gate's text."""
+    it.  Unsupported targets skip with the DSL gate message."""
     msg = entry.dsl_error(cc)
     if msg is not None:
         pytest.skip(msg)
@@ -898,10 +1013,17 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
         assert count("cp.async.bulk.tensor") == (9 if prewait else 6) and count("prefetch.tensormap") == 4 and count("createpolicy") == 1, what
         assert count("tcgen05.mma") == 8 and count("tcgen05.cp") == 16 and count("tcgen05.ld") == 2 and count("tcgen05.commit") == 2, what
         operand, _ = kcfg.stages(Cfg(TOKEN_TILE=tile, PREWAIT_STAGES=prewait))
-        assert count("mbarrier.init") == 2 * operand + 4, f"{what}: the four rings' barriers and nothing else"
+        # CuTe DSL emits one init per stage or one per ring with a lane per stage.
+        stages = [operand, operand, kcfg.ACC_STAGES, kcfg.ACC_STAGES]
+        inits = count("mbarrier.init")
+        if inits == len(stages):
+            guards = re.findall(r"mov.u32\s+(%r\d+), %laneid;\s+setp.gt.u32\s+%p\d+, \1, (\d+);", ptx)
+            assert [int(last_lane) + 1 for _, last_lane in guards] == stages, what
+        else:
+            assert inits == sum(stages), what
         assert ".reqntid 192" in ptx, what
         (symbol,) = symbols[spec]
-        head = f"cudnn_kernel_frost_swiglu_fp4_decode_h5120_i17408_t{tile}_pw{prewait}_evf_c148_nopdl_SwigluFp4DecodeKernel"
+        head = f"cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h5120_i17408_t{tile}_pw{prewait}_evf_c148_nopdl_SwigluFp4DecodeKernel"
         assert symbol.startswith(head) and f".entry {symbol}" in ptx and len(head) <= 100, f"{what}: {symbol}"
         assert symbol not in seen, f"{what}: two forms share the symbol {symbol}"
         seen.add(symbol)
@@ -1068,26 +1190,319 @@ def test_edge_rows(geometry, pair):
     U.assert_same_bytes(results[hi][1][:lo], results[lo][1], f"rows {lo} against the first {lo} of {hi}: scales")
 
 
-def test_sixty_five_rows_is_a_typed_decline_never_a_launch():
+def test_more_than_the_served_rows_is_a_typed_decline_never_a_launch():
+    """The ceiling on the device: 8,193 rows are a ``NotImplementedError`` at the launch and at the plan-time compile, nothing is
+    written; a token grid whose scale operands are one band short is declined by name before the launch too."""
     dev = U.device_or_skip()
     k = _entry(dev, G_SMALL)
     ops, _ = _ops(dev, G_SMALL, 64)
-    ops["activation"] = torch.zeros(65, G_SMALL.HIDDEN // 2, dtype=torch.uint8, device=dev)
-    out = torch.zeros(65, G_SMALL.INTERMEDIATE // 2, dtype=torch.uint8, device=dev)
-    with pytest.raises(NotImplementedError, match="at most 64 rows per call"):
-        k(
-            ops["weight"],
-            ops["weight_scale"],
-            ops["activation"],
-            ops["activation_scale"],
-            ops["alpha"],
-            ops["out_global_scale"],
-            out,
-            U.new_outputs(G_SMALL, 64, dev)[1],
-        )
-    with pytest.raises(NotImplementedError, match="at most 64 rows per call"):
-        k.compile(65)
-    assert int(out.any()) == 0
+    past = kcfg.MAX_ROWS + 1
+    ops["activation"] = torch.zeros(past, G_SMALL.HIDDEN // 2, dtype=torch.uint8, device=dev)
+    ops["activation_scale"] = torch.zeros(U.atom_bands(past) * 128 * G_SMALL.HIDDEN // 16, dtype=torch.uint8, device=dev)
+    out, out_scale = U.new_outputs(G_SMALL, past, dev, fill=0)
+    args = (ops["weight"], ops["weight_scale"], ops["activation"], ops["activation_scale"], ops["alpha"], ops["out_global_scale"])
+    with pytest.raises(NotImplementedError, match="at most 8192 rows per call; got 8193"):
+        k(*args, out, out_scale)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows per call"):
+        k.compile(past)
+    grid = (ops["weight"], ops["weight_scale"], ops["activation"][:129], ops["activation_scale"], ops["alpha"], ops["out_global_scale"])
+    with pytest.raises(ValueError, match="out_scale must hold at least 2048 bytes .* for 129 rows"):
+        k(*grid, out[:129], out_scale[: 128 * 8])
+    with pytest.raises(ValueError, match="activation_scale must hold at least 81920 bytes .* for 129 rows"):
+        k(*grid[:3], ops["activation_scale"][: 128 * 320], *grid[4:], out[:129], out_scale)
+    torch.cuda.synchronize()
+    assert int(out.any()) == 0 and int(out_scale.any()) == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# device: the token grid (65 .. 8,192 rows in ONE launch)
+# ---------------------------------------------------------------------------------------------------------------------------
+_GRID_OPS = {}
+
+
+def _grid_ops(dev, geometry, rows, kind="mixed", seed=41, gs=3.0):
+    """``(launch operands, activation dict)`` of ``rows`` rows on the module's weight, kept for one key at a time (a set of 8,192
+    rows is large): ordinary rows mixed with all-zero rows, rows of one large value per block, tiny rows, saturating rows and rows
+    with all-zero blocks."""
+    key = (str(dev), geometry, rows, kind, seed, gs)
+    if key not in _GRID_OPS:
+        _GRID_OPS.clear()
+        _GRID_OPS[key] = _ops(dev, geometry, rows, kind, seed, gs)
+    return _GRID_OPS[key]
+
+
+def _one_tile_calls(k, ops, act, rows):
+    """The first ``rows`` rows handed over in calls of at most 64 rows -- ONE token tile each, the form every row count up to 64 is
+    validated in: ``(codes [rows, I / 2], scale bytes [rows, I / 16])``, what a token grid has to write."""
+    codes, scales = [], []
+    for first in range(0, rows, 64):
+        index = list(range(first, min(first + 64, rows)))
+        sub_ops, _ = _rows_of(ops, act, index)
+        out, out_scale = U.run(k, sub_ops)
+        codes.append(out)
+        scales.append(U.live_scales(out_scale, len(index), k.geometry))
+    return torch.cat(codes), torch.cat(scales)
+
+
+GRID_DEVICE_ROWS = (65, 127, 128, 129, 1000, 8191, 8192)
+
+
+@pytest.mark.parametrize("geometry", GEOMETRIES, ids=gid)
+def test_a_token_grid_writes_the_bytes_of_the_one_tile_calls(geometry):
+    """Both geometries, 65 .. 8,192 rows in ONE call: one row past a tile, both sides of the first scale-atom band, a count that is
+    no multiple of 64, and the ceiling with the count below it.  The call writes, byte for byte, the codes and the block scales the
+    same rows write in calls of at most 64 rows; it writes nothing past its rows -- a canary row behind ``out`` and the scale bytes
+    of no live row, in every band, keep their sentinel -- the operands hold their bytes, and no row count compiled anything: the
+    one form of the 64-token tile served them all."""
+    dev = U.device_or_skip()
+    k = _entry(dev, geometry)
+    ops, act = _grid_ops(dev, geometry, 8192)
+    before = {name: v.clone() for name, v in ops.items()}
+    want_codes, want_scales = _one_tile_calls(k, ops, act, 8192)
+    torch.cuda.synchronize()
+    compiled = dict(k.compiled)
+    for rows in GRID_DEVICE_ROWS:
+        sub_ops, _ = _rows_of(ops, act, list(range(rows)))
+        backing = torch.full((rows + 1, geometry.INTERMEDIATE // 2), 0x3C, dtype=torch.uint8, device=dev)
+        out_scale = torch.full_like(U.new_outputs(geometry, rows, dev)[1], 0x3C)
+        assert out_scale.numel() == U.atom_bands(rows) * 128 * geometry.INTERMEDIATE // 16
+        got = U.run(k, sub_ops, backing[:rows], out_scale)
+        torch.cuda.synchronize()
+        assert got[0].data_ptr() == backing.data_ptr() and got[1] is out_scale
+        U.assert_same_bytes(backing[:rows], want_codes[:rows], f"{gid(geometry)}: {rows} rows in one call against calls of at most 64 rows: codes")
+        U.assert_same_bytes(U.live_scales(out_scale, rows, geometry), want_scales[:rows], f"{gid(geometry)}: {rows} rows in one call: block scales")
+        live = U.live_mask(rows, geometry, dev)
+        assert int((backing[rows] != 0x3C).sum()) == 0 and int((out_scale[~live] != 0x3C).sum()) == 0, f"rows {rows}: a byte the call does not own was written"
+        assert k.cfg_for(rows) is k.forms[64]
+    assert k.compiled.keys() == compiled.keys(), "a row count of a token grid compiled a kernel"
+    for name, v in before.items():
+        assert torch.equal(ops[name], v), f"the input {name} was modified"
+
+
+@pytest.mark.parametrize("kind", ("random", "structured"))
+@pytest.mark.parametrize("geometry", GEOMETRIES, ids=gid)
+def test_a_token_grid_matches_the_fp64_reference_within_the_bound(geometry, kind):
+    """8,192 and 8,191 rows of ONE call against the fp64 reference: every block scale inside its admissible interval and every code
+    inside its bound -- the bar of the one-tile cells, unchanged, on the same weight tiles."""
+    dev = U.device_or_skip()
+    k = _entry(dev, geometry)
+    ops, act = _grid_ops(dev, geometry, 8192, kind, seed=43)
+    for rows in (8192, 8191):
+        sub_ops, sub_act = _rows_of(ops, act, list(range(rows)))
+        out, out_scale = U.run(k, sub_ops)
+        torch.cuda.synchronize()
+        chk = _assert_reference(out, out_scale, _weight(dev, geometry)[0], sub_act, sub_ops, geometry, label=f"{gid(geometry)} rows {rows} {kind}")
+        print(f"{gid(geometry)} rows {rows} {kind}: {chk}")
+        live = U.live_mask(rows, geometry, dev)
+        assert int((out_scale[~live] != 0xA5).sum()) == 0, "a scale byte of no live row was written"
+
+
+def test_a_token_grid_matches_the_fp64_reference_on_every_weight_tile():
+    """1,000 rows in one call (sixteen token tiles, the last of 40 rows) against the reference on EVERY weight tile of the default
+    geometry, in groups of 16 tiles."""
+    dev = U.device_or_skip()
+    geometry = G_DEFAULT
+    ops, act = _grid_ops(dev, geometry, 1000, "random", seed=47)
+    out, out_scale = U.run(_entry(dev, geometry), ops)
+    torch.cuda.synchronize()
+    for first in range(0, geometry.WEIGHT_TILES, 16):
+        tiles = tuple(range(first, min(first + 16, geometry.WEIGHT_TILES)))
+        _assert_reference(out, out_scale, _weight(dev, geometry)[0], act, ops, geometry, tiles=tiles, label=f"rows 1000 weight tiles {tiles[0]}-{tiles[-1]}")
+
+
+@pytest.mark.parametrize("geometry", GEOMETRIES, ids=gid)
+def test_a_row_writes_its_bytes_wherever_it_sits_in_a_token_grid(geometry):
+    """Batch invariance across token tiles and scale-atom bands: 300 rows in one call, the same rows reversed (every row in another
+    token tile, another band or another position of its band) and a 150-row cut from the middle write the codes and the block scales
+    each row writes alone."""
+    dev = U.device_or_skip()
+    k = _entry(dev, geometry)
+    ops, act = _grid_ops(dev, geometry, 8192)
+    alone_codes, alone_scales = [], []
+    for t in range(300):
+        sub_ops, _ = _rows_of(ops, act, [t])
+        out, out_scale = U.run(k, sub_ops)
+        alone_codes.append(out)
+        alone_scales.append(U.live_scales(out_scale, 1, geometry))
+    alone_codes, alone_scales = torch.cat(alone_codes), torch.cat(alone_scales)
+    for label, index in (("in order", list(range(300))), ("reversed", list(range(299, -1, -1))), ("a cut from the middle", list(range(97, 247)))):
+        sub_ops, _ = _rows_of(ops, act, index)
+        out, out_scale = U.run(k, sub_ops)
+        torch.cuda.synchronize()
+        at = torch.as_tensor(index, device=dev)
+        U.assert_same_bytes(out, alone_codes[at], f"{gid(geometry)} {len(index)} rows {label}: codes against each row alone")
+        U.assert_same_bytes(U.live_scales(out_scale, len(index), geometry), alone_scales[at], f"{gid(geometry)} {len(index)} rows {label}: block scales")
+
+
+GRID_ARMS = [
+    dict(pdl=True),
+    dict(cfg=Cfg(TOKEN_TILE=32)),
+    dict(cfg=Cfg(TOKEN_TILE=64, PREWAIT_STAGES=0)),
+    dict(cfg=Cfg(L2_EVICT_FIRST=False)),
+    dict(cfg=Cfg(MAX_CLUSTERS=37), pdl=True),
+    dict(cfg=Cfg(MAX_CLUSTERS=1)),
+]
+
+
+@pytest.mark.parametrize("arm", GRID_ARMS, ids=lambda arm: ",".join(f"{k}={v}" for k, v in arm.items()).replace("Cfg", "")[:60])
+def test_form_and_knob_arms_of_a_token_grid_write_the_default_bytes(arm):
+    """No knob changes a byte of a token grid: the launch attribute, a token-tile floor (the grid runs the 64-token form whatever it
+    says), no pre-wait stages, the other L2 policy and grid caps down to ONE thread block that walks every work tile -- at 65 rows
+    (two token tiles, the second of one row) and at 300 (five tiles, three scale-atom bands)."""
+    dev = U.device_or_skip()
+    geometry = G_DEFAULT
+    kw = dict(arm)
+    if "cfg" in kw:
+        kw["cfg"] = replace(kw["cfg"], GEOM=geometry)
+    default, other = _entry(dev, geometry), entry.SwigluFp4Decode(dev, geometry, **kw)
+    ops, act = _grid_ops(dev, geometry, 300, seed=53)
+    for rows in (65, 300):
+        sub_ops, _ = _rows_of(ops, act, list(range(rows)))
+        want = U.run(default, sub_ops)
+        torch.cuda.synchronize()
+        got = U.run(other, sub_ops)
+        torch.cuda.synchronize()
+        U.assert_same_bytes(got[0], want[0], f"{arm} rows {rows}: codes")
+        U.assert_same_bytes(got[1], want[1], f"{arm} rows {rows}: the scale bands")
+        assert other.cfg_for(rows).TOKEN_TILE == 64 and len(other.compiled) == 1
+
+
+GRID_RECORD_CELLS = [
+    (G_DEFAULT, 65, dict()),
+    (G_DEFAULT, 8192, dict(pdl=True)),
+    (G_SMALL, 129, dict()),
+    (G_SMALL, 8191, dict()),
+    (G_SMALL, 300, dict(cfg=Cfg(MAX_CLUSTERS=5))),
+]
+
+
+@pytest.mark.parametrize(
+    "geometry, rows, arm", GRID_RECORD_CELLS, ids=["default-rows65", "default-rows8192-pdl", "small-rows129", "small-rows8191", "small-rows300-cap5"]
+)
+def test_launch_facts_of_a_token_grid_equal_the_profilers_record(geometry, rows, arm):
+    """On the device: a call of more than 64 rows is ONE kernel launch whose profiler record -- name, grid, block, shared memory --
+    equals the entry's launch facts for that row count; the kernel is the one of the 64-token form, compiled once."""
+    dev = U.device_or_skip()
+    kw = dict(arm)
+    if "cfg" in kw:
+        kw["cfg"] = replace(kw["cfg"], GEOM=geometry)
+    k = entry.SwigluFp4Decode(dev, geometry, **kw)
+    ops, act = _grid_ops(dev, geometry, 8192)
+    sub_ops, _ = _rows_of(ops, act, list(range(rows)))
+    out, out_scale = U.new_outputs(geometry, rows, dev)
+    assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
+    record = assert_facts_equal_the_launch(k, lambda: U.run(k, sub_ops, out, out_scale), rows, what=entry.NAME)
+    form = k.cfg_for(rows)
+    assert form.TOKEN_TILE == 64 and record.name.startswith(f"cudnn_kernel_cutlass_frost_swiglu_fp4_dec_{form}_"), record.name
+    assert tuple(record.grid) == (1, 1, min(geometry.WEIGHT_TILES * -(-rows // 64), form.MAX_CLUSTERS)), record.grid
+    assert k.kernel_symbols_for(64) == k.kernel_symbols_for(8192) == (record.name,) and k.kernel_symbols_for(1) == () and len(k.compiled) == 1
+
+
+OPERAND_NAMES = ("weight", "weight_scale", "activation", "activation_scale", "alpha", "out_global_scale")
+
+
+def _stress_case(name, k, ops, out, out_scale, want_out, want_scale_atoms, live, cap, refills):
+    """The warm-stress case of one entry on one set of operands.  The listed outputs are the two tensors the kernel itself writes,
+    never a copy made behind the launch: the harness refills what is listed in front of every launch, so a launch that skips a
+    store leaves the fill where the reference has a byte.  ``want_scale_atoms`` holds the expected scale bytes in atom order; the
+    entry writes the bytes of the live rows only, so every other byte of the scale-atom bands is expected at the harness's fill."""
+    want_scale = want_scale_atoms.clone()
+    want_scale[~live] = SENTINEL_BYTE
+
+    def launch():
+        k(*(ops[operand] for operand in OPERAND_NAMES), out, out_scale)
+
+    return StressCase(
+        name=name,
+        launch=launch,
+        outputs=dict(out=out, out_scale=out_scale),
+        thread_blocks=cap,
+        refills_per_launch=refills,
+        reference=dict(out=want_out, out_scale=want_scale),
+    )
+
+
+class _StandInEntry:
+    """A torch stand-in with the call signature of the entry (no kernel is launched): a call writes the codes and the scale bytes
+    of the live rows at their atom positions, as the entry does; from call ``first`` on it plants ``fault``."""
+
+    def __init__(self, want_out, want_scale_atoms, live, fault, first=3):
+        self.want_out, self.want_scale_atoms, self.live, self.fault, self.first = want_out, want_scale_atoms, live, fault, first
+        self.padding_byte = int((~live).nonzero()[0])
+        self.calls = 0
+
+    def __call__(self, weight, weight_scale, activation, activation_scale, alpha, out_global_scale, out, out_scale):
+        fault = self.fault if self.calls >= self.first else None
+        self.calls += 1
+        out.copy_(self.want_out)
+        if fault != "scale store skipped":
+            out_scale[self.live] = self.want_scale_atoms[self.live]
+        if fault == "padding byte written":
+            out_scale[self.padding_byte] = 0x11
+
+
+@pytest.mark.parametrize("fault", (None, "scale store skipped", "padding byte written"), ids=["clean", "scale-store-skipped", "padding-byte-written"])
+@pytest.mark.parametrize("rows", (20, 129), ids=["one-token-tile", "token-grid"])
+def test_the_stress_case_compares_the_scale_bytes_every_launch_writes(rows, fault):
+    """The stress case of the two warm-stress tests of this module, on a stand-in for the entry: a call that skips the scale store
+    behind good calls, and a call that writes a byte of the padding of the scale-atom bands, are both reported at ``out_scale`` at
+    the launch that did it.  A case that lists a copy of the scale bytes made behind the launch reports neither: the copy reads
+    again what an earlier call left in the caller's buffer.  Any CUDA device serves; the kernel is not involved."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    dev = torch.device("cuda", torch.cuda.current_device())
+    geometry = G_DEFAULT
+    live = U.live_mask(rows, geometry, dev)
+    assert bool(live.any()) and not bool(live.all()), "the rows leave padding in their scale-atom bands"
+    gen = torch.Generator().manual_seed(rows)
+    want_out = torch.randint(0, 256, (rows, geometry.INTERMEDIATE // 2), dtype=torch.uint8, generator=gen).to(dev)
+    want_scale = U.to_atoms(torch.randint(1, 255, (rows, geometry.INTERMEDIATE // U.SF_VEC), dtype=torch.uint8, generator=gen).to(dev))
+    out, out_scale = U.new_outputs(geometry, rows, dev)
+    k = _StandInEntry(want_out, want_scale, live, fault)
+    case = _stress_case(f"stand-in rows {rows}", k, dict.fromkeys(OPERAND_NAMES), out, out_scale, want_out, want_scale, live, 2, 2)
+    report = warm_stress(case, warm=8, poisoned=0, flush_mib=0)
+    assert not report.wrong_cold and k.calls == 2 + report.launches, report.text()
+    if fault is None:
+        assert report.failures == 0 and report.launches == 8, report.text()
+        return
+    first = report.first
+    assert report.failures == 1 and (first.block, first.launch, first.output) == ("warm", 1, "out_scale"), report.text()
+    if fault == "scale store skipped":
+        assert first.got == f"{SENTINEL_BYTE:02x}" * 16 and first.differing_bytes > int(live.sum()) // 2, first.text()
+    else:
+        at = 2 * (k.padding_byte % 16)
+        assert first.differing_bytes == 1 and first.byte_offset == k.padding_byte, first.text()
+        assert first.got[at : at + 2] == "11" and first.expected[at : at + 2] == f"{SENTINEL_BYTE:02x}", first.text()
+
+
+@pytest.mark.parametrize("rows, cap", ((200, 8), (129, 2), (300, 148)), ids=["rows200-cap8", "rows129-cap2", "rows300-cap148"])
+def test_warm_launches_of_a_token_grid_keep_writing_the_reference_bytes(rows, cap):
+    """The warm stress on token grids of the default geometry: thread blocks that each walk tens to hundreds of work tiles across
+    several token tiles and scale-atom bands, so the staging ring and the operand rings are refilled many times inside one launch.
+    Warm launches back to back and behind a launch that overwrites every SM's shared memory must keep writing the bytes the same
+    rows write in calls of at most 64 rows on the default entry (the independent reference) -- behind the positive control of this
+    GPU; where the control does not reproduce, the cell is skipped as not validated.  The codes and the scale bytes are read in the
+    two tensors the kernel writes, after every launch (:func:`_stress_case`)."""
+    dev = U.device_or_skip()
+    geometry = G_DEFAULT
+    build_launchers(dev)
+    k = entry.SwigluFp4Decode(dev, geometry, cfg=Cfg(MAX_CLUSTERS=cap), pdl=True)
+    k.compile()
+    ops, act = _grid_ops(dev, geometry, 300, "random", seed=59)
+    sub_ops, _ = _rows_of(ops, act, list(range(rows)))
+    want_out, want_scale = _one_tile_calls(_entry(dev, geometry), ops, act, rows)
+    torch.cuda.synchronize()
+    out, out_scale = U.new_outputs(geometry, rows, dev)
+    form = k.cfg_for(rows)
+    grid = k.launch_shape_for(rows).grid
+    assert form.TOKEN_TILE == 64 and grid == (1, 1, cap)
+    sub_tiles = (kcfg.work_tiles(form, rows) // cap) * (form.TOKEN_TILE // kcfg.epilogue_tile(form))
+    refills = sub_tiles // kcfg.stages(form)[1]
+    assert refills >= 2, "the shape refills the staging ring inside one launch"
+    live = U.live_mask(rows, geometry, dev)
+    name = f"swiglu fp4 decode token grid rows {rows} grid cap {cap}"
+    case = _stress_case(name, k, sub_ops, out, out_scale, want_out, U.to_atoms(want_scale), live, cap, refills)
+    assert_warm_stress(case, validation=stress_validation(dev), warm=300, poisoned=300, budget_s=90.0)
 
 
 @pytest.mark.parametrize("rows", (3, 20, 49))
@@ -1249,12 +1664,13 @@ def test_plan_time_compile_covers_every_served_row_count(monkeypatch):
     monkeypatch.setattr(k._kernel_module, "compile_kernel", lambda cfg: (_ for _ in ()).throw(AssertionError(f"compiled on the execute path: {cfg}")))
     k.compile()
     k.compile(40)
-    for rows in (1, 9, 17, 33):
+    k.compile(8192)  # a token grid: the form of the 64-token tile, already compiled
+    for rows in (1, 9, 17, 33, 65, 300):
         ops, _ = _ops(dev, G_SMALL, rows)
         U.run(k, ops)
     torch.cuda.synchronize()
     symbols = {k.kernel_symbols_for(rows) for rows in (1, 9, 17, 33)}
-    assert len(symbols) == 4 and all(len(s) == 1 and s[0].startswith("cudnn_kernel_frost_swiglu_fp4_decode_h5120_i128_t") for s in symbols)
+    assert len(symbols) == 4 and all(len(s) == 1 and s[0].startswith("cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h5120_i128_t") for s in symbols)
 
 
 def test_a_failed_form_leaves_the_compiled_forms_launchable(monkeypatch):
@@ -1467,8 +1883,8 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(geometry, rows, arm
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
     record = assert_facts_equal_the_launch(k, lambda: U.run(k, ops, out, out_scale), rows, what=entry.NAME)
     form = k.cfg_for(rows)
-    assert record.name.startswith(f"cudnn_kernel_frost_swiglu_fp4_decode_{form}_"), record.name
-    assert len(f"cudnn_kernel_frost_swiglu_fp4_decode_{form}") <= 100, "the form sits in the symbol's first 100 characters"
+    assert record.name.startswith(f"cudnn_kernel_cutlass_frost_swiglu_fp4_dec_{form}_"), record.name
+    assert len(f"cudnn_kernel_cutlass_frost_swiglu_fp4_dec_{form}") <= 100, "the form sits in the symbol's first 100 characters"
     other = 64 if kcfg.token_tile_for(rows) != 64 else 1
     assert k.kernel_symbols_for(other) == (), "a form that was not compiled names nothing"
     assert k.form_for(rows)["PDL"] is bool(arm.get("pdl")) and k.form_for(rows)["TOKEN_TILE"] == kcfg.token_tile_for(rows)
@@ -1552,7 +1968,8 @@ def test_warm_launches_keep_writing_the_reference_bytes(rows, cap):
     """The staging ring is refilled inside a launch only when one thread block runs more sub-tiles than the ring has stages: a small
     grid cap makes every block run tens of weight tiles.  Warm launches of such a shape, back to back and behind a launch that
     overwrites every SM's shared memory, must keep writing the bytes of the default entry -- whose blocks run at most two weight
-    tiles each, so that no staging stage is refilled inside its launch (the independent reference)."""
+    tiles each, so that no staging stage is refilled inside its launch (the independent reference).  The codes and the scale bytes
+    are read in the two tensors the kernel writes, after every launch (:func:`_stress_case`)."""
     dev = U.device_or_skip()
     geometry = G_DEFAULT
     build_launchers(dev)
@@ -1566,18 +1983,5 @@ def test_warm_launches_keep_writing_the_reference_bytes(rows, cap):
     refills = sub_tiles // kcfg.stages(form)[1]
     assert refills >= 2, "the shape refills the staging ring inside one launch"
     live = U.live_mask(rows, geometry, dev)
-    live_bytes = torch.empty(int(live.sum()), dtype=torch.uint8, device=dev)
-
-    def launch():
-        k(ops["weight"], ops["weight_scale"], ops["activation"], ops["activation_scale"], ops["alpha"], ops["out_global_scale"], out, out_scale)
-        torch.masked_select(out_scale, live, out=live_bytes)
-
-    case = StressCase(
-        name=f"swiglu fp4 decode rows {rows} grid cap {cap}",
-        launch=launch,
-        outputs=dict(out=out, live_scales=live_bytes),
-        thread_blocks=cap,
-        refills_per_launch=refills,
-        reference=dict(out=want_out, live_scales=want_scale[live].contiguous()),
-    )
+    case = _stress_case(f"swiglu fp4 decode rows {rows} grid cap {cap}", k, ops, out, out_scale, want_out, want_scale, live, cap, refills)
     assert_warm_stress(case, validation=stress_validation(dev), warm=600, poisoned=600, budget_s=90.0)
