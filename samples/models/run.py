@@ -136,8 +136,8 @@ and keeps them.  Every token after the first is a greedy token of a verify step;
 step keeps, never which.  What serves a block of the drafter is a row of the drafter's own table, printed with the
 plans: on the stacks ``native`` and ``fe-entries`` blocks of a draft pass are kernels of cuDNN Frontend where the
 device has their rows -- on compute capability 10.x the attention preparation, the per-row 8-bit quantise, the final
-norm and the head's 4-bit quantise, and on compute capability 10.0 also the pair of norms in front of the first
-multiply, the five multiplies, the two norm + quantise calls and the gate --, and so is the token choice of a draft
+norm and the head's 4-bit quantise, and on the GPU classes their four rows name also the pair of norms in front of the
+first multiply, the five multiplies, the two norm + quantise calls and the gate --, and so is the token choice of a draft
 vocabulary of 65,536 ids; on ``native`` the attention core and the head are calls of the library that stack calls.
 The embedding lookup, SiLU x up and the token choice of a list of another size are PyTorch's own launches in every
 stack; every other block is a reference chain, and on the other stacks so is every block but the lookup, SiLU x up

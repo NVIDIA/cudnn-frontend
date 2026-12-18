@@ -10,7 +10,7 @@ global scale). Area rules, the helper layer and the words a run uses: [../README
 | command | what it runs | status |
 |---|---|---|
 | `samples/models/run.py` | plain greedy decode in one process: on the reduced seeded model, token ids in and out, self-checking; with `--model`, text in and text out on a checkpoint from local disk, from a prompt, chat messages or the request body a chat client sends, with the generated text on standard output | this page |
-| `samples/models/run.py --draft-tokens N` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes (on the checked stacks four of their blocks on kernels of cuDNN Frontend, eight on compute capability 10.0, and the token choice of a draft vocabulary of 65,536 ids; on `native` their attention core and head on calls of FlashInfer; the embedding lookup, SiLU x up and the token choice of a list of another size PyTorch's own launches; every other block a reference chain), one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
+| `samples/models/run.py --draft-tokens N` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes (on the checked stacks four of their blocks on kernels of cuDNN Frontend, eight on the GPU classes the rows of the other four name, and the token choice of a draft vocabulary of 65,536 ids; on `native` their attention core and head on calls of FlashInfer; the embedding lookup, SiLU x up and the token choice of a list of another size PyTorch's own launches; every other block a reference chain), one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
 
 ```bash
 python samples/models/run.py                                           # the stack native: 2 layers, 1 and 4 sequences, 32 tokens each, the step recorded and replayed
@@ -1287,7 +1287,7 @@ with open("draft_vocab.json", "w") as f:
 **The draft pass.** A loaded drafter runs its pass on reference blocks -- plain PyTorch with fp64 accumulation, as
 every block of the model that has no kernel yet -- in every stack (`QwenDenseDrafter.body`, `propose`, `draft`), but
 for the blocks that are kernels on the two checked stacks (the tables below): four entries of cuDNN Frontend, four
-more on compute capability 10.0, the token choice of a draft vocabulary of 65,536 ids, and on `native` the attention
+more on the GPU classes their rows name, the token choice of a draft vocabulary of 65,536 ids, and on `native` the attention
 core and the head, which are calls of the library that stack calls. One
 pass is 18 block calls. The body is 15 of them: the embedding of a token and a hidden row of the model -- the row the
 model's output head reads, behind its final norm -- are each normed and laid side by side, the embedding half first;
@@ -1365,8 +1365,8 @@ model's last step left -- and runs these passes in front of every verify step (`
 | output head over the listed rows | 1 | `flashinfer.mm_fp4_head` | flashinfer.gemm.mm_fp4 [BACKEND cute-dsl, TUNED False] |
 | token choice over the listed rows | 1 | `fe.row_argmax_decode` | cudnn.RowArgmaxDecode [WIDTH 65536] |
 
-This is the table of the stack `native` on compute capability 10.3 and 10.7 at the published widths, for a draft
-vocabulary of 65,536 ids. Four blocks are entries of the package on every GPU of compute capability 10.x, on `native`
+This is the table of the stack `native` at the published widths, for a draft vocabulary of 65,536 ids, on a GPU class
+of compute capability 10.x that the four rows of the second table below do not name. Four blocks are entries of the package on every GPU of compute capability 10.x, on `native`
 and on `fe-entries`, at 1 to 1,024 rows -- the attention preparation, in the form of the model's,
 so a run builds one kernel for both (`cudnn.AttentionPrepareDecode`); the quantisation of the MLP's product, each row
 under its own scale (`cudnn.RowQuantizeFp8Decode`); the final norm, in the form of the model's final norm
@@ -1405,8 +1405,8 @@ blocks of the table that a kernel serves are reference chains
 `torch_ref.quantize`, `torch_ref.linear`) on a plain cache and the token choice is PyTorch's launches, and the chain
 rows serve any row count.
 
-On compute capability 10.0 the same two stacks have a kernel row in front of four more of these chains, the blocks
-that take or form one scale per row:
+On the GPU classes listed below the next table the same two stacks have a kernel row in front of four more of these
+chains, the blocks that take or form one scale per row:
 
 | block | calls per pass | provider key | entry [form] | rows of a call |
 |---|---|---|---|---|
@@ -1415,8 +1415,12 @@ that take or form one scale per row:
 | (residual add +) RMSNorm + quantise per row | 2 | `fe.add_norm_quant_decode` | cudnn.AddNormQuantDecode [PDL False, PDL_RELEASE False] + one of 2 forms, by call site | 1 to 1,024 |
 | gate + quantise per row | 1 | `fe.attention_gate_row_quant_decode` | cudnn.AttentionGateRowQuantDecode [PDL False, PDL_RELEASE False] | 1 to 160 |
 
-These four rows name compute capability 10.0 alone, the class they have been run on; on compute capability 10.3 and
-10.7 those blocks are their chains, and on 12.x every block of a pass that has a chain is on it. No row of these four
+These four rows name the GPU classes of `configs.DRAFT_ROW_SCALED_CLASSES`, each by its name, one line a class:
+
+- compute capability 10.0
+
+On a class of compute capability 10.x that is not in this list those blocks are their chains, and on 12.x every block
+of a pass that has a chain is on it. No row of these four
 launches inside a dependent-launch chain (`PDL False`); the one launch of a pass that waits for one of theirs is the
 final norm's, a dependent launch (`PDL True`) behind the down multiply, and it waits for the end of that ordinary
 launch. SiLU x up has no kernel row on any stack or GPU class: it is PyTorch's own launches, as the embedding lookup
@@ -1545,7 +1549,7 @@ not.
 - With a cache of 194 positions the loaded drafter held 2,135,219,200 bytes, which is `memory_bytes(1, 194)`.
 
 **The kernel rows of a pass.** Four of the blocks on kernels take or form one scale per row, and their rows serve
-compute capability 10.0 in the stacks `native` and `fe-entries` (the second table above). Each of their entries
+the GPU classes they name in the stacks `native` and `fe-entries` (the second table above, and the list below it). Each of their entries
 computes what its chain computes, with the roundings of a kernel:
 
 - `cudnn.NormPairQuantDecode`, the pair of norms in front of the first multiply: both halves normed, laid side by
@@ -1611,8 +1615,8 @@ are not the same list on either stack, only close in the mean. No rate was read:
 
 **What is not here.** The drafter has a draft pass reached from the library
 (`QwenDenseDrafter.body`, `propose`, `draft`): the blocks of the tables above are kernels on the checked stacks where the tables have their row -- four entries of the package on compute
-capability 10.x, four more on 10.0 --, the embedding lookup and SiLU x up are PyTorch's own launches, and every other block is a reference chain in every stack. A session that is handed the drafter runs its passes (`Session.speculate`, in the next
-section); a run with draft tokens takes the list as `--draft-vocab FILE`, the loader as `draft_vocab=`. The drafter's table has no kernel row yet for SiLU x up, which stays PyTorch's launches, nor for the token choice of a list of another size than 65,536 ids, and none on another GPU class than compute capability 10.0 for the pair of norms in front of its first multiply, its five multiplies, its two norm + quantise calls or its gate. On `fe-entries` the attention core and the head are reference chains as well. The loader and the pass have run on the CPU and on one GPU class, compute capability 10.0; a class they have not
+capability 10.x, four more on the classes their rows name --, the embedding lookup and SiLU x up are PyTorch's own launches, and every other block is a reference chain in every stack. A session that is handed the drafter runs its passes (`Session.speculate`, in the next
+section); a run with draft tokens takes the list as `--draft-vocab FILE`, the loader as `draft_vocab=`. The drafter's table has no kernel row yet for SiLU x up, which stays PyTorch's launches, nor for the token choice of a list of another size than 65,536 ids, and none on a GPU class their rows do not name for the pair of norms in front of its first multiply, its five multiplies, its two norm + quantise calls or its gate. On `fe-entries` the attention core and the head are reference chains as well. The loader and the pass have run on the CPU and on one GPU class, compute capability 10.0; a class they have not
 run on is uncovered, not passing. And the 8-bit weights are held to the rule above, not to the weights another
 implementation makes of the same checkpoint: no such comparison is part of this repository.
 
@@ -2079,7 +2083,7 @@ only"). The rows therefore gate no batch invariance on this block; a run with mo
 the bytes were equal and, beside it, this statement.
 
 **What is not here.** Kernels for every block of the
-drafter: where no kernel row serves a block of its passes it is a reference chain -- on `native` four of the thirteen blocks on compute capability 10.3 and 10.7 and ten on 12.x, on `fe-entries` two on 10.0, six on 10.3 and 10.7 and ten on 12.x --, and an ordinary run with
+drafter: where no kernel row serves a block of its passes it is a reference chain -- on `native` four of the thirteen blocks on a class of compute capability 10.x that the drafter's four row-scaled rows do not name and ten on 12.x, on `fe-entries` two where those rows name the class, six on another class of 10.x and ten on 12.x --, and an ordinary run with
 draft tokens prints no rate; the performance mode reports one, as an orientation figure wherever a step of its timed requests was launched from Python, and says why. A drafter at more than one sequence. Without a drafter nothing decides how many tokens to keep:
 the caller says it. One count
 per step for all sequences: a step that keeps another number of tokens per sequence needs a position per sequence
@@ -2112,7 +2116,7 @@ prompt goes through decode steps; then every step is the drafter's passes -- N o
 drafted tokens behind the token the run kept last, one host read, and the acceptance on the host: the loop keeps a
 drafted token while it equals the greedy token of the row in front of it. The drafter is the one of the section "The
 checkpoint's drafter", on the rows of its own table for the run's stack and GPU (four of its blocks on kernels of
-cuDNN Frontend on the checked stacks, eight on compute capability 10.0, on `native` its attention core and its head on calls of FlashInfer, the others on reference chains or on PyTorch's own launches); the step is
+cuDNN Frontend on the checked stacks, eight on the GPU classes the rows of the other four name, on `native` its attention core and its head on calls of FlashInfer, the others on reference chains or on PyTorch's own launches); the step is
 `Session.speculate` of the section "The verify step". The loop itself is in the program.
 
 ```bash
@@ -2256,7 +2260,7 @@ proves -- on the 64-layer model 484 of the 485 block calls of a verify step on k
 the library rows, 387 of the 485 and 15 of 21 -- now
 behind a real
 prefill, in one session, with kept counts the comparison decides. Blocks of the drafter are on kernels where the stack and the device have their rows: the last line of the seeded run on `native`
-before the verdict is, on compute capability 10.0, "the drafter ran 10 of its 13 blocks on provider kernels
+before the verdict is, on a GPU class the drafter's four row-scaled rows name, "the drafter ran 10 of its 13 blocks on provider kernels
 (draft.pre_fc_norm, draft.projection, draft.norm_quantize, draft.attention.prepare, draft.attention.core,
 draft.gate_quantize, draft.activation_quantize, draft.final_norm, draft.head.quantize, draft.head: judged against the
 reference on the line of the drafter's passes), none on a reference chain and 3 on PyTorch's own launches, which a
@@ -2295,7 +2299,7 @@ line of a run is the verdict of a plain run with the tag `[02]` ([../README.md](
 **Which rows served the drafter in the dated runs.** In every run of this page dated before 2026-12-15 -- the runs
 below, and those the other sections quote of this recipe -- every block call of the drafter ran on its reference
 block: the drafter had no kernel row then. On compute capability 10.x the stacks `native` and `fe-entries` select
-kernel rows for it today -- four, and on compute capability 10.0 eight (the section "The checkpoint's drafter") --,
+kernel rows for it today -- four, and eight on the GPU classes the rows of the other four name (the section "The checkpoint's drafter") --,
 and a run on them is not the same arithmetic in the drafter: its steps keep other counts than those runs' did.
 `--provider draft.<block>=<key>` for those blocks, with the keys of their reference rows as the plan table of the
 drafter prints them, selects the rows those runs ran on.
@@ -2400,7 +2404,7 @@ proposals and the blocks of both kinds of step passed; `tokens` was reported -- 
 steps' on the same tokens, the first that differs kept token 17. The kernel check passed over 16 traced steps, with 451 of the 484 block calls of the verify step on kernels, the 16 out-projections of the attention layers on the library's own CUTLASS multiply. The memory
 sentence asked for about 32.2 GiB.
 
-**What is not here.** The whole drafter on kernels on every GPU: on `native` four of its thirteen blocks are reference chains on compute capability 10.3 and 10.7 and ten on 12.x, on `fe-entries` two on 10.0, six on 10.3 and 10.7 and ten on 12.x. More than one request: `--sequences` is
+**What is not here.** The whole drafter on kernels on every GPU: on `native` four of its thirteen blocks are reference chains on a class of compute capability 10.x that its four row-scaled rows do not name and ten on 12.x, on `fe-entries` two where those rows name the class, six on another class of 10.x and ten on 12.x. More than one request: `--sequences` is
 accepted at 1. A rate of record: the performance mode reports the decode rate of a count of draft tokens with the class its run observed of itself, and a number of record is the median of several controlled runs. A count or a position per sequence. A recorded pass of the drafter in front of a prompt token: that one pass is launched from Python, and a run says so in one line, with its count. `--dump-census`. A text equal to a plain
 run's on a checkpoint. Any GPU class but compute capability 10.0: a run with draft tokens has been made there only, and a class it has
 not run on is uncovered, not passing.

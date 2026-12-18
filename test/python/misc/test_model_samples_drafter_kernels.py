@@ -25,8 +25,8 @@ table is an entry's.
 
 The stand-ins run their entry's rule on the CPU.  No GPU, no weights, no checkpoint.
 
-Behind them, the kernel rows that take or form one scale per row, which the two checked stacks serve on compute capability
-10.0 -- the norm pair in front of the first multiply, the five multiplies with a scale per weight row and per row of
+Behind them, the kernel rows that take or form one scale per row, which the two checked stacks serve on the GPU classes
+the rows name -- the norm pair in front of the first multiply, the five multiplies with a scale per weight row and per row of
 the step, the two norm + quantise calls and the gate:
 
 * The twins of the three row-scaled entries and the judge of their bands (``norm_row_fp8``, ``gate_row_fp8``): the per-row
@@ -1015,7 +1015,7 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
 
 
 # =================================================================================================
-# the kernel rows that take or form one scale per row (compute capability 10.0)
+# the kernel rows that take or form one scale per row (on the stated facts of compute capability 10.0)
 # =================================================================================================
 def _bytes(t) -> bytes:
     return t.contiguous().view(torch.uint8).numpy().tobytes()

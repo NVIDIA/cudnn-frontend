@@ -709,8 +709,8 @@ host tests of `test/python/misc/test_model_samples_drafter_kernels.py` unless an
 
 ## What the drafter's row-scaled kernel rows taught
 
-Four more blocks of a draft pass are entries of the package on compute capability 10.0, the ones that take or form one
-scale per row: the norm pair, the five multiplies in front of the head, the norm + quantise, the gate (the keys `fe.norm_pair_quant_decode`,
+Four more blocks of a draft pass are entries of the package on the GPU classes their rows name
+(`configs.DRAFT_ROW_SCALED_CLASSES`), the ones that take or form one scale per row: the norm pair, the five multiplies in front of the head, the norm + quantise, the gate (the keys `fe.norm_pair_quant_decode`,
 `fe.fp8_projection_decode` in its form `per_channel_row`, `fe.add_norm_quant_decode` in its form `e4m3_row`,
 `fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8`, `gate_row_fp8` and
 `bf16_rounding_row`).

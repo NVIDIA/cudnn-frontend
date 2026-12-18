@@ -25,6 +25,11 @@ pytestmark = [pytest.mark.L0]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 GIB = 1024**3
+#: the GPU classes the drafter's four kernel rows of the entries that take or form one scale per row name: a list of this
+#: module's own, on purpose not read from the table, which the cases below hold to it class by class
+DRAFT_ROW_SCALED_CLASSES = ((10, 0),)
+#: the classes those cases resolve the drafter's table on, named by the rows or not: the list above decides what each expects
+DRAFT_PROBED_CLASSES = ((10, 0), (10, 1), (10, 3), (10, 7), (12, 0))
 
 
 #: the stack the host runs of this module are planned on where a run names none: a functional-validation stack, as the
@@ -72,7 +77,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     GPU class and any row count; every block with a last row for every stack -- a reference chain, or PyTorch's own
     launches for the lookup, SiLU x up and the token choice --, the blocks of ``entries`` and of ``on_kernels`` below
     with an entry of the package in front of it on the checked stacks (the token choice's for a list of 65,536 ids
-    alone; those of ``on_kernels``, nine of the 18 calls of a pass, on compute capability 10.0) and the blocks of
+    alone; those of ``on_kernels``, nine of the 18 calls of a pass, on the classes of ``DRAFT_ROW_SCALED_CLASSES``) and the blocks of
     ``library`` with a library call on ``native``; no row gates batch invariance, which no run of one sequence judges;
     the provider keys its pass added to the closed list; its call sites; and the two tables rendered from the data."""
     from model_samples import providers
@@ -139,8 +144,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
     entries.update({"draft.final_norm": "fe.add_norm_quant_decode", "draft.head.quantize": "fe.row_quantize_fp4_decode"})
     choice = {"draft.token_choice": "fe.row_argmax_decode"}  # the entry of one list size: 65,536 ids
     library = {core: "flashinfer.decode_attention", "draft.head": "flashinfer.mm_fp4_head"}  # the library's calls, on native alone
-    # four more blocks -- nine of the 18 calls -- have ONE kernel row above the chain, for the two checked stacks on compute
-    # capability 10.0 at the published widths and the rows its entry serves, with its form stated whole
+    # four more blocks -- nine of the 18 calls -- have ONE kernel row above the chain, for the two checked stacks on the classes
+    # of ``DRAFT_ROW_SCALED_CLASSES`` at the published widths and the rows its entry serves, with its form stated whole
     on_kernels = {
         "draft.pre_fc_norm": ("fe.norm_pair_quant_decode", (1, 1024), "norm_row_fp8"),
         "draft.projection": ("fe.fp8_projection_decode", (1, 32), "bf16_rounding_row"),
@@ -162,9 +167,12 @@ def test_the_drafters_plan_its_table_and_its_keys():
             continue
         key, served, band = on_kernels[block]
         kernel = rows[0]
-        assert (kernel.key, kernel.rows, kernel.band, kernel.stacks, kernel.classes) == (key, served, band, configs.CHECKED_STACKS, ("cc10.0",)), block
+        named = tuple(f"cc{major}.{minor}" for major, minor in DRAFT_ROW_SCALED_CLASSES)
+        assert (kernel.key, kernel.rows, kernel.band, kernel.stacks, kernel.classes) == (key, served, band, configs.CHECKED_STACKS, named), block
         assert kernel.fallback == "" and kernel.widths == configs.DRAFT_WIDTHS and kernel.serves_model(drafter) and not kernel.serves_model(None)
-        assert [kernel.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))] == [False, True, False, False], "the class the row was run on"
+        assert all(
+            kernel.serves_class(cc) == (cc in DRAFT_ROW_SCALED_CLASSES) for cc in ((8, 0), (12, 1), *DRAFT_PROBED_CLASSES)
+        ), "the classes the row names, each by its name, and no other"
         assert kernel.serves_run(1, 1) and kernel.serves_run(1, served[1]) and not kernel.serves_run(1, served[1] + 1), "the rows its entry serves"
         assert dict(kernel.form)["PDL"] is False and dict(kernel.form)["PDL_RELEASE"] is False, "an ordinary launch"
     # the row in front of it, for the four blocks of ``entries`` and the token choice: an entry of the package on the two checked stacks, on its GPU classes, at
@@ -268,8 +276,9 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert [name for name, captures in held.items() if captures] == list(own)
 
     # a dry plan in every stack: the last rows everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
-    # of ``entries`` are the entries' -- at one row per sequence and at the rows of a verify step alike --, on compute capability 10.0
-    # the four of ``on_kernels`` too, while the rows of the run are rows the entry serves, and on native the two blocks of the library's
+    # of ``entries`` are the entries' -- at one row per sequence and at the rows of a verify step alike --, on the classes of
+    # ``DRAFT_ROW_SCALED_CLASSES`` the four of ``on_kernels`` too, while the rows of the run are rows the entry serves, and on native the
+    # two blocks of the library's
     # calls; a drafter of 65,536 ids has the token choice on its entry there as well
     kernels = {
         "draft.attention.prepare": [("attention_prepare", "exact", "entry")],
@@ -283,7 +292,9 @@ def test_the_drafters_plan_its_table_and_its_keys():
     tables = {}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
         for model in (drafter, wide):
-            for cc, sequences, tokens in (((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1), ((10, 0), 1, 33), ((10, 3), 1, 1)):
+            runs = [((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1), ((10, 0), 1, 33), ((10, 3), 1, 1)]
+            runs += [(cc, 1, tokens) for cc in ((10, 1), (10, 3), (10, 7)) for tokens in (6, 33)]  # every probed class of 10.x, named or not
+            for cc, sequences, tokens in runs:
                 resolved = plan(table, model.regimes, DeviceFacts(cc), sequences, tokens, stack, model=model, source=model.table_source)
                 on_class = stack in configs.CHECKED_STACKS and cc[0] == 10
                 on_package = {**entries, **(choice if model is wide else {})} if on_class else {}
@@ -291,7 +302,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
                 on_scaled = {
                     block: key
                     for block, (key, rows, _) in on_kernels.items()
-                    if stack in configs.CHECKED_STACKS and cc == (10, 0) and sequences * tokens <= rows[1]
+                    if stack in configs.CHECKED_STACKS and cc in DRAFT_ROW_SCALED_CLASSES and sequences * tokens <= rows[1]
                 }
                 served = {block: {**on_package, **on_scaled}[block] for block in table if block in on_package or block in on_scaled}  # in table order
                 assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
@@ -323,8 +334,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
                 )
                 assert resolved.recordable() == cannot, (stack, cc, sequences, tokens)
                 assert bool(chained) == (
-                    stack != "native" or cc != (10, 0) or sequences * tokens > 32
-                ), "native on compute capability 10.0, at the rows its rows serve"
+                    stack != "native" or cc not in DRAFT_ROW_SCALED_CLASSES or sequences * tokens > 32
+                ), "native on a class the four rows name, at the rows its rows serve"
         text = plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, stack, model=drafter, source=drafter.table_source).table().splitlines()
         assert text[0] == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 1 sequence, cc 10.0)"
         by_provider = {
@@ -380,10 +391,13 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 13
     assert all(
         (rendered == configs.readme_table(drafter.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "pass"))
-        == (cc == (10, 0) and stack == "native")
+        == (cc in DRAFT_ROW_SCALED_CLASSES and stack == "native")
         for stack in configs.EVERY
-        for cc in ((10, 0), (12, 0))
+        for cc in DRAFT_PROBED_CLASSES
     ), "the table of native on the rows' classes: the entries' rows and the library's two calls"
+    # the family's page lists the classes of those four rows, one line a class, and has no other line of that form
+    listed = [line for line in (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8").splitlines() if line.startswith("- compute capability ")]
+    assert listed == [f"- compute capability {major}.{minor}" for major, minor in DRAFT_ROW_SCALED_CLASSES], listed
     entries_alone = configs.readme_table(drafter.calls_text(), "fe-entries", (10, 0), table, configs.DRAFTER_BLOCK_TITLES, "pass")
     assert "flashinfer" in rendered and "flashinfer" not in entries_alone and "cudnn.AttentionPrepareDecode" in entries_alone
     assert "fe.row_quantize_fp8_decode" in rendered and "cudnn.RowQuantizeFp8Decode [WIDTH 17408, PDL False, PDL_RELEASE False]" in rendered
@@ -394,6 +408,68 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert configs.readme_table(QwenDense().calls_text()) == configs.readme_table(
         QwenDense().calls_text(), table=configs.PROVIDERS, titles=configs.BLOCK_TITLES
     )
+
+
+@pytest.mark.parametrize("cc", DRAFT_PROBED_CLASSES, ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_the_drafters_row_scaled_rows_serve_a_class_they_name_and_no_other(cc):
+    """The four kernel rows of the drafter's entries that take or form one scale per row, on the stated facts of one GPU
+    class at a time (``DRAFT_PROBED_CLASSES``).  What a class expects follows from this module's own list of the classes
+    the rows name (``DRAFT_ROW_SCALED_CLASSES``), not from the table.
+
+    On a class the rows name, on the two checked stacks: each of the four blocks is on its kernel row from one row to the
+    last row count its row serves, and one row further it is on its chain.  On ``native`` both plans of a step's passes
+    -- one row per sequence, and the rows of a verify step at 1, 3 and 5 draft tokens -- say that a recorded launch
+    sequence can hold them; on ``fe-entries`` the attention core's chain is why it cannot.  Refused on such a class too:
+    the stacks that are not checked, a block the caller put on its chain (that block alone, and the pass is then not
+    recorded, by its name), a drafter of other widths, and -- for the recording alone -- a draft vocabulary whose count
+    of ids is no multiple of 8, which keeps the head on its reference multiply.
+
+    On a class the rows do not name -- another class of compute capability 10.x, or 12.x -- none of the four is on its
+    kernel row at any row count on any stack, and the pass is not recorded: the first of the four says so by name."""
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+
+    named = cc in DRAFT_ROW_SCALED_CLASSES
+    last = {"draft.pre_fc_norm": 1024, "draft.projection": 32, "draft.norm_quantize": 1024, "draft.gate_quantize": 160}
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced())
+    assert drafter.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE == 0, "a list the library's row of the head serves"
+
+    def resolved(stack, rows, model=drafter, overrides=None):
+        return plan(configs.DRAFTER_PROVIDERS, model.regimes, DeviceFacts(cc), 1, rows, stack, overrides, model=model, source=model.table_source)
+
+    def on_kernels(found):
+        served = {block for block in last if found[block].provider == "cuDNN FE"}
+        assert all(found.rows[block].fallback == ("" if block in served else "reference chain") for block in last)
+        return served
+
+    def chained(block, fallback="reference chain"):
+        return f"{block} is on a fallback row of this stack ({fallback}), which a recorded launch sequence cannot hold"
+
+    first = chained("draft.pre_fc_norm")  # the first block of a pass that has a chain
+    # accept and reject by rows: the first and the last row count each row serves, and one row past each
+    for stack in configs.CHECKED_STACKS:
+        for rows in (1, 2, 4, 6, 32, 33, 160, 161, 1024, 1025):
+            assert on_kernels(resolved(stack, rows)) == ({block for block, most in last.items() if rows <= most} if named else set()), (stack, rows)
+    # the passes of a step at 1, 3 and 5 draft tokens: one row per sequence, and the rows of the verify step in front of the first pass
+    for rows in (1, 2, 4, 6):
+        assert resolved("native", rows).recordable() == ("" if named else first), rows
+        core = chained("draft.attention.core", "reference chain over the drafter's own attention cache")
+        assert resolved("fe-entries", rows).recordable() == (core if named else first), rows
+    assert resolved("native", 33).recordable() == (chained("draft.projection") if named else first), "past the multiply's rows"
+    # reject: a stack that is not checked
+    for stack in ("fe-cublas", "reference"):
+        assert on_kernels(resolved(stack, 1)) == set() and resolved(stack, 1).recordable() == first, stack
+    # reject: a block the caller put on its chain -- that block alone
+    selected = resolved("native", 1, overrides={"draft.gate_quantize": "torch_ref.gate_row_quantize"})
+    assert on_kernels(selected) == (set(last) - {"draft.gate_quantize"} if named else set())
+    assert selected.recordable() == (chained("draft.gate_quantize") if named else first)
+    # reject: a drafter of other widths than the published ones
+    narrow = QwenDenseDrafter.seeded(_tiny_model())
+    assert all(on_kernels(resolved(stack, 1, model=narrow)) == set() for stack in configs.CHECKED_STACKS)
+    # reject, for the recording alone: a list whose count of ids is no multiple of 8 -- the four rows serve it, the head's does not
+    off = QwenDenseDrafter.seeded(QwenDense.reduced(), rows=drafter.listed_ids - 2)
+    assert off.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE == 6 and on_kernels(resolved("native", 1, model=off)) == (set(last) if named else set())
+    assert resolved("native", 1, model=off).recordable() == (chained("draft.head") if named else first)
 
 
 def test_call_counts_of_a_decode_step():
