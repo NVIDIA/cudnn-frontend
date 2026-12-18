@@ -2784,8 +2784,10 @@ called at every layer and judged there, from the chain's own state, and every ot
 pass of chains computes -- so the byte lines keep their gate. What goes on is always the chain's result: where the
 twin of a row is not the chain itself -- the twin of the norm's entry is the norm at the kernel's rounding points,
 which writes what the form of the call's site writes -- the chain is called once more from the same state. The
-first line below counts the kernel rows of the run's stack: `2 of 2 kernel rows` on `native` and `fe-entries`, where
-the line of the norm stands above the recurrence's:
+first line below counts the blocks the run's passes have on a kernel row. With the norm's row that is `2 of 2 kernel
+rows` on `fe-entries` in a pass of more than 32 rows, and each row of a projection the passes have adds one -- the
+out-projection's on `native`, the in-projection's in a pass of up to 32 rows. The line of the norm stands above the
+recurrence's:
 
 ```
     add_norm_quantize         <calls> calls  residual stream equal; ... normed elements, ... of them the other bf16 value around the normalised value; ...; 0 outside; of a pass: the cosine of a row of a bf16 output >= ... (gated above 0.999), the largest distance of an element ..., ... beyond 0.02 (printed, not gated)  [band: add_norm_quant]  PASS
