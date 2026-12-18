@@ -59,6 +59,7 @@ _SM90 = "SdpaBwdDslSm90"
 _SM100_D128_FP8 = "SdpaBwdDslSm100D128Fp8"
 _SM100_D192 = "SdpaBwdDslSm100D192"
 _SM100_D192_FP8 = "SdpaBwdDslSm100D192Fp8"
+_SM100_D256_FP8 = "SdpaBwdDslSm100D256Fp8"
 _D512_FP8 = "SdpaBwdDslD512Fp8"
 _D512_MXFP8 = "SdpaBwdDslD512Mxfp8"
 _SM120_FP8 = "SdpaBwdDslSm120Fp8"
@@ -167,6 +168,10 @@ def _fp8_adapter(name: str):
         from cudnn.sdpa.bwd.api_dsl_d512_fp8 import SdpaBwdDslD512Fp8
 
         return SdpaBwdDslD512Fp8
+    if name == _SM100_D256_FP8:
+        from cudnn.sdpa.bwd.api_dsl_sm100_d256_fp8 import SdpaBwdDslSm100D256Fp8
+
+        return SdpaBwdDslSm100D256Fp8
     if name == _SM100_D128_FP8:
         from cudnn.sdpa.bwd.api_dsl_sm100_d128_fp8 import SdpaBwdDslSm100D128Fp8
 
@@ -2992,6 +2997,53 @@ def _sm100_d192_fp8_spec() -> EngineSpec:
     )
 
 
+def _sm100_d256_fp8_mismatch(facts, version):
+    from .d128_contract import validate_accumulation_scale, validate_dense_bounds
+    from .d512_fp8_contract import launch_error
+
+    if tuple(facts.device_cc) not in ((10, 0), (10, 3)):
+        return f"D256 per-tensor FP8 on the D256 chain requires SM100 or SM103; got {facts.device_cc}"
+    if facts.d_qk != facts.d_v:
+        return "D256 per-tensor FP8 on the D256 chain requires D_QK == D_V"
+    try:
+        validate_dense_bounds(facts.b, facts.h_q, facts.s_q, facts.s_kv)
+        validate_accumulation_scale(facts.d_qk**-0.5 if facts.scale is None else facts.scale)
+    except ValueError as error:
+        return str(error)
+    return launch_error(facts.b, facts.h_q, facts.h_kv, facts.s_q, facts.s_kv, facts.d_qk)
+
+
+def _sm100_d256_fp8_spec() -> EngineSpec:
+    """D256 per-tensor FP8 on the warp-specialized D256 MXFP8 chain (dQ; fused dK/dV) in per-tensor mode.
+
+    Served: E4M3 payloads, E4M3 / FP16 / BF16 gradients, optional amax outputs, MHA / GQA / MQA, any S_q / S_kv, dense and
+    top-left causal, compact BSHD, deterministic (each kernel owns its output tiles). Declined: E5M2, windows, bottom-right /
+    band-widened masks, padding, THD, bias, sink; ``sdpa_bwd_d512_fp8`` serves those D256 graphs.
+    """
+    from .kernels.sm100.d256_mxfp8.host import lower
+
+    return EngineSpec(
+        name=_sm100_q.D256_FP8,
+        capabilities=Capabilities(
+            implementation=_sm100_q.D256_FP8,
+            sm_lo=100,
+            sm_hi=103,
+            d=frozenset({256}),
+            declaration_check=_sm100_d256_fp8_mismatch,
+            dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
+            is_fp8=True,
+            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
+            amax_dgrad=True,
+            causal=True,
+            gqa=True,
+            deterministic=True,
+            compact_bshd=True,
+            layouts=frozenset({"bshd"}),
+        ),
+        lower=partial(lower, lower_impl=partial(lower_dsl_bwd_fp8, api_type=_SM100_D256_FP8)),
+    )
+
+
 def _d512_quantized_declaration_mismatch(facts, version):
     from .d128_contract import validate_accumulation_scale, validate_dense_bounds
     from .d512_fp8_contract import environment_error, fp8_format_error, launch_error
@@ -3188,6 +3240,7 @@ ENGINE_SPECS = (
     _sm100_d128_fp8_spec(),
     _sm100_d128_fp8_pair_spec(),
     _sm100_d128_fp8_accumulation_spec(),
+    _sm100_d256_fp8_spec(),  # ahead of the D256/D512 row where both admit; that row keeps windows and E5M2
     _d512_fp8_spec(),
     _d512_mxfp8_spec(),
     _sm120_fp8_spec(),
