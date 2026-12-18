@@ -144,6 +144,7 @@ def test_the_switch_is_recorded_on_every_stage_resolves_by_part_and_declines_the
         _Case(16, 1, (100,), seed=1, blk_kw=dict(use_pdl=True, kv_cache_dtype=torch.float8_e4m3fn))
 
 
+@pytest.mark.cpu_only_test
 def test_auto_and_the_explicit_switch_answer_for_one_domain_on_the_measured_part(monkeypatch):
     """With the device read patched to the measured part, AUTO resolves True ONLY where an explicit True is served: the two readings of
     the knob answer for one domain.  Pools declared in the activation dtype (``kv_cache_dtype=torch.bfloat16``, the ``None`` spelling)

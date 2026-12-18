@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from cudnn.engines import manifest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def conv_family():

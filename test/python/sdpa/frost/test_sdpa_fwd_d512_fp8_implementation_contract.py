@@ -12,7 +12,7 @@ from cudnn.sdpa.fwd import engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm100.d512_fp8_role_split.contract import Geometry, LEGACY_ROW, NAME
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = {LEGACY_ROW: 20513, NAME: 20523}
 

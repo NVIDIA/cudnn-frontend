@@ -66,6 +66,7 @@ def _sdpa_graph(
     return g, dict(q=q, k=k, v=v, o=o, stats=stats)
 
 
+@pytest.mark.cpu_only_test
 def test_valid_graph_does_not_lower(frost_candidate):
     """With a python candidate, validate() skips the eager C++ lowering."""
     g, _ = _sdpa_graph(use_causal_mask=True)
@@ -91,6 +92,7 @@ def test_mixed_graph_still_lowers(frost_candidate):
     assert g._lowered_graph is not None, "a graph with an uncovered node must keep the classic eager lowering"
 
 
+@pytest.mark.cpu_only_test
 def test_rejected_graph_stays_unvalidated(frost_candidate):
     """A native-validation rejection leaves the graph unvalidated: the flag is set
     only after every check passes, so build_operation_graph() re-validates and
@@ -116,6 +118,7 @@ def test_rejected_classic_graph_stays_unvalidated(no_candidates):
     assert g._is_validated is False
 
 
+@pytest.mark.cpu_only_test
 def test_gqa_head_divisibility(frost_candidate):
     """h_q not a multiple of h_kv is rejected with the classic error type, without lowering."""
     g, _ = _sdpa_graph(h_q=3, h_kv=2)
@@ -124,6 +127,7 @@ def test_gqa_head_divisibility(frost_candidate):
     assert g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_bottom_right_causal_with_bias(frost_candidate):
     """Bottom-right causal + bias is a classic GRAPH_NOT_SUPPORTED combination."""
     g = cudnn.pygraph(
@@ -143,6 +147,7 @@ def test_bottom_right_causal_with_bias(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_padding_mask_requires_seq_lens(frost_candidate):
     """Padding mask without seq_len tensors is an ATTRIBUTE_NOT_SET-class ValueError."""
     g, _ = _sdpa_graph(use_padding_mask=True)
@@ -150,6 +155,7 @@ def test_padding_mask_requires_seq_lens(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_seq_lens_require_padding_mask(frost_candidate):
     """seq_len tensors without the padding mask are rejected (classic INVALID_VALUE parity)."""
     g = cudnn.pygraph(
@@ -170,6 +176,7 @@ def test_seq_lens_require_padding_mask(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_dropout_probability_one_rejected(frost_candidate):
     """Probability-form dropout with p = 1.0 is rejected at validate()."""
     g = cudnn.pygraph(
@@ -190,6 +197,7 @@ def test_dropout_probability_one_rejected(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_alibi_requires_causal(frost_candidate):
     """ALiBi without the causal mask is rejected."""
     g, _ = _sdpa_graph(use_alibi_mask=True)
@@ -197,6 +205,7 @@ def test_alibi_requires_causal(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_non_fp32_stats_rejected(frost_candidate):
     """Stats must be FP32; a HALF Stats output is rejected."""
     g, ts = _sdpa_graph(use_causal_mask=True)
@@ -205,6 +214,7 @@ def test_non_fp32_stats_rejected(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_head_dim_multiple_of_8(frost_candidate):
     """Head dim not a multiple of 8 is rejected."""
     g, _ = _sdpa_graph(d=68, use_causal_mask=True)
@@ -212,6 +222,7 @@ def test_head_dim_multiple_of_8(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_sliding_window_sq_gt_skv_rejected(frost_candidate):
     """Sliding window with s_q > s_kv is rejected."""
     g, _ = _sdpa_graph(s_q=128, s_kv=64, use_causal_mask=True, sliding_window_length=16)
@@ -219,6 +230,7 @@ def test_sliding_window_sq_gt_skv_rejected(frost_candidate):
         g.validate()
 
 
+@pytest.mark.cpu_only_test
 def test_sink_at_decode_is_not_a_validity_rule(frost_candidate):
     """sink_token at s_q == 1 (decode) passes the python-native validator without
     lowering. Whether a decode graph with a sink is SERVED is a support-surface
@@ -245,6 +257,7 @@ def test_sink_at_decode_classic_path_still_rejects(no_candidates):
     assert g._is_validated is False and g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_bwd_sq1_skv1_rejected(frost_candidate):
     """Backward with s_q = s_kv = 1 is rejected, without lowering."""
     g = cudnn.pygraph(
@@ -307,6 +320,7 @@ def _gated_sdpa_graph(b=1, h=2, s=64, d=256, *, declare_o_v=True, gate_dim=None,
     return g, dict(q=q, k=k, v=v, gate=gate, o_v=o_v, s=sig, o=o)
 
 
+@pytest.mark.cpu_only_test
 def test_gate_tail_validates_natively(frost_candidate):
     """With a python candidate the WELL-FORMED tail validates without lowering
     to C++ (the pointwise nodes are covered through the tail matcher, not
@@ -348,6 +362,7 @@ def test_gate_tail_validates_natively(frost_candidate):
     assert gg._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_gate_tail_requires_a_declared_virtual_o_v(frost_candidate):
     """An undeclared O_v (no set_dim / set_stride on the sdpa node's virtual
     output) is rejected at validate() with the classic not-supported type and
@@ -364,6 +379,7 @@ def test_gate_tail_requires_a_declared_virtual_o_v(frost_candidate):
     assert g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_gate_tail_match_is_structural():
     """The matcher the analyzer and the validator share: identity on the
     tensors, mode on the pointwise nodes, virtual-ness on O_v / s -- and nothing
@@ -389,6 +405,7 @@ def test_gate_tail_match_is_structural():
     assert match_gate_tail(_sdpa_graph(use_causal_mask=True)[0].nodes) is None, "a single sdpa node is not a tail"
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_unrequested_amax_o_validates_natively(frost_candidate):
     """``sdpa_mxfp8`` RETURNS its Amax_O port unconditionally.  A caller that does
     not request it (no set_output / set_dim / set_stride -- the block's
@@ -482,6 +499,7 @@ def _paged_mxfp8_graph(*, sf_k_pages=None, sf_v_s_scale=None, page=128):
     return g
 
 
+@pytest.mark.cpu_only_test
 def test_paged_mxfp8_pool_descales_validate_natively(frost_candidate):
     """descale_k / descale_v are page pools: their leading dims follow the K/V containers, not (B, H)."""
     g = _paged_mxfp8_graph()
@@ -489,11 +507,13 @@ def test_paged_mxfp8_pool_descales_validate_natively(frost_candidate):
     assert g._is_validated and g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_paged_mxfp8_descale_k_must_match_the_pool(frost_candidate):
     with pytest.raises(ValueError, match="Descale_K batch/head dimensions must match K"):
         _paged_mxfp8_graph(sf_k_pages=7).validate()
 
 
+@pytest.mark.cpu_only_test
 def test_paged_mxfp8_descale_v_scales_the_page_rows(frost_candidate):
     with pytest.raises(ValueError, match="Descale_V s_scale dimension too small"):
         _paged_mxfp8_graph(sf_v_s_scale=2).validate()

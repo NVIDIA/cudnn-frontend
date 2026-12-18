@@ -74,6 +74,7 @@ def _declarations(monkeypatch, cc, twin, dtype, *, b=1, h=1, hk=None, d=512, thd
     return facts, api, spec, engine_id
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc,twin", _OWNERS)
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("d", [264, 384, 512])
@@ -94,6 +95,7 @@ def test_d512_half_batch_boundary(monkeypatch, cc, twin, dtype, d, b, entry):
             assert [p.engine_id for p in recommend(mode, facts, {spec.name: engine_id})] == ([engine_id] if b <= 65535 else [])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc,twin", _OWNERS[:4])
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("b", [65535, 65536])
@@ -110,6 +112,7 @@ def test_thd_still_uses_batched_final_gemms(monkeypatch, cc, twin, dtype, b):
     assert [p.engine_id for p in recommend("A", facts, {spec.name: engine_id})] == ([engine_id] if b <= 65535 else [])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc,twin", _OWNERS)
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("hk", [1, 65536], ids=["mqa", "mha"])
@@ -122,6 +125,7 @@ def test_head_chunking_preserves_large_head_declarations(monkeypatch, cc, twin, 
     assert api.batch_size * api._qh_chunk <= 65535
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc,twin", _OWNERS[:4])
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("b,h,hk", [(255, 256, 256), (256, 256, 256), (256, 256, 1), (512, 128, 128)])

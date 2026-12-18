@@ -6,7 +6,7 @@ import pytest
 
 from cudnn.sdpa.fwd import prepared as prep
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("dtype,width", [("bfloat16", 2), ("float32", 4), ("float8_e4m3fn", 1), ("uint8", 1), ("int64", 8), ("", 1)])

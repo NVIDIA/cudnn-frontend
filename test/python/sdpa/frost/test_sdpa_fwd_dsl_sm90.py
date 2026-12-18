@@ -422,7 +422,7 @@ def test_sm90_graph_loads_its_own_template(sm100, monkeypatch):
 
 @torch_fork_set_rng(seed=0)
 def test_dsl_sm90_wrapper_matches_the_reference(sm100):
-    """``sdpa_fwd_wrapper_dsl_sm90`` is public (api_index) and has no other caller under test/."""
+    """``sdpa_fwd_wrapper_dsl_sm90`` is public and has no other caller under test/."""
     from cudnn.sdpa.fwd import sdpa_fwd_wrapper_dsl_sm90
 
     q, k, v = (sm100._bhsd(2, h, 100, _D, torch.float16) for h in (4, 2, 2))

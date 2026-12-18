@@ -10,9 +10,6 @@ overrides installed for every test there.
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("CUDA device required", allow_module_level=True)
-
 pytest.importorskip("torch.nn.attention.varlen", reason="torch.nn.attention.varlen required (torch >= 2.13)")
 
 from torch.nn.attention import SDPBackend, sdpa_kernel  # noqa: E402
@@ -32,6 +29,8 @@ def _python_fwd_calls_for_one_sdpa():
 
 @pytest.mark.L0
 def test_remove_restores_builtin_kernels():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
     if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("cuDNN SDPA (FP16 / BF16) requires SM80 or newer")
     if _python_fwd_calls_for_one_sdpa() != 0:
@@ -45,6 +44,7 @@ def test_remove_restores_builtin_kernels():
     overrides.remove()  # a second remove is a no-op
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_registry_left_alone_when_torch_has_the_switch(monkeypatch):
     attention = pytest.importorskip("torch.nn.attention")

@@ -11,7 +11,7 @@ import pytest
 
 from sdpa.mxfp8 import block_scaled_o_draw
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 TL, BR = cudnn.diagonal_alignment.TOP_LEFT, cudnn.diagonal_alignment.BOTTOM_RIGHT
 
