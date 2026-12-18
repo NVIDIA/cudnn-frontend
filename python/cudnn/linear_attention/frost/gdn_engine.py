@@ -1119,7 +1119,7 @@ class CompiledGdn:
             step_kernels.run_fold(
                 self.fold_launch, fold, row_bytes=step_launch["row_bytes"], n_pool=step_launch["n_pool"], num_ctas=step_launch["num_ctas"], stream=stream
             )
-        if self.phase_tokens[1] and self.long_slots:
+        if self.rest_pieces:
             rest = dict(
                 q=q,
                 k=k,

@@ -352,7 +352,6 @@ tokens is not specified.
 The runs loaded this change's Python sources over the compiled package of the image, with `CUDNN_DETERMINISM_GOLDENS`
 unset. Not covered: the backward (unsupported, as for `call_invariant`) and FP16.
 
-
 ### GDP sequences past 8192 tokens (2026-12-17)
 
 `linear_attention/test_la.py` has 19 cases for `gated_delta_product(..., call_invariant=True)` past the first boundary of
