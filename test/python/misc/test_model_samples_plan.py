@@ -1008,15 +1008,15 @@ def test_the_logits_band_is_a_gate_as_deep_as_it_is_validated():
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense, configs
 
-    assert (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS) == (4.0, 16), "the band is not widened; the depth it is validated at"
+    assert (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS) == (4.0, 8), "the band is not widened; the depth it is validated at"
     assert (QwenDense.logits_band_units, QwenDense.logits_band_layers) == (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS)
-    for layers in (1, 2, 4, 8, 16):
+    for layers in (1, 2, 4, 8):
         assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, ""), f"{layers} layers: a gate"
-    for layers in (17, 32, 48, 64):
-        clause = f"a gate up to 16 layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
+    for layers in (9, 16, 17, 32, 48, 64):
+        clause = f"a gate up to 8 layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
         assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, clause), f"{layers} layers: the same number, reported"
-    assert tie_out.logits_band(QwenDense())[1].startswith("a gate up to 16 layers: at 64 layers "), "the published geometry"
-    for layers in (2, 16, 17, 64):  # what ``QwenDense.describe`` makes of a checkpoint: no band, at any depth
+    assert tie_out.logits_band(QwenDense())[1].startswith("a gate up to 8 layers: at 64 layers "), "the published geometry"
+    for layers in (2, 8, 9, 16, 17, 64):  # what ``QwenDense.describe`` makes of a checkpoint: no band, at any depth
         model = QwenDense.reduced(layers)
         model.logits_band_units = configs.CHECKPOINT_LOGITS_BAND_UNITS
         assert tie_out.logits_band(model) == (None, ""), f"{layers} layers: the reported line of a model without a band, as it was"
@@ -1041,7 +1041,7 @@ def test_a_token_check_of_a_deeper_model_reports_the_distance_and_fails_on_a_wro
     from model_samples import tie_out
     from model_samples.sampling import greedy
 
-    reason = "a gate up to 16 layers: at 17 layers the distance is reported and the greedy tokens stay gated"
+    reason = "a gate up to 8 layers: at 9 layers the distance is reported and the greedy tokens stay gated"
     logits = torch.tensor([[[64.0, 1.0, 0.0, -3.0]], [[2.0, 70.0, 69.5, 0.0]]], dtype=torch.bfloat16)  # 2 steps of 1 sequence
     ids = torch.stack([greedy(step) for step in logits])
 

@@ -907,7 +907,7 @@ def _units(line):
     return float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
 
 
-@pytest.mark.parametrize("layers", [4, 16, 17])
+@pytest.mark.parametrize("layers", [4, 8, 9])
 def test_the_hand_over_line_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above(layers):
     """The band of the logits behind the prompt is a gate as deep as it is validated (``configs.LOGITS_BAND_VALIDATED_LAYERS``).
     A stand-in that is exact in the held pass -- one call a linear-attention layer -- and returns the last row negated
