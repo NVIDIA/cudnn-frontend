@@ -1600,6 +1600,8 @@ def test_a_compiler_the_entry_declines_on_compute_capability_10_7_is_the_install
     Each adapter is built on its row, on the stated facts of a class, without a plan: the question is the adapter's, and
     it is asked whichever classes the row names."""
     import cudnn.frost
+
+    pytest.importorskip("cutlass", reason="the CuTe DSL is not installed: this case states the compiler a CuTe DSL bound on the DSL's own module")
     import cutlass.base_dsl.version_info as dsl_version
 
     from model_samples.blocks import DeviceFacts
