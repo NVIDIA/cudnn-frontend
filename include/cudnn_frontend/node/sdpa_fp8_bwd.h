@@ -381,11 +381,16 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                                 << "auto-routing to deterministic algorithm (non-deterministic not supported for MXFP8)"
                                 << std::endl;
                 } else {
-                    // The heuristics' own per-tensor configs are faster here: D64 on cc 10.0 / 10.3, and GQA D128 on
-                    // cc 10.0.
+                    // Without a determinism request the faster config leads. The heuristics' own per-tensor configs
+                    // are faster here: D64 and causal GQA D128 on cc 10.0, causal D64 on cc 10.3, causal GQA D128 on
+                    // cc 10.7. Elsewhere the deterministic config is faster or within noise.
+                    bool const is_causal = attributes.has_causal_like_masking();
+                    bool const is_grouped = (h_q != h_k);
                     is_deterministic_bprop_ranked_behind =
-                        !heuristics_return_wrong_dq && (sm_version <= 103) &&
-                        ((d_qk <= 64) || ((sm_version == 100) && (h_q != h_k)));
+                        !heuristics_return_wrong_dq &&
+                        (((sm_version == 100) && ((d_qk <= 64) || (is_grouped && is_causal))) ||
+                         ((sm_version == 103) && (d_qk <= 64) && is_causal) ||
+                         ((sm_version == 107) && (d_qk > 64) && is_grouped && is_causal));
                     getLogger() << "[cudnn_frontend] INFO: FP8 SDPA backward with d_qk=" << d_qk << ", d_v=" << d_v
                                 << " detected on Blackwell - auto-routing to deterministic algorithm"
                                 << (heuristics_return_wrong_dq ? " as the only correct config for a ragged half dQ"
