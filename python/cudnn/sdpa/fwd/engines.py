@@ -1700,6 +1700,9 @@ def launch_grid_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
     GQA launches fewer head rows; ``h_q`` bounds them from above because the
     packing factor is per kernel flavor.
     """
+    if capabilities.implementation == _sm100_bi_lookahead_owner.NAME:
+        # Its walk launches fewer CTA pairs per row than split_kv partials.
+        return _sm100_bi_lookahead_owner.launch_grid_mismatch(facts, knobs)
     batch, heads = facts.b * (knobs.split_kv or 1), facts.h_q
     if capabilities.implementation in (_sm100_bi_swap_owner.NAME, _sm107_bi_swap_owner.NAME):
         # Direct grid (units, B, chunks) (one chunk per CTA); the persistent walk launches flat. The ordered fixup: (S_q, H, B).
@@ -2244,6 +2247,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             _sm100_bi_owner,
             _sm100_bi_quad_owner,
             _sm100_bi_swap_owner,
+            _sm100_bi_lookahead_owner,
             _sm107_bi_owner,
             _sm107_bi_quad_owner,
             _sm107_bi_swap_owner,
@@ -4179,13 +4183,13 @@ def _sm100_d256_specs():
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
         kv_descales=frozenset({"tensor"}),
     )
-    # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
-    # _sm100_bi_lookahead_owner.mismatch holds the rest.
+    # The class's D256 placement on the lookahead pair over dense, THD or paged layouts: fused, or under dense queries one
+    # absolute chunk per CTA pair (KV_CHUNK_SPLIT); _sm100_bi_lookahead_owner.mismatch holds the rest.
     bi_lookahead = replace(
         lookahead,
         implementation=_sm100_bi_lookahead_owner.NAME,
-        split_kv_supported=False,
-        split_d_shapes=frozenset(),
+        split_kv_supported=True,
+        split_d_shapes=frozenset({(256, 256)}),
         zero_scale=False,  # the class needs a positive scale
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
