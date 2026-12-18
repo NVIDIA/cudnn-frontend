@@ -1,0 +1,436 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for the dSReLU backward kernel's fused colwise RHT + NVFP4 quantization of the recomputed activation.
+
+The kernel recomputes the weighted squared-ReLU activation (the FC2 wgrad operand) next to the FC2 dgrad. With
+``sample_rht_col`` it also applies the 16-token Hadamard transform to it and quantizes to NVFP4 in the epilogue, writing
+the flat per-expert data / swizzled-scale layout the wgrad kernel consumes, so the BF16 activation never reaches gmem.
+"""
+
+import pytest
+import torch
+
+from gemm.cutedsl.test_grouped_gemm_dsrelu_utils import (
+    allocate_grouped_gemm_dsrelu_tensors,
+    allocate_grouped_gemm_input_tensors,
+)
+from gemm.cutedsl.test_grouped_gemm_glu_hadamard_quant import _check_colwise_rht, _rht_ref
+from test_utils import torch_fork_set_rng
+
+N = 768  # three 256-wide MMA tiles
+K = 512
+
+
+def _build(group_m_list):
+    ab, sf_dtype = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
+    inputs = allocate_grouped_gemm_input_tensors(
+        n=N, k=K, l=len(group_m_list), group_m_list=group_m_list, ab_dtype=ab, b_major="k", sf_dtype=sf_dtype, sf_vec_size=16, m_aligned=256
+    )
+    inputs, outputs = allocate_grouped_gemm_dsrelu_tensors(
+        tensor_m=inputs["tensor_m"],
+        n=N,
+        l=len(group_m_list),
+        ab_dtype=ab,
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        cd_major="n",
+        sf_dtype=sf_dtype,
+        sf_vec_size=16,
+        input_tensors=inputs,
+    )
+    return inputs, outputs
+
+
+def _api(inputs, outputs, clamp_scale, rht):
+    from cudnn import GroupedGemmDsreluSm100
+
+    kw = {}
+    if rht is not None:
+        kw = dict(sample_rht_col=rht["rht_col"], sample_sfrht_col=rht["sfrht_col"], sample_rht_norm_const=rht["norm"], sample_rht_amax=rht.get("amax"))
+    api = GroupedGemmDsreluSm100(
+        sample_a=inputs["a_tensor"],
+        sample_b=inputs["b_tensor"],
+        sample_c=inputs["c_tensor"],
+        sample_d_row=outputs["d_row_tensor"],
+        sample_d_col=outputs["d_row_tensor"],  # not written for BF16 D
+        sample_d_srelu=None if rht is not None else outputs["d_srelu_tensor"],
+        sample_sfa=inputs["sfa_tensor"],
+        sample_sfb=inputs["sfb_tensor"],
+        sample_padded_offsets=inputs["padded_offsets_tensor"],
+        sample_alpha=inputs["alpha_tensor"],
+        sample_prob=inputs["prob_tensor"],
+        sample_dprob=outputs["dprob_tensor"],
+        sample_amax=outputs.get("amax_tensor"),
+        acc_dtype=torch.float32,
+        mma_tiler_mn=(256, 256),
+        sf_vec_size=16,
+        tanh_clamp_scale=clamp_scale,
+        **kw,
+    )
+    assert api.check_support()
+    api.compile()
+    return api
+
+
+def _run(api, inputs, outputs, rht):
+    from cuda.bindings import driver as cuda
+
+    kw = {}
+    if rht is not None:
+        kw = dict(rht_col_tensor=rht["rht_col"], sfrht_col_tensor=rht["sfrht_col"], rht_norm_const_tensor=rht["norm"], rht_amax_tensor=rht.get("amax"))
+    outputs["dprob_tensor"].zero_()
+    api.execute(
+        a_tensor=inputs["a_tensor"],
+        b_tensor=inputs["b_tensor"],
+        c_tensor=inputs["c_tensor"],
+        d_row_tensor=outputs["d_row_tensor"],
+        d_col_tensor=outputs["d_row_tensor"],
+        d_srelu_tensor=None if rht is not None else outputs["d_srelu_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        dprob_tensor=outputs["dprob_tensor"],
+        amax_tensor=outputs.get("amax_tensor"),
+        current_stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        **kw,
+    )
+    torch.cuda.synchronize()
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize("clamp_scale", [None, 16.0], ids=["unclamped", "tanh16"])
+@pytest.mark.parametrize(
+    "group_m_list",
+    [[512, 768], [300, 1000, 17, 0, 256]],
+    ids=["aligned", "ragged_with_empty_expert"],
+)
+def test_dsrelu_fused_rht_col_quant(group_m_list, clamp_scale):
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+    try:
+        import cudnn  # noqa: F401
+    except ImportError:
+        pytest.skip("cudnn optional dependencies not installed")
+
+    inputs, outputs = _build(group_m_list)
+    tensor_m = inputs["tensor_m"]
+
+    # Unfused kernel: BF16 activation out. It is also the exact BF16 input the RHT warps see.
+    base = _api(inputs, outputs, clamp_scale, None)
+    _run(base, inputs, outputs, None)
+    d_row_ref = outputs["d_row_tensor"].clone()
+    act = outputs["d_srelu_tensor"].view(tensor_m, N, 1).clone()
+
+    rht_ref = _rht_ref(act, rowwise=False)  # (tensor_m, N) bf16, 16-token blocks per feature
+    rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
+    rht = dict(
+        rht_col=torch.empty_strided((tensor_m * N // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
+        sfrht_col=torch.empty_strided((tensor_m * N // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
+        norm=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
+        amax=torch.full((len(group_m_list), 1), float("-inf"), dtype=torch.float32, device="cuda"),
+    )
+
+    outputs["d_row_tensor"].zero_()
+    fused = _api(inputs, outputs, clamp_scale, rht)
+    _run(fused, inputs, outputs, rht)
+
+    # the dgrad half of the kernel is untouched by the fusion
+    assert torch.equal(outputs["d_row_tensor"], d_row_ref), "d_row (dH1) changed when the RHT quantization was fused"
+
+    # post-RHT amax of the dgrad output, per expert (over the expert's padded rows, which the kernel also processes)
+    dh1_rht = _rht_ref(d_row_ref.view(tensor_m, N, 1), rowwise=False).float()
+    start = 0
+    expected = []
+    for padded_m in inputs["aligned_group_m_list"]:
+        expected.append(dh1_rht[start : start + padded_m].abs().max().item() if padded_m else float("-inf"))
+        start += padded_m
+    got = rht["amax"].view(-1).cpu()
+    for e, (g, x) in enumerate(zip(got.tolist(), expected)):
+        if x == float("-inf"):
+            assert g == float("-inf"), f"expert {e}: empty expert must leave its amax untouched, got {g}"
+        else:
+            assert abs(g - x) <= 2e-2 * x, f"expert {e}: post-RHT amax of dH1 {g} vs reference {x}"
+
+    _check_colwise_rht(
+        inputs,
+        {
+            "rht_rowwise_tensor": None,
+            "sfrht_rowwise_tensor": None,
+            "rht_colwise_tensor": rht["rht_col"],
+            "sfrht_colwise_tensor": rht["sfrht_col"],
+        },
+        rht_ref.cpu(),
+        rht_norm_const,
+        None,
+    )
+
+
+@pytest.mark.L0
+def test_dsrelu_fused_rht_col_requires_all_three_outputs():
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+    inputs, outputs = _build([256])
+    rht = dict(
+        rht_col=torch.empty_strided((inputs["tensor_m"] * N // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
+        sfrht_col=None,
+        norm=torch.tensor([1.0], dtype=torch.float32, device="cuda"),
+    )
+    from cudnn import GroupedGemmDsreluSm100
+
+    api = GroupedGemmDsreluSm100(
+        sample_a=inputs["a_tensor"],
+        sample_b=inputs["b_tensor"],
+        sample_c=inputs["c_tensor"],
+        sample_d_row=outputs["d_row_tensor"],
+        sample_d_col=outputs["d_row_tensor"],
+        sample_sfa=inputs["sfa_tensor"],
+        sample_sfb=inputs["sfb_tensor"],
+        sample_padded_offsets=inputs["padded_offsets_tensor"],
+        sample_alpha=inputs["alpha_tensor"],
+        sample_prob=inputs["prob_tensor"],
+        sample_dprob=outputs["dprob_tensor"],
+        sample_amax=outputs.get("amax_tensor"),
+        sample_rht_col=rht["rht_col"],
+        sample_rht_norm_const=rht["norm"],
+        tanh_clamp_scale=16.0,
+    )
+    with pytest.raises(ValueError, match="provided together"):
+        api.check_support()
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_dsrelu_fused_rht_col_wrapper():
+    """The wrapper allocates the outputs, skips the BF16 activation and returns the fused RHT quantization."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+    from cuda.bindings import driver as cuda
+    from cudnn import grouped_gemm_dsrelu_wrapper_sm100
+
+    group_m_list = [300, 1000, 17, 256]
+    inputs, outputs = _build(group_m_list)
+    tensor_m = inputs["tensor_m"]
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    common = dict(
+        a_tensor=inputs["a_tensor"],
+        b_tensor=inputs["b_tensor"],
+        c_tensor=inputs["c_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        acc_dtype=torch.float32,
+        d_dtype=torch.bfloat16,
+        mma_tiler_mn=(256, 256),
+        tanh_clamp_scale=16.0,
+        current_stream=stream,
+    )
+    ref_out = grouped_gemm_dsrelu_wrapper_sm100(**common)
+    torch.cuda.synchronize()
+    rht_ref = _rht_ref(ref_out["d_srelu_tensor"].view(tensor_m, N, 1), rowwise=False)
+    rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
+
+    out = grouped_gemm_dsrelu_wrapper_sm100(
+        **common,
+        rht_norm_const_tensor=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
+        generate_rht_amax=True,
+    )
+    torch.cuda.synchronize()
+    assert out["d_srelu_tensor"] is None, "the fused path must not write the BF16 activation"
+    assert torch.equal(out["d_row_tensor"], ref_out["d_row_tensor"])
+    assert out["rht_amax_tensor"].shape == (len(group_m_list), 1)
+    # and the amax-free call still works (cache key distinguishes the two)
+    out2 = grouped_gemm_dsrelu_wrapper_sm100(**common, rht_norm_const_tensor=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"))
+    torch.cuda.synchronize()
+    assert out2["rht_amax_tensor"] is None
+    for o in (out, out2):
+        _check_colwise_rht(
+            inputs,
+            {
+                "rht_rowwise_tensor": None,
+                "sfrht_rowwise_tensor": None,
+                "rht_colwise_tensor": o["rht_col_tensor"],
+                "sfrht_colwise_tensor": o["sfrht_col_tensor"],
+            },
+            rht_ref.cpu(),
+            rht_norm_const,
+            None,
+        )
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_dsrelu_fused_rht_col_wrapper_discrete():
+    """Same fusion through the discrete (per-expert pointer) weight mode."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+    from cuda.bindings import driver as cuda
+    from cudnn import grouped_gemm_dsrelu_wrapper_sm100
+    from gemm.cutedsl.test_discrete_grouped_gemm_swiglu_utils import allocate_discrete_input_tensors
+
+    group_m_list = [300, 1000, 17, 256]
+    ab, sf_dtype = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
+    inputs = allocate_discrete_input_tensors(
+        n=N, k=K, num_experts=len(group_m_list), group_m_list=group_m_list, ab_dtype=ab, sf_dtype=sf_dtype, sf_vec_size=16, m_aligned=256, b_major="k"
+    )
+    inputs, _ = allocate_grouped_gemm_dsrelu_tensors(
+        tensor_m=inputs["tensor_m"],
+        n=N,
+        l=len(group_m_list),
+        ab_dtype=ab,
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        cd_major="n",
+        sf_dtype=sf_dtype,
+        sf_vec_size=16,
+        input_tensors=inputs,
+    )
+    tensor_m = inputs["tensor_m"]
+    common = dict(
+        a_tensor=inputs["a_tensor"],
+        c_tensor=inputs["c_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        b_ptrs=inputs["b_ptrs_tensor"],
+        sfb_ptrs=inputs["sfb_ptrs_tensor"],
+        n=N,
+        b_dtype=inputs["b_list"][0].dtype,
+        b_major="k",
+        acc_dtype=torch.float32,
+        d_dtype=torch.bfloat16,
+        mma_tiler_mn=(256, 256),
+        tanh_clamp_scale=16.0,
+        current_stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+    ref_out = grouped_gemm_dsrelu_wrapper_sm100(**common)
+    torch.cuda.synchronize()
+    rht_ref = _rht_ref(ref_out["d_srelu_tensor"].view(tensor_m, N, 1), rowwise=False)
+    rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
+    out = grouped_gemm_dsrelu_wrapper_sm100(
+        **common,
+        rht_norm_const_tensor=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
+        generate_rht_amax=True,
+    )
+    torch.cuda.synchronize()
+    assert out["d_srelu_tensor"] is None
+    assert torch.equal(out["d_row_tensor"], ref_out["d_row_tensor"])
+    _check_colwise_rht(
+        inputs,
+        {
+            "rht_rowwise_tensor": None,
+            "sfrht_rowwise_tensor": None,
+            "rht_colwise_tensor": out["rht_col_tensor"],
+            "sfrht_colwise_tensor": out["sfrht_col_tensor"],
+        },
+        rht_ref.cpu(),
+        rht_norm_const,
+        None,
+    )
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_dsrelu_fused_rht_col_feeds_wgrad():
+    """End to end: the fused output is the B operand of the FC2 wgrad GEMM (``input_order="tensor_ragged"``).
+
+    The wgrad kernel has to read the data / swizzled-scale layout the dSReLU epilogue wrote exactly as the independent decoder of
+    ``_check_colwise_rht`` does, and the weight gradient it produces has to track the unquantized post-RHT activation to NVFP4 accuracy.
+    Operand A (the FC2 output gradient in the real pipeline) is an arbitrary NVFP4 tensor here.
+    """
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("dSReLU grouped GEMM and the block-scaled wgrad kernel need SM100/SM103")
+    import cudnn
+    from gemm.cutedsl.test_grouped_gemm_glu_hadamard_quant import _blocked_sf_to_flat
+    from gemm.cutedsl.test_grouped_gemm_wgrad_utils import (
+        _wgrad_assemble_scales_2d2d,
+        _wgrad_create_fp4_tensor,
+        _wgrad_create_scale_tensor,
+        _wgrad_independent_reference,
+        wgrad_to_ragged_layout,
+    )
+    from gemm.graph.test_low_precision_matmul import float4_e2m1fn_x2_to_float32
+
+    hidden = 384  # FC2 output width: the wgrad GEMM's M, three 128-wide tiles
+    group_m_list = [300, 1000, 17, 256]
+    inputs, outputs = _build(group_m_list)
+    tensor_m = inputs["tensor_m"]
+    group_k_list = list(inputs["aligned_group_m_list"])  # per-expert padded token counts = the wgrad K of each expert
+    experts = len(group_k_list)
+    assert sum(group_k_list) == tensor_m and all(k % 256 == 0 for k in group_k_list)
+
+    base = _api(inputs, outputs, 16.0, None)
+    _run(base, inputs, outputs, None)
+    rht_ref = _rht_ref(outputs["d_srelu_tensor"].view(tensor_m, N, 1).clone(), rowwise=False)  # unquantized post-RHT activation (tokens, N)
+    rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
+    rht = dict(
+        rht_col=torch.empty_strided((tensor_m * N // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
+        sfrht_col=torch.empty_strided((tensor_m * N // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
+        norm=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
+    )
+    fused = _api(inputs, outputs, 16.0, rht)
+    _run(fused, inputs, outputs, rht)
+
+    # Independent decode of the fused operand: unscaled e2m1 values (tokens, N) and the per-expert logical scales (N, tokens_e / 16).
+    values = float4_e2m1fn_x2_to_float32(rht["rht_col"].view(torch.uint8).cpu()).reshape(-1)
+    sf_all = rht["sfrht_col"].cpu().reshape(-1)
+    logical_b = torch.empty(tensor_m, N, dtype=torch.float32)
+    raw_scale_b = []
+    start = 0
+    for k in group_k_list:
+        logical_b[start : start + k] = values[N * start : N * (start + k)].reshape(N, k).t()
+        raw_scale_b.append(_blocked_sf_to_flat(sf_all[N * start // 16 : N * (start + k) // 16].reshape(N, k // 16), N, k).cuda())
+        start += k
+    logical_b = logical_b.cuda()
+
+    # Operand A: random NVFP4 data and scales, repacked into the expert-ragged physical layout.
+    a_fp4, logical_a = _wgrad_create_fp4_tensor((hidden, tensor_m), packed_dim=-1, return_logical=True)
+    raw_scale_a = [_wgrad_create_scale_tensor((hidden, k // 16), torch.float8_e4m3fn) for k in group_k_list]
+    global_scale_a = torch.randint(1, 3, (experts,), dtype=torch.float32, device="cuda")
+    # The kernel's global encode scale is rht_norm_const, so the decode scale per expert is its inverse.
+    global_scale_b = torch.full((experts,), 1.0 / rht_norm_const, dtype=torch.float32, device="cuda")
+    offsets = torch.tensor([sum(group_k_list[: i + 1]) for i in range(experts)], dtype=torch.int32, device="cuda")
+
+    result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+        a_tensor=wgrad_to_ragged_layout(a_fp4, group_k_list, k_dim=1),
+        # the fused buffers already are the expert-ragged blocks (N, tokens_e): view them as the K-major (tokens, N) operand
+        b_tensor=rht["rht_col"].view(N, tensor_m // 2).permute(1, 0),
+        sfa_tensor=_wgrad_assemble_scales_2d2d(raw_scale_a, hidden),
+        sfb_tensor=rht["sfrht_col"].view(N, tensor_m // 16),
+        offsets_tensor=offsets,
+        output_mode="dense",
+        global_scale_a=global_scale_a,
+        global_scale_b=global_scale_b,
+        acc_dtype=torch.float32,
+        wgrad_dtype=torch.bfloat16,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        sf_vec_size=16,
+        input_order="tensor_ragged",
+    )
+    torch.cuda.synchronize()
+    wgrad = result["wgrad_tensor"].float()
+    assert wgrad.shape == (experts, hidden, N)
+
+    # (1) the wgrad kernel reads the layout the way the independent decoder does
+    ref = _wgrad_independent_reference(logical_a, logical_b, raw_scale_a, raw_scale_b, group_k_list, 16, torch.bfloat16, global_scale_a, global_scale_b).float()
+    print(f"fused -> wgrad: max |dW - decoded-operand reference| = {(wgrad - ref).abs().max().item():.4g} (max |dW| {ref.abs().max().item():.4g})")
+    torch.testing.assert_close(wgrad, ref, rtol=2e-2, atol=1e-2 * ref.abs().max().item())
+
+    # (2) and the gradient tracks the unquantized post-RHT activation: only the NVFP4 error of the fused operand separates them
+    true_rows = []
+    start = 0
+    for e, k in enumerate(group_k_list):
+        a_dq = logical_a[:, start : start + k] * raw_scale_a[e].float().repeat_interleave(16, dim=1) * global_scale_a[e]
+        true_rows.append(a_dq @ rht_ref[start : start + k].float())
+        start += k
+    true = torch.stack(true_rows)
+    rel = ((wgrad - true).norm() / true.norm()).item()
+    print(f"fused -> wgrad: relative Frobenius error vs the unquantized post-RHT activation = {rel:.4f}")
+    assert rel < 0.25, f"wgrad from the fused NVFP4 operand deviates {rel:.3f} (relative Frobenius) from the unquantized post-RHT reference"

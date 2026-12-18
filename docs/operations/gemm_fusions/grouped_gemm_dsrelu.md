@@ -320,6 +320,65 @@ Returns a `TupleDict` with keys:
 
 Tuple unpacking order is: `(d_row_tensor, d_col_tensor, dprob_tensor, dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor)`.
 
+Further keys are appended after those (the keyed access above is unchanged): `d_srelu_tensor`, `sfd_col_d_srelu_tensor`, and, with the
+[fused RHT quantization](#fused-colwise-rht--nvfp4-quantization-of-the-recomputed-activation), `rht_col_tensor`, `sfrht_col_tensor`
+and `rht_amax_tensor`.
+
+## Fused colwise RHT + NVFP4 quantization of the recomputed activation
+
+In an NVFP4 MoE backward the recomputed activation is the operand of the FC2 weight gradient, which wants it Hadamard-transformed
+(16-token blocks, `RHT`) and quantized to NVFP4 along the token dimension. Run as separate kernels, the BF16 activation makes a round
+trip through gmem (`d_srelu` written by this kernel, read back by the quantizer). The fused mode does the transform and the
+quantization in this kernel's epilogue instead: four extra epilogue warps read the BF16 activation tile the act warps already stage in
+shared memory and write the NVFP4 data and block scales straight to the flat per-expert layout the weight-gradient kernel consumes.
+The BF16 activation is never written. `d_row` (the dgrad output) is bit-identical with and without the fusion; the quantized output
+is validated against a torch reference of the transform and the NVFP4 quantization
+(`test/python/gemm/cutedsl/test_grouped_gemm_dsrelu_rht_col.py`).
+
+```python
+norm_const = (2688.0 / post_rht_amax).reshape(1)          # float32, device tensor; amax saved by the forward pass
+result = grouped_gemm_dsrelu_wrapper_sm100(
+    ...,                                                   # as above, NVFP4 A/B (E4M3 scales, sf_vec_size=16), d_dtype=bfloat16
+    tanh_clamp_scale=16.0,
+    rht_norm_const_tensor=norm_const,                      # turns the fusion on
+    generate_rht_amax=True,                                # optional: post-RHT amax of d_row per expert
+)
+result["rht_col_tensor"]      # (valid_m * n // 2,) float4_e2m1fn_x2, per expert [n][tokens], tokens contiguous
+result["sfrht_col_tensor"]    # (valid_m * n // 16,) float8_e4m3fn, per-expert swizzled 128x4 scale atoms
+result["rht_amax_tensor"]     # (l, 1) float32, only with generate_rht_amax
+result["d_srelu_tensor"]      # None: the BF16 activation is not written
+```
+
+Feeding the weight-gradient GEMM: the two buffers already are the expert-ragged `(n, tokens_e)` blocks that
+`grouped_gemm_wgrad_wrapper_sm100(..., input_order="tensor_ragged")` takes, so no repacking is needed. With `tokens = valid_m` (the padded
+row total, `padded_offsets` as `offsets_tensor`):
+
+```python
+grouped_gemm_wgrad_wrapper_sm100(
+    a_tensor=..., sfa_tensor=..., global_scale_a=...,       # the other NVFP4 operand, expert-ragged (e.g. the FC2 output gradient)
+    b_tensor=result["rht_col_tensor"].view(n, tokens // 2).permute(1, 0),   # K-major (tokens, n)
+    sfb_tensor=result["sfrht_col_tensor"].view(n, tokens // 16),
+    global_scale_b=(1.0 / norm_const).repeat(l),            # the global decode scale, one float32 entry per expert
+    offsets_tensor=padded_offsets, input_order="tensor_ragged", sf_vec_size=16, ...,
+)
+```
+
+`test_dsrelu_fused_rht_col_feeds_wgrad` runs exactly this and checks the weight gradient against an independent decode of the same buffers.
+
+Class API: pass `sample_rht_col`, `sample_sfrht_col`, `sample_rht_norm_const` (and optionally `sample_rht_amax`) to the constructor and
+`rht_col_tensor`, `sfrht_col_tensor`, `rht_norm_const_tensor` (and `rht_amax_tensor`) to `execute()`. All three of the first group are
+required together; do not pass `sample_d_srelu` with them.
+
+- `rht_norm_const_tensor` is read on the device, so no host synchronization is needed. Per-expert token counts are the padded ones
+  (`m_aligned == 256`); padded rows are processed like any other row.
+- `rht_amax_tensor` is the exact per-expert maximum of `|RHT(d_row)|`, rounded through BF16 like the transform's output. Initialize it to
+  `-inf` (the wrapper does). It is computed by four additional warps (the kernel then launches 512 threads) and adds roughly a fifth to the
+  kernel's time on GB300. If the exact value is not needed, `4 * amax_tensor` (the pre-RHT amax) is a valid upper bound for the
+  orthonormal 16-point transform and costs nothing.
+- Requires `mma_tiler_mn == (256, 256)`, NVFP4 `A`/`B` with `float8_e4m3fn` scales and `sf_vec_size == 16`, `bfloat16` `d`, no `dbias` and no
+  MXFP8 `sfd` outputs. Torch only (no JAX entry). The kernel launches 384 threads instead of 256 (512 with `generate_rht_amax`).
+- A `CuTeDSL` below `4.8.0` is not supported by this repository at all (see the version gate in `cudnn.frost.buffers`).
+
 ---
 
 ## Support surface and constraints

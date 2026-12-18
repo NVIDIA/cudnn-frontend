@@ -85,6 +85,8 @@ def grouped_gemm_dsrelu_wrapper_sm100(
     deterministic: Optional[bool] = None,
     tanh_clamp_scale: Optional[float] = None,
     current_stream: Optional[cuda.CUstream] = None,
+    rht_norm_const_tensor: Optional[torch.Tensor] = None,
+    generate_rht_amax: bool = False,
 ) -> TupleDict:
     """Convenience wrapper for grouped GEMM dSReLU backward operation.
 
@@ -133,14 +135,27 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             this wrapper. ``None`` (default) follows ``torch.use_deterministic_algorithms``.
             See docs/operations/gemm_fusions/grouped_gemm_dsrelu.md#deterministic-dprob.
         current_stream: CUDA stream
+        rht_norm_const_tensor: ``(1,)`` float32 device tensor, the global encode scale ``2688 / post-RHT amax`` of the
+            recomputed activation. Providing it fuses the colwise 16-token RHT + NVFP4 quantization of that activation
+            (the FC2 wgrad operand) into the epilogue: ``rht_col_tensor`` / ``sfrht_col_tensor`` are returned and the BF16
+            ``d_srelu_tensor`` is not written (it is returned as ``None``). Needs NVFP4 A/B and BF16 D; torch only.
+        generate_rht_amax: With ``rht_norm_const_tensor``, also return ``rht_amax_tensor``, ``(l, 1)`` float32: the
+            per-expert post-RHT amax of ``d_row_tensor`` (the global scale of dH1's own colwise quantization), computed
+            exactly in the epilogue. ``4 * amax_tensor`` is a valid upper bound if the exact value is not needed.
 
     Returns:
-        TupleDict with keys: d_row_tensor, d_col_tensor, dprob_tensor,
-            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor
+        TupleDict with keys: d_row_tensor, d_col_tensor, d_srelu_tensor, dprob_tensor,
+            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor, sfd_col_d_srelu_tensor,
+            rht_col_tensor, sfrht_col_tensor, rht_amax_tensor
     """
     framework = detect_framework(a_tensor)
     if framework not in ("torch", "jax"):
         raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_dsrelu_wrapper_sm100; pass torch tensors or JAX arrays")
+    generate_rht = rht_norm_const_tensor is not None
+    if generate_rht_amax and not generate_rht:
+        raise ValueError("generate_rht_amax requires rht_norm_const_tensor")
+    if generate_rht and framework != "torch":
+        raise NotImplementedError(f"the fused colwise RHT quantization is only implemented for the torch framework, got {framework}")
 
     acc_dtype = _convert_to_cutlass_data_type(acc_dtype) if acc_dtype is not None else cutlass.Float32
     d_dtype = _convert_to_cutlass_data_type(d_dtype) if d_dtype is not None else cutlass.BFloat16
@@ -247,8 +262,15 @@ def grouped_gemm_dsrelu_wrapper_sm100(
         # it defers reuse after *this* tensor is freed, not the handout of an already-freed block.
         with _torch_stream_context(current_stream, a_tensor.device):
             d_row_tensor = torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=d_torch_dtype, device=a_tensor.device)
-            d_col_tensor = torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=d_torch_dtype, device=a_tensor.device)
-            d_srelu_tensor = torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=d_torch_dtype, device=a_tensor.device)
+            # BF16 D never writes d_col, and the fused RHT path replaces the BF16 activation store: spare both allocations
+            d_col_tensor = (
+                d_row_tensor
+                if generate_rht
+                else torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=d_torch_dtype, device=a_tensor.device)
+            )
+            d_srelu_tensor = (
+                None if generate_rht else torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=d_torch_dtype, device=a_tensor.device)
+            )
     else:
         # n-major C-contiguous; the extent-1 batch dim's stride is unobservable by the kernel.
         d_jax_dtype = framework_dtype(d_dtype, "jax")
@@ -326,6 +348,15 @@ def grouped_gemm_dsrelu_wrapper_sm100(
                 amax_tensor = torch.full((l, 1), float("-inf"), dtype=torch.float32, device=a_tensor.device)
         else:
             amax_tensor = _jax_alloc(lambda: jnp.full((l, 1), float("-inf"), dtype=jnp.float32, device=a_tensor.device))
+    rht_col_tensor = None
+    sfrht_col_tensor = None
+    rht_amax_tensor = None
+    if generate_rht:
+        with _torch_stream_context(current_stream, a_tensor.device):
+            rht_col_tensor = torch.empty_strided((valid_m * n_out // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device=a_tensor.device)
+            sfrht_col_tensor = torch.empty_strided((valid_m * n_out // 16,), (1,), dtype=torch.float8_e4m3fn, device=a_tensor.device)
+            if generate_rht_amax:
+                rht_amax_tensor = torch.full((l, 1), float("-inf"), dtype=torch.float32, device=a_tensor.device)
     # Deterministic dbias is a separate buffer, not a reshaped one: the kernel writes fp32
     # dbias keeps its (expert, n, 1) bf16 shape in both modes; under determinism the kernel fills
     # the M-block scratch instead and _reduce_dbias_slots segment-sums it into this tensor.
@@ -354,6 +385,9 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             sfd_row_tensor=sfd_row_tensor,
             sfd_col_tensor=sfd_col_tensor,
             sfd_col_d_srelu_tensor=sfd_col_d_srelu_tensor,
+            rht_col_tensor=rht_col_tensor,
+            sfrht_col_tensor=sfrht_col_tensor,
+            rht_amax_tensor=rht_amax_tensor,
         )
 
     # ---- Build cache key ----
@@ -480,6 +514,9 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             use_dsrelu_reuse,
             deterministic,
             float(tanh_clamp_scale) if tanh_clamp_scale is not None else None,
+            generate_rht,
+            generate_rht_amax,
+            *tensor_signature(rht_norm_const_tensor),
         )
     else:
         cache_key = (
@@ -514,6 +551,9 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             b_major,
             num_experts,
             float(tanh_clamp_scale) if tanh_clamp_scale is not None else None,
+            generate_rht,
+            generate_rht_amax,
+            *tensor_signature(rht_norm_const_tensor),
         )
 
     # ---- Cache lookup or create + compile ----
@@ -555,6 +595,10 @@ def grouped_gemm_dsrelu_wrapper_sm100(
                 use_dsrelu_reuse=use_dsrelu_reuse,
                 deterministic=deterministic,
                 tanh_clamp_scale=tanh_clamp_scale,
+                sample_rht_col=rht_col_tensor,
+                sample_sfrht_col=sfrht_col_tensor,
+                sample_rht_norm_const=rht_norm_const_tensor,
+                sample_rht_amax=rht_amax_tensor,
             )
         else:
             api = GroupedGemmDsreluSm100(
@@ -591,6 +635,10 @@ def grouped_gemm_dsrelu_wrapper_sm100(
                 use_dsrelu_reuse=use_dsrelu_reuse,
                 deterministic=deterministic,
                 tanh_clamp_scale=tanh_clamp_scale,
+                sample_rht_col=rht_col_tensor,
+                sample_sfrht_col=sfrht_col_tensor,
+                sample_rht_norm_const=rht_norm_const_tensor,
+                sample_rht_amax=rht_amax_tensor,
             )
 
         if not api.check_support():
@@ -622,6 +670,10 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             amax_tensor=amax_tensor,
             norm_const_tensor=norm_const_tensor,
             current_stream=current_stream,
+            rht_col_tensor=rht_col_tensor,
+            sfrht_col_tensor=sfrht_col_tensor,
+            rht_norm_const_tensor=rht_norm_const_tensor,
+            rht_amax_tensor=rht_amax_tensor,
         )
     else:
         api.execute(
@@ -646,6 +698,10 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             amax_tensor=amax_tensor,
             norm_const_tensor=norm_const_tensor,
             current_stream=current_stream,
+            rht_col_tensor=rht_col_tensor,
+            sfrht_col_tensor=sfrht_col_tensor,
+            rht_norm_const_tensor=rht_norm_const_tensor,
+            rht_amax_tensor=rht_amax_tensor,
         )
 
     return TupleDict(
@@ -658,4 +714,7 @@ def grouped_gemm_dsrelu_wrapper_sm100(
         sfd_row_tensor=sfd_row_tensor,
         sfd_col_tensor=sfd_col_tensor,
         sfd_col_d_srelu_tensor=sfd_col_d_srelu_tensor,
+        rht_col_tensor=rht_col_tensor,
+        sfrht_col_tensor=sfrht_col_tensor,
+        rht_amax_tensor=rht_amax_tensor,
     )
