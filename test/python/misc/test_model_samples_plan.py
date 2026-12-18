@@ -4029,6 +4029,45 @@ def test_a_closed_session_holds_nothing_of_the_passes_its_last_step_replayed(mon
 
 
 @pytest.mark.cpu_only_test
+def test_a_traced_pass_puts_back_the_passes_the_last_step_of_the_run_replayed(monkeypatch):
+    """The traced pass runs its steps launched from Python on a state of its own, and a step launched from Python has
+    replayed no pass.  Behind the pass the run's own state and record are the session's again, and so is what the
+    last step of the run replayed for its drafter's passes: ``draft_passes`` answers with the tensors it answered
+    with in front of the pass, their bytes unchanged, and ``read_tail`` judges the two cursors of the drafter's
+    cache beside the verify step's parts, as it did in front of the pass.  (A stand-in for the profiler runs the
+    steps: the CPU has no kernel activity records.)"""
+    from model_samples import loop, sampling
+
+    def stand_in(step, count, device=None, records=None):
+        for index in range(count):
+            step(index)
+        return None, "a stand-in ran the steps"
+
+    monkeypatch.setattr(loop, "trace_steps", stand_in)
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, graphs):
+        session.read(session.prefill([_prompts_of(4)]))
+        for _ in range(3):
+            ((window, greedy),) = session.read(session.speculate())
+            session.accept(sampling.accepted(window, greedy))
+        rows, logits = session.draft_passes
+        bytes_of = [t.clone() for t in (*rows, *logits)]
+        tail, parts = session.read_tail(), dict(session.tail_parts)
+        assert session.drafted and tail == (True, True, session.state.position) and all(parts.values())
+        assert {loop.DRAFT_ROWS, loop.DRAFT_ROW} <= set(parts) and len(parts) == 7, "the two cursors of the drafter's cache are judged"
+        state, replays, python = session.state, [graph.replays for graph in graphs.built], session.python_calls
+        session.trace(2)
+        assert session.python_calls > python and [graph.replays for graph in graphs.built] == replays, "the traced steps: launched from Python, no replay"
+        assert session.state is state and session.drafted, "the run's own state is the session's again, and its report says its passes were a replay"
+        assert session.draft_passes is not None, "what the last step of the run replayed is the session's again behind the traced pass"
+        again = (*session.draft_passes[0], *session.draft_passes[1])
+        assert len(again) == 4 and all(a is b for a, b in zip(again, (*rows, *logits))), "the tensors the recorded pass returned, pass by pass"
+        assert all(_same(a, b) for a, b in zip(again, bytes_of)), "no traced step wrote them"
+        assert session.read_tail() == tail and session.tail_parts == parts, "the tail is judged in every part it was judged in"
+        session.close()
+        assert session.draft_passes is None, "and it still goes with the sequences"
+
+
+@pytest.mark.cpu_only_test
 def test_a_declined_capture_of_the_drafter_passes_leaves_them_launched_from_python(monkeypatch):
     """An installation that declines the capture of the drafter's passes: the verify step and the prompt's step stay
     recorded, both sequences of the passes are released, the passes are launched from Python with the sentence that
