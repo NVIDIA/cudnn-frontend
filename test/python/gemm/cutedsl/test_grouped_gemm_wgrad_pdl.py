@@ -59,6 +59,7 @@ def _require_sm100():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_pdl_options_accepted_by_every_kernel():
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode, WGradInputOrder
@@ -95,6 +96,7 @@ def _mxfp8_kernel_classes():
     return stock, descriptor_free
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_pdl_mode_kernel_rejections():
     """pdl_mode on the MXFP8 kernel classes (SM100/SM103 and their Rubin subclasses): a known value; a non-default mode
@@ -122,6 +124,7 @@ def test_pdl_mode_kernel_rejections():
         assert cls(**common, use_pdl=True, pdl_mode="trigger_then_wait_at_exit").pdl_mode == "trigger_then_wait_at_exit"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_bf16_pdl_mode_kernel_rejections():
     """pdl_mode on the BF16 kernel classes (stock and wide): a known value; a non-default mode needs use_pdl and excludes
@@ -170,6 +173,7 @@ def _cpu_mxfp8_sample(experts=4, m=256, n=256, tokens=1024):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_pdl_mode_and_scheduler_counter_api_rejections(monkeypatch):
     """The class API refuses what the kernels would, on both backends: at construction, a bad pdl_mode and a caller

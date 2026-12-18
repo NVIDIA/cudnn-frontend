@@ -13,7 +13,7 @@ from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm107.d512_half_contract import LEGACY_ROW, ROLE_SPLIT, TWO_BY_TWO, explicit_geometry
 from sdpa.frost.test_sdpa_fwd_d512_implementation_contract import facts as _facts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 
 

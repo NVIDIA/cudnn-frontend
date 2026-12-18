@@ -382,6 +382,7 @@ def test_frost_norm_layout():
     _entry(full=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("sm_count", [68, 108, 148])
 def test_batchnorm_geometry_bounds(monkeypatch, sm_count):
@@ -411,6 +412,7 @@ def test_batchnorm_small_sm_count_fallback(monkeypatch):
     assert _check_case(case, dtypes=DTYPES)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("has_beta", [False, True])
 def test_layernorm_cga_workspace_uses_cluster_size(monkeypatch, has_beta):
@@ -453,6 +455,7 @@ def test_batchnorm_nhwc_single_part_preserves_layout(monkeypatch):
     assert set(compiled) == {"_bn_nhwc_host", "_bn_bwd_nhwc_host"}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_batchnorm_nchw_inference_avoids_training_guard(monkeypatch):
     from cudnn.norm.fprop.kernels import batchnorm_nchw_sm100 as nf

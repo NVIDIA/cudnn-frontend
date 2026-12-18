@@ -11,7 +11,7 @@ import pytest
 from cudnn.sdpa.fwd import config_sm100, prepared
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 
 def _facts(**changes):

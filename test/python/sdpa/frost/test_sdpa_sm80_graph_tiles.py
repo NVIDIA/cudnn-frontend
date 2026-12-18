@@ -66,6 +66,7 @@ def _facts(d=192, dv=128, mode="dense", causal=False):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d,dv,m,n",
     _POINTS
@@ -88,6 +89,7 @@ def test_explicit_graph_geometry(d, dv, m, n, mode):
     assert engines.SdpaFwdKnobs.from_public(knobs.to_public()) == knobs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d,dv,kw,label",
     [
@@ -105,6 +107,7 @@ def test_unsupported_geometry_declines(d, dv, kw, label):
     assert reason is not None and label in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mode", ["dense", "paged", "thd"])
 def test_split_geometry_requires_dense_queries(mode):
     knobs = engines.SdpaFwdKnobs(tile_m=64, tile_n=64, cga=1, sched_policy=0, split_kv=2)
@@ -115,6 +118,7 @@ def test_split_geometry_requires_dense_queries(mode):
         assert reason is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [1, 3, 12, 128])
 @pytest.mark.parametrize("mode", ["dense", "paged", "thd"])
 def test_pack_geometry_crosses_tile_boundaries(group, mode):
@@ -129,11 +133,13 @@ def test_pack_geometry_crosses_tile_boundaries(group, mode):
         assert engines.mismatch(_CAPS, facts, replace(knobs, tile_m=None, tile_n=None)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_pack_geometry_keeps_unsupported_widths_a_decline():
     reason = engines.mismatch(_CAPS, _facts(584, 512), engines.SdpaFwdKnobs(pack_gqa=True))
     assert reason is not None and "envelope" in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mode", ["dense", "thd", "paged"])
 @pytest.mark.parametrize("causal", [False, True])
 def test_default_and_scheduler_only_domains_stay_implicit(mode, causal):
@@ -149,6 +155,7 @@ def test_default_and_scheduler_only_domains_stay_implicit(mode, causal):
         assert all(p.knobs.tile_m is p.knobs.tile_n is p.knobs.cga is None for p in plans)
 
 
+@pytest.mark.cpu_only_test
 def test_explicit_tiles_keep_feature_and_layout_gates():
     knobs = engines.SdpaFwdKnobs(tile_m=64, tile_n=64, cga=1)
     assert "natural scheduler" in engines.mismatch(_CAPS, _facts(mode="thd"), replace(knobs, sched_policy=1))

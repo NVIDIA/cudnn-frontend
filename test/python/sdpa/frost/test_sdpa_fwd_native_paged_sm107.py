@@ -36,7 +36,7 @@ class TestNativeD512HalfPaged:
     test_dense = staticmethod(_checks.test_dense)
     test_boundaries = staticmethod(_checks.test_boundaries)
     test_determinism = staticmethod(_checks.test_determinism)
-    test_admission_and_config_boundaries = staticmethod(_checks.test_admission_and_config_boundaries)
+    test_admission_and_config_boundaries = staticmethod(pytest.mark.cpu_only_test(_checks.test_admission_and_config_boundaries))
 
 
 @pytest.mark.L0
@@ -54,7 +54,7 @@ class TestNativeD576Half:
 
     test_shared_mla_record = staticmethod(_checks.test_shared_mla_record)
 
-    test_admission = staticmethod(_checks.test_admission)
+    test_admission = staticmethod(pytest.mark.cpu_only_test(_checks.test_admission))
 
     test_paged = staticmethod(_checks.test_dense)
     test_nonpaged = staticmethod(_checks.test_nonpaged)

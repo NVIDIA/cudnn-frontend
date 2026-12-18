@@ -39,7 +39,7 @@ if requirement_error:
     pytest.skip(requirement_error, allow_module_level=True)
 pytest.importorskip("cutlass")
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 from cudnn.gemm.frost import ln_prologue as sub  # noqa: E402
 import ln_dual_gemm_proj_instance as proj  # noqa: E402  -- the test-local projection instance of the substrate (this directory)

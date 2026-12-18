@@ -16,7 +16,7 @@ from cudnn.sdpa.bwd.heuristics import _DEFAULT_TILE_RESOLVERS, default_knobs, re
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]  # mismatch() declines every row without the DSL
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]  # mismatch() declines every row without the DSL
 
 
 @pytest.fixture(autouse=True)

@@ -58,6 +58,7 @@ def _import_api_module(module_path: str):
     return importlib.import_module(module_path)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "api_module_path,default_module_path,default_kernel_name,rubin_filename",
@@ -112,6 +113,7 @@ def test_is_sm107_device_gating(
         assert api_base.get_device_type() == "rubin"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "api_module_path,default_module_path,default_kernel_name,rubin_filename",
@@ -137,6 +139,7 @@ def test_get_rubin_kernel_lazy_import(
         assert rubin_kernel.FIX_PAD_SIZE == 256
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "api_module_path,default_module_path,default_kernel_name,rubin_filename",
@@ -172,6 +175,7 @@ def test_kernel_selection_uses_rubin_on_sm107(
     assert selected is default_kernel
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_quant_has_rubin_compile_branches():
     """Quant adapts compile/execute kwargs on Rubin; keep this contract covered."""
@@ -184,6 +188,7 @@ def test_grouped_gemm_quant_has_rubin_compile_branches():
     assert "if self._is_rubin_kernel:" in source
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "kernel_path",
@@ -200,6 +205,7 @@ def test_grouped_gemm_quant_kernels_support_optional_prob(kernel_path):
     assert "if cutlass.const_expr(self.has_prob):" in source
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "ab_dtype_name,sf_dtype_name,sf_vec_size,expected",
@@ -233,6 +239,7 @@ def test_grouped_gemm_wgrad_rubin_quantization_validation(
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_wgrad_rubin_tmem_plan_rejects_invalid_sf_vector():
     pytest.importorskip(

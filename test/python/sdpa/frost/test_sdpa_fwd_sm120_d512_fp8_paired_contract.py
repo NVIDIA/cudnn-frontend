@@ -13,7 +13,7 @@ from cudnn.sdpa.fwd.kernels.sm120.d512_fp8_paired import contract as fp8_wide
 from cudnn.sdpa.fwd.kernels.sm120.d512_mxfp8_paired import contract as mxfp8_wide
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 # contract, quantization flags, legacy id, explicit id
 OWNERS = {

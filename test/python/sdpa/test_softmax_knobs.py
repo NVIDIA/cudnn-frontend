@@ -18,7 +18,7 @@ import pytest
 from sdpa import softmax_knobs as sk
 from sdpa.random_config import ExecConfig
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 HALF = cudnn.data_type.HALF
 DEFAULT, HALF_SET, FOLD_SET, BOTH = (None, False), (HALF, False), (None, True), (HALF, True)
