@@ -434,7 +434,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
       and is `RouteRefused` by name elsewhere. The drafter's cache is taken in either layout: the call asks the
       cache how a call takes it that writes through the accessors (`cache.for_write`), and a pool of pages, whose
       tables hold the rows of the two row counts of a step, takes the rows of a part without them -- held to one
-      buffer per sequence at calls of 1, 2, 63, 64, 65 and 8,191 rows. The call has a provider table of its own
+      buffer per sequence at calls of 1, 2, 62, 63, 64, 65, 8,190 and 8,191 rows (a size around a page and the
+      largest, read as the rows of a call and as the tokens of its part). The call has a provider table of its own
       (`DRAFT_WRITE_PROVIDERS`: every block its reference chain, at 1 to 8,191 rows; the drafter's own rows serve a
       pass at the row counts of a step) and a plan per size of the call (`Session.write_plan`): the full chunk's
       is resolved with the session's, printed under the drafter's table and first launched with the load, another

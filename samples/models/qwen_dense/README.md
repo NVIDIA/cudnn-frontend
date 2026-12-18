@@ -3129,8 +3129,8 @@ its prompt on route `decode-step`. The drafter's cache is taken in either layout
 and slot rows of the two row counts of a step; the call behind a pass has the rows of a part, writes through the
 accessors of the cache and reads no table, so it takes the pool at its own rows without them
 (`PagedKvCache.for_write`), and a block that asked such a pool for the rows of its tables would be refused by the
-count. At calls of 1, 2, 63, 64, 65 and 8,191 rows the pool holds, read through the accessors, the bytes of one
-buffer per sequence. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
+count. At calls of 1, 2, 62, 63, 64, 65, 8,190 and 8,191 rows the pool holds, read through the accessors, the
+bytes of one buffer per sequence. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
 `decode-step`, on one load -- the parts, the position, what every layer stands on, the last row, the first new token,
 the drafter's cache behind the prompt with zeros from the last prompt position on, the window, the greedy ids, the
 kept count and the drafter's proposals of every step behind the prompt, and the drafter's cache at the end --, gated

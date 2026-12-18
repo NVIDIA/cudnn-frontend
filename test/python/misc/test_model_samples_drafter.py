@@ -1558,9 +1558,11 @@ def test_a_pass_over_several_rows_is_that_many_passes_of_one_row():
 
 
 #: the rows of the drafter's call behind a prompt pass the two cache layouts are held to one another at -- a count the
-#: tables of a pool have no rows for, three around a page of 64 positions, and the call behind the largest pass of 8,192
-#: rows -- each with the positions the call starts at: 0, and behind a prefix that passes of one row wrote
-WRITE_ROWS = {2: (0, 63), 63: (0, 1), 64: (0, 3), 65: (0, 63), 8191: (0, 1)}
+#: tables of a pool have no rows for, four around a page of 64 positions, and the calls behind the largest pass of 8,192
+#: rows and behind a part of one row less -- each with the positions the call starts at: 0, and behind a prefix that
+#: passes of one row wrote.  Both readings of a size are here: the rows of the call (2, 63, 64, 65, 8,191) and the
+#: tokens of its part, whose call has one row less (62, 63, 64 and 8,190 beside the call of one row of a part of two)
+WRITE_ROWS = {2: (0, 63), 62: (0, 1), 63: (0, 1), 64: (0, 3), 65: (0, 63), 8190: (0, 1), 8191: (0, 1)}
 
 
 @pytest.mark.parametrize("rows", list(WRITE_ROWS))
