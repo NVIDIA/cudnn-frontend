@@ -34,6 +34,19 @@ weights:
   and a verify step on reference chains, fed the same tokens -- by the rule of the run's token line; the same
   route with the pass on reference chains is printed beside it for scale.
 
+The attention layer of these passes is on a kernel row too where a row of the gated attention block serves it -- the same
+GPU class, this stack, one sequence and four: every case of these cells there.  A pass then carries both kernel rows,
+and what counts the rows of a pass counts both (``_kernel_rows``, read from the run's own table of a pass): the line
+``blocks of a pass`` holds the block's row beside the operation's (and beside the in-projection's, in a pass of at most 32
+rows: counted from the plans of the case's passes), each judged in its band at every call; the
+ids of the pass as the run makes it are held to the other side's on the line ``next token``, one more gated line;
+and the traced pass holds the block's kernels of a call in the order of its row with nothing between them.  One pass of
+these cells is not on the block there: the hand-over's pass on the state of a session of verify steps.  The block
+writes the cache of the session that planned it, through that state's page table, and a state has the table where a
+block of its own session's plans reads it: on this stack no block of a session of verify steps does.  The attention
+layer of that pass runs on its reference chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``;
+on the sample's stack, where such a state has the table, they hold a step of several tokens behind a pass on the block.
+
 The cells run where the row serves: the run reads that from the sample's own table -- the GPU class, the stack and the
 head counts the row claims -- and with the CuTe DSL the operation's engine needs.  Elsewhere they skip by the run's own
 line -- uncovered there, not passing.  What a passing cell shows goes to the routing record (``frost_routing.measured``):
@@ -61,6 +74,9 @@ LONGEST = "longest"  # in a case: the tokens per sequence of the longest pass at
 SMALLER = 1024  # the rows of the smaller passes the longest pass is held to
 LAYERS = 4  # the last four layers of the published order: three linear-attention layers and one attention layer
 RECURRENT = 3  # ... the linear-attention layers among them: the calls of the operation in a pass
+ATTENTION = 1  # ... and the attention layers: the calls of the gated attention block in a pass, where a row of it serves the layer
+OTHER = "attention.prompt"  # the block of that layer
+OTHER_BAND = "attention_block_extend"  # ... and the band of its kernel row
 
 
 #: in a program, behind the plan of the pass: a run whose pass is not on the row of the operation ends in the sample's own
@@ -229,6 +245,41 @@ def _resolved(out, cases):
     return [[int(found.group(1)) if tokens == LONGEST else tokens for tokens in calls] for calls in cases]
 
 
+def _kernel_rows(out):
+    """The kernel rows of the passes of a run, read from its own table of a pass: the row of the operation -- a run without
+    it ends in the sample's ``SKIP`` -- and, where the table names the gated attention block for the attention layer,
+    the row of that block."""
+    return [BLOCK] + ([OTHER] if area._pass_has_the_block(out.splitlines()) else [])
+
+
+def _rows_text(rows):
+    """How the line ``blocks of a pass`` counts ``rows`` kernel rows, every one inside its band."""
+    return f"{len(rows)} of {len(rows)} kernel row{'s' if len(rows) > 1 else ''} of the passes"
+
+
+def _the_other_row_holds(body, rows, calls):
+    """Of the lines ``body`` of a comparison whose passes have the kernel rows ``rows``: where the gated attention block is
+    one of them, its line per side -- inside its band, with ``calls`` calls each, the four cosines above the band's --;
+    where it is not, no line of it."""
+    judged = [line for line in body if line.split()[:1] == [OTHER] and "[band: " in line]
+    if OTHER not in rows:
+        assert not judged, f"the attention layer of this pass is its reference chain: {judged}"
+        return
+    assert len(judged) == len(calls) and all(line.endswith(f"[band: {OTHER_BAND}]  PASS") for line in judged), judged
+    assert [int(line.split()[1]) for line in judged] == list(calls), f"one call of the block an attention layer and pass: {judged}"
+    for line in judged:
+        cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", line)]  # the branch, the gated output, the key rows, the value rows
+        assert len(cosines) == 4 and min(cosines) > 0.999, line
+
+
+def _the_traced_pass_holds(line, rows, recurrent=RECURRENT):
+    """Of the line of a traced pass that was observed: every call of the operation launched kernels of its engine; and where
+    the gated attention block is a kernel row of the pass, its exact kernels were held in the order of its row."""
+    assert f"; {recurrent} of {recurrent} calls of an operation with an engine of its own launched its kernels" in line, line
+    several = f"; the exact kernels of {ATTENTION} call of several held in the order of their row, with nothing between them"
+    assert (several in line) == (OTHER in rows), line
+
+
 def _case(out, sequences, calls):
     """The lines of one case of ``PASS_PROGRAM`` in a run's output: its header and its named lines."""
     lines = out.splitlines()
@@ -242,24 +293,29 @@ def _case(out, sequences, calls):
 def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRENT):
     """What a case whose every part is a pass shows: ``parts`` is the text of its parts; -> what the record keeps of it."""
     header, body, named = _case(out, sequences, calls)
+    rows = _kernel_rows(out)
     several = f"{sequences} sequence{'s' if sequences > 1 else ''}"
     assert body[0] == f"prompt passes against decode steps ({several}, a prompt of {sum(calls)} tokens fed as {parts}; {layers} layers)", body[0]
-    assert header.endswith(": 7 lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
+    gated = 7 + (OTHER in rows)  # the seven lines of the held pass; and, with the gated attention block, the ids of the pass as the run makes it
+    assert header.endswith(f": {gated} lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
     # the operation at every layer and part, against the chain from the chain's own state -- and beside its row that of the
-    # in-projection, where a part is a pass of at most 32 rows on compute capability 10.0: every kernel row of the plans of the
-    # case's passes, as the run counted them from those plans, inside its band -- and no other count
+    # in-projection, where a part is a pass of at most 32 rows on compute capability 10.0, and that of the gated attention block,
+    # where it serves the attention layer: every kernel row of the plans of the case's passes, as the run counted them from
+    # those plans, inside its band -- and no other count
     planned = re.search(r"^\[op\] case rows: the plans of its passes have (\d+) kernel rows \((.*)\)$", "\n".join(body), re.MULTILINE)
     assert planned and BLOCK in planned.group(2).split(", "), "the run prints the kernel rows of the plans of the case's passes, the operation's among them"
-    rows = int(planned.group(1))
+    planned_rows = planned.group(2).split(", ")
+    assert int(planned.group(1)) == len(planned_rows) and (OTHER in planned_rows) == (OTHER in rows), planned.group(0)
     assert named["blocks of a pass"].startswith(
-        f"  blocks of a pass  {rows} of {rows} kernel row{'s' if rows != 1 else ''} of the passes inside their bands against the fp64-accumulated reference chain, "
-    ), named["blocks of a pass"]
+        f"  blocks of a pass  {_rows_text(planned_rows)} inside their bands against the fp64-accumulated reference chain, "
+    ), f"every kernel row of the plans of the case's passes, and no other: {named['blocks of a pass']}"
     assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     count = len(parts.split(" + ")) if " x " not in parts else int(parts.split(" x ")[0])
+    _the_other_row_holds(body, rows, [ATTENTION * count])
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS"), judged
     assert int(judged[0].split()[1]) == recurrent * count, f"one call of the operation a linear-attention layer and part: {judged[0]}"
     assert "; every other slot untouched; conv history equal; " in judged[0], judged[0]
@@ -279,13 +335,18 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     equal = re.search(r"the ids behind (\d+) of (\d+) parts equal; ", handed)
     assert equal and int(equal.group(1)) == int(equal.group(2)) == count, handed
     assert "printed and not gated: no band is declared for it" in handed, "the distance of the recurrent states is printed, never gated"
+    if OTHER in rows:  # the gated attention block in the pass: the ids of that feed are a gate of their own
+        chosen = f"  next token        the ids behind the prompt and behind each of its {count} part{'s' if count > 1 else ''} are those of the decode steps"
+        assert named["next token"] == f"{chosen}    PASS", named["next token"]
+    else:
+        assert "next token" not in named, named["next token"]
     # one traced pass: every call of the operation launched kernels of its engine.  Without the profiler's records the line says so and the
     # record of the cell reads NOT OBSERVED, as in the other GPU cells of the sample: uncovered there, not passing
     kernels = [line for line in body if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {recurrent} of {recurrent} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
+        _the_traced_pass_holds(kernels[0], rows, recurrent)
         launched = [line for line in body if line.startswith(f"    {BLOCK} (layer") and f": {ENTRY} launched " in line]
         assert launched and all(line.endswith(" of cuDNN Frontend a call (printed, not gated)") for line in launched), launched
     return (
@@ -362,7 +423,9 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     full = int(found.group(1))
     count = full // SMALLER
     assert full % SMALLER == 0 and count > 1, "the longest pass is several passes of the smaller session"
-    assert f"[op] sizes 1 x {full} tokens: 7 lines gated by their bytes or integers" in lines, "both sides held: every line gated"
+    rows = _kernel_rows(out)
+    gated = 7 + (OTHER in rows)  # the seven lines of the held passes; and, with the gated attention block, the ids of the one pass as the run makes it
+    assert f"[op] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers" in lines, "both sides held: every line gated"
     start = lines.index(
         f"prompt passes against smaller prompt passes (1 sequence, a prompt of {full} tokens fed as {full:,} tokens against {count} x {SMALLER:,} tokens; {LAYERS} layers)"
     )
@@ -374,8 +437,8 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
     assert [line.split(" inside their bands ")[0] for line in of_sides] == [
-        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {full:,} tokens per sequence",
-        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {SMALLER:,} tokens per sequence",
+        f"  blocks of a pass  {_rows_text(rows)} of up to {full:,} tokens per sequence",
+        f"  blocks of a pass  {_rows_text(rows)} of up to {SMALLER:,} tokens per sequence",
     ], of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
@@ -385,16 +448,21 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     assert all(len(pair) == 2 and all(0.0 <= ratio < 2e-2 for ratio in pair) for pair in ratios), f"inside the operation's band at both sizes: {judged}"
     assert all("; every other slot untouched; conv history equal; " in line for line in judged), judged
     assert all("; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in line for line in judged), judged
+    _the_other_row_holds(body, rows, [ATTENTION, ATTENTION * count])
     handed = named["hand-over"]
     assert handed.endswith("; attention caches: every row behind the prompt byte-identical to the smaller passes'    PASS"), handed
     assert "against the smaller passes as they are held above: the ids behind 1 of 1 part ends both sides share equal; " in handed, handed
+    if OTHER in rows:  # the gated attention block in the passes: the ids of the one pass as the run makes it are a gate of their own
+        chosen = "  next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, are those of the smaller passes    PASS"
+        assert named["next token"] == chosen, named["next token"]
+    else:
+        assert "next token" not in named, named["next token"]
     kernels = [line for line in lines if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels (1 x {full} tokens)" in kernels[0], kernels[
-            0
-        ]
+        _the_traced_pass_holds(kernels[0], rows)
+        assert kernels[0].endswith(f" launched its kernels (1 x {full} tokens)    PASS"), kernels[0]
     frost_routing.measured(
         "model sample qwen_dense prompt pass on the operation, 1 sequence: the longest pass against smaller passes",
         f"{full:,} tokens against {count} x {SMALLER:,}: rms ratios {ratios[0][0]:.2e} (rows), {ratios[0][1]:.2e} (state) in the one pass, {ratios[1][0]:.2e} "
@@ -494,11 +562,19 @@ recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
 
 def routed(plan, name):
     # the pass of ``plan`` on the state of the verify session -- token 0 of its slots --, then the reference's tokens through the
-    # fused decode step and ONE fused verify step, all on what the pass left
+    # fused decode step and ONE fused verify step, all on what the pass left.  That state is laid out for the plans of the verify
+    # session, and on this stack no block of them reads a page table: the state has none.  A block of ``plan`` that reads one -- the
+    # gated attention block, where a row of it serves the attention layer -- writes the cache of the session that planned it and is
+    # not handed this state: its layer runs on the reference chain here, and the line says so.  The decode steps behind a pass on
+    # that block are those of the run above
+    serving = dict(plan)
+    for block in [block for _, block, _, _, part in plan.parts() if getattr(part, "attended_tables", False)]:
+        serving[block] = chains[block]
+        say(f"[hand-over] on the state of the verify session {{block}} of the pass on {{name}} runs on its reference chain: the state has no page table")
     verify.reset(fresh=True)
     state = verify.state
     ids = torch.stack(prompts).to("cuda:0").reshape(-1)
-    first = tuple(t.clone() for t in model.prompt_pass(lambda block, layer, *operands: plan[block](*operands), verify.weights, state, ids, PASS))
+    first = tuple(t.clone() for t in model.prompt_pass(lambda block, layer, *operands: serving[block](*operands), verify.weights, state, ids, PASS))
     for ids in fed:
         verify.prefill([ids[i : i + 1] for i in range(SEQUENCES)])
     verified = verify.verify(window, accept=TOKENS - 1)
@@ -522,8 +598,9 @@ def routed(plan, name):
     return ok
 
 
+chains = session.reference_pass_plan(PASS)
 passed = routed(session.pass_plan(PASS), "the operation") and passed
-routed(session.reference_pass_plan(PASS), "reference chains (for scale)")
+routed(chains, "reference chains (for scale)")
 if passed and own.unobserved:
     say(f"[hand-over] RAN fe-entries stack (kernels not observed: {{own.unobserved}})")
 else:
@@ -538,7 +615,9 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     past the first page of the attention cache.  The run: twelve decode steps behind the pass under the run's own
     checks, which judge the row in the pass they feed again and trace that pass on its own.  The hand-over: the same
     pass on a state of six tokens per sequence, three decode steps and one verify step of six tokens behind it,
-    against the reference route fed the same tokens."""
+    against the reference route fed the same tokens.  Where the gated attention block serves the attention layer of
+    the run's pass, that layer of the hand-over's pass is on its reference chain: on this stack the state of a session
+    of verify steps has no page table for the block (the run's line says so, and the line is held)."""
     sequences, tokens, run, steps, window = 1, 65, 12, 3, 6
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
     fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"))
@@ -548,20 +627,26 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert f"checks (1 sequence, {run} steps: {run} decode; behind a prompt of {tokens} tokens fed as {tokens} tokens)" in lines
     assert sum(line.startswith("  replay  ") and line.endswith("    PASS") for line in lines) == 1
     assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
+    rows = _kernel_rows(out)
     blocks = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]
     assert len(blocks) == 1 and blocks[0].endswith(
-        "1 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+        f"{len(rows)} of {len(rows)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
     ), blocks
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
     assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], judged[0]
+    _the_other_row_holds(lines, rows, [ATTENTION])  # the gated attention block, where it serves the attention layer: judged in the pass fed again too
     assert f"    the prompt's passes: {tokens} tokens fed as {tokens} tokens in front of the traced window, their kernels not observed" in lines
     kernels = [line for line in lines if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
-    # the hand-over: the fused decode step and the fused verify step on what the operation wrote
+        _the_traced_pass_holds(kernels[0], rows)
+    # the hand-over: the fused decode step and the fused verify step on what the operation wrote.  Its pass has the attention layer on
+    # the reference chain where the block serves that layer in the run: said once, for the pass on the operation, and nowhere else
+    moved = [line for line in lines if line.startswith("[hand-over] on the state of the verify session ")]
+    said = f"[hand-over] on the state of the verify session {OTHER} of the pass on the operation runs on its reference chain: the state has no page table"
+    assert moved == ([said] if OTHER in rows else []), moved
     handed = [line for line in lines if line.startswith("[hand-over] ") and " behind a pass on the operation: " in line]
     assert len(handed) == 4, handed
     assert handed[0].startswith("[hand-over] the first new token behind a pass on the operation: ") and handed[0].endswith("    PASS"), handed[0]

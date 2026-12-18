@@ -105,7 +105,7 @@ arbitrary user callbacks.
 | `pygraph.sdpa` with numerical note `BATCH_INVARIANT` | fprop | FP16 or BF16 Q/K/V/O; FP32 Stats. On SM100 / SM103 also E4M3 or E5M2 K/V with FP16 or BF16 Q/O at D64 and D128, optionally with per-tensor or per-(token, KV head) `descale_k` / `descale_v`, and at D256 with optional per-tensor or per-(token, KV head) descales, and FP4_E2M1 K/V with E4M3 block scales at D64, D128 and D256 (per-key and block scales: dense K/V, or paged K/V under dense or THD Q; per-key scales at D64 and D128 also ragged K/V under THD Q, sharing K/V's ragged offsets). On SM90 also E4M3 or E5M2 K/V with FP16 or BF16 Q/O at D64 and D128, optionally with per-tensor or per-(token, KV head) `descale_k` / `descale_v`, and FP4_E2M1 K/V with E4M3 block scales (per-key and block scales: dense K/V, or paged K/V; per-key scales also ragged K/V under THD Q, sharing K/V's ragged offsets). On SM107 the same as on SM100 / SM103, except per-(token, KV head) descales and FP4_E2M1 K/V at D256 |  Supported for the tested configurations ([SM90 batch-invariant SDPA forward](#sm90-batch-invariant-sdpa-forward)) | Supported on SM100 and SM103 for the tested configurations, D64, D128 and D256; the `prefill_optimized` class at D64 and D128 ([SM100 / SM103 batch-invariant SDPA forward](#sm100--sm103-batch-invariant-sdpa-forward)) | Supported for the tested configurations, D64, D128 and D256, the SM100 class's bits; no `prefill_optimized` class ([SM100 / SM103 batch-invariant SDPA forward](#sm100--sm103-batch-invariant-sdpa-forward)) |
 | `ops.mxfp8_quantize_forward`, `ops.mxfp4_quantize_forward`, `ops.nvfp4_quantize_forward` (per tensor and per token, standard NVFP4 and exact 4over6 MAE/MSE with E4M3 max 448/256) | fprop | BF16, FP16 and FP32 inputs. E4M3 or E2M1 codes with UE8M0 or E4M3 scales in the 128x4, 8x4 and linear layouts | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
 | `ops.nvfp4_qdq_forward`, `ops.nvfp4_qdq_grouped_forward` | fprop | BF16 and FP16 inputs/outputs (1x16 standard NVFP4 and Four Over Six MAE/MSE, E4M3 max 256/448, exact and FP16 error; optional FP32 amax) | Unsupported | Supported on SM100 and SM103 for the tested configurations | Unverified at runtime (compiles for `sm_107a`) |
-| `ops.moe_forward` with `batch_invariant=True` (weights from `ops.moe_prepare_weights`) | fprop | BF16, per-tensor E4M3, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 weights with MXFP8 activations. BF16 output. | Unsupported | Replay and batch invariance supported for tested SM100 configurations, including slot-order combine at `top_k=3`. SM103 unverified | Unverified |
+| `ops.moe_forward` with `batch_invariant=True` (weights from `ops.moe_prepare_weights`) | fprop | BF16, per-tensor E4M3, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 weights with MXFP8 or BF16 activations. BF16 output. | Unsupported | Replay and batch invariance supported for tested SM100 configurations, including slot-order combine at `top_k=3`. SM103 unverified | Unverified |
 | `ops.kimi_delta_attention_forward`, `ops.kimi_delta_attention_extend_forward` and `ops.kimi_delta_attention_verify_forward` with `batch_invariant=True`, `ops.kimi_delta_attention_accept_tokens`, `ops.kimi_delta_attention_reset_state` ([usage](/operations/LinearAttention/batch_invariant_recurrent_kda), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_recurrent_kda.md)) | fprop | BF16 Q/K/V/G/beta, FP32 `A_log` and `dt_bias` (fused L2-norm, bounded sigmoid gate and beta sigmoid, head dim 128), BF16 output, FP32 boundary state pool `[slots, H, 128, 128]`, optional stateless BF16/FP32 16-token `state_checkpoints` | Unsupported | Supported on SM100 for the tested configurations (prefill, chunked prefill, decode, open-chunk extend, speculative verify/accept, and stateless checkpoints). SM103 unverified | Unverified |
 | `ops.gated_delta_net_forward` with `batch_invariant=True` (`gdn.bf16.c64`, pooled prefill / span / decode and stateless `train_states`; [usage](/operations/LinearAttention/batch_invariant_gated_delta_net), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_gated_delta_net.md)) | fprop; bprop unsupported | BF16 Q/K/V (`head_dim=128`, `HV % HQ == 0`, in-kernel Q/K L2-norm), FP32 log-domain `g` and `beta`, BF16 output, FP32 64-token boundary state pool and `train_states` | Unsupported | Supported on SM100 for the tested configurations (replay, batch/slot invariance, prefill/span/decode equivalence, and stage hand-back warm stress). SM103 unverified | Unverified |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
@@ -163,11 +163,11 @@ arbitrary user callbacks.
 | `MoeEp.training_wgrad` | wgrad | MXFP8 E4M3 operands, BF16 or FP32 dW | Unsupported | Unsupported | Supported for the tested configurations. Replay, expert invariance and warm stress passed. |
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 E4M3 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
-| `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Supported | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`, Unverified at `(5120, 6144)` | Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`; Unverified at `(5120, 6144)` |
-| `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported | Supported |
+| `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at the per-row FP8 forms (`quant="e4m3_row"`), Unverified at the other forms | Supported at the per-row FP8 forms (`quant="e4m3_row"`); Unverified at the other forms |
+| `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported | Supported |
 | `GatedNormQuantPrefill` (gated RMSNorm per head of 128 + static FP8 quantization for prompt rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes under one static FP32 scale, optionally the BF16 output; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -180,6 +180,7 @@ arbitrary user callbacks.
 | `simplified_sparse_attention_forward_jax` | bprop | BF16 Q/K/V and indexer gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
 | `dense_indexer_kl_forward`, `use_kf=False` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unverified | SM100: Replay only; SM103: Replay only | Unverified |
 | `dense_indexer_kl_forward`, `use_kf=True` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
+| `qsa_select_forward` with `deterministic=True` | fprop only | BF16, FP16, E4M3 | Not guaranteed for slot order. Selected (block ID, score) pairs matched bitwise on the tested WGMMA chunks. | BF16 and E4M3 unverified, FP16 unsupported | BF16 and E4M3 unverified, FP16 unsupported |
 | `qsa_forward` | fprop | BF16, FP16 | Replay only | Replay only | Replay only |
 | `qsa_backward`, `qsa_indexed_backward` | bprop | BF16, FP16 | Replay only | Replay only | Replay only |
 | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | fprop, bprop | BF16, FP16 | Replay only | Replay only | Unsupported |
@@ -271,12 +272,12 @@ arbitrary user callbacks.
 | `pygraph.sdpa_backward`, explicit FROST SM100 D512 role-split and 2x2 owners | bprop | matching FP16/BF16 inputs and gradients | Unsupported for these engines | Unverified for general batch invariance; fixed-plan repeatability verified on SM100 in tested configurations; SM103 unverified | Unsupported for these engines |
 | `pygraph.sdpa_backward`, fixed D256 and D192/V128 half implementations (20607, 20610, 20632, 20633), within final GEMM chunk-grid bounds | bprop | matching FP16/BF16 inputs and gradients | Unsupported for these engines | SM100: repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance and SM103 unverified | Supported with `use_deterministic_algorithm` on dense graphs (20632, 20633; a deterministic THD graph is declined) and on 20610; repeatability and batch isolation verified at causal S=257, MHA/GQA; 20632 THD graphs read every port's bound ragged offsets (padded layouts included): a sequence's gradient bytes are unchanged when its origins move or a neighbor's dO changes, and rebinding new origins replays under CUDA Graphs (tested configurations); general batch invariance unverified |
 | `pygraph.sdpa_backward`, fixed D256 implementation 20607 on head pairs below its native geometries and with a dense additive bias | bprop | matching FP16/BF16 inputs and gradients; bias in the input dtype or FP32 | Unsupported for this engine | SM100: repeatability and batch isolation verified at causal S=257 for D96 GQA and D200/V192 MHA without bias, D256 GQA with a per-cell bias and D160 MHA with a per-key FP32 bias; general batch invariance, packed THD envelope pairs and SM103 unverified | Unsupported for this engine |
-| `pygraph.sdpa_backward`, FROST D64/D128 deterministic pair (`sdpa_bwd_sm100_d128_pair`, 20629; dense compact BSHD, MHA/GQA/MQA) | bprop | matching FP16/BF16 inputs and gradients; FP32 Stats | Unsupported | Supported with `use_deterministic_algorithm`; also a ranked candidate, with the same bytes, for admitted graphs that do not request determinism; repeatability and batch isolation verified at causal S=257, MHA/GQA, on SM100 and SM103; general batch invariance unverified | Same contract as SM100/103; repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance unverified |
+| `pygraph.sdpa_backward`, FROST D64/D128 deterministic pair (`sdpa_bwd_sm100_d128_pair`, 20629; dense compact BSHD, MHA/GQA/MQA) | bprop | matching FP16/BF16 inputs and gradients; FP32 Stats | Unsupported | Supported with `use_deterministic_algorithm`; also a ranked candidate, with the same bytes, for the same graphs when they do not request determinism (D64, FP16 and windowed GQA/MQA included); repeatability and batch isolation verified at causal S=257, MHA/GQA, on SM100 and SM103; general batch invariance unverified | Same contract as SM100/103; deterministic request: repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance unverified. Ranked candidate without a deterministic request: unverified on SM107 |
 | `pygraph.sdpa` with `BATCH_INVARIANT` (O, FP32 Stats) feeding `pygraph.sdpa_backward(use_deterministic_algorithm=True)`, every plan the backward offers; dense BSHD and packed THD, causal, GQA, D64 / D128 / D256 ([pairing](#batch-invariant-forward-with-the-deterministic-backward)) | fprop, bprop | FP16/BF16; FP32 Stats; FP32 dSink | Replay only for dQ/dK/dV: repeatability and batch isolation verified on H200 (packed THD runs on the backend only); with a sink, dSink repeats on the FROST plan (dense) and is Not guaranteed on the backend plans | Replay only for dQ/dK/dV: repeatability and batch isolation verified on B200 and B300; with a sink, dSink repeats on the FROST plans and is Not guaranteed on the backend plans; backend packed THD with a sink needs cuDNN 9.26 or newer | Replay only for dQ/dK/dV at D64 / D128: repeatability and batch isolation verified on GR100 (cuDNN 9.27.0) and on VR NVL72 in CI (cuDNN 9.29); with a sink, dSink repeats on the FROST plans (dense) and is Not guaranteed on backend engines 17 and 7 |
 | `pygraph.sdpa_backward` with `sink_token` / `dSink_token` on a FROST row: SM80 / SM89 bodies, 20634, 20607, 20629, 20632, 20633, 20610 ([dSink](#attention-sinks-in-the-frost-backward)) | bprop | FP16/BF16; FP32 sink and dSink | dSink repeats bitwise on every launch (H100, dense; `sdpa_bwd_sm90` serves dense only); not batch invariant | dSink repeats bitwise on every launch (B200, B300; dense and packed THD); not batch invariant | dSink repeats bitwise on every launch (GR100, dense D128 / D256; the D128 / D256 rows serve no deterministic packed THD); 20610's D192/V128 sink cells, dense and packed THD, are unverified; not batch invariant |
 | `pygraph.sdpa_backward`, FROST SM107 D512 fixed implementation (20608) | bprop | matching FP16/BF16 inputs and gradients | Unsupported for this engine | Unsupported for this engine | Repeatability and batch isolation verified for dense causal D384 GQA / D512 MHA and for THD D512 GQA bottom-right causal at independent ragged offsets, in FP16/BF16; general batch invariance unverified; the graph does not advertise deterministic mode |
 | `pygraph.sdpa_fp8_backward` / `sdpa_mxfp8_backward`, fixed SM107 implementations (20605, 20606), within full-batch/whole-group GEMM grid bounds | bprop | E4M3 inputs with tensor/block scales; BF16 gradients in these checks | Unsupported for these engines | Unsupported for these engines | Fixed-plan repeatability, record rebuild and changed-input capture verified at causal D256, S=257, MHA/GQA; 20605 and 20606 (block-scaled P-b chain) THD graphs read every port's bound ragged offsets: padded layouts give each sequence the packed run's gradient bytes (and, on 20605, the same amax values), and rebinding new offsets takes effect on a built plan (tested configurations); general batch invariance unverified; deterministic-mode declarations unchanged |
-| `pygraph.sdpa_fp8_backward`, FROST D64 / D128 dK/dV + dQ pair (`sdpa_bwd_sm100_d128_fp8_pair`, 20622) | bprop | E4M3 payloads and FP32 tensor scales; E4M3/FP16/BF16 gradients | Unsupported | Supported with `use_deterministic_algorithm` (unwindowed D128, and D64 with or without a sliding window; the row sends every deterministic request to the pair): replay of dQ / dK / dV / amax bytes and batch isolation verified on SM100 and SM103 at causal GQA 2/1, S_q 17, S_kv 33 (D64 with a left window of 9); general batch invariance unverified | Same contract and checks, verified on SM107 |
+| `pygraph.sdpa_fp8_backward`, FROST D64 / D128 dK/dV + dQ pair (`sdpa_bwd_sm100_d128_fp8_pair`, 20622) | bprop | E4M3 payloads and FP32 tensor scales; E4M3/FP16/BF16 gradients | Unsupported | Supported with `use_deterministic_algorithm` (unwindowed D128, and D64 with or without a sliding window; the row sends every deterministic request to the pair): replay of dQ / dK / dV / amax bytes and batch isolation verified on SM100 and SM103 at causal GQA 2/1, S_q 17, S_kv 33 (D64 with a left window of 9); general batch invariance unverified. Also a ranked candidate for the same D64 graphs without a deterministic request, with the deterministic bytes (verified on SM100 for D64 E4M3, MQA with FP16 gradients and windowed GQA) | Deterministic request: same contract and checks, verified on SM107. Ranked candidate without a deterministic request: unverified on SM107 |
 | `pygraph.sdpa_mxfp8_backward`, FROST MXFP8 kernel pair (`sdpa_bwd_sm100_mxfp8_pair`, 20624; D64, D128, D192/V128) | bprop | E4M3 payloads and E8M0 block scales; FP16/BF16 gradients | Unsupported | Served with `use_deterministic_algorithm` (each kernel owns its output tiles); the deterministic graph passes the reference on SM100 and SM103; byte replay and batch invariance unverified by these tests | Same contract and check on SM107 |
 | `pygraph.sdpa_mxfp8_backward`, FROST D256 on SM100/103 (`sdpa_bwd_sm100_d256_mxfp8`, 20625), static or runtime (pass-by-value) `attn_scale` | bprop | E4M3 payloads and E8M0 block scales; FP16/BF16 gradients | Unsupported | Fixed-plan byte replay (eager and CUDA Graph, over stale NaN and finite outputs) verified at D256, S_q=257, S_kv=320, MHA and GQA 2/4/8, causal and unmasked, positive and negative scale; a runtime scale gives the static plan's bytes (SM100 and SM103, [record](../../test/python/determinism_goldens/README.md#sm100sm103-d256-mxfp8-backward-runtime-attn_scale--2026-12-10-pt)); batch invariance unverified | Served by `sdpa_bwd_sm107_mxfp8` (20606, row above); a runtime scale gives the static plan's bytes, dense and THD |
 | `pygraph.sdpa_fp8_backward`, FROST D256 on SM100/103 (20614) | bprop | E4M3/E5M2 payloads and per-tensor scales, E4M3/E5M2/FP16/BF16 gradients | Unsupported | Supported (tested compact BSHD configurations on both GPUs) | Unsupported for this engine at D256 |
@@ -864,8 +865,11 @@ for replay, batch-invariance, and stress-test results.
   such a row has unspecified bytes and leaves every other row as it is.
   SM100 is verified on cc 10.0 (148 SMs) with the committed goldens of that
   one runtime, recorded under CuTe DSL 4.8.0 and checked under both of its
-  compiler flavours. cc 10.3 and cc 10.7 have not been run, so SM103
-  and SM107 are unverified: the entry admits compute capability 10.x, the
+  compiler flavours. SM103 and SM107 are verified on cc 10.3 (a GB300, 152
+  SMs) and cc 10.7 (a VR200-class part, 212 SMs): replay, batch invariance
+  and locality, and two goldens committed for one runtime of each class,
+  recorded on an aarch64 host under CuTe DSL 4.8.0 compiling with CUDA 13.4.
+  The entry admits compute capability 10.x, the
   kernel compiles for the `sm_100a`, `sm_103a` and `sm_107a` targets, and
   cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are
   declined by type. A thread block is 768 threads and the kernel as compiled
@@ -898,8 +902,10 @@ for replay, batch-invariance, and stress-test results.
   verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
   VR200-class part, 212 SMs). `ProjectionGeometry(5120, 6144)` is verified on
   cc 10.0 only: the entry admits it on cc 10.3 and cc 10.7, where its replay
-  and batch-invariance cells have not been run. Goldens are committed for one
-  cc 10.0 runtime (all seven classes),
+  and batch-invariance cells have passed inside one session of the whole
+  suite and no golden of it is committed; its status there is left
+  Unverified until that class has a record of its own. Goldens are committed
+  for one cc 10.0 runtime (all seven classes),
   for two cc 10.3 runtimes (the first three classes on one, the classes of
   `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` on
   the other) and for one cc 10.7 runtime (those two classes); where a runtime
@@ -914,15 +920,18 @@ for replay, batch-invariance, and stress-test results.
   `ProjectionGeometry(5120, 17408)` at split 2. A row brings its own scale
   wherever it is placed, so the batch-invariance statement is the same one.
   The replay, batch-invariance and golden cells of these five classes are in
-  the suite. The five classes are verified on cc 10.0 only (148 SMs, one
+  the suite. The five classes are verified on cc 10.0 (148 SMs, one
   visible device), with CuTe DSL 4.8.0 compiling with CUDA 13.4 and with its
   CUDA 12.9 compiler flavor: replay and batch invariance at every row count
   1 .. 32, and fifteen goldens (five classes at three token tiles) committed
-  for that one cc 10.0 runtime and compared strictly under both flavors. The
-  entry admits the five classes on cc 10.3 and cc 10.7, where they have not
-  been run: their status is Unverified there. Another DSL version and an
-  aarch64 host were not run with the form either, and on a runtime other
-  than the recorded one the golden comparison is not covered. More than 32
+  for that one cc 10.0 runtime and compared strictly under both flavors. They
+  are verified on cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a VR200-class
+  part, 212 SMs) too, on aarch64 hosts with CuTe DSL 4.8.0 compiling with
+  CUDA 13.4: the same cells, and fifteen goldens committed for one runtime
+  of each of the two, whose operand and result hashes equal those of the
+  cc 10.0 files. Another DSL version was not run with the form, its CUDA 12.9
+  compiler flavor was run on cc 10.0 alone, and on a runtime other
+  than the recorded ones the golden comparison is not covered. More than 32
   rows, up to 8,192, run a grid of 32-row token tiles in one further
   rendering whose row count is a launch argument. Every thread block of the
   grid computes one token tile of one K slice as in a call of 32 rows and
@@ -949,10 +958,14 @@ for replay, batch-invariance, and stress-test results.
   verified on cc 10.0 (148 SMs)
   with the committed goldens of that one runtime, under both compiler
   flavours of CuTe DSL 4.8.0; the per-row FP8 forms ran there with the
-  others, and two of the eight goldens are theirs. cc 10.3 and cc 10.7 have
-  no golden set for any form (the suite ran there without the golden
-  comparison, the per-row FP8 forms included), so
-  SM103 and SM107 are unverified: the entry admits compute capability 10.x,
+  others, and two of the eight goldens are theirs. On cc 10.3 (a GB300, 152
+  SMs) and cc 10.7 (a VR200-class part, 212 SMs) the per-row FP8 forms are
+  verified: replay and batch invariance with the suite, and their two
+  goldens committed for one runtime of each class, recorded on an aarch64
+  host under CuTe DSL 4.8.0 compiling with CUDA 13.4. The other forms have
+  no committed golden on those two runtimes (their replay and
+  batch-invariance cases ran there), so SM103 and SM107 are unverified at
+  them. The entry admits compute capability 10.x,
   the kernel's rendering is pinned for the `sm_100a`, `sm_103a` and
   `sm_107a` targets, and cc 10.7 needs the DSL's CUDA 13 compiler flavour.
   SM90 and SM120 are declined by type. The bytes follow the part's
@@ -977,8 +990,11 @@ for replay, batch-invariance, and stress-test results.
   (`pdl`, `pdl_release`), the row stride of `a` / `b` and the owner of an
   output write the same bytes. SM100 is verified on cc 10.0 (148 SMs) with
   the committed goldens of that one runtime, under both compiler flavours of
-  CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have not been run, so SM103 and SM107
-  are unverified: the entry admits compute capability 10.x, the kernel's
+  CuTe DSL 4.8.0. SM103 and SM107 are verified on cc 10.3 (a GB300, 152
+  SMs) and cc 10.7 (a VR200-class part, 212 SMs): replay, batch invariance
+  and locality with the suite, and two goldens committed for one runtime of
+  each class, recorded on an aarch64 host under CuTe DSL 4.8.0 compiling
+  with CUDA 13.4. The entry admits compute capability 10.x, the kernel's
   rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets, and
   cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are
   declined by type. The status covers
@@ -1469,7 +1485,9 @@ Gaps:
   cells xfail on this. The backend's dSink repeats from cuDNN 9.30.0 (one byte pattern in 20 launches on engines 5 and 7
   on SM100 and 6 and 7 on SM90, nightly builds 9.30.0.27 and 9.30.0.31; the pre-release 9.30.0.26 build still varies).
   Below cuDNN 9.30.0 the frontend declines a deterministic backward with `dSink_token` on the backend, so only the
-  FROST plans serve it. Backend packed THD with a sink has no plan below cuDNN 9.26. The FROST plans serve every sink
+  FROST plans serve it. Every 9.30.0 build reports version 9.30.0 and the library exposes no build number, so on a
+  9.30.0 build older than 9.30.0.27 a deterministic backward with `dSink_token` can still run a backend plan whose
+  dQ / dK / dV repeat but whose dSink does not; `test_sdpa_bwd_dsink_repeat.py` xfails only that dSink mismatch there. Backend packed THD with a sink has no plan below cuDNN 9.26. The FROST plans serve every sink
   cell their no-sink twin serves and repeat dSink ([dSink](#attention-sinks-in-the-frost-backward)).
 - **SM90 packed THD.** `sdpa_bwd_sm90` serves dense graphs only, so packed THD runs on backend engine 6, which passes.
   With a sink this cell has no plan below cuDNN 9.30.0.

@@ -320,6 +320,14 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "fi_mm_fp4",
         "cublaslt_fp8_gemm",
         "fi_decode_attention",
+        # the stages of one call of the gated attention block (a prompt pass's attention layer)
+        "attention_block_fp8_matmul",
+        "attention_block_qk_norm_rope",
+        "attention_block_cache_write",
+        "attention_block_attention_setup",
+        "attention_block_attention",
+        "attention_block_gate",
+        "attention_block_quantize_fp8",
     } and judged <= set(named), "a pattern of its own each"
     # the library's kernels: both classes of its 4-bit multiply under one id; for its 8-bit multiply the cuBLASLt kernel of
     # 8-bit operands and the library's own CUTLASS multiply (a mangled name), each in front of the family it would fall to
@@ -3324,20 +3332,22 @@ def _bf16_of_fp64_by_integers(t):
 
 @pytest.mark.cpu_only_test
 def test_the_reference_rounds_an_fp64_value_to_bf16_once():
-    """``torch_ref.round_bf16`` takes an fp64 value to the nearest bf16 value, a tie to the even one, in ONE rounding.  A cast
-    of an fp64 tensor rounds twice -- to fp32, then to bf16 -- and a value within half an fp32 unit of the midpoint of two
-    bf16 values is that midpoint in fp32: the cast then takes the even neighbour, also where the value stood on the side
-    of the odd one.  Held on constructed values on both sides of a midpoint, for both parities, both signs, normal and
-    subnormal; on values where the two roundings agree; and against a rounding in integer arithmetic over seeded
-    values around every kind of bf16 value, at the smallest values and at the overflow threshold."""
+    """``torch_ref.round_bf16`` takes an fp64 value to the nearest bf16 value, a tie to the even one, in ONE rounding.  The
+    control rounds twice on purpose -- to fp32, then to bf16, each cast written out, so that it is two roundings on every
+    build of PyTorch, whatever a direct cast of an fp64 tensor to bf16 does there.  A value within half an fp32 unit of
+    the midpoint of two bf16 values is that midpoint in fp32: the second rounding then takes the even neighbour, also
+    where the value stood on the side of the odd one.  Held on constructed values on both sides of a midpoint, for both
+    parities, both signs, normal and subnormal; on values where one rounding and two agree; and against a rounding in
+    integer arithmetic over seeded values around every kind of bf16 value, at the smallest values and at the overflow
+    threshold."""
     from model_samples.providers import torch_ref
 
     once = torch_ref.round_bf16
-    twice = lambda t: t.to(torch.bfloat16)  # noqa: E731  the cast: through fp32
+    twice = lambda t: t.float().to(torch.bfloat16)  # noqa: E731  the control: two roundings, to fp32 and then to bf16
     f64 = lambda *values: torch.tensor(values, dtype=torch.float64)  # noqa: E731
     # (1) the constructed tie.  ``even`` and ``odd`` are neighbouring bf16 values, named by the last bit of their pattern;
     # ``unit`` is one fp32 unit there.  A value less than half an fp32 unit from their midpoint on the ODD value's side is
-    # nearer the odd value; in fp32 it is the midpoint, and the cast takes the even one
+    # nearer the odd value; in fp32 it is the midpoint, and the second rounding takes the even one
     for even, odd, unit in (
         (1.0, 1.0078125, 2.0**-23),  # the odd value above
         (1.015625, 1.0078125, 2.0**-23),  # the odd value below
@@ -3351,10 +3361,10 @@ def test_the_reference_rounds_an_fp64_value_to_bf16_once():
             for sign in (1.0, -1.0):
                 value = f64(sign * (midpoint + toward * part * unit))
                 assert abs(value.item()) != midpoint and abs(value.float().item()) == midpoint, "past the midpoint in fp64, the midpoint in fp32"
-                assert twice(value).item() == sign * even, "the cast rounds twice: the even neighbour, the farther one"
+                assert twice(value).item() == sign * even, "two roundings: the even neighbour, the farther one"
                 assert once(value).item() == sign * odd, (even, odd, part, sign)
                 assert once(f64(sign * (midpoint - toward * part * unit))).item() == sign * even, "on the even value's side both agree"
-        # where the two roundings agree: beyond half an fp32 unit, on the midpoint itself (to the even value), on a bf16 value
+        # where one rounding and two agree: beyond half an fp32 unit, on the midpoint itself (to the even value), on a bf16 value
         for sign in (1.0, -1.0):
             for value, want in ((midpoint + toward * 0.6 * unit, odd), (midpoint, even), (even, even), (odd, odd)):
                 assert once(f64(sign * value)).item() == twice(f64(sign * value)).item() == sign * want, (even, odd, value, sign)
@@ -3378,7 +3388,7 @@ def test_the_reference_rounds_an_fp64_value_to_bf16_once():
             cases += int((twice(signed).view(torch.int16) != want.view(torch.int16)).sum())
     assert (
         cases > 2 * 4 * 0x7F00
-    ), "the cast takes the other neighbour at the four distances inside half an fp32 unit, on the odd value's side of every midpoint"
+    ), "two roundings take the other neighbour at the four distances inside half an fp32 unit, on the odd value's side of every midpoint"
     assert (
         once(f64((2 - 2.0**-8) * 2.0**127)).item() == float("inf") and once(f64((2 - 2.0**-8) * 2.0**127 * (1 - 2.0**-53))).item() == (2 - 2.0**-7) * 2.0**127
     )
@@ -3399,8 +3409,9 @@ def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_on
     """The four bf16 roundings of the reference's linear-attention step -- the SiLU of the conv, the gate logits, the rows in
     front of the gated norm, the gated norm -- each go from the accumulation precision to bf16 in one rounding
     (``torch_ref.round_bf16``).  On made-up rows wide enough to hold values within half an fp32 unit of a midpoint the conv
-    has the bytes of the rounding in integer arithmetic where a cast has others; a step hands that one function its
-    four values in the accumulation precision, and its codes and state are those of the integer rounding at all four."""
+    has the bytes of the rounding in integer arithmetic where two roundings -- to fp32, then to bf16, written out -- have
+    others; a step hands that one function its four values in the accumulation precision, and its codes and state are
+    those of the integer rounding at all four."""
     import torch.nn.functional as F
     from model_samples.providers import GdnParams, torch_ref
     from model_samples.state import RecurrentSlots
@@ -3419,7 +3430,8 @@ def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_on
     silu = F.silu(rounded[:, :taps].sum(-1) + rounded[:, -1])
     want = _bf16_of_fp64_by_integers(silu)
     assert conv.dtype == torch.float64 and torch.equal(conv[0], want.double()), "the conv's values: the fp64 SiLU rounded once"
-    assert int((silu.to(torch.bfloat16) != want).sum()) > 0, "the control: among these rows a cast takes another neighbour"
+    control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
     assert torch.equal(slots.conv_storage[1], torch.cat((history[1:], x))), "and the history moved on by the row"
     # (2) a step of a small layer: its four roundings, and nothing else, go through the one function
     keys, heads, width, hidden, rows = 2, 4, 16, 48, 3
@@ -3460,8 +3472,9 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
     (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each goes
     from the accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``), as the step's own functions round
     them.  On made-up rows wide enough to hold values within half an fp32 unit of a midpoint both have the bytes of the
-    rounding in integer arithmetic where a cast has others; the conv of a pass with every product rounded is the step's conv
-    token by token, and the gated norm of handed rows is the value the step's gated norm codes."""
+    rounding in integer arithmetic where two roundings -- to fp32, then to bf16, written out -- have others; the conv of a
+    pass with every product rounded is the step's conv token by token, and the gated norm of handed rows is the value the
+    step's gated norm codes."""
     from types import SimpleNamespace
 
     import torch.nn.functional as F
@@ -3486,7 +3499,8 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
         want = _bf16_of_fp64_by_integers(silu)
         rows = torch_ref.gdn_conv_rows(x, history, wide, tokens, torch.float64, tap_rounding=tap_rounding)
         assert rows.dtype == torch.bfloat16 and torch.equal(rows.view(torch.int16), want.view(torch.int16)), "the conv of a pass: the fp64 SiLU rounded once"
-        assert int((silu.to(torch.bfloat16) != want).sum()) > 0, "the control: among these rows a cast takes another neighbour"
+        control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+        assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
     step = torch.cat([torch_ref.gdn_conv(x[token : token + 1], one_slot, wide, slots, torch.float64) for token in range(tokens)])
     assert torch.equal(rows.double(), step), "with every product rounded: the step's conv, token by token"
     # (2) the gated norm of handed rows: 64 rows of 32 value heads, 1,024 wide
@@ -3499,7 +3513,8 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
     value = ((wide_o * torch.rsqrt(wide_o.square().mean(-1, keepdim=True) + eps)) * layer.norm_weight.double()) * (gate / (1 + torch.exp(-gate)))
     want = _bf16_of_fp64_by_integers(value).flatten(1)
     assert normed.dtype == torch.bfloat16 and torch.equal(normed.view(torch.int16), want.view(torch.int16)), "the gated norm: the fp64 value rounded once"
-    assert int((value.to(torch.bfloat16).flatten(1) != want).sum()) > 0, "the control: among these rows a cast takes another neighbour"
+    control = value.float().to(torch.bfloat16).flatten(1)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
     real, coded = torch_ref.round_bf16, []
     monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (coded.append(real(t)), coded[-1])[1])
     torch_ref.gdn_norm_quantize(o, z, layer, eps, torch.float64)
@@ -9937,7 +9952,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 61 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 73 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):

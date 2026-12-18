@@ -7051,10 +7051,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return self.params.runtime_scale
 
     def runtime_scale_arg(self, scale: float) -> float:
-        """The Hopper host takes signed attn_scale in natural units."""
-        if not self.runtime_scale_sign:
-            raise ValueError("this plan takes a static attn_scale only")
-        return float(scale)
+        """The Hopper host takes attn_scale in natural units; a plan without the signed body needs it positive."""
+        return self.checked_runtime_scale(scale)
 
     def _persistent_ctas(self, device) -> int:
         """The persistent D128 grid cap: the SMs the plan may use (_device_sm_count: the build's green-context

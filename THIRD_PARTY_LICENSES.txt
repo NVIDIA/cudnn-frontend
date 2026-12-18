@@ -411,6 +411,13 @@ specifications come from flashinfer/fused_moe/batch_invariant/ and flashinfer/ge
 The cuDNN Frontend port uses its own kernel compilation and quantization APIs. The
 models and cases in test/python/moe/cutedsl/lean/ come from flashinfer/batch_invariant/lean/.
 
+The mxfp4_bf16 (W4A16) routed expert FFN in python/cudnn/moe/batch_invariant/
+adapts Apache-2.0 sources from FlashInfer at commit 578472bf43782d7a7fabd153d2af579192456d90.
+The packed weight preparation, grouped GEMM and numerical specification derive from
+flashinfer/fused_moe/batch_invariant/{api_w4a16.py,blocks/swap_w4a16.py,spec_w4a16.py}.
+The W4A16 Lean model and cases in test/python/moe/cutedsl/lean/RoutedMoE/ adapt
+flashinfer/batch_invariant/lean/BIKernels/{MoEW4a16.lean,MoEW4a16Cases.lean}.
+
 The batch-invariant recurrent Kimi Delta Attention (class kda.bf16.c16) in
 python/cudnn/linear_attention/batch_invariant/kda/ adapts sources from FlashInfer at
 commit 2cc98cb7b: the persistent BT=16 engine prefill kernel and MMA reference in
