@@ -24,11 +24,11 @@ import math
 
 from ..backend_utils import (
     LAUNCHER_ENV,
-    _torch_stream_context,
     GroupedGemmBackend,
     backend_cache_key,
     block_scaled_sfd_tensors,
     row_major_layout,
+    _torch_stream_context,
     select_grouped_gemm_backend,
     wrapper_operand_meta,
     execute_with_wrapper_workspace,
@@ -1192,12 +1192,10 @@ def _glu_stride_order(tensor: torch.Tensor) -> Tuple[int, ...]:
     )
 
 
-def _glu_allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device, current_stream: Optional[cuda.CUstream]):
+def _glu_allocate_output(framework: str, shape: tuple, stride: tuple, dtype, device, current_stream=None):
     if framework == "torch":
         import torch
 
-        # On the launch stream: a block freed with work pending on another stream must not back an output that the
-        # kernel writes on current_stream.
         with _torch_stream_context(current_stream, device):
             return torch.empty_strided(shape, stride, dtype=framework_dtype(dtype, "torch"), device=device)
     import jax

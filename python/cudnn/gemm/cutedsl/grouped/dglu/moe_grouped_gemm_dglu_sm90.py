@@ -1198,11 +1198,17 @@ class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
                 # A row spans several N tiles, maybe on other CTAs, so its dprob is an atomic sum.
                 for row_slot in cutlass.range_constexpr(2):
                     if cutlass.const_expr(self.deterministic):
-                        # One writer per (token, tile_n) slot; the atomic is uncontended, kept for one store path.
+                        # The four lanes of a quad hold one row: sum them in a fixed order, then one lane writes the
+                        # (token, tile_n) slot; the atomic is uncontended, kept for one store path.
+                        dprob_sum = tRS_rDprob[row_slot]
+                        dprob_sum = dprob_sum + cute.arch.shuffle_sync_bfly(dprob_sum, offset=1)
+                        dprob_sum = dprob_sum + cute.arch.shuffle_sync_bfly(dprob_sum, offset=2)
                         dprob_slot = real_dprob[(m_base + tRS_cAcc[2 * row_slot][0], epi_work_tile_info.tile_n_idx, None)]
+                        if epi_tidx % 4 == 0:
+                            atomic_add_float32(ptr=dprob_slot.iterator.llvm_ptr, value=dprob_sum)
                     else:
                         dprob_slot = real_dprob[(m_base + tRS_cAcc[2 * row_slot][0], None, None)]
-                    atomic_add_float32(ptr=dprob_slot.iterator.llvm_ptr, value=tRS_rDprob[row_slot])
+                        atomic_add_float32(ptr=dprob_slot.iterator.llvm_ptr, value=tRS_rDprob[row_slot])
 
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 for idx in cutlass.range(4, unroll_full=True):
