@@ -245,10 +245,19 @@ def test_single_payload_record_keeps_the_public_floor(monkeypatch, tmp_path, pub
     _assert_reports(_fake_dsl(monkeypatch, tmp_path, on_disk, recorded), "nvidia-cutlass-dsl")
 
 
-@pytest.mark.parametrize("owner", ["nvidia-cutlass-dsl", "nvidia-cutlass-dsl-internal"])
-def test_single_distribution_still_reports_its_version(monkeypatch, tmp_path, owner):
+@pytest.mark.parametrize(
+    "owner,split",
+    [("nvidia-cutlass-dsl", False), ("nvidia-cutlass-dsl-internal", False), ("nvidia-cutlass-dsl", True)],
+    ids=["public", "internal", "public-split"],
+)
+def test_single_distribution_reports_version_without_reading_records(monkeypatch, tmp_path, owner, split):
+    def unexpected_record(*args):
+        pytest.fail("A single DSL distribution should not require a RECORD scan")
+
+    monkeypatch.setattr(buffers, "_dsl_record", unexpected_record)
     payload = {"__init__.py": _SHARED_INIT}
-    _assert_reports(_fake_dsl(monkeypatch, tmp_path, payload, {owner: payload}), owner)
+    recorded = {owner: {}, "nvidia-cutlass-dsl-libs-base": payload} if split else {owner: payload}
+    _assert_reports(_fake_dsl(monkeypatch, tmp_path, payload, recorded), owner)
 
 
 @pytest.mark.parametrize("owner", ["nvidia-cutlass-dsl", "nvidia-cutlass-dsl-internal"])
