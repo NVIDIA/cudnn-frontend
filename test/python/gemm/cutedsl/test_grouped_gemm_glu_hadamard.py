@@ -1128,6 +1128,119 @@ def test_grouped_gemm_glu_hadamard_srelu_rht_sign_mask(request, rht_sign_mask, u
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("use_tmem_post_rht_amax", POST_RHT_AMAX_PATHS)
+def test_grouped_gemm_glu_hadamard_srelu_discrete_cluster_n_past_logical_n(request, use_tmem_post_rht_amax):
+    """A cluster wider than N in N must not let its excess CTAs store or fold amaxes.
+
+    With one expert and N equal to one tile, discrete weights give C and D a static singleton
+    N tile axis; the excess cluster-N CTA (tile_n_idx 1) would otherwise alias the valid tile's
+    stores. Cluster (2, 2) must reproduce cluster (2, 1) byte for byte on every launch.
+    """
+    from cudnn import grouped_gemm_glu_hadamard_wrapper_sm100
+
+    cfg = _make_cfg(request, ab_dtype=torch.float4_e2m1fn_x2, sf_dtype=torch.float8_e8m0fnu, sf_vec_size=16)
+    n = k = 256
+    inputs = allocate_discrete_input_tensors(
+        n=n,
+        k=k,
+        num_experts=1,
+        group_m_list=[256],
+        ab_dtype=cfg["ab_dtype"],
+        sf_dtype=cfg["sf_dtype"],
+        sf_vec_size=cfg["sf_vec_size"],
+        m_aligned=cfg["m_aligned"],
+        b_major=cfg["b_major"],
+    )
+    inputs["alpha_tensor"].fill_(1.0)
+    inputs["prob_tensor"].uniform_(0.05, 1.0)
+
+    def run(cluster_shape_mn):
+        outputs = grouped_gemm_glu_hadamard_wrapper_sm100(
+            a_tensor=inputs["a_tensor"],
+            b_ptrs=inputs["b_ptrs_tensor"],
+            sfa_tensor=inputs["sfa_tensor"],
+            sfb_ptrs=inputs["sfb_ptrs_tensor"],
+            padded_offsets=inputs["padded_offsets_tensor"],
+            alpha_tensor=inputs["alpha_tensor"],
+            prob_tensor=inputs["prob_tensor"],
+            n=n,
+            b_dtype=inputs["b_list"][0].dtype,
+            b_major=cfg["b_major"],
+            acc_dtype=cfg["acc_dtype"],
+            c_dtype=torch.bfloat16,
+            d_dtype=torch.bfloat16,
+            cd_major=cfg["cd_major"],
+            mma_tiler_mn=(256, 256),
+            cluster_shape_mn=cluster_shape_mn,
+            sf_vec_size=cfg["sf_vec_size"],
+            m_aligned=cfg["m_aligned"],
+            act_func="srelu",
+            tanh_clamp_scale=16.0,
+            rht_sign_mask=0xD7E8,
+            use_dynamic_sched=False,
+            use_tmem_post_rht_amax=use_tmem_post_rht_amax,
+        )
+        torch.cuda.synchronize()
+        return {key: outputs[key].cpu().clone() for key in ("c_tensor", "d_tensor", "amax_tensor", "post_rht_amax_tensor")}
+
+    want = run((2, 1))
+    assert torch.count_nonzero(want["d_tensor"]).item() > want["d_tensor"].numel() // 8, "D is mostly zero; the comparison would be vacuous"
+    for launch in range(5):
+        got = run((2, 2))
+        for key, value in want.items():
+            _assert_same_bytes(got[key], value, f"cluster (2, 2) vs (2, 1), launch {launch}: {key}")
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize("use_dsrelu_reuse", [False, True], ids=["no_reuse", "reuse"])
+def test_grouped_gemm_glu_hadamard_srelu_amaxes_match_dsrelu_regeneration(request, use_dsrelu_reuse):
+    """Amax and PostRhtAmax describe the activation the dSReLU backward regenerates, bit for bit.
+
+    The backward quantizes the activation it recomputes from the saved C (colwise, Hadamard
+    transformed) with the forward's PostRhtAmax as global scale. That is only sound if the
+    recomputed activation is D itself: same tanh input, same operation order, same rounding.
+    Run with the production clamp and sign mask, fractional prob (an integer prob makes the
+    final product exact and hides an operation-order difference) and C inside the clamp's
+    active range.
+    """
+    from cudnn import grouped_gemm_dsrelu_wrapper_sm100
+
+    tanh_clamp_scale, rht_sign_mask = 16.0, 0xD7E8  # TransformerEngine's columnwise RHT sign vector
+    case = _build_srelu_option_case(request, small_alpha=True)
+    inputs, cfg = case
+    inputs["prob_tensor"].uniform_(0.05, 1.0)
+    forward = _run_srelu_option_case(case, tanh_clamp_scale=tanh_clamp_scale, rht_sign_mask=rht_sign_mask)
+    backward = grouped_gemm_dsrelu_wrapper_sm100(
+        a_tensor=inputs["a_tensor"],
+        b_tensor=inputs["b_tensor"],
+        c_tensor=forward["c_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        acc_dtype=cfg["acc_dtype"],
+        d_dtype=torch.bfloat16,
+        cd_major=cfg["cd_major"],
+        mma_tiler_mn=cfg["mma_tiler_mn"],
+        cluster_shape_mn=cfg["cluster_shape_mn"],
+        sf_vec_size=cfg["sf_vec_size"],
+        m_aligned=cfg["m_aligned"],
+        use_dsrelu_reuse=use_dsrelu_reuse,
+        tanh_clamp_scale=tanh_clamp_scale,
+    )
+    torch.cuda.synchronize()
+    _, d, _ = _stored_cd_prob(inputs, forward)
+    regenerated = backward["d_srelu_tensor"][: inputs["valid_m"], :, 0].cpu()
+    assert torch.count_nonzero(d).item() > d.numel() // 8, "D is mostly zero; the comparison would be vacuous"
+    _assert_same_bytes(regenerated, d, "dSReLU-regenerated activation vs forward D")
+    _assert_amax_is_stored_d_amax(inputs, forward, regenerated)
+    _assert_post_rht_amax(inputs, forward, regenerated, rht_sign_mask)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize("use_tmem_post_rht_amax", POST_RHT_AMAX_PATHS)
 def test_grouped_gemm_glu_hadamard_srelu_options_replay(request, use_tmem_post_rht_amax):
     """Every returned output keeps identical bytes across repeated calls with fixed inputs.
 
