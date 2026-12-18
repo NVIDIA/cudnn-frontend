@@ -338,7 +338,7 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     assert on_the_block == (
         tuple(torch.cuda.get_device_capability()) in BLOCK_CLASSES
     ), "the plan of a pass names the block on the classes of this module's list"
-    rows = with_row + on_the_block
+    rows = with_row + area._pass_has_the_library_row(lines) + on_the_block  # ... and the library's row of the out-projection, at both sizes
     of_sides = [line for line in lines if line.startswith("  blocks of a pass  ")]
     handed = [line for line in lines if line.startswith("  hand-over  ")]
     if rows:
