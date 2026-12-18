@@ -1073,6 +1073,31 @@ def test_a_token_check_of_a_deeper_model_reports_the_distance_and_fails_on_a_wro
     assert held and text.endswith("[no band is declared for this model: reported, gated on finite logits]") and "decidable" not in text, text
 
 
+def test_the_margin_rule_of_a_deeper_model_is_the_rule_of_the_validated_depth():
+    """Above the validated depth the greedy tokens stay gated by the margin rule the band has up to it: a step decides its
+    token where the reference's margin exceeds ``LOGITS_FACTOR`` times the band, and no wider multiple.  With the band and
+    the reason of a seeded model one layer deeper than the band is validated at (``tie_out.logits_band``), another token
+    at a step whose margin is three times the band, or just above twice the band, fails the check as it does at that
+    depth; at twice the band and below, the step is a near-tie at both depths, counted and not failed."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.sampling import greedy
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    assert tie_out.LOGITS_FACTOR == 2.0, "the multiple of the band above which a margin decides a token"
+    for layers in (depth, depth + 1):
+        band_units, reported = tie_out.logits_band(QwenDense.reduced(layers))
+        assert band_units == configs.LOGITS_BAND_UNITS and bool(reported) == (layers > depth), (layers, band_units, reported)
+        # the largest logit is 70: one bf16 unit there is 0.5, the band of 4 units is 2, and a margin above 4 decides the token
+        for gap, decided in ((6.0, True), (4.5, True), (4.0, False), (3.0, False)):
+            logits = torch.tensor([[[70.0, 70.0 - gap, 0.0, -3.0]]], dtype=torch.bfloat16)  # 1 step of 1 sequence
+            ids = torch.stack([greedy(step) for step in logits])
+            held, text = tie_out.token_check(logits, logits, (ids + 1) % 4, ids, band_units, reported)  # the runner-up in place of the greedy token
+            counted = f"0 of {int(decided)} decidable greedy tokens equal to the reference; {int(not decided)} near-ties"
+            assert held == (not decided) and counted in text, f"{layers} layers, a margin of {gap}: {text}"
+            assert "largest logit distance 0 = 0.00 bf16 units of the largest logit  [band: 4 units = 2, declared" in text, text
+
+
 def test_the_token_line_of_a_run_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above():
     """A run of the tiny widths whose down projection returns, in every layer, every element one bf16 value further from zero:
     inside the band of its block, so the block lines pass, and many units from the reference at the logits, every greedy

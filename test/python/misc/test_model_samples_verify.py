@@ -2179,6 +2179,29 @@ def test_a_wrong_loop_fails_the_line_that_sees_it(monkeypatch, defect):
         assert all(_line(checks, name).endswith("    PASS") for name in others), f"{defect}: only its own line of the three fails\n{checks.text()}"
 
 
+def test_a_token_its_step_did_not_choose_fails_the_tokens_line_above_the_validated_depth():
+    """The greedy rule of a speculative run stands on no distance: a loop that keeps a drafted token its own step did not
+    choose is no rounding at any depth.  With one layer more than the logits band is validated at
+    (``configs.LOGITS_BAND_VALIDATED_LAYERS``) the ``tokens`` line of the speculative comparison fails on such a loop as
+    it does at that depth, where the token check itself has nothing to hold against it: every kept token is the one the
+    decode steps of the same tokens give, and the logits are their bytes."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"declared; a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated]"
+    for layers, band in ((depth, "declared]"), (depth + 1, reason)):
+        plain, session, prompts, stream = _speculative(1, 2, new=12, layers=layers)
+        _, scheduled = _scheduled_loop(session, prompts, stream, new=12, keep=_keep_what_the_schedule_says)  # every step keeps one drafted token too many
+        checks = tie_out.speculative_checks(session, plain, scheduled)
+        line = _line(checks, "tokens")
+        assert not checks.ok and line.endswith(f"{band}    FAIL"), f"{layers} layers:\n{checks.text()}"
+        equal, kept = (int(count) for count in line.split("  tokens  ", 1)[1].split(" kept tokens equal to those of the decode steps", 1)[0].split(" of "))
+        greedy, of = (int(count) for count in line.split("(none differs); ", 1)[1].split(" are the greedy token of the session's own step", 1)[0].split(" of "))
+        assert equal == kept == of and greedy < kept, f"every kept token the decode steps', and not every one its own step's greedy token: {line}"
+        assert f"{kept} of {kept} decidable greedy tokens equal; 0 near-ties" in line and "largest logit distance 0 = 0.00 bf16 units" in line, line
+
+
 def test_what_a_session_with_draft_tokens_refuses():
     """Every sentence of such a session, each raised before anything ran; and the refusals of a session built with
     ``tokens=`` are the ones it had."""
