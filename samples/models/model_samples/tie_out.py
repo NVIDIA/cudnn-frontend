@@ -22,7 +22,10 @@ Four checks, run after the timed loop on the ids the loop produced:
    correct stacks differ by more than one rounding, and the block check above is what verifies each provider.  Where a
    family can declare no band for a model -- none that passes two correct stacks and fails a wrong one -- it declares
    ``None``: the line is then REPORTED, prints the distance and the count of equal tokens, and fails only on a logit that
-   is not finite.  A line that cannot fail on a finite value is not printed as PASS.
+   is not finite.  A line that cannot fail on a finite value is not printed as PASS.  A band is a gate as deep as the
+   family validated it (``logits_band``): for a deeper model the distance is printed beside the band and held to nothing,
+   the line is REPORTED where it holds, and it still fails on a logit that is not finite and on a token that differs from
+   the reference's at a step the band's margin decides.  The number is never widened for depth.
 4. **batch invariance** -- with more than one sequence, every block is run again on ONE sequence alone, on the same operands
    and state; the bytes of that sequence must be equal.  The sequence that runs alone rotates with the step (step ``t``:
    sequence ``t`` modulo the count), so every row of the batch is covered at no extra launch.  A gate for a block whose
@@ -1669,7 +1672,26 @@ def _judge_swiglu(stats: BlockStats, out, ref, twin) -> None:
     stats.ok = stats.finite and stats.outside == 0
 
 
-def token_check(logits: torch.Tensor, ref_logits: torch.Tensor, ids: torch.Tensor, ref_ids: torch.Tensor, band_units: Optional[float]) -> Tuple[bool, str]:
+def logits_band(model) -> Tuple[Optional[float], str]:
+    """The logits band of ``model`` as ``token_check`` takes it: ``(band_units, reported)``.
+
+    ``band_units`` is what the family declares for the model, in bf16 units of the largest reference logit
+    (``model.logits_band_units``; ``None``: no band).  ``reported`` is empty where that band is a gate.  A family
+    validates its band up to a layer count (``model.logits_band_layers``; a family that names none holds its band at
+    every depth): for a deeper model ``reported`` is the clause that says so, the distance is printed beside the band
+    and held to nothing, and the greedy tokens stay gated by the band's margin rule."""
+    units = model.logits_band_units
+    if units is None:
+        return None, ""
+    validated, layers = getattr(model, "logits_band_layers", None), len(model.geometry.layer_kinds)
+    if validated is None or layers <= validated:
+        return float(units), ""
+    return float(units), f"a gate up to {validated} layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
+
+
+def token_check(
+    logits: torch.Tensor, ref_logits: torch.Tensor, ids: torch.Tensor, ref_ids: torch.Tensor, band_units: Optional[float], reported: str = ""
+) -> Tuple[bool, str]:
     """The end-to-end check of a run's greedy tokens against the reference stack's: ``(held, the text of its line)``.
 
     ``band_units`` is the declared logits band in bf16 units of the largest reference logit of the run.  The check holds when
@@ -1677,7 +1699,11 @@ def token_check(logits: torch.Tensor, ref_logits: torch.Tensor, ids: torch.Tenso
     reference's at every step whose reference margin exceeds ``LOGITS_FACTOR`` times the band.
 
     ``band_units=None`` is a model whose family declares no band: the line is then a reported one.  It holds when every
-    logit of both stacks is finite; the distance is printed and judged against nothing."""
+    logit of both stacks is finite; the distance is printed and judged against nothing.
+
+    ``reported`` (``logits_band``) is a model deeper than its family validated the band at: the distance is printed beside
+    the band and judged against nothing, with ``reported`` as the reason.  Every logit must still be finite and the token
+    must still equal the reference's at every step the band's margin decides: a wrong token fails the line at any depth."""
     a, r = logits.float(), ref_logits.float()
     finite = bool(torch.isfinite(a).all()) and bool(torch.isfinite(r).all())
     top = float(r.abs().amax()) if finite else float("nan")
@@ -1690,12 +1716,19 @@ def token_check(logits: torch.Tensor, ref_logits: torch.Tensor, ids: torch.Tenso
     decidable = margin(ref_logits) > LOGITS_FACTOR * band  # nowhere when the band is not a number
     wrong = int((decidable & ~(ids == ref_ids)).sum())
     count, near = int(decidable.sum()), int((~decidable).sum())
-    held = finite and distance <= band and wrong == 0
+    held = finite and (bool(reported) or distance <= band) and wrong == 0
     text = (
         f"{count - wrong} of {count} decidable greedy tokens equal to the reference; {near} near-ties (margin not above {LOGITS_FACTOR:g} x the band); "
-        f"{measured}  [band: {band_units:g} units = {band:.4g}, declared]"
+        f"{measured}  [band: {band_units:g} units = {band:.4g}, declared{'; ' + reported if reported else ''}]"
     )
     return held, text + ("" if finite else "; NON-FINITE LOGITS")
+
+
+def _token_verdict(held: bool, band_units: Optional[float], reported: str) -> str:
+    """The word a line that stands on ``token_check`` ends in: ``REPORTED`` where it held and its distance was held to no band
+    -- the family declares none, or the model is deeper than the band is validated at (``logits_band``) --, else ``PASS``
+    or ``FAIL``.  A distance that is judged against nothing is never printed as ``PASS``."""
+    return "REPORTED" if held and (band_units is None or reported) else _verdict(held)
 
 
 @dataclass
@@ -2107,10 +2140,10 @@ def run_checks(
         replay_ok = replay_ok and bytes_equal(again.logits[:recorded], prompt_logits) and bytes_equal(again.outputs[:recorded], prompt_ids)
         logits, ids = torch.cat([prompt_logits.flatten(0, 1), logits.flatten(0, 1)]), torch.cat([prompt_ids.flatten(), ids.flatten()])
 
-    band_units = session.model.logits_band_units  # declared by the family, in its configs.py; None: the token line is reported
-    band_units = None if band_units is None else float(band_units)
+    # declared by the family, in its configs.py; None: the token line is reported.  ``reported``: the model is deeper than the band is validated at
+    band_units, reported = logits_band(session.model)
     ref_logits, ref_ids = replayed(reference)
-    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, band_units)
+    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, band_units, reported)
     tokens_text = f"{int((ids == ref_ids).sum())} of {ids.numel()} greedy tokens equal to the reference stack's; " + tokens_text
     if second_reference:
         other = "ieee-fp32" if session.reference_precision == "fp64" else "fp64"
@@ -2135,7 +2168,7 @@ def run_checks(
         finally:
             if kept is not None:
                 matmul.fp32_precision = kept
-        _, scale_text = token_check(second_logits, ref_logits, second_ids, ref_ids, band_units)
+        _, scale_text = token_check(second_logits, ref_logits, second_ids, ref_ids, band_units, reported)
         distance = scale_text.split("largest logit distance ", 1)[1].split("  [", 1)[0]
         tokens_text += (
             f"; for scale, the reference stack with {other} accumulation is {distance} from the one with {session.reference_precision} "
@@ -2215,7 +2248,7 @@ def run_checks(
             f"serves {'it' if len(unjudged) == 1 else 'them'} on a provider    FAIL"
         )
         blocks_ok = False
-    lines.append(f"  tokens            {tokens_text}    {'REPORTED' if band_units is None and tokens_ok else _verdict(tokens_ok)}")
+    lines.append(f"  tokens            {tokens_text}    {_token_verdict(tokens_ok, band_units, reported)}")
     if routed:  # what the two lines above did not look at, said beside their verdicts
         lines.append(f"    {PASSES_NOT_HELD}")
     batch_ok = True
@@ -2449,11 +2482,12 @@ def _handed_line(
     state as the run feeds them -- no hook, the kernel rows' own results going on -- against the other side of the
     comparison, which still stands: its state ``other`` and, for the rows ``rows`` of this feed's record, its logits
     ``ref_logits`` and ids ``ref_ids``.  Gated: those rows by the rule of a run's token line (``token_check``; reported
-    where the family declares no band), finite recurrent states, and the rows behind the prompt of every attention
-    cache byte for byte.  The distance of the recurrent states is printed and never gated.  ``parts`` are the parts
-    the held feed had: another prompt than that one fails the line.  -> ``(ok, the line)``; ``session`` is left
-    behind the prompt, and ``returned``, where a list is handed, gains what the last ``prefill`` of this feed
-    returned (``_handed_ids_line``)."""
+    where the family declares no band; for a model deeper than the band is validated at, ``logits_band``, the distance
+    is reported and the ids stay gated wherever the reference's margin decides them), finite recurrent states, and the
+    rows behind the prompt of every attention cache byte for byte.  The distance of the recurrent states is printed
+    and never gated.  ``parts`` are the parts the held feed had: another prompt than that one fails the line.
+    -> ``(ok, the line)``; ``session`` is left behind the prompt, and ``returned``, where a list is handed, gains what
+    the last ``prefill`` of this feed returned (``_handed_ids_line``)."""
     session.reset(fresh=True)
     for call in calls:
         mine = session.prefill(call)
@@ -2467,15 +2501,15 @@ def _handed_line(
         text = f"the same prompt fed again stands at {state.position} in {parts_text(list(record.parts))}: not the parts of the held pass"
         return False, f"  hand-over         {text}    FAIL"
     logits, ids = record.logits[list(rows)], record.outputs[list(rows)]
-    band_units = session.model.logits_band_units
-    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, None if band_units is None else float(band_units))
+    band_units, reported = logits_band(session.model)
+    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, band_units, reported)
     far = max((rms_ratio(state.layers[i].state[slots], other.layers[i].state[slots]), i) for i in recurrent) if recurrent else (0.0, -1)
     finite = all(bool(torch.isfinite(state.layers[i].state).all()) for i in recurrent)
     # the rows behind the prompt of every attention cache: this feed leaves them untouched too, so they are the other side's bytes
     caches = [i for i in range(len(kinds)) if i not in recurrent]
     written = [where for a, b, where in _rows_behind(state, other, caches, state.position) if a.shape != b.shape or not bytes_equal(a, b)]
     handed_ok = tokens_ok and finite and not written
-    verdict = "REPORTED" if band_units is None and handed_ok else _verdict(handed_ok)
+    verdict = _token_verdict(handed_ok, band_units, reported)
     text = (
         f"the same prompt as the run feeds it, the kernel rows' own results going on, against {against}: the ids behind "
         f"{int((ids == ref_ids).all(dim=-1).sum())} of {len(rows)} {counted} equal; {tokens_text}; recurrent states: rms ratio {far[0]:.2e} at the worst "
@@ -2576,11 +2610,13 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     * **hand-over** -- the same prompt once more, fed as the run feeds it (the kernel rows' own results go on), against
       the decode steps: the row of every part by the rule of the run's token line (``token_check``: the logits inside
       the family's band, the ids equal wherever the reference's margin decides them; reported where the family
-      declares no band), with the count of equal ids, and the distance of the recurrent states -- the rms of the
-      difference over the rms of the decode steps' state at the worst layer -- which is printed and never gated:
-      no band is declared for it, and the line says that the state a kernel row leaves is judged in the band of
-      its block.  The rows behind the prompt of every attention cache are gated byte for byte against the decode
-      steps': this feed leaves them untouched too, whatever serves its blocks, and a write there fails the line.
+      declares no band; with more layers than the band is validated at the distance is reported and the ids stay
+      gated, so the line is REPORTED where it holds and fails on a wrong token), with the count of equal ids, and
+      the distance of the recurrent states -- the rms of the difference over the rms of the decode steps' state
+      at the worst layer -- which is printed and never gated: no band is declared for it, and the line says that
+      the state a kernel row leaves is judged in the band of its block.  The rows behind the prompt of every
+      attention cache are gated byte for byte against the decode steps': this feed leaves them untouched too,
+      whatever serves its blocks, and a write there fails the line.
     * **next token** -- where a row of ``EXACT_IDS_BANDS`` served a block (an attention layer on the gated attention
       block): of the same feed as **hand-over**, the ids ``prefill`` returned, the ids the state keeps, and the ids of
       the last token of every part and behind it are those of the decode steps, byte for byte, whatever ``decode``
@@ -2738,8 +2774,8 @@ def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: O
     kernels, behind which ``prompt_checks`` gates no byte: the prompt is then held without that token -- its
     passes, byte for byte -- and the line says so.  That step is fed in front of the steps whose blocks
     ``run_checks`` judges, so of the run's checks the ``tokens`` line alone holds it: inside the band the family
-    declares for its logits, and on finite values where it declares none.  A prompt of one token has no pass:
-    nothing is fed, one line says so, and ``Checks.judged`` is 0."""
+    declares for its logits, and on finite values where it declares none (``logits_band``).  A prompt of one token
+    has no pass: nothing is fed, one line says so, and ``Checks.judged`` is 0."""
     if session.prefill_route != PROMPT_PASS:
         raise ValueError(f"pass_checks holds the prompt passes of a session on route {PROMPT_PASS}; this session feeds its prompt on route decode-step")
     held, what = pass_held(session, int(prompts[0].numel()), max_tokens)
@@ -2910,7 +2946,8 @@ def verify_checks(session: Session, decode: Session, stream: Optional[Stream] = 
     token of the stream given the stream in front of it, so each is compared with the decode step of the same token:
 
     * **tokens** -- the greedy token and the logits of every row against the decode step's, by the family's declared logits
-      band (:func:`token_check`; REPORTED where the family declares none).  The two runs are not byte-equal by
+      band (:func:`token_check`; REPORTED where the family declares none or the model is deeper than the band is
+      validated at, the tokens then still gated: :func:`logits_band`).  The two runs are not byte-equal by
       construction: a block that is called at another row count may take another kernel, and the entry of the verify
       step states its own difference (below).
     * **kept state** -- after every step, what the verify run stands on (``DecodeState.standing``) against the state of
@@ -2955,9 +2992,8 @@ def verify_checks(session: Session, decode: Session, stream: Optional[Stream] = 
         standing.add(session.state.standing(), decode.state.standing(), kept)
     a, r = torch.cat(verify_logits), torch.cat(decode_logits)
     ids_a, ids_r = torch.cat([ids.reshape(-1) for ids in verify_ids]), torch.cat([ids.reshape(-1) for ids in decode_ids])
-    band_units = session.model.logits_band_units
-    band_units = None if band_units is None else float(band_units)
-    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units)
+    band_units, reported = logits_band(session.model)
+    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units, reported)
     tokens_text = tokens_text.replace("equal to the reference;", "equal;")  # of this comparison: the decode steps, named in front
     tokens_text = f"{int((ids_a == ids_r).sum())} of {ids_a.numel()} greedy tokens equal to those of the decode steps of the same tokens; " + tokens_text
 
@@ -2967,7 +3003,7 @@ def verify_checks(session: Session, decode: Session, stream: Optional[Stream] = 
         f"verify against decode ({sequences} sequence{'s' if sequences > 1 else ''} x {tokens} tokens per sequence, {len(schedule)} verify steps over "
         f"{schedule[-1][0] + tokens} tokens of a run of {stream.steps} decode steps; tokens kept behind the first: {counts}; {layers} layers)"
     ]
-    lines.append(f"  tokens            {tokens_text}    {'REPORTED' if band_units is None and tokens_ok else _verdict(tokens_ok)}")
+    lines.append(f"  tokens            {tokens_text}    {_token_verdict(tokens_ok, band_units, reported)}")
     lines.append(f"  kept state        {text}    {state_verdict}")
     for name, block in session.plan.items():
         if getattr(block, "batch_note", ""):
@@ -3170,6 +3206,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
       token is the greedy token of the row in front of it -- a loop that keeps a count it did not compare, or emits a
       drafted token, fails here.  Where the family declares no band the line is REPORTED: how many kept tokens equal
       the decode step's choice, the first that differs, and how many are greedy tokens of the session's own steps.
+      For a model deeper than the band is validated at (:func:`logits_band`) the distance alone is reported: the
+      tokens and the greedy rule stay gated.
     * **kept state** -- after every verify step, what the session stands on against the decode session's state, by the
       rule of :func:`verify_checks` (gated in the linear-attention layers both runs fed the same rows).
     * **position** -- after the prompt and after every verify step the session's position is the decode session's and
@@ -3315,8 +3353,7 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
         untouched += int(bytes_equal(again, first[j]))
 
     # ---- the lines
-    band_units = session.model.logits_band_units
-    band_units = None if band_units is None else float(band_units)
+    band_units, reported = logits_band(session.model)
     plural = "s" if S > 1 else ""
     lines = [
         f"speculative against decode ({S} sequence{plural} x {T} tokens per sequence, {steps} speculative steps behind a prompt of {fed} tokens; "
@@ -3324,7 +3361,7 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
     ]
     near = [False] * steps
     a, r, ids_a, ids_r = torch.cat(kept_logits), torch.cat(ref_logits), torch.cat(kept_ids), torch.cat(ref_ids)
-    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units)
+    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units, reported)
     tokens_text = tokens_text.replace("equal to the reference;", "equal;")  # of this comparison: the decode steps, named in front
     # the kept rows of a step stand sequence by sequence: the first that differs is the one with the smallest number behind the prompt
     differs = [ordinals[index] for index in (ids_a != ids_r).nonzero().flatten().tolist()]
@@ -3339,7 +3376,7 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
         # ... and the steps with a near-tie among their compared rows: what the acceptance line stops at
         unit = 2.0 ** (math.frexp(float(r.float().abs().amax()))[1] - 8)
         near = [bool((each <= LOGITS_FACTOR * band_units * unit).any()) for each in margins]
-    lines.append(f"  tokens            {tokens_text}    {'REPORTED' if band_units is None and tokens_ok else _verdict(tokens_ok)}")
+    lines.append(f"  tokens            {tokens_text}    {_token_verdict(tokens_ok, band_units, reported)}")
     _, text, gated, state_verdict = standing.line(_first_layer_fed_alike(session, decode))
     lines.append(f"  kept state        {text}    {state_verdict}")
     astray = next((index for index, (mine, theirs, own) in enumerate(positions) if not mine == theirs == own), None)

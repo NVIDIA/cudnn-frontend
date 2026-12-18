@@ -172,17 +172,19 @@ def _on_provider_rows(session):
     )
 
 
-def _pair(sequences, capacity, stack="fe-cublas", kernels=False, **more):
+def _pair(sequences, capacity, stack="fe-cublas", kernels=False, layers=None, **more):
     """Two sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
     stack, the other in prompt passes whose linear-attention layers run on the row of the operation.  A session of the
     reference stack stands in for one of a provider stack: the name of its stack is changed behind the load
     (``stack``) -- the name alone, which no check reads: the hook of a checked pass and the byte gate are given by
     the plans, and the plan of its decode step stays the reference chains'.  ``kernels``: the decode step of the second session is put on provider rows
-    (``_on_provider_rows``), which is what the byte gate of a comparison reads.  -> ``(decode, passes)``, loaded; to
-    be used inside ``_the_operation_is``, whose stand-in the row calls."""
+    (``_on_provider_rows``), which is what the byte gate of a comparison reads.  ``layers``: the tiny widths with that
+    many layers, the last ones of the published order.  -> ``(decode, passes)``, loaded; to be used inside
+    ``_the_operation_is``, whose stand-in the row calls."""
     from model_samples import Session, TextIO
+    from model_samples.qwen_dense import Geometry
 
-    model = _tiny_model()
+    model = _tiny_model() if layers is None else _tiny_model(Geometry().layer_kinds[-layers:])
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
     decode = Session(model, text, **common)
@@ -881,6 +883,165 @@ def test_a_row_written_behind_the_prompt_when_the_run_feeds_it_fails_the_hand_ov
         clean = tie_out.prompt_checks(passes, decode, prompts)
         assert clean.ok and set(_verdicts(clean).values()) == {"PASS"}, clean.text()
         assert _line(clean, "hand-over").endswith("; attention caches: every row behind the prompt byte-identical to the decode steps'    PASS"), clean.text()
+
+
+def _handed_over(layers, spoil=None, prompt_pass=None):
+    """The checks of one prompt of 24 tokens in one pass, one sequence, on the tiny widths with ``layers`` layers.  ``spoil``
+    changes what the stand-in of the operation returns; ``prompt_pass(passes)`` gives what replaces the family's pass
+    while the checks run.  -> ``(the checks, the hand-over line, the names of the lines that fail)``."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    own = QwenDense.prompt_pass
+    with _the_operation_is(_recurrence(spoil=spoil)):
+        decode, passes = _pair(1, 32, layers=layers)
+        if prompt_pass is not None:
+            QwenDense.prompt_pass = prompt_pass(passes)
+        try:
+            checks = tie_out.prompt_checks(passes, decode, _prompts(1, 24))
+        finally:
+            QwenDense.prompt_pass = own
+    return checks, _line(checks, "hand-over"), [name for name, verdict in _verdicts(checks).items() if verdict == "FAIL"]
+
+
+def _units(line):
+    """The logits distance a line of the token check prints, in bf16 units."""
+    return float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
+
+
+@pytest.mark.parametrize("layers", [4, 8, 9])
+def test_the_hand_over_line_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above(layers):
+    """The band of the logits behind the prompt is a gate as deep as it is validated (``configs.LOGITS_BAND_VALIDATED_LAYERS``).
+    A stand-in that is exact in the held pass -- one call a linear-attention layer -- and returns the last row negated
+    and scaled when the run feeds the prompt puts those logits many units from the decode steps' and leaves the greedy
+    token what it was.  Up to the validated depth ``hand-over`` fails on that distance, alone, and so do the checks;
+    with one layer more the line prints the distance beside the band as REPORTED -- never PASS -- and the checks hold.
+    A pass that returns another token than the decode steps' fails the line and the checks at every depth, with
+    logits that are the decode steps' bytes."""
+    from model_samples.qwen_dense import Geometry, QwenDense, configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    gated = layers <= depth
+    reason = "" if gated else f"; a gate up to {depth} layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
+    held_calls = Geometry().layer_kinds[-layers:].count(LA)
+
+    def as_the_run_feeds_it():
+        seen = []
+
+        def spoil(rows, pool, slots):
+            seen.append(len(seen))
+            if len(seen) > held_calls:  # the feed of the hand-over line
+                rows = rows.clone()
+                rows[-1] = -4.0 * rows[-1]
+            return rows
+
+        return spoil
+
+    def another_token(passes):
+        prompt_pass = QwenDense.prompt_pass
+
+        def wrong(self, call, weights, state, ids, tokens):
+            next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+            if passes.pass_tap is None:  # the feed of the hand-over line: the prompt as the run feeds it
+                next_ids = (next_ids + 1) % 272
+            return next_ids, logits
+
+        return wrong
+
+    equal = "the ids behind 1 of 1 parts equal; 1 of 1 decidable greedy tokens equal to the reference; 0 near-ties"
+    clean, line, failing = _handed_over(layers)
+    assert clean.ok and not failing and equal in line and "largest logit distance 0 = 0.00 bf16 units" in line, clean.text()
+    assert f"declared{reason}]; recurrent states: " in line and line.endswith("    PASS" if gated else "    REPORTED"), line
+
+    far, line, failing = _handed_over(layers, spoil=as_the_run_feeds_it())
+    assert equal in line and _units(line) > 2 * configs.LOGITS_BAND_UNITS, f"far outside the band of 4 units, the token the decode steps': {line}"
+    assert f"declared{reason}]; recurrent states: " in line, line
+    if gated:
+        assert not far.ok and failing == ["hand-over"], far.text()
+    else:
+        assert far.ok and not failing and line.endswith("    REPORTED") and "PASS" not in line, far.text()
+
+    wrong, line, failing = _handed_over(layers, prompt_pass=another_token)
+    assert not wrong.ok and failing == ["hand-over"], wrong.text()
+    assert "the ids behind 0 of 1 parts equal; 0 of 1 decidable greedy tokens equal to the reference; 0 near-ties" in line, line
+    assert "largest logit distance 0 = 0.00 bf16 units" in line and f"declared{reason}]; recurrent states: " in line, line
+
+
+def test_what_the_hand_over_line_gates_above_the_validated_depth():
+    """Above the validated depth the distance of the logits is the one thing ``hand-over`` no longer holds.  A logit that is
+    not finite and a cache row written behind the prompt fail the line and the checks there as they do below it."""
+    from model_samples.qwen_dense import Geometry, QwenDense, configs
+
+    layers = configs.LOGITS_BAND_VALIDATED_LAYERS + 1
+    attention = Geometry().layer_kinds[-layers:].index(FA)
+
+    def changed(change):
+        def of(passes):
+            prompt_pass = QwenDense.prompt_pass
+
+            def wrong(self, call, weights, state, ids, tokens):
+                next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+                return (next_ids, change(passes, logits)) if passes.pass_tap is None else (next_ids, logits)
+
+            return wrong
+
+        return of
+
+    def not_finite(passes, logits):
+        logits = logits.clone()
+        logits[-1, 3] = float("nan")
+        return logits
+
+    def written(passes, logits):
+        row = torch.full((1, 2, 8), 0.5, dtype=torch.bfloat16)  # one key row and one value row behind the prompt
+        passes.state.layers[attention].write(24, row, row)
+        return logits
+
+    checks, line, failing = _handed_over(layers, prompt_pass=changed(not_finite))
+    assert not checks.ok and failing == ["hand-over"] and "; NON-FINITE LOGITS; recurrent states: " in line, checks.text()
+    checks, line, failing = _handed_over(layers, prompt_pass=changed(written))
+    assert not checks.ok and failing == ["hand-over"], checks.text()
+    assert f"; attention caches: WRITTEN behind the prompt at layer {attention} (a row behind the prompt)" in line, line
+    assert "1 of 1 decidable greedy tokens equal to the reference" in line and "largest logit distance 0 = 0.00 bf16 units" in line, line
+
+
+def test_a_recurrent_state_that_is_not_finite_fails_the_hand_over_line_above_the_validated_depth():
+    """Finite recurrent states are a gate of ``hand-over`` that stands on no band.  A pass that leaves one value that is not
+    finite in the state of a linear-attention layer when the run feeds the prompt fails the line and the checks with one
+    layer more than the logits band is validated at (``configs.LOGITS_BAND_VALIDATED_LAYERS``), as it does at that
+    depth -- where the id and the logits behind the prompt are the decode steps' and no cache row is written.  The
+    value is planted in the first linear-attention layer and in the last one, each alone: the gate reads the state of
+    every such layer."""
+    from model_samples.qwen_dense import Geometry, QwenDense, configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+
+    def not_finite(layer):
+        def of(passes):
+            prompt_pass = QwenDense.prompt_pass
+
+            def wrong(self, call, weights, state, ids, tokens):
+                out = prompt_pass(self, call, weights, state, ids, tokens)
+                if passes.pass_tap is None:  # the feed of the hand-over line: the prompt as the run feeds it
+                    slots = state.slot_ids.long()
+                    rows = state.layers[layer].state[slots]
+                    rows.flatten(1)[0, 0] = float("nan")  # one value of the sequence's state
+                    state.layers[layer].state[slots] = rows
+                return out
+
+            return wrong
+
+        return of
+
+    for layers in (depth, depth + 1):
+        recurrent = [index for index, kind in enumerate(Geometry().layer_kinds[-layers:]) if kind == LA]
+        assert len(recurrent) > 1, f"{layers} layers: the first and the last linear-attention layer are one layer"
+        for layer in (recurrent[0], recurrent[-1]):
+            checks, line, failing = _handed_over(layers, prompt_pass=not_finite(layer))
+            assert not checks.ok and failing == ["hand-over"] and line.endswith("    FAIL"), f"{layers} layers, the state of layer {layer}:\n{checks.text()}"
+            assert "; NON-FINITE STATE; attention caches: every row behind the prompt byte-identical to the decode steps'" in line, line
+            assert "the ids behind 1 of 1 parts equal; 1 of 1 decidable greedy tokens equal to the reference; 0 near-ties" in line, line
+            assert "largest logit distance 0 = 0.00 bf16 units" in line, line
 
 
 def test_the_checks_of_a_run_judge_the_row_in_the_passes_they_feed_again():

@@ -115,6 +115,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - Declare a band before the run, never from the run's own measurement; the family declares its logits band
      (`logits_band_units` in `configs.py`). Where no band passes two correct stacks and fails a wrong one, declare `None`:
      the line prints `REPORTED`, gated on finite values only. A line that cannot fail on a finite value never prints `PASS`.
+   - A logits band is a gate as deep as the family validated it: the layer count stands beside the band, with what was
+     measured (`logits_band_layers`). For a deeper model the line prints the distance beside the band as `REPORTED` and
+     keeps its gate on the greedy tokens. A band is not widened for depth, and none that scales with the depth is added.
    - A byte-for-byte line asks for finite values too, in front of its `PASS`: the same NaN on both sides is equal bytes. A
      tensor one side does not hold fails the line that compares it; it does not stop the comparison.
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's

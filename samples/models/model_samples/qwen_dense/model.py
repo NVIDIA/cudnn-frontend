@@ -337,6 +337,7 @@ class QwenDense:
     regimes = configs.REGIMES
     first_launch_reserve = configs.FIRST_LAUNCH_RESERVE
     logits_band_units = configs.LOGITS_BAND_UNITS
+    logits_band_layers = configs.LOGITS_BAND_VALIDATED_LAYERS  # the deepest model that band is a gate for (``tie_out.logits_band``)
     table_source = "model_samples/qwen_dense/configs.py"
     checked_stacks = configs.CHECKED_STACKS  # the stacks a run of which always checks its kernels
     attention_page = configs.ATTENTION_PAGE  # positions per page of the paged attention cache: where a timed run is judged
