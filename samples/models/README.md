@@ -524,7 +524,7 @@ cuDNN Frontend model sample: decode performance report with 5 draft tokens
 record class          ...
 launch path           every step of the timed requests is two replays -- the drafter's passes and the verify
                       step, one recorded launch sequence each -- and no block call of a step was launched from
-                      Python: the time between two host reads holds two launches and one host read
+                      Python: the time between two host reads holds two replays and one host read
 scope       the loop of speculative decoding of one process: no request queue, no scheduler, no network
 model       ..., 64 layers | 1 sequence | greedy verification of the drafted tokens
 drafter     qwen_dense drafter, 18 block calls a pass; draft vocabulary ...
@@ -565,7 +565,10 @@ The file has a schema of its own, `model-sample-performance-draft/1`: the record
 and which row served each block of the drafter, the environment, the protocol, the three statements of the checks,
 every statistic with its definition and unit, the observation of the GPU, and per request its stamps relative to its
 start, the count every step kept and a hash of its ids. Without `--model` the run is the seeded one: its acceptance
-is scheduled, not measured, so it prints no rate, and every time carries `reduced model:`.
+is scheduled, not measured, so it prints no rate, and every time carries `reduced model:`. Every step of it copies
+the scheduled tokens into the window, a launch from Python between the two replays that no recorded sequence holds:
+its `launch path` line ends `..., and the copy of the scheduled tokens into the window, launched from Python between
+the two replays`.
 
 ## What is verified where
 

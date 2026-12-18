@@ -4252,7 +4252,8 @@ def test_a_run_whose_drafter_passes_were_replays_says_what_each_sequence_holds(m
         made = perf_draft.request(session, prompt, 8, sampling.accepted)
         assert (made.from_python, made.late) == (0, 0) and len(made.kept) >= 2 and session.drafted
         assert perf_draft.launch_path(session, [made], forced=False) == ("captured", perf_draft.CAPTURED, [])
-        assert perf_draft.launch_path(session, [made], forced=True) == ("captured", perf_draft.CAPTURED, [perf_draft.FORCED])
+        scheduled = perf_draft.CAPTURED + ", and the copy of the scheduled tokens into the window, launched from Python between the two replays"
+        assert perf_draft.launch_path(session, [made], forced=True) == ("captured", scheduled, [perf_draft.FORCED])
         made.late = 2
         assert perf_draft.launch_path(session, [made], forced=False)[2] == [
             "the writer outside the recordings wrote behind the second step of a timed request (2 writes)"

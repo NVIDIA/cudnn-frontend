@@ -38,7 +38,9 @@ from Python between the host read of a timed request's first new token and its l
 and that count is 0; the launch path is then ``captured``, and the record class is ``controlled`` where every other
 condition holds too -- the timed requests verify the drafter's own proposals, the one writer outside the recordings
 wrote in front of the first two steps of a request and nowhere else, and the conditions of the plain mode
-(``perf.record_class``).  Any block call of a step launched from Python -- the drafter's passes on a plan that cannot
+(``perf.record_class``).  Timed requests that verify scheduled tokens copy them into the window in every step, from
+Python and between the two replays: no block call, so the count stays 0, and the sentence of the launch path names
+the copy.  Any block call of a step launched from Python -- the drafter's passes on a plan that cannot
 be recorded, every step of a session that records none -- leaves the time between two host reads with the
 interpreter's path between those launches: the mode says so on its screen and in its file, with the count, and its
 record class is ``orientation`` with that reason.  A report holds no speed-up, no baseline, no plain rate and no
@@ -76,8 +78,10 @@ PARTLY = (
 #: ... and where no block call of a step was: every step of the timed requests was two replays
 CAPTURED = (
     "every step of the timed requests is two replays -- the drafter's passes and the verify step, one recorded launch sequence each -- and "
-    "no block call of a step was launched from Python: the time between two host reads holds two launches and one host read"
+    "no block call of a step was launched from Python: the time between two host reads holds two replays and one host read"
 )
+#: ... and what a step of such a run holds beside them where it verifies scheduled tokens: a launch that neither sequence holds
+SCHEDULED_COPY = ", and the copy of the scheduled tokens into the window, launched from Python between the two replays"
 #: reasons of class ``orientation`` that are this mode's own: the timed requests verified scheduled tokens; the writer wrote late
 FORCED = "scheduled tokens verified in the place of the drafter's proposals"
 LATE = "the writer outside the recordings wrote behind the second step of a timed request ({count} writes)"
@@ -197,7 +201,8 @@ def request(session, prompt, limit: int, accepted: Callable, forced=None, kind: 
 def launch_path(session, timed: Sequence[Request], forced: bool) -> Tuple[str, str, List[str]]:
     """``(path, note, reasons)`` of a run, from what its timed requests observed.  ``path`` is ``"captured"`` where no block
     call of a step of a timed request was launched from Python -- every step was two replays -- and ``"python"``
-    otherwise; ``note`` is the sentence of the screen and the file; ``reasons`` are this mode's own reasons of class
+    otherwise; ``note`` is the sentence of the screen and the file -- of a captured path with the copy of the scheduled
+    tokens, where the timed requests verified those (``forced``); ``reasons`` are this mode's own reasons of class
     ``orientation``, none where the path is captured, the timed requests verified the drafter's own proposals
     (``forced``: they did not) and the writer outside the recordings wrote in front of the first two steps alone."""
     calls, late = sum(made.from_python for made in timed), sum(made.late for made in timed)
@@ -212,7 +217,7 @@ def launch_path(session, timed: Sequence[Request], forced: bool) -> Tuple[str, s
             PARTLY.format(calls=f"{calls:,}", why=why),
             [f"launched from Python: {calls:,} block calls of the steps of the timed requests", *reasons],
         )
-    return "captured", CAPTURED, reasons
+    return "captured", CAPTURED + (SCHEDULED_COPY if forced else ""), reasons
 
 
 def _entry(key: str, **values) -> dict:

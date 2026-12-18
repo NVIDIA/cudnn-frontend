@@ -379,7 +379,9 @@ def test_the_mode_calls_a_run_controlled_only_where_no_block_call_of_a_step_was_
     same data with the observation of a run whose steps were two replays -- no block call from Python, nothing
     written behind the second step, the drafter's own proposals verified, every condition of the plain mode met --
     renders the screen of a controlled run: the record class without a reason, the launch path in its captured
-    sentence, the rate without ``(orientation)``.  One reason back, and it is an orientation figure again."""
+    sentence, the rate without ``(orientation)``.  One reason back, and it is an orientation figure again.  The
+    captured sentence says what the time between two host reads holds: two replays and one host read, and -- where
+    the timed requests verified scheduled tokens -- the copy of those tokens, which no recorded sequence holds."""
     from model_samples import perf, perf_draft
 
     outcome, said, events, report = _mode(monkeypatch, tmp_path, reduced=False, scheduled=False)
@@ -398,12 +400,19 @@ def test_the_mode_calls_a_run_controlled_only_where_no_block_call_of_a_step_was_
     path = screen.index(next(line for line in screen if line.startswith("launch path")))
     told = " ".join(" ".join(screen[path : screen.index(next(line for line in screen if line.startswith("scope ")))]).split())
     assert told == "launch path " + perf_draft.CAPTURED and "no block call of a step was launched from Python" in told
+    assert told.endswith(": the time between two host reads holds two replays and one host read")
     assert "            both parts of a step replayed, no block call from Python" in screen
     assert any(line.startswith("decode rate   ") for line in screen) and not any("(orientation)" in line for line in screen)
     captured["record"] = {**captured["record"], "class": "orientation", "reasons": [perf_draft.FORCED]}
+    scheduled = perf_draft.CAPTURED + ", and the copy of the scheduled tokens into the window, launched from Python between the two replays"
+    captured["protocol"]["launch_path_note"] = scheduled
     screen = perf_draft.screen(captured)
+    assert all(len(line) <= perf.WIDTH for line in screen), [line for line in screen if len(line) > perf.WIDTH]
     record = " ".join(" ".join(screen[1 : screen.index(next(line for line in screen if line.startswith("launch path")))]).split())
     assert record == "record class orientation, not a number of record: scheduled tokens verified in the place of the drafter's proposals"
+    path = screen.index(next(line for line in screen if line.startswith("launch path")))
+    told = " ".join(" ".join(screen[path : screen.index(next(line for line in screen if line.startswith("scope ")))]).split())
+    assert told == "launch path " + scheduled == "launch path " + perf_draft.CAPTURED + perf_draft.SCHEDULED_COPY
     assert any(line.startswith("decode rate (orientation)   ") for line in screen)
     # before the load the mode says what its session decided, and no more: no step recorded, its verify step alone, its drafter's passes too
     before = [perf_draft.line(perf.Protocol(1, 2, 1), 3, 4, recorded) for recorded in (None, False, True)]
