@@ -95,6 +95,7 @@ def _pack(graph, tensors, buffers):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("position", ["plain", "before", "after"])
 def test_frost_gen_index_operand_view_coordinates(position):
@@ -115,6 +116,7 @@ def test_frost_gen_index_operand_view_coordinates(position):
     assert expr.evaluate({Axis.BATCH: 1, Axis.M: 77, Axis.K: 17}) == (77 if position in ("plain", "after") else 77 // 64)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "shape,stride,target",
@@ -137,6 +139,7 @@ def test_frost_reshape_address_map(shape, stride, target):
     assert torch.equal(got, view) and view.data_ptr() == value.data_ptr()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "shape,stride,target", [((2, 3, 4), (15, 5, 1), (2, 12)), ((2, 3), (1, 2), (6,)), ((2, 3), (3, 1), (7,)), ((2**32, 2**32), (2**32, 1), (2**64,))]
@@ -188,6 +191,7 @@ def test_frost_reshape_original_storage(monkeypatch, swapped, transpose_b):
     assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("problem", ["count", "dtype", "stride", "output", "epilogue"])
 def test_frost_reshape_rejection(problem):
@@ -278,6 +282,7 @@ def test_frost_reshape_native_transport(monkeypatch, swapped):
     assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("target,stride", [((2, 3, 2, 2), (15, 5, 2, 1)), ((2, 12), (24, 1)), ((2**32, 2**32), (2**32, 1)), ((24,), (-1,))])
 def test_frost_reshape_native_span(target, stride):
@@ -295,6 +300,7 @@ def test_frost_reshape_native_span(target, stride):
             source.metadata_view(target, stride)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("mode", [cudnn.reshape_mode.LOGICAL, cudnn.reshape_mode.VIEW_ONLY])
 def test_frost_reshape_modes(mode):
@@ -303,6 +309,7 @@ def test_frost_reshape_modes(mode):
     assert analyze(graph).matmul.M == 128
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "source,target", [((128, 64), (1, 128, 64)), ((8192,), (1, 128, 64)), ((1, 2, 1, 64, 64), (1, 128, 64)), ((1, 128, 64), (1, 2, 64, 64))]
@@ -336,6 +343,7 @@ def test_frost_reshape_dynamic_unreshaped_operand(monkeypatch):
     assert plan.recipe.operand_shape(0, tensors["a"].get_dim()) == (2, 128, 64)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("compatible", [False, True])
 def test_frost_reshape_shared_storage(compatible):
@@ -355,6 +363,7 @@ def test_frost_reshape_shared_storage(compatible):
             analyze(graph)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_reshape_scalar_operand_order():
     """Reshape projection does not swap a noncommutative scalar pointwise input."""
@@ -370,6 +379,7 @@ def test_frost_reshape_scalar_operand_order():
     assert chain.mainloop_a_ops[0].op == "sub" and not chain.mainloop_a_ops[0].aux_on_rhs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_reshape_chunk_oracle():
     """Compare accepted/rejected views and exact addresses across stride chunks."""
@@ -388,6 +398,7 @@ def test_frost_reshape_chunk_oracle():
                 assert torch.equal(storage.as_strided(dim, st), expected)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_reshape_fp16_rounding_contract():
     """Projection preserves FP16 node rounding and scalar activation attributes."""
@@ -423,6 +434,7 @@ def test_frost_reshape_after_transpose(monkeypatch):
     assert [op.op for op in plan.chain.mainloop_a_ops] == ["leaky_relu"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_reshape_native_byte_width():
     """Element geometry fitting Int64 must also fit when multiplied by dtype width."""
@@ -456,6 +468,7 @@ def _native_operands(plan):
     return [native.operand(i, 0) for i in range(len(plan.binding.bound_tensors()))]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "steps",
@@ -477,6 +490,7 @@ def test_frost_view_composition_equivalence(steps):
     assert view.target_shape == (2, 12) and view.target_stride == (12, 1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "kind,argument,declared",
@@ -499,6 +513,7 @@ def test_frost_view_invalid_geometry(kind, argument, declared):
         OperandView.prepare((2, 3, 4), (12, 4, 1), (ViewStep(kind, argument, declared),))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_view_composition_proves_intermediate_steps():
     """A valid final shape must not conceal an illegal intermediate copy."""
@@ -507,6 +522,7 @@ def test_frost_view_composition_proves_intermediate_steps():
         OperandView.prepare((2, 3), (3, 1), steps)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_view_runtime_stride_rebinding():
     """Re-prove changed runtime strides; never reuse cached layouts by shape alone."""
@@ -523,6 +539,7 @@ def test_frost_view_runtime_stride_rebinding():
         view.layout((1, 128, 64), (8192, 64, 1))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("count", [0, 1, 17])
 def test_frost_view_runtime_call_count(monkeypatch, count):
@@ -573,6 +590,7 @@ def test_frost_view_tensor_storage_offset(monkeypatch):
     assert torch.equal(argument.permute(2, 0, 1), buffers["a"].view(1, 128, 128))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_view_shared_equivalent_paths(monkeypatch):
     """Different view spellings share storage without discarding path constraints."""
@@ -646,6 +664,7 @@ def test_frost_view_rank_n_folded_transport(monkeypatch, swapped):
         assert torch.equal(got, buffers["a"].view(6, 128, 64))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_view_identity_composition_preserves_operands(monkeypatch):
     """A prepared identity reshape validates its contract without creating views."""

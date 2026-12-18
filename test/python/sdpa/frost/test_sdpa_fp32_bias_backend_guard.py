@@ -55,6 +55,7 @@ def _facts(**changes):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("version,blocked", [(_SINCE - 1, False), (_SINCE, True), (_SINCE + 1, True)])
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
 @pytest.mark.parametrize("engine", [10, 18])
@@ -68,6 +69,7 @@ def test_fp32_bias_tile_n64_version_boundary(monkeypatch, version, blocked, dtyp
     assert guard.backend_plan_guard(None, facts, engine, _GOOD) is None
 
 
+@pytest.mark.cpu_only_test
 def test_fp32_bias_tile_n64_recorded_fix_lifts_the_guard(monkeypatch):
     monkeypatch.setattr(guard, "HALF_FP32_BIAS_TILE_N64_FAULT_FIXED_IN", _SINCE + 2)
     monkeypatch.setattr(cudnn, "backend_version", lambda: _SINCE + 1)
@@ -76,6 +78,7 @@ def test_fp32_bias_tile_n64_recorded_fix_lifts_the_guard(monkeypatch):
     assert guard.backend_plan_guard(None, _facts(), 10, _BAD) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "changes",
     [
@@ -98,6 +101,7 @@ def test_fp32_bias_tile_n64_other_domains(monkeypatch, changes):
         assert guard.backend_plan_guard(None, facts, engine, _BAD) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
 def test_fp32_bias_tile_n64_preserves_unrelated_plans(monkeypatch, cc):
     monkeypatch.setattr(cudnn, "backend_version", lambda: _SINCE)
@@ -120,6 +124,7 @@ def _declared_graph(bias_dtype):
     return graph
 
 
+@pytest.mark.cpu_only_test
 def test_fp32_bias_plan_guard_is_registered_and_reads_graph_facts(monkeypatch):
     monkeypatch.setattr(cudnn, "backend_version", lambda: _SINCE)
     monkeypatch.setattr(graph_analyzer, "_device_cc", lambda: (10, 0))
@@ -252,6 +257,7 @@ def test_fp32_bias_plan_guard_is_current(monkeypatch):
         assert right, f"cuDNN {version} at or above the recorded fix {recorded} still fails: {result or text[-600:]}"
 
 
+@pytest.mark.cpu_only_test
 def test_fp32_bias_fault_detector_is_off_by_default(monkeypatch):
     """Without the opt-in the detector starts no probe: it skips before it looks at the device or spawns a child."""
     monkeypatch.delenv(_DETECTOR_OPT_IN, raising=False)

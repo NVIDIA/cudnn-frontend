@@ -4,7 +4,8 @@
 import pytest
 import torch
 import cudnn
-from depthwise_test_utils import assignments, build_depthwise, bindings, check
+from conv_family_test_utils import assert_numerical_patterns
+from depthwise_test_utils import FAMILY, assignments, build_depthwise, bindings, check
 
 
 @pytest.fixture(autouse=True)
@@ -27,17 +28,13 @@ def depthwise_lane():
 
 def run_case(monkeypatch, cudnn_handle, knobs, dtype, geometry, patterns):
     r, stride, pad = geometry
-    graph = build_depthwise(monkeypatch, knobs=knobs, dtype=dtype, r=r, stride=stride, pad=pad)
-    assert graph.get_engine_and_knobs_at_index(0)[1] == knobs
-    previous = cudnn.get_stream(cudnn_handle)
-    try:
-        cudnn.set_stream(cudnn_handle, torch.cuda.current_stream().cuda_stream)
-        for seed, magnitude, pattern in patterns:
-            pack, expected = bindings(graph, seed=seed, magnitude=magnitude, pattern=pattern)
-            graph.execute(pack, None, handle=cudnn_handle)
-            check(list(pack.values())[-1], expected)
-    finally:
-        cudnn.set_stream(cudnn_handle, previous)
+    assert_numerical_patterns(
+        FAMILY,
+        monkeypatch,
+        cudnn_handle,
+        build_kwargs=dict(knobs=knobs, dtype=dtype, r=r, stride=stride, pad=pad),
+        patterns=patterns,
+    )
 
 
 @pytest.mark.L0

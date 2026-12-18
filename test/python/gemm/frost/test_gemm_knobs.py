@@ -29,6 +29,7 @@ M, N, K = 256, 512, 256
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_knobs_name_the_whole_catalog():
     """Every catalog entry round-trips (one test, not ~16k parametrized ids)."""
     for cfg in (DEFAULT_CONFIG, *CATALOG):
@@ -38,6 +39,7 @@ def test_knobs_name_the_whole_catalog():
         assert GemmKnobs.from_public(knobs.to_public()) == knobs, cfg.name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cfg", [DEFAULT_CONFIG, *CATALOG[::97]], ids=lambda c: c.name)
 def test_knobs_name_a_catalog_config_exactly(cfg):
     knobs = GemmKnobs.from_config(cfg)
@@ -49,6 +51,7 @@ def test_knobs_name_a_catalog_config_exactly(cfg):
     assert GemmKnobs.from_public({int(k): v for k, v in public.items()}) == knobs  # a JSON cache's int keys
 
 
+@pytest.mark.cpu_only_test
 def test_knobs_speak_the_shared_vocabulary():
     kt = cudnn.knob_type
     knobs = GemmKnobs.from_config(by_name("CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma"))
@@ -68,6 +71,7 @@ def test_knobs_speak_the_shared_vocabulary():
     assert kt.WARPS_M not in public and kt.WARPS_N not in public
 
 
+@pytest.mark.cpu_only_test
 def test_split_k_and_swap_ab_round_trip():
     from dataclasses import replace
 
@@ -80,6 +84,7 @@ def test_split_k_and_swap_ab_round_trip():
     assert GemmKnobs.from_public(public).to_config() == cfg
 
 
+@pytest.mark.cpu_only_test
 def test_cluster_k_reduce_config_and_knobs():
     """Round-trip the explicit reduction mode and preserve legacy workspace records."""
     from dataclasses import replace
@@ -103,6 +108,7 @@ def test_cluster_k_reduce_config_and_knobs():
         GemmKnobs.from_public({**public, cudnn.knob_type.CLUSTER_K_REDUCE: 2})
 
 
+@pytest.mark.cpu_only_test
 def test_cluster_k_reduce_config_rejects_invalid_combinations():
     """Reject non-boolean mode values and impossible full-cluster geometries."""
     from dataclasses import replace
@@ -157,6 +163,7 @@ def test_sm120_workspace_split_k_executes_on_sm100_family(slices):
     torch.testing.assert_close(out, reference, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 def test_from_public_rejects_foreign_or_incomplete_records():
     kt = cudnn.knob_type
     good = GemmKnobs.from_config(DEFAULT_CONFIG).to_public()
@@ -178,6 +185,7 @@ def test_from_public_rejects_foreign_or_incomplete_records():
         GemmKnobs.from_public({**good, kt.TILE_N: 100}).to_config()
 
 
+@pytest.mark.cpu_only_test
 def test_replayed_split_k_record_declines_under_dynamic_shapes():
     """The automatic pick never adds split-K to a dynamic-shape graph; a
     replayed record does not get to bypass that rule. The knobs branch of
@@ -479,6 +487,7 @@ def test_frost_gemm_declines_a_split_k_record_for_a_tile_invariant_fp32_sum(monk
         replay.build_plans()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("swapped", (False, True), ids=("plain", "swap_ab"))
 def test_sm120_split_k_gate_declines_tile_invariant_fp32_sums(swapped):
     """Host-only (no kernel, no GPU work): the SM120 split-K gate that explicit configs, replayed records and the
@@ -515,6 +524,7 @@ def test_sm120_split_k_gate_declines_tile_invariant_fp32_sums(swapped):
         assert reason(mode, [1, 1, N]) is None  # per column
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_declines_a_graph_without_a_gemm():
     from cudnn.gemm.frost.heuristics import analyze_facts
 

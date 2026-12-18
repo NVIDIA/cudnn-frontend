@@ -141,6 +141,7 @@ def test_ordered_mlp_helpers_rebind_and_replay(monkeypatch, kind, activation):
     check(captured, current)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_situ_mlp_has_a_distinct_semantic_entry_point():
     """Do not overload the public SwiGLU symbol with an activation string."""
@@ -246,6 +247,7 @@ def test_situ_mlp_kimi_k3_backward_parity():
         assert _rel_l2(got.grad, expected.grad) < _TOL, f"{name} rel={_rel_l2(got.grad, expected.grad):.2e}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_situ_mlp_beta_contract_rejects_invalid_values():
     """Beta errors are semantic and fail before any device launch."""

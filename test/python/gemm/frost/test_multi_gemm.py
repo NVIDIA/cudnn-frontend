@@ -47,6 +47,7 @@ _N128_CFG = next(c for c in CATALOG if c.cta_tile_m == 128 and c.cta_tile_n == 1
 # --- Analyzer + codegen (no GPU) ---
 
 
+@pytest.mark.cpu_only_test
 def test_single_gemm_unchanged() -> None:
     """A single matmul still analyzes as num_gemms==1."""
     M, N, K = 256, 256, 128
@@ -65,6 +66,7 @@ def test_single_gemm_unchanged() -> None:
     assert "vec_f32_1" not in epi
 
 
+@pytest.mark.cpu_only_test
 def test_parallel_analysis_keeps_graph_metadata_isolated(monkeypatch) -> None:
     """Analyze graphs concurrently with independent tensor declarations."""
     from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +98,7 @@ def test_parallel_analysis_keeps_graph_metadata_isolated(monkeypatch) -> None:
     assert actual == expected
 
 
+@pytest.mark.cpu_only_test
 def test_dual_gemm_shared_a_detected() -> None:
     """silu(A@B0) * (A@B1) * scale: 2 GEMMs, A shared, B distinct."""
     M, N, K = 256, 256, 128
@@ -125,6 +128,7 @@ def test_dual_gemm_shared_a_detected() -> None:
     assert "vec_f32" in epi and "vec_f32_1" in epi
 
 
+@pytest.mark.cpu_only_test
 def test_distinct_operands_detected() -> None:
     """(A0@B0), (A1@B1): 2 distinct A and 2 distinct B operands."""
     M, N, K = 256, 128, 128
@@ -142,6 +146,7 @@ def test_distinct_operands_detected() -> None:
     assert chain.gemm_operands == [(0, 0), (1, 1)]
 
 
+@pytest.mark.cpu_only_test
 def test_three_gemm_detected() -> None:
     """C0*C1 + C2 over three GEMMs sharing A."""
     M, N, K = 256, 128, 128
@@ -160,6 +165,7 @@ def test_three_gemm_detected() -> None:
     assert "vec_f32_1" in epi and "vec_f32_2" in epi
 
 
+@pytest.mark.cpu_only_test
 def test_multi_gemm_reduction_from_fused_output_detected() -> None:
     """A reduction tap may consume the fused multi-GEMM terminal op."""
     M, N, K = 256, 128, 128
@@ -184,6 +190,7 @@ def test_multi_gemm_reduction_from_fused_output_detected() -> None:
     assert "atomic_fmax" in epi
 
 
+@pytest.mark.cpu_only_test
 def test_heterogeneous_gemms_rejected() -> None:
     """Parallel GEMMs with different shapes are out of POC scope."""
     g = _graph()
@@ -218,6 +225,7 @@ def test_multi_gemm_2ctamma_compiles() -> None:
     assert compiled.chain.num_gemms == 2
 
 
+@pytest.mark.cpu_only_test
 def test_multi_gemm_mainloop_template_rejected() -> None:
     """A multi-GEMM graph never selects a mainloop template (registry guard rejects it)."""
     from cudnn.gemm.frost.kernel_registry import TEMPLATES

@@ -13,7 +13,7 @@ from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm107.mid_half_contract import D192, LOOKAHEAD, SWAP_AB, explicit_geometry, mismatch
 from sdpa.frost.test_sdpa_fwd_d512_implementation_contract import facts as _facts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def facts(d=256, **kwargs):
