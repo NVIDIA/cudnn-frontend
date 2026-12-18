@@ -166,6 +166,17 @@ def test_a_less_aligned_call_runs_the_wrapper():
             plain(**shifted)
 
 
+def test_a_negative_view_of_a_recorded_operand_is_rejected():
+    """A negative view keys apart from the recorded plain tensor, so it runs the wrapper, which rejects it."""
+    kind, kwargs = CASES["gemm_bf16"]()
+    run, _ = launched_wrapper(kind)
+    for _ in range(2):  # compile, record
+        call(run, kwargs, {})
+    the_recording(run)
+    with pytest.raises(ValueError, match="negative view"):
+        run(**dict(kwargs, a_tensor=torch._neg_view(kwargs["a_tensor"])))
+
+
 def test_explicit_default_stream_replay_never_wraps_it(monkeypatch):
     """torch on a side stream and current_stream=CUstream(0): the replay places its outputs on torch's default stream,
     which the launch uses. torch.cuda.ExternalStream(0) is a different, non-blocking stream before torch 2.13."""

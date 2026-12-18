@@ -67,6 +67,7 @@ import weakref
 from numbers import Integral, Rational, Real
 from operator import attrgetter, itemgetter
 
+from cudnn._torch_stream import DEFAULT_STREAM_HANDLES
 from cudnn._tupledict import TupleDict
 
 MODE = os.environ.get("CUDNN_FRONTEND_CPP_LAUNCHER", "1")
@@ -296,7 +297,7 @@ def signature(types, env, stream):
         key += (tuple(map(is_neg, given)), tuple(map(is_conj, given)))
         if streams:  # whether it is torch's current stream decides which allocations a recording can place on it
             current = _current_stream(device)
-            key += tuple([_stream_handle(values[i]) == current for i in streams])
+            key += tuple([_same_stream(_stream_handle(values[i]), current) for i in streams])
         if sequences:
             key += tuple([sequence(values[i]) for i in sequences])
         if others:
@@ -360,7 +361,7 @@ def sequence(v):
 
 def _launch_stream(v):
     # whether it is torch's current stream decides which allocations a recording can place on it
-    return _Stream, _stream_handle(v) == _current_stream(_torch.cuda.current_device())
+    return _Stream, _same_stream(_stream_handle(v), _current_stream(_torch.cuda.current_device()))
 
 
 def _current_stream(device):
@@ -387,6 +388,11 @@ def stream_type(t):
 
 def _stream_handle(v):
     return v.__cuda_stream__()[1] if hasattr(type(v), "__cuda_stream__") else int(v)
+
+
+def _same_stream(a, b):
+    """Whether two raw handles name one stream: 0 and 1 are both the legacy default stream (``cudnn._torch_stream``)."""
+    return a == b or (a in DEFAULT_STREAM_HANDLES and b in DEFAULT_STREAM_HANDLES)
 
 
 def _record(fn, args, kwargs, values, stream):
@@ -752,8 +758,8 @@ class _Recording:
             if extent[i] and extent[j] and inputs[i][2] < inputs[j][3] and inputs[j][2] < inputs[i][3]
         ]
         slots = {-1: -1} | {("input", i): i for i in range(len(inputs))}
-        on_launch_stream = lambda a: a.stream != capture.ambient and a.stream == capture.stream  # noqa: E731
-        if any(a.stream not in (capture.ambient, capture.stream) for a in capture.allocations):
+        on_launch_stream = lambda a: not _same_stream(a.stream, capture.ambient) and _same_stream(a.stream, capture.stream)  # noqa: E731
+        if any(not (_same_stream(a.stream, capture.ambient) or _same_stream(a.stream, capture.stream)) for a in capture.allocations):
             raise _Decline("an allocation on a stream that is neither the current one nor the call's")
         self.outputs = []  # (shape, stride or None when contiguous, dtype, on the launch stream)
         for a in returned.values():
@@ -824,7 +830,7 @@ class _Recording:
         """The returned tensors and the arenas, each on the stream the recorded call allocated it on."""
         torch, device = self.torch, self.device
         empty, strided, byte = torch.empty, torch.empty_strided, torch.uint8
-        if not self.side or _current_stream(device) == stream:
+        if not self.side or _same_stream(_current_stream(device), stream):
             buffers = [strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype in self.dense]  # faster than torch.empty
             buffers.extend([empty(size, dtype=byte, device=device) for size, _ in self.arenas])
             return buffers
