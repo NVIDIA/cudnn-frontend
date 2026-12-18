@@ -209,7 +209,7 @@ def test_gate_then_up_dglu_outputs(discrete, discrete_col_sfd, b_major):
 @pytest.mark.L0
 @torch_fork_set_rng(seed=13)
 @pytest.mark.parametrize("act_func", ["dswiglu", "dsituglu"])
-def test_gate_then_up_dglu_h(act_func: str = "dswiglu"):
+def test_gate_then_up_dglu_h(act_func: str):
     """h and its column scales do not depend on the GLU layout, and the other outputs keep their canonical bytes."""
     if act_func == "dsituglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("dsituglu requires SM100/SM103")
