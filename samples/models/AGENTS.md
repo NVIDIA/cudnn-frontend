@@ -440,7 +440,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       is resolved with the session's, printed under the drafter's table and first launched with the load, another
       size in front of the first launch of the `prefill` call that meets it. The call NAMES ITS PLAN where it is
       made (`Session._write`): at one row and at the rows of a verify step it has the row count of a pass of the
-      drafter, so `Session._draft_call` cannot tell it by its rows. Its check is
+      drafter, so `Session._draft_call` cannot tell it by its rows. The memory sentence counts the final-norm
+      rows the largest pass hands over to the call (`Session._pass_rows_bytes`, the family's `pass_rows_bytes`:
+      80 MiB at 8,192 rows), which the session holds to the end of the call; the working memory of the call is
+      no term of it, and no run on a GPU has read it. Its check is
       `tie_out.drafted_prompt_checks`, whose other side feeds through decode steps: there every prompt position is
       written by `wiring.draft_pass`, on the route the positions of a part but the last by `wiring.draft_write`,
       which is written out beside `draft_pass` and not factored out of it (a shared prefix would be wrong alike on

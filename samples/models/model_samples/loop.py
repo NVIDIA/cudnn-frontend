@@ -1192,10 +1192,11 @@ class Session:
 
     def _pass_bytes(self, references: int = 1) -> int:
         """What feeding its prompt in passes adds to the need of a run of this session alone, in bytes; 0 on route
-        ``decode-step``.  The family's arithmetic: the record of the prompt's parts (``_pass_record_bytes``) and the
-        working memory of one pass on reference chains (``_pass_work_bytes``).  The bf16 copies those chains read are
-        counted with the weights: the plan of a pass is one of the session's plans (``_plans``)."""
-        return self._pass_record_bytes(references) + self._pass_work_bytes()
+        ``decode-step``.  The family's arithmetic: the record of the prompt's parts (``_pass_record_bytes``), the
+        working memory of one pass on reference chains (``_pass_work_bytes``) and, with a drafter, the rows that pass
+        hands over (``_pass_rows_bytes``).  The bf16 copies those chains read are counted with the weights: the plan
+        of a pass is one of the session's plans (``_plans``)."""
+        return self._pass_record_bytes(references) + self._pass_work_bytes() + self._pass_rows_bytes()
 
     def _pass_record_bytes(self, references: int = 1) -> int:
         """The record of the prompt's parts (``prompt_record_rows`` rows), in bytes; 0 on route ``decode-step``: the session's own,
@@ -1213,6 +1214,17 @@ class Session:
         if self.pass_model is None:
             return 0
         return self.model.pass_bytes(self.sequences, min(self.pass_chunk, self.capacity))
+
+    def _pass_rows_bytes(self) -> int:
+        """What the largest pass this session can feed hands over for the drafter's call behind it, in bytes: its
+        final-norm rows (the family's arithmetic, ``pass_rows_bytes``); 0 on route ``decode-step`` and without a
+        drafter, where a pass hands back its last row alone.  The session holds them from the last norm of the pass
+        to the end of that call, so they are counted beside the working memory of the pass.  The working memory of
+        the call itself is no term of the sentence: the call runs when the pass has returned its own, and each of
+        its multiplies is narrower than the widest multiply of a pass, which that allowance is made of."""
+        if self.pass_model is None or self.drafter is None:
+            return 0
+        return self.model.pass_rows_bytes(self.sequences, min(self.pass_chunk, self.capacity))
 
     def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, stack: Optional[str] = None, **more) -> blocks.Plan:
         """A plan of ``model`` (default: the session's model, with the session's overrides of its steps) at ``tokens`` tokens
@@ -1523,7 +1535,8 @@ class Session:
         A session with a drafter prints the drafter's table under one more line, and the sentence counts the drafter:
         what its load holds besides the model's embedding table, its copies, its cache and its working memory
         (``_drafter_bytes``).  On route ``prompt-pass`` it prints, under the drafter's table, one line and the table
-        of the drafter's call behind a pass of a full chunk."""
+        of the drafter's call behind a pass of a full chunk, and the sentence counts the final-norm rows the largest
+        pass hands over to that call (``_pass_rows_bytes``)."""
         plan = self.resolve()
         for session in later:
             session.resolve()
@@ -1547,6 +1560,8 @@ class Session:
             # ... and a prompt fed in passes: the record of every session, and ONE pass -- the largest any of them can feed
             need += sum(session._pass_record_bytes(references) for session in (self, *later))
             need += max(session._pass_work_bytes() for session in (self, *later))
+            # ... and what that pass hands over to a drafter's call behind it: the final-norm rows of every row, held to the end of the call
+            need += max(session._pass_rows_bytes() for session in (self, *later))
             # one state per session: a session that feeds its prompt through decode steps runs them on the state of its verify
             # steps, so it is counted once.  Nothing is added for its second plan either: what a first launch of the fused step
             # reserves outside the pool is reserved once in a process, and the sentence carries it once (``Plan.memory``)

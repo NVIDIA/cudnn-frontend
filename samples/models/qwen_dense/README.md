@@ -2793,11 +2793,15 @@ and the decode steps a pass is held to are a session of the reference stack on t
 the working memory of ONE pass, the largest a session of the run can feed -- a full chunk, or as many tokens per
 sequence as the session has positions where those are fewer; the sessions of a run feed one after the other --: about
 7.3 GiB at 8,192 rows, where the widest reference multiply holds its sums in fp64, their scaled copy and its result
-beside its operand, and about 1.2 GiB at 1,024 rows, where a chunk of its weight in fp64 is the most. A run that does
-not fit is a SKIP with its estimate, before anything is allocated. Where the block serves the attention layers of a
-pass, the load keeps the in-projection's codes in the block's band order **beside** the copies the layer had: the bf16
-copies of its two projections stay, for the chain the block is judged against, and the working memory of the block's
-declarations is not in the sentence yet.
+beside its operand, and about 1.2 GiB at 1,024 rows, where a chunk of its weight in fp64 is the most. For a session
+with a drafter it also counts the final-norm rows that pass hands over, which the session holds to the end of the
+drafter's call behind the pass (`QwenDense.pass_rows_bytes`: arithmetic on the one tensor, two bytes a row and
+column, 80 MiB at 8,192 rows). The working memory of that call is no term of the sentence: the call runs when the
+pass has returned its own, and each of its two multiplies is narrower than the widest multiply of a pass; no run on
+a GPU has read it. A run that does not fit is a SKIP with its estimate, before anything is allocated.
+Where the block serves the attention layers of a pass, the load keeps the in-projection's codes in the block's band
+order **beside** the copies the layer had: the bf16 copies of its two projections stay, for the chain the block is
+judged against, and the working memory of the block's declarations is not in the sentence yet.
 
 **The prompt record.** The session keeps the whole prompt, the tokens of every `prefill` call, the parts it was fed in and
 one row per part -- the ids of the part's last token, the logits and the ids behind it (`Session.prompt_record`); its

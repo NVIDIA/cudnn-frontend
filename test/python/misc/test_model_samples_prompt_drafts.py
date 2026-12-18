@@ -33,7 +33,8 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
   not a reference chain -- and what it refused before and still does; a drafter's cache in pages is served;
 * the drafter's call behind a pass on a plan of its own: one per part size, the full chunk's resolved with the session's,
   printed under the drafter's table and first launched with the load; the call served by that plan at the two row
-  counts of a pass of the drafter, read from the call log;
+  counts of a pass of the drafter, read from the call log; the rows a pass hands over to that call in the memory
+  sentence, as arithmetic and against the tensor that is handed over;
 * what the comparison refuses, where its lines are reported and not gated, and the two checks of a run that feed a
   prompt through decode steps and say so by name.
 
@@ -1060,6 +1061,69 @@ def test_the_route_refuses_a_part_whose_pass_would_run_a_kernel_row_in_front_of_
     assert record.prompt is None and record.calls == [] and record.parts == [] and 6 not in session.pass_plans
     assert session.read(session.prefill([prompt[:64]])), "a prompt of whole chunks is fed: its one plan is reference chains"
     assert session.state.position == 64 and record.parts == [(0, 64)]
+
+
+def test_the_memory_sentence_of_a_session_with_a_drafter_on_the_route_counts_the_rows_a_pass_hands_over(monkeypatch):
+    """A pass of a session with a drafter hands over the final-norm rows of all its rows, and the session holds them to the
+    end of the drafter's call behind the pass.  The memory sentence counts them for the largest pass the session can
+    feed -- a full chunk, or as many tokens as it has positions --: the family's arithmetic, two bytes a row and
+    column, 83,886,080 bytes (80 MiB) for the pass of 8,192 rows at the published width.  Through the sentence, on
+    stated facts of a GPU and at the published widths: a session with a drafter on the route needs, beyond the same
+    session on decode steps, the record of its parts, the working memory of one pass and those rows; a session
+    without a drafter on the route counts none.  And the tensor a pass hands over is that many bytes at the tiny
+    widths, read by the drafter's call without a copy."""
+    import model_samples
+    from model_samples import blocks, loop
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+    full = QwenDense()
+    g = full.geometry
+    assert full.pass_rows_bytes(1, 8192) == 2 * 8192 * 5120 == 83_886_080 == 80 << 20, "the largest pass at the published width: 80 MiB"
+    assert full.pass_rows_bytes(4, 256) == full.pass_rows_bytes(1, 1024) == 2 * 1024 * g.hidden and full.pass_rows_bytes(1, 2) == 4 * g.hidden
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    text = model_samples.TextIO.synthetic(g.vocab)
+    needs, sessions = {}, {}
+    for capacity in (8192 + 64, 600):
+        for route in loop.PREFILL_ROUTES:
+            for drafted in (True, False):
+                asked = []
+                monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more, asked=asked: asked.append(need) or "sentence")
+                more = dict(draft_tokens=5, drafter=QwenDenseDrafter.seeded(full, rows=65536)) if drafted else {}
+                session = model_samples.Session(full, text, sequences=1, stack="reference", device="cuda:0", capacity=capacity, prefill=route, **more)
+                assert session.plan_table().splitlines()[-1].strip() == "sentence"
+                needs[capacity, route, drafted], sessions[capacity, route, drafted] = asked[0], session
+    for capacity, tokens in ((8192 + 64, 8192), (600, 600)):  # the largest pass the session can feed: a full chunk, or its positions
+        routed, plain = sessions[capacity, ROUTE, True], sessions[capacity, ROUTE, False]
+        rows = 2 * tokens * 5120
+        assert (routed.pass_chunk, routed._pass_rows_bytes(), plain._pass_rows_bytes()) == (8192, rows, 0)
+        assert sessions[capacity, "decode-step", True]._pass_rows_bytes() == 0 == sessions[capacity, "decode-step", True]._pass_bytes()
+        record = full.prompt_record_bytes(1, routed.prompt_record_rows())
+        assert needs[capacity, ROUTE, True] - needs[capacity, "decode-step", True] == routed._pass_bytes() == record + full.pass_bytes(1, tokens) + rows
+        assert needs[capacity, ROUTE, False] - needs[capacity, "decode-step", False] == plain._pass_bytes() == record + full.pass_bytes(1, tokens)
+    assert sessions[8192 + 64, ROUTE, True]._pass_rows_bytes() == 83_886_080
+
+    # the tensor that is handed over, at the tiny widths: the final-norm rows of every row of the pass, bf16, which the call reads in place
+    session = _routed(pass_rows=64)
+    session.load()
+    handed, write, of_drafter = [], session._write, session.drafter.write
+
+    def a_write(normed, ids, position, tokens):
+        handed.append((normed, tokens))
+        return write(normed, ids, position, tokens)
+
+    def the_call(call, weights, cache, hidden, ids, position):
+        handed.append(hidden)
+        return of_drafter(call, weights, cache, hidden, ids, position)
+
+    session._write, session.drafter.write = a_write, the_call
+    session.prefill([torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))])
+    assert [entry[1] for entry in handed[::2]] == [64, 6]
+    for (normed, tokens), hidden in zip(handed[::2], handed[1::2]):
+        assert normed.dtype == torch.bfloat16 and tuple(normed.shape) == (tokens, 64) and tuple(hidden.shape) == (tokens - 1, 64)
+        assert normed.numel() * normed.element_size() == session.model.pass_rows_bytes(1, tokens) == 2 * tokens * 64
+        assert hidden.data_ptr() == normed.data_ptr(), "the rows of the call are a view of the rows the pass handed over: no second buffer"
+    assert session._pass_rows_bytes() == session.model.pass_rows_bytes(1, 64) == 2 * 64 * 64
 
 
 def test_the_route_refuses_a_drafters_call_behind_a_pass_whose_plan_has_a_row_off_its_chain():

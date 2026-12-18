@@ -500,6 +500,13 @@ class QwenDense:
         logits behind the part's last token (bf16) and the id fed there and the id chosen (int32 each)."""
         return rows * sequences * (2 * self.geometry.vocab + 8)
 
+    def pass_rows_bytes(self, sequences: int, tokens: int) -> int:
+        """What a prompt pass of ``sequences x tokens`` rows hands back where it hands back every row
+        (``prompt_pass(every_row=True)``), in bytes: its final-norm rows, bf16 -- the pass's own tensor, which its
+        caller holds behind the pass while a drafter writes its cache of the part from them.  Arithmetic on the one
+        tensor, with no headroom: 83,886,080 bytes (80 MiB) for a pass of 8,192 rows at the published width."""
+        return 2 * sequences * tokens * self.geometry.hidden
+
     def pass_bytes(self, sequences: int, tokens: int) -> int:
         """What a prompt pass of ``sequences x tokens`` rows on reference chains needs on the device beyond what is held, in
         bytes: an allowance, with a tenth of headroom, held against a measured pass (the GPU test of a prompt pass).
