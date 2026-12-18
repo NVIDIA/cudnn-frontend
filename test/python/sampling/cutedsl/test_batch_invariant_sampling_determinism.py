@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Determinism, batch-invariance, golden, CUDA-graph capture and FlashInfer bitwise-parity tests for
-``cudnn.ops.softmax_forward``, ``cudnn.ops.log_softmax_forward`` and ``cudnn.ops.log_probs_forward`` with
+``cudnn.ops.sampling.softmax_forward``, ``log_softmax_forward`` and ``log_probs_forward`` with
 ``batch_invariant=True`` (class ``lse.row``).
 
 Forward-only operators: there is no backward API. Every byte of every output is compared: the probabilities (in the input
@@ -40,15 +40,15 @@ NEG_INF = {"log_softmax": -torch.inf, "log_softmax_16": -torch.inf, "token_log_p
 def outputs(x, temp, ids, ids_k, **kw):
     """Every output of the three ops for one batch, by name (one launch each)."""
     out = {
-        "probs": cudnn.ops.softmax_forward(x, temp, batch_invariant=True, **kw)["probs"],
-        "log_softmax": cudnn.ops.log_softmax_forward(x, temp, batch_invariant=True, **kw)["log_probs"],
+        "probs": cudnn.ops.sampling.softmax_forward(x, temp, batch_invariant=True, **kw)["probs"],
+        "log_softmax": cudnn.ops.sampling.log_softmax_forward(x, temp, batch_invariant=True, **kw)["log_probs"],
     }
     if x.dtype != torch.float32:
-        out["probs_f32"] = cudnn.ops.softmax_forward(x, temp, batch_invariant=True, out_dtype=torch.float32, **kw)["probs"]
-        out["log_softmax_16"] = cudnn.ops.log_softmax_forward(x, temp, batch_invariant=True, out_dtype=x.dtype, **kw)["log_probs"]
-    res = cudnn.ops.log_probs_forward(x, ids, temp, batch_invariant=True, return_lse=True, **kw)
+        out["probs_f32"] = cudnn.ops.sampling.softmax_forward(x, temp, batch_invariant=True, out_dtype=torch.float32, **kw)["probs"]
+        out["log_softmax_16"] = cudnn.ops.sampling.log_softmax_forward(x, temp, batch_invariant=True, out_dtype=x.dtype, **kw)["log_probs"]
+    res = cudnn.ops.sampling.log_probs_forward(x, ids, temp, batch_invariant=True, return_lse=True, **kw)
     out["token_log_probs"], out["lse"] = res["log_probs"], res["lse"]
-    out["token_log_probs_k"] = cudnn.ops.log_probs_forward(x, ids_k, temp, batch_invariant=True, **kw)["log_probs"]
+    out["token_log_probs_k"] = cudnn.ops.sampling.log_probs_forward(x, ids_k, temp, batch_invariant=True, **kw)["log_probs"]
     return out
 
 
@@ -247,34 +247,34 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(sampling_de
 
     def allocating(x):
         if op == "softmax":
-            return {"out": cudnn.ops.softmax_forward(x, temps, batch_invariant=True)["probs"]}
+            return {"out": cudnn.ops.sampling.softmax_forward(x, temps, batch_invariant=True)["probs"]}
         if op == "softmax_f32":
-            return {"out": cudnn.ops.softmax_forward(x, temps, batch_invariant=True, out_dtype=torch.float32)["probs"]}
+            return {"out": cudnn.ops.sampling.softmax_forward(x, temps, batch_invariant=True, out_dtype=torch.float32)["probs"]}
         if op == "log_softmax":
-            return {"out": cudnn.ops.log_softmax_forward(x, temps, batch_invariant=True)["log_probs"]}
+            return {"out": cudnn.ops.sampling.log_softmax_forward(x, temps, batch_invariant=True)["log_probs"]}
         if op == "log_softmax_16":
-            return {"out": cudnn.ops.log_softmax_forward(x, temps, batch_invariant=True, out_dtype=dtype)["log_probs"]}
+            return {"out": cudnn.ops.sampling.log_softmax_forward(x, temps, batch_invariant=True, out_dtype=dtype)["log_probs"]}
         if op == "log_probs_lse":
-            res = cudnn.ops.log_probs_forward(x, ids, temps, batch_invariant=True, return_lse=True)
+            res = cudnn.ops.sampling.log_probs_forward(x, ids, temps, batch_invariant=True, return_lse=True)
             return {"out": res["log_probs"], "lse_out": res["lse"]}
-        return {"out": cudnn.ops.log_probs_forward(x, ids_k, temps, batch_invariant=True)["log_probs"]}
+        return {"out": cudnn.ops.sampling.log_probs_forward(x, ids_k, temps, batch_invariant=True)["log_probs"]}
 
     refs = [allocating(x) for x in xs]
     bufs = {k: torch.empty_like(v) for k, v in refs[0].items()}
 
     def run():
         if op == "softmax":
-            res = cudnn.ops.softmax_forward(xin, temps, batch_invariant=True, out=bufs["out"])
+            res = cudnn.ops.sampling.softmax_forward(xin, temps, batch_invariant=True, out=bufs["out"])
         elif op == "softmax_f32":
-            res = cudnn.ops.softmax_forward(xin, temps, batch_invariant=True, out_dtype=torch.float32, out=bufs["out"])
+            res = cudnn.ops.sampling.softmax_forward(xin, temps, batch_invariant=True, out_dtype=torch.float32, out=bufs["out"])
         elif op == "log_softmax":
-            res = cudnn.ops.log_softmax_forward(xin, temps, batch_invariant=True, out=bufs["out"])
+            res = cudnn.ops.sampling.log_softmax_forward(xin, temps, batch_invariant=True, out=bufs["out"])
         elif op == "log_softmax_16":
-            res = cudnn.ops.log_softmax_forward(xin, temps, batch_invariant=True, out_dtype=dtype, out=bufs["out"])
+            res = cudnn.ops.sampling.log_softmax_forward(xin, temps, batch_invariant=True, out_dtype=dtype, out=bufs["out"])
         elif op == "log_probs_lse":
-            res = cudnn.ops.log_probs_forward(xin, ids, temps, batch_invariant=True, return_lse=True, out=bufs["out"], lse_out=bufs["lse_out"])
+            res = cudnn.ops.sampling.log_probs_forward(xin, ids, temps, batch_invariant=True, return_lse=True, out=bufs["out"], lse_out=bufs["lse_out"])
         else:
-            res = cudnn.ops.log_probs_forward(xin, ids_k, temps, batch_invariant=True, out=bufs["out"])
+            res = cudnn.ops.sampling.log_probs_forward(xin, ids_k, temps, batch_invariant=True, out=bufs["out"])
         assert all(a is b for a, b in zip(res, bufs.values(), strict=True)), "the caller's buffers are returned as given"
 
     # Warm call outside capture, then a warm call under sync-debug error mode allocates nothing.
@@ -410,7 +410,7 @@ def test_matches_flashinfer_batch_invariant_bitwise(sampling_device, dname):
     _assert_parity(flashinfer, DTYPES[dname], 4097, 5, seed=70)
     x = logits(5, 4097, DTYPES[dname], seed=71)
     ids_max = randint(4097, (5, MAX_IDS_PER_ROW), seed=72)
-    ours = cudnn.ops.log_probs_forward(x, ids_max, 0.37, batch_invariant=True)["log_probs"]
+    ours = cudnn.ops.sampling.log_probs_forward(x, ids_max, 0.37, batch_invariant=True)["log_probs"]
     assert_bitwise({"token_log_probs_max": ours}, {"token_log_probs_max": flashinfer.sampling.log_probs(x, ids_max, 0.37, batch_invariant=True)}, "K max")
     assert_fingerprints_match(fbi, 4097, DTYPES[dname])
     assert_dispatcher_matches(DTYPES[dname].itemsize)

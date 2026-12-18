@@ -4,7 +4,7 @@
 #
 # Adapted from FlashInfer's tests/utils/test_batch_invariant_sampling.py (e9d1911de3dc).
 
-"""``cudnn.ops.softmax_forward``, ``cudnn.ops.log_softmax_forward`` and ``cudnn.ops.log_probs_forward`` with
+"""``cudnn.ops.sampling.softmax_forward``, ``log_softmax_forward`` and ``log_probs_forward`` with
 ``batch_invariant=True``: the class ``lse.row`` (the row maximum and the sum of ``ex2.approx`` weights as fixed trees over
 the vocabulary, the probabilities / token log-probabilities / log-sum-exp as fixed chains over them).
 
@@ -120,18 +120,18 @@ def ids_for(x, seed=1):
 
 
 def softmax(x, temp=None, **kw):
-    """``cudnn.ops.softmax_forward(..., batch_invariant=True)``: the ``probs`` tensor."""
-    return cudnn.ops.softmax_forward(x, temp, batch_invariant=True, **kw)["probs"]
+    """``cudnn.ops.sampling.softmax_forward(..., batch_invariant=True)``: the ``probs`` tensor."""
+    return cudnn.ops.sampling.softmax_forward(x, temp, batch_invariant=True, **kw)["probs"]
 
 
 def log_softmax(x, temp=None, **kw):
-    """``cudnn.ops.log_softmax_forward(..., batch_invariant=True)``: the ``log_probs`` row tensor."""
-    return cudnn.ops.log_softmax_forward(x, temp, batch_invariant=True, **kw)["log_probs"]
+    """``cudnn.ops.sampling.log_softmax_forward(..., batch_invariant=True)``: the ``log_probs`` row tensor."""
+    return cudnn.ops.sampling.log_softmax_forward(x, temp, batch_invariant=True, **kw)["log_probs"]
 
 
 def log_probs(x, ids, temp=None, *, return_lse=False, **kw):
-    """``cudnn.ops.log_probs_forward(..., batch_invariant=True)``: ``log_probs``, or ``(log_probs, lse)``."""
-    res = cudnn.ops.log_probs_forward(x, ids, temp, batch_invariant=True, return_lse=return_lse, **kw)
+    """``cudnn.ops.sampling.log_probs_forward(..., batch_invariant=True)``: ``log_probs``, or ``(log_probs, lse)``."""
+    res = cudnn.ops.sampling.log_probs_forward(x, ids, temp, batch_invariant=True, return_lse=return_lse, **kw)
     return (res["log_probs"], res["lse"]) if return_lse else res["log_probs"]
 
 
@@ -529,17 +529,17 @@ def test_unsupported_inputs_raise_before_any_kernel():
         log_softmax_batch_invariant(x)
     for kw in ({}, {"batch_invariant": False}, {"batch_invariant": None}, {"batch_invariant": 1}, {"batch_invariant": "True"}):
         with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-            cudnn.ops.softmax_forward(x, **kw)
+            cudnn.ops.sampling.softmax_forward(x, **kw)
         with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-            cudnn.ops.log_softmax_forward(x, **kw)
+            cudnn.ops.sampling.log_softmax_forward(x, **kw)
         with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-            cudnn.ops.log_probs_forward(x, ids, **kw)
+            cudnn.ops.sampling.log_probs_forward(x, ids, **kw)
     with pytest.raises(BatchInvariantUnsupportedError, match="lse.row"):
-        cudnn.ops.softmax_forward(x, batch_invariant=True)
+        cudnn.ops.sampling.softmax_forward(x, batch_invariant=True)
     with pytest.raises(BatchInvariantUnsupportedError, match="lse.row"):
-        cudnn.ops.log_softmax_forward(x, batch_invariant=True)
+        cudnn.ops.sampling.log_softmax_forward(x, batch_invariant=True)
     with pytest.raises(BatchInvariantUnsupportedError, match="lse.row"):
-        cudnn.ops.log_probs_forward(x, ids, batch_invariant=True)
+        cudnn.ops.sampling.log_probs_forward(x, ids, batch_invariant=True)
     with pytest.raises(BatchInvariantUnsupportedError, match=r"2\^31 - 1"):
         sapi.check_launch_grid(C.parse_config("T32_R1_V1"), 2**32 + 1, 1)  # the review's case: the N = 1 plan it reported
     # explicit members, so that a tuning change cannot move the cases; launched: the CTAs of one row group along grid X
@@ -660,9 +660,9 @@ g = torch.Generator().manual_seed(0)
 x = torch.randn(3, 1000, generator=g).to(torch.bfloat16).to(f"cuda:{index}")
 ids = torch.randint(0, 1000, (3,), generator=g).to(f"cuda:{index}")
 calls = (
-    lambda: cudnn.ops.softmax_forward(x, batch_invariant=True)["probs"],
-    lambda: cudnn.ops.log_softmax_forward(x, 0.7, batch_invariant=True)["log_probs"],
-    lambda: cudnn.ops.log_probs_forward(x, ids, batch_invariant=True, return_lse=True)["lse"],
+    lambda: cudnn.ops.sampling.softmax_forward(x, batch_invariant=True)["probs"],
+    lambda: cudnn.ops.sampling.log_softmax_forward(x, 0.7, batch_invariant=True)["log_probs"],
+    lambda: cudnn.ops.sampling.log_probs_forward(x, ids, batch_invariant=True, return_lse=True)["lse"],
 )
 if mode == "decline":
     for call in calls:
@@ -1043,9 +1043,9 @@ def test_shared_dataflow_of_the_entries(sampling_device, monkeypatch):
     assert same(log_softmax(x, temps), lp_row)
     # the ops serve batch_invariant=True only: the default (False) raises before entering the class
     with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-        cudnn.ops.log_softmax_forward(x, temps, batch_invariant=False)
+        cudnn.ops.sampling.log_softmax_forward(x, temps, batch_invariant=False)
     with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-        cudnn.ops.log_probs_forward(x, ids, temps)
+        cudnn.ops.sampling.log_probs_forward(x, ids, temps)
     assert same(log_softmax(x, temps), lp_row)
     ar = torch.arange(16, device="cuda")
     ids3 = torch.stack([ids, bad, ids.flip(0)], dim=1)
@@ -1074,7 +1074,7 @@ def test_shared_dataflow_of_the_entries(sampling_device, monkeypatch):
     with pytest.raises(BatchInvariantUnsupportedError):
         softmax(x, temps, out_dtype=torch.float16)
     with pytest.raises(ValueError):
-        cudnn.ops.softmax_forward(x, temps, out_dtype=torch.float32)
+        cudnn.ops.sampling.softmax_forward(x, temps, out_dtype=torch.float32)
 
 
 @pytest.mark.L0
@@ -1189,15 +1189,15 @@ def test_default_path_does_not_enter_the_class(sampling_device, monkeypatch):
     ids = ids_for(x)
     for kw in ({}, {"batch_invariant": False}, {"batch_invariant": None}, {"batch_invariant": 1}):
         with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-            cudnn.ops.softmax_forward(x, **kw)
+            cudnn.ops.sampling.softmax_forward(x, **kw)
         with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-            cudnn.ops.log_softmax_forward(x, **kw)
+            cudnn.ops.sampling.log_softmax_forward(x, **kw)
         with pytest.raises(BatchInvariantUnsupportedError, match=KEYWORD_DECLINE):
-            cudnn.ops.log_probs_forward(x, ids, **kw)
+            cudnn.ops.sampling.log_probs_forward(x, ids, **kw)
     for fn in (
-        lambda: cudnn.ops.softmax_forward(x, batch_invariant=True),
-        lambda: cudnn.ops.log_softmax_forward(x, batch_invariant=True),
-        lambda: cudnn.ops.log_probs_forward(x, ids, batch_invariant=True),
+        lambda: cudnn.ops.sampling.softmax_forward(x, batch_invariant=True),
+        lambda: cudnn.ops.sampling.log_softmax_forward(x, batch_invariant=True),
+        lambda: cudnn.ops.sampling.log_probs_forward(x, ids, batch_invariant=True),
     ):
         with pytest.raises(AssertionError, match="was entered"):
             fn()
@@ -1205,30 +1205,31 @@ def test_default_path_does_not_enter_the_class(sampling_device, monkeypatch):
 
 @pytest.mark.L0
 def test_ops_carry_the_api_marker_and_range_each_launch(sampling_device, monkeypatch):
-    """The three ops are marked experimental (``cudnn._api``); with NVTX ranges on, a call is one API range around one
-    kernel range, ``cudnn.kernel.<op>_fwd``."""
+    """The three ops are marked experimental (``cudnn._api``) under their ``cudnn.ops.sampling`` names; with NVTX ranges
+    on, a call is one API range around one kernel range, ``cudnn.kernel.<op>_fwd``."""
     from cudnn import _api
 
     names = ("softmax_forward", "log_softmax_forward", "log_probs_forward")
     for name in names:
-        assert _api.api_info(getattr(cudnn.ops, name)) == _api.ApiInfo("cudnn.ops." + name, "experimental")
+        assert _api.api_info(getattr(cudnn.ops.sampling, name)) == _api.ApiInfo("cudnn.ops.sampling." + name, "experimental")
     events = []
     monkeypatch.setattr(_api, "enabled", True)
     monkeypatch.setattr(_api, "push", lambda name: events.append(("push", name)))
     monkeypatch.setattr(_api, "pop", lambda: events.append(("pop",)))
-    # marked at import with the ranges off, so returned unwrapped: mark them again with the ranges on
-    softmax_op, log_softmax_op, log_probs_op = (_api.cudnn_api(stability="experimental")(inspect.unwrap(getattr(cudnn.ops, n))) for n in names)
+    # marked at import with the ranges off, so returned unwrapped: mark them again with the ranges on, under the recorded names
+    ops = (getattr(cudnn.ops.sampling, n) for n in names)
+    softmax_op, log_softmax_op, log_probs_op = (_api.cudnn_api(stability="experimental", name=_api.api_info(op).name)(inspect.unwrap(op)) for op in ops)
     x = logits(4, 1000, torch.bfloat16)
     softmax_op(x, batch_invariant=True)
     log_softmax_op(x, batch_invariant=True)
     log_probs_op(x, ids_for(x), batch_invariant=True)
     pushed = [event[1] for event in events if event[0] == "push"]
     assert pushed == [
-        "cudnn.ops.softmax_forward",
+        "cudnn.ops.sampling.softmax_forward",
         "cudnn.kernel.softmax_fwd",
-        "cudnn.ops.log_softmax_forward",
+        "cudnn.ops.sampling.log_softmax_forward",
         "cudnn.kernel.log_softmax_fwd",
-        "cudnn.ops.log_probs_forward",
+        "cudnn.ops.sampling.log_probs_forward",
         "cudnn.kernel.log_probs_fwd",
     ]
     assert len(events) == 2 * len(pushed)
@@ -1308,13 +1309,13 @@ def test_preallocated_outputs(sampling_device):
     ref_p = softmax(x, temps)
     buf = torch.empty_like(x)
     v0 = buf._version
-    r = cudnn.ops.softmax_forward(x, temps, batch_invariant=True, out=buf)
+    r = cudnn.ops.sampling.softmax_forward(x, temps, batch_invariant=True, out=buf)
     assert isinstance(r, TupleDict) and tuple(r.keys()) == ("probs",)
     assert r["probs"] is buf and same(buf, ref_p)
     assert buf._version > v0, "the in-place write is recorded in the buffer's autograd version"
     ref_l = log_softmax(x, temps)
     buf32 = torch.empty(M, N, dtype=torch.float32, device="cuda")
-    r = cudnn.ops.log_softmax_forward(x, temps, batch_invariant=True, out=buf32)
+    r = cudnn.ops.sampling.log_softmax_forward(x, temps, batch_invariant=True, out=buf32)
     assert isinstance(r, TupleDict) and tuple(r.keys()) == ("log_probs",) and r["log_probs"] is buf32
     assert same(buf32, ref_l)
     ref_l16 = log_softmax(x, temps, out_dtype=torch.bfloat16)
@@ -1325,7 +1326,7 @@ def test_preallocated_outputs(sampling_device):
     lpb = torch.empty(M, dtype=torch.float32, device="cuda")
     lseb = torch.empty(M, dtype=torch.float32, device="cuda")
     versions = lpb._version, lseb._version
-    r = cudnn.ops.log_probs_forward(x, ids, temps, batch_invariant=True, return_lse=True, out=lpb, lse_out=lseb)
+    r = cudnn.ops.sampling.log_probs_forward(x, ids, temps, batch_invariant=True, return_lse=True, out=lpb, lse_out=lseb)
     assert isinstance(r, TupleDict) and tuple(r.keys()) == ("log_probs", "lse")
     t2, l2 = r
     assert t2 is lpb and l2 is lseb and same(lpb, ref_t) and same(lseb, ref_lse)
@@ -1348,7 +1349,7 @@ def test_preallocated_outputs(sampling_device):
     with pytest.raises(ValueError, match="lse_out"):
         log_probs(x, ids, temps, lse_out=lseb)
     with pytest.raises(ValueError, match=KEYWORD_DECLINE):
-        cudnn.ops.softmax_forward(x, temps, batch_invariant=False, out=buf)
+        cudnn.ops.sampling.softmax_forward(x, temps, batch_invariant=False, out=buf)
     # autograd: a buffer saved for backward makes backward raise PyTorch's in-place error; a buffer that requires grad, or
     # an inference tensor outside torch.inference_mode(), is refused (the kernel writes it outside autograd)
     w = torch.ones(M, N, device="cuda", requires_grad=True)

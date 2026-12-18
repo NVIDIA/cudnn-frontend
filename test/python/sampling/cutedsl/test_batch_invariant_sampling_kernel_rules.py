@@ -440,9 +440,9 @@ assert not any(m in sys.modules for m in KERNEL_MODULES)
 x = torch.zeros(3, 1000, device="cuda", dtype=torch.bfloat16)
 ids = torch.zeros(3, device="cuda", dtype=torch.int64)
 calls = (
-    lambda: cudnn.ops.softmax_forward(x, batch_invariant=True),
-    lambda: cudnn.ops.log_softmax_forward(x, 0.7, batch_invariant=True),
-    lambda: cudnn.ops.log_probs_forward(x, ids, batch_invariant=True, return_lse=True),
+    lambda: cudnn.ops.sampling.softmax_forward(x, batch_invariant=True),
+    lambda: cudnn.ops.sampling.log_softmax_forward(x, 0.7, batch_invariant=True),
+    lambda: cudnn.ops.sampling.log_probs_forward(x, ids, batch_invariant=True, return_lse=True),
 )
 
 if case == "old_dsl":

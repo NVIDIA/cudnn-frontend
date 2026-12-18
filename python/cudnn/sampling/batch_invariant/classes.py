@@ -5,8 +5,8 @@
 # Adapted from FlashInfer's flashinfer/batch_invariant/sampling/classes.py (e9d1911de3dc).
 
 """The receipts of the row class ``lse.row``: :func:`softmax_fingerprint`, :func:`log_softmax_fingerprint` and
-:func:`log_probs_fingerprint` (the fingerprints of ``cudnn.ops.softmax_forward``, ``cudnn.ops.log_softmax_forward`` and
-``cudnn.ops.log_probs_forward`` under ``batch_invariant=True``).
+:func:`log_probs_fingerprint` (the fingerprints of ``cudnn.ops.sampling.softmax_forward``, ``log_softmax_forward`` and
+``log_probs_forward`` under ``batch_invariant=True``).
 
 The three APIs run one class, ``lse.row``, whose specification is a function of the vocabulary ``N`` (the two row
 trees), the input dtype (the output conversion of the probabilities; the leaves of a 16-bit input are its exact
@@ -84,7 +84,7 @@ def _require_dims(op: str, **dims) -> None:
 
 
 def softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
-    """The receipt of ``cudnn.ops.softmax_forward(..., batch_invariant=True)`` for vocabulary ``N``, the logits'
+    """The receipt of ``cudnn.ops.sampling.softmax_forward(..., batch_invariant=True)`` for vocabulary ``N``, the logits'
     ``dtype`` (``torch.bfloat16`` / ``torch.float16`` / ``torch.float32`` or ``"bf16"`` / ``"f16"`` / ``"f32"``) and
     whether a ``temperature`` is given (``bool(temperature)``; its value enters nothing). ``out_dtype=torch.float32`` names
     the probabilities before the output conversion (the fp32 input's receipt); ``None`` or the input dtype the plain one.
@@ -94,7 +94,7 @@ def softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
 
 
 def log_softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
-    """The receipt of ``cudnn.ops.log_softmax_forward(..., batch_invariant=True)``: the dimensions of
+    """The receipt of ``cudnn.ops.sampling.log_softmax_forward(..., batch_invariant=True)``: the dimensions of
     :func:`softmax_fingerprint`; ``out_dtype`` the input's 16-bit dtype names the 16-bit output member (the row
     converted once to the input dtype, its own receipt), ``None`` or ``torch.float32`` the fp32 row."""
     _require_dims("log_softmax_fingerprint", N=N, dtype=dtype, temperature=temperature)
@@ -102,7 +102,7 @@ def log_softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
 
 
 def log_probs_fingerprint(N: int, dtype, temperature) -> str:
-    """The receipt of ``cudnn.ops.log_probs_forward(..., batch_invariant=True)`` (with or without ``return_lse``): the
-    dimensions of :func:`softmax_fingerprint`; the number of token ids per row enters nothing."""
+    """The receipt of ``cudnn.ops.sampling.log_probs_forward(..., batch_invariant=True)`` (with or without
+    ``return_lse``): the dimensions of :func:`softmax_fingerprint`; the number of token ids per row enters nothing."""
     _require_dims("log_probs_fingerprint", N=N, dtype=dtype, temperature=temperature)
     return _log_probs_fingerprint(N, dtype, temperature)

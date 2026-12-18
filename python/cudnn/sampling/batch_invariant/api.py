@@ -6,7 +6,7 @@
 
 """Torch-facing entry points of the batch-invariant row class ``lse.row``.
 
-The public functions (``cudnn.ops``) serve ``batch_invariant=True`` only:
+The public functions (``cudnn.ops.sampling``) serve ``batch_invariant=True`` only:
 
 * :func:`softmax_forward`: ``softmax(logits / temperature)`` along the last dimension, in the input dtype (or in fp32
   with ``out_dtype``);
@@ -501,12 +501,12 @@ def log_probs_batch_invariant(
 # ---------------------------------------------------------------------------------------------------- the public functions
 def _keyword_error(op: str, batch_invariant) -> BatchInvariantUnsupportedError:
     return BatchInvariantUnsupportedError(
-        f"cudnn.ops.{op} serves batch_invariant=True only (the class `{CLASS}`); got batch_invariant={batch_invariant!r}. "
+        f"cudnn.ops.sampling.{op} serves batch_invariant=True only (the class `{CLASS}`); got batch_invariant={batch_invariant!r}. "
         "Nothing falls back to another kernel."
     )
 
 
-@cudnn_api(stability="experimental")
+@cudnn_api(stability="experimental", name="cudnn.ops.sampling.softmax_forward")
 def softmax_forward(
     logits: torch.Tensor,
     temperature: Optional[Union[float, torch.Tensor]] = None,
@@ -572,7 +572,7 @@ def softmax_forward(
     return TupleDict(probs=softmax_batch_invariant(logits, temperature, enable_pdl, out_dtype=out_dtype, out=out))
 
 
-@cudnn_api(stability="experimental")
+@cudnn_api(stability="experimental", name="cudnn.ops.sampling.log_softmax_forward")
 def log_softmax_forward(
     logits: torch.Tensor,
     temperature: Optional[Union[float, torch.Tensor]] = None,
@@ -606,7 +606,7 @@ def log_softmax_forward(
     return TupleDict(log_probs=log_softmax_batch_invariant(logits, temperature, enable_pdl, out_dtype=out_dtype, out=out))
 
 
-@cudnn_api(stability="experimental")
+@cudnn_api(stability="experimental", name="cudnn.ops.sampling.log_probs_forward")
 def log_probs_forward(
     logits: torch.Tensor,
     token_ids: torch.Tensor,

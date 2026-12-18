@@ -1,6 +1,6 @@
 # Batch-invariant softmax, log-softmax and token log-probabilities
 
-**Experimental.** `cudnn.ops.softmax_forward(..., batch_invariant=True)`, `cudnn.ops.log_softmax_forward(..., batch_invariant=True)` and `cudnn.ops.log_probs_forward(..., batch_invariant=True)` run the batch-invariant row class `lse.row` on PyTorch tensors across SM100, SM103 and SM107 GPUs. Along the last dimension of a logits tensor, at an optional temperature, they compute the softmax, the log-softmax, and the natural log-probabilities of given token ids together with the row's log-sum-exp. A row's output bytes are a function of the row's values, the vocabulary size, the temperature, the datatypes and the GPU architecture alone: they do not change with the batch size, the row's position, its neighbors, the kernel configuration or the SM count. The three ops share one row maximum and one sum of exponentials, so a token's log-probability is bit for bit its element of the log-softmax row. Use them where a sampler and a trainer must agree on token probabilities bit for bit, for example when a training forward re-scores the log-probabilities of rollout tokens.
+**Experimental.** `cudnn.ops.sampling.softmax_forward(..., batch_invariant=True)`, `cudnn.ops.sampling.log_softmax_forward(..., batch_invariant=True)` and `cudnn.ops.sampling.log_probs_forward(..., batch_invariant=True)` run the batch-invariant row class `lse.row` on PyTorch tensors across SM100, SM103 and SM107 GPUs. Along the last dimension of a logits tensor, at an optional temperature, they compute the softmax, the log-softmax, and the natural log-probabilities of given token ids together with the row's log-sum-exp. A row's output bytes are a function of the row's values, the vocabulary size, the temperature, the datatypes and the GPU architecture alone: they do not change with the batch size, the row's position, its neighbors, the kernel configuration or the SM count. The three ops share one row maximum and one sum of exponentials, so a token's log-probability is bit for bit its element of the log-softmax row. Use them where a sampler and a trainer must agree on token probabilities bit for bit, for example when a training forward re-scores the log-probabilities of rollout tokens.
 
 The numerical contract and output bytes match FlashInfer's `softmax`, `log_softmax` and `log_probs` with `batch_invariant=True` on the same architecture. Requires CuTe DSL 4.8.0 or newer; SM107 also requires a DSL bound to a CUDA 13.4 or newer compiler. Unsupported arguments, datatypes, shapes, devices and buffers raise `BatchInvariantUnsupportedError` (a `ValueError` subclass), `ValueError`, `NotImplementedError` or `ImportError` before any kernel launches (see [Errors](#errors)). Nothing falls back. `batch_invariant=True` is required: any other value, the default included, raises. The ops are forward-only: there is no backward, and the outputs carry no `grad_fn`.
 
@@ -44,27 +44,27 @@ logits = torch.randn(4, V, device="cuda", dtype=torch.bfloat16)
 temperature = torch.tensor([0.7, 1.0, 1.3, 0.9], device="cuda")  # FP32, one value per row
 token_ids = torch.randint(0, V, (4,), device="cuda")              # int64, one id per row
 
-probs = cudnn.ops.softmax_forward(logits, temperature, batch_invariant=True)["probs"]  # BF16 [4, V]
-probs32 = cudnn.ops.softmax_forward(logits, 0.7, batch_invariant=True, out_dtype=torch.float32)["probs"]  # FP32 [4, V]
-row = cudnn.ops.log_softmax_forward(logits, temperature, batch_invariant=True)["log_probs"]  # FP32 [4, V]
-logp, lse = cudnn.ops.log_probs_forward(logits, token_ids, temperature, batch_invariant=True, return_lse=True)  # FP32 [4], [4]
+probs = cudnn.ops.sampling.softmax_forward(logits, temperature, batch_invariant=True)["probs"]  # BF16 [4, V]
+probs32 = cudnn.ops.sampling.softmax_forward(logits, 0.7, batch_invariant=True, out_dtype=torch.float32)["probs"]  # FP32 [4, V]
+row = cudnn.ops.sampling.log_softmax_forward(logits, temperature, batch_invariant=True)["log_probs"]  # FP32 [4, V]
+logp, lse = cudnn.ops.sampling.log_probs_forward(logits, token_ids, temperature, batch_invariant=True, return_lse=True)  # FP32 [4], [4]
 
 # A training forward that overrides a 16-bit log-softmax: the FP32 row rounded once to BF16
-row_bf16 = cudnn.ops.log_softmax_forward(logits, batch_invariant=True, out_dtype=torch.bfloat16)["log_probs"]
+row_bf16 = cudnn.ops.sampling.log_softmax_forward(logits, batch_invariant=True, out_dtype=torch.bfloat16)["log_probs"]
 ```
 
 Caller-owned outputs are written in place and returned as given, and a warm call can be captured into a CUDA graph:
 
 ```python
 out = torch.empty(4, device="cuda")  # FP32, the shape of token_ids
-cudnn.ops.log_probs_forward(logits, token_ids, temperature, batch_invariant=True, out=out)  # eager call first
+cudnn.ops.sampling.log_probs_forward(logits, token_ids, temperature, batch_invariant=True, out=out)  # eager call first
 
 graph = torch.cuda.CUDAGraph()
 with torch.cuda.graph(graph):
-    cudnn.ops.log_probs_forward(logits, token_ids, temperature, batch_invariant=True, out=out)
+    cudnn.ops.sampling.log_probs_forward(logits, token_ids, temperature, batch_invariant=True, out=out)
 graph.replay()  # refill logits, token_ids and temperature in place between replays
 
-cudnn.ops.softmax_forward(logits, batch_invariant=True, out=logits)  # in place: the out-of-place bytes
+cudnn.ops.sampling.softmax_forward(logits, batch_invariant=True, out=logits)  # in place: the out-of-place bytes
 ```
 
 For a sampler and a trainer to agree bit for bit, both pass the same logits bits with the same temperature on the same GPU architecture: either the raw logits and the temperature (the class scales inside its chain) or identically pre-scaled logits and `temperature=None`. The normalizer runs over the row as given, and `N` is part of the specification, so slice the padded rows of an lm_head output to the vocabulary first. Replace a greedy row's temperature of 0 by `1.0` (or call without a temperature) before the call.
