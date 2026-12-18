@@ -395,7 +395,9 @@ def test_the_legacy_default_handles_are_one_stream(monkeypatch):
     for stream in [cuda.CUstream(1)] * 3 + [cuda.CUstream(side.cuda_stream)] * 2:
         x = torch.randn(1 << 20, device="cuda")
         side.wait_stream(torch.cuda.current_stream())
-        torch.testing.assert_close(api(x, current_stream=stream), x - 1, rtol=0, atol=0)
+        out = api(x, current_stream=stream)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, x - 1, rtol=0, atol=0)
     assert len(calls) == 3  # the first call, then one recorded call for each relation of the stream to torch's current one
     allocated_on = []
     original_empty_strided = torch.empty_strided

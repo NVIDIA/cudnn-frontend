@@ -202,6 +202,8 @@ class GroupedGemmBf16API(APIBase):
 
     @staticmethod
     def _validate_pointer_array_alignment(tensor: torch.Tensor) -> None:
+        if is_torch_tensor(tensor) and tensor.is_neg():
+            raise ValueError("b_ptrs is a negative view; call resolve_neg() first")
         if get_data_ptr(tensor) % 8 != 0:
             raise ValueError("b_ptrs data pointer must be 8-byte aligned")
 

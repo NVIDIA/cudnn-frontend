@@ -90,6 +90,39 @@ def test_grouped_gemm_forward_matches_sm100_wrapper(discrete, dynamic):
         assert torch.equal(forward[name].view(torch.int16), wrapper[name].view(torch.int16)), name
 
 
+# The module's autouse check reads the current GPU; this test builds no kernel, so any GPU runs it.
+@pytest.mark.L0
+@pytest.mark.parametrize("require_sm100", [pytest.param(None, id="validation-only")])
+def test_grouped_gemm_bf16_rejects_negative_view_pointer_table():
+    """A negative view of b_ptrs holds the opposite of the addresses it reads as: execute rejects it before the launch,
+    which is a stub here."""
+    from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import GroupedGemmBf16API
+
+    problem = make_grouped_gemm_bf16_problem(discrete=True)
+    a, b_ptrs = problem["a"], problem["b_ptrs"]
+    c = torch.empty((a.shape[0], problem["n"], 1), dtype=torch.bfloat16, device="cuda")
+    api = GroupedGemmBf16API(
+        sample_a=a,
+        sample_c=c,
+        sample_d=c.clone(),
+        sample_padded_offsets=problem["offsets"],
+        sample_alpha=problem["alpha"],
+        sample_prob=problem["prob"],
+        num_experts=b_ptrs.numel(),
+        b_shape=(problem["n"], a.shape[1]),
+        b_dtype=torch.bfloat16,
+        arch="sm100",
+    )
+    launches = []
+    api._compiled_kernel = lambda *args, **kwargs: launches.append(args)
+    operands = dict(a_tensor=a, c_tensor=c, d_tensor=c.clone(), padded_offsets=problem["offsets"], alpha_tensor=problem["alpha"], prob_tensor=problem["prob"])
+    api.execute(b_ptrs=b_ptrs, **operands)
+    assert len(launches) == 1
+    with pytest.raises(ValueError, match="b_ptrs is a negative view"):
+        api.execute(b_ptrs=torch._neg_view(b_ptrs), **operands)
+    assert len(launches) == 1
+
+
 @pytest.mark.L0
 def test_grouped_gemm_bf16_wrapper_one_cta_cluster_dynamic_sched():
     """Dynamic scheduler with a one-CTA cluster: each CTA claims its own tiles from the counter.
