@@ -712,7 +712,7 @@ def test_dsrelu_bf16_wrapper_rejects_negative_views_on_cache_hit():
     inputs = dict(a_tensor=a, b_tensor=problem["b"], c_tensor=torch.ones_like(a), padded_offsets=problem["offsets"], prob_tensor=prob)
     grouped_gemm_dsrelu_wrapper_sm100(**inputs, deterministic=True)
     for name, tensor in inputs.items():
-        with pytest.raises(ValueError, match=name):
+        with pytest.raises(ValueError, match=rf"{name}.*negative view"):
             grouped_gemm_dsrelu_wrapper_sm100(**{**inputs, name: torch._neg_view(tensor)}, deterministic=True)
 
     out = grouped_gemm_dsrelu_wrapper_sm100(**{**inputs, "a_tensor": torch._neg_view(a).resolve_neg()}, deterministic=True)
@@ -892,7 +892,7 @@ def test_dsrelu_bf16_workspace_rejected_before_launch(discrete, monkeypatch):
         other = DeviceView(aligned.data_ptr(), (nbytes,), "uint8", index + 1)  # an ordinal that does not exist
     cases = [
         (None, f"requires a {nbytes}-byte workspace"),
-        (torch._neg_view(aligned), "workspace"),
+        (torch._neg_view(aligned), "workspace.*negative view"),
         (aligned[: nbytes - 64], f"needs a {nbytes}-byte workspace, got {nbytes - 64} bytes"),
         (storage[base + 64 : base + 64 + nbytes], "must be 128-byte aligned"),
         (storage[base : base + 2 * nbytes : 2], "must be contiguous"),
@@ -1465,6 +1465,7 @@ print("DSRELU_RENDER_OK")
 
 
 @pytest.mark.L0
+@pytest.mark.host_only(100)
 def test_dsrelu_bf16_rendering_orders_every_release(tmp_path):
     """python/cudnn/AGENTS.md Rule 11, the proof, in the backward kernel's PTX for discrete and dense (N-major)
     weights: the eight tile-info releases (TMA, MMA, epilogue and Z_save-load warps, two each) arrive at addresses
