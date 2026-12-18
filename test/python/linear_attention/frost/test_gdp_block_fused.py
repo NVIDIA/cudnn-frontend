@@ -85,6 +85,15 @@ def host_check(positional, keyword, heads=6, **kw):
 
 
 @pytest.mark.cpu_only_test
+def test_a_call_past_the_k_row_range_is_declined_by_name():
+    positional, keyword = operands(lens=(5,))
+    most = ((1 << 31) - 1) // (entry.STEPS * 6 * K)
+    wide = torch.empty(1, entry.row_channels(6), dtype=torch.bfloat16).expand(most + 1, -1)
+    with pytest.raises(ValueError, match=f"a call holds at most {most} tokens at 6 heads"):
+        host_check({**positional, "x": wide}, keyword, device="cpu")
+
+
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks():
     positional, keyword = operands(lens=(5, 1, 9))
     assert host_check(positional, keyword, device="cpu") == (15, 3)

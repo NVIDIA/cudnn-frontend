@@ -290,13 +290,31 @@ def frost_gdp_open_chunk_enter(
     sTable = cutlass.Array(cutlass.Int32, TABLE, space=cutlass.AddressSpace.smem, alignment=16)
     for bucket in cutlass.range(tidx, TABLE, BLOCK, unroll=1):
         sTable[bucket] = cutlass.Int32(0)
+    sFalls = cutlass.Array(cutlass.Int32, WARPS, space=cutlass.AddressSpace.smem, alignment=16)
+    falls = cutlass.Int32(0)
     for seq in cutlass.range(lo + lane, hi, 32, unroll=1):
         named = cutlass.Int64(mIdx[seq])
         inside = (named >= cutlass.Int64(0)) and (named < cutlass.Int64(n_pool))
         sKey[seq] = named.to(cutlass.Int32) if inside else cutlass.Int32(-1)
         sTwice[seq] = cutlass.Int32(0)
+        lo_row = cutlass.Int64(mCu[seq])
+        hi_row = cutlass.Int64(mCu[seq + cutlass.Int32(1)])
+        if (lo_row < cutlass.Int64(0)) or (hi_row < lo_row) or (hi_row > cutlass.Int64(total)):
+            falls = cutlass.Int32(1)
+    # offsets that fall or leave the call's rows refuse every sequence: the rest of a call never passes the rows
+    for offset in [1, 2, 4, 8, 16]:
+        other = cutlass.Int32(nvvm.shfl_sync(0xFFFFFFFF, falls, offset, 0, kind=nvvm.Shfl.UP))
+        falls = falls + (other if lane >= cutlass.Int32(offset) else cutlass.Int32(0))
+    if lane == cutlass.Int32(31):
+        sFalls[warp] = falls
     nvvm.barrier_cta_sync()
     find_twice(lane, lo, hi, sKey, sTable, sTwice)
+    fallen = cutlass.Int32(0)
+    for w in cutlass.range_constexpr(WARPS):
+        fallen = fallen + sFalls[w]
+    if fallen != cutlass.Int32(0):
+        for seq in cutlass.range(lo + lane, hi, 32, unroll=1):
+            sTwice[seq] = cutlass.Int32(1)
     nvvm.barrier_cta_sync()
     carry_slot = cutlass.Int32(0)
     carry_rest = cutlass.Int32(0)

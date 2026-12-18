@@ -156,7 +156,10 @@ class CompiledGdn:
     another type, and for one sequence past ``ANCHOR_SWITCH`` tokens that does not fill the device, chain H of a
     sequence's first slot continues its initial state.  A ``call_invariant`` GDP node with the
     ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
-    ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device.
+    ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device; over rows
+    of the long size the tokens behind the open block run the carried chain instead.  ``run`` refuses an operand of
+    another shape than the plan's on these plans and on the anchored ones, ``check_producers`` another element type and
+    shape overrides that change a shape.
     A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
     length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
     against the scheme it would run instead; a whole-batch chain whose scheme below would carry the chain group stays."""
@@ -294,6 +297,17 @@ class CompiledGdn:
         full = self.q_rows * HO >= ANCHOR_HI * self.num_sm
         self.apart_end = (1 << 31) - 1 if full else ANCHOR_SWITCH
         self.split_first = self.anchored and fp32_states and (full or B > 1 or self.q_rows <= ANCHOR_SWITCH)
+        self.declared = {}
+        if self.call_invariant:
+            from cudnn.datatypes import _dlpack_code_bits
+
+            for name, tensor in (*node.inputs.items(), *node.outputs.items()):
+                shape = tuple(int(d) for d in tensor.dim)
+                if shape and all(d >= 0 for d in shape):
+                    self.declared[name] = (shape, tuple(_dlpack_code_bits(tensor.get_data_type())))
+            self.declared.setdefault("O", ((self.q_rows, HO, V), tuple(_dlpack_code_bits(q.get_data_type()))))
+        self.long_slots = False
+        self.rest_pieces = 0
         self.chain = self.pieces > 0
         self.dv_split = not self.chain and dv_split
         self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
@@ -589,7 +603,6 @@ class CompiledGdn:
             from .kernel import gdn_tinv_f16 as tinv_module
 
             # rows of the long size: the tokens behind the open block run the carried chain over these tables too
-            self.long_slots = False
             if self.open_chunk:
                 from .common.gdp_slot import slot_tables as long_tables
 
@@ -746,6 +759,8 @@ class CompiledGdn:
         self.index_composed = pos.get("composed_initial_state")
         self.index_open_chunk = pos.get("open_chunk")
         self.index_positions = pos.get("positions")
+        self.shaped_ports = tuple((name, pos[name], shape, kind) for name, (shape, kind) in self.declared.items() if name in pos)
+        self.checks_shapes = self.open_chunk or self.anchored
         if self.chain:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
             if self.has_context:
@@ -849,7 +864,38 @@ class CompiledGdn:
                 0,
             )
 
+    def check_producers(self, variant_pack, slots) -> None:
+        """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` plans and on the
+        anchored ones: an operand of another element type than declared (``run`` refuses another shape) and every shape
+        override (one may name the plan's shape over a smaller buffer).  On the other ``call_invariant`` plans: a shape
+        override that changes a shape or spaces an operand's rows apart (the regions are sized when the plan is built)."""
+        overridden = variant_pack.overridden if self.call_invariant else ()
+        if not (self.checks_shapes or overridden):
+            return
+        described, native = variant_pack.graph_described, variant_pack.native
+        for name, index, _, kind in self.shaped_ports:
+            slot = slots[index]
+            if kind != (0, 0) and slot not in described and tuple(native.dtype(slot)) != kind:
+                raise ValueError(f"{self.plan_name}: {name} must have its declared element type")
+        if not overridden:
+            return
+        if self.checks_shapes:
+            raise ValueError(f"{self.plan_name}: a plan on open_chunk slots or past 8192 tokens takes no shape override; it runs the shapes it was built for")
+        views = variant_pack.operands(slots)
+        for name, index, shape, _ in self.shaped_ports:
+            view = views[index]
+            dense = tuple(math.prod(shape[axis + 1 :]) for axis in range(len(shape)))
+            if tuple(view.shape) != shape or (slots[index] in overridden and tuple(view.stride()) != dense):
+                raise ValueError(
+                    f"{self.plan_name}: {name} is {list(view.shape)} with strides {list(view.stride())} under a shape override, the plan was "
+                    f"built for dense {list(shape)}; a call_invariant plan runs the shapes it was built for"
+                )
+
     def run(self, views, workspace, stream, context=None) -> None:
+        if self.checks_shapes:  # an operand smaller than its declaration keeps its own shape
+            for name, index, shape, _ in self.shaped_ports:
+                if tuple(views[index].shape) != shape:
+                    raise ValueError(f"{self.plan_name}: {name} is {list(views[index].shape)}, the plan was built for {list(shape)}")
         composed = views[self.index_composed] if self.index_composed is not None else None
         q = views[self.index_q]
         if self.chain and self.chain_launch is not None:

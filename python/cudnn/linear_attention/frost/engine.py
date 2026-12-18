@@ -265,6 +265,7 @@ class FrostLaPlan(CompiledPlan):
         self.ports = None
         self.tma_indices = []
         self.indices = None
+        self.check_producers = getattr(compiled, "check_producers", None)
         self.context_size = int(getattr(compiled, "context_size", 0))
 
     def get_workspace_size(self) -> int:
@@ -294,6 +295,8 @@ class FrostLaPlan(CompiledPlan):
         ok, offender = variant_pack.all_tma_layout(self.tma_indices)
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, "needs 16-byte aligned outer strides and base (TMA)"))
+        if self.check_producers is not None:
+            self.check_producers(variant_pack, self.indices)
         views = variant_pack.operands(self.indices)
         workspace = Workspace.over(variant_pack, self.compiled.workspace_size, type(self.compiled).__name__)
         if not self.context_size:
