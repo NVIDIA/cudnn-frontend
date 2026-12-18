@@ -299,8 +299,11 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     on_rows = area._pass_kernel_rows(lines)  # of the run's own table of a pass
     if on_rows:
         assert len(of_sides) == 2 and all(line.endswith("    PASS") for line in of_sides), of_sides
-        judged = f"  blocks of a pass  {len(on_rows)} of {len(on_rows)} kernel row{'s' if len(on_rows) != 1 else ''} of the passes of up to "
-        assert all(line.startswith(judged) for line in of_sides), f"every kernel row of the run's own table of a pass is judged at both sizes: {of_sides}"
+        with_library = area._pass_has_the_library_row(lines)  # the library's row of the out-projection, where the run's table of a pass names it
+        for line, rows in zip(of_sides, (8192, 1024)):  # the count of the plan of a pass of either size, as the cells of the route take it
+            n = area._pass_judged_rows(on_rows, with_library, "native", rows)
+            judged = f"  blocks of a pass  {n} of {n} kernel row{'s' if n != 1 else ''} of the passes of up to "
+            assert line.startswith(judged), f"every kernel row of the plan of a pass is judged at both sizes: {of_sides}"
         assert " of up to 8,192 tokens per sequence inside their bands " in of_sides[0] and " of up to 1,024 tokens per sequence inside " in of_sides[1]
         assert len(handed) == 1 and handed[0].endswith("    PASS") and "the ids behind 1 of 1 part ends both sides share equal; " in handed[0], handed
     else:
