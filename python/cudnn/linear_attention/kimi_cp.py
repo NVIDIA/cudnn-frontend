@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 import torch
 import torch.distributed as dist
 
+from cudnn._api import cudnn_api
+
 
 @dataclass(frozen=True)
 class Layout:
@@ -149,6 +151,7 @@ class Plan:
         self.closed = True
 
 
+@cudnn_api(stability="experimental")
 def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
     """Collectively prepare an eager KDA plan for equal contiguous THD shards on SM100.
 

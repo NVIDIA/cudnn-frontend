@@ -433,7 +433,7 @@ def _check_packed_head_dispatch(group, device, choose, route):
         grads = tuple(x.clone() for x in kda_cp_backward(dy, first))
         out, second = kda_cp_forward(*args, safe_gate=False, plan=plan)
         with _collective_checks(group):
-            assert torch.equal(out, ref)
+            assert torch.equal(out.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8))
         frames.append((dy, second, grads))
 
     consumer = torch.cuda.Stream()
@@ -442,7 +442,7 @@ def _check_packed_head_dispatch(group, device, choose, route):
         for dy, saved, expected in reversed(frames):
             got = kda_cp_backward(dy, saved)
             with _collective_checks(group):
-                assert all(torch.equal(a, b) for a, b in zip(got, expected, strict=True))
+                assert all(torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)) for a, b in zip(got, expected, strict=True))
     consumer.synchronize()
     plan.close()
 
@@ -1136,3 +1136,16 @@ def test_crossing_piece_exchange_schedule():
             assert len(crossing_runs) == 1 and frag_piece_counts == (4,)
         else:
             assert len(crossing_runs) == 1 and frag_piece_counts == (1,)
+
+
+@pytest.mark.L0
+def test_kda_cp_public_api_metadata():
+    from cudnn._api import ApiInfo, api_info
+    from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+
+    for name, fn in (
+        ("prepare_kda_cp", prepare_kda_cp),
+        ("kda_cp_forward", kda_cp_forward),
+        ("kda_cp_backward", kda_cp_backward),
+    ):
+        assert api_info(fn) == ApiInfo(f"cudnn.ops.{name}", "experimental")

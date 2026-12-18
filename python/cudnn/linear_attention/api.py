@@ -3,6 +3,7 @@
 
 """Explicit distributed PyTorch operations for packed Kimi Delta Attention."""
 
+from cudnn._api import cudnn_api
 from cudnn._torch_stream import device_context
 from cudnn._tupledict import TupleDict
 
@@ -12,6 +13,7 @@ from .kimi_cp import prepare_kda_cp
 __all__ = ["prepare_kda_cp", "kda_cp_forward", "kda_cp_backward"]
 
 
+@cudnn_api(stability="experimental")
 def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None):
     """Return a TupleDict with output and saved, in that order.
 
@@ -53,6 +55,7 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     return TupleDict(output=output, saved=saved)
 
 
+@cudnn_api(stability="experimental")
 def kda_cp_backward(dO, saved):
     """Return a TupleDict with dq, dk, dv, dg and dbeta, in input order.
 
