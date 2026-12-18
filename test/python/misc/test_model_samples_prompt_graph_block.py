@@ -329,6 +329,7 @@ def _operands(rows, shape, seed=2, scales=(0.03125, 0.0078125)):
 
 
 # ---------------------------------------------------------------------- the rows
+@pytest.mark.cpu_only_test
 def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain():
     """The table of a pass has, for each projection, the decode step's row, the graph's row behind it and the chain.
     On compute capability 10.0, in each of the two stacks that have the rows, every row count from 2 to 8,192 is
@@ -394,6 +395,7 @@ def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain(
             assert selected(block, (10, 0), 1, count, "native", model=tiny) == CHAIN_KEY, "a model of other widths than the weight the row names"
 
 
+@pytest.mark.cpu_only_test
 def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
     """A dry plan of a pass of the published model on compute capability 10.0: the longest pass of one sequence has both
     projections on the graph's adapter in both stacks, with the weight shape of its one call site, the stored 8-bit
@@ -488,6 +490,7 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
 
 
 # ---------------------------------------------------------------------- the merge rule
+@pytest.mark.cpu_only_test
 def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps_one_scale_per_weight_row(monkeypatch):
     """The graph reads ONE scale per operand, so its rows name the weight merge rule under which a merged weight has one
     (``ProviderRow.merge_rules``): which runs a row serves is data of the table, asked before an adapter is built.
@@ -576,6 +579,7 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
 
 
 # ---------------------------------------------------------------------- the adapter
+@pytest.mark.cpu_only_test
 def test_the_adapter_declares_the_graph_and_hands_over_the_stored_weight_as_a_view():
     """What the adapter declares, read back from the stand-in: two 8-bit tensors -- the operand ``[rows, K]`` in row
     order and the weight ``[K, N]`` with the strides of the STORED ``[N, K]`` rows --, two fp32 elements for the scales,
@@ -649,6 +653,7 @@ def test_the_adapter_declares_the_graph_and_hands_over_the_stored_weight_as_a_vi
     assert dict(os.environ) == environment, "the adapter sets nothing of the process"
 
 
+@pytest.mark.cpu_only_test
 def test_the_adapter_declines_by_name_and_never_builds_in_a_call():
     """Every decline of the adapter.  While the run is planned (``first_use``): a graph that is planned on another
     engine than the one the row is held to, by both names -- a SKIP --; a graph nothing plans where the installation
@@ -736,6 +741,7 @@ def test_the_adapter_declines_by_name_and_never_builds_in_a_call():
 
 
 # ---------------------------------------------------------------------- the checks of a pass
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_pass_whose_projections_run_the_graph():
     """``tie_out.prompt_checks`` on a session whose passes run both projections on the adapter, over the stand-in.  The
     plan of each pass size builds the graph of ITS rows at both weight shapes, before the pass; every call of a row is
@@ -788,6 +794,7 @@ def test_the_checks_of_a_pass_whose_projections_run_the_graph():
         assert len(_judged(shorter, IN)) == 1 and not _judged(shorter, OUT), "the out-projection ran its chain: nothing of the graph is judged there"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block", [IN, OUT], ids=["in-projection", "out-projection"])
 def test_a_planted_fault_of_one_multiply_fails_the_line_of_its_row_alone(block):
     """A fault planted in the graph of ONE multiply -- the first row of its result half larger, far beyond one bf16
@@ -847,6 +854,7 @@ def _records(census, sites, change=None):
     return records
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernel_check_holds_a_call_of_the_graph_to_the_kernels_of_its_engine():
     """``census.TracedPass`` on written-out records of a pass whose projections run the graph.  The engine's kernels are a
     family of their own, by name; a call of the graph that launches one passes, and what it launched is printed with
@@ -907,6 +915,7 @@ def test_the_kernel_check_holds_a_call_of_the_graph_to_the_kernels_of_its_engine
     assert twice.judge() == (census.PASS, []) and twice.engine_launches(first) == 2
 
 
+@pytest.mark.cpu_only_test
 def test_a_kernel_of_the_graphs_engine_is_no_kernel_of_the_recurrence():
     """The other direction of the same rule, on a pass whose linear-attention layers run the public operation: a kernel
     of the graph's engine in a call of the operation fails by that call's name."""
@@ -936,6 +945,7 @@ def test_a_kernel_of_the_graphs_engine_is_no_kernel_of_the_recurrence():
 
 
 # ---------------------------------------------------------------------- what served the passes of a prompt
+@pytest.mark.cpu_only_test
 def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
     """What a run says served the passes of a prompt it fed (``Session.fed_blocks``: the list of a performance report and
     of its first-token line) is read from the plan of every part, with the graph's rows in the table.  The full
@@ -1021,6 +1031,7 @@ def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_
 
 
 # ---------------------------------------------------------------------- the lines of the rows as the table renders them
+@pytest.mark.cpu_only_test
 def test_the_readme_names_the_rows_of_the_graph_as_the_table_renders_them():
     """The lines the table of a pass renders for a README (``configs.readme_table``), in both stacks that have the graph's
     rows: at the rows of the longest pass both projections are the graph's line, with the weight shape of its one call
