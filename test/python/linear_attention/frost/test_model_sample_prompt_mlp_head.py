@@ -299,7 +299,8 @@ def _the_rows_hold(out, sequences, tokens, body, calls=1):
 def _a_pass_holds(out, sequences, tokens):
     """What one case of ``PASS_PROGRAM`` shows; -> what the routing record keeps of it."""
     lines = out.splitlines()
-    start = lines.index(f"[mlp] case {sequences} x {tokens} tokens: 7 lines gated by their bytes or integers")
+    gated = 7 + area._pass_has_the_block(lines)  # with the gated attention block, the ids of the pass as the run makes it are a gated line too
+    start = lines.index(f"[mlp] case {sequences} x {tokens} tokens: {gated} lines gated by their bytes or integers")
     end = next(i for i in range(start, len(lines)) if lines[i].startswith("[mlp] case end "))
     body = lines[start + 1 : end]
     named = {line[2:20].strip(): line for line in body[1:] if line.startswith("  ") and not line.startswith("    ")}
@@ -390,8 +391,9 @@ def test_the_longest_prompt_pass_on_the_mlp_and_head_rows_is_held_to_passes_of_1
     lines = out.splitlines()
     full = int(re.search(r"^\[mlp\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE).group(1))
     count = full // SMALLER
-    assert f"[mlp] sizes 1 x {full} tokens: 7 lines gated by their bytes or integers" in lines, "both sides held: every line gated"
-    start = lines.index(f"[mlp] sizes 1 x {full} tokens: 7 lines gated by their bytes or integers")
+    gated = 7 + area._pass_has_the_block(lines)  # with the gated attention block, the ids of the one pass as the run makes it are a gated line too
+    assert f"[mlp] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers" in lines, "both sides held: every line gated"
+    start = lines.index(f"[mlp] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers")
     end = next(i for i in range(start, len(lines)) if lines[i].startswith("[mlp] sizes end "))
     body = lines[start + 1 : end]
     named = {line[2:20].strip(): line for line in body if line.startswith("  ") and not line.startswith("    ")}

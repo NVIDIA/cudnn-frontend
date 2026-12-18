@@ -415,7 +415,7 @@ Rubin row has its own arm ("SM107 per-tensor FP8 row" below).
   per-request KV lengths (no padding mask: every band cell carried one) were not measured -> TRAIL.
 
 SM107 MXFP8 row (``sdpa_fwd_prefill_sm107_mxfp8``, offered by default since 2026-10): LEAD on exact
-cc 10.7 for every graph the row admits -- dense BSHD, exact d128 / d192x128 / d256 / d512, E4M3 / E5M2
+cc 10.7 for every graph the row admits (D64 trails without Amax_O, below) -- dense BSHD, exact d64 / d128 / d192x128 / d256 / d512, E4M3 / E5M2
 in, half / FP8 / block-scaled O, every mask, sink, Stats on or off, ``s_q >= 1`` on the prefill bodies.
 A qualification verdict, not a per-shard timing one: the backend's cc 10.7 MXFP8 engines are not a
 qualified alternative. (1) Their Amax_O is wrong on dense MXFP8 graphs (``BACKEND_AMAX_O_ISSUE`` in
@@ -1731,8 +1731,15 @@ def _place_sm107_mxfp8(caps: Capabilities, facts) -> str:
     backend's cc 10.7 MXFP8 engines are not a qualified alternative.  Eligibility stays with
     ``engines.mismatch`` (dense BSHD, exact native head dims; THD / paged / split / PackGQA decline
     there) -- nothing is admitted here.  The row's arch range reaches cc 11.9 (``sm_hi``); any part other
-    than the one it was qualified on trails, as the half row does."""
-    return LEAD if facts.device_cc == (10, 7) else TRAIL
+    than the one it was qualified on trails, as the half row does.
+
+    D64 trails the backend unless the graph asks for Amax_O: backend engine 18 runs the dense D64 prefill ahead of
+    the D128 body's D64 flavor, and its single-query crash is excluded by ``backend_guard``, not by this rule."""
+    if facts.device_cc != (10, 7):
+        return TRAIL
+    if (facts.d_qk, facts.d_v) == (64, 64) and facts.amax_o_t is None:
+        return TRAIL
+    return LEAD
 
 
 def _planned_split(row: str, facts, knobs=None) -> int:

@@ -71,9 +71,7 @@ def _caps(name):
 
 @pytest.mark.cpu_only_test
 def test_rows_claim_exactly_the_wired_flavors():
-    """The two f16/bf16 rows claim the outputs through the config constants (rule 8b': ONE definition for the row and the
-    adapter); the SM90 D512 row claims them for THD graphs only (score_stats_thd); every other forward row declines them (quantized kernels, SM80 / SM120 carry no store).
-    """
+    """SM100 and SM107 share the adapter's shape constants. Both SM90 half owners store scores only for THD graphs."""
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.config_sm100 import SM100_SCORE_STATS_SHAPES
     from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES
@@ -88,10 +86,12 @@ def test_rows_claim_exactly_the_wired_flavors():
         caps = _caps(name)
         assert caps.score_max and caps.score_sum_exp, name
         assert caps.score_stats_d_shapes is shapes, name
+    thd_rows = ("sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q")
+    for name in thd_rows:
+        caps = _caps(name)
+        assert caps.score_max and caps.score_sum_exp and caps.score_stats_thd, name
     for spec in engines.ENGINE_SPECS:
-        if spec.name == "sdpa_fwd_sm90_f16_three_wg":
-            assert spec.capabilities.score_max and spec.capabilities.score_sum_exp and spec.capabilities.score_stats_thd, spec.name
-        elif spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107"):
+        if spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107", *thd_rows):
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
 
 
