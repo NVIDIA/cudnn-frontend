@@ -434,7 +434,13 @@ does not hold is printed as not known and ignored, so a new name for one of them
       and is `RouteRefused` by name elsewhere. The drafter's cache is taken in either layout: the call asks the
       cache how a call takes it that writes through the accessors (`cache.for_write`), and a pool of pages, whose
       tables hold the rows of the two row counts of a step, takes the rows of a part without them -- held to one
-      buffer per sequence at calls of 1, 2, 63, 64, 65 and 8,191 rows. Its check is
+      buffer per sequence at calls of 1, 2, 63, 64, 65 and 8,191 rows. The call has a provider table of its own
+      (`DRAFT_WRITE_PROVIDERS`: every block its reference chain, at 1 to 8,191 rows; the drafter's own rows serve a
+      pass at the row counts of a step) and a plan per size of the call (`Session.write_plan`): the full chunk's
+      is resolved with the session's, printed under the drafter's table and first launched with the load, another
+      size in front of the first launch of the `prefill` call that meets it. The call NAMES ITS PLAN where it is
+      made (`Session._write`): at one row and at the rows of a verify step it has the row count of a pass of the
+      drafter, so `Session._draft_call` cannot tell it by its rows. Its check is
       `tie_out.drafted_prompt_checks`, whose other side feeds through decode steps: there every prompt position is
       written by `wiring.draft_pass`, on the route the positions of a part but the last by `wiring.draft_write`,
       which is written out beside `draft_pass` and not factored out of it (a shared prefix would be wrong alike on
@@ -442,7 +448,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       drafter above 1,024 rows is held to passes of that size by the same check with a second session on the route
       on its other side (`Session(pass_rows=)`): on the host beside the one direct cell, on a GPU at one sequence.
       The program refuses the flag beside draft tokens until a run holds that comparison in its own verdict.
-      Detector: `test/python/misc/test_model_samples_prompt_drafts.py`.
+      Detector: `test/python/misc/test_model_samples_prompt_drafts.py`; for the plan that serves the call,
+      `test_the_drafters_call_behind_a_pass_is_served_by_its_own_plan_at_the_row_counts_of_a_pass`, which reads
+      the call log.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
@@ -691,6 +699,11 @@ quantise; the key `fe.row_quantize_fp8_decode` is new). The detectors are host t
   count of a pass is a new plan. Two plans that share an entry launch the same kernel at the same rows: hold which
   plan served a call on the block object, never on the launch. Detector:
   `test_a_drafter_is_planned_at_both_row_counts_and_a_call_is_served_by_the_plan_of_its_rows`.
+- The rows of a call select a plan only among the calls of ONE kind. A call of another kind that can have the same
+  row count -- the drafter's call behind a prompt pass, at one row and at the rows of a verify step -- gets a table
+  and plans of its own and says which it is where it is made; on reference chains the wrong plan gives the same
+  bytes, so only the call log shows it. Detector (`test/python/misc/test_model_samples_prompt_drafts.py`):
+  `test_the_drafters_call_behind_a_pass_is_served_by_its_own_plan_at_the_row_counts_of_a_pass`.
 - The kernel check holds an entry to the rows of the call, not of the step (`census.passes(first=)`, `Site.at_rows`).
   Detector: `test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_of_the_call`.
 - The drafter's provider blocks are judged against the drafter's own plan on the reference stack

@@ -3726,11 +3726,12 @@ def _drafted_run(session: Session, calls: Sequence[Sequence[torch.Tensor]], new:
 
 def _off_chains(session: Session, route: str) -> str:
     """What of a session with a drafter ran off the reference chains, by the plans it resolved: ``""`` where every block of
-    its verify step, of its prompt's decode step, of its drafter's passes and of the passes it fed is the chain
-    itself, else the first block that is not, with its plan."""
+    its verify step, of its prompt's decode step, of its drafter's passes, of the passes it fed and of the drafter's
+    calls behind them is the chain itself, else the first block that is not, with its plan."""
     plans = [("the verify step", session.plan), ("the prompt's decode step", session.prefill_plan), ("the drafter's passes", session.draft_plan)]
     plans += [("the drafter's first pass behind a verify step", session.draft_first_plan)] if session.draft_first_plan is not None else []
     plans += [(f"a prompt pass of {tokens:,} tokens", plan) for tokens, plan in session.pass_plans.items()]
+    plans += [(f"the drafter's call behind a prompt pass of {rows + 1:,} tokens", plan) for rows, plan in session.write_plans.items()]
     for whose, plan in plans:
         off = off_reference(plan)
         if off:

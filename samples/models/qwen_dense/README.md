@@ -3100,7 +3100,14 @@ That call has a provider table of its own (`configs.DRAFT_WRITE_PROVIDERS`; as a
 `QwenDenseDrafter.write_model()`): its five blocks, under the names they have in a pass, at 1 to 8,191 rows -- the
 rows of the largest pass but the last. The rows of the drafter's own table serve a pass of the drafter at the row
 counts of a step and say nothing of this call. **Every block of the call is its reference chain in every stack**, and
-its row says so; the lookup is PyTorch's own launch. This is its table in every stack and on every GPU class:
+its row says so; the lookup is PyTorch's own launch. The session resolves a plan of the call per size of the call,
+as it does for a pass (`Session.write_plan`, by the rows per sequence of the call): the plan of the call behind a
+full chunk with its own plans, printed under the drafter's table with the line `behind a prompt pass the drafter is
+called once, 6 block calls ...` and first launched with the load; the plan of another size in front of the first
+launch of the `prefill` call that meets it. The call names its plan where it is made: behind a part of two tokens
+it has one row, behind a part of the tokens of a verify step and one the rows of that step -- the two row counts
+at which a pass of the drafter is served by the drafter's own plans -- so its rows do not say which plan serves
+it. This is its table in every stack and on every GPU class:
 
 | block | calls per call | provider key | entry [form] |
 |---|---|---|---|
