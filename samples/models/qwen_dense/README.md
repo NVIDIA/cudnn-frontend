@@ -355,8 +355,8 @@ sequences of the prompt's step: 22 MiB + 2 MiB at one sequence and six tokens of
 (`QwenDenseDrafter.recorded_passes_bytes`: one block of 2 MiB, two where the first pass of the sequence runs at five
 rows or more): 2 MiB for the passes of a first step, and for the passes of a step behind a verify step 2 MiB at 1
 to 3 draft tokens and 4 MiB at 4 and 5 -- what those recordings took at one sequence on compute capability 10.0
-(2026-12-17). The run prints what each recording took beside the count (`recorded steps, memory in pools of their
-own`).
+(2026-12-17) and, at 1, 3 and 5 draft tokens, on compute capability 10.3 and 10.7 (2026-12-18). The run prints what
+each recording took beside the count (`recorded steps, memory in pools of their own`).
 
 No CI lane of this repository runs a recorded step: the stack calls a library that the runners do not have. The cells
 of the GPU test that hold it run where the library is installed.
