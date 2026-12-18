@@ -7038,8 +7038,6 @@ def _sm90_spec() -> EngineSpec:
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
             zero_scale=True,
-            # Only the multi-Q owner enables a runtime attn_scale for nonpaged THD.
-            dynamic_scale=False,
             sm_lo=90,
             sm_hi=90,
             phase="prefill",
@@ -7166,7 +7164,6 @@ def _sm90_specs():
                 split_d_shapes=shapes if owner is _sm90_d192_128_owner else capabilities.split_d_shapes,
                 # The multi-Q owner checks dense and pinned THD shapes separately.
                 thd=owner is _sm90_d128_owner,
-                dynamic_scale=owner is _sm90_d128_owner,
                 cu_seq_len=owner is _sm90_d128_owner,
                 right_band_widening=False,
                 swa=False,
@@ -7232,7 +7229,6 @@ def _sm90_specs():
         implementation=_sm90_d128_fp8_owner.NAME,
         band=None,
         thd_band=None,
-        dynamic_scale=False,
         right_band_widening=False,
         swa=False,
         sink=False,
