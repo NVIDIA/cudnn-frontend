@@ -3698,6 +3698,8 @@ def _pass_has_the_graph_rows(lines):
     for line in lines:
         if line.startswith("served by ("):
             inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
         elif inside:
             columns = re.split(r"\s{2,}", line.strip())
             if columns[0] in (PASS_IN_BLOCK, PASS_OUT_BLOCK) and any(column.startswith(PASS_GRAPH_ENTRY) for column in columns[1:]):
@@ -3731,6 +3733,8 @@ def _pass_library_blocks(lines):
     for line in lines:
         if line.startswith("served by ("):
             inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
         elif inside:
             columns = re.split(r"\s{2,}", line.strip())
             if len(columns) > 2 and columns[2] == "FlashInfer":
@@ -3908,9 +3912,15 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         "kernels, planned (decided before the load; stack native, 1 sequence, cc 10.3, 152 SMs)",
         f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY} [BACKEND auto]",
     ]
-    assert not _pass_has_the_library_row([*chains[0], *planned]), "a pass of chains with the kernel table of its step behind it"
-    assert _pass_has_the_library_row([*full["native"], *planned]), "the table of a pass decides: the sample's stack on compute capability 10.0"
-    assert not _pass_has_the_library_row([*full["fe-entries"], *planned]), "the table of a pass decides: the stack of the entries"
+    for lines in (chains[0], with_row, *full.values()):
+        behind = [*lines, *planned]
+        assert _pass_has_the_library_row(behind) == _pass_has_the_library_row(lines), "the library's row is read from the table of a pass alone"
+        assert _pass_library_blocks(behind) == _pass_library_blocks(lines), "the library's blocks are read from the table of a pass alone"
+    behind = [*chains[0], *planned]
+    assert not _pass_has_the_library_row(behind) and not _pass_library_blocks(behind), "a pass of chains with the kernel table of its step behind it"
+    # the graph's rows are read the same way: lines behind the table that name the graph's entry for both blocks are no rows of the pass
+    named = [planned[0], *(f"  {block}  1 / 1  cuDNN FE  {PASS_GRAPH_ENTRY}" for block in (PASS_IN_BLOCK, PASS_OUT_BLOCK))]
+    assert not any(_pass_has_the_graph_rows([*lines, *named]) for lines in (chains[0], with_row)), "the graph's rows are read from the table of a pass alone"
     for lines in chains:
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
         assert len(_passes_by_provider(lines, False)) == 1 and not _passes_by_provider(lines, True), lines
