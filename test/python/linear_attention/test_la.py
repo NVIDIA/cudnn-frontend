@@ -3923,18 +3923,24 @@ def test_bwd_coarse_checkpoint_seeded(backend, variant, ckpt_mult, K, rows):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("batch_invariant", [True, False], ids=["invariant", "default"])
 @pytest.mark.parametrize("K", [64, 128])
 @pytest.mark.parametrize("variant", VARIANTS)
-def test_fp32_checkpoints_at_chunk_cadence(backend, variant, K):
+def test_fp32_checkpoints_at_chunk_cadence(backend, variant, K, batch_invariant):
     """``checkpoint_dtype=torch.float32`` stores fp32 rows at the chunk cadence: they round to the io-dtype rows bitwise, and
-    the backward, which regenerates the dense series from them instead of reusing them, matches the io-row path bitwise."""
+    the backward, which regenerates the dense series from them instead of reusing them, matches the io-row path: bitwise
+    under ``batch_invariant``, within 2e-3 on the default plan, whose forward may cut a sequence into pieces that each warm
+    up their own state (a regenerated row behind such a cut continues the piece in front of it, the io row is the next
+    piece's)."""
     case = make_case(variant, torch.bfloat16, seq_lens=[497, 16, 1, 480, 0, 253], K=K)
     rows, grads_by_mode = [], []
     for dtype in (None, torch.float32):
         args = thd_tensors(case)
         leaves = [args[0].requires_grad_(True), args[1].requires_grad_(True)]
         with waive_unsupported(backend, variant):
-            out = pinned_op(backend, variant)(*args, *op_tail(case), checkpoint_every_n_tokens=CHUNK[variant], checkpoint_dtype=dtype)
+            out = pinned_op(backend, variant)(
+                *args, *op_tail(case), checkpoint_every_n_tokens=CHUNK[variant], checkpoint_dtype=dtype, batch_invariant=batch_invariant
+            )
             rows.append(out[2])
             o = out[0]
             set_seed(SEED + 5)
@@ -3946,7 +3952,10 @@ def test_fp32_checkpoints_at_chunk_cadence(backend, variant, K):
     valid = sum((sl * case.n - 1) // CHUNK[variant] + 1 for sl in (b - a for a, b in zip(bounds, bounds[1:])) if sl > 0)
     assert torch.equal(bits(rows[0][:valid]), bits(rows[1][:valid].to(case.dtype))), "fp32 rows do not round to the io-dtype rows"
     for name, gr, gc in zip(("dq", "dk"), grads_by_mode[0], grads_by_mode[1]):
-        assert torch.equal(bits(gr), bits(gc)), f"fp32-row {name} differs from the io-row path"
+        if batch_invariant:
+            assert torch.equal(bits(gr), bits(gc)), f"fp32-row {name} differs from the io-row path"
+        else:
+            assert_rms_close(f"fp32-row {name}", gc, gr, 2e-3)
 
 
 @pytest.mark.parametrize("backend", ["cutile"], indirect=True)
@@ -4137,7 +4146,7 @@ def run_hang_stress(backend, case, *, use_initial_state=False, fwd_each_iter=Fal
             assert torch.equal(g, w), f"d{name} drifted across stress iterations (same inputs, same dO)"
 
 
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -4147,7 +4156,7 @@ def test_hang_stress_tile_boundary_pipeline(backend, variant, capfd):
     run_hang_stress(backend, case, label=f"tile_boundary_pipeline[{variant}]", capfd=capfd)
 
 
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -4157,7 +4166,7 @@ def test_hang_stress_zero_length_tiles(backend, variant, capfd):
     run_hang_stress(backend, case, label=f"zero_length_tiles[{variant}]", capfd=capfd)
 
 
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -4240,7 +4249,7 @@ def occupancy_case(variant, shape):
 
 
 @pytest.mark.L0
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("shape", ["34x248_h64", "34x248_h64_invariant", "1x32768_h8"])
@@ -6119,7 +6128,7 @@ def test_long_fwd_matches_invariant_and_reference(backend, variant, seq_lens, H,
             assert_bitwise(f"empty sequence {n} final_state passthrough", fs[n], want)
 
 
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -10104,7 +10113,7 @@ def packed_kda_inputs(lengths, dtype, safe_gate, **kw):
 
 
 @pytest.mark.L0
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("phase", ["fwd", "bwd", "summary", "summary_bwd"])
 @pytest.mark.parametrize(
@@ -10141,7 +10150,7 @@ def test_kda_shared_stage_reuse(phase, dim, dtype, safe_gate):
 
 
 @pytest.mark.L0
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("phase", ["fwd", "bwd", "summary", "summary_bwd"])
 @pytest.mark.parametrize(

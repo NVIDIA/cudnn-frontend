@@ -22,6 +22,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 # interop tests do not need its optional JAX extension, even when JAX is installed.
 os.environ.setdefault("NVTE_FRAMEWORK", "pytorch")
 
+import contextlib
 import faulthandler
 import gc
 import importlib.util
@@ -206,6 +207,17 @@ def _trace(event, nodeid):
         pass  # a diagnostic must never be what breaks the run
 
 
+_GPU_LOCK_DEVICES = None
+
+
+def _gpu_lock_devices():
+    global _GPU_LOCK_DEVICES
+    if _GPU_LOCK_DEVICES is None:
+        count = _cudart_call(cudart.cudaGetDeviceCount)
+        _GPU_LOCK_DEVICES = [bytes(_cudart_call(cudart.cudaGetDeviceProperties, device).uuid.bytes).hex() for device in range(count)]
+    return _GPU_LOCK_DEVICES
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item, nextitem):
     # Torchrun ranks must enter collectives together, each on its own GPU.
@@ -213,10 +225,17 @@ def pytest_runtest_protocol(item, nextitem):
         return (yield)
     import fcntl
 
+    marker = item.get_closest_marker("gpu_exclusive")
+    own_device = marker is not None and marker.kwargs.get("own_device", False)
+    locks = [("gpu.lock", fcntl.LOCK_EX if marker is not None and not own_device else fcntl.LOCK_SH)]
+    if own_device:
+        locks.append((f"gpu-{_gpu_lock_devices()[0]}.lock", fcntl.LOCK_EX))
+    elif marker is None:
+        locks += [(f"gpu-{device}.lock", fcntl.LOCK_SH) for device in sorted(_gpu_lock_devices())]
     os.makedirs(_FROST_ROUTING_DIR, exist_ok=True)
-    with open(os.path.join(_FROST_ROUTING_DIR, "gpu.lock"), "a") as lock:
-        mode = fcntl.LOCK_EX if item.get_closest_marker("gpu_exclusive") else fcntl.LOCK_SH
-        fcntl.flock(lock, mode)
+    with contextlib.ExitStack() as held:
+        for name, mode in locks:
+            fcntl.flock(held.enter_context(open(os.path.join(_FROST_ROUTING_DIR, name), "a")), mode)
         # Lock before logstart arms the watchdog; include fixture teardown and
         # the final CUDA synchronization before another worker gets the GPU.
         return (yield)
