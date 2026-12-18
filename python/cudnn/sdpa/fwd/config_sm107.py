@@ -2413,7 +2413,7 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
     if tile_k <= 64:
         # Per-tensor FP8 and MXFP8 run the native D64 width (MXFP8 as SM100's D64 flavor does); D32 keeps the larger envelope.
         if params.dtype_qkv <= _DTYPE_E5M2 and tile_k != 64:
-            raise ValueError(f"{flavor}: quantized small head-dim tiles require FP8 D64")
+            raise ValueError(f"{flavor}: quantized small head-dim tiles require per-tensor FP8 D64 or MXFP8 D64")
         if cta_mma not in SM107_SMALL_D_CGAS[(tile_k, tile_o)]:
             raise ValueError(
                 f"{flavor}: cta_mma={cta_mma} is outside the validated widths {sorted(SM107_SMALL_D_CGAS[(tile_k, tile_o)])} for TILE_O={tile_o}; "
