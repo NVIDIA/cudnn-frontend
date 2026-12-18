@@ -986,8 +986,8 @@ class BlackwellFmhaBackwardDQ256:
         # Per-tensor multipliers (see the dK/dV kernel): (S, dP, dS quantization incl. attn_scale, dQ accumulator, dQ output).
         pt = None
         if cutlass.const_expr(self.pertensor):
-            dsq, dsk, dsv, dss, ss, _dso, dsdo, dsdp, sdq, _sdk, _sdv, sdp = (t[0] for t in scales)
-            pt = (dsq * dsk, dsdo * dsv, scale_softmax * sdp * dss * ss, dsdp * dsk, sdq)
+            dsq, dsk, dsv, _dss, _ss, _dso, dsdo, dsdp, sdq, _sdk, _sdv, sdp = (t[0] for t in scales)
+            pt = (dsq * dsk, dsdo * dsv, scale_softmax * sdp, dsdp * dsk, sdq)
         # Process long causal query tiles first across heads, reducing the
         # final-wave tail. Dense/varlen callers retain their established order.
         if cutlass.const_expr(not self.is_persistent and not self.varlen and self.mask_type == fmha_masks.MaskEnum.WINDOW_MASK):
@@ -4344,6 +4344,8 @@ class BlackwellFmhaBackwardDQ256:
         if cutlass.const_expr(self.pertensor):
             dS_mul = pt[2]
 
+        # This warp group's Q rows are fixed across the K loop; a Q tail must be masked on every K tile.
+        is_residual_q = (blk_coord_q_mask + 1) * (self.tile_shape_Q // self.use_2cta_divisor) > Q
         while iter_count > 0:
             peak_S_consumer_status = mma_compute_S_pipeline.consumer_try_wait(mma_compute_S_consumer_state)
 
@@ -4360,6 +4362,7 @@ class BlackwellFmhaBackwardDQ256:
 
             is_masked_tile = (
                 is_beyond_warp_range
+                or is_residual_q
                 or is_residual_k
                 or iter_num <= masked_leading_count
                 or (iter_num > masked_leading_count + unmasked_count and iter_num <= masked_leading_count + unmasked_count + masked_trailing_count)

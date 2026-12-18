@@ -1136,12 +1136,12 @@ class BlackwellFmhaBackwardDKDV256:
         amax_dP: Optional[cute.Tensor],
     ):
         bidx, bidy, bidz = cute.arch.block_idx()
-        # Per-tensor multipliers, as the D512 FP8 body applies them: (S, P quantization, dP, dS quantization incl. attn_scale,
-        # dK accumulator, dK output, dV accumulator, dV output, scale_dP).
+        # Per-tensor multipliers: (S, P quantization, dP, dS quantization incl. attn_scale, dK accumulator, dK output,
+        # dV accumulator, dV output, scale_dP). dS takes the unscaled P, so scale_s / descale_s reach dV only.
         pt = None
         if cutlass.const_expr(self.pertensor):
             dsq, dsk, dsv, dss, ss, _dso, dsdo, dsdp, _sdq, sdk, sdv, sdp = (t[0] for t in scales)
-            pt = (dsq * dsk, ss, dsdo * dsv, scale_softmax * sdp * dss * ss, dsdp * dsq, sdk, dss * dsdo, sdv, sdp)
+            pt = (dsq * dsk, ss, dsdo * dsv, scale_softmax * sdp, dsdp * dsq, sdk, dss * dsdo, sdv, sdp)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         # For 2-CTA MMA: determine which CTA in the pair (0 or 1)
@@ -3714,6 +3714,8 @@ class BlackwellFmhaBackwardDKDV256:
         if cutlass.const_expr(self.pertensor):
             softmax_scale_log2_e = softmax_scale_log2_e * pt[0]
         warp_rank = (tidx % 128) // 32
+        # This CTA's K rows are fixed across the Q loop; a K tail must be masked on every Q tile.
+        is_residual_k = blk_coord_k * (self.tile_shape_K // 2) + self.tile_shape_K // 2 > K
 
         while iter_count > 0:
 
@@ -3723,6 +3725,7 @@ class BlackwellFmhaBackwardDKDV256:
 
             is_masked_tile = (
                 is_residual_q
+                or is_residual_k
                 or iter_num <= masked_leading_count
                 or (iter_num > masked_leading_count + unmasked_count and iter_num <= masked_leading_count + unmasked_count + masked_trailing_count)
             )
