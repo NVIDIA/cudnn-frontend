@@ -2773,9 +2773,9 @@ pass of chains computes -- so the byte lines keep their gate. Three things follo
   adds to the block's line is the pass as the run makes it, with what the layers add up to. The band of the seeded
   model, 4 bf16 units of the largest reference logit, is a gate here up to 8 layers (`configs.py`:
   `LOGITS_BAND_VALIDATED_LAYERS`), the depth it is validated at: on compute capability 10.0, with one sequence, the
-  line read 1.12 units at 4 layers and 2.30 at 8 behind a prompt of 16 tokens, and 2.20 at 8 behind one of 1,024. The
+  line read 0.89 units at 4 layers and 2.57 at 8 behind a prompt of 16 tokens, and 2.41 at 8 behind one of 1,024. The
   distance is the row's rounding carried through the layers' quantisers, and it grows with the depth as the distance
-  of any two correct stacks does. At 16 layers the line read 2.97 units behind the prompt of 16 tokens, but 1,024
+  of any two correct stacks does. At 16 layers the line read 3.08 units behind the prompt of 16 tokens, but 1,024
   tokens through decode steps of a provider stack, with no pass, were 4.28 units from the same reference at the
   largest step, every id equal: the band would fail a correct run of that length, so 16 layers are reported. At 32
   layers the line read 3.70 units while the decode steps of a provider stack, with no pass, were 4.40 from the same

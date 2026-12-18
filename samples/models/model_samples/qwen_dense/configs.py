@@ -1060,10 +1060,10 @@ LOGITS_BAND_UNITS = 4.0
 #: correct stacks grows with the depth -- every layer's quantisers carry the rounding of the layers in front on -- and the
 #: band is held only as deep as correct stacks were measured inside it.  Measured by this sample on compute capability 10.0
 #: (the GB200 class), functional runs, one sequence, against the fp64-accumulated reference.  With 8 layers the largest
-#: reading is 2.30 units: behind a prompt pass on its kernel row 2.30 with a prompt of 16 tokens and 2.20 with one of 1,024;
-#: the same tokens through decode steps, at the largest step, 1.30 and 1.61 for a provider stack and 1.08 and 1.44 for the
-#: reference stack with IEEE fp32 accumulation (4 layers: 1.12 behind the pass, 1.05 and 1.00 over the 16 steps).  With 16
-#: layers the short runs were inside the band as well, 3.29 units at most, but a run of 1,024 decode steps of the provider
+#: reading is 2.57 units: behind a prompt pass on its kernel rows 2.57 with a prompt of 16 tokens and 2.41 with one of 1,024;
+#: the same tokens through decode steps, at the largest step, 1.30 and 1.50 for a provider stack and 1.05 and 1.38 for the
+#: reference stack with IEEE fp32 accumulation (4 layers: 0.89 behind the pass, 1.05 and 1.00 over the 16 steps).  With 16
+#: layers the short runs were inside the band as well, 3.50 units at most (a provider stack's 16 decode steps), but a run of 1,024 decode steps of the provider
 #: stack read 4.28 units against the band of 4, every greedy token equal, and the fp32-accumulated reference 4.00: the band
 #: would fail a correct run of that length, so 16 layers are reported, not gated.  With 32 layers the provider stack's
 #: decode steps were 4.40 units away over 16 steps, and with 48 and 64 layers all three readings of the 16-token prompt
