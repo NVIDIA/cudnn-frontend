@@ -12,7 +12,8 @@ the decoded weights. Both the output width and K must be multiples of 128.
 
 The MMA waits for both the TMA and transform stages. All shared code and scale loads feed
 TMEM stores that complete before the transform signals the MMA. Only the MMA releases the
-raw and decoded stages, after consuming both operands.
+raw and decoded stages, after consuming both operands. Each epilogue warp waits for its
+TMEM loads and consumes every accumulator word before releasing the accumulator stage.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from cudnn._cutlass_compat import OperandMajorMode, SmemAllocator, TmemAllocator
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
+from cudnn.frost.tile_dsl.consume import release_zero
 from cudnn.gemm.batch_invariant._quantized.operands import ACC_DTYPE, BAR_TMEM_ALLOC
 from cudnn.gemm.batch_invariant._quantized.widen import tcgen05_fence_after_thread_sync, tcgen05_fence_before_thread_sync
 from cudnn.moe.batch_invariant import _compile as jit, pdl
@@ -540,6 +542,7 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             b_staged,
             raw_staged,
             st.epi_tile,
+            Int32(0),
         ).launch(
             grid=(1, 1, max_active_clusters),
             block=[self.threads, 1, 1],
@@ -564,7 +567,9 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
         b_smem_layout_staged: cute.ComposedLayout,
         raw_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
+        rz_arg: Int32,
     ):
+        rz = release_zero(rz_arg)
         st = self.st
         tn, wt = self.token_tile, self.weight_tile
         mma_warp, tma_warp = self.mma_warp, self.tma_warp
@@ -784,6 +789,7 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
                 subtile=tidx // 128 if cutlass.const_expr(self.epi_wgs > 1) else None,
                 split_pairs=True,
                 ilp=W4A16_EPI_ILP,
+                rz=rz,
             )
             tmem.relinquish_alloc_permit()
             named_barrier_sync_unaligned(BAR_EPI_JOIN, 32 * len(self.epilogue_warps))

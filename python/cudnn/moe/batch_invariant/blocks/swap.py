@@ -72,11 +72,13 @@ import cutlass.utils.blockscaled_layout as bs_layout
 from cutlass import Int32, Uint8, Uint32
 
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.blackwell_helpers import get_tmem_load_op
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 from cudnn._cutlass_compat import SmemAllocator, TmemAllocator
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
+from cudnn.frost.tile_dsl.consume import consume_then_arrive
 from cudnn.quantize.batch_invariant.cvt_fp8 import cvt_f32_to_e4m3, cvt_f32x2_to_fp8x2, cvt_f32x8_to_e2m1x8
 from cudnn.moe.batch_invariant._gemm.blockscaled import s2t_copy_and_partition
 from cudnn.gemm.batch_invariant._quantized.mainloop import mma_loop
@@ -1706,6 +1708,7 @@ def swapped_epilogue_loop(
     k_div: Int32 = None,
     split_pairs: cutlass.Constexpr = False,
     ilp: cutlass.Constexpr = 1,
+    rz=None,
 ):
     """The transposed group-masked epilogue (``subtile``: this warpgroup's one token subtile of the tile when several
     warpgroups split the tile's columns, the accumulator released once every warp has arrived; None: one warpgroup takes
@@ -1936,8 +1939,12 @@ def swapped_epilogue_loop(
                         if store_ok & (n_glob + Int32(rows[v]) < N):
                             mOut[(row0 + j, out_col + Int32(rows[v]))] = val
         if cutlass.const_expr(split_pairs):
-            # A partial W4A16 tile can skip all arithmetic after the accumulator read.
+            # Each W4A16 warpgroup loads one subtile. On a partial tile every
+            # token may be masked, so make the release consume all loaded words.
+            assert len(subtiles) == 1
             cute.arch.fence_view_async_tmem_load()
-        with cute.arch.elect_one():
-            acc_pipeline.consumer_release(acc_state)
+            consume_then_arrive(acc_pipeline.consumer_get_barrier(acc_state), [tTR_rAcc[v] for v in range(nv)], rz, pred=prims.elect_sync())
+        else:
+            with cute.arch.elect_one():
+                acc_pipeline.consumer_release(acc_state)
         acc_state.advance()
