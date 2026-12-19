@@ -5725,9 +5725,9 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
     counts = torch.tensor([1, 1], dtype=torch.int32, device="cuda")
     at = torch.tensor([6, 6], dtype=torch.int64, device="cuda")
     kw = dict(initial_state=slots[0], state_indices=indices, open_chunk=slots[1], batch_invariant=True, call_invariant=True)
-    with pytest.raises(ValueError, match=r"num_accepted_tokens must be bound as \[N\] = \[2\]"):
+    with pytest.raises(ValueError, match=r"num_accepted_tokens must be bound as int32 \[2\]"):
         op("gdp")(*rows, cu, case.n, positions=at, num_accepted_tokens=counts[:1], **kw)
-    with pytest.raises(ValueError, match=r"positions must be bound as \[N\] = \[2\]"):
+    with pytest.raises(ValueError, match=r"positions must be bound as int64 \[2\]"):
         op("gdp")(*rows, cu, case.n, positions=at[:1], num_accepted_tokens=counts, **kw)
     wide = torch.zeros(2 * size + 64, dtype=torch.uint8, device="cuda")
     for rows_view in (wide.as_strided((2, size), (size - 16, 1)), wide[8 : 8 + 2 * size].view(2, size)):  # rows that share bytes; rows off alignment
@@ -5759,8 +5759,10 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
 def test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust(backend, monkeypatch, ordered):
     """``graph.execute`` on a slot graph, with the buffers as a map and as an ordered list: an execute-time override
     (one count presented as ``[2]``, slot rows without the window words presented with the current row size, an
-    operand's own extents repeated) and a count buffer that is not CUDA storage are declined before the plan runs."""
+    operand's own extents repeated), a count buffer that is not CUDA storage, and an operand bound with other extents or
+    another dtype than its declaration (a data operand one token short included) are declined before the plan runs."""
     from cudnn.linear_attention.frost import gdn_engine
+    from cudnn.linear_attention.frost.common.gdp_slot import slot_pack_refusal
     from cudnn.linear_attention.ops import gdp as gdp_ops
 
     monkeypatch.setattr(importlib.import_module("cudnn.cpp_launcher"), "HOT_CALLS", sys.maxsize)  # every call runs the op's Python
@@ -5808,11 +5810,31 @@ def test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust
             execute(changed, **override)
     with pytest.raises(ValueError, match="num_accepted_tokens must be CUDA storage"):
         execute({counts: torch.ones(2, dtype=torch.int32)})
+    q = next(t for t in pack if t.name == "q")
+    declined = (
+        ({q: pack[q][:-1]}, r"q must be bound as bfloat16 \[2, 2, 128\]"),  # a data operand one token short
+        ({counts: torch.ones(2, dtype=torch.int16, device="cuda")}, r"num_accepted_tokens must be bound as int32 \[2\]"),
+        ({rows: old}, "open_chunk must be bound as uint8"),
+    )
+    for changed, message in declined:
+        with pytest.raises(ValueError, match=message):
+            execute(changed)
+
+    class Pack:  # storage of 4 bytes behind extents that reach 8
+        observed_device, observed_bytes = staticmethod(lambda index: (2, 0)), staticmethod(lambda index: 4)
+
+    bindings, view = [("num_accepted_tokens", 0, (2,), "int32")], torch.ones(2, dtype=torch.int32, device="cuda")
+    assert "reach 8 bytes of storage that holds 4" in slot_pack_refusal(Pack, bindings, [view], 0)
+    assert "must be CUDA storage on cuda:1" in slot_pack_refusal(Pack, bindings, [view], 1)
+    Pack.observed_bytes = staticmethod(lambda index: 8)
+    assert slot_pack_refusal(Pack, bindings, [view], 0) is None
     assert not old.any(), "rows the call cannot serve are not written"
     assert_bitwise("pool after the declines", slots[0], held[0])
     assert_bitwise("open_chunk after the declines", slots[1], held[1])
-    monkeypatch.setattr(gdn_engine.CompiledGdn, "run", run)
+    ran = []
+    monkeypatch.setattr(gdn_engine.CompiledGdn, "run", lambda *args, **kw: (ran.append(1), run(*args, **kw))[1])
     execute({at: torch.tensor([4, 4], dtype=torch.int64, device="cuda")})  # the same graph serves a call without overrides
+    assert ran == [1]
     assert torch.isfinite(next(value for value in pack.values() if value.dtype == torch.bfloat16 and tuple(value.shape) == (2, case.HO, case.V)).float()).all()
 
 

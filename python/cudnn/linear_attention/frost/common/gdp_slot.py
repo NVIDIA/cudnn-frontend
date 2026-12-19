@@ -133,6 +133,7 @@ def slot_binding_refusal(open_chunk, address: int, pool, per_sequence, sequences
 
 
 ITEM_BYTES = {"UINT8": 1, "INT8": 1, "HALF": 2, "BFLOAT16": 2, "INT32": 4, "FLOAT": 4, "INT64": 8}
+DTYPE_BYTES = {"uint8": 1, "int8": 1, "bool": 1, "float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "int64": 8, "float64": 8}
 
 
 def byte_span(address: int, buffer, item: int):
@@ -155,23 +156,28 @@ def slot_overlap_refusal(written, read):
     return None
 
 
-def slot_pack_refusal(pack, bindings, device: int):
+SLOT_OVERRIDES = "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
+
+
+def slot_pack_refusal(pack, bindings, views, device: int):
     """Why a slot call cannot run on this variant pack, or ``None``.  ``bindings`` are the plan's ``(port, operand index,
-    element bytes)``.  The kernels index every operand by the extents it is bound with, so those must be the
-    producer's own or the declaration's: an execute-time override can present storage as larger than it is."""
-    if pack.overridden:
-        return "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
-    native = pack.native
-    for port, index, item in bindings:
+    declared dims, declared dtype name)`` and ``views`` the operands as bound.  The kernels index every operand by its
+    declared extents, so each must be bound with them, in the declared dtype, as CUDA storage of the plan's device that
+    holds the bytes those extents reach (a buffer smaller than its declaration keeps its own extents)."""
+    for (port, index, dims, dtype), view in zip(bindings, views):
         if tuple(pack.observed_device(index)) not in ((-1, -1), (2, device)):
             return f"{port} must be CUDA storage on cuda:{device}"
+        shape = tuple(int(extent) for extent in view.shape)
+        bound = str(view.dtype).split(".")[-1]
+        if (dims and shape != dims) or (dtype is not None and bound != dtype):
+            return f"{port} must be bound as {dtype or bound} {list(dims or shape)} (its declaration), got {bound} {list(shape)}"
         observed = pack.observed_bytes(index)
-        if observed < 0:
+        if observed < 0 or not all(shape):
             continue
-        shape = native.shape(index)
-        span = (1 + sum((int(extent) - 1) * int(step) for extent, step in zip(shape, native.stride(index)))) * item if all(shape) else 0
-        if observed < span:
-            return f"{port} is bound with extents {[int(extent) for extent in shape]} that reach {span} bytes of storage that holds {observed}"
+        steps = view.stride()
+        span = (1 + sum((extent - 1) * int(step) for extent, step in zip(shape, steps))) * DTYPE_BYTES.get(bound, 1)
+        if min(steps, default=0) < 0 or observed < span:
+            return f"{port} is bound with extents {list(shape)} and strides {[int(step) for step in steps]} that reach {span} bytes of storage that holds {observed}"
     return None
 
 

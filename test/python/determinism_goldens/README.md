@@ -35,7 +35,7 @@ its call may be NaN, never finite and different; every row behind the call that 
 The window tests also pass under the C++ launcher's verify mode on the three devices. A graph built on `graph.gdp`
 whose slot rows, positions or counts are not a slot call's is declined by `gdp_step_frost` before a launch
 (`test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls`), and a slot call declines
-execute-time shape or stride overrides and storage smaller than the extents it is bound with, through the map and
+execute-time shape or stride overrides and operands bound with other extents or another dtype than declared, through the map and
 the ordered form of `graph.execute` (`test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust`);
 both are among the 46. Not covered: stored goldens (the
 tests compare bytes within one device), FP16 rows, a draft that crosses a 64-token block boundary and is dropped

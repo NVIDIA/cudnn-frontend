@@ -17,7 +17,7 @@ from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost.buffers import data_ptr
 from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
-from ..graph_analyzer import analyze, qk_l2norm_eps
+from ..graph_analyzer import BUFFER_NAME_FROM_CUDNN, analyze, qk_l2norm_eps
 from .common.context import backward_context, forward_apply_context, forward_context
 from .engine import (
     FrostLaPlan,
@@ -583,6 +583,13 @@ class CompiledGdn:
             if refusal:  # a plan built past the engine's gate
                 raise ValueError(f"{self.plan_name}: {refusal}")
             self.slot_items = {port: ITEM_BYTES.get(t.get_data_type().name, 8) for port, t in node.inputs.items() if t is not None}
+            slot_dtype = lambda kind: BUFFER_NAME_FROM_CUDNN.get(kind) or {"UINT8": "uint8"}.get(getattr(kind, "name", None))  # noqa: E731
+            # every operand's declared dims and dtype; final_state is the pool, held to initial_state's
+            self.slot_geometry = {
+                port: (() if port == "final_state" else tuple(int(d) for d in t.dim or ()), slot_dtype(t.get_data_type()))
+                for port, t in {**node.inputs, **node.outputs}.items()
+                if t is not None
+            }
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
             # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
