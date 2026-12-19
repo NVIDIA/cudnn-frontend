@@ -444,12 +444,23 @@ def test_sdpa_ragged_decode_stats(cudnn_handle, request, dtype, offset_dtype, us
     if not backend_plans:
         pytest.skip("no unified backend plan on this device")
     graph.check_support()
-    # The heuristic ranks eng8 first for decode, so the native 10X/107 decode emitters (global
-    # indices 10/18) are run explicitly. Before cuDNN 9.29 they fail NVRTC on ragged s_q == 1
-    # (NVBug 6813175).
+    # The native 10X/107 decode emitters (global indices 10/18) fail NVRTC on ragged s_q == 1 before
+    # cuDNN 9.29 (NVBug 6813175). The heuristic usually ranks eng8 first for decode, so on fixed
+    # backends the native plans are run explicitly.
+    native = [i for i in backend_plans if graph.get_engine_and_knobs_at_index(i)[0] in (10, 18)]
     plans = backend_plans[:1]
     if s_q == 1 and cudnn.backend_version() >= 92900:
-        plans += [i for i in backend_plans[1:] if graph.get_engine_and_knobs_at_index(i)[0] in (10, 18)]
+        plans += [i for i in native if i not in plans]
+        if torch.cuda.get_device_capability() in ((10, 0), (10, 7)):
+            assert native, "no native 10X/107 plan offered for ragged decode"
+    elif s_q == 1 and plans[0] in native:
+        request.node.add_marker(
+            pytest.mark.xfail(
+                strict=True,
+                raises=cudnn.cudnnGraphNotSupportedError,
+                reason="cuDNN < 9.29: native 10X/107 ragged-decode plan fails NVRTC (NVBug 6813175)",
+            )
+        )
 
     # Independent fp64 reference; check O as well as every q head's Stats.
     kv_start = 0
