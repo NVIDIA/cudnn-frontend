@@ -160,7 +160,11 @@ recurrence of every token of every sequence of the pass in ONE call a layer, on 
 is the recurrence alone, so the block is that call between the reference chain's own functions: the causal conv with
 its history and the beta / alpha projection in front of it, token by token at the decode step's shapes
 (``torch_ref.gdn_conv``, ``torch_ref.gdn_gates``), and the gated RMSNorm with the 8-bit quantisation behind it
-(``torch_ref.gdn_norm_quantize``).  The adapter decides nothing about the operation's launches: it imports nothing
+(``torch_ref.gdn_norm_quantize``).  The last rounding to bf16 of those two functions alone is not made token by token:
+it is elementwise, so a pass collects the values of its tokens in front of it, in the accumulation precision, and
+rounds them in one call for every ``ROUNDING_GROUP_ROWS`` rows of the pass (``_RoundedByGroup``) -- the bytes of the
+rounding token by token, at one call of it a group in place of one a token.  The adapter decides nothing about the
+operation's launches: it imports nothing
 below the public function, passes no plan and no batch-invariance switch, and hands over the whole call -- the conv's
 rows as contiguous queries, keys and values, the alpha and beta logits, one ``cu_seqlens`` row of the pass's tokens
 per sequence, the session's pool in the decode slot layout (slot 0 the null slot, sequence ``i`` at slot ``i + 1``)
@@ -193,7 +197,8 @@ doing and no statement of the function, so a checked pass holds the values of th
 byte, on a line of its own (``tie_out``: ``gate values``).  It holds where the run accumulates in fp64, the default:
 there the two sums of a row are far closer than a bf16 step.  Under fp32 accumulation (``reference_precision``
 ``ieee-fp32``) they are not -- a few values in ten thousand come out on the other side of a rounding -- so there the
-adapter keeps the chain's calls, one a token.  The conv sums its
+adapter keeps the chain's calls, one a token, with their rounding once a group of tokens as in the block above.  The
+conv sums its
 four products in fp32 without a rounding in between, where the chain rounds every product to bf16, and the norm
 normalises in fp32 and rounds once: the adapter names its twin, the chain of a pass that also keeps each part at the
 entry's rounding points and the gate values token by token (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
@@ -751,6 +756,48 @@ class GdnDecodeFusedBlock(EntryBlock):
         return ScaledTensor(qout.view(torch.uint8).view(x.shape[0], -1), params.out_scale_value)
 
 
+#: the rows of a pass (sequences x tokens) one call of the chain's last rounding takes at most, where a pass rounds the
+#: values of its tokens together (``_RoundedByGroup``): what a pass holds in the accumulation precision in front of that
+#: rounding is bounded by it, however long the prompt
+ROUNDING_GROUP_ROWS = 1024
+
+
+class _RoundedByGroup:
+    """The values of one function of the reference chain for the tokens of a pass, rounded to bf16 where the function
+    rounds them last -- by the function's own rounding (``torch_ref.round_bf16``), in one call for a group of tokens in
+    place of one call a token.  The rounding is elementwise, and so are the two casts behind it -- to the accumulation
+    precision, in which the function returns its rounded values, and to bf16, in which a pass hands them on: an element
+    of a group goes through what it went through token by token, and has those bytes.  ``take`` is handed the values of
+    the next token as the function leaves them in front of that rounding, ``[sequences, width]`` in the accumulation
+    precision (``rounded=False``); a group is the tokens whose rows are ``ROUNDING_GROUP_ROWS`` at most, and one token
+    at least.  ``rows`` -> ``[rows, width]`` bf16, sequence by sequence."""
+
+    def __init__(self, sequences: int):
+        self.tokens = max(1, ROUNDING_GROUP_ROWS // sequences)  # of a group
+        self.group, self.rounded = [], []
+
+    def take(self, values) -> None:
+        self.group.append(values)
+        if len(self.group) == self.tokens:
+            self._round()
+
+    def _round(self) -> None:
+        import torch
+
+        from .torch_ref import round_bf16
+
+        values = torch.stack(self.group, dim=1)  # [sequences, tokens of the group, width]
+        self.group = []  # the tokens' own tensors go before the rounding makes its temporaries
+        self.rounded.append(round_bf16(values).to(values.dtype).to(torch.bfloat16))  # the function's cast of its rounded values, then the pass's
+
+    def rows(self):
+        import torch
+
+        if self.group:  # the last group of a pass, where it is a part of one
+            self._round()
+        return torch.cat(self.rounded, dim=1).flatten(0, 1)
+
+
 class GatedDeltaNetPromptBlock(BlockBase):
     """The linear-attention layer of a prompt pass with its recurrence on ``cudnn.linear_attention.gated_delta_net``, the
     public operation in its default form: one call a layer for every token of every sequence of the pass, in place on
@@ -955,12 +1002,12 @@ class GatedDeltaNetPromptBlock(BlockBase):
         p, sequences = params, int(slot_ids.shape[0])
         K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
         xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
-        conv, gates = [], []
+        conv, gates = _RoundedByGroup(sequences), _RoundedByGroup(sequences)
         for t in range(tokens):  # the chains in front of the operation, at the decode step's shapes: the history moves on with every token
-            conv.append(gdn_conv(xs[:, t], slot_ids, p, slots, self.acc).to(torch.bfloat16))
-            gates.append(gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16))
-        c = torch.stack(conv, dim=1).flatten(0, 1)  # [rows, channels], sequence by sequence: every value the chain's bf16 value
-        ba = torch.stack(gates, dim=1).flatten(0, 1)  # [rows, 2 V]: the beta logits first, then the alpha logits
+            conv.take(gdn_conv(xs[:, t], slot_ids, p, slots, self.acc, rounded=False))
+            gates.take(gdn_gates(hs[:, t], p, self.acc, rounded=False))
+        c = conv.rows()  # [rows, channels], sequence by sequence: every value the chain's bf16 value, rounded once a group of tokens
+        ba = gates.rows()  # [rows, 2 V]: the beta logits first, then the alpha logits
         q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
         k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
         v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
@@ -1083,15 +1130,16 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
 
     def _gate_values_by_token(self, hidden, p, sequences: int, tokens: int):
         """The same logits as the chain makes them -> ``[rows, 2 V]`` bf16: the chain's function once a token, one row a
-        sequence, stacked in the pass's row order.  The way of a run that accumulates in fp32: there the multiply does
-        not sum a row's products to the same bf16 value at both row counts, and one call over the rows of the pass
-        gives other bytes than the chain's calls."""
-        import torch
-
+        sequence, in the pass's row order, with its rounding once a group of tokens (``_RoundedByGroup``: the bytes of
+        the rounding token by token).  The way of a run that accumulates in fp32: there the multiply does not sum a
+        row's products to the same bf16 value at both row counts, and one call over the rows of the pass gives other
+        bytes than the chain's calls."""
         from .torch_ref import gdn_gates
 
-        hs = hidden.unflatten(0, (sequences, tokens))
-        return torch.stack([gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16) for t in range(tokens)], dim=1).flatten(0, 1)
+        hs, gates = hidden.unflatten(0, (sequences, tokens)), _RoundedByGroup(sequences)
+        for t in range(tokens):  # the chain's function, at the decode step's shapes
+            gates.take(gdn_gates(hs[:, t], p, self.acc, rounded=False))
+        return gates.rows()  # every value the chain's bf16 value, rounded once a group of tokens
 
     def compared(self, out):
         """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
@@ -1118,7 +1166,7 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
             self._asked = "cudnn.ops.causal_conv1d"
             c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
             # the beta / alpha projection has no entry: the chain's function -- one call for the rows of the pass where the
-            # run accumulates in fp64, the chain's calls token by token where it accumulates in fp32
+            # run accumulates in fp64, the chain's calls token by token, rounded once a group of tokens, where it accumulates in fp32
             if self.acc == torch.float64:
                 ba = self._gate_values(hidden, p)
             else:

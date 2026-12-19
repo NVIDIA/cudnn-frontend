@@ -458,8 +458,9 @@ def test_under_fp32_accumulation_a_pass_keeps_the_chains_calls_of_the_gate_funct
     """One call over the rows of a pass gives the chain's bytes where the sums are fp64.  In fp32 the multiply sums a row's
     products to another bf16 value at another row count for a few values in ten thousand, so a run that accumulates in
     fp32 keeps the chain's calls: the same pass of 70 tokens for two sequences calls the function once a token and
-    layer, one row a sequence, and hands the recurrence those values in the pass's row order.  The checks of such a
-    pass say on the line of the gate values how the values were made, and hold them byte for byte all the same."""
+    layer, one row a sequence, and hands the recurrence those values in the pass's row order -- the bytes the chain's
+    call of the same rows rounds, where the pass leaves that rounding to one call a group of tokens.  The checks of such
+    a pass say on the line of the gate values how the values were made, and hold them byte for byte all the same."""
     from model_samples import tie_out
     from model_samples.providers import torch_ref
 
@@ -470,10 +471,9 @@ def test_under_fp32_accumulation_a_pass_keeps_the_chains_calls_of_the_gate_funct
         request.addfinalizer(lambda kept=matmul.fp32_precision: setattr(matmul, "fp32_precision", kept))
     real, made, operations = torch_ref.gdn_gates, [], []
 
-    def counted(hidden, p, acc):
-        out = real(hidden, p, acc)
-        made.append((hidden, out, acc))
-        return out
+    def counted(hidden, p, acc, **how):  # ``how``: the pass leaves the function's rounding to one call a group of tokens
+        made.append((hidden, real(hidden, p, acc), acc))  # what the chain's call of these rows returns, rounded as the chain rounds it
+        return real(hidden, p, acc, **how)
 
     with _the_entries_are(operation=_recurrence(operations, acc=torch.float32)):
         decode, passes = _pair(2, 80, precision="ieee-fp32")

@@ -10,6 +10,7 @@ D128_FP8_ACCUMULATION = "sdpa_bwd_sm100_d128_fp8_accumulation"
 MXFP8_ROW = "sdpa_bwd_sm100_mxfp8"
 MXFP8_PAIR = "sdpa_bwd_sm100_mxfp8_pair"
 D256_MXFP8 = "sdpa_bwd_sm100_d256_mxfp8"
+D256_FP8 = "sdpa_bwd_sm100_d256_fp8"  # the D256 MXFP8 chain in per-tensor mode: its own row
 # api_dsl_mxfp8_sm100._PAIR_ROUTE: the heads the MXFP8 row runs on the pair in block-scale mode.
 MXFP8_PAIR_HEADS = ((64, 64), (128, 128), (192, 128))
 
