@@ -414,6 +414,16 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
     for changes in ({"thd_varlen": True}, {"split_kv": 2}):
         with pytest.raises(NotImplementedError, match="SM120 paged KV"):
             validate_params(TemplateParams(page_size=16, **changes))
+
+    def grid_api(batch):
+        q = torch.zeros(batch, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
+        pool = torch.zeros(2, 1, 16, 64, device="cuda", dtype=torch.bfloat16)
+        return SdpaFwdDslSm120(q, pool, pool, torch.empty_like(q), split_kv=32, sched_policy=0, **{**kwargs, "paged_max_seq_len_kv": 16})
+
+    # The split grid puts batch * split_kv on gridDim.y.
+    grid_api(2047).check_support()
+    with pytest.raises(NotImplementedError, match="gridDim.y"):
+        grid_api(2048).check_support()
     with pytest.raises(NotImplementedError, match="SM120 THD queries over paged KV"):
         validate_params(TemplateParams(page_size=16, thd_varlen=True, seq_kv_lens_present=True), allow_paged=True)
 
@@ -744,7 +754,7 @@ def test_sm120_frost_paged_width_determinism(
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dims,packed,tile_m", [((64, 64), False, 64), ((120, 88), True, 128)])
 def test_sm120_frost_paged_prefill_split_determinism(dtype, dims, packed, tile_m):
-    test_sm120_frost_paged_width_determinism(dtype, dims, packed, tile_m=tile_m, split_kv=3, blocks=8, kv_lengths=[120, 33, 0, 97, 1])
+    test_sm120_frost_paged_width_determinism(dtype, dims, packed, tile_m=tile_m, split_kv=3, blocks=8, kv_lengths=[81, 33, 0, 97, 1])
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
