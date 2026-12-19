@@ -25,6 +25,7 @@ pytestmark = [
 _IS_SM10X = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_backward_requires_explicit_forward_configuration():
     x = torch.empty((1, 8), dtype=torch.bfloat16)

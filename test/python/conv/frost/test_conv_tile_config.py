@@ -13,6 +13,7 @@ from cudnn.conv.frost.tile_config import CATALOG, DEFAULT_CONFIG, ConvTileConfig
 from utils import make_input, requires_block_scale_cutedsl, requires_dense_cutedsl, requires_sm100
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_conv_tile_catalog_is_complete_unique_and_canonical() -> None:
     expected = {
@@ -31,6 +32,7 @@ def test_conv_tile_catalog_is_complete_unique_and_canonical() -> None:
     assert all(by_name(config.name) is config for config in CATALOG)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_default_config_remains_available_for_explicit_replay() -> None:
     assert DEFAULT_CONFIG.name == "CONFIG_sm100_128x128x128_128x128x32_cluster2x1_2ctamma"
@@ -40,6 +42,7 @@ def test_default_config_remains_available_for_explicit_replay() -> None:
     assert DEFAULT_CONFIG.cta_tile_k(16) == 64
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("cta_k_bytes, fp4_elements", ((32, 64), (64, 128), (96, 192), (128, 256)))
 def test_conv_tile_config_accepts_dense_and_block_scale_k_widths(cta_k_bytes, fp4_elements) -> None:
@@ -50,6 +53,7 @@ def test_conv_tile_config_accepts_dense_and_block_scale_k_widths(cta_k_bytes, fp
     assert config in CATALOG
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_private_selector_is_not_exported_from_frost_package() -> None:
     import cudnn.conv.frost as frost
@@ -72,6 +76,7 @@ def _get_dense_config(M: int, N: int, K: int, channel_bytes: int, sm_count: int 
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_dense_cutedsl
 def test_dense_predicate_selects_cta_group_from_implicit_m() -> None:
@@ -83,6 +88,7 @@ def test_dense_predicate_selects_cta_group_from_implicit_m() -> None:
     assert one_cta.cta_tile_m == two_cta.cta_tile_m == 128
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_dense_cutedsl
 def test_dense_predicate_scores_n_and_rejects_narrow_channel_rows() -> None:
@@ -95,6 +101,7 @@ def test_dense_predicate_scores_n_and_rejects_narrow_channel_rows() -> None:
     assert full_k in CATALOG
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "args, predicate, sm_count, error",
@@ -109,6 +116,7 @@ def test_private_get_config_rejects_invalid_inputs(args, predicate, sm_count, er
         _get_config(*args, predicate=predicate, sm_count=sm_count)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_shared_tile_ranker_rejects_an_empty_filtered_candidate_set() -> None:
     from cudnn.conv.frost.tile_config import _select_best_config
@@ -117,6 +125,7 @@ def test_shared_tile_ranker_rejects_an_empty_filtered_candidate_set() -> None:
         _select_best_config(128, 128, 128, (), sm_count=148)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cta_group, expected_cluster, expected_mma_m", [(1, (1, 1), 128), (2, (2, 1), 256)])
 @pytest.mark.L0
 def test_cta_group_derives_mma_and_minimal_cluster(cta_group, expected_cluster, expected_mma_m) -> None:
@@ -131,6 +140,7 @@ def test_cta_group_derives_mma_and_minimal_cluster(cta_group, expected_cluster, 
     assert config.cta_tile_k(32) == 16
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kwargs, error",
     [
@@ -146,12 +156,14 @@ def test_invalid_conv_tile_axes_are_rejected(kwargs, error) -> None:
         ConvTileConfig(**kwargs)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_noncanonical_config_name_is_rejected() -> None:
     with pytest.raises(KeyError, match="not canonical"):
         by_name("CONFIG_sm100_128x128x128_64x128x32_cluster2x1_2ctamma")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("cta_k_bytes", (32, 96))
 def test_block_scale_k_width_names_are_complete_catalog_entries(cta_k_bytes) -> None:
@@ -160,6 +172,7 @@ def test_block_scale_k_width_names_are_complete_catalog_entries(cta_k_bytes) -> 
     assert by_name(name) == ConvTileConfig(128, 128, cta_k_bytes, 1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("cta_k_bytes", (32, 64, 96, 256))
 @requires_dense_cutedsl
@@ -178,6 +191,7 @@ def test_dense_compile_rejects_block_scale_only_k_widths_before_cute_compile(mon
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_dense_cutedsl
 def test_dense_compile_rejects_catalog_geometry_incompatible_with_dense_epilogue(monkeypatch) -> None:
@@ -208,6 +222,7 @@ def _get_block_scale_config(M: int, N: int, K: int, C: int, sm_count: int = 148)
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "implicit_m, output_n, channels, expected_n, expected_k_bytes, expected_group",
@@ -246,6 +261,7 @@ def test_block_scale_config_selection(
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_2cta_96_byte_k_filters_small_n_tiles() -> None:
@@ -254,6 +270,7 @@ def test_block_scale_2cta_96_byte_k_filters_small_n_tiles() -> None:
     assert config == ConvTileConfig(128, 256, 96, 2)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "config, channels, error",
@@ -275,6 +292,7 @@ def test_block_scale_explicit_config_validation(config, channels, error) -> None
         _validate_block_scale_config(config, channels)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_compile_rejects_invalid_explicit_config_before_cute_compile(monkeypatch) -> None:
@@ -293,6 +311,7 @@ def test_block_scale_compile_rejects_invalid_explicit_config_before_cute_compile
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 @pytest.mark.parametrize("cta_n", (32, 96, 160, 224))
@@ -315,6 +334,7 @@ def test_block_scale_rejects_unaligned_sfb_tiles_before_compile(monkeypatch, cta
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_sweep_keeps_only_sfb_aligned_tiles() -> None:
@@ -436,6 +456,7 @@ def test_block_scale_compiler_cache_keys_on_tensor_shapes_not_runtime_geometry(m
     assert cache_info.hits == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_kernel_derives_geometry_from_tile_config() -> None:
@@ -643,6 +664,7 @@ _PART_ORDERS = pytest.mark.parametrize("order", [((10, 0), (10, 3)), ((10, 3), (
 _TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @_PART_ORDERS
 @requires_block_scale_cutedsl
@@ -663,6 +685,7 @@ def test_block_scale_compiler_cache_keys_on_the_build_device(monkeypatch, order)
     assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @_PART_ORDERS
 @requires_dense_cutedsl

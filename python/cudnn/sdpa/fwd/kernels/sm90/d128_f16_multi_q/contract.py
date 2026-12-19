@@ -14,11 +14,11 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 
 
 def in_domain(facts):
-    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY
+    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
 
     return (
         facts.device_cc == (9, 0)
-        and (facts.d_qk, facts.d_v) in MULTI_Q_GEOMETRY
+        and (facts.d_qk, facts.d_v) in (MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
     )
@@ -35,6 +35,7 @@ class Geometry:
     cga: int = 1
     flavor: tuple = (128, 128)
     native_d64: bool = False
+    runtime_scale: bool = False
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -74,17 +75,19 @@ class Geometry:
 
 def geometry(facts) -> Geometry:
     """The geometry of ``facts``' head pair: D128's, or a wide pair's KV tile under its own flavor."""
-    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY
+    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
 
     shape = (facts.d_qk, facts.d_v)
-    if shape == (128, 128) or shape not in MULTI_Q_GEOMETRY:
+    geometries = MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY
+    if shape not in geometries:
         return Geometry()
-    return Geometry(kv_tile=MULTI_Q_GEOMETRY[shape][0], flavor=shape)
+    # THD compiles the signed runtime-scale body; dense keeps the constant plan's kernel (positive scale only).
+    return Geometry(kv_tile=geometries[shape][0], flavor=shape, runtime_scale=facts.dynamic_scale and facts.thd)
 
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires exact D128/V128, D192/V192 or D256/V256 FP16/BF16 on SM90"
+        return "requires exact D128/V128 or D256/V256, dense D192/V192 or THD D64/V64 or D192/V128 FP16/BF16 on SM90"
     if knobs is not None:
         kv_tile = geometry(facts).kv_tile
         if (facts.d_qk, facts.d_v) == (128, 128) and (knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128)):
@@ -101,4 +104,4 @@ def declaration_mismatch(facts):
     # Pack/split are already refused by this owner's declared knob domains.
     from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, multi_q_graph_decline
 
-    return d128_graph_decline(facts) if (facts.d_qk, facts.d_v) == (128, 128) else multi_q_graph_decline(facts)
+    return d128_graph_decline(facts) if not facts.thd and (facts.d_qk, facts.d_v) == (128, 128) else multi_q_graph_decline(facts)

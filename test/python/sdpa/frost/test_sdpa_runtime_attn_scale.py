@@ -31,6 +31,8 @@ CASES = (
     ("fwd", "sdpa_fwd_sm120_f16_general", (120,), 128, "-0"),
     ("fwd", "sdpa_fwd_sm120_d256_all_compute", (120,), 256, "-0"),
     ("fwd", "sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, "-0"),
+    ("fwd", "sdpa_fwd_sm90_d128_multi_q", (90,), 128, ""),
+    ("fwd", "sdpa_fwd_sm90_f16_three_wg", (90,), 512, "-0"),
     ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, ""),
     ("bwd", "sdpa_bwd_sm100_d256", (100, 103), 256, ""),
     ("bwd", "sdpa_bwd_sm100_d128_accumulation", (100, 103, 107), 128, "-0"),
@@ -45,6 +47,10 @@ CASES = (
 # Backward rows whose THD dQ reduction over KV tiles has one fixed order: their dQ is byte-compared with the static plan.
 # Other rows may reduce dQ through FP32 atomics in any order; their dQ is checked against the reference only.
 ORDERED_DQ = frozenset({"sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d256"})
+
+# Rows whose runtime-scale kernel applies a negative sign differently from the constant plan's compiled negative mode: a
+# negative value is checked against the reference only. A positive value is still byte-compared.
+SIGNED_BODY = frozenset({"sdpa_fwd_sm90_d128_multi_q"})
 
 
 def _scales(d):
@@ -215,7 +221,7 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
             continue
         got = _run(g, pack, out, ws)
         _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")
-        if scale != 0.0:
+        if scale > 0.0 or (scale < 0.0 and engine not in SIGNED_BODY):
             gs, ps, os_, _ = case.graph(scale, stats)
             got_static = _run(gs, ps, os_, _build(gs, engine))
             _check(got_static, ref, f"{engine} static scale {scale:+.4f}")
@@ -264,6 +270,10 @@ PACKED_ROWS = (
     ("sdpa_fwd_sm107_d512_2x2", (107,), 512, 256),
     ("sdpa_fwd_sm120_f16_general", (120,), 128, 256),
     ("sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, 256),
+    ("sdpa_fwd_sm90_d64_one_wg", (90,), 64, 256),
+    ("sdpa_fwd_sm90_d128_multi_q", (90,), 128, 256),
+    ("sdpa_fwd_sm90_d128_multi_q", (90,), 256, 256),
+    ("sdpa_fwd_sm90_f16_three_wg", (90,), 512, 256),
 )
 
 

@@ -48,6 +48,7 @@ def _bind(s, facts, thd, workspace=0x30000, stream=17):
     return s.native.bind(_pack(facts), prep._NATIVE_DENSE_INDICES, stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("permutation", list(itertools.permutations(range(3))))
 @pytest.mark.parametrize("wide", [False, True])
@@ -70,6 +71,7 @@ def test_dense_permutation_frames_match_python(dtype, permutation, wide):
         assert frames[-1][s.index["scale_softmax"]] == -0.25
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("layout", [None, "NH", "HN"])
 @pytest.mark.parametrize("lens_form", [0, 1, 2, 3])
@@ -89,6 +91,7 @@ def test_thd_frames_preserve_lengths_and_natural_scale(dtype, layout, lens_form)
         assert frames[-1][s.index["scale_softmax"]] == scale
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("role", ["q", "k", "v", "o", "lse"])
 @pytest.mark.parametrize("bad", ["device", "dtype", "pointer", "span"])
@@ -103,6 +106,7 @@ def test_current_storage_still_rejects_after_warmup(thd, role, bad):
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 def test_thd_fixed_batch_and_tensor_map_alignment():
     s, facts, frames = _spec(True)
     _bind(s, facts, True)
@@ -117,6 +121,7 @@ def test_thd_fixed_batch_and_tensor_map_alignment():
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("slot", ["scale_softmax", "q_strides", "stream"])
 def test_missing_actual_host_slot_rejects(thd, slot):

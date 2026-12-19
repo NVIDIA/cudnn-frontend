@@ -59,6 +59,14 @@ for and is off until its holder switches it on for the one pass in which a step 
 accessors hand out its rows.  Every step launched from Python reads the rows of the tables by the host position, as it
 does on a state without a cursor.
 
+**What the recorded passes of a drafter read** (``DecodeState.draft_cursor()``, ``draft_row_cursor()``,
+``draft_buffers()``).  The passes of a step are recorded as one launch sequence too, and nothing of them is selected by
+a host integer either.  The drafter's cache has the tables of the two row counts of a pass, and each table gets a
+cursor of its own: the rows of the first pass behind a verify step, which stand where that step started, and the row
+of every later pass.  The sequence's own launches move the first on by the kept-count row and set the second from
+it; the first step behind a prompt reads two buffers of the state, the prompt's last final-norm row and the first new
+token, which have one writer outside a recording as everything else here has.
+
 ``snapshot`` / ``restore`` exist for the replay and batch-invariance checks of ``tie_out``; a sample has no other use for them.
 """
 
@@ -183,6 +191,11 @@ class PageTable:
         from .providers.torch_ref import rope_cos_sin  # the provider module imports this one: asked for here, when a state is built
 
         return torch.stack([torch.cat(rope_cos_sin(position, rotary_dim, theta, device)) for position in range(capacity)])
+
+    @staticmethod
+    def pages(page: int, capacity: int) -> int:
+        """The pages a sequence owns where none are stated: as many as hold ``capacity`` positions."""
+        return -(-int(capacity) // page)
 
     @staticmethod
     def width(page: int, pages: int, max_model_len: int) -> int:
@@ -653,7 +666,7 @@ class DecodeState:
                 raise ValueError(
                     f"the page of an attention cache is a whole number of positions from 1, and a sequence owns a whole number of pages; got page={page!r}, pages={pages!r}"
                 )
-            pages = -(-int(capacity) // page) if pages is None else pages
+            pages = PageTable.pages(page, capacity) if pages is None else pages
         self.sequences, self.capacity, self.position, self.tokens = int(sequences), int(capacity), 0, int(tokens)
         self.device = torch.device(device)
         self.page, self.pages = page, pages
@@ -707,6 +720,11 @@ class DecodeState:
         self.kept_base: Optional[torch.Tensor] = None  # [sequences] int64: sequence x tokens, the row of every sequence's token 0
         self.pair: Optional[torch.Tensor] = None
         self.kept_rule: Optional[tuple] = None
+        #: what the recorded passes of the first step behind a prompt read at fixed addresses (``draft_buffers``): the
+        #: prompt's last final-norm row ``[sequences, hidden]`` and the first new token ``[sequences]`` int32; built at the
+        #: first call, written by the one writer outside a recording, never by a step launched from Python
+        self.first_hidden: Optional[torch.Tensor] = None
+        self.first_ids: Optional[torch.Tensor] = None
 
     def step_cursor(self) -> Cursor:
         """The cursor of this state's own step (:class:`Cursor`): built at the first call, at position 0, and the same
@@ -747,6 +765,46 @@ class DecodeState:
             self.kept_base = torch.arange(self.sequences, dtype=torch.int64, device=self.device) * self.tokens
             self.kept_index = self.kept_base.clone()
             self.kept_rule = kept_constants(self.tokens, self.device)
+
+    def _draft_table(self) -> PageTable:
+        """The table of the drafter's cache at the rows of the first pass behind a verify step.  ``ValueError`` on a state
+        without a drafter's cache, and on one whose cache is plain: the rows a cursor holds are rows of a pool's tables."""
+        table = getattr(self.draft, "table", None)
+        if table is None:
+            raise ValueError(
+                "the recorded passes of a drafter read the position rows of a paged cache of its own; this state has "
+                + ("no drafter's cache" if self.draft is None else "a plain one (no block of the drafter's plans asks for pages)")
+            )
+        return table
+
+    def draft_cursor(self) -> Cursor:
+        """The cursor of the first pass of a step behind a verify step, on the drafter's own cache (:class:`Cursor`): the
+        rows of every token of that verify step, which the pass stands on.  Built at the first call, at position 0, and
+        the same object from then on.  Its ids buffer is not read: a pass is handed its ids.  ``ValueError`` as
+        ``_draft_table``."""
+        table = self._draft_table()
+        if table.cursor is None:
+            table.cursor = Cursor.build(table, self.device)
+        return table.cursor
+
+    def draft_row_cursor(self) -> Cursor:
+        """The cursor of every pass of one row per sequence, on the table of one token of the drafter's cache: the later
+        passes of a step, and every pass of the first step behind a prompt.  Built at the first call.  ``ValueError`` as
+        ``_draft_table``, and on a cache whose passes all have one row (it has one table, and one cursor)."""
+        table = self._draft_table()
+        if table.single is None:
+            raise ValueError("a drafter's cache of one row per pass has one table and one cursor (DecodeState.draft_cursor)")
+        if table.single.cursor is None:
+            table.single.cursor = Cursor.build(table.single, self.device)
+        return table.single.cursor
+
+    def draft_buffers(self, width: int, dtype) -> None:
+        """What the recorded passes of the first step behind a prompt read at fixed addresses, built at the first call:
+        ``first_hidden`` ``[sequences, width]`` in ``dtype`` -- the final-norm row the prompt's last step left -- and
+        ``first_ids`` ``[sequences]`` int32, the first new token of every sequence."""
+        if self.first_hidden is None:
+            self.first_hidden = torch.zeros((self.sequences, int(width)), dtype=dtype, device=self.device)
+            self.first_ids = torch.zeros(self.sequences, dtype=torch.int32, device=self.device)
 
     def hold_kept(self, accept: int) -> bool:
         """Outside a recording, in front of a replay of the verify step: ``kept1`` and ``kept_index`` are held to the
@@ -810,8 +868,9 @@ class DecodeState:
     def clear(self) -> None:
         """Back to position 0 of a new prompt set in the existing allocations: every state tensor zero, the drafter's cache
         too, no token kept, no verify step run, and nothing left of a last step (``hidden``, ``greedy``).  What a
-        recorded step reads at fixed addresses (the cursors, ``kept1``, ``kept_index``) is not written here: its one
-        writer outside a recording stands in front of the next replay."""
+        recorded step reads at fixed addresses (the cursors, the drafter's included, ``kept1``, ``kept_index``, the two
+        buffers of a first step) is not written here: its one writer outside a recording stands in front of the next
+        replay."""
         self.position = self.verify_steps = 0
         self.hidden = self.greedy = None
         if self.slots is not None:
