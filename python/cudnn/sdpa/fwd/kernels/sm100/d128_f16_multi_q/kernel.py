@@ -113,9 +113,11 @@ from dataclasses import dataclass
 
 from cudnn.sdpa.fwd.config_d128_family import d128_family_tmem_layout
 
-# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
-from cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q.contract import RUNTIME_SCALE_SIGN as RUNTIME_SCALE_SIGN
+from cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q import contract as _sign_contract
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q.config import SM100_ARCH, TemplateParams, make_cfg_d32, make_cfg_d64, make_cfg_d128
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
 
 # The template loader (api_dsl._load_kernel_module) injects FROST_TEMPLATE_PARAMS
 # as a module global before this body executes; a plain import falls back to

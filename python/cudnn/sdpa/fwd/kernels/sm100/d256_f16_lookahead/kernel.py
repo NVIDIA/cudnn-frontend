@@ -22,10 +22,12 @@ from typing import NamedTuple
 
 from cudnn.sdpa.fwd.config_common import TemplateParams
 
-# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
-from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.contract import RUNTIME_SCALE_SIGN as RUNTIME_SCALE_SIGN
+from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import contract as _sign_contract
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.contract import TEMPLATE_NAME as TEMPLATE_NAME
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words, make_cfg_d256
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
 
 # The per-graph params are injected as a module global by the loader
 # (api._load_kernel_module) before this body executes; a plain import gets

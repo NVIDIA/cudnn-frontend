@@ -78,8 +78,7 @@ from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
 import cuda.bindings.driver as _cuda_driver
 
-# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
-from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2.contract import RUNTIME_SCALE_SIGN as RUNTIME_SCALE_SIGN
+from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2 import contract as _sign_contract
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2.config import (
     CfgD512X2,
@@ -89,6 +88,9 @@ from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2.config import (
     SMEM_USABLE_BYTES,
     TCGEN05_V0_ADDR_LIMIT,
 )
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
 
 TEMPLATE_NAME = "prefill_d512_f16_2x2"
 

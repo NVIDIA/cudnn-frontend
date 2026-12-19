@@ -232,13 +232,20 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
             # A sign the row's constant admission refuses: refused at execute, never computed.
             with pytest.raises(ValueError, match="attn_scale") as refusal:
                 _run(g, pack, out, ws)
-            named = re.search(r"such as engine \d+ \((\w+)\), which serves any sign", str(refusal.value))
+            named = re.search(r"such as engine (\d+) \((\w+)\), which serves any sign", str(refusal.value))
             assert named or engine not in NAMES_ANY_SIGN, f"{engine}: the refusal names no any-sign engine: {refusal.value}"
             if named:
-                # The named engine serves this graph at this scale.
+                from cudnn.engines import manifest
+
+                engine_id, name = int(named.group(1)), named.group(2)
+                # The named engine serves this graph at this scale, under the id the message gives.
                 ga, pa, oa, sa = case.graph(None, stats)
                 pa[sa] = torch.tensor([scale], dtype=torch.float32)
-                _check(_run(ga, pa, oa, _build(ga, named.group(1))), ref, f"{named.group(1)}, named by {engine}, scale {scale:+.4f}")
+                wa = _build(ga, name)
+                assert {e.engine_id for e in manifest.engines_for(ga) if e.name == name} == {
+                    engine_id
+                }, f"{engine}: the refusal names {name} as engine {engine_id}"
+                _check(_run(ga, pa, oa, wa), ref, f"{name}, named by {engine}, scale {scale:+.4f}")
             continue
         got = _run(g, pack, out, ws)
         _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")

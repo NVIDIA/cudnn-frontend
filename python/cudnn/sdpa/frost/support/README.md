@@ -79,10 +79,12 @@ every FROST engine its no-sink twin is offered).
 
 A pass-by-value `attn_scale` has no value at plan time, so plan selection cannot route on its sign: each architecture
 page states which rows serve a runtime value <= 0, and execute refuses it on the others with a `ValueError` naming
-`attn_scale`. The error also names an offered engine that admits the same graph and serves any sign, when one exists. No
-FROST forward row serves a runtime value <= 0 on SM80, SM120 or SM90 dense graphs (20541 serves it on THD); on SM107
-below D512 only the plans that load the D256 lookahead body do ([SM107](sm107.md#runtime-attn_scale)). Bind the scale as
-a constant there. Backend plans follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
+`attn_scale`. When an offered row whose plans all serve any sign admits the same graph, the error names it. No FROST
+forward row serves a runtime value <= 0 on SM80, SM120 or SM90 dense graphs (20541 serves it on THD). On SM107 below
+D512 only `sdpa_fwd_sm107_shared_d256_lookahead` / 20570 does, and only on the plans that load the SM100 D256 lookahead
+body (paged THD, or nonpaged THD with split-KV); the native `sdpa_fwd_sm107_d256_lookahead` / 20557 refuses it, and the
+error does not name 20570 ([SM107](sm107.md#runtime-attn_scale)). Bind the scale as a constant there. Backend plans
+follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
 decline a constant scale <= 0 at build, and FROST serves it; they reject a runtime one at execute ("SDPA requires a finite,
 positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends,
 including early 9.30.0 builds, compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
