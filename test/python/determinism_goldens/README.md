@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### JAX dense-weight GLU/dGLU with the dynamic tile scheduler as the default (2026-12-17 PT)
+
+`grouped_gemm_glu_jax_sm100` and `grouped_gemm_dglu_jax_sm100` now use the dynamic tile scheduler by default, for block-scaled and BF16 dense weights. Its claim
+counter is a scratch output of the same XLA custom call, zeroed by the kernel's helper before each launch.
+`gemm/jax/test_grouped_gemm_canonical_jax.py::test_canonical_jax_glu_dynamic_sched_matches_static` runs MXFP8 and BF16 SwiGLU and
+dSwiGLU with 1, 4 and 32 experts (the last is 256 output tiles, more than the persistent clusters) and compares every
+output's bytes with the static schedule's: eager with the default and with `use_dynamic_sched=True`, and twice from one
+`jax.jit` compilation with command buffers, poisoning freed device memory before each launch. The atomic dGLU dprob is
+compared numerically. The existing MXFP8 and BF16 GLU/dGLU parity tests compare the dynamic JAX path with the static Torch wrapper.
+`test_jax_schedule_reaching_the_kernel_path` checks the schedule that reaches the kernel-building function: dynamic
+when the JAX entry point's argument is omitted, static when the shared wrapper's is, and the explicit value otherwise.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| VR200 (cc 10.7) | jax 0.12.2.dev20261214, CuTe DSL 4.9.0, cuDNN 9.28.0, torch 2.14.1+cu130 | `pytest gemm/jax/test_grouped_gemm_canonical_jax.py gemm/jax/test_grouped_gemm_glu_jax.py gemm/jax/test_grouped_gemm_dglu_jax.py` | 222 passed, 55 skipped (SiTU needs SM100/SM103; one SM100-only barrier test); recorded before the 256-tile and BF16 dense cases were added |
+| GB300 (cc 10.3) | same image and runtime | same | 309 passed, 0 skipped (all 12 dynamic-vs-static cases, 24 schedule-reaching-the-kernel cases, 9 BF16 parity tests, 54 SiTU tests) |
+
+Not covered: batch invariance under a change of batch composition, concurrent GPU work during the launch, and SM100.
+
 ### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
 
 Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):
