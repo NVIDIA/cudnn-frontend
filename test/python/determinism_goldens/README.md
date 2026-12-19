@@ -452,6 +452,25 @@ float reference lives in `test_fp8_sm120_thd_paged` and its L1 sweep.
 Not covered: SM121, goldens (no golden record for this path yet), Amax_O across batch changes (a batch-wide max by
 definition), and concurrent-load replay.
 
+### SM120 dense-Q paged-KV half forward, split KV (2026-12-18 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_prefill_split_determinism` runs the paged width harness
+(`test_sm120_frost_paged_width_determinism`: bottom-right causal, a 21-key left window, sinks, five sequences including an empty
+one and a single row) with the KV walk split 3 ways on engine 20544: FP16/BF16 D64 unpacked M64/N64 and D120/V88 packed M128/N64,
+eight 16-token pages per sequence. The split cuts each sequence's masked KV range by its own length, so a fixed split count fixes
+the reduction order: O and Stats bytes replay, stay unchanged with neighbours inserted, removed, reordered and duplicated, and
+under CUDA Graph replay with changed neighbours. A float64 reference checks the values; `test_sm120_frost_paged_prefill_split`
+and its multi-wave case cover the four masks, sinks and packing against the reference. Goldens:
+`sdpa-sm120-paged-d{64v64,120v88}-*-m{64,128}-split3-page16-blocks8.json` (four new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -n 6 sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/frost/test_sdpa_fwd_split_kv_sm120.py` | 4 reference and 1 multi-wave split cases passed; the 4 determinism cases passed replay and batch checks and skipped at the golden step (none recorded yet), then the `CUDNN_DETERMINISM_RECORD` run passed 4. 23 D512/D576 mixed-FP8 split failures in that run came from the first gate and are fixed in this PR |
+
+Not covered: SM121, equality across split counts or with the unsplit plan (not expected), and a split count chosen by the
+default plan (the split sets run behind the unsplit lead).
+
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_split_determinism` runs the same harness with the KV
