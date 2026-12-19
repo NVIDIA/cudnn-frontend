@@ -3624,7 +3624,9 @@ def test_a_block_of_a_prompt_pass_hands_its_operation_the_chains_bytes_whatever_
     rows wide enough that two roundings take another bf16 value at both sites, in both accumulation precisions, for
     both blocks of a pass, with the pass inside one group, in whole groups, in groups and a part of one, and in groups
     of one token where the sequences alone are more rows than a group.  The history of the conv behind the pass is the
-    chain's as well: the last columns of the history in front of it and the rows of the pass."""
+    chain's as well: the last columns of the history in front of it and the rows of the pass.  On the row of the
+    entries a run that accumulates in fp64 makes the logits in ONE call of the chain's function over the rows of the
+    pass, not token by token: they are held to the same bytes."""
     from model_samples.providers import fe, torch_ref
     from model_samples.state import RecurrentSlots
 
@@ -3673,8 +3675,10 @@ def test_the_roundings_of_a_prompt_pass_are_one_call_a_group_and_do_not_grow_wit
     site -- the conv's SiLU and the logits; on the row of the entries the logits alone -- whatever its token count: 2,
     64 and 512 tokens of two sequences are the same number of calls.  A longer pass is one call a group and site, a
     group ``fe.ROUNDING_GROUP_ROWS`` rows of the pass at most, so the largest pass is eight calls a site and no call
-    holds more than a group in the accumulation precision.  The gated norm behind the operation, where the block
-    makes it with the chain, is its one call for the pass, as before."""
+    holds more than a group in the accumulation precision.  One site is not rounded by group: on the row of the
+    entries a run that accumulates in fp64 makes the logits in ONE call of the chain's function over the rows of the
+    pass, so their rounding is one call a pass, of the pass's rows, at every token count.  The gated norm behind the
+    operation, where the block makes it with the chain, is its one call for the pass, as before."""
     from model_samples.providers import fe, torch_ref
     from model_samples.qwen_dense import configs
 
@@ -3693,19 +3697,23 @@ def test_the_roundings_of_a_prompt_pass_are_one_call_a_group_and_do_not_grow_wit
         per_group = fe.ROUNDING_GROUP_ROWS // sequences
         groups = [min(per_group, tokens - first) for first in range(0, tokens, per_group)]
         logits = [(acc, (sequences, group, 2 * heads)) for group in groups]
-        if entries:
-            return logits
+        if entries:  # under fp64 accumulation one call of the chain's function for the pass: its rows as they stand
+            return [(acc, (sequences * tokens, 2 * heads))] if one_call else logits
         silu = [(acc, (sequences, group, params.qkv_channels)) for group in groups]
         return [call for pair in zip(silu, logits) for call in pair] + [(acc, (sequences * tokens, heads, params.head_dim))]
 
+    one_call = entries and acc == torch.float64  # the logits of the entries' row: one call of the chain's function for the pass, not one a group
     sites = 1 if entries else 3  # the logits; on the row of the operation alone the conv's SiLU in front of them and the gated norm behind
     for tokens in (2, 64, 512):
         calls, params = roundings(tokens)
         assert len(calls) == sites and calls == expected(tokens, params), tokens
     calls, params = roundings(1300)  # 2,600 rows: two groups and a part of one
-    assert calls == expected(1300, params) and len(calls) == (3 if entries else 7), "one call a group and site, never one a token"
+    assert calls == expected(1300, params) and len(calls) == (1 if one_call else 3 if entries else 7), "one call a group and site, never one a token"
     in_front = calls if entries else calls[:-1]
-    assert all(shape[0] * shape[1] <= fe.ROUNDING_GROUP_ROWS for _, shape in in_front), "no call holds more than a group"
+    if one_call:
+        assert in_front == [(acc, (2600, 2 * heads))] and 2600 <= configs.PASS_ROWS, "the one call holds the rows of the pass, which a pass bounds"
+    else:
+        assert all(shape[0] * shape[1] <= fe.ROUNDING_GROUP_ROWS for _, shape in in_front), "no call holds more than a group"
 
 
 @pytest.mark.cpu_only_test
