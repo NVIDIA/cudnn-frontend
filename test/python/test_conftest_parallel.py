@@ -499,7 +499,7 @@ def test_loadgroup_delays_shared_members_of_the_gpu_exclusive_group(top_conftest
     exclusive.add_marker(pytest.mark.xdist_group("gpu_exclusive"))
     grouped.add_marker(pytest.mark.xdist_group(name="gpu_exclusive"))
     items = [exclusive, grouped, shared]
-    top_conftest.schedule_gpu_exclusive_tests_last(items)
+    top_conftest._schedule_gpu_exclusive_tests_last(items)
     assert items == [grouped, shared, exclusive]
-    top_conftest.schedule_gpu_exclusive_tests_last(items, loadgroup=True)
+    top_conftest._schedule_gpu_exclusive_tests_last(items, loadgroup=True)
     assert items == [shared, grouped, exclusive]

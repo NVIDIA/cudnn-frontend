@@ -493,7 +493,7 @@ def _select_host_only_tests(config, items):
         config.hook.pytest_deselected(items=deselected)
 
 
-def schedule_gpu_exclusive_tests_last(items, *, loadgroup=False):
+def _schedule_gpu_exclusive_tests_last(items, *, loadgroup=False):
     # A waiting exclusive flock does not stop new shared holders, so a worker that reaches a gpu_exclusive test idles until
     # every other worker is between tests. At the end of the run that wait is short; pytest_configure keeps loadgroup from
     # moving the gpu_exclusive group to the front.
@@ -523,7 +523,7 @@ def pytest_collection_modifyitems(config, items):
         return
     _apply_tier_markers(config, items)
     _select_host_only_tests(config, items)
-    schedule_gpu_exclusive_tests_last(items, loadgroup=getattr(config.option, "loadgroup", False))
+    _schedule_gpu_exclusive_tests_last(items, loadgroup=getattr(config.option, "loadgroup", False))
     _skip_jax_tests_when_xla_cannot_compile(items)
 
 
