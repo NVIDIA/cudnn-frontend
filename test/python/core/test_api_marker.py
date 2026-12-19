@@ -147,7 +147,13 @@ def test_jax_tracing_emits_no_api_range(ranges):
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "name, framework",
-    [("sdpa_forward_jax", "jax"), ("sdpa_backward_jax", "jax"), ("gqa_attention_forward", "torch"), ("gqa_attention_backward", "torch")],
+    [
+        ("sdpa_forward_jax", "jax"),
+        ("sdpa_backward_jax", "jax"),
+        ("gqa_attention_forward", "torch"),
+        ("gqa_attention_backward", "torch"),
+        ("grouped_gemm_forward", "torch"),
+    ],
 )
 def test_first_marked_ops(name, framework):
     pytest.importorskip(framework)

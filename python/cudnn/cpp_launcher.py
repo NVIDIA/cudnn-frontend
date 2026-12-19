@@ -5,8 +5,8 @@
 
 :func:`cpp_launched` wraps an API function whose GPU work is kernel launches made
 through :func:`launch`, plus torch allocations and fills. Calls are keyed by
-their arguments (each tensor's dtype, shape, strides and device, and the other
-arguments' values and types). A signature runs as usual until it has been called
+their arguments (each tensor's dtype, shape, strides, device and negative and
+conjugate view bits, and the other arguments' values and types). A signature runs as usual until it has been called
 ``HOT_CALLS`` times (the first half of them counted by the first argument's shape
 alone, which is all a shape that never repeats costs); that call runs as usual
 too and records what it does: each
@@ -67,6 +67,7 @@ import weakref
 from numbers import Integral, Rational, Real
 from operator import attrgetter, itemgetter
 
+from cudnn._torch_stream import DEFAULT_STREAM_HANDLES
 from cudnn._tupledict import TupleDict
 
 MODE = os.environ.get("CUDNN_FRONTEND_CPP_LAUNCHER", "1")
@@ -93,6 +94,7 @@ _all_recordings = []  # every function's recordings, released at exit before the
 _signatures = itertools.count()  # one number per combination of argument types, env and stream parameter
 _torch = None  # torch, imported on first use
 _raw_current_stream = None  # cudnn._torch_stream._raw_current_stream
+_as_torch_stream = None  # cudnn._torch_stream.as_torch_stream
 _stream_types = None
 _Recorder = None  # the TorchDispatchMode recordings run under, made on first use
 _Zeroing = None  # the TorchDispatchMode that zero-fills new tensors (verify mode)
@@ -230,10 +232,11 @@ def _binder(parameters):
 
 
 def _load():
-    global _torch, _raw_current_stream
+    global _torch, _raw_current_stream, _as_torch_stream
     import torch
 
     from cudnn._torch_stream import _raw_current_stream
+    from cudnn._torch_stream import as_torch_stream as _as_torch_stream
 
     _torch = torch
     _TENSORS.update((torch.Tensor, torch.nn.Parameter))
@@ -282,6 +285,7 @@ def signature(types, env, stream):
             plain.append(i)
     pick_plain, pick_tensors, pick_floats = picker(plain), picker(tensors), picker(floats)
     meta, stride, sign, ones, cuda = attrgetter("dtype", "shape", "device"), torch.Tensor.stride, math.copysign, itertools.repeat(1.0), torch.cuda
+    is_neg, is_conj = torch.Tensor.is_neg, torch.Tensor.is_conj
     read = environment(env)
 
     def key(values):
@@ -289,9 +293,11 @@ def signature(types, env, stream):
         given, numbers = pick_tensors(values), pick_floats(values)
         # 0.0 == -0.0, and they are different arguments
         key = (ident, device, pick_plain(values), tuple(map(meta, given)), tuple(map(stride, given)), numbers, tuple(map(sign, ones, numbers)))
+        # A negative or conjugate view binds its storage's pointer and keeps the sign as a view bit: not the recorded tensor.
+        key += (tuple(map(is_neg, given)), tuple(map(is_conj, given)))
         if streams:  # whether it is torch's current stream decides which allocations a recording can place on it
             current = _current_stream(device)
-            key += tuple([_stream_handle(values[i]) == current for i in streams])
+            key += tuple([_same_stream(_stream_handle(values[i]), current) for i in streams])
         if sequences:
             key += tuple([sequence(values[i]) for i in sequences])
         if others:
@@ -355,7 +361,7 @@ def sequence(v):
 
 def _launch_stream(v):
     # whether it is torch's current stream decides which allocations a recording can place on it
-    return _Stream, _stream_handle(v) == _current_stream(_torch.cuda.current_device())
+    return _Stream, _same_stream(_stream_handle(v), _current_stream(_torch.cuda.current_device()))
 
 
 def _current_stream(device):
@@ -382,6 +388,11 @@ def stream_type(t):
 
 def _stream_handle(v):
     return v.__cuda_stream__()[1] if hasattr(type(v), "__cuda_stream__") else int(v)
+
+
+def _same_stream(a, b):
+    """Whether two raw handles name one stream: 0 and 1 are both the legacy default stream (``cudnn._torch_stream``)."""
+    return a == b or (a in DEFAULT_STREAM_HANDLES and b in DEFAULT_STREAM_HANDLES)
 
 
 def _record(fn, args, kwargs, values, stream):
@@ -747,8 +758,8 @@ class _Recording:
             if extent[i] and extent[j] and inputs[i][2] < inputs[j][3] and inputs[j][2] < inputs[i][3]
         ]
         slots = {-1: -1} | {("input", i): i for i in range(len(inputs))}
-        on_launch_stream = lambda a: a.stream != capture.ambient and a.stream == capture.stream  # noqa: E731
-        if any(a.stream not in (capture.ambient, capture.stream) for a in capture.allocations):
+        on_launch_stream = lambda a: not _same_stream(a.stream, capture.ambient) and _same_stream(a.stream, capture.stream)  # noqa: E731
+        if any(not (_same_stream(a.stream, capture.ambient) or _same_stream(a.stream, capture.stream)) for a in capture.allocations):
             raise _Decline("an allocation on a stream that is neither the current one nor the call's")
         self.outputs = []  # (shape, stride or None when contiguous, dtype, on the launch stream)
         for a in returned.values():
@@ -819,11 +830,11 @@ class _Recording:
         """The returned tensors and the arenas, each on the stream the recorded call allocated it on."""
         torch, device = self.torch, self.device
         empty, strided, byte = torch.empty, torch.empty_strided, torch.uint8
-        if not self.side or _current_stream(device) == stream:
+        if not self.side or _same_stream(_current_stream(device), stream):
             buffers = [strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype in self.dense]  # faster than torch.empty
             buffers.extend([empty(size, dtype=byte, device=device) for size, _ in self.arenas])
             return buffers
-        side = torch.cuda.ExternalStream(stream, device=device)
+        side = _as_torch_stream(stream, device)  # never ExternalStream(0): before torch 2.13 that is an unrelated stream
         buffers = []
         for shape, stride, dtype, on in self.outputs:
             if on:
