@@ -7,6 +7,7 @@ import numbers
 
 import torch
 
+from cudnn._device import device_info
 from cudnn._torch_stream import record_streams, stream_context
 from cudnn._tupledict import TupleDict
 
@@ -16,8 +17,6 @@ _WGMMA_MIN_Q = 16
 
 def _score_grid_y(device, max_q, heads, batch):
     """Key-tile CTAs per token tile for the warp-MMA fallback."""
-    from cudnn._device import device_info
-
     token_tiles = -(-max_q // max(1, 16 // heads)) * min(batch, 65535)
     target = device_info(device.index if device.index is not None else torch.cuda.current_device()).sm_count * _SCORE_CTAS_PER_SM
     return max(1, -(-target // max(1, token_tiles)))
@@ -122,6 +121,7 @@ def select(
                     float(scale),
                     ratio,
                     max_q,
+                    device_info(q.device.index).sm_count,
                     launch_stream,
                 )
             else:

@@ -1929,9 +1929,11 @@ def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
         "draft.token_choice": ("fe.row_argmax_decode", "bitwise", (("listed_ids", 65536),)),
     }
     assert all(row.stacks == configs.CHECKED_STACKS and not row.fallback for row in entries.values())
-    # the four entries that take or form one scale per row: compute capability 10.0, the class they were run on, and the rows each serves
+    # the four entries that take or form one scale per row: one list of classes for the four, each class by its name, and the rows each serves
+    # (which classes the list names is held by the plan's module, against a list of its own)
     scaled_rows = {"draft.pre_fc_norm": (1, 1024), "draft.projection": (1, 32), "draft.norm_quantize": (1, 1024), "draft.gate_quantize": (1, 160)}
-    assert all((entries[block].classes, entries[block].rows) == (("cc10.0",), rows) for block, rows in scaled_rows.items())
+    assert all((entries[block].classes, entries[block].rows) == (configs.DRAFT_ROW_SCALED_CLASSES, rows) for block, rows in scaled_rows.items())
+    assert configs.DRAFT_ROW_SCALED_CLASSES and all(re.fullmatch(r"cc10\.[0-9]", name) for name in configs.DRAFT_ROW_SCALED_CLASSES)
     assert all((row.classes, row.rows) == (("cc10.x",), (1, 1024)) for block, row in entries.items() if block not in scaled_rows)
     # ... and two a library call on ``native``, each the row of the model's block: its key, its form, its band, its widths
     library = {block: row for block, row in front.items() if row.key.startswith("flashinfer.")}

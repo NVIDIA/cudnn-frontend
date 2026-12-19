@@ -8,6 +8,7 @@ from dataclasses import replace
 import cudnn
 import pytest
 
+from cudnn.engines.heuristics import BACKEND
 from cudnn.sdpa.bwd import engines, heuristics
 from cudnn.sdpa.bwd.d128_contract import PAIR_CCS
 from cudnn.sdpa.bwd.d128_selection import ACCUMULATION_OWNER, LEGACY_ROW, PAIR_OWNER, RECOMPUTE_OWNER, TWO_CTA_OWNER
@@ -54,6 +55,14 @@ def test_pair_preserves_admission_and_default_order(monkeypatch, cc, d, dtype, p
         assert [p.engine_id for p in plans] == [20630, 20628, 20629]
     elif profile == "negative_scale":
         assert [p.engine_id for p in plans] == [20628]
+    elif profile == "grouped" and cc in PAIR_CCS:
+        # Determinism unspecified is no constraint: the pair stays a candidate wherever it serves the graph under a
+        # deterministic request, behind the row's default bodies, and is the only body where no other serves it.
+        ids = [p.engine_id for p in plans]
+        assert ids == [20629] if d == 64 or dtype == cudnn.data_type.HALF else ids[-1] == 20629 and ids[0] != 20629
+        monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+        shipped = [p.engine_id for p in heuristics.propose("A", facts, offered)]
+        assert shipped.index(BACKEND.engine_id) < shipped.index(20629), shipped
     else:
         assert all(p.engine_id != 20629 for p in plans)
 
@@ -106,5 +115,52 @@ def test_public_pair_record_rebuild_ignores_legacy_selector(monkeypatch, d, dtyp
     case.workspace.fill_(0x5A)
     graph.execute({refs[name]: value for name, value in case.tensors.items()}, case.workspace)
     helper._check_case(case, allow_zero=True)
+    for name, want in zip(("dq", "dk", "dv"), expected):
+        assert torch.equal(case.tensors[name].view(torch.int16), want.view(torch.int16)), name
+
+
+@requires_dsl
+@requires_bwd_engine_row(PAIR_OWNER)
+@pytest.mark.parametrize(
+    "hkv,d,dtype_name,left,sq,skv",
+    [
+        (1, 128, "bfloat16", None, 256, 384),
+        (2, 128, "bfloat16", None, 256, 384),
+        (2, 64, "bfloat16", None, 256, 384),
+        (2, 128, "float16", None, 256, 384),
+        (2, 128, "bfloat16", 17, 256, 384),
+        (1, 64, "float16", None, 65, 129),
+    ],
+    ids=["mqa", "gqa", "gqa-d64", "gqa-fp16", "gqa-window", "mqa-d64-fp16-unaligned"],
+)
+def test_grouped_pair_serves_an_unspecified_request(hkv, d, dtype_name, left, sq, skv):
+    """Determinism unspecified is no constraint: the pair stays a candidate for every dense GQA / MQA graph it serves under
+    a deterministic request, and its record replays the deterministic bytes."""
+    import torch
+
+    import test_sdpa_bwd_d128_pair_sm100 as helper
+    from test_sdpa_bwd_dsl_sm107 import _half_bwd_graph
+
+    dtype = getattr(torch, dtype_name)
+    case = helper._grouped_case(dtype, d, True, left, 1, 4, hkv, sq, skv)
+    record = case.graph.get_engine_and_knobs_at_index(case.graph._plan_index)
+    assert record == (20629, {})
+    expected = [case.tensors[name].clone() for name in ("dq", "dk", "dv")]
+    window = {"diagonal_band_left_bound": left} if left is not None else {}
+    graph, refs, outputs = _half_bwd_graph(b=1, hq=4, hkv=hkv, sq=sq, skv=skv, d=d, dt=dtype, use_causal_mask=True, **window)
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    engines_listed = [plan.engine_id for plan in graph.plans]
+    assert 20629 in engines_listed, engines_listed
+    graph.select_plan(engines_listed.index(20629))
+    graph.check_support()
+    graph.build_plans()
+    refs.update(zip(("dq", "dk", "dv"), outputs))
+    for name in ("dq", "dk", "dv"):
+        case.tensors[name].fill_(float("nan"))
+    case.workspace = torch.empty(max(int(graph.get_workspace_size()), 1), dtype=torch.uint8, device="cuda")
+    graph.execute({refs[name]: value for name, value in case.tensors.items()}, case.workspace)
+    torch.cuda.synchronize()
     for name, want in zip(("dq", "dk", "dv"), expected):
         assert torch.equal(case.tensors[name].view(torch.int16), want.view(torch.int16)), name
