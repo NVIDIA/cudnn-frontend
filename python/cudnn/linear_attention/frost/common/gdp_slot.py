@@ -116,39 +116,14 @@ def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, head
     return None
 
 
-def slot_binding_refusal(open_chunk, address: int, pool, per_sequence, sequences: int, size: int):
-    """Why the bound slot operands are not the ones the plan was built for, or ``None``: a buffer smaller than its
-    declaration keeps its own extents, and rows closer than their size would share bytes."""
-    shape, stride = open_chunk.shape, open_chunk.stride()
-    rows = int(pool.shape[0])
-    if len(shape) != 2 or int(shape[0]) != rows or int(shape[1]) != size or int(stride[1]) != 1 or int(stride[0]) < size or int(stride[0]) % 16 or address % 16:
-        return (
-            f"open_chunk must be bound as [N_pool, open_chunk_size] = [{rows}, {size}] rows of unit stride, 16-byte aligned and "
-            f"not overlapping, got {[int(extent) for extent in shape]} with strides {[int(step) for step in stride]} at address % 16 = {address % 16}"
-        )
-    for port, buffer in per_sequence:
-        if len(buffer.shape) != 1 or int(buffer.shape[0]) != sequences:
-            return f"{port} must be bound as [N] = [{sequences}] (one per sequence), got {[int(extent) for extent in buffer.shape]}"
-    return None
-
-
-ITEM_BYTES = {"UINT8": 1, "INT8": 1, "HALF": 2, "BFLOAT16": 2, "INT32": 4, "FLOAT": 4, "INT64": 8}
 DTYPE_BYTES = {"uint8": 1, "int8": 1, "bool": 1, "float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "int64": 8, "float64": 8}
-
-
-def byte_span(address: int, buffer, item: int):
-    """The ``[lo, hi)`` bytes a bound buffer of ``item``-byte elements addresses (strides in elements, none negative)."""
-    reach = 0
-    for extent, step in zip(buffer.shape, buffer.stride()):
-        if int(extent) == 0:
-            return address, address
-        reach += (int(extent) - 1) * int(step)
-    return address, address + (reach + 1) * item
+SLOT_OVERRIDES = "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
+SLOT_WRITTEN = ("open_chunk", "initial_state", "O")
 
 
 def slot_overlap_refusal(written, read):
-    """Why a slot call cannot run on these buffers, or ``None``: the kernels write the slot rows and the state pool
-    while they read every other operand.  Entries are ``(port, (lo, hi))``."""
+    """Why a slot call cannot run on these buffers, or ``None``: the kernels write the slot rows, the state pool and
+    the output while they read every other operand.  Entries are ``(port, (lo, hi))``."""
     for i, (name, (lo, hi)) in enumerate(written):
         for other, (other_lo, other_hi) in written[i + 1 :] + read:
             if lo < other_hi and other_lo < hi:
@@ -156,29 +131,42 @@ def slot_overlap_refusal(written, read):
     return None
 
 
-SLOT_OVERRIDES = "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
-
-
-def slot_pack_refusal(pack, bindings, views, device: int):
-    """Why a slot call cannot run on this variant pack, or ``None``.  ``bindings`` are the plan's ``(port, operand index,
-    declared dims, declared dtype name)`` and ``views`` the operands as bound.  The kernels index every operand by its
-    declared extents, so each must be bound with them, in the declared dtype, as CUDA storage of the plan's device that
-    holds the bytes those extents reach (a buffer smaller than its declaration keeps its own extents)."""
-    for (port, index, dims, dtype), view in zip(bindings, views):
-        if tuple(pack.observed_device(index)) not in ((-1, -1), (2, device)):
-            return f"{port} must be CUDA storage on cuda:{device}"
-        shape = tuple(int(extent) for extent in view.shape)
-        bound = str(view.dtype).split(".")[-1]
-        if (dims and shape != dims) or (dtype is not None and bound != dtype):
-            return f"{port} must be bound as {dtype or bound} {list(dims or shape)} (its declaration), got {bound} {list(shape)}"
-        observed = pack.observed_bytes(index)
-        if observed < 0 or not all(shape):
-            continue
-        steps = view.stride()
-        span = (1 + sum((extent - 1) * int(step) for extent, step in zip(shape, steps))) * DTYPE_BYTES.get(bound, 1)
-        if min(steps, default=0) < 0 or observed < span:
-            return f"{port} is bound with extents {list(shape)} and strides {[int(step) for step in steps]} that reach {span} bytes of storage that holds {observed}"
-    return None
+def slot_call_refusal(facts, bindings, device: int, size: int, checked=None):
+    """``(refusal, checked)``: why a slot call cannot run on the operands a variant pack holds (or ``None``), and each
+    operand's ``(fact, byte span)`` to pass back as ``checked`` with the next call's facts, so that an operand bound
+    as before is not checked again.  ``bindings`` are the plan's ``(port, declared dims, declared dtype name)`` and
+    ``facts`` each operand's ``(address, dtype name, (device type, device), elements the producer holds or -1, shape,
+    strides)`` as the pack describes it.  The kernels index every operand by its declared extents, so each must be CUDA
+    storage of the plan's device that holds those extents in elements of the declared width (the pack reads such a
+    buffer as the declared dtype, and leaves one that is smaller or of another shape with its own description, which
+    is declined here); the slot rows of ``size`` bytes must be 16-byte aligned and no closer than their size; and
+    nothing may share bytes with what the kernels write."""
+    passed, written, read = [], [], []
+    for i, ((port, dims, dtype), fact) in enumerate(zip(bindings, facts)):
+        if checked is not None and checked[i][0] == fact:
+            span = checked[i][1]
+        else:
+            address, bound, where, held, shape, steps = fact
+            if where not in ((-1, -1), (2, device)):
+                return f"{port} must be CUDA storage on cuda:{device}", None
+            if (dims and shape != dims) or (dtype is not None and bound != dtype):
+                return f"{port} must be bound as {dtype or bound} {list(dims or shape)} (its declaration), got {bound} {list(shape)}", None
+            if None in steps:
+                return f"{port} is bound without strides the call can check", None
+            reach = 1 + sum((extent - 1) * step for extent, step in zip(shape, steps)) if all(shape) else 0
+            if min(steps, default=0) < 0 or 0 <= held < reach:
+                return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}", None
+            if port == "open_chunk" and (steps[1] != 1 or steps[0] < size or steps[0] % 16 or address % 16):
+                return (
+                    f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned and "
+                    f"not overlapping, got strides {list(steps)} at address % 16 = {address % 16}"
+                ), None
+            span = (address, address + reach * DTYPE_BYTES.get(bound, 1))
+        passed.append((fact, span))
+        if port != "final_state":  # the pool, bound a second time
+            (written if port in SLOT_WRITTEN else read).append((port, span))
+    written.sort(key=lambda entry: SLOT_WRITTEN.index(entry[0]))
+    return slot_overlap_refusal(written, read), passed
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:

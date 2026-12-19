@@ -13,7 +13,13 @@ from cudnn.engines.base import CompiledPlan, bind_ports
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 
-from .common.gdp_slot import SLOT_OVERRIDES, slot_pack_refusal
+from .common.gdp_slot import SLOT_OVERRIDES, slot_call_refusal
+
+DTYPE_NAMES = {code_bits: name for name, code_bits in buffers.DTYPES.items()}
+
+
+def operand_facts(*fields):
+    return fields
 
 
 def frost_la_gate(engine: str, facts, op: str) -> None:
@@ -268,7 +274,8 @@ class FrostLaPlan(CompiledPlan):
         self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
-        self.slot_bindings = None  # (port, operand index, element bytes) of a plan on open_chunk slots
+        self.slot_bindings = None  # (port, declared dims, declared dtype) of a plan on open_chunk slots
+        self.slot_facts = self.slot_checked = None  # the last slot call that passed: its operand facts, and each one's span
 
     def get_workspace_size(self) -> int:
         return self.compiled.workspace_bytes()
@@ -292,10 +299,17 @@ class FrostLaPlan(CompiledPlan):
             self.tma_indices = [slot for direction in (slots.inputs, slots.outputs) for port, slot in direction.items() if port in tma_ports]
             self.compiled.bind(names)
             if getattr(self.compiled, "open_chunk", False):
-                self.slot_bindings = [(name, index, *self.compiled.slot_geometry.get(name, ((), None))) for name, index in zip(names, self.indices)]
+                self.slot_bindings = [(name, *self.compiled.slot_geometry.get(name, ((), None))) for name in names]
             self.ports = ports  # last: a concurrent execute reads the fields above once this is set
-        if self.slot_bindings is not None and variant_pack.overridden:
-            raise ValueError(f"{self.compiled.plan_name}: {SLOT_OVERRIDES}")
+        if self.slot_bindings is not None:
+            if variant_pack.overridden:
+                raise ValueError(f"{self.compiled.plan_name}: {SLOT_OVERRIDES}")
+            facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)
+            if facts != self.slot_facts:  # the same buffers as the last call that passed: nothing to check again
+                refusal, checked = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes, self.slot_checked)
+                if refusal:
+                    raise ValueError(f"{self.compiled.plan_name}: {refusal}")
+                self.slot_checked, self.slot_facts = checked, facts
         ok, offender = variant_pack.all_dense_layout()
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))
@@ -303,10 +317,6 @@ class FrostLaPlan(CompiledPlan):
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, "needs 16-byte aligned outer strides and base (TMA)"))
         views = variant_pack.operands(self.indices)
-        if self.slot_bindings is not None:
-            refusal = slot_pack_refusal(variant_pack, self.slot_bindings, views, self.compiled.device)
-            if refusal:
-                raise ValueError(f"{self.compiled.plan_name}: {refusal}")
         workspace = Workspace.over(variant_pack, self.compiled.workspace_size, type(self.compiled).__name__)
         if not self.context_size:
             self.compiled.run(views, workspace, ctx.stream)

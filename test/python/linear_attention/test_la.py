@@ -5760,9 +5760,10 @@ def test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust
     """``graph.execute`` on a slot graph, with the buffers as a map and as an ordered list: an execute-time override
     (one count presented as ``[2]``, slot rows without the window words presented with the current row size, an
     operand's own extents repeated), a count buffer that is not CUDA storage, and an operand bound with other extents or
-    another dtype than its declaration (a data operand one token short included) are declined before the plan runs."""
+    another element width than its declaration (a data operand one token short included) are declined before the plan
+    runs.  A buffer of the declared extents and width is read as the declared dtype, as the variant pack describes it."""
     from cudnn.linear_attention.frost import gdn_engine
-    from cudnn.linear_attention.frost.common.gdp_slot import slot_pack_refusal
+    from cudnn.linear_attention.frost.common.gdp_slot import slot_call_refusal
     from cudnn.linear_attention.ops import gdp as gdp_ops
 
     monkeypatch.setattr(importlib.import_module("cudnn.cpp_launcher"), "HOT_CALLS", sys.maxsize)  # every call runs the op's Python
@@ -5820,14 +5821,14 @@ def test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust
         with pytest.raises(ValueError, match=message):
             execute(changed)
 
-    class Pack:  # storage of 4 bytes behind extents that reach 8
-        observed_device, observed_bytes = staticmethod(lambda index: (2, 0)), staticmethod(lambda index: 4)
-
-    bindings, view = [("num_accepted_tokens", 0, (2,), "int32")], torch.ones(2, dtype=torch.int32, device="cuda")
-    assert "reach 8 bytes of storage that holds 4" in slot_pack_refusal(Pack, bindings, [view], 0)
-    assert "must be CUDA storage on cuda:1" in slot_pack_refusal(Pack, bindings, [view], 1)
-    Pack.observed_bytes = staticmethod(lambda index: 8)
-    assert slot_pack_refusal(Pack, bindings, [view], 0) is None
+    bindings = [("num_accepted_tokens", (2,), "int32")]  # storage of one element behind extents that reach two
+    fact = lambda held, where=(2, 0): [(4096, "int32", where, held, (2,), (1,))]  # noqa: E731
+    assert "reach 2 elements of storage that holds 1" in slot_call_refusal(fact(1), bindings, 0, size)[0]
+    assert "must be CUDA storage on cuda:1" in slot_call_refusal(fact(2), bindings, 1, size)[0]
+    refusal, checked = slot_call_refusal(fact(2), bindings, 0, size)
+    assert refusal is None and checked == [(fact(2)[0], (4096, 4104))]
+    assert slot_call_refusal(fact(1), bindings, 0, size, checked)[0] is not None, "an operand bound otherwise is checked again"
+    assert slot_call_refusal(fact(-1, (-1, -1)), bindings, 0, size)[0] is None
     assert not old.any(), "rows the call cannot serve are not written"
     assert_bitwise("pool after the declines", slots[0], held[0])
     assert_bitwise("open_chunk after the declines", slots[1], held[1])
