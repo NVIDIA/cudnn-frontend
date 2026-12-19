@@ -106,6 +106,15 @@ def slot_tables(heads_k: int, heads_v: int, heads_o: int, long: bool = False) ->
     return SlotTables(k, v, beta, g, step, behind, behind + (heads_o * LONG_BYTES if long else 0))
 
 
+MAX_ROW_PITCH = 1 << 33  # the long region is addressed in fp32 words of 31 bits
+
+
+def row_pitch_served(pitch: int, size: int) -> bool:
+    """Whether rows of ``size`` bytes may lie ``pitch`` bytes apart: 16-byte aligned, not overlapping, and near enough
+    for the kernels' row strides."""
+    return pitch % 16 == 0 and size <= pitch < MAX_ROW_PITCH
+
+
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str, long: bool = False) -> int:
     """The header's format word for these head counts and dtype names; ``long``: of a row of the long size."""
     return (

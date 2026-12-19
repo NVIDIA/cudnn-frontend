@@ -646,6 +646,8 @@ class CompiledGdn:
                     f"{self.plan_name}: open_chunk must be [pool rows, open_chunk_size or more] with one row per row of the state pool, "
                     f"positions and state_indices [{B}]; got open_chunk {rows}"
                 )
+            if (self.q_rows + 64 * B) * self.expand_num * HO >= 1 << 31:  # the slot kernels count beta rows, open ones included, in 31 bits
+                raise ValueError(f"{self.plan_name}: a call on open_chunk slots holds fewer than 2^31 beta values, got {self.q_rows} tokens at {HO} heads")
             if not self.call_invariant or self.use_qk_l2norm or B > MAX_SEQS or B < 1:
                 raise ValueError(
                     f"{self.plan_name}: open_chunk runs call_invariant forwards of 1 to {MAX_SEQS} sequences on rows normalized by the caller, "
@@ -886,8 +888,8 @@ class CompiledGdn:
     def check_producers(self, variant_pack, slots) -> None:
         """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` plans and on the
         anchored ones: an operand of another element type than declared (``run`` refuses another shape) and every shape
-        override (one may name the plan's shape over a smaller buffer).  On the other ``call_invariant`` plans: a shape
-        override that changes a shape or spaces an operand's rows apart (the regions are sized when the plan is built)."""
+        override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
+        rows apart, or names more bytes than the operand's producer holds (the regions are sized when the plan is built)."""
         overridden = variant_pack.overridden if self.call_invariant else ()
         if not (self.checks_shapes or overridden):
             return
@@ -904,7 +906,7 @@ class CompiledGdn:
         if self.checks_shapes:
             raise ValueError(f"{self.plan_name}: a plan on open_chunk slots or past 8192 tokens takes no shape override; it runs the shapes it was built for")
         views = variant_pack.operands(slots)
-        for name, index, shape, _ in self.shaped_ports:
+        for name, index, shape, kind in self.shaped_ports:
             view = views[index]
             dense = tuple(math.prod(shape[axis + 1 :]) for axis in range(len(shape)))
             if tuple(view.shape) != shape or (slots[index] in overridden and tuple(view.stride()) != dense):
@@ -912,6 +914,10 @@ class CompiledGdn:
                     f"{self.plan_name}: {name} is {list(view.shape)} with strides {list(view.stride())} under a shape override, the plan was "
                     f"built for dense {list(shape)}; a call_invariant plan runs the shapes it was built for"
                 )
+            if slots[index] in overridden:  # the override replaced the operand's own description: only its byte count is left
+                need, holds = math.prod(shape) * kind[1] // 8, variant_pack.observed_bytes(slots[index])
+                if kind[1] == 0 or holds < need:
+                    raise ValueError(f"{self.plan_name}: {name} holds {holds} bytes under a shape override that names {need} (-1: its producer states none)")
 
     def run(self, views, workspace, stream, context=None) -> None:
         if self.checks_shapes:  # an operand smaller than its declaration keeps its own shape
@@ -1085,12 +1091,18 @@ class CompiledGdn:
         that brings the step regions to the new position.  That is the call over rows of the long size.  Rows without
         the long region hold sequences inside the first piece: the tokens behind the open block run as an uncut forward,
         as one forward with the open block where the call's k and v rows lie as the slot's do, and nothing folds."""
-        from .common.gdp_slot import FORMAT_STEP, MAX_TOKENS, format_word
+        from .common.gdp_slot import FORMAT_STEP, MAX_ROW_PITCH, MAX_TOKENS, format_word, row_pitch_served
         from .common.piece_chain import ANCHOR_HI
         from .kernel import gdp_open_chunk_f16 as slot_kernels
 
         if final_state is None or data_ptr(final_state) != data_ptr(pool):
             raise ValueError(f"{self.plan_name}: open_chunk writes each sequence's state to the pool, so final_state must be bound to the initial_state buffer")
+        pitch = int(open_chunk.stride()[0])
+        if not row_pitch_served(pitch, int(open_chunk.shape[1])) or data_ptr(open_chunk) % 16:
+            raise ValueError(
+                f"{self.plan_name}: open_chunk rows must start 16-byte aligned, not overlap and lie less than {MAX_ROW_PITCH} bytes apart; "
+                f"got a row stride of {pitch} at address {data_ptr(open_chunk)}"
+            )
         slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))
         word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name, self.long_slots)
         # a sequence past the first piece needs the long region, and the fold that only the step's plans have

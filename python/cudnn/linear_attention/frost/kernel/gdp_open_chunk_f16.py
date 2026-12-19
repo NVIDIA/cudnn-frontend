@@ -505,13 +505,13 @@ def frost_gdp_open_chunk_leave(
                 )
         else:
             if (first >= cutlass.Int32(0)) and (length > cutlass.Int32(0)) and (first + length <= total):
-                u = at
-                while u < length * cutlass.Int32(row_elems):
-                    token = u // cutlass.Int32(row_elems)
-                    r = u - token * cutlass.Int32(row_elems)
+                wide = cutlass.Int64(at)  # tokens x heads x 64 values pass 31 bits
+                while wide < cutlass.Int64(length) * cutlass.Int64(row_elems):
+                    token = (wide // cutlass.Int64(row_elems)).to(cutlass.Int32)
+                    r = (wide - cutlass.Int64(token) * cutlass.Int64(row_elems)).to(cutlass.Int32)
                     head = r // cutlass.Int32(d_v)
                     mO[first + token, head, r - head * cutlass.Int32(d_v)] = nan.to(mO.element_type)
-                    u = u + step_items
+                    wide = wide + cutlass.Int64(step_items)
         if slot_ok and (at == cutlass.Int32(0)):
             header = mHeader.iterator.raw_ptr() + row * row_words
             header.store((position + cutlass.Int64(length)) if good else cutlass.Int64(INVALID_POSITION))

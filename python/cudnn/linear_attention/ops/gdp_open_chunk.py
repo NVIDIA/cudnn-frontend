@@ -10,7 +10,7 @@ from typing import Optional
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
-from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM, slot_tables
+from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM, row_pitch_served, slot_tables
 
 
 def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None, long_sequences: bool = False) -> int:
@@ -64,8 +64,11 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
     size = int(open_chunk.shape[1])
     if open_chunk.device != q.device:
         raise ValueError(f"{name}: open_chunk must be on q's device ({q.device}); got {open_chunk.device}")
-    if open_chunk.stride(1) != 1 or open_chunk.stride(0) % 16 or open_chunk.stride(0) < size or open_chunk.data_ptr() % 16 or open_chunk.storage_offset() % 16:
-        raise ValueError(f"{name}: open_chunk needs unit-stride rows that are 16-byte aligned and do not overlap, got strides {tuple(open_chunk.stride())}")
+    if open_chunk.stride(1) != 1 or not row_pitch_served(open_chunk.stride(0), size) or open_chunk.data_ptr() % 16 or open_chunk.storage_offset() % 16:
+        raise ValueError(
+            f"{name}: open_chunk needs unit-stride rows that are 16-byte aligned, do not overlap and lie less than {MAX_ROW_PITCH} bytes apart, "
+            f"got strides {tuple(open_chunk.stride())}"
+        )
     N = state_indices.shape[0]
     if positions.dtype not in (torch.int32, torch.int64) or positions.dim() != 1 or positions.shape[0] != N:
         raise ValueError(f"{name}: positions must be [N] = [{N}] non-negative int32 or int64 token counts, got {positions.dtype} {tuple(positions.shape)}")
