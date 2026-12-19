@@ -5352,14 +5352,16 @@ def token_major_views(case, pad=24):
 
 @pytest.mark.parametrize("l2norm", [False, True], ids=["plain", "l2norm"])
 @pytest.mark.parametrize("V", [128, 64])
+@pytest.mark.parametrize("state_only", [False, True], ids=["output-and-state", "state-only"])
 @pytest.mark.parametrize("n", (1, 2, 3, 4, 5))
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-def test_gdp_token_major_bitwise(backend, n, V, l2norm):
+def test_gdp_token_major_bitwise(backend, n, state_only, V, l2norm):
     """Token-major k / v / beta (the column slices of a joint projection buffer, the joint token stride) give o, the final
     state and every gradient bitwise equal to the expanded rows, differentiated through the joint buffers themselves (the
     gradients land in the slices, the padding columns stay zero), ragged batch with a zero-length sequence included.  n = 1
     is the GDN case, a singleton sub-token axis whose own stride is not the token stride.  At n = 3 (Megatron's default) the
     dense token-major views of the expanded rows and the mixed form (strided k / v with the expanded beta) are checked too.
+    With ``state_only``, only the final state contributes to the loss, so backward must supply a zero dO matching o.
     Every form runs twice; the second call replays the plans the first one built and must reproduce it bitwise."""
     case = make_case("gdp", torch.bfloat16, seq_lens=[100, 333, 0, 64], V=V, n=n)
     state0 = random_state(case)
@@ -5378,7 +5380,8 @@ def test_gdp_token_major_bitwise(backend, n, V, l2norm):
         q, g = leaf(q_e), leaf(g_e)
         with waive_unsupported(backend, "gdp"):
             o, fs = pinned_op(backend, "gdp")(q, k, v, g, beta, case.cu, n, initial_state=state0, output_final_state=True, use_qk_l2norm_in_kernel=l2norm)
-            grads = torch.autograd.grad([o, fs], [q, g] + leaves, [dO, dFS])
+            outputs, grad_outputs = ([fs], [dFS]) if state_only else ([o, fs], [dO, dFS])
+            grads = torch.autograd.grad(outputs, [q, g] + leaves, grad_outputs)
         return o, fs, grads[0], grads[1], grads[2:]
 
     def run(k, v, beta, leaves):
