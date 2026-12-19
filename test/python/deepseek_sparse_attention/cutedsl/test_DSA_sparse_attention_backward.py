@@ -6378,6 +6378,9 @@ def test_h32_dkv_read_acknowledges_every_tmem_word(dtype, has_lengths, monkeypat
     (bwd,) = (entry for entry in compiled.__ptx__.split(".visible .entry") if entry.lstrip().startswith("kernel_cutlass_bwd_"))
     (site,) = release_dependence(bwd, named_barrier=10)
     assert site.dependent and site.loaded_registers == 64, site
+    # Both MMA waits (in-loop reuse and final drain) and the reducer arrival must use unaligned subset barriers.
+    bar10_ops = re.findall(r"^\s*(?:@!?%\w+\s+)?((?:bar|barrier)(?:\.cta)?\.(?:sync|arrive)(?:\.aligned)?)\s+10(?:\s*,[^;]+)?\s*;", bwd, re.M)
+    assert sorted(bar10_ops) == ["barrier.arrive", "barrier.sync", "barrier.sync"], bar10_ops
 
 
 @pytest.mark.L0
