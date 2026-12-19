@@ -44,6 +44,9 @@ init_sdpa_sm80_binding(nanobind::module_ &);
 void
 init_sdpa_sm80_thd_binding(nanobind::module_ &);
 
+void
+init_norm_bi_binding(nanobind::module_ &);
+
 // Call-local packs retain immutable geometry independently of the graph's
 // bounded cache. No runtime tensor addresses or Python owners live here.
 struct BindingOverrides {

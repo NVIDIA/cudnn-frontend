@@ -48,6 +48,10 @@ does not compile. A graph built without the flag rejects overrides.
 The kernel reads and writes rows one granule of the class at a time, so the row strides of the row operands must be
 whole granules (checked when the plan is built, and for overridden strides at execute) and the row operands and the
 scale must be aligned to their granule accesses (checked at execute).
+
+An ordered execute (``tensor_uids``) whose geometry the plan has executed launches from the native binder
+(``pygraph/norm_bi_binding.cpp``), which makes every check on the buffers that the Python execute makes; any other
+execute, and any whose buffers fail a check, runs the Python execute, which records each geometry it launches.
 """
 
 from __future__ import annotations
@@ -73,6 +77,16 @@ _DTYPES = {data_type.BFLOAT16: "bf16", data_type.HALF: "fp16", data_type.FLOAT: 
 _FP8 = {data_type.FP8_E4M3: "e4m3", data_type.FP8_E5M2: "e5m2"}
 _ARCHS = ((10, 0), (10, 3), (10, 7))
 NAME = "batch_invariant_rmsnorm"
+#: The buffers the native binder checks and passes, in its Role order (pygraph/norm_bi_binding.cpp).
+_BINDER_ROLES = ("X", "scale", "Y", "residual", "sum", "Q", "quantization scale", "scale bytes", "linear scale bytes", "inverse RMS")
+
+
+def _native_module():
+    import cudnn
+
+    return cudnn._pybind_module
+
+
 #: Row operands the kernel reads and writes, by the name its messages use: X (with a residual add, the add's first
 #: operand) and the residual (its second), Y, the sum (the add's output) and Q (the quantized Y).
 READS = ("X", "residual")
@@ -660,6 +674,11 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         self._sf_align = cfg.sf_align
         self._sf_linear_align = cfg.sf_linear_align if op.sf_linear is not None else 1
         self._disjoint, self._in_place = self._overlap_rules()
+        # The ordered native binder (pygraph/norm_bi_binding.cpp): made for the graph's operand order on the first
+        # ordered execute; None until then, False where this extension or graph has none.
+        self._binder = None
+        self._positional = {}
+        self._ordered_native = getattr(_native_module(), "_BatchInvariantRmsNormBinder", None)
 
     def _overlap_rules(self):
         """The pairs of buffers an execute checks: ``(output, other)`` pairs that must be disjoint (another output or
@@ -864,6 +883,78 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
                     "at the same address, strides and element size"
                 )
 
+    def _execute_ordered(self, graph, schema, buffers, uids, workspace, override_uids, override_shapes, override_strides, stream):
+        """An ordered execute: launched by the native binder when it has recorded this geometry and every check on the
+        buffers passes; otherwise the read result, which the graph completes through :meth:`execute`."""
+        binder = self._binder
+        if binder is None:
+            binder = self._binder = self._make_binder(graph)
+        if binder is False:
+            return schema.read(buffers, uids, graph._data_bindings, workspace, override_uids, override_shapes, override_strides)
+        return binder.execute_ordered(schema, buffers, uids, graph._data_bindings, workspace, override_uids, override_shapes, override_strides, stream)
+
+    def _make_binder(self, graph):
+        """The native binder for ``graph``'s operand slots, or False when a buffer the kernel reads has no slot."""
+        op = self.op
+        slot_of_uid = graph._slot_of_uid
+        cfg = self.declared.compiled.config
+        aligns = {what: align for what, _, align in self._row_operands}
+        aligns.update(
+            {"scale": self._w_align, "quantization scale": 4, "scale bytes": self._sf_align, "linear scale bytes": self._sf_linear_align, "inverse RMS": 4}
+        )
+        tensors = {
+            **op.operands,
+            "scale": op.scale,
+            "quantization scale": op.factor,
+            "scale bytes": op.sf,
+            "linear scale bytes": op.sf_linear,
+            "inverse RMS": op.rstd,
+        }
+        one = op.one
+        if any(t is not None and t.uid not in slot_of_uid for t in (*tensors.values(), op.eps, one)):
+            return False
+
+        def spec(tensor):
+            return (slot_of_uid[tensor.uid], *self._dtypes[tensor.uid]) if tensor is not None else (-1, 0, 0)
+
+        roles = [spec(tensors.get(what)) for what in _BINDER_ROLES]
+        return self._ordered_native(
+            device=self.device,
+            slots=[r[0] for r in roles],
+            aligns=[aligns.get(what, 1) for what in _BINDER_ROLES],
+            dtypes=[(r[1], r[2]) for r in roles],
+            eps=spec(op.eps),
+            one=spec(one),
+            one_default=one is not None and one.pass_by_value is not None,
+            disjoint=[(_BINDER_ROLES.index(a), _BINDER_ROLES.index(b)) for a, b in self._disjoint],
+            in_place=[(_BINDER_ROLES.index(w), _BINDER_ROLES.index(r), same) for w, r, same in self._in_place],
+            slot_of_uid=dict(slot_of_uid),
+            y_stored=op.store_y,
+            sf_linear=bool(cfg.sf_linear),
+            max_launches=self.MAX_LAUNCHES,
+        )
+
+    def _record(self, pack, layouts: Dict[str, RowLayout], launch: _Launch) -> None:
+        """Record this execute's geometry with the native binder, which launches it from the next ordered execute."""
+        fn = self._positional.get(id(launch.compiled))
+        if fn is None:
+            from cudnn.frost.compiled_cache import positional_entry
+
+            fn = self._positional[id(launch.compiled)] = positional_entry(launch.compiled.launch) or False
+        if fn is False:
+            return
+        op = self.op
+        x = layouts["X"]
+        y = layouts["Y"] if op.store_y else x
+        r, h, q = layouts.get("residual"), layouts.get("sum"), layouts.get("Q")
+        sizes = {**launch.bytes, "scale": self.w_bytes, "quantization scale": 4, "scale bytes": launch.sf_bytes}
+        sizes.update({"linear scale bytes": launch.sf_linear_bytes, "inverse RMS": launch.rstd_bytes})
+        geometry = (x.rows, x.token_stride, y.token_stride, launch.grid, x.head_stride or 0, y.head_stride or 0)
+        geometry += (r.token_stride, h.token_stride, r.head_stride or 0, h.head_stride or 0) if r is not None else (0, 0, 0, 0)
+        geometry += (q.token_stride, q.head_stride or 0) if q is not None else (0, 0)
+        same_rows = [bool(same and layouts[w] == layouts[rd]) for w, rd, same in self._in_place]
+        self._binder.remember(pack.native, list(pack.overridden), fn, [sizes.get(what, 0) for what in _BINDER_ROLES], list(geometry), same_rows)
+
     def execute(self, graph, pack, ctx):
         if ctx.context is not None:
             raise ValueError(f"{NAME} takes no context")
@@ -930,6 +1021,8 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             )
         else:
             launch.compiled.execute(*args, x.head_stride, y.head_stride, **quant)
+        if self._binder:
+            self._record(pack, layouts, launch)
 
 
 class BatchInvariantRmsNormEngine(BaseEngine):
