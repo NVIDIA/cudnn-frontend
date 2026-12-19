@@ -2792,6 +2792,8 @@ def test_sdpa_fp8_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
         with_sliding_mask=SlidingWindowMaskGenerator(no_mask=10),
         diag_align=RandomChoice({cudnn.diagonal_alignment.TOP_LEFT: 1}),
         is_ragged_or_padded_or_full=RandomChoice({"ragged": 1, "padded": 0, "full": 0}),
+        with_ragged_token_gap=RandomChoice({False: 1}),
+        with_ragged_head_gap=RandomChoice({False: 1}),
         is_deterministic=RandomChoice({True: 1, False: 1}),
         with_sink_token=RandomChoice({True: 1, False: 2}),
     ) as randomization_ctx:

@@ -23,6 +23,7 @@ from .helpers import (
     exact_equal,
     prefix_sum,
     convert_packed_to_uniform,
+    compute_total_elems,
     convert_uniform_to_packed,
     ragged_live_rows,
     time_execution,
@@ -106,7 +107,26 @@ def block_scaled_o_sf_dims(b, h_q, s_qo, d_vo, o_block_scale):
     return (b, h_q, rows, cols)
 
 
-def generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=False, generate_stats=True, left_bound=None, right_bound=None, diag_align=None, with_sink_token=False, is_cu_seq_len=False, with_ragged_offset_multiplier=False, implementation=cudnn.attention_implementation.AUTO, max_total_seq_len_q=None, max_total_seq_len_kv=None, o_block_scale=0, softmax_precision=None):
+
+def _alloc_ragged_strided(shape, dtype, strides, device="cuda"):
+    """Allocate a NaN-poisoned backing buffer and strided view for a ragged (T, H, D) tensor."""
+    elems = compute_total_elems(shape, strides) if all(dim > 0 for dim in shape) else 0
+    raw = torch.full((elems,), float("nan"), dtype=dtype, device=device)
+    return raw.as_strided(shape, strides), raw
+
+
+def _pack_uniform_with_strides(uniform_tensor, seq_len, max_t, strides, origins=None):
+    """Pack a (B, H, S, D) tensor into a ragged (max_t, H, D) view with declared strides and NaN gaps."""
+    packed_compact = convert_uniform_to_packed(uniform_tensor, seq_len, max_t, origins=origins)
+    _, h, d = packed_compact.shape
+    if tuple(strides) == (h * d, d, 1):
+        return packed_compact
+    view, _ = _alloc_ragged_strided((max_t, h, d), packed_compact.dtype, strides, device=packed_compact.device)
+    view.copy_(packed_compact)
+    return view
+
+
+def generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=False, generate_stats=True, left_bound=None, right_bound=None, diag_align=None, with_sink_token=False, is_cu_seq_len=False, with_ragged_offset_multiplier=False, implementation=cudnn.attention_implementation.AUTO, max_total_seq_len_q=None, max_total_seq_len_kv=None, o_block_scale=0, softmax_precision=None, stride_q=None, stride_k=None, stride_v=None, stride_o=None):
     graph_fwd = cudnn.pygraph(io_data_type=cudnn_itype, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 
     use_padding_mask = None
@@ -117,10 +137,10 @@ def generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d
     k_block_table = None
     v_block_table = None
 
-    # BSHD stride order: (s*h*d, d, h*d, 1)
-    stride_q = (s_qo * h_q * d_qk, d_qk, h_q * d_qk, 1)
-    stride_k = (s_kv * h_k * d_qk, d_qk, h_k * d_qk, 1)
-    stride_v = (s_kv * h_v * d_vo, d_vo, h_v * d_vo, 1)
+    # BSHD stride order: (s*h*d, d, h*d, 1) unless declared strides are supplied
+    stride_q = tuple(stride_q) if stride_q is not None else (s_qo * h_q * d_qk, d_qk, h_q * d_qk, 1)
+    stride_k = tuple(stride_k) if stride_k is not None else (s_kv * h_k * d_qk, d_qk, h_k * d_qk, 1)
+    stride_v = tuple(stride_v) if stride_v is not None else (s_kv * h_v * d_vo, d_vo, h_v * d_vo, 1)
 
     if block_size == 0:
         q = graph_fwd.tensor(uid=GraphFwdUid.q, dim=(b, h_q, s_qo, d_qk), stride=stride_q, data_type=cudnn_itype)
@@ -213,7 +233,7 @@ def generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d
     # engines no longer produce it (they decline graphs that declare it).
     o, stats, _amax_s_unused, amax_o = graph_fwd.sdpa_fp8(**sdpa_kwargs)
 
-    stride_o = (s_qo * h_q * d_vo, d_vo, h_q * d_vo, 1)
+    stride_o = tuple(stride_o) if stride_o is not None else (s_qo * h_q * d_vo, d_vo, h_q * d_vo, 1)
     o.set_uid(GraphFwdUid.o).set_output(True).set_dim((b, h_q, s_qo, d_vo)).set_stride(stride_o).set_data_type(cudnn_otype)
     if is_ragged:
         o.set_ragged_offset(o_ragged_offset)
@@ -230,13 +250,13 @@ def generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d
 
     return graph_fwd
 
-def generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=False, left_bound=None, right_bound=None, diag_align=None, with_sink_token=False, with_ragged_offset_multiplier=False, max_total_seq_len_q=None, max_total_seq_len_kv=None):
+def generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=False, left_bound=None, right_bound=None, diag_align=None, with_sink_token=False, with_ragged_offset_multiplier=False, max_total_seq_len_q=None, max_total_seq_len_kv=None, stride_q=None, stride_k=None, stride_v=None, stride_o=None):
     graph_bwd = cudnn.pygraph(io_data_type=cudnn_itype, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 
-    stride_q = (s_qo * h_q * d_qk, d_qk, h_q * d_qk, 1)
-    stride_k = (s_kv * h_k * d_qk, d_qk, h_k * d_qk, 1)
-    stride_v = (s_kv * h_v * d_vo, d_vo, h_v * d_vo, 1)
-    stride_o = (s_qo * h_q * d_vo, d_vo, h_q * d_vo, 1)
+    stride_q = tuple(stride_q) if stride_q is not None else (s_qo * h_q * d_qk, d_qk, h_q * d_qk, 1)
+    stride_k = tuple(stride_k) if stride_k is not None else (s_kv * h_k * d_qk, d_qk, h_k * d_qk, 1)
+    stride_v = tuple(stride_v) if stride_v is not None else (s_kv * h_v * d_vo, d_vo, h_v * d_vo, 1)
+    stride_o = tuple(stride_o) if stride_o is not None else (s_qo * h_q * d_vo, d_vo, h_q * d_vo, 1)
     stats_stride = (s_qo * h_q, 1, h_q, 1) if is_ragged else (s_qo * h_q, s_qo, 1, 1)
 
     q = graph_bwd.tensor(uid=GraphBwdUid.q, dim=(b, h_q, s_qo, d_qk), stride=stride_q, data_type=cudnn_itype)
@@ -934,12 +954,26 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         max_t_q = getattr(cfg, "total_q", None) or packed_token_capacity(seq_len_q_list)
         max_t_kv = getattr(cfg, "total_kv", None) or packed_token_capacity(seq_len_kv_list)
 
+    if is_ragged:
+        stride_q = tuple(cfg.stride_q) if getattr(cfg, "stride_q", None) is not None else (s_qo * h_q * d_qk, d_qk, h_q * d_qk, 1)
+        stride_k = tuple(cfg.stride_k) if getattr(cfg, "stride_k", None) is not None else (s_kv * h_k * d_qk, d_qk, h_k * d_qk, 1)
+        stride_v = tuple(cfg.stride_v) if getattr(cfg, "stride_v", None) is not None else (s_kv * h_v * d_vo, d_vo, h_v * d_vo, 1)
+        stride_o = tuple(cfg.stride_o) if getattr(cfg, "stride_o", None) is not None else (s_qo * h_q * d_vo, d_vo, h_q * d_vo, 1)
+        q_strides_3d = (stride_q[2], stride_q[1], stride_q[3])
+        k_strides_3d = (stride_k[2], stride_k[1], stride_k[3])
+        v_strides_3d = (stride_v[2], stride_v[1], stride_v[3])
+        o_strides_3d = (stride_o[2], stride_o[1], stride_o[3])
+    else:
+        stride_q = stride_k = stride_v = stride_o = None
+        q_strides_3d = k_strides_3d = v_strides_3d = o_strides_3d = None
+
     def plan_forward():
         try:
             graph_fwd = generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=is_ragged, generate_stats=generate_stats, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, is_cu_seq_len=is_cu_seq_len, with_ragged_offset_multiplier=with_ragged_offset_multiplier, implementation=cfg.implementation,
                                            max_total_seq_len_q=max_t_q if (is_ragged and getattr(cfg, "declare_total_seq_len", False)) else None,
                                            max_total_seq_len_kv=max_t_kv if (is_kv_packed and getattr(cfg, "declare_total_seq_len", False)) else None,
-                                           o_block_scale=o_block_scale, softmax_precision=softmax_precision)
+                                           o_block_scale=o_block_scale, softmax_precision=softmax_precision,
+                                           stride_q=stride_q, stride_k=stride_k if is_kv_packed else None, stride_v=stride_v if is_kv_packed else None, stride_o=stride_o)
             graph_fwd.validate()
             graph_fwd.build_operation_graph()
             graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
@@ -957,7 +991,8 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         try:
             graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
                                                  max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
-                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None)
+                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None,
+                                                 stride_q=stride_q, stride_k=stride_k, stride_v=stride_v, stride_o=stride_o)
             graph_bwd.validate()
             graph_bwd.build_operation_graph()
             graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
@@ -986,11 +1021,11 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         k_off_mult = d_qk if with_ragged_offset_multiplier else 1
         v_off_mult = d_vo if with_ragged_offset_multiplier else 1
         o_off_mult = d_vo if with_ragged_offset_multiplier else 1
-        q_ragged_offset_gpu = ((torch.tensor(origins["q"], device="cuda", dtype=torch.int64) if "q" in origins else prefix_sum(seq_len_q_gpu)) * h_q * d_qk // q_off_mult).to(torch.int64)
+        q_ragged_offset_gpu = ((torch.tensor(origins["q"], device="cuda", dtype=torch.int64) if "q" in origins else prefix_sum(seq_len_q_gpu)) * stride_q[2] // q_off_mult).to(torch.int64)
         if is_kv_packed:
-            k_ragged_offset_gpu = ((torch.tensor(origins["k"], device="cuda", dtype=torch.int64) if "k" in origins else prefix_sum(seq_len_kv_gpu)) * h_k * d_qk // k_off_mult).to(torch.int64)
-            v_ragged_offset_gpu = ((torch.tensor(origins["v"], device="cuda", dtype=torch.int64) if "v" in origins else prefix_sum(seq_len_kv_gpu)) * h_v * d_vo // v_off_mult).to(torch.int64)
-        o_ragged_offset_gpu = ((torch.tensor(origins["o"], device="cuda", dtype=torch.int64) if "o" in origins else prefix_sum(seq_len_q_gpu)) * h_q * d_vo // o_off_mult).to(torch.int64)
+            k_ragged_offset_gpu = ((torch.tensor(origins["k"], device="cuda", dtype=torch.int64) if "k" in origins else prefix_sum(seq_len_kv_gpu)) * stride_k[2] // k_off_mult).to(torch.int64)
+            v_ragged_offset_gpu = ((torch.tensor(origins["v"], device="cuda", dtype=torch.int64) if "v" in origins else prefix_sum(seq_len_kv_gpu)) * stride_v[2] // v_off_mult).to(torch.int64)
+        o_ragged_offset_gpu = ((torch.tensor(origins["o"], device="cuda", dtype=torch.int64) if "o" in origins else prefix_sum(seq_len_q_gpu)) * stride_o[2] // o_off_mult).to(torch.int64)
         stats_ragged_offset_gpu = ((torch.tensor(origins["stats"], device="cuda", dtype=torch.int64) if "stats" in origins else prefix_sum(seq_len_q_gpu)) * h_q * 1).to(torch.int64)
         if is_cu_seq_len:
             cu_seq_len_q_gpu = prefix_sum(seq_len_q_gpu).to(torch.int32).view(-1)
@@ -1082,10 +1117,10 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
     v_gpu = v_fp8
 
     if is_ragged:
-        q_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", q_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, origins=origins.get("q"))
+        q_gpu = _pack_uniform_with_strides(torch.einsum("bshd->bhsd", q_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, q_strides_3d, origins=origins.get("q"))
     if is_kv_packed:
-        k_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", k_fp8), torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda"), max_t_kv, origins=origins.get("k"))
-        v_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", v_fp8), torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda"), max_t_kv, origins=origins.get("v"))
+        k_gpu = _pack_uniform_with_strides(torch.einsum("bshd->bhsd", k_fp8), torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda"), max_t_kv, k_strides_3d, origins=origins.get("k"))
+        v_gpu = _pack_uniform_with_strides(torch.einsum("bshd->bhsd", v_fp8), torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda"), max_t_kv, v_strides_3d, origins=origins.get("v"))
 
     if is_paged:
         k_gpu_bhsd = torch.einsum('bshd->bhsd', k_fp8).contiguous()
@@ -1099,8 +1134,9 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         container_v_gpu, v_block_table_gpu = create_paged_container_and_block_table(v_gpu_bhsd, block_size, seq_lens=poison_lens, first_keys=first_keys)
 
     # Allocate forward output tensors
+    o_raw = None
     if is_ragged:
-        o_gpu = torch.full((max_t_q, h_q, d_vo), float('nan'), dtype=torch_otype, device="cuda")
+        o_gpu, o_raw = _alloc_ragged_strided((max_t_q, h_q, d_vo), torch_otype, o_strides_3d)
         stats_gpu = torch.full((max_t_q, h_q, 1), float('nan'), dtype=torch.float, device="cuda")
     elif o_block_scale == 16:
         o_gpu = torch.full((b, s_qo, h_q, d_vo // 2), 0x7F, dtype=torch.uint8, device="cuda").view(torch.float4_e2m1fn_x2)
@@ -1227,8 +1263,10 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
 
         if is_ragged:
             live = ragged_live_rows(seq_len_q_list, max_t_q, origins.get("o"), device=o_gpu.device)
-            if origins:
-                assert torch.isnan(o_gpu.float()[~live]).all(), "O wrote physical padding"
+            if origins or o_strides_3d != (h_q * d_vo, d_vo, 1):
+                live_mask_raw = torch.zeros(o_raw.shape, dtype=torch.bool, device=o_raw.device)
+                live_mask_raw.as_strided(o_gpu.shape, o_gpu.stride())[live] = True
+                assert torch.isnan(o_raw.float()[~live_mask_raw]).all(), "O wrote physical padding or stride gap"
             o_gpu_float[~live] = 0
             o_ref_float[~live] = 0
         elif is_paged:
@@ -1319,14 +1357,14 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             graph_bwd = plan_backward()
 
         if is_ragged:
-            dO_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dO_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, origins=origins.get("o"))
+            dO_gpu = _pack_uniform_with_strides(torch.einsum("bshd->bhsd", dO_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, o_strides_3d, origins=origins.get("o"))
         else:
             dO_gpu = dO_fp8
 
         if is_ragged:
-            dQ_gpu = torch.full((max_t_q, h_q, d_qk), float('nan'), dtype=torch_otype, device="cuda")
-            dK_gpu = torch.full((max_t_kv, h_k, d_qk), float('nan'), dtype=torch_otype, device="cuda")
-            dV_gpu = torch.full((max_t_kv, h_v, d_vo), float('nan'), dtype=torch_otype, device="cuda")
+            dQ_gpu, _ = _alloc_ragged_strided((max_t_q, h_q, d_qk), torch_otype, q_strides_3d)
+            dK_gpu, _ = _alloc_ragged_strided((max_t_kv, h_k, d_qk), torch_otype, k_strides_3d)
+            dV_gpu, _ = _alloc_ragged_strided((max_t_kv, h_v, d_vo), torch_otype, v_strides_3d)
         else:
             dQ_gpu = torch.full((b, s_qo, h_q, d_qk), float('nan'), dtype=torch_otype, device="cuda")
             dK_gpu = torch.full((b, s_kv, h_k, d_qk), float('nan'), dtype=torch_otype, device="cuda")
