@@ -220,10 +220,16 @@ def test_public_all_empty_pack_declines(requires_grad: bool) -> None:
         causal_conv1d(x, weight, activation="silu", cu_seqlens=cu_seqlens, initial_states=initial_states, return_final_states=True)
 
 
-def test_public_inference_separates_bf16_and_fp32_weight_plans() -> None:
+def test_public_inference_separates_bf16_and_fp32_weight_plans(monkeypatch) -> None:
     """A same-shape FP32 call must not reuse the preceding BF16 plan."""
 
     _require_native_route()
+    import importlib
+
+    # Keep the BF16 call on the native route, which ``auto`` would otherwise send to SE.
+    semantic = importlib.import_module("cudnn.ops.causal_conv1d")
+    monkeypatch.setattr(semantic, "_se_admits", lambda *args, **kwargs: False)
+    monkeypatch.setattr(semantic, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
     from cudnn.ops.causal_conv1d import (
         _get_causal_conv1d_last_route,
         causal_conv1d,

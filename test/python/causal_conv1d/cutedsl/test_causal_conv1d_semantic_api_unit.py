@@ -123,9 +123,10 @@ def test_dense_native_route_is_bdt_public_and_btd_zero_copy(monkeypatch):
 
     monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: True)
 
-    def run(x_btd, native_weight, bias, cu_seqlens):
+    def run(x_btd, native_weight, bias, cu_seqlens, forward_output=None):
         observed.update(x_btd=x_btd, weight=native_weight, bias=bias)
         assert cu_seqlens is None
+        assert forward_output is None  # inference runs native's own forward
         return torch.empty_like(x_btd)
 
     monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", run)
@@ -513,8 +514,9 @@ def test_cu_seqlens_packed_route_returns_a_tensor_and_is_mutually_exclusive(
 
     monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: True)
 
-    def run(x_btd, native_weight, bias, native_cu_seqlens):
+    def run(x_btd, native_weight, bias, native_cu_seqlens, forward_output=None):
         observed.update(x_btd=x_btd, weight=native_weight, cu_seqlens=native_cu_seqlens)
+        assert forward_output is None  # inference runs native's own forward
         return output_btd
 
     monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", run)
@@ -658,15 +660,23 @@ def test_route_check_takes_sm107_only_with_a_dsl_for_its_target(monkeypatch):
     assert asked == []
 
 
+def _without_se(monkeypatch, module):
+    """``auto`` asks SE first; these cases check the native and library routes behind it."""
+
+    monkeypatch.setattr(module, "_se_admits", lambda *args, **kwargs: False)
+    monkeypatch.setattr(module, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
+
+
 def test_sm107_with_a_dsl_for_its_target_takes_the_native_route(monkeypatch):
     module = _ops_module()
     x, weight = _native_layout_operands()
     _device_with_dsl(monkeypatch, module, (10, 7), None)
+    _without_se(monkeypatch, module)
 
     def generic(*args):
         raise AssertionError("the generic route must not run")
 
-    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", lambda x_btd, native_weight, bias, cu_seqlens: torch.empty_like(x_btd))
+    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", lambda x_btd, native_weight, bias, cu_seqlens, forward_output=None: torch.empty_like(x_btd))
     monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", generic)
 
     output = module.causal_conv1d(x, weight, activation="silu")
@@ -679,6 +689,7 @@ def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch)
     x, weight = _native_layout_operands()
     expected = torch.empty_like(x)
     _device_with_dsl(monkeypatch, module, (10, 7), "an older compiler")
+    _without_se(monkeypatch, module)
 
     def native(*args, **kwargs):
         raise AssertionError("the native route must not run")
@@ -697,6 +708,24 @@ def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch)
     with pytest.raises(NotImplementedError, match="cannot execute this cu_seqlens-packed causal_conv1d call"):
         module.causal_conv1d(x, weight, activation="silu", cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32))
     assert module._get_causal_conv1d_last_route() is None
+
+
+@pytest.mark.parametrize("target_error", [None, "an older compiler"])
+def test_dense_se_on_sm107_asks_the_dsl_target_before_it_runs(monkeypatch, target_error):
+    """Under torch.compile the kernel's own target check runs only at execution, so the route asks first."""
+
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    _device_with_dsl(monkeypatch, module, (10, 7), target_error)
+    from cudnn.causal_conv1d_se import dense
+
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+
+    result = module._try_causal_conv1d_se_dense(x, weight, None, "silu")
+    assert (result is None) == (target_error is not None)
+    assert len(ran) == (target_error is None)
 
 
 def test_mixed_fp32_weight_declines_explicitly_when_native_layout_is_unavailable(

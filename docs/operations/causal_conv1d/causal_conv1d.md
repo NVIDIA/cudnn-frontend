@@ -41,7 +41,7 @@ The result is an ordinary Tensor or tuple. Kernel compilation, architecture
 class names, schedule choice, workspace allocation, intermediate result
 wrappers, and CUDA stream handles are backend details.
 
-The current optimized route covers dense and `cu_seqlens`-packed BF16-activation
+The default `backend="auto"` route covers dense and `cu_seqlens`-packed BF16-activation
 width-four SiLU forward and backward, including mathematical `W - 1` initial
 and final state. Weights may be BF16, or FP32 without bias (BF16 activations
 with an FP32 depthwise filter); the FP32-weight epilogue is only tested without
@@ -61,12 +61,31 @@ device (a status of its `NOT_SUPPORTED` family), `cudnn.ops.causal_conv1d`
 raises `NotImplementedError` naming the compute capability and the status;
 every other library error is raised unchanged.
 
+`backend="auto"` runs a dense call without initial or final state on the
+[SE backend](#se-backend) whenever dense SE admits it, for inference and for
+training. Two kinds of training call are exceptions and take the routes
+below: deterministic training, because the dense SE backward reduces parameter
+gradients with atomics; and a single sequence of at least 8192 tokens without
+bias and with a channel count that is a multiple of 512, where the native
+backward streams the sequence and is faster.
+
+Other calls run inference on SE whenever SE admits them. That covers packed
+calls, and dense calls with state and channel-last storage, which are viewed
+as packed without a copy. A call is differentiable when any of `x`, `weight`,
+`bias` or `initial_states` requires grad. Such calls keep the backward of the
+route described above. Without initial or final state, their forward runs on SE
+when SE admits it; that backward recomputes the pre-activation from `x`,
+`weight` and `bias` and never reads the output, so the gradients are unchanged.
+They use SE for the backward only for calls that route would reject: packed or
+stateful calls outside BF16 width-four SiLU, and deterministic calls with
+`bias`. Calls that SE does not admit run on the route described above.
+
 `final_states_out` must not share memory with `x`, `weight`, `bias`,
 `cu_seqlens`, or `initial_states`. The final state is written after the forward
 and the inputs are saved for backward, so an aliased output would corrupt them;
 overlapping storage is rejected with `ValueError`.
 
-Packed `cu_seqlens` values are validated on the device to avoid a host read.
+For `backend="auto"`, packed `cu_seqlens` values are validated on the device to avoid a host read.
 Zero-length sequences (repeated offsets) are accepted, including more
 sequences than tokens: such a sequence produces no output tokens, its final
 state equals its initial state (zeros when `initial_states` is omitted), and in
@@ -78,7 +97,7 @@ the runtime token total, or decreasing offsets—executes a device trap. The res
 recoverable Python exception; the process must discard that CUDA context before
 continuing GPU work.
 
-The backward honors `torch.use_deterministic_algorithms`. By default dweight
+The default backend honors `torch.use_deterministic_algorithms`. Its dweight
 accumulates with FP32 atomics and is not bitwise reproducible across launches.
 When deterministic algorithms are enabled, bias-free calls select a deterministic
 dweight route (unique FP32 partials followed by a fixed-order reduction). Calls
@@ -143,3 +162,111 @@ The deterministic package is copied unchanged from
 [miles-ext-kernels at f55fb996](https://github.com/radixark/miles-ext-kernels/tree/f55fb99674be5edb0e1f6a0e4d6a911335da86ce/miles_ext_kernels/cake/_vendor/cake_causal_conv1d_det_train),
 with build manifests and file hashes in `_cake/_vendor/VENDORED_CAUSAL_CONV1D.json`.
 No Miles or FlashInfer installation is required.
+
+## SE backend
+
+`causal_conv1d(..., backend="se")` selects the CuTe DSL SE implementation.
+It supports autograd and `torch.compile`. CuTe DSL 4.8.0 or newer is required. SM107 additionally requires
+the DSL CUDA compiler version 13.4 or newer; the CUDA 12 compiler flavor
+declines before JIT compilation, regardless of the Torch runtime version.
+
+```python
+# Dense: channel-last physical storage runs without a copy.
+y = causal_conv1d(x_btd.transpose(1, 2), weight, bias, "silu", backend="se")
+
+# Packed: x_tc concatenates the sequences without padding.
+y, final = causal_conv1d(
+    x_tc.T[None], weight, bias, "silu", backend="se",
+    cu_seqlens=offsets, initial_states=initial,
+    return_final_states=True,
+)
+```
+
+Packed calls support matching FP16, BF16, or FP32 activations and parameters,
+filter widths 2 through 8, and identity or SiLU activation. Channels must be
+positive and divisible by eight. The existing packed schedules admit
+SM80/86/89/90/100/103/107/120. Initial and final history contain exactly `W - 1`
+samples. Input, weight, bias, and initial-history gradients are supported;
+double backward is unsupported. Strided packed inputs use the existing scalar
+or tiled schedules. The wrapper preserves dense input memory formats when
+returning its output.
+
+Offsets are contiguous CUDA int32 values on the input device. They start at
+zero, end at the token count, and are nondecreasing. Repeated offsets represent
+empty sequences. An all-empty pack is supported. Offset values are checked
+on the device without a host read; invalid values cause a device trap and
+invalidate the CUDA context. Every replay reads the current offsets.
+
+Dense SE admits matching FP16, BF16, FP32, or FP64 activations and parameters,
+identity or SiLU activation, and positive batch, channel, and token counts.
+Channel-last physical storage runs without a copy and accepts filter widths 2
+through 128. Any other storage runs on a contiguous `[B, D, T]` tensor, copied
+when the input is strided, and accepts widths 2 through 256. Tensors must be
+16-byte aligned. These calls are admitted on SM80/86/89/90/100/103/120; there,
+outputs and input gradients have the same bits as the cuDNN library's direct
+causal-convolution kernels with NVRTC 13.4 through 13.6. Each distinct shape
+compiles its own kernel on first use.
+
+BF16 width-four SiLU with channel-last storage and a channel count divisible
+by eight is the tuned dense configuration. It is also admitted on SM107 and
+prepares a contiguous `[4, channels]` filter for forward, saved for backward.
+Dense backward copies a broadcast output gradient, or one that starts off a
+16-byte boundary, at the allocating autograd boundary. Dense initial/final
+history is not supported by this route; use an equivalent packed call when
+history is needed.
+
+Packed backward with contiguous tokens copies a broadcast, column-major, or
+misaligned output gradient into row-major storage once, so the gradient's layout
+changes neither the schedule nor the gradient bits. Strided tokens read the
+gradient in place.
+
+For contiguous BF16, width-four SiLU packed backward on SM100/SM103/SM107, the persistent
+schedule is selected at 8192 or more tokens and 768 or 2048 channels, with no
+state gradients. Other cases retain the tiled schedules. On SM103/SM107, dense
+backward uses the persistent schedule at 2048 channels and at least 100 million
+activation elements, with more than one token per sequence. The kernel retains its input
+and pending-gradient windows in registers across eight-token TMA stages.
+
+The BF16 K4 SiLU parameter reduction on SM100/SM103/SM107 assigns each filter tap
+and bias gradient to separate thread blocks. Each output retains its fixed
+split-sum order. Small tiled calls cap the split count at the number of
+64-token tiles; packs with 256 channels and 4096–8191 tokens use one split
+per tile. FP32 parameter outputs retain FP64 final accumulation.
+
+Packed parameter gradients and the persistent dense path use fixed-order
+reductions. They are repeatable for a fixed configuration. Parameter gradients
+can change bits when sequence packing or reduction grouping changes. The
+small dense tiled path uses atomic parameter reductions and rejects strict
+`torch.use_deterministic_algorithms(True)`; `warn_only=True` permits it with a
+warning. These modes do not promise agreement with another backend's bits.
+
+The BF16 persistent parameter path accumulates in FP32 without compensation.
+Cake's corresponding path uses compensated intermediate sums and an FP64
+final reduction. Performance comparisons therefore need separate numerical
+checks; matching the output dtype does not establish equal worst-case
+accumulation error. See the [determinism support page](../determinism.md) for
+validated guarantees and the test coverage report for hardware-specific results.
+
+Dense calls also require legal CUDA launch geometry: batch and the selected
+forward token-tile count must each fit 65535, and channels must leave room for
+signed int32 tile arithmetic. A call that requires gradients must also fit the
+tiled backward's 32-token tiles within 65535. Unsupported geometry raises before
+compilation; packed offsets avoid the dense batch-grid limit.
+
+The backward schedule sizes persistent work from the current CUDA stream's
+SM resource count. A green-context stream therefore uses its partition's
+SM count. Calls on cold autograd threads bind that stream's execution
+context before driver queries and kernel launches.
+
+Callers own green-context creation, memory placement, and sharding. SE does
+not allocate localized memory or split a packed call automatically. Split
+at sequence boundaries and keep each sequence's history with that sequence.
+Parameter gradients require a reduction across shards; changing this
+reduction grouping can change their bits. Destroy captured graphs and free
+allocations and allocator caches associated with an external stream before
+destroying the stream or green context.
+
+Green-context qualification used a CUDA 13.6 runtime with Torch 2.14.1.
+Torch's bundled CUDA 13.0 runtime produced stream-context diagnostics under
+Compute Sanitizer, including in a Torch-only control; that runtime
+combination is not qualified for this green-context path.
