@@ -113,7 +113,7 @@ def test_non_sdpa_adapters_accept_raw_workspace_and_reject_measured_zero(engine)
         from cudnn.gemm.frost.engine import _FrostGemmPlan
 
         compiled = SimpleNamespace(
-            binding=SimpleNamespace(bound_tensors=lambda: []),
+            binding=SimpleNamespace(bound_tensors=lambda: [], outputs=[]),
             workspace_bytes=128,
             lowered=lambda operands, graph_order, *, stream, workspace: launch(operands, workspace, stream),
         )

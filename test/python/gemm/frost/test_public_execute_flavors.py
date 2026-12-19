@@ -338,6 +338,36 @@ def test_block_scale_matmul():
 
 
 @_GPU
+@pytest.mark.parametrize("storage", [torch.int8, torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)], ids=str)
+def test_fp4_quantize_output(storage):
+    """The pack hands an fp4 output over as its declared dtype; the kernel stores it through an int8 carrier."""
+    if storage is None:
+        pytest.skip("this torch build does not expose float4_e2m1fn_x2")
+    block = 16
+    g = cudnn.pygraph(io_data_type=BF16, intermediate_data_type=F32, compute_data_type=F32)
+    A = g.tensor(name="A", dim=[1, M, K], stride=[M * K, K, 1])
+    B = g.tensor(name="B", dim=[1, K, N], stride=[K * N, 1, K])
+    Q, S = g.block_scale_quantize(input=g.matmul(A=A, B=B, name="mm"), block_size=block, axis=2, name="q")
+    Q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
+    S.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3).set_reordering_type(cudnn.tensor_reordering.F8_128x4)
+    _pin_frost(g)
+
+    a, b, _ = _operands()
+
+    def quantize(call, storage):
+        q = torch.zeros(1, M, N // 2, dtype=torch.uint8, device="cuda").view(storage)
+        s = torch.zeros(1, M, N // block, dtype=torch.float8_e4m3fn, device="cuda")
+        call({A: a, B: b, Q: q, S: s})
+        torch.cuda.synchronize()
+        return q.view(torch.uint8), s.view(torch.uint8)
+
+    got_q, got_s = quantize(lambda data: _run(g, data), storage)
+    ref_q, ref_s = quantize(g._compiled_plans[g._plan_index]._compiled, torch.uint8)
+    assert torch.equal(got_q, ref_q)
+    assert torch.equal(got_s, ref_s)
+
+
+@_GPU
 def test_bare_address_operands():
     """The backend has always taken a raw device address; so must a python plan.
 
