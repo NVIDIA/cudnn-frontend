@@ -54,8 +54,9 @@ ORDERED_DQ = frozenset({"sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d256"}
 # negative value is checked against the reference only. A positive value is still byte-compared.
 SIGNED_BODY = frozenset({"sdpa_fwd_sm90_d128_multi_q"})
 
-# Refusing rows whose error must name an offered row that admits the same graph and serves any sign.
-NAMES_ANY_SIGN = frozenset({"sdpa_fwd_sm100_d512_role_split", "sdpa_bwd_sm100_d128_accumulation"})
+# Refusing rows whose error must name an offered row that admits the same graph and serves any sign, and the device ccs
+# where such a row exists. On cc 10.7 no other FROST backward row serves the D128 graph at a runtime scale of any sign.
+NAMES_ANY_SIGN = {"sdpa_fwd_sm100_d512_role_split": (100, 103), "sdpa_bwd_sm100_d128_accumulation": (100, 103)}
 
 # Rows that keep a constant attn_scale: the SM80 bodies compiled for a later part and the cc 10.7 D256-geometry envelope.
 CONSTANT_SCALE_ROWS = (
@@ -233,7 +234,7 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
             with pytest.raises(ValueError, match="attn_scale") as refusal:
                 _run(g, pack, out, ws)
             named = re.search(r"such as engine (\d+) \((\w+)\), which serves any sign", str(refusal.value))
-            assert named or engine not in NAMES_ANY_SIGN, f"{engine}: the refusal names no any-sign engine: {refusal.value}"
+            assert named or _SM not in NAMES_ANY_SIGN.get(engine, ()), f"{engine}: the refusal names no any-sign engine: {refusal.value}"
             if named:
                 from cudnn.engines import manifest
 
