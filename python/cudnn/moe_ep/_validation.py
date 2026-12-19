@@ -168,9 +168,9 @@ def _validate_routes(
         _validate_expert_ids(config, topk_idx)
 
 
-def _validate_operand_format(name: str, actual: MoeFormat, expected: MoeFormat) -> None:
+def _validate_operand_format(name: str, actual: MoeFormat, expected: MoeFormat, field: str = "operand_format") -> None:
     if actual is not expected:
-        raise ValueError(f"{name}.format must match operand_format={expected.value!r}, got {actual.value!r}")
+        raise ValueError(f"{name}.format must match {field}={expected.value!r}, got {actual.value!r}")
 
 
 def validate_forward(
@@ -210,9 +210,15 @@ def validate_forward(
             model.hidden_size,
         ),
     )
-    for name, tensor in (("activation", activation), ("fc1_weight", fc1_weight), ("fc2_weight", fc2_weight)):
-        if isinstance(tensor, BlockScaledTensor) and tensor.format._is_mxfp8:
-            _validate_operand_format(name, tensor.format, config.public_config.data_path.operand_format)
+    data_path = config.public_config.data_path
+    for name, tensor, expected in (
+        ("activation", activation, data_path._activation_format),
+        ("fc1_weight", fc1_weight, data_path.operand_format),
+        ("fc2_weight", fc2_weight, data_path.operand_format),
+    ):
+        if isinstance(tensor, BlockScaledTensor) and (tensor.format._is_mxfp8 or not data_path._uses_mxfp8_training_kernel):
+            field = "activation_format" if name == "activation" and data_path.activation_format is not None else "operand_format"
+            _validate_operand_format(name, tensor.format, expected, field)
     if layout is MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32 and (not isinstance(fc1_weight, BlockScaledTensor) or not fc1_weight.format._is_mxfp8):
         raise ValueError("fc1_weight_layout=GATE_UP_INTERLEAVED_32 requires an MXFP8 " "BlockScaledTensor for fc1_weight")
     _validate_routes(
