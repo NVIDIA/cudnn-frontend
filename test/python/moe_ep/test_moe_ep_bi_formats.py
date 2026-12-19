@@ -3,7 +3,9 @@
 
 """EP1 and EP2 batch invariance with logical gate-then-up weights at the public MoeEp boundary."""
 
+from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -74,6 +76,10 @@ def _check_bf16_training(train, x, ids, scores, fc1, fc2, expected):
             y = train.training_forward(x, ids, scores, weights=weights, out=out)
         graph.replay()
         assert_bitwise({"output": y}, {"output": expected}, "BF16 training graph replay")
+        other = MoeEpForwardWeights(torch.zeros_like(fc1), fc2)
+        assert not train.training_forward(x, ids, scores, weights=other, out=out).count_nonzero()
+        graph.replay()
+        assert_bitwise({"output": y}, {"output": expected}, "BF16 training replay after changing eager weights")
 
     # Switching roles must leave the original inference plan usable.
     rollout = train(x, fc1, fc2, ids, scores)
@@ -146,6 +152,13 @@ def _check_bi_format(kind, group=None):
     terms = activated[:, None] * (1 + ids // local) * scores
     reference = (terms[:, :, None] * (down * factors)[ids]).sum(1).bfloat16()
     with cudnn.MoeEp(config) as op:
+        if group is not None and kind == "bf16":
+            from cudnn.moe_ep._megamoe_backend._bi_forward import BatchInvariantForwardBackend
+
+            # A single invalid shard must fail on all ranks before entering the backend.
+            with patch.object(BatchInvariantForwardBackend, "forward", side_effect=AssertionError("peer entered forward")):
+                with pytest.raises(ValueError if rank == 0 else RuntimeError, match="fc1_weight"):
+                    op(x, fc1[:1] if rank == 0 else fc1, fc2, ids, scores)
         full = assert_replays(lambda: {"output": op(x, fc1, fc2, ids, scores)})
         torch.testing.assert_close(full["output"], reference, rtol=0, atol=0)
         for activation in activations:
@@ -154,13 +167,20 @@ def _check_bi_format(kind, group=None):
                 y = op(_select_tokens(activation, rows), fc1, fc2, ids[rows], scores[rows])
                 assert_bitwise({"output": y}, {"output": full["output"][rows]}, f"{kind} rows={indices}")
 
-        if group is None and not kind.startswith("mxfp8_"):
+        if group is None:
             # Replay uses the original addresses, including the operator's cached weight pack.
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 y = op(x, fc1, fc2, ids, scores)
             graph.replay()
             assert_bitwise({"output": y}, full, "graph replay")
+            # Keep the captured source weights alive while evicting their private pack.
+            other = torch.zeros_like(fc1) if weight_format is MoeFormat.BF16 else replace(fc1, data=torch.zeros_like(fc1.data))
+            assert not op(x, other, fc2, ids, scores).count_nonzero()
+            graph.replay()
+            assert_bitwise({"output": y}, full, "graph replay after changing eager weights")
+
+        if group is None and not kind.startswith("mxfp8_"):
             empty = op(x[:0], fc1, fc2, ids[:0], scores[:0])
             assert empty.shape == (0, hidden)
             # A one-row slice can be contiguous with an unaligned pointer

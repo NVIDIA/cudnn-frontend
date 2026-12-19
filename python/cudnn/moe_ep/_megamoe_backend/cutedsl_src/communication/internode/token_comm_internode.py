@@ -988,11 +988,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         """Combine worker ``worker`` of this CTA: its grid-strided (message, chunk group) items of every source slot."""
         router = self._router
         workspace = self._device_workspace
-        mapper = self._token_comm_args.peer_rank_ptr_mapper
-        experts = self.experts_per_rank
         slots = router.remote_node_count
-        ranks_per_node = self.ranks_per_node
-        node_base = (self._local_rank // Int32(ranks_per_node)) * Int32(ranks_per_node)
         hidden = self.hidden_size
         chunk_elements = self.combine_chunk_elements
         lane_elements = chunk_elements // 32
@@ -1045,130 +1041,129 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                     if message >= slot_counts[slot_index]:
                         message = message - slot_counts[slot_index]
                         src_slot = src_slot + Int32(1)
-            if True:
-                # Route words and weights come from the landed header plane (local memory, visible
-                # since layout_ready); the gather reads no message bytes.
-                header_address = self._relay_header_address(Int32(src_slot), message)
-                partial_row = partial_address + Int64(src_slot) * Int64(router.combine_range_bytes) + Int64(message) * Int64(router.combine_row_bytes)
-                # Route decode once per message (warp-uniform values). Every route word and weight
-                # is loaded before any dependent use (one round trip for the message instead of one per
-                # slot), and the owners' completion is checked by one lane per top-k slot at the same
-                # time (one round trip instead of four in sequence): the decode used to cost more
-                # than the row gather itself (N4R8 phase stamps: 39 us after FC2 for about 4.3 items
-                # per warp).
-                iket.range_push("relay.gather_route_decode")
-                route_words = []
-                raw_weights = []
+            # Route words and weights come from the landed header plane (local memory, visible
+            # since layout_ready); the gather reads no message bytes.
+            header_address = self._relay_header_address(Int32(src_slot), message)
+            partial_row = partial_address + Int64(src_slot) * Int64(router.combine_range_bytes) + Int64(message) * Int64(router.combine_row_bytes)
+            # Route decode once per message (warp-uniform values). Every route word and weight
+            # is loaded before any dependent use (one round trip for the message instead of one per
+            # slot), and the owners' completion is checked by one lane per top-k slot at the same
+            # time (one round trip instead of four in sequence): the decode used to cost more
+            # than the row gather itself (N4R8 phase stamps: 39 us after FC2 for about 4.3 items
+            # per warp).
+            iket.range_push("relay.gather_route_decode")
+            route_words = []
+            raw_weights = []
+            for topk_slot in cutlass.range_constexpr(self.topk):
+                route_words.append(
+                    cute.arch.load(
+                        cute.make_ptr(Int32, header_address + Int64(topk_slot * 4), AddressSpace.gmem, assumed_align=4),
+                        Int32,
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                )
+            if cutlass.const_expr(not router.apply_topk_at_fc1):
+                # Unrouted slots hold an unused weight inside the header; the load is unconditional.
                 for topk_slot in cutlass.range_constexpr(self.topk):
-                    route_words.append(
+                    raw_weights.append(
                         cute.arch.load(
-                            cute.make_ptr(Int32, header_address + Int64(topk_slot * 4), AddressSpace.gmem, assumed_align=4),
-                            Int32,
+                            cute.make_ptr(
+                                cutlass.Float32,
+                                header_address + Int64(router.relay_header_weights_offset + topk_slot * 4),
+                                AddressSpace.gmem,
+                                assumed_align=4,
+                            ),
+                            cutlass.Float32,
                             sem="relaxed",
                             scope="gpu",
                         )
                     )
-                if cutlass.const_expr(not router.apply_topk_at_fc1):
-                    # Unrouted slots hold an unused weight inside the header; the load is unconditional.
-                    for topk_slot in cutlass.range_constexpr(self.topk):
-                        raw_weights.append(
-                            cute.arch.load(
-                                cute.make_ptr(
-                                    cutlass.Float32,
-                                    header_address + Int64(router.relay_header_weights_offset + topk_slot * 4),
-                                    AddressSpace.gmem,
-                                    assumed_align=4,
-                                ),
-                                cutlass.Float32,
-                                sem="relaxed",
-                                scope="gpu",
-                            )
+            # The owner's completion (I9), lane k for top-k slot k, read from this rank's local mirror
+            # (the owner's epilogue fans its increments out to every node peer): the CTA cache
+            # short-circuits the system-scope acquire once any warp of the CTA observed the target
+            # (CTA release/acquire pair); the warp barrier below orders every lane's row loads after
+            # the acquires.
+            lane_route_word = route_words[0]
+            for topk_slot in cutlass.range_constexpr(1, self.topk):
+                if lane == Int32(topk_slot):
+                    lane_route_word = route_words[topk_slot]
+            if lane < Int32(self.topk):
+                if lane_route_word != Int32(router.unrouted_route_word):
+                    lane_node_expert = lane_route_word & Int32(0xFFFF)
+                    seen_pointer = fc2_seen.iterator + lane_node_expert
+                    if cute.arch.load(seen_pointer, Int32, sem="acquire", scope="cta") == Int32(0):
+                        target = fc2_targets[lane_node_expert]
+                        done_pointer = cute.make_ptr(
+                            Int32, mirror_address + Int64(lane_node_expert) * Int64(4), AddressSpace.gmem, assumed_align=4
                         )
-                # The owner's completion (I9), lane k for top-k slot k, read from this rank's local mirror
-                # (the owner's epilogue fans its increments out to every node peer): the CTA cache
-                # short-circuits the system-scope acquire once any warp of the CTA observed the target
-                # (CTA release/acquire pair); the warp barrier below orders every lane's row loads after
-                # the acquires.
-                lane_route_word = route_words[0]
-                for topk_slot in cutlass.range_constexpr(1, self.topk):
-                    if lane == Int32(topk_slot):
-                        lane_route_word = route_words[topk_slot]
-                if lane < Int32(self.topk):
-                    if lane_route_word != Int32(router.unrouted_route_word):
-                        lane_node_expert = lane_route_word & Int32(0xFFFF)
-                        seen_pointer = fc2_seen.iterator + lane_node_expert
-                        if cute.arch.load(seen_pointer, Int32, sem="acquire", scope="cta") == Int32(0):
-                            target = fc2_targets[lane_node_expert]
-                            done_pointer = cute.make_ptr(
-                                Int32, mirror_address + Int64(lane_node_expert) * Int64(4), AddressSpace.gmem, assumed_align=4
-                            )
-                            while cute.arch.load(done_pointer, Int32, sem="acquire", scope="sys") < target:
-                                nanosleep(200)
-                            cute.arch.atomic_add(seen_pointer, Int32(1), sem="release", scope="cta")
-                cute.arch.sync_warp()
-                route_valid = []
-                route_row_address = []
-                route_weight = []
+                        while cute.arch.load(done_pointer, Int32, sem="acquire", scope="sys") < target:
+                            nanosleep(200)
+                        cute.arch.atomic_add(seen_pointer, Int32(1), sem="release", scope="cta")
+            cute.arch.sync_warp()
+            route_valid = []
+            route_row_address = []
+            route_weight = []
+            for topk_slot in cutlass.range_constexpr(self.topk):
+                valid = route_words[topk_slot] != Int32(router.unrouted_route_word)
+                # Unrouted slots read the message's own partial row (local, never used): every
+                # slot's loads are issued unconditionally so one chunk costs one round trip.
+                row_address = partial_row
+                weight = cutlass.Float32(1.0)
+                if valid:
+                    # The owner pushed this route's FC2 row into this rank's landing cell (slot, message, k).
+                    row_address = landing_address + (
+                        (Int64(src_slot) * Int64(router.max_relay_tokens_per_node) + Int64(message)) * Int64(self.topk)
+                        + Int64(topk_slot)
+                    ) * Int64(hidden * 2)
+                    if cutlass.const_expr(not router.apply_topk_at_fc1):
+                        weight = raw_weights[topk_slot]
+                route_valid.append(valid)
+                route_row_address.append(row_address)
+                route_weight.append(weight)
+            iket.range_pop()
+            iket.range_push("relay.gather_rows")
+            for chunk_local in cutlass.range_constexpr(chunks_per_group):
+                chunk_idx = chunk_group * Int32(chunks_per_group) + Int32(chunk_local)
+                chunk_valid = chunk_idx < Int32(chunk_count)
+                # Out-of-range chunks of the last group read and write chunk 0 with weight 0 (see below).
+                chunk_offset = Int64(chunk_idx) * Int64(chunk_elements * 2) + Int64(lane) * Int64(lane_bytes)
+                if chunk_idx >= Int32(chunk_count):
+                    chunk_offset = Int64(lane) * Int64(lane_bytes)
+                acc = cute.make_rmem_tensor((lane_elements,), cutlass.Float32)
+                for element in cutlass.range_constexpr(lane_elements):
+                    acc[element] = cutlass.Float32(0.0)
+                # Latency-bound gather (NVLink loads from the owners): issue every slot's vectors of
+                # the chunk before the first FMA so the chunk costs one round trip, not one per slot
+                # (2026-09-28 IKET: 25-30 us per message with per-slot load -> FMA -> load).
+                chunk_values = []
                 for topk_slot in cutlass.range_constexpr(self.topk):
-                    valid = route_words[topk_slot] != Int32(router.unrouted_route_word)
-                    # Unrouted slots read the message's own partial row (local, never used): every
-                    # slot's loads are issued unconditionally so one chunk costs one round trip.
-                    row_address = partial_row
-                    weight = cutlass.Float32(1.0)
-                    if valid:
-                        # The owner pushed this route's FC2 row into this rank's landing cell (slot, message, k).
-                        row_address = landing_address + (
-                            (Int64(src_slot) * Int64(router.max_relay_tokens_per_node) + Int64(message)) * Int64(self.topk)
-                            + Int64(topk_slot)
-                        ) * Int64(hidden * 2)
-                        if cutlass.const_expr(not router.apply_topk_at_fc1):
-                            weight = raw_weights[topk_slot]
-                    route_valid.append(valid)
-                    route_row_address.append(row_address)
-                    route_weight.append(weight)
-                iket.range_pop()
-                iket.range_push("relay.gather_rows")
-                for chunk_local in cutlass.range_constexpr(chunks_per_group):
-                    chunk_idx = chunk_group * Int32(chunks_per_group) + Int32(chunk_local)
-                    chunk_valid = chunk_idx < Int32(chunk_count)
-                    # Out-of-range chunks of the last group read and write chunk 0 with weight 0 (see below).
-                    chunk_offset = Int64(chunk_idx) * Int64(chunk_elements * 2) + Int64(lane) * Int64(lane_bytes)
-                    if chunk_idx >= Int32(chunk_count):
-                        chunk_offset = Int64(lane) * Int64(lane_bytes)
-                    acc = cute.make_rmem_tensor((lane_elements,), cutlass.Float32)
-                    for element in cutlass.range_constexpr(lane_elements):
-                        acc[element] = cutlass.Float32(0.0)
-                    # Latency-bound gather (NVLink loads from the owners): issue every slot's vectors of
-                    # the chunk before the first FMA so the chunk costs one round trip, not one per slot
-                    # (2026-09-28 IKET: 25-30 us per message with per-slot load -> FMA -> load).
-                    chunk_values = []
-                    for topk_slot in cutlass.range_constexpr(self.topk):
-                        values = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
-                        source = cute.make_tensor(
-                            cute.make_ptr(cutlass.BFloat16, route_row_address[topk_slot] + chunk_offset, AddressSpace.gmem, assumed_align=16),
-                            cute.make_layout((lane_elements,), stride=(1,)),
-                        )
-                        cute.copy(load_atom, source, values)
-                        chunk_values.append(values)
-                    for topk_slot in cutlass.range_constexpr(self.topk):
-                        if route_valid[topk_slot]:
-                            values = chunk_values[topk_slot]
-                            weight_pair = (route_weight[topk_slot], route_weight[topk_slot])
-                            for element in cutlass.range_constexpr(0, lane_elements, 2):
-                                value_pair = (cutlass.Float32(values[element]), cutlass.Float32(values[element + 1]))
-                                acc[element], acc[element + 1] = cute.arch.fma_packed_f32x2(
-                                    value_pair, weight_pair, (acc[element], acc[element + 1])
-                                )
-                    if chunk_valid:
-                        partial = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
-                        partial.store(acc.load().to(cutlass.BFloat16))
-                        destination = cute.make_tensor(
-                            cute.make_ptr(cutlass.BFloat16, partial_row + chunk_offset, AddressSpace.gmem, assumed_align=16),
-                            cute.make_layout((lane_elements,), stride=(1,)),
-                        )
-                        cute.copy(load_atom, partial, destination)
-                iket.range_pop()
-                work = work + total_workers
+                    values = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
+                    source = cute.make_tensor(
+                        cute.make_ptr(cutlass.BFloat16, route_row_address[topk_slot] + chunk_offset, AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((lane_elements,), stride=(1,)),
+                    )
+                    cute.copy(load_atom, source, values)
+                    chunk_values.append(values)
+                for topk_slot in cutlass.range_constexpr(self.topk):
+                    if route_valid[topk_slot]:
+                        values = chunk_values[topk_slot]
+                        weight_pair = (route_weight[topk_slot], route_weight[topk_slot])
+                        for element in cutlass.range_constexpr(0, lane_elements, 2):
+                            value_pair = (cutlass.Float32(values[element]), cutlass.Float32(values[element + 1]))
+                            acc[element], acc[element + 1] = cute.arch.fma_packed_f32x2(
+                                value_pair, weight_pair, (acc[element], acc[element + 1])
+                            )
+                if chunk_valid:
+                    partial = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
+                    partial.store(acc.load().to(cutlass.BFloat16))
+                    destination = cute.make_tensor(
+                        cute.make_ptr(cutlass.BFloat16, partial_row + chunk_offset, AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((lane_elements,), stride=(1,)),
+                    )
+                    cute.copy(load_atom, partial, destination)
+            iket.range_pop()
+            work = work + total_workers
 
     @cute.jit
     def _issue_return_put(self, src_slot: Int32) -> None:
@@ -1412,7 +1407,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             wrote_record = []
             wrote_owner_offset = []
             wrote_expert = []
-            for topk_slot in cutlass.range_constexpr(self.topk):
+            for _ in cutlass.range_constexpr(self.topk):
                 wrote_record.append(Boolean(False))
                 wrote_owner_offset.append(Int64(0))
                 wrote_expert.append(Int32(0))

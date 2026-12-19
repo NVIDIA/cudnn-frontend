@@ -17,7 +17,7 @@ from typing import Any, Mapping, Optional
 import torch
 import torch.distributed as dist
 
-from ..._backend import training_preflight
+from ..._contracts import training_preflight
 from ..._config import ResolvedMoeEpConfig
 from ..._math import round_up
 from ..._types import MoeEpNativeWeightLayout

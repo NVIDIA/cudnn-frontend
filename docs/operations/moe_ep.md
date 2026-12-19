@@ -357,10 +357,18 @@ MXFP4 and MXFP8 use one `torch.float8_e8m0fnu` scale per 32 values.
 NVFP4 block scales must include the full dequantization factor. The
 kernel uses unit global multipliers.
 
-BF16, FP4 and mixed-format operators cache the last versioned weight
-pair and its packed representation per role. Eager calls repack weights
-when their versions change. Before CUDA Graph capture, warm up with the
-same versioned weights and keep them unchanged through replay.
+Rollout and BF16 training forward cache packed weights separately.
+Eager calls repack weights when their PyTorch versions change. Update
+the original tensors with `copy_()`. Writes through a byte view in
+`torch.inference_mode()` can leave the original version unchanged.
+If an external writer bypasses version tracking, call
+`torch.autograd.graph.increment_version` on each modified tensor.
+
+Before CUDA Graph capture, warm up with the same versioned weights
+and keep them unchanged through replay. Eager calls can use other
+weights between replays. Each distinct pack used during capture stays
+allocated until `MoeEp.close()`, even after the graph is destroyed.
+Finish all replays before closing the instance.
 
 ### Bitwise-matched MXFP8 rollout and training forward
 
@@ -447,7 +455,7 @@ with MoeEp(bf16_config) as op:
     training = op.training_forward(
         x, topk_idx, topk_weights, weights=MoeEpForwardWeights(fc1, fc2), out=out,
     )
-    assert torch.equal(rollout, training)
+    assert torch.equal(rollout.view(torch.uint8), training.view(torch.uint8))
 ```
 
 `fc1_a` stores dispatched BF16 activations. `fc1_preact` stores the raw

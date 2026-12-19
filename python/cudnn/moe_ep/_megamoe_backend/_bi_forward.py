@@ -5,14 +5,13 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import MappingProxyType
 
 import torch
-import torch.distributed as dist
 
-from .._backend import gather_training_preflight, training_preflight
 from .._config import MoeEpDataPathConfig, ResolvedMoeEpConfig
-from .._contracts import _ForwardCall
+from .._contracts import _ForwardCall, gather_training_preflight, training_preflight
 from .._types import BlockScaledTensor, MoeEpTrainingForwardOutputs, MoeFormat
 from ._bi_weights import BiWeights
 from ._runtime import get_runtime_manager
@@ -41,6 +40,7 @@ class _ForwardPlan:
         self._runtime = None
         self._workspace = None
         self._event = None
+        self._ep_launch_ready = config.topology.ep_size == 1
         public = config.public_config
         self.capacity = public.parallel.max_tokens_per_rank
         self.hidden = public.model.hidden_size
@@ -48,6 +48,7 @@ class _ForwardPlan:
         self.kind = _quant_kind(public.data_path)
         self.a16 = self.kind.startswith("bf16_")
         self.weights = BiWeights(self.kind)
+        self._captured_weights: dict[int, dict[str, torch.Tensor]] = {}
 
     def _compile(self):
         capability, clusters = prepare_environment(self.device, batch_invariant=True)
@@ -122,15 +123,15 @@ class _ForwardPlan:
             capability, clusters = self._compile()
             requirements = self._requirements()
             signature = (public.model, public.data_path, public.parallel.drop_on_overflow, self.training, capability, clusters, requirements)
-        except BaseException as exc:
+        except Exception as exc:
             error = exc
         signatures = gather_training_preflight(self.config, signature, device=self.device, stage="MegaMoE forward configuration", error=error)
         if any(other != signature for other in signatures):
             raise RuntimeError("MoeEp forward configuration and workspace must match on every expert-parallel rank")
         self._runtime = get_runtime_manager().acquire(self.config, self.device)
-        try:
-            self._workspace = WorkspaceOwner(requirements, self._runtime)
-            self._workspace.allocate_collectively(preflight)
+        self._workspace = WorkspaceOwner(requirements, self._runtime)
+        self._workspace.allocate_collectively(preflight)
+        with preflight("MegaMoE workspace setup"):
             views = self._workspace.views(self.capacity)
             self.local, self.symmetric = views.local, views.symmetric
             self.local["kernel_local"].zero_()
@@ -145,13 +146,6 @@ class _ForwardPlan:
                 self.peer = mapping.to_sym_buffer_host()
             self._event = torch.cuda.Event()
             self._event.record()
-            if self._runtime.group is not None:
-                # No rank may send metadata before every peer has initialized its receive buffer.
-                self._event.synchronize()
-                dist.barrier(group=self._runtime.group)
-        except BaseException:
-            self.close()
-            raise
 
     def public_symmetric_buffers(self):
         return MappingProxyType({"output": self.output})
@@ -203,13 +197,25 @@ class _ForwardPlan:
 
         current = torch.cuda.current_stream(self.device)
         capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and not self._ep_launch_ready:
+            raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
         if not capturing:
             current.wait_event(self._event)
         try:
             stream = CUstream(current.cuda_stream)
-            weights = self.weights.prepare(request)
             rows = self.capacity if self.a16 else max(request.token_count, 1)
-            x, ids, scores, scales = self._stage(request, rows, stream)
+            # The first pack can fail on one rank. No peer may launch until
+            # all ranks have staged their inputs and initialized receive buffers.
+            ready = nullcontext() if self._ep_launch_ready else training_preflight(self.config, device=self.device, stage="MegaMoE first launch")
+            with ready:
+                weights = self.weights.prepare(request)
+                x, ids, scores, scales = self._stage(request, rows, stream)
+                if not self._ep_launch_ready:
+                    current.synchronize()
+            self._ep_launch_ready = True
+            if capturing:
+                # Graphs keep raw pointers. A later eager call may evict this pack.
+                self._captured_weights[id(weights)] = weights
             local, shared = self.local["kernel_local"], self.symmetric["kernel_shared"]
             output = self.output[:rows]
             args = dict(activation=x, peer_rank_ptr_mapper_host=self.peer, stream=stream, **weights)
@@ -252,6 +258,7 @@ class _ForwardPlan:
             self._runtime.close()
             self._runtime = None
         self.weights.clear()
+        self._captured_weights.clear()
 
 
 class BatchInvariantForwardBackend:
@@ -262,27 +269,41 @@ class BatchInvariantForwardBackend:
         self.device = device
         self._inference = None
         self._training = None
+        self._pending = None
+
+    def _prepare(self, *, training: bool):
+        if self._pending is not None:
+            raise RuntimeError("MoeEp requires close() after failed workspace cleanup")
+        plan = _ForwardPlan(self.resolved_config, self.device, training=training)
+        try:
+            plan.prepare()
+        except BaseException:
+            # Retain the owner for close() if releasing a partial allocation fails.
+            self._pending = plan
+            plan.close()
+            self._pending = None
+            raise
+        return plan
 
     def forward(self, request):
         with torch.cuda.device(self.device):
             if self._inference is None:
-                plan = _ForwardPlan(self.resolved_config, self.device, training=False)
-                plan.prepare()
-                self._inference = plan
+                self._inference = self._prepare(training=False)
             return self._inference.forward(request)
 
     def prepare_training(self):
-        plan = _ForwardPlan(self.resolved_config, self.device, training=True)
-        plan.prepare()
-        self._training = plan
-        return plan
+        self._training = self._prepare(training=True)
+        return self._training
 
     def close(self):
         with torch.cuda.device(self.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Cannot close MoeEp during CUDA Graph capture")
-            if self._training is not None or self._inference is not None:
+            if self._training is not None or self._inference is not None or self._pending is not None:
                 torch.cuda.synchronize(self.device)
+            if self._pending is not None:
+                self._pending.close()
+                self._pending = None
             if self._training is not None:
                 self._training.close()
                 self._training = None

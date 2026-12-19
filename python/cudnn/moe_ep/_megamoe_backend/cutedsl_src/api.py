@@ -182,7 +182,7 @@ class KernelFactory(ABC):
 
     @abstractmethod
     def __new__(cls, problem_desc: ProblemDesc, impl_desc: ImplDesc, **kwargs) -> KernelClass:
-        ...
+        raise NotImplementedError
 
 
 __all__ = [

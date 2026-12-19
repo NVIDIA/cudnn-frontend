@@ -39,6 +39,7 @@ from cudnn.moe_ep import (
     pack_backward_weights,
     pack_forward_weights,
 )
+from cudnn.moe_ep._contracts import _TrainingPreflightError
 from cudnn.moe_ep._megamoe_backend.mxfp8._training_resources import (
     _Mxfp8TrainingState,
     _build_training_abi_facts,
@@ -754,7 +755,6 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, local_failure):
-    from cudnn.moe_ep import _backend
 
     device = torch.device("cuda", 1)
     op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
@@ -770,7 +770,7 @@ def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, loc
     def gather(output, value, *, group):
         assert group is op.ep_group
         assert entered_devices == [device]
-        error = _backend._TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
+        error = _TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
         mode = ("contiguous", False)
         assert value == (error if local_failure else mode)
         output[:] = [error, mode]
@@ -820,7 +820,7 @@ def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode)
 
     def gather(output, value, *, group):
         assert group is op.ep_group
-        peer = _backend._TrainingPreflightError("RuntimeError", "creation failed") if next(phases) == "creation" else value
+        peer = _TrainingPreflightError("RuntimeError", "creation failed") if next(phases) == "creation" else value
         output[:] = [value, peer]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
@@ -846,7 +846,6 @@ def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode)
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch, local_failure):
-    from cudnn.moe_ep import _backend
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _backend as mxfp8
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_resources, _wgrad_compile
 
@@ -867,7 +866,7 @@ def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch,
 
     def gather(output, value, *, group):
         assert group is op.ep_group
-        error = _backend._TrainingPreflightError("ValueError", "state construction failed")
+        error = _TrainingPreflightError("ValueError", "state construction failed")
         assert value == (error if local_failure else None)
         output[:] = [error, None]
 
@@ -1411,7 +1410,6 @@ def test_rubin_backward_kernel_prepares_standalone_and_rank_dedup(combine_format
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
-    from cudnn.moe_ep import _backend
 
     communication_device = torch.device("cuda", 1)
     op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
@@ -1424,7 +1422,7 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
         yield
 
     def gather(output, value, *, group):
-        assert isinstance(value, _backend._TrainingPreflightError)
+        assert isinstance(value, _TrainingPreflightError)
         output[:] = [value, ("contiguous", False)]
 
     monkeypatch.setattr(torch.cuda, "device", device_context)

@@ -46,12 +46,7 @@ def require_megamoe_cutedsl() -> None:
     version = _public_cutedsl_version()
     parsed = None if version is None else _parse_version(version)
     if parsed is not None and parsed < MEGAMOE_CUTEDSL_MIN_VERSION:
-        raise RuntimeError(
-            "MegaMoE kernels require "
-            "nvidia-cutlass-dsl>=4.8.0; found "
-            f"{version}. Other cuDNN Frontend APIs remain available with "
-            "the package minimum of 4.5.0"
-        )
+        raise RuntimeError(f"MegaMoE kernels require nvidia-cutlass-dsl>=4.8.0, found {version}")
 
 
 def _installed_cutedsl_distributions() -> str:

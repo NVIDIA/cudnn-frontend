@@ -3,12 +3,14 @@
 
 """Check batch-invariant format selection and training modes before CUDA initialization."""
 
+from contextlib import nullcontext
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from cudnn import BlockScaledTensor, MoeEp, MoeEpNativeWeightStorageMode, MoeFormat
+from cudnn import BlockScaledTensor, MoeEp, MoeEpNativeWeightStorageMode, MoeEpTuningConfig, MoeFormat
 from moe_ep.moe_ep_test_support import _moe_ep_config
 
 pytestmark = [pytest.mark.cpu_only_test, pytest.mark.L0]
@@ -55,6 +57,29 @@ def test_mixed_format_failure_identifies_activation_setting():
         op(x, torch.empty(2, 512, 1024), torch.empty(2, 512, 512), torch.tensor([[0, 1]]), torch.ones(1, 2))
 
 
+def test_bi_failed_prepare_keeps_workspace_for_close_retry(monkeypatch):
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend import _bi_forward as bi
+
+    runtime, workspace = Mock(), Mock()
+    workspace.allocate_collectively.side_effect = RuntimeError("allocation failed")
+    workspace.close.side_effect = [RuntimeError("cleanup failed"), None]
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(bi._ForwardPlan, "_compile", lambda self: ((10, 0), 1))
+    monkeypatch.setattr(bi._ForwardPlan, "_requirements", lambda self: ())
+    monkeypatch.setattr(bi, "get_runtime_manager", lambda: Mock(acquire=lambda config, device: runtime))
+    monkeypatch.setattr(bi, "WorkspaceOwner", lambda requirements, handle: workspace)
+    backend = bi.BatchInvariantForwardBackend(resolve_moe_ep_config(_config(MoeFormat.BF16)), torch.device("cuda", 0))
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        backend.prepare_training()
+    runtime.close.assert_not_called()
+    backend.close()
+    assert workspace.close.call_count == 2
+    runtime.close.assert_called_once()
+
+
 def test_bf16_training_rejects_discrete_weights_and_combined_wgrad():
     config = _config(MoeFormat.BF16)
     with MoeEp(config) as op, pytest.raises(NotImplementedError, match="enable_combine_wgrad"):
@@ -62,6 +87,22 @@ def test_bf16_training_rejects_discrete_weights_and_combined_wgrad():
     with MoeEp(replace(config, training_weight_storage_mode=MoeEpNativeWeightStorageMode.DISCRETE)) as op:
         with pytest.raises(NotImplementedError, match="training_weight_storage_mode"):
             op.prepare_training()
+
+
+@pytest.mark.parametrize("operand_format", [MoeFormat.BF16, MoeFormat.NVFP4, MoeFormat.MXFP8])
+def test_inference_autotune_requires_matching_mxfp8(operand_format):
+    config = _config(operand_format)
+    if operand_format is MoeFormat.MXFP8:
+        config = replace(config, data_path=replace(config.data_path, activation_format=MoeFormat.BF16))
+    with MoeEp(config) as op, pytest.raises(NotImplementedError, match="autotune_inference requires matching MXFP8"):
+        op.autotune_inference(
+            torch.empty(1, 512, dtype=torch.bfloat16),
+            torch.empty(2, 512, 1024, dtype=torch.bfloat16),
+            torch.empty(2, 512, 512, dtype=torch.bfloat16),
+            torch.tensor([[0, 1]]),
+            torch.ones(1, 2),
+            candidates=[MoeEpTuningConfig()],
+        )
 
 
 @pytest.mark.parametrize("operand_format", [MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2, MoeFormat.NVFP4])

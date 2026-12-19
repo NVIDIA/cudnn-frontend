@@ -22,7 +22,7 @@ freeing those slots lets all 16 byval lanes hold offsets (EP16, not EP14).
 """
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import cutlass
 import cutlass.cute as cute
@@ -129,26 +129,25 @@ class SymBufferDeviceBase:
         )
 
 
-@dataclass(frozen=True)
-class SymBufferHost:
-    """Runtime launch payload for a device-side ``SymBuffer{N}``.
-
-    Field annotations are tvm-ffi-aware (the args-spec converter dispatches the
-    dataclass field-by-field): ``Int64`` / ``Int32`` make the scalar fields land on
-    the converter's typed-scalar branch (``arg_type in AcceptableNumericTypesForScalar``,
-    i64/i32) even when the held value is a plain Python ``int`` -- the AOT-compile
-    spec is what fixes the width, runtime values just marshal into it. ``offsets`` is
-    a bare ``tuple`` (not ``Tuple[int, ...]``): the converter's variadic-``Tuple``
-    handling assumes a fixed arity (``get_args`` -> ``(elem, Ellipsis)``) and would
-    raise a length mismatch for ``world != 1``; a bare ``tuple`` takes the generic
-    element-by-element path whose per-element width is driven by the value type
-    (so the fake's offset values are built as ``Int64`` -> i64). The non-tvm
-    ``_SymBufferHostAdapter`` is unaffected (it re-wraps with ``Int64(...)``)."""
-
+class _PeerFields(NamedTuple):
     base_addr: Int64
     offsets: tuple
     rank_idx: Int32
-    num_max_ranks: cutlass.Constexpr[int]
+
+
+class SymBufferHost(_PeerFields):
+    """Pass only runtime values through TVM-FFI. The tuple length fixes the rank count."""
+
+    __slots__ = ()
+
+    def __new__(cls, base_addr, offsets, rank_idx, num_max_ranks=None):
+        if num_max_ranks is not None and len(offsets) != num_max_ranks:
+            raise ValueError(f"Expected {num_max_ranks} peer offsets, got {len(offsets)}.")
+        return super().__new__(cls, base_addr, offsets, rank_idx)
+
+    @property
+    def num_max_ranks(self) -> int:
+        return len(self.offsets)
 
     @staticmethod
     def _as_int64(value) -> Int64:
@@ -163,12 +162,6 @@ class SymBufferHost:
         """Build the offsets-only device obj (see module docstring for layout)."""
         offsets = tuple(self.offsets)
         num_max_ranks = self.num_max_ranks
-        if len(offsets) != num_max_ranks:
-            raise ValueError(
-                f"len(offsets)={len(offsets)} must equal "
-                f"num_max_ranks={num_max_ranks}."
-            )
-
         if num_max_ranks <= _BYVAL_RANK_LIMIT:
             ptr_ty = ir.Type.parse("!llvm.ptr")
             st_ty = _byval_struct_ty()
@@ -214,12 +207,6 @@ class _SymBufferHostAdapter:
     """
 
     def __init__(self, arg: SymBufferHost) -> None:
-        self._arg = arg
-        if len(tuple(arg.offsets)) != int(arg.num_max_ranks):
-            raise ValueError(
-                f"len(offsets)={len(tuple(arg.offsets))} must equal "
-                f"num_max_ranks={int(arg.num_max_ranks)}."
-            )
         self._fields = (
             Int64(arg.base_addr),
             *(Int64(x) for x in arg.offsets),
@@ -265,9 +252,4 @@ class _SymBufferHostAdapter:
                 f"SymBufferHost adapter consumed {idx} values, got {len(values)}"
             )
 
-        obj = object.__new__(SymBufferHost)
-        object.__setattr__(obj, "base_addr", base_addr)
-        object.__setattr__(obj, "offsets", tuple(offsets))
-        object.__setattr__(obj, "rank_idx", rank_idx)
-        object.__setattr__(obj, "num_max_ranks", self._arg.num_max_ranks)
-        return obj
+        return SymBufferHost(base_addr, tuple(offsets), rank_idx)

@@ -12,12 +12,11 @@ from dataclasses import replace
 import torch
 import torch.distributed as dist
 
-from ..._backend import BackendUnavailableError, training_preflight
 from ..._config import ResolvedMoeEpConfig
-from ..._contracts import _ForwardCall
+from ..._contracts import BackendUnavailableError, _ForwardCall, training_preflight
 from ..._types import MoeFormat
 from .._plan import _InferenceRuntimeWorkspaceOwner
-from ._adapter import Mxfp8InputAdapter
+from ._adapter import Mxfp8InputAdapter, Mxfp8Weights
 from ._arch import architecture_for, inference_architecture_for
 from ._backward_compile import prepare_backward_kernel
 from ._compile import (
@@ -48,6 +47,7 @@ class Mxfp8Backend:
             resolved_device = torch.device("cuda", torch.cuda.current_device())
         self._device = resolved_device
         self._adapter = Mxfp8InputAdapter(config.public_config.data_path.fc1_weight_layout)
+        self._captured_weights: dict[int, Mxfp8Weights] = {}
         self._prepare_context: tuple[tuple[int, int], int] | None = None
         self._mixed_cga_launch: Mxfp8MixedCgaLaunch | None = None
         self._prepared_kernel: PreparedMxfp8Kernel | None = None
@@ -260,6 +260,9 @@ class Mxfp8Backend:
                         resources,
                     )
                     self._ensure_ep_launch_ready(resources, stream)
+                    if capturing:
+                        # The adapter's current pack may change before graph replay.
+                        self._captured_weights[id(inputs.weights)] = inputs.weights
                     output = launch_forward(
                         self._compiled,
                         inputs,
@@ -393,6 +396,7 @@ class Mxfp8Backend:
                 if self._inference_resources is not None or self._training_state is not None:
                     torch.cuda.synchronize(self.device)
                 self._adapter.close()
+                self._captured_weights.clear()
                 if self._training_state is not None:
                     self._training_state.close()
                     self._training_state = None

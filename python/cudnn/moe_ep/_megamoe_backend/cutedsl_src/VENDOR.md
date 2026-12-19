@@ -30,7 +30,7 @@ materializes Rubin's `inference/local_mega/tma_gather.py` under
 
 After retaining the six Combine–WGrad files below, the 225 vendored Python
 files have SHA256
-`862f46e9c28e5c159099c88573f077c348cf459c56af4813af1b430a184d05b9`
+`a4c1becffe4faedd0ce55114eb395f666b661600398cfafd292be22b20e4115f`
 using `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
 ## Local differences from upstream
@@ -48,6 +48,14 @@ self-contained. Keep functional changes upstream where possible.
   used by `python/cudnn/gemm/cutedsl/grouped/moe_utils.py`. Omit the
   unused general grouped GEMM example and the upstream-only scheduler
   notes. The mixed-input kernels use the pointer and token utilities.
+- Represent both symmetric buffer host arguments as named tuples of
+  base address, peer offsets and rank. The offset tuple fixes the rank
+  count at compile time. This avoids the CuTe DSL 4.9 dataclass conversion
+  path when an older Quack converter is installed. Keep the constructor
+  check for callers that pass an explicit rank count.
+- Make the abstract kernel factory raise `NotImplementedError` if invoked
+  directly. In the internode relay, remove unused gather locals, inline
+  the unconditional work loop body and leave its initialization index unnamed.
 - Keep the root `__init__.py` as a package marker. Eager imports of all
   exported kernels would pull architecture-specific dependencies into
   callers that only use the communication helpers.
