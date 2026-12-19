@@ -465,6 +465,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm89": EngineSlot(35),
             "sdpa_bwd_sm89_f16_d64": EngineSlot(36),
             "sdpa_bwd_sm100_d128_mxfp8": EngineSlot(37, opt_in=True),
+            "sdpa_bwd_sm100_d256_fp8": EngineSlot(41),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         # One entry per eligible row, WITH the tiles the lowering would pick
