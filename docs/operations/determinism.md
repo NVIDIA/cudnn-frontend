@@ -1440,6 +1440,14 @@ bytes depend on its key set ANDed with its window. The same holds for a key set 
 as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows on 20573). The D256
 lookahead declines it.
 
+The per-row `key_ranges` input (D64 and D128 on engine 20572, dense, padded or THD queries; SM100 / SM103 only) ORs one
+key range per row into the causal or window band. A ranged graph stores the bytes of its `key_mask` spelling: the same
+graph made non-causal, with a `key_mask` that keeps the band's keys and the range's. It inherits that spelling's promise:
+a row's bytes depend only on its key set, an empty range stores the causal graph's bytes, and a range over the whole
+request stores the non-causal graph's bytes. Tested on cc 10.0 and 10.3 across every plan, dense and THD queries, dense, ragged and
+paged K/V, prefill, chunked prefill, decode, reversed batches, a left band bound with a sink, and CUDA Graph replay with
+the ranges rewritten in place.
+
 ## SM120 batch-invariant SDPA forward
 
 `pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20580 (`sdpa_fwd_sm120_bi`) on cc 12.0 and 12.1:

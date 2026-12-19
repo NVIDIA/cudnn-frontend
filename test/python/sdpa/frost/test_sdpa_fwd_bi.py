@@ -247,11 +247,13 @@ def _thd(
     key_mask=None,
     bi_class=None,
     kv_pitch=1,
+    key_ranges=None,
 ):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence.
     ``kv_pitch``: ragged K / V are declared with that many times their row as token stride, but bound compact.
-    ``key_mask(n, r)``: the request's [n, n] visibility matrix, bound as the graph's key_mask in its padded per-request form."""
+    ``key_mask(n, r)``: the request's [n, n] visibility matrix, bound as the graph's key_mask in its padded per-request form.
+    ``key_ranges(n, r)``: the request's [n, 2] int32 ``[lo, hi)`` per token, bound as the graph's key_ranges, padded alike."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -283,6 +285,10 @@ def _thd(
         words = _key_mask_words(reqs, segments, key_mask, walk)
         paging["key_mask"] = g.tensor_like(words)
         vp[paging["key_mask"]] = words
+    if key_ranges is not None:
+        ranges = _key_ranges_rows(reqs, segments, key_ranges)
+        paging["key_ranges"] = g.tensor_like(ranges)
+        vp[paging["key_ranges"]] = ranges
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -303,6 +309,8 @@ def _thd(
     out["lens"] = (vp[ql], vp[kl])
     if key_mask is not None:
         out["key_mask"] = words
+    if key_ranges is not None:
+        out["key_ranges"] = ranges
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
@@ -369,6 +377,29 @@ def _key_mask_words(reqs, segments, key_mask, walk):
     return torch.where(words >= 2**31, words - 2**32, words).to(torch.int32).view(len(segments), 1, s_q, w)
 
 
+def _key_ranges_rows(reqs, segments, key_ranges):
+    """The graph's key_ranges: int32 (B, 1, S_q, 2), row (segment, token) taken from the request's ``key_ranges(n, r)``;
+    rows past a segment's length hold (0, 0)."""
+    s_q = max(kv - lo for _, lo, kv in segments)
+    rows = torch.zeros(len(segments), 1, s_q, 2, dtype=torch.int32, device="cuda")
+    for i, (r, lo, kv) in enumerate(segments):
+        rows[i, 0, : kv - lo] = key_ranges(reqs[r][0].shape[0], r)[lo:kv]
+    return rows
+
+
+def _key_ranges_spelling(key_ranges, window=None):
+    """The key_mask of a causal graph's key_ranges: row p keeps its band (keys p - window + 1 .. p, or 0 .. p) OR its range.
+    Bound on a non-causal graph without a band, it stores the ranged graph's bits."""
+
+    def keep(n, r):
+        p, k = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
+        band = (k <= p) & ((k > p - window) if window is not None else True)
+        lo_hi = key_ranges(n, r).long()
+        return band | ((k >= lo_hi[:, :1]) & (k < lo_hi[:, 1:]))
+
+    return keep
+
+
 def _dense(
     reqs,
     segments,
@@ -386,9 +417,10 @@ def _dense(
     causal=True,
     bi_class=None,
     right_bound=None,
+    key_ranges=None,
 ):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
-    visibility matrix, bound as the graph's key_mask."""
+    visibility matrix, bound as the graph's key_mask; ``key_ranges(n, r)``: its [n, 2] ``[lo, hi)``, as key_ranges."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -416,6 +448,10 @@ def _dense(
         words = _key_mask_words(reqs, segments, key_mask, walk)
         paging["key_mask"] = g.tensor_like(words)
         vp[paging["key_mask"]] = words
+    if key_ranges is not None:
+        ranges = _key_ranges_rows(reqs, segments, key_ranges)
+        paging["key_ranges"] = g.tensor_like(ranges)
+        vp[paging["key_ranges"]] = ranges
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -433,6 +469,8 @@ def _dense(
     out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
     if key_mask is not None:
         out["key_mask"] = words
+    if key_ranges is not None:
+        out["key_ranges"] = ranges
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
@@ -2919,6 +2957,143 @@ def test_key_mask_has_no_other_engine(note):
     g.validate()
     g.build_operation_graph()
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+# A range end past every request: the padding mask clips it to seq_len_kv.
+_TO_THE_END = 1 << 30
+
+
+def _mixed_key_ranges(n, r):
+    """Per row: empty, inside the causal prefix, straddling the diagonal, wholly after the row, or the whole request; rows
+    100 .. 355 form a bidirectional span (an image)."""
+    p = torch.arange(n, device="cuda")
+    kind = (p + r) % 5
+    zero = torch.zeros_like(p)
+    lo = torch.where(kind == 1, p // 3, torch.where(kind == 2, (p - 40).clamp(min=0), torch.where(kind == 3, p + 5, zero)))
+    hi = torch.where(kind == 1, p // 2 + 1, torch.where(kind == 2, p + 70, torch.where(kind == 3, p + 300, zero)))
+    hi = torch.where(kind == 4, torch.full_like(p, _TO_THE_END), hi)
+    span = (p >= 100) & (p < 356)
+    lo, hi = torch.where(span, torch.full_like(p, 100), lo), torch.where(span, torch.full_like(p, 356), hi)
+    return torch.stack((lo, hi), 1).to(torch.int32)
+
+
+def _empty_key_ranges(n, r):
+    return torch.zeros(n, 2, dtype=torch.int32, device="cuda")
+
+
+def _whole_key_ranges(n, r):
+    return torch.tensor([[0, _TO_THE_END]], dtype=torch.int32, device="cuda").expand(n, 2).contiguous()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_ranges are served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("window", [None, 200])
+def test_key_ranges_store_the_key_mask_spelling(d, window):
+    """Per-row key ranges ORed into a causal band (a left bound or none, a sink) store, under every plan, the bits of the
+    non-causal graph whose key_mask keeps the band's keys and the range's: dense and THD queries, dense, ragged and paged
+    K/V, prefill, chunked prefill and decode, requests reversed. Rows are within the usual tolerance of FP64."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
+    spelling = _key_ranges_spelling(_mixed_key_ranges, window)
+    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)]
+    chunked = [(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n)]
+    for label, layout, segments, page in (
+        ("dense prefill", _dense, _full(reqs), None),
+        ("dense prefill over paged K/V", _dense, _full(reqs), 16),
+        ("dense paged decode", _dense, decode, 64),
+        ("dense chunked prefill", _dense, chunked, None),
+        ("THD prefill over paged K/V, reversed", _thd, _full(reqs)[::-1], 16),
+        ("THD prefill over ragged K/V", _thd, _full(reqs), None),
+        ("THD chunked prefill over pages of 8", _thd, chunked, 8),
+    ):
+        reference = layout(reqs, segments, d, dtype, sink=sink, page=page, causal=False, key_mask=spelling).launch()
+        run = layout(reqs, segments, d, dtype, sink=sink, page=page, window=window, key_ranges=_mixed_key_ranges)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    exact = _reference(reqs, d, sink=sink, key_mask=spelling, causal=False)
+    rows = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_ranges=_mixed_key_ranges).launch()
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_ranges are served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 64])
+def test_empty_key_ranges_store_the_causal_bits(d):
+    """An empty range on every row stores the causal graph's bits, and a range over the whole request the non-causal
+    graph's, under every plan, dense and THD."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    for label, layout, page in (("dense", _dense, None), ("THD over paged K/V", _thd, 16)):
+        causal = layout(reqs, _full(reqs), d, dtype, page=page).launch()
+        noncausal = layout(reqs, _full(reqs), d, dtype, page=page, causal=False).launch()
+        for ranges, reference, what in ((_empty_key_ranges, causal, "empty ranges"), (_whole_key_ranges, noncausal, "whole-request ranges")):
+            run = layout(reqs, _full(reqs), d, dtype, page=page, key_ranges=ranges)
+            for plan in run.plans:
+                _assert_rows_equal(reference, run.launch(plan), f"{label}, {what}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_ranges are served by the SM100 / SM103 class")
+@pytest.mark.parametrize("layout", ["dense", "thd"])
+def test_key_ranges_replay_reads_the_ranges_at_launch(layout):
+    """A captured launch reads the ranges on the device: its replay stores the eager rows, and after the range buffer is
+    rewritten in place (every range emptied) the replay stores the causal graph's bits."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    mk = _dense if layout == "dense" else _thd
+    kw = {} if layout == "dense" else dict(page=16)
+    base = mk(reqs, _full(reqs), d, dtype, key_ranges=_mixed_key_ranges, **kw)
+    reference = base.launch()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        base.launch()
+        cuda_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cuda_graph, stream=stream):
+            base.g.execute(base.vp, base.ws)
+    base.out["o"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(reference, base.rows(), "CUDA graph replay")
+    base.out["key_ranges"].zero_()
+    base.out["o"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(mk(reqs, _full(reqs), d, dtype, **kw).launch(), base.rows(), "CUDA graph replay, ranges emptied in place")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("case", ["no_note", "with_key_mask", "prefill_optimized", "d256", "widened_band"])
+def test_key_ranges_declines(case):
+    """key_ranges are served by the SM100 / SM103 class's single-Q row at D64 / D128 only; everything else is refused with
+    an error naming key_ranges, never run unmasked."""
+    if case != "no_note" and _SM not in (100, 103):
+        pytest.skip("the other refusals are the SM100 / SM103 class's")
+    dtype, d, s = torch.bfloat16, 256 if case == "d256" else 128, 256
+    g = _graph(dtype)
+    q, k, v = (torch.randn(1, h, s, d, dtype=dtype, device="cuda") for h in (H_Q, H_KV, H_KV))
+    nodes = [g.tensor_like(t) for t in (q, k, v)]
+    kw = dict(key_ranges=g.tensor_like(torch.zeros(1, 1, s, 2, dtype=torch.int32, device="cuda")))
+    if case == "with_key_mask":
+        kw["key_mask"] = g.tensor_like(torch.full((1, 1, s, s // 32), -1, dtype=torch.int32, device="cuda"))
+    if case == "prefill_optimized":
+        kw["batch_invariant"] = "prefill_optimized"
+    band = (
+        dict(diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT, diagonal_band_right_bound=16) if case == "widened_band" else dict(use_causal_mask=True)
+    )
+    o, _ = g.sdpa(q=nodes[0], k=nodes[1], v=nodes[2], generate_stats=True, attn_scale=1.0 / math.sqrt(d), **band, **kw)
+    o.set_output(True)
+    if case != "no_note":
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, RuntimeError), match="key_ranges" if case != "no_note" else None):
+        g.validate()
+        g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
 

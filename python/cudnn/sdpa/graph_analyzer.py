@@ -501,6 +501,12 @@ class SdpaGraphFacts:
     key_mask_t: Any = None
     key_mask_dim: tuple = ()
     key_mask_stride: tuple = ()
+    # The per-row key ranges (python-only ``key_ranges``): int32 ``(B, 1, S_q, 2)``, one ``[lo, hi)`` per row ORed into the
+    # band.  They ride the key-mask slot (``has_key_mask`` / ``key_mask_t`` describe the operand, this names its form):
+    # the graph is lowered as its key_mask spelling, so the band facts above are those of the non-causal walk and the
+    # graph's own band (causal, bottom_right, window_left) moves to ``key_ranges_band``, which only builds the words.
+    key_mask_format: str = "words"
+    key_ranges_band: tuple = ()
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
@@ -781,6 +787,18 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
             )
         if key_mask.get_data_type() != cudnn.data_type.INT32 or key_mask_stride[3] != 1:
             return _invalid(f"key_mask must be int32 words with a contiguous word dim; got {key_mask.get_data_type()} / strides {key_mask_stride}")
+    key_ranges = rec.get("key_ranges")
+    key_mask_format = "words"
+    if key_ranges is not None:
+        if key_mask is not None:
+            return _invalid("key_ranges and key_mask cannot both be bound: express the ranges in the key_mask words")
+        key_mask_dim = tuple(int(x) for x in key_ranges.get_dim())
+        key_mask_stride = tuple(int(x) for x in key_ranges.get_stride())
+        if len(key_mask_dim) != 4 or len(key_mask_stride) != 4 or key_mask_dim != (b, 1, s_q, 2):
+            return _invalid(f"key_ranges dims {key_mask_dim} must be (B, 1, S_q, 2) = ({b}, 1, {s_q}, 2): one [lo, hi) per query row")
+        if key_ranges.get_data_type() != cudnn.data_type.INT32 or key_mask_stride[3] != 1:
+            return _invalid(f"key_ranges must be int32 with a contiguous last dim; got {key_ranges.get_data_type()} / strides {key_mask_stride}")
+        key_mask, key_mask_format = key_ranges, "ranges"
 
     # Epilogue gate (the sdpa -> sigmoid(G) -> mul tail).  G is described, never
     # judged: its shape / dtype / layout become facts the gate-claiming rows
@@ -1121,6 +1139,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         key_mask_t=key_mask,
         key_mask_dim=key_mask_dim,
         key_mask_stride=key_mask_stride,
+        key_mask_format=key_mask_format,
         block_mask_t=rec.get("block_mask"),
         score_max_t=rec.get("score_max"),
         score_sum_exp_t=rec.get("score_sum_exp"),
@@ -1234,6 +1253,19 @@ def _own_block_fact(node, facts: SdpaGraphFacts) -> SdpaGraphFacts:
     return replace(facts, causal_exclude_own_block=int(raw))
 
 
+def _key_ranges_fact(facts: SdpaGraphFacts) -> SdpaGraphFacts:
+    """A graph with ``key_ranges`` is lowered as its key_mask spelling: the non-causal walk, with the band (causal edge,
+    bottom-right anchor, left bound) kept in ``key_ranges_band`` for the word builder, which ORs it with the row's range."""
+    if facts.key_mask_format != "ranges":
+        return facts
+    if facts.is_backward:
+        return replace(facts, invalid="key_ranges is a forward input")
+    if facts.right_band_widening:
+        return replace(facts, invalid="key_ranges takes a causal band (diagonal_band_right_bound 0) or none, not a widened right bound")
+    band = (facts.causal, facts.bottom_right and (facts.causal or facts.window_left is not None), facts.window_left)
+    return replace(facts, key_ranges_band=band, causal=False, bottom_right=False, window_left=None, right_bound=None)
+
+
 def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     """Facts for a single-SDPA graph -- optionally followed by the epilogue-gate
     tail ``O * sigmoid(G)`` -- or None if the graph is anything else.
@@ -1265,6 +1297,9 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
             return replace(facts, invalid=f"cudnn.sdpa_backward: batch_invariant={bi_class!r} is a forward class")
         facts = replace(facts, batch_invariant=True, bi_class=bi_class)
     facts = _own_block_fact(node, facts)
+    if facts.invalid is not None:
+        return facts
+    facts = _key_ranges_fact(facts)
     if facts.invalid is not None:
         return facts
     # sdpa(..., softmax_precision=...) is a python-only op attribute (see

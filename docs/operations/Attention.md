@@ -566,6 +566,37 @@ A key set that reaches keys after its query (no causal edge) together with a sli
 the bottom-right anchor puts the window at each query's own position, a bottom-right anchor needs a right bound, and one past
 every key masks nothing; it must stay below $2^{30}$ (see the band bound limit above).
 
+#### Per-row key ranges (`key_ranges`, batch-invariant class only)
+
+`key_ranges` is an optional int32 input of shape $(B, 1, S_q, 2)$, contiguous along the last dimension: one half-open key
+range $[lo, hi)$ per query row, shared by every head. Row $(b, s)$ sees key $k < $ `seq_len_kv` iff the graph's band keeps
+it (the causal edge and the left bound `diagonal_band_left_bound`) **or** $lo \le k < hi$. `key_mask` ANDs into the band;
+`key_ranges` ORs into it, so a range can reach keys after its query (a bidirectional span such as an image or a prefix)
+and keys before the left bound. Values are absolute key positions in the request; $lo \ge hi$ is an empty range, and
+values outside $[0,$ `seq_len_kv`$)$ are clipped, so $hi = 2^{30}$ reads "to the end of the request". Under THD queries the
+tensor keeps the padded form `key_mask` uses: row $(b, s)$ is request $b$'s query token $s$, $S_q$ the declared maximum
+query length, and rows past a request's length are never read.
+
+A graph with `key_ranges` stores the bits of its `key_mask` spelling: the same graph without a band (non-causal), whose
+`key_mask` keeps the band's keys and the range's. The kernel builds those words in registers from the range and the band,
+on the walk of the non-causal graph, so the two spellings are the same computation. Two identities follow, and both are
+tested: a row with an empty range stores the band graph's (causal) bits, and a row whose range covers the request stores
+the non-causal graph's bits. The ranges are read on the device at every launch, so a captured CUDA graph replays with
+whatever ranges the buffer holds.
+
+The band must be causal (`diagonal_band_right_bound = 0`, top-left or bottom-right) or absent, with an optional left
+bound; a widened right bound is refused. `key_ranges` and `key_mask` are not bound together. A ranged row walks every key
+from 0, so keys before the left bound are read and masked: their V rows must be finite.
+
+The cuDNN backend has no field for `key_ranges`. The SM100 / SM103 batch-invariant class (numerical note
+`BATCH_INVARIANT`) serves it on engine 20572 at D64 / D128 over dense, padded or THD queries with FP16 / BF16 K/V (dense,
+ragged or paged); any other graph that binds it is unsupported, never silently unmasked.
+
+FlashInfer's `BatchPrefillWithCausalBidirectionalRangesWrapper` maps onto it directly: bottom-right causal; the causal
+window `w` as `diagonal_band_left_bound = w + 1`; each inclusive range `[start, end]` (`(-1, -1)` = none) as
+$lo = \max(start, 0)$, raised to $pos - r + 1$ under a range window $r > 0$, and $hi = end + 1$; its packed
+$[T, 2]$ rows scattered into the padded $(B, 1, S_q, 2)$ form.
+
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
 The two optional ports expose the operands the softmax statistics are built from, per query row and in natural units:

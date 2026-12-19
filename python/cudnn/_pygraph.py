@@ -5094,10 +5094,14 @@ _CAPTURED_OPS = {
         # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
         # walk in whole 128-key tiles; THD (ragged) queries keep this padded form, S_q their declared maximum.  Python
         # engines only (the SM100 batch-invariant class).
+        # ``key_ranges``: int32 ``(B, 1, S_q, 2)``, one half-open key range ``[lo, hi)`` per query row, shared by the heads,
+        # ORed into the causal / window band (key_mask ANDs): row ``(b, s)`` sees key ``k < seq_len_kv`` iff the band keeps
+        # it or ``lo <= k < hi``.  Stores the bits of the non-causal graph whose key_mask holds those keys.  Same row
+        # addressing and engines as key_mask; the two are not bound together.
         # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
         # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
         # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
-        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v"),
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v", "key_ranges"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

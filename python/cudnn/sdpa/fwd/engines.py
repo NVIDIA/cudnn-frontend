@@ -841,6 +841,10 @@ class Capabilities:
     ragged_kv_descales: frozenset = frozenset()
     # A THD specialization may support a different mask set from the dense body.
     thd_band: Optional["band.BandSupport"] = None
+    # The row builds the key-mask slot's words from per-row key ranges (python-only ``key_ranges``,
+    # SdpaGraphFacts.key_mask_format == "ranges"); key_mask / key_mask_thd still gate the slot itself. APPENDED after
+    # thd_band (append-only contract above).
+    key_ranges: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -3295,6 +3299,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_kv_mask, capabilities.kv_mask, "kv_mask"),
         (_has_kv_descale(facts), ("token_head" if facts.kv_descale_token_head else "tensor") in capabilities.kv_descales, "descale_k / descale_v"),
+        (facts.key_mask_format == "ranges", capabilities.key_ranges, "key_ranges"),
         (facts.has_key_mask, capabilities.key_mask, "key_mask"),
         (facts.has_key_mask and facts.thd, capabilities.key_mask_thd, "key_mask over THD (ragged) queries"),
         (facts.has_score_max, capabilities.score_max, "score_max output"),
@@ -3929,6 +3934,7 @@ def _sm100_d192_half_specs():
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
         key_mask=True,
         key_mask_thd=True,
+        key_ranges=True,
         # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
         cluster_reduces=frozenset({False}),  # the ordered fixup reduces the class's chunks
@@ -3958,6 +3964,7 @@ def _sm100_d192_half_specs():
         thd_padded_stats=False,
         thd_pack_gqa_d_shapes=frozenset(),
         key_mask_thd=False,
+        key_ranges=False,
         bi_classes=frozenset({"decode_optimized"}),
     )
     bi_quad_spec = EngineSpec(
@@ -6236,6 +6243,9 @@ def lower_dsl_prefill(
         **({"sample_bias": ga.tensor_desc_from_ir(facts.bias_t, name="bias")} if ("sample_bias" in _ctor_params and facts.has_bias) else {}),
         **({"sample_kv_mask": ga.tensor_desc_from_ir(facts.kv_mask_t, name="kv_mask")} if ("sample_kv_mask" in _ctor_params and facts.has_kv_mask) else {}),
         **({"sample_key_mask": ga.tensor_desc_from_ir(facts.key_mask_t, name="key_mask")} if facts.has_key_mask else {}),
+        # key_ranges ride the key-mask slot: the adapter builds the words from them and the graph's band (the walk is the
+        # non-causal one the facts already describe). Only a key_ranges row's adapter declares the argument.
+        **({"key_ranges_band": facts.key_ranges_band} if facts.key_mask_format == "ranges" else {}),
     )
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.

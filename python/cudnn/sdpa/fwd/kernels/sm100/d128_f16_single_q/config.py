@@ -126,7 +126,11 @@ class CfgD128Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
+    # 1 = keep words from the graph's key_mask; 2 = words built from the graph's key_ranges OR the KEY_RANGES_* band.
     KEY_MASK: int = 0
+    KEY_RANGES_CAUSAL: int = 0
+    KEY_RANGES_BOTTOM_RIGHT: int = 0
+    KEY_RANGES_WINDOW_LEFT: int = -1
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
@@ -230,7 +234,11 @@ class CfgD64Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
+    # 1 = keep words from the graph's key_mask; 2 = words built from the graph's key_ranges OR the KEY_RANGES_* band.
     KEY_MASK: int = 0
+    KEY_RANGES_CAUSAL: int = 0
+    KEY_RANGES_BOTTOM_RIGHT: int = 0
+    KEY_RANGES_WINDOW_LEFT: int = -1
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
@@ -255,6 +263,9 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
         BI_E2E=int(e2e_for(d)),
         CORRECTION_REGS=192 if params.dtype_kv in (0, 1, DTYPE_KV_NVFP4) else 224,
         KEY_MASK=int(params.key_mask),
+        KEY_RANGES_CAUSAL=int(params.key_ranges_causal),
+        KEY_RANGES_BOTTOM_RIGHT=int(params.key_ranges_bottom_right),
+        KEY_RANGES_WINDOW_LEFT=int(params.key_ranges_window_left),
     )
 
 

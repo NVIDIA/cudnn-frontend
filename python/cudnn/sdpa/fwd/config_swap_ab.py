@@ -177,6 +177,8 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     fp8 = params.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
     if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2) or (params.o_scale and not fp8) or getattr(params, "kv_scale_th", 0):
         raise ValueError("swap-AB decode: K/V are half or per-tensor FP8 (E4M3 / E5M2); o_scale is FP8 K/V's descale_v")
+    if params.key_mask == 2:
+        raise ValueError("swap-AB decode: key_ranges are served by the batch-invariant single-Q body")
     if not params.batch_invariant:
         if params.key_mask:
             raise ValueError("swap-AB decode: key_mask is served by the batch-invariant class only")

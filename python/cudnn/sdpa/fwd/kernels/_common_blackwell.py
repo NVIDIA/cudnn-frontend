@@ -1283,11 +1283,13 @@ def make_sdpa_helpers(
         CAUSAL_BOTTOM_RIGHT is set together with THD_VARLEN or
         SEQ_Q_LENS_PRESENT (mutually exclusive by _validate_params).
         """
-        if cutlass.const_expr(int(getattr(CFG, "THD_VARLEN", 0)) == 1 and int(CFG.BOTTOM_RIGHT) == 1):
+        # Key ranges OR a bottom-right band into a non-causal walk: their word builder needs the per-batch length too.
+        bottom_right = int(CFG.BOTTOM_RIGHT) == 1 or int(getattr(CFG, "KEY_RANGES_BOTTOM_RIGHT", 0)) == 1
+        if cutlass.const_expr(int(getattr(CFG, "THD_VARLEN", 0)) == 1 and bottom_right):
             cu = cutlass.make_array_view(seq_kv_lens_tensor)
             q0 = n_batch
             return cutlass.Int32(cu[q0 + batch_idx + cutlass.Int32(1)]) - cutlass.Int32(cu[q0 + batch_idx])
-        if cutlass.const_expr(int(getattr(CFG, "SEQ_Q_LENS_PRESENT", 0)) == 1 and int(CFG.BOTTOM_RIGHT) == 1):
+        if cutlass.const_expr(int(getattr(CFG, "SEQ_Q_LENS_PRESENT", 0)) == 1 and bottom_right):
             arr = cute.make_tensor(cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24))
             return cute.math.max(cutlass.Int32(0), cute.math.min(cutlass.Int32(arr[cutlass.Int32(batch_idx)]), scalar_seqlen_q))
         return scalar_seqlen_q
