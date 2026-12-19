@@ -24,6 +24,8 @@ import textwrap
 
 import pytest
 
+pytestmark = pytest.mark.cpu_only_test
+
 # Importing cudnn at all is what the rest of the suite needs; if it is not built,
 # these subprocess probes cannot say anything either.
 pytest.importorskip("cudnn", reason="needs a built cudnn frontend")

@@ -150,6 +150,7 @@ def test_training(group, mxfp8, fp32_wgrad, limit, monkeypatch):
             assert (value.double() - expected).norm() / expected.norm().clamp_min(1e-10) < 0.025
 
 
+@pytest.mark.cpu_only_test
 def test_declines_unqualified_layouts():
     with pytest.raises(NotImplementedError, match="EP1"):
         prepare_mok_training(ep_size=4)
@@ -157,6 +158,7 @@ def test_declines_unqualified_layouts():
         prepare_mok_training(fp32_wgrad=1)
 
 
+@pytest.mark.cpu_only_test
 def test_public_exports():
     import cudnn.ops as ops
 
@@ -164,6 +166,7 @@ def test_public_exports():
         assert getattr(ops, helper.__name__) is helper
 
 
+@pytest.mark.cpu_only_test
 def test_source_hashes():
     vendor = Path(__file__).resolve().parents[4] / "python/cudnn/_cake/_vendor"
     record = json.loads((vendor / "VENDORED_MOK.json").read_text())

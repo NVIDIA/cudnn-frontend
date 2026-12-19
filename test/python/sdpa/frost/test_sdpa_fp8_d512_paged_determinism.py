@@ -20,7 +20,7 @@ _CASES = [
 ]
 
 
-def _runner(*, split, hnd, in_key, dtype, softmax_precision=None, d=512, page=16, cga=None):
+def _runner(*, split, hnd, in_key, dtype, softmax_precision=None, d=512, page=16, cga=None, d_v=None):
     # Quantize once for all batch arrangements. No requantization or scale
     # recomputation is allowed when the target sequence moves or is duplicated.
     g, vp, ws, source, tensors = paged._run_graph_fp8(
@@ -39,6 +39,7 @@ def _runner(*, split, hnd, in_key, dtype, softmax_precision=None, d=512, page=16
         explicit_pack=True,
         explicit_cga=cga,
         softmax_precision=softmax_precision,
+        d_v=d_v,
         override=True,
         return_case=True,
     )
@@ -65,6 +66,7 @@ def _runner(*, split, hnd, in_key, dtype, softmax_precision=None, d=512, page=16
                 explicit_pack=True,
                 explicit_cga=cga,
                 softmax_precision=softmax_precision,
+                d_v=d_v,
                 override=True,
                 return_case=True,
             )

@@ -94,9 +94,10 @@ See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/de
 The same engine takes an FP32 weight, for example an lm_head or router weight, against a
 BF16 or FP32 activation, with FP32 accumulation and a `FLOAT` or `BFLOAT16` output.
 The tensor cores read both operands as TF32: each FP32 value is rounded to 10 mantissa
-bits, to nearest even. A BF16 activation is exact in TF32; it is widened to FP32
-either in shared memory or by a cast into the scratch, chosen by shape. Both give the bits
-an FP32 copy of the activation gives. These plans carry the `DOWN_CONVERT_INPUTS` numerical
+bits, to nearest even. A BF16 activation is exactly representable in TF32. Depending on
+the GPU and shape, the engine stores the widened FP32 values in shared memory, tensor
+memory (TMEM), or a workspace buffer. All three paths produce the same bits as an
+FP32 copy of the activation. These plans carry the `DOWN_CONVERT_INPUTS` numerical
 note, so `g.deselect_numeric_notes([cudnn.numerical_note.DOWN_CONVERT_INPUTS])` declines
 them.
 

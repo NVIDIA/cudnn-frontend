@@ -31,13 +31,15 @@ CASES = (
     ("fwd", "sdpa_fwd_sm120_f16_general", (120,), 128, "-0"),
     ("fwd", "sdpa_fwd_sm120_d256_all_compute", (120,), 256, "-0"),
     ("fwd", "sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, "-0"),
+    ("fwd", "sdpa_fwd_sm90_d128_multi_q", (90,), 128, ""),
+    ("fwd", "sdpa_fwd_sm90_f16_three_wg", (90,), 512, "-0"),
     ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, ""),
     ("bwd", "sdpa_bwd_sm100_d256", (100, 103), 256, ""),
     ("bwd", "sdpa_bwd_sm100_d128_accumulation", (100, 103, 107), 128, "-0"),
     ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, ""),
     ("bwd", "sdpa_bwd_sm107_d512", (107,), 512, ""),
-    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, "-0"),
-    ("bwd", "sdpa_bwd_sm89", (89,), 64, ""),
+    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, ""),
+    ("bwd", "sdpa_bwd_sm89", (86, 89), 64, ""),
     ("bwd", "sdpa_bwd_sm80_f16_two_subgroup", (80,), 128, ""),
 )
 
@@ -45,6 +47,19 @@ CASES = (
 # Backward rows whose THD dQ reduction over KV tiles has one fixed order: their dQ is byte-compared with the static plan.
 # Other rows may reduce dQ through FP32 atomics in any order; their dQ is checked against the reference only.
 ORDERED_DQ = frozenset({"sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d256"})
+
+# Rows whose runtime-scale kernel applies a negative sign differently from the constant plan's compiled negative mode: a
+# negative value is checked against the reference only. A positive value is still byte-compared.
+SIGNED_BODY = frozenset({"sdpa_fwd_sm90_d128_multi_q"})
+
+# Rows that keep a constant attn_scale: the SM80 bodies compiled for a later part and the cc 10.7 D256-geometry envelope.
+CONSTANT_SCALE_ROWS = (
+    # (direction, engine, device ccs, head dim)
+    ("fwd", "sdpa_fwd_prefill_sm80_later_parts", (90, 100, 103, 107, 120, 121), 128),
+    ("bwd", "sdpa_bwd_sm90_f16_two_subgroup", (90,), 128),
+    ("bwd", "sdpa_bwd_sm100_f16_two_subgroup", (100, 103, 107), 128),
+    ("bwd", "sdpa_bwd_sm107_d256_envelope", (107,), 192),
+)
 
 
 def _scales(d):
@@ -215,7 +230,7 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
             continue
         got = _run(g, pack, out, ws)
         _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")
-        if scale != 0.0:
+        if scale > 0.0 or (scale < 0.0 and engine not in SIGNED_BODY):
             gs, ps, os_, _ = case.graph(scale, stats)
             got_static = _run(gs, ps, os_, _build(gs, engine))
             _check(got_static, ref, f"{engine} static scale {scale:+.4f}")
@@ -223,6 +238,33 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
                 assert torch.equal(
                     got[name].view(torch.uint8), got_static[name].view(torch.uint8)
                 ), f"{engine} scale {scale}: {name} differs from the static plan"
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("direction, engine, sms, d", CONSTANT_SCALE_ROWS, ids=[c[1] for c in CONSTANT_SCALE_ROWS])
+def test_constant_scale_row_declines_a_runtime_scale(direction, engine, sms, d):
+    """The row declines the graph whose attn_scale is a runtime tensor and serves the same graph with a constant one."""
+    from cudnn.engines import manifest
+
+    if _SM not in sms:
+        pytest.skip(f"{engine} runs on sm_{sms}; have sm_{_SM}")
+    case = _Thd(d, direction == "bwd")
+    stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda")) if direction == "bwd" else None
+    g, _, _, _ = case.graph(None, stats)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plan(next(e for e in manifest.engines_for(g) if e.name == engine).engine_id, {})
+    g.select_plan(g.get_execution_plan_count() - 1)
+    with pytest.raises(NotImplementedError, match="attn_scale"):
+        g.check_support()
+    scale = d**-0.5
+    ref = case.reference(scale)
+    if direction == "bwd":
+        stats[0].copy_(ref["o"].to(torch.bfloat16))
+        stats[1].copy_(ref["lse"].unsqueeze(-1))
+    gs, ps, os_, _ = case.graph(scale, stats)
+    _check(_run(gs, ps, os_, _build(gs, engine)), ref, f"{engine} static scale {scale:+.4f}")
 
 
 @requires_dsl
@@ -264,6 +306,10 @@ PACKED_ROWS = (
     ("sdpa_fwd_sm107_d512_2x2", (107,), 512, 256),
     ("sdpa_fwd_sm120_f16_general", (120,), 128, 256),
     ("sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, 256),
+    ("sdpa_fwd_sm90_d64_one_wg", (90,), 64, 256),
+    ("sdpa_fwd_sm90_d128_multi_q", (90,), 128, 256),
+    ("sdpa_fwd_sm90_d128_multi_q", (90,), 256, 256),
+    ("sdpa_fwd_sm90_f16_three_wg", (90,), 512, 256),
 )
 
 

@@ -1246,6 +1246,7 @@ def test_execute_contracts_on_a_compiled_block():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_carve_is_the_declared_composition():
     """``_plan_bwd_workspace`` on any device: regions in the documented order, each padded to the 256 B carve
     alignment, the dW planes exactly ``n_ctas x D x 4`` bytes, ``gemm_scratch`` never 0, the appended fields
@@ -2079,6 +2080,7 @@ def test_fuse_wgrad_overlap_capture_cannot_absorb_an_eager_side_gemm():
             out["graph"].reset()
 
 
+@pytest.mark.cpu_only_test
 def test_bwd_constructor_no_longer_stubs():
     """The INVERTED pin of the stub era: construction SUCCEEDS on placeholders (the four declaration contracts still
     fire first -- test_block_end_to_end.py keeps them), ``need_dw_norms`` resolves from the knob, and ``execute`` /
@@ -2258,6 +2260,7 @@ def test_declines_every_arch_but_rubin():
         res.blk.check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_gemm_stage_declaration_rules():
     """The TMA 16-byte rule falls on the MN-major GEMM operands at DECLARATION (a message naming the operand), not at
     the JIT; the four stages spell the drivers' majors."""
@@ -2624,6 +2627,7 @@ def test_fuse_gate_bwd_has_no_effect_under_quant():
         assert blk._sdpa.delta_shape == (1, _COMMON["h_q"], 256) and blk._sdpa._impl.external_delta is True
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_carve_under_quant_is_the_declared_composition():
     """``_plan_bwd_workspace(quant=QuantSpec)`` on any device -- the pure-carve twin of
     ``test_workspace_carve_is_the_declared_composition``: every bf16 region keeps its place and size except the four the
@@ -2773,6 +2777,7 @@ def test_workspace_carve_under_quant_is_the_declared_composition():
         _plan_bwd_workspace(g, b, s, torch.bfloat16, RecomputePolicy.RECOMPUTE_QK_PRE, need=dict(dw_norms=False), quant=object(), **common)
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_carve_pins_the_slot_stride_to_the_fp32_element_size(monkeypatch):
     """The scalar block's slot stride is coupled to the fp32 element size in three places (``_scalar()``'s offsets, the
     contiguous ``[n_slots]`` view the init launch zeroes, the init kernel's 4-byte store pitch): the carve pins the equality,
@@ -3201,6 +3206,7 @@ def test_fuse_gate_bwd_has_no_effect_under_mxfp8():
         assert blk._sdpa.delta_shape == (1, _COMMON["h_q"], 256) and blk._sdpa._impl.external_delta is True
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_carve_under_mxfp8_is_the_declared_composition():
     """``_plan_bwd_workspace(quant=MxQuantSpec)`` on any device -- the pure-carve twin of
     ``test_workspace_carve_under_quant_is_the_declared_composition``: the bf16 regions keep their places and sizes except the two
@@ -3353,6 +3359,7 @@ def test_workspace_carve_under_mxfp8_is_the_declared_composition():
     assert lay8.recompute == -1 and lay8.recompute_k == -1 and lay8.o_gated == -1 and lay8.recompute_v == -1
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_carve_under_mxfp8_follows_the_projection_weight_gradient_and_a_padded_s():
     """``_plan_bwd_workspace(quant=MxQuantSpec)`` anywhere (no device): (a) the TRANSPOSED dQKVG payload and its canonical blob are B7's
     operands alone, carved iff ``need["dw_qkvg"]`` (missing = True, like the other flags) -- a dgrad-only block at a ragged token count

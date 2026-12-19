@@ -1944,6 +1944,7 @@ def test_thd_qsa_workspace_carries_the_packed_metadata_and_execute_requires_the_
 
 
 # ============================================================================ fuse_gate under QsaSpec: the gated cells
+@pytest.mark.cpu_only_test
 def test_fuse_gate_under_qsa_declares_the_gated_sparse_stage():
     """Host: ``fuse_gate=True`` under a ``QsaSpec`` CONSTRUCTS (the sparse core's epilogue-gate arm is bound through the block):
     the sparse stage carries the gate, stage (5) is not built, and the stage's declared operands include the GATE at the slab's
@@ -2044,6 +2045,7 @@ def test_fuse_gate_under_qsa_matches_the_oracle_and_the_unfused_block(geom_kw, b
 
 
 # ============================================================================ fuse_gate x THD under QsaSpec: the gated packed cells
+@pytest.mark.cpu_only_test
 def test_fuse_gate_with_thd_under_qsa_declares_the_gated_packed_sparse_stage():
     """Host: ``thd=True`` together with ``fuse_gate=True`` under a ``QsaSpec`` CONSTRUCTS -- the sparse core's epilogue gate composes
     with its packed arm (the GATE is the packed ``[1, T, H_q, D]`` slab slice like O): the sparse stage carries both arms, stage (5)
@@ -2072,6 +2074,7 @@ def test_fuse_gate_with_thd_under_qsa_declares_the_gated_packed_sparse_stage():
     assert dblk.fuse_gate and dblk.gate_fused and dblk.thd and dblk._gate is None and not isinstance(dblk._sdpa, _SparseSdpa)
 
 
+@pytest.mark.cpu_only_test
 def test_fuse_gate_with_bottom_right_under_qsa_is_the_decode_modes_typed_decline():
     """Host: the bottom-right diagonal on the block's OWN K / V (``kv_source="self"``) has no serving meaning -- the decode step's rows
     and its speculative verify rows sit at the end of a CACHED sequence, which is the block-sparse DECODE mode over the pools
