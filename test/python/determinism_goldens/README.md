@@ -62,6 +62,23 @@ Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 row
 (20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
 invariance (not promised).
 
+### Flex Attention THD packed GQA at D48 (2026-12-18)
+
+Both BF16 and FP16 cases in `test_pack_gqa_varlen_d48_determinism` passed
+on SM100 and SM103. From `test/python`, run
+`python -m pytest -m L0 flex_attention/cutedsl/ -k d48_determinism`.
+
+| GPU | PyTorch | cuDNN | CuTe DSL | D48 replay and batch invariance |
+| --- | --- | --- | --- | --- |
+| SM100 | 2.11.0+cu130 | 9.19.0 | 4.8.0 | 2 passed |
+| B300 (SM103) | 2.12.1+cu130 | 9.20.0 | 4.9.0 | 2 passed |
+
+Both cases use a shared all-visible mask, four query heads, one KV head and
+`deterministic=True`. O, LSE, dQ, dK and dV matched the FP32 reference within
+tolerance. Their bytes matched across eight executions with fresh buffers
+and concurrent work, and when moving or duplicating a 257-token sequence
+among 37-token and empty neighbors.
+
 ### FROST KDA forward summary on GB200
 
 On GB200 (SM100), CUDA 13.0, cuDNN 9.19.0, PyTorch 2.8.0a0 and CuTe DSL 4.9.0,
