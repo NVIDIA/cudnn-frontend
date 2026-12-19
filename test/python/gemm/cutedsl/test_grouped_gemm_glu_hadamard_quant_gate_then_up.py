@@ -363,8 +363,12 @@ def test_canonical_rht_quant_small_golden(mode):
 @pytest.mark.parametrize("mode,discrete", [("row_bf16", False), ("row_fp4", False), ("col_fp4", True)])
 @pytest.mark.L0
 def test_canonical_rht_quant_sfb_warm_stress(monkeypatch, mode, discrete):
+    """Warm stress of the canonical GLU + RHT + quant kernel over its refilled input/SFB ring and epilogue buffers.
+
+    Any differing byte fails. The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress, stress_validation
+    from warm_stress import StressCase, Validation, assert_warm_stress
     from cudnn import grouped_gemm_glu_hadamard_quant_wrapper_sm100 as call
 
     monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", raising=False)
@@ -401,7 +405,7 @@ def test_canonical_rht_quant_sfb_warm_stress(monkeypatch, mode, discrete):
                 thread_blocks=2 * clusters,
                 refills_per_launch=1,
             ),
-            validation=stress_validation(next(iter(outputs.values())).device, cluster=2),
+            validation=Validation(False, "the calibration control is not run in this suite"),
         )
     finally:
         graph.reset()

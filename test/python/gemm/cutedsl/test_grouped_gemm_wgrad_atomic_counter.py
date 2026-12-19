@@ -317,9 +317,12 @@ def test_counter_claim_slot_warm_stress(monkeypatch, precision):
     releases to the leader. The references are independent of the counter path: the CLC path's output bytes, and the
     counter's final value, one claim per tile (per work unit of N tiles for the A-reuse MXFP8 kernel) plus each cluster's
     final empty claim. The TMA descriptors in front of the counter are rebuilt by the helper kernel on every launch and
-    are not part of the claim; they are not compared."""
+    are not part of the claim; they are not compared.
+
+    Any differing byte fails. The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", raising=False)
     config = ((256, 256), (2, 1))
@@ -359,7 +362,8 @@ def test_counter_claim_slot_warm_stress(monkeypatch, precision):
                 thread_blocks=2 * clusters,
                 refills_per_launch=(tiles + clusters) // clusters,
                 reference=reference,
-            )
+            ),
+            validation=Validation(False, "the calibration control is not run in this suite"),
         )
         print(report.text())
     finally:
