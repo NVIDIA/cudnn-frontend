@@ -63,6 +63,7 @@ _OFFERED = {
     "sdpa_bwd_sm89": 20635,
     "sdpa_bwd_sm89_f16_d64": 20636,
     "sdpa_bwd_d512_fp8": 20614,
+    "sdpa_bwd_sm100_d256_fp8": 20641,
     "sdpa_bwd_d512_mxfp8": 20615,
     "sdpa_bwd_sm120_fp8": 20616,
     "sdpa_bwd_sm120_mxfp8": 20617,
@@ -232,10 +233,12 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     assert all(p.mode is None and p.cpp_index is None for p in plans)
 
 
-@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), [20614]), ((10, 3), [20614]), ((12, 0), [20616])], ids=["sm107", "sm100", "sm103", "sm120"])
+@pytest.mark.parametrize(
+    "cc, want", [((10, 7), [20605]), ((10, 0), [20641, 20614]), ((10, 3), [20641, 20614]), ((12, 0), [20616])], ids=["sm107", "sm100", "sm103", "sm120"]
+)
 def test_d256_fp8_architecture_owner(cc, want):
     """The per-tensor FP8 d256 backward row (slot 5 -> 20605): one knob-less entry for an E4M3 ``sdpa_fp8_backward``
-    graph with FP8 gradients on Rubin; SM100/103 use 20614 and SM120 uses 20616."""
+    graph with FP8 gradients on Rubin; SM100/103 list the D256 chain (20641) ahead of 20614, and SM120 uses 20616."""
     assert any(s.name == "sdpa_bwd_sm107_fp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_fp8 is not registered (plan s7)"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)

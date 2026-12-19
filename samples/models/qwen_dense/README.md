@@ -2563,12 +2563,16 @@ gated_delta_net(q, k, v, g, beta, cu_seqlens, initial_state=<the layer's pool>, 
   of its own on the pool the part before left: the operation then plans each part's shape, not the whole prompt's.
 
 On the second row the block runs the reference chain's own functions around the call, token by token as the chain
-does. What serves each call of the layer in a pass on that row:
+does. One operation of the conv and of the beta / alpha projection is not made token by token: the last rounding to
+bf16 of each. It is elementwise, so a pass collects the values of its tokens in front of it, in the accumulation
+precision, and rounds them in one call for every 1,024 rows of the pass (`ROUNDING_GROUP_ROWS`): the bytes of the
+rounding token by token, at one call of it a group in place of one a token. What serves each call of the layer in a
+pass on that row:
 
 | call of a linear-attention layer | served by | why |
 |---|---|---|
 | recurrence | `cudnn.linear_attention.gated_delta_net`, one call a layer and pass | the public operation takes the rows of a pass and the pool as they are |
-| causal conv + SiLU, with its history | reference chain (`torch_ref.gdn_conv`), token by token | on this row the chain. cuDNN Frontend's causal-conv operation takes contiguous, aligned rows and a history buffer of its own and rounds once where the chain rounds every tap's product: the first row ("The conv and the gated norm on their entries") calls it, with a twin and a band of its own |
+| causal conv + SiLU, with its history | reference chain (`torch_ref.gdn_conv`), token by token, its last rounding once a group of tokens | on this row the chain. cuDNN Frontend's causal-conv operation takes contiguous, aligned rows and a history buffer of its own and rounds once where the chain rounds every tap's product: the first row ("The conv and the gated norm on their entries") calls it, with a twin and a band of its own |
 | beta / alpha projection | reference chain (`torch_ref.gdn_gates`) | no entry of cuDNN Frontend serves it apart from the fused step |
 | gated RMSNorm + 8-bit quantise | reference chain (`torch_ref.gdn_norm_quantize`) | on this row the chain. `cudnn.GatedNormQuantPrefill` serves the step at 1 to 16,384 rows a call: the first row calls it, with a twin and a band of its own |
 | 8-bit in-projection, out-projection (blocks of their own) | the decode step's rows at few rows of a pass and a graph of the sample's own behind them, where they serve; else the reference chain (`torch_ref.linear`) | the paragraphs "The two projections of a linear-attention layer" and "The graph of a projection" below |
@@ -2613,7 +2617,7 @@ pass, three of them on entries of cuDNN Frontend:
 | call of a linear-attention layer | served by | how it is called |
 |---|---|---|
 | causal conv + SiLU, with its history | `cudnn.ops.causal_conv1d`, one call a layer and pass | `causal_conv1d(x, weight, None, "silu", initial_states=<the history of the sequences' slots>, return_final_states=True)`: `x` is `[sequences, channels, tokens]` over one contiguous copy of the pass's conv rows, the history `[sequences, channels, 3]`; what the operation returns as the history behind the call is written back into the slots |
-| beta / alpha projection (the gate values) | reference code (`torch_ref.gdn_gates`), one call a layer and pass | no entry of cuDNN Frontend serves it apart from the fused step: it stays the chain's function, handed every row of the pass at once where the chain hands it one row a sequence, once a token. The function is row-wise and keeps no state; a checked pass holds its values to the chain's byte for byte (the line `gate values`, below). With `--reference-precision ieee-fp32` the row keeps the chain's calls, one a token |
+| beta / alpha projection (the gate values) | reference code (`torch_ref.gdn_gates`), one call a layer and pass | no entry of cuDNN Frontend serves it apart from the fused step: it stays the chain's function, handed every row of the pass at once where the chain hands it one row a sequence, once a token. The function is row-wise and keeps no state; a checked pass holds its values to the chain's byte for byte (the line `gate values`, below). With `--reference-precision ieee-fp32` the row keeps the chain's calls, one a token, their rounding once a group of tokens as on the row of the recurrence alone |
 | recurrence | `cudnn.linear_attention.gated_delta_net`, one call a layer and pass | the call described above, the same on both rows |
 | gated RMSNorm + 8-bit quantise | `cudnn.GatedNormQuantPrefill(device, 48, eps, bf16=True, quant="e4m3_static")`, one call a layer and pass | `entry(o, z, norm_weight, out_scale, codes, out)`: `o` the rows the recurrence returned, `z` the gate rows as the in-projection left them, the norm weight as stored, the scale as one fp32 element; `codes` and the bf16 rows `out` are buffers of the call |
 
@@ -2645,7 +2649,8 @@ value on the other side of a rounding: the recurrence such a value feeds stays f
 The one call is the row's way where the run accumulates in fp64, the default: the two sums of a row are then far
 closer than a bf16 step, and no value was seen to differ. Under fp32 accumulation (`--reference-precision ieee-fp32`)
 a few values in ten thousand come out on the other side of a rounding, so there the row keeps the chain's calls, one
-a token, at the chain's cost; the line then compares those calls with the twin's and says so.
+a token, with their rounding once a group of tokens as on the row of the recurrence alone; the line then compares
+those calls with the twin's and says so.
 
 Printed beside them and gated nowhere: the rms ratios against the chain's OWN rows and state, the conv's distance
 included; the shares of code bytes equal to the chain's; the largest ratio of one (sequence, value head) and of one

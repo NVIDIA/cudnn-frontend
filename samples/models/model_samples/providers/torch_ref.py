@@ -543,16 +543,20 @@ def gate_up_bound(qx, weight: Dequantized, rows_per_chunk: int = 4096):
     return value, error, gate, up
 
 
-def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
+def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
     """The causal conv of one token of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are
     ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, SiLU,
     one more rounding.  Moves the history of every slot on by the token, in place, and returns ``[rows, channels]`` in
-    ``acc``, every value a bf16 value."""
+    ``acc``, every value a bf16 value.  ``rounded=False`` leaves that last rounding to the caller and returns the SiLU's
+    values as they stand in front of it: for a pass that rounds the values of many tokens in one call of
+    :func:`round_bf16`, which is elementwise.  The history moves on all the same."""
     idx = slot_ids.long()
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
     conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
-    c = round_bf16(F.silu(conv)).to(acc)
+    c = F.silu(conv)
+    if rounded:
+        c = round_bf16(c).to(acc)
     history = slots.conv_storage
     for tap in range(history.shape[1] - 1):
         history[idx, tap] = history[idx, tap + 1]
@@ -579,15 +583,17 @@ def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -
     return round_bf16(F.silu(total)).transpose(1, 2).flatten(0, 1)
 
 
-def gdn_gates(hidden, p, acc) -> torch.Tensor:
+def gdn_gates(hidden, p, acc, rounded: bool = True) -> torch.Tensor:
     """The beta / alpha projection of the normed hidden rows: ``[rows, 2 V]`` in ``acc``, the beta logits first, every value
-    rounded to bf16.  Row-wise and without state: it reads no slot, no position and no history, so a row's value is a sum
-    over that row alone.  The chain of a decode step hands it one row a sequence; a caller that hands it every row of a
-    pass at once relies on the multiply summing a row's products to the same bf16 value at both row counts, which the
-    function does not state -- such a caller is held to the chain's values byte for byte (``tie_out``: the line
-    ``gate values``).  With ``acc`` fp64 the two sums are far closer than a bf16 step; with ``acc`` fp32 a few values
-    in ten thousand differ, so a caller keeps the chain's calls there."""
-    return round_bf16(hidden.to(acc) @ p.ba_weight.to(acc).T).to(acc)
+    rounded to bf16.  ``rounded=False`` leaves that rounding to the caller and returns the products as they stand in
+    front of it (:func:`gdn_conv`).  Row-wise and without state: it reads no slot, no position and no history, so a
+    row's value is a sum over that row alone.  The chain of a decode step hands it one row a sequence; a caller that
+    hands it every row of a pass at once relies on the multiply summing a row's products to the same bf16 value at both
+    row counts, which the function does not state -- such a caller is held to the chain's values byte for byte
+    (``tie_out``: the line ``gate values``).  With ``acc`` fp64 the two sums are far closer than a bf16 step; with
+    ``acc`` fp32 a few values in ten thousand differ, so a caller keeps the chain's calls there."""
+    ba = hidden.to(acc) @ p.ba_weight.to(acc).T
+    return round_bf16(ba).to(acc) if rounded else ba
 
 
 def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:

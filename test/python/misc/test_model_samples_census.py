@@ -3521,6 +3521,201 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
     assert len(coded) == 1 and torch.equal(coded[0].flatten(1).view(torch.int16), normed.view(torch.int16)), "the value the step's gated norm codes"
 
 
+def _prompt_layer(sequences, tokens, heads, seed=7):
+    """Made-up operands of a linear-attention layer for a prompt pass of ``sequences`` x ``tokens`` rows: one key head,
+    ``heads`` value heads two wide, a hidden width of 8, a history of three columns.  At ``1 << 15`` heads a row is
+    65,540 conv channels and 65,536 gate logits: wide enough to hold values within half an fp32 unit of a midpoint of
+    two bf16 values at both roundings the chain makes in front of the recurrence.  The rows ``x`` and the gate rows
+    ``z`` are views of one wider slab, as a layer's in-projection hands them.  -> ``(x, z, hidden, slot_ids, params,
+    slots)``, as a block of a pass takes them in front of its token count."""
+    from model_samples.providers import GdnParams, split_qkvz
+    from model_samples.state import RecurrentSlots
+
+    generator = torch.Generator().manual_seed(seed)
+    draw = lambda *shape, dtype=torch.bfloat16: torch.randn(*shape, generator=generator).to(dtype)  # noqa: E731
+    keys, width, hidden, taps, rows = 1, 2, 8, 3, sequences * tokens
+    channels = (2 * keys + heads) * width
+    params = GdnParams(
+        keys,
+        heads,
+        width,
+        draw(channels, taps + 1),
+        draw(heads, dtype=torch.float32) * 0.5,
+        draw(heads) * 0.5,
+        1 + 0.2 * draw(width),
+        draw(2 * heads, hidden) * hidden**-0.5,
+        torch.tensor([0.05]),
+        0.05,
+    )
+    x, z = split_qkvz(draw(rows, channels + heads * width), channels, heads, width)
+    slots = RecurrentSlots(torch.zeros(sequences + 1, heads, width, width), draw(sequences + 1, taps, channels))
+    return x, z, draw(rows, hidden), torch.arange(1, sequences + 1, dtype=torch.int32), params, slots
+
+
+def _chain_in_front_of_the_recurrence(x, hidden, slot_ids, p, history, tokens, acc):
+    """The reference chain in front of the recurrence for every token of a pass in turn, written out a second time: the
+    conv with its SiLU over the history, which moves on with the token, and the beta / alpha projection, each at the
+    decode step's shapes and each rounded to bf16 ONCE -- an fp64 value by this module's rounding in integer arithmetic,
+    an fp32 value by its cast.  ``history`` ``[slots, taps, channels]`` is read and not written.  -> ``(c [rows,
+    channels], ba [rows, 2 V], the history behind the pass, twice)``: the first two bf16, sequence by sequence;
+    ``twice`` counts, for the conv and for the logits, the values two roundings -- to fp32, then to bf16 -- take to
+    another bf16 value."""
+    import torch.nn.functional as F
+
+    bf16 = torch.bfloat16
+    once = _bf16_of_fp64_by_integers if acc == torch.float64 else (lambda t: t.to(bf16))
+    idx, history, weight = slot_ids.long(), history.clone(), p.conv_weight.float()
+    xs, hs = x.unflatten(0, (-1, tokens)), hidden.unflatten(0, (-1, tokens))
+    c, ba, twice = [], [], [0, 0]
+    for t in range(tokens):
+        taps = history.transpose(1, 2)[idx].float()
+        conv = (taps * weight[:, : taps.shape[-1]]).to(bf16).to(acc).sum(-1) + (xs[:, t].float() * weight[:, -1]).to(bf16).to(acc)
+        for at, (rounded, value) in enumerate(((c, F.silu(conv)), (ba, hs[:, t].to(acc) @ p.ba_weight.to(acc).T))):
+            rounded.append(once(value))
+            twice[at] += int((value.float().to(bf16) != rounded[-1]).sum())
+        history[idx] = torch.cat((history[idx][:, 1:], xs[:, t][:, None]), dim=1)
+    return torch.stack(c, dim=1).flatten(0, 1), torch.stack(ba, dim=1).flatten(0, 1), history, twice
+
+
+def _block_of_a_pass(entries, precision, handed, conv=None):
+    """A block of a prompt pass on stand-ins that compute nothing: the row of the operation alone, or -- ``entries`` --
+    the row that also runs the conv and the gated norm on entries.  ``handed`` is handed what the block passes the
+    operation, as the two tensors the chain forms in front of it: ``(c [rows, channels], ba [rows, 2 V])``.  ``conv``:
+    the rows the stand-in of the conv's entry returns."""
+    from types import SimpleNamespace
+
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import configs
+
+    def recurrence(self, q, k, v, g, beta, cu_seqlens, pool, slot_ids, a_log, dt_bias):
+        handed.append((torch.cat([q.flatten(1), k.flatten(1), v.flatten(1)], dim=1), torch.cat([beta, g], dim=1)))
+        return torch.zeros((q.shape[0], v.shape[1], v.shape[2]), dtype=torch.bfloat16)
+
+    class OperationAlone(fe.GatedDeltaNetPromptBlock):
+        _recurrence = recurrence
+
+    class OnEntries(fe.GdnPromptEntriesBlock):
+        _recurrence = recurrence
+
+        def _conv_rows(self, x, slot_ids, p, slots, sequences, tokens):
+            return conv
+
+        def _gated_norm(self, o, z, p):
+            width = p.value_heads * p.head_dim
+            return torch.zeros((o.shape[0], width), dtype=torch.bfloat16), torch.zeros((o.shape[0], width), dtype=torch.uint8)
+
+    cls = OnEntries if entries else OperationAlone
+    key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates" if entries else "fe.gated_delta_net+torch_ref.gdn_chains"
+    row = next(row for row in configs.PROMPT_PROVIDERS["linear_attention.prompt"] if row.key == key)
+    return cls(row, SimpleNamespace(norm_eps=1e-6), DeviceFacts((10, 0)), {"device": "cpu", "reference_precision": precision})
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+@pytest.mark.parametrize("group_rows, tokens", [(None, 11), (12, 12), (12, 11), (2, 11)])
+@pytest.mark.parametrize("entries", [False, True], ids=["operation", "entries"])
+def test_a_block_of_a_prompt_pass_hands_its_operation_the_chains_bytes_whatever_the_rounding_groups(monkeypatch, entries, group_rows, tokens, precision):
+    """A block of a prompt pass forms the chain's values in front of the operation token by token at the decode step's
+    shapes and leaves their last rounding to one call for a group of tokens (``fe.ROUNDING_GROUP_ROWS`` rows of the pass
+    at most).  What it hands the operation -- the conv's rows as queries, keys and values, and the beta / alpha logits
+    -- has the bytes of the chain token by token: of the chain written out here, with one rounding in integer
+    arithmetic, and of the chain's own functions as the decode step calls them.  Held for three sequences on made-up
+    rows wide enough that two roundings take another bf16 value at both sites, in both accumulation precisions, for
+    both blocks of a pass, with the pass inside one group, in whole groups, in groups and a part of one, and in groups
+    of one token where the sequences alone are more rows than a group.  The history of the conv behind the pass is the
+    chain's as well: the last columns of the history in front of it and the rows of the pass.  On the row of the
+    entries a run that accumulates in fp64 makes the logits in ONE call of the chain's function over the rows of the
+    pass, not token by token: they are held to the same bytes."""
+    from model_samples.providers import fe, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    sequences, acc, bf16 = 3, torch.float64 if precision == "fp64" else torch.float32, torch.bfloat16
+    if group_rows is not None:
+        monkeypatch.setattr(fe, "ROUNDING_GROUP_ROWS", group_rows)
+    assert max(1, fe.ROUNDING_GROUP_ROWS // sequences) == {None: 341, 12: 4, 2: 1}[group_rows], "the tokens of a group"
+
+    def same(a, b) -> bool:  # bf16 tensors of one shape, bit for bit
+        return a.dtype == b.dtype == bf16 and a.shape == b.shape and torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16))
+
+    x, z, hidden, slot_ids, params, slots = _prompt_layer(sequences, tokens, 1 << 15)
+    assert not x.is_contiguous() and x.shape == (sequences * tokens, params.qkv_channels), "the rows of the pass: a view of a wider slab"
+    before = slots.conv_storage.clone()
+    c, ba, history, twice = _chain_in_front_of_the_recurrence(x, hidden, slot_ids, params, before, tokens, acc)
+    if acc == torch.float64:
+        assert min(twice) > 0, "the control: among these rows two roundings take another neighbour, of the conv's values and of the logits"
+    else:
+        assert twice == [0, 0], "an fp32 value takes one rounding to bf16 either way"
+    # the chain's own functions, token by token as the decode step calls them, on a pool of their own
+    pool = RecurrentSlots(slots.state.clone(), before.clone())
+    xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
+    step_c = torch.stack([torch_ref.gdn_conv(xs[:, t], slot_ids, params, pool, acc).to(bf16) for t in range(tokens)], dim=1).flatten(0, 1)
+    step_ba = torch.stack([torch_ref.gdn_gates(hs[:, t], params, acc).to(bf16) for t in range(tokens)], dim=1).flatten(0, 1)
+    assert same(step_c, c) and same(step_ba, ba) and same(pool.conv_storage, history), "the chain's functions are the chain written out"
+    handed, conv = [], torch.randn(c.shape, generator=torch.Generator().manual_seed(3)).to(bf16)
+    out = _block_of_a_pass(entries, precision, handed, conv)(x, z, hidden, slot_ids, params, slots, tokens)
+    assert len(handed) == 1 and out.codes.shape == (sequences * tokens, params.value_heads * params.head_dim), "one call of the operation for the pass"
+    got_c, got_ba = handed[0]
+    assert same(got_ba, ba), "the beta / alpha logits: the chain's bytes, token by token"
+    if entries:  # the conv is its entry's: the rows it returned go on as they are, and the chain's conv never ran
+        assert same(got_c, conv) and same(slots.conv_storage, before)
+    else:
+        assert same(got_c, c), "the conv's rows: the chain's bytes, token by token"
+        assert same(slots.conv_storage, history), "the history behind the pass: the chain's"
+        taps = before.shape[1]
+        assert same(slots.conv_storage[1:], torch.cat((before[1:], xs), dim=1)[:, -taps:]) and same(slots.conv_storage[0], before[0])
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+@pytest.mark.parametrize("entries", [False, True], ids=["operation", "entries"])
+def test_the_roundings_of_a_prompt_pass_are_one_call_a_group_and_do_not_grow_with_its_tokens(monkeypatch, entries, precision):
+    """The chain's roundings of a block of a prompt pass, counted through a wrapper of the one function that makes them
+    (``torch_ref.round_bf16``).  A pass whose rows are one group hands it the values of all its tokens in one call a
+    site -- the conv's SiLU and the logits; on the row of the entries the logits alone -- whatever its token count: 2,
+    64 and 512 tokens of two sequences are the same number of calls.  A longer pass is one call a group and site, a
+    group ``fe.ROUNDING_GROUP_ROWS`` rows of the pass at most, so the largest pass is eight calls a site and no call
+    holds more than a group in the accumulation precision.  One site is not rounded by group: on the row of the
+    entries a run that accumulates in fp64 makes the logits in ONE call of the chain's function over the rows of the
+    pass, so their rounding is one call a pass, of the pass's rows, at every token count.  The gated norm behind the
+    operation, where the block makes it with the chain, is its one call for the pass, as before."""
+    from model_samples.providers import fe, torch_ref
+    from model_samples.qwen_dense import configs
+
+    sequences, heads, acc = 2, 4, torch.float64 if precision == "fp64" else torch.float32
+    assert fe.ROUNDING_GROUP_ROWS == 1024 and -(-configs.PASS_ROWS // fe.ROUNDING_GROUP_ROWS) == 8, "the group, and the groups of the largest pass"
+    real, seen = torch_ref.round_bf16, []
+    monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (seen.append((t.dtype, tuple(t.shape))), real(t))[1])
+
+    def roundings(tokens):
+        x, z, hidden, slot_ids, params, slots = _prompt_layer(sequences, tokens, heads)
+        seen.clear()
+        _block_of_a_pass(entries, precision, [], torch.zeros_like(x))(x, z, hidden, slot_ids, params, slots, tokens)
+        return list(seen), params
+
+    def expected(tokens, params):
+        per_group = fe.ROUNDING_GROUP_ROWS // sequences
+        groups = [min(per_group, tokens - first) for first in range(0, tokens, per_group)]
+        logits = [(acc, (sequences, group, 2 * heads)) for group in groups]
+        if entries:  # under fp64 accumulation one call of the chain's function for the pass: its rows as they stand
+            return [(acc, (sequences * tokens, 2 * heads))] if one_call else logits
+        silu = [(acc, (sequences, group, params.qkv_channels)) for group in groups]
+        return [call for pair in zip(silu, logits) for call in pair] + [(acc, (sequences * tokens, heads, params.head_dim))]
+
+    one_call = entries and acc == torch.float64  # the logits of the entries' row: one call of the chain's function for the pass, not one a group
+    sites = 1 if entries else 3  # the logits; on the row of the operation alone the conv's SiLU in front of them and the gated norm behind
+    for tokens in (2, 64, 512):
+        calls, params = roundings(tokens)
+        assert len(calls) == sites and calls == expected(tokens, params), tokens
+    calls, params = roundings(1300)  # 2,600 rows: two groups and a part of one
+    assert calls == expected(1300, params) and len(calls) == (1 if one_call else 3 if entries else 7), "one call a group and site, never one a token"
+    in_front = calls if entries else calls[:-1]
+    if one_call:
+        assert in_front == [(acc, (2600, 2 * heads))] and 2600 <= configs.PASS_ROWS, "the one call holds the rows of the pass, which a pass bounds"
+    else:
+        assert all(shape[0] * shape[1] <= fe.ROUNDING_GROUP_ROWS for _, shape in in_front), "no call holds more than a group"
+
+
 @pytest.mark.cpu_only_test
 def test_a_run_of_the_native_stack_through_its_last_line(monkeypatch, capsys, tmp_path):
     """The sample's ``main()`` with ``--stack native``, on stand-in providers, to its last line.  The kernel check runs without
