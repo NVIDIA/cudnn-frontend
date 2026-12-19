@@ -3425,6 +3425,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and not capabilities.is_fp8
                 and (knobs.split_kv or 1) > 1
                 and knobs.tile_m not in (16, 32)
+                and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
                 and (_mixed_fp8_kv(capabilities, facts) or _selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR)
             ):
                 return "SM120 paged KV split on a prefill tile requires FP16/BF16 K/V and a head shape other than the D256 template's"

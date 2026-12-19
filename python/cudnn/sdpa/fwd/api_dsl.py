@@ -7447,6 +7447,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 and not fp8_paged
                 and not self.thd
                 and self.tile_m not in _SM120_DECODE_Q_TILES
+                and _sm120_pick_flavor(int(self.q_desc.shape[3]), int(self.v_desc.shape[3]), False) not in _SM120_WIDE_F16_FLAVORS
                 and (
                     self.k_desc.dtype in _SM100_FP8_DTYPES
                     or _sm120_pick_flavor(int(self.q_desc.shape[3]), int(self.v_desc.shape[3]), False) == _SM120_D256_FLAVOR
