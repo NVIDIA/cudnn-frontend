@@ -370,15 +370,20 @@ def test_dglu_without_column_outputs_rejections():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("capability", [(9, 0), (12, 0)])
-def test_dglu_backward_rejects_other_gpus(monkeypatch, capability):
-    """cudnn.ops.grouped_gemm_dglu_backward runs on SM100-family GPUs only."""
+@pytest.mark.parametrize(
+    "capability,error,match",
+    [((9, 0), ValueError, "sfa_tensor"), ((12, 0), RuntimeError, "grouped_gemm_dglu_backward requires an SM90 or SM100")],
+    ids=["sm90-block-scaled", "sm120"],
+)
+def test_dglu_backward_rejects_other_gpus(monkeypatch, capability, error, match):
+    """cudnn.ops.grouped_gemm_dglu_backward runs on SM100-family GPUs and, for BF16 only, on SM90: block-scaled inputs on
+    SM90 raise ValueError naming the parameter, other GPUs RuntimeError."""
     import cudnn
     from cudnn.gemm.cutedsl.grouped.dglu import api
 
     monkeypatch.setattr(api, "get_compute_capability", lambda device_index=None: capability)
     problem = make_problem(ROUTINGS["uneven"], seed=5)
-    with pytest.raises(RuntimeError, match="grouped_gemm_dglu_backward requires SM100"):
+    with pytest.raises(error, match=match):
         cudnn.ops.grouped_gemm_dglu_backward(
             a_tensor=problem["a"],
             c_tensor=problem["c"],
