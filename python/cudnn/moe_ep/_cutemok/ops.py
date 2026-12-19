@@ -63,8 +63,8 @@ def schedule(
     if not isinstance(topk_all, torch.Tensor) or topk_all.ndim != 3:
         raise ValueError("topk_all must have shape (ep_size, num_local_tokens, topk)")
     ep_size, num_local_tokens, topk = topk_all.shape
-    if ep_size not in (1, 4, 8, 16, 32, 64):
-        raise ValueError("topk_all ep_size must be one of 1, 4, 8, 16, 32, 64")
+    if ep_size not in (1, 2, 4, 8, 16, 32, 64):
+        raise ValueError("topk_all ep_size must be one of 1, 2, 4, 8, 16, 32, 64")
     if num_local_tokens < 512 or num_local_tokens % 256 != 0:
         raise ValueError("topk_all num_local_tokens must be at least 512 and divisible by 256")
     if not 0 < topk <= 255:
