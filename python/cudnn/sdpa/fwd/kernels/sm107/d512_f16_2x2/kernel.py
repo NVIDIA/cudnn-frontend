@@ -78,6 +78,8 @@ from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
 import cuda.bindings.driver as _cuda_driver
 
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2.contract import RUNTIME_SCALE_SIGN as RUNTIME_SCALE_SIGN
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2.config import (
     CfgD512X2,
@@ -441,10 +443,6 @@ def _poll_wait(mb, phase):
     must take (see POLL_CROSS_PAIR_WAITS).  ``mb`` is the barrier's SMEM pointer (``MBarrier.smem_ptr`` /
     ``MBarrier[idx].smem_ptr``)."""
     wait_poll(mb, phase, tight_iters=POLL_TIGHT_ITERS, sleep_ns=POLL_SLEEP_NS)
-
-
-# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
-RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel

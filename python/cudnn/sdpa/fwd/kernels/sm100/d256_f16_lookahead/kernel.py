@@ -21,6 +21,9 @@ from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 from cudnn.sdpa.fwd.config_common import TemplateParams
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.contract import RUNTIME_SCALE_SIGN as RUNTIME_SCALE_SIGN
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.contract import TEMPLATE_NAME as TEMPLATE_NAME
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words, make_cfg_d256
 
@@ -377,8 +380,6 @@ SF_SLAB_BYTES = CFG.TILE_N * SF_ROW if NVFP4_KV else 0
 # both meet at named barrier CVT_TAIL_BAR_ID before a V tail is zeroed.
 CVT_WARPS = 2
 CVT_TAIL_BAR_ID = 4
-# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
-RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel

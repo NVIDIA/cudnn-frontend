@@ -11,6 +11,8 @@ The dense forward rows TransformerEngine reaches also run over its packed QKV la
 strided slices of one buffer, under a static and a runtime scale.
 """
 
+import re
+
 import pytest
 import torch
 
@@ -51,6 +53,9 @@ ORDERED_DQ = frozenset({"sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d256"}
 # Rows whose runtime-scale kernel applies a negative sign differently from the constant plan's compiled negative mode: a
 # negative value is checked against the reference only. A positive value is still byte-compared.
 SIGNED_BODY = frozenset({"sdpa_fwd_sm90_d128_multi_q"})
+
+# Refusing rows whose error must name an offered row that admits the same graph and serves any sign.
+NAMES_ANY_SIGN = frozenset({"sdpa_fwd_sm100_d512_role_split", "sdpa_bwd_sm100_d128_accumulation"})
 
 # Rows that keep a constant attn_scale: the SM80 bodies compiled for a later part and the cc 10.7 D256-geometry envelope.
 CONSTANT_SCALE_ROWS = (
@@ -225,8 +230,15 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
         pack[scale_t] = torch.tensor([scale], dtype=torch.float32)
         if (scale < 0 and "-" in refused) or (scale == 0 and "0" in refused):
             # A sign the row's constant admission refuses: refused at execute, never computed.
-            with pytest.raises(ValueError, match="attn_scale"):
+            with pytest.raises(ValueError, match="attn_scale") as refusal:
                 _run(g, pack, out, ws)
+            named = re.search(r"such as engine \d+ \((\w+)\), which serves any sign", str(refusal.value))
+            assert named or engine not in NAMES_ANY_SIGN, f"{engine}: the refusal names no any-sign engine: {refusal.value}"
+            if named:
+                # The named engine serves this graph at this scale.
+                ga, pa, oa, sa = case.graph(None, stats)
+                pa[sa] = torch.tensor([scale], dtype=torch.float32)
+                _check(_run(ga, pa, oa, _build(ga, named.group(1))), ref, f"{named.group(1)}, named by {engine}, scale {scale:+.4f}")
             continue
         got = _run(g, pack, out, ws)
         _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")

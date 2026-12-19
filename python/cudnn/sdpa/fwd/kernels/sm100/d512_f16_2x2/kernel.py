@@ -79,6 +79,8 @@ from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
 import cuda.bindings.driver as _cuda_driver
 
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2.contract import RUNTIME_SCALE_SIGN as RUNTIME_SCALE_SIGN
 from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2.contract import TEMPLATE_NAME as TEMPLATE_NAME
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.config_d512_2x2_common import CfgD512X2, d512_2x2_smem_bytes
@@ -360,10 +362,6 @@ _decode_payload_split = _split_h.decode_payload_split
 _bounds_for_tile_split = _split_h.bounds_for_tile_split
 _nomask_range_split = _split_h.nomask_range_split
 _partial_batch = _split_h.partial_batch
-
-
-# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
-RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel
