@@ -316,18 +316,18 @@ def test_exact_head_pair_admission(monkeypatch, d, dv, thd, served):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
-    "d,h_kv,dtype,native_first",
+    "d,h_kv,dtype",
     [
-        (64, 2, "BFLOAT16", True),
-        (128, 2, "HALF", True),
-        (128, 1, "BFLOAT16", True),
-        (128, 1, "HALF", False),
-        (64, 1, "BFLOAT16", False),
-        (96, 2, "BFLOAT16", False),
+        (64, 2, "BFLOAT16"),
+        (128, 2, "HALF"),
+        (128, 1, "BFLOAT16"),
+        (128, 1, "HALF"),
+        (64, 1, "BFLOAT16"),
+        (96, 2, "BFLOAT16"),
     ],
     ids=["d64-mha", "d128-mha-fp16", "d128-mqa-bf16", "d128-mqa-fp16", "d64-mqa", "d96-mha"],
 )
-def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, dtype, native_first):
+def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, dtype):
     """The (256, 256) body serves a smaller dense pair last: the rows native to that pair, when one accepts the graph,
     stay ahead of it."""
     import cudnn
@@ -338,9 +338,14 @@ def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, d
     facts = SdpaGraphFacts(is_backward=True, b=2, h_q=2, h_kv=h_kv, s_q=256, s_kv=256, d_qk=d, d_v=d, dtype=getattr(cudnn.data_type, dtype), device_cc=(10, 0))
     offered = {spec.name: 20_000 + i for i, spec in enumerate(engines.ENGINE_SPECS)}
     name_of = {engine_id: name for name, engine_id in offered.items()}
-    plans = [name_of[plan.engine_id] for plan in heuristics.recommend("A", facts, offered)]
-    assert plans[-1] == _ENGINE and plans.count(_ENGINE) == 1
-    assert (len(plans) > 1) == native_first, plans
+
+    def plans_for(offer):
+        return [name_of[plan.engine_id] for plan in heuristics.recommend("A", facts, offer)]
+
+    plans = plans_for(offered)
+    assert plans[-1] == _ENGINE and plans.count(_ENGINE) == 1, plans
+    native = plans_for({name: engine_id for name, engine_id in offered.items() if name != _ENGINE})
+    assert plans[:-1] == native, plans
 
 
 @pytest.mark.cpu_only_test
