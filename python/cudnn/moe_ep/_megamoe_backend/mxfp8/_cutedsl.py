@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUTLASS DSL compatibility gate for the MegaMoE MXFP8 kernels."""
+"""CUTLASS DSL compatibility gate for the MegaMoE kernels."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def require_megamoe_cutedsl() -> None:
     parsed = None if version is None else _parse_version(version)
     if parsed is not None and parsed < MEGAMOE_CUTEDSL_MIN_VERSION:
         raise RuntimeError(
-            "MegaMoE MXFP8 kernels require "
+            "MegaMoE kernels require "
             "nvidia-cutlass-dsl>=4.8.0; found "
             f"{version}. Other cuDNN Frontend APIs remain available with "
             "the package minimum of 4.5.0"

@@ -85,7 +85,7 @@ for the tested configurations. Different split counts can round differently.
 SM120 BSA backward is unsupported.
 
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
-and stateless training entries (`training_forward`, `training_backward`,
+and training entries (`training_forward`, `training_backward`,
 `training_wgrad`, `training_backward_with_wgrad`).
 The required settings below apply to this table. The `pygraph.custom_reduction`
 rows describe only the named reducer bodies and consumed graph outputs, not
@@ -157,6 +157,9 @@ arbitrary user callbacks.
 | `cudnn.ops.causal_conv1d`, `cu_seqlens`-packed width-four SiLU on the native route, including zero-length sequences | fprop (output, `W - 1` final state); bprop under `torch.use_deterministic_algorithms(True)`, bias-free (dX, dInitialState; dWeight reduces over all sequences: replay only) | BF16 with FP32 accumulation | Supported (H100 NVL, tested configurations) | SM100: Supported (B200, tested configurations); SM103: Unverified | Unverified |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | MXFP8 E4M3 or E5M2 operands, BF16 combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified on the current snapshot | Supported at EP1, EP2 and EP4 for the tested configurations |
+| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | BF16 operands, combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and EP2 |
+| `MoeEp.__call__`, `batch_invariant=True` | fprop | NVFP4, MXFP4 weights with MXFP8 E4M3 activations, NVFP4 or MXFP8 E4M3/E5M2 weights with BF16 activations | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and EP2 |
+| `MoeEp.__call__`, `batch_invariant=True` | fprop | MXFP4 weights and activations | Unsupported | Unsupported | Supported at EP1 and EP2 |
 | `MoeEp.__call__` (expert-parallel MoE inference), default mode | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
 | `MoeEp.training_forward`, default mode | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
 | `MoeEp.training_backward` | bprop | MXFP8 compute, FP32 dprob | Unsupported | Unverified (SM103 requires batch-invariant forward) | Unverified, including standalone combine with rank input deduplication |
@@ -798,12 +801,13 @@ for replay, batch-invariance, and stress-test results.
   belong to one cc 10.3 runtime and one cc 10.7 runtime: on cc 10.0 the
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
-- [Expert-parallel MoE](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/moe_ep.md) matches each token's BF16 main output
+- [Expert-parallel MoE](/operations/MoeGroupedMatmul/moe_ep) matches each token's BF16 main output
   across rollout and training forward when both instances set
   `MoeEpConfig(batch_invariant=True)`. Keep the GPU architecture, EP topology,
-  operand format (MXFP8 E4M3 or E5M2), activation, expert weights, ordered
-  expert IDs, routing scores and clamp fixed. Use BF16 combine, static
-  scheduling and enough receive capacity for every route. For BF16 and
+  operand format (BF16, MXFP8 E4M3 or E5M2), activation, expert weights, ordered
+  expert IDs, routing scores, top-k placement and clamp fixed. Use BF16 combine, static
+  scheduling and enough receive capacity for every route. FP4 and mixed formats
+  support rollout only. For MXFP8 execution with plain BF16 and
   FP32 inputs, rollout and training quantize the logical activation values,
   including the sign of a PyTorch negative view. The contract
   excludes saved training tensors, which depend on the routed rows.

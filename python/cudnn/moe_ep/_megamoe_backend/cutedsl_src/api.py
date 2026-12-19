@@ -177,11 +177,20 @@ class KernelClass(KernelComponent):
         ...
 
 
+class KernelFactory(ABC):
+    """Select a concrete kernel, leaving descriptor validation to its KernelClass."""
+
+    @abstractmethod
+    def __new__(cls, problem_desc: ProblemDesc, impl_desc: ImplDesc, **kwargs) -> KernelClass:
+        ...
+
+
 __all__ = [
     "Desc",
     "ImplDesc",
     "KernelClass",
     "KernelComponent",
+    "KernelFactory",
     "OptionalRequirement",
     "ProblemDesc",
     "RuntimeIntegerType",

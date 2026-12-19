@@ -438,11 +438,19 @@ def test_router_uses_independent_exact_physical_data_capacity():
     assert exact_router.logical_route_capacity == 10
     assert exact_router.worst_case_token_count == 384
 
+    # A capped non-BI pool keeps the logical overflow policy even when
+    # the actual distribution of expert counts fits the physical rows.
+    capped = {**problem, "max_recv_size_per_rank": 2, "data_token_capacity": 384}
+    router = _MetadataPushRouter(ProblemDesc(capped), ImplDesc(implementation))
+    assert router.capped_receive
+    assert router.logical_route_capacity == 2
+    assert router.worst_case_token_count == 384
     with pytest.raises(ValueError, match="must cover the padded logical"):
-        _MetadataPushRouter(
-            ProblemDesc({**problem, "data_token_capacity": 128}),
-            ImplDesc(implementation),
-        )
+        _MetadataPushRouter(ProblemDesc({**capped, "data_token_capacity": 128}), ImplDesc(implementation))
+    with pytest.raises(ValueError, match="batch_invariant"):
+        _MetadataPushRouter(ProblemDesc({**capped, "batch_invariant": True}), ImplDesc(implementation))
+    with pytest.raises(ValueError, match="batch_invariant"):
+        _MetadataPushRouter(ProblemDesc({**problem, "batch_invariant": True, "data_token_capacity": 128}), ImplDesc(implementation))
 
 
 @pytest.mark.cpu_only_test
@@ -456,9 +464,8 @@ def test_router_uses_independent_exact_physical_data_capacity():
         ("blackwell.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel", "Sm100MegaMoEMxfp8DgluKernel"),
     ],
 )
-def test_vendored_mega_kernels_keep_data_token_capacity_overlay(module_name, class_name):
-    # Each architecture's vendored copy carries its own overlay; an upstream
-    # sync that drops one copy must fail here rather than at kernel construction.
+def test_vendored_mega_kernels_support_data_token_capacity(module_name, class_name):
+    # Both architectures need the exact physical pool in forward and backward.
     from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import (
         require_megamoe_cutedsl,
     )
@@ -1371,7 +1378,7 @@ def test_inference_ep_asymmetric_overflow_policy(
 
 @pytest.mark.L1
 @pytest.mark.gpu_exclusive
-@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning"])
+@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning", "bi_format"])
 def test_inference_ep2_rejects_overflow_policy_mismatch(tmp_path, mismatch):
     world_size = 2
     _require_distributed_sm107(world_size)

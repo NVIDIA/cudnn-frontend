@@ -165,7 +165,7 @@ def pack_forward_weights(
     *,
     out: MoeEpForwardWeightStaging,
 ) -> MoeEpNativeForwardWeights:
-    """Standalone allocation-free forward weight materialization."""
+    """Materialize MXFP8 forward weights into caller-owned native storage."""
 
     from ._megamoe_backend.mxfp8._training_weights import materialize_forward
 
@@ -181,7 +181,7 @@ def pack_backward_weights(
     *,
     out: MoeEpBackwardWeightStaging,
 ) -> MoeEpNativeBackwardWeights:
-    """Standalone allocation-free backward weight materialization."""
+    """Materialize MXFP8 backward weights into caller-owned native storage."""
 
     from ._megamoe_backend.mxfp8._training_weights import materialize_backward
 
@@ -204,28 +204,30 @@ class MoeEp:
     exposed through read-only properties. There is no scalar-kwargs
     constructor or post-construction general reconfiguration surface.
 
-    The MegaMoE backend stages plain BF16/FP32 operands to the selected
-    MXFP8 format. Prequantized ``BlockScaledTensor`` operands must use that
-    same format. The default is E4M3. Select E5M2 with
+    For matching MXFP8 activations and weights, the backend stages plain
+    BF16/FP32 operands to the selected MXFP8 format. Prequantized
+    ``BlockScaledTensor`` operands must use that same format. The default
+    is E4M3. Select E5M2 with
     ``MoeEpDataPathConfig(operand_format=MoeFormat.MXFP8_E5M2)`` and
     ``batch_invariant=True``. Both use one E8M0 scale per 32 values. Final
     output is BF16. ``combine_format`` may be BF16 or MXFP8; forward MXFP8
     combine quantizes each FP32 route accumulator directly before top-k
-    reduction. The MegaMoE backend requires
-    ``apply_topk_in_fc1=True``.
-    Native NVFP4 operands and NVFP4 combine/output are not executable.
+    reduction. Matching MXFP8 operands require ``apply_topk_in_fc1=True``.
+    FP4 weights and mixed activation and weight formats support batch-invariant
+    inference only. Set ``activation_format`` to select a different activation
+    format from the weights' ``operand_format``.
 
     Set ``MoeEpConfig.batch_invariant=True`` on both rollout and training
     instances to obtain bitwise-identical BF16 output for the same token,
     ordered routes, routing weights and expert weights across batch sizes.
-    SM100, SM103 and SM107 each use an architecture-specific MXFP8 forward
-    kernel with BF16 combine and a full receive pool.
+    SM100, SM103 and SM107 support matching MXFP8 or BF16 forward calls
+    with BF16 combine and a full receive pool. Select
+    ``operand_format=MoeFormat.BF16`` for plain BF16 activations and weights.
 
     ``__call__`` is the inference-only forward surface. Training uses
-    :meth:`prepare_training`, :meth:`training_forward`, and
-    :meth:`training_backward`. Caller-owned output bundles carry all explicit
-    cross-phase state; the operator retains only private runtime and instance
-    scratch.
+    :meth:`prepare_training` and :meth:`training_forward`. Matching MXFP8
+    activation and weight formats also support :meth:`training_backward`.
+    Caller-owned output bundles carry all explicit cross-phase state.
 
     The backend is created lazily on the first supported forward call. Valid
     combinations outside the current backend capability matrix fail explicitly
@@ -245,7 +247,8 @@ class MoeEp:
     receive-pool rows. An explicit value ``P`` must satisfy ``P % 128 == 0``;
     the backend derives an operation-scoped logical route limit without
     shrinking the requested backing pool. ``None`` selects a static canonical
-    pool that covers both inference and training padding policies.
+    pool that covers both inference and training padding policies. BF16,
+    FP4 and mixed-format calls require this automatic pool.
     """
 
     def __init__(self, config: MoeEpConfig) -> None:
@@ -525,8 +528,8 @@ class MoeEp:
         ``fc1_weight=(E_local,H,2I)``, ``fc2_weight=(E_local,I,H)``, and
         ``topk_idx=topk_weights=(T,K)``.
 
-        Training callers must use :meth:`prepare_training` followed by the
-        stateless training methods.
+        For training outputs, use :meth:`prepare_training` followed by
+        :meth:`training_forward`.
         """
 
         with self._lifecycle_lock:
@@ -781,10 +784,6 @@ class MoeEp:
             verify_candidates_across_ranks,
             verify_state_across_ranks,
         )
-        from ._megamoe_backend.mxfp8._training_execute import (
-            launch_training_backward,
-            launch_training_forward,
-        )
 
         with self._lifecycle_lock:
             execution_state = self._execution_state
@@ -804,6 +803,7 @@ class MoeEp:
                     raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
                 if self._training_state is not None:
                     raise RuntimeError(f"autotune_{phase_name} must be called before " "prepare_training()")
+                self._require_mxfp8_training(f"autotune_{phase_name}")
                 if phase_name == "training_backward" and (grad_output is None or backward_weights is None):
                     raise TypeError("training backward autotune requires grad_output and " "backward_weights")
                 activation_device = torch.device(activation.device)
@@ -836,6 +836,11 @@ class MoeEp:
             candidate_configs: list[ResolvedMoeEpConfig] = []
             token_count = -1
             try:
+                from ._megamoe_backend.mxfp8._training_execute import (
+                    launch_training_backward,
+                    launch_training_forward,
+                )
+
                 if execution_state.backend is not None and execution_state.backend.device != device:
                     raise ValueError("MoeEp backend is bound to " f"{execution_state.backend.device}; cannot autotune " f"on {device}")
                 with torch.cuda.device(device):
@@ -1184,13 +1189,18 @@ class MoeEp:
     ) -> Mapping[str, torch.Tensor]:
         """Return stable instance-owned symmetric input/output buffers.
 
-        Later training calls on this instance may overwrite their contents.
+        BF16 exposes only ``output``. Later training calls on this instance
+        may overwrite these buffers.
         """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
             return self._training_state.public_symmetric_buffers()
+
+    def _require_mxfp8_training(self, operation: str) -> None:
+        if not self.config.data_path._uses_mxfp8_training_kernel:
+            raise NotImplementedError(f"{operation} requires matching MXFP8 activation and weight formats")
 
     def prepare_training(
         self,
@@ -1203,9 +1213,15 @@ class MoeEp:
     ]:
         """Collectively prepare private training runtime and return contracts.
 
-        ``device`` defaults to the current CUDA device. No weights are retained.
+        ``device`` defaults to the current CUDA device. MXFP8 training retains
+        no weights. BF16 training caches the latest versioned weight pair
+        and its kernel-ready representations for reuse.
         Stable symmetric input and final-output buffers are available through
         :meth:`training_symmetric_buffers`.
+
+        BF16 supports forward only. Use the default ``GATE_THEN_UP`` layout
+        and contiguous weight storage. The returned contracts describe the
+        instance's ``output`` and caller-owned ``fc1_preact`` and ``fc1_a``.
 
         Set ``enable_combine_wgrad=True`` on every EP rank to prepare the
         fused backward entry on Rubin with E4M3 operands. The mode is fixed for the
@@ -1231,8 +1247,17 @@ class MoeEp:
                     raise RuntimeError("MoeEp training is already prepared")
                 if not isinstance(enable_combine_wgrad, bool):
                     raise TypeError("enable_combine_wgrad must be a bool")
-                if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
-                    raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
+                if self.config.data_path.operand_format is MoeFormat.BF16:
+                    if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_THEN_UP:
+                        raise ValueError("BF16 prepare_training requires fc1_weight_layout=GATE_THEN_UP")
+                    if self.training_weight_storage_mode is not MoeEpNativeWeightStorageMode.CONTIGUOUS:
+                        raise NotImplementedError("BF16 prepare_training requires training_weight_storage_mode=CONTIGUOUS")
+                    if enable_combine_wgrad:
+                        raise NotImplementedError("BF16 supports training forward only and requires enable_combine_wgrad=False")
+                else:
+                    self._require_mxfp8_training("prepare_training")
+                    if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
+                        raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
                 resolved_device = _resolve_training_device(device)
                 _backend.validate_training_device(resolved, resolved_device)
             except BaseException as exc:
@@ -1297,8 +1322,9 @@ class MoeEp:
         *,
         out: MoeEpForwardWeightStaging,
     ) -> MoeEpNativeForwardWeights:
-        """Materialize source weights into caller-owned native storage."""
+        """Materialize MXFP8 source weights into caller-owned native storage."""
 
+        self._require_mxfp8_training("pack_forward_weights")
         resolved = self._execution_state.resolved_config
         validate_forward_source_weights(resolved, weights)
         from ._megamoe_backend.mxfp8._training_weights import materialize_forward
@@ -1315,8 +1341,9 @@ class MoeEp:
         *,
         out: MoeEpBackwardWeightStaging,
     ) -> MoeEpNativeBackwardWeights:
-        """Materialize source transpose weights into caller-owned storage."""
+        """Materialize MXFP8 source transpose weights into caller-owned storage."""
 
+        self._require_mxfp8_training("pack_backward_weights")
         resolved = self._execution_state.resolved_config
         validate_backward_source_weights(resolved, weights)
         from ._megamoe_backend.mxfp8._training_weights import materialize_backward
@@ -1333,10 +1360,21 @@ class MoeEp:
         topk_idx: torch.Tensor,
         topk_weights: torch.Tensor,
         *,
-        weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
+        weights: MoeEpForwardWeights | MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
         out: MoeEpTrainingForwardOutputs,
     ) -> torch.Tensor:
-        """Run forward sequentially on this instance's training CUDA stream."""
+        """Run forward sequentially on this instance's training CUDA stream.
+
+        For BF16, pass the same plain tensors as in :meth:`__call__`, wrapping
+        the gate-then-up FC1 and FC2 weights in ``MoeEpForwardWeights``.
+        Use ``training_symmetric_buffers()["output"]`` as ``out.output``.
+        Supply ``out.fc1_preact`` for raw gate/up values and ``out.fc1_a``
+        for routed activations. Leave the remaining fields unset. Run once
+        eagerly with the same versioned weights before CUDA Graph capture.
+        Keep those weights unchanged for replay.
+
+        MXFP8 requires kernel-native weights and the full forward output bundle.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
@@ -1345,6 +1383,43 @@ class MoeEp:
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device
+            if self.config.data_path.operand_format is MoeFormat.BF16:
+                if not isinstance(weights, MoeEpForwardWeights):
+                    raise TypeError("BF16 training weights must be a MoeEpForwardWeights")
+                request = validate_forward(
+                    execution_state.resolved_config,
+                    activation,
+                    weights.fc1,
+                    weights.fc2,
+                    topk_idx,
+                    topk_weights,
+                    validate_expert_ids=self.validation_mode == "strict",
+                )
+                self._get_backend(request)
+                validate_training_forward_outputs(out, self._training_requirements, device=device)
+                for name in ("fc1_sfa", "valid_route_counts", "expert_offsets"):
+                    if getattr(out, name) is not None:
+                        raise ValueError(f"BF16 training requires out.{name} to be None")
+                for name in self._training_requirements:
+                    if getattr(out, name).is_neg():
+                        raise ValueError(f"out.{name} must not be a negative view")
+                if out.output.data_ptr() != self._training_state.public_symmetric_buffers()["output"].data_ptr():
+                    raise ValueError("out.output must be the instance's symmetric output buffer from training_symmetric_buffers()")
+                validate_training_non_aliasing(
+                    {
+                        "activation": activation,
+                        "topk_idx": topk_idx,
+                        "topk_weights": topk_weights,
+                        "weights.fc1": weights.fc1,
+                        "weights.fc2": weights.fc2,
+                        "out.output": out.output,
+                        "out.fc1_preact": out.fc1_preact,
+                        "out.fc1_a": out.fc1_a,
+                    }
+                )
+                with torch.cuda.device(device):
+                    return self._training_state.training_forward(request, out)
+
             token_count = validate_training_input(
                 execution_state.resolved_config,
                 "activation",
@@ -1500,6 +1575,7 @@ class MoeEp:
     ):
         with self._lifecycle_lock:
             self._require_training_prepared()
+            self._require_mxfp8_training("training_backward_with_wgrad" if combined else "training_backward")
             assert self._training_state is not None
             prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
             if combined and not prepared_for_combine:
@@ -1638,6 +1714,7 @@ class MoeEp:
 
         with self._lifecycle_lock:
             self._require_training_prepared()
+            self._require_mxfp8_training("training_wgrad")
             assert self._training_state is not None
             if getattr(self._training_state, "combine_prepared", None) is not None:
                 raise RuntimeError("a fused training instance requires training_backward_with_wgrad")

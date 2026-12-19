@@ -139,6 +139,11 @@ def create_backend(
 ) -> MoeEpBackend:
     """Create the default backend without an allocation-only fallback."""
 
+    if not config.public_config.data_path._uses_mxfp8_training_kernel:
+        from ._megamoe_backend._bi_forward import BatchInvariantForwardBackend
+
+        return BatchInvariantForwardBackend(config, device)
+
     from ._megamoe_backend.mxfp8._backend import Mxfp8Backend
 
     return Mxfp8Backend(config, device)

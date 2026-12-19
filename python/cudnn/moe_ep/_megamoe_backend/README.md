@@ -1,7 +1,15 @@
 # MegaMoE backend
 
-The private backend provides MXFP8 execution for `cudnn.moe_ep` on Rubin
-SM107 and Blackwell SM100/SM103.
+The private backend implements `cudnn.MoeEp` on Rubin SM107 and Blackwell
+SM100/SM103. The `mxfp8` package handles matched MXFP8 activation and
+weight formats. `_bi_forward.py` manages BF16 training forward and rollout
+for BF16, FP4 and mixed formats. `_bi_weights.py` converts logical weights
+and scales to the corresponding kernel layouts.
+
+The vendored `BatchInvariantMegaMoE` factory is private. The public
+`MoeEpConfig.batch_invariant` flag selects it. `MoeEp.__call__` disables
+training stores and `MoeEp.training_forward` enables them. Callers do
+not need to choose a kernel or manage its peer mapper.
 
 ## Capability
 

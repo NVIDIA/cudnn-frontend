@@ -497,6 +497,7 @@ class Mxfp8InputAdapter:
                 padded_activation_sf,
                 topk_indices,
                 topk_weights,
+                batch_invariant=True,
             )
         else:
             topk_indices[token_count:].fill_(-1)
