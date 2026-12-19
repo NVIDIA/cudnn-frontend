@@ -1151,3 +1151,20 @@ def test_sm100_line_parts_load_their_own_template_modules(order):
     assert mods[(10, 0)] is _load_sm100_kernel_module((128, 128), params)
     assert mods[(10, 3)] is not mods[(10, 0)] and mods[(10, 3)].compile is not mods[(10, 0)].compile
     assert all(_load_sm100_kernel_module((128, 128), params, part=cc) is mods[cc] for cc in order)
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_paged_dense_q_split_runs_behind_unsplit():
+    """SM120 half dense-Q prefill over paged K/V lists the unsplit plan first and its split behind it, so placement keys on the
+    unsplit launch; THD queries, the D256 template and mixed FP8 K/V are not this rule's."""
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    base = dict(has_paged_kv=True, page_size=16, padded=True, device_cc=(12, 0), device_sm_count=188, b=1, h_q=8, h_kv=8, s_q=64, s_kv=32768)
+    for d, causal in product((64, 128), (False, True)):
+        f = _facts(**base, d_qk=d, d_v=d, causal=causal, bottom_right=causal)
+        sets = heur._knob_sets(spec, f)
+        assert (sets[0].split_kv or 1) == 1, (d, causal)
+        assert any((k.split_kv or 1) > 1 for k in sets), (d, causal)
+        assert heur._sm120_paged_dense_q_prefill_split(spec.capabilities, f)
+        for other in (dict(thd=True), dict(d_qk=256, d_v=256), dict(kv_dtype=cudnn.data_type.FP8_E4M3)):
+            assert not heur._sm120_paged_dense_q_prefill_split(spec.capabilities, replace(f, **other)), other

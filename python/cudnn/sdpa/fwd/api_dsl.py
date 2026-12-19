@@ -7447,8 +7447,12 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 and not fp8_paged
                 and not self.thd
                 and self.tile_m not in _SM120_DECODE_Q_TILES
-                and _sm120_pick_flavor(int(self.q_desc.shape[3]), int(self.v_desc.shape[3]), False) not in _SM120_WIDE_F16_FLAVORS,
-                "SM120 paged KV split requires a decode tile (tile_m=16 or 32), a D512/D576 tile, or THD queries",
+                and _sm120_pick_flavor(int(self.q_desc.shape[3]), int(self.v_desc.shape[3]), False) not in _SM120_WIDE_F16_FLAVORS
+                and (
+                    self.k_desc.dtype in _SM100_FP8_DTYPES
+                    or _sm120_pick_flavor(int(self.q_desc.shape[3]), int(self.v_desc.shape[3]), False) == _SM120_D256_FLAVOR
+                ),
+                "SM120 paged KV split on a prefill tile requires FP16/BF16 K/V and a head shape other than the D256 template's",
             )
             self._not_implemented_error_if(not self.seq_kv_lens_present, "SM120 paged KV requires device KV lengths")
             self._value_error_if(
@@ -7855,6 +7859,11 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 self.thd and (not self.paged or self._fp8 or self.flavor is not None or decode_tile or self.thd_stats_padded or self.batch_invariant),
                 "split_kv > 1 over THD queries runs on the FP16/BF16 general tile over paged K/V with ragged Stats",
             )
+            # Every non-THD SM120 split grid except the flat D512/D576 one puts batch * split_kv on gridDim.y.
+            self._not_implemented_error_if(
+                not self.thd and self.flavor not in _SM120_WIDE_F16_FLAVORS and int(self.q_desc.shape[0]) * self.split_kv > 65535,
+                "SM120 split_kv > 1 launches batch * split_kv on gridDim.y, at most 65535",
+            )
             self._value_error_if(
                 self.has_sink
                 and self._fp8
@@ -7882,8 +7891,16 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             self._value_error_if(
                 (self.seq_kv_lens_present or self.seq_q_lens_present)
                 and not self.thd
-                and not (self.paged and (decode_tile or self.flavor in _SM120_WIDE_F16_FLAVORS or (self._fp8 and self._pertensor))),
-                "split_kv > 1 with device lengths requires a native paged decode, D512/D576 or per-tensor FP8 tile",
+                and not (
+                    self.paged
+                    and (
+                        decode_tile
+                        or self.flavor in _SM120_WIDE_F16_FLAVORS
+                        or (self._fp8 and self._pertensor)
+                        or not (self._fp8 or self._mixed_fp8_kv or self.flavor == _SM120_D256_FLAVOR)
+                    )
+                ),
+                "split_kv > 1 with device lengths requires a native paged decode, D512/D576, per-tensor FP8 or FP16/BF16 general tile",
             )
         self._value_error_if(
             self.softmax_precision is not None,
