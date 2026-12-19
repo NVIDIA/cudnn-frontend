@@ -12,7 +12,7 @@ from typing import Tuple, Union
 
 import torch
 
-from ._math import ceil_div
+from ._math import ceil_div, positive_fp32
 
 
 class MoeFormat(str, Enum):
@@ -359,15 +359,251 @@ class MoeEpBackwardWeightStaging:
 
 
 @dataclass(frozen=True)
-class MoeEpTrainingForwardOutputs:
-    """Forward destinations, including the instance's symmetric output buffer."""
+class MoeEpNvfp4ForwardWeights:
+    """Logical NVFP4 forward weights ``[E, 2I, H]`` and ``[E, H, I]`` with per-expert scales."""
 
-    fc1_preact: torch.Tensor
+    fc1: BlockScaledTensor
+    fc2: BlockScaledTensor
+    input_norm: torch.Tensor
+    fc1_norm_const: torch.Tensor
+    fc31_alpha: torch.Tensor
+    fc2_alpha: torch.Tensor
+
+    def __post_init__(self):
+        if not isinstance(self.fc1, BlockScaledTensor) or not isinstance(self.fc2, BlockScaledTensor):
+            raise TypeError("fc1 and fc2 must be BlockScaledTensor instances")
+        if self.fc1.format is not MoeFormat.NVFP4 or self.fc2.format is not MoeFormat.NVFP4:
+            raise ValueError("MoeEpNvfp4ForwardWeights requires MoeFormat.NVFP4 matrices")
+        if len(self.fc1.shape) != 3 or len(self.fc2.shape) != 3 or self.fc1.axis != 2 or self.fc2.axis != 2:
+            raise ValueError("MoeEpNvfp4ForwardWeights requires 3D K-packed (axis=2) NVFP4 matrices")
+        if self.fc2.device != self.fc1.device:
+            raise ValueError(f"FC1 ({self.fc1.device}) and FC2 ({self.fc2.device}) NVFP4 weights must reside on one device")
+        experts, gateup, hidden = self.fc1.shape
+        if gateup % 2 or self.fc2.shape != (experts, hidden, gateup // 2):
+            raise ValueError("inconsistent FC1 and FC2 NVFP4 weight geometry")
+        if self.fc1.scale.is_neg() or self.fc2.scale.is_neg():
+            raise ValueError("NVFP4 weight scale tensors must not be lazy-negative views")
+        for name in ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha"):
+            value = getattr(self, name)
+            if value.dtype != torch.float32 or value.device != self.fc1.device or (value.numel() != 1 if name == "input_norm" else value.shape != (experts,)):
+                raise ValueError(f"invalid checkpoint scale {name}")
+            if self.fc1.device.type != "cuda" and not bool((torch.isfinite(value) & (value > 0)).all()):
+                raise ValueError(f"{name} must contain finite positive checkpoint scales")
+        if self.fc1.device.type == "cuda":
+            combined = torch.cat((self.input_norm.reshape(1), self.fc1_norm_const, self.fc31_alpha, self.fc2_alpha))
+            torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
+
+    @classmethod
+    def from_trtllm(cls, view, input_norm, *, input_channel_scale):
+        """Import a checkpoint view and the owning module's optional fc31_act_scale."""
+        if input_channel_scale is not None or getattr(view, "fc31_act_scale", None) is not None:
+            raise ValueError("NVFP4 training does not implement the input channel scale gradient")
+
+        def decode(data, sf, gate_up):
+            if data.ndim != 3 or data.dtype not in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)):
+                raise ValueError("expected a rank-3 packed NVFP4 weight payload")
+            experts, rows, k_bytes = data.shape
+            cols = k_bytes // 8
+            row_tiles, col_tiles = ceil_div(rows, 128), ceil_div(cols, 4)
+            sf_bytes = row_tiles * col_tiles * 512
+            if sf.dtype not in (torch.uint8, torch.float8_e4m3fn) or sf.ndim != 2 or sf.shape[0] != experts or sf.shape[1] < sf_bytes:
+                raise ValueError(f"expected a flat E4M3 scale carrier per expert with at least {sf_bytes} bytes")
+            if sf.is_neg():
+                raise ValueError("NVFP4 weight scale tensors must not be lazy-negative views")
+            raw = sf.view(torch.uint8)[:, :sf_bytes]
+            logical = raw.reshape(experts, row_tiles, col_tiles, 32, 4, 4).permute(0, 1, 4, 3, 2, 5)
+            logical = logical.reshape(experts, row_tiles * 128, col_tiles * 4)[:, :rows, :cols]
+            data = data.view(torch.uint8)
+            if gate_up:
+
+                def separate(t):
+                    return t.reshape(experts, rows // 32, 2, 16, -1).transpose(1, 2).reshape(experts, rows, -1)
+
+                data, logical = separate(data), separate(logical)
+            return BlockScaledTensor(data.contiguous(), logical.contiguous().view(torch.float8_e4m3fn), MoeFormat.NVFP4, (experts, rows, 2 * k_bytes))
+
+        return cls(
+            decode(view.fc1_weight, view.fc1_weight_sf, True),
+            decode(view.fc2_weight, view.fc2_weight_sf, False),
+            input_norm,
+            view.fc1_norm_const,
+            view.fc31_alpha,
+            view.fc2_alpha,
+        )
+
+
+@dataclass(frozen=True)
+class MoeEpNvfp4FusedForwardWeights:
+    """TRT-native 16-row interleaved gate/up and SM100 F8_128x4 scale atoms, ready for TMA."""
+
+    fc1_weight: torch.Tensor
+    fc1_weight_sf: torch.Tensor
+    fc2_weight: torch.Tensor
+    fc2_weight_sf: torch.Tensor
+    input_norm: torch.Tensor
+    fc1_norm_const: torch.Tensor
+    fc31_alpha: torch.Tensor
+    fc2_alpha: torch.Tensor
+
+    def __post_init__(self):
+        e, n, b = self.fc1_weight.shape
+        h, i = 2 * b, n // 2
+        if min(e, h, i) < 1 or n != 2 * i:
+            raise ValueError("expected nonempty native FC1 weights with 2I rows")
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        valid_payload = (torch.uint8, fp4_dtype) if fp4_dtype is not None else (torch.uint8,)
+        for payload, sf, rows, width in ((self.fc1_weight, self.fc1_weight_sf, 2 * i, h), (self.fc2_weight, self.fc2_weight_sf, h, i)):
+            if (
+                h % 128
+                or i % 128
+                or payload.shape != (e, rows, width // 2)
+                or sf.shape != (e, rows * width // 16)
+                or payload.dtype not in valid_payload
+                or sf.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            ):
+                raise ValueError("invalid TRT-native NVFP4 matrix or scale geometry")
+            for t in (payload, sf):
+                if t.is_neg():
+                    raise ValueError("TRT-native weight and scale banks must not be lazy-negative views")
+                if not t.is_contiguous() or t.device != self.fc1_weight.device or t.data_ptr() % 16:
+                    raise ValueError("TRT-native weight and scale banks must be contiguous, colocated and 16-byte aligned")
+        for name in ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha"):
+            v = getattr(self, name)
+            if v.device != self.fc1_weight.device or v.dtype != torch.float32 or (v.numel() != 1 if name == "input_norm" else v.shape != (e,)):
+                raise ValueError(f"invalid checkpoint scale {name}")
+            if self.fc1_weight.device.type != "cuda" and not bool((torch.isfinite(v) & (v > 0)).all()):
+                raise ValueError(f"{name} must contain finite positive checkpoint scales")
+        if self.fc1_weight.device.type == "cuda":
+            combined = torch.cat((self.input_norm.reshape(1), self.fc1_norm_const, self.fc31_alpha, self.fc2_alpha))
+            torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
+
+    @classmethod
+    def from_trtllm(cls, view, input_norm, *, input_channel_scale):
+        """Wrap an existing TRT-LLM Blackwell MoE weight view with an input global scale.
+
+        Rejects ``input_channel_scale`` / ``view.fc31_act_scale`` because NVFP4 training
+        does not implement an input-channel scale gradient.
+        """
+        if input_channel_scale is not None or getattr(view, "fc31_act_scale", None) is not None:
+            raise ValueError("NVFP4 training does not implement the input channel scale gradient")
+        return cls(view.fc1_weight, view.fc1_weight_sf, view.fc2_weight, view.fc2_weight_sf, input_norm, view.fc1_norm_const, view.fc31_alpha, view.fc2_alpha)
+
+    @classmethod
+    def from_logical(cls, weights: MoeEpNvfp4ForwardWeights):
+        """Pack logical K-axis ``MoeEpNvfp4ForwardWeights`` into TRT-native fused layout.
+
+        Requires ``H`` and ``I`` divisible by 128 on an SM100-family GPU with CuTeDSL
+        support. Materialize once per weight version before CUDA Graph capture.
+        """
+        if not isinstance(weights, MoeEpNvfp4ForwardWeights):
+            raise TypeError(f"expected MoeEpNvfp4ForwardWeights, got {type(weights).__name__}")
+        from ._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 MegaMoE weight packing", weights.fc1.device if weights.fc1.device.type == "cuda" else None)
+        from ._nvfp4_fused import make_native_banks, pack_weights
+
+        e, n, b = weights.fc1.data.shape
+        banks = make_native_banks(e, 2 * b, n // 2, weights.fc1.device)
+        pack_weights(weights, banks)
+        (w1, s1), (w2, s2) = banks
+        return cls(w1, s1.view(e, -1), w2, s2.view(e, -1), weights.input_norm, weights.fc1_norm_const, weights.fc31_alpha, weights.fc2_alpha)
+
+    @classmethod
+    @torch.no_grad()
+    def from_master_2d(
+        cls,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        *,
+        input_norm: torch.Tensor | None = None,
+        fc1_norm_const: torch.Tensor | None = None,
+        w1_norm: float | None = None,
+        w2_norm: float | None = None,
+    ):
+        """Quantize BF16/FP16/FP32 CUDA master weights ``[E, 2I, H]`` and ``[E, H, I]`` into native fused layout.
+
+        Requires C-contiguous, 16-byte-aligned CUDA tensors on one SM100-family GPU with
+        ``E > 0`` and ``H, I > 0`` divisible by 128. Optional ``input_norm`` (1-element) and
+        ``fc1_norm_const`` (``E``-element) tensors are converted to ``float32`` on ``w1.device``
+        and must contain finite positive values (validated asynchronously on CUDA). Optional
+        ``w1_norm`` / ``w2_norm`` supply explicit positive FP32 global scales; when omitted,
+        auto-amax 2D block scaling is computed on device.
+        """
+        if (
+            not isinstance(w1, torch.Tensor)
+            or not isinstance(w2, torch.Tensor)
+            or w1.ndim != 3
+            or w2.ndim != 3
+            or w1.device.type != "cuda"
+            or w2.device != w1.device
+            or w1.shape[1] % 2 != 0
+            or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2)
+        ):
+            raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
+        e, two_i, h = w1.shape
+        i = two_i // 2
+        if min(e, i, h) < 1 or h % 128 or i % 128:
+            raise ValueError("invalid TRT-native NVFP4 matrix or scale geometry")
+        if input_norm is not None:
+            if not isinstance(input_norm, torch.Tensor) or input_norm.numel() != 1:
+                raise ValueError("input_norm must be a 1-element torch.Tensor")
+            if input_norm.is_neg():
+                raise ValueError("input_norm must not be a lazy-negative view")
+        if fc1_norm_const is not None:
+            if not isinstance(fc1_norm_const, torch.Tensor) or fc1_norm_const.numel() != e:
+                raise ValueError(f"fc1_norm_const must be a torch.Tensor with {e} elements")
+            if fc1_norm_const.is_neg():
+                raise ValueError("fc1_norm_const must not be a lazy-negative view")
+        w1_norm_f = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
+        w2_norm_f = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
+        dev = w1.device
+        from ._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
+        from cudnn.ops import nvfp4_weight_2d_quantize_forward
+
+        in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
+        a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
+        enc1 = None if w1_norm_f is None else torch.tensor([w1_norm_f], dtype=torch.float32, device=dev)
+        enc2 = None if w2_norm_f is None else torch.tensor([w2_norm_f], dtype=torch.float32, device=dev)
+        w1 = w1.resolve_neg()
+        w2 = w2.resolve_neg()
+        q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=False, swizzle_scales=True, gate_up_interleave=True)
+        q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=False, swizzle_scales=True, gate_up_interleave=False)
+        fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
+        fc2_alpha = (q2["decode_scale"] / a1_norm).to(torch.float32)
+        return cls(
+            q1["packed_tensor"].view(torch.uint8),
+            q1["scale_tensor"].view(e, -1),
+            q2["packed_tensor"].view(torch.uint8),
+            q2["scale_tensor"].view(e, -1),
+            in_norm,
+            a1_norm,
+            fc31_alpha,
+            fc2_alpha,
+        )
+
+
+@dataclass(frozen=True)
+class MoeEpTrainingForwardOutputs:
+    """Caller-owned forward destinations, including the instance's symmetric output buffer.
+
+    MXFP8 training populates ``fc1_preact``, ``output``, ``fc1_a``, ``fc1_sfa``,
+    ``valid_route_counts``, and ``expert_offsets``. NVFP4 MegaMoE training also populates
+    ``saved_a``, ``saved_sfa``, ``route_slots``, and ``activation_norms`` (and omits
+    ``fc1_preact``, ``saved_a``, and ``saved_sfa`` when ``recompute_fc1=True``).
+    """
+
+    fc1_preact: torch.Tensor | None = None
     output: torch.Tensor | None = None
     fc1_a: torch.Tensor | None = None
     fc1_sfa: torch.Tensor | None = None
     valid_route_counts: torch.Tensor | None = None
     expert_offsets: torch.Tensor | None = None
+    saved_a: torch.Tensor | None = None
+    saved_sfa: torch.Tensor | None = None
+    route_slots: torch.Tensor | None = None
+    activation_norms: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -480,6 +716,8 @@ __all__ = [
     "MoeEpNativeWeight",
     "MoeEpNativeWeightLayout",
     "MoeEpNativeWeightStorageMode",
+    "MoeEpNvfp4ForwardWeights",
+    "MoeEpNvfp4FusedForwardWeights",
     "MoeEpTrainingBackwardOutputs",
     "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",

@@ -91,7 +91,33 @@ class MoeEpParallelConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpDataPathConfig:
-    """Formats, top-k placement, FC1 source layout, and clamp semantics."""
+    """Formats, top-k placement, FC1 source layout, clamp, and NVFP4 MegaMoE options.
+
+    Attributes:
+        output_format: Output activation format (default ``MoeFormat.BF16``).
+        combine_format: Combine reduction format (default ``MoeFormat.BF16``).
+        apply_topk_in_fc1: Apply top-k routing probabilities inside FC1 (default ``True``).
+        fc1_weight_layout: Logical FC1 weight layout (``GATE_THEN_UP`` for NVFP4;
+            ``GATE_UP_INTERLEAVED_32`` for MXFP8 training).
+        gate_up_clamp: Optional positive finite SwiGLU clamp limit.
+        operand_format: MXFP8 operand format (``MoeFormat.MXFP8`` E4M3 default, or
+            ``MoeFormat.MXFP8_E5M2``; only used when ``compute_format=MoeFormat.MXFP8``).
+        compute_format: Compute quantization format (``MoeFormat.MXFP8`` default, or
+            ``MoeFormat.NVFP4`` for SM100-family NVFP4 MegaMoE).
+        nvfp4_fused_forward: Enable the fused TRT-derived SM100 NVFP4 MegaMoE forward
+            (requires ``compute_format=MoeFormat.NVFP4``).
+        fc1_ring_slots: Bounded FC1 ring size in token blocks for fused NVFP4 forward.
+            ``None`` (default) auto-enables ``max(32, min_ring + 8)`` whenever
+            ``fc1_ring_overlap=True`` and the ring shrinks intermediate pools; ``0``
+            disables the ring; a positive integer requests at least that many slots
+            (requires ``compute_format=MoeFormat.NVFP4``, ``nvfp4_fused_forward=True``,
+            and ``fc1_ring_overlap=True``).
+        fc1_ring_overlap: Allow overlapped FC1/FC2 phase scheduling inside fused NVFP4
+            forward (default ``True``; setting ``False`` disables the FC1 ring).
+        recompute_fc1: Omit saved FC1 preactivations and post-SwiGLU activations from the
+            forward record to reduce saved-activation memory (requires
+            ``nvfp4_fused_forward=True``).
+    """
 
     output_format: MoeFormat = MoeFormat.BF16
     combine_format: MoeFormat = MoeFormat.BF16
@@ -99,14 +125,41 @@ class MoeEpDataPathConfig:
     fc1_weight_layout: MoeEpFc1WeightLayout = MoeEpFc1WeightLayout.GATE_THEN_UP
     gate_up_clamp: float | None = None
     operand_format: MoeFormat = MoeFormat.MXFP8
+    compute_format: MoeFormat = MoeFormat.MXFP8
+    nvfp4_fused_forward: bool = False
+    fc1_ring_slots: int | None = None
+    fc1_ring_overlap: bool = True
+    recompute_fc1: bool = False
 
     def __post_init__(self) -> None:
+        if self.compute_format not in (MoeFormat.MXFP8, MoeFormat.NVFP4) or not isinstance(self.compute_format, MoeFormat):
+            raise ValueError("compute_format must be MoeFormat.MXFP8 or MoeFormat.NVFP4")
+        if type(self.nvfp4_fused_forward) is not bool:
+            raise ValueError("nvfp4_fused_forward must be a bool")
+        if self.nvfp4_fused_forward and self.compute_format is not MoeFormat.NVFP4:
+            raise ValueError("nvfp4_fused_forward requires compute_format=MoeFormat.NVFP4")
+        if self.fc1_ring_slots is not None and (type(self.fc1_ring_slots) is not int or self.fc1_ring_slots < 0):
+            raise ValueError("fc1_ring_slots must be None or a non-negative integer")
+        if type(self.fc1_ring_overlap) is not bool:
+            raise TypeError("fc1_ring_overlap must be a bool")
+        if self.nvfp4_fused_forward and self.fc1_ring_slots and not self.fc1_ring_overlap:
+            raise ValueError("the native FC1 ring executes inside the overlapped MegaMoE kernel")
+        if self.fc1_ring_slots and self.compute_format is not MoeFormat.NVFP4:
+            raise ValueError("fc1_ring_slots requires compute_format=MoeFormat.NVFP4")
+        if self.fc1_ring_slots and not self.nvfp4_fused_forward:
+            raise ValueError("fc1_ring_slots requires nvfp4_fused_forward=True")
+        if type(self.recompute_fc1) is not bool:
+            raise TypeError("recompute_fc1 must be a bool")
+        if self.recompute_fc1 and not self.nvfp4_fused_forward:
+            raise ValueError("recompute_fc1 requires nvfp4_fused_forward=True")
         for name in ("operand_format", "output_format", "combine_format"):
             value = getattr(self, name)
             if not isinstance(value, MoeFormat):
                 raise TypeError(f"{name} must be a MoeFormat, got {type(value).__name__}")
         if not self.operand_format._is_mxfp8:
             raise ValueError("operand_format must be MXFP8 or MXFP8_E5M2")
+        if self.compute_format is MoeFormat.NVFP4 and self.operand_format is not MoeFormat.MXFP8:
+            raise ValueError("operand_format=MXFP8_E5M2 is not supported with compute_format=MoeFormat.NVFP4")
         if MoeFormat.MXFP8_E5M2 in (self.combine_format, self.output_format):
             raise ValueError("MXFP8_E5M2 is supported only as an operand_format")
         if not isinstance(self.apply_topk_in_fc1, bool):
@@ -168,6 +221,8 @@ class MoeEpConfig:
             raise ValueError("batch_invariant must be a bool")
         model = self.model
         data_path = self.data_path
+        if self.batch_invariant and data_path.compute_format is MoeFormat.NVFP4:
+            raise ValueError("batch_invariant=True is not supported with compute_format=MoeFormat.NVFP4")
         if data_path.operand_format is MoeFormat.MXFP8_E5M2:
             if not self.batch_invariant:
                 raise ValueError("operand_format=MXFP8_E5M2 requires batch_invariant=True")
@@ -276,7 +331,7 @@ def _resolve_receive_capacity(
     if raw_route_count > _MAX_KERNEL_ROUTE_INDEX:
         raise ValueError("raw route count exceeds the kernel Int32 route-index limit: " f"R={raw_route_count}, limit={_MAX_KERNEL_ROUTE_INDEX}")
 
-    training_padding = _PHYSICAL_RECV_POOL_ALIGNMENT
+    training_padding = 256 if config.data_path.compute_format is MoeFormat.NVFP4 else _PHYSICAL_RECV_POOL_ALIGNMENT
     inference_padding = parallel.token_padding_size
     if parallel.physical_recv_pool_rows is None:
         canonical_rows = max(
@@ -291,7 +346,8 @@ def _resolve_receive_capacity(
                 padding_block=inference_padding,
             ),
         )
-        physical_rows = (canonical_rows + _PHYSICAL_RECV_POOL_ALIGNMENT - 1) // _PHYSICAL_RECV_POOL_ALIGNMENT * _PHYSICAL_RECV_POOL_ALIGNMENT
+        pool_align = max(_PHYSICAL_RECV_POOL_ALIGNMENT, training_padding)
+        physical_rows = (canonical_rows + pool_align - 1) // pool_align * pool_align
     else:
         physical_rows = parallel.physical_recv_pool_rows
     if physical_rows > _MAX_KERNEL_ROUTE_INDEX:

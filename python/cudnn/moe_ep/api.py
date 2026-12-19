@@ -43,6 +43,8 @@ from ._types import (
     MoeEpNativeDiscreteWeight,
     MoeEpNativeForwardWeights,
     MoeEpNativeWeightStorageMode,
+    MoeEpNvfp4ForwardWeights,
+    MoeEpNvfp4FusedForwardWeights,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingDiscreteWgradOutputs,
     MoeEpTrainingForwardOutputs,
@@ -213,7 +215,8 @@ class MoeEp:
     combine quantizes each FP32 route accumulator directly before top-k
     reduction. The MegaMoE backend requires
     ``apply_topk_in_fc1=True``.
-    Native NVFP4 operands and NVFP4 combine/output are not executable.
+    Native NVFP4 inference operands and NVFP4 combine/output are not executable;
+    SM100-family NVFP4 MegaMoE training is enabled via ``compute_format=MoeFormat.NVFP4``.
 
     Set ``MoeEpConfig.batch_invariant=True`` on both rollout and training
     instances to obtain bitwise-identical BF16 output for the same token,
@@ -339,6 +342,10 @@ class MoeEp:
     @property
     def combine_format(self) -> MoeFormat:
         return self.config.data_path.combine_format
+
+    @property
+    def compute_format(self) -> MoeFormat:
+        return self.config.data_path.compute_format
 
     @property
     def apply_topk_in_fc1(self) -> bool:
@@ -534,6 +541,8 @@ class MoeEp:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
                 raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+            if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                raise NotImplementedError("NVFP4 MoeEp is supported via prepare_training() / training_forward(); inference forward is not supported for NVFP4")
             strict_validation = self.validation_mode == "strict"
             topk_version = self._tensor_version(topk_idx) if strict_validation else None
             validate_expert_ids = strict_validation and not (
@@ -596,6 +605,8 @@ class MoeEp:
                 raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
             if self._training_state is not None:
                 raise RuntimeError("autotune_inference must be called before " "prepare_training()")
+            if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                raise NotImplementedError("NVFP4 MoeEp is supported via prepare_training() / training_forward(); autotune_inference is not supported for NVFP4")
 
             state = self._execution_state
             # Keep the active backend alive until a winner passes final
@@ -804,6 +815,8 @@ class MoeEp:
                     raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
                 if self._training_state is not None:
                     raise RuntimeError(f"autotune_{phase_name} must be called before " "prepare_training()")
+                if resolved.public_config.data_path.compute_format is MoeFormat.NVFP4:
+                    raise NotImplementedError(f"NVFP4 MoeEp does not support autotune_{phase_name}")
                 if phase_name == "training_backward" and (grad_output is None or backward_weights is None):
                     raise TypeError("training backward autotune requires grad_output and " "backward_weights")
                 activation_device = torch.device(activation.device)
@@ -1205,11 +1218,16 @@ class MoeEp:
 
         ``device`` defaults to the current CUDA device. No weights are retained.
         Stable symmetric input and final-output buffers are available through
-        :meth:`training_symmetric_buffers`.
+        :meth:`training_symmetric_buffers` (for ``MoeFormat.NVFP4``, only ``output``
+        is exposed as a symmetric buffer).
 
-        Set ``enable_combine_wgrad=True`` on every EP rank to prepare the
-        fused backward entry on Rubin with E4M3 operands. The mode is fixed for the
-        lifetime of the training instance.
+        For ``MoeFormat.MXFP8``, set ``enable_combine_wgrad=True`` on every EP rank
+        to prepare the fused backward entry on Rubin with E4M3 operands. For
+        ``MoeFormat.NVFP4``, ``nvfp4_fused_forward=True`` and
+        ``fc1_weight_layout=GATE_THEN_UP`` are required on an SM100-family GPU
+        (``enable_combine_wgrad=True`` raises ``ValueError``), and NVFP4 environment
+        overrides are validated symmetrically across ranks during preflight. The
+        prepared mode is fixed for the lifetime of the training instance.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
@@ -1231,12 +1249,35 @@ class MoeEp:
                     raise RuntimeError("MoeEp training is already prepared")
                 if not isinstance(enable_combine_wgrad, bool):
                     raise TypeError("enable_combine_wgrad must be a bool")
-                if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
+                is_nvfp4 = resolved.public_config.data_path.compute_format is MoeFormat.NVFP4
+                if is_nvfp4:
+                    if enable_combine_wgrad:
+                        raise ValueError("enable_combine_wgrad is not supported for NVFP4 MegaMoE")
+                    if not resolved.public_config.data_path.nvfp4_fused_forward:
+                        raise ValueError("NVFP4 MegaMoE forward requires nvfp4_fused_forward=True")
+                elif self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
                     raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
                 resolved_device = _resolve_training_device(device)
                 _backend.validate_training_device(resolved, resolved_device)
+                nvfp4_env_sig = None
+                if is_nvfp4:
+                    from ._nvfp4_compat import (
+                        env_preflight_signature,
+                        parse_fused_forward_env_overrides,
+                        require_nvfp4_cutedsl,
+                        resolve_default_ring_slots,
+                    )
+
+                    require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", resolved_device)
+                    nvfp4_env = parse_fused_forward_env_overrides(
+                        default_gather_clusters=None,
+                        default_ring_slots=resolve_default_ring_slots(resolved.public_config.data_path),
+                        ring_overlap=resolved.public_config.data_path.fc1_ring_overlap,
+                    )
+                    nvfp4_env_sig = env_preflight_signature(nvfp4_env)
             except BaseException as exc:
                 entry_error = exc
+                nvfp4_env_sig = None
             mode = (weight_storage_mode, enable_combine_wgrad)
             modes = _backend.gather_training_preflight(resolved, mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
             if any(value[0] != weight_storage_mode for value in modes):
@@ -1244,11 +1285,20 @@ class MoeEp:
             if any(value != mode for value in modes):
                 raise RuntimeError("enable_combine_wgrad must match on every expert-parallel rank")
             assert resolved_device is not None
-            signature = _training_prepare_signature(resolved)
+            signature = (_training_prepare_signature(resolved), nvfp4_env_sig)
             if any(
                 value != signature for value in _backend.gather_training_preflight(resolved, signature, device=resolved_device, stage="prepare_training config")
             ):
                 raise RuntimeError("MoeEp prepare_training config must match on every expert-parallel rank")
+
+            if resolved.public_config.data_path.compute_format is MoeFormat.NVFP4:
+                from ._nvfp4_fused import Nvfp4ForwardState
+
+                with torch.cuda.device(resolved_device):
+                    training_state = Nvfp4ForwardState(resolved, resolved_device)
+                self._training_state = training_state
+                self._training_requirements = training_state.public_requirements()
+                return self._training_requirements
 
             backend = execution_state.backend
             next_execution_state = execution_state
@@ -1333,15 +1383,25 @@ class MoeEp:
         topk_idx: torch.Tensor,
         topk_weights: torch.Tensor,
         *,
-        weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
+        weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights | MoeEpNvfp4ForwardWeights | MoeEpNvfp4FusedForwardWeights,
         out: MoeEpTrainingForwardOutputs,
     ) -> torch.Tensor:
-        """Run forward sequentially on this instance's training CUDA stream."""
+        """Run forward sequentially on this instance's training CUDA stream.
+
+        For ``MoeFormat.NVFP4``, ``activation`` must be a BF16 CUDA tensor ``(T, H)``,
+        ``weights`` must be :class:`MoeEpNvfp4FusedForwardWeights` or logical
+        :class:`MoeEpNvfp4ForwardWeights`, and ``out`` must supply all buffers listed by
+        :meth:`prepare_training` (with ``fc1_preact``, ``saved_a``, and ``saved_sfa``
+        set to ``None`` when ``recompute_fc1=True``). Returns ``out.output[:T]``.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
             assert self._training_requirements is not None
+            if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                with torch.cuda.device(self._training_state.device):
+                    return self._training_state.forward(activation, topk_idx, topk_weights, weights, out)
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device
@@ -1501,6 +1561,8 @@ class MoeEp:
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
+            if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                raise NotImplementedError("NVFP4 MegaMoE backward is not enabled in this forward-only backend")
             prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
             if combined and not prepared_for_combine:
                 raise RuntimeError("training_backward_with_wgrad requires prepare_training(enable_combine_wgrad=True)")
@@ -1639,6 +1701,8 @@ class MoeEp:
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
+            if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                raise NotImplementedError("NVFP4 MegaMoE WGrad is not enabled in this forward-only backend")
             if getattr(self._training_state, "combine_prepared", None) is not None:
                 raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
             execution_state = self._execution_state
@@ -1709,6 +1773,10 @@ class MoeEp:
         with self._lifecycle_lock:
             if self._closed:
                 return
+            if self._training_state is not None:
+                close_training = getattr(self._training_state, "close", None)
+                if close_training is not None:
+                    close_training()
             state = self._execution_state
             if state.backend is not None:
                 close_backend = getattr(state.backend, "close", None)
@@ -1767,6 +1835,8 @@ __all__ = [
     "MoeEpNativeDiscreteWeight",
     "MoeEpNativeForwardWeights",
     "MoeEpNativeWeightStorageMode",
+    "MoeEpNvfp4ForwardWeights",
+    "MoeEpNvfp4FusedForwardWeights",
     "MoeEpTrainingBackwardOutputs",
     "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",
