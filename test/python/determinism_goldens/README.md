@@ -14749,6 +14749,28 @@ method, and paged QSA capacity helper while retaining the new tests: **10 failed
 Mocked capability cases cover SM120 and SM121, but no SM12.x GPU or DSL 4.9
 run was available. Those execution scopes remain unverified.
 
+## CuTe MoK two-rank expert parallelism on SM103 — 2026-12-18
+
+On `1e6b583a0` with EP2 enabled, the L0 suite passed 33 tests per rank at
+EP2 and EP4. At EP1 it passed 32 and skipped the multi-rank barrier test.
+SM103 (driver reports NVIDIA H20G), driver 580.105.08, Torch 2.14.1+cu130,
+CUDA 13.0, cuDNN 93000, CuTe DSL 4.8.0. From `test/python` on one node:
+
+```bash
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+for ep in 1 2 4; do
+  python3 -m torch.distributed.run --nnodes=1 --nproc-per-node="$ep" --master-addr=127.0.0.1 --master-port=29163 \
+    -m pytest -m L0 -v -rs --disable-warnings -p no:cacheprovider --tb=short moe_ep/cutemok/test_cutemok.py
+done
+```
+
+At EP2 the ungated BF16 and MXFP8 CUDA graph tests compare five additional
+route patterns with an all-to-all PyTorch reference, then compare the output and
+eight gradients with eager execution byte for byte over eight successive replays.
+The destinations take turns receiving no expert rows. The tests check zero
+routed weight gradients on that rank and zero router gradients on a fully masked
+source. EP2 on SM100, batch invariance and cross-run goldens remain unverified.
+
 ## MoE MXFP8 scale-row offsets — 2026-11-21
 
 The fused Gate/Up scale loader shifted a blocked scale layout by a signed
