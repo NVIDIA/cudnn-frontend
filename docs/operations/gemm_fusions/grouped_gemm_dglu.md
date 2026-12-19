@@ -266,7 +266,7 @@ On SM107, NVFP4 also accepts UE5M3 block-16 input scales with
 `supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Scale tensors must
 contain UE5M3 bytes in E4M3 carrier storage, not E4M3-encoded values.
 On SM107, block-scaled canonical dGLU requires tile N=256 without M512/B-reuse.
-The optional block-scaled `h` output still requires `dswiglu` (independent of `glu_layout`).
+The optional block-scaled `h` output supports `dswiglu` (SM100/103/107) and `dsituglu` (SM100/103), independent of `glu_layout`.
 SM107 also supports `deterministic=True` for block-scaled dprob without dbias,
 including `glu_layout="gate_then_up"`; deterministic dbias remains unsupported.
 
@@ -447,15 +447,17 @@ $$
                     D_row, SFD_row         D_col, SFD_col
 ```
 
-### Optional h output (MXFP8 dSwiGLU)
+### Optional h output (MXFP8 dSwiGLU and dSiTU-GLU)
 
-The dSwiGLU epilogue recomputes the forward activation from the saved C to
-form D. On request it also writes that activation, column-quantized for the
-FC2 weight gradient, which removes a separate requantization pass before
+The dSwiGLU and dSiTU-GLU epilogues recompute the forward activation from the
+saved C to form D. On request they also write that activation, column-quantized
+for the FC2 weight gradient, which removes a separate requantization pass before
 that GEMM:
 
 ```text
-h = prob * silu(beta * gate) * (beta * up)
+dswiglu:  h = prob * silu(beta * gate) * (beta * up)
+dsituglu: h = prob * (situ_beta1 * tanh(beta * gate / situ_beta1) * sigmoid(beta * gate))
+                   * (situ_beta2 * tanh(beta * up / situ_beta2))
 ```
 
 - `h`: FP8 codes in D's dtype (E4M3 for MXFP8), shape `(valid_m, N, 1)`
@@ -469,11 +471,12 @@ h = prob * silu(beta * gate) * (beta * up)
   `c` is at byte
   `N*s/32 + (c//128)*4*n + (r//128)*512 + (c%32)*16 + ((c//32)%4)*4 + (r//32)%4`.
 
-Requires SM100/SM103 or SM107, `act_func="dswiglu"`, FP8 A/B with E8M0
-scales and an FP8 D with E8M0 scales (MXFP8), and N divisible by 128;
-anything else raises `ValueError`. h does not depend on `glu_layout`. D_row,
-D_col and both SFD planes are byte-equal with and without h. With
-deterministic dprob, dprob agrees with the run without h to FP32 rounding.
+Requires SM100/SM103 or SM107 with `act_func="dswiglu"`, or SM100/SM103 with
+`act_func="dsituglu"`, FP8 A/B with E8M0 scales and an FP8 D with E8M0 scales
+(MXFP8), and N divisible by 128; anything else raises `ValueError`. h does not
+depend on `glu_layout`. D_row, D_col and both SFD planes are byte-equal with
+and without h. With deterministic dprob, dprob agrees with the run without h to
+FP32 rounding.
 
 - Class API: pass `sample_h` and `sample_sfh_col` (both or neither) at
   construction and the matching `h_tensor` and `sfh_col_tensor` at every

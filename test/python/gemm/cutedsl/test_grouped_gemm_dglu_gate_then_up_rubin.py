@@ -135,7 +135,7 @@ def test_rubin_dbias(n):
 
 
 def test_rubin_h():
-    shared.test_gate_then_up_dglu_h()
+    shared.test_gate_then_up_dglu_h(act_func="dswiglu")
 
 
 @pytest.mark.parametrize("discrete", [False, True])
