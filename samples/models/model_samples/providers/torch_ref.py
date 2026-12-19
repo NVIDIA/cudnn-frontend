@@ -586,7 +586,12 @@ def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -
 def gdn_gates(hidden, p, acc, rounded: bool = True) -> torch.Tensor:
     """The beta / alpha projection of the normed hidden rows: ``[rows, 2 V]`` in ``acc``, the beta logits first, every value
     rounded to bf16.  ``rounded=False`` leaves that rounding to the caller and returns the products as they stand in
-    front of it (:func:`gdn_conv`)."""
+    front of it (:func:`gdn_conv`).  Row-wise and without state: it reads no slot, no position and no history, so a
+    row's value is a sum over that row alone.  The chain of a decode step hands it one row a sequence; a caller that
+    hands it every row of a pass at once relies on the multiply summing a row's products to the same bf16 value at both
+    row counts, which the function does not state -- such a caller is held to the chain's values byte for byte
+    (``tie_out``: the line ``gate values``).  With ``acc`` fp64 the two sums are far closer than a bf16 step; with
+    ``acc`` fp32 a few values in ten thousand differ, so a caller keeps the chain's calls there."""
     ba = hidden.to(acc) @ p.ba_weight.to(acc).T
     return round_bf16(ba).to(acc) if rounded else ba
 
@@ -1112,6 +1117,7 @@ class GdnPromptRecurrence(_Reference):
     gate rows and the parameters the chain behind the recurrence read (``codes_of``)."""
 
     entry = "torch_ref.gdn_prompt with its rows in front of the gated norm"
+    returns_chain = True  # what a call returns and leaves in the state is the chain's, byte for byte: a held pass goes on with it
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     per_row = (0, 1, 2)
     state_args = (5,)
@@ -1151,6 +1157,9 @@ class GdnPromptEntries(GdnPromptRecurrence):
     * ``forced_rows`` / ``forced_state`` -- the chain's recurrence, token by token from the state the call started
       from, on the conv rows the BLOCK made in the same call (``block.conv``): the rows in front of the gated norm and
       the state of the call's sequences.  The band of the recurrence is that operation's own, on its own operands;
+    * ``gate_values`` -- the beta / alpha logits that recurrence was fed: the chain's function token by token at the
+      decode step's shapes (:func:`gdn_gates`), ``[rows, 2 V]`` bf16 in the pass's row order.  What the adapter makes
+      in ONE call of the same function over the rows of the pass is held to them byte for byte;
     * ``normed_of(rows)`` -- the chain's gated norm of handed rows before the quantisation, bf16.
 
     ``block`` is the adapter this twin was made for; without one the conv rows fed are this twin's own."""
@@ -1160,6 +1169,7 @@ class GdnPromptEntries(GdnPromptRecurrence):
     chain_conv = None
     forced_rows = None
     forced_state = None
+    gate_values = None
 
     def __init__(self, row, model, facts, options, block=None):
         super().__init__(row, model, facts, options)
@@ -1177,12 +1187,14 @@ class GdnPromptEntries(GdnPromptRecurrence):
     def _recurrence(self, c, hidden, idx, p, slots, tokens: int):
         """The chain's recurrence on the conv rows ``c`` ``[rows, channels]``, token by token at the decode step's shapes
         from the state the slots ``idx`` hold, on a pool of its own -> ``(rows [rows, V, D] bf16, state [sequences, V, D,
-        D])``.  The pool of the call is read and left as it is."""
+        D])``.  The pool of the call is read and left as it is.  Keeps the gate values it was fed (``gate_values``)."""
         sequences = int(idx.shape[0])
         work = RecurrentSlots(torch.cat((torch.zeros_like(slots.state[:1]), slots.state[idx])), torch.zeros_like(slots.conv_storage[:1]))
         ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=c.device)
         cs, hs = c.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
-        rows = [gdn_recurrence(cs[:, t].to(self.acc), gdn_gates(hs[:, t], p, self.acc), ids, p, work, self.acc) for t in range(tokens)]
+        gates = [gdn_gates(hs[:, t], p, self.acc) for t in range(tokens)]  # the chain's: one call a token, one row a sequence
+        self.gate_values = torch.stack(gates, dim=1).flatten(0, 1).to(BF16)
+        rows = [gdn_recurrence(cs[:, t].to(self.acc), gates[t], ids, p, work, self.acc) for t in range(tokens)]
         return torch.stack(rows, dim=1).flatten(0, 1), work.state[1:]
 
     def normed_of(self, rows) -> torch.Tensor:
@@ -1212,6 +1224,7 @@ class AttentionPromptStages(_Reference):
     judged with beside the branch and the rows of the cache (``tie_out``: ``attention_block_extend``)."""
 
     entry = "torch_ref.attention_prompt with its stages"
+    returns_chain = True  # what a call returns and leaves in the cache is the chain's, byte for byte: a held pass goes on with it
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     state_args = (5,)
     terms = None

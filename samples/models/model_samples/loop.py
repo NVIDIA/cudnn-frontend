@@ -1284,13 +1284,21 @@ class Session:
         plan and in the plan of every session that will run on its weights (``plan_table(later)``), so no block of the
         run reads a copy.  The reference blocks of the checks do, and get theirs per call (``on_demand``).
 
-        None where a session of the run feeds its prompt in passes: a pass has readers of a copy that no plan names under
-        the weight's own block -- the chain of an attention layer multiplies on the copies of both of its projections,
-        the twin of a kernel row of a pass is called on the session's own weights, and the decode steps a pass is held
-        to are a reference session on the same load -- so the load of such a run keeps the copy of every weight."""
-        if any(session.pass_model is not None for session in (self, *self._followers)):
+        Where a session of the run feeds its prompt in passes, never a weight that a chain of a pass reads under another
+        block's name (the pass model's ``chain_copies``): the chain of an attention layer multiplies on the copies of both
+        of its projections, and no plan names that reader under the projections' own blocks -- so the load of such a run
+        keeps those copies, whatever serves the projections' calls.  Every other weight follows the plans as above: the
+        twin of a kernel row of a pass and the reference decode steps a pass is held to are blocks of the checks, and get
+        their copy per call (``tie_out.pass_checks``).  A pass model that does not say which copies its chains read keeps
+        the copy of every weight."""
+        named = self._on_stored(every=True)
+        passes = [session.pass_model for session in (self, *self._followers) if session.pass_model is not None]
+        if not passes:
+            return named
+        if any(getattr(model, "chain_copies", None) is None for model in passes):
             return ()
-        return self._on_stored(every=True)
+        read = {block for model in passes for block in model.chain_copies}
+        return tuple(name for name in named if name.split(" at ")[0] not in read)
 
     def stored_layouts(self) -> dict:
         """Block -> the layout its provider multiplies the stored weight on (``Block.stored_layout``), for the blocks of
@@ -1659,9 +1667,10 @@ class Session:
         for each, tokens in (*self._kinds(), *reversed(self._draft_kinds())):
             for name, block in each.items():
                 if getattr(block, "compiles", False):
-                    rows = self.sequences * tokens
+                    called = each.block_tokens.get(name, tokens)  # the head of a pass compiles at the rows it is called with: one per sequence
+                    rows = self.sequences * called
                     with self.stages.stage(f"compile and first launch {name} ({rows} row{'s' if rows > 1 else ''})"):
-                        block.compile(self.sequences, tokens)
+                        block.compile(self.sequences, called)
         self.reset(fresh=True)
         if self.prefill_plan is not None:  # one decode step of a prompt, on token 0 of the state the verify steps run on
             with self.stages.stage("warm-up, the prompt's decode step"):

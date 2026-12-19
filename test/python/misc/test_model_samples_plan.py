@@ -248,7 +248,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert {key: providers.ENTRY_NAMES[key] for key in row_scaled} == row_scaled, "the two entries no row of the model calls"
     assert providers.factories()["fe.norm_pair_quant_decode"] is fe.NormPairQuantDecodeBlock
     assert providers.factories()["fe.attention_gate_row_quant_decode"] is fe.AttentionGateRowQuantDecodeBlock
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 37 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 38 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and four entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, the row argmax, and the two above
@@ -266,7 +266,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
         "fe.gated_attention_block_extend",
         "fe.gated_delta_net+torch_ref.gdn_chains",
         "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
-    }, "the two blocks a pass has and a step has not, the two kernel rows of the first and the kernel row of the second"
+        "fe.batch_invariant_matmul_fp8",
+    }, "the two blocks a pass has and a step has not, the two kernel rows of the first, the kernel row of the second, and the graph of the two projections"
     assert not used_by_the_model & set(row_scaled) and set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass | set(
         row_scaled
     ), "no key that no table names"
@@ -2924,20 +2925,23 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     adapters' own data (``Block.captures``) and before anything is built.  The adapters that say yes are the closed
     list's adapters to an entry and to a library call, the lookup, the token choice -- the model's and the one over a
     drafter's listed rows -- and a drafter's SiLU x up: launches of PyTorch's own with nothing formed on the host; every
-    reference chain and every multiply over a copy says no, and so does the adapter of a prompt pass that runs an
-    operation between reference chains (a pass is not recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
+    reference chain and every multiply over a copy says no, and so do the two adapters of a prompt pass alone -- the one
+    that runs an operation between reference chains and the one that executes a graph the sample builds (a pass is not
+    recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
     two layers and at the published depth; every other stack names its first block that cannot, with the reason of
     its row; and ``native`` itself names one where a block of it falls to a fallback row (a row count past its rows,
     a class its library rows do not serve).  A block whose calls several rows serve answers part by part."""
     from model_samples import blocks, providers
-    from model_samples.qwen_dense import QwenDense
+    from model_samples.qwen_dense import QwenDense, configs
 
     yes = {key for key, factory in providers.factories().items() if getattr(factory, "captures", False)}
     between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
     assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains", "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"}
+    graphs = {"fe.batch_invariant_matmul_fp8"}  # a graph of the sample's own: a row of a prompt pass, never of a step
+    assert not any(row.key in graphs for table in (configs.PROVIDERS, configs.DRAFTER_PROVIDERS) for rows in table.values() for row in rows)
     own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
     passes_only = {"fe.gated_attention_block_extend"}  # the block of a pass: it writes a layer's scales in front of its launches, and no pass is recorded
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - passes_only | own
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - graphs - passes_only | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):

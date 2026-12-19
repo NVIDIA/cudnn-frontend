@@ -364,6 +364,17 @@ does not hold is printed as not known and ignored, so a new name for one of them
       Frontend in its default form and import no engine, planner or kernel module; a row names a field of the entry
       only for another form (`PLAN` -> the operation's `plan_name`). An override that names a block only a pass has
       selects its row in the passes.
+      A plan takes the first row that serves: a kernel row moves above another -- and so becomes the default of a
+      pass -- in a commit of its own, once the GPU cells of the route, the seeded pass at the largest and at a
+      smaller size and a checkpoint have passed through it; the cells of the row it moves above then select their
+      row by an override, or they skip and cover nothing.
+    - A row may run a graph the sample builds itself with the public graph API (`providers/fe_graph.py`). The graph
+      asks for a numerical note and nothing else: no engine id, no knob, nothing of the process's environment. The
+      adapter reads the engine's name back from the planned graph and holds it to the one the row has run on; the
+      census entry is `engine`, of a family of its own. A graph is one row count: the plan of a pass builds it
+      (`first_use`), a call never does, and a call at another row count than its plan's declines by both counts.
+      Such a row starts at the row count where it was timed faster than what served that row count before it, and
+      the rows of a block leave no row count of a pass out and share none.
     - Check a pass with a kernel row twice (`tie_out.PassTap`): held, the chain's result going on behind every call
       of the row, for the byte lines and the row's band; and as the run feeds it (`hand-over`). Trace one pass call
       by call (`pass_kernel_check`): a row lists every family its adapter launches, and the exact kernels of a call
@@ -450,19 +461,27 @@ does not hold is printed as not known and ignored, so a new name for one of them
       route. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest pass -- against its decode
       steps, against eight passes of 1,024 rows, a defect above a size per line, and every refusal beyond 8,192
       rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on the device.
-      The kernel rows: `test/python/misc/test_model_samples_prompt_op.py` runs
+      The kernel rows. That of the recurrence alone (the second row of its block; its cells select it by an
+      override of the block): `test/python/misc/test_model_samples_prompt_op.py` runs
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
-      The row that also runs the conv and the gated norm on their entries: `test_model_samples_prompt_layer.py`
+      The row that also runs the conv and the gated norm on their entries (the first row of the block: the default
+      of a pass where it serves): `test_model_samples_prompt_layer.py`
       (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
       GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
+      A reference function that such a row calls at another row count than the chain does is held to the chain's
+      values byte for byte in every checked pass, on a line of its own that one planted value fails (`gate values`).
       `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of the attention layer: its rows,
       its twin, one planted defect per gated item of its band and per rule of the kernel check; the
       attention-block cells of the GPU test hold the block itself, on the device.
       The rows of the two projections: `test/python/misc/test_model_samples_prompt_projections.py` holds the rows
       against the step's, their ranges by rows, the cosine bar of a row-wise block and a distance on either side of
       the band; `test/python/linear_attention/frost/test_model_sample_prompt_projections.py` runs the kernels.
+      The graph behind them: `test/python/misc/test_model_samples_prompt_graph_block.py` runs the adapter over a
+      stand-in for the package -- every row count of a pass on exactly one row or on the chain, the graph as it is
+      declared, every decline, a fault per multiply and per sentence of the kernel check --;
+      `test/python/linear_attention/frost/test_model_sample_prompt_graph_block.py` runs the engine.
 
 ## Checks, tests and kernels: lessons
 
@@ -1070,6 +1089,26 @@ The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's pu
   that serves two tokens or more.
 - What a passing GPU cell must show in a job log goes to the routing record (`frost_routing.measured`), not to its
   captured output.
+
+## What the graph of a prompt pass taught
+
+The two projections of a linear-attention layer of a pass run on a graph the sample builds (rule 22).
+
+- A cache of built graphs outlives the block that built them. A block that no plan had checked found a graph of its
+  call's shape in the process and was served by it. A call is held to the rows of ITS plan, and a host test calls a
+  block of another plan, and one of no plan, where the graph exists.
+- An allowance of the kernel check that names every engine's family lets one engine's kernel pass in another
+  engine's call. A call is held to the `engine` ids of its own row; what any engine may launch around its own is
+  one id, and a test plants each engine's kernel in the other's call.
+- Hand a stored weight over as a view and let the graph's strides state its layout: `[K, N]` at the strides of the
+  stored `[N, K]` rows. A host test holds the pointer of the handed tensor to the stored one's, and a stand-in that
+  computes on what it is handed shows that the weight is the right way round.
+- A stand-in package and a cache per process: clear the adapter's cache where a test makes a second package, or
+  the second test executes the first one's graph and its planted fault never arrives.
+- Where a row starts is a measured fact with two clocks: the kernel's own time and the time of the call from
+  Python. At few rows two kernels can be level while their calls differ. Time both and say which one decided.
+- A row that is read back, not named: the graph names no engine, so the adapter holds the name the planned graph
+  states. An installation that plans the graph elsewhere is a decline with both names, before the load.
 
 ## What recording the verify step taught
 

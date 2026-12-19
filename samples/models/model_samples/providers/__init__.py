@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Providers of model blocks: adapters to cuDNN Frontend entries (``fe``), to library kernels (``library``; FlashInfer's
+"""Providers of model blocks: adapters to cuDNN Frontend entries (``fe``), to graphs of cuDNN Frontend the sample builds
+with the public graph API (``fe_graph``), to library kernels (``library``; FlashInfer's
 multiplies on the stored formats and its attention over the paged cache: ``flashinfer_calls``) and the plain-PyTorch
 reference of every block (``torch_ref``).
 
@@ -50,7 +51,7 @@ ENTRY_NAMES: Dict[str, str] = {
     "fe.gated_delta_net+torch_ref.gdn_chains": "cudnn.linear_attention.gated_delta_net between torch_ref.gdn_conv, torch_ref.gdn_gates and torch_ref.gdn_norm_quantize",
     "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": (
         "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
-        "torch_ref.gdn_gates in front of the recurrence"
+        "torch_ref.gdn_gates in front of the recurrence (one call for the pass as well under fp64 accumulation)"
     ),
     "fe.attention_prepare_decode": "cudnn.AttentionPrepareDecode",
     "fe.gated_attention_block_extend": "cudnn.GatedAttentionBlockFwd",
@@ -59,6 +60,7 @@ ENTRY_NAMES: Dict[str, str] = {
     "fe.add_norm_quant_decode": "cudnn.AddNormQuantDecode",
     "fe.norm_pair_quant_decode": "cudnn.NormPairQuantDecode",
     "fe.fp8_projection_decode": "cudnn.Fp8ProjectionDecode",
+    "fe.batch_invariant_matmul_fp8": "cudnn.pygraph matmul x two scalar scales, numerical note BATCH_INVARIANT",
     "fe.swiglu_fp4_decode": "cudnn.SwigluFp4Decode",
     "fe.row_quantize_fp4_decode": "cudnn.RowQuantizeFp4Decode",
     "fe.row_quantize_fp8_decode": "cudnn.RowQuantizeFp8Decode",
@@ -236,10 +238,22 @@ class BlockBase:
     #: for a block whose first use does more than build an entry's kernel -- a library that builds kernels of its own with
     #: the installed compiler: the sentence a sample prints before the plan makes that first use.  Empty: nothing to announce
     first_use_note = ""
+    #: for a kernel that reads a 4-bit operand with its block scales in the layout of the kernel: the block whose output it
+    #: is handed, by its name in a plan, and what a call launches beside ``kernels`` where a reference chain serves that
+    #: block.  The chain's block scales come row by row, and bringing them into the layout is the reading block's own
+    #: launch (``weights.tile_scales``); a kernel on the stored formats hands them in the layout, and nothing is added
+    operand_block = None
+    layout_kernels: Tuple[Kernel, ...] = ()
 
     def __init__(self, row, model, facts, options):
         self.row, self.model, self.facts, self.options = row, model, facts, options
         self.entry = self.entry or ENTRY_NAMES[row.key]
+
+    def kernels_in(self, plan) -> tuple:
+        """The census entries of a call of this block in ``plan``: ``kernels``, and behind a reference chain that hands a
+        4-bit operand row by row (``operand_block``) also the launches that bring its block scales into the layout."""
+        row = getattr(plan, "rows", {}).get(self.operand_block) if self.operand_block else None
+        return (*self.kernels, *self.layout_kernels) if row is not None and row.band == "same" else self.kernels
 
     def check_support(self, sequences: int, tokens: int) -> None:
         return None
@@ -295,7 +309,7 @@ class BlockBase:
 def factories() -> Dict[str, Callable]:
     """Provider key -> ``factory(row, model, facts, options) -> Block``.  Imports the provider modules (and with them PyTorch);
     cuDNN Frontend is imported only when a cuDNN Frontend block is asked whether it serves or is compiled."""
-    from . import fe, flashinfer_calls, library, torch_ref
+    from . import fe, fe_graph, flashinfer_calls, library, torch_ref
 
     return {
         "fe.gdn_decode_fused": fe.GdnDecodeFusedBlock,
@@ -309,6 +323,7 @@ def factories() -> Dict[str, Callable]:
         "fe.add_norm_quant_decode": fe.AddNormQuantDecodeBlock,
         "fe.norm_pair_quant_decode": fe.NormPairQuantDecodeBlock,
         "fe.fp8_projection_decode": fe.Fp8ProjectionDecodeBlock,
+        "fe.batch_invariant_matmul_fp8": fe_graph.MatmulFp8GraphBlock,
         "fe.swiglu_fp4_decode": fe.SwigluFp4DecodeBlock,
         "fe.row_quantize_fp4_decode": fe.RowQuantizeFp4DecodeBlock,
         "fe.row_quantize_fp8_decode": fe.RowQuantizeFp8DecodeBlock,
