@@ -276,6 +276,7 @@ def build_fprop_graph(
     composed_rows=None,
     checkpoint_after_block=False,
     output_context=False,
+    enable_gate_decay_split=False,
 ):
     """Build a single-node KDA forward graph and its tensor placeholders."""
     graph = cudnn.pygraph()
@@ -331,6 +332,7 @@ def build_fprop_graph(
         checkpoint_every_n_tokens=checkpoint,
         checkpoint_after_block=checkpoint_after_block or None,
         output_context=output_context or None,
+        enable_gate_decay_split=enable_gate_decay_split or None,
         name="kda",
     )
     if state_checkpoints_t is not None:
@@ -390,6 +392,7 @@ def run_kda_fwd(
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
     output_context: bool = False,
+    enable_gate_decay_split: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal KDA forward over a cached single-node KDA pygraph in THD layout.
 
@@ -531,7 +534,7 @@ def run_kda_fwd(
         composed_rows=composed_rows or None,
         checkpoint_after_block=bool(checkpoint_after_block),
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
-    ) + (bool(output_context),)
+    ) + (bool(output_context), bool(enable_gate_decay_split))
     if cache_key not in fprop_cache:
         built = build_fprop_graph(
             total,
@@ -565,6 +568,7 @@ def run_kda_fwd(
             composed_rows=composed_rows or None,
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
+            enable_gate_decay_split=bool(enable_gate_decay_split),
         )
         select_plan(built[0], plan_name)
         fprop_cache[cache_key] = built
@@ -639,6 +643,7 @@ def kda_fwd(
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
     output_context: bool = False,
+    enable_gate_decay_split: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Functional KDA forward: :func:`run_kda_fwd` with fresh outputs; the autograd formula registers below."""
     return run_kda_fwd(
@@ -667,6 +672,7 @@ def kda_fwd(
         preceding_transition=preceding_transition,
         checkpoint_after_block=checkpoint_after_block,
         output_context=output_context,
+        enable_gate_decay_split=enable_gate_decay_split,
     )
 
 
@@ -695,6 +701,7 @@ def kda_fwd_overwrite_state(
     state_indices: Optional[torch.Tensor] = None,
     output_final_state: bool = True,
     checkpoint_after_block: bool = False,
+    enable_gate_decay_split: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """KDA forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
@@ -725,6 +732,7 @@ def kda_fwd_overwrite_state(
         final_state_out=initial_state if output_final_state else None,
         state_indices=state_indices,
         checkpoint_after_block=checkpoint_after_block,
+        enable_gate_decay_split=enable_gate_decay_split,
     )
     return o, state_checkpoints
 
@@ -756,6 +764,7 @@ def kda_fwd_fake(
     preceding_transition=None,
     checkpoint_after_block=False,
     output_context=False,
+    enable_gate_decay_split=False,
 ):
     """Return FakeTensor-compatible output metadata for KDA forward."""
     total, H, K = q.shape
@@ -822,6 +831,7 @@ def kda_fwd_overwrite_state_fake(
     state_indices=None,
     output_final_state=True,
     checkpoint_after_block=False,
+    enable_gate_decay_split=False,
 ):
     """Return fake outputs for the in-place KDA forward custom op."""
     o, _, state_checkpoints, _, _ = kda_fwd_fake(
@@ -847,6 +857,7 @@ def kda_fwd_overwrite_state_fake(
         plan_name=plan_name,
         output_final_state=bool(output_final_state),
         checkpoint_after_block=checkpoint_after_block,
+        enable_gate_decay_split=enable_gate_decay_split,
     )
     return o, state_checkpoints
 
@@ -1312,6 +1323,7 @@ def kda_setup_context(ctx, inputs, output):
         preceding_transition,
         checkpoint_after_block,
         output_context,
+        _enable_gate_decay_split,
     ) = inputs
     saved = [q, k, v, g, beta, cu_seqlens]
     ctx.checkpoint_reuse = (
@@ -1424,6 +1436,7 @@ def kda_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
         None,
         None,
         None,
+        None,
     )
 
 
@@ -1464,6 +1477,7 @@ FWD_ARGS = (
     "preceding_transition",
     "checkpoint_after_block",
     "output_context",
+    "enable_gate_decay_split",
 )
 
 
@@ -1518,6 +1532,7 @@ def kimi_delta_attention(
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
     output_context: bool = False,
+    enable_gate_decay_split: bool = False,
 ):
     """Kimi Delta Attention (KDA) linear attention.
 
@@ -1646,6 +1661,9 @@ def kimi_delta_attention(
             (zero-size when the plan keeps none).  Autograd gives it to the backward, which then
             does not recompute them; ``torch.ops.cudnn.kimi_delta_attention_bwd`` takes it as
             ``context`` with ``context_from_forward=True``.
+        enable_gate_decay_split: allow eligible SM90 fused CUDA forwards to truncate a segment's history
+            when its retained suffix attenuates incoming state below FP32 range. Requires fused Q/K normalization,
+            safe gate and beta sigmoid. Defaults to False (full history). Batch-invariant calls retain full history.
 
     Returns:
         ``(o, final_state)`` with ``o`` shaped like ``v``, or
@@ -1695,6 +1713,7 @@ def kimi_delta_attention(
             state_indices=state_indices,
             output_final_state=bool(output_final_state) or bool(overwrite_initial_state),
             checkpoint_after_block=bool(checkpoint_after_block),
+            enable_gate_decay_split=bool(enable_gate_decay_split),
         )
         final_state = initial_state if (output_final_state or overwrite_initial_state) else initial_state.new_empty(0)
     else:
@@ -1724,6 +1743,7 @@ def kimi_delta_attention(
             preceding_transition,
             bool(checkpoint_after_block),
             bool(output_context),
+            bool(enable_gate_decay_split),
         )
         if not eager_dispatch(args):
             outputs = torch.ops.cudnn.kimi_delta_attention_fwd(*args)
