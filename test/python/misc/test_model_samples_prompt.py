@@ -387,15 +387,16 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
     """The prompt pass of a model as a plan sees it (``QwenDense.pass_model()``): a provider table of its own, resolved on stated
-    facts in every stack and for every GPU class to the same rows but one; every block has a reference chain but the
+    facts in every stack and for every GPU class to the same rows but two; every block has a reference chain but the
     lookup and the token choice, named as one on its row, and it is the block's last row; the two provider keys a
     pass added to the closed list; 421 block calls at the published 64 layers, where a decode step has 485; the rows
     of every call; and the table rendered from the data.  The rows above a chain are kernel rows, on compute
     capability 10.0 alone: that of the linear-attention block in the provider stacks (its own tests are
-    ``test_model_samples_prompt_op.py``) and those of the two projections of a linear-attention layer -- the
+    ``test_model_samples_prompt_op.py``), those of the two projections of a linear-attention layer -- the
     out-projection in the stack ``native``, the in-projection in ``native`` and ``fe-entries`` up to 32 rows (their own
-    tests are ``test_model_samples_prompt_projections.py``); everywhere else the plan is the chains' alone.  The model's
-    own table and its calls are as they were."""
+    tests are ``test_model_samples_prompt_projections.py``) -- and the two of the block that serves the attention
+    layer, one sequence and four in the two checked stacks (``test_model_samples_prompt_block.py``); everywhere else
+    the plan is the chains' alone.  The model's own table and its calls are as they were."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -439,7 +440,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert len(rows) == 421 and rows[:-3] == (1024,) * 418 and rows[-3:] == (4, 4, 4)
     assert [block for block, _ in passes.wiring()[-3:]] == ["output_head.quantize", "output_head", "token_choice"]
 
-    # every row: every stack, any GPU class; a reference chain at up to 8,192 rows, named as one
+    # the last row of every block: every stack, any GPU class; a reference chain at up to 8,192 rows, named as one
+    block_key = "fe.gated_attention_block_extend"  # the two rows in front of the attention layer's chain (held in the block's own module)
     keys = {
         "embedding": "torch.index_select",
         "add_norm_quantize": "torch_ref.add_norm_quantize",
@@ -464,6 +466,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "projection.fp8.out": [out_key, graph_key],
         "mlp.gate_up": ["fe.swiglu_fp4_decode"] * len(configs.GATE_UP_TILES),
         "mlp.down": ["flashinfer.mm_fp4"],
+        "attention.prompt": [block_key, block_key],
         "output_head.quantize": ["fe.row_quantize_fp4_decode"],
         "output_head": ["flashinfer.mm_fp4_head"],
     }
@@ -496,7 +499,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
             assert row.serves == "up to 8,192 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 8192)
             assert row.serves_run(1, 8192) and row.serves_run(16, 512) and row.serves_run(1, 2) and not row.serves_run(1, 8193) and not row.serves_run(129, 64)
     assert table["linear_attention.prompt"][-1].fallback == "reference chain, the decode step's token by token"
-    assert table["attention.prompt"][0].fallback == "reference chain, its preparation and core token by token"
+    assert table["attention.prompt"][-1].fallback == "reference chain, its preparation and core token by token"
     new = ("torch_ref.gdn_prompt", "torch_ref.attention_prompt")
     assert all(key in providers.KEYS and providers.ENTRY_NAMES[key] == key for key in new)
     assert [providers.factories()[key] for key in new] == [torch_ref.GdnPrompt, torch_ref.AttentionPrompt]
@@ -508,15 +511,33 @@ def test_the_prompt_plan_its_table_and_its_keys():
     tables = {}
     chains = {block: keys[block] for block in above}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
-        for cc, sequences, tokens in (((10, 0), 1, 1024), ((12, 0), 4, 256), ((8, 0), 16, 64), ((10, 0), 3, 7), ((10, 3), 4, 256)):
+        for cc, sequences, tokens in (
+            ((10, 0), 1, 1024),
+            ((12, 0), 4, 256),
+            ((8, 0), 16, 64),
+            ((10, 0), 3, 7),
+            ((10, 3), 4, 256),
+            ((10, 0), 4, 256),
+            ((10, 0), 8, 128),
+        ):
             on_chains = chains if cc == (10, 0) and stack != "reference" else {}
             resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, on_chains, model=passes, source=passes.table_source)
             assert {block: row.key for block, row in resolved.rows.items()} == keys and list(resolved) == list(table), (stack, cc)
             assert all(block.provider == "PyTorch" for block in resolved.values())
             assert all([k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"]) for name, block in resolved.items() if _is_chain(name))
-            if on_chains:  # ... and without the overrides those blocks are their kernel rows', every other block as it was
+            if on_chains:  # ... and without the overrides each kernel row serves its block where it says so, every other block as it was
                 served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
-                assert {block: row.key for block, row in served.rows.items()} == {**keys, **kernel_rows(stack, sequences, tokens)}, (stack, cc)
+                # the attention layer's block rows serve one sequence and four, in the two checked stacks; no row of it serves three or eight
+                on_block = sequences in (1, 4) and stack in configs.CHECKED_STACKS
+                # ... beside the rows of the linear-attention block, the two projections, the MLP and the head, which follow the stack and the rows of the pass
+                on_rows = {**kernel_rows(stack, sequences, tokens), **({"attention.prompt": block_key} if on_block else {})}
+                assert {block: row.key for block, row in served.rows.items()} == {**keys, **on_rows}, (stack, cc, sequences)
+                assert all(block.provider == "PyTorch" for name, block in served.items() if name not in on_rows)
+                assert all(
+                    [k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"])
+                    for name, block in served.items()
+                    if _is_chain(name) and name not in on_rows
+                )
                 below = plan(
                     table,
                     passes.regimes,
@@ -528,8 +549,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
                     model=passes,
                     source=passes.table_source,
                 )
-                expected = {**keys, **kernel_rows(stack, sequences, tokens), "linear_attention.prompt": op_key}
-                assert {block: row.key for block, row in below.rows.items()} == expected, (stack, cc)
+                expected = {**keys, **on_rows, "linear_attention.prompt": op_key}
+                assert {block: row.key for block, row in below.rows.items()} == expected, (stack, cc, sequences)
         text = plan(
             table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, chains if stack != "reference" else {}, model=passes, source=passes.table_source
         )
@@ -561,18 +582,21 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
-    # ... and on compute capability 10.0 the provider stacks' table differs from it in the lines of the kernel rows of the stack that
-    # serve a pass of 64 rows: the linear-attention block's, the MLP's and the head's and, on the two stacks of the graph, the
-    # projections' -- the in-projection's entry row ends at 32 rows, so a pass of 64 shows the graph; the out-projection's line is the
-    # graph's from the first row count of the stack, and in front of it the library's on its stack
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row of the stack
+    # that serves a pass of 64 rows: the linear-attention block's in all three, the MLP's and the head's, the attention layer's in
+    # the two checked stacks and, on the two stacks of the graph, the projections' -- the in-projection's entry row ends at 32 rows,
+    # so a pass of 64 shows the graph; the out-projection's line is the graph's from the first row count of the stack, and in front
+    # of it the library's on its stack
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
         # the keys of those lines in the table's order: a projection stands in front of the linear-attention block, so its line is no longer the first
-        wanted = [key for block, key in ((block, kernel_rows(stack, 1, 64).get(block)) for block in table) if key]
-        assert len(served) == 2 + 11 and len(differs) == len(kernel_rows(stack, 1, 64)) and [served[index].split("`")[1] for index in differs] == wanted, stack
+        on_rows = {**kernel_rows(stack, 1, 64), **({"attention.prompt": block_key} if stack in configs.CHECKED_STACKS else {})}
+        wanted = [key for block, key in ((block, on_rows.get(block)) for block in table) if key]
+        assert len(served) == 2 + 11 and len(differs) == len(on_rows) and [served[index].split("`")[1] for index in differs] == wanted, stack
         assert f"| 48 | `{entries_key}` | " in served[differs[wanted.index(entries_key)]], stack
-        assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in kernel_rows(stack, 1, 64).values()), stack
+        assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in on_rows.values()), stack
+        assert (f"| 16 | `{block_key}` | " in "\n".join(served[index] for index in differs)) == (stack in configs.CHECKED_STACKS), stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
@@ -1342,11 +1366,11 @@ def test_a_traced_pass_feeds_the_prompt_by_the_route(monkeypatch):
 @pytest.mark.L0
 def test_what_the_route_refuses():
     """Each refusal is a ``ValueError`` that names what is asked, in front of the first block call.  Where the session is
-    built: more sequences than a pass of one page has rows for (the sentence names route ``decode-step``), draft tokens,
-    a session of several tokens per sequence, a family without a prompt pass.  At ``prefill``: an empty prompt, prompts
-    of several lengths, a prompt behind the first step, a prompt past the capacity.  At the pass itself
-    (``QwenDense.prompt_pass``): fewer than two tokens, more rows than a pass has, ids that are not ``sequences x
-    tokens`` rows, a chunk past the capacity, a state behind a verify step."""
+    built: more sequences than a pass of one page has rows for (the sentence names route ``decode-step``), draft tokens
+    without a drafter, a session of several tokens per sequence, a family without a prompt pass.  At ``prefill``: an
+    empty prompt, prompts of several lengths, a prompt behind the first step, a prompt past the capacity.  At the pass
+    itself (``QwenDense.prompt_pass``): fewer than two tokens, more rows than a pass has, ids that are not ``sequences
+    x tokens`` rows, a chunk past the capacity, a state behind a verify step."""
     from model_samples import Session, TextIO
     from model_samples.qwen_dense import QwenDense
     from model_samples.state import DecodeState
@@ -1360,7 +1384,10 @@ def test_what_the_route_refuses():
             dict(sequences=17, pass_rows=GATED_ROWS),
             r"at 1,024 rows a pass at most: it serves 1 to 16 sequences; got sequences=17",
         ),
-        "draft tokens": (dict(draft_tokens=2), "route prompt-pass is not built for a session with draft tokens"),
+        "draft tokens without a drafter": (
+            dict(draft_tokens=2),
+            r"feeds the prompt of a session with draft tokens where the session has a drafter \(drafter=\)",
+        ),
         "several tokens per sequence": (dict(tokens=3), "a session of 3 tokens per sequence feeds no prompt"),
     }
     for what, (more, sentence) in built.items():

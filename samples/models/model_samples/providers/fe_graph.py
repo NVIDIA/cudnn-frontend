@@ -16,7 +16,9 @@ device (the operand's and the weight's: the graph multiplies them in fp32), and 
 buffer of the call's own.  The graph asks for the numerical note ``BATCH_INVARIANT`` and is planned by ``build()``: the
 engine that serves it is the package's own choice under that note, and the adapter reads its name back
 (``selected_engine``) and holds it to :data:`ENGINE`.  It names no engine id, passes no knob, sets nothing of the
-process and imports no engine, planner or kernel module.
+process and imports no engine, planner or kernel module.  Nothing of the multiply names a weight row: a weight the load
+kept in another block's row order (``weights.BandOrderWeight``) is multiplied on as it is kept, and the rows written on
+it carry that order to their reader (``weights.BandOrderRows``).
 
 A graph is one row count and one weight shape: ``(device, rows, N, K)``.  A plan of a prompt pass is one chunk size, so
 the block of a plan builds the graph of ITS rows -- while the plan is resolved (``first_use``): the full chunk's before
@@ -34,7 +36,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from ..census import Kernel
-from ..weights import ScaledTensor
+from ..weights import BandOrderRows, BandOrderWeight, ScaledTensor
 from . import BlockBase
 from .fe import DSL_FLOOR, serves_floor
 
@@ -70,7 +72,8 @@ class MatmulFp8GraphBlock(BlockBase):
 
     provider = "cuDNN FE"
     compiles = True
-    stored_weights = True  # the weight is multiplied on its stored 8-bit codes, in the checkpoint's row order: a view, no layout of its own
+    stored_weights = True  # the weight is multiplied on its stored 8-bit codes: a view, no layout of its own
+    any_row_order = True  # ... in the row order the load kept them: nothing of the graph names a weight row
     #: the kernels of the engine that serves the graph: which of them a call launches is the engine's plan for the shape
     kernels = (Kernel(ENGINE, "cuDNN FE", "engine"),)
     #: the device types on which the plan makes the first use (a host test names its own to run it on a stand-in)
@@ -302,4 +305,9 @@ class MatmulFp8GraphBlock(BlockBase):
             self._execute(built, qx.codes.view(e4m3), stored.codes.view(e4m3).t(), self._scalar(qx.scale, device), self._scalar(stored.scale, device), out)
         except self._declines() as error:
             raise RuntimeError(f"{self.entry} declined the operands of this pass: {error}") from error
-        return out
+        return stored.written(out) if isinstance(stored, BandOrderWeight) else out  # the rows say whose order their columns stand in
+
+    def compared(self, out):
+        """The rows with their columns in the checkpoint's order -- the order of the reference's rows, a multiply over the
+        bf16 copy: the rows themselves, unless they were written on codes in a provider's band order."""
+        return out.row_major() if isinstance(out, BandOrderRows) else out

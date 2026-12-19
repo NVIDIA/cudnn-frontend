@@ -94,6 +94,7 @@ This module imports nothing beyond the standard library.
 from __future__ import annotations
 
 import difflib
+import functools
 import hashlib
 import json
 import re
@@ -247,6 +248,18 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("row_quantize_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp4_")),
     ("row_quantize_fp8", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp8_")),
     ("row_argmax", re.compile(r"^cudnn_kernel_cutlass_frost_row_argmax_")),
+    # the kernels of one call of ``cudnn.GatedAttentionBlockFwd`` in its EXTEND form with 8-bit projections: the block states
+    # no symbols, so each of its stages is held by the head of its kernel's name (a host test reads the head of the block's
+    # own four from the line of their module that sets it) -- the multiply of the two projections,
+    # the norm and rotation of queries and keys, the write of the chunk's keys and values into the pool, the attention's
+    # setup and the attention, the gate, the 8-bit cast of the gated output
+    ("attention_block_fp8_matmul", re.compile(r"^cudnn_kernel_cutlass_frost_sm\d+_matmul_")),
+    ("attention_block_qk_norm_rope", re.compile(r"^cudnn_kernel_cutlass_frost_qk_norm_rope_")),
+    ("attention_block_cache_write", re.compile(r"^cudnn_kernel_cutlass_frost_cache_write_")),
+    ("attention_block_attention_setup", re.compile(r"^cudnn_kernel_cutlass_build_thd_meta_o_descs_")),
+    ("attention_block_attention", re.compile(r"^cudnn_kernel_cutlass__kernel_TensorMapswizzle")),
+    ("attention_block_gate", re.compile(r"^cudnn_kernel_cutlass_frost_elementwise_gate_")),
+    ("attention_block_quantize_fp8", re.compile(r"^cudnn_kernel_cutlass_frost_quantize_fp8_")),
     ("cudnn_fe", re.compile(r"^cudnn_kernel_cutlass_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
     # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of two kernel classes of one module, and
     # the class is in the name, behind what the pattern holds.  The 8-bit multiply is served by the kernel the library
@@ -300,15 +313,26 @@ def copy_name(name: str) -> bool:
     return name.startswith(("Memcpy", "Memset")) or bool(COPY_NODE.match(name))
 
 
+@functools.lru_cache(maxsize=None)
+def _kernel_id(name: str) -> str:
+    """:func:`canonical` of a kernel record of this name.  The id is a function of the name alone, so the patterns are
+    searched once per distinct name of the process and the answer is kept -- of a kernel's name, nothing of a prompt: a
+    traced prompt pass repeats a few dozen names over hundreds of thousands of records, and its check asks the id of each
+    record up to four times.  The kept answers outlive a replacement of :data:`FAMILIES` or :data:`COPY_NODE`: code that
+    replaces either (a test with stand-ins for the patterns) asks names of its own or drops them
+    (``_kernel_id.cache_clear()``)."""
+    if COPY_NODE.match(name):
+        return COPY
+    for kernel_id, pattern in FAMILIES:
+        if pattern.search(name):
+            return kernel_id
+    return ""
+
+
 def canonical(record: Launch) -> str:
     """The canonical id of a record: ``"copy"`` for a copy, the id of the first pattern of :data:`FAMILIES` that names the
     kernel, ``""`` for a kernel no pattern names."""
-    if record.kind == COPY or COPY_NODE.match(record.name):
-        return COPY
-    for kernel_id, pattern in FAMILIES:
-        if pattern.search(record.name):
-            return kernel_id
-    return ""
+    return COPY if record.kind == COPY else _kernel_id(record.name)
 
 
 # ---------------------------------------------------------------------------------------------------------- the trace
@@ -433,6 +457,10 @@ class TracedPass:
     * every kernel is one a pattern names, and belongs to the call: an ``exact`` kernel of the block in its count, a
       family the block declares, or -- in a call of a block with an ``engine`` entry -- a kernel of cuDNN Frontend that
       no decode entry names;
+    * the ``exact`` kernels of a call are launched in the order of the block's row, each as often as the row says (a
+      kernel the row names twice is counted over both), and nothing stands between the first of them and the last:
+      no other kernel and no copy.  What a call launches in front of the first and behind the last is of a family
+      its row declares beside them, as in every other call;
     * a block with an ``engine`` entry launched at least one kernel of that family.  Which kernels and how many is the
       operation's plan for the call and is printed, never gated;
     * a kernel of cuDNN Frontend in a call whose block declares none fails by the call's name;
@@ -484,14 +512,15 @@ class TracedPass:
         if not self.calls:
             return (FAIL if wrong else NOT_OBSERVED), wrong
         for index, site in enumerate(self.sites):
-            exact = {kernel.id: kernel.launches for kernel in site.kernels if kernel.relation == "exact"}
+            planned = [kernel.id for kernel in site.kernels if kernel.relation == "exact" for _ in range(kernel.launches)]  # in the row's order
+            exact = Counter(planned)  # a kernel the row names twice: its launches over both
             engine = {kernel.id for kernel in site.kernels if kernel.relation == "engine"}
             families = {kernel.id for kernel in site.kernels if kernel.relation in ("fallback", "host")}
             found: Counter = Counter()
-            for record in self.calls[index]:
-                if record.kind == COPY or COPY_NODE.match(record.name):
+            ids = [canonical(record) for record in self.calls[index]]
+            for record, kernel_id in zip(self.calls[index], ids):
+                if kernel_id == COPY:
                     continue
-                kernel_id = canonical(record)
                 found[kernel_id] += 1
                 if not kernel_id:
                     wrong.append(f"{site.name}: launched a kernel that no pattern names: {_short(record.name)}")
@@ -504,6 +533,19 @@ class TracedPass:
             for kernel_id, launches in exact.items():
                 if found[kernel_id] != launches:
                     wrong.append(f"{site.name}: {found[kernel_id]} launches of {kernel_id} where a call makes {launches}")
+            at = [position for position, kernel_id in enumerate(ids) if kernel_id in exact]
+            if planned and Counter(ids[position] for position in at) == exact:  # the counts hold: the order, and what stands between
+                first = next((n for n, position in enumerate(at) if ids[position] != planned[n]), None)
+                if first is not None:
+                    wrong.append(
+                        f"{site.name}: the exact launches of the call are not in the order of its row: launch {first + 1} of {len(planned)} is "
+                        f"{ids[at[first]]} ({_short(self.calls[index][at[first]].name)}), the row has {planned[first]} there"
+                    )
+                for position in range(at[0] + 1, at[-1]):
+                    if ids[position] not in exact:
+                        record = self.calls[index][position]
+                        what = "a copy" if ids[position] == COPY else f"a launch of {ids[position] or 'a kernel that no pattern names'}"
+                        wrong.append(f"{site.name}: {what} ({_short(record.name)}) between the exact launches of the call: nothing may stand between them")
             for kernel_id in engine:
                 if not found[kernel_id]:
                     wrong.append(f"{site.name}: no kernel of {site.entry} was launched ({kernel_id}: none among {sum(found.values())} launches)")
@@ -524,6 +566,9 @@ class TracedPass:
         engines = [index for index, site in enumerate(self.sites) if any(kernel.relation == "engine" for kernel in site.kernels)]
         launches = sum(sum(record.kind != COPY for record in call) for call in self.calls)
         text = f"of a prompt pass: {len(self.calls)} block calls with {launches} launches, each call's held to the row of its block by name"
+        several = sum(sum(kernel.launches for kernel in site.kernels if kernel.relation == "exact") > 1 for site in self.sites)
+        if several:  # a call of several exact kernels: their order, and that nothing stands between them
+            text += f"; the exact kernels of {several} call{'s' if several != 1 else ''} of several held in the order of their row, with nothing between them"
         if engines:
             served = sum(self.engines_launched(index) for index in engines)
             text += f"; {served} of {len(engines)} calls of an operation with an engine of its own launched its kernels"
@@ -739,6 +784,20 @@ def passes(plan, drafter, count: int, first=None) -> List[Site]:
         elif site.facts is not None:
             sites[index] = replace(sites[index], at_rows=((rows, site.facts),))
     return sites
+
+
+def recorded_passes(plan, drafter, count: int, first=None) -> List[Site]:
+    """The block calls of the ``count`` draft passes of a step as the RECORDED sequence of those passes holds them
+    (``loop.RecordedDraft``): :func:`passes`, with the body of pass 0 as the plan at the rows of a verify step declares
+    it (``first``: the passes of a step behind a verify step; ``None``: those of the first step behind a prompt, whose
+    every call runs at the rows of ``plan``).  A recorded sequence holds the launches of ONE row count per call, where
+    :func:`passes` keeps the facts of both for a traced call: what the sequence holds is counted against these sites
+    (:func:`recorded_launches`)."""
+    sites = passes(plan, drafter, count)
+    if first is None or first is plan or not count:
+        return sites
+    wide = [replace(site, layer=0) for site in expected(first, drafter)[: drafter.body_calls()]]
+    return [*wide, *sites[len(wide) :]]
 
 
 def form_text(form: Sequence[Tuple[str, object]]) -> str:

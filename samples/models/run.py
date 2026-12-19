@@ -76,10 +76,11 @@ are: the same kernels, the same tokens, a host round trip per block.
 ``--prompt-route prompt-pass`` feeds a prompt in prompt passes instead of one decode step per prompt token; the default,
 ``decode-step``, is the run as it always was.  The parts, the limits and the memory of the route are the family's
 (``qwen_dense/README.md``, "The prompt pass").  Most blocks of a pass are reference chains -- on compute capability
-10.0 the recurrence of a linear-attention layer is cuDNN Frontend's operation in the provider stacks, and blocks of the
-MLP and of the head run on the decode step's kernel rows in the stacks ``native`` and ``fe-entries`` --: the route
-states no speed, and on a provider stack the tokens of a run on it can differ from the default
-route's.  The checks
+10.0 the recurrence of a linear-attention layer is cuDNN Frontend's operation in the provider stacks, the attention
+layer is one call of ``cudnn.GatedAttentionBlockFwd`` in the stacks ``native`` and ``fe-entries``, and blocks of the
+MLP and of the head run on the decode step's kernel rows in those two stacks, each where a row of the family's table
+serves it.  The table a run prints says which; the route states no speed, and on a provider stack the tokens of a
+run on it can differ from the default route's.  The checks
 of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
 (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
 on the whole prompt of the seeded run and on the first 64 prompt tokens of a checkpoint (``--pass-check-tokens N``
@@ -137,8 +138,8 @@ and keeps them.  Every token after the first is a greedy token of a verify step;
 step keeps, never which.  What serves a block of the drafter is a row of the drafter's own table, printed with the
 plans: on the stacks ``native`` and ``fe-entries`` blocks of a draft pass are kernels of cuDNN Frontend where the
 device has their rows -- on compute capability 10.x the attention preparation, the per-row 8-bit quantise, the final
-norm and the head's 4-bit quantise, and on compute capability 10.0 also the pair of norms in front of the first
-multiply, the five multiplies, the two norm + quantise calls and the gate --, and so is the token choice of a draft
+norm and the head's 4-bit quantise, and on the GPU classes their four rows name also the pair of norms in front of the
+first multiply, the five multiplies, the two norm + quantise calls and the gate --, and so is the token choice of a draft
 vocabulary of 65,536 ids; on ``native`` the attention core and the head are calls of the library that stack calls.
 The embedding lookup, SiLU x up and the token choice of a list of another size are PyTorch's own launches in every
 stack; every other block is a reference chain, and on the other stacks so is every block but the lookup, SiLU x up
@@ -146,18 +147,19 @@ and the token choice, which are PyTorch's own launches there too.  The run's che
 on kernels against the reference on a line of their own, and its last line before the verdict names them.  An
 ordinary run with draft tokens prints no rate, and ``--dump-census`` is refused beside it; ``--no-capture`` is
 accepted, and launches every step from Python.  ``--perf`` beside it is the performance mode at that count of draft
-tokens (``model_samples/perf_draft.py``): the decode rate of the loop, in a report that says every step is launched
-from Python -- the mode records no step -- and calls no figure a controlled one.
+tokens (``model_samples/perf_draft.py``): the decode rate of the loop, in a report that states what the steps of its
+timed requests launched from Python, by a count, and calls a figure a controlled one only where that count is 0 and
+every other condition was observed.
 
 The stack of the model's blocks is ``native`` unless ``--stack`` names another, as in a plain run: the verify step and
 the prompt's decode steps on kernels of cuDNN Frontend and of FlashInfer.  A package that stack calls that is not
 installed stops the run before anything is loaded (``[02] ERROR``, one line that names the package, exit code 1); the
-other stacks are for functional validation and are taken by ``--stack`` alone.  On ``native`` such a run records two
-launch sequences and replays them: its verify step, once per step, and the decode step of its prompt, once per prompt
-token.  The drafter's passes are not recorded: they are launched from Python in front of every replay, and a run says
-so in one line with their count.
-On the other stacks, with ``--no-capture``, in the performance mode and at more than 5 draft tokens every step is
-launched from Python.
+other stacks are for functional validation and are taken by ``--stack`` alone.  On ``native`` such a run records its
+launch sequences and replays them: its verify step, once per step, the decode step of its prompt, once per prompt
+token, and -- where every block of the drafter's plans is on a row a recorded sequence can hold -- the drafter's
+passes of a step, once per step, in front of the verify step.  Where the passes are not recorded they are launched
+from Python in front of every replay, and a run says so in one line with their count and why.
+On the other stacks, with ``--no-capture`` and at more than 5 draft tokens every step is launched from Python.
 
 Without a checkpoint it is the reduced seeded model with its seeded drafter.  Seeded weights draft nothing a model
 accepts, so the run schedules: a plain session decodes the token stream first, and the drafted tokens of every step are
@@ -333,7 +335,8 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
     checks nothing else, included: the pass check (``tie_out.pass_checks``), its passes against decode steps of the
     reference stack on the whole prompt or on its first ``pass_tokens`` tokens.  Its outcome is part of ``passed``;
     it adds no block to the count: a kernel row of a pass is counted where the checks above judge it, in the passes
-    they feed again, and the pass check holds it once more on lines of its own (``blocks of a pass``, ``hand-over``).
+    they feed again, and the pass check holds it once more on lines of its own (``blocks of a pass``, ``hand-over``,
+    and ``next token`` where the attention layer of a pass is one kernel call).
 
     Two lines say what comes next before the phases that print nothing for a while (the prompt and the decode loop; the
     checks).  They are printed outside every timed interval, and flushed, so a run through a pipe shows them too."""
@@ -1122,9 +1125,10 @@ def _draft_run(args) -> int:
     of_model = {block: key for block, key in overrides.items() if block in model.provider_table}
     plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **{**common, "overrides": of_model})
     recorded = max(DRAFT_CHECKED_PROMPT_STEPS, DRAFT_TRACED_STEPS) if real else None
-    # the sample's stack records the verify step and the prompt's decode step of the session with the drafter; its passes are launched from Python.
-    # The performance mode with draft tokens records no step: every step of it is launched from Python, which is what its report says
-    capture = args.stack == SAMPLE_STACK and not args.no_capture and not args.perf
+    # the sample's stack records the verify step and the prompt's decode step of the session with the drafter, and its drafter's passes where
+    # the drafter's plans can be recorded; else those passes are launched from Python, and the line behind the load says why.  The performance
+    # mode with draft tokens runs on the same session: its report states what its timed requests launched from Python, by a count
+    capture = args.stack == SAMPLE_STACK and not args.no_capture
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, capture=capture, **common)
     if args.stack != "reference":  # said before a phase that prints nothing, outside its timed interval
         _say(
@@ -1166,7 +1170,9 @@ def _draft_run(args) -> int:
     protocol = observer = None
     if args.perf:  # before the load: what the mode will run, a rule and counts; the GPU and the host before the load -- nothing is set
         protocol = perf_draft.Protocol(args.perf_warmup, args.perf_steps, args.perf_requests)
-        _say(f"{DRAFT_TAG} {perf_draft.line(protocol, drafted, int(sets[0][0].numel()))}")
+        # what the session decided before its load: no step recorded (None), its verify step alone (False), its drafter's passes too (True)
+        steps = None if not capture or session.recordable() else not session.draft_recordable()
+        _say(f"{DRAFT_TAG} {perf_draft.line(protocol, drafted, int(sets[0][0].numel()), steps)}")
         observer = perf_draft.Observer(device, args.perf_clock_lock)
         observer.read("before the load")
     _say()
@@ -1257,6 +1263,8 @@ def _draft_run(args) -> int:
         took = f"{pools.get('verify', 0) / mib:,.0f} MiB for the verify step"
         if both:
             took += f" and {pools['prompt'] / mib:,.0f} MiB for the prompt's decode step"
+        if "draft" in pools:  # ... and the drafter's passes: two sequences, which hold the rows and the logits of every pass
+            took += f", {pools['draft'] / mib:,.0f} MiB for the drafter's passes and {pools.get('draft_first', 0) / mib:,.0f} MiB for those of a first step"
         _say(
             f"{DRAFT_TAG} recorded {'steps, memory in pools of their own' if both else 'step, memory in a pool of its own'}: {took} "
             f"(PyTorch's reservation behind a recording less in front of it; the plan counted {session._recorded_bytes() / mib:,.0f} MiB)"

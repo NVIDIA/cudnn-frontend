@@ -121,6 +121,53 @@ class ScaledTensor:
 
 
 @dataclass
+class BandOrderWeight(ScaledTensor):
+    """An 8-bit weight in the row order a provider multiplies on, in place of the checkpoint's: the same code bytes row by
+    row, and the same one scale.  ``back`` ``[rows]`` int64, on the device of the codes: row ``n`` of the checkpoint's
+    order is row ``back[n]`` here.  The merged in-projection of an attention layer in the band order of
+    ``cudnn.GatedAttentionBlockFwd`` -- the queries of every head, then the gates, then the keys, then the values, where
+    the checkpoint has ``[q | gate]`` per query head -- is the one such weight of this area; its adapter builds it once
+    per weight at load with the block's own helper, and a load that keeps it keeps no other form of the stored weight.
+    A reader of a bf16 copy gets one from it in the checkpoint's order (:func:`dequantize`), bit for bit the copy of the
+    stored weight.  A multiply on the codes writes its rows in the weight's order, and says so with them
+    (:meth:`written`)."""
+
+    back: Optional[torch.Tensor] = None
+
+    def row_major(self) -> ScaledTensor:
+        """The weight in the checkpoint's row order: one gather of the rows, a copy."""
+        return ScaledTensor(self.codes.index_select(0, self.back), self.scale)
+
+    def clone(self) -> "BandOrderWeight":
+        return BandOrderWeight(self.codes.clone(), self.scale, self.back)
+
+    def written(self, rows: torch.Tensor) -> "BandOrderRows":
+        """``rows`` -- what a multiply on these codes wrote, a column per weight row -- as rows that carry the weight's
+        order: the same tensor (nothing is copied, nothing launched) under the type its readers ask for."""
+        banded = rows.as_subclass(BandOrderRows)
+        banded.back = self.back
+        return banded
+
+
+class BandOrderRows(torch.Tensor):
+    """Rows a multiply wrote on a :class:`BandOrderWeight`: column ``n`` is the product with row ``n`` of that weight, so
+    the columns stand in the weight's row order.  The type travels with the rows -- a slice of them is one too -- from
+    the block that wrote them to the block that reads them by the place of a column (``providers.attention_rows``): the
+    order is a fact of the load, never chosen per call, and the rows of a multiply over a bf16 copy, which keeps the
+    checkpoint's order, are plain tensors.  ``back`` is the weight's: the tensor a multiply returned has it, a slice of
+    that tensor has not."""
+
+    back: Optional[torch.Tensor] = None
+
+    def row_major(self) -> torch.Tensor:
+        """These rows with their columns in the checkpoint's order, a plain tensor: one gather, a copy -- for a check that
+        compares them with the rows of a multiply over a copy, never for a step."""
+        if self.back is None:
+            raise ValueError("these rows are a slice of what a multiply returned: the way back to the checkpoint's order is kept by the tensor it returned")
+        return self.as_subclass(torch.Tensor).index_select(1, self.back)
+
+
+@dataclass
 class BlockScaledTensor:
     """Packed 4-bit E2M1 codes (``uint8``, two codes per byte, low nibble first), E4M3 block scales (``uint8`` code bytes, one per
     16 elements of the last dimension) and a global scale: ``value = code * block_scale * scale``."""
@@ -515,8 +562,8 @@ def dequantize(t, rows_per_chunk: int = 2048) -> Dequantized:
     brought to the stored form first, here, by the block that reads it: block scales in the 128 x 4 layout are gathered
     (:class:`TiledBlockScaledTensor`).  A merged
     gate / up weight kept in a fused kernel's layout (:class:`InterleavedBlockScaledTensor`) gives its copy in the
-    checkpoint's row order."""
-    if isinstance(t, TiledBlockScaledTensor):
+    checkpoint's row order, and so does an 8-bit weight kept in a provider's row order (:class:`BandOrderWeight`)."""
+    if isinstance(t, (TiledBlockScaledTensor, BandOrderWeight)):
         t = t.row_major()
     if isinstance(t, ScaledTensor):
         return Dequantized(_e4m3_values(t.codes, torch.bfloat16), t.scale)

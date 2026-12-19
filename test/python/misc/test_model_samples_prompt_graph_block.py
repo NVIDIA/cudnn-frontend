@@ -16,8 +16,8 @@ judge in the band of the rows:
   gap, no overlap --; what a row names; where the chain serves; what no row serves;
 * the plan of a pass on stated device facts: the adapters, the table lines, the kernels the kernel check expects at
   every call, and what the adapter declines when it is asked;
-* the merge rule: the graph's rows name the rule under which a merged weight has the one scale the graph reads; a
-  plan under that rule has the graph, a plan under a rule that keeps one scale per weight row the chain, by name;
+* the merge rule: the graph's rows name the weight the graph reads with one scale (``one_scale``); a plan under the
+  default rule has the graph, a plan under a rule that keeps one scale per weight row the chain, by name;
 * the adapter on the stand-in: the graph as it is declared -- the tensors with their shapes, strides and types, the
   three operations, the note --, built once per row count and weight shape and before any call, its engine read back
   and held; the stored weight handed over as a view, no copy; and every decline: another engine, a graph nothing
@@ -67,9 +67,10 @@ OTHER_ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"  # a ke
 AROUND = "cudnn_kernel_cutlass_frost_state_snapshot"  # a kernel of cuDNN Frontend that no entry names
 CHAIN_KERNEL = "void at::native::(anonymous namespace)::elementwise_kernel<at::native::mul>(int)"
 GATHER = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int>(int)"
-#: the blocks of the MLP and of the head, which have kernel rows of a pass of their own (``test_model_samples_prompt_mlp_head.py``):
-#: where a test of this module states the whole list of what serves a pass, or writes out the launches of one, they are held to their chains
-BEHIND = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
+#: the blocks of the MLP and of the head and the block of an attention layer, which have kernel rows of a pass of their own
+#: (``test_model_samples_prompt_mlp_head.py``, ``test_model_samples_prompt_block.py``): where a test of this module states the whole
+#: list of what serves a pass, or writes out the launches of one, they are held to their chains
+BEHIND = ("mlp.gate_up", "mlp.down", "attention.prompt", "output_head.quantize", "output_head")
 #: the row of the linear-attention block that runs the public operation alone, between the chain's functions: the default row of a
 #: pass runs the conv and the gated norm on their entries beside it (``test_model_samples_prompt_layer.py``)
 OPERATION_KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
@@ -358,11 +359,11 @@ def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain(
             assert (row.classes, row.sequences, row.tokens, row.rows) == (("cc10.0",), (1, None), (2, None), (first, last))
             assert (row.band, row.fallback, row.form, row.measured, row.batch_invariant) == (BAND, "", (), (), ()) and row.band in tie_out.BANDS
             assert row.serves == f"rows {first:,}-{last:,}" and row.sites == ((site, tuple(zip(fe_graph.SHAPE_FIELDS, PUBLISHED[block]))),)
-            assert row.merge_rules == ("largest_scale",) and row.serves_merge("largest_scale") and not row.serves_merge("own_scale")
+            assert row.one_scale == (site,) and row.serves_merge(None) and row.serves_merge(None, "largest_scale") and not row.serves_merge(None, "own_scale")
             assert not any(row.serves_class(cc) for cc in ((9, 0), (10, 3), (10, 7), (8, 0), (12, 0))), "the class the row has run on, no more"
     assert next(row for row in table[IN] if row.key == ENTRY_KEY).rows == (2, configs.GRAPH_IN_FIRST - 1), "the entry's row ends in front of it"
     assert next(row for row in table[OUT] if row.key == LIBRARY_KEY).rows == (2, configs.GRAPH_OUT_FIRST["native"] - 1)
-    assert all(row.merge_rules == () for block in (IN, OUT) for row in table[block] if row.key != KEY), "the graph's rows alone name a merge rule"
+    assert all(row.one_scale == () for block in (IN, OUT) for row in table[block] if row.key != KEY), "the graph's rows alone name a weight"
 
     published, tiny = QwenDense().pass_model(), _tiny_model().pass_model()
 
@@ -414,7 +415,7 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
 
     passes = QwenDense().pass_model()
     table = configs.PROMPT_PROVIDERS
-    # the linear-attention block, the MLP and the head on their chains: their rows are not this module's
+    # the linear-attention block, the MLP, the attention layer and the head on their chains: their rows are not this module's
     on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: table[block][-1].key for block in BEHIND}}
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
@@ -454,7 +455,7 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
     # the in-projection's weight is merged from several stored tensors: a rule that keeps each part's scale leaves it one per row.
     # Which weights a rule leaves one scale is the family's to say, per call site; the model of a pass does not say, so the adapter
     # of a pass under another rule than the default says no for both multiplies: nothing is assumed of a weight.  It is asked
-    # directly here: the rows of the table name the rule they serve, so a plan under another rule builds the chain (the merge rule, below)
+    # directly here: the rows of the table name the weight they take with one scale, so a plan under another rule builds the chain (the merge rule, below)
     family = passes.model
     assert family.scale_per_row(IN_SITE, "own_scale") and not family.scale_per_row(OUT_SITE, "own_scale") and not family.scale_per_row(IN_SITE, "largest_scale")
     assert not hasattr(passes, "scale_per_row")
@@ -492,11 +493,12 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
 # ---------------------------------------------------------------------- the merge rule
 @pytest.mark.cpu_only_test
 def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps_one_scale_per_weight_row(monkeypatch):
-    """The graph reads ONE scale per operand, so its rows name the weight merge rule under which a merged weight has one
-    (``ProviderRow.merge_rules``): which runs a row serves is data of the table, asked before an adapter is built.
+    """The graph reads ONE scale per operand, so its rows name the call site whose merged weight they take with one
+    (``ProviderRow.one_scale``): which runs a row serves is data of the table, asked before an adapter is built.
     Accept: under ``largest_scale``, the default, the plan of a pass has the graph's row for both projections.  Reject:
     under ``own_scale``, which keeps one scale per weight row, the graph's row is no row of the run and the chain
-    behind it serves, by name and with the reason a table prints, in both stacks -- nothing is declined, and a row in
+    behind it serves, by name and with the reason a table prints, in both stacks -- no adapter of the graph is built,
+    the plan keeps why the row was passed over (``declined``), and a row in
     front of the graph's is asked as before.  A session on the route ``prompt-pass`` with that rule and the step's
     in-projection on another row plans, and what it says serves its pass names the chain for both projections.  A
     selection no row serves by its rule says so in the selection's words, with no adapter built: a table with the
@@ -509,7 +511,7 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
     full = QwenDense()
     passes = full.pass_model()
     table = configs.PROMPT_PROVIDERS
-    # the linear-attention block, the MLP and the head on their chains: their rows are not this module's
+    # the linear-attention block, the MLP, the attention layer and the head on their chains: their rows are not this module's
     on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: table[block][-1].key for block in BEHIND}}
 
     def planned(tokens, stack, merge_rule=None, **named):
@@ -521,6 +523,8 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
     def keys(plan):
         return plan.rows[IN].key, plan.rows[OUT].key
 
+    # the sentence of the graph's row: of a plan that passed the row over, and of a selection no row serves
+    passed_over = f"{ENTRY} takes one scale per weight; the merge rule 'own_scale' keeps one per weight row"
     for stack in configs.CHECKED_STACKS:
         for tokens in (configs.GRAPH_OUT_FIRST[stack], 1024, passes.chunk(1)):
             # accept: the default rule, named or not
@@ -529,9 +533,10 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
             ruled = planned(tokens, stack, "own_scale")
             assert keys(ruled) == (CHAIN_KEY, CHAIN_KEY), (stack, tokens)
             assert all(ruled.rows[block].fallback == "reference chain" and type(ruled[block]) is not fe_graph.MatmulFp8GraphBlock for block in (IN, OUT))
+            assert all(ruled.declined[block] == passed_over for block in (IN, OUT)), "why the graph's row was passed over, in the row that serves"
             served = loop.served_by(ruled)
             assert not {IN, OUT} & set(served["kernels"]) and {IN, OUT} <= set(served["chains"]), "the lists of a run name the chain"
-        # a row in front of the graph's names no rule: one row past the entry's last the out-projection is where it was
+        # a row in front of the graph's names no such weight: one row past the entry's last the out-projection is where it was
         below = LIBRARY_KEY if stack == "native" else CHAIN_KEY
         assert keys(planned(configs.GRAPH_IN_FIRST, stack)) == (KEY, below) and keys(planned(configs.GRAPH_IN_FIRST, stack, "own_scale")) == (CHAIN_KEY, below)
 
@@ -542,7 +547,7 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
     for block in (IN, OUT):
         assert selected(block, 64) == selected(block, 64, merge_rule="largest_scale") == KEY and selected(block, 64, merge_rule="own_scale") == CHAIN_KEY
     # a selection no row serves by its rule: said by the selection, in the words of the row
-    unserved = f"^{ENTRY} serves weights merged under the rule 'largest_scale'; this run merges them under 'own_scale'$"
+    unserved = f'^{passed_over}: load with the merge rule "largest_scale", or select another declared row of the block with --provider$'
     alone = {OUT: [row for row in table[OUT] if row.key == KEY]}
     with pytest.raises(NotImplementedError, match=unserved):
         blocks.plan(alone, passes.regimes, DeviceFacts((10, 0)), 1, 64, "native", model=passes, options={"merge_rule": "own_scale"})
@@ -571,6 +576,14 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
         assert keys(default.pass_plans[8192]) == (KEY, KEY) and {IN, OUT} <= set(default.pass_blocks()["kernels"]), stack
         assert keys(ruled.pass_plans[8192]) == (CHAIN_KEY, CHAIN_KEY) and {IN, OUT} <= set(ruled.pass_blocks()["chains"]), stack
         assert IN in default.stored_weights() and IN not in ruled.stored_weights(), "the load keeps the 8-bit codes for the graph alone"
+        # the block of an attention layer asks the load for the in-projection of ITS call site in its own band order; the graph names no
+        # weight row, so the run has one row order of that weight -- and with a graph that multiplied on one row order alone, a wrong table
+        assert f"{IN} at full_attention.qkv" in default.stored_layouts() and IN not in default.stored_layouts(), stack
+        with monkeypatch.context() as fixed:
+            fixed.setattr(fe_graph.MatmulFp8GraphBlock, "any_row_order", False)
+            wrong = rf"^the provider table is wrong: two plans of this run multiply on two layouts of the stored weight of {IN} at full_attention\.qkv "
+            with pytest.raises(ValueError, match=wrong):
+                default.stored_layouts()
         assert {IN, OUT} <= set(loop.pass_fallbacks(ruled.pass_blocks())) and not {IN, OUT} & set(loop.pass_fallbacks(default.pass_blocks()))
         # behind the load a part is asked as its plan asks: one row past the entry's last the in-projection's row is the chain, and no block is moved
         ruled.weights = types.SimpleNamespace(stored=ruled.stored_weights(), uncopied=ruled.uncopied_weights())  # what its load keeps
@@ -588,8 +601,11 @@ def test_the_adapter_declares_the_graph_and_hands_over_the_stored_weight_as_a_vi
     once per row count and weight shape for the process; ``compile`` launches it once on zero operands.  A call hands
     over the operand's codes and the stored weight's codes in place -- the weight as its transposed view, no byte
     copied --, the two scales as fp32 elements made once, an output of its own, and returns what the graph wrote: the
-    reference multiply's bytes on these operands.  Nothing of the process's environment is set."""
+    reference multiply's bytes on these operands.  A weight the load kept in another block's row order is multiplied
+    on as it is kept, and the rows written on it carry that order (``weights.BandOrderRows``).  Nothing of the
+    process's environment is set."""
     from model_samples.providers import fe_graph, torch_ref
+    from model_samples.weights import BandOrderRows, BandOrderWeight, Dequantized
 
     environment = dict(os.environ)
     package = _package(workspace=24)
@@ -650,6 +666,17 @@ def test_the_adapter_declares_the_graph_and_hands_over_the_stored_weight_as_a_vi
     second = made(qx, weight, site=OUT_SITE)
     _, _, sa_again, sb_again, _, _ = package.handed.pop()
     assert sa_again is sa and sb_again is sb and second is not out and torch.equal(second, out)
+    # a weight the load kept in another block's row order: nothing of the graph names a weight row, so the block multiplies on the codes
+    # as they are kept -- the same view, no gather -- and the rows it wrote say whose order their columns stand in
+    assert made.any_row_order and made.compared(out) is out, "rows on the checkpoint's order are plain: nothing to carry"
+    back = torch.randperm(5120, generator=torch.Generator().manual_seed(5))  # row n of the checkpoint's order is row back[n] of the kept weight
+    kept = BandOrderWeight(weight.stored.codes.index_select(0, torch.argsort(back)), weight.stored.scale, back)
+    assert torch.equal(kept.row_major().codes, weight.stored.codes) and not torch.equal(kept.codes, weight.stored.codes)
+    banded = made(qx, Dequantized(weight.data, weight.scale, kept), site=OUT_SITE)
+    _, handed, _, _, _, _ = package.handed.pop()
+    assert handed.data_ptr() == kept.codes.data_ptr(), "the weight as the load kept it: no copy, no second layout"
+    assert type(banded) is BandOrderRows and banded.back is back and not torch.equal(banded.as_subclass(torch.Tensor), out)
+    assert torch.equal(made.compared(banded), out), "the same products, column for column, in the checkpoint's order"
     assert dict(os.environ) == environment, "the adapter sets nothing of the process"
 
 
@@ -867,7 +894,7 @@ def test_the_kernel_check_holds_a_call_of_the_graph_to_the_kernels_of_its_engine
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
-    # the linear-attention block, the MLP and the head on their chains: the records below are written for the graph's calls and for chains
+    # the linear-attention block, the MLP, the attention layer and the head on their chains: the records below are written for the graph's calls and for chains
     on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: configs.PROMPT_PROVIDERS[block][-1].key for block in BEHIND}}
     plan = blocks.plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 8192, "native", on_chain, model=passes, source=passes.table_source)
     sites = census.expected(plan, passes)
@@ -924,7 +951,7 @@ def test_a_kernel_of_the_graphs_engine_is_no_kernel_of_the_recurrence():
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
-    # the row of the operation alone, and the MLP and the head on their chains: the records are written for these rows
+    # the row of the operation alone, and the MLP, the attention layer and the head on their chains: the records are written for these rows
     selected = {RECURRENCE: OPERATION_KEY, **{block: configs.PROMPT_PROVIDERS[block][-1].key for block in BEHIND}}
     plan = blocks.plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 8192, "native", selected, model=passes, source=passes.table_source)
     sites = census.expected(plan, passes)
@@ -964,7 +991,7 @@ def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
-    for block in BEHIND:  # the MLP and the head on their chains: their rows are not this module's, and its lists are whole
+    for block in BEHIND:  # the MLP, the attention layer and the head on their chains: their rows are not this module's, and its lists are whole
         monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, configs.PROMPT_PROVIDERS[block][-1:])
 
     def loaded(stack, sequences=1):

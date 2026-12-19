@@ -56,6 +56,7 @@ CHAIN = {
     "output_head": "torch_ref.linear",
 }
 BAND = {"mlp.gate_up": "swiglu_fp4", "mlp.down": "bf16_rounding", "output_head.quantize": "row_quantize_fp4", "output_head": "bf16_rounding"}
+IN_AT_ATTENTION = "projection.fp8.in at full_attention.qkv"  # the weight the attention block of a pass multiplies on, in the row order it keeps
 STACKS = {block: ("native", "fe-entries") if key.startswith("fe.") else ("native",) for block, key in KERNEL.items()}
 SIZES = (2, 32, 33, 64, 65, 1024, 8192)  # tokens of a pass of one sequence: around the gate / up entry's last row, and the owner's two sizes
 OTHER_CLASSES = ((10, 3), (10, 7), (12, 0), (8, 0))
@@ -353,7 +354,8 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
         early = planned(stack, {block: chain})
         assert early.pass_plan(26).rows[block].key == entry, "a part planned before the load is a plan of the load"
         assert block in early.stored_weights() and block in early.stored_layouts(), "... which then keeps the entry's form, in the entry's row order"
-    assert loaded("fe-entries", {block: chain}).stored_layouts() == {}, "the stack of the entries alone: no weight is kept in a row order of its own"
+    # the stack of the entries alone keeps no weight of the MLP in a row order of its own: the one layout of its load is the attention block's
+    assert list(loaded("fe-entries", {block: chain}).stored_layouts()) == [IN_AT_ATTENTION], "the stack of the entries alone: the attention block's weight"
 
 
 @pytest.mark.cpu_only_test
@@ -421,7 +423,9 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     in-projection: its entry serves up to 32 rows and the graph's row behind it every pass above them, a kernel either
     way.  On the stack of the entries the out-projection is on its chain below the graph's first row count and stands
     beside the gate / up block with its own passes.  Rows count, not tokens, and the head's quantise entry serves one
-    sequence.  A part behind a step's override is named on the row it ran.  Stated device facts, no load."""
+    sequence.  A part behind a step's override is named on the row it ran.  The attention block of a pass, whose row
+    serves every pass of one and of four sequences on the two stacks that run it, is named alike for every part.
+    Stated device facts, no load."""
     from model_samples import Session, TextIO, blocks, loop
     from model_samples.qwen_dense import QwenDense
 
@@ -431,7 +435,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     gate_up, down, quantise, head = BLOCKS
-    in_projection, recurrence, out_projection = "projection.fp8.in", "linear_attention.prompt", "projection.fp8.out"
+    in_projection, recurrence, out_projection, attention = "projection.fp8.in", "linear_attention.prompt", "projection.fp8.out", "attention.prompt"
 
     def loaded(stack, sequences=1, **more):
         session = Session(full, text, sequences=sequences, stack=stack, device="cuda:0", capacity=600, **{"prefill": ROUTE, **more})
@@ -449,46 +453,54 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
 
     native = loaded("native")
     nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
-    assert native.pass_chunk == 8192 and nominal["kernels"] == [in_projection, recurrence, out_projection, down, quantise, head] and nominal["copies"] == []
+    assert native.pass_chunk == 8192 and nominal["kernels"] == [in_projection, recurrence, out_projection, down, attention, quantise, head]
+    assert nominal["copies"] == []
     assert gate_up in nominal["chains"] and in_projection not in nominal["chains"], "the gate / up block of a full chunk is on its chain"
     # a short prompt: its one pass ran the entry, and the list names it -- the full chunk's names the chain of a pass that did not run
     parts, short = fed(native, 26)
-    assert parts == "26 tokens" and short["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, quantise, head] and short["copies"] == []
+    assert (
+        parts == "26 tokens"
+        and short["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
+        and short["copies"] == []
+    )
     assert short["chains"] == [label for label in nominal["chains"] if label not in (in_projection, gate_up)] and short != nominal
     assert native.pass_plans[26].rows[gate_up].key == KERNEL[gate_up] and short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
     said = loop.pass_blocks_text(short)
     assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}; a reference chain serves {', '.join(short['chains'])}"
     assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "blocks on a fallback row remain: no figure of record"
     # 33 to 64 rows: the gate / up entry alone beside the rows of every pass; from 65 rows the full chunk's lists, word for word
-    assert fed(native, 64)[1]["kernels"] == fed(native, 33)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, quantise, head]
+    assert (
+        fed(native, 64)[1]["kernels"] == fed(native, 33)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
+    )
     for tokens, parts in ((65, "65 tokens"), (8192, "8,192 tokens"), (8192 + 65, "8,192 + 65 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
         assert fed(native, tokens) == (parts, nominal), tokens
     # a full chunk and a short remainder: the block is on its chain in one pass and on its entry in the other, and each list says of which
     parts, both = fed(native, 8192 + 26)
     assert parts == "8,192 + 26 tokens" and both["copies"] == []
     # the in-projection is on its entry in the remainder and on the graph in the full chunk: a kernel in both passes, named once
-    assert both["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 26), down, quantise, head]
+    assert both["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
     assert both["chains"] == [of_passes(label, "8,192") if label in (in_projection, gate_up) else label for label in nominal["chains"]]
     said = loop.pass_blocks_text(both)
     assert f", {of_passes(gate_up, 26)}, {down}, " in said.split("; ")[0] and f", {of_passes(gate_up, '8,192')}" in said.split("; ")[1]
     assert of_passes(gate_up, "8,192") in loop.pass_fallbacks(both), "the full chunk ran the block on its chain: the time of that prompt is no figure of record"
     # ... a remainder of 33 to 64 tokens: the gate / up block alone is served two ways
     longer = fed(native, 8192 + 40)[1]
-    assert longer["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 40), down, quantise, head]
+    assert longer["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 40), down, attention, quantise, head]
     assert in_projection not in longer["chains"]
     assert fed(native, 3 * 8192 + 2)[1]["kernels"][3] == of_passes(gate_up, 2), "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
     # rows, not tokens: at four sequences a pass of 16 tokens is 64 rows and one of 17 tokens 68; the quantise entry of the head serves one sequence
     four = loaded("native", sequences=4)
-    assert four.pass_chunk == 2048 and four.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, down, head]
+    assert four.pass_chunk == 2048 and four.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, down, attention, head]
     assert quantise in four.pass_blocks()["chains"]
-    assert fed(four, 16)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, head] and fed(four, 17)[1] == four.pass_blocks()
-    assert fed(four, 8)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, head], "32 rows: both entries"
-    # the stack of the entries alone: the two entries of this branch beside the in-projection's and the recurrence; the down multiply and the
-    # head on their chains; the out-projection on its chain in a pass below 64 rows and on the graph from there on, named with its passes
+    assert fed(four, 16)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, head] and fed(four, 17)[1] == four.pass_blocks()
+    assert fed(four, 8)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, head], "32 rows: both entries"
+    # the stack of the entries alone: the two entries of this branch beside the in-projection's, the recurrence and the attention block; the
+    # down multiply and the head on their chains; the out-projection on its chain in a pass below 64 rows and on the graph from there on,
+    # named with its passes
     entries = loaded("fe-entries")
-    assert entries.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, quantise] and gate_up in entries.pass_blocks()["chains"]
-    assert fed(entries, 26)[1]["kernels"] == [in_projection, recurrence, gate_up, quantise] and {down, head} <= set(fed(entries, 26)[1]["chains"])
-    assert fed(entries, 8192 + 26)[1]["kernels"] == [in_projection, recurrence, of_passes(out_projection, "8,192"), of_passes(gate_up, 26), quantise]
+    assert entries.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, attention, quantise] and gate_up in entries.pass_blocks()["chains"]
+    assert fed(entries, 26)[1]["kernels"] == [in_projection, recurrence, gate_up, attention, quantise] and {down, head} <= set(fed(entries, 26)[1]["chains"])
+    assert fed(entries, 8192 + 26)[1]["kernels"] == [in_projection, recurrence, of_passes(out_projection, "8,192"), of_passes(gate_up, 26), attention, quantise]
     assert of_passes(out_projection, 26) in fed(entries, 8192 + 26)[1]["chains"], "the remainder ran the out-projection on its chain"
     for stack in ("fe-cublas", "reference"):  # a stack without the rows: no change
         other = loaded(stack)
@@ -496,7 +508,9 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     # behind a step's override the part runs on the row of the full chunk's plan, the chain: named as it ran
     moved = loaded("native", overrides={gate_up: CHAIN[gate_up]})
     assert moved.pass_blocks() == nominal and moved.pass_plan(26).rows[gate_up].key == CHAIN[gate_up]
-    assert fed(moved, 26)[1]["kernels"] == [in_projection, recurrence, out_projection, down, quantise, head] and gate_up in fed(moved, 26)[1]["chains"]
+    assert (
+        fed(moved, 26)[1]["kernels"] == [in_projection, recurrence, out_projection, down, attention, quantise, head] and gate_up in fed(moved, 26)[1]["chains"]
+    )
     # route decode-step has no pass: no parts, no list
     steps = loaded("native", prefill="decode-step")
     assert steps.prompt_parts(26) == [] and steps.fed_blocks([]) is None and steps.pass_blocks() is None

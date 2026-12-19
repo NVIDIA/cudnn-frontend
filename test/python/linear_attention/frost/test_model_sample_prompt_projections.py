@@ -19,7 +19,9 @@ pass):
 
 * **accept** -- prompts through ``tie_out.prompt_checks`` against decode steps of the reference stack on the same load:
   the seven lines of the held pass byte for byte (the chain's result goes on behind every kernel row, so the pass is
-  one of reference chains); every call of a kernel row inside the band of its row against its twin, element by
+  one of reference chains) -- and, where the gated attention block serves the attention layer of the pass (the run's
+  own table of a pass names it), the ids of the pass as the run makes it on an eighth gated line, ``next token``;
+  every call of a kernel row inside the band of its row against its twin, element by
   element, and every row of its output at a cosine above 0.999 against the twin's row beside it (``blocks of a
   pass``, whose count is the count of kernel rows in the plan of the pass; the largest distance of an element is
   printed with the count beyond 0.02 and gates nothing); the pass as the run makes it against the decode steps
@@ -33,7 +35,7 @@ pass):
   rows of four sequences selects the graph's row of the in-projection and runs it (no call of the entry is judged,
   the graph's is, in its band); the row counts of every row; a merge rule that keeps a scale per weight row is
   declined by name before the load by the entry, and one row past the entry's row its plan has the chain: the
-  graph's row names the merge rule it serves; a model of another head count than the weight's shape follows from
+  graph's row names the weight it takes with one scale; a model of another head count than the weight's shape follows from
   keeps both projections on their chains; the other two stacks select the chains.
 
 The cells run where the rows serve: the run reads that from the sample's own table -- the GPU class and the stack a row
@@ -254,7 +256,7 @@ try:
     passed = hold("merge rule", False, "a plan with the merge rule own_scale was not declined")
 except NotImplementedError as error:
     passed = hold("merge rule", "cudnn.Fp8ProjectionDecode takes one scale per weight" in str(error) and "own_scale" in str(error), str(error)[:160]) and passed
-# ... and one row past the entry's row nothing is declined under that rule: the graph's row names the merge rule it serves and is not the run's, the chain behind it is
+# ... and one row past the entry's row nothing is declined under that rule: the graph's row names the weight it takes with one scale and is not the run's, the chain behind it is
 ruled = planned(1, LAST + 1, merge_rule="own_scale", device="cuda:0").rows[IN].key
 passed = hold("merge rule, the graph", ruled == CHAIN, f"a pass of 1 x {{LAST + 1}} tokens under the merge rule own_scale serves {{IN}} with {{ruled}}") and passed
 # a model of another head count than the weight's shape follows from: both projections on their chains
@@ -336,7 +338,10 @@ def _a_pass_holds(out, sequences, tokens, rows):
     header, body, named = _case(out, sequences, [tokens])
     several = f"{sequences} sequence{'s' if sequences > 1 else ''}"
     assert body[0] == f"prompt passes against decode steps ({several}, a prompt of {tokens} tokens fed as {tokens:,} tokens; {LAYERS} layers)", body[0]
-    assert header.endswith(": 7 lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
+    # the seven lines of the held pass; and, where the run's table of a pass names the gated attention block for the attention layer, the ids of
+    # the pass as the run makes it (``next token``): one more gated line
+    gated = 7 + area._pass_has_the_block(out.splitlines())
+    assert header.endswith(f": {gated} lines gated by their bytes or integers"), "the held pass against decode steps of the reference stack: every line gated"
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "behind every kernel row the chain's result goes on: a pass of reference chains"
@@ -401,7 +406,7 @@ def test_what_the_rows_of_the_projections_do_not_serve(sequences):
     tokens of four -- the block is on the graph's row and the pass runs with the graph judged in its band and nothing
     of the entry; the row counts at which each row serves; the chains on the other two stacks; a merge rule that
     keeps a scale per weight row declined by name by the entry, and planned on the chain one row past the entry's
-    row, where the graph's row names the rule it serves; a model of another head count on both chains."""
+    row, where the graph's row names the weight it takes with one scale; a model of another head count on both chains."""
     over = LAST_ROWS // sequences + 1
     key = f"model sample qwen_dense prompt pass, what the projections' rows do not serve, {sequences} sequence{'s' if sequences > 1 else ''}, stack fe-entries"
     fields = _fields(
@@ -431,7 +436,8 @@ def test_what_the_rows_of_the_projections_do_not_serve(sequences):
     assert all(line.endswith("    PASS") for line in held), held
     # the pass one row past the entry's row: held byte for byte, the in-projection judged on the graph's row and the out-projection on its chain
     header, body, named = _case(out, sequences, [over])
-    assert header.endswith(": 7 lines gated by their bytes or integers")
+    gated = 7 + area._pass_has_the_block(out.splitlines())  # ... and the ids of the pass as the run makes it, where the gated attention block serves
+    assert header.endswith(f": {gated} lines gated by their bytes or integers")
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES)
     judged = [line.split()[0] for line in body if "[band: " in line and line.startswith("    ")]
     assert judged.count(IN) == 1 and OUT not in judged, f"the in-projection on the graph, the out-projection on its chain: {judged}"
@@ -441,7 +447,7 @@ def test_what_the_rows_of_the_projections_do_not_serve(sequences):
     ), named["blocks of a pass"]
     kept = _row_holds(body, IN, RECURRENT)
     frost_routing.measured(
-        key, f"{len(held)} lines PASS; a pass of {sequences} x {over} tokens with the in-projection on the graph: 7 lines gated, byte-identical; {kept}"
+        key, f"{len(held)} lines PASS; a pass of {sequences} x {over} tokens with the in-projection on the graph: {gated} lines gated, byte-identical; {kept}"
     )
 
 
@@ -464,7 +470,8 @@ def test_the_longest_prompt_pass_runs_both_projections_on_the_graph():
     count = full // SMALLER
     assert full % SMALLER == 0 and count > 1, "the longest pass is several passes of the smaller session"
     assert _served(out, 1, full) == (GRAPH_KEY, GRAPH_KEY)
-    assert f"[proj] sizes 1 x {full} tokens: 7 lines gated by their bytes or integers" in lines, "both sides held: every line gated"
+    gated = 7 + area._pass_has_the_block(lines)  # ... and the ids of the one pass as the run makes it, where the gated attention block serves
+    assert f"[proj] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers" in lines, "both sides held: every line gated"
     start = lines.index(
         f"prompt passes against smaller prompt passes (1 sequence, a prompt of {full} tokens fed as {full:,} tokens against {count} x {SMALLER:,} tokens; {LAYERS} layers)"
     )

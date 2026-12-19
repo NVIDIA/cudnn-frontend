@@ -44,8 +44,8 @@ row.  On the two checked stacks an entry of the package -- on compute capability
 (``cudnn.AttentionPrepareDecode``, in the form of the model's row), the activation quantise
 (``cudnn.RowQuantizeFp8Decode``), the final norm (``cudnn.AddNormQuantDecode``, in the form of the model's final norm),
 the head's quantise (``cudnn.RowQuantizeFp4Decode``) and the token choice over a list of 65,536 ids
-(``cudnn.RowArgmaxDecode``); on compute capability 10.0 also the entries that take or form
-one scale per row: the norm pair (``cudnn.NormPairQuantDecode``), the five multiplies (``cudnn.Fp8ProjectionDecode``),
+(``cudnn.RowArgmaxDecode``); on the classes of ``DRAFT_ROW_SCALED_CLASSES`` also the entries that take or
+form one scale per row: the norm pair (``cudnn.NormPairQuantDecode``), the five multiplies (``cudnn.Fp8ProjectionDecode``),
 the two norm + quantise calls (``cudnn.AddNormQuantDecode``) and the gate (``cudnn.AttentionGateRowQuantDecode``).  On
 ``native`` a library call as well, each in the form of the model's row: the attention core (the paged decode attention,
 on the drafter's own pool of pages) and the head (the 4-bit multiply, on the listed head rows).  Three blocks are
@@ -60,7 +60,7 @@ A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per 
 in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
 attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
-stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Three blocks
+stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Four blocks
 have rows above their chain.  A linear-attention layer over a whole pass has two.  On the first, the default of a pass where the
 row was run (``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``), the conv, the
 recurrence and the gated norm + quantise are one call each of their own entries of cuDNN Frontend -- the recurrence is
@@ -77,9 +77,13 @@ the decode step's own row at the rows of a pass (``_step_rows``): the in-project
 sample builds with the public graph API under the numerical note ``BATCH_INVARIANT``
 (``fe.batch_invariant_matmul_fp8``, ``_graph_row``), to ``PASS_ROWS`` rows: from ``GRAPH_IN_FIRST`` rows for the
 in-projection and from ``GRAPH_OUT_FIRST`` rows for the out-projection, where the graph was timed against what
-served the row count before it.  The graph reads one scale per operand: its rows name the weight merge rule that
-leaves one (``merge_rules``), and under a rule that keeps one scale per weight row the chain behind them serves.
-Four more blocks have the decode
+served the row count before it.  The graph reads one scale per operand: its rows name the call site whose weight
+they multiply on (``one_scale``), and under a merge rule that keeps one scale per weight row the chain behind them
+serves.
+The attention layer runs on
+``cudnn.GatedAttentionBlockFwd`` where that block has run at the model's widths (``_block_row``: compute capability
+10.0, the stacks ``native`` and ``fe-entries``, one sequence and four); an override of the block
+(``attention.prompt=torch_ref.attention_prompt``) puts the layer back on its chain.  Four more blocks have the decode
 step's own kernel rows above their chains on compute capability 10.0 (``_step_rows``): the gate / up entry at 2 to 64
 rows of a pass and the head's quantise entry for one sequence (``native``, ``fe-entries``), and the library's 4-bit
 multiply for the down projection at every row count of a pass and for the head (``native``).  The head of a pass runs
@@ -641,14 +645,18 @@ DRAFT_TOKEN_CHOICE_FORM = (("WIDTH", DRAFT_LISTED_IDS),)
 #: serves a drafter whose count of ids is such a multiple (``QwenDenseDrafter.listed_ids_modulo_8``: 0), and a list of
 #: any other count keeps the block on its reference multiply
 DRAFT_HEAD_IDS_MULTIPLE = 8
+#: the GPU classes the drafter's kernel rows of the entries that take or form one scale per row name -- the norm pair, the
+#: five multiplies, the two norm + quantise calls and the gate.  Each class stands here by its name, never as ``cc10.x``
+#: for the classes in between: a kernel row names a class it has been run on, not one its entry would accept
+DRAFT_ROW_SCALED_CLASSES = ("cc10.0", "cc10.3", "cc10.7")
 
 #: the blocks of one pass of the checkpoint's drafter.  The first pass of a step behind a verify step runs at sequences x
 #: tokens rows and every other pass at one row per sequence, and one row of this table serves a block at both row counts: a
 #: session resolves the table once at each and holds the two answers to one another, and a block whose kernel row does not
 #: serve the rows of the first pass is on the chain below it in every pass.  A block whose kernel is in the package has the
-#: row of that entry in front, for the classes, stacks and widths the entry was run with here -- compute capability 10.0 for
-#: the rows of the entries that take or form one scale per row (the two norms in front of the first multiply, the five
-#: multiplies, the two norm + quantise calls and the gate), kept as it is until a row is run on another class --, and a
+#: row of that entry in front, for the classes, stacks and widths the entry was run with here -- the classes of
+#: ``DRAFT_ROW_SCALED_CLASSES`` for the rows of the entries that take or form one scale per row (the two norms in front of
+#: the first multiply, the five multiplies, the two norm + quantise calls and the gate) --, and a
 #: block that a library call serves on ``native`` the row of that call; the row behind it serves every stack, every GPU
 #: class and any row count: the reference chain, or -- for the three blocks that are launches of PyTorch's own with
 #: nothing formed on the host (the lookup, SiLU x up, the token choice) -- those launches, which name no fallback
@@ -659,7 +667,7 @@ DRAFTER_PROVIDERS = {
     "draft.embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "draft.pre_fc_norm": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 1024),
             (1, None),
             "fe.norm_pair_quant_decode",
@@ -674,7 +682,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.projection": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 32),
             (1, None),
             "fe.fp8_projection_decode",
@@ -693,7 +701,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.norm_quantize": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 1024),
             (1, None),
             "fe.add_norm_quant_decode",
@@ -750,7 +758,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.gate_quantize": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 160),
             (1, None),
             "fe.attention_gate_row_quant_decode",
@@ -897,6 +905,41 @@ def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
     return ProviderRow(*PASS_RANGE, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
 
 
+#: the widths ``cudnn.GatedAttentionBlockFwd`` serves an attention layer of a prompt pass at: the published model's.  A
+#: checkpoint of the family with other widths keeps the layer on its reference chain
+BLOCK_WIDTHS = (("hidden", 5120), ("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64))
+
+
+#: the form ``cudnn.GatedAttentionBlockFwd`` is called in, under the block's own names: token rows of several sequences
+#: with their row starts, the attention cache a pool of pages of ``ATTENTION_PAGE`` positions read through a page table
+#: (the block's EXTEND form), 8-bit projections around a bf16 attention (the constructor of the block's ``QuantSpec``)
+BLOCK_FORM = (("thd", True), ("cu_seqlens", True), ("kv_source", "paged"), ("paged_kv_page_size", ATTENTION_PAGE), ("quant", "bf16_attention"))
+
+
+def _block_row(sequences: int, tokens: int) -> ProviderRow:
+    """A row of the attention layer of a prompt pass on ``cudnn.GatedAttentionBlockFwd``: its EXTEND form with 8-bit
+    projections and bf16 attention, one call per attention layer over a chunk of ``2`` to ``tokens`` tokens of each of
+    ``sequences`` sequences.  One row per sequence count the block has run at with these widths on this class; every
+    other shape stays on the reference chain below.  The block multiplies on the merged in-projection with its one
+    scale (``one_scale``): a load whose merge rule keeps one scale per weight row stays on the chain too."""
+    return ProviderRow(
+        ("cc10.0",),  # the class the block has run on at these widths and shapes
+        (sequences, sequences),
+        (2, tokens),
+        "fe.gated_attention_block_extend",
+        CHECKED_STACKS,
+        serves=(
+            f"{sequences} sequence{'s' if sequences > 1 else ''} x 2-{tokens:,} tokens, 24 heads of width 256 on 4 key / value heads, rotary width 64, "
+            f"pages of {ATTENTION_PAGE}"
+        ),
+        band="attention_block_extend",
+        form=BLOCK_FORM,
+        rows=(2, PASS_ROWS),
+        widths=BLOCK_WIDTHS,
+        one_scale=("full_attention.qkv",),
+    )
+
+
 def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), tokens=(2, None), classes=("cc10.0",), keep=lambda row: True) -> list[ProviderRow]:
     """The decode step's kernel rows of ``block`` as rows of a prompt pass, in the step's order: each is its row of
     ``PROVIDERS`` in key, stack, band, form, call sites and widths, so a pass calls the entry as the step does and is held
@@ -963,8 +1006,9 @@ def _graph_row(site, stacks, first: int, widths) -> ProviderRow:
     weight's shape there, which the graph is built for with the rows of the pass.  The row names nothing else: the
     engine that serves the graph and its kernel are the package's own choice under the note.  The band is the decode
     entry's of the same multiply -- fp32 accumulation, one rounding to bf16 -- and the class the one the row has run on.
-    The graph reads ONE scale per operand, so the row names the weight merge rule that leaves a merged weight one
-    (``merge_rules``): a run that keeps one scale per weight row is not the row's, and the chain behind it serves."""
+    The graph reads ONE scale per operand, so the row names the call site whose weight it multiplies on with that one
+    scale (``one_scale``): a load whose merge rule keeps one scale per weight row is not the row's, and the chain behind
+    it serves."""
     return ProviderRow(
         ("cc10.0",),
         (1, None),
@@ -976,7 +1020,7 @@ def _graph_row(site, stacks, first: int, widths) -> ProviderRow:
         rows=(first, PASS_ROWS),
         sites=(site,),
         widths=widths,
-        merge_rules=("largest_scale",),
+        one_scale=(site[0],),
     )
 
 
@@ -1063,7 +1107,14 @@ PROMPT_PROVIDERS = {
     "projection.fp8.out": [*_OUT_PROJECTION_PASS_ROWS, *_OUT_PROJECTION_GRAPH_ROWS, _pass_row("torch_ref.linear")],
     "mlp.gate_up": [*_GATE_UP_PASS_ROWS, _pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
     "mlp.down": [*_DOWN_PASS_ROWS, _pass_row("torch_ref.linear")],
-    "attention.prompt": [_pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token")],
+    # the layer in one call of the block where it has run: a full chunk at one sequence and at four.  The block writes the
+    # chunk's keys and values into the pool of pages the decode step's preparation and attention read next, and multiplies
+    # the in-projection in its own band order: the adapter asks the load for that (``Block.stored_operands``)
+    "attention.prompt": [
+        _block_row(1, PASS_ROWS),
+        _block_row(4, PASS_ROWS // 4),
+        _pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token"),
+    ],
     "output_head.quantize": [*_HEAD_QUANTIZE_PASS_ROWS, _pass_row("torch_ref.quantize")],
     "output_head": [*_HEAD_PASS_ROWS, _pass_row("torch_ref.linear")],
     "token_choice": [ProviderRow(*ANY, "torch.argmax", EVERY, serves="any")],
@@ -1140,6 +1191,21 @@ FIRST_LAUNCH_RESERVE = {"cc12.x": 3 * GIB}
 #: logit.  It is declared for the reduced seeded model (measured by this sample: 1.0 unit with two layers, 1.2 with four, 1.4
 #: with eight); a real checkpoint declares its own
 LOGITS_BAND_UNITS = 4.0
+#: the deepest reduced seeded model for which that band is a gate: the layer count it is validated at.  The distance of two
+#: correct stacks grows with the depth -- every layer's quantisers carry the rounding of the layers in front on -- and the
+#: band is held only as deep as correct stacks were measured inside it.  Measured by this sample on compute capability 10.0
+#: (the GB200 class), functional runs, one sequence, against the fp64-accumulated reference.  With 8 layers the largest
+#: reading is 2.57 units: behind a prompt pass on its kernel rows 2.57 with a prompt of 16 tokens and 2.41 with one of 1,024;
+#: the same tokens through decode steps, at the largest step, 1.30 and 1.50 for a provider stack and 1.05 and 1.38 for the
+#: reference stack with IEEE fp32 accumulation (4 layers: 0.89 behind the pass, 1.05 and 1.00 over the 16 steps).  With 16
+#: layers the short runs were inside the band as well, 3.50 units at most (a provider stack's 16 decode steps), but a run of 1,024 decode steps of the provider
+#: stack read 4.28 units against the band of 4, every greedy token equal, and the fp32-accumulated reference 4.00: the band
+#: would fail a correct run of that length, so 16 layers are reported, not gated.  With 32 layers the provider stack's
+#: decode steps were 4.40 units away over 16 steps, and with 48 and 64 layers all three readings of the 16-token prompt
+#: were outside the band (5.03 to 6.11 units), every greedy token equal.  Above this depth the number stays what it is and
+#: is not held: a line of the token check prints the distance as REPORTED beside the band, and keeps its gate on the greedy
+#: tokens (``tie_out.logits_band``, ``tie_out.token_check``)
+LOGITS_BAND_VALIDATED_LAYERS = 8
 #: the logits band for a checkpoint read from local disk (the published depth, trained weights): none.  The token line of
 #: such a run is REPORTED and gated on finite logits only (``tie_out.token_check`` with ``band_units=None``).
 #: The model quantises its MLP inputs to 4 bits per element and its projection inputs to 8, so a difference of one bf16
