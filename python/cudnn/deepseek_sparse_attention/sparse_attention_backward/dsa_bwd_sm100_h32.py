@@ -9,6 +9,7 @@ from cutlass.cute.typing import Float32, Int32
 import cutlass.pipeline as pipeline
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from .dsa_bwd_sm100 import _partial_cta_sync
 from .dsa_bwd_sm100_h16 import FlashAttentionDSABackwardSm100H16
 
 
@@ -183,7 +184,7 @@ class FlashAttentionDSABackwardSm100H32(FlashAttentionDSABackwardSm100H16):
                     # dKV2/3 alias dKV0/1.  A two-stage ring otherwise waits
                     # on the intervening tail generation instead of the
                     # aliased TMEM columns from the preceding half.
-                    self.t2r_dKV23_done_barrier.arrive_and_wait()
+                    _partial_cta_sync(self.t2r_dKV23_done_barrier.barrier_id, self.t2r_dKV23_done_barrier.num_threads)
 
                 dOP_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                 for k_block in cutlass.range(0, cute.size(tdKVrP, mode=[2]), unroll=2):
@@ -373,7 +374,7 @@ class FlashAttentionDSABackwardSm100H32(FlashAttentionDSABackwardSm100H16):
             tile_index -= 1
 
         # Balance the reducer's final one-way dKV2/3 T2R notification.
-        self.t2r_dKV23_done_barrier.arrive_and_wait()
+        _partial_cta_sync(self.t2r_dKV23_done_barrier.barrier_id, self.t2r_dKV23_done_barrier.num_threads)
         mma_compute_dQ_pipeline.producer_commit(mma_compute_dQ_producer_state)
         mma_compute_dQ_producer_state.advance()
         load_mma_QdO_pipeline.consumer_release(load_mma_QdO_consumer_state)
@@ -832,13 +833,15 @@ class FlashAttentionDSABackwardSm100H32(FlashAttentionDSABackwardSm100H16):
                 mma_reduce_dKV_pipeline.consumer_wait(consumer_state)
                 rdKV2 = self._t2r_dKV_main(tdKVtdKV2)
                 cute.arch.fence_view_async_tmem_load()
+                consumed = self.fragment_word_sum(rdKV2)
                 self._reduce_dKV_main_from_reg(mdKV_acc, rdKV2, rTopkIdx, 2)
                 rdKV3 = self._t2r_dKV_main(tdKVtdKV3)
                 cute.arch.fence_view_async_tmem_load()
+                consumed += self.fragment_word_sum(rdKV3)
                 # T2R has detached dKV2/3 from TMEM.  Publish the lifetime
                 # boundary without waiting for the MMA warp, so rdKV3 global
                 # atomics overlap the next tile's dKV0/1 production.
-                self.t2r_dKV23_done_barrier.arrive()
+                self.ack_dKV_reads(self.t2r_dKV23_done_barrier, consumed, ack_mask)
                 mma_reduce_dKV_pipeline.consumer_release(consumer_state)
                 consumer_state.advance()
                 self._reduce_dKV_main_from_reg(mdKV_acc, rdKV3, rTopkIdx, 3)
