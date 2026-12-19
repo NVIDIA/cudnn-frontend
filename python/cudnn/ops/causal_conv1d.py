@@ -161,6 +161,7 @@ def _bwd_primitive(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, ac
     if bias.shape[0] != dim:
         raise ValueError(f"Bias mismatch: x has dim={dim} but bias has shape {bias.shape} " f"(expected bias.shape[0]={dim})")
 
+    public_x = x
     x = x.contiguous()
     weight = weight.contiguous()
     bias = bias.contiguous()
@@ -195,12 +196,17 @@ def _bwd_primitive(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, ac
             _dtype_to_int(grad_dtype),
             _activation_to_int(activation),
         )
-    return [dx, dweight.to(x.dtype), dbias.to(x.dtype)]
+    return [_match_causal_conv1d_output_layout(dx, public_x), dweight.to(x.dtype), dbias.to(x.dtype)]
 
 
 @torch.library.register_fake("cudnn::causal_conv1d_bwd_primitive")
 def _bwd_fake(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, activation: str) -> List[Tensor]:
-    return [torch.empty_like(x), torch.empty_like(weight), torch.empty_like(bias)]
+    # dx keeps x's dense layout; dweight and dbias are always contiguous.
+    return [
+        torch.empty_like(x),
+        torch.empty(weight.shape, dtype=weight.dtype, device=weight.device),
+        torch.empty(bias.shape, dtype=bias.dtype, device=bias.device),
+    ]
 
 
 # ---------------------------------------------------------------------------

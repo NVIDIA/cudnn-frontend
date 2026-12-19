@@ -38,6 +38,122 @@ def test_depthwise_multiplier_and_ordinary_dense():
     assert dense.groups == 1 and not dense.depthwise and dense.channel_multiplier is None
 
 
+@pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
+@pytest.mark.parametrize(
+    "suffix", [("bias",), ("residual",), ("relu",), ("bias", "residual"), ("bias", "relu"), ("residual", "relu"), ("bias", "residual", "relu")]
+)
+def test_accepts_ordered_epilogue_and_binds_only_external_tensors(dtype, suffix):
+    graph = make_graph(dtype=dtype, suffix=suffix)
+    f = facts(graph).require_2d()
+    assert (f.bias is not None, f.residual is not None, f.relu) == tuple(op in suffix for op in ("bias", "residual", "relu"))
+    assert f.output.uid == graph.nodes[-1].outputs["OUT_0"].uid
+    assert f.intermediate_dtypes == (cudnn.data_type.FLOAT,) * len(suffix)
+    expected = ["image", "weight", *(op for op in suffix if op != "relu"), f.output.name]
+    assert [t.name for t in f.bindings] == expected
+    assert all(not graph.tensors[t.name].is_virtual for t in f.bindings)
+    if f.bias:
+        assert f.bias.dim == (1, 12, 1, 1)
+    if f.residual:
+        assert f.residual.dim == f.output.dim == (2, 12, 7, 9)
+
+
+@pytest.mark.parametrize("bias_mode", ["add", "bias"])
+def test_epilogue_follows_edges_and_commutative_operands(bias_mode):
+    graph = make_graph(suffix=("bias", "residual", "relu"), bias_mode=bias_mode)
+    for node in graph.nodes[1:3]:
+        node.inputs["IN_0"], node.inputs["IN_1"] = node.inputs["IN_1"], node.inputs["IN_0"]
+    graph.nodes.reverse()
+    f = facts(graph).require_2d()
+    assert f.bias.name == "bias" and f.residual.name == "residual" and f.relu
+
+
+def test_epilogue_preserves_declared_auxiliary_and_intermediate_dtypes():
+    graph = make_graph(suffix=("bias", "residual", "relu"))
+    graph.nodes[0].outputs["Y"].set_data_type(cudnn.data_type.HALF)
+    graph.nodes[1].inputs["IN_1"].set_data_type(cudnn.data_type.FLOAT)
+    graph.nodes[2].inputs["IN_1"].set_data_type(cudnn.data_type.DOUBLE)
+    f = facts(graph).require_2d()
+    assert f.intermediate_dtypes == (cudnn.data_type.HALF, cudnn.data_type.FLOAT, cudnn.data_type.FLOAT)
+    assert f.bias.data_type == cudnn.data_type.FLOAT and f.residual.data_type == cudnn.data_type.DOUBLE
+
+
+def test_explicit_default_relu_attributes_are_supported():
+    graph = make_graph(suffix=("relu",))
+    graph.nodes[-1].params.update(negative_slope=0.0, lower_clip=0.0, upper_clip=float("inf"))
+    assert facts(graph).require_2d().relu
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("suffix", [("residual", "bias"), ("relu", "residual"), ("bias", "bias"), ("residual", "residual"), ("relu", "relu"), ("tanh",)])
+def test_unsupported_epilogue_order_declines(suffix):
+    with pytest.raises(NotImplementedError, match="suffix"):
+        facts(make_graph(suffix=suffix)).require_2d()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("fanout", "consumer"),
+        ("observable", "intermediate"),
+        ("virtual_aux", "external"),
+        ("produced_aux", "external"),
+        ("repeated_input", "operand"),
+        ("cycle", "external|cycle"),
+        ("bias_shape", "bias|residual"),
+        ("residual_shape", "bias|residual"),
+        ("aux_layout", "channels-last"),
+        ("intermediate_shape", "intermediate shape"),
+        ("pointwise_compute", "FP32"),
+        ("negative_slope", "ReLU"),
+        ("lower_clip", "ReLU"),
+        ("upper_clip", "ReLU"),
+        ("unknown_attr", "attributes"),
+        ("add_attr", "attributes"),
+        ("extra_input", "operand"),
+        ("extra_output", "output"),
+        ("duplicate_producer", "producer"),
+    ],
+)
+def test_epilogue_rejects_unsupported_topology_and_attributes(case, reason):
+    graph = make_graph(suffix=("bias", "residual", "relu"))
+    conv, bias, residual, relu = graph.nodes
+    intermediate = conv.outputs["Y"]
+    if case == "fanout":
+        graph.relu(intermediate, name="branch").set_output(True)
+    elif case == "observable":
+        intermediate.set_output(True)
+    elif case == "virtual_aux":
+        bias.inputs["IN_1"].set_is_virtual(True)
+    elif case == "produced_aux":
+        bias.inputs["IN_1"] = graph.relu(bias.inputs["IN_1"]).set_output(True)
+    elif case == "repeated_input":
+        bias.inputs["IN_1"] = intermediate
+    elif case == "cycle":
+        conv.inputs["image"] = relu.outputs["OUT_0"]
+    elif case in ("bias_shape", "residual_shape"):
+        (bias if case == "bias_shape" else residual).inputs["IN_1"].set_dim((1, 1, 7, 9))
+    elif case == "aux_layout":
+        residual.inputs["IN_1"].set_stride((756, 63, 9, 1))
+    elif case == "intermediate_shape":
+        intermediate.set_dim((2, 12, 6, 9))
+    elif case == "pointwise_compute":
+        bias.compute_data_type = cudnn.data_type.HALF
+    elif case in ("negative_slope", "lower_clip", "upper_clip"):
+        relu.params[case] = 0.5
+    elif case in ("unknown_attr", "add_attr"):
+        (relu if case == "unknown_attr" else bias).params["alpha"] = 2.0
+    elif case == "extra_input":
+        relu.inputs["IN_1"] = conv.inputs["image"]
+    elif case == "extra_output":
+        relu.outputs["OUT_1"] = graph.tensor(dim=(2, 12, 7, 9), stride=channels_last((2, 12, 7, 9)), data_type=cudnn.data_type.HALF)
+    elif case == "duplicate_producer":
+        graph.relu(conv.inputs["image"]).set_output(True)
+        graph.nodes[-1].outputs["OUT_0"] = intermediate
+    with pytest.raises(NotImplementedError, match=reason):
+        facts(graph).require_2d()
+
+
 @pytest.mark.parametrize("stride,dilation,spatial", [((2, 3), (1, 1), (4, 3)), ((1, 1), (2, 3), (5, 5)), ((2, 2), (2, 1), (3, 5))])
 def test_strided_dilated_depthwise_preserves_geometry(stride, dilation, spatial):
     graph = make_graph(image=(2, 6, 7, 9), weight=(12, 1, 3, 3), stride=stride, dilation=dilation)
@@ -49,6 +165,7 @@ def test_strided_dilated_depthwise_preserves_geometry(stride, dilation, spatial)
     assert f.intermediate_dtypes == ()
 
 
+@pytest.mark.cpu_only_test
 def test_unexpected_2d_reader_failure_warns_with_traceback(monkeypatch, caplog):
     import logging
     from cudnn.conv.frost import family_analyzer
@@ -95,6 +212,7 @@ def test_normalizes_torch_tensor_dtype_through_fe_accessor(dtype_name, expected)
     assert all(t.data_type == expected for t in f.bindings)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("error", [RuntimeError, ValueError])
 def test_2d_reader_failure_records_diagnostic(monkeypatch, error):
     from cudnn.conv.frost import family_analyzer as module
@@ -143,6 +261,7 @@ def test_2d_reader_exception_preserves_optout_backend_planning(monkeypatch, cudn
     assert graph.selected_engine is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "case,reason",
     [
@@ -153,10 +272,7 @@ def test_2d_reader_exception_preserves_optout_backend_planning(monkeypatch, cudn
         ("compute", "FP32"),
         ("order", "suffix"),
         ("disconnected", "disconnected"),
-        ("fanout", "suffix"),
-        ("bias", "suffix"),
-        ("residual", "suffix"),
-        ("relu", "suffix"),
+        ("fanout", "intermediate"),
         ("index", "32-bit"),
         ("padding", "padding"),
         ("stride", "stride"),
@@ -188,8 +304,6 @@ def test_declines_with_concrete_reason(case, reason):
         graph.relu(x, name="unrelated").set_output(True)
     elif case == "fanout":
         graph.relu(conv.outputs["Y"], name="branch").set_output(True)
-    elif case in ("bias", "residual", "relu"):
-        graph = make_graph(suffix=(case,))
     elif case == "index":
         graph = make_graph(image=(2**30, 6, 7, 9))
     elif case in ("padding", "stride"):
@@ -210,6 +324,7 @@ def test_declines_with_concrete_reason(case, reason):
         result.require_2d()
 
 
+@pytest.mark.cpu_only_test
 def test_legacy_description_survives_2d_decline():
     from cudnn.conv.frost.graph_analyzer import analyze_fprop as legacy
 
@@ -219,6 +334,7 @@ def test_legacy_description_survives_2d_decline():
     assert not hasattr(result, "conv2d")
 
 
+@pytest.mark.cpu_only_test
 def test_facts_recompute_while_mutable_and_share_once_frozen(monkeypatch):
     from cudnn.conv.frost import family_analyzer as module
 
@@ -233,6 +349,7 @@ def test_facts_recompute_while_mutable_and_share_once_frozen(monkeypatch):
     assert facts(graph) is first
 
 
+@pytest.mark.cpu_only_test
 def test_dense_analysis_is_independent_of_the_family_cache():
     from cudnn.conv.frost.fprop_engine import analyze_fprop as dense
 
@@ -242,9 +359,12 @@ def test_dense_analysis_is_independent_of_the_family_cache():
     assert dense(graph) is not facts(graph)
 
 
+@pytest.mark.cpu_only_test
 def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
     from cudnn.frost import device
 
+    monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
+    monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
     monkeypatch.setattr(device, "current_device", lambda: 7)
     # The mock device has no CUDA stream or execution partition.
     monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
@@ -253,6 +373,7 @@ def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
     assert facts(make_graph()).require_2d().device_cc == (10, 7)
 
 
+@pytest.mark.cpu_only_test
 def test_target_query_failure_declines_new_reader_only(monkeypatch):
     from cudnn.frost import device
 

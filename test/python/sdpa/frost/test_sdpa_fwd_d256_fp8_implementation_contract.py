@@ -17,7 +17,7 @@ from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q import config
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import config as half_config
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("dtype", [0, 1])

@@ -27,8 +27,9 @@ entry reads or writes the attention cache as a pool of pages says so (``cache_pa
 in that layout, and the adapter takes the pool's two halves and the rows of the state's tables from the cache it is handed
 (``state.PagedKvCache.at``), never from the position.  An adapter whose kernel READS such a pool through a page table
 says so as well (``attended_tables``): the session then builds its state with the page table and the lengths of the
-run's maximum length -- the constant every block is handed in its options (``max_model_len``) -- and the adapter takes
-its rows of both from the cache (``state.PagedKvCache.attended``).  An adapter whose call a recorded launch sequence
+run's maximum length -- the constant every block is handed in its options (``max_model_len``), beside the session's
+capacity (``capacity``): the two numbers the layout of that state follows from -- and the adapter takes its rows of
+both from the cache (``state.PagedKvCache.attended``).  An adapter whose call a recorded launch sequence
 can hold says so (``captures``): a plan every block of which says it can have its step recorded once and replayed.  An
 adapter whose entry issues launches inside a recording that a step launched from Python does not have -- the
 initialisation of scratch the entry keeps per recording -- states them (``recording_only(rows)``,
@@ -47,7 +48,12 @@ ENTRY_NAMES: Dict[str, str] = {
     "fe.gdn_decode_fused": "cudnn.GdnDecodeFused",
     "fe.gdn_verify_fused": "cudnn.GdnVerifyFused",
     "fe.gated_delta_net+torch_ref.gdn_chains": "cudnn.linear_attention.gated_delta_net between torch_ref.gdn_conv, torch_ref.gdn_gates and torch_ref.gdn_norm_quantize",
+    "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": (
+        "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
+        "torch_ref.gdn_gates in front of the recurrence"
+    ),
     "fe.attention_prepare_decode": "cudnn.AttentionPrepareDecode",
+    "fe.gated_attention_block_extend": "cudnn.GatedAttentionBlockFwd",
     "fe.attention_gate_quant_decode": "cudnn.AttentionGateQuantDecode",
     "fe.attention_gate_row_quant_decode": "cudnn.AttentionGateRowQuantDecode",
     "fe.add_norm_quant_decode": "cudnn.AddNormQuantDecode",
@@ -146,6 +152,30 @@ def split_qkvz(slab, qkv_channels: int, value_heads: int, head_dim: int):
     return slab[:, :qkv_channels], slab[:, qkv_channels:].unflatten(1, (value_heads, head_dim))
 
 
+def attention_rows(qkv, heads: int, kv_heads: int, head_dim: int):
+    """The four operands an attention layer reads from its in-projection's output rows ``[rows, 2 heads x D + 2 key / value
+    heads x D]``: ``(q [rows, heads, D], gate [rows, heads, D], k [rows, key / value heads, D], v [...])``, four views
+    that keep the rows' stride -- nothing is copied.  Where a column stands is a fact of the weight the rows were
+    multiplied on, and the rows carry it.  Rows of a multiply in the checkpoint's row order -- every multiply over a bf16
+    copy, and one on stored codes a load kept as the checkpoint has them -- hold ``[q | gate]`` per query head, then the
+    keys, then the values.  Rows written on codes a load kept in a provider's band order (``weights.BandOrderRows``) hold
+    the queries of every head, then the gates, then the keys, then the values."""
+    import torch
+
+    from ..weights import BandOrderRows
+
+    rows, H, HK, D = int(qkv.shape[0]), heads, kv_heads, head_dim
+    if isinstance(qkv, BandOrderRows):
+        qkv = qkv.as_subclass(torch.Tensor)  # the order is read here: what leaves is plain rows, whose columns are named
+        q, gate = qkv[:, : H * D].view(rows, H, D), qkv[:, H * D : 2 * H * D].view(rows, H, D)
+    else:
+        pairs = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
+        q, gate = pairs[..., :D], pairs[..., D:]
+    k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
+    v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+    return q, gate, k, v
+
+
 #: the census entries of a chain of PyTorch operators, and of one that also multiplies through cuBLAS: fallback families
 PYTORCH_CHAIN = (Kernel("pytorch", "PyTorch"),)
 PYTORCH_CHAIN_WITH_MULTIPLY = (Kernel("pytorch", "PyTorch"), Kernel("cublas", "cuBLAS"))
@@ -169,6 +199,19 @@ class BlockBase:
     #: merged stored tensor in that layout, built once per weight at load; the loader keeps what it returns.  ``None``: the
     #: block multiplies on the merged tensor as the checkpoint stores it
     stored_layout = None
+    #: for a block that multiplies on the stored format and writes one output column per weight row, wherever that row
+    #: stands: True.  Such a block multiplies on the weight in the row order the load kept -- the checkpoint's, or the one
+    #: another block of the run asked for (``stored_operands``) -- and the rows it writes on a provider's order say so
+    #: (``weights.BandOrderRows``).  A block that says ``stored_weights`` and not this multiplies on the checkpoint's
+    #: row order, or on its own layout (``stored_layout``), and on no other
+    any_row_order = False
+    #: for a block whose call takes the weights of OTHER blocks' calls as operands -- a block of a whole layer -- and
+    #: multiplies on their stored format: those weights as a family's loader is asked for them (``<block> at <call
+    #: site>``, ``blocks.scoped``), each with the layout the block's entry multiplies on -- a function of the merged
+    #: stored tensor, as ``stored_layout`` is -- or ``None`` for the checkpoint's row order.  A session's load keeps the
+    #: stored format of those weights, in that layout and in no other stored form; their bf16 copies stay where the load
+    #: would have made them (the blocks of those names in the run's other plans, and this block's reference, read them)
+    stored_operands: dict = {}
     #: for a block whose entry states that one sequence alone is NOT byte-equal to the same sequence among several: that
     #: statement, as a run prints it beside the batch-invariance line and wherever it compares such a block across row
     #: counts.  Empty: the entry states no such difference
@@ -258,7 +301,9 @@ def factories() -> Dict[str, Callable]:
         "fe.gdn_decode_fused": fe.GdnDecodeFusedBlock,
         "fe.gdn_verify_fused": fe.GdnVerifyFusedBlock,
         "fe.gated_delta_net+torch_ref.gdn_chains": fe.GatedDeltaNetPromptBlock,
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": fe.GdnPromptEntriesBlock,
         "fe.attention_prepare_decode": fe.AttentionPrepareDecodeBlock,
+        "fe.gated_attention_block_extend": fe.GatedAttentionExtendBlock,
         "fe.attention_gate_quant_decode": fe.AttentionGateQuantDecodeBlock,
         "fe.attention_gate_row_quant_decode": fe.AttentionGateRowQuantDecodeBlock,
         "fe.add_norm_quant_decode": fe.AddNormQuantDecodeBlock,

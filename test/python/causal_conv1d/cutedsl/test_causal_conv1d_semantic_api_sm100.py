@@ -95,9 +95,13 @@ def test_glm_mixed_fp32_weight_contract_matches_fp32_oracle() -> None:
     torch.testing.assert_close(weight.grad, reference_weight.grad, atol=1e-1, rtol=5e-2)
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=("dense", "packed"))
+@pytest.mark.parametrize(
+    "packed_offsets",
+    [None, (0, 1, 3, 6), (0, 0, 1, 1, 3, 6, 6)],
+    ids=("dense", "packed", "packed-zero-length"),
+)
 def test_public_w_minus_one_state_matches_oracle_and_initial_gradient(
-    packed: bool,
+    packed_offsets: tuple[int, ...] | None,
 ) -> None:
     """Exercise public state shape, output/final values, and dInitial mapping."""
 
@@ -107,9 +111,10 @@ def test_public_w_minus_one_state_matches_oracle_and_initial_gradient(
         causal_conv1d,
     )
 
+    packed = packed_offsets is not None
     generator = torch.Generator(device="cuda").manual_seed(20260902 + int(packed))
     batch, tokens, channels = (1, 6, 8) if packed else (2, 5, 8)
-    offsets = (0, 1, 3, 6) if packed else None
+    offsets = packed_offsets
     num_sequences = len(offsets) - 1 if offsets is not None else batch
     cu_seqlens = None if offsets is None else torch.tensor(offsets, device="cuda", dtype=torch.int32)
 
@@ -196,6 +201,23 @@ def test_public_w_minus_one_state_matches_oracle_and_initial_gradient(
     torch.testing.assert_close(actual.float(), expected_btd.transpose(1, 2), atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(actual_final_states.float(), expected_final_states, atol=0, rtol=0)
     torch.testing.assert_close(initial_states.grad.float(), reference_initial_states.grad, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("requires_grad", [False, True], ids=("inference", "autograd"))
+def test_public_all_empty_pack_declines(requires_grad: bool) -> None:
+    """Zero-length sequences are supported, but the pack still needs one token."""
+
+    _require_native_route()
+    from cudnn.ops.causal_conv1d import causal_conv1d
+
+    channels = 8
+    x = torch.zeros((1, channels, 0), device="cuda", dtype=torch.bfloat16, requires_grad=requires_grad)
+    weight = torch.zeros((channels, 4), device="cuda", dtype=torch.bfloat16, requires_grad=requires_grad)
+    cu_seqlens = torch.zeros(3, device="cuda", dtype=torch.int32)
+    initial_states = torch.zeros((2, channels, 3), device="cuda", dtype=torch.bfloat16)
+
+    with pytest.raises(NotImplementedError):
+        causal_conv1d(x, weight, activation="silu", cu_seqlens=cu_seqlens, initial_states=initial_states, return_final_states=True)
 
 
 def test_public_inference_separates_bf16_and_fp32_weight_plans(monkeypatch) -> None:

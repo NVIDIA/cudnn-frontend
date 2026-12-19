@@ -67,6 +67,7 @@ def _make(d):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_the_record_field_and_the_seam_are_appended_and_default_to_two():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -80,6 +81,7 @@ def test_the_record_field_and_the_seam_are_appended_and_default_to_two():
     assert c.sm107_softmax_wgs_pick() == 2 and c.sm107_softmax_wgs_pick(3) == 3
 
 
+@pytest.mark.cpu_only_test
 def test_the_measured_default_rule_and_the_triple_step_chunk():
     """The MEASURED default: 3 groups for a bias + kv_mask graph on the pair item at tile_n 64 / cga 1 with dense KV lengths from
     S_kv 640 (D 32 S 640 +8.1 %, S 1024 +2.8 %; D 64 S 768 +3.5 % over the pair's pick in one process each) -- 2 everywhere else (the bias alone
@@ -110,6 +112,7 @@ def test_the_measured_default_rule_and_the_triple_step_chunk():
     assert c.sm107_n_chunk_rule(1, 4, 128, 212, rows_per_step=3) == 0, "a single row keeps the one-batch-entry item"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [32, 64])
 def test_the_factory_derives_the_twenty_warp_table_the_split_and_the_arriver_counts(d):
     """The three-group body as the config: 20 warps, one group per sub-tile, the role ids contiguous, READ_TILE_ARRIVERS 19 (12 softmax + 4
@@ -130,6 +133,7 @@ def test_the_factory_derives_the_twenty_warp_table_the_split_and_the_arriver_cou
     assert reg_entry_pool(16) == 2048 and reg_entry_pool(20) == 1920
 
 
+@pytest.mark.cpu_only_test
 def test_the_tmem_map_and_the_bias_budget_at_three_slabs():
     """TMEM: S 0 / 64 / 128 (P in each tail at +32), O 192 / 224 / 256 (ends 288 <= STATS 544) at D 32; 192 / 256 / 320 (ends 384) at D 64.
     SMEM: the third Q and O slab cost one resident bias tile at the 32-wide tile (15 -> 14 tiles: S_kv <= 896 resident) and one at the
@@ -150,6 +154,7 @@ def test_the_tmem_map_and_the_bias_budget_at_three_slabs():
 
 
 # the factory's own declines; the TILE_N 128 / one-batch-entry / no-bias cells are the adapter twin's below (the same predicate, typed there)
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw, match",
     [(dict(cta_mma=2, d_flavor=64), "cga1"), (dict(softmax_wgs=4), "softmax_wgs must be one of"), (dict(softmax_wgs=1), "softmax_wgs must be one of")],
@@ -291,6 +296,7 @@ def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", list(_WG3_ARMS))
 def test_the_three_group_rendering_carries_the_split_the_chain_and_the_mask_form(tmp_path, arm):

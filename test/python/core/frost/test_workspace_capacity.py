@@ -31,6 +31,7 @@ def _raw_pack():
     return _pack(capacity, pointer)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("required", [0, 128, 4096])
 def test_normalized_raw_workspace_keeps_unknown_capacity(required):
     pack = _raw_pack()
@@ -40,6 +41,7 @@ def test_normalized_raw_workspace_keeps_unknown_capacity(required):
     assert ws.view(0, "uint8", (required,)).data_ptr() == _ADDRESS
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("capacity", [0, 1, 127, 128, None, 2**33])
 @pytest.mark.parametrize("carver", ["view", "take", "native"])
 def test_python_and_native_carvers_obey_the_same_capacity(capacity, carver):
@@ -60,12 +62,14 @@ def test_python_and_native_carvers_obey_the_same_capacity(capacity, carver):
         assert carve().data_ptr() == _ADDRESS
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("capacity", [0, 1, 127])
 def test_small_workspace_rejects_before_the_first_carve(capacity):
     with pytest.raises(ValueError, match=f"got {capacity} bytes"):
         Workspace.over(_pack(capacity), 128, "capacity test")
 
 
+@pytest.mark.cpu_only_test
 def test_empty_and_exhausted_tails_remain_known_empty():
     empty = Workspace.over(_pack(0), 0, "empty workspace").remaining()
     assert empty.shape == (0,)
@@ -79,6 +83,7 @@ def test_empty_and_exhausted_tails_remain_known_empty():
         Workspace.over(_raw_pack(), 128, "raw workspace").remaining()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("capacity", [0, None])
 def test_empty_native_region_requires_no_capacity(capacity):
     ws = Workspace.over(_pack(capacity), 0, "empty workspace")
@@ -86,6 +91,7 @@ def test_empty_native_region_requires_no_capacity(capacity):
     assert view.numel() == 0
 
 
+@pytest.mark.cpu_only_test
 def test_numeric_unknown_sentinels_are_rejected():
     with pytest.raises(ValueError, match="nonnegative or None"):
         _pack(-1)
@@ -93,6 +99,7 @@ def test_numeric_unknown_sentinels_are_rejected():
         carve_plan("capacity test", [(0, "uint8", (1,))]).carve(_ADDRESS, -1, 0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("engine", ["gemm", "linear_attention"])
 def test_non_sdpa_adapters_accept_raw_workspace_and_reject_measured_zero(engine):
     calls = []

@@ -46,6 +46,7 @@ def first_paying(pieces, **rival):
     return next((tokens for tokens in LENGTHS if chain_pays(pieces=pieces, num_seqs=1, total_tokens=tokens, **rival)), NEVER)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("rival", [dict(), dict(split=True), dict(tail=True)], ids=["uncut", "value_width_split", "leftover_round"])
 def test_chain_pays_from_one_length_on(rival):
@@ -63,6 +64,7 @@ def test_chain_pays_from_one_length_on(rival):
     assert firsts[-1] < NEVER
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_faster_rival_delays_the_chain():
     """The value-width split walks a sequence faster than the uncut plan: against it a chain of the same slots starts no
@@ -71,6 +73,7 @@ def test_faster_rival_delays_the_chain():
         assert first_paying(pieces, split=True) >= first_paying(pieces), pieces
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("tail", [False, True], ids=["whole_batch_chain", "chain_tail"])
 def test_each_chain_reads_its_own_fixed_part(monkeypatch, tail):
@@ -84,6 +87,7 @@ def test_each_chain_reads_its_own_fixed_part(monkeypatch, tail):
     assert [first_paying(pieces, tail=not tail) for pieces in SLOTS] == other
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_chain_group_pays_for_long_batches_of_few_sequences():
     """At every slot count, head count and SM count: a batch that carries the chain group carries it with fewer sequences and
@@ -111,6 +115,7 @@ def test_chain_group_pays_for_long_batches_of_few_sequences():
                         assert all(b or not a for a, b in zip(carried[fewer, count], carried[more, count])), (pieces, heads, count)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_chain_group_is_charged_by_the_sms_its_slots_hold():
     """Where the slots of the cut sequence fill the SMs, a batch of enough short sequences carries no chain group; the same

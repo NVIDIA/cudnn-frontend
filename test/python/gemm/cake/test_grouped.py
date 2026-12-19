@@ -118,6 +118,7 @@ def test_reject_before_writing(device):
         plan.execute(a[:-1], b, offsets, out=out, workspace=scratch)
 
 
+@pytest.mark.cpu_only_test
 def test_sources_match_pinned_record():
     root = Path(__file__).resolve().parents[4]
     vendor = root / "python/cudnn/_cake/_vendor"

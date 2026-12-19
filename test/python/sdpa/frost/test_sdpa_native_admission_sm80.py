@@ -16,7 +16,7 @@ from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm80
 from cudnn.sdpa.fwd import engines as forward
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 DATA_ROLES = ("q", "k", "v", "o", "do", "dq", "dk", "dv")
 
 

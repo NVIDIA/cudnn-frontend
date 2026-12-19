@@ -19,7 +19,7 @@ import pytest
 from cudnn.sdpa.fwd import config_sm100 as c100
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _E4M3 = c100.DTYPE_E4M3
 

@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-pytestmark = [pytest.mark.L0, pytest.mark.skipif(os.name != "posix", reason="POSIX artifact locks")]
+pytestmark = [pytest.mark.L0, pytest.mark.skipif(os.name != "posix", reason="POSIX artifact locks"), pytest.mark.cpu_only_test]
 _SOURCE = Path(__file__).resolve().parents[4] / "python/cudnn/frost/compiled_cache.py"
 
 _CHILD = r"""
