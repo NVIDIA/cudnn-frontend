@@ -399,13 +399,16 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
     for changes in ({"d_qk": 264}, {"d_v": 264}, {"d_qk": 65}, {"is_fp8": True}, {"is_mxfp8": True}):
         assert mismatch(caps, replace(facts, **changes), SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is not None
         assert mismatch(caps, replace(thd, **changes), SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is not None
-    for knobs in (SdpaFwdKnobs(tile_m=64, split_kv=2), SdpaFwdKnobs(tile_m=128, split_kv=2)):
-        assert mismatch(caps, facts, knobs) is not None
+    # Dense queries split on the general tile; the D256 template and FP8 K/V under half queries stay unsplit.
+    for knobs in (SdpaFwdKnobs(tile_m=64, split_kv=2), SdpaFwdKnobs(tile_m=128, split_kv=3)):
+        assert mismatch(caps, facts, knobs) is None
+        assert mismatch(caps, replace(facts, d_qk=256, d_v=256), knobs) is not None
+        assert mismatch(caps, replace(facts, kv_dtype=cudnn.data_type.FP8_E4M3), knobs) is not None
     monkeypatch.setattr(cute, "compile", lambda *a, **k: pytest.fail("unsupported plans must not compile"))
-    for changes in ({"split_kv": 2}, {"seq_kv_lens_present": False}, {"paged_page_size": 24}, {"sample_bias": bufs["q"]}):
-        kwargs = dict(tile_m=64, tile_n=64, seq_q_lens_present=True, seq_kv_lens_present=True, paged_page_size=16, paged_max_seq_len_kv=48)
-        kwargs.update(changes)
-        api = SdpaFwdDslSm120(*(bufs[n] for n in ("q", "k", "v", "o")), **kwargs)
+    kwargs = dict(tile_m=64, tile_n=64, seq_q_lens_present=True, seq_kv_lens_present=True, paged_page_size=16, paged_max_seq_len_kv=48)
+    SdpaFwdDslSm120(*(bufs[n] for n in ("q", "k", "v", "o")), split_kv=2, sched_policy=0, **kwargs).check_support()
+    for changes in ({"seq_kv_lens_present": False}, {"paged_page_size": 24}, {"sample_bias": bufs["q"]}):
+        api = SdpaFwdDslSm120(*(bufs[n] for n in ("q", "k", "v", "o")), **{**kwargs, **changes})
         with pytest.raises(NotImplementedError, match="SM120 paged KV"):
             api.check_support()
     for changes in ({"thd_varlen": True}, {"split_kv": 2}):
@@ -413,6 +416,39 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
             validate_params(TemplateParams(page_size=16, **changes))
     with pytest.raises(NotImplementedError, match="SM120 THD queries over paged KV"):
         validate_params(TemplateParams(page_size=16, thd_varlen=True, seq_kv_lens_present=True), allow_paged=True)
+
+
+@pytest.mark.parametrize(
+    "dtype,mask,sink,packed,tile_m,dims,split_kv",
+    [
+        (torch.float16, "none", False, False, 64, (128, 128), 2),
+        (torch.bfloat16, "causal", True, True, 128, (128, 128), 3),
+        (torch.bfloat16, "br_swa", True, False, 64, (64, 64), 4),
+        (torch.float16, "band", False, True, 128, (120, 88), 3),
+    ],
+)
+def test_sm120_frost_paged_prefill_split(dtype, mask, sink, packed, tile_m, dims, split_kv, monkeypatch):
+    """Dense queries split the paged KV walk on the general tile; the combine folds the sink once and keeps empty sequences at O=0."""
+    test_sm120_frost_paged_native_rebind_replay(
+        dtype,
+        2,
+        True,
+        False,
+        128,
+        monkeypatch,
+        mask=mask,
+        sink=sink,
+        packed=packed,
+        stats_log2=sink,
+        tile_m=tile_m,
+        dims=dims,
+        split_kv=split_kv,
+        replays=2,
+    )
+
+
+def test_sm120_frost_paged_prefill_split_multiwave(monkeypatch):
+    test_sm120_frost_paged_native_rebind_replay(torch.bfloat16, 2, False, True, 256, monkeypatch, mask="causal", sink=True, sq=4097, split_kv=3, replays=2)
 
 
 @pytest.mark.parametrize("d_qk,d_v", [(512, 512), (576, 512)])
@@ -694,6 +730,8 @@ def test_sm120_frost_paged_width_determinism(
     run([0, 1, 2, 3, 4], capture=True)
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
     suffix = f"-decode{tile_m}-split{split_kv}" if tile_m in (16, 32) else (f"-d512-split{split_kv}" if min(dims) > 256 else "")
+    if tile_m not in (16, 32) and min(dims) <= 256 and split_kv > 1:
+        suffix += f"-m{tile_m}-split{split_kv}"
     if kv_dtype is not None:
         suffix += f"-kv{kv_dtype}"
     if num_q_heads != 4:
@@ -701,6 +739,12 @@ def test_sm120_frost_paged_width_determinism(
     if page != 16 or blocks != 5:
         suffix += f"-page{page}-blocks{blocks}"
     assert_golden(f"sdpa-{arch}-paged-d{d}v{dv}-{dtype}-pack{int(packed)}{suffix}", before, actual)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dims,packed,tile_m", [((64, 64), False, 64), ((120, 88), True, 128)])
+def test_sm120_frost_paged_prefill_split_determinism(dtype, dims, packed, tile_m):
+    test_sm120_frost_paged_width_determinism(dtype, dims, packed, tile_m=tile_m, split_kv=3, blocks=8, kv_lengths=[120, 33, 0, 97, 1])
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
