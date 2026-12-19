@@ -715,7 +715,7 @@ def _plan_index(g, name=_ENGINE):
     return None
 
 
-def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True, hkv=None, envelope_q=None, **sdpa_kwargs):
+def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True, hkv=None, envelope_q=None, envelope_kv=None, **sdpa_kwargs):
     """A ragged backward graph over ``case``'s packed buffers: everything declared as the ENVELOPE (B, H, S_max, D) plus a
     per-tensor ragged offset -- how cuDNN spells a packed tensor (the packed totals never appear as a dim, which is why the
     lowering cannot reinterpret a variant-pack buffer through the port geometry).  The envelope is the longest sequence
@@ -724,7 +724,7 @@ def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True
     b, h, d, dev = case.b, case.h, case.d, case.q.device
     hkv = h if hkv is None else hkv
     io = cudnn.data_type.HALF if case.dtype == torch.float16 else cudnn.data_type.BFLOAT16
-    s_max_q, s_max_kv = envelope_q or max(max(case.lens_q), 1), max(max(case.lens_kv), 1)
+    s_max_q, s_max_kv = envelope_q or max(max(case.lens_q), 1), envelope_kv or max(max(case.lens_kv), 1)
     st_q = [s_max_q * h * d, d, h * d, 1]
     st_kv = [s_max_kv * hkv * d, d, hkv * d, 1]
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -923,6 +923,38 @@ def test_graph_thd_gqa(hkv):
 @requires_rubin
 def test_graph_thd_gqa_causal():
     _run_graph((256, 100), (256, 100), h=4, hkv=2, use_causal_mask=True)
+
+
+@requires_rubin
+def test_graph_thd_gqa_head_chunk_replay():
+    """Exercise a split KV group. Moving an empty sequence preserves the packed rows and their gradients."""
+    if torch.cuda.get_device_capability() != _RUBIN_CC:
+        pytest.skip("Head splitting targets SM107")
+    kwargs = dict(
+        h=16,
+        hkv=1,
+        use_causal_mask=True,
+        stats_layout="token_major",
+        poison=True,
+        pad_cap=128,
+        poison_outputs=True,
+        envelope_q=16384,
+        envelope_kv=16384,
+        max_total_seq_len_q=32768,
+        max_total_seq_len_kv=32768,
+    )
+    lens = (513, 0, 259, 127)
+    case, _, _, _, outs = _run_graph(lens, lens, runs=2, **kwargs)
+
+    def reuse_rows(other):
+        for key in ("q", "k", "v", "o", "do", "lse"):
+            setattr(other, key, getattr(case, key))
+
+    moved = (513, 259, 127, 0)
+    *_, reordered = _run_graph(moved, moved, case_fixup=reuse_rows, **kwargs)
+    for name, first, replay, shifted in zip(("dQ", "dK", "dV"), *outs, *reordered):
+        assert torch.equal(first.view(torch.uint8), replay.view(torch.uint8)), name
+        assert torch.equal(first.view(torch.uint8), shifted.view(torch.uint8)), name
 
 
 @requires_rubin

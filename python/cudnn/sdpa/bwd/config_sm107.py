@@ -368,6 +368,8 @@ class TemplateParams(_BwdTemplateParams):
     # ``repr(params)`` into the template digest, so the 4x1 renderings' PTX is unchanged while their compiled-plan
     # cache key moves once.
     datapath_2x2_profile: int = 0
+    # Packed head chunks with causal tile ordering and early statistics loads.
+    thd_head_subgroups: bool = False
 
 
 @dataclass(frozen=True)
