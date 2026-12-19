@@ -365,13 +365,19 @@ def test_override_triple_must_name_the_same_tensors():
 
 
 def _is_streamk_decode(name):
-    """cuDNN 9.23+ names the config STREAM_K 1 (k38=1); 9.21 and 9.22 name it KERNEL_CFG 35 (k24=35)."""
+    """The unified (eng8) or composite (eng1) streamK decode config. cuDNN 9.23+ names it STREAM_K 1 (k38=1); 9.21 and
+    9.22 name it KERNEL_CFG 35 (k24=35)."""
     knobs = name.split("_")[1:]
-    return name.startswith("eng8_") and ("k38=1" in knobs or "k24=35" in knobs)
+    return name.startswith(("eng8_", "eng1_")) and ("k38=1" in knobs or "k24=35" in knobs)
 
 
+# The default implementation lowers to the unified engine; the composite one has the same streamK decode config.
+_IMPLEMENTATIONS = pytest.mark.parametrize("implementation", [None, cudnn.attention_implementation.COMPOSITE], ids=["default", "composite"])
+
+
+@_IMPLEMENTATIONS
 @pytest.mark.parametrize("causal_bottom_right", [False, True], ids=["unmasked", "causal_bottom_right"])
-def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right):
+def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right, implementation):
     """The streamK decode config splits KV by the declared s_kv and ignores an execute-time override (#3224: max abs
     error ~0.5 on every cuDNN from 9.21 to 9.30). It must not build; every config that builds serves the override.
     A bottom-right causal band masks nothing on one query row and the expansion drops it (band_masks_nothing), so that
@@ -388,7 +394,8 @@ def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right):
     q_t = g.tensor(name="q", dim=[b, h_q, 1, d], stride=[h_q * d, d, d, 1], data_type=dt)
     k_t = g.tensor(name="k", dim=kv_dim, stride=kv_stride, data_type=dt)
     v_t = g.tensor(name="v", dim=kv_dim, stride=kv_stride, data_type=dt)
-    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal_bottom_right)
+    impl = {} if implementation is None else {"implementation": implementation}
+    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal_bottom_right, **impl)
     o_t.set_output(True).set_data_type(dt)
     g.validate()
     g.build_operation_graph()
@@ -422,7 +429,7 @@ def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right):
     assert not bad, f"wrong output under an s_kv override: {bad}"
 
 
-def _streamk_decode_plan_without_the_flag():
+def _streamk_decode_plan_without_the_flag(implementation):
     """Build the streamK decode config on a graph that omits is_override_shape_enabled, so nothing declines it."""
     b, h_q, h_kv, d, s_kv_max, s_kv = 2, 8, 2, 128, 4096, 1024
     dt = cudnn.data_type.BFLOAT16
@@ -431,7 +438,8 @@ def _streamk_decode_plan_without_the_flag():
     q_t = g.tensor(name="q", dim=[b, h_q, 1, d], stride=[h_q * d, d, d, 1], data_type=dt)
     k_t = g.tensor(name="k", dim=kv_dim, stride=kv_stride, data_type=dt)
     v_t = g.tensor(name="v", dim=kv_dim, stride=kv_stride, data_type=dt)
-    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d))
+    impl = {} if implementation is None else {"implementation": implementation}
+    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d), **impl)
     o_t.set_output(True).set_data_type(dt)
     g.validate()
     g.build_operation_graph()
@@ -465,18 +473,20 @@ def _assert_declared_runs_and_override_is_refused(run, o, override, ref_declared
         run(override)
 
 
-def test_streamk_decode_plan_refuses_overrides_without_the_flag():
+@_IMPLEMENTATIONS
+def test_streamk_decode_plan_refuses_overrides_without_the_flag(implementation):
     """A graph that omits is_override_shape_enabled still accepts overrides at execute, so the build-time decline
     does not see it (H100, cuDNN 9.28.1: max abs error 0.44 at s_kv 1024 of 4096)."""
-    g, index, pack, o, override, ref = _streamk_decode_plan_without_the_flag()
+    g, index, pack, o, override, ref = _streamk_decode_plan_without_the_flag(implementation)
     ws = torch.empty(max(int(g.get_workspace_size_plan_at_index(index)), 1 << 24), dtype=torch.uint8, device="cuda")
     _assert_declared_runs_and_override_is_refused(lambda kw: g.execute_plan_at_index(pack, ws, index, **kw), o, override, ref)
 
 
-def test_restored_streamk_decode_plan_refuses_overrides(cudnn_handle):
+@_IMPLEMENTATIONS
+def test_restored_streamk_decode_plan_refuses_overrides(cudnn_handle, implementation):
     """A restored plan skips candidate selection; execute refuses an override on it. The backend bytes are the same
     as a plan saved before #3224 (H100, cuDNN 9.28.1: such a plan restored here served s_kv 1024 with error 0.16)."""
-    g, index, pack, o, override, ref = _streamk_decode_plan_without_the_flag()
+    g, index, pack, o, override, ref = _streamk_decode_plan_without_the_flag(implementation)
     restored = pygraph(is_override_shape_enabled=True)
     restored.deserialize(cudnn_handle, g.serialize())
     ws = torch.empty(max(int(restored.get_workspace_size()), 1 << 24), dtype=torch.uint8, device="cuda")
