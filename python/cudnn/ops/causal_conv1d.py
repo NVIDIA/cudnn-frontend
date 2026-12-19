@@ -797,6 +797,8 @@ def _se_admits(
 
     if initial_states is not None and initial_states.ndim != 3:
         return False  # the public validator names the malformed state
+    if packed_x.shape[-1] == 0:
+        return False  # native owns the empty-pack contract, so inference and training raise alike
     try:
         from cudnn.causal_conv1d_se.packed import _validate
 
