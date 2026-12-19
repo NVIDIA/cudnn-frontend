@@ -131,42 +131,37 @@ def slot_overlap_refusal(written, read):
     return None
 
 
-def slot_call_refusal(facts, bindings, device: int, size: int, checked=None):
-    """``(refusal, checked)``: why a slot call cannot run on the operands a variant pack holds (or ``None``), and each
-    operand's ``(fact, byte span)`` to pass back as ``checked`` with the next call's facts, so that an operand bound
-    as before is not checked again.  ``bindings`` are the plan's ``(port, declared dims, declared dtype name)`` and
-    ``facts`` each operand's ``(address, dtype name, (device type, device), elements the producer holds or -1, shape,
-    strides)`` as the pack describes it.  The kernels index every operand by its declared extents, so each must be CUDA
-    storage of the plan's device that holds those extents in elements of the declared width (the pack reads such a
-    buffer as the declared dtype, and leaves one that is smaller or of another shape with its own description, which
-    is declined here); the slot rows of ``size`` bytes must be 16-byte aligned and no closer than their size; and
-    nothing may share bytes with what the kernels write."""
-    passed, written, read = [], [], []
-    for i, ((port, dims, dtype), fact) in enumerate(zip(bindings, facts)):
-        if checked is not None and checked[i][0] == fact:
-            span = checked[i][1]
-        else:
-            address, bound, where, held, shape, steps = fact
-            if where not in ((-1, -1), (2, device)):
-                return f"{port} must be CUDA storage on cuda:{device}", None
-            if (dims and shape != dims) or (dtype is not None and bound != dtype):
-                return f"{port} must be bound as {dtype or bound} {list(dims or shape)} (its declaration), got {bound} {list(shape)}", None
-            if None in steps:
-                return f"{port} is bound without strides the call can check", None
-            reach = 1 + sum((extent - 1) * step for extent, step in zip(shape, steps)) if all(shape) else 0
-            if min(steps, default=0) < 0 or 0 <= held < reach:
-                return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}", None
-            if port == "open_chunk" and (steps[1] != 1 or steps[0] < size or steps[0] % 16 or address % 16):
-                return (
-                    f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned and "
-                    f"not overlapping, got strides {list(steps)} at address % 16 = {address % 16}"
-                ), None
-            span = (address, address + reach * DTYPE_BYTES.get(bound, 1))
-        passed.append((fact, span))
+def slot_call_refusal(facts, bindings, device: int, size: int):
+    """Why a slot call cannot run on the operands a variant pack holds, or ``None``.  ``bindings`` are the plan's
+    ``(port, declared dims, declared dtype name)`` and ``facts`` each operand's ``(address, dtype name, (device type,
+    device), elements the producer holds or -1, shape, strides)`` as the pack describes it for this call.  The kernels
+    index every operand by its declared extents, so each must be CUDA storage of the plan's device that holds those
+    extents in elements of the declared width (the pack reads such a buffer as the declared dtype, and leaves one that
+    is smaller or of another shape with its own description, which is declined here); the slot rows of ``size`` bytes
+    must be 16-byte aligned and no closer than their size; and nothing may share bytes with what the kernels write."""
+    written, read, here, unknown = [], [], (2, device), (-1, -1)
+    for (port, dims, dtype), (address, bound, where, held, shape, steps) in zip(bindings, facts):
+        if where != here and where != unknown:
+            return f"{port} must be CUDA storage on cuda:{device}"
+        if (dims and shape != dims) or (dtype is not None and bound != dtype):
+            return f"{port} must be bound as {dtype or bound} {list(dims or shape)} (its declaration), got {bound or 'another dtype'} {list(shape)}"
+        reach, backward = 1, False
+        for extent, step in zip(shape, steps):
+            reach += (extent - 1) * step
+            backward |= step < 0
+        if 0 in shape:
+            reach = 0
+        if backward or 0 <= held < reach:
+            return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}"
+        if port == "open_chunk" and (steps[1] != 1 or steps[0] < size or steps[0] % 16 or address % 16):
+            return (
+                f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned and "
+                f"not overlapping, got strides {list(steps)} at address % 16 = {address % 16}"
+            )
         if port != "final_state":  # the pool, bound a second time
-            (written if port in SLOT_WRITTEN else read).append((port, span))
+            (written if port in SLOT_WRITTEN else read).append((port, (address, address + reach * DTYPE_BYTES.get(bound, 1))))
     written.sort(key=lambda entry: SLOT_WRITTEN.index(entry[0]))
-    return slot_overlap_refusal(written, read), passed
+    return slot_overlap_refusal(written, read)
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str) -> int:

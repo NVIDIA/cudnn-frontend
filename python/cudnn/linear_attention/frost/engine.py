@@ -275,7 +275,6 @@ class FrostLaPlan(CompiledPlan):
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
         self.slot_bindings = None  # (port, declared dims, declared dtype) of a plan on open_chunk slots
-        self.slot_facts = self.slot_checked = None  # the last slot call that passed: its operand facts, and each one's span
 
     def get_workspace_size(self) -> int:
         return self.compiled.workspace_bytes()
@@ -304,12 +303,10 @@ class FrostLaPlan(CompiledPlan):
         if self.slot_bindings is not None:
             if variant_pack.overridden:
                 raise ValueError(f"{self.compiled.plan_name}: {SLOT_OVERRIDES}")
-            facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)
-            if facts != self.slot_facts:  # the same buffers as the last call that passed: nothing to check again
-                refusal, checked = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes, self.slot_checked)
-                if refusal:
-                    raise ValueError(f"{self.compiled.plan_name}: {refusal}")
-                self.slot_checked, self.slot_facts = checked, facts
+            facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)  # read every call, nothing kept
+            refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes)
+            if refusal:
+                raise ValueError(f"{self.compiled.plan_name}: {refusal}")
         ok, offender = variant_pack.all_dense_layout()
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))

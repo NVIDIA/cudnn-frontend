@@ -5731,7 +5731,7 @@ def test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls
         op("gdp")(*rows, cu, case.n, positions=at[:1], num_accepted_tokens=counts, **kw)
     wide = torch.zeros(2 * size + 64, dtype=torch.uint8, device="cuda")
     for rows_view in (wide.as_strided((2, size), (size - 16, 1)), wide[8 : 8 + 2 * size].view(2, size)):  # rows that share bytes; rows off alignment
-        with pytest.raises(ValueError, match="open_chunk must be bound as"):
+        with pytest.raises(ValueError, match="open_chunk must be bound as .* rows of unit stride"):
             op("gdp")(*rows, cu, case.n, positions=at * 0, num_accepted_tokens=counts, **{**kw, "open_chunk": rows_view})
     assert not wide.any(), "rows the call cannot serve are not written"
     with pytest.raises(ValueError, match="open_chunk is written by the slot kernels and must not share bytes with num_accepted_tokens"):
@@ -5823,12 +5823,9 @@ def test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust
 
     bindings = [("num_accepted_tokens", (2,), "int32")]  # storage of one element behind extents that reach two
     fact = lambda held, where=(2, 0): [(4096, "int32", where, held, (2,), (1,))]  # noqa: E731
-    assert "reach 2 elements of storage that holds 1" in slot_call_refusal(fact(1), bindings, 0, size)[0]
-    assert "must be CUDA storage on cuda:1" in slot_call_refusal(fact(2), bindings, 1, size)[0]
-    refusal, checked = slot_call_refusal(fact(2), bindings, 0, size)
-    assert refusal is None and checked == [(fact(2)[0], (4096, 4104))]
-    assert slot_call_refusal(fact(1), bindings, 0, size, checked)[0] is not None, "an operand bound otherwise is checked again"
-    assert slot_call_refusal(fact(-1, (-1, -1)), bindings, 0, size)[0] is None
+    assert "reach 2 elements of storage that holds 1" in slot_call_refusal(fact(1), bindings, 0, size)
+    assert "must be CUDA storage on cuda:1" in slot_call_refusal(fact(2), bindings, 1, size)
+    assert slot_call_refusal(fact(2), bindings, 0, size) is None and slot_call_refusal(fact(-1, (-1, -1)), bindings, 0, size) is None
     assert not old.any(), "rows the call cannot serve are not written"
     assert_bitwise("pool after the declines", slots[0], held[0])
     assert_bitwise("open_chunk after the declines", slots[1], held[1])
