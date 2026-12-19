@@ -145,6 +145,9 @@ from .kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_bi
 from .kernels.sm107.shared_f16_swap_ab import batch_invariant as _sm107_bi_swap_owner
 from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
+from .kernels.sm100.d256_f16_lookahead import contract as _sm100_lookahead_owner
+from .kernels.sm100.d512_f16_2x2 import contract as _sm100_2x2_owner
+from .kernels.sm107.d512_f16_2x2 import contract as _sm107_2x2_owner
 from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q_owner
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
@@ -6084,6 +6087,31 @@ def _device_split_admits(capabilities, facts, knobs) -> bool:
     return capabilities.implementation in ("", _single_q) and (knobs.split_kv or 1) > 1 and device_split_domain(capabilities, facts)
 
 
+# Rows whose plans serve a runtime attn_scale of any sign, by the facts they serve it on.
+_ANY_SIGN_RUNTIME_SCALE = {
+    **{
+        owner.NAME: (lambda facts: True)
+        for owner in (_small_half_multi_q, _sm100_lookahead_owner, _sm100_2x2_owner, _sm107_2x2_owner)
+        if owner.RUNTIME_SCALE_SIGN
+    },
+    _sm90_d128_owner.NAME: _sm90_d128_owner.signed_runtime_scale,
+}
+
+
+def any_sign_runtime_scale_engine(spec: EngineSpec, facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """The first other offered row that admits these facts and serves a runtime attn_scale of any sign, as "<id> (<name>)"."""
+    from cudnn.engines.manifest import offered_engine_id
+
+    for other in ENGINE_SPECS:
+        serves = _ANY_SIGN_RUNTIME_SCALE.get(other.name)
+        if other.name == spec.name or serves is None or not serves(facts) or mismatch(other.capabilities, facts) is not None:
+            continue
+        engine_id = offered_engine_id(other.name)
+        if engine_id is not None:
+            return f"{engine_id} ({other.name})"
+    return None
+
+
 def lower_dsl_prefill(
     spec: EngineSpec,
     facts: "ga.SdpaGraphFacts",
@@ -6508,6 +6536,8 @@ def lower_dsl_prefill(
         if reason is not None:
             raise NotImplementedError(reason)
     api.compile()
+    if facts.dynamic_scale and not api.runtime_scale_sign:
+        api.any_sign_engine = any_sign_runtime_scale_engine(spec, facts)
     # The template file that serves this plan (e.g. "prefill_d256_f16" vs the
     # decode-shaped "decode_d256_f16"), when the adapter records one.
     kernel_template = getattr(api, "kernel_template", None)
