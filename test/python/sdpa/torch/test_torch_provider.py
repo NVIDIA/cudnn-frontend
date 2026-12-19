@@ -433,6 +433,43 @@ def test_d256_direct_aten_op():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "seq_len,masked_rows",
+    [
+        pytest.param(64, 0, id="s_kv64"),
+        pytest.param(96, 64, id="s_kv96-fully-masked-rows"),
+        pytest.param(128, 64, id="s_kv128-fully-masked-rows"),
+        pytest.param(770, 64, id="s_kv770-fully-masked-rows"),
+    ],
+)
+def test_d256_bias_backward_is_served_only_with_finite_dq(seq_len, masked_rows):
+    """SM100/SM103 d=256 backward with a bias: the backend engine writes non-finite dQ before cuDNN 9.29.0 for fully
+    masked query rows, and before 9.30.0 for any bias at s_kv < 128. The provider must not serve that backward from
+    it; torch's C++ path gets it instead. Whatever the provider serves must have finite dQ."""
+    from cudnn.sdpa.bwd import backend_guard
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("the d=256 backward defect is on SM100/SM103")
+    if cudnn.backend_version() < 92300:
+        pytest.skip("SM100 d=256 backward requires cuDNN >= 9.23")
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(2, 4, seq_len, 256, dtype=torch.bfloat16, device="cuda", requires_grad=True) for _ in range(3))
+    keep = torch.ones(seq_len, seq_len, dtype=torch.bool, device="cuda").tril().expand(2, 1, seq_len, seq_len).clone()
+    keep[0, :, :, :masked_rows] = False  # batch 0: the first masked_rows keys are padding, so those query rows see none
+    bias = torch.zeros(keep.shape, dtype=torch.bfloat16, device="cuda").masked_fill(~keep, -torch.inf).expand(2, 4, -1, -1)
+    before = dict(sdpa_provider.calls)
+    out = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, bias, True, 0.0, False, False)[0]
+    (dq,) = torch.autograd.grad(out, (q,), torch.randn_like(out))
+    served = sdpa_provider.calls["bwd"] - before["bwd"]
+    fixed_in = backend_guard.SHORT_KV_BIAS_DQ_FIXED_IN if seq_len < 128 else backend_guard.FULLY_MASKED_ROW_DQ_FIXED_IN
+    if served:
+        assert dq.isfinite().all(), f"the provider served a backward with {int((~dq.isfinite()).sum())} non-finite dQ values"
+    else:
+        assert sdpa_provider.calls["bwd_cpp"] - before["bwd_cpp"] == 1
+        assert cudnn.backend_version() < fixed_in, "a fixed backend's backward was not served"
+
+
+@pytest.mark.L0
 def test_varlen_attn_out_writes_into_out(monkeypatch):
     """`_varlen_attn_out` declares the caller's `out` as O: the op writes it in place (no O copy afterwards)."""
     from cudnn.torch import sdpa_provider as sp

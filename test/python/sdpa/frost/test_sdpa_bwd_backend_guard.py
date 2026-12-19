@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Legacy SM90 ragged-backward exclusion, replay protection, and version detector."""
+"""Backend backward engine exclusions: the legacy SM90 ragged backward (exclusion, replay protection, version
+detector) and the SM100/SM103 d256 backward with a bias."""
 
 from dataclasses import replace
 
@@ -81,6 +82,55 @@ def test_ragged_backward_guard_manifest_and_missing_facts():
     family = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_bwd")
     assert manifest.resolve_backend_engine_guard(family) is guard.backend_engine_guard
     assert guard.backend_engine_guard(None, None) == {}
+
+
+def _sm100_d256_bias_facts(**overrides):
+    facts = SdpaGraphFacts(is_backward=True, device_cc=(10, 0), s_kv=128, d_qk=256, d_v=256, has_bias=True, dtype=cudnn.data_type.BFLOAT16)
+    return replace(facts, **overrides)
+
+
+@pytest.mark.parametrize(
+    "version,s_kv,fixed_in",
+    [
+        (92801, 64, "9.30.0"),
+        (92801, 128, "9.29.0"),
+        (92801, 770, "9.29.0"),
+        (92900, 64, "9.30.0"),
+        (92900, 127, "9.30.0"),
+        (92900, 128, None),
+        (92900, 770, None),
+        (93000, 64, None),
+        (93000, 770, None),
+    ],
+)
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+def test_sm100_d256_bias_guard_version_bounds(monkeypatch, version, s_kv, fixed_in, cc):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: version)
+    result = guard.backend_engine_guard(None, _sm100_d256_bias_facts(s_kv=s_kv, device_cc=cc))
+    assert set(result) == ({5} if fixed_in else set())
+    if fixed_in:
+        assert f"fixed in cuDNN {fixed_in}" in result[5]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(has_bias=False),
+        dict(d_qk=128, d_v=128),
+        dict(d_qk=192, d_v=128),
+        dict(d_v=128),
+        dict(device_cc=(9, 0)),
+        dict(device_cc=(10, 7)),
+        dict(device_cc=(12, 0)),
+        dict(is_backward=False),
+        dict(is_fp8=True),
+        dict(invalid="bad graph"),
+    ],
+)
+@pytest.mark.parametrize("s_kv", [64, 128])
+def test_sm100_d256_bias_guard_preserves_other_domains(monkeypatch, overrides, s_kv):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92801)
+    assert guard.backend_engine_guard(None, _sm100_d256_bias_facts(s_kv=s_kv, **overrides)) == {}
 
 
 def _graph(dtype=cudnn.data_type.BFLOAT16, *, ragged_q=True, ragged_kv=True):
