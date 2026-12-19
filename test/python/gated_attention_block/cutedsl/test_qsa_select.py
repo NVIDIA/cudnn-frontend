@@ -611,6 +611,42 @@ def test_qsa_select_sm90_scorer_dispatch_matches_reference(dtype):
 
 
 @needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 WGMMA scorer")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, _E4M3])
+@pytest.mark.parametrize("prefix,n", [(65536, 128), (32643, 129)], ids=["64k_prefix", "one_key_tail"])
+def test_qsa_select_sm90_chunk_is_bitwise_stable_across_key_splits(dtype, prefix, n):
+    """A longer neighbor changes the number of CTAs scoring the first sequence."""
+    from cudnn import DSA
+    from determinism_utils import assert_bitwise, assert_replays
+
+    device = torch.device("cuda")
+    # In the second case only the last query sees the lone key in the final tile.
+    blocks = (prefix + n) // QSA_BLOCK_SIZE
+    qi, kbar, cu = _inputs([n, 517], blocks, device, seed=31)
+    qi, kbar = qi.to(dtype), kbar.to(dtype)
+    pos = torch.tensor([prefix, 0], dtype=torch.int32, device=device)
+    cu_k = torch.arange(3, dtype=torch.int32, device=device) * blocks
+    offsets, size = DSA.compress_topk_cand_buffer_size_thd(cu, cu_k, QSA_BLOCK_SIZE, pos)
+    first_size = int(offsets[1])
+
+    def run(batch):
+        cand = torch.full((first_size if batch == 1 else size,), torch.nan, device=device, dtype=torch.float32)
+        ids, scores = qsa_select_forward(
+            qi[:n] if batch == 1 else qi, kbar[:batch], cu[: batch + 1], q_pos0=pos[:batch], cand_buffer=cand, cand_batch_offsets=offsets[: batch + 1]
+        )
+        # Slot order is unspecified. Compare every candidate and keep each selected score paired with its id.
+        ids, order = ids[:n].sort(dim=-1)
+        return {"candidates": cand[:first_size], "ids": ids, "scores": scores[:n].gather(-1, order)}
+
+    single = assert_replays(lambda: run(1))
+    assert_bitwise(run(2), single, "packed chunk")
+    ref = _qsa_reference(qi[:n], kbar[:1], cu[:2], pos[:1], QSA_BLOCK_SIZE, _D**-0.5)
+    tol = _e4m3_tol() if dtype == _E4M3 else 1e-4
+    torch.testing.assert_close(single["candidates"].double(), ref[ref.isfinite()], atol=tol, rtol=tol)
+    _assert_selection(single["ids"], single["scores"], ref, QSA_TOP_K, tie_tol=tol)
+
+
+@needs_dsl_floor
 @needs_sm100_family
 def test_qsa_select_preallocated_outputs_and_scratch():
     """Caller-owned outputs and the compact-logits scratch (the CUDA-graph form) are written in place."""

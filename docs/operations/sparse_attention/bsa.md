@@ -325,8 +325,10 @@ The architecture-specific FP8 contracts are:
 - SM100/SM103 blk64 accepts any positive batch and head counts,
   and requires both sequence lengths to be multiples of 64. It uses fixed
   `block_sparse_num` with full 64-token KV blocks; `q2k_block_nums` and
-  `block_sizes` are not supported. Split-KV is selected internally, and the
-  public FP8 API does not expose `kv_splits` or `use_clc`.
+  `block_sizes` are not supported. Split-KV is selected internally using the
+  full query grid (`batch * heads * (S_q / 64)`). Changing the batch size
+  can change the reduction order and rounding. The public blk64 FP8 API
+  does not expose `kv_splits` or `use_clc`.
 - SM100/SM103 native blk128 accepts positive arbitrary Q/KV lengths, including
   physical tails, with MHA and D=128. Fixed counts may be odd; variable
   `q2k_block_nums` may be zero, producing zero output. `block_sizes` accepts

@@ -83,12 +83,14 @@ def test_explicit_default_relu_attributes_are_supported():
     assert facts(graph).require_2d().relu
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("suffix", [("residual", "bias"), ("relu", "residual"), ("bias", "bias"), ("residual", "residual"), ("relu", "relu"), ("tanh",)])
 def test_unsupported_epilogue_order_declines(suffix):
     with pytest.raises(NotImplementedError, match="suffix"):
         facts(make_graph(suffix=suffix)).require_2d()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "case,reason",
     [
@@ -163,6 +165,7 @@ def test_strided_dilated_depthwise_preserves_geometry(stride, dilation, spatial)
     assert f.intermediate_dtypes == ()
 
 
+@pytest.mark.cpu_only_test
 def test_unexpected_2d_reader_failure_warns_with_traceback(monkeypatch, caplog):
     import logging
     from cudnn.conv.frost import family_analyzer
@@ -209,6 +212,7 @@ def test_normalizes_torch_tensor_dtype_through_fe_accessor(dtype_name, expected)
     assert all(t.data_type == expected for t in f.bindings)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("error", [RuntimeError, ValueError])
 def test_2d_reader_failure_records_diagnostic(monkeypatch, error):
     from cudnn.conv.frost import family_analyzer as module
@@ -257,6 +261,7 @@ def test_2d_reader_exception_preserves_optout_backend_planning(monkeypatch, cudn
     assert graph.selected_engine is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "case,reason",
     [
@@ -319,6 +324,7 @@ def test_declines_with_concrete_reason(case, reason):
         result.require_2d()
 
 
+@pytest.mark.cpu_only_test
 def test_legacy_description_survives_2d_decline():
     from cudnn.conv.frost.graph_analyzer import analyze_fprop as legacy
 
@@ -328,6 +334,7 @@ def test_legacy_description_survives_2d_decline():
     assert not hasattr(result, "conv2d")
 
 
+@pytest.mark.cpu_only_test
 def test_facts_recompute_while_mutable_and_share_once_frozen(monkeypatch):
     from cudnn.conv.frost import family_analyzer as module
 
@@ -342,6 +349,7 @@ def test_facts_recompute_while_mutable_and_share_once_frozen(monkeypatch):
     assert facts(graph) is first
 
 
+@pytest.mark.cpu_only_test
 def test_dense_analysis_is_independent_of_the_family_cache():
     from cudnn.conv.frost.fprop_engine import analyze_fprop as dense
 
@@ -351,6 +359,7 @@ def test_dense_analysis_is_independent_of_the_family_cache():
     assert dense(graph) is not facts(graph)
 
 
+@pytest.mark.cpu_only_test
 def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
     from cudnn.frost import device
 
@@ -364,6 +373,7 @@ def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
     assert facts(make_graph()).require_2d().device_cc == (10, 7)
 
 
+@pytest.mark.cpu_only_test
 def test_target_query_failure_declines_new_reader_only(monkeypatch):
     from cudnn.frost import device
 

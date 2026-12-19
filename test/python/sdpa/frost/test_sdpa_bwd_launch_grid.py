@@ -12,7 +12,7 @@ from cudnn.sdpa.bwd import engines
 from cudnn.sdpa.bwd.heuristics import recommend
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # The flat LPT SM80 causal body is a positive control: a blanket B/H cap
 # would hide the launch bug by also removing a valid implementation.

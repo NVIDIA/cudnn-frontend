@@ -97,6 +97,7 @@ def _run(src, h, d, scale_val):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_lane_layout_at_d256_is_half_a_warp_per_row():
     assert lanes_per_row(256) == 16 and ELEMS_PER_LANE == 16
     validate_shape(256, 128)
@@ -104,6 +105,7 @@ def test_lane_layout_at_d256_is_half_a_warp_per_row():
     validate_shape(1024, 128)  # two chunks per lane
 
 
+@pytest.mark.cpu_only_test
 def test_validate_shape_declines_what_the_lanes_cannot_cover():
     with pytest.raises(ValueError, match="multiple of 16"):
         validate_shape(200, 128)
@@ -113,11 +115,13 @@ def test_validate_shape_declines_what_the_lanes_cannot_cover():
         validate_shape(256, 40)
 
 
+@pytest.mark.cpu_only_test
 def test_moved_bytes_counts_the_bf16_read_and_the_fp8_write():
     assert moved_bytes(1000, 32, 256) == 1000 * 32 * 256 * 3
     assert moved_bytes(7, 2, 256, src_elem_bytes=2) == 7 * 2 * 256 * 3
 
 
+@pytest.mark.cpu_only_test
 def test_compile_declines_a_fp32_source():
     with pytest.raises(ValueError, match="bf16/f16"):
         compile_quantize(dtype_in=torch.float32, h=2, d=256)
@@ -268,6 +272,7 @@ def _e4m3_positive_values():
     return [float(v) for v in codes.tolist() if math.isfinite(v) and v > 0]
 
 
+@pytest.mark.cpu_only_test
 def test_grad_scale_from_amax_is_the_exact_formula_and_never_saturates():
     """``scale = 2 ** (floor(log2(448 / amax)) - margin)``, derived in EXACT rational arithmetic here (the helper uses frexp on
     the exponent and never divides); clamped to a finite normal power of two; ``amax * scale <= 448`` for every finite amax
@@ -305,11 +310,13 @@ def test_grad_scale_from_amax_is_the_exact_formula_and_never_saturates():
         grad_scale_from_amax(1.0, 1.5)
 
 
+@pytest.mark.cpu_only_test
 def test_amax_moved_bytes_is_the_source_read():
     assert amax_moved_bytes(1000, 32, 256) == 1000 * 32 * 256 * 2
     assert amax_moved_bytes(7, 2, 256, src_elem_bytes=2) == 7 * 2 * 256 * 2
 
 
+@pytest.mark.cpu_only_test
 def test_recipe_defaults_keep_the_old_constructions_valid():
     """Appended, defaulted fields: a recipe built the old way is today's artifact's."""
     r = QuantizeRecipe(compiled=None, h=2, d=256, rows_per_cta=16, dtype_in=torch.bfloat16)

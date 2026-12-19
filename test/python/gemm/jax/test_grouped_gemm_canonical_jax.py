@@ -820,6 +820,7 @@ def test_jax_quant_rejects_unsupported_options(shared_wrapper, option, value):
         fn(**inputs, **options)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "operation,rubin,blackwell",
     [
@@ -1214,6 +1215,7 @@ def test_jax_namespace_rejects_mixed_frameworks_and_missing_alpha(backward):
         wrapper(**inputs)
 
 
+@pytest.mark.cpu_only_test
 def test_no_separate_public_jax_entry_points():
     import cudnn
 
@@ -1229,6 +1231,7 @@ def test_jax_backward_rejects_e5m2_output():
         grouped_gemm_dswiglu(**inputs, d_dtype=ml_dtypes.float8_e5m2)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("operation", ["swiglu", "dswiglu"])
 def test_torch_wrapper_without_jax(operation):
     import subprocess

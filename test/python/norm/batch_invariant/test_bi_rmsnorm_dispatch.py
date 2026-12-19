@@ -96,6 +96,7 @@ def test_pdl_follows_the_process_opt_out(bi_device, tmp_path, disabled):
     assert run.stdout.strip().splitlines()[-1] == str([not disabled])
 
 
+@pytest.mark.cpu_only_test
 def test_pdl_is_a_bool():
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     x = graph.tensor(dim=[8, 64], stride=[64, 1], data_type=cudnn.data_type.BFLOAT16)
@@ -118,6 +119,7 @@ def test_unsupported_graph_raises_instead_of_falling_back(bi_device, case):
         graph.build([cudnn.heur_mode.A])
 
 
+@pytest.mark.cpu_only_test
 def test_an_fp32_sum_of_fp32_rows_is_the_rounded_class():
     """Rounding an FP32 sum to FP32 changes nothing, so the FP32-sum form of FP32 rows is the rounded class itself."""
     from cudnn.norm.batch_invariant._spec import class_for
@@ -126,6 +128,7 @@ def test_an_fp32_sum_of_fp32_rows_is_the_rounded_class():
     assert class_for(2048, "bf16", residual=True, fp32_sum=True).name.endswith(",residual-fp32]")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("zero_centered", ["fp32", "bf16", "fp16"])
 def test_a_zero_centered_scale_names_its_rounding(zero_centered):
     """A zero-centered scale ``1 + w`` names the dtype it is rounded to in the class, and keeps the lanes and granules of
@@ -499,6 +502,7 @@ def test_a_persistent_grid_follows_the_occupancy_query(bi_device, monkeypatch):
     assert launch.grid == grid_for(knobs, plan.cls, rows, plan.part, plan.sm_count)
 
 
+@pytest.mark.cpu_only_test
 def test_classes_of_one_cta_keep_their_lanes():
     """Every class of at most 65536 elements keeps the granule and lane count it had before rows could span a cluster,
     so its bits are unchanged."""
@@ -516,6 +520,7 @@ def test_classes_of_one_cta_keep_their_lanes():
             assert (cls.vector, cls.lanes) == (vector, lanes), f"{in_dtype} H={hidden}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("pdl", [False, True], ids=["no-pdl", "pdl"])
 @pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
 @pytest.mark.parametrize("recipe", [None, "tensor", "nvfp4", "nvfp4_b32", "mx", "fp8_1x128"], ids=["y", "tensor", "nvfp4", "nvfp4_b32", "mx", "fp8_1x128"])
@@ -545,6 +550,7 @@ def test_classes_reach_every_scheduled_placement(residual, recipe, pdl):
         assert {choose(cls, r, part, part.sm_count, pdl) for r in rows} <= placements, cls.name
 
 
+@pytest.mark.cpu_only_test
 def test_blocks_of_128_stay_in_one_warp():
     """Every placement of the 1x128 FP8 classes holds each block's granules at one slot of consecutive lanes, aligned to
     the block, of one warp of one CTA: the kernel takes a block's maximum as a butterfly over ``128 / V`` lanes, which

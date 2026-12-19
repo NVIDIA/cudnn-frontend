@@ -41,6 +41,7 @@ from ._mxfp8_quant import (
     PAYLOAD_WORDS,
     QUANT_TILE,
     cvt_bf16x2,
+    pack_bf16x2,
     quantize_pairs,
     store_scale_word,
     store_shared_v4,
@@ -848,9 +849,7 @@ def _fused_pair(
         row_swizzle = (row >> Int32(1)) & Int32(3)
         # halves: 32 per row, 8 per 16-byte chunk
         offset = row * Int32(EPILOGUE_N) + ((column_chunk ^ row_swizzle) << Int32(3)) + column_half
-        low = Uint32(staging_halves[offset])
-        high = Uint32(staging_halves[offset + Int32(EPILOGUE_N)])
-        t_pairs[pair] = low | (high << Uint32(16))
+        t_pairs[pair] = pack_bf16x2(staging_halves[offset], staging_halves[offset + Int32(EPILOGUE_N)])
     scale_byte = quantize_pairs(t_pairs, payload)
     # hidden_t tile row ``column``, bytes [32 * row_group, +32): two swizzled 16-byte chunks.
     t_row = stage_fp8 + FUSED_HIDDEN_T_OFFSET + (column << Int32(7))
@@ -1157,9 +1156,7 @@ def _fused_pair_e4m3_context(
         row_swizzle = (row >> Int32(1)) & Int32(3)
         # halves: 32 per row, 8 per 16-byte chunk
         offset = row * Int32(EPILOGUE_N) + ((column_chunk ^ row_swizzle) << Int32(3)) + column_half
-        low = Uint32(staging_halves[offset])
-        high = Uint32(staging_halves[offset + Int32(EPILOGUE_N)])
-        t_pairs[pair] = low | (high << Uint32(16))
+        t_pairs[pair] = pack_bf16x2(staging_halves[offset], staging_halves[offset + Int32(EPILOGUE_N)])
     scale_byte = quantize_pairs(t_pairs, payload)
     # hidden_t tile row ``column``, bytes [32 * row_group, +32): two swizzled 16-byte chunks.
     t_row = stage_fp8 + FUSED_HIDDEN_T_OFFSET + (column << Int32(7))

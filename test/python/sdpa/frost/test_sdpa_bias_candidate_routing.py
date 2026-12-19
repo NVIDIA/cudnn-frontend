@@ -16,7 +16,7 @@ from cudnn.engines.manifest import MANIFEST
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd import heuristics
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _CASES = {
     "sm100-d64": dict(cc=(10, 0), sm=148, d=64, sq=128, sk=256, bias_heads=4, bias_fp32=False),

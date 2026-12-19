@@ -19,20 +19,34 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
 # 1100 + 777 tokens at 4 heads fill more than one wave of 64-row units on a 132-SM part; the empty and one-token
 # sequences cover the degenerate rows.
 _LENS = [1100, 64, 0, 1, 777]
-_HEADS = 4
 
 
-def _data(dtype):
+def _data(dtype, d, dv):
+    # Keep the 128-row queue above one wave too, so a CTA can process multiple claims.
+    heads = 4 if d == _D else 8
     gen = torch.Generator(device="cuda").manual_seed(9081)
-    return [{p: torch.randn(n, _HEADS, _D, generator=gen, device="cuda", dtype=dtype) for p in ("q", "k", "v")} for n in _LENS]
+    return [{p: torch.randn(n, heads, dv if p == "v" else d, generator=gen, device="cuda", dtype=dtype) for p in ("q", "k", "v")} for n in _LENS]
 
 
 def _run(data, order, dtype):
     """Outputs per position of ``order``: its O rows and its score rows, taken at the graph's own offsets."""
     lens = [_LENS[i] for i in order]
     inputs = {p: torch.cat([data[i][p] for i in order]) for p in ("q", "k", "v")}
+    d, dv = inputs["q"].shape[-1], inputs["v"].shape[-1]
     packed, stor, geom = _run_padded_full(
-        lens, lens, {}, h_q=_HEADS, h_kv=_HEADS, mask="causal", dtype=dtype, stats="token_major", scores="token_major", inputs=inputs
+        lens,
+        lens,
+        {},
+        h_q=inputs["q"].shape[1],
+        h_kv=inputs["k"].shape[1],
+        mask="causal",
+        dtype=dtype,
+        stats="token_major",
+        scores="token_major",
+        inputs=inputs,
+        d_qk=d,
+        d_v=dv,
+        multi_q=d != _D,
     )[:3]
     out = {}
     for pos, n in enumerate(lens):
@@ -47,8 +61,9 @@ def _run(data, order, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
-def test_score_thd_replay_and_batch_invariance(dtype):
-    data = _data(dtype)
+@pytest.mark.parametrize("d,dv", [(_D, _D), (64, 64), (128, 128), (192, 128), (256, 256)])
+def test_score_thd_replay_and_batch_invariance(dtype, d, dv):
+    data = _data(dtype, d, dv)
     before = snapshot({f"{i}.{p}": t for i, d in enumerate(data) for p, t in d.items()})
 
     def packed_run():

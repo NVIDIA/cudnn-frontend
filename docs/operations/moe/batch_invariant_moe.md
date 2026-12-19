@@ -1,12 +1,15 @@
 # Batch-invariant routed MoE forward
 
-These experimental `cudnn.ops` entry points accept PyTorch tensors and execute two expert GEMMs, the activation between them, and the weighted sum over the selected experts. For fixed weights, routing and numerical recipe, a token produces the same output bytes when other tokens are added, removed or reordered. Each forward runs on the current CUDA stream for the input device and returns BF16 output of shape `[T, H]`. Run one eager warmup call outside capture before recording a `torch.cuda.graph` so kernel compilation and device occupancy queries complete ahead of stream capture. `cudnn.ops.moe_forward(..., batch_invariant=True)` covers inference; the recipe of the prepared weights selects its path, and `batch_invariant=True` is required on both entry points.
+These experimental `cudnn.ops` entry points accept PyTorch tensors and execute two expert GEMMs, the activation between them, and the weighted sum over the selected experts. For fixed weights, routing and numerical recipe, a token produces the same output bytes when other tokens are added, removed or reordered. Each forward runs on the current CUDA stream for the input device and by default returns BF16 output of shape `[T, H]`.
+
+Pass `batch_invariant=True` to both `moe_prepare_weights` and `moe_forward`. The prepared weights select the inference recipe. Run one eager warmup call outside capture before recording a `torch.cuda.graph` so kernel compilation and device occupancy queries complete ahead of stream capture.
 
 | Prepared weight recipe | Activation input |
 | --- | --- |
 | `bf16` | BF16 rows |
 | `fp8_per_tensor` | E4M3 rows encoded with the calibrated input multiplier |
 | `nvfp4`, `mxfp4`, `mxfp4_mxfp8` | BF16 rows or quantized codes and block scales for that recipe |
+| `mxfp4_bf16` (W4A16) | BF16 rows, with BF16 intermediate activations |
 
 ## Prepare weights once
 
@@ -31,13 +34,51 @@ y = result["output"]
 - **NVFP4.** The default intermediate quantization is per token. To use calibrated intermediate scales pass `intermediate="static"` and `intermediate_scales` of shape `[E]`. Supply `global_scales=(fc1_scales, fc2_scales)` to set the weight multipliers. Each member of the pair can contain one multiplier shared by all experts or a vector of `E` per-expert multipliers. The prequantized activation form is `(codes, block_scales, per_token_scale)`, or `(codes, block_scales)` for unit per-token factors.
 - **MXFP4 and mixed MX.** The recipe names put the weight first. `mxfp4` takes packed E2M1 activation bytes and UE8M0 block scales. `mxfp4_mxfp8` takes E4M3 activations and linear `[T, H/32]` UE8M0 scales. Pass the two tensors as a tuple. For packed NVFP4 or MXFP4 activations use `sf_layout="linear"` or `"128x4"` when the shape admits both interpretations. FP4 weight preparation also accepts `device=` to pack CPU-resident or foreign-device floating weights onto the target CUDA device one expert at a time.
 
+### MXFP4 weights with BF16 activations (W4A16)
+
+Use `recipe="mxfp4_bf16"` to keep both expert matrices in MXFP4. Each grouped GEMM decodes its weight tiles to BF16 as it consumes them. With the same routing and activation, the numerical reference is the `bf16` recipe on the **decoded** weights. Quantizing an original BF16 checkpoint can change its values.
+
+For BF16 or other floating-point weights, omit `block_scales`. Preparation converts each expert's weights to BF16 before quantizing them to MXFP4 on the target CUDA device. The quantizer accepts at most 65,536 BF16 elements per row, so both `H` and `I` must fit this limit when preparing floating-point weights. Using the tensors from the example above, run the forward pass with a row-major, 16-byte-aligned BF16 input on the prepared weights' device.
+
+```python
+weights = cudnn.ops.moe_prepare_weights(
+    fc1, fc2, recipe="mxfp4_bf16", batch_invariant=True
+)
+y = cudnn.ops.moe_forward(
+    x, weights, routing_logits=logits, top_k=2, batch_invariant=True
+)["output"]
+```
+
+For a prequantized checkpoint, supply `uint8` codes and `block_scales=(s1, s2)`. Each byte packs two E2M1 values along the last axis, with the even index in the low nibble. Each linear `uint8` scale tensor holds one UE8M0 byte per 32 values along that axis. Keep FC1 in up-then-gate order for both codes and scales. For an ungated activation, pass `gated=False` and replace `2*I` with `I` in both FC1 shapes.
+
+| Matrix | Packed codes | Block scales |
+| --- | --- | --- |
+| FC1 | `[E, 2*I, H/2]` | `[E, 2*I, H/32]` |
+| FC2 | `[E, H, I/2]` | `[E, H, I/32]` |
+
+The following example constructs checkpoint tensors with the public quantizer. Its linear scales have two axes, so restore the expert dimension before preparation.
+
+```python
+c1, s1 = cudnn.ops.mxfp4_quantize_forward(fc1, sf_layout="linear")
+c2, s2 = cudnn.ops.mxfp4_quantize_forward(fc2, sf_layout="linear")
+s1 = s1.reshape(E, 2 * I, H // 32)
+s2 = s2.reshape(E, H, I // 32)
+weights = cudnn.ops.moe_prepare_weights(
+    c1, c2, recipe="mxfp4_bf16", block_scales=(s1, s2), batch_invariant=True
+)
+```
+
+Pass the returned weights directly to `moe_forward` and reuse them across batches. Preparation can reuse the storage of contiguous packed FC2 codes and ungated FC1 codes. These buffers must be 16-byte aligned. Keep their contents unchanged while using the prepared weights.
+
+The codes and scales must share a device. A prequantized checkpoint can be repacked on the CPU. To run inference from CPU tensors, pass `device="cuda"` to `moe_prepare_weights`. Pass only BF16 activations to `moe_forward` and omit `sf_layout`. Resolve negative views with `resolve_neg()` before passing packed tensors, activations or routing inputs. This recipe provides forward inference only.
+
 ## Routing and expert shards
 
 Every recipe accepts either FP32/BF16 `routing_logits[T, E]` and `top_k`, or `topk_ids[T, k]` (int32) and `topk_weights[T, k]` (FP32/BF16). For precomputed routing, `packed=True` rounds slot weights to BF16 before the sum, matching FlashInfer's packed routing convention. Both conventions take separate ID and weight tensors. Slots are reduced in their supplied order.
 
 The default logits method is `"softmax_renorm"`. Other methods include `"softmax"`, `"sigmoid"`, `"sigmoid_renorm"`, `"topk"` and `"topk_sigmoid"`. A bias/scaled sigmoid method takes `routing_bias[E]` and/or `routing_scale` as required by its name. For example, `"sigmoid_renorm_bias_scaled_g8x4"` selects four of eight groups, uses bias to select experts and scales the renormalized weights. The router accepts up to 1024 experts and up to 16 selected experts per token.
 
-BF16 can run a contiguous expert shard. Prepare its local weights, pass `num_experts` for the global expert count and `local_expert_offset` for the first local expert ID. Nonlocal slots contribute zero. For deferred combination set `finalize=False`. The returned `TupleDict` contains, in order:
+The `bf16` and `mxfp4_bf16` recipes can run a contiguous expert shard. Prepare its local weights, pass `num_experts` for the global expert count and `local_expert_offset` for the first local expert ID. Nonlocal slots contribute zero. For deferred combination set `finalize=False`. The returned `TupleDict` contains the following fields in order.
 
 | Field | Shape and interpretation |
 | --- | --- |
@@ -45,8 +86,20 @@ BF16 can run a contiguous expert shard. Prepare its local weights, pass `num_exp
 | `expert_weights` | `[T, k]` slot weights, rounded to BF16 for packed routing. |
 | `expanded_idx_to_permuted_idx` | Flat int32 `[T*k]` map from token-slot order to expert-row order. A dropped slot has index -1. |
 
-FP8 and FP4 return finalized results for a full expert set. Empty batches return zero output rows.
+The remaining recipes return finalized results for a full expert set. Empty batches return zero output rows.
 
 ## Device and shape requirements
 
-The kernels target SM100, SM103 and SM107 with CuTe DSL 4.8.0 or newer. SM107 also needs a DSL compiler for CUDA 13.4 or newer. BF16 requires positive hidden and intermediate widths divisible by 8. Per-tensor FP8 requires multiples of 16. FP4 requires multiples of 32, and the mixed recipe requires multiples of 128 on SM100 and SM103. FP4 additionally checks that each expert weight fits one fold of its dense GEMM class. Device qualification is recorded in the [determinism support table](/operations/determinism) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/determinism.md)).
+The kernels target SM100, SM103 and SM107 with CuTe DSL 4.8.0 or newer. SM107 also needs a DSL compiler for CUDA 13.4 or newer. Device qualification is recorded in the [determinism support table](/operations/determinism) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/determinism.md)).
+
+Both hidden width `H` and intermediate width `I` must be positive multiples of the alignment for the recipe.
+
+| Recipe | SM100 and SM103 | SM107 |
+| --- | --- | --- |
+| `bf16` | 8 | 8 |
+| `fp8_per_tensor` | 16 | 16 |
+| `nvfp4`, `mxfp4` | 32 | 32 |
+| `mxfp4_mxfp8` | 128 | 32 |
+| `mxfp4_bf16` | 128 | 128 |
+
+The `nvfp4`, `mxfp4` and `mxfp4_mxfp8` recipes additionally check that each expert weight fits one fold of its dense GEMM class.
