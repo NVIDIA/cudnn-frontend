@@ -10092,6 +10092,14 @@ The [API-by-dtype results](#api-and-datatype-results) keep these gaps separate
 from measured results. FP8/MXFP8 backward is not
 supported by these DSA attention/indexer APIs and has no positive test cases.
 
+### SM90 FP8 score ownership
+
+With CuTe DSL 4.8.0 on SM90, the FP8 replay suite matched the parent golden.
+`test_indexer_forward_sm90_fp8_k_scale_reuse` checks scores and LSE against
+an independent reference for H32 and H64. `test_sm90_fp8_qh64_score_and_lse`
+uses exact scores to check full tiles and masked prefixes. A separate run
+counted one store per valid score and zero stores to masked positions.
+
 ### DSA NVFP4 indexer: 17 cases
 
 `deepseek_sparse_attention/cutedsl/test_DSA_indexer_fp8_determinism.py` runs the
