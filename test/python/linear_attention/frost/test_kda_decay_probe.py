@@ -78,6 +78,13 @@ def test_summary_decay_probe_replay(graph):
             assert starts[1 - alternating_head] == 120
             assert starts[2:] == [0, -17]
 
+        # At -3.140625 the bound crosses -300 only in the last group (960 tokens give -287, 1024 give -306).
+        gate[:, 0].fill_(-3.140625)
+        gate[:, 1].fill_(-8)
+        items[:3, 4] = 0
+        graph.replay()
+        assert items[:, 4].cpu().tolist() == [64, 0, 0, -17]
+
 
 @pytest.fixture
 def sm100_plans(monkeypatch):

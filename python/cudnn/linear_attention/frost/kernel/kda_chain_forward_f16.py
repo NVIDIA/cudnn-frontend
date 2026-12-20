@@ -100,7 +100,9 @@ def prune_summary_prefix(
     row = cute.arch.block_idx()[0]
     tid = cute.arch.thread_idx()[0]
     warp, lane = tid // 32, tid % 32
-    partial = cutlass.Array(cutlass.Float32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    # Give each four-chunk group its own row so the next iteration never overwrites pending shared loads.
+    max_chunks = 64
+    partial = cutlass.Array(cutlass.Float32, (max_chunks // 4) * 16, space=cutlass.AddressSpace.smem, alignment=16)
     if row < count[0]:
         head = items[row, 1]
         begin, end = items[row, 6], items[row, 7]
@@ -113,7 +115,8 @@ def prune_summary_prefix(
             log_bound = cutlass.Float32(0)
             # Four chunks per probe. A bounded probe leaves long-memory inputs on the exact path.
             worthwhile = cutlass.Boolean(True)
-            while worthwhile and remaining > 4 and chunks - remaining < 64 and log_bound > -300.0:
+            while worthwhile and remaining > 4 and chunks - remaining < max_chunks and log_bound > -300.0:
+                partial_base = ((chunks - remaining) // 4) * 16
                 remaining -= 4
                 local = cutlass.Float32(0)
                 for j in cutlass.range_constexpr(4):
@@ -130,15 +133,14 @@ def prune_summary_prefix(
                     # The negative safe-gate scale maps the least logit to the largest log gate.
                     local += kda_summary_f16.gate_scale(cfg, rate * smallest)
                 if lane == 0:
-                    partial[warp] = local
+                    partial[partial_base + warp] = local
                 nvvm.barrier_cta_sync()
                 for w in cutlass.range_constexpr(16):
-                    log_bound += partial[w]
-                nvvm.barrier_cta_sync()
+                    log_bound += partial[partial_base + w]
                 if chunks - remaining == 4:
                     # Decline early when this sample would need most of the piece or
                     # exceed the probe budget. Only the observed sum authorizes a cut.
-                    budget = cutlass.min(chunks // 2, 64)
+                    budget = cutlass.min(chunks // 2, max_chunks)
                     worthwhile = log_bound * cutlass.Float32(budget) <= -1200.0
             # Each token's normalized delta update is non-expansive. With at most 128
             # key channels, 2^-300 * sqrt(128) * max_f32 is below the fp32 subnormal floor.
