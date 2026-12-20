@@ -498,7 +498,10 @@ def kimi_delta_attention_fwd(
     gate_domain="log",
     enable_gate_decay_split=False,
 ):
-    """Return ``(output, final_state_or_None, residual)``; see the JAX linear-attention guide."""
+    """Return ``(output, final_state_or_None, residual)`` with the same options as ``kimi_delta_attention``.
+
+    The optional gate-decay probe affects only private forward summaries. Pass the residual unchanged to backward.
+    """
     config = KdaConfig(
         output_final_state=output_final_state,
         scale=scale,
@@ -547,7 +550,9 @@ def kimi_delta_attention(
 
     Supports jit and first-order reverse-mode AD. cu_seqlens must start at zero,
     end at T, and be nondecreasing; these device values are not read on the host.
-    Set enable_gate_decay_split=True to allow bounded chunk pruning in eligible SM100 forward summaries.
+    Set enable_gate_decay_split=True (default False) to probe long, single-wave SM100 forward
+    chains for skippable summary chunks. This requires safe gating, in-kernel Q/K normalization
+    and sigmoid beta without doubling. Batch invariance and checkpoint output disable pruning.
     Options are static under jit. Forward AD, higher derivatives, vmap and
     distributed execution are not supported.
     """

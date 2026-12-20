@@ -146,6 +146,9 @@ def prune_summary_prefix(
                 items[row, 4] = remaining
 
 
+prune_summary_prefix.set_name_prefix("cudnn")
+
+
 @cute.jit
 def chain_forward_host(
     unit_chunks: cutlass.Constexpr[int],

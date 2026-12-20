@@ -541,7 +541,7 @@ def test_long_sequence_gradients_from_checkpoints(checkpoint):
 
 @pytest.mark.parametrize("waves", [1, 2], ids=["one_wave", "two_waves"])
 def test_chain_route_forward_and_gradients(monkeypatch, waves):
-    """A batch-invariant sequence above 8192 tokens takes the chain hosts, forward and backward, in one head wave and in two."""
+    """Only the non-invariant single-wave chain can prune. Check both forward schedules and batch-invariant gradients."""
     from cudnn.linear_attention import jax_api
     from cudnn.linear_attention.frost import jax_launch, kda_engine
     from cudnn.linear_attention.frost.kernel import kda_chain_backward_f16, kda_chain_forward_f16
@@ -549,6 +549,8 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
     plans = []
     make_launcher = jax_launch.make_launcher
     monkeypatch.setattr(jax_launch, "make_launcher", lambda plan, names: plans.append(plan) or make_launcher(plan, names))
+    # Exercise SM100 admission on every FROST lane without changing the JAX compilation target.
+    monkeypatch.setattr(kda_engine, "compute_capability", lambda device: (10, 0))
     monkeypatch.setattr(kda_engine, "_forward_head_divisor", lambda *args: waves)
     monkeypatch.setattr(kda_engine, "_checkpoint_head_divisor", lambda *args: waves)
     monkeypatch.setattr(kda_engine, "_KDA_STATE_WAVE_BYTES", 0)
@@ -559,11 +561,15 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
     options = dict(batch_invariant=True)
     try:
         bounds = (0, 16385)
-        args, cu = inputs(hq=2, hk=2, hv=2, bounds=bounds)
-        actual = jax.jit(partial(run, **options))(args, cu)
-        for got, want in zip(actual, reference(args, bounds, **options)):
-            assert_close(got, want, 0.02)
-        assert [(plan.chain, plan.state_head_divisor) for plan in plans] == [(True, waves)]
+        args, cu = inputs(hq=2, hk=2, hv=2, bounds=bounds, gates=True)
+        gated = dict(safe_gate=True, use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True, enable_gate_decay_split=True)
+        expected = reference(args, bounds, **gated)
+        for invariant in (False, True):
+            plans.clear()
+            actual = jax.jit(partial(run, batch_invariant=invariant, **gated))(args, cu)
+            for got, want in zip(actual, expected):
+                assert_close(got, want, 0.02)
+            assert [(plan.chain, plan.state_head_divisor, plan.prune_prefix) for plan in plans] == [(True, waves, waves == 1 and not invariant)]
 
         del plans[:]
         bounds = (0, 8193)
@@ -578,7 +584,6 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
         for got, want in zip(jax.tree.leaves(actual_grads), jax.tree.leaves(expected_grads)):
             assert_close(got, want, 0.06)
         assert all(plan.chain for plan in plans)
-        assert all(not plan.prune_prefix for plan in plans if hasattr(plan, "prune_prefix"))  # batch-invariant opt-in
         assert [plan.checkpoint_head_divisor for plan in plans if hasattr(plan, "checkpoint_head_divisor")] == [waves]
         assert not forward_cache
         assert not backward_cache

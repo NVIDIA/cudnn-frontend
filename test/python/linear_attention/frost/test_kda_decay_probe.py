@@ -21,7 +21,16 @@ def _probe(cfg: cutlass.Constexpr, gate, items, count, stream):
     kda_chain_forward_f16.prune_summary_prefix(cfg, gate, None, None, items, count).launch(grid=(items.shape[0], 1, 1), block=(512, 1, 1), stream=stream)
 
 
-def test_summary_decay_probe_replay():
+@pytest.fixture
+def graph():
+    captured = torch.cuda.CUDAGraph()
+    try:
+        yield captured
+    finally:
+        captured.reset()
+
+
+def test_summary_decay_probe_replay(graph):
     reason = frost_la_unavailable()
     if reason:
         pytest.skip(reason)
@@ -54,7 +63,6 @@ def test_summary_decay_probe_replay():
             d_v=128,
         )
         fn = cute.compile(_probe, cfg, *[from_dlpack(x).mark_layout_dynamic() for x in operands], cu_stream)
-        graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             fn(*operands, cu_stream)
         for alternating_head in (0, 1):
@@ -71,13 +79,33 @@ def test_summary_decay_probe_replay():
             assert starts[2:] == [0, -17]
 
 
-@pytest.mark.parametrize("dim", [64, 128])
-def test_cross_channel_history_at_piece_boundary(dim):
-    from cudnn.linear_attention import kimi_delta_attention
+@pytest.fixture
+def sm100_plans(monkeypatch):
+    from cudnn.linear_attention.frost import kda_engine
+    from cudnn.linear_attention.ops import kda
 
     reason = frost_la_unavailable()
     if reason:
         pytest.skip(reason)
+    # Exercise the SM100 admission decision on every supported FROST test lane.
+    monkeypatch.setattr(kda_engine, "compute_capability", lambda device: (10, 0))
+    monkeypatch.setattr(kda, "fprop_cache", {})
+    built = []
+    build = kda_engine.build_kda
+
+    def record(graph):
+        plan = build(graph)
+        built.append(plan.prune_prefix)
+        return plan
+
+    monkeypatch.setattr(kda_engine, "build_kda", record)
+    return built
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+def test_cross_channel_history_at_piece_boundary(dim, graph, sm100_plans):
+    from cudnn.linear_attention import kimi_delta_attention
+
     t = 8193
     q = torch.zeros(t, 1, dim, dtype=torch.bfloat16, device="cuda")
     k, v = torch.zeros_like(q), torch.zeros_like(q)
@@ -103,7 +131,7 @@ def test_cross_channel_history_at_piece_boundary(dim):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         kimi_delta_attention(q, k, v, gate, beta, cu, **options)
-        graph = torch.cuda.CUDAGraph()
+        assert sm100_plans == [True]
         with torch.cuda.graph(graph, stream=stream):
             out, state = kimi_delta_attention(q, k, v, gate, beta, cu, **options)
         for keep in (True, False, True):
@@ -119,31 +147,14 @@ def test_cross_channel_history_at_piece_boundary(dim):
             assert state[0, 0, 0, 1].item() == pytest.approx(want, rel=0.02, abs=1e-9)
 
 
-def test_summary_decay_requires_opt_in(monkeypatch):
+def test_summary_decay_requires_opt_in(sm100_plans):
     """Changing only the opt-in selects another plan; omission and False share the uncut plan."""
     from cudnn.linear_attention import kimi_delta_attention
-    from cudnn.linear_attention.frost import kda_engine
-    from cudnn.linear_attention.ops import kda
 
-    reason = frost_la_unavailable()
-    if reason:
-        pytest.skip(reason)
-    # Exercise the SM100 admission decision on every supported FROST test lane.
-    monkeypatch.setattr(kda_engine, "compute_capability", lambda device: (10, 0))
-    monkeypatch.setattr(kda, "fprop_cache", {})
-    built = []
-    build = kda_engine.build_kda
-
-    def record(graph):
-        plan = build(graph)
-        built.append(plan.prune_prefix)
-        return plan
-
-    monkeypatch.setattr(kda_engine, "build_kda", record)
     q = torch.zeros((8195, 1, 64), dtype=torch.bfloat16, device="cuda")
     beta = torch.zeros(q.shape[:2], dtype=q.dtype, device=q.device)
     cu = torch.tensor([0, len(q)], dtype=torch.int32, device=q.device)
     options = dict(plan_name="kda_frost", safe_gate=True, use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True)
     for flags, expected in (({}, [False]), ({"enable_gate_decay_split": True}, [False, True]), ({"enable_gate_decay_split": False}, [False, True])):
         kimi_delta_attention(q, q, q, q, beta, cu, **options, **flags)
-        assert built == expected
+        assert sm100_plans == expected

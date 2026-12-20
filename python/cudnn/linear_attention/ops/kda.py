@@ -1661,8 +1661,11 @@ def kimi_delta_attention(
             (zero-size when the plan keeps none).  Autograd gives it to the backward, which then
             does not recompute them; ``torch.ops.cudnn.kimi_delta_attention_bwd`` takes it as
             ``context`` with ``context_from_forward=True``.
-        enable_gate_decay_split: allow eligible FROST SM100 private forward summaries to skip chunks
-            when the measured suffix bounds the incoming state below FP32 range. Defaults to False.
+        enable_gate_decay_split: allow long, single-wave FROST SM100 forward chains to skip
+            private summary chunks when the retained suffix suppresses the incoming state
+            below FP32 range. Defaults to False. Requires safe gating, in-kernel Q/K normalization
+            and sigmoid beta without doubling. Batch invariance, checkpoint output and
+            context output disable pruning. An unsuccessful probe can add overhead.
 
     Returns:
         ``(o, final_state)`` with ``o`` shaped like ``v``, or
