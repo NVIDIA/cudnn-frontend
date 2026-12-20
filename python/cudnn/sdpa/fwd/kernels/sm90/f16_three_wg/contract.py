@@ -110,7 +110,7 @@ def _score_mismatch(facts, knobs):
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires SM90 FP16/BF16 forward and paged KV, a sink a window or dense score_max at exact D64"
+        return "requires SM90 FP16/BF16 forward and paged KV, a sink, a window or dense score_max at exact D64"
     if (facts.d_qk, facts.d_v) == (64, 64) and not (facts.has_score_max and not facts.thd):
         from cudnn.sdpa.fwd.placement import DECODE_SHAPED_MAX_S_Q
 

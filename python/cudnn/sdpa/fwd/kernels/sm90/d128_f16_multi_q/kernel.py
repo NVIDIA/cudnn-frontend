@@ -3216,24 +3216,19 @@ class SM90FusedMultiHeadAttentionForward:
     ) -> None:
         """Build the port maps and launch the kernel.
 
-        Only the compiled pointer host calls this internal view-building entry, with the
-        D512 template's argument list; the shared prepared binder validates runtime buffers
-        before launch. Declared per-batch Q/KV lengths are read by the device kernel.
-        ``sinks``, the THD arguments (lengths and the
-        ``thd_ro_q`` .. ``thd_ro_lse`` ragged offsets, ``None`` while ``thd_origins`` is) and
-        the page tables (``block_table``, ``block_table_v``, never passed while ``page_size``
-        is 0) are unread: a D128 specialization declares none of them. Without per-batch
-        lengths, a claim-counter record (causal_claim) instead reads ``seq_kv_lens`` as
-        its work-item counter: word 0 of the
-        caller's workspace, which the launcher binds as ``meta_ptr`` and zeroes on the launch
-        stream before every launch.
+        The prepared host validates runtime buffers and supplies views over caller storage.
+        Packed plans read device lengths, per-port ragged offsets and the THD schedule.
+        A dense claim-counter record without lengths uses the first workspace word as its
+        work-item counter, reset on the launch stream before each execution.
 
-        :param q: Query tensor ``(B, H_q, S_q, 128)`` over the caller's strides.
-        :param k: Key tensor ``(B, H_kv, S_kv, 128)``.
-        :param v: Value tensor ``(B, H_kv, S_kv, 128)``.
-        :param o: Output tensor ``(B, H_q, S_q, 128)``, written in place.
-        :param lse: FP32 Stats ``(B, H_q, S_q)``: the natural-log LSE, or base 2 under
-            ``stats_log2``. ``None`` removes the Stats store at compile time.
+        :param q: Query view ``(B, H_q, S_q, D_qk)`` over the caller's strides.
+        :param k: Key view ``(B, H_kv, S_kv, D_qk)`` for nonpaged attention.
+        :param v: Value view ``(B, H_kv, S_kv, D_v)`` for nonpaged attention.
+        :param o: Output view ``(B, H_q, S_q, D_v)``, written in place.
+        :param lse: Optional FP32 Stats, in natural log units or base 2 under ``stats_log2``.
+        :param score_max: Optional FP32 per-row maximum in natural units. Dense D192/V128
+            uses independent strides. Packed outputs share one Stats layout and offset tensor.
+        :param score_sum_exp: Optional packed FP32 sum of shifted exponentials.
         :param scale: The host softmax scale in natural units; the kernel folds ``log2(e)``
             itself. Its sign must match ``scale_mode``.
         :param stream: CUDA stream of the launch.

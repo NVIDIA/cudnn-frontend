@@ -24,6 +24,7 @@ strided layouts, and the bitwise identity of O / Stats with the outputs off -- e
 import inspect
 import math
 from dataclasses import fields, replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -126,6 +127,19 @@ def test_sm90_score_max_selects_unsplit_three_wg(dims):
     for change in ({"has_paged_kv": True}, {"has_score_sum_exp": True}):
         assert engines.mismatch(caps, replace(facts, **change)) is not None
     assert engines.mismatch(caps, facts, engines.SdpaFwdKnobs(split_kv=2)) is not None
+
+
+@pytest.mark.parametrize("owner", ["sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q"])
+@pytest.mark.cpu_only_test
+def test_sm90_dense_score_max_declines_ragged_offsets(owner):
+    from cudnn.sdpa.fwd import engines
+
+    facts = _facts(device_cc=(9, 0), d_qk=192, has_score_sum_exp=False, score_max_t=SimpleNamespace(ragged_offset=None))
+    caps = _caps(owner)
+    assert engines.mismatch(caps, facts) is None
+    mixed = replace(facts, score_max_t=SimpleNamespace(ragged_offset=object()))
+    assert "ragged" in (engines.mismatch(caps, mixed) or "")
+    assert "ragged" in (engines.mismatch(caps, replace(facts, wants_stats=True, stats_t=mixed.score_max_t)) or "")
 
 
 @pytest.mark.cpu_only_test

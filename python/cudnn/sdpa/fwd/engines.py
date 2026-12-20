@@ -3345,8 +3345,11 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
             return "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
-        if not facts.thd and capabilities.sm_lo == 90 and facts.has_score_sum_exp:
-            return "score_sum_exp requires THD on SM90"
+        if not facts.thd and capabilities.sm_lo == 90:
+            if facts.has_score_sum_exp:
+                return "score_sum_exp requires THD on SM90"
+            if any(getattr(port, "ragged_offset", None) is not None for port in (facts.score_max_t, facts.stats_t)):
+                return "dense SM90 score_max and Stats cannot use ragged offsets"
         if facts.has_paged_kv:
             return "score_max / score_sum_exp are not wired on the paged-KV flavors"
         if capabilities.score_stats_d_shapes is not None:
