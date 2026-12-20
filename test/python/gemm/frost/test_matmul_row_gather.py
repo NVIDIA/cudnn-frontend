@@ -1650,7 +1650,7 @@ def test_frost_shared_transpose_matches_the_logical_product(weight):
     gathered = t_value[ids.long()]
     weight_value = t_value if weight == "transposed" else x_value
     expected = (gathered.float() @ weight_value.float()).to(torch.bfloat16)
-    assert expected[0, 1].item() == 0  # gather(X) @ X would give 2 here
+    assert expected[0, 1].item() == (0 if weight == "transposed" else 1)  # cancelled gather(X) @ X gives 2
     torch.testing.assert_close(out_value, expected, rtol=2e-2, atol=2e-2)
 
 
@@ -1740,3 +1740,60 @@ def test_frost_materialized_gather_full_gemm_omitted_stream_nondefault():
         gathered[(ids < 0) | (ids >= 71)] = 0
         expected = gathered.float() @ weights.float()
         torch.testing.assert_close(out, expected.to(torch.bfloat16), rtol=2e-2, atol=2e-2)
+
+
+def _shared_residual_graph():
+    """``matmul(gather(transpose(X), ids), B=0) + X`` on one MN-major input X."""
+    graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    x = graph.tensor(dim=[1, 128, 128], stride=[16384, 1, 128], data_type=cudnn.data_type.BFLOAT16, name="X")
+    transposed = graph.transpose(x, permutation=[0, 2, 1])
+    indices = graph.tensor(dim=[128], stride=[1], data_type=cudnn.data_type.INT32, name="indices")
+    selected = graph.gather(transposed, indices, axis=1)
+    weight = graph.tensor(dim=[1, 128, 128], stride=[16384, 128, 1], data_type=cudnn.data_type.BFLOAT16, name="B")
+    residual = graph.matmul(selected, weight, name="scores")
+    out = graph.add(residual, x, name="with_residual")
+    out.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    for node in graph.nodes:
+        node.infer_properties(graph.context)
+    return graph, x, transposed, indices, weight, out
+
+
+def test_frost_shared_projected_auxiliary_keeps_declared_view():
+    """An epilogue residual on the gather source's storage reads its own declaration."""
+    from cudnn.gemm.frost.gather_execution import available_routes
+
+    graph, x, transposed, indices, weight, out = _shared_residual_graph()
+    with pytest.raises(NotImplementedError, match="auxiliary"):
+        _lowered_graph(graph)
+    routes = available_routes(graph)
+    assert [len(route.gathers) for route in routes] == [1]
+    route = routes[0]
+    assert route.gathers[0].source is x
+    assert route.binding.aux == [x]
+    assert all(t is not x for t, _ in route.binding.operand_views)
+
+
+def test_frost_shared_projected_auxiliary_matches_declared_residual():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12):
+        pytest.skip("full FROST GEMM fallback requires Blackwell")
+    from cudnn.gemm.frost.engine import FrostGemmEngine
+    from cudnn.gemm.frost.gather_execution import MaterializedGatherPlan
+    from cudnn.engines.base import ExecutionContext, PlanConfig
+
+    graph, x, transposed, indices, weight, out = _shared_residual_graph()
+    engine = FrostGemmEngine()
+    engine.check_support(graph)
+    compiled = engine.build_plan(graph, PlanConfig(0), ExecutionContext())
+    plan = compiled._compiled
+    assert isinstance(plan, MaterializedGatherPlan) and len(plan.route.gathers) == 1
+    x_value = torch.randn(1, 128, 128, device="cuda", dtype=torch.bfloat16)
+    x_value[0, 0, 1] = 1
+    x_value[0, 1, 0] = 0
+    ids = torch.arange(128, device="cuda", dtype=torch.int32)
+    weight_value = torch.zeros(1, 128, 128, device="cuda", dtype=torch.bfloat16)
+    out_value = torch.full(out.dim, float("nan"), device="cuda", dtype=torch.bfloat16)
+    workspace = torch.empty(compiled.get_workspace_size(), device="cuda", dtype=torch.uint8)
+    plan({x: x_value, indices: ids, weight: weight_value, out: out_value}, workspace=workspace)
+    torch.cuda.synchronize()
+    assert out_value[0, 0, 1].item() == 1
+    torch.testing.assert_close(out_value, x_value)

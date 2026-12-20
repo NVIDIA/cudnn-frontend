@@ -108,6 +108,25 @@ def _lower_gather_operands(ops, meta):
         _, _, base = base_steps(tid)
         apply_view(tid, (*projected.get(tid, base), *tuple(steps)), writable=writable)
 
+    def declared_shape(tid):
+        return base_steps(tid)[0]
+
+    def project_aux(tid, steps):
+        """Project an auxiliary from its original declaration.
+
+        An epilogue auxiliary reads the tensor's declared view, not another
+        role's projection of shared storage. Reusing a projected input here
+        would silently feed the epilogue a transposed or reshaped operand.
+        """
+        _, _, base = base_steps(tid)
+        requested = (*base, *tuple(steps))
+        previous = projected.get(tid)
+        if previous is not None:
+            if previous != requested:
+                raise NotImplementedError("shared indirect auxiliary requires its declared storage view")
+            return
+        apply_view(tid, requested)
+
     for tid, steps in ((source_id, source_steps), (index_id, index_steps), (weight_id, weight_steps)):
         if not meta[tid].is_input:
             raise NotImplementedError("indirect source, indices and weight must be materialized graph inputs")
@@ -187,7 +206,7 @@ def _lower_gather_operands(ops, meta):
         transport[tid] = requested
     for tid, requested in transport.items():
         apply_view(tid, requested)
-    remaining = _project_indirect_epilogue([op for op in ops if op.output not in absorbed], meta, mm, expected, compose)
+    remaining = _project_indirect_epilogue([op for op in ops if op.output not in absorbed], meta, mm, expected, compose, declared_shape, project_aux)
     routed = replace(
         mm,
         cudnn_name="moe_grouped_matmul",
@@ -200,7 +219,7 @@ def _lower_gather_operands(ops, meta):
     return [routed if op.output == mm.output else op for op in remaining]
 
 
-def _project_indirect_epilogue(ops, meta, mm, expected, compose):
+def _project_indirect_epilogue(ops, meta, mm, expected, compose, declared_shape, project_aux):
     """Project logical output/auxiliary carriers before the shared DAG lowering."""
     folded_output = (1, prod(expected[:-1]), expected[-1])
     output_map = IndexMap.reshape(expected, folded_output)
@@ -228,12 +247,13 @@ def _project_indirect_epilogue(ops, meta, mm, expected, compose):
         m = meta[tid]
         if not m.is_input:
             raise NotImplementedError("indirect epilogue auxiliaries must be graph inputs")
-        dim = (1,) * (len(expected) - len(m.dim)) + m.dim
-        IndexMap.broadcast(m.dim, expected)  # common broadcast legality
+        shape = declared_shape(tid)
+        dim = (1,) * (len(expected) - len(shape)) + shape
+        IndexMap.broadcast(shape, expected)  # common broadcast legality
         target = (1, prod(dim[:-1]), dim[-1])
         try:
             _infer_bcast_mode(folded_output, target)
         except ValueError as exc:
             raise NotImplementedError(f"indirect aux {m.name!r} broadcast cannot use the selected affine loader") from exc
-        compose(tid, (ViewStep("reshape", target),))
+        project_aux(tid, (ViewStep("reshape", target),))
     return lowered
