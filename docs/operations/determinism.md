@@ -1172,6 +1172,9 @@ for replay, batch-invariance, and stress-test results.
   With 32 heads on SM90, sparse indexer backward reproduces BF16 and FP32 dK
   for a fixed batch layout. Reordering query rows can change which dK plane
   accumulates each row. See the [Hopper replay tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#hopper-compact-h32-sparse-indexer-backward).
+  The SM90 sparse indexer checks also cover reuse of the shared score
+  gradient across adjacent key blocks. The ordinary path retains its
+  existing reduction order and has no new replay guarantee.
 - On SM90, the default `deterministic_dkv_mode='records'` uses four
   conflict-rank planes: the queries that select a KV row are ranked in query
   order, rank `r` adds to plane `r % 4` after rank `r - 4` publishes a
