@@ -25,6 +25,11 @@ class GemmFacts:
     dynamic_shapes: bool  # the graph declared dynamic shapes (split-K is skipped)
     shapes_fixed: bool = False  # neither dynamic nor override-shape enabled
     alternatives: tuple = ()
+    # A batch-invariant graph is matched by the batch-invariant engine directly:
+    # it has no FROST chain. That is NOT the same as a gather graph's
+    # materialized-only route, whose chain is also None but is still a FROST
+    # gemm plan; keep the two apart with an explicit flag.
+    batch_invariant: bool = False
 
 
 def analyze_facts(graph) -> Optional[GemmFacts]:
@@ -33,7 +38,7 @@ def analyze_facts(graph) -> Optional[GemmFacts]:
     if graph._requires_batch_invariant:
         # The batch-invariant engine matches the declared graph directly. Its eligibility
         # is independent of the fusion chains supported by the FROST compiler.
-        return GemmFacts(chain=None, dynamic_shapes=False)
+        return GemmFacts(chain=None, dynamic_shapes=False, batch_invariant=True)
     from .compiler import _graph_dynamic_shapes, _graph_shapes_fixed
     from .graph_analyzer import _graph_has_gemm, analyze
 
@@ -55,7 +60,7 @@ def analyze_facts(graph) -> Optional[GemmFacts]:
 
 def recommend(kind: str, facts: GemmFacts, offered: Dict[str, int]) -> List[PlanConfig]:
     """Ordered, supported plans carrying exact public-replay knobs."""
-    if facts.chain is None:
+    if facts.batch_invariant:
         return [PlanConfig(offered["batch_invariant_gemm"])] if "batch_invariant_gemm" in offered else []
     engine_id = offered.get(ENGINE)
     if engine_id is None:
