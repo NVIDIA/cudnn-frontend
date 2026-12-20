@@ -92,6 +92,25 @@ def test_frost_sequence_prepares_all_steps_and_reuses_only_local_scratch(metadat
     assert events[0][1:] == (0x500080, 128, 19)
 
 
+def test_frost_sequence_resolves_omitted_stream_once_before_prepare(metadata_probe, monkeypatch):
+    events = []
+    plan = _sequence(events)
+    pack = {"x": MetadataBuffer(0x200000), "y": MetadataBuffer(0x300000)}
+    resolved = []
+    monkeypatch.setattr(execution, "caller_stream", lambda device: resolved.append(device) or 37)
+    plan(pack, workspace=_workspace(512))
+    assert resolved == [0]
+    assert events[0][3] == 37 and events[1][3] == 37
+    events.clear()
+    # An explicit stream, including 0, never goes through the caller lookup.
+    monkeypatch.setattr(execution, "caller_stream", lambda device: pytest.fail("resolved an explicit stream"))
+    plan(pack, workspace=_workspace(512), stream=0)
+    assert events[0][3] == 0 and events[1][3] == 0
+    events.clear()
+    plan(pack, workspace=_workspace(512), stream=19)
+    assert events[0][3] == 19 and events[1][3] == 19
+
+
 def test_frost_sequence_downstream_failure_has_no_enqueue(metadata_probe):
     events = []
     plan = _sequence(events, decline=True)

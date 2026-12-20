@@ -19,9 +19,9 @@ _LOG = logging.getLogger(__name__)
 def probe_gemm_plan(graph: "pygraph") -> bool:
     """Cheap eligibility check for the GEMM engine (analyze + support gates, NO
     ``cute.compile``). Never raises (a probe must not break the native path)."""
-    from .graph_analyzer import _graph_has_gemm
+    from .graph_analyzer import _graph_is_gemm_candidate
 
-    if not _graph_has_gemm(graph):
+    if not _graph_is_gemm_candidate(graph):
         return False
     from .compiler import probe_supported
 
@@ -40,10 +40,10 @@ def probe_gemm_plan(graph: "pygraph") -> bool:
 
 def build_gemm_plan(graph: "pygraph", knobs=None):
     """Analyze + JIT the graph into a compiled GEMM plan."""
-    from .graph_analyzer import _graph_has_gemm, analyze, _graph_dynamic_shapes, _graph_shapes_fixed
+    from .graph_analyzer import _graph_has_gemm, _graph_has_gather, analyze, _graph_dynamic_shapes, _graph_shapes_fixed
     from .compiler import jit_from_cudnn_graph, plan_config, probe_chain
 
-    if any(node.node_type.name == "GATHER" for node in graph.nodes):
+    if _graph_has_gather(graph):
         from .gather_execution import build_execution_plan
         from . import compiler
 
@@ -115,9 +115,9 @@ class FrostGemmEngine(BaseEngine):
 
     def check_support(self, graph: "pygraph") -> None:
         from .compiler import probe_supported
-        from .graph_analyzer import _graph_has_gemm
+        from .graph_analyzer import _graph_is_gemm_candidate
 
-        if not _graph_has_gemm(graph) and not any(node.node_type.name == "GATHER" for node in graph.nodes):
+        if not _graph_is_gemm_candidate(graph):
             raise NotImplementedError("frost_gemm: the graph has no matmul / moe_grouped_matmul / gather node")
         try:
             probe_supported(graph)

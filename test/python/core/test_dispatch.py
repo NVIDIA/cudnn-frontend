@@ -243,6 +243,61 @@ def test_variant_pack_plan_receives_runtime_overrides(monkeypatch):
     assert seen == [normalized]
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_ordered_python_plan_scans_negative_views_once(monkeypatch, native):
+    """Ordered Python plans inspect each operand once, native bypass paths once.
+
+    The Python-normalized path already rejects negative views inside
+    _normalize_ordered; scanning again before it doubled the per-execute
+    inspection for every ordered call. The native ordered bypass and the C++
+    backend still perform the check before raw pointer conversion.
+    """
+    from cudnn.engines import CompiledPlan
+    import cudnn._pygraph as pygraph_module
+
+    scanned = []
+
+    def reject(value, name="buffer"):
+        scanned.append(name)
+
+    monkeypatch.setattr(pygraph_module, "reject_negative_view", reject)
+
+    seen = []
+
+    class Plan(CompiledPlan):
+        takes_variant_pack = True
+
+        def execute(self, graph, pack, ctx):
+            seen.append(pack)
+
+    class NativePlan(CompiledPlan):
+        takes_variant_pack = True
+        _ordered_native = object()
+
+        def _execute_ordered(self, graph, schema, buffers, uids, workspace, override_uids, override_shapes, override_strides, stream):
+            seen.append("native")
+            return None
+
+    g = pygraph()
+    eng = StubEngine()
+    plan = NativePlan() if native else Plan()
+    monkeypatch.setattr(eng, "build_plan", lambda graph, cfg, ctx=None: plan)
+    _offer(monkeypatch, eng)
+    A = g.tensor(dim=[2, 3], name="A")
+    B = g.tensor(dim=[3, 4], name="B")
+    C = g.matmul(A, B, name="mm")
+    _pin(g, "stub")
+    g.build_plans()
+    buffers = [torch.randn(2, 3), torch.randn(3, 4), torch.zeros(2, 4)]
+    uids = [A.get_uid(), B.get_uid(), C.get_uid()]
+    g.execute(buffers, tensor_uids=uids)
+    assert len(scanned) == 3
+    if native:
+        assert seen == ["native"]
+    else:
+        assert len(seen) == 1
+
+
 def test_every_node_reaches_the_engine_with_its_buffers_resolved(monkeypatch):
     """A fused matmul + bias + relu graph arrives WHOLE: every node in build
     order, each input port resolved to the caller's storage, and the virtual

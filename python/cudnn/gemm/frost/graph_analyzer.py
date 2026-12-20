@@ -610,6 +610,19 @@ def _graph_has_gemm(graph: cudnn.pygraph) -> bool:
     return False
 
 
+def _graph_has_gather(graph: cudnn.pygraph) -> bool:
+    """True if the graph has a gather node (indirect operand candidate)."""
+    try:
+        return any(node.node_type.name == "GATHER" for node in graph.nodes)
+    except Exception:  # noqa: BLE001 — a probe must never break the native path
+        return False
+
+
+def _graph_is_gemm_candidate(graph: cudnn.pygraph) -> bool:
+    """The engine's admission predicate: matmul / grouped matmul / gather."""
+    return _graph_has_gemm(graph) or _graph_has_gather(graph)
+
+
 def _graph_dynamic_shapes(graph) -> bool:
     """Whether the frontend graph declared its shapes dynamic."""
     return bool(getattr(graph, "_cpp_graph_kwargs", {}).get("is_dynamic_shape_enabled", False))
@@ -2498,19 +2511,6 @@ def _reachable_recorded_ops(ops, meta):
         if op.cudnn_name == "matmul" or _is_output(meta, op.output):
             visit(op.output)
     return [op for op in ops if op.output in used]
-
-
-def _prepare_operand_view(meta, tid, steps, *, writable=False):
-    """Append a checked storage projection without introducing a data producer."""
-    m = meta[tid]
-    if m.operand_view is None:
-        shape, stride, previous = m.dim, m.stride, ()
-    else:
-        shape, stride, previous = m.operand_view.source_shape, m.operand_view.source_stride, m.operand_view.steps
-    view = OperandView.prepare(shape, stride, (*previous, *steps))
-    if writable:
-        fold_batch_layout(view.target_shape, view.target_stride, writable=True)
-    meta[tid] = replace(m, dim=view.target_shape, stride=view.target_stride, operand_view=view)
 
 
 def _build_chain(

@@ -2707,15 +2707,6 @@ class pygraph:
 
         ordered = tensor_uids is not None
         uid_to_data = None if ordered else self._uid_to_data(tensor_dict)
-        if ordered:
-            # The ordered backend and native-plan paths below read the caller's
-            # buffers without going through _normalize_ordered, and a lazy
-            # negative view is only visible on the producer object. Binding is
-            # the last point it can be rejected: explicit buffers override
-            # auto-bound inputs exactly as in the mapping form.
-            effective = dict(self._data_bindings)
-            effective.update(zip(tensor_uids, tensor_dict))
-            self._reject_negative_views(effective)
         # Backend overrides use its uid-map overload. Python plans must consume
         # them through VariantPack; a legacy uid-map executor cannot honor them.
         overriding = override_uids is not None or override_shapes is not None or override_strides is not None
@@ -2744,6 +2735,7 @@ class pygraph:
                 raise ValueError(f"{eng.name}: this plan takes no context (get_context_size() is 0); pass context= only to a plan that reports one")
             native_ordered = getattr(plan, "_ordered_native", None) if ordered else None
             if native_ordered is not None:
+                self._reject_ordered_negative_views(tensor_uids, tensor_dict)
                 schema = self._prepare_ordered_binding_schema()
                 if schema is None:
                     raise ValueError("The graph has no operand layout for ordered execution")
@@ -2794,6 +2786,7 @@ class pygraph:
             schema = self._prepare_ordered_binding_schema()
             if schema is None:
                 raise ValueError("The graph has no operand layout for ordered execution")
+            self._reject_ordered_negative_views(tensor_uids, tensor_dict)
             if self._unrecorded_scalar_uids:
                 self._reject_unrecorded_scalar_keys(tensor_uids)
             try:
@@ -2964,6 +2957,18 @@ class pygraph:
         if not _is_dense(workspace_tensor.dim, workspace_tensor.stride):
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
+
+    def _reject_ordered_negative_views(self, tensor_uids, buffers) -> None:
+        """Reject lazy negative views on ordered paths that bypass normalization.
+
+        _normalize_ordered owns this check for the Python-normalized paths; the
+        native ordered bypass and the C++ backend read the buffers directly, so
+        they still reject before raw pointer conversion. Explicit buffers
+        override auto-bound inputs exactly as in the mapping form.
+        """
+        effective = dict(self._data_bindings)
+        effective.update(zip(tensor_uids, buffers))
+        self._reject_negative_views(effective)
 
     def _reject_negative_views(self, uid_to_data: Dict[int, Any], order: Optional[List[int]] = None) -> None:
         """Reject lazy negative views before any pointer is read.

@@ -13,11 +13,10 @@ from math import prod
 from operator import index
 
 from .fusion_ir import GroupPartition, IndexMap
-from .layouts import ViewStep
+from .layouts import OperandView, ViewStep, fold_batch_layout
 
 from .graph_analyzer import (
     _is_output,
-    _prepare_operand_view,
     _operand_view_path,
     _operand_view_index_map,
     _operand_index_expression,
@@ -63,11 +62,56 @@ def _lower_gather_operands(ops, meta):
     source_id, source_steps = unwrap(gather.inputs[0])
     index_id, index_steps = unwrap(gather.inputs[1])
     weight_id, weight_steps = unwrap(mm.inputs[1])
+    declared = {}
+    projected = {}
+
+    def base_steps(tid):
+        if tid not in declared:
+            m = meta[tid]
+            if m.operand_view is None:
+                declared[tid] = (m.dim, m.stride, ())
+            else:
+                v = m.operand_view
+                declared[tid] = (v.source_shape, v.source_stride, v.steps)
+        return declared[tid]
+
+    def apply_view(tid, requested, *, writable=False):
+        shape, stride, _ = base_steps(tid)
+        requested = tuple(requested)
+        projected[tid] = requested
+        if not requested:
+            return
+        view = OperandView.prepare(shape, stride, requested)
+        if writable:
+            fold_batch_layout(view.target_shape, view.target_stride, writable=True)
+        meta[tid] = replace(meta[tid], dim=view.target_shape, stride=view.target_stride, operand_view=view)
+
+    def project(tid, steps, *, writable=False):
+        """Prepare one role's projection from the original declaration.
+
+        A shared tensor has one metadata entry and one runtime binding, so
+        every role using it must request the same projection. Appending each
+        role's steps to shared metadata would compose them instead (two uses
+        of one transpose would cancel) and silently reinterpret the operand.
+        """
+        _, _, base = base_steps(tid)
+        requested = (*base, *tuple(steps))
+        previous = projected.get(tid)
+        if previous is not None:
+            if previous != requested:
+                raise NotImplementedError("shared indirect operand requires identical storage views")
+            return
+        apply_view(tid, requested, writable=writable)
+
+    def compose(tid, steps, *, writable=False):
+        """Extend an existing projection with later transforms of the same role."""
+        _, _, base = base_steps(tid)
+        apply_view(tid, (*projected.get(tid, base), *tuple(steps)), writable=writable)
+
     for tid, steps in ((source_id, source_steps), (index_id, index_steps), (weight_id, weight_steps)):
         if not meta[tid].is_input:
             raise NotImplementedError("indirect source, indices and weight must be materialized graph inputs")
-        if steps:
-            _prepare_operand_view(meta, tid, steps)
+        project(tid, steps)
     source, indices, weight = (meta[i] for i in (source_id, index_id, weight_id))
     axis = index(dict(gather.op_attrs)["axis"])
     if axis < 0:
@@ -110,7 +154,7 @@ def _lower_gather_operands(ops, meta):
             index_view_steps.append(ViewStep("transpose", step.argument[:-1]))
     if len(operand_shape) < 2 or operand_shape[-1] != k:
         raise NotImplementedError("indirect operand views must preserve the K axis")
-    _prepare_operand_view(meta, index_id, tuple(index_view_steps))
+    index_steps = (*index_steps, *index_view_steps)
     if len(weight.dim) < 2 or weight.dim[-2] != k:
         raise ValueError("indirect matmul weight must have matching K")
     batch, rows, n = operand_shape[:-2], operand_shape[-2], weight.dim[-1]
@@ -129,9 +173,21 @@ def _lower_gather_operands(ops, meta):
 
     # Prepare source/index/weight transport once. None of these metadata views
     # owns memory, and the routing indices retain their original pointer.
-    for tid, target in ((source_id, (1, source_rows, k)), (index_id, (1, groups * rows, 1)), (weight_id, (prod(wb), k, n))):
-        _prepare_operand_view(meta, tid, (ViewStep("reshape", target),))
-    remaining = _project_indirect_epilogue([op for op in ops if op.output not in absorbed], meta, mm, expected)
+    transport = {}
+    for tid, steps, target in (
+        (source_id, source_steps, (1, source_rows, k)),
+        (index_id, index_steps, (1, groups * rows, 1)),
+        (weight_id, weight_steps, (prod(wb), k, n)),
+    ):
+        _, _, base = base_steps(tid)
+        requested = (*base, *steps, ViewStep("reshape", target))
+        previous = transport.get(tid)
+        if previous is not None and previous != requested:
+            raise NotImplementedError("shared indirect operand requires identical storage views")
+        transport[tid] = requested
+    for tid, requested in transport.items():
+        apply_view(tid, requested)
+    remaining = _project_indirect_epilogue([op for op in ops if op.output not in absorbed], meta, mm, expected, compose)
     routed = replace(
         mm,
         cudnn_name="moe_grouped_matmul",
@@ -144,7 +200,7 @@ def _lower_gather_operands(ops, meta):
     return [routed if op.output == mm.output else op for op in remaining]
 
 
-def _project_indirect_epilogue(ops, meta, mm, expected):
+def _project_indirect_epilogue(ops, meta, mm, expected, compose):
     """Project logical output/auxiliary carriers before the shared DAG lowering."""
     folded_output = (1, prod(expected[:-1]), expected[-1])
     output_map = IndexMap.reshape(expected, folded_output)
@@ -163,7 +219,7 @@ def _project_indirect_epilogue(ops, meta, mm, expected):
                 raise NotImplementedError(f"indirect epilogue does not support {op.cudnn_name!r}")
             if op.cudnn_name == "gen_index":
                 op = replace(op, index_expr=_operand_index_expression(output_map, dict(op.op_attrs).get("axis")))
-            _prepare_operand_view(meta, op.output, (ViewStep("reshape", folded_output),), writable=_is_output(meta, op.output))
+            compose(op.output, (ViewStep("reshape", folded_output),), writable=_is_output(meta, op.output))
         lowered.append(op)
     # Auxiliaries use the same zero-copy projection where affine. Non-affine
     # broadcasts decline rather than introduce a materialization at execute.
@@ -179,5 +235,5 @@ def _project_indirect_epilogue(ops, meta, mm, expected):
             _infer_bcast_mode(folded_output, target)
         except ValueError as exc:
             raise NotImplementedError(f"indirect aux {m.name!r} broadcast cannot use the selected affine loader") from exc
-        _prepare_operand_view(meta, tid, (ViewStep("reshape", target),))
+        compose(tid, (ViewStep("reshape", target),))
     return lowered

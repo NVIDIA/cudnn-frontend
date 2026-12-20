@@ -40,10 +40,10 @@ def analyze_facts(graph) -> Optional[GemmFacts]:
         # is independent of the fusion chains supported by the FROST compiler.
         return GemmFacts(chain=None, dynamic_shapes=False, batch_invariant=True)
     from .compiler import _graph_dynamic_shapes, _graph_shapes_fixed
-    from .graph_analyzer import _graph_has_gemm, analyze
+    from .graph_analyzer import _graph_has_gather, _graph_is_gemm_candidate, analyze
 
-    has_gather = any(node.node_type.name == "GATHER" for node in graph.nodes)
-    if not _graph_has_gemm(graph) and not has_gather:
+    has_gather = _graph_has_gather(graph)
+    if not _graph_is_gemm_candidate(graph):
         return None
     try:
         if has_gather:

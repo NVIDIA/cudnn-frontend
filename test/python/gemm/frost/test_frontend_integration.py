@@ -577,6 +577,14 @@ def _moe_graph(s, n, k, e, *, token_major="k"):
     return g
 
 
+def _gather_graph():
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    source = g.tensor(name="source", dim=[5, 7], stride=[7, 1], data_type=cudnn.data_type.FLOAT)
+    indices = g.tensor(name="indices", dim=[3], stride=[1], data_type=cudnn.data_type.INT64)
+    g.gather(source, indices, axis=1).set_output(True)
+    return g
+
+
 _AGREEMENT_GRAPHS = {
     "plain": lambda: _bf16_graph(256, 256, 256),
     "relu": lambda: _bf16_graph(256, 256, 256, epi="relu"),
@@ -586,6 +594,7 @@ _AGREEMENT_GRAPHS = {
     "tall_narrow": lambda: _bf16_graph(4096, 64, 256),
     "moe": lambda: _moe_graph(2048, 256, 256, 8),
     "moe_token_m_major": lambda: _moe_graph(2048, 256, 256, 8, token_major="m"),
+    "standalone_gather": _gather_graph,
 }
 
 

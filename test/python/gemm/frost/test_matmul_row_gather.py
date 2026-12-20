@@ -1586,3 +1586,157 @@ def test_frost_fused_gather_resolver_rejects_negative_view(view):
     pack[target] = pack[target].resolve_neg()
     resolved = _resolve_moe_variant_pack(compiled, pack)
     assert resolved[0][0].data_ptr() == pack[source].data_ptr()
+
+
+def _shared_transpose_graph(weight):
+    """``matmul(gather(transpose(X), ids), weight)`` with the same storage on both sides."""
+    graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    x = graph.tensor(dim=[128, 128], stride=[128, 1], data_type=cudnn.data_type.BFLOAT16, name="X")
+    transposed = graph.transpose(x, permutation=[1, 0])
+    indices = graph.tensor(dim=[37], stride=[1], data_type=cudnn.data_type.INT32, name="indices")
+    selected = graph.gather(transposed, indices, axis=0, name="selected")
+    weight_tensor = transposed if weight == "transposed" else x
+    out = graph.matmul(selected, weight_tensor, name="scores").set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    for node in graph.nodes:
+        node.infer_properties(graph.context)
+    return graph, x, transposed, indices, out
+
+
+@pytest.mark.parametrize("weight", ["transposed", "direct"])
+def test_frost_shared_transpose_keeps_roles_independent(weight):
+    """Two roles on one storage tensor cannot compose their projections.
+
+    Appending the gather source's transpose and the weight's transpose onto the
+    same metadata cancels them and silently computes gather(X) @ X. Identical
+    projections still decline the fused loader for MN-major rows; every case
+    must keep the logical materialized route instead.
+    """
+    from cudnn.gemm.frost.gather_execution import available_routes
+    from cudnn.gemm.frost.layouts import ViewStep
+
+    graph, x, transposed, indices, out = _shared_transpose_graph(weight)
+    with pytest.raises(NotImplementedError):
+        _lowered_graph(graph)
+    routes = available_routes(graph)
+    assert [len(route.gathers) for route in routes] == [1]
+    stage = routes[0].gathers[0]
+    assert stage.source is x and stage.source_view is not None
+    assert stage.source_view.steps == (ViewStep("transpose", (1, 0)),)
+    assert (stage.source_view.target_shape, stage.source_view.target_stride) == ((128, 128), (1, 128))
+
+
+@pytest.mark.parametrize("weight", ["transposed", "direct"])
+def test_frost_shared_transpose_matches_the_logical_product(weight):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12):
+        pytest.skip("full FROST GEMM fallback requires Blackwell")
+    from cudnn.gemm.frost.engine import FrostGemmEngine
+    from cudnn.gemm.frost.gather_execution import MaterializedGatherPlan
+    from cudnn.engines.base import ExecutionContext, PlanConfig
+
+    graph, x, transposed, indices, out = _shared_transpose_graph(weight)
+    engine = FrostGemmEngine()
+    engine.check_support(graph)
+    compiled = engine.build_plan(graph, PlanConfig(0), ExecutionContext())
+    plan = compiled._compiled
+    assert isinstance(plan, MaterializedGatherPlan) and len(plan.route.gathers) == 1
+    x_value = torch.eye(128, device="cuda", dtype=torch.bfloat16)
+    x_value[0, 1] = 1
+    ids = torch.arange(37, device="cuda", dtype=torch.int32)
+    out_value = torch.full(out.dim, float("nan"), device="cuda", dtype=torch.bfloat16)
+    workspace = torch.empty(compiled.get_workspace_size(), device="cuda", dtype=torch.uint8)
+    plan({x: x_value, indices: ids, out: out_value}, workspace=workspace)
+    torch.cuda.synchronize()
+    t_value = x_value.T
+    gathered = t_value[ids.long()]
+    weight_value = t_value if weight == "transposed" else x_value
+    expected = (gathered.float() @ weight_value.float()).to(torch.bfloat16)
+    assert expected[0, 1].item() == 0  # gather(X) @ X would give 2 here
+    torch.testing.assert_close(out_value, expected, rtol=2e-2, atol=2e-2)
+
+
+def test_frost_materialized_gather_omitted_stream_uses_caller_stream():
+    """A direct plan call with no stream follows the caller's nondefault stream."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("materialized gather requires CUDA SM80 or newer")
+    from cudnn.gemm.frost.gather_execution import MaterializedGatherPlan, available_routes
+
+    graph = cudnn.pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    source = graph.tensor(dim=[5, 7], stride=[7, 1], data_type=cudnn.data_type.FLOAT, name="source")
+    indices = graph.tensor(dim=[3], stride=[1], data_type=cudnn.data_type.INT64, name="indices")
+    output = graph.gather(source, indices, axis=1).set_output(True)
+    for node in graph.nodes:
+        node.infer_properties(graph.context)
+    plan = MaterializedGatherPlan(available_routes(graph)[0])
+    src = torch.arange(1, 36, device="cuda", dtype=torch.float32).reshape(5, 7)
+    ids = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int64)
+    out = torch.full((5, 3), float("nan"), device="cuda", dtype=torch.float32)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        plan({source: src, indices: ids, output: out})
+    stream.synchronize()
+    torch.testing.assert_close(out, src[:, [0, 1, 2]], rtol=0, atol=0)
+
+    # Changed inputs published on the same nondefault stream, still no stream=.
+    with torch.cuda.stream(stream):
+        src.mul_(2)
+        ids.copy_(torch.tensor([4, 3, 2], device="cuda", dtype=torch.int64))
+        out.fill_(float("nan"))
+        plan({source: src, indices: ids, output: out})
+    stream.synchronize()
+    torch.testing.assert_close(out, src[:, [4, 3, 2]], rtol=0, atol=0)
+
+    # Capture on a nondefault stream without naming it: a launch on stream 0
+    # would not be part of the capture stream at all.
+    captured = torch.cuda.CUDAGraph()
+    capture_stream = torch.cuda.Stream()
+    try:
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.graph(captured, stream=capture_stream):
+            plan({source: src, indices: ids, output: out})
+        out.fill_(float("nan"))
+        captured.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, src[:, [4, 3, 2]], rtol=0, atol=0)
+    finally:
+        captured.reset()
+
+
+def test_frost_materialized_gather_full_gemm_omitted_stream_nondefault():
+    """Gather and GEMM share the caller's resolved stream when stream is omitted."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12):
+        pytest.skip("full FROST GEMM fallback requires Blackwell")
+    from cudnn.gemm.frost.engine import FrostGemmEngine
+    from cudnn.gemm.frost.gather_execution import MaterializedGatherPlan
+    from cudnn.engines.base import ExecutionContext, PlanConfig
+
+    graph, source, indices, weight, selected, output = _materialization_graph(side="a")
+    engine = FrostGemmEngine()
+    engine.check_support(graph)
+    compiled = engine.build_plan(graph, PlanConfig(0), ExecutionContext())
+    plan = compiled._compiled
+    assert isinstance(plan, MaterializedGatherPlan)
+    src = torch.randn(source.dim, device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(37, device="cuda", dtype=torch.int64)
+    ids[0], ids[-1] = -1, 1 << 40
+    weights = torch.empty_strided(weight.dim, weight.stride, device="cuda", dtype=torch.bfloat16).normal_()
+    out = torch.full(output.dim, float("nan"), device="cuda", dtype=torch.bfloat16)
+    workspace = torch.empty(compiled.get_workspace_size(), device="cuda", dtype=torch.uint8)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    pack = {source: src, indices: ids, weight: weights, output: out}
+    for changed in (False, True):
+        if changed:
+            with torch.cuda.stream(stream):
+                src.add_(1)
+                ids.copy_(torch.roll(ids, 5))
+                out.fill_(float("nan"))
+                plan(pack, workspace=workspace)  # stream omitted
+        else:
+            with torch.cuda.stream(stream):
+                plan(pack, workspace=workspace)  # stream omitted
+        stream.synchronize()
+        gathered = src[ids.clamp(0, 70)].clone()
+        gathered[(ids < 0) | (ids >= 71)] = 0
+        expected = gathered.float() @ weights.float()
+        torch.testing.assert_close(out, expected.to(torch.bfloat16), rtol=2e-2, atol=2e-2)

@@ -20,6 +20,7 @@ from typing import Callable, Literal
 
 from cudnn import _pybind_module
 from cudnn._buffer_utils import reject_negative_view
+from cudnn._torch_stream import caller_stream
 from cudnn.engines.base import CompiledPlan
 
 from . import buffers
@@ -201,6 +202,12 @@ class SequentialPlan:
             self._execute(variant_pack, workspace, stream)
 
     def _execute(self, variant_pack, workspace, stream):
+        # One omitted stream resolves once for every step of the plan: a step
+        # must not fall back to stream 0 while a later step uses the caller's
+        # stream, or they could race through the shared workspace. An explicit
+        # 0 stays 0.
+        if stream is None:
+            stream = caller_stream(self.device)
         if any(key not in variant_pack for key in self.bound):
             raise ValueError(f"{self.owner}: variant pack is missing a prepared operand")
         # Unknown pack entries are not this plan's dependencies or alias checks.
