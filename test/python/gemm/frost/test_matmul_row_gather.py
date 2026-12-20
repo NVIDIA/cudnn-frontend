@@ -338,7 +338,7 @@ def test_frost_row_gather_index_helper_on_hopper(dtype):
                 value = src[token, col].to(cutlass.Float32)
             dst[row, col] = value.to(dst.element_type)
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
     @cute.jit
     def host(src, ids, dst, stream):
@@ -752,7 +752,7 @@ def test_frost_group_partition_device_bounds_and_replay(dtype, rows_per_group):
             output[tid, 1] = end
             output[tid, 2] = cutlass.Int32(group_used_rows(cutlass.Int64(17), cutlass.Int32(4), offsets, rows_per_group))
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
     @cute.jit
     def host(offsets, output, stream):
@@ -1455,3 +1455,134 @@ def test_frost_fused_gather_preserves_shared_call_convention():
     assert plan.workspace_bytes == 128
     plan("pack", 17, "workspace")
     assert calls == [("pack", "workspace", 17)]
+
+    # The wrapper exposes the plan capabilities the graph reads; the graph's
+    # own plan adapter must see them without attribute forwarding.
+    from cudnn.gemm.frost.engine import _FrostGemmPlan
+
+    assert plan.takes_variant_pack is True
+    assert plan.get_workspace_size() == 128 and plan.get_context_size() == 0
+    wrapped = _FrostGemmPlan(plan)
+    assert wrapped.get_workspace_size() == 128
+    assert wrapped.get_workspace_size_for_shapes([], []) == 128
+
+
+def _negative_gather_graph():
+    """The 5x7 row gather from the review: INT64 row ids select columns of a FP32 source."""
+    graph = cudnn.pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    source = graph.tensor(dim=[5, 7], stride=[7, 1], data_type=cudnn.data_type.FLOAT, name="source")
+    indices = graph.tensor(dim=[3], stride=[1], data_type=cudnn.data_type.INT64, name="indices")
+    output = graph.gather(source, indices, axis=1).set_output(True)
+    graph.validate()
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    graph.check_support()
+    graph.build_plans()
+    return graph, source, indices, output
+
+
+@pytest.mark.no_workspace_shim
+@pytest.mark.parametrize("view", ["indices", "source"])
+def test_frost_gather_public_execute_rejects_negative_view(view):
+    """A lazy negative view's sign lives only in producer metadata.
+
+    `torch._neg_view` keeps data_ptr, shape, strides and contiguity; DLPack and
+    the raw-pointer binding drop the sign, so the logical indices [0,-1,-2]
+    silently loaded rows [1,2,3] instead of zero-filling. The public binding
+    boundary must reject it before conversion / any launch and leave the output
+    untouched. `resolve_neg()` is the documented call, and then the same
+    indices zero-fill as documented.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("graph.execute requires a device")
+    graph, source, indices, output = _negative_gather_graph()
+    src = torch.arange(1, 36, device="cuda", dtype=torch.float32).reshape(5, 7)
+    ids = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int64)
+    out = torch.full((5, 3), float("nan"), device="cuda", dtype=torch.float32)
+    pack = {source: src, indices: ids, output: out}
+    if view == "indices":
+        # The review's probe: the *logical* indices are [0, -1, -2].
+        pack[indices] = torch._neg_view(ids)
+    else:
+        pack[source] = torch._neg_view(src)
+    handle = cudnn.create_handle()
+    try:
+        with pytest.raises(ValueError, match="negative view"):
+            graph.execute(pack, None, handle=handle)
+        # Rejected during binding: nothing was enqueued and no output was written.
+        assert torch.isnan(out).all()
+        plain = {key: (value.resolve_neg() if value.is_neg() else value) for key, value in pack.items()}
+        graph.execute(plain, None, handle=handle)
+        torch.cuda.synchronize()
+        # With the negated values materialized the documented contract holds:
+        # the logical indices [0, -1, -2] zero-fill the negative slots, and a
+        # negative source view reads the negated source.
+        if view == "indices":
+            logical = plain[indices]
+            valid = (logical >= 0) & (logical < src.shape[1])
+            expected = torch.where(valid, plain[source][:, logical.clamp(0, src.shape[1] - 1)], 0)
+        else:
+            expected = plain[source][:, ids]
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    finally:
+        cudnn.destroy_handle(handle)
+
+
+@pytest.mark.no_workspace_shim
+def test_frost_gather_direct_materialized_plan_rejects_negative_view():
+    """The direct compiled plan is a caller boundary too, not only graph.execute."""
+    if not torch.cuda.is_available():
+        pytest.skip("materialized gather requires CUDA")
+    from cudnn.gemm.frost.gather_execution import MaterializedGatherPlan, available_routes
+
+    graph = cudnn.pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    source = graph.tensor(dim=[5, 7], stride=[7, 1], data_type=cudnn.data_type.FLOAT, name="source")
+    indices = graph.tensor(dim=[3], stride=[1], data_type=cudnn.data_type.INT64, name="indices")
+    output = graph.gather(source, indices, axis=1).set_output(True)
+    plan = MaterializedGatherPlan(available_routes(graph)[0])
+    src = torch.arange(1, 36, device="cuda", dtype=torch.float32).reshape(5, 7)
+    ids = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int64)
+    out = torch.full((5, 3), float("nan"), device="cuda", dtype=torch.float32)
+    pack = {source: src, indices: torch._neg_view(ids), output: out}
+    stream = torch.cuda.current_stream().cuda_stream
+    with pytest.raises(ValueError, match="negative view"):
+        plan(pack, stream=stream)
+    assert torch.isnan(out).all()
+    # The values were never negated on the device: resolve_neg copies them.
+    pack[indices] = ids.resolve_neg()
+    plan(pack, stream=stream)
+    torch.cuda.synchronize()
+    expected = src[:, [0, 1, 2]]
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("view", ["indices", "source"])
+def test_frost_fused_gather_resolver_rejects_negative_view(view):
+    """Fused grouped plans resolve through the same shared boundary.
+
+    The SM100/SM120 fused launch is not available on Hopper, so the resolver
+    the fused compiled plan calls (`_resolve_moe_variant_pack` ->
+    `resolve_variant_pack`) is exercised directly with real CUDA carriers.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("runtime carrier test requires CUDA")
+    from cudnn.gemm.frost import compiler
+    from cudnn.gemm.frost.compiler import _resolve_moe_variant_pack
+
+    g, source, indices, weight, _, out = _graph((2,))
+    chain, binding = _lowered_graph(g)
+    compiled = SimpleNamespace(chain=chain, binding=binding, _compiler=compiler, device=torch.cuda.current_device())
+    pack = {
+        source: torch.randn(source.get_dim(), device="cuda", dtype=torch.bfloat16),
+        indices: torch.zeros(indices.get_dim(), device="cuda", dtype=torch.int32),
+        weight: torch.randn(weight.get_dim(), device="cuda", dtype=torch.bfloat16),
+        out: torch.full(out.get_dim(), float("nan"), device="cuda", dtype=torch.bfloat16),
+    }
+    pack[indices] = torch.randn(indices.get_dim(), device="cuda", dtype=torch.float32).to(torch.int32)
+    target = indices if view == "indices" else source
+    pack[target] = torch._neg_view(pack[target])
+    with pytest.raises(ValueError, match="negative view"):
+        _resolve_moe_variant_pack(compiled, pack)
+    # The same pack with materialized values still resolves.
+    pack[target] = pack[target].resolve_neg()
+    resolved = _resolve_moe_variant_pack(compiled, pack)
+    assert resolved[0][0].data_ptr() == pack[source].data_ptr()

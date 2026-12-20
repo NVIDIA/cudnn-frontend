@@ -4,6 +4,25 @@
 """Buffer overlap checks without a tensor-framework or DSL import."""
 
 
+def reject_negative_view(value, *, name: str = "buffer") -> None:
+    """Reject a producer whose logical values are the negation of its bytes.
+
+    PyTorch's lazy negative bit (``torch._neg_view`` / ``Tensor.neg()`` on a
+    view) leaves ``data_ptr``, shape, strides, contiguity and the CUDA array
+    interface unchanged: the sign lives only in the producer's metadata and is
+    lost the moment the binding keeps the address. Every engine reads bytes, so
+    such a buffer would silently compute with the wrong sign. Detection is
+    duck-typed so this module keeps no tensor-framework import; a raw address
+    or a framework without the notion has nothing to report.
+    """
+    is_neg = getattr(value, "is_neg", None)
+    if callable(is_neg) and is_neg():
+        raise ValueError(
+            f"{name} is a negative view (Tensor.is_neg() is set): its logical values are the negation of the addressed bytes "
+            "and no copy is made at execute(); call resolve_neg() (or materialize the tensor) before passing it"
+        )
+
+
 def tensor_byte_span(t) -> tuple[int, int]:
     """Return the tensor byte span from shape, strides, and address metadata."""
     base = int(t.data_ptr())

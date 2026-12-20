@@ -14,6 +14,7 @@ from operator import index
 from typing import Any
 
 import cudnn
+from cudnn._buffer_utils import reject_negative_view
 
 _LOG = logging.getLogger(__name__)
 
@@ -351,6 +352,10 @@ def resolve_variant_pack(variant_pack: dict, binding: GemmBinding) -> dict[int, 
                 "tensor of this graph (key by the cuDNN tensor object, its uid, "
                 "or its name)"
             )
+        # Every compiled-plan entry resolves here, before the buffer is handed
+        # to a raw-pointer launch. A lazy negative view must not pass: the
+        # producer's sign is invisible once only its address remains.
+        reject_negative_view(buf, name=repr(_safe_name(t) or f"tensor uid {_safe_uid(t)}"))
         resolved[id(t)] = buf
     return resolved
 

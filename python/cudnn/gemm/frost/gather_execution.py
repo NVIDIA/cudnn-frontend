@@ -207,7 +207,7 @@ def gather(source, indices, output):
         else:
             output.iterator[{output_offset}] = {dtype}(0)
 
-gather.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+gather.set_name_prefix("cudnn")
 
 @cute.jit
 def launch(source, indices, output, stream):

@@ -338,3 +338,68 @@ def test_frost_sequence_alignment_failure_precedes_all_steps(metadata_probe, key
 def test_frost_sequence_rejects_invalid_alignment(alignment):
     with pytest.raises(ValueError, match="alignment"):
         _binding("x", alignment=alignment)
+
+
+def test_frost_variant_pack_plan_exposes_explicit_plan_capabilities(metadata_probe):
+    """The adapter names the plan contract; no arbitrary attribute forwarding."""
+    from cudnn.engines.base import CompiledPlan, ExecutionContext
+    from cudnn.frost.execution import VariantPackPlan
+
+    class Executor:
+        chain = "chain"
+        binding = "binding"
+        device = 0
+        workspace_bytes = 256
+        recipe = object()  # executor-private: must not leak through the adapter
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, pack, workspace=None, stream=None):
+            self.calls.append((pack, workspace, stream))
+
+        def workspace_bytes_for_overrides(self, uids, shapes):
+            return 512
+
+        def workspace_bytes_for_operands(self, operands, graph_order=None):
+            return 384
+
+    executor = Executor()
+    plan = VariantPackPlan(executor)
+    assert isinstance(plan, CompiledPlan)
+    assert plan.takes_variant_pack is True
+    assert plan.get_workspace_size() == 256 == plan.workspace_bytes
+    assert plan.get_context_size() == 0
+    assert plan.get_workspace_size_for_shapes(["u"], [(2, 3)]) == 512
+    assert plan.workspace_bytes_for_overrides(["u"], [(2, 3)]) == 512
+    assert plan.workspace_bytes_for_operands(["x"]) == 384
+    assert plan.chain == "chain" and plan.binding == "binding" and plan.device == 0
+
+    ctx = ExecutionContext(handle=None, stream=17, workspace="ws", context=None)
+    plan.execute(None, {"x": 1}, ctx)
+    assert executor.calls == [({"x": 1}, "ws", 17)]
+    assert not hasattr(plan, "recipe")  # executor-private state is not forwarded
+    with pytest.raises(AttributeError):
+        plan.no_such_capability
+    with pytest.raises(AttributeError):
+        plan._ordered_native
+
+
+def test_frost_sequence_rejects_negative_view_before_any_step(metadata_probe):
+    """A lazy negative view is marked on the producer, not its bytes.
+
+    The sequential plan is a direct caller boundary: reject before any preflight
+    address read or enqueue, then accept the resolved copy.
+    """
+    events = []
+    plan = _sequence(events)
+    x = MetadataBuffer(0x200000)
+    x.is_neg = lambda: True
+    pack = {"x": x, "y": MetadataBuffer(0x300000)}
+    workspace = _workspace(512)
+    with pytest.raises(ValueError, match="negative view"):
+        plan(pack, workspace=workspace)
+    assert events == []
+    x.is_neg = lambda: False
+    plan(pack, workspace=workspace)
+    assert events[2:] == ["enqueue first", "enqueue second"]

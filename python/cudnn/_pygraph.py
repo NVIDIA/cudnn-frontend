@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
+from ._buffer_utils import reject_negative_view
 from ._device import ensure_current_context
 from ._handle import Handle, to_backend_handle
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
@@ -2232,6 +2233,15 @@ class pygraph:
 
         ordered = tensor_uids is not None
         uid_to_data = None if ordered else self._uid_to_data(tensor_dict)
+        if ordered:
+            # The ordered backend and native-plan paths below read the caller's
+            # buffers without going through _normalize_ordered, and a lazy
+            # negative view is only visible on the producer object. Binding is
+            # the last point it can be rejected: explicit buffers override
+            # auto-bound inputs exactly as in the mapping form.
+            effective = dict(self._data_bindings)
+            effective.update(zip(tensor_uids, tensor_dict))
+            self._reject_negative_views(effective)
         # Backend overrides use its uid-map overload. Python plans must consume
         # them through VariantPack; a legacy uid-map executor cannot honor them.
         overriding = override_uids is not None or override_shapes is not None or override_strides is not None
@@ -2285,6 +2295,8 @@ class pygraph:
                     self._normalize_ordered(tensor_dict, tensor_uids, workspace, None, None, None)
                     uid_to_data = dict(self._data_bindings)
                     uid_to_data.update(zip(tensor_uids, tensor_dict))
+                else:
+                    self._reject_negative_views(uid_to_data)
                 plan.execute(self, uid_to_data, ctx)
             return
 
@@ -2431,7 +2443,30 @@ class pygraph:
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
 
+    def _reject_negative_views(self, uid_to_data: Dict[int, Any], order: Optional[List[int]] = None) -> None:
+        """Reject lazy negative views before any pointer is read.
+
+        ``torch._neg_view`` leaves data_ptr, shape, strides, dtype and the
+        producer exchange interface unchanged; the sign exists only in the
+        producer's ``is_neg()`` metadata. Converting to raw pointers drops it,
+        so the backend and every engine would compute on the un-negated bytes
+        without any way to notice. Unused bindings are ignored, as everywhere
+        else: only the graph's operand slots are inspected.
+        """
+        if order is None:
+            order = self._variant_pack_uids()
+        uids = order if order is not None else list(uid_to_data)
+        for uid in uids:
+            if uid not in uid_to_data:
+                continue
+            declared = self._tensor_by_uid.get(uid)
+            name = getattr(declared, "name", None) or f"tensor uid {uid}"
+            reject_negative_view(uid_to_data[uid], name=repr(name))
+
     def _normalize_ordered(self, buffers, tensor_uids, workspace, override_uids=None, override_shapes=None, override_strides=None):
+        effective = dict(self._data_bindings)
+        effective.update(zip(tensor_uids, buffers))
+        self._reject_negative_views(effective)
         schema = self._prepare_ordered_binding_schema()
         if schema is None:
             raise ValueError("The graph has no operand layout for ordered execution")
@@ -2468,6 +2503,10 @@ class pygraph:
         order = self._variant_pack_uids()
         if order is None:
             return None
+        # The message names the tensor, so a caller with several bindings knows
+        # which one to resolve; the check itself happens before any pointer or
+        # description is read (and before any backend launch).
+        self._reject_negative_views(uid_to_data, order)
         native = _pybind_module.VariantPackNative(len(order))
         # One crossing for the whole pack, uid lookups included. What comes back
         # is the slots whose producer publishes no exchange vtable; those are
@@ -2658,6 +2697,11 @@ class pygraph:
     def _native_var_pack(self, uid_to_data: Dict[int, Any], workspace: Any):
         """uid -> device pointer, plus the workspace pointer, for the backend."""
         from .datatypes import _is_torch_tensor
+
+        # This is the raw-pointer conversion: a lazy negative view is only
+        # observable on the producer object, so reject it before the address
+        # is all that is left.
+        self._reject_negative_views(uid_to_data)
 
         def _ptr(d):
             if type(d) is int:

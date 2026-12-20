@@ -483,3 +483,53 @@ def test_override_many_matches_the_per_operand_path():
     assert storage_geometry([1, 8, 7], [56, 7, 1], fp4) is None
     with pytest.raises(ValueError, match="fp4"):
         pk.override_many(layout, [0], [[1, 8, 7]], [[56, 7, 1]])
+
+
+# ---------------------------------------------------------------------------
+# A lazy negative view carries its sign only in producer metadata. The binding
+# boundary must reject it before converting to raw pointers: both engines read
+# bytes, so the sign would otherwise be lost silently (the backend returned the
+# un-negated product).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("form", ["mapping", "ordered"])
+def test_negative_view_is_rejected_at_the_common_binding_boundary(form):
+    g, vp, (a, b, c) = _matmul_graph()
+    A, B, C = vp.keys()
+    handle = cudnn.create_handle()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    bad = dict(vp)
+    bad[B] = torch._neg_view(b)
+    c.fill_(float("nan"))
+    with pytest.raises(ValueError, match="negative view"):
+        if form == "mapping":
+            g.execute(bad, ws, handle=handle)
+        else:
+            g.execute(list(bad.values()), ws, handle=handle, tensor_uids=[t.get_uid() for t in bad])
+    # Rejected while binding: no backend launch and no output write.
+    assert torch.isnan(c).all()
+    # The resolved copy is a distinct tensor with negated values; it runs.
+    bad[B] = torch._neg_view(b).resolve_neg()  # negated values, materialized
+    g.execute(bad, ws, handle=handle)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(c, (-(a.float() @ b.float())).to(torch.bfloat16), atol=0.2, rtol=0.05)
+
+
+@pytest.mark.L0
+def test_negative_view_rejected_by_raw_pointer_and_normalize_boundaries():
+    """Both intermediate routes `execute` can take reject before pointer extraction."""
+    g, vp, (a, b, c) = _matmul_graph()
+    A, B, C = vp.keys()
+    bad = dict(vp)
+    bad[B] = torch._neg_view(b)
+    with pytest.raises(ValueError, match="negative view"):
+        g._normalize(g._uid_to_data(bad), None)
+    with pytest.raises(ValueError, match="negative view"):
+        g._native_var_pack(g._uid_to_data(bad), None)
+    # Unused bindings stay ignored, as for every other caller-contract rule.
+    unused = dict(vp)
+    unused[987654321] = torch._neg_view(b)
+    pack = g._normalize(g._uid_to_data(unused), None)
+    assert pack.index_of(B) is not None

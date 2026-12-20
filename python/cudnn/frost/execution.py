@@ -19,27 +19,75 @@ from operator import index
 from typing import Callable, Literal
 
 from cudnn import _pybind_module
+from cudnn._buffer_utils import reject_negative_view
+from cudnn.engines.base import CompiledPlan
 
 from . import buffers
 from .device import device_context
 from .workspace import Workspace, WorkspaceLayout, carve_plan
 
 
-class VariantPackPlan:
-    """Normalize a prepared executor's call convention without changing its ABI.
+class VariantPackPlan(CompiledPlan):
+    """Adapt a prepared executor's call convention at the shared graph-plan boundary.
 
-    Legacy executors may order workspace and stream differently. At a shared
-    graph-plan boundary, pass them by keyword and preserve executor metadata.
+    Legacy executors may order workspace and stream differently. The wrapper
+    exposes the plan capabilities the graph and its callers read explicitly --
+    variant-pack execution, workspace/context size and the bound metadata --
+    instead of forwarding arbitrary attributes to whatever it wraps. Callers
+    can therefore see what this plan supports without knowing the executor's
+    object layout, and the wrapped object stays free to change its own.
     """
+
+    takes_variant_pack = True
 
     def __init__(self, executor):
         self._executor = executor
 
-    def __getattr__(self, name):
-        return getattr(self._executor, name)
-
     def __call__(self, variant_pack, stream=None, workspace=None):
         return self._executor(variant_pack, stream=stream, workspace=workspace)
+
+    def execute(self, graph, variant_pack, ctx) -> None:
+        """CompiledPlan entry point: hand the executor its stream and workspace."""
+        self._executor(variant_pack, stream=ctx.stream, workspace=ctx.workspace)
+
+    def get_workspace_size(self) -> int:
+        return int(getattr(self._executor, "workspace_bytes", 0) or 0)
+
+    def workspace_bytes_for_overrides(self, override_uids, override_shapes) -> int:
+        """Workspace for an override-shape execute, when the executor can size it."""
+        sized = getattr(self._executor, "workspace_bytes_for_overrides", None)
+        if sized is None or not self.get_workspace_size():
+            return self.get_workspace_size()
+        return sized(override_uids, override_shapes)
+
+    def get_workspace_size_for_shapes(self, override_uids, override_shapes) -> int:
+        return self.workspace_bytes_for_overrides(override_uids, override_shapes)
+
+    def workspace_bytes_for_operands(self, operands, graph_order=None) -> int:
+        """Workspace for this call's operand shapes, when the executor can size it."""
+        sized = getattr(self._executor, "workspace_bytes_for_operands", None)
+        if sized is None:
+            return self.get_workspace_size()
+        return sized(operands, graph_order)
+
+    def get_context_size(self) -> int:
+        return 0
+
+    @property
+    def workspace_bytes(self) -> int:
+        return self.get_workspace_size()
+
+    @property
+    def chain(self):
+        return self._executor.chain
+
+    @property
+    def binding(self):
+        return self._executor.binding
+
+    @property
+    def device(self) -> int:
+        return int(self._executor.device)
 
 
 @dataclass(frozen=True)
@@ -157,6 +205,11 @@ class SequentialPlan:
             raise ValueError(f"{self.owner}: variant pack is missing a prepared operand")
         # Unknown pack entries are not this plan's dependencies or alias checks.
         values = {key: variant_pack[key] for key in self.bound}
+        # A lazy negative view keeps its sign only in producer metadata, which a
+        # raw-pointer launch cannot see; reject it before any preflight read or
+        # enqueue. This direct plan entry is a caller boundary too.
+        for key, value in values.items():
+            reject_negative_view(value, name=self._bindings[key].label)
         workspace_buffer = None
         if self.workspace_bytes:
             if not isinstance(workspace, Workspace):
