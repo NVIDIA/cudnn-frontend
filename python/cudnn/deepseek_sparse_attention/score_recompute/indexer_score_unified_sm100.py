@@ -696,6 +696,9 @@ class IndexerScoreUnifiedSm100(IndexerScoreSm100Base):
             work_tile = tile_sched.get_current_work()
             clc_pipeline.consumer_release(clc_consumer_state)
             clc_consumer_state.advance()
+        # There is no next accumulator reuse to wait for the last readers.
+        # Join all four warps before their leader lets MMA free the allocation.
+        named_barrier_sync(barrier_id=2 + wg, number_of_threads=self.WARPGROUP_SIZE)
         if tidx_wg == 0:
             cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr)
 

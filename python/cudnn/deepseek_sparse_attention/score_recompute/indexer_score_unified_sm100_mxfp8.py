@@ -657,7 +657,9 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         num_splits = cute.ceil_div(num_n_blocks, SPLIT)
                         handle_Q = Q_consumer.wait_and_advance()
-                        cute.copy(tiled_copy_s2t_qsfb, tCsQSFB_compact_s2t[(None, None, None, None, handle_Q.index)], tCtQSFB_compact_s2t)
+                        # With no split there is no MMA completion to retire a Q-scale copy.
+                        if num_splits > Int32(0):
+                            cute.copy(tiled_copy_s2t_qsfb, tCsQSFB_compact_s2t[(None, None, None, None, handle_Q.index)], tCtQSFB_compact_s2t)
                         split = Int32(0)
                         while split < num_splits:
                             pipeline_KV.consumer_wait(KV_mma_state)
@@ -827,6 +829,9 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
             work_tile = self._clc_work_tile(tile_sched, clc_response_ptr, clc_consumer_state)
             clc_pipeline.consumer_release(clc_consumer_state)
             clc_consumer_state.advance()
+        # There is no next accumulator reuse to wait for the last readers.
+        # Join all four warps before their leader lets MMA free the allocation.
+        named_barrier_sync(barrier_id=2 + wg, number_of_threads=self.WARPGROUP_SIZE)
         if tidx_wg == 0:
             cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr)
 
