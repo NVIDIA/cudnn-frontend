@@ -56,7 +56,7 @@ def _build_fwd():
     q = g.tensor(dim=dims, stride=_STRIDES, data_type=_HALF, name="q")
     k = g.tensor(dim=dims, stride=_STRIDES, data_type=_HALF, name="k")
     v = g.tensor(dim=dims, stride=_STRIDES, data_type=_HALF, name="v")
-    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(_D), is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(_D), generate_stats=False, use_causal_mask=True)
     o.set_output(True).set_dim(dims).set_stride(_STRIDES)
     return g, {"q": q, "k": k, "v": v, "o": o}
 

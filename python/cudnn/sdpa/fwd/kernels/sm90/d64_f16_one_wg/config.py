@@ -25,6 +25,8 @@ def from_shared(params):
 
 
 def validate_params(params):
+    if params.has_score_max or params.has_score_sum_exp:
+        raise ValueError("native SM90 D64 does not support score_max or score_sum_exp")
     validate_shared_params(params)
     why = native_d64_mismatch(
         thd=params.thd_varlen,
@@ -39,7 +41,5 @@ def validate_params(params):
     )
     if why is not None:
         raise ValueError(why)
-    if params.has_score_max:
-        raise ValueError("native SM90 D64 does not support score_max")
     if params.page_size:
         raise ValueError("native SM90 D64 does not support paged KV")

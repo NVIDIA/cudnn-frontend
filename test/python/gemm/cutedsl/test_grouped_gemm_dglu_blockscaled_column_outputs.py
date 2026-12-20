@@ -207,8 +207,6 @@ L0 = {("uneven", False), ("uneven", True), ("many_experts_64", True)}
 
 @pytest.mark.parametrize("routing, h", levels(CASES, L0, lambda routing, h: f"bprop-mxfp8-{routing}-{'h' if h else 'no_h'}"))
 def test_dglu_without_column_outputs_matches_row_outputs(routing, h):
-    if h and is_rubin():
-        pytest.skip("h: the SM100 kernel")
     problem = make_problem(ROUTINGS[routing], seed=5)
     want = run_dglu(problem, h=h)
     assert not torch.isnan(want["d"].view(torch.float8_e4m3fn).float()).any()

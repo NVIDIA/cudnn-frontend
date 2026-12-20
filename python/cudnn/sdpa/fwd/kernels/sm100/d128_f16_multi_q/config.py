@@ -5,6 +5,8 @@
 
 from dataclasses import dataclass
 
+from .contract import packs_whole_group
+
 
 from typing import Optional, Tuple
 
@@ -42,6 +44,7 @@ from cudnn.sdpa.fwd.config_d128_family import (
     BIAS_MAX_FORMS,
     BIAS_MAX_HW_UPPER_BOUND,
     BIAS_MCAST_CTAS,
+    BIAS_MODE_GMEM,
     BIAS_MODES,
     BIAS_MODE_NONE,
     BIAS_MODE_RESIDENT,
@@ -174,6 +177,11 @@ class CfgD128:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    # The batch-invariant class's 2-Q placement (batch_invariant.py): the absolute chunk in tiles and the merged-O scratch's
+    # slot count (one per SM of the build device); 0 = off.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_OM_SLOTS: int = 0
 
 
 _SM100_MAX_DYN_SMEM = 227 * 1024
@@ -280,7 +288,22 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         raise ValueError("parameters select a different half main implementation")
     if params.thd_varlen and params.split_kv > 1:
         raise ValueError("THD split-KV requires the single-Q implementation")
+    if params.paged_kv and 0 < params.page_size < 8:
+        # K / V load as page-sized TMA boxes; pages of 1 / 2 / 4 keys need a gather stage (single-Q or swap-AB).
+        raise ValueError("multi-Q: page_size below 8 needs a gather stage; got %d" % params.page_size)
     _validate_params("d128", params)
+    # The per-key kv_mask and the bias read from GMEM (the -inf softmax body) on the 128-wide tile: no SMEM block, so the geometry is
+    # the plain record's.
+    kv_mask_form = int(getattr(params, "kv_mask_form", 0))
+    if kv_mask_form not in KV_MASK_FORMS:
+        raise ValueError(f"d128: kv_mask_form must be 0 / 1 (bit word) / 2 / 3 (additive io-dtype / fp32 vector); got {kv_mask_form}")
+    bias_mode = int(getattr(params, "bias_mode", 0))
+    if bias_mode not in (BIAS_MODE_NONE, BIAS_MODE_GMEM):
+        raise ValueError("d128: the staged additive bias is served on the 32- / 64-wide tiles; the 128-wide operands leave its block no room")
+    if (kv_mask_form or bias_mode) and (
+        params.thd_varlen or params.split_kv != 1 or params.pack_gqa or params.paged_kv or params.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
+    ):
+        raise ValueError("d128: the bias / per-key kv_mask serve dense, unsplit, unpaged, non-PackGQA graphs with half K/V storage")
     b = bpe(params.dtype_qkv)
     fp8 = params.dtype_qkv <= 1  # E4M3/E5M2 inputs → MXFP8 kernel
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
@@ -328,6 +351,8 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         # tile boundary of the short packed GQA legs that run cga1.  The two-stream per-tensor fp8 decode holds a
         # K/V pair per step and runs 4 at cga1.
         STAGES_KV=(4 if (params.cta_mma == 2 or params.dual_kv_stream) else cga1_kv_stages) if fp8 else 2,
+        BIAS_MODE=bias_mode,
+        KV_MASK_FORM=kv_mask_form,
         MASK_FLAGS=_mask_flags_from(params),
         WINDOW_LEFT=params.window_left or 0,
         WINDOW_RIGHT=params.window_right or 0,
@@ -343,7 +368,13 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         QH_PER_KH=int(params.qh_per_kh),
         # Partial PackGQA is wired in the f16/bf16 d128 kernel; the fp8 / mxfp8
         # siblings pack HEADS_PER_TILE = QH_PER_KH and keep the full-ratio contract.
-        PACK_G=_pack_g(params, CfgD128.TILE_M, partial=not fp8),
+        PACK_G=_pack_g(
+            params,
+            CfgD128.TILE_M,
+            partial=not fp8,
+            requires_divisible=fp8
+            or not packs_whole_group(int(params.qh_per_kh), thd=bool(params.thd_varlen), paged=bool(params.paged_kv), split_kv=int(params.split_kv)),
+        ),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         # f16 / bf16 register split: 8 more per lane to the MMA / TMA / scheduler warpgroup, taken from the two
@@ -359,9 +390,26 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         TMASTG_REGS=CfgD128.TMASTG_REGS if fp8 else 56,
         SCHEDULER_REGS=CfgD128.SCHEDULER_REGS if fp8 else 56,
         OTHER_REGS=CfgD128.OTHER_REGS if fp8 else 56,
+        **_bi_fields(params),
     )
     _validate_cfg_d128(cfg)
     return cfg, _tma_iters(cfg)
+
+
+def _bi_fields(params: TemplateParams) -> dict:
+    if not params.batch_invariant:
+        return {}
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import BI_PREFILL_OPTIMIZED, chunk_tiles
+
+    if params.split_kv != 1 or params.dtype_kv != -1 or params.d_flavor not in (64, 128):
+        raise ValueError("2-Q batch-invariant: D64 / D128 over half K/V, the fused fold")
+    if params.batch_invariant == BI_PREFILL_OPTIMIZED:
+        return dict(BI=1, BI_CHUNK_TILES=0)
+    if params.d_flavor != 128:
+        raise ValueError("2-Q batch-invariant: the decode-optimized class runs D128 only")
+    if params.bi_om_slots <= 0:
+        raise ValueError("2-Q batch-invariant: the decode-optimized class merges its chunks through a slotted merged-O scratch")
+    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(128), BI_OM_SLOTS=int(params.bi_om_slots))
 
 
 @dataclass(frozen=True)
@@ -457,6 +505,10 @@ class CfgD64:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    # The batch-invariant class (CfgD128's fields): D64 runs the prefill-optimized class only.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_OM_SLOTS: int = 0
 
 
 def _validate_cfg_d64(cfg: CfgD64) -> None:
@@ -565,6 +617,7 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         PACK_G=_pack_g(params, CfgD64.TILE_M, partial=False),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **_bi_fields(params),
     )
     _validate_cfg_d64(cfg)
     return cfg, _tma_iters(cfg)
@@ -765,6 +818,8 @@ def _make_cfg_small_d_sm100(params: TemplateParams, *, tile_k: int) -> Tuple[Cfg
     a Capabilities / check_support decline."""
     flavor = f"d{tile_k}"
     tag = f"sm100 {flavor}"
+    if params.paged_kv and 0 < params.page_size < 8:
+        raise ValueError(f"{tag}: page_size below 8 needs a gather stage; got {params.page_size}")
     _validate_params(flavor, params)
     if params.dtype_qkv <= 1:
         raise ValueError(

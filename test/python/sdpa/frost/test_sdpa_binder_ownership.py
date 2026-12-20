@@ -10,7 +10,7 @@ import pytest
 from cudnn.sdpa.fwd import prepared
 from test_sdpa_native_bwd_binding import _fixture
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 # The dense python frame (``bind_dense`` / ``bind_dense_split``) is production code for exactly the plans the native binder has
@@ -19,6 +19,7 @@ pytestmark = [pytest.mark.L0]
 _PYTHON_FRAME_FOR_UNBOUND_ARMS = ("bind_dense", "bind_dense_split")
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("name", ["bind_dense", "bind_dense_split", "bind_thd", "_bind_thd_python", "execute_thd", "execute_quantized"])
 def test_forward_python_framing_is_test_only(name):
     if name in _PYTHON_FRAME_FOR_UNBOUND_ARMS:

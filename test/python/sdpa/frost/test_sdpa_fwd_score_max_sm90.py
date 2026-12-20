@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 
 """Per-query score maxima for Hopper MLA prefill, including closed-backend parity."""
 
@@ -135,7 +135,7 @@ def test_row_split_mla_matches_three_wg_bitwise(dtype, scale, causal):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_row_split_score_max_rebinds_strides_and_address(dtype):
     q, k, v = _inputs(dtype, sq=129, sk=191)
-    run, out = _plan(q, k, v, scale=0.125, engine_id=20541)
+    run, out = _plan(q, k, v, scale=0.125, engine_id=20541, stats=True)
     run()
     expected = out["score_max"].clone()
     out["score_max"].fill_(float("nan"))
@@ -145,6 +145,14 @@ def test_row_split_score_max_rebinds_strides_and_address(dtype):
         run(score_max=rebound)
         assert_bitwise({"max": rebound}, {"max": expected}, "fresh strided score_max")
         assert (storage[..., 0] == -1234.0).all()
+    b, h, sq = q.shape[:3]
+    # A contiguous capacity buffer uses the graph's declared BSH layout.
+    extra = torch.full((b + 1, sq, h), -1234.0, device=q.device)
+    run(score_max=extra)
+    assert_bitwise({"max": extra[:b].transpose(1, 2)}, {"max": expected[..., 0]}, "larger score_max capacity")
+    assert (extra[b:] == -1234.0).all()
+    with pytest.raises((ValueError, RuntimeError), match="score_max"):
+        run(score_max=rebound[:, :, :-1])
     assert out["score_max"].isnan().all()
     with pytest.raises((ValueError, RuntimeError), match="alias"):
         run(score_max=rebound[:, :1].expand_as(rebound))
@@ -246,7 +254,7 @@ def test_standalone_score_max_rebinds_scale_and_storage(monkeypatch):
     plan.compile()
     monkeypatch.setattr(cute, "compile", lambda *a, **kw: pytest.fail("runtime scale or output pointer triggered a compile"))
     ref = (q.double() @ k.double().transpose(-1, -2)).amax(-1).float()
-    with pytest.raises(ValueError, match="score_max_tensor presence"):
+    with pytest.raises(ValueError, match="score_max_tensor is required"):
         plan.execute(q, k, v, o)
     for scale in (0.125, 0.25):
         storage = torch.full((*maximum.shape, 2), -1234.0, device=q.device)
@@ -254,6 +262,11 @@ def test_standalone_score_max_rebinds_scale_and_storage(monkeypatch):
         plan.execute(q, k, v, o, scale_softmax=scale, score_max_tensor=out_max)
         torch.testing.assert_close(out_max[..., 0], ref * scale, rtol=1e-5, atol=1e-4)
         assert (storage[..., 0] == -1234.0).all()
+    b, h, sq = maximum.shape
+    extra = torch.full((b + 1, h, sq + 2), -1234.0, device=q.device)
+    plan.execute(q, k, v, o, scale_softmax=0.125, score_max_tensor=extra)
+    torch.testing.assert_close(extra[:b, :, :sq], ref * 0.125, rtol=1e-5, atol=1e-4)
+    assert (extra[b:] == -1234.0).all() and (extra[:, :, sq:] == -1234.0).all()
     with pytest.raises(ValueError, match="score_max_tensor"):
         plan.execute(q, k, v, o, score_max_tensor=maximum.flatten())
     with pytest.raises(ValueError, match="alias"):

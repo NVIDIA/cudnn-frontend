@@ -74,9 +74,14 @@ class ProviderRow:
     # ``None`` in place of the fields: the row serves no call at that site and hands it on to the next row that serves the run
     sites: Tuple[Tuple[str, Optional[Tuple[Tuple[str, object], ...]]], ...] = ()
     # the layer widths the row's entry serves, where it serves some only: (field of the model's geometry, value) pairs -- a
-    # whole number, or the tuple of whole numbers such a field holds (the sections of a rotary width).  A model that
-    # differs in one of them is not this row's, and the next row of the block is asked
+    # whole number, or the tuple of whole numbers such a field holds (the sections of a rotary width) -- or, for a width
+    # that is the model's own and no layer's, the model's attribute of that name (``width_of``).  A model that differs in
+    # one of them is not this row's, and the next row of the block is asked
     widths: Tuple[Tuple[str, Union[int, Tuple[int, ...]]], ...] = ()
+    # the call sites whose weight the row's entry multiplies on with ONE scale, where the load merges that weight from
+    # several stored tensors: under a merge rule that keeps a scale per weight row the weight is not this entry's operand,
+    # the load is not this row's, and the next row of the block is asked (``serves_merge``)
+    one_scale: Tuple[str, ...] = ()
 
     @property
     def stacks(self) -> Tuple[str, ...]:
@@ -114,22 +119,43 @@ class ProviderRow:
         return _inside(self.sequences, sequences) and _inside(self.tokens, tokens) and _inside(self.rows, sequences * tokens)
 
     def serves_model(self, model) -> bool:
-        """Whether the row serves ``model``: a row that names layer widths (``widths``) serves a model whose geometry has every
-        one of them -- so not a plan without a model -- and a row that names none serves any."""
-        geometry = getattr(model, "geometry", None)
-        return all(getattr(geometry, name, None) == value for name, value in self.widths)
+        """Whether the row serves ``model``: a row that names widths (``widths``) serves a model that has every one of them
+        (:func:`width_of`) -- so not a plan without a model -- and a row that names none serves any."""
+        return all(width_of(model, name) == value for name, value in self.widths)
+
+    def serves_merge(self, model, merge_rule: str = "largest_scale") -> bool:
+        """Whether the row serves a load made with ``merge_rule``: a row that names call sites whose merged weight its entry
+        multiplies on with one scale (``one_scale``) does not where the rule keeps one scale per row of such a weight.
+        Which weights a rule does that to is the family's to say, per call site (``scale_per_row``); a model that does
+        not say is asked for the default rule, which merges every weight at one scale."""
+        if not self.one_scale or merge_rule == "largest_scale":
+            return True
+        per_row = getattr(model, "scale_per_row", None)
+        return callable(per_row) and not any(per_row(site, merge_rule) for site in self.one_scale)
+
+    def merge_text(self, merge_rule: str) -> str:
+        """Why the row does not serve a load made with ``merge_rule``: the sentence of a decline and of a plan's table."""
+        return f"{entry_name(self.key)} takes one scale per weight; the merge rule {merge_rule!r} keeps one per weight row"
 
     def widths_text(self, model=None) -> str:
         """The widths the row names, ``hidden 5120``; with ``model``, what that model has in the ones that differ."""
         if model is None:
             return ", ".join(f"{name} {value}" for name, value in self.widths)
-        geometry = getattr(model, "geometry", None)
-        return ", ".join(f"{name} {getattr(geometry, name, 'none')}" for name, value in self.widths if getattr(geometry, name, None) != value)
+        has = {name: width_of(model, name) for name, _ in self.widths}
+        return ", ".join(f"{name} {'none' if has[name] is None else has[name]}" for name, value in self.widths if has[name] != value)
 
     def classes_text(self) -> str:
         if "any" in self.classes:
             return "any compute capability"
         return "compute capability " + " or ".join(c[2:] for c in self.classes)
+
+
+def width_of(model, name: str):
+    """The width ``name`` of ``model`` as a row's ``widths`` names it: the field of the model's geometry, or -- for a width
+    that is the model's own and no layer's, like the ids a drafter's head is cut to -- the model's attribute of that name;
+    ``None`` where the model has neither (and for a plan without a model)."""
+    value = getattr(getattr(model, "geometry", None), name, None)
+    return getattr(model, name, None) if value is None else value
 
 
 def _inside(bounds: Tuple[int, Optional[int]], value: int) -> bool:
@@ -203,6 +229,11 @@ class Block(Protocol):
         form, its launch shape), or ``None`` for a block without such an entry.  ``site`` names the call site for a row whose
         entry is called in several forms (``ProviderRow.sites``): each form is an entry instance of its own.  ``ValueError`` /
         ``NotImplementedError`` when the entry declines to state them for a row count the row claims."""
+
+    def recording_only(self, rows: int, site: str = "") -> tuple:
+        """The launches a recording of a step at ``rows`` holds for this block beside its kernels, which the same step launched
+        from Python does not have (``census.RecordingOnly``): what the block's entry initialises per recording.  The
+        recorded step is held to exactly these (``census.recorded_launches``, ``census.recorded_step``)."""
 
     def __call__(self, *operands):
         """Launch the block on the current stream."""
@@ -313,7 +344,7 @@ class Regime:
 class Plan(dict):
     """Block name -> :class:`Block`, with what was decided: the selected rows, the device facts and the run."""
 
-    def __init__(self, blocks, rows, calls, facts, sequences, tokens, stack, regime, source, overridden=()):
+    def __init__(self, blocks, rows, calls, facts, sequences, tokens, stack, regime, source, overridden=(), declined=None):
         super().__init__(blocks)
         self.rows: Dict[str, ProviderRow] = rows
         self.calls: Mapping[str, str] = calls
@@ -322,6 +353,9 @@ class Plan(dict):
         self.regime: Optional[Regime] = regime
         self.source = source
         self.overridden: Tuple[str, ...] = tuple(overridden)  # the blocks whose row ``--provider`` selected: not the stack's own choice
+        #: block -> why the row the stack has for this run does not serve the load, where the next row serves the block
+        #: for that reason (``ProviderRow.merge_text``): the table prints it in the row that serves
+        self.declined: Dict[str, str] = dict(declined or {})
         self.first_used = False  # whether the blocks have made their first use on the GPU (``first_use``)
 
     def first_use(self) -> None:
@@ -356,6 +390,11 @@ class Plan(dict):
                 found += [(scoped(name, site), name, site, row, part) for site, row, part in split]
         return found
 
+    def provider_parts(self) -> list:
+        """The labels of the parts of this plan a provider's kernel serves, in table order: every part that is neither on a
+        fallback row -- a reference chain, a multiply over a copy -- nor a call of PyTorch's own, like the lookup."""
+        return [label for label, _, _, row, block in self.parts() if not row.fallback and block.provider != "PyTorch"]
+
     def recordable(self) -> str:
         """Whether a step of this plan can be recorded once as a launch sequence and replayed for every token: ``""`` where
         every part of it says it can (``Block.captures``), else why not, in one sentence that names the first part, in
@@ -379,8 +418,9 @@ class Plan(dict):
         the mapping's own (the blocks alone)."""
         if not isinstance(other, Plan):
             return NotImplemented
-        mine = (self.rows, self.calls, self.facts, self.sequences, self.tokens, self.stack, self.regime, self.source, self.overridden)
+        mine = (self.rows, self.calls, self.facts, self.sequences, self.tokens, self.stack, self.regime, self.source, self.overridden, self.declined)
         theirs = (other.rows, other.calls, other.facts, other.sequences, other.tokens, other.stack, other.regime, other.source, other.overridden)
+        theirs += (other.declined,)
         return dict.__eq__(self, other) and mine == theirs
 
     __hash__ = None  # a mapping with decisions attached: unhashable, like the dict it extends
@@ -411,11 +451,13 @@ class Plan(dict):
         """The served-by table: decided before the load, printed before every run."""
         head = ("block", "calls", "provider", "entry", "serves", "published record")  # of the entry: not a measurement of this run or GPU
         lines = [head]
-        for label, _, _, row, block in self.parts():
+        for label, name, _, row, block in self.parts():
             if row.fallback:
                 measured = f"fallback: {row.fallback}"
             else:
                 measured = "; ".join(row.measured) if row.measured else "none"
+            if name in self.declined:  # the row above this one was passed over: why, in the row that serves instead
+                measured += f" ({self.declined[name]})"
             if not row.ci:
                 measured += "; unverified in CI"
             lines.append((label, self.calls.get(label, ""), block.provider, block.entry, row.serves, measured))
@@ -474,10 +516,19 @@ def parse_overrides(pairs: Sequence[str]) -> Dict[str, str]:
 
 
 def select_row(
-    block: str, rows: Sequence[ProviderRow], facts: DeviceFacts, sequences: int, tokens: int, stack: str, key: Optional[str] = None, model=None
+    block: str,
+    rows: Sequence[ProviderRow],
+    facts: DeviceFacts,
+    sequences: int,
+    tokens: int,
+    stack: str,
+    key: Optional[str] = None,
+    model=None,
+    merge_rule: str = "largest_scale",
 ) -> ProviderRow:
     """The row that serves ``block`` in this run: the first match of the stack's rows, or of the rows with ``key``.  A row
-    that names layer widths matches the ``model`` that has them.
+    that names layer widths matches the ``model`` that has them, and a row that names weights it multiplies on with one
+    scale matches a load whose ``merge_rule`` gives them one (``ProviderRow.serves_merge``).
 
     A key is by stack only between rows that name the same call.  Where the first match of a key is a row of another
     stack and the run's own stack has a row that is that row in every field but its stacks and its printed reason,
@@ -493,7 +544,7 @@ def select_row(
         if not candidates:
             raise NotImplementedError(f"block {block} has no provider row in stack {stack}")
     for row in candidates:
-        if row.serves_class(facts.cc) and row.serves_model(model) and row.serves_run(sequences, tokens):
+        if row.serves_class(facts.cc) and row.serves_model(model) and row.serves_merge(model, merge_rule) and row.serves_run(sequences, tokens):
             if key is not None and stack not in row.stacks:  # the same call on a row of the run's own stack: that row
                 return next((own for own in candidates if stack in own.stacks and replace(own, stack=row.stack, fallback=row.fallback) == row), row)
             return row
@@ -507,8 +558,13 @@ def select_row(
         narrow = of_class[0]
         has = f"this model has {narrow.widths_text(model)}" if model is not None else "this plan names no model"
         raise NotImplementedError(f"{entry_name(narrow.key)} serves {narrow.widths_text()}; {has}")
+    of_class = [r for r in of_class if r.serves_model(model)]
+    if not any(r.serves_merge(model, merge_rule) for r in of_class):
+        raise NotImplementedError(
+            f'{of_class[0].merge_text(merge_rule)}: load with the merge rule "largest_scale", or select another declared row of the block with --provider'
+        )
     if tokens > 1:  # ... by the row of the run's tokens count, else by the last of them
-        several = [r for r in of_class if r.serves_model(model) and r.tokens[0] > 1]
+        several = [r for r in of_class if r.serves_merge(model, merge_rule) and r.tokens[0] > 1]
         first = next((r for r in several if _inside(r.tokens, tokens)), several[-1] if several else first)
     raise NotImplementedError(f"{entry_name(first.key)} serves {first.serves}; this run has {sequences} sequences x {tokens} tokens per sequence")
 
@@ -536,8 +592,11 @@ def plan(
     build the blocks.
 
     ``device`` is a :class:`DeviceFacts` or a device to probe.  ``overrides`` maps a block to the key of one of its declared rows.
-    ``model`` and ``options`` are handed to the block factories (geometry, norm epsilon, the reference precision).  Raises
-    ``NotImplementedError`` (a SKIP) when a selected row declines and ``ValueError`` for a contract violation."""
+    ``model`` and ``options`` are handed to the block factories (geometry, norm epsilon, the reference precision); the
+    merge rule of the load (``options["merge_rule"]``) also selects: a row that multiplies on a merged weight with one
+    scale is passed over under a rule that keeps one per weight row, and the table names it in the row that serves
+    the block instead (``Plan.declined``).  Raises ``NotImplementedError`` (a SKIP) when a selected row declines and
+    ``ValueError`` for a contract violation."""
     from .providers import KEYS, factories as registry
 
     facts = device if isinstance(device, DeviceFacts) else DeviceFacts.probe(device)
@@ -549,12 +608,17 @@ def plan(
         if block not in provider_table:
             raise ValueError(f"--provider {block}=...: no such block; blocks: {', '.join(provider_table)}")
     build = dict(registry() if factories is None else factories)
-    blocks, selected = {}, {}
+    merge_rule = dict(options or {}).get("merge_rule", "largest_scale")
+    blocks, selected, declined = {}, {}, {}
     for block, rows in provider_table.items():
         for r in rows:
             if r.key not in KEYS:
                 raise ValueError(f"block {block}: provider key {r.key!r} is not in the closed list of provider keys")
-        row = select_row(block, rows, facts, sequences, tokens, stack, overrides.get(block), model)
+        row = select_row(block, rows, facts, sequences, tokens, stack, overrides.get(block), model, merge_rule)
+        if block not in overrides and merge_rule != "largest_scale":  # the row of the default rule, where it is another: passed over
+            first = select_row(block, rows, facts, sequences, tokens, stack, None, model)
+            if first is not row:
+                declined[block] = first.merge_text(merge_rule)
         built = build[row.key](row, model, facts, dict(options or {}))
         built.check_support(sequences, tokens)
         if row.passed:  # the row serves some call sites of the block: each other site is the next row's that serves the run
@@ -565,7 +629,7 @@ def plan(
                     raise ValueError(
                         f"provider row {last.key}: it hands the call site {waiting[0]!r} of {block} on, and no row of stack {stack} stands behind it"
                     )
-                last = select_row(block, behind, facts, sequences, tokens, stack, None, model)
+                last = select_row(block, behind, facts, sequences, tokens, stack, None, model, merge_rule)
                 part = build[last.key](last, model, facts, dict(options or {}))
                 part.check_support(sequences, tokens)
                 unnamed = [site for site in waiting if last.sites and site not in dict(last.sites)]
@@ -584,4 +648,4 @@ def plan(
             at[(block, site)] = at.get((block, site), 0) + 1
         for block, built in blocks.items():
             calls.update({scoped(block, site): str(at.get((block, site), 0)) for site, _, _ in getattr(built, "parts", ())})
-    return Plan(blocks, selected, calls, facts, sequences, tokens, stack, regime, source, tuple(overrides))
+    return Plan(blocks, selected, calls, facts, sequences, tokens, stack, regime, source, tuple(overrides), declined)

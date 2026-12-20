@@ -14,7 +14,7 @@ import torch
 import cudnn
 from cudnn.engines import MANIFEST, is_backend_engine, is_python_engine
 
-from frost_test_utils import requires_pre_rubin_blackwell, requires_dsl, requires_sm80, _dsl_installed, _is_plan_for
+from frost_test_utils import SM80_BODY_TRAIL_ROWS, requires_pre_rubin_blackwell, requires_dsl, requires_sm80, _is_plan_for
 
 _FROST = "sdpa_fwd_sm100_d512_2x2"  # exact D512 half owner for the graphs below
 
@@ -35,7 +35,7 @@ def _build_causal_sdpa(dtype=cudnn.data_type.HALF, d=D, **sdpa_kwargs):
     q = g.tensor(dim=dims, stride=strides, data_type=dtype, name="q")
     k = g.tensor(dim=dims, stride=strides, data_type=dtype, name="k")
     v = g.tensor(dim=dims, stride=strides, data_type=dtype, name="v")
-    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), is_inference=True, use_causal_mask=True, **sdpa_kwargs)
+    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), generate_stats=False, use_causal_mask=True, **sdpa_kwargs)
     o.set_output(True).set_dim(dims).set_stride(strides)
     return g, q, k, v, o
 
@@ -66,6 +66,7 @@ def _pin(g, name):
     return g
 
 
+@pytest.mark.cpu_only_test
 def test_engine_family_is_in_the_manifest():
     """The SDPA fwd family ships in the library's static table — discovery is
     the library's job, not a registration call the user has to make."""
@@ -256,10 +257,10 @@ def test_plan_name_contract():
     g.build_plans()
 
     # FROST deselected: same list, same names, same indices — but the barred
-    # entry is skipped and a backend plan serves the graph.
+    # entries are skipped and a backend plan serves the graph.
     g2, *_ = _build_causal_sdpa()
     _plan(g2)
-    g2.deselect_engines([_FROST])
+    g2.deselect_engines([_FROST, *SM80_BODY_TRAIL_ROWS])
     assert _plan_names(g2) == names
     g2.check_support()
     g2.build_plans()
@@ -303,7 +304,7 @@ def test_workspace_carve_no_per_execute_allocs_and_guards():
         k=k,
         v=v,
         attn_scale=1.0 / (D**0.5),
-        is_inference=True,
+        generate_stats=False,
         use_causal_mask=True,
         use_padding_mask=True,
         seq_len_q=sq,

@@ -48,6 +48,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 
 from .kernel.shared_expert_decode_config import (
     DEFAULT_GEOMETRY,
@@ -277,7 +278,7 @@ class SharedExpertDecode:
 
     def _on_this_part(self, cfg: Cfg) -> Cfg:
         """``cfg`` with this part's readings (shared memory, SM count), the entry's geometry and the launch knobs, validated."""
-        cfg = replace(cfg, GEOM=self.geometry, **self.part, **self.launch_fields(cfg))
+        cfg = cleared(replace(cfg, GEOM=self.geometry, **self.part, **self.launch_fields(cfg)))
         validate_cfg(cfg)
         return cfg
 

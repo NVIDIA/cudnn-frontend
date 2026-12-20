@@ -495,6 +495,7 @@ def _caps(name):
     return next(s.capabilities for s in ENGINE_SPECS if s.name == name)
 
 
+@pytest.mark.cpu_only_test
 def test_sm90_bias_row_claim():
     assert _caps(THREE_WG).bias
     assert not _caps(THREE_WG).bias_io_dtype_only
@@ -522,6 +523,7 @@ _GATE = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("change,knobs,served,names_bias", [case[1:] for case in _GATE], ids=[case[0] for case in _GATE])
 def test_sm90_bias_graph_capability_gate(change, knobs, served, names_bias):
     """Engine 20540 serves a dense, unsplit, unpacked bias in FP32 or the io dtype, with aligned pitches."""
@@ -550,6 +552,7 @@ _D128_GATE = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("change,served,names_bias", [case[1:] for case in _D128_GATE], ids=[case[0] for case in _D128_GATE])
 def test_sm90_d128_bias_graph_capability_gate(change, served, names_bias):
     """Engine 20541 serves a dense bias in the Q/K/V dtype with aligned pitches; an FP32 bias keeps engine 20540, whose
@@ -562,6 +565,7 @@ def test_sm90_d128_bias_graph_capability_gate(change, served, names_bias):
         assert "bias" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_sm90_bias_fp32_and_d64_keep_off_the_narrow_bodies():
     """The dedicated D128 template stages its bias tile in the Q/K/V dtype: the row, the picker and the template refusal
     keep an FP32 bias on engine 20540 and take one in the Q/K/V dtype. The native D64 body declines every bias."""
@@ -581,6 +585,7 @@ def test_sm90_bias_fp32_and_d64_keep_off_the_narrow_bodies():
     assert "bias" in config_sm90.native_d64_mismatch(bias=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "change",
     [{"thd_varlen": True, "seq_kv_lens_present": True}, {"page_size": 64, "seq_kv_lens_present": True}, {"split_kv": 2}, {"pack_gqa": True, "qh_per_kh": 2}],
@@ -594,8 +599,10 @@ def test_sm90_bias_template_refuses_unserved_legs(change):
     config_sm90.validate_params(dataclasses.replace(config_sm90.TemplateParams(), has_bias=True), flavor=config_sm90.D128_FLAVOR)
     with pytest.raises(ValueError, match="FP32 additive bias"):
         config_sm90.validate_params(dataclasses.replace(config_sm90.TemplateParams(), has_bias=True, bias_fp32=True), flavor=config_sm90.D128_FLAVOR)
-    # The D128 template refuses these legs by its own table first (config_sm90.D128_NOT_SERVED).
-    with pytest.raises(ValueError, match="^SM90 D128 does not serve "):
+    # The D128 template refuses its own unserved features first (config_sm90.D128_NOT_SERVED); it serves THD, so a
+    # THD bias leg reaches the shared bias rule.
+    d128_refusal = "additive bias is dense" if change.get("thd_varlen") else "^SM90 D128 does not serve "
+    with pytest.raises(ValueError, match=d128_refusal):
         config_sm90.validate_params(dataclasses.replace(config_sm90.TemplateParams(), has_bias=True, **change), flavor=config_sm90.D128_FLAVOR)
     claim = dict(has_bias=True, causal=True, intra_wg_overlap=True, persistent=True, causal_claim=config_sm90.D128_CLAIM_NATURAL)
     with pytest.raises(ValueError, match="claim counter"):
@@ -613,6 +620,7 @@ _SHORT_Q_GQA = {"b": 4, "h_q": 16, "h_kv": 4, "s_q": 32, "s_kv": 1024}
 _DECODE_GQA = {"b": 1, "h_q": 32, "h_kv": 4, "s_q": 1, "s_kv": 512}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "change",
     [{}, {"s_q": 1}, {"h_q": 32, "h_kv": 4}, {"s_q": 4096, "s_kv": 4096, "d_qk": 256, "d_v": 256, "causal": True}, _SHORT_Q_GQA],
@@ -640,6 +648,7 @@ _MODE_A_SHAPES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "change, bias_dtype",
     [
@@ -671,6 +680,7 @@ def test_sm90_bias_mode_a_keeps_an_unsplit_unpacked_plan(change, bias_dtype):
         assert (plan.knobs.split_kv or 1) == 1 and not plan.knobs.pack_gqa, plan
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "change,leads",
     [
@@ -702,6 +712,7 @@ def test_sm90_io_bias_default_discovery_leads_with_d128(change, leads):
             assert (plan.knobs.tile_m, plan.knobs.tile_n) == (128, 128), plan
 
 
+@pytest.mark.cpu_only_test
 def test_sm90_bias_fields_are_appended_last():
     """has_bias and bias_fp32 follow the D128 claim counter, defaulting to False: every earlier specialization keeps its
     defaults (the append-only rule)."""

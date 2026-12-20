@@ -19,8 +19,8 @@ def supported_gpu():
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state, cutedsl_too_old
 
     cc = torch.cuda.get_device_capability()
-    if cc not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("QSA requires SM100, SM103 or SM107")
+    if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+        pytest.skip("QSA requires SM90, SM100, SM103 or SM107")
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
         pytest.skip(cutedsl_requirement_error("QSA") or "QSA requires nvidia-cutlass-dsl")
@@ -30,10 +30,10 @@ def supported_gpu():
 
 
 def skip_without_cuda13_for_12q1kv(hkv):
-    # the 12Q/1KV backward declines the CUDA 12 build of the DSL compiler, which its key-major kernel crashes
+    # the 12Q/1KV backward declines the CUDA 12 build of the DSL compiler on SM100+, which its key-major kernel crashes
     from cudnn.QSA._backward import dsl_cuda_major
 
-    if hkv == 1 and dsl_cuda_major() < 13:
+    if torch.cuda.get_device_capability() != (9, 0) and hkv == 1 and dsl_cuda_major() < 13:
         pytest.skip("12Q/1KV QSA backward requires the CUDA 13 build of CuTe DSL")
 
 
@@ -121,6 +121,7 @@ def assert_close(actual, expected):
     assert diff.item() <= bound
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_signature():
     tail = ["sel_blocks", "lo", "hi", "blk_base", "tok_base", "block_first", "block_last", "scale", "block_size"]
@@ -136,6 +137,7 @@ def test_signature():
     assert inspect.signature(qsa_backward).parameters["deterministic"].default is False
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("first", ["cudnn.QSA.api", "cudnn.ops"])
 def test_exports_in_fresh_process(first):
@@ -193,7 +195,7 @@ def check_case(inputs):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)])
+@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)])
 @pytest.mark.parametrize("lengths", [(1,), (3, 5, 9), (61, 68)])
 def test_packed_forward_backward(supported_gpu, heads, lengths):
     check_case(make_inputs(lengths, *heads, empty=True))
@@ -218,13 +220,13 @@ def test_backward_bounds_reach_keys_after_the_query(supported_gpu, heads, length
 
 @pytest.mark.L0
 @pytest.mark.parametrize("lengths", [(513,), (2056,)], ids=["gated-dense", "gathered"])
-def test_six_query_heads_forward_routes(supported_gpu, lengths):
-    """6Q/1KV takes the dense-tile route and the gathered route like 12Q/1KV. Neither is specialised for 12 heads."""
-    check_case(make_inputs(lengths, 6, 1, empty=True))
+@pytest.mark.parametrize("heads", [(6, 1), (8, 1), (16, 2)])
+def test_padded_query_heads_forward_routes(supported_gpu, lengths, heads):
+    check_case(make_inputs(lengths, *heads, empty=True))
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)])
+@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)])
 @pytest.mark.parametrize("lengths", [(3, 5, 9), (513,), (2056,)], ids=["packed", "gated-dense", "gathered"])
 def test_fp16(supported_gpu, heads, lengths):
     """BF16 and FP16 calls of one shape alternate in one process, so each must compile its own kernels."""
@@ -490,7 +492,7 @@ def test_reject_before_launch(supported_gpu, monkeypatch):
     with pytest.raises(ValueError, match="deterministic"):
         qsa_backward(inputs["q"], **inputs, out_fp32=inputs["q"].float(), lse=torch.empty((12, 17), device="cuda"), deterministic=1)
     for heads in ((3, 1), (24, 1), (6, 2), (12, 2)):
-        with pytest.raises(NotImplementedError, match="6/1, 12/1 or 24/2"):
+        with pytest.raises(NotImplementedError, match="query/KV heads"):
             qsa_forward(**make_inputs((17,), *heads))
 
 
@@ -586,3 +588,58 @@ def test_compaction_boundaries_and_replay(supported_gpu, blocks, offset):
                 torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
     finally:
         graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_scan_kv_tail_poison_replay(supported_gpu, dtype):
+    """Poison the masked final token beyond MAX_SCAN_BLOCKS * 2048 flat elements (both halfwords)."""
+    inputs = make_inputs((2050,), 24, 2, all_selected=True, dtype=dtype)
+    inputs["hi"].clamp_(max=2048)
+    clean_v = inputs["v"][-1].clone()
+    clean = qsa_forward(**inputs)
+    for actual, ref in zip(clean, reference(inputs)):
+        assert_close(actual, ref)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                qsa_forward(**inputs)
+        stream.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = qsa_forward(**inputs)
+        for elem in (-2, -1, None):
+            inputs["v"][-1].copy_(clean_v)
+            if elem is not None:
+                inputs["v"].view(-1)[elem] = torch.nan
+            for tensor in captured:
+                tensor.fill_(torch.nan)
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, ref in zip(captured, clean):
+                assert actual.isfinite().all()
+                assert_close(actual, ref)
+    finally:
+        graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("lengths", [(2,) * 256, (1, 1) + (2,) * 255], ids=["nb256-fused", "nb257-global"])
+def test_short_fused_compaction_boundary(supported_gpu, lengths):
+    """Cover T=512 across the 256-block shared-memory compaction threshold with partial blocks and empty rows."""
+    from determinism_utils import assert_bitwise, snapshot
+
+    inputs = make_inputs(lengths, 6, 1, empty=True)
+    expected = reference(inputs)
+    result = qsa_forward(**inputs)
+    for actual, ref in zip(result, expected):
+        assert_close(actual, ref)
+    replayed = qsa_forward(**inputs)
+    assert_bitwise(
+        snapshot(dict(zip(replayed.keys(), replayed))),
+        snapshot(dict(zip(result.keys(), result))),
+        "short fused compaction boundary replay",
+    )

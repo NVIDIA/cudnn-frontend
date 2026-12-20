@@ -196,6 +196,18 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
     // bounds every sequence's rows in the padded, ragged and paged layouts alike). The expansion leaves it out:
     // with it, the backend picks a decode plan up to ~50x slower than for the unmasked graph (GitHub #3024).
     bool
+    is_single_row_sdpa_forward() const override final {
+        return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1;
+    }
+
+    bool
+    is_fp8_dropout_sdpa() const override final {
+        auto const fp8 =
+            attributes.mma_core_mode == DataType_t::FP8_E4M3 || attributes.mma_core_mode == DataType_t::FP8_E5M2;
+        return fp8 && !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
+    }
+
+    bool
     band_masks_nothing() const {
         return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1 && !attributes.left_bound.has_value() &&
                attributes.diagonal_alignment == DiagonalAlignment_t::BOTTOM_RIGHT &&
@@ -649,63 +661,6 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
             int64_t alibi_slopes_size_padded = ((alibi_slopes_size + 15) / 16 * 16);
             offset                           = offset + alibi_slopes_size_padded;
         }
-        return {error_code_t::OK, ""};
-    }
-
-    error_t
-    collect_tensors_to_dump_node(
-        std::vector<std::pair<std::shared_ptr<Tensor_attributes>, char>>& tensors_to_dump) const override final {
-        auto add_tensor = [&tensors_to_dump](std::shared_ptr<Tensor_attributes> const& tensor) {
-            if (tensor == nullptr) {
-                return;
-            }
-            tensors_to_dump.emplace_back(tensor, 'd');
-        };
-
-        auto const seq_len_q_it = attributes.inputs.find(input_names::SEQ_LEN_Q);
-        if (seq_len_q_it != attributes.inputs.end()) {
-            add_tensor(seq_len_q_it->second);
-        }
-
-        auto const seq_len_kv_it = attributes.inputs.find(input_names::SEQ_LEN_KV);
-        if (seq_len_kv_it != attributes.inputs.end()) {
-            add_tensor(seq_len_kv_it->second);
-        }
-
-        auto const cu_seq_len_q_it = attributes.inputs.find(input_names::CU_SEQ_LEN_Q);
-        if (cu_seq_len_q_it != attributes.inputs.end()) {
-            add_tensor(cu_seq_len_q_it->second);
-        }
-
-        auto const cu_seq_len_kv_it = attributes.inputs.find(input_names::CU_SEQ_LEN_KV);
-        if (cu_seq_len_kv_it != attributes.inputs.end()) {
-            add_tensor(cu_seq_len_kv_it->second);
-        }
-
-        for (auto const& tensor : {attributes.inputs.at(input_names::Q),
-                                   attributes.inputs.at(input_names::K),
-                                   attributes.inputs.at(input_names::V),
-                                   attributes.outputs.at(output_names::O)}) {
-            if (tensor != nullptr) {
-                add_tensor(tensor->get_ragged_offset());
-            }
-        }
-
-        auto const stats_it = attributes.outputs.find(output_names::Stats);
-        if (stats_it != attributes.outputs.end() && stats_it->second != nullptr) {
-            add_tensor(stats_it->second->get_ragged_offset());
-        }
-
-        auto const max_it = attributes.outputs.find(output_names::Max);
-        if (max_it != attributes.outputs.end() && max_it->second != nullptr) {
-            add_tensor(max_it->second->get_ragged_offset());
-        }
-
-        auto const sum_exp_it = attributes.outputs.find(output_names::Sum_exp);
-        if (sum_exp_it != attributes.outputs.end() && sum_exp_it->second != nullptr) {
-            add_tensor(sum_exp_it->second->get_ragged_offset());
-        }
-
         return {error_code_t::OK, ""};
     }
 
@@ -1267,6 +1222,9 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
     // sequence length). Set at expand time when eligible.
     mutable bool use_sm90_ordered_dq_deterministic = false;
     mutable bool is_d256_on_blackwell              = false;  // Will be edited in pre_validate_node()
+    // The caller's is_deterministic_algorithm, or true where only a deterministic plan exists (d256 on Blackwell).
+    // Kept apart from the attribute so a second validate() still sees what the caller asked for.
+    mutable bool deterministic_effective = false;  // Will be edited in pre_validate_node()
     // Head dims in (256, 512] on Blackwell. This band has NO cuDNN backend
     // plan -- it is served only by the frontend-only FROST engine
     // (sdpa_bwd_sm100), which is opt-in. Recorded so override_heuristics_query()
@@ -1407,11 +1365,37 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             "SDPA backward with ragged offsets and a sink token requires cuDNN 9.26.0 or newer "
             "(older versions hit an out-of-bounds read in the compute_dot_do_o pre-pass).");
 
+        // cuDNN 9.26.0 up to (not including) 9.30.0 reads a padded (non-ragged) Stats at the ragged batch offset of Q/O
+        // in the dSink reduction, so dSink is wrong for every sequence whose ragged offset is nonzero while dQ/dK/dV stay
+        // right. Offsets are device data, so even B == 1 is declined: its first offset need not be zero.
+        auto const& dsink_token = attributes.outputs.find(output_names::DSINK_TOKEN);
+        bool const has_dsink    = (dsink_token != attributes.outputs.end() && dsink_token->second != nullptr);
+        bool const is_ragged_q_o = attributes.inputs.at(input_names::Q)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::O)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::dO)->get_ragged_offset();
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            has_dsink && is_ragged_q_o && !attributes.inputs.at(input_names::Stats)->get_ragged_offset() &&
+                detail::get_backend_version() >= 92600 && detail::get_backend_version() < 93000,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "SDPA backward with ragged Q/O, a padded Stats and a dSink_token output returns a wrong dSink on cuDNN "
+            "9.26.0 to 9.29.x for every sequence whose ragged offset is nonzero. Upgrade to cuDNN 9.30.0, declare Stats ragged, or "
+            "omit dSink_token and reduce dSink = -sum(exp(sink - Stats) * rowsum(O * dO)) over the valid tokens.");
+
+        deterministic_effective = attributes.is_deterministic_algorithm;
+
+        // Before cuDNN 9.30.0 the backend's dSink reduction adds in hardware order under every engine, so a
+        // deterministic request with a dSink output would repeat dQ/dK/dV but not dSink.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            has_dsink && attributes.is_deterministic_algorithm && detail::get_backend_version() < 93000,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "Deterministic SDPA backward with a dSink_token output requires cuDNN 9.30.0 or newer: older versions "
+            "reduce dSink in a nondeterministic order. Upgrade cuDNN or omit dSink_token.");
+
         CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
         int32_t const sm_version = context.get_sm_version();
         int32_t const prop_major = sm_version / 10;
 
-        if (prop_major == 9) { 
+        if (prop_major == 9) {
             // validate basic dimension requirements
 
             if ((detail::get_backend_version() >= 91100) && (detail::get_backend_version() < 91300)) {
@@ -1436,8 +1420,8 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
                                         error_code_t::GRAPH_NOT_SUPPORTED,
                                         "Num hidden_dim d_v should be equal to 128 if d_qk is 192");
             } else if (detail::get_backend_version() >= 92300 && d_qk == 256 && d_v == 256) {
-                is_d256_on_blackwell = true;
-                attributes.is_deterministic_algorithm = true;
+                is_d256_on_blackwell    = true;
+                deterministic_effective = true;
             } else {
                 // Head dims in (256, 512] on BOTH sides are served by the
                 // frontend-only FROST SM100 backward engine (sdpa_bwd_sm100),
@@ -1573,7 +1557,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
                                        "Dropout probability cannot be 1 as corresponding scale wont be well formed.");
 
         // validate options for deterministic algorithm
-        if(attributes.is_deterministic_algorithm && (prop_major == 10)) {
+        if(deterministic_effective && (prop_major == 10)) {
             RETURN_CUDNN_FRONTEND_ERROR_IF( (detail::get_backend_version() < 91800),
                                         error_code_t::GRAPH_NOT_SUPPORTED,
                                         "Deterministic algorithm is not supported on blackwell architecture with cudnn version below 9.18.0");
@@ -1587,7 +1571,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         }
 
         if (detail::get_backend_version() >= 91801) {
-            RETURN_CUDNN_FRONTEND_ERROR_IF(is_ragged && (8 == prop_major || 12 == prop_major) && attributes.is_deterministic_algorithm,
+            RETURN_CUDNN_FRONTEND_ERROR_IF(is_ragged && (8 == prop_major || 12 == prop_major) && deterministic_effective,
                                         error_code_t::GRAPH_NOT_SUPPORTED,
                                         "Deterministic algorithm is not supported for bprop thd on SM8X and SM12X GPUs");
 
@@ -1849,7 +1833,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         // allocate) request the linear-workspace deterministic path. The
         // dense-layout formula below is a lower bound for ragged layouts,
         // so opting in is conservative there.
-        if (attributes.is_deterministic_algorithm && (prop_major == 9) && (detail::get_backend_version() >= 92500) &&
+        if (deterministic_effective && (prop_major == 9) && (detail::get_backend_version() >= 92500) &&
             !attributes.outputs[output_names::dBias]) {
             bool user_opted_in                           = false;
             const char* env_dp_workspace_limit_char_sm90 = get_environment("CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT");
@@ -1873,7 +1857,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         //  - the user force requests deterministic algorithm on hopper and the
         //    ordered-dQ route is not taken
         if (attributes.outputs[output_names::dBias] ||
-            (attributes.is_deterministic_algorithm && !use_sm90_ordered_dq_deterministic)) {
+            (deterministic_effective && !use_sm90_ordered_dq_deterministic)) {
             use_dp_workspace = true;
         }
 
@@ -2467,47 +2451,6 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             workspace_modifications.emplace(workaround_padding_mask_seq_len_kv->get_uid(),
                                             std::make_tuple(0, offset, workaround_padding_mask_seq_len_kv_vec_float));
             offset = offset + batch_size_for_workaround_padding_mask * sizeof(float);
-        }
-
-        return {error_code_t::OK, ""};
-    }
-
-    error_t
-    collect_tensors_to_dump_node(
-        std::vector<std::pair<std::shared_ptr<Tensor_attributes>, char>>& tensors_to_dump) const override final {
-        auto add_tensor = [&tensors_to_dump](std::shared_ptr<Tensor_attributes> const& tensor) {
-            if (tensor != nullptr) {
-                tensors_to_dump.emplace_back(tensor, 'd');
-            }
-        };
-        auto add_input = [&](input_names name) {
-            auto it = attributes.inputs.find(name);
-            if (it != attributes.inputs.end()) {
-                add_tensor(it->second);
-            }
-        };
-        auto add_input_offset = [&](input_names name) {
-            auto it = attributes.inputs.find(name);
-            if (it != attributes.inputs.end() && it->second != nullptr) {
-                add_tensor(it->second->get_ragged_offset());
-            }
-        };
-        auto add_output_offset = [&](output_names name) {
-            auto it = attributes.outputs.find(name);
-            if (it != attributes.outputs.end() && it->second != nullptr) {
-                add_tensor(it->second->get_ragged_offset());
-            }
-        };
-
-        add_input(input_names::SEQ_LEN_Q);
-        add_input(input_names::SEQ_LEN_KV);
-
-        for (auto name :
-             {input_names::Q, input_names::K, input_names::V, input_names::O, input_names::dO, input_names::Stats}) {
-            add_input_offset(name);
-        }
-        for (auto name : {output_names::dQ, output_names::dK, output_names::dV}) {
-            add_output_offset(name);
         }
 
         return {error_code_t::OK, ""};

@@ -1,8 +1,1098 @@
-# Attention determinism
+# Kernel determinism
 
 For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
+
+### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
+
+Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):
+`TestNativeSmallMidFp8Paged::test_d192_replay_and_batch_invariance` runs `pygraph.sdpa_fp8` with E4M3 Q/K/V, BF16 O, Stats
+and Amax_O over page-16 HND pools with reversed V page tables, S_q 4, GQA 4/2 packed whole, split 2. Each sequence is
+quantized once; O and Stats bytes replay over fresh buffers and stay unchanged alone, reordered, duplicated and with changed
+neighbours, including a 129-sequence batch; every run also passes the float reference. `test_d192_refilled_ring_warm_stress`
+refills the four-slot K/V ring four times per work item at 640 thread blocks (above the control's three per SM).
+
+MXFP8 D64 (engine 20565's D64 flavor): `test_sdpa_fwd_mxfp8_sm100.py::test_mxfp8_d64_window_replay_and_batch_invariance`
+runs MHA 4/4, S 640, top-left window 128, BF16 O and Stats. Five sequences drawn from a CPU generator; a sequence keeps its O
+and Stats bytes across plan rebuilds and alone, reordered, duplicated and with changed neighbours (E8M0 blocks never cross a
+sequence, so batched quantization gives each sequence its own bytes); each run passes the float reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GR100 (SM107, 212 SMs) | cuDNN 9.27.0, CuTe DSL 4.8.1, torch 2.15 (Rubin image) | `pytest -m "L0 or L1" "sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged" sdpa/test_softmax_knobs.py sdpa/frost/test_sdpa_fwd_sm107_mxfp8_contract.py`; `pytest -m L0 sdpa/frost/test_sdpa_fwd_mxfp8_sm100.py sdpa/frost/test_sdpa_fwd_sm107_mxfp8_explicit_engines.py sdpa/frost/test_sdpa_fwd_paged_mxfp8_sm107.py` | 266 passed; 285 passed, 136 skipped (arch and THD scope skips) |
+
+Not covered: goldens for either path, concurrent-load replay and warm stress for MXFP8 D64, and byte equality across split
+counts (not promised).
+
+### QSA selector on Hopper (2026-12-17)
+
+`qsa_select_forward` with `deterministic=True` was tested on 128 queries after 65,536 cached tokens
+and 129 queries after 32,643 cached tokens. In the latter case only the last query sees the single
+key in the final tile. All candidate scores and selected (block ID, score) pairs matched bitwise
+across eight runs and with a 517-token neighbor. The test sorts pairs by ID since the API leaves
+slot order unspecified. It also checks the scores and selection against an FP64 reference.
+The selector has no backward API.
+
+On H200 (SM90, PyTorch 2.13.0+cu130, cuDNN 9.20, CuTe DSL 4.8.0), both cases passed in BF16,
+FP16 and E4M3 (6 passed). From `test/python`, run
+`pytest -m L0 gated_attention_block/cutedsl/test_qsa_select.py -k test_qsa_select_sm90_chunk_is_bitwise_stable_across_key_splits`.
+SM100, SM103 and SM107 were not tested.
+
+### dSink of the FROST backward (2026-12-15 PT)
+
+`sdpa/frost/test_sdpa_bwd_dsink_repeat.py::test_frost_dsink_repeats_and_matches_fp64` (L0, 4 cells) builds a
+deterministic sink backward, BF16, causal, 8/2 heads, D128 and D256, dense BSHD (3 x 320 tokens) or packed THD (300, 1,
+129 tokens at element ragged offsets with 7 rows of 1e4 between sequences, token-major Stats). O and Stats come from an
+FP64 reference, so the test needs no forward engine. For every FROST plan: dSink within a relative 1e-2 of FP64 and
+`assert_replays` (four launches, NaN-filled outputs, a 0xFF workspace) bitwise equal to the first launch on dQ / dK / dV
+/ dSink. The sink cells of the pairing test below also check that a sink graph keeps every FROST engine its no-sink twin
+is offered.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| A100 (SM80) | cuDNN 9.30.0.26, CuTe DSL 4.8.0, torch 2.14.1+cu130 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_dsink_repeat.py` + the SM80 sink tests (`-k "sink or dsink"`) | 16 passed (dense and THD) |
+| L40S (SM89) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bwd_sm89.py` | 288 passed (dense and THD) |
+| H100 (SM90) | same | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_sm90.py` | 161 passed, 14 skipped (THD: `sdpa_bwd_sm90` serves dense only), 12 xfailed (backend dSink) |
+| B200 (SM100, 1000 W) | cuDNN 9.30.0.26 and 9.24.0.43, same | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_d256_sm100.py sdpa/frost/test_sdpa_bwd_d128_sm100.py sdpa/frost/test_sdpa_bwd_explicit_engines.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py` | 613 passed, 262 skipped, 12 xfailed (9.30); 611 passed, 270 skipped, 6 xfailed (9.24); dSink cells pass dense and THD. One failure on each, the stale `test_dense_graph_declines[Sink]`, fixed in this PR and passing on H100 |
+| B300 (SM103, 1100 W) | same | same | same counts as B200 |
+| GR100 (SM107, 212 SMs) | cuDNN 9.27.0, FlashInfer Rubin image | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py sdpa/frost/test_sdpa_bwd_d128_sm100.py` | dense dSink cells and the FROST pairing sink cells (D64 / D128) pass; THD skipped (no deterministic FROST THD row at D128 / D256); 8 xfailed (backend engines 17 / 7 dSink) |
+| cc 10.7 (208 SMs), 2026-12-18 | cuDNN 9.29, CuTe DSL 4.8.1, torch 2.15.0 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py` | 51 passed, 13 skipped (12: the frontend declines the backend's deterministic dSink below cuDNN 9.30; 1: a padded dQ on the SM107 rows). Engine 20638 serves sinks through the pass: the FROST pairing sink cells at D64 / D128, dense and packed THD, list it and pass on it |
+
+Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 rows (they decline sinks), SM107 D192/V128
+(20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
+invariance (not promised).
+
+### FROST KDA forward summary on GB200
+
+On GB200 (SM100), CUDA 13.0, cuDNN 9.19.0, PyTorch 2.8.0a0 and CuTe DSL 4.9.0,
+both FP32 outputs (H and M) matched bytewise across eight BF16 summary calls with
+`batch_invariant=True` and when sequences ran alone, reordered or duplicated.
+The seeded batch had lengths 265, 0, 129 and 17, two heads, K=128 and V=64.
+
+From `test/python`, the focused run reported `1 passed`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -c /dev/null --confcutdir=linear_attention/frost --disable-warnings -rs -x \
+    linear_attention/frost/test_kda_determinism.py::TestKDA::test_summary_replay_and_batch_invariance
+```
+
+### Batch-invariant forward paired with the deterministic backward (2026-12-15 PT)
+
+`sdpa/frost/test_sdpa_bi_fwd_det_bwd.py::test_bi_forward_feeds_deterministic_backward` (L0, 24 cells) builds
+`pygraph.sdpa` with the `BATCH_INVARIANT` note and feeds its O and FP32 Stats to `pygraph.sdpa_backward` with
+`use_deterministic_algorithm=True`. Cells: dense BSHD (3 x 640 tokens) and packed THD (700, 257, 1, 130 tokens, element
+ragged offsets, token-major Stats), causal, 8/2 heads, FP16 and BF16, D64 / D128 / D256, with and without a sink. For
+every plan the backward offers:
+
+- an FP64 autograd reference per sequence (error over the batch-wide gradient scale; dSink over its own scale);
+- `assert_replays` (four launches under side-stream work, NaN-filled outputs, a 0xFF workspace) on dQ / dK / dV, equal
+  to the first launch;
+- inputs (Q, K, V, dO, O, Stats) unchanged;
+- batch isolation: sequence 1's forward O / Stats and dQ / dK / dV bytes are unchanged when every other sequence's
+  Q / K / V / dO is redrawn.
+
+With a sink, a backend plan whose dSink moves between launches (within a relative 1e-5) makes the cell xfail; a FROST
+plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, and packed THD skips on SM120 / SM121, where no plan exists.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H200 (SM90, 700 W) | cuDNN 9.30.0.26, CuTe DSL 4.8.0, torch 2.14.1+cu130, FE develop `2d08de8353` + this test | `pytest -m L0 -rxs sdpa/frost/test_sdpa_bi_fwd_det_bwd.py` | 12 passed, 12 xfailed (dSink on engines 6 / 7) |
+| H200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
+| B200 (SM100, 1000 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| B200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
+| B300 (SM103, 1100 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed |
+| GB10 (SM121, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` | D64 / D128 dense: 4 passed, 4 xfailed; the 8 THD cells had no plan (now skipped as a named gap) |
+| GB300 (SM103, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| VR NVL72 (SM107, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 8 passed, 8 xfailed (dSink on engines 17 / 7), 8 skipped (D256: not in the SM107 class) |
+
+Plans exercised: SM90 `sdpa_bwd_sm90` (dense, no sink) and backend engines 6 and 7; SM100 / SM103
+`sdpa_bwd_sm100_d128_pair` (dense D64 / D128, no sink), `sdpa_bwd_sm100_d256` (dense and THD at all three widths, no
+sink) and backend engines 5 and 7.
+
+Not covered: goldens, general batch invariance of the backward
+(not promised), empty sequences, paged K/V, windows and FP8.
+
+### SM100 D128 multi-Q THD whole-group pack (2026-12-16 PT)
+
+`sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py` (L0) covers `sdpa_fwd_sm100_d128_multi_q` with
+`PACK_GQA=1` on a group the 128-row tile does not divide (`128 // G` tokens per row-group, dead tail rows). Forward
+only, through `pygraph.sdpa` with a pinned engine and knob record (`SPLIT_KV=1`), nonpaged THD with O and token-major
+FP32 Stats. Cells: BF16 G 5 natural scheduler, FP16 G 3 LPT, BF16 G 7 LPT. Each cell checks an FP64 reference, a
+capacity-tail sentinel, untouched Q bytes and four replays of the full batch, then compares the raw bytes of the target
+sequence across reordered, inserted, removed and duplicated batches (ragged lengths with empty and one-token sequences,
+partial tiles, a changed neighbour) before the golden step. The replays also submit work on a second stream.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.29.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py "sdpa/frost/test_sdpa_fwd_dsl_sm100.py::test_dsl_sm100_thd_pack_gqa_whole_odd_group"` | 4 passed, 3 skipped (golden step: no golden recorded) |
+| SM100 functional part (68 SMs) | cuDNN 9.29.0, CuTe DSL 4.8.0, Python 3.12 | `pytest -m L0 -n 4` over the SM100 THD / multi-Q suites, this one included | 1862 passed, 139 skipped |
+
+Not covered: goldens (the three cells skip at the golden step), SM103, split, paged and FP8 graphs (they do not take
+this pack), and a measurement that the second-stream work overlaps the replays.
+
+### Fused GDP block (2026-12-14)
+
+`linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
+and state pool, K=128, V=64, three Householder steps). Every device case starts from slot buffers filled with arbitrary
+bytes. `test_prefill_equals_chunked_prefill_equals_decode` (6 and 24 heads): a 150-token sequence in one call against
+the same rows cut at 70 and 139, cut on the 64-token block boundaries, as a 101-token call followed by one token per
+call, and as one token per call from the first. `test_a_packed_call_returns_each_sequence_solo_bytes_and_continues_from_its_slots`:
+three sequences of 80, 200 and 37 tokens in one call against each sequence alone, then two of them continued from their
+slots in a second packed call. `test_int64_index_operands_give_the_same_bytes`.
+`test_two_token_calls_and_an_empty_sequence_keep_the_bytes`. `test_the_rows_a_prep_thread_walks_change_no_byte` (6 and
+24 heads): nine sequences of 1 to 600 tokens at positions 0 to 40 with the prep blocks' run length forced to 1, 2, 3,
+5, 8 and 32, every operand of the recurrence compared. `test_the_entry_equals_its_stages_run_apart_and_its_slots_serve_the_op`:
+the entry against its kernels and `gated_delta_product(..., call_invariant=True, open_chunk=...)` launched one by one on
+the same slots. `test_the_block_matches_a_torch_model_of_its_stages`: against an FP32 torch model of the convolution,
+gates and norm around the op's recurrence, within tolerance. `test_the_slot_guards_reach_the_output` (a wrong position,
+a slot outside the pool, a slot named twice: NaN rows for that sequence alone).
+`test_offsets_that_do_not_partition_the_rows_refuse_the_call_and_write_no_slot` (13 `cu_seqlens` on slots in use, as a
+prefill and as a one-token call: rows left to no sequence, offsets far outside the rows, offsets whose difference wraps,
+ranges that are disjoint but not sorted, ranges that overlap, int64 offsets sorted only as 32-bit values; every row
+NaN, no byte of the three slot buffers changed, both sequences continued exactly by the next call) and `test_one_unsorted_offset_among_many_refuses_the_call` (100
+sequences).
+`test_a_declined_call_writes_no_slot` (at a later position and at position 0 on a state row that is not zero),
+`test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature`,
+`test_a_warm_call_reads_no_device_value_on_the_host` (synchronization made an error) and
+`test_a_captured_decode_call_replays` (a CUDA-graph capture of a one-token call replayed at later positions). The other
+cases are host checks of the typed declines. No golden is recorded for this entry.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+| R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+
+The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward of a call on
+slots (unsupported), a sequence past 8192 tokens over a slot.
+
+Stateless call, declines and the saved record (2026-12-16), the same file, 166 cases: `test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots`
+(6 and 24 heads): a 400-token sequence without slot operands against the prefill of a slot and against one-token calls,
+a packed call of nine sequences of 1 to 400 tokens with int64 offsets and a call with an empty sequence against each
+sequence alone, and no byte of a slot buffer written. `test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused`
+(every row NaN). `test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_gradients` (8 heads, the
+first call of that head count): the bytes with grad enabled are the bytes without, also through an `out` that is a
+view, and the gradients are those of the fp32 torch model seeded at the kernels' output, within 0.1 % of the largest
+entry (the default recurrence's backward does not repeat its bytes); a second derivative, an `out` that requires grad
+and the backward of a refused call are declined; `test_a_first_call_without_grad_takes_operands_that_require_grad`
+(a slot call and a stateless call). Added with them: `test_a_pool_without_a_slot_is_declined`,
+`test_an_operand_with_the_lazy_negative_bit_is_declined` (every operand) and
+`test_a_warmed_call_declines_a_lazy_negative_view`, `test_a_strongly_negative_gate_input_keeps_its_decay` (the gate
+against torch at `a + dt_bias` of -18, -17, -12 and -3; the gate's bytes changed where `1 + e^x` rounds to one),
+`test_the_gate_keeps_the_source_rounding_above_the_cancelled_tail` (-16, -16.625, -16.75, -17 against the fp32
+`log(1 + e^x)` and `e^x` forms), `test_a_slot_call_tells_a_graph_that_saved_its_buffers` (a first and a replayed call),
+`test_the_dsl_gate_names_a_compiler_that_cannot_target_the_part`. The saved record
+(`saved=`, a caller-owned `GdpBlockSaved`): `test_a_stateless_call_writes_its_intermediate_rows_into_the_saved_record`
+(6 and 24 heads; ten packed sequences of 0 to 200 tokens, 24 calls on records filled with other bytes: `out` keeps the
+bytes of the call without a record, the record's `core` is the recurrence run on the record's rows, its other fields are
+those of the stages run apart on slots, the signature is replayed by the launcher, every field's version moves, also on
+a call with grad, under `no_grad` with a field that requires grad and in inference mode),
+`test_a_replayed_stateless_call_declines_a_saved_record_it_cannot_write`, and host checks of every field's typed
+declines (`test_a_saved_record_is_declined_by_field`, 47 cases). Version bumps:
+`test_a_saved_field_may_share_a_version_counter_with_an_input_of_a_call_with_grad` (`x`, `saved.q` and `saved.core` as
+views of one tensor, the backward runs) and `test_a_call_declined_in_front_of_its_first_launch_bumps_no_version` (a
+record of the wrong size, a slot call without `open_chunk`, a state of the wrong shape: no version moves and an earlier
+graph on the record stays valid; a failure behind the first launch moves them).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 166 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 165 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 166 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 165 passed, 1 skipped |
+| R100 (SM107, 216 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 166 passed |
+| R100 (SM107, 216 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 165 passed, 1 skipped |
+
+These runs loaded this change's Python sources over a 1.36.0 package built from `develop`. Not covered: a replay or
+batch-invariance statement for the gradients, a stateless call of more than 4096 sequences.
+
+### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
+
+`sdpa_bwd_sm100_d128_mxfp8` (20637) now takes a pass-by-value FP32 `attn_scale` as a launch argument of its prep, dK/dV
+and dQ kernels. `sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_runtime_attn_scale_matches_the_constant_plan` builds
+one runtime plan (B=1, H_q=8, H_kv=2, S=1000, a tail build, amax requested, unmasked and causal) and executes it at
+1/sqrt(128), 0.5, 2^-6 and 1/sqrt(128) again. At each scale its dQ, dK, dV and amax bytes equal those of the plan built
+with that constant, and the returning scale repeats its earlier bytes. 0, -0.125, 2^13 and inf are refused at execute with
+a `ValueError` naming `attn_scale`. The constant path is unchanged: the row's four golden cases were recorded with the
+parent revision and checked with this one on the same GPU and runtime (the checked-in goldens are keyed to another runtime).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.1 | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS=<parent-recorded> pytest -m L0 sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128_eligibility.py` | 95 passed (4 goldens from the parent: 4 passed) |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.1 | same | 95 passed (4 goldens from the parent: 4 passed) |
+
+Not covered: batch invariance under a runtime scale (the batch comparisons run with a constant scale), and runtimes other
+than the two above.
+
+### SDPA backward with a runtime (pass-by-value) attn_scale (2026-12-14 PT)
+
+`sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_runtime_scale_matches_static` runs the deterministic fused
+SM120 backward (FP16, B=2, H=4, S=384, D64, causal and padding) with `attn_scale` bound as a pass-by-value FP32 tensor.
+At `+1/sqrt(D)` and `-0.75/sqrt(D)`, dQ, dK and dV bytes equal those of the plan built with the same constant scale. At 0
+they match the FP32 reference. `sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py::test_runtime_attn_scale_on_the_kernel_pair_is_positive_only`
+checks the same byte equality for a positive runtime scale on the D128 and D192 MXFP8 kernel pair, which refuses `-s` and
+0 at execute. `sdpa/frost/test_sdpa_runtime_attn_scale.py::test_runtime_scale_changes_between_executes` changes the scale
+between executes of one plan on one row per backward family and checks each result against the reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120) | cuDNN 9.30.0.26, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 -n 6` over the 42 backward test files | 3635 passed, 1300 skipped |
+| B200 (SM100) | cuDNN 9.30.0.26, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 -n 6` over 39 backward test files (without the three SM120 files) | 3990 passed, 691 skipped |
+
+Not covered: batch isolation under a runtime scale, goldens, SM121, and the opt-in `sdpa_bwd_sm100_d128_mxfp8`, which
+declines a runtime scale.
+
+### SM120 FP16/BF16 fused backward with a negative attn_scale (2026-12-14 PT)
+
+`sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_deterministic_bitwise` runs `pygraph.sdpa_backward` with
+`use_deterministic_algorithm` on the pinned fused body (`sdpa_bwd_sm120_f16_fused`), FP16, B=2, H=4, S=1024, at D64 and
+D128, dense, causal and causal + left window 127, with `attn_scale = 1/sqrt(D)`, and causal with `attn_scale = -0.75/sqrt(D)`
+(the mask-after-exp2 variant). dQ, dK and dV bytes replay over three fresh graph runs. In the negative-scale cases batch 0's
+dQ, dK and dV bytes are also unchanged when batch 1's dO is redrawn. The FP32 reference for the negative scale under each
+mask (top-left causal, bottom-right causal + window, padding, causal + bias) is
+`test_sdpa_bwd_dsl_sm120_negative_scale_masked`.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120) | cuDNN 9.30.0.26, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py sdpa/frost/test_sdpa_bwd_thd_sm120.py sdpa/frost/test_sdpa_bwd_sm120_padding_nan.py` | 252 passed (8 deterministic_bitwise cases, 4 negative-scale reference cases) |
+
+Not covered: SM121, goldens, batch isolation at a positive scale, BF16 in the replay cases, and concurrent-load replay.
+
+### Batch-invariant Gated Delta Net forward (`gdn.bf16.c64`, 2026-12-14)
+
+The [GDN batch-invariant determinism suite](../linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_determinism.py), [contract suite](../linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_contract.py), and [Lean 4 conformance model](../linear_attention/batch_invariant/gdn/test_gdn_lean.py) cover `cudnn.ops.gated_delta_net_forward(..., batch_invariant=True)` across full-sequence prefill, multi-piece prefill, continued open chunks (`prefix_lens`), multi-token spans (`T < 64` single launch and `T >= 64`), single-token decode, and stateless training-forward execution (`initial_state=None`, optional 64-token `train_states` for `gated_delta_net` backward). Class `gdn.bf16.c64` is forward-only by contract; backward gradients are not exposed on this entry.
+
+Measured on SM100 (`NVIDIA Graphics Device`, cc 10.0, 148 SMs, CUDA driver `13030`), cuDNN 9.26.0 (`92600`), PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 (CUDA 13.4 compiler), TVM-FFI 0.1.16, and Lean 4.15.0:
+
+```bash
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
+  python -m pytest linear_attention/batch_invariant/gdn -m L0 -q -rs
+# 81 passed, 3 deselected
+
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
+  python -m pytest linear_attention/batch_invariant/gdn -m "L0 or L1" -q -rs
+# 84 passed
+```
+
+- **Replay, batch/slot invariance, and placement equivalence**: Eight-run byte replays under concurrent GPU work (`assert_replays`) across `(HQ, HV) in {(16, 32), (16, 48), (4, 8), (8, 8)}` under mild and steep log-domain decay regimes, custom `scale`, 4-byte-aligned FP32 `g` and `beta`, lengths `1, 63, 64, 65, 77, 130, 200, 330` across prefill and single-token decode, multi-piece prefill, multi-token spans (`T = 2, 8, 16, 32, 63`), a 1,152-CTA crossing-span launch (`24 x 48`), live pooled batch insertion / removal / reordering across a 64-token boundary commit, NaN-poisoned neighbor isolation, an independent FP64 recurrence reference, `run_gdn_bwd` consumption of `train_states`, FlashInfer `chunk_gated_delta_rule(batch_invariant=True)` byte-for-byte parity (`2cc98cb7b`), and two committed [golden baselines](../linear_attention/batch_invariant/gdn/goldens/) (`bi_gdn_bf16_c64_pool_prefill_decode`, `bi_gdn_bf16_c64_stateless_train_states`).
+- **Rule 7 multi-compiler qualification**: Qualified cold compilation and L0 + L1 execution across **CuTe DSL 4.8.0 and 4.8.1** paired with both **CUDA 12.9 and CUDA 13.4** compilers in isolated processes with separate empty `CUTE_DSL_CACHE_DIR` and `CUDNN_FRONTEND_COMPILED_CACHE` directories; all four lanes produced byte-identical SHA-256 hashes across both golden baselines (on the CUDA 12.9 compiler lanes, only the upstream FlashInfer comparison cell skips because upstream FlashInfer uses static shared memory above the CUDA 12.9 limit):
+
+| CuTe DSL | CUDA 12.9 compiler | CUDA 13.4 compiler |
+| --- | --- | --- |
+| 4.8.0 | 83 passed, 1 skipped; 2/2 goldens byte-identical | 84 passed, 0 skipped; 2/2 goldens byte-identical |
+| 4.8.1 | 83 passed, 1 skipped; 2/2 goldens byte-identical | 84 passed, 0 skipped; 2/2 goldens byte-identical |
+
+- **Rule 11 PTX pin, shared-memory stage warm stress, contract checks, and sanitizers**: `test_no_deprecation_warnings_and_ptx_pins` compiles `prefill_bt64`, `step`, and `span` to PTX and verifies `warm_stress.release_dependence` across all 15 SMEM/TMEM consumer stage-release arrives (`consume_then_arrive`), register-dependent `barrier.sync.aligned`, and unaligned `barrier.sync` on the subset barrier. `test_warm_stress_stage_handback` ran 3,000 warm + 3,000 SMEM-poisoned launches on `gdn_bi_decode_step` (320 thread blocks = 2.16/SM, 4 stage refills/launch), `gdn_bi_span_commit` (320 thread blocks = 2.16/SM, 6 stage refills/launch), and `gdn_bi_prefill_bt64` with **0 failures** (95% upper rate bound `< 0.0998%`, positive control ring 200/200 failures on SM100). Contract tests cover pre-import DSL/compiler/target declines, disjoint arena views, host-read-free short-span mirror dispatch and captured offset lifetime, PyTorch autograd version tracking (`initial_state`, `output`, `train_states`) and inference-mode transitions, CUDA Graph capture/replay under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, fresh-process `compiled_cache` reload, L1 1,023-step decode sweeps, Lean 4 proofs, and `compute-sanitizer` (`memcheck`, `synccheck`, `racecheck`: `0 errors`, `0 warnings`).
+- **Unverified lanes**: Physical SM103 and SM107 GPU execution were unavailable on this host and remain unverified.
+
+### Batch-invariant MX and NVFP4 quantizers: cached global scale, native masked MX, and NVFP4 4over6 classes (2026-12-13 PT)
+
+`cudnn.ops.mxfp8_quantize_forward`, `cudnn.ops.mxfp4_quantize_forward`, and `cudnn.ops.nvfp4_quantize_forward`
+(`python/cudnn/quantize/batch_invariant/`, forward-only; parent revision `80a8dd225`): added cross-stream ordered cached
+float constants (`const_tensor.const_fill` via `cudnn.frost.init_order`, bypassed during CUDA Graph capture), native
+per-row validity masking (`valid: Optional[torch.Tensor] = None`, dead rows skip input reads, write zero scale bytes,
+and either emit zero code bytes when `out is None` or preserve caller code bytes when `out` is supplied), `grid.y <= 65535`
+tile-placement guards across MX and NVFP4 schedules, and the six exact NVFP4 4over6 classes
+(`nvfp4.quant.4over6.{mae,mse}` per tensor and `nvfp4.quant.4over6.{mae,mse}.pertoken.e4m3max{448,256}` per token,
+`nvfp4_4over6` argument). In `e2m1x8_to_f32x8`, bytes are unpacked via `shr.u32` + `cvt.u8.u32` rather than
+`mov.b32 {b0, b1, b2, b3}` so both the CUDA 12.9 (`cu12`) and CUDA 13.4 (`cu13`) `ptxas` flavors emit identical exact
+reconstructions on `sm_100a`. All 8 existing runtime goldens under `quantize/batch_invariant/goldens/7a2f74b324cc8da1/`
+matched without change; 6 new 4over6 goldens (`batch_invariant_nvfp4_quantize_4over6_*_bf16_128x4.json`) were recorded
+in a separate directory after `assert_replays` and the independent reference passed, then committed. Lean proofs and
+conformance (`Quant.lean`, `QuantCases.lean`, `Axioms.lean`) passed `lake build`, `lake exe axioms` (24 named
+`native_decide` error-term list theorems, 0 `sorry`), and `lake exe quantconformance`.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| NVIDIA Graphics Device (SM100, cc 10.0, 148 SMs, driver 610.11) | cuDNN 9.26.0, NVRTC 13.2, Torch 2.15.0+cu132, `nvidia-cutlass-dsl==4.8.1` + `nvidia-cutlass-dsl-libs-cu13==4.8.1` (`cu13` native compiler flavor, `CUDA_VERSION` 13.4), TVM-FFI 0.1.16, empty `CUDNN_FRONTEND_COMPILED_CACHE` | `CUDNN_FRONTEND_COMPILED_CACHE=/tmp/cu13_cache CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest quantize/batch_invariant -m L0 -q -rs` | 268 passed, 9 skipped (FlashInfer 16-bit MXFP4 reference skips) |
+| NVIDIA Graphics Device (SM100, cc 10.0, 148 SMs, driver 610.11) | cuDNN 9.26.0, NVRTC 13.2, Torch 2.15.0+cu132, `nvidia-cutlass-dsl==4.8.1` (`cu12` native compiler flavor, `CUDA_VERSION` 12.9), TVM-FFI 0.1.16, empty `CUDNN_FRONTEND_COMPILED_CACHE` | `CUDNN_FRONTEND_COMPILED_CACHE=/tmp/cu12_cache CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest quantize/batch_invariant -m L0 -q -rs` | 268 passed, 9 skipped (FlashInfer 16-bit MXFP4 reference skips) |
+| NVIDIA Graphics Device (SM100, cc 10.0, 148 SMs, driver 610.11) | same `cu13` stack (`CUDA_VERSION` 13.4) | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest quantize/batch_invariant -m L1 -q -rs` | 13 passed (placement sweeps + Lean build/axioms/conformance) |
+| Host + Lean 4 | Lean `leanprover/lean4:v4.15.0` (commit `11651562caae`) | `python -m pytest -n0 -q -rs -m "L0 or L1" quantize/batch_invariant/test_quant_lean.py` | 2 passed (1 L0, 1 L1) |
+
+Not covered at runtime here: SM103, SM107, and the `nvidia-cutlass-dsl==4.8.0` floor wheel (the local test environment
+has `4.8.1`; SM103 and SM107 remain unverified in [docs/operations/determinism.md](../../../docs/operations/determinism.md)).
+
+### SM100 D128 FP8 swap-AB in-launch reduction (2026-12-11 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through `test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce`, L0,
+and `::TestFp8ClusterReduceSweep`, L1) covers the SM100 per-tensor FP8 swap-AB decode tile
+(`sdpa_fwd_sm100_d128_fp8_swap_ab`) with `CLUSTER_K_REDUCE=1`. Forward only, through `pygraph.sdpa_fp8` with E4M3
+Q/K/V, unit scales, a FP16/BF16 O and a pinned engine and knob record. Each cell runs the two-launch and the in-launch
+form of one split count on the same inputs, checks each against the float64 reference of the E4M3-rounded inputs,
+then compares O and FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 8 | splits 2, 4 and 8; head ratios 8/1, 8/8 (unpacked), 16/2 and 32/4; pages 16 and 64 and a dense cache without length operands; BF16 and FP16 O; with and without Stats; a 512-key declaration; live lengths 0, 1, 64, 127, 128, 129, 1,000, 1,010 and 2,048 |
+| Element budget | 1 | 96 users x 32/4 heads, full 2,048-key caches, at 2, 4 and 8 chunks (1,179,648 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 8 chunks, one sequence alone, among 8, among 66, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate (each decline token), the engine
+row's declines (split 1 and 16, Amax, FP8 O, base-2 Stats, sink; each with the same set served without the knob) and
+that the heuristics set the knob only on sets the row admits, within the recorded 148-SM unit bounds, at the set's own split.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| NVIDIA DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 4 "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce" "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduceSweep" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 12 device cells and 166 CPU cells passed |
+| B200 (SM100, 148 SMs, 1000 W) | same | graph-replay benchmark, 8/1 heads, 1 query token, page 16, 512 to 4,096 keys, batches 1, 8 and 32, splits 2, 4 and 8 | raw O bytes of the two forms equal in all 18 cells (not a pytest run) |
+
+### GDP `open_chunk` slots (2026-12-11)
+
+`linear_attention/frost/test_gdp_determinism.py` has `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,
+V=64, three Householder steps, nonzero FP32 state pool rows): lengths 65, 17, 3, 192 and 22 fed through `open_chunk`
+slots in three packed calls that leave the sequences inside chunks and blocks, four executions from fresh slots (outputs,
+pool and buffer), against the one `call_invariant` call over the batch. `linear_attention/test_la.py` has 37 slot
+cases: a sequence of 1, 63, 64, 65, 187 and 400 tokens cut in two calls at 21, 22, 63, 64, 65 and 128, in up to 14 calls
+and one token per call, against its one call (outputs, pool row, the buffer row's live bytes); the control (a resume from
+the state alone equals the one call at tokens 64 and 128 and differs at 21 and 100); a packed batch at different positions
+against each sequence's own call; slot reuse; the position guard; positions on the device, with a position past the
+limit and a pool row outside the pool; one-token calls at every position of a block on what the first of them compiled;
+a CUDA-graph capture of a one-token call replayed over 137 positions with synchronization made an error; the declines.
+For the one-token step (a call of N tokens over N sequences): 200 tokens one per call from token 0 and behind calls of
+1 to 187 tokens (2 and 6 heads); every split point of a block's 192 rows (a call up to the split, three one-token
+calls, the rest); ten sequences at mixed positions (in front of a chunk's last row, on the tokens that straddle two
+chunks, on a block's last token, at position 0) against each sequence's own run and against a batch of three of them; a
+call whose `cu_seqlens` gives one sequence two tokens and the other none; 6, 10, 12, 20, 24, 40, 80 and 128 heads; a wrong
+position and a buffer of another layout version (NaN rows for that sequence alone, the slot invalid until position 0);
+4096 sequences. Seven cases on what a call refuses and on a busy device: a slot that two sequences of one call name
+(one-token calls of 3, 12 and 300 sequences and calls of five tokens of 3 and 300 sequences: NaN rows for both, the slot
+invalid until position 0, the other sequences and the slot the call did not name untouched); calls of several tokens
+inside a block while a second stream keeps the device busy, against the one call; a buffer that shares bytes with an
+operand and positions that are not integers (raised, nothing written). `linear_attention/frost/test_la_cpp_launcher.py`
+has the one-token call recorded and replayed from C++ at later positions. No golden is recorded for this form.
+
+The slots are read and written by the engine's kernels (`gdp_open_chunk_f16.py`, `gdp_step_f16.py`). The slot
+comparisons read the live bytes of a buffer row (`frost/common/gdp_slot.py`, `live_bytes`): what lies behind the open
+tokens is not specified.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0.51, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
+| B300 (SM103) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 51 passed |
+| B300 (SM103) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 51 passed |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
+| R100 (SM107) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
+| R100 (SM107) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 51 passed |
+| R100 (SM107) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
+
+The runs loaded this change's Python sources over the compiled package of the image, with `CUDNN_DETERMINISM_GOLDENS`
+unset. Not covered: the backward (unsupported, as for `call_invariant`) and FP16.
+
+### GDP `call_invariant` forward (2026-12-11)
+
+`linear_attention/frost/test_gdp_determinism.py` gains eleven fprop cases on `gated_delta_product(..., call_invariant=True)`,
+pinned to `gdp_step_frost` (BF16, two heads unless listed, K=128, V=64, three Householder steps, nonzero FP32 initial state,
+`batch_invariant=True`): `test_call_invariant_fprop` (lengths 65, 17, 3, 192, 22; reference, four executions, each sequence
+alone, the reversed batch, a duplicated first sequence), `test_call_invariant_many_work_items_fprop` (four sequences, more
+(sequence, head) items than SMs, eight executions) and `test_call_invariant_prefix` (the first 1, 21, 22, 63, 64, 65, 128,
+187 and 192 tokens of a 400-token sequence, run alone, against those rows of the whole call after four executions of it).
+No golden is recorded for this form.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0.51, Torch 2.17.0.dev20261208+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 45 passed, 2 skipped (the eleven cases above passed) |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py -k call_invariant` | 11 passed |
+
+Both runs loaded this change's Python sources over the compiled 1.34.0 package, with `CUDNN_DETERMINISM_GOLDENS` unset.
+Not covered: the backward (unsupported: every engine declines the backward of a `call_invariant` forward), FP16, SM107.
+The prefix cases also hold without `call_invariant` on these inputs, so they do not separate the two forms; the bytes of
+the two forms differ (`test_gdp_call_invariant_selects_the_step_engine` in `linear_attention/test_la.py`).
+
+### SM100 D128 single-Q in-launch reduction (2026-12-11 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through
+`test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) also covers the SM100 D128 single-Q split decode tile
+(`sdpa_fwd_sm100_d128_single_q`) with `CLUSTER_K_REDUCE=1`. Forward only, through `pygraph.sdpa` with a pinned engine
+and knob record; the standalone adapter declines the form on this tile. Each cell runs the two-launch and the
+in-launch form of one split count on the same inputs, checks each against the float64 reference, then compares O and
+FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 6 | splits 2, 3, 4 and 8; head ratios 32/2, 32/4, 64/4 and 128/8; 1, 2 and 4 query tokens; FP16/BF16; pages 16 and 32; causal and non-causal; a 4,096-key declaration with live lengths 4,096, 1,027, 0 and 1 and per-batch query lengths; live lengths 0, 1, 127, 128, 129, 1,000 and 2,048 at 8 chunks |
+| Element budget | 1 | 48 users x 2 tokens x 32/2 heads, full 2,048-key caches, at 2, 4 and 8 chunks (1,179,648 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 4 chunks, one sequence alone, among 8, among 64, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate, the heuristics rule over a
+grid of batches, query lengths, key lengths, head ratios and SM counts (marks only splits the plan list already holds,
+only within `FUSED_SINGLE_Q_UNIT_BOUND`, nothing on a 152-SM part), and the batch-invariant rows, which keep their
+ordered fixup and carry no such form.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.28.1.4, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce"` plus the decode, heuristics, placement and API-contract suites | 1762 passed, 2 skipped (the D256 suite and the D128 cells above among them) |
+
+Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
+the D128 form, and equality across split counts or with the unsplit plan (not expected).
+
+### SM120 THD-Q paged-KV per-tensor FP8 forward (2026-12-12 PT)
+
+`sdpa/frost/test_sdpa_fwd_fp8_sm120.py::test_fp8_sm120_thd_paged_determinism` runs `pygraph.sdpa_fp8` with E4M3 Q/K/V/O,
+fixed per-tensor scales, Stats and Amax_O, bottom-right causal, GQA 8/2, on the pinned FP8 general tile (engine 20542, unsplit,
+unpacked) at D64 page 16, D128 page 64 and D256 page 32. Six sequences (one empty, one single row, KV 33-3000) are built
+once as E4M3. O, Stats and Amax_O bytes replay over fresh pools; each sequence's O and Stats bytes are unchanged alone,
+packed with neighbours, reordered, duplicated, and with its pages moved to other pool slots. Pool rows no sequence owns and
+the Q capacity hold FP8 NaN, and K and V take independent page tables. O and Stats past the packed tokens must stay untouched;
+the bound Q, pools, page tables, offsets, lengths and scales are checked for mutation after every launch. The
+float reference lives in `test_fp8_sm120_thd_paged` and its L1 sweep.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_sm120.py -k thd_paged` | 4 passed (three determinism cases and the L0 reference case) |
+
+Not covered: SM121, goldens (no golden record for this path yet), Amax_O across batch changes (a batch-wide max by
+definition), and concurrent-load replay.
+
+### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_split_determinism` runs the same harness with the KV
+walk split on engine 20544 and the partials folded by the packed combine (sink included): FP16 D128 unpacked M64/N64 at
+split 3 and BF16 D64 packed M128/N64 at split 2. A fixed split count fixes the reduction order, so replay, batch invariance
+(inserted, removed and reordered sequences) and goldens hold as in the unsplit sections below; goldens are
+`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-split{2,3}-sm120-m{64,128}.json` (two new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_split_determinism or thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 16 passed (the two cases above plus the fourteen below) |
+
+Not covered: SM121, and equality across split counts (the heuristic's split count follows the launch size, so a batch
+that changes the unit count may change the split and the bits; the fixed-split cases above pin it).
+
+### cc 8.6 half backward on the SM89 rows (2026-12-10)
+
+cc 8.6 backward moves from the SM80 row to `sdpa_bwd_sm89` and
+`sdpa_bwd_sm89_f16_d64`, and the wide body admits cc 8.6. No kernel changes;
+the suites of those rows run on cc 8.6 as they do on cc 8.9.
+
+- `sdpa/frost/test_sdpa_bwd_sm89.py`: the deterministic cells of
+  `test_graph_dense` (FP16 and BF16; head pairs 256/256, 192/128, 160/160,
+  200/136, 128/128 and 64/64; unmasked, causal, left window and bottom-right
+  window; with and without padding) execute three times and compare
+  dQ / dK / dV bytes after the FP64 reference;
+  `test_deterministic_replay_and_capture` (D256 GQA packed THD, bottom-right
+  causal with a left window) replays three times and then replays a CUDA Graph
+  on changed inputs. The deterministic cells of
+  `test_graph_thd_with_physical_origins` execute twice against the FP64
+  reference; they do not compare bytes between the two launches.
+- `sdpa/frost/test_sdpa_bwd_wide_sm80.py`:
+  `test_wide_deterministic_replay_batch_and_capture` and
+  `test_d576_deterministic_replay_batch_and_capture` run the replay, batch and
+  capture check at D512 and D576/V512 on `sdpa_bwd_sm89`, with
+  `test_wide_packed_graph_head_major_stats` and
+  `test_wide_dense_padding_windows_and_deterministic_request`.
+- `sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py` and
+  `test_sdpa_dense_cu_lengths.py` (forward, unchanged) ran on cc 8.6 for the
+  first time.
+
+| Device | Suite | Result |
+|---|---|---|
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_sm89.py -m "L0 or L1" -k "det1 or deterministic"` | 122 passed |
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_wide_sm80.py -k deterministic` | 9 passed, 6 skipped (the cc 9.0 / 10.x cases) |
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_dense_cu_lengths_determinism.py test_sdpa_dense_cu_lengths.py` | 146 passed |
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_sm89.py test_sdpa_bwd_wide_sm80.py -m "L0 or L1"`, every gradient against FP64 | 420 passed, 26 skipped (the cc 9.0 / 10.x cases) |
+| cc 8.0 (A100, 108 SMs) | the targeted set (last command below), L0 | 3817 passed, 1279 skipped; none failed |
+| cc 8.6 (RTX A6000, 84 SMs) | the targeted set (last command below), L0 | 3564 passed, 1532 skipped; none failed |
+| cc 9.0 (H100, 132 SMs) | the targeted set (last command below), L0 | 3747 passed, 1349 skipped; none failed |
+| cc 10.3 (B300, 148 SMs) | the targeted set (last command below), L0 | 4074 passed, 1032 skipped; none failed |
+| cc 10.7 | the targeted set (last command below), L0 | 3728 passed, 1378 skipped; none failed |
+| cc 12.0 (RTX 5090, 170 SMs) | the targeted set (last command below), L0 | 3929 passed, 1177 skipped; none failed |
+
+Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL
+4.8.1 (compiles with CUDA 13.4), TVM FFI 0.1.16. The cc 8.6 device ran driver
+620.70.10.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+python -m pytest -m "L0 or L1" -q -rs sdpa/frost/test_sdpa_bwd_sm89.py -k "det1 or deterministic"
+python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_bwd_wide_sm80.py -k deterministic
+python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py sdpa/frost/test_sdpa_dense_cu_lengths.py
+python -m pytest -m L0 -q -rs sdpa/frost/test_band_capabilities.py sdpa/frost/test_sdpa_backend_guard.py \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py sdpa/frost/test_sdpa_bwd_d128_accum_explicit_engines.py \
+  sdpa/frost/test_sdpa_bwd_d192_sm100.py sdpa/frost/test_sdpa_bwd_d256_envelope_sm107.py \
+  sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py sdpa/frost/test_sdpa_bwd_d256_sm100.py \
+  sdpa/frost/test_sdpa_bwd_d512_explicit_engines.py sdpa/frost/test_sdpa_bwd_d512_sm107.py \
+  sdpa/frost/test_sdpa_bwd_dsl_sm100.py sdpa/frost/test_sdpa_bwd_dsl_sm120.py sdpa/frost/test_sdpa_bwd_heuristics.py \
+  sdpa/frost/test_sdpa_bwd_sm107_d256_contract.py sdpa/frost/test_sdpa_bwd_sm120_wide.py \
+  sdpa/frost/test_sdpa_bwd_sm89.py sdpa/frost/test_sdpa_bwd_thd_capacity.py sdpa/frost/test_sdpa_bwd_thd_sm120.py \
+  sdpa/frost/test_sdpa_bwd_thd_sm120_eligibility.py sdpa/frost/test_sdpa_bwd_wide_sm80.py \
+  sdpa/frost/test_sdpa_dense_cu_lengths.py sdpa/frost/test_sdpa_frontend_integration.py \
+  sdpa/frost/test_sdpa_fwd_d256_implementation_contract.py sdpa/frost/test_sdpa_fwd_heuristics.py \
+  sdpa/frost/test_sdpa_fwd_sm90_wide_implementation.py sdpa/frost/test_sdpa_fwd_thd_sm80.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_sdpa_native_admission_sm80.py \
+  sdpa/frost/test_sdpa_sm8x_sm110_parts.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_bwd_sm90.py \
+  sdpa/frost/test_sdpa_bwd_explicit_engines.py sdpa/frost/test_placement_table.py \
+  sdpa/frost/test_sdpa_bwd_prepared_sm80.py sdpa/frost/test_sdpa_bwd_thd_sm80.py \
+  sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py sdpa/frost/test_sdpa_bwd_thd_sm120_gqa.py \
+  sdpa/frost/test_sdpa_fwd_sm80_half_engines.py sdpa/frost/test_sdpa_fwd_placement.py \
+  sdpa/cutedsl/test_sdpa_bwd_sm80.py sdpa/torch
+```
+
+The targeted set is the SDPA test files this change touches, the suites of its rows, the shared contract suites
+and `sdpa/torch`. Every file gates its cases by compute capability; the skipped tests are the cases of the other
+parts. The cc 8.0, 8.6 and 9.0 runs are on the change as first committed; the cc 10.3, 10.7 and 12.0 runs include
+the later changes to the cc 12.x fused backward, the torch provider and the compile gates.
+
+Not covered here: batch reordering and duplication of the `sdpa_bwd_sm89`
+graphs up to D256 on either part (the wide checks cover them above D256);
+cross-runtime byte identity. These suites take no golden.
+
+### SM120 THD-Q paged-KV half forward, packed GQA (2026-12-09 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_packed_determinism` runs the same harness with the
+GQA group packed into the 128-row query tile (H8/KH2, 32 tokens per tile) on engine 20544: BF16 D64 N128 and FP16 D128 N64.
+The checks match the section below, window and sink included; goldens are
+`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-pack1-*-sm120-m128.json` (two new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 12 passed (the two cases above plus the ten THD cases below) |
+
+Not covered: SM121, packed THD at widths other than D64 / D128 (declined), and equality between packed and unpacked plans.
+
+### DeCo attention forward (2026-12-09 PT)
+
+`cudnn.ops.deco_attention_forward` (experimental; `python/cudnn/deco_attention/`), forward only. Operands come from
+`deco_attention_prepare_forward` once per sequence; batches are built from those bytes. The prepare step is not covered.
+Suite: [test_deco_attention_determinism.py](../deco_attention/cutedsl/test_deco_attention_determinism.py).
+
+| Check | Measured result |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent GPU work (`assert_replays`), 1 x 2048 x 2 | Matched bytewise |
+| Sequences of 1024 x 2 alone, packed as (0, 1, 2), (2, 0, 1) and duplicated (1, 1, 0), and beside a changed neighbor | Each row matched its alone bytes |
+| Warm K/V stage reuse (`assert_warm_stress`), 1 x 16384 x 8, 512 thread blocks, 128 refills per launch | 0 wrong of 3000 warm and 3000 poisoned launches; control failed 200 of 200 |
+| 400 replays of 1 x 16384 x 8 under the production default minus the switches that shorten the S load / next QK^T window (`test_replay_with_stretched_handoff`, L1) | Matched bytewise. At the pre-fix revision on B200: 400 of 400 launches differed |
+| Independent reference (FP32 attention over the dequantized operands, [numerics suite](../deco_attention/cutedsl/test_deco_attention.py)) | Relative L2 below 0.05 |
+| Hardware golden JSONs | None committed |
+
+The first CI run (GB200, 152 SMs) caught two cold launches that differed in one warp's 32 rows. The softmax released
+S to the next QK^T before its TMEM load had drained (the `relld` switch, now removed). On B200 the old default set
+missed 1 in 3,000 to 30,000 launches, and the stretched set with that release missed every launch; without it, 0 of
+30,000 in both sets. B300 (SM103, fused load-and-max) showed 0 of 30,000 with or without it.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, driver 615.71.10) | cuDNN 9.29.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 / CUDA 13.4 | `pytest -m "L0 or L1" deco_attention/cutedsl` | 24 passed, 1 skipped (the other-architecture decline) |
+| B300 SXM6 AC (SM103, 148 SMs, driver 620.70.10) | same | same | 24 passed, 1 skipped |
+| DRIVE P2021 (cc 10.0, 68 SMs, driver 595.71.05) | same | same | 24 passed, 1 skipped |
+| H100 NVL (SM90) | same | same | 6 passed (the declines), 19 skipped |
+| SM107 | Unsupported (declines before compiling) | | |
+
+### Small-spatial dense convolution forward
+
+`conv/frost/test_small_dense_determinism.py` pins complete public kernel and tuning-knob records
+while comparing output bytes. FP16 and BF16 replay checks cover all eleven
+configurations with fresh output and scratch storage under concurrent work.
+Batch checks cover all five kernel modules and both split-K configurations:
+the target sample runs alone, in larger batches, reordered, duplicated and
+beside changed neighbors. Each run also checks an independent numerical
+reference and bytewise input preservation.
+
+On SM100 and SM107, all 34 L1 cases pass. On SM90, the eight MMA L1 cases
+pass and the other 26 cases skip because their native modules require
+SM100/103/107. These results apply to the tested configurations; equality
+between different reduction configurations is not required. SM103 remains
+unverified locally. The engine is forward-only.
+
+L0 pins tree (16 lanes, vector8, four accumulators), pointwise (16 lanes,
+vector4) and MMA (one warp, 16 splits, epilogue vector1) per dtype. The MMA
+checks retain explicit SM90 coverage, where default placement keeps cuDNN first.
+Inputs have N=2, Ci=256, H=7, W=9 and
+bias, residual and ReLU; Co is 16 for tree and 24 otherwise. Tree and MMA use
+3x3 filters with padding 1; pointwise uses 1x1 with padding 0. Eight replays
+check fresh output/scratch, concurrent work, immutable inputs and an independent
+CPU FP64 reference before the golden check. Six golden cases pass on each of
+SM100/SM107; two pass on SM90, with four architecture skips. Reviewed runtime
+records contain six, six and two JSON files respectively. Each complete suite
+also passed in a fresh process with recording disabled and the candidate golden
+directory required. Strict revalidation against the copied repository paths
+passed on SM100/SM107 (six cases each) and SM90 (two cases, four architecture
+skips), with recording disabled.
+
+The public-knob revision reran the complete native suites: 425 passed on
+SM100 and SM107; 207 passed and 218 architecture skips on SM90. A second
+SM107 runtime (208 SMs, CUDA driver API 13040) initially lacked six baselines.
+Recording into a separate directory passed the independent reference and
+eight-replay checks; every input/output hash matched the existing SM107
+records. A fresh strict suite against that directory passed all 425 cases.
+The six additional runtime records preserve those original bytes and leave
+all prior records intact; they introduce no numerical baseline changes.
+
+The batch-independent policy and shared-harness revision uses semantic module
+and complete-knob test IDs. Its twenty golden-file changes are byte-identical
+renames; recording remained disabled throughout strict qualification.
+
+| Target | L0/L1 determinism passed / skipped | Focused small-dense passed / skipped |
+| --- | --- | --- |
+| SM100 | 42 / 0 | 474 / 0 |
+| SM107 | 42 / 0 | 474 / 0 |
+| SM90 | 10 / 32 | 254 / 220 |
+
+These runs used Python 3.12.5, cuDNN 9.29.0.41, CuTe DSL 4.8.0 with compiler
+CUDA 13.4, and Torch 2.14.1+cu130. SM100/107/90 had 148/208/132 SMs;
+their drivers were 610.43.03/615.71.09/620.70.10. Initial checks on different
+SM100/107 runtimes failed because their exact-runtime records were absent.
+Rechecks on the existing recorded runtimes passed without adding records;
+the failed attempts remain failures. SM100 was rechecked after its CUDA
+context recovered. SM103 remains unverified and follows the backend by default.
+The two automatic-placement cases skip on SM90, which always leaves the
+backend first. No cross-configuration byte-equality guarantee is added.
+
+From `test/python`:
+
+```bash
+python -m pytest -m L1 conv/frost/test_small_dense_determinism.py
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -m L0 conv/frost/test_small_dense_determinism.py -q -rs
+```
+
+The propagating-ReLU revision (2026-12-15) retains all finite golden bytes.
+`test_small_dense_numerics.py::test_auxiliary_nonfinite` adds one graph-path
+case per module and dtype for bias, residual and both, with and without ReLU.
+Disjoint channels check NaN, positive/negative infinity and finite controls
+against an independent CPU reference; these numerical checks do not assert
+NaN payload equality. The unchanged kernels failed all 30 ReLU cases while
+all 30 linear controls passed; the corrected kernels passed all 60 on SM100.
+
+Strict requalification used the runtime versions and SM counts above, with
+recording disabled and the existing repository goldens required:
+
+| Target | Determinism passed / failed / skipped | Focused suite passed / failed / skipped |
+| --- | --- | --- |
+| SM100 | 42 / 0 / 0 | 534 / 0 / 0 |
+| SM107 | 42 / 0 / 0 | 534 / 0 / 0 |
+| SM90 | 10 / 0 / 32 | 266 / 0 / 268 |
+
+The focused suite includes 60 nonfinite cases on SM100/107 and 12 on SM90;
+SM90 skips the 48 cases belonging to unsupported native modules. All skips
+in the table are architecture restrictions. SM103 remains unverified for
+this revision; backward remains unsupported. Commands from `test/python`:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+python -m pytest -n0 -m 'L0 or L1' -q -rs conv/frost/test_small_dense_determinism.py
+python -m pytest -n0 -m 'L0 or L1' -q -rs conv/frost/test_small_dense_*.py
+```
+
+Memcheck, racecheck and synccheck each passed all 44 configuration/dtype/suffix
+cells (88 numerical launches) on SM100/107 and all eight cells (16 launches)
+on SM90, without findings or skips. Good-memory controls passed; invalid-write
+controls exited with the requested error code. Native source hashes matched
+before and after each run.
+
+### Fused NVFP4 QDQ forward (2026-12-08)
+
+`cudnn.ops.nvfp4_qdq_forward` and `cudnn.ops.nvfp4_qdq_grouped_forward` (`python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py`, forward-only — no backward op). Every 1x16 block is owned independently by one thread, and the internal FP32 amax reduction (`amax=None` / `amaxes=None`) folds magnitudes with NaN-propagating unsigned integer max atomics and canonicalizes NaN payloads to `0x7FC00000`.
+
+| Check | Measured result (B200 SM100 & B300 SM103, 148 SMs) |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent GPU work (`assert_replays`); inputs unchanged | Matched bytewise across BF16/FP16, single explicit/auto-amax, grouped inline/chunked/auto-amax, and grouped `ptr_table` |
+| Row invariance (`135 x 256`, fixed `amax`: alone, reordered/duplicated `[129, 0, 129, 134, 17]`, mutated neighbor rows) | Matched bytewise |
+| Expert invariance (`E=12`, `64 x 256`: alone, inline-5 reordered/duplicated `[11, 0, 11, 7, 3]`, noisy `inf`/`-0.0` neighbors with auto-amax) | Matched bytewise |
+| Internal amax canonical NaN replay (`0x7FC1`/`0x7E01`/`0xFFFF` payloads, 8 replays) | `0x7FC00000` bytewise on every replay |
+| CUDA Graph capture and mutated-input replay (single auto-amax, inline `E=4`, chunked `E=10`, `ptr_table` `E=10`) | Matched eager execution bytewise |
+| Independent references (standalone PyTorch reference; live Transformer Engine `NVFP4Quantizer` when installed with 4over6 support) | Zero-tolerance `uint16`/`int32` bit-exact across standard NVFP4 and full Four Over Six matrix (`e4m3_max in {256, 448}`, `MAE`/`MSE`, exact and FP16 error); TE test ran and passed on both B200 and B300 runtimes (skips when TE or its 4over6 arguments are unavailable) |
+| Hardware golden JSONs | None committed — every distinct numerical path is pinned bit-for-bit (`uint16`, zero tolerance) against the standalone pure-PyTorch reference in every environment (plus live Transformer Engine when installed with 4over6 support) |
+
+Configurations tested: BF16 and FP16; standard NVFP4 (`std_e448`) and all 8 Four Over Six combinations (`e4m3_max in {256, 448}`, `MAE`/`MSE`, `error_use_fast_math in {False, True}`); 16-byte and 32-byte pointer alignment.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| NVIDIA B200 (SM100, 148 SMs, driver `580.178.04`) | PyTorch `2.14.1+cu130`, CUDA `13.0`, cuDNN `92400`, CuTe DSL `4.8.0` / CUDA `13.4`, image `radixark/miles:dev-202612080746` | L0: `358 passed, 450 deselected`; L0+L1: `808 passed, 0 failed, 0 skipped` |
+| NVIDIA B300 SXM6 AC (SM103, 148 SMs, driver `595.91.07`) | PyTorch `2.14.1+cu130`, CUDA `13.0`, cuDNN `92400`, CuTe DSL `4.8.0` / CUDA `13.4`, image `radixark/miles:dev-202612080746` | L0: `358 passed, 450 deselected`; L0+L1: `808 passed, 0 failed, 0 skipped` |
+| SM107 (Rubin) | Unverified at runtime in author environment | Compile-only verified (`sm_107a`: 40/40 specializations) |
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python3 -m pytest -q -rs -m L0 quantize/cutedsl/test_nvfp4_qdq.py
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python3 -m pytest -q -rs -m "L0 or L1" quantize/cutedsl/test_nvfp4_qdq.py
+```
+
+Not covered here: SM107 runtime execution in the author's environment (marked unverified in [docs/operations/determinism.md](../../../docs/operations/determinism.md)) and backward (NVFP4 QDQ is a forward-only op; QAT callers supply an identity straight-through estimator).
+
+### SM120 THD-Q paged-KV half forward (2026-12-07 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_determinism` runs the compact THD batch harness of
+`native_d64_paged_thd_determinism.py` (`arch="sm120"`) on engine 20544 with the query tile pinned: FP16 D64 M64/N64,
+BF16 D128 M128/N64, BF16 D64 M128/N128 and FP16 D128 M64/N128; H8/KH2, page 16 over 17-block tables, causal bottom-right
+with a 73-token left window and a sink, unsplit and unpacked. Each case compares O and Stats bytes across repeat execution,
+reordered and duplicated sequences (up to 129), a sequence alone, empty sequences and changed neighbors, checks
+untouched capacity tails and inputs, checks a float64 reference, and compares against a runtime-keyed golden
+(`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-sm120-m{64,128}.json`, four new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k thd_determinism` | 4 passed |
+
+Not covered: SM121, split THD-paged plans (declined), FP8 K/V under THD queries (declined) and
+equality across different query tiles.
+
+### SM120 THD-Q paged-KV half forward past D128 (2026-12-08 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_wide_determinism` runs the same harness with an
+independent V width: BF16 D192/V128 M128/N64, FP16 D192/V128 M64/N128, BF16 D192 M64/N64 and FP16 D256/V128 M128/N64 on
+engine 20544, and BF16 D256 M64/N64 and FP16 D256 M128/N64 on engine 20537 (the D256 tile's page-box TMA loads). The
+checks match the section above; goldens are `9e65719bf18ebccb/sdpa-half-d{192,256}v128-thd-paged-*` and
+`sdpa-half-d{192,256}-thd-paged-*` (six new files, recorded with `CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_wide_determinism or thd_determinism"` | 10 passed (the six cases above plus the four D64 / D128 cases) |
+
+Not covered: SM121, split plans and mixed FP8 pages on the D256 tile (declined), and equality across query tiles.
+
+### SM100 / SM103 batch-invariant forward with FP8 K/V at D256 (2026-12-11 PT)
+
+`sdpa/frost/test_sdpa_fwd_bi.py::test_fp8_kv_d256_phases_plans_and_descales` runs E4M3 K/V under BF16 Q/O and E5M2
+K/V under FP16 Q/O at D256 on engine 20574's two-CTA lookahead placement. It compares O and Stats bytes across dense,
+paged (dense-Q and THD-Q) and ragged THD layouts, prefill, chunked prefill and decode phases, and every plan with a
+repeat; with per-tensor `descale_k` / `descale_v` every plan stays within tolerance of an FP64 reference over the scaled
+K / V. RED controls on B200: dropping the O-side descale fails the descale check (max error 1.95 vs 0.02), and dropping
+the V tail zeroing fails the byte comparison (NaN rows).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py determinism_goldens` | 808 passed, 22 skipped |
+| B300 (SM103, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | same | 806 passed, 24 skipped |
+
+Not covered: per-(token, KV head) scales at D256, bias or key masks with FP8 K/V at D256 (declined), SM90 D256. NVFP4 K/V at D256: see below.
+
+### SM100 / SM103 batch-invariant forward with NVFP4 K/V at D256 (2026-12-15 PT)
+
+Engine 20574's lookahead pair takes FP4_E2M1 K/V with E4M3 block scales at D256: each raw slab holds packed e2m1 bytes,
+and the load warp stages the tile's block scales beside it, zero for a dead key. `sdpa/frost/test_sdpa_fwd_bi.py` runs
+`test_nvfp4_kv_phases_agree[256]` (every phase, storage form and V-scale layout stores the dense prefill's bytes, within
+tolerance of FP64 over the dequantized, descaled K / V), `test_nvfp4_kv_decodes_every_code_and_scale[256]` (all 16 E2M1
+codes under every positive finite E4M3 scale) and `test_low_bit_kv_skips_pages_before_the_window[nvfp4-256-*]` (NaN codes
+and scales in the pages before the window). RED control on B200: with the scales of pages before the window read instead
+of zero-filled, the page-16 case stores different O bytes at (request 0, token 511).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` | 219 passed, 31 skipped |
+| B300 (SM103, 148 SMs) | same | same | 219 passed, 31 skipped |
+
+Not covered: per-(token, KV head) scales at D256, ragged K/V (declined for NVFP4 at every head dim), SM90 D256.
+
+### SM100 / SM103 batch-invariant D256 chunk split on the lookahead pair (2026-12-16 PT)
+
+Engine 20574 offers `KV_CHUNK_SPLIT=1` under dense or padded Q: one absolute 512-key chunk per CTA pair, stored
+unnormalized (O in FP32, the scaled maximum and the row sum in two Stats planes, the init state for an empty chunk) for
+the class's ordered fixup, the same fixup 20573's splits use. Where that split overfills a wave of CTA pairs, it also offers
+`KV_CHUNK_SPLIT=2`: each pair walks a run of consecutive chunks and stores each chunk's state as it finishes, so the
+fixup reads the same partials. `sdpa/frost/test_sdpa_fwd_bi.py` runs
+`test_d256_lookahead_split_matches_the_fused_rows` (half, FP8 and NVFP4 K/V: decode offers the one-chunk split and the walk on the
+lookahead pair, multi-token decode the split, and every plan stores the dense prefill's bytes) and `test_nvfp4_kv_scale_slabs_under_warm_stress`
+(a fixed NVFP4 plan refilling its packed and scale slabs 1587 times per launch against the same plan over half K/V
+holding the dequantized values: 0 wrong of 3000 warm and 3000 poisoned launches, cluster-2 control 200 of 200). The
+D256 low-bit tests that iterate every plan (`test_nvfp4_kv_phases_agree[256]`, `test_fp8_kv_d256_phases_plans_and_descales`,
+`test_low_bit_kv_skips_pages_before_the_window[nvfp4-256-*]`) cover the split plans as well.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "nvfp4_kv_scale_slabs or d256_lookahead_split or every_plan_matches or split_fixup or fp8_kv_raw_slots"` | 15 passed |
+| SM100 (148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "256 and (nvfp4 or fp8 or lookahead or e4m3 or low_bit or token_head)"` | 11 passed, 1 skipped |
+| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "256 or split or walk or every_plan"` | 66 passed, 4 skipped |
+| B300 (SM103, 148 SMs) | same | same, before the launch-grid admission test was added | 61 passed, 4 skipped |
+
+Not covered: the split under THD Q (declined: THD runs the fused fold), SM107 (its class has no D256 placement),
+per-(token, KV head) scales at D256.
+
+### SM100 / SM103 FP8 K/V at D256: two raw slabs, the strided widening and a second widening warp (2026-12-14 PT)
+
+Engine 20574 widens each raw FP8 half tile with the strided converter, split between the load warp and the store warp,
+from one of two 16 KiB raw slabs (K, V) so the next fill's TMA overlaps the widening; the store warp hands each slab back
+to the load warp's TMA through its own barrier. `test_fp8_kv_d256_phases_plans_and_descales` also compares the FP8 rows
+with the half rows over the widened K/V byte for byte. `test_fp8_kv_raw_slots_under_warm_stress[256]` refills the slabs
+under its packed plan (1136 CTAs, 7.7 per SM, 1587 refills per launch) against the half rows over the widened K/V as an
+independent reference, with a cluster-2 control: 0 wrong of 3000 warm and 3000 poisoned launches, control 200 of 200.
+`test_fp8_kv_d256_keyless_row_between_live_rows` stores `O = +0` and the sink logit as Stats for a keyless request
+between live requests of odd and even KV-tile counts, which keep their isolated bytes. compute-sanitizer racecheck and
+synccheck report no hazard or error over every plan of a paged prefill with descales and V tails and a dense prefill. The
+35 half lookahead renderings (FP16 and BF16) compile to develop's cubins on sm_100a and sm_107a. On sm_100a every
+raw-slab load of the 32 FP8 renderings, and of the 16 BF16 ones widened through FP16 (the lowering below CUDA 13.2), in
+both widening warps, is read before the next arrive, branch or fence, and fenced before the slab's next TMA fill.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.28.1, Torch 2.13.0+cu130, CuTe DSL 4.8.1 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k 256` | 26 passed, 4 skipped (the SM90 gather case, the FP8 D256 decline outside SM100 / SM103, and the two half D256 goldens unrecorded for this runtime) |
+| B200 (SM100, 148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py` | 94 passed |
+| B200 (SM100, 148 SMs) | same, BF16 widened through FP16 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "fp8_kv_d256 or fp8_kv_raw_slots_under_warm_stress"` | 6 passed, 1 skipped (the FP8 D256 decline outside SM100 / SM103) |
+
+Not covered: SM103 (unverified), and the CUDA 12 DSL itself (the through-FP16 lowering ran on the CUDA 13.4 compiler).
+
+### SM100 / SM103 FP8 K/V on the D256 swap-AB decode placement (2026-12-15 PT)
+
+Engine 20573 takes E4M3 / E5M2 K/V with per-tensor `descale_k` / `descale_v` at D256 over pages of at least 8 keys. The
+TMA warp loads each raw tile as two 64-key halves into five 16 KiB raw slots; four converter warps widen K halves into
+TMEM, where the S MMA reads its A operand, and V halves into a two-stage ring of V tiles, and hand each slot back through
+its own barrier after an async-proxy fence. `test_fp8_kv_d256_phases_plans_and_descales` checks that the decode phase
+leads with a swap-AB plan and offers the fused plan, `KV_CHUNK_SPLIT=1` and the persistent walk, and compares every plan's
+FP8 rows with the half rows over the widened K/V byte for byte. `test_swap_ab_sixteen_live_rows[256-16-e4m3_kv]` covers
+units of 9 to 16 live rows, and `test_every_advertised_decode_plan_builds[256-e4m3]` every advertised plan.
+`test_fp8_kv_swap_raw_slots_under_warm_stress` refills the raw slots on the fused plan (296 CTAs, 2 per SM) and on the
+persistent walk (592 CTAs, 4 per SM), 7104 half-slot refills per launch, against the half rows over the widened K/V as an
+independent reference: 0 wrong of 3000 warm and 3000 poisoned launches on each, control 200 of 200.
+`test_fp8_kv_swap_declines_key_mask_and_gathered_pages` checks that a `key_mask` and pages of 2 keys raise. Every plan of
+a paged decode stores the half rows' bytes at pages of 16, 64 and 128 keys. compute-sanitizer racecheck and synccheck
+report no hazard or error over every plan of one-token and four-token paged decode graphs with descales and partial pages. The 69
+half swap-AB renderings (FP16 and BF16) compile to develop's cubins on sm_100a and sm_103a. In the SASS of the 24 FP8
+renderings per dtype and arch, and of the 24 BF16 ones widened through FP16, every raw-slot load is read before the next
+arrive, branch or fence, and fenced before the slot's release; removing the fences is reported for all 32 raw-slot loads,
+and moving the V release above its widening for its 16, in each of 6 renderings.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.28.1, Torch 2.13.0+cu130, CuTe DSL 4.8.1 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` | 210 passed, 30 skipped, 10 failed (develop fails the same 10 on this machine: THD `key_mask`, ragged per-key scales, the PDL launch check) |
+| B200 (SM100, 148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_sdpa_fwd_decode_d256_sm107.py sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_sdpa_fwd_pointer_abi.py sdpa/frost/test_sdpa_native_dense_binding.py sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py` | 1988 passed, 151 skipped |
+| B200 (SM100, 148 SMs) | same, BF16 widened through FP16 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "fp8_kv_d256 or fp8_kv_swap or sixteen_live_rows or every_advertised_decode_plan_builds"` | 30 passed, 1 skipped |
+
+Not covered: SM103 hardware (sm_103a compile and SASS checks only), and the CUDA 12 DSL itself.
+
+### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
+
+`sdpa/frost/test_sdpa_fwd_bi.py` runs its FP8 K/V cells on engine 20571's 64 x 64 three-warpgroup placement: E4M3 and
+E5M2 K/V under FP16 and BF16 Q/O at D64 and D128, with and without per-tensor `descale_k` / `descale_v`. The cells
+compare O and Stats bytes across dense, nonpaged THD and paged (dense-Q and THD-Q) layouts, prefill, chunked prefill
+and decode phases, split and fused plans, rebinding descales per call, and a warm-stress run over the raw K/V slots;
+outputs stay within the usual tolerance of an FP64 reference. The warm-stress control's unsafe twin failed 200 of 200
+launches.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -rs -k fp8 sdpa/frost/test_sdpa_fwd_bi.py` | 24 passed, 18 skipped (per-(token, KV head) scales, per-key FP8 and NVFP4 K/V: SM100 / SM103 only) |
+
+The D128 body's 128 x 128 placement takes the same FP8 K/V at exact (128, 128): `test_d128_placement_matches_the_class`
+compares its O and Stats bytes with the 64 x 64 placement's for every plan the note offers (E4M3 and E5M2, FP16 and BF16;
+`pytest -m L0 -rs -k "fp8 or d128_placement" sdpa/frost/test_sdpa_fwd_bi.py`: 31 passed, 18 skipped, same skips).
+
+Not covered: H100 SXM / H200, pages under 8 keys and bias with FP8 K/V (declined).
+
+Per-(token, KV head) FP32 `descale_k` / `descale_v` on the same placement (2026-12-09 PT): the token_head cells store the
+dense prefill's O and Stats bytes across a reversed batch, paged K/V (pages 8, 16, 64), chunked prefill, decode and
+multi-token decode over dense and paged K/V, THD prefill and decode over paged K/V, and fused and split plans; unit
+scales store the bytes of the same graph without scales; pages wholly before a left window hold NaN codes and scales and
+change no byte. Outputs stay within the usual tolerance of an FP64 reference over the scaled K/V.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -rs sdpa/frost/test_sdpa_fwd_bi.py` | 89 passed, 65 skipped (architecture and format guards) |
+
+Not covered: H100 SXM / H200, and per-tensor `descale_v` together with per-key scales (declined). Packed (non-paged) THD K/V: below.
+
+The same per-key scales over ragged (packed THD) K/V on SM100 / SM103 (2026-12-11 PT): each scale tensor carries its
+K / V port's ragged offset, so the scales follow the K / V rows. The token_head cells store the dense prefill's O and
+Stats bytes for THD prefill over ragged K/V, the same at independent K, V, Q and O origins over a reversed batch,
+chunked THD prefill over ragged K/V and THD decode over ragged K/V. A scale tensor with its own or no ragged offset is
+refused. With the kernel's origin lookup disabled, the independent-origins phase fails (NaN O at request 3), so the
+phase checks the origins.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.30.0 dev, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py determinism_goldens` | 798 passed, 22 skipped |
+| B300 SXM6 AC (SM103, 148 SMs) | cuDNN 9.30.0 dev, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | same | 796 passed, 24 skipped |
+
+Not covered: block (NVFP4) scales over ragged K/V (declined).
+
+The same per-key scales over ragged (packed THD) K/V on SM90 (2026-12-13 PT): the K converter warp reads each sequence's
+scale rows at K's and V's token origins (the cu prefix, or each port's ragged offset), and the token_head cells store the
+dense prefill's O and Stats bytes for the same four ragged phases as on SM100 / SM103, on engine 20571's 64 x 64
+placement. Two controls fail the phase test on bytes: scale rows at the compact cu prefix instead of the ports' origins
+(the independent-origins phase differs at request 3), and scale rows with no origin (the first ragged phase differs at
+request 1).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py determinism_goldens` | 770 passed, 75 skipped |
+| H200 NVL (SM90, 132 SMs) | cuDNN 9.30.0 dev, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | same | 770 passed, 75 skipped |
+
+Not covered: H100 SXM, block (NVFP4) scales over ragged K/V (declined).
+
+FP4_E2M1 K/V with E4M3 block scales and per-tensor `descale_k` / `descale_v` on the same placement (2026-12-09 PT): the
+NVFP4 cells at D64 and D128 store the dense prefill's O and Stats bytes across a reversed batch, paged K/V (pages 8, 16,
+64; plain and 4-token-swizzled V scales), chunked prefill, decode and multi-token decode, THD prefill and decode over
+paged K/V, and fused and split plans; keys outside a request and pages wholly before a left window (NaN codes and
+scales) change no byte. Outputs stay within the usual tolerance of an FP64 reference over the dequantized, descaled K/V;
+a single visible key stores every E2M1 code under every positive finite E4M3 scale exactly, in FP16 and BF16.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -rs -k nvfp4 sdpa/frost/test_sdpa_fwd_bi.py` | 21 passed, 3 skipped (SM100 / SM103-only cells) |
+
+Not covered: H100 SXM / H200, pages under 8 keys and the 128 x 128 placement with NVFP4 K/V (declined).
+
+### Half backward head pairs below the native geometries, and the wide body on cc 8.0 / 8.9 / 9.0 (2026-12-07)
+
+Three backward rows serve head pairs they did not serve before and cc 9.0 gains
+a two-subgroup row; each joins the existing parametrized suite of its body.
+
+- `sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py` gains 8 L0
+  cases on engine 20638 (`sdpa_bwd_sm107_d256_envelope`, cc 10.7), FP16 and
+  BF16: head pairs 96/96 (GQA) and 64/128 (MHA) without a bias, 128/128 (GQA)
+  with one bias value per cell in the input dtype, 160/160 (MHA) with one FP32
+  bias value per key row. It gains 2 L0 cases on engine 20607 at 64/128 (MHA),
+  a value head wider than the query head. Shape and checks are those of the
+  existing fixed-record cases: causal S 257, 8 replays, batches `[0, 1, 2]`,
+  `[2, 0, 1]` and `[0, 0, 2]`, a changed neighbor gradient, the input-mutation
+  comparison, an FP64 reference and the golden.
+- `sdpa/frost/test_sdpa_bwd_wide_sm80.py::test_wide_deterministic_replay_batch_and_capture`
+  runs the SM120 wide suite's replay, batch and capture check
+  (`check_deterministic_replay_batch_and_capture`) on the cc 8.0 and cc 8.9
+  rows and on `sdpa_bwd_sm90_f16_two_subgroup` (cc 9.0), FP16 and BF16: D512 GQA, bottom-right causal with a left window, packed
+  THD with a deterministic request; batches of 1, 3 and 129 sequences, three
+  replays each, and a changed-neighbor CUDA Graph replay. It takes no golden.
+  `test_d576_deterministic_replay_batch_and_capture` runs the same check at
+  D576/V512, the body's second geometry, on those rows, on
+  `sdpa_bwd_sm100_f16_two_subgroup` (cc 10.0, 10.3, 10.7) and on
+  `sdpa_bwd_sm120_f16_two_subgroup` (cc 12.0, 12.1).
+  `test_two_subgroup_deterministic_replay_batch_and_capture` runs it at D64 and
+  D256, the body's flavor tiles, on `sdpa_bwd_sm90_f16_two_subgroup` and
+  `sdpa_bwd_sm100_f16_two_subgroup`, which serve every pair up to D256 on
+  cc 9.0, 10.0, 10.3 and 10.7.
+- Packed graphs up to D256 on `sdpa_bwd_sm120_f16_two_subgroup` serve
+  `D_V > D_QK`, sliding windows and `attn_scale <= 0`.
+  `sdpa_bwd_sm120_f16_fused` serves `attn_scale <= 0` on its mask-after-exp2
+  variant; its negative-scale replay is in the SM120 fused backward section at
+  the top of this report. The zero-scale arm takes no golden:
+  `test_sdpa_bwd_dsl_sm120_deterministic_bitwise_zero_scale` replays a causal
+  D64 graph three times under a deterministic request, compares dQ / dK / dV
+  bytes and checks the first run against the reference gradients;
+  `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks the default route's values
+  at a zero scale, and at a negative one on a partial last key tile and at D256.
+- Packed graphs up to D256 on `sdpa_bwd_sm120_f16_two_subgroup` take a
+  deterministic request (they declined it before): the ordered dQ route of the
+  shared SM80 body, as on the cc 8.6 / 8.9 rows.
+  `sdpa/frost/test_sdpa_bwd_sm120_wide.py::test_packed_up_to_d256_deterministic_replay_batch_and_capture`
+  runs the wide suite's replay, batch and capture check at D64 and D256, FP16
+  and BF16; it takes no golden.
+- The wide body serves a value head wider than the query head (`D_V > D_QK`
+  with `D_V` above 256, up to 512) on every part that runs it; it declined such
+  a pair before, and the kernel is unchanged.
+  `sdpa/frost/test_sdpa_bwd_wide_sm80.py::test_wide_value_head_wider_than_query_head_deterministic_replay_batch_and_capture`
+  runs the wide suite's replay, batch and capture check at D256/V512, FP16 and
+  BF16, on each part's row; it takes no golden.
+- `sdpa/frost/test_sdpa_fwd_thd_sm80.py` runs on cc 9.0, 10.0, 10.3, 10.7 and
+  12.x through `sdpa_fwd_prefill_sm80_later_parts`, the SM80 forward bodies
+  compiled for the part. Its replay cases
+  (`test_graph_thd_nonpositive_scale_and_replay`,
+  `test_graph_thd_independent_pitches_rebind_replay`) compare repeated
+  executions bytewise; it takes no golden.
+- `sdpa_bwd_sm120_f16_fused` serves `D_V > D_QK` on the equal geometry of the
+  value width (`test_sdpa_bwd_dsl_sm120_value_head_wider_than_query_head`,
+  gradients against the suite's FP32 reference); the fused kernel is unchanged.
+
+| Device | Suite | Result |
+|---|---|---|
+| cc 10.7 (208 SMs) | D256 implementation suite | 28 passed, 18 skipped (the cc 10.0 cases) |
+| cc 10.0 (148 SMs) | D256 implementation suite | 26 passed, 20 skipped (the cc 10.7 cases) |
+| cc 8.0 (A100, 108 SMs) | `test_sdpa_bwd_wide_sm80.py -k wide_deterministic_replay` | 2 passed |
+| cc 8.9 (L40S, 142 SMs) | `test_sdpa_bwd_wide_sm80.py -k wide_deterministic_replay` | 2 passed |
+| cc 9.0 (H100 NVL, 132 SMs) | `test_sdpa_bwd_wide_sm80.py -k wide_deterministic_replay` | 2 passed |
+| cc 8.0, 8.9, 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k d576_deterministic` | 2 passed on each |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_wide_sm80.py -k d576_deterministic` | 2 passed |
+| cc 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k two_subgroup_deterministic` | 4 passed on each |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k test_deterministic_replay` | 2 skipped at the golden comparison, after the replay, batch and capture byte checks (no golden of this runtime) |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k packed_up_to_d256_deterministic` | 4 passed |
+| cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k value_head_wider_than_query_head_deterministic` | 2 passed on each |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_wide_sm80.py -k value_head_wider_than_query_head_deterministic` | 2 passed |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_dsl_sm120.py`, `test_sdpa_bwd_sm120_wide.py`, `test_sdpa_bwd_thd_sm120.py`, `test_frost_sdpa_bias_sm120_determinism.py` | all passed or skipped at a golden comparison; none failed |
+
+Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL
+4.8.1 (compiles with CUDA 13.4), TVM FFI 0.1.16.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py
+python -m pytest -m L0 -q sdpa/frost/test_sdpa_bwd_wide_sm80.py -k deterministic_replay
+```
+
+The D256 suite was run recording into a scratch directory so that a case
+reports its byte checks as passed; no golden of this runtime is committed, and
+a normal run of the new cases skips at the golden comparison after the byte
+checks.
+
+The cc 10.3 device is a B300 (148 SMs) with the same software.
+
+Not covered here: SM121 execution of the changed code; an SM120 golden of the
+RTX 5090 runtime; SM103 execution of the D256-geometry cases; packed THD pairs of the 20607 and
+20638 envelopes; general batch invariance of the D256-geometry rows;
+cross-runtime byte identity.
+
+### SM100 packed THD FP8 pair backward (2026-12-02 PT)
+
+Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and
+the four FP32 amax scalars. The pair has no cross-CTA reduction (each kernel owns its output tiles; the amax folds are
+maxima). Every graph in the suite sets `use_deterministic_algorithm`, which the row serves on the pair for packed graphs.
+
+| Check | Measured result (P2021, cc 10.0, 68 SMs) |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent work; inputs (including NaN-poisoned gaps) unchanged | Matched bytewise |
+| Lengths 0, 1, 127, 128, 129, 300, 517 alone, packed, reordered, with removed, duplicated and changed neighbours, other gaps, one declared envelope | Each sequence matched its alone bytes |
+| CUDA Graph captured on one batch, replayed after writing a reordered batch (payloads, Stats, lengths, offsets) into its buffers | Matched an eager execute bytewise |
+| Independent reference ([oracle suite](../sdpa/frost/test_sdpa_bwd_fp8_thd_pair_sm100.py)) | Every sequence bitwise equal to the dense pair on that sequence alone; amax equal to the max over the dense runs; the D64 dense pair within 5 % relative L2 of the dense accumulation engine |
+| Strict goldens | Recorded into a new directory on B200, B300 and cc 10.7, then compared in a separate process; only the new files were added |
+
+Configurations: D128 GQA 8/2 causal BF16, D128 MHA 4/4 unmasked E4M3, D64 GQA 8/2 causal with a 128-key window FP16. On
+the P2021 (cuDNN 9.30.0, CuTe DSL 4.8.0, PyTorch 2.14.1+cu130) 9 cases passed and the 3 golden cases skipped with no
+golden for this runtime. The kernels refill shared-memory stages within a launch; no `warm_stress` case was added, so that
+coverage gap remains.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| B200 (SM100, 148 SMs) | `c8aefc970ef3af15` | 12 passed recording, 12 passed re-checking (3 goldens) |
+| B300 (SM103) | `98a778ce33bb9402` | 12 passed recording, 12 passed re-checking (3 goldens) |
+| cc 10.7 (208 SMs) | `aa97de087283f297` | 8 passed, 4 skipped (the D64 / windowed THD pair is not served on cc 10.7) recording and re-checking (2 goldens) |
+
+All three lanes ran cuDNN 9.30.0 nightly, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130. These are tested-configuration results;
+general batch invariance is not claimed.
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -q -rs -m L0 sdpa/frost/test_sdpa_bwd_fp8_thd_pair_determinism.py
+```
+
+Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.
+
+### JAX sparse indexer backward: BSHD and packed THD (2026-11-23)
+
+On B200 (SM100), cuDNN 92700, CuTe DSL 4.8.0 and JAX 0.12 development
+builds, the focused DSA/compressor files passed 17 cases before the THD
+extension. The final backward selection passed 11 cases without skips,
+including six packed THD cases with clipped/unclipped gradients, unequal
+and empty segments, poisoned capacity and independent JAX KL gradients.
+Validation used source baseline `3b7cd6ca` plus this change.
+
+From `test/python`:
+
+```bash
+python -m pytest deepseek_sparse_attention/jax/test_dsa_jax.py compressed_sparse_attention/jax/test_csa_compressor_jax.py -v
+python -m pytest deepseek_sparse_attention/jax/test_dsa_jax.py -k indexer_backward_jax -v
+```
+
+The THD cases verify raw-byte replay of dQ/dWeights with fresh input buffers
+and numerical replay of atomic FP32 dK. The underflow case checks unchanged
+default clipping and small-case raw-byte replay of all three gradients.
+Input preservation is bytewise, including deliberately poisoned BF16 NaNs.
+These cases do not establish general atomic-dK bitwise replay, batch
+invariance or other GPU targets; those remain unverified. No goldens changed.
 
 ### SM107 packed D192/V128 forward
 
@@ -19,6 +1109,121 @@ with physical widths 160/96 inside the D192/V128 tile. The BF16 dense
 test checked every head against the CPU oracle and stressed the same two-stage
 KV ring for 512 warm and 512 poisoned launches. This suite qualifies forward.
 [Regression suite](../sdpa/frost/test_sdpa_d192_pack_split_sm107.py)
+
+### SM100 forward bias / KV mask and D256 backward envelope / bias (2026-12-01)
+
+`sdpa/frost/test_sdpa_bias_sm100_determinism.py` adds 12 L0 forward-only cases
+for the additive bias and the boolean per-key KV mask on the three SM100 bodies
+that read the bias from global memory: `sdpa_fwd_sm100_d128_multi_q` (20535),
+`sdpa_fwd_sm100_d192_multi_q` (20531, D192/V128) and
+`sdpa_fwd_sm100_d256_lookahead` (20519). Each case runs `pygraph.sdpa` with the
+row's unsplit plan selected by name, so another provider cannot serve it.
+
+- Cases: the bias alone, unmasked, in FP16 and BF16 (6); in BF16 under the
+  top-left causal mask, the KV mask alone and the bias with the KV mask (6).
+- Shape and inputs: B 3, 4/2 heads (GQA, unpacked), S_q 129, S_kv 264, a
+  272-column bias buffer. Bias row 0 is `-inf` (a keyless row: O = 0, Stats =
+  `-inf`) and a tenth of the other cells are `-inf`. The mask keeps key 0 and
+  drops three keys in ten. The last Q tile holds one row and the last KV tile
+  eight keys.
+- Checks: 4 replays under concurrent GPU work, an FP64 reference, then sequence
+  0 alone, reordered and duplicated with changed neighbors (Q/K/V scaled by
+  -0.5, the bias by 0.5, the mask flipped), each with 3 replays and a captured
+  CUDA Graph replay, and the golden.
+- No warm stress case: the bias and the mask are read from global memory and
+  stage nothing in shared memory.
+
+`sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py` gains 8 L0
+backward cases on engine 20607 (`sdpa_bwd_sm100_d256`), FP16 and BF16: head
+pairs 96/96 (GQA) and 200/192 (MHA), served on the 256/256 geometry, without a
+bias; 256/256 (GQA) with one bias value per cell in the input dtype; 160/160
+(MHA) with one FP32 bias value per key row, its query axis declared with stride
+0. A third of the bias entries are `-inf`; key 0 stays live. Shape and checks
+are those of the existing fixed-record cases: causal S 257, 8 replays, batches
+`[0, 1, 2]`, `[2, 0, 1]` and `[0, 0, 2]`, a changed neighbor gradient, the
+input-mutation comparison (the bias included), an FP64 reference and the golden.
+
+Runtime: a cc 10.0 device with 148 SMs (reported as "NVIDIA Graphics Device"),
+driver 595.71.05, PyTorch 2.12.1+cu130, CUDA 13.0, cuDNN 92700, CuTe DSL 4.8.0
+(compiles with CUDA 13.4). The goldens are in
+`4d17434c7d9a58e3/` (28 new files: 12 `sdpa_sm100_*_fwd_*` and 16
+`sdpa_bwd_fixed_20607_*`; the 8 existing SM100 cases of the backward suite had
+no golden for this runtime).
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D="sdpa/frost/test_sdpa_bias_sm100_determinism.py sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py"
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q -rs $D   # 28 passed, 12 skipped
+CUDNN_DETERMINISM_GOLDENS=<new directory> python -m pytest -m L0 -q -rs $D  # 28 passed, 12 skipped
+python -m pytest -m L0 -q -rs $D                                            # 28 passed, 12 skipped
+```
+
+The 12 skips are the Rubin-line cases of the backward suite; this host has no
+cc 10.7 device. A golden with one changed output hash failed its case
+(`golden mismatch`), as a control of the comparison. The D64 / D128 pair cases
+of the backward suite (engine 20629) joined it on `develop` after this run and
+have no golden for this runtime: here they pass their byte checks and skip at
+the golden comparison, and a strict `CUDNN_DETERMINISM_GOLDENS` run reports
+their eight goldens as missing.
+
+The cases that existed before this change keep their bytes. The SDPA
+determinism suites that run on this device (`sdpa/frost/test_*determinism*.py`
+without the SM80, SM90, SM107 and SM120 files) were recorded on `develop`
+(`776ca55a7`) into a new directory, 43 goldens, and this branch was compared
+against that directory with `CUDNN_DETERMINISM_GOLDENS`: 158 passed, 20 skipped
+on both trees, with the same native extension and runtime. The skips are the
+Rubin-line and SM80-row cases.
+
+Not covered here: SM103; packed THD pairs of the 20607 envelope; backward dense
+stride orders other than BSHD-physical storage; an additive (non-boolean)
+KV-mask vector; the one-CTA D192/V128 plan with a bias; cross-runtime byte
+identity. There is no dBias.
+
+### SM100 paged D64 FP8 swap-AB with 16 and 32 MMA columns (2026-12-15 PT)
+
+On cc 10.0, paged per-tensor FP8 D64 decode with 9 to 32 packed rows (G dividing eight) runs one sixteen-column group, all
+live, or two groups in a 32-column MMA tile. The existing goldens `q3-g8-d64` (now the 32-column tile) and `q4-g4-d64` (now
+sixteen live columns) were compared against their committed records in `dbadc732d36612a5`. Their recording runtime (driver API
+13020) no longer exists. The same device now reports 13050, so both IDs were recorded there with develop and with the change
+and compared field by field.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| NVIDIA Graphics Device (cc 10.0, 148 SMs, driver API 13050) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTeDSL 4.8.0, TVM-FFI 0.1.14.post1 | Both IDs: input, O, Stats and Amax hashes identical across the committed record, develop and the change; both record runs pass the FP64 reference. Wide-tile checks: 9 passed |
+
+- **Checked:** `test_wide_d64_swap_ab_replay_batch` (three cases), the D64 Q3 warm refill (592 CTAs, five-slot ring, 256 warm +
+  256 poisoned launches, 0 wrong) and the D128 and dense swap-AB warm-refill controls.
+- **Not run:** the recording runtime itself (driver API 13020); cc 10.3 keeps eight columns. No golden record changed.
+
+```bash
+cd test/python
+CUDNN_DETERMINISM_RECORD=<dir> pytest -m "L0 or L1 or L2" -rA sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "test_golden and (d64-q3-g8 or d64-q4-g4)"
+pytest -m "L0 or L1 or L2" -rA sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "warm_refill or wide_d64"
+```
+
+### SM100 paged D128 FP8 swap-AB with sixteen live columns (2026-12-09 PT)
+
+On cc 10.0 the paged D128 per-tensor FP8 swap-AB body now fills all sixteen MMA columns when a unit packs 9 to 16 query
+rows and G divides 16. `test_sixteen_live_swap_ab_replay_batch` (in `TestNativeFp8DecodeDeterminism`) runs three such
+units against the FP64 reference: E4M3 to E4M3 at S_Q 2 x G 8 (split 1), E5M2 to BF16 at S_Q 4 x G 4 (split 4) and E4M3 to
+FP16 at S_Q 1 x G 16 (split 4). Each case runs with a 393-key window, AMAX and Stats, and checks the kernel compiled
+sixteen columns.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| DRIVE P2021 (cc 10.0, 68 SMs) | cuDNN 9.30.0.22, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 3 passed; both classes 28 passed, 6 skipped (every golden check: no golden for this runtime) |
+
+- **Checked:** fixed-input replay (4 repeats); batch insertion, reordering, duplication and a 513-row batch with the target
+  row in the middle; ragged and empty query/KV lengths; retained CUDA Graph capture with poisoned V, O and workspace, then
+  restore.
+- **Not run:** no golden is recorded for this runtime; no B200 or GB200 run (148/152 SMs); no sanitizer run. cc 10.3 keeps
+  eight columns, so its cases skip.
+
+```bash
+cd test/python
+pytest -m "L0 or L1" -n 0 -rs sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "TestNativeFp8DecodeDeterminism or TestNativeFp8WholeGroupPack"
+```
 
 ### SM100 / SM103 paged D64 FP8 swap-AB decode route (2026-12-01)
 
@@ -64,6 +1269,7 @@ every (request, token) row was compared with the THD full prefill.
 | Dense unpadded prefill (requests of 1100 and 517 tokens, FP16 and BF16 D128), every plan the note offers, including the D128 body's 128 x 128 placement | Matched the THD rows bytewise |
 | Permuted (3, 0, 2, 1), isolated (1), duplicated (0, 0, 2) and mixed (2, 1, 1, 3, 0) batches | Matched bytewise |
 | FP64 reference | max abs O error below 2e-2 (BF16) / 4e-3 (FP16), Stats below 1e-4 |
+| Pages of 1, 2 and 4 keys (one TMA box per page): `test_small_pages_keep_the_page16_rows`, decode and multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay | Matched the page-16 rows bytewise (H100, 9 passed) |
 | Note dispatch and timing | Only engine 20571 offered; the note before planning, after the heuristics or after a non-BI plan was built and run selects the same plan and the same bytes (the built non-BI plan is invalidated); a negative `attn_scale` or an additive bias raises `cudnnGraphNotSupportedError` before or after a non-BI plan was built, never running a non-BI plan |
 
 From `test/python`, the following passed all 22 cases (12 L0, 10 L1) on H200; the 15 cases before the FP16 extension also passed on H100.
@@ -93,8 +1299,131 @@ THD independent-origins cases, the declines for D96 and FP8 K/V, and the explici
 (with engine 20574, D256 prefill), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` passed on a B300 SXM6 AC
 (driver 620.70.10): **213 passed, 7 skipped**.
 
+With the V-tail rows bounded to the last live page and THD units ranked by key length (engine 20572), the BI suite
+passed on a B200 (cc 10.0, cuDNN 9.24.0): **50 passed, 7 skipped**, and on a B300 SXM6 AC (cc 10.3, driver 615.71.10,
+cuDNN 9.24.0): **50 passed, 7 skipped**. On the B300, the O bytes of every offered plan over six paged and ragged
+prefill shapes (chunked and ragged mixed batches, single sequences at 517 / 777 / 64 keys, eight 64-token sequences)
+matched the previous kernel's bytes: 26 of 26 digests.
+
+FP8 K/V (E4M3 / E5M2 K/V with FP16 / BF16 Q and O, D64 and D128, engine 20572 only; the swap-AB and D256 rows decline
+FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_sink_and_window`, the E4M3 legs of
+`test_batch_composition_plans_and_replay` and `test_every_plan_matches_the_fused_rows`, and
+`test_fp8_kv_raw_slots_under_warm_stress`. On 2026-12-04 the full BI suite passed on a cc 10.0 part (148 SMs, PyTorch
+2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **63 passed, 7 skipped**, and the every-plan and warm-stress selection
+**5 passed**. On a B300 SXM6 AC (cc 10.3, 148 SMs, same stack) `-k "fp8 or e4m3 or every_plan or warm_stress"`
+passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
+kernel runs one thread block per SM, below the control's geometry, so the zero bounds little.
+
+Per-tensor FP8 K/V descales (`descale_k` / `descale_v`, pass-by-value FP32 over a static `attn_scale`) are covered by
+`test_fp8_kv_unit_descales_keep_the_bits` (descales of 1 store the bytes of the same graph without them, plan for plan),
+`test_fp8_kv_descales_phases_plans_and_rebind` (E4M3 and E5M2: every phase and every plan, the split placement's ordered
+fixup included, stores the THD fused rows; rewriting the bound scalars between launches gives the rows of a graph built
+for the new values; FP64 tolerance over the descaled K / V), `test_fp8_kv_descales_default_heuristics_numerics` and the
+refusal cases. On 2026-12-05 these and the existing every-plan, FP8 K/V, warm-stress and D128 phase selections passed on a
+cc 10.0 part (68 SMs, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **34 passed**. SM103 unverified.
+
+With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
+multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
+(9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
+620.70.10, cuDNN 9.24.0): **322 passed, 75 skipped**.
+
+With the per-row `key_mask` input (engines 20572 and 20573, D64 / D128, dense or padded Q), the key-mask cases
+(a causal-pattern mask stores the causal bytes; hashed key-set masks across phases, every plan, CUDA Graph replay, a
+keyless row and the FP64 reference; THD declined) passed on a cc 10.0 part, and the BI suite with the D128 / D256 decode,
+live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 615.71.10, cuDNN 9.24.0): **374 passed, 83 skipped**.
+
+The D64 quadrant placement (engine 20578) also serves `key_mask` and leads D64 decode under it. A probe on a cc 10.0 part
+(148 SMs, cuDNN 9.24.0) checked 32 quadrant launches: fused and split, packed and unpacked, paged (pages 64 and 16) and
+dense, decode and multi-token decode. Under hashed key-set masks every launch stored the single-Q fused dense prefill's raw
+bytes, a keyless row included; max |O - FP64| was 7.7e-3 and max |Stats - FP64| 8.1e-7. Under a causal-pattern mask every
+launch stored the unmasked causal graph's raw bytes. `test_key_mask_rows_keep_their_bits` now requires the quadrant plan
+at D64.
+
+`test_key_mask_with_a_sliding_window` composes `key_mask` with a 200-key left band bound: an all-keys mask stores the
+window-only graph's bytes, and a hashed key-set mask with a sink stores, under every plan, decode and mixed-length verify
+rows (pages wholly before the window filled with NaN), paged and chunked prefill, the dense prefill's bytes, within the
+FP64 tolerance over mask AND window; D256 runs on engine 20573. On a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130, cuDNN
+9.28.1, CuTe DSL 4.8.1), `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k key_mask`: **12 passed, 1 skipped**
+(D64, D128 and D256 window cases included). SM103 unverified.
+
+With THD queries on engine 20572 (D64 / D128, the mask in its padded `(B, 1, S_q, W)` form),
+`test_key_mask_thd_rows_keep_the_dense_rows` checks tree verify over mixed query lengths, prefill, chunked prefill,
+multi-token decode at independent noncompact origins and decode with an empty final request, over paged and ragged K/V, in
+both batch orders, under every plan, CUDA Graph replay and a mask rewritten in place: every row stored the dense padded
+prefill's raw bytes. `test_key_mask_thd_dead_units_store_nothing` (an over-launched grid, an empty final request, a replay
+with every length zero) found no write outside the live rows and no compute-sanitizer memcheck or initcheck error. With
+them, `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` passed on a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130,
+cuDNN 9.28.1, CuTe DSL 4.8.1): **177 passed, 22 skipped** (other architectures' members, and the two D256 paged-decode
+goldens with no record for this environment). SM103 unverified.
+
+With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
+`test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
+4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
+2.14.1+cu130, cuDNN 9.24.0): **53 passed, 5 skipped**.
+
+With units of 9 to 16 live rows on engine 20573 (its 16-column tile), `test_swap_ab_sixteen_live_rows` (unpacked S_q 9 to 16,
+packed S_q 3 / 4 x G 4; D64 / D128 / D256; pages 16 and 1; every plan and CUDA Graph replay, raw bytes equal across plans)
+passed on a B200-class cc 10.0 part with the small-page and decode suites (28 passed), and the BI suite with the D128 /
+D256 decode, live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 620.70.10, cuDNN 9.24.0): **417 passed,
+225 skipped**.
+
+Engine 20577 (`sdpa_fwd_sm107_bi`) passed the same suite on a Rubin part (cc 10.7, 204 SMs, PyTorch 2.14.1+cu130, cuDNN
+9.30 nightly, CuTe DSL 4.8.0): 12 passed, with D256 and D512 skipped as outside the class. The 16-configuration byte
+hash matched the B200 / B300 values.
+
+With `key_mask` (dense, paged and THD Q), pages of 1, 2 and 4 keys, NVFP4 K/V and per-(token, KV head) FP8 scales admitted
+on engine 20577, and D256 served by engine 20584 (`sdpa_fwd_sm107_bi_lookahead`, the SM100 lookahead placement on the
+shared lookahead body), `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -n 6` passed on a Rubin part (cc 10.7,
+216 SMs, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0) on 2026-12-15: **142 passed, 103 skipped** (other
+architectures' members; D256 `key_mask` and D256 pages below 8 keys, which are SM100 / SM103 swap-AB placements). A
+CPU-seeded probe over 16 configurations (`key_mask` dense / paged / THD, pages 1 / 2 / 4, NVFP4 dense and swizzled
+paged, per-key E4M3 / E5M2 scales, D256 dense / THD / paged decode / E4M3 K/V with descales, two controls) stored one
+O + Stats byte hash per configuration across every offered plan, and each hash equals the SM100 one (DRIVE P2021,
+cc 10.0, 68 SMs).
+
+With the SM100 swap-AB and quad decode placements on engines 20585 (`sdpa_fwd_sm107_bi_swap`) and 20586
+(`sdpa_fwd_sm107_bi_quad`), the SM107 chunk-split crossover, and the D64 / D256 all-plan decode tests enabled on SM107,
+the same command passed on the same Rubin configuration on 2026-12-15: **188 passed, 60 skipped**. The 16-configuration
+probe again stored one hash per configuration across every offered plan, equal to the SM100 hash in all 16.
+
+The D256 chunk moved from 2048 to 512 keys (the D64 / D128 chunk), which changes D256 rows' bits once. With it, the BI
+suite with `test_sdpa_fwd_decode_d256_sm100.py` and `test_sdpa_fwd_decode_live_columns_sm100.py` passed on a B300 SXM6
+AC (driver 620.70.10, cuDNN 9.24.0): **149 passed, 75 skipped**, including the FP64 reference bounds and decode ==
+prefill bytes at D256. `test_d256_multi_chunk_decode_golden` stores O and Stats of four D256 paged decode rows (up to
+4500 keys, nine chunks; FP16 and BF16). Recorded on a B300 (`98a778ce33bb9402`) and a B200 (`4454e0954b1dcfc7`), then
+re-checked in a new process: 2 passed each, and both GPUs stored the same output bytes.
+
+With unsplit THD storing O directly from the correction warps and ragged D128 THD packing the GQA group (engine 20572,
+SM100 / SM103), O and Stats bytes matched the previous kernel on 15 cells (ragged and paged mixed batches, chunked
+prefill, uniform, single sequence, decode, multi-token decode, mixed decode + prefill) on a B200 and a B300; ragged vs
+paged, packed vs unpacked and both schedulers stored the same bytes. `test_thd_offers_packed_and_unpacked_plans` covers
+ragged and paged K/V. On 2026-12-11 (PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), `pytest -m L0
+sdpa/frost/test_sdpa_fwd_bi.py` passed on a B200 (cc 10.0, 148 SMs): **155 passed, 23 skipped**; with
+`test_split_kv_heuristic.py` on a B300 SXM6 AC (cc 10.3): **578 passed, 26 skipped**. Rubin unchanged and unverified.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
+```
+
+### SM120 batch-invariant SDPA forward
+
+Engine 20580 (`sdpa_fwd_sm120_bi`) passed the suite on an RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs, driver
+620.70.10, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0), with the THD full prefill as the reference layout: the
+phase matrix (dense padded, dense-Q and THD-Q paged at pages 8, 16 and 64, chunked THD prefill, dense and THD decode,
+multi-token decode), every offered plan (TILE_M 64 / 128, PackGQA on dense queries, scheduler order), permuted / isolated /
+duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, THD ports at independent origins, the
+keyless-row sink contract, the note-timing and no-fallback checks, FP16 and BF16 at D128 and D64, BF16 with sinks and a
+200-key left window, and `test_non_causal_rows_agree` (unmasked rows across layouts, batch orders, query sub-ranges and
+plans, FP16 / BF16 at D64 / D128). Outputs stayed within the FP64 tolerances above. The class has no split placement, so
+the split-only checks skip. SM121 (GB10) was not run.
+
+From `test/python`, with the SM120 forward suites that share the general body (`test_sdpa_fwd_dsl_sm120.py`,
+`test_sdpa_fwd_paged_sm120.py`, `test_sdpa_fwd_sm120_half_exact_contract.py`, `test_sdpa_fwd_decode_sm120.py`):
+**1442 passed, 257 skipped**.
+
+```bash
+pytest -q -n 8 -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_fwd_dsl_sm120.py \
+  sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/frost/test_sdpa_fwd_sm120_half_exact_contract.py sdpa/frost/test_sdpa_fwd_decode_sm120.py
 ```
 
 ### SM90 paged MLA decode forward
@@ -143,6 +1472,39 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 
     -k 'd64_decode_graph_replay or d64-g8-decode'
 ```
 
+### SM90 whole-group PackGQA, THD-Q over paged KV
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20540, THD queries over paged KV, a group that does not divide the 64-row tile packed whole | FP16, BF16 | O and natural-log FP32 Stats | Byte-identical | Byte-identical at fixed split count |
+
+The cases are G6 unsplit and G5 at three splits, both D128 with a 16-token Q envelope and per-head sinks. At G6 a tile
+holds ten tokens, so a 16-token sequence spans two tiles and the dead rows of the first tile name live tokens of the
+second. O and Stats matched an independent FP64 reference. The checks cover 4-fold replay, reordering, duplication,
+an empty sequence, an 81-sequence batch, a changed neighbour, and the packed capacity tail and Q bytes left untouched.
+
+On H100 NVL (cuDNN 9.29.0, CuTe DSL 4.8.0, Torch 2.14.1+cu130), both cases passed every replay and batch check. They
+reached the golden step and skipped there, because no golden is recorded for that runtime. From `test/python`, run
+
+```bash
+python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -k whole
+```
+
+The batch-invariant class (engine 20571) runs the same whole-group pack:
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20571, dense Q and THD Q over paged KV, multi-token decode, G5 and G6 packed whole | BF16 | O and natural-log FP32 Stats | Covered by the class suite | Byte-identical to the THD fused prefill rows under every offered plan |
+
+`test_whole_group_pack_matches_the_fused_rows` runs 4- to 16-token decode segments, some of which cross a tile edge.
+It covers every plan the note offers: packed or unpacked, fused or split by absolute chunk. It compares each row
+byte for byte with the THD fused prefill rows, which matched an FP64 reference. On H100 NVL (cuDNN 9.29.0, CuTe DSL
+4.8.0, Torch 2.14.1+cu130), G5 and G6 both passed. From `test/python`, run
+
+```bash
+python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_bi.py -k whole_group
+```
+
 ### Grouped GEMM int64 offsets (2026-12-01)
 
 `gemm/cutedsl/test_grouped_gemm_offsets_dtype_determinism.py` checks that int64 `padded_offsets` / `offsets_tensor`
@@ -160,6 +1522,231 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 0 skipped** (9 replay and int32 equality, 4 dtype rejections). On `0e21e7cde` alone all 11 int64 cases fail (int64
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
+
+### Batch-invariant RMSNorm: zero-centered scale (2026-12-14)
+
+Under the `BATCH_INVARIANT` note, the rmsnorm scale may be `pygraph.add` of the weight and a one-element pass-by-value
+1: a graph constant, or a host FP32 tensor bound at execute. The add's output dtype, FP32, FP16 or BF16, is the
+rounding of `1 + w`. A row's bytes are those of the class without it over the FP32 weight `rd(add.rn(w, 1))`. Tests
+draw the weight near zero, with exponents down to 2^-30 and exact 0 and -1: the FP32 add rounds for the smallest values,
+and the three roundings give different bytes.
+
+**SM100 results** (148 SMs, driver 590.47; on `631709bad` plus this change; cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
+2.13.0+cu130, TVM-FFI 0.1.13.post3):
+- L0 of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), goldens compared strictly: 876 cases,
+  89 of them new. 872 passed; 4 skipped where the backend itself rejects the graph without the note, as before.
+- L1: 146 cases, 12 of them new. All passed.
+- The norm graph suites, the import boundaries and the batch-invariant quantizers: 1781 passed. 33 skipped: goldens of
+  other runtimes, two GPUs, SM89, a `--repro` case, 16-bit-only FlashInfer quantizers.
+- GB200 (152 SMs, the same software), before the persistent-grid cap: the 103 zero-centered and staging cases of L0
+  and L1 passed. The 4 goldens were skipped there: they exist for the runtime above only. With the cap, the benchmark
+  sweep's batch-invariance check (a sample of rows run alone against the full batch) passed in all 1467 cells.
+- SM103 and SM107 were not run.
+
+Coverage:
+
+- **Replays and the exact model:** every graph kind once under an FP32-rounded scale (RMSNorm, both residual adds, FP8
+  `div`, NVFP4, MXFP4, MXFP8, NVFP4 over 32 with both layouts and a BF16 copy of Y, 1x128 FP8), plus an FP64
+  reference. Also RMSNorm rounded to BF16 and to FP16 (granules of 8 and of one element), and in FP32 over an FP32
+  weight, FP16 rows and granules of one and two elements; and the residual add of the FP32 sum under `enable_pdl`. L1
+  adds each residual add under each quantization.
+- **Batch invariance:** each of those graphs under reordered, duplicated and truncated rows and changed neighbours.
+  RMSNorm also against training, and RMSNorm and the residual add of the FP32 sum through row-count overrides.
+- **Placements:** staged, row-group (several tokens and heads), one-element-granule and NVFP4 placements at their
+  grids and at grids of 1 and 7.
+- **Graph shapes:** QK-norm query and key heads, packed and heads-major.
+- **The offset:**
+  - a graph constant or a tensor bound at execute, in either operand order, computes the class; a bound 2.0 and a
+    bound FP64 tensor are rejected;
+  - declined: an FP64 sum, an FP16 host offset, a constant 2.0, and an offset added twice.
+- **Routing:** a residual add with a zero-centered scale defers to plan selection under the note. Without the note
+  it keeps the classic validation, whose backend rejection is the same as on `631709bad`.
+- **FlashInfer 0.7.6:**
+  - `gemma_rmsnorm` (2-D, and QK views of 8 and 32 heads of 128 and 256): within 1 BF16 ulp, at least 99.998% of
+    elements equal;
+  - `gemma_fused_add_rmsnorm`: Y within 1 ulp, at least 99.993% equal; the sum is equal.
+  - Measured over H = 512 to 16384 and 1 to 16384 rows, on SM100 and on GB200.
+- **Goldens:** 4 new [goldens](../norm/batch_invariant/goldens/) at H=4096, inference and training, for RMSNorm and
+  the residual add of the FP32 sum. Their inverse RMS and stored sum equal the goldens without the scale; only Y
+  differs. All 54 goldens of this runtime passed strict comparison.
+
+**Persistent grid:** a persistent launch's grid is now capped at the CTAs per SM the driver's occupancy query reports
+for the compiled kernel. Bits are unchanged: every placement and grid test above ran with it. The new L0 cases check
+that the cap equals min(estimate, occupancy), that the grid follows the query down to one CTA per SM, and that the
+estimate stays when no device image is at hand.
+
+**Kernel code:** the 24 configurations of a GB200 sweep sample compile to the same SASS on `631709bad` and with this
+change. Their zero-centered builds add 8 to 32 instructions. Register counts change by at most 5, with no local memory
+and the QK-norm kernels still at 32.
+
+### Batch-invariant RMSNorm: PDL, the FP32 sum, a copy of Y, both scale layouts, NVFP4 over 32, 1x128 FP8 (2026-12-09)
+
+Under the `BATCH_INVARIANT` note: `pygraph.rmsnorm(..., enable_pdl=True)`; the residual add with its sum kept virtual
+in FP32 and stored by a `pygraph.identity` (the norm reads the FP32 sum); a `pygraph.identity` of the virtual Y beside
+its quantization (a stored copy of Y in FP32, FP16 or BF16); two `block_scale_quantize` nodes of Y differing only in
+the scale layout (F8_128x4 and linear, one writing the codes); NVFP4 over blocks of 32 (FP4_E2M1 codes, FP8_E4M3
+scales, optional `global_scale`); and `block_scale_quantize(Y, block_size=128)` to FP8_E4M3 codes with FLOAT scales,
+`a = max(amax, 1e-4)`, scale `div.rn(a, 448)`, codes `cvt.rn.satfinite.e4m3(mul.rn(y, div.rn(448, a)))`, by row or by
+column at the row count rounded up to 4 (padding zero). Of the 767 L0 cases of the
+[batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 227 of them new, 763 passed on SM100 (148 SMs,
+driver 590.47) with goldens compared strictly; 4 skipped where the backend itself rejects the graph without the note
+(the FP32 sum, both layouts, a copy of Y, the 1x128 scales by column), which no frontend engine serves either. The 134
+L1 cases, 47 of them new, passed. The norm graph suites, the FROST GEMM validation, the import boundaries and the
+batch-invariant quantizers (`norm/graph/`, `gemm/frost/test_gemm_python_validate.py`, `core/test_import_boundaries.py`,
+`quantize/batch_invariant/`) passed: 1597 passed, 27 skipped (two GPUs, SM89, a `--repro` case, 16-bit-only
+FlashInfer quantizers, quantizer goldens of other runtimes). The run used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
+2.13.0+cu130 and TVM-FFI 0.1.13.post3. SM103 and SM107 were not run.
+
+Coverage:
+
+- Every determinism check of the RMSNorm and residual add graphs (replays, reordered, duplicated and truncated rows,
+  changed neighbours, training against inference, a row count per placement through overrides, known bytes at
+  H=4096) also ran over the FP32 sum (storing Y, FP8 `div`, NVFP4, MXFP4, MXFP8, both new recipes; BF16 4096 and BF16
+  131072, a cluster row), with NVFP4 over blocks of 32 writing both layouts and a BF16 copy of Y, and with the 1x128
+  recipe by column (BF16 4096, FP32 2048, BF16 128 with rows sharing warps, BF16 131072; with the add, BF16 4096):
+  outputs matched the exact model byte for byte and an FP64 reference within rounding.
+- PDL: the plain, cluster and FP32-sum NVFP4 graphs with the attribute against the exact model; six launches back to
+  back, each normalizing the rows the one before wrote in another row order, eagerly and from a CUDA graph, gave the
+  bytes of the chain without it (with the wait removed and the next launch released at kernel start, the eager chain
+  differed in 823991 of 16777216 bytes); the attribute without the note and a non-bool value are rejected; under
+  `CUDNN_FRONTEND_DISABLE_PDL=1` the plan's kernels launch without PDL (a fresh process each way).
+- The FP32 sum: over BF16 rows the exact model of the FP32 sum, its inverse RMS different from that of the graph whose
+  sum is an output (the rounded sum); in place (the stored sum over the residual and Y over X); staging (rows read back
+  from shared memory re-add both staged rows), cluster and head-stride placements; FP32 rows keep the rounded class;
+  declines (a stored sum that is not a virtual FP32 sum, stored in another dtype, or by an identity computing in FP16,
+  and a stored sum also bound as the scale, declined at build rather than rejected at every execute).
+- A copy of Y (an FP32 Y to BF16, FP16 and FP32, a BF16 Y to FP32) equal to the RMSNorm graph storing Y in that dtype,
+  beside block-scaled and FP8 codes; both layouts equal to each single-layout graph, whole buffers and padding
+  included, whichever quantize writes the codes; the residual add with the copy and both layouts over both sums, in
+  place; NVFP4 over blocks of 32 against its CPU model (which matches `ops.nvfp4_quantize_forward` over blocks of 16),
+  with and without the global scale and over global-scale values (L1).
+- The 1x128 recipe: codes and scales by row and by column against the exact model and an FP64 evaluation (each scale
+  within half an FP32 ulp, each code within half its spacing) for BF16 4096, FP32 2048, BF16 128, BF16 384 and BF16
+  65536; boundary blocks (zeros, below 1e-4, subnormals, near the maxima, on the 1e-4 floor, inf, NaN, both, NaNs
+  only, an inf among zeros: a NaN encodes as 0x7F and leaves the scale to the other elements, an infinity makes the
+  scale +inf and the finite codes zeros of their sign); the add + RMSNorm step with the FP32 sum written over the
+  residual and Y in BF16 also an output, equal to the unfused graphs; overrides whose column stride pads (1, 3, 129,
+  135 rows) and rejected column strides; every placement keeping a block's lanes in one warp (host only).
+- Staged, shared-memory and (L1) every placement of the new classes at grids of 1 and 7; the declined graphs, each by
+  its reason; and the FROST forward norm engines declining the new forms.
+- The 22 new [goldens](../norm/batch_invariant/goldens/) (H=4096, inference and training: 10 over the FP32 sum storing
+  Y or each earlier quantization, 6 of NVFP4 over blocks of 32 with both layouts and the copy, 6 of the 1x128 recipe;
+  each without the add, with it and over the FP32 sum where it applies) were recorded into a new directory, in which
+  every existing golden of this runtime came out with identical bytes. Their stored sums equal the rounded-sum
+  goldens'. All 50 goldens of this runtime passed strict comparison.
+
+The PTX of every existing kernel configuration (75 configurations: plain, residual, per-tensor FP8, NVFP4, MXFP4 and
+MXFP8, clusters, head views) is byte for byte that of the base, and the new configurations hold no `.ftz` or
+`.approx` instruction. Over the placements a plan compiles for the new classes, all but a few use no local memory:
+with a BF16 copy of Y and both layouts, 5 placements of the residual add at H=8192 to 65536 spill 4 to 8 bytes, and
+one 1x128 placement (BF16 32768, the add, Y in BF16, 512 threads per row) keeps a 64-bit row offset on the stack (8
+bytes).
+
+### Batch-invariant RMSNorm + FP8 and block-scaled quantization forward (2026-12-04)
+
+The graphs are `rmsnorm` (optionally after the residual add) followed by a `mul` or `div` of Y by a one-element FP32
+scale (or a `mul` by its `reciprocal`) into an FP8 output, or by `block_scale_quantize` of Y along its last axis to
+NVFP4 (with an optional `global_scale` input), MXFP4 or MXFP8, under the `BATCH_INVARIANT` note. All 540 L0
+cases of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 309 of them new for the quantization,
+passed on SM100 (148 SMs, driver 590.47) with goldens compared strictly, under the placements the heuristic picks for
+quantized classes, and so did the 87 L1 cases (every placement of the cluster and QK-norm classes and of five
+block-scaled quantizations, one with the residual add; every combination of input case and encoding of the
+quantization checks): 627 passed, none skipped. The run used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and
+TVM-FFI 0.1.13.post3. SM103 and SM107 were not run.
+
+Coverage:
+
+- FP8: every determinism check of the RMSNorm and residual add graphs (the 12 dtype and hidden-size cases, inference
+  and training) also ran with `div(Y, scale)` to E4M3 from a virtual FP32 Y: the codes matched the exact model
+  (`cvt.rn.satfinite.e4m3(div.rn(y, scale))` over the class's FP32 Y) byte for byte and an FP64 reference within the
+  E4M3 code spacing; replays, reordered, duplicated and truncated rows, changed neighbours, training against
+  inference, a row count per placement through overrides (H=4096 and 65536) and known bytes at H=4096 and 131072.
+  Beyond those, E4M3 and E5M2 with `mul`, `div`, `mul` by the reciprocal and no scale, FP32 and BF16 values of Y,
+  granules of 8, 4 and 1 elements and a cluster row; scale values bound at execute; Y also an output, equal to the RMSNorm graph's Y; X and
+  Q as heads of fused projections; and the declined graphs. The kernel encodes `div` from the reciprocal's quotient
+  and takes `div.rn` near a code boundary or for a scale outside [2^-126, 2^126]; over 4.2 million adversarial
+  values under each of 13 scales per format (normal, powers of two, out of range, subnormal) every code matched the
+  exact model.
+- Block-scaled: every determinism check of the RMSNorm and residual add graphs also ran with NVFP4 (with its
+  `global_scale` input) and MXFP4 in the 128x4 layout and MXFP8 in the linear layout, from a virtual FP32 Y, for BF16 4096,
+  FP32 2048 (4-element granules), BF16 128 (rows sharing warps) and BF16 131072 (a cluster row), inference and
+  training: the codes and scale bytes as rows matched the exact model byte for byte, and the decoded values an FP64
+  reference within the code spacing; replays, reordered, duplicated and truncated rows, changed neighbours, training
+  against inference, a row count per placement through overrides (H=4096) and known bytes at H=4096 (the raw
+  buffers, padding included). Beyond those, NVFP4 (with and without the global scale), MXFP4 and MXFP8 codes and scale
+  bytes matched the standalone batch-invariant quantizers (`ops.nvfp4_quantize_forward`, `ops.mxfp4_quantize_forward`,
+  `ops.mxfp8_quantize_forward`) applied to the class's exact Y byte for byte, the whole 128x4 buffer (zero padding rows
+  and columns) included, for BF16 4096, FP16 160 (padded scale columns), FP32 2048, BF16 64 (rows sharing warps) and
+  BF16 65536 (a cluster row) at 135 rows, in the 128x4 and linear layouts, with replays. Also Y declared BF16 and
+  output, global-scale values (saturating and flushing ones included), the residual add, overrides across the 128-row
+  padding boundary, head views, staged and shared-memory placements at grids of 1 and 7, the 128x4 padding pass at the
+  end of a grid of 2^31 threads, and the declined graphs.
+- The 20 new [goldens](../norm/batch_invariant/goldens/) (FP8: H=4096 and 131072; NVFP4, MXFP4 and MXFP8: H=4096; with
+  and without the add, inference and training) passed strict comparison, and the existing RMSNorm and residual add
+  goldens kept their bytes. They hold the X and scale bytes of the RMSNorm goldens and exist for this runtime only.
+- The norm graph, FROST norm and batch-invariant quantizer suites and the import boundaries (`norm/graph/test_frost_norm_*`,
+  `test_rmsnorm`, `test_layernorm`, `test_sm100_rms_norm_silu_graph_api`, `norm/frost/`, `quantize/batch_invariant/`,
+  `core/test_import_boundaries.py`) passed: 899 passed, 33 skipped (goldens of other runtimes, two-GPU, SM89,
+  FlashInfer-only and Lean-toolchain cases).
+
+The PTX of the quantizing kernels (per-tensor E4M3 and E5M2 with `mul`, `div`, the reciprocal and no scale; NVFP4 with
+and without the global scale; MXFP4 on a cluster; MXFP8 on rows sharing warps; BF16 and FP32 inputs; with and without
+the residual add) holds no `.ftz` or `.approx` instruction. A block-scaled kernel's encode scales come from a table
+each CTA fills with the spec's chain of every scale byte, by `div.rn`. The conversions are `cvt.rn.satfinite` to E4M3,
+E5M2 and E2M1, `cvt.rp.satfinite.ue8m0x2` and the exact `cvt.rn.f16x2.e4m3x2` and `cvt.rn.bf16x2.ue8m0x2`; the
+divisions and square roots are `div.rn` and `sqrt.rn`.
+
+### Batch-invariant residual add + RMSNorm forward (2026-12-02)
+
+The graph is `h = x + residual`, a graph output, then `rmsnorm(h)`, under the `BATCH_INVARIANT` note. All 227 L0 cases
+of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 81 of them new for the residual add, passed
+on SM100 (148 SMs, driver 590.47) with goldens compared strictly. The run used cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. The 8 L1 cases (every placement of three QK-norm classes) passed
+too. SM103 and SM107 were not run.
+
+With the sum written during the reduction and the residual placements of the heuristic (2026-12-04), the 227 L0 and 8
+L1 cases passed again on SM100 (B100, 148 SMs, driver 620.70) with the known-bytes goldens deselected, and the 8
+known-bytes cases passed with goldens compared strictly on the runtime that recorded them. Plain RMSNorm kernels
+compile to the same instructions apart from six unused kernel parameters, and their placements are unchanged.
+
+With the operand checks prepared when the plan is built, the sum written over the staged X that the store pass reads
+back, and direct loads issued before the first store of the sum (2026-12-06, rebased on `433a7b6`), the 231 L0 and 8
+L1 cases passed on SM100 (148 SMs, driver 590.47) with goldens compared strictly, on cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. None of the 104 kernels the run compiled holds `.ftz` or `.approx`,
+and a plain RMSNorm kernel (BF16, H=4096, two stages) compiles to the same PTX as before. SM103 and SM107 were not
+run.
+
+Coverage:
+
+- Inference and training forward over BF16, FP16 and FP32 addends with BF16, FP16 and FP32 weights, at the hidden sizes
+  of the RMSNorm cases: 128 (sub-warp), 2048, 4096, 4800 (unequal lane loads), 5120, 8192, granules of 8, 4 and 2
+  bytes (100, 1002, 2049, 7 and 4097) and 131072 (a cluster).
+- Each case matched the exact CPU model byte for byte: the sum is `add.rn` rounded to the input dtype, and Y and the
+  inverse RMS are those of the class over the sum. The sum also equalled `torch.add`, Y was within dtype tolerance
+  of an FP64 reference over the sum. For BF16 4096 and FP32 2049 the fused graph matched `torch.add` followed by the
+  RMSNorm graph byte for byte. Inputs included signed zeros, subnormals and a wide exponent range.
+- Replays used fresh outputs and side-stream work. A row matched its bytes after reordering, duplication and
+  truncation of the batch and after changed neighbour rows (both addends). Training matched inference.
+- Writing in place (the sum over the residual and Y over X) gave the bytes of fresh outputs for BF16 4096, FP16 4097,
+  FP32 2048 and BF16 131072, for X sliced from wider rows, and for X read as 8 heads of 128 of a fused projection.
+  Plain RMSNorm with Y over X did too, and so did the sum over X with Y over the residual (BF16 4096). An output over
+  an input at another address, element size or row layout, the inverse RMS over X, Y over the scale and an output over
+  another output were rejected.
+- The placements that stage both rows matched the model, sum included, at their scheduled grid and at grids of 1
+  and 7: the first placement of each cluster size, staging depth, register choice and rows-per-CTA count at H=4096,
+  128, 100, 1002 and 4097 (BF16) and 2049 (FP32); the first and last placement of each cluster size at H=65536 and
+  131072; and rows of several tokens and heads (8 heads of 128) with the residual and the sum as head views, which
+  left the rest of the sum's projection untouched.
+- One graph built with overrides ran a row count for each placement it can pick, at H=4096 (up to 24576 rows,
+  several waves) and H=65536 (clusters), for inference and training, through overrides of X, the residual, the sum,
+  Y and the inverse RMS. Each matched the model and a graph built for that count byte for byte.
+- A virtual sum, a broadcast residual and addends of different dtypes were declined.
+- The four new [goldens](../norm/batch_invariant/goldens/) (H=4096 and 131072, inference and training) passed strict
+  comparison. They hold the same X and scale bytes as the RMSNorm goldens and exist for this runtime only.
+
+The PTX of residual kernels (BF16, FP16 and FP32; direct, staged and cluster placements) holds only round-to-nearest
+floating-point operations (`add.rn`, including its mixed-precision `.f32.bf16` and `.f32.f16` forms, `fma.rn`,
+`mul.rn`, `div.rn` and `sqrt.rn`) and `cvt.rn` conversions, with no `.ftz` or `.approx`.
 
 ### Batch-invariant RMSNorm forward (2026-12-02)
 
@@ -301,7 +1888,133 @@ python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.
 
 Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **8 passed,
 0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
-SM100 and SM107 are unverified.
+On VR NVL72 (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `f27d7bd74` plus this change: **11 passed,
+0 skipped** at L0, including both cases with h. SM107 L1 and SM100 are unverified.
+
+### MXFP8 GLU on SM107 without its column outputs (2026-12-03)
+
+Two tests in `gemm/cutedsl/test_grouped_gemm_glu.py` launch the SM107 MXFP8 SwiGLU kernel
+(`BlockScaledMoEGroupedGemmGluKernel`) with `d_col` and `sfd_col_tensor` None, on poisoned outputs:
+
+- `test_rubin_mxfp8_glu_without_column_outputs` (dense weights, 2-CTA 256x256, dynamic scheduler, both
+  `discrete_col_sfd` settings): C, D_row and SFD_row equal the bytes of the launch with the column outputs, and the
+  poisoned column D stays untouched. Giving only one of the pair is rejected. Routing: four experts with 256, 100,
+  512 and 300 rows.
+- `test_rubin_mxfp8_glu_without_column_outputs_partial_n_cluster` (discrete weights, 128x256 tiles, one N tile under
+  an N cluster of 2, static and dynamic schedulers): C, D_row, SFD_row and amax equal the bytes of an N cluster of 1
+  on each of three launches, and the column D and SFD stay untouched. Routing: three experts with 256, 0 and 700 rows.
+
+Leaving out the column pair does not change which tiles run, so batch invariance is expected to be that of the full
+kernel; it is not tested.
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu.py -m L0 -q -rs -k without_column_outputs
+```
+
+Measured on VR (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, cuDNN 9.28, on `e874598ac` plus this change:
+**4 passed, 0 skipped**, and compute-sanitizer racecheck reports no hazard. With only the kernel hunk of `5e7344de8`
+(the store guard for excess N-cluster CTAs) reverted, both partial-N cases fail with `launch 0: c_tensor differs`: the
+excess CTA overwrites the live tile's C. SM100 and SM103 do not run this kernel.
+
+### Routed MoE batch-invariant forwards (2026-12-03)
+
+The [routed MoE tests](../moe/cutedsl/test_batch_invariant_moe.py) exercise BF16, calibrated per-tensor FP8, NVFP4 with per-token and static intermediate scales, MXFP4, and MXFP4 weights with MXFP8 activations. The SM100 run uses 148 SMs, cuDNN 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 and its CUDA 13.4 compiler. The [six golden records](../moe/cutedsl/goldens/) cover the finalized BF16 output. These APIs expose forward only.
+
+For every recipe the suite checks a four-run byte replay under concurrent GPU work, a batch of 137 tokens, an isolated token, and reordered and repeated tokens. An independent identity-expert calculation checks the weighted sum, including E4M3 block-scale rounding for static NVFP4. The FlashInfer comparison uses random SwiGLU weights, a four-expert layer restricted to its batch-invariant backend, and all three routing forms. The BF16 shard case checks local rows, the slot map and returned routing weights before reconstructing the result in slot order. The suite also exercises empty batches and the linear and 128x4 layouts for packed FP4 activations.
+
+On SM100 the 28 L0 cases and eight L1 cases passed, including the six strict goldens. All six recipes captured and replayed on a non-default CUDA stream with changed routing weights. For each recipe, the L1 batch of 8,768 tokens (17,536 slots) produced exactly the 137-token result repeated 64 times. The grouped routing case checks bias, scaling and expert sharding in both the three-token fused path and the 65-token path. The Lean case builds the models and checks six printed arithmetic terms against the Python specifications.
+
+Architecture-simulator runs for SM103 and SM107 each passed a separate forward smoke check for all six recipes using two identity experts, hidden and intermediate widths of 128, three tokens and one precomputed slot per token. On each simulated architecture the outputs matched an independent identity-expert calculation, and the middle token's bytes matched a single-token call. The low-precision runs loaded prepared weights. Physical SM103 and SM107 execution, full logits routing coverage and strict goldens on those architectures remain unverified.
+
+Run from `test/python` with FlashInfer commit `b3ebfaa02b87d09064aadbd7327ad9ce665dcf94` available for the optional parity tests:
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" \
+    python -m pytest -n0 -q -rs -m 'L0 or L1' moe/cutedsl/
+```
+
+On 2026-12-07 the same SM100 runtime and FlashInfer revision passed the command above on the working tree based on `0860a0044` (42 passed, 0 skipped).
+The six new `test_top3_combine_slot_order` cases use two identical expert projections and their negation. The routing weights give one positive
+contribution a factor of `2**-26`. It survives FP32 addition if the large terms cancel first, and rounds away if it is added before cancellation.
+Each recipe checks the output bytes for a single token, with a neighbor, and with a duplicate at a different expert row. As a negative control,
+sorting the expert IDs and their weights together before the public forward made all six cases fail on the single-token byte check.
+
+After the warp-role barrier and NVFP4 scale-pair fixes on the same base, the L0 and L1 suite passed
+**44 cases with zero skips** on SM100 (driver 610.11) in each compiler configuration below.
+
+| CuTe DSL | CUDA 12.9 compiler | CUDA 13.4 compiler |
+| --- | --- | --- |
+| 4.8.0 | 44 passed | 44 passed |
+| 4.8.1 | 44 passed | 44 passed |
+
+The compiler lanes used separate processes and empty cuDNN object caches with PyTorch 2.15.0+cu132. The 4.8.1 runs
+checked the committed goldens. The 4.8.0 runs used separate temporary recording directories. The input and output
+hashes for all six recipes matched the committed 4.8.1 records in both runs. The NVFP4 case verifies FC1 scalar broadcast, FC2 per-expert
+calibration and rejection of a flat tensor or a tuple with missing or extra scales. The PTX check compiles both grouped
+GEMM bodies and checks that their counted warp-role barriers use the unaligned form. Both new tests failed on the original
+implementation. A standalone run of the six replay and batch-invariance cases under
+`compute-sanitizer --tool synccheck --error-exitcode 17` synchronized each recipe and finished with zero errors on
+CuTe DSL 4.8.1 / CUDA 13.4. The SM103 and SM107 simulation results above predate the barrier change.
+
+On 2026-12-08 (SM100, 148 SMs, cuDNN 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 with CUDA 13.4 compiler), after removing the unexposed FP8 block-scale dead code, ordering entry-owned device constants via `cudnn.frost.init_order`, hardening input/routing validation, and adding FlashInfer-free gated SwiGLU decode/prefill batch-invariance, prequantized `mxfp4_mxfp8` / unit-scale NVFP4, sync-debug, and Lean proof-hygiene checks, `CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" python -m pytest -n0 -q -rs -m 'L0 or L1' moe/cutedsl/` passed **51 cases with 1 skip** (15.27s warm; the skip is `test_flashinfer_layer_parity[mxfp4_mxfp8]` when the local FlashInfer checkout lacks `BatchInvariantFp8BlockConfig`), and `-m L0 -k 'not flashinfer'` passed **37 cases with 0 skips** (6.70s).
+
+#### MXFP4 weights with BF16 activations (2026-12-18)
+
+The `mxfp4_bf16` forward adds a [W4A16 golden](../moe/cutedsl/goldens/aa6120c0182e69f6/bi_moe_mxfp4_bf16.json).
+The 137-token identity-expert case has four experts, top-2 routing and hidden and intermediate widths of 128.
+The MXFP4 encoding preserves these power-of-two weights exactly. An independent sum in slot order checks the
+BF16 output. The recorded output hash also matches the BF16 identity-expert golden. No prior records changed.
+
+On SM100 (68 SMs, cuDNN 9.29.0, PyTorch 2.15.0+cu132), base `77a8cc54d` plus this change passed the 13 W4A16
+cases independent of FlashInfer in each combination of CuTe DSL 4.8.0 and 4.8.1 with CUDA 12.9 and 13.4 compilers.
+Each run used a separate process and empty object cache. The recorded input and output hashes in all four runs
+matched the checked-in golden for CuTe DSL 4.8.1 with CUDA 13.4. The CUDA 12.9 compiler exercises the conversion
+through FP16 and the CUDA 13.4 compiler exercises direct conversion.
+
+The decoded BF16 comparison covers all five token tiles. The full and masked grouped GEMM cases each matched
+an independent FP64 calculation in 3,000 warm and 3,000 poisoned launches. The masked case uses 17 valid tokens
+per 64-token tile. The checkpoint case exercises every finite UE8M0 scale byte.
+The routing case compares BF16 logits at a two-byte storage offset with an aligned copy at three and 65 tokens,
+covering the fused and standalone routing kernels.
+Physical SM103 and SM107 execution remains unverified. This recipe exposes forward only.
+
+To reproduce the strict check with CuTe DSL 4.8.1 and CUDA 13.4, run from `test/python`.
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+    python -m pytest -n0 -q -rs -m 'L0 or L1' moe/cutedsl/ -k 'mxfp4_bf16 and not flashinfer'
+```
+
+### Batch-invariant recurrent KDA forward (`kda.bf16.c16`, 2026-12-13)
+
+The [recurrent KDA batch-invariant suite](../linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py) and [Lean 4 conformance model](../linear_attention/batch_invariant/test_recurrent_kda_lean.py) exercise `cudnn.ops.kimi_delta_attention_forward`, `kimi_delta_attention_extend_forward` and `kimi_delta_attention_verify_forward` with `batch_invariant=True`, `kimi_delta_attention_accept_tokens`, and `kimi_delta_attention_reset_state` across full-sequence prefill, chunked prefill (cut at multiples of 16 tokens), single-token decode, multi-token open-chunk extend (`T < 32` single launch and `T >= 32`), speculative multi-token verify/accept (`1 <= T <= 16` with zero, partial, and full token acceptance across chunk boundaries), and stateless training-forward execution (`initial_state=None`, `checkpoint_every_n_tokens=16` in BF16 and FP32). Class `kda.bf16.c16` is forward-only by contract; backward gradients are not exposed.
+
+Measured on SM100 (`NVIDIA Graphics Device`, cc 10.0, 148 SMs, CUDA driver 13.2 / `13020`), cuDNN 9.26.0 (`92600`), PyTorch 2.15.0+cu132, `nvidia-cutlass-dsl` 4.8.1 (`CUDA_VERSION` 13.4), `apache-tvm-ffi` 0.1.16, and Lean 4.15.0 on base `ff762cca0` plus this change:
+
+```bash
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest linear_attention/batch_invariant/ -m L0 -q -rs
+# 22 passed, 5 deselected in 18.5s
+
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest linear_attention/batch_invariant/ -m "L0 or L1" -q -rs
+# 27 passed in 24.3s
+```
+
+- **Replay and numerical reference**: Four-run byte replays under concurrent GPU work (`assert_replays`) across `H in {8, 12, 16}` and both steep (`gate_offset=0.0`) and long-memory (`gate_offset=-6.0`) decay regimes, plus an independent MMA-rounded FP32 reference (`kda_chunked_mma_reference`) and three committed [golden baselines](../linear_attention/batch_invariant/goldens/) (`bi_recurrent_kda_fwd_bf16_h16_steep`, `bi_recurrent_kda_fwd_bf16_h16_long`, `bi_recurrent_kda_stateless_ckpt_fp32_h12`).
+- **Batch and placement invariance**: Packed ragged prefill and mixed-phase decode across scattered state-pool slots (`[9, 2, 5, 0, 7, 3]`), reordered batches with mutated neighbor sequences, chunked prefill cut at multiples of 16, open-chunk extend, speculative verify/accept rollback, stateless 16-token checkpoints, PyTorch autograd version-counter tracking (`initial_state._version`) and inference-mode handling across prefill / decode / extend / verify / settle, CUDA Graph capture/replay of decode, open-chunk extend (`T < 32`), and speculative verify under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, FlashInfer `recurrent_kda(batch_invariant=True)` byte-for-byte parity (`2cc98cb7b`), and L1 4096-token / `H in {6, 12, 32, 96}` head-independence sweeps.
+- **Rule 7 multi-compiler qualification**: Qualified cold compilation and L0 + L1 execution (`-k "not flashinfer"`) across **CuTe DSL 4.8.0 and 4.8.1** paired with both **CUDA 12.9 (`cu12`) and CUDA 13.4 (`cu13`)** DSL compilers in isolated processes with separate empty `CUTE_DSL_CACHE_DIR` and `CUDNN_FRONTEND_COMPILED_CACHE` directories; all four lanes passed **26/26 cases** and produced byte-identical SHA-256 hashes across all three golden baselines:
+
+| CuTe DSL | CUDA 12.9 compiler | CUDA 13.4 compiler |
+| --- | --- | --- |
+| 4.8.0 | 26 passed, 3/3 goldens byte-identical | 26 passed, 3/3 goldens byte-identical |
+| 4.8.1 | 26 passed, 3/3 goldens byte-identical | 26 passed, 3/3 goldens byte-identical |
+
+- **Rule 11 PTX pin, shared-memory stage warm stress, and sanitizer**: `test_prefill_ptx_pins_consume_then_arrive_and_unaligned_subset_barriers` compiles `prefill_bt16` to PTX and verifies `warm_stress.assert_release_dependence` across all consumer stage-release mbarrier arrives (`consume_then_arrive`) as well as unaligned `barrier.sync` on subset named barriers. `test_prefill_and_span_warm_stress_stage_refill` ran 3,000 warm + 3,000 SMEM-poisoned launches on both `bi_recurrent_kda_prefill_bt16` (320 thread blocks = 2.16/SM, 8 stage refills/launch) and `bi_recurrent_kda_span` (320 thread blocks = 2.16/SM, 22 stage refills/launch) against independent single-token decode byte references with **0 failures** (95% upper rate bound `< 0.0998%`), validated by the positive control ring failing 200/200 launches on SM100. `compute-sanitizer --tool synccheck` reported `0 errors` across prefill, ragged tail chunks, decode step, span, begin, and settle kernels.
+- **Unverified lanes**: Physical SM103 and SM107 GPU execution were unavailable on this host and remain unverified.
 
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
@@ -371,6 +2084,236 @@ reproduced on both devices. Fourteen small quantized forward cases per GPU
 also passed strict [golden comparison](../gemm/batch_invariant/goldens/). SM103 hardware execution
 remains unverified.
 
+### TF32 batch-invariant matmul with a PDL workspace reduction (2026-12-16)
+
+On B200 and DRIVE P2021 (both SM100), the selection below collected and passed
+**35 tests per GPU**. With PDL disabled, **5 tests per GPU** passed. Neither
+run had failures or skips. The source was `1874d4ab4241` plus the workspace
+reduction changes, with cuDNN 9.26.0, CuTe DSL 4.8.1 and PyTorch 2.15.0+cu132.
+This initial run did not cover SM103 or SM107. The SM103 results are recorded below.
+
+The N=520, K=8704 case covers 16 chunks and a partial final output block.
+Replays, sub-batches, reordered and repeated rows matched byte for byte.
+FP32 outputs agreed with an FP64 reference on TF32-rounded inputs to
+`atol=rtol=1e-4`. The FP32 addition order is unchanged. No golden hashes changed.
+The PDL tests force a separate cast, GEMM and workspace reduction, check the
+launch attributes and PTX, and compare output bytes with an early writer and
+a dependent reader in eager execution and cross-stream CUDA graph replay.
+The TF32 pipeline stress test had zero mismatches in 3,000 warm and 3,000
+poisoned launches per GPU. The unsafe control reproduced on both GPUs.
+
+Run from `test/python` on each SM100 GPU.
+
+```sh
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+tests="gemm/batch_invariant/test_matmul_pdl.py gemm/batch_invariant/test_matmul_determinism.py gemm/batch_invariant/test_dispatch.py gemm/batch_invariant/test_quantized_matmul.py"
+filter="tf32 or cluster_fold or dispatch or matmul_pdl or quantized_cluster_split or split-router"
+python -m pytest -q -m L0 --collect-only $tests -k "$filter"
+python -m pytest -q -rs -m L0 $tests -k "$filter"
+CUDNN_FRONTEND_DISABLE_PDL=1 python -m pytest -q -rs gemm/batch_invariant/test_matmul_pdl.py
+```
+
+On H100 NVL (SM90) with the same runtime, **4 tests passed** with no failures
+or skips for BF16 and FP8 users of the shared reduction.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -rs -m L0 \
+    gemm/batch_invariant/test_matmul_determinism.py gemm/batch_invariant/test_quantized_matmul.py \
+    -k 'four-chunks-bias or split-router'
+```
+
+### TF32 batch-invariant router decode on SM103 (2026-12-16)
+
+The same L0 selection as the workspace reduction above passed **43 tests**
+on B300 (SM103, 148 SMs) with cuDNN 9.26.0, CuTe DSL 4.8.1 and PyTorch
+2.15.0+cu132. With PDL disabled, all **7 tests** in `test_matmul_pdl.py`
+passed. On DRIVE P2021 (SM100), the L0 selection passed **35 tests** and
+skipped the **8** SM103-specific cases. No golden hashes changed.
+
+The router tests use N=512 and K=4352, 4608, 8704 and 9216. They compare
+padded BF16 rows against explicitly widened FP32 inputs, including the last
+row alone, the transitions between placements and the 512/513 boundary.
+A cancellation case distinguishes increasing chunk order from pairwise
+summation. PTX and cross-stream CUDA graph tests cover both fused placements
+and the separate cast with an ordered workspace reduction.
+
+| Operand buffer | Producer | Consumer and reuse |
+| --- | --- | --- |
+| Resident A in shared memory | Epilogue and converter warps | The MMA warp waits at the named barrier after the shared-memory proxy fence. Each block owns one tile and the A stages never wrap. |
+| BF16 A in shared memory | A TMA warp | Converter warps complete the dependent TMEM store before releasing the stage to TMA. |
+| FP32 A in TMEM | Converter warps | Each store completes before the ready signal. The MMA releases the slot after reading it. Both sides fence after acquiring a slot. |
+
+For the TMEM path, disassembly covered the four N tile widths (32, 64, 128
+and 192) with PDL on and off. All 16 or 32 words loaded by four or eight
+`LDS.128` instructions fed the `STTM` stores. The last store and its
+`FENCE.VIEW.ASYNC.T` preceded the first `SYNCS.ARRIVE`. The K=8704 refill
+tests ran 128 blocks at M=128 and 148 blocks at M=512 on 148 SMs. Each
+matched an independent reference in 3,000 warm and 3,000 poisoned launches.
+The unsafe control failed 200 out of 200 launches at three blocks per SM.
+These counts cover the tested grids and do not establish a rate at higher
+occupancy.
+
+#### TF32 workspace reduction outside router decode (2026-12-17)
+
+On DRIVE P2021 (SM100, default clocks), N=520 and K=8704 use 16 workspace
+partials. The table reports whole-call CUDA Graph replay latency in µs,
+including the cast for BF16 input, GEMM and reduction to FP32. The control
+restores four columns per thread on the new path while keeping PDL enabled.
+
+| Activation | Before (`1874d4ab4`) | PDL, four columns | PDL, one column |
+| --- | ---: | ---: | ---: |
+| BF16 | 27.704 | 27.468 | 25.326 |
+| FP32 | 24.430 | 23.294 | 21.137 |
+
+Each cell is the geometric mean over M=1, 16, 48, 128, 256 and 512 and two
+passes in opposite order. Each pass used the median of 18 interleaved
+trials per shape with at least 512 MiB of rotating weights. All three
+variants agreed bitwise in eager execution and replay. One column per
+thread was faster than both alternatives for all 12 cases.
+
+Separately, on B300 at 1200 MHz, SM103 router decode reduced whole-call
+latency from 11.654 to 9.411 µs across 32 shapes (geometric mean, N=512,
+K=4608 or 8704, M=1–512). Both versions in that comparison already used
+the one-column PDL reduction, isolating the router changes.
+
+### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
+
+A new class of the dense kernel: an FP32 weight read as TF32 by `tcgen05.mma kind::tf32`
+(K8 steps; the instruction rounds each FP32 operand to TF32 to nearest even, measured by
+`test_batch_invariant_tf32_rounds_weight_to_nearest`), a BF16 activation widened exactly
+to FP32 in the workspace or an FP32 activation, FP32 accumulation, FP32 or BF16 output.
+K-major weights only; no bias. Weights of at most 2048 columns split K until a chunk is at
+most 1024 elements. The class is new, so no existing bits change and no goldens were
+added (the dyadic rounding test pins the exact bytes against an FP64 reference).
+
+On a B200 (SM100, 1000 W) and a B300 SXM6 (SM103, 1100 W) with cuDNN 9.27.0, CuTe DSL
+4.8.0 and PyTorch 2.13.0+cu130: replays, sub-batches at offsets 0:1, 1:10, 10:43 and
+43:135, row reorder and duplication, BF16-as-FP32 activation equality, BF16 output as the
+rounded FP32 output and CUDA-graph replay all matched byte for byte, for a K-tail weight,
+an eight-chunk router weight and a 4096-column weight. The FP64 reference on the
+RNE-TF32 operands agreed to 1e-4. The tf32 and dispatch selection ran **14 passed**;
+`test_matmul_determinism.py`, `test_dispatch.py` and `test_matmul_pdl.py` together ran
+**34 passed, 2 failed** on each GPU, the two failures being the BF16 goldens, which have no
+record for this runtime hash. SM107 is unverified.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -rs gemm/batch_invariant/test_matmul_determinism.py \
+    gemm/batch_invariant/test_dispatch.py gemm/batch_invariant/test_matmul_pdl.py
+```
+
+### BF16 batch-invariant matmul, chain-length chunk rule (2026-12-08 PT)
+
+BF16 weights of at most 256 columns now keep halving their K chunks while a chunk
+is longer than 2048 elements, the halves stay whole multiples of 16 elements and
+the count stays within 128. Where no such split exists a chunk stays longer
+(N = 256, K = 2096 keeps one 2096-element chunk). Let C0 be the chunk count of the
+previous rule. The class, and so the output bits, change exactly for BF16 weights
+with N <= 256, K / C0 > 2048, K divisible by 32 * C0 and C0 < 128. That covers
+66 <= N <= 256 and K >= 2080 only. Examples: N = 81 to 256 with K = 2560 go from
+one chunk to two; N = 113 to 224 with K = 7168 from two to four and N = 225 to 256
+from one to four; N = 129 to 256 with K = 16384 from four to eight. The rule still
+depends only on (N, K), so every batch size of one release agrees. Other formats
+and wider weights keep their chunk counts, placements and bits. BF16 weights of at
+most 256 columns outside the change set keep their chunk counts and bits, but the
+planner may place them differently (N = 16, K = 3072 at M = 1024 moves from the
+workspace fold to an 8-CTA cluster, with identical bytes). The committed goldens
+(K <= 1024, exact dyadic inputs) are unaffected.
+
+On a B200 (SM100, 1000 W) and a B300 (SM103) with cuDNN 9.29.0, CuTe DSL 4.8.0 and
+PyTorch 2.14.1+cu130, the router sweep (N = 64/128/256, K = 2048/4096/7168,
+M = 1 to 16384) matched the previous plans byte for byte wherever the chunk count
+did not change, and each row equalled the same row at the largest M everywhere.
+`test_batch_invariant_bf16_chunk_rule_bounds_the_chain` checks the rule's
+properties. On SM107 with cuDNN 9.30, the review run of the router cases and six
+chunk-boundary cases passed (10 passed); no SM107 performance was measured.
+
+### BF16 batch-invariant matmul, in-cluster chunk fold (2026-12-08 PT)
+
+The dense BF16 kernel can fold its K chunks across the CTAs of a cluster of two,
+four or eight. Each CTA streams one chunk and the first adds the FP32 partials in
+chunk order from +0. On the 148-SM SM100 part with cuDNN 9.29.0, CuTe DSL 4.8.0
+and PyTorch 2.14.1+cu130, `test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold`
+matched the workspace fold and the in-CTA fold byte for byte for two, four and eight
+chunks, with BF16 and FP32 output, with and without bias, on partial tiles; a single
+row matched the same row of the full batch. The whole suite reported
+**63 passed, 31 skipped** (goldens absent for this runtime, FlashInfer not installed).
+
+On a B200 (SM100, 1000 W) and a B300 (SM103), every plan of the router sweep
+(M = 1 to 16384, N = 64/128/256, K = 2048/4096/7168, 108 points per GPU) equalled
+the plan without the in-cluster fold byte for byte, and each row equalled the same
+row at the largest M. No goldens changed. SM107 remains unverified for this path.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
+### SM90 per-tensor FP8 batch-invariant matmul (2026-12-14 PT)
+
+`batch_invariant_gemm` runs per-tensor scaled E4M3 and E5M2 on SM90 with the BF16 class's wgmma body and a K-major
+weight. Each 128-element K tile's wgmma chain starts from zero and is added to the FP32 accumulator with `add.rn`; the
+scale product, read on the device at launch, multiplies the sum before the BF16/FP16 conversion. On an H100 SXM
+(132 SMs, 700 W) with cuDNN 9.29.0, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130, the batch-invariant suite reported
+**43 passed, 78 skipped** with the four FP8 goldens, which were recorded after the same cases matched an independent
+FP64 reference. The skips are the block-scaled formats and SM100 fold, placement and PDL tests, and FlashInfer absent.
+The FP8 cases cover replay, the FP64 reference on exact inputs, training rows repacked and repeated, rows across batch
+sizes 1 to 300 on a K-split router weight (N=128, K=8192) and an unsplit weight, CUDA-graph replay after an in-place
+scale update, native cuDNN gradients, and warm stress of the refilled stage (0 wrong of 3000 warm and 3000 poisoned
+launches; the control failed 200 of 200). H200 and H100 NVL are unverified.
+
+Outside the suite, a sweep forced each of 8 tiles (64 or 128 weight rows by 16 to 128 tokens) plus the default at
+M = 1 to 2048 on 4 weight shapes in both formats: 504 launches, every row byte-equal to the same row at M = 2048.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
+### SM90 BF16 batch-invariant matmul (2026-12-10 PT)
+
+`batch_invariant_gemm` runs the BF16 class on SM90 with a wgmma body: the chunk count comes from the weight shape,
+K16 steps run in order within a chunk, and the chunks are added in order through scratch. On an H100 SXM (132 SMs,
+700 W) with cuDNN 9.29.0, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130, the batch-invariant suite reported **23 passed,
+74 skipped**. The skips are the quantized formats and the SM100 fold and placement tests, which do not run on SM90,
+FlashInfer not installed, and the two goldens before they were recorded. The BF16 tests passed. They cover replay
+under concurrent work, the FP64 reference, the BF16 output equal to the rounded FP32 output, and the FP32 router
+logits at 64, 128 and 256 experts. They also cover token ranges and batch removal, insertion and reorder across
+batch sizes that change the token tile, partial weight-row tiles, and CUDA-graph replay on fresh inputs. On exact
+dyadic inputs, the recorded H100 goldens hold the same output bytes as the SM100 goldens. With general inputs, SM90
+bits are not specified to match SM100. H200 is unverified.
+
+Outside the suite, a tile sweep timed 12 tile shapes (64 or 128 weight rows by 8 to 256 tokens) at M = 1 to 16384
+for 14 weight shapes. Every tile that compiled gave the same bytes, and each row matched the same row at the largest
+M. The 8-token tiles do not compile.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
+### BF16 batch-invariant matmul, FP32 output (2026-12-08 PT)
+
+The FP32 output of `batch_invariant_gemm` stores the FP32 sum that the BF16 output
+rounds. On SM100 (148 SMs and the 68-SM P2021) with cuDNN 9.29.0, CuTe DSL 4.8.0
+and PyTorch 2.14.1+cu130, the BF16 output equalled the FP32 output rounded to
+BF16 byte for byte, on biased and unbiased graphs. The FP32 output also met an FP64
+reference within 1e-4 and replayed bitwise. On inputs with exact dyadic values, it
+equalled the exact result. The router cases (1000 tokens, N = 64/128/256 experts,
+K = 2048/4096/7168) take the in-CTA chunk fold, the workspace split at M <= 33 with
+the in-CTA fold at larger M, and the unsplit kernel. Token ranges 0:1, 1:8, 8:41
+and 41:1000, reordered rows and duplicated rows matched the full batch byte for byte.
+With the `BATCH_INVARIANT` note, the FP32-output graph offers only
+`batch_invariant_gemm`. An FP16-input graph with FP32 output is declined rather than
+routed to another engine.
+
+The whole suite reported **60 passed, 31 skipped** on the P2021. The skips were
+goldens absent for this runtime and FlashInfer not installed. The 148-SM part ran
+`test_dispatch.py` and `test_matmul_determinism.py` (19 passed; the two golden
+comparisons have no baseline for this runtime). No FP32-output goldens were
+recorded, because no runtime here matches a committed golden key. SM103 and SM107
+remain unverified for the FP32 output.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
 ### BF16 batch-invariant matmul (2026-11-23)
 
 On 2026-11-24, all 27 cases in the [batch-invariant test suite](../gemm/batch_invariant/README.md) passed on
@@ -400,7 +2343,171 @@ shared-memory-poisoned launches matched the independent reference bitwise.
 The unsafe control produced a mismatch in all 200 launches. SM103 and SM107
 remain unverified.
 
-### MoeEp.training_wgrad: replay, expert invariance and warm stress (2026-11-23)
+### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
+
+The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,
+PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 (CUDA 13.4 compiler) and TVM FFI
+0.1.15.post2. Both EP1 forward formats matched their existing goldens.
+BF16 and FP32 negative views matched resolved inputs byte for byte across
+rollout and training. For each input and payload dtype pair the stager
+compiled once across 1, 17, 129, 17 and 0 live tokens, including a first
+row with strides (1, 1). The original stager compiled three times and
+failed the negative-view comparison.
+
+| Device | L0 | L1 |
+|---|---|---|
+| SM100 DRIVE P2021, 68 SMs | 48 passed, 2 EP2 cases skipped on one GPU | 1 passed with SM100 as the nondefault device |
+| SM107, 204 SMs | 8 passed | 2 CUDA Graph cases passed |
+
+The new Blackwell EP1 tests compare BF16 dX and FP32 routing gradients to
+an independent E4M3 or E5M2 reference after batch-invariant forward (5 tokens,
+2 experts, H=128, I=256, top-k 2). Replay with a negative view of the same
+upstream gradient checks output, dX and live WGrad operand bytes. FP32 dprob
+uses a numerical tolerance because its reduction uses atomics. Backward
+batch invariance remains unverified. SM103 passed host-side forward and
+backward kernel construction for both formats. No SM103 GPU was available.
+
+From `test/python`, with golden recording disabled:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+# SM100
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3
+python -m pytest -n0 -m L0 -q -rs --tb=short moe_ep/test_moe_ep_{forward,backward,batch_invariance}.py \
+  -k "batch_invariant or ds3 or prepared_kernels_stay_on_integrated_upstream_modes or mxfp8_training_input_bypasses_quantization_stager"
+CUDA_VISIBLE_DEVICES=0,3 python -m pytest -n0 -m L1 -q -rs --tb=short moe_ep/test_moe_ep_batch_invariance.py -k heterogeneous_device
+# SM107
+export CUDA_VISIBLE_DEVICES=0
+python -m pytest -n0 -m L0 -q -rs --tb=short moe_ep/test_moe_ep_{batch_invariance,backward,determinism}.py \
+  -k "batch_invariant_activation_staging_bytes or inference_router_tail or (ep1 and batch_invariant_rollout)"
+python -m pytest -n0 -m L1 -q -rs --tb=short moe_ep/test_moe_ep_determinism.py \
+  'moe_ep/test_moe_ep_backward.py::test_discrete_training_forward_backward_and_graph_match_reference[forward-default-baseline]'
+```
+
+### MoeEp batch-invariant forward on MegaMoE `08f5a3f5` (2026-12-15 PT)
+
+The [rollout and training tests](../moe_ep/test_moe_ep_batch_invariance.py)
+ran on the batch-invariant changes based on cuDNN Frontend `473b09d4f` with
+the vendored kernels from #3277. Both hosts used cuDNN 9.29.0, PyTorch
+2.15.0+cu132, TVM FFI 0.1.15.post2 and CuTe DSL 4.8.1 (CUDA 13.4 compiler).
+
+- SM107 (204 SMs) passed all six E4M3 and E5M2 cases at EP1, EP2 and EP4.
+  The L0 regression selection passed 251 tests, including routing-tail
+  replay and WGrad determinism. The two Blackwell-only cases skipped here
+  passed on SM100. Both selected L1 CUDA Graph cases passed.
+- SM100 (DRIVE P2021, 68 SMs) passed both EP1 cases, four activation staging
+  cases, both Blackwell-only checks and one nondefault-device test with
+  an H100 at device zero. SM100 multi-rank execution was untested.
+- Both EP1 devices matched their existing goldens with recording disabled.
+  SM103 had only a host-side E5M2 forward and backward kernel construction
+  check. Its earlier B300 goldens remain unchanged.
+
+The suite compares live BF16 output bytes after reordering, duplicating and
+isolating tokens. It checks repeated training calls on the saved FC1 data
+and scales as well. After shrinking a batch, storage beyond the new expert
+offsets is unspecified. The test poisons the reused buffer and checks the
+remaining token. Persistent kernels run serially for these comparisons.
+
+Run from `test/python`. The SM107 host had the GDRCopy library without the
+driver device. With the default settings both multi-rank runs aborted in
+`gdr_driver_get_version`. The commands below limit the workaround to those runs.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+suite=moe_ep/test_moe_ep_batch_invariance.py
+CUDA_VISIBLE_DEVICES=0 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -m L0 -q -rs --tb=short "$suite" -k ep1
+NCCL_GDRCOPY_ENABLE=0 NVSHMEM_REMOTE_TRANSPORT=none CUDA_VISIBLE_DEVICES=2,3 \
+  python -m pytest -n0 -m L0 -x -s -q -rs --tb=short "$suite" -k ep2
+NCCL_GDRCOPY_ENABLE=0 NVSHMEM_REMOTE_TRANSPORT=none CUDA_VISIBLE_DEVICES=4,5,6,7 \
+  python -m pytest -n0 -m L1 -x -s -q -rs --tb=short "$suite" -k ep4
+CUDA_VISIBLE_DEVICES=1 python -m pytest -n0 -m L0 -q -rs --tb=short \
+  moe_ep/test_moe_ep_{forward,backward,autotune,determinism,combine_wgrad,wgrad}.py \
+  moe_ep/test_megamoe_vendor_contracts.py api_index/
+CUDA_VISIBLE_DEVICES=0 python -m pytest -n0 -m L1 -q -rs --tb=short \
+  moe_ep/test_moe_ep_determinism.py \
+  'moe_ep/test_moe_ep_backward.py::test_discrete_training_forward_backward_and_graph_match_reference[forward-default-baseline]'
+```
+
+On the P2021 host, use the following device order and selections.
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3 CUBLAS_WORKSPACE_CONFIG=:4096:8
+suite=moe_ep/test_moe_ep_batch_invariance.py
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 -q -rs "$suite" -k ep1
+CUDA_VISIBLE_DEVICES=0,3 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -m L1 -q -rs "$suite" -k heterogeneous_device
+python -m pytest -n0 -m L0 -q -rs moe_ep/test_moe_ep_backward.py -k batch_invariant_activation_staging_bytes
+python -m pytest -n0 -m L0 -q -rs \
+  moe_ep/test_moe_ep_forward.py::test_inference_call_declines_on_blackwell_device \
+  moe_ep/test_moe_ep_wgrad.py::test_training_wgrad_declines_on_device_without_a_wgrad_kernel
+```
+
+### MoeEp vendored snapshot revalidation (2026-12-03)
+
+The vendored Rubin training closure now tracks upstream
+`4aea3df282e2e29ba546fd8b0004a0197d7296f6`. The public MoeEP calls keep the
+upstream `batch_invariant` option disabled. The WGrad source bodies are
+unchanged, but the shared API and communication dependencies have changed;
+the measurements below belong to the previous snapshot and have not been
+repeated for this update.
+
+`moe_ep/test_moe_ep_determinism.py` adds two L0 inference replay cells:
+top-k 3 with one token and int64 indices, and with three tokens and int32
+indices. Each uses fixed MXFP8 payloads and scales, compares eight calls with
+fresh outputs under concurrent GPU work on raw bytes, checks input
+preservation, and separately checks the independent forward reference. These
+cells cover the router's partial-vector path. Batch invariance, CUDA Graph
+replay and backward determinism are outside these cells. Existing WGrad
+replay, expert-invariance and warm-stress cells remain in
+`moe_ep/test_moe_ep_wgrad.py`.
+
+GPU execution for this snapshot is deferred at the user's request. No GPU
+tests have executed. The local host also has no usable
+CUDA driver or Slurm client, and its installed cuDNN extension fails to import
+against this checkout (`cuda_graph_retention` is missing). Therefore there
+are no new GPU pass, fail or skip counts. SM107 results, including the
+single-node and multi-node functionality suites, remain unverified. No
+goldens were recorded or changed.
+
+Commands to run from `test/python` on Rubin with an extension built from this
+checkout:
+
+```bash
+python -c 'import cudnn; print(cudnn.__file__)'
+python -m pytest moe_ep/test_moe_ep_determinism.py moe_ep/test_moe_ep_wgrad.py -m L0 -q -rs
+python -m pytest moe_ep -m "(L0 or L1) and not moe_ep_multinode" -q -rs
+```
+
+Run the multi-node suite with `torchrun`, one process per GPU, and
+`CUDNN_TEST_NO_ISOLATION=1`.
+
+### MoeEp backward transport on snapshot `141e289d`
+
+The Rubin L1 backward transport tests compare the public training step,
+including WGrad, against the independent reference for BF16 and MXFP8 combine.
+The Graph test captures each of 0, 1 and 33 tokens separately, then alternates
+replays on the same instance. EP2, EP4 and EP8 cover traffic to two experts on
+one peer. Replay compares the output, activation gradient, route counts,
+offsets, valid WGrad payloads and scales, and dense weight gradients as bytes.
+The FP32 `dprob` comparison uses a numerical tolerance for reduction-order
+variation. GPU results and goldens for these configurations are unverified.
+
+### MoeEp fused backward and WGrad
+
+On Rubin with CuTe DSL 4.8.0 and 4.8.1, the EP1, EP2 and EP4 full-step Graph
+replay cases passed for BF16 and MXFP8 combine at hidden size 1024 and
+intermediate size 512. EP1 covered `baseline + off` and `rolling + rank` with
+0, 1 and 129 active tokens. The distributed cases used `rolling + rank`.
+Two-node EP8 also passed on both DSL versions with 20 alternating full-step
+replays per format. The EP8 test fixes the shapes and storage addresses
+while changing cross-node routes and expert boundaries.
+The checks compare output, activation gradient and both dense weight
+gradients by raw bytes, and FP32 dprob by numerical tolerance. Independent
+reference checks run separately. Batch invariance and golden recording are
+unverified.
+
+### MoeEp.training_wgrad: replay, expert invariance and warm stress (2026-11-30)
 
 `MoeEp.training_wgrad` runs the vendored Rubin WGrad kernel. Each output tile is reduced by one CTA over its expert's
 whole padded segment, with no split-K and no atomics. Its L0 determinism cells are in
@@ -424,18 +2531,19 @@ The cells:
 | `test_training_wgrad_expert_results_do_not_depend_on_neighbors_across_waves` (BF16) | multi-wave | The same: new neighbors that move the expert's segment, reversed order, and duplication into every slot |
 | `test_training_wgrad_discrete_and_accumulate_replay_bitwise` | small | Replay for discrete destinations (BF16, overwrite), dense FP32 with `accumulate=True`, and discrete FP32 with `accumulate=True`. Every replay starts from the same destination value |
 | `test_training_wgrad_layouts_store_the_same_accumulator` | small | Every FP32 layout and storage form stores identical bytes |
-| `test_training_wgrad_warm_stress` | multi-wave, dense BF16 | `warm_stress.assert_warm_stress` against FE grouped WGrad (`cudnn.grouped_gemm_wgrad_wrapper_sm100`, 128 × 128 tiles), an independent kernel with byte-identical results. The A/B pipeline stages refill at least 1296 times per launch, with 2.56 thread blocks per SM |
+| `test_training_wgrad_warm_stress` | multi-wave, dense BF16 | `warm_stress.assert_warm_stress` against FE grouped WGrad (`cudnn.grouped_gemm_wgrad_wrapper_sm100`, 128 × 128 tiles), an independent kernel with byte-identical results. The A/B pipeline stages refill at least 1296 times per launch, with 2.42 thread blocks per SM on a 212-SM GPU |
 
-Results:
+Results, on the vendored kernels synchronized to upstream `b3417a8e`:
 
 | Item | Result |
 |---|---|
-| GPU | NVIDIA VR NVL72, cc 10.7, 200 SMs, driver 610.47.04 |
+| GPU | NVIDIA VR NVL72, cc 10.7, 212 SMs, driver 620.70.10 |
 | Container | `nvcr.io/nvidia/pytorch:26.05-py3`: PyTorch 2.12.0a0 (nv26.05), CUDA 13.2 |
 | CuTe DSL | public `nvidia-cutlass-dsl` 4.8.0 and 4.8.1 |
 | pytest | **44 passed**, 0 skipped, on each DSL. This is all of `test_moe_ep_wgrad.py` at L0 and L1 |
 | warm stress | On each DSL: the cold launches agree and equal the independent reference; warm 0 of 16384 launches wrong, poisoned 0 of 16384; per-launch rate below 0.0183 % (95 %) |
-| Positive control | The unsafe ring twin failed 200 of 200 launches (600 thread blocks, cluster 2), so the stress is validated on this GPU |
+| Positive control | The unsafe ring twin failed 200 of 200 launches (636 thread blocks, cluster 2), so the stress is validated on this GPU |
+| Cross-version | The dW1 and dW2 bytes (BF16 and FP32 outputs) equal those of the previously synchronized kernels on the same EP4 inputs |
 
 No golden files are recorded. On SM90, SM100/103 and SM120 the WGrad path is declined by the capability check.
 
@@ -443,6 +2551,106 @@ Command, run from the cudnn-frontend checkout's `test/python`:
 
 ```bash
 pytest moe_ep/test_moe_ep_wgrad.py -m "L0 or L1" -q -rs
+```
+
+### MoeEp batch-invariant rollout and training forward (2026-12-01)
+
+The E5M2 cases set `MoeEpDataPathConfig.operand_format` to
+`MoeFormat.MXFP8_E5M2` in both roles. The BF16 output matched the
+independent E5M2 reference, repeated calls, and the corresponding token in
+the other role. E5M2 tests exercise BF16 and FP32 staging, compare FP32
+staging with independently encoded E5M2 inputs, and cover prequantized
+weights. EP1 also checks staging of ordinary expert weights and decodes the
+saved token-axis FC1 payload and scales for both receiving experts.
+
+The E5M2 [P2021 SM100 EP1](./aa6120c0182e69f6/moe_ep_batch_invariant_forward_e5m2.json),
+[B300 SM103 EP1](./701928dfa6c65c27/moe_ep_batch_invariant_forward_e5m2.json),
+and [Rubin SM107 EP1](./5c5769e487d3bf6d/moe_ep_batch_invariant_forward_e5m2.json)
+cases passed strict golden comparison. B300 and Rubin each passed EP2 and
+EP4, giving seven passing public E5M2 cases across the three architectures.
+SM100 was tested on one GPU. Its training forward also matched eager output
+bytes under CUDA Graph replay with contiguous and discrete weight storage.
+Each JSON records its exact runtime.
+The source trees were based on cuDNN Frontend `06c840d38` and upstream MegaMoE
+`2a714272`. Run the EP1 E5M2 test from `test/python`.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -q -m L0 'moe_ep/test_moe_ep_batch_invariance.py::test_batch_invariant_rollout_matches_training[ep1-e5m2]'
+```
+
+With E4M3 operands on Blackwell, the original public test exercised the Blackwell
+MXFP8 kernel for both roles. It also shrank a 129-token training batch to one token after
+poisoning the row-major FC1 auxiliary buffer and checked that the kernel
+cleared its retired rows on that snapshot. The EP1 cases passed strict golden comparison on
+[P2021 SM100](./aa6120c0182e69f6/moe_ep_batch_invariant_forward.json) and
+[B300 SM103](./72f1264e555bf849/moe_ep_batch_invariant_forward.json).
+Both used cuDNN 9.29.0, PyTorch 2.15.0+cu132 and CuTe DSL 4.8.1. The
+goldens record the device and runtime for each measurement. SM100
+multi-rank execution was not measured on the single P2021.
+The B300 also passed EP2 and EP4, including an empty source rank,
+remote experts, and different local token counts. These four Blackwell
+public API cases passed without skips. On both P2021 and B300, a separate
+check compared the saved forward operands and the gradients from ordinary
+training backward with an independent reference for contiguous and discrete
+weights.
+
+Run EP1 on either GPU with the command below. On a homogeneous multi-GPU node,
+select `ep2` with `-m L0` or `ep4` with `-m L1` in the same suite.
+
+```bash
+cd test/python
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -q -m L0 \
+  'moe_ep/test_moe_ep_batch_invariance.py::test_batch_invariant_rollout_matches_training[ep1]'
+```
+
+The [public forward test](../moe_ep/test_moe_ep_batch_invariance.py) compares
+the BF16 main output of `MoeEp.__call__` with a snapshot from
+`MoeEp.training_forward`, with `MoeEpConfig.batch_invariant=True` on both.
+It uses H=128, intermediate size 256, two experts per rank, top-k 2 and 129
+training tokens per rank. Rollout takes the same logical gate-then-up weight
+bank that training packs with `pack_forward_weights`. The test covers BF16
+and FP32 activation inputs as well as fixed MXFP8 payloads and E8M0 scales.
+
+For each input format, the full training output is checked against
+`MoeEpReference` with MXFP8 quantization of the post-SwiGLU intermediate
+(`rtol=0.05`, `atol=0.0625`).
+The raw-byte comparison covers repeated training and rollout calls, the
+middle row alone, and reordered rows with different neighbors and a duplicate
+in a rollout configured for at most five tokens per rank. Training reuses
+its registered symmetric output, cloning the first result before replay.
+The scope is the primary forward output. Concurrent side-stream work and
+the separate warm/poisoned shared-memory stage stress are unverified.
+
+The measurements use SM107 (204 SMs), driver 620.70.08, PyTorch 2.15.0+cu132,
+cuDNN 9.29.0, TVM FFI 0.1.15.post2 and CuTe DSL 4.8.1 with the CUDA 13.4
+compiler. They use cuDNN Frontend `d4b605ff1` with the batch-invariant changes and the
+MegaMoE forward backport from `0a3665bb`. Training uses
+`epi_flag_batch=(1, 1)` and rollout uses `(4, 2)`. The EP1 L0 case passed with
+recording disabled against the [runtime golden](./5c5769e487d3bf6d/moe_ep_batch_invariant_forward.json).
+It checks the inputs and BF16 outputs for row 64 in each of the three input
+formats. It also checks both public roles with zero input rows.
+The EP2 L0 and EP4 L1 cases passed with local and remote expert routes and
+different live token counts per rank. One call leaves rank zero without local source
+tokens while its experts still process tokens sent by a peer. An early
+test worker exited during NVSHMEM proxy teardown. The final run shut down
+the shared NVSHMEM runtime while all peers were still available. Across the
+three final selections, **3 passed, 0 failed, 0 skipped**.
+
+An independent EP1 run on SM107 compared discrete training weights against
+contiguous rollout weights with H=512, intermediate size 256, top-k 3,
+MXFP8 inputs and a gate/up clamp of 10. Rows from 129 training tokens matched
+rollout batches of 1 and 65 tokens bytewise. This check used a separate
+script and is outside the pytest counts. Two default-mode regression tests
+also passed, covering BF16 inference and discrete forward/backward with
+CUDA graph replay and numerical reference checks.
+
+The final selections ran from `test/python` with
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -q -s moe_ep/test_moe_ep_batch_invariance.py -k ep1
+python -m pytest -q -s moe_ep/test_moe_ep_batch_invariance.py -k ep2
+python -m pytest -q -s moe_ep/test_moe_ep_batch_invariance.py -k ep4 -m L1
 ```
 
 ### MoeEp forward and backward: no determinism suite (2026-11-23)
@@ -475,6 +2683,61 @@ check each tuned forward output against an independent reference, and against
 the default tuning's output bytes over repeated calls. These checks do not
 cover replay under concurrent work, batch invariance, warm stress or goldens,
 and no golden files are recorded.
+
+### SM90 dedicated D192/V128 forward (2026-12-02)
+
+`sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py` adds 4 L0 forward-only
+cases for the dedicated SM90 D192/V128 template (engine 20579,
+`sm90/d192x128_f16_multi_q/kernel.py`): FP16 and BF16, unmasked and top-left
+causal, GQA 4, on the one-tile-per-CTA record the standalone `SdpaFwdDslSm90`
+builds. Each case asserts the loaded kernel, then checks replays under concurrent
+work, batch isolation (alone, reordered, duplicated with changed neighbors) and
+captured replay by raw bytes of O and Stats, plus an FP64 reference. Run on
+H200 (cc 9.0) with 4 passed; other GPUs are unverified. No golden is recorded.
+Backward does not exist for this owner.
+
+2026-12-05: a `lengths` parametrization doubles the suite to 8 cases. Each
+request carries its own Q and KV length (300/97, 129/95, 257/96: key counts
+around the 96-key tile, Q tails inside the 128-row tile) over NaN padding, and
+reorder and insertion carry each request's lengths. Command, from `test/python`:
+`pytest sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py`. H100 NVL
+(cc 9.0), cuDNN 9.28.1.4, CuTe DSL 4.8.0: 8 passed. H200 has not run the
+`lengths` cases.
+
+2026-12-07: a `dims` parametrization adds the multi-Q body's exact D192 and D256
+geometries (engine 20541 under `TILE_M=128`, `sm90/d128_f16_multi_q/kernel.py`,
+128 x 64 tile) beside D192/V128, 24 cases in all. Each geometry runs the record
+the adapter ships (D192 overlapped, persistent when dense; D256 the v1 loop),
+and its `lengths` cases straddle the 64-key tile (300/65, 129/63, 257/128).
+`test_multi_q_wide_kv_ring_warm_stress` in `sdpa/frost/test_sdpa_fwd_d128_sm90.py`
+(2 L0 cases) stresses each geometry's K/V ring (about 3,900 refills per launch)
+against the other loop's bytes: 0 wrong of 256 warm and 256 poisoned launches
+each, the control reproducing; at one thread block per SM the zero bounds little.
+Commands, from `test/python`:
+`CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -n0 -m L0 -rs sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py`
+(24 passed) and `pytest -n0 -rs sdpa/frost/test_sdpa_fwd_d128_sm90.py -k wide_kv_ring`
+(2 passed). H100 NVL (cc 9.0, 132 SMs), cuDNN 9.29.0, PyTorch 2.14.1+cu130,
+CuTe DSL 4.8.0. Other SM90 parts are unverified for the new geometries.
+
+2026-12-08: D256 on the multi-Q body moves to two K/V stages, with each compute
+warpgroup staging its O rows in its own Q rows, and ships the overlapped loop
+(persistent when dense, as D192). The 24 cases above rerun on that record, and
+the K/V-ring warm stress now runs it against the v1 loop's bytes (3,840 refills
+per launch, 132 thread blocks): 0 wrong of 256 warm and 256 poisoned launches,
+the control reproducing. Same commands: 24 passed and 2 passed. H100 NVL (cc 9.0,
+132 SMs), cuDNN 9.29.0, PyTorch 2.14.1+cu130, CuTe DSL 4.8.0. Other SM90 parts
+are unverified for the new record.
+
+2026-12-09: a `d192x128_split3` case runs the D192/V128 template under
+`SPLIT_KV=3` and the shared combine, 32 cases in all. Its `lengths` requests
+(97, 95 and 96 keys) leave chunks empty, and its full-length requests (389 keys)
+split unevenly. The split case passes the same raw-byte replay, batch-isolation
+and captured-replay checks and the FP64 reference. Repeatability holds at a fixed
+split; bytes are not claimed equal across split counts. Command, from
+`test/python`: `pytest -n 4 -m "L0 or L1" sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py
+sdpa/frost/test_sdpa_fwd_split_sm90.py sdpa/frost/test_sdpa_graph_analyzer.py`
+(729 passed). H100 NVL (cc 9.0, 132 SMs), cuDNN 9.30.0, PyTorch 2.14.1+cu130,
+CuTe DSL 4.8.0. Other SM90 parts are unverified for the split case.
 
 ### H100 SM90 BF16 grouped GEMM determinism (2026-11-22)
 
@@ -1015,6 +3278,31 @@ reference checks. The operation is inference-only and has no backward.
 Replay, isolated batch checks, and all six goldens passed on GeForce RTX 4090
 (SM89), with PyTorch 2.12.1+cu130 and CuTe DSL 4.8.0. The goldens are in
 `c74756f44f441362/`.
+
+### BF16 packed causal convolution with zero-length sequences
+
+`causal_conv1d/cutedsl/test_causal_conv1d_bulk_determinism.py` drives the public
+`cudnn.ops.causal_conv1d` native route with `cu_seqlens` offsets that contain
+leading, middle and trailing zero-length sequences around ragged lengths
+crossing the eight- and sixteen-token tiles (lengths 0, 37, 0, 0, 300, 5, 0, 1,
+64, 0), at D264 and the D257 channel tail. Forward covers the output and the
+`W - 1` final state; backward runs under `torch.use_deterministic_algorithms(True)`
+without bias and covers dX, dWeight and dInitialState. Each direction replays
+eight times under concurrent CUDA work against an FP32 reference. Batch checks
+compare one sequence's output, final state, dX and dInitialState alone,
+reordered, with negated neighbours, and with only empty neighbours, and move
+every empty sequence to the front to check that its initial state passes
+through. dWeight reduces over all sequences and is replay-checked only. Two small
+goldens (lengths 0, 3, 0, 2, D16) record each direction.
+
+Measured 2026-12-14 with PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 9.30.0 and CuTe
+DSL 4.8.0, from `test/python`:
+`python -m pytest causal_conv1d/cutedsl/test_causal_conv1d_bulk_determinism.py -m L0`
+(6 cases). All passed on A100 PCIe (SM80, goldens `7a6a3a13719e4329/`), H100 NVL
+(SM90, `6757e2321d6755d6/`) and B200 (SM100, `c8aefc970ef3af15/`). The same runs
+passed the added decode case
+`test_fp16_decode_null_slot_paged_replay_and_batch_invariance` (null-slot rows on
+paged slot strides). SM103 and SM120 were not run.
 
 ### Conv3D post-operations
 
@@ -1724,6 +4012,128 @@ This changes no kernel arithmetic or default selection.
 
 Record new goldens in a fresh directory only after numerical and replay checks
 pass, then compare them in a separate process with `CUDNN_DETERMINISM_GOLDENS`.
+## Depthwise convolution graph engine
+
+`conv/frost/test_depthwise_determinism.py` pins `conv_depthwise` through the
+graph plan API. There is no determinism switch. The only result is Y; X and W
+must remain byte-identical. There are no saved statistics or workspace, and
+backward/dgrad/wgrad are unsupported. The exhaustive replay sweep is L1;
+cross-variant equality, batch invariance, stress and golden checks are L0.
+
+| Check | Parameters | Collected cases |
+| --- | --- | ---: |
+| Replay (L1) | 53 retained knob assignments × FP16/BF16; N2 C32 H9 W11; eight executions with fresh outputs and side-stream work | 106 |
+| Cross-variant equality (L0) | All four variants on the same X/W bytes × FP16/BF16; N2 C32 H9 W11 | 2 |
+| Batch invariance and neighbor isolation | Four implementation variants plus automatic selection × FP16/BF16 × 3x3/5x5, stride 1/2; N1/2/4/32, reversed/duplicated targets and changed neighbors | 40 |
+| Channel tails | Scalar and automatic selection × FP16/BF16 × C33/34; 5x5, stride 2 | 8 |
+| Multiple scheduling waves | Four variants × FP16/BF16; N32 C64 H65 W67, eight replays and comparison with N1 | 8 |
+| Golden regression | One variant × FP16/BF16; N2 C32 H9 W11; eight replays and the independent reference before hash comparison | 2 |
+| Hopper refusal | Actual SM90 rejects the engine explicitly | 1 |
+
+The suite defines 61 L0 cases and 106 L1 cases, distinct from replay executions. Numerical checks
+use an independent FP32 spatial accumulation at the existing depthwise
+tolerances. Replay and batch comparisons require raw-byte equality, including
+signed zero; all outputs must be finite. Batch layouts preserve the inputs'
+exact values, with compact channels-last storage and fresh NaN-poisoned outputs.
+The stress cases assert that their launch has more than twice the GPU's SM
+count in CTAs. Fixed configurations and automatic selection are tested
+separately; no missing engine plan may fall back to cuDNN.
+
+Variant 0 retains the golden baseline for each dtype. The L0 cross-variant
+check compares every variant on the same input bytes. The unused variant
+1/2/3 golden records were removed after confirming that their complete
+records match variant 0 within each runtime and dtype; the retained records
+are unchanged.
+
+Run from `test/python` with the qualified CUDA 13 CuTe DSL runtime:
+
+```bash
+python -m pytest conv/frost/test_depthwise_determinism.py -m "L0 or L1" --collect-only -q
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest conv/frost/test_depthwise_determinism.py -m "L0 or L1" -v -ra
+```
+
+Measured on 2026-11-09 against develop `98b076fb` plus the depthwise engine
+and this suite (engine revision `f31430bd`). Each run used a fresh editable
+installation, with the loaded package and dependencies checked before/after.
+
+| GPU | Strict L0 result | Affected depthwise/shared tests, all levels | New golden runtime key |
+| --- | --- | --- | --- |
+| B200, SM100, 148 SMs | 170 passed, 1 skipped | 601 passed | `82925f85faa40a7d` |
+| SM107, 208 SMs | 170 passed, 1 skipped | 601 passed | `363a83a02af1a3c1` |
+| H100, SM90, 132 SMs | 1 passed, 170 skipped | Not run in this qualification | None |
+
+The supported GPUs skip only the Hopper-refusal case. H100 passes that
+explicit refusal and skips the 170 execution cases; it does not qualify the
+depthwise kernels. SM103 was unavailable in this run; its earlier-backend
+qualification is described below. These results apply to the measured SM100
+and SM107 configurations and the recorded golden runtime keys.
+
+Before the unchanged-kernel runs, deliberate replay-byte corruption failed
+all 122 selected cases per supported GPU, and neighbor-dependent corruption
+failed all 48 batch cases per GPU. Each failure reached its injected fault
+and the intended raw-byte comparator. Disabling the SM90 rejection made the
+Hopper refusal test fail before restoring it for the passing run.
+
+The numerical reason for the sixteen new golden files is to establish the
+first regression baseline for four depthwise implementation variants in both
+dtypes on each measured runtime. All eight golden cases per GPU passed eight
+replays, input-immutability checks and the independent FP32 spatial reference
+before recording into a new directory. A separate strict run passed against
+those records with recording disabled. Inspection found identical input/output
+hashes across the four variants and both GPUs within each dtype. No existing
+golden was changed, and no reference tolerance was relaxed.
+
+### Native SM103 qualification, 2026-11-18
+
+Native SM103 qualification covers GB300, 152 SMs, AArch64, on an earlier
+backend. Strict dependency checks pass for the qualified environment.
+Requalification on the current backend and with stable Torch remains pending.
+
+The same determinism command above passes **170 tests with one skip** in
+both a separate record run and strict replay. The only skip is the actual
+Hopper refusal. This includes all eight golden cases, all replay/batch
+invariance cases, channel tails and multiple scheduling waves. The numerical
+suite separately passes all 448 cases in FP16/BF16. Each of memcheck,
+racecheck and synccheck passes the full 438-case selectable-config/boundary
+matrix with zero GPU errors or hazards.
+
+Eight new records under runtime key `09897532feddb55e` establish SM103's
+first regression baseline for the four implementation variants and two
+dtypes. Each passed raw-byte replay, input immutability and the independent
+FP32 reference before recording, followed by a separate strict check.
+Existing records and numerical tolerances are unchanged.
+
+Native sanitizer processes emit nanobind reference notices despite zero GPU
+errors. Two complete 438-case memcheck repeats for each of the baseline and
+admission candidate have identical notice counts: 16,252 instances, 1,314
+keep-alive records, 16 types and 217 functions. Matched shared-engine
+controls also reproduce notices before the admission change. These controls
+show no admission-specific difference; they do not establish leak-free
+teardown or identify the reference-lifetime defect's cause.
+
+### Integrated depthwise qualification, 2026-11-18–19
+
+Fresh builds with the admitted SM103 target and measured size placement pass
+strict determinism on the three qualified runtimes above. SM100 and SM107
+each pass 170 cases, including eight golden comparisons, with only the
+Hopper refusal skipped, in both outer opt-in modes. Their Torch/DSL/backend
+versions and runtime keys match the original records exactly. An earlier
+production-named SM100 allocation and a 216-SM SM107 allocation failed the
+exact-key preflight; neither supplied strict golden coverage. The recovery
+runs use the matching 148-SM and 208-SM runtimes without changing any record.
+
+The fresh native SM103 build passes 448 numerical cases, 328 shared/depthwise
+contracts in each outer opt-in mode, and 170 strict determinism cases with
+only the Hopper refusal skipped. All eight native records are byte-identical
+to the separately qualified records above. Dependency checks, source/module
+identities, and preservation of the previous native environment and evidence
+pass before and after. These tests do not re-run the unchanged-kernel
+sanitizer matrix above. Numerical helpers enable the family internally;
+an outer opt-in-off result does not establish disabled-mode execution.
+
+## Attention suites
 
 ### SM90 KDA FP32 summaries — 16-token staging, 2026-11-11
 
@@ -1931,10 +4341,11 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_determinism.py` | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` | C, D, columnwise RHT data and GEMM-blocked scales | Unsupported (forward-only fusion) |
 | `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py` | `grouped_gemm_dglu_wrapper_sm100`, BF16 kernel with `deterministic=True` | — | dprob and D_row: replay under concurrent work (both activations, dense/discrete, static/dynamic scheduler, ragged and empty experts), expert reorder, duplicate and neighbor isolation in both GLU orders; launch-stream ordering; D_row equal to the atomic path |
 | `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
-| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | Through the wrappers (SM100): `grouped_gemm_quant_wrapper_sm100`, MXFP8, with `streaming_output_notify=N_CHUNK`; `grouped_gemm_glu_wrapper_sm100`, MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); `grouped_gemm_dglu_wrapper_sm100`, BF16 and MXFP8 dSwiGLU (`deterministic=True`), with `streaming_signal_capacity` (PDL trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: D (BF16, or E4M3 with its row and column scales) and dprob over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress; with `use_pdl` dprob is atomic (within 1e-5 of stock, not byte-compared) |
+| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | Through the wrappers (SM100; on SM107 the quant, GLU and MXFP8 dGLU run the Rubin twins, the GLU also NVFP4): `grouped_gemm_quant_wrapper_sm100`, MXFP8, with `streaming_output_notify=N_CHUNK`; `grouped_gemm_glu_wrapper_sm100`, MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); `grouped_gemm_dglu_wrapper_sm100`, BF16 and MXFP8 dSwiGLU (`deterministic=True`), with `streaming_signal_capacity` (PDL trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: D (BF16, or E4M3 with its row and column scales) and dprob over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress; with `use_pdl` dprob is atomic (within 1e-5 of stock, not byte-compared) |
 | `TestKDA` | `kimi_delta_attention` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `hopper/test_kda_sm90_local_precision.py` | `kimi_delta_attention`, pinned `kda_hopper_cuda` | output, FP32 final state | BF16 dQ/dK/dV; FP32 dG/dBeta/dInitialState |
 | `causal_conv1d/cutedsl/test_causal_conv1d_update_determinism.py` | `cudnn.ops.causal_conv1d_update`, FP16 width-four decode | FP16 output and mutated state | Unsupported (inference only) |
+| `causal_conv1d/cutedsl/test_causal_conv1d_bulk_determinism.py` | `cudnn.ops.causal_conv1d`, packed BF16 width-four native route with zero-length sequences | BF16 output and final state | dX, dInitialState (batch invariant); dWeight (replay only) |
 | `TestGDP` | `gated_delta_product`, 1/2/3 Householder steps | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `TestGDN` | `gated_delta_net` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `TestGDN2` | `gated_delta_net_v2` | output, final state | dQ, dK, dV, dG, dBeta, dW, dInitialState |
@@ -1944,26 +4355,34 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestQSAIndexedQueriesBehindKeys` | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | output, FP32 output, LSE | dQ, dK, dV |
 | CSA compressor focused cases | `CSA.csa_compressor_forward_wrapper`, `CSA.csa_compressor_backward_wrapper` | BF16 pooled output, including exact-zero capacity rows | BF16 dKV/dScore, FP32 dAPE |
 | `TestDSA` | `sparse_attention_forward_wrapper`, `sparse_attention_backward_wrapper` | output, max logits, LSE, optional indexer LSE | dQ, dKV, dSink |
-| `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE (H128 D576: reference inputs) | dQ, dKV, dSink |
+| `TestSM90FP32DKV` | `sparse_attention_backward_wrapper` with FP32 dKV (row-wise `records` and tiled `shards` on SM90) | output, max logits, LSE | dQ, FP32 dKV, dSink |
+| `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE | dQ, dKV, dSink |
 | `TestDSAIndexerForward` | `indexer_forward_wrapper` | dense scores | — |
 | `TestDSAIndexerBackward` | `indexer_backward_wrapper`, `dense_indexer_backward_wrapper` | — | dIndexerQ, dWeights, dIndexerK, mutated score buffers |
 | `TestDSAIndexerFP8` | `indexer_forward_wrapper` | FP32 scores; SM90 FP32 LSE | — (no backward API for FP8/MXFP8/NVFP4 inputs) |
+| `moe/cutedsl/test_batch_invariant_moe.py` | `ops.moe_forward` with `batch_invariant=True` and prepared expert weights | BF16 token output across seven numerical recipes, top-3 slot order under cancellation, plus BF16 and W4A16 shard rows, slot weights and slot map | Forward only |
+| `linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py` | `ops.kimi_delta_attention_forward`, `ops.kimi_delta_attention_extend_forward` and `ops.kimi_delta_attention_verify_forward` with `batch_invariant=True`, `ops.kimi_delta_attention_accept_tokens`, `ops.kimi_delta_attention_reset_state` | BF16 output rows `[B, T, H, 128]`, FP32 16-token boundary state pool `[slots, H, 128, 128]`, open-chunk side-cache and speculative verify rollback state, stateless BF16/FP32 16-token `state_checkpoints` | Forward only (no backward API; stateless checkpoints support external backward) |
+| `linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_determinism.py` | `ops.gated_delta_net_forward` with `batch_invariant=True` | BF16 output rows `[T, HV, 128]`, FP32 64-token boundary state pool `[slots, HV, 128, 128]`, open-chunk side-cache state, stateless FP32 64-token `train_states` | Forward only (no backward API; stateless `train_states` support `gated_delta_net` backward) |
 | `moe/frost/test_shared_expert_decode_determinism.py` | `SharedExpertDecode` (the shared-expert decode kernel pair, `Geometry(HIDDEN, INTERMEDIATE)`) | BF16 output `y`, the inter-launch BF16 `act` and FP32 `gate_part` scratch rows | — (inference-only step kernels; no backward) |
-| `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 160) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
-| `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
-| `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` | — (inference-only step kernel; no backward) |
+| `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 8192) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
+| `attention_gate/frost/test_gate_row_quant_decode_determinism.py` | `AttentionGateRowQuantDecode` (the attention gate + row quantize decode step, width 6144, rows 1 .. 160) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
+| `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k` and a fixed `scale_form`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
+| `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 8192) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` or the row form's FP32 row `scales` | — (inference-only step kernel; no backward) |
+| `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
+| `norm/frost/test_gated_norm_quant_prefill_determinism.py` | `GatedNormQuantPrefill` (the gated RMSNorm + quantize prefill step, 48 heads of 128, rows 1 .. 16384) | E4M3 `codes` and, in the form that writes it, the BF16 output `out` | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
-| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 1024) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
-| `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
+| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 8192) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
+| `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 5120, 10240 or 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `row_argmax/frost/test_row_argmax_decode_determinism.py` | `RowArgmaxDecode` (the row argmax decode step, width 65536, rows 1 .. 1024, without a table or through an int32 / int64 id table) | the INT32 or INT64 result vector `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `test_gdn_decode_fused.py` / `test_gdn_verify_fused.py` (the `rank_geometry` cells) | `GdnDecodeFused`, `GdnVerifyFused` (the fused GDN decode / MTP-verify step kernels, per-rank `Geometry`) | FP8 output, BF16 output, SSM state slots, conv-state pool, reader tickets | — (inference-only step kernels; no backward) |
 | `test_custom_reduction_determinism.py` | `pygraph.custom_reduction`: finite Torch-rule argmax/argmin and direct ADD body | INT32 index projection for FP16/BF16/FP32 values; FP32 sum output | — (no custom-reduction backward entry point) |
 | `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestBlk64Forward`, `TestBlk64Backward`) | `block_sparse_attention_forward`, `block_sparse_attention_backward`, `block_sparse_attention_backward_metadata` with `sparse_block_size=64` (SM90 blk64 kernels; the SM100/SM103 blk64 path through the same API) | O, LSE (BF16, FP16; SM100/SM103: BF16) | dQ, dK, dV (BF16; bytes measured on every route, asserted only for the prepared regular route's dK/dV; order-free golden patterns) |
+| `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestSm120Cluster`) | `block_sparse_attention_forward`, SM120 blk64, `kv_splits=4` | O and LSE, BF16 replay and batch invariance | Unsupported on SM120 |
 | `sdpa/frost/test_sdpa_fwd_d128_sm90_determinism.py` | the SM90 D128 template (`SdpaFwdDslSm90`, the 128 x 128 tile pinned) | O, Stats | none (forward-only template; no backward) |
 | `sdpa/frost/test_sdpa_fwd_sm90_owned_determinism.py` | fixed SM90 dedicated D128 and three-WG D512 bodies, FP16/BF16 | O, Stats; claim counter in stress | none (forward-only qualification) |
 | `sdpa/frost/test_sdpa_mxfp8_own_block_determinism.py` | `pygraph.sdpa_mxfp8(causal_exclude_own_block=32)` (SM100/SM103 MXFP8 D128 FROST kernel) | BF16 O, FP32 Stats | — (the option is forward-only) |
 | `sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py` | `sdpa_mxfp8_backward` on the `sdpa_bwd_sm100_d128_mxfp8` row (SM100 / SM103, D128) | — (backward only) | BF16 dQ, dK, dV; FP32 amax_dQ / dK / dV when requested |
-| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 / D192-V128 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
+| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 / D192-V128 / D256 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
 
 ### SM90 D128 template forward (issue #378): validation, 2026-11-13 (UTC)
 
@@ -2096,6 +4515,26 @@ pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py \
 For a runtime without an existing golden environment, use the standard
 parent-record/strict-compare protocol. Never record the old paths from the
 candidate merely to remove a missing-golden failure.
+
+### Hopper CUDA KDA optional recurrent states
+
+On H200, BF16 KDA forward and backward matched bit for bit for all four
+combinations of supplying an initial state and requesting a final state. The
+control supplied the initial state explicitly (zeros for an absent seed) and
+requested the final state (with zero upstream gradient for an unused result).
+The pack had lengths 0, 65 and 63. The check covers the output, all five input
+gradients, and each requested state or state gradient.
+
+With both states omitted, two CUDA Graph replays with different query values
+also matched eager output and dQ bit for bit. On H200 with CUDA 13.4,
+cuDNN 9.26.0 and PyTorch 2.14.0a0, the following command passed all 24 tests.
+A separate comparison with `0e6176e1` produced identical output and gradient
+hashes for all four state combinations.
+
+```bash
+cd test/python
+python -m pytest linear_attention/hopper/test_kda_sm90_cuda.py
+```
 
 ### KDA compact batch-invariant workspace — B300, 2026-11-13–14
 
@@ -3307,6 +5746,35 @@ python -m pytest -m L0 -q sdpa/frost/test_sdpa_fwd_decode_live_columns_determini
 python -m pytest -m L0 -q sdpa/frost/test_sdpa_fwd_decode_live_columns_sm100.py
 ```
 
+#### Sixteen live columns on cc 10.0 — replay and batch invariance, 2026-12-08 (UTC)
+
+On cc 10.0, nine to sixteen packed rows of a group dividing the 16-row tile run the swap-AB body with sixteen live
+columns on one softmax group (`d256_f16_swap_ab/contract.d128_live_columns`). `LIVE16_CASES` (BF16 Q2/G8 split1,
+FP16 Q4/G4 split4, BF16 Q8/G2 D80/V120 split1) run the same replay and batch-invariance byte checks as the eight-column
+cases and assert the compiled `COLS`.
+
+148-SM cc 10.0 part (functional), driver 595.71.05, Torch 2.14.1+cu130, CuTeDSL 4.8.0, cuDNN 9.24.0.43:
+`python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py`: **14 passed, 4 skipped**.
+The skips are the four eight-column goldens, which have no record for this runtime. No golden records exist for the
+sixteen-column reduction order yet, and a native B200 run of this suite is pending (cc 10.3 keeps eight columns): an unverified gap, not a pass.
+
+#### Paged D128 per-tensor FP8 swap-AB on cc 10.7 — replay and batch invariance, 2026-12-08 (UTC)
+
+On cc 10.7, paged D128 per-tensor FP8 decode with the GQA group packed runs the shared swap-AB body (engine 20564).
+`native_fp8_decode_determinism.py` now runs its paged cases on that body there, wired into
+`test_sdpa_fp8_sm107.py::TestNativeFp8PagedSwapAB`:
+- replay, batch reorder / duplication / insertion, retained-capture replay and input immutability for the four D128
+  cases (E4M3 Q1/G8 unsplit, E5M2→BF16 Q2/G4 split4 log2, E4M3→FP16 D80/V112 split4, E5M2→E4M3 Q2/G4);
+- the five-slot warm refill at D128 Q1 for E4M3 and E5M2;
+- whole-group packing through an explicit `swap_ab=1` for groups 5, 6 and 7 (replay and batch bytes).
+
+The D64 cases stay on the multi-Q body and skip.
+
+208-SM cc 10.7 part, driver 620.05, Torch 2.14.1+cu130, CuTeDSL 4.8.0, cuDNN 9.30.0.22:
+`python -m pytest -m L0 -rA sdpa/frost/test_sdpa_fp8_sm107.py -k TestNativeFp8PagedSwapAB`: **9 passed, 10 skipped**.
+The skips are the six D64 cases and the four goldens, which have no record for this runtime. No golden records exist
+for this body on cc 10.7 yet: an unverified gap, not a pass.
+
 ### SM90 dense D64 / D128 backward chain — validation, 2026-11-12 (UTC)
 
 `sdpa/frost/test_sdpa_bwd_sm90.py` covers the opt-in `sdpa_bwd_sm90` row
@@ -3372,6 +5840,63 @@ CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kerne
   python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.bfloat16, (192, 128), True, 1, 3, 1, 65, 257)"
 ```
 
+### SM90 backward request split and packed views — validation, 2026-12-08 (UTC)
+
+`sdpa/frost/test_sdpa_bwd_sm90.py` after the change that orders the dQ adds only under
+`use_deterministic_algorithm=True`. The deterministic request keeps every arm above: the FP64 gate, the
+poisoned-workspace and multi-wave byte comparisons, changed-gradient CUDA Graph replay
+(`test_deterministic_request_replays_bitwise`) and the batch-invariance cells. The default request is checked by
+`test_default_request_matches_fp64_with_repeatable_dk_dv`: dQ, dK and dV against FP64, and dK / dV bytes across two
+executions, at D64 causal GQA, D128 unmasked tail, D128 causal MQA and D192-V128 causal GQA. Its dQ bytes are not
+compared (the adds land in completion order). The runtime-scale test compares a pass-by-value scale against the
+static plan as bytes under the deterministic request. Results are recorded with the PR that lands the change.
+
+### SM90 backward D256 head-dim halves — validation, 2026-12-08 (UTC)
+
+`sdpa/frost/test_sdpa_bwd_sm90.py` adds `(D_QK, D_V) = (256, 256)`. Each key tile runs as two work items, one per
+128-column head-dim half, with separate turn counters and tickets. On H100 NVL (cc 9.0, 132 SMs), with cuDNN 9.30.0,
+PyTorch 2.14.1+cu130 and CuTe DSL 4.8.0, kernel source blob `1ff821e94069`, all 21 D256 cases passed:
+`-m "L0 or L1 or L2" -k d256`. They cover:
+
+* the FP64 gate at FP16 and BF16: dense, causal tail, one query, GQA 4:2 and causal MQA 8:1;
+* the default request against FP64, with dK and dV bytes repeated;
+* poisoned-workspace and changed-gradient CUDA Graph replay under the deterministic request, top-left and bottom-right;
+* a 288-CTA bottom-right GQA multi-wave grid, bytes repeated;
+* batch invariance at BF16 causal GQA and FP16 unmasked MHA;
+* runtime scale, causal and unmasked;
+* the TransformerEngine packed `bs3hd`, `sb3hd` and `bs2hd` views.
+
+The full file passed 116 cases at L0 and L1 on the same GPU. `compute-sanitizer --tool racecheck` and
+`--tool synccheck` with `--kernel-name kns=bprop_sm90` reported 0 hazards and 0 errors on
+`_case(torch.bfloat16, 256, True, 1, 3, 1, 65, 257)`, the default request
+`_case(torch.float16, 256, False, 1, 4, 2, 200, 300, deterministic=False)` and bottom-right
+`_case(torch.bfloat16, 256, True, 1, 4, 2, 200, 300, bottom_right=True)`. That is where warpgroup 0 stages its dQ slab over
+the dS^T tile.
+
+D256 then moved to the 24 / 240 producer / consumer register split, which removes a 24 to 48 byte stack frame from the
+consumer loop. With kernel source blob `404e88d95656`, the full file passed 116 cases at L0 and L1 on H100 SXM 80GB
+(cc 9.0, 132 SMs) with the same cuDNN, PyTorch and DSL versions. The three sanitizer cases above again reported 0 hazards
+and 0 errors on that GPU.
+
+
+### SM90 backward split query-head group — validation, 2026-12-11 (UTC)
+
+Under the default request, an under-filled GQA grid now splits each key tile's query-head group across CTAs. Each CTA
+stores fp32 dK / dV partial planes, and two fold launches sum them in plane order, so dK and dV still repeat bitwise. The
+split follows the batch count, so a deterministic request never splits and its replay and batch-invariance cells are
+unchanged. `test_split_group_matches_fp64_and_repeats_dk_dv` runs D64 / D128 / D192-V128 / D256 at H_q 16 : H_kv 2 under
+both requests. It checks FP64 and compares dK and dV bytes across executions with a poisoned workspace (dQ bytes too
+under the deterministic request). It asserts two fold launches under the default request and none under the
+deterministic one.
+
+The full file passed 125 cases at L0 and L1, with kernel source blob `9fd4fa1306f6`, PyTorch 2.14.1+cu130, cuDNN 9.30.0 and
+CuTe DSL 4.8.0, on H100 NVL and on H100 SXM 80GB (cc 9.0, 132 SMs). The command was
+`pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_sm90.py`. On H100 SXM, `compute-sanitizer --tool racecheck --kernel-name
+kns=bprop_sm90` reported 0 hazards on four split cases. On H100 NVL, `--tool memcheck --report-api-errors no` reported
+0 errors on the same four cases: `_case(torch.bfloat16, 128, True, 1, 8, 1, 65, 257)`,
+`_case(torch.float16, 64, False, 1, 16, 2, 193, 193)`, `_case(torch.bfloat16, (192, 128), True, 1, 4, 1, 129, 129)` and
+`_case(torch.bfloat16, 256, True, 1, 8, 2, 200, 200)`. The same pytest command passed 125 cases on H200 (cc 9.0, 132 SMs). With deterministic requests no longer splitting, it passed 125 cases again on H100 SXM 80GB and on H200.
+
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
 
 On GH200 (cc 9.0), the opt-in `sdpa_bwd_sm90` chain passed the 57-case suite
@@ -3433,8 +5958,8 @@ cancellation-sensitive scalar.
 
 Measured runtime: NVIDIA B300 SXM6 AC, SM103, 148 SMs; JAX/JAXlib 0.9.1,
 CuTe DSL 4.8.1 cu13, Torch 2.12.1+cu130, frontend 1.33, cuDNN backend `92000`,
-TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CUDA 13.4
-compiler module is `cutlass._mlir._mlir_libs._cutlass_ir`.
+TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CuTe DSL
+compiler module was built for CUDA 13.4.
 The binding revision is `d3478d01`, based on `fb53e410`. The eight replay and
 reference cases ran at `dbd28763`. Native Torch parity passed one case in
 50.65 s. Golden recording passed four BF16 cases plus the long Mamba-2 rerun
@@ -4001,8 +6526,7 @@ acquire wait) fails all 9 producer cases; a producer that releases each M tile b
 the BF16 dGLU's).
 
 Measured on NVIDIA GB200 (cc 10.0), PyTorch 2.14.1+cu130, CuTe DSL 4.8.0, with this change's `python/` tree: both files
-at `-m "L0 or L1"` collected 86 and **86 passed** (49 + 37), 0 skipped. SM103 is unverified; the SM107 (Rubin) kernels
-are not wired.
+at `-m "L0 or L1"` collected 86 and **86 passed** (49 + 37), 0 skipped. SM103 is unverified.
 
 **Update 2026-12-03: through the wrappers.** Both files now launch every GEMM through `grouped_gemm_quant_wrapper_sm100`,
 `grouped_gemm_glu_wrapper_sm100` and `grouped_gemm_dglu_wrapper_sm100` with the streaming keywords and a caller-owned
@@ -4016,6 +6540,15 @@ functional file adds wrapper-level checks of the caller-owned workspace (`ValueE
 combinations (`NotImplementedError` on the BF16 GLU backend). The red checks above were measured on the earlier
 kernel-level harness and were not rerun on the wrapper harness. Measured on NVIDIA GB200 (cc 10.0), PyTorch
 2.14.1+cu130, CuTe DSL 4.8.0: both files at `-m "L0 or L1"` **98 passed** (61 + 37), 0 skipped.
+
+On SM107 the same wrappers run the Rubin twins for the quant, GLU and MXFP8 dGLU cases (stock SF atoms or compact SFA
+rows; the "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU). The Rubin dGLU takes
+`deterministic=True` (one dprob slot per N tile), so dprob is compared as on SM100. The functional file also checks
+that the SFA layout bit reaches D (a negative control) and the options the SM107 wrappers reject. Measured on NVIDIA
+VR NVL72 (cc 10.7), PyTorch 2.15.0a0, CUDA 13.5, CuTe DSL 4.8.0, both files at `-m "L0 or L1"`: the
+functional file **77 passed**, 0 skipped; the determinism file **36 passed**, 7 skipped. The 7 skips are the claim-slot
+warm stress (on SM107 the NVFP4 GLU adds a seventh case), a coverage gap for every kind, the quant `N_CHUNK` case
+included (see the update below); each ran its warm and poisoned launches with 0 wrong.
 
 **Update 2026-12-04: no calibration control.** The claim-slot warm stress (6 L1 cases) no longer launches the warm-stress
 calibration control (the unsafe twin ring `stress_validation` builds): it passes `assert_warm_stress` a `Validation`
@@ -4634,6 +7167,19 @@ reported 147 passed / 71 skipped / 0 failed CSA cases on SM90, 218 passed / 0 sk
 0 failed on SM100, and 218 passed / 0 skipped / 0 failed on SM107. The separate SM100
 ratio-128 contract gate passed all 21 cases and every shipped forward/backward schedule.
 
+The segment lookup and the zero-block sweep do not depend on the `cu_seqlens` slot count.
+`test_numerics_vs_references` covers trailing zero-length slots at ratios 4 and 128.
+- **Runtime:** SM100 (GB200, 152 SMs; driver 620.78 with CUDA 13.5, cuDNN 9.24.0, PyTorch
+  2.14.1+cu130, CUTLASS DSL 4.8.1).
+- **Full file:** `pytest compressed_sparse_attention/cutedsl/test_CSA_compressor.py -m L0` reported
+  245 passed, 1 skipped, 1 xfailed and 6 failed, against 243 passed on the parent revision.
+- **Determinism subset:** reported 23 passed, 1 xfailed and 6 failed on both revisions.
+- **Failures:** all six are `test_determinism_golden` cases with no committed GB200 baseline.
+- **Golden cross-check:** goldens recorded on the parent revision matched byte for byte with both
+  the CUDA 12.9 and CUDA 13.4 DSL compiler flavors.
+- **dAPE with `deterministic=True`:** byte-identical with and without trailing empty slots.
+- **SM103:** unverified for this change.
+
 Replay checks use fresh inputs and side-stream contention. Batch
 checks reuse exact sequence data and upstream gradients while removing,
 reordering, and inserting neighbors. They include nonaligned lengths, partial
@@ -4649,6 +7195,25 @@ LSE and negative-infinity max logits for empty rows. DSA also checks the exact
 empty-row locations. Snapshots own their storage. Helper controls reject
 changed signed zeros, NaN payloads, missing gradients, wrong infinity signs,
 and golden mutations.
+
+## Block-sparse attention blk64 on SM120 with four splits
+
+`TestSm120Cluster` exercises the BF16 forward with D128 on an RTX 5070 Laptop GPU
+(cc 12.0, 36 SMs). The replay case uses 512 query tiles, variable counts, empty
+rows, invalid indices outside the active lists and a 47-token KV tail. It checks
+both O and LSE against FP32 masked attention, then compares bytes across fresh
+allocations, concurrent work, reordering, duplication and changed neighbors.
+The small golden uses partial blocks and the same four-way reduction order.
+No single-CTA golden changed. SM120 BSA backward is unsupported.
+
+From `test/python`, run
+`CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m L0 -q -rs block_sparse_attention/cutedsl/test_BSA_determinism.py::TestSm120Cluster`.
+All three cases passed with each of the CuTe DSL 4.8.0 CUDA 12.9 and 13.4
+compilers on the same PyTorch 2.14.1+cu130 runtime (cuDNN 9.24, TVM FFI
+0.1.16). Both runs matched the same golden. With 256 thread blocks and
+three stage refills, each warm stress run saw zero mismatches in 3,000 warm
+and 3,000 poisoned launches. The four-CTA control reproduced in both runs.
+Other devices and a full CUDA 12 runtime remain unverified.
 
 ## Block-sparse attention blk64 — SM90 and SM103 validation, 2026-11-10 (UTC)
 
@@ -4930,7 +7495,7 @@ saved baseline. The new head-layout, GDP step-count, isolated-loss, and QSA
 mask-replay cases also check an independent reference. A reference pass alone
 does not establish bitwise determinism.
 
-### Linear attention: 28 cases per family, plus eight GDP cases
+### Linear attention: 28 cases per family, plus twenty GDP cases
 
 The shared implementation is `linear_attention/determinism.py`. Each FROST
 wrapper pins one operation. Except where listed, inputs use BF16, two Q/K/V
@@ -4949,6 +7514,8 @@ heads, K=V=64, and a nonzero FP32 initial state.
 | `test_gradient_source` | L0 | bprop with output loss only or final-state loss only | 2 |
 | GDP `test_householder_steps` | L0 | fprop/bprop × 1/2 steps; the other GDP tests use 3 steps | +4 for GDP |
 | GDP `test_qk_l2norm` | L0 | fprop/bprop × the fused q/k normalization at the default epsilon and at `qk_l2norm_eps=1e-10`; lengths 65, 17, 3; rows scaled around both epsilons; reference, four executions, partitions | +4 for GDP |
+| GDP `test_call_invariant_fprop`, `test_call_invariant_many_work_items_fprop`, `test_call_invariant_prefix` | L0 | fprop with `call_invariant=True` on `gdp_step_frost`, K=128, V=64; reference, replay, partitions, more work items than SMs, nine prefixes of a 400-token sequence | +11 for GDP |
+| GDP `test_call_invariant_open_chunk` | L0 | fprop through `open_chunk` slots, K=128, V=64; five sequences in three packed calls, replay, against the one call | +1 for GDP |
 
 The three head layouts are `(Q/K heads, V heads, K dimension, V dimension)`:
 `(1, 4, 64, 128)`, `(4, 1, 128, 64)`, and `(2, 2, 128, 128)`.
@@ -5160,11 +7727,13 @@ version hashes to another key, and the golden cells skip there.
 
 `attention_gate/frost/test_gate_quant_decode_determinism.py` pins `cudnn.AttentionGateQuantDecode` (the sigmoid output gate of an attention
 block fused with the static E4M3 quantization of the following projection's input: bf16 `attn` / `gate` `[rows, width]`, one fp32 scale,
-E4M3 `out`; rows 1 .. 160, one launch).  Every comparison is raw bytes over the one output `out`; the step has no backward, no state and no
+E4M3 `out`; rows 1 .. 8192, one launch).  Every comparison is raw bytes over the one output `out`; the step has no backward, no state and no
 scratch.  The independent reference is a separate check (`gate_quant_utils.assert_reference`: every byte is the code of one of the two bf16
 values that bracket the fp64 gated value, and of the nearest one outside a 2.5-fp32-unit margin around the bracket's midpoint; then the
 torch model of the rounding chain, bitwise) and gates the goldens.  The kernel has no reduction, so there is no split or association to
-hold fixed across batch layouts; the cells build one operand set and slice or permute it.
+hold fixed across batch layouts; the cells build one operand set and slice or permute it.  The cells run the slabs of a decode step
+(1 .. 160 rows); `test_row_ceiling_replays_and_holds_its_rows` runs ONE call at the row ceiling (the rows of one prompt of 8192 tokens)
+and one row below it.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -5176,7 +7745,8 @@ hold fixed across batch layouts; the cells build one operand set and slice or pe
 | `test_duplicated_row_and_neighbour_isolation` | L0 | width 2048 / 6144 / 1032 / 1536 x `THREADS`; a row twice in one call (both copies = alone); the row among 63 redrawn neighbours | 8 |
 | `test_pick_function_moves_no_byte` | L0 | every served thread count vs the default pick; then a pick table that depends on the row count (128 threads up to 8 rows, 256 above): both configs are compiled at plan time, and every row alone writes the bytes it writes inside 2 .. 160 rows on either side of the pick boundary | 1 |
 | `test_inputs_are_unmodified` | L0 | `attn`, `gate`, `scale` bytes before and after twelve launches (caller-owned and entry-owned output, the release arm included) | 1 |
-| `test_one_sixty_to_one_sixty_one_and_the_empty_call_are_typed_declines` | L0 | 161 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch, never another provider | 1 |
+| `test_row_ceiling_replays_and_holds_its_rows` | L0 | rows 8192 / 8191 at width 6144 (24,576 and 24,573 CTAs of 256 threads: many scheduling waves); three executions of the ONE call into fresh buffers under side-stream contention; the first row, the last row and the rows on both sides of every 1024-row boundary alone vs inside the call; each run of 160 rows as a call of its own vs the same rows of the one call | 2 |
+| `test_one_row_past_the_ceiling_and_the_empty_call_are_typed_declines` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch, never another provider | 1 |
 | `test_golden` | L0 | width 2048 x 3 rows (scale 0.01) and width 6144 x 19 rows (scale 1.0): three executions, the reference, the three knob arms on the same operands, the saved hashes | 2 |
 
 Golden sets: `attention-gate-quant-decode-w2048-rows3` and `attention-gate-quant-decode-w6144-rows19`, the first goldens of this API,
@@ -5188,7 +7758,8 @@ the programmatic-stream-serialization attribute is not covered here.  The graph-
 place) is in `test_gate_quant_decode.py`.  The input and output hashes of the two records are equal between the cc 10.3 and the cc 10.7
 set: an observation on these two runtimes, not a contract across architectures.
 
-GPU coverage: cc 10.3 and cc 10.7 (replay, batch invariance and goldens); cc 10.0 has not been run on a device (unverified); cc 9.0 and
+GPU coverage: cc 10.3 and cc 10.7 (replay, batch invariance and goldens); cc 10.0 has no golden set (unverified; its first device
+runs are in the row-ceiling record at the end of this section); cc 9.0 and
 cc 12.x are declined by type.  Every run below is an in-process pytest run (`CUDNN_TEST_NO_ISOLATION=1`), one fresh process per command
 with empty CuTe DSL and driver compile caches, from `test/python` of a clean tree at the commit that carries the goldens.
 
@@ -5196,7 +7767,7 @@ cc 10.3 record (2026-11-11 UTC): a GB300 (cc 10.3, 152 SMs; aarch64 host, Python
 cuDNN 92400, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi 0.1.15.post1 (the `runtime` block of the goldens in
 `6451c9d94a2d4210/`).  `pytest attention_gate/frost/test_gate_quant_decode.py core/frost/test_frost_kernel_name_prefix.py -q -ra` -> 147
 passed, 0 skipped.  `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" pytest attention_gate/frost/test_gate_quant_decode_determinism.py
--q -ra` -> 35 passed, 0 skipped (the case counts of the table).  `pytest -m L2 attention_gate/frost/test_gate_quant_decode_census.py -q -s`
+-q -ra` -> 35 passed, 0 skipped (the case counts of the table at that commit: the two row-ceiling cases are later).  `pytest -m L2 attention_gate/frost/test_gate_quant_decode_census.py -q -s`
 -> 1 passed.  Before the set existed the same determinism command without the goldens variable read 33 passed, 2 skipped (both
 `test_golden` cases, "no golden for ..."); the set was then recorded into a new directory, `CUDNN_DETERMINISM_RECORD=<new directory> pytest
 attention_gate/frost/test_gate_quant_decode_determinism.py -q -ra -k golden` -> 2 passed, 33 deselected.
@@ -5252,10 +7823,169 @@ commit with the three commands above, in the runtimes above:
 - Cold compile on an x86 host at that commit (a cc 8.0 device: every device case skips), CuTe DSL 4.8.0 and 4.8.1: 65 passed with CUDA
   13.4, 64 passed and the `sm_107a` rendering case skipped with CUDA 12.9, under either version; the three rendering cases and the
   launch-argument case are among them.
+
+Row-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served row ceiling from 160 to 8192 (the rows of one prompt
+of 8192 tokens, a row per token).  It changes the host limit, the length of the entry's per-row-count launch table and the height of the
+entry-owned output buffer; the kernel source and its pinned renderings are unchanged, and both golden sets are unchanged (their cases
+are calls of 3 and 19 rows).  The suite gains `test_row_ceiling_replays_and_holds_its_rows` (2 cases; 37 in all): ONE call of 8192 and
+of 8191 rows, three executions under side-stream contention, then the first row, the last row and the rows on both sides of every
+1024-row boundary alone and each run of 160 rows as a call of its own against the same rows inside the one call.
+`test_gate_quant_decode.py` gains its row-ceiling cells (183 cases in all): the 8192-row and the 8191-row call against the reference,
+slab by slab of 1024 rows, and against the same operands 160 rows per call, and the largest served slab (8192 rows of the widest row)
+against 160 rows per call.  Every run below is one in-process pytest session from `test/python` of a clean tree at that commit on one
+visible device, the goldens strict and the test memory gate armed (`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700 and nvidia-cutlass-dsl 4.8.0; these are correctness runs, and no timing was taken.
+- cc 10.7 (a VR200-class part, 212 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.0 (a GB200, 152 SMs; the same
+  software), `pytest attention_gate/frost -m L0 -q -ra` on each: the suite 35 passed and its two golden cases not compared;
+  `test_gate_quant_decode.py` 182 passed, 1 skipped (the two-device case).
+- cc 10.3 (a GB300, 152 SMs; the same software), both modules whole: the suite 35 passed and its two golden cases not
+  compared; `test_gate_quant_decode.py` 182 passed, 1 skipped (the two-device case).
+- cc 10.0 (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): the suite 35 passed and its two golden cases not compared (no set was
+  ever recorded on cc 10.0); the four row-ceiling cells of `test_gate_quant_decode.py` -> 4 passed.
+A golden case "not compared" is a failed case under the strict variable ("no golden for ..."): no set of this suite is committed for the runtime
+key of that part -- a coverage gap, not a pass and not a byte difference.  The two committed sets are of an earlier runtime of their
+parts (cuDNN 92400), so no golden was compared in this record: the calls above 160 rows are held to the reference, to their own replays
+and to the row alone.  cc 10.0 stays unverified on the status page.
+
+### Attention gate + row quantize decode step: replay, batch invariance, locality and goldens
+
+`attention_gate/frost/test_gate_row_quant_decode_determinism.py` pins `cudnn.AttentionGateRowQuantDecode` (the sigmoid output gate of an
+attention block fused with the dynamic FP8 quantization of the gated rows in one launch, each row under its own scale: bf16 `attn` /
+`gate` `[rows, 6144]`; E4M3 `codes`, one fp32 scale per row; rows 1 .. 160).  Forward only: the entry is an inference step with no
+backward entry point, no gradient and no state, so there is no backward case.  Every comparison is raw bytes over both buffers a launch
+writes.  The entry has ONE kernel body; its three launch arms write the same bytes and are compared where a case says so.
+
+What is held fixed: a row's bytes are a function of its own `attn` and `gate` values -- the gate is element-wise, the one reduction, the
+row maximum of magnitudes of the gated values, never leaves the row's thread block and is exact in any order -- so no split, pick or
+knob selects another association and there is nothing to pin across batch layouts besides the operands.  Operands are built on the host
+(an operand set has the same bytes on every device), once per case; the cases slice and permute them.  Every output is a fresh
+caller-owned buffer filled with a sentinel.  The independent reference is a separate check (`gate_quant_utils.assert_row_reference`:
+every code is the code, under the stored scale's reciprocal, of one of the two bf16 values that bracket the exact gated value -- the
+nearest one outside the margin the operation's page states, the zero of `attn`'s sign at a gate of -89 or below -- and the stored scale
+is the per-row rule's scale of a row maximum formed from such values; a row whose elements are all decided is compared bitwise) and
+gates the goldens.  The gated value passes two approximate instructions, so WHICH bytes a row has is a fact of the part and the
+toolchain; that they are the same bytes in every launch and at every place of a batch is what the suite pins.
+
+| Test method | Level | Parameters and purpose | Cases |
+| --- | --- | --- | ---: |
+| `test_replay` | L0 | rows 1 / 17 / 160; eight executions into fresh buffers under side-stream contention; then the reference | 3 |
+| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh | 1 |
+| `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, release + wait); 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 3 |
+| `test_batch_invariance` | L0 | one 160-row operand set: the 160-row call replayed eight times under side-stream contention and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 rows and the rows around every multiple of the part's SM count below 160 as one call, vs the reversed batch; the row counts that ran are reported in the run's `measured` section, not asserted | 1 |
+| `test_insertion_removal_and_reordering` | L0 | a 40-row call, then a row inserted at position 5, rows 3 / 11 / 39 removed, a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 1 |
+| `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 120 among 159 redrawn neighbours; the row between two rows of the largest finite magnitudes under a passing gate | 1 |
+| `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 160, caller-owned and entry-owned outputs (18 launches): `attn` and `gate` hold their bytes | 1 |
+| `test_one_element_moves_only_its_own_row` | L0 | one element changed (the first and the last column of the row, both sides of a warp's edge and a middle column; the first, a middle and the last row: 15 elements): another `attn` value below the row maximum, or its gate switched off, moves its own code byte and no other byte of the call; as the new row maximum, or with the gate of the element that holds the maximum set to 0, its row's scale and codes move and no byte of another row | 1 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 161 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
+| `test_golden` | L0 | two cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of the codes and the scales | 2 |
+
+Collected: 15 cases, all on a device.  Replay executions: `test_replay` 3 x 8 = 24; `test_batch_invariance` 8 of the 160-row call and
+160 of a row alone; `test_golden` 2 x 3.  The row ceiling has no case of its own: the 160-row call is the operand set of
+`test_batch_invariance` and of `test_replay[rows160]`.  With two thread blocks per SM a part of 80 SMs or more runs a 160-row call in
+one scheduling wave, so the suite claims no crossed wave boundary; the calls around a multiple of the SM count are there for a part
+where one thread block occupies an SM.
+
+Golden sets: `attention-gate-row-quant-decode-w6144-<case>`, two files in `c84dd9abaee769b4/`, the first goldens of this API --
+`random-rows1` (one random row) and `structured-rows8` (a zero row, a row of negative zeros, a row under the floor scale, rows whose
+one dominant element sits in the last column and in the first column, a row gated off, a row of two values of opposite sign under a
+passing gate, and a row under a gate of 0) -- recorded on cc 10.0 after the replay and reference cases had passed there.  Since
+2026-12-18 the same two cases are also committed for a cc 10.7 runtime (`1876a517df93de39/`) and a cc 10.3 runtime
+(`19e34709b634fbf0/`), recorded on those parts (the record at the end of this section).  On a runtime
+without a set the two golden cases skip -- a coverage gap, not a pass.  The launch arms write the default's bytes inside `test_golden`
+and, on more shapes, in `test_gate_row_quant_decode.py` (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that
+released its dependents before it wrote an input, `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so one set
+holds for every arm.  A new set is owed with a stated reason when the rounding chain changes; a set of one runtime does not qualify
+another.
+
+GPU coverage: cc 10.0 (replay, batch invariance, locality and goldens) and, since 2026-12-18, cc 10.3 and cc 10.7 (the same cells, on
+parts of 152 and 212 SMs; the record at the end of this section).  The entry admits compute capability 10.x; a run on a runtime
+without a set skips the two golden cases -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  `<suite>` =
+`attention_gate/frost/test_gate_row_quant_decode_determinism.py`, `<module>` = `attention_gate/frost/test_gate_row_quant_decode.py`.
+Every device run below is one pytest run per command on one visible device, from `test/python`, with `CUDNN_TEST_SHARED_GPU=1` and
+without worker processes (`-n 0`).  The cc 10.0 device is a shared development part: every run below is a correctness run, and no
+timing was taken.
+
+cc 10.0 record (2026-12-12 UTC): a cc 10.0 part with 148 SMs (the device reports the name `NVIDIA Graphics Device`; x86 host, Python
+3.10) with torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi
+0.1.13.post3 (the `runtime` block of the goldens in `c84dd9abaee769b4/`).  The set was recorded from a clean tree at the commit before
+the one that adds it, into a new directory: `CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> -m L0 -n 0 -v -ra` -> 15 passed
+(the whole suite: the replay, batch-invariance and reference cases pass in that process in front of the record).  A second process held
+the suite strictly to that directory: `CUDNN_DETERMINISM_GOLDENS=<that directory> pytest <suite> -m L0 -n 0 -v -ra` -> 15 passed.  The
+two records were inspected before the copy: one runtime block, equal to that of the directory's landed goldens, whose key is the
+directory's name; shapes and dtypes; the operand hashes equal those of the operands rebuilt on an x86 host by the suite's builder in 2
+of 2 files; the hashes of the codes and of the scales equal those of the per-row rule applied on the host to the true nearest bf16
+gated values in 2 of 2 files (2 of 6,144 and 12 of 49,152 elements lie inside the margin in which either bf16 neighbour is admitted).
+
+Strict check and the functional module, from a clean tree at the commit that adds the set (2026-12-12 UTC, the runtime above):
+`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" pytest <module> <suite> -m L0 -n 0 -v -ra` -> 178 passed, 1 skipped: the suite 15
+passed, 0 skipped; the module 163 passed and 1 skipped
+(`test_entry_on_another_device_launches_there_and_keeps_the_callers_device_current`: "two CUDA devices are required" -- one device is
+visible, so an entry on a device that is not the caller's current one is not covered on any part).
+
+CUDA 12.9 compiler flavour on the same part and runtime (2026-12-12 UTC; the CuTe DSL 4.8.0 install without its CUDA 13 toolchain
+libraries, so the DSL binds its CUDA 12 flavour: `CUDA_VERSION` 12.9; torch and the driver stay CUDA 13 -- this isolates DSL
+compatibility and is not a deployment that uses CUDA 12 throughout): the same command -> 177 passed, 2 skipped: the suite 15 passed, 0
+skipped -- the two golden cases pass against the SAME set, whose runtime key does not name the compiler flavour, so the two flavours
+write the same bytes for those cases; the module 162 passed and 2 skipped (the rendering case for `sm_107a`: that compiler rejects the
+target, and the case skips with the entry's own decline; the two-device case).
+
+Host record (2026-12-12 UTC): an x86 host whose one visible device is cc 8.0 (not served: every device case skips; Python 3.10) with
+torch 2.13.0+cu130, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4).  `pytest <module> <suite> -m L0 -q -ra` -> 113
+passed, 66 skipped: the module's 113 host cases passed, the three rendering cases (`sm_100a`, `sm_103a`, `sm_107a`: a cold compile of
+the three launch arms each) among them; the module's 51 device cases and the suite's 15 cases skipped ("serves cc 10.x; this device is
+8.0") -- uncovered, not passing.  With the CUDA 12.9 flavour of the same DSL: 112 passed, 67 skipped (the `sm_107a` rendering case
+skips with the entry's own decline).  No kernel of this entry was launched in these two runs.
+
+cc 10.7 and cc 10.3 record (2026-12-18 UTC), shared by the four decode steps whose row-scaled forms run the drafter of a model sample:
+this step, the norm pair + quantize step, the add + RMSNorm + quantize step and the FP8 projection (`<suites>` = their four
+determinism suites, `<modules>` = their four functional modules).  The parts and runtimes are those of the FP8 projection's two
+2026-12-15 records: a VR200-class part (cc 10.7, 212 SMs; driver API 13050; the `runtime` block of the files in
+`1876a517df93de39/`) and a GB300 (cc 10.3, 152 SMs; driver API 13030; `19e34709b634fbf0/`), each one visible device on an aarch64
+host with Python 3.12, torch 2.14.0+cu130, CUDA 13.0, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 compiling with CUDA 13.4 and tvm-ffi
+0.1.14.post0.  Functional runs, nothing timed; one in-process pytest run per command (`-n 0`), with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1`, `CUDNN_TEST_SHARED_GPU=1` and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`, from `test/python` of a clean tree before the 42 files were added; the four entries, their suites
+and their modules are byte-identical in the tree that carries the files.  The counts are the same on both parts:
+- `pytest <module> -n 0`, one run per module: this step's 167 passed, 1 skipped; the norm pair's 185 passed, 1 skipped; the add
+  step's 336 passed, 1 skipped; the projection's 1,061 passed, 1 skipped.  The one skip of each module is its two-device case
+  (`test_entry_on_another_device_launches_there_and_keeps_the_callers_device_current`: one device is visible), so an entry on a
+  device that is not the caller's current one stays uncovered on every part.
+- `CUDNN_DETERMINISM_RECORD=<new directory> pytest <suites> -m L0 -n 0` -> 1,033 passed, 0 skipped: this suite 15, the norm pair's
+  18, the add step's 86, the projection's 914; the 48 `test_golden` cases recorded after their executions and their references had
+  passed.
+- A second process held the four suites strictly to that directory: `CUDNN_DETERMINISM_GOLDENS=<that directory> pytest <suites> -m
+  L0 -n 0` -> 1,033 passed, 0 skipped.
+
+Of the 48 files recorded per part, 6 are the projection's files already committed for that runtime (byte-equal to their new
+records) and 21 are committed with this record, byte copies of the recorded ones: this step's 2, the norm pair's 2, the add step's
+two row cases (`add-e4m3_row-rows3`, `none-e4m3_row-rows3`) and the 15 of the projection's per-channel-row classes.  The other 21 (6
+of the add step's other forms, 15 of the projection's per-tensor classes) are not committed: on these two runtimes their
+`test_golden` cases still skip by default and fail under `CUDNN_DETERMINISM_GOLDENS` (a missing file), so a strict run of the four
+whole suites against this directory fails those 21 cases there.  The selection that compares every committed file of these two
+runtimes and no missing one is `pytest <suite> <the norm pair's suite> -m L0`, `pytest <the add step's suite> -m L0 -k "not golden or
+e4m3_row"` and `pytest <the projection's suite> -m L0 -k "not golden or chanrow or n16384k5120s1 or n14336k5120s1"`: 33 + 80 + 899 =
+1,012 cases, 27 of them `test_golden`.
+
+The records were inspected before the copy: one runtime block per part, whose key is the directory's name; the 21 files of the two
+parts equal each other in every key but `runtime`.  Against the cc 10.0 files of `c84dd9abaee769b4/`, 16 of the 21 are equal in
+every key but `runtime` (the projection's 15 and this step's `random-rows1`), and 5 differ in an operand record, 2 of them in a
+result record too (the add step's `add-e4m3_row-rows3` in its updated residual, the norm pair's `structured-rows8` in its codes; this
+step's `structured-rows8` differs in `attn` and `gate` alone).  The cause is the host, not the part: the three row-wise suites draw
+their operands on the host CPU, and an aarch64 host draws a few bf16 values of an operand (1 to 81, of 5,120 to 665,600) otherwise
+than an x86 host does.  With the operands an x86 host builds handed to the 12 golden cases of the three row-wise suites on each
+part (a diagnostic run, the test files unchanged), the operand and the result records equal the cc 10.0 files in 12 of 12: at these
+cases the kernels write on cc 10.3 and cc 10.7 the bytes they write on cc 10.0.  A golden of a row-wise suite therefore holds its
+operands as drawn on the recording host's architecture: these two sets hold on aarch64 hosts of their runtimes, the cc 10.0 set on
+x86 hosts.
+
+Not in this record: a strict session against the committed directory at the tree that carries the files (the committed files are
+byte copies of the ones the second process compared); a part with two CUDA devices; the DSL's CUDA 12.9 compiler flavour; a DSL
+version other than 4.8.0; an x86 host with one of these two runtimes.
+
 ### FP8 projection for decode rows: replay and batch invariance at every row count, goldens per byte class and token tile
 
 `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` pins `cudnn.Fp8ProjectionDecode` (an FP8 E4M3 weight times FP8
-E4M3 activations to bf16, 1 .. 32 rows, one launch) at its seven served byte classes: `ProjectionGeometry(4608, 8192)` at `split_k` 4 and
+E4M3 activations to bf16, one launch; the goldens cover 1 .. 32 rows) at its seven served byte classes: `ProjectionGeometry(4608, 8192)` at `split_k` 4 and
 at `split_k` 2, `ProjectionGeometry(8192, 2048)` at `split_k` 2 and -- since 2026-11-13 -- `ProjectionGeometry(5120, 6144)` at `split_k`
 4 and at `split_k` 2, `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` at `split_k` 1 (one K slice per weight
 tile: no cluster reduction).  The records of 2026-11-11 below are of the first three classes, 227 cases at the time.  Forward only: the
@@ -5263,8 +7993,10 @@ entry is an inference step with no backward entry point, so there is no backward
 one result (`out`, bf16); the independent fp64 reference of the E4M3 operands is a separate check under a per-element bound (half a bf16
 unit plus the fp32 accumulation term; the utilities module beside the suite), and operands whose partial sums are exact in fp32 are
 compared byte for byte with the host in `test_fp8_projection_decode.py`.  The kernel is specialised on the row count -- one rendering per
-row count -- so replay and batch invariance have one case per served row count, not a sampled set.  Operands come from a CPU generator,
-so an operand set has the same bytes on every device.
+row count -- so replay and batch invariance have one case per row count 1 .. 32, not a sampled set.  A call of more than 32 rows (a grid of
+32-row token tiles in one further rendering, up to 8,192 rows) has no golden: one case replays such grids and compares every row with its
+bytes in a call of one token tile, at sampled row counts.  Operands come from a CPU generator, so an operand set has the same bytes on
+every device.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -5276,12 +8008,16 @@ so an operand set has the same bytes on every device.
 | `test_pick_arms_cover_other_ring_depths_at_every_class` | L0 | host only: the arms of the next case hold at least two ring depths other than the pick's per class, none names a split, each validates on the reference part; a class that runs its table row as written has its early-release twin, both weight tiles and both fixed depths at every row count | 1 |
 | `test_pick_is_byte_neutral` | L0 | class; for every row count 1 .. 32, this part's pick against the form the pick returns on modelled parts (148, 212 and 64 SMs; 100 KB of shared memory per SM) and against every band of the pick's table, each run as the entry's `form`; a class that runs its table row as written also against its fixed arms (rings of two and of four stages, the other weight tile) and, through the band of its one row, against its early-release twin | 7 |
 | `test_inputs_are_not_modified` | L0 | class; every operand holds its bytes after six launches (the row-alone form and both sides of each token-tile boundary) | 7 |
-| `test_thirty_two_to_thirty_three_rows_is_the_typed_decline` | L0 | the row ceiling is a `NotImplementedError` at the launch and at the plan-time compile, never another provider | 1 |
+| `test_past_the_served_rows_is_the_typed_decline` | L0 | 8,193 rows, one past the served 8,192, are a `NotImplementedError` at the launch and at the plan-time compile, never another provider (33 rows are served: a token grid) | 1 |
+| `test_a_token_grid_replays_and_keeps_each_rows_bytes` | L0 | class; 33 / 100 / 257 rows in one call (a grid of 32-row token tiles; at 33 rows the second tile holds one row); three executions each; every row equals the same row launched alone; the reversed batch of 257 rows; the fp64 reference under its bound at every count | 7 |
 | `test_golden` | L0 | class x rows 3 / 12 / 20; three executions on a fresh entry, the reference, the saved hashes (`fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>`) | 21 |
 
-Collected: 527 cases (526 on a device, 1 host-only).  Replay executions: `test_replay` 224 x 8 = 1,792; `test_batch_invariance` 217 x 3 of
-the batch, 217 x 2 of the permuted batches and 7 x 32 of a row alone; `test_golden` 21 x 3.  At the three classes of the 2026-11-11
-records: 227 cases (226 on a device, 1 host-only) -- 96, 9, 93, 9, 3, 1, 3, 3, 1 and 9 in the order of the table; `test_replay` 96 x 8 =
+Collected: 534 cases (533 on a device, 1 host-only).  Replay executions: `test_replay` 224 x 8 = 1,792; `test_batch_invariance` 217 x 3 of
+the batch, 217 x 2 of the permuted batches and 7 x 32 of a row alone; `test_a_token_grid_replays_and_keeps_each_rows_bytes` 7 x 3 at each
+of its three row counts; `test_golden` 21 x 3.  The dated records below were taken while a call served at most 32 rows: they have no
+token-grid case, and their decline case is `test_thirty_two_to_thirty_three_rows_is_the_typed_decline` (33 rows, the row count that is a
+token grid now), so their suite totals are 527 at seven classes and 902 at twelve.  At the three classes of the 2026-11-11
+records: 227 cases (226 on a device, 1 host-only) -- 96, 9, 93, 9, 3, 1, 3, 3, 1 and 9 in the order of the table without its token-grid row; `test_replay` 96 x 8 =
 768; `test_batch_invariance` 93 x 3 of the batch, 93 x 2 of the permuted batches and 3 x 32 of a row alone; `test_golden` 9 x 3.
 
 The remaining performance knobs (the 128-row weight tile, ring depths from two stages up, 64 / 128 tensor-memory columns, a token tile
@@ -5292,22 +8028,34 @@ and the release of the successor) are bitwise with the default in `test_fp8_proj
 per case, plainly and behind another kernel), the warm stress of the four classes that run their table row as written behind the GPU's
 positive control (`test_warm_stress_of_the_classes_run_as_written`: 16 cases of 1,024 back-to-back launches and 1,024 launches behind a
 launch that overwrites every SM's shared memory, every output byte compared after every launch) and the cell that prints, without
-asserting, how many elements differ between split 4 and split 2 -- two byte classes, each replayed bitwise.
+asserting, how many elements differ between split 4 and split 2 -- two byte classes, each replayed bitwise.  The row counts of a
+token grid up to the ceiling are in that module as well: `test_a_token_grid_writes_the_bytes_of_the_one_tile_calls` (class; 33 / 64 /
+65 / 1,000 / 8,191 / 8,192 rows of one call, byte for byte against the same rows in calls of at most 32 rows; 12 cases at the twelve
+classes) and `test_a_token_grid_matches_the_fp64_reference_within_the_bound` (class x two operand kinds; 8,191 and 8,192 rows against
+the fp64 reference under the bound of the class's scale form; 24 cases).
 
 Golden sets, one file per byte class and token tile, each recorded after the replay, batch-invariance and reference cases passed:
 9 files of the first three classes, recorded on cc 10.3 into the directory of the runtime that already holds the shared-expert decode
 pair's cc 10.3 set (`6451c9d94a2d4210/`), and 21 files of all seven classes, recorded on cc 10.0 on 2026-11-13 into a new runtime
-directory (`c84dd9abaee769b4/`).  A new set is owed with a stated reason when the split, the K tile (128 elements, four K-32
-tensor-core instructions) or the cast changes.  The cc 10.3 runtime of `6451c9d94a2d4210/` therefore has no file for the 12
+directory (`c84dd9abaee769b4/`).  Since 2026-12-15 a third set holds 6 files of the two classes of `ProjectionGeometry(16384, 5120)`
+and `ProjectionGeometry(14336, 5120)`, recorded on cc 10.7 into a new runtime directory (`1876a517df93de39/`), and a fourth set
+the same 6 files recorded on cc 10.3 into a new runtime directory (`19e34709b634fbf0/`; the two 2026-12-15 records at the end of
+this section).  Since 2026-12-18 those two directories also hold the 15 files of the per-channel-row classes (below; the last record
+of this section).  A new set is owed with a stated reason when the split, the K tile (128 elements, four K-32 tensor-core instructions)
+or the cast changes.  The cc 10.3 runtime of `6451c9d94a2d4210/` therefore has no file for the 12
 `test_golden` cases of the four classes added on 2026-11-13 (4 classes x rows 3 / 12 / 20): there they skip by default and fail under
 `CUDNN_DETERMINISM_GOLDENS` -- the strict check fails a missing file -- until a set of those classes is recorded on that runtime.  On
 a tree that carries the four classes, the strict command of the cc 10.3 record below reports those 12 cases as failed: missing files,
 not changed bytes.  The 9 cases of the first three classes compare against their unchanged files.
 
 GPU coverage.  The first three classes: cc 10.3 (replay, batch invariance, goldens), cc 10.7 (replay and batch invariance; no golden
-set is committed for a cc 10.7 runtime, so the golden comparison is not covered there) and, since 2026-11-13, cc 10.0 (replay, batch
-invariance, goldens).  The four classes added on 2026-11-13: cc 10.0 only (replay, batch invariance, goldens); they were not run on
-cc 10.3 or cc 10.7, where the entry admits them and the status page reads Unverified.  Until 2026-11-13 cc 10.0 had not been run and
+set of these three classes is committed for a cc 10.7 runtime, so their golden comparison is not covered there) and, since 2026-11-13, cc 10.0 (replay, batch
+invariance, goldens).  The four classes added on 2026-11-13: cc 10.0 (replay, batch invariance, goldens) and, for the two
+classes of `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)`, since 2026-12-15 cc 10.3 and cc 10.7 (replay,
+batch invariance, goldens).  The cells of the two classes of `ProjectionGeometry(5120, 6144)` ran on cc 10.3 and cc 10.7 on
+2026-12-18 with the whole suite (replay and batch invariance; the last record of this section), and no golden of those two classes
+is committed for a cc 10.3 or cc 10.7 runtime: their golden comparison is not covered there, and the status page reads Unverified.
+Until 2026-11-13 cc 10.0 had not been run and
 the status page read "SM100: Unverified".  Every run of the 2026-11-11 records is one in-process pytest run per command (`-n 0`, or an
 environment without pytest-xdist), one visible device, with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`,
 `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` and `CUBLAS_WORKSPACE_CONFIG=:4096:8`, from `test/python` of a clean tree: the two runs
@@ -5410,46 +8158,148 @@ committed; `pytest <module> -m L0 -q -rs -n 0 -k "not performance_arms"` -> 417 
 passed.  With its CUDA 12.9 compiler flavor: the same determinism command -> 531 passed, and its 21 records hold the committed
 hashes too; the functional module was not run in that combination.
 
+The per-channel-row scale form (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per activation row, the
+product formed first in fp32) adds five byte classes to the suite: `ProjectionGeometry(5120, 10240)` at `split_k` 2,
+`ProjectionGeometry(14336, 5120)` at `split_k` 1, `ProjectionGeometry(5120, 6144)` at `split_k` 2, `ProjectionGeometry(34816, 5120)` at
+`split_k` 4 and `ProjectionGeometry(5120, 17408)` at `split_k` 2 (case ids end in `-chanrow`; two of them share geometry and split with
+a per-tensor class and are other byte classes).  The table and the records above count the seven per-tensor classes.  With all
+twelve the suite collects 914 cases (913 on a device, 1 host-only): `test_replay` 384, `test_replay_on_a_fresh_entry_and_fresh_operands`
+36, `test_batch_invariance` 372, `test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 36,
+`test_duplicated_row_and_redrawn_neighbours` 12, `test_pick_arms_cover_other_ring_depths_at_every_class` 1, `test_pick_is_byte_neutral`
+12, `test_inputs_are_not_modified` 12, `test_past_the_served_rows_is_the_typed_decline` 1,
+`test_a_token_grid_replays_and_keeps_each_rows_bytes` 12, `test_golden` 36 -- the five new
+classes are 380 of them (160, 15, 155, 15, 5, 0, 5, 5, 0, 5 and 15).  In that form a row's scale is a function of the row's own bytes, so
+a row brings its scale wherever a cell places it (alone, in a batch, permuted, inserted); the fp64 reference takes the per-element
+scale product under the form's own bound (one more fp32 rounding than the per-tensor bound, stated for normal-range products); and
+the form ships the late tensor-memory release only, so `test_pick_is_byte_neutral` compares its arms with that one order, without an
+early-release twin, and with both weight tiles at the `split_k` 1 class alone: at a `split_k` above one the form takes the 64-row
+weight tile only (a given 128-row form is declined by name).  In `test_fp8_projection_decode.py` the arms cell holds 176 cases (15
+arms per class, 14 at the four per-channel-row classes with a `split_k` above one) and the warm stress of the classes run as written
+20.  Golden names: `fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>-chanrow`, 15
+files per runtime (5 classes x 3 token tiles).  Three sets are committed: the 15 files of the five classes in the cc 10.0 runtime
+directory `c84dd9abaee769b4/`, recorded on cc 10.0 by the suite's own golden cases after its other cases of the five classes had
+passed on that part, and since 2026-12-18 the same 15 files in the cc 10.7 directory `1876a517df93de39/` and in the cc 10.3
+directory `19e34709b634fbf0/`, recorded on those parts the same way (the last record of this section).  On every other runtime their
+15 `test_golden` cases skip by default and fail under `CUDNN_DETERMINISM_GOLDENS`
+(a missing file).  The 21 + 9 + 6 + 6 committed files of the per-tensor classes are unchanged.
+
+GPU coverage of the per-channel-row form: cc 10.0 and, since 2026-12-18, cc 10.3 and cc 10.7 on parts of 152 and 212 SMs (replay,
+batch invariance, goldens).
+
+cc 10.0 record of the per-channel-row form, all twelve classes: the part and the runtime of the cc 10.0 record above (cc 10.0, 148
+SMs, one visible device; x86 host, Python 3.10; torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl
+4.8.0, tvm-ffi 0.1.13.post3 -- the `runtime` block of the files in `c84dd9abaee769b4/`).  The GPU is shared with
+other users: these are functional runs, and no timing was taken on it.  One in-process pytest run per command (`-n 0`), with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1`, `CUDNN_TEST_SHARED_GPU=1`,
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` and empty compile caches per process, from `test/python` of a clean tree that carries the 15 files.
+With the DSL compiling with CUDA 13.4: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> -m L0 -n 0` -> 902 passed, 0
+skipped (all 36 `test_golden` cases of the runtime compare, 21 per-tensor and 15 per-channel-row); `pytest <module> -m L0 -n 0 -k "not
+performance_arms"` -> 703 passed, 1 skipped (the case that needs two CUDA devices), and `pytest <module> -m L0 -n 0 -k
+performance_arms` -> 176 passed: the module 879 passed, 1 skipped.  With the DSL bound to its CUDA 12.9 compiler flavor
+(`cutlass.base_dsl.version_info.CUDA_VERSION` = 12.9 on the same part, under the same CUDA 13 driver, torch and cuDNN -- a statement
+about the DSL's compiler flavor, not about a CUDA 12 deployment): the same three commands -> 902 passed, 0 skipped; 703 passed, 1
+skipped; 176 passed.  At all twelve classes the kernels compiled by the CUDA 12.9 flavor write the bytes of the goldens recorded
+under the CUDA 13.4 flavor.  Not run with the per-channel-row form in this record: cc 10.3 and cc 10.7 and an aarch64 host (the
+last record of this section runs them); a part with two CUDA devices (the module's two-device case skips on one device); a DSL
+version other than 4.8.0.
+
+cc 10.7 record of the two classes of `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` at `split_k` 1, the
+per-tensor form (2026-12-15 UTC): a VR200-class part (cc 10.7, 212 SMs, one visible device; aarch64 host, Python 3.12) with torch
+2.14.0+cu130, CUDA 13.0, driver API 13050, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 compiling with CUDA 13.4, tvm-ffi 0.1.14.post0 -- the
+`runtime` block of the files in `1876a517df93de39/`.  Functional runs, nothing timed; one in-process pytest run per command, with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` and `CUDNN_TEST_SHARED_GPU=1`, from `test/python`;
+`<two>` = `-k "(n16384k5120s1 or n14336k5120s1) and not chanrow"`.  On the tree before the 6 files: `pytest <module> <two>` -> 124
+passed, 0 skipped; `CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> <two>` -> 150 passed, 0 skipped (`test_replay` 64,
+`test_replay_on_a_fresh_entry_and_fresh_operands` 6, `test_batch_invariance` 62,
+`test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 6, `test_duplicated_row_and_redrawn_neighbours` 2,
+`test_pick_is_byte_neutral` 2, `test_inputs_are_not_modified` 2 and the 6 `test_golden` cases, which recorded after their three
+executions and the reference).  The 6 records were inspected and copied: the runtime block is the part's; shapes and dtypes; the
+operand hashes equal those of the cc 10.0 files of `c84dd9abaee769b4/` in 6 of 6 files (a CPU generator), and so do the result
+hashes -- at these two classes the kernel writes on cc 10.7 the bytes it writes on cc 10.0, at all three token tiles.  On the tree that
+carries the 6 files: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> <two>` -> 150 passed, 0 skipped (the 6
+`test_golden` cases compare).  Not run on cc 10.7: the per-channel-row classes of these geometries, `ProjectionGeometry(5120, 6144)`,
+the DSL's CUDA 12.9 compiler flavor (declined on this class by name).
+
+cc 10.3 record of the same two classes at `split_k` 1, the per-tensor form (2026-12-15 UTC): a GB300 (cc 10.3, 152 SMs, one visible
+device; aarch64 host, Python 3.12) with torch 2.14.0+cu130, CUDA 13.0, driver API 13030, cuDNN 92700, nvidia-cutlass-dsl 4.8.0
+compiling with CUDA 13.4, tvm-ffi 0.1.14.post0 -- the `runtime` block of the files in `19e34709b634fbf0/`, a runtime other than the
+one of `6451c9d94a2d4210/`.  Functional runs, nothing timed; one in-process pytest run per command, with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` and `CUDNN_TEST_SHARED_GPU=1`, from `test/python`;
+`<two>` as in the cc 10.7 record.  On the tree before the 6 files: `pytest <module> <two>` -> 124 passed, 0 skipped;
+`CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> <two>` -> 150 passed, 0 skipped (`test_replay` 64,
+`test_replay_on_a_fresh_entry_and_fresh_operands` 6, `test_batch_invariance` 62,
+`test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 6, `test_duplicated_row_and_redrawn_neighbours` 2,
+`test_pick_is_byte_neutral` 2, `test_inputs_are_not_modified` 2 and the 6 `test_golden` cases, which recorded after their three
+executions and the reference).  The 6 records were inspected and copied: the runtime block is the part's; shapes and dtypes; the
+operand hashes and the result hashes equal those of the cc 10.0 files of `c84dd9abaee769b4/` and of the cc 10.7 files of
+`1876a517df93de39/` in 6 of 6 files -- at these two classes the kernel writes the same bytes on the three classes, at all three
+token tiles.  On the tree that carries the 6 files: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> <two>` -> 150
+passed, 0 skipped (the 6 `test_golden` cases compare).  Not run on cc 10.3 on this runtime: the first three classes (their cc 10.3
+set is the one of `6451c9d94a2d4210/`), the per-channel-row classes of these geometries, `ProjectionGeometry(5120, 6144)`, the
+DSL's CUDA 12.9 compiler flavor.
+
+cc 10.7 and cc 10.3 record of the per-channel-row form, all twelve classes (2026-12-18 UTC): the parts and runtimes of the two
+2026-12-15 records above, with the environment and the commands of the record at the end of the attention gate + row quantize
+decode step's section, which ran this suite and module with those of three other decode steps.  The counts are the same on both
+parts: `pytest <module> -n 0` -> 1,061 passed, 1 skipped (the two-device case); `CUDNN_DETERMINISM_RECORD=<new directory> pytest
+<suite> -m L0 -n 0`, inside the one command of the four suites -> 914 passed, 0 skipped, all 36 `test_golden` cases recorded after
+their executions and the reference; in a second process held strictly to that directory -> 914 passed, 0 skipped.  The 36 records
+of each part were inspected: the 6 files already committed for the runtime are byte-equal to their new records; the 15
+per-channel-row files are committed as recorded, and their operand hashes and result hashes equal those of the cc 10.0 files of
+`c84dd9abaee769b4/` in 15 of 15 files on both parts -- at the five classes the kernel writes the same bytes on the three GPU classes,
+at all three token tiles (this suite's operands hash the same from an aarch64 and from an x86 host).  The 15 records of the
+per-tensor classes that have no committed file on these two runtimes (the first three classes and the two of
+`ProjectionGeometry(5120, 6144)`) equal the cc 10.0 files in the same keys and are not committed: their golden cases skip by default
+and fail under `CUDNN_DETERMINISM_GOLDENS` there, and `-k "not golden or chanrow or n16384k5120s1 or n14336k5120s1"` selects the 899
+cases that compare the committed files alone (21 of them `test_golden`).  Not run with the form on these two parts: a part with two
+CUDA devices, the DSL's CUDA 12.9 compiler flavor, a DSL version other than 4.8.0, an x86 host.
+
 ### Add + RMSNorm + quantize decode step: replay, batch invariance and goldens per numerical path and residual mode
 
 `norm/frost/test_add_norm_quant_decode_determinism.py` pins `cudnn.AddNormQuantDecode` (the residual add, the RMSNorm and the quantization
 of the next projection's input in one launch: bf16 `x` / `residual` `[rows, 5120]`, a bf16 weight, one fp32 scale; bf16 `out`, FP8 E4M3
-or packed E2M1 `codes`, E4M3 block `scales`; rows 1 .. 1024).  Forward only: the entry is an inference step with no backward entry point,
-no gradient and no state, so there is no backward case.  Every comparison is raw bytes over every buffer a launch writes: the residual
-(in / out under the add, out under the store), `out`, `codes` and the NVFP4 `scales`.  The suite runs six of the entry's fifteen forms,
-one per numerical path and per residual mode: the add with bf16 and E4M3 codes, with bf16 and NVFP4 codes, and with bf16 alone; the
-residual store with E4M3 codes; no residual with E4M3 codes and with bf16 and NVFP4 codes.  The other nine forms select which buffers
-are written, not what is computed: `test_add_norm_quant_decode.py` runs all fifteen against the references and compares each form that
-does not write the bf16 value with the form that does, byte for byte.
+or packed E2M1 `codes`, E4M3 block `scales` or fp32 row `scales`; rows 1 .. 8192).  Forward only: the entry is an inference step with
+no backward entry point, no gradient and no state, so there is no backward case.  Every comparison is raw bytes over every buffer a
+launch writes: the residual (in / out under the add, out under the store), `out`, `codes` and `scales` (the NVFP4 block scales, the row
+form's row scales).  The suite runs eight of the entry's twenty-one forms, one per numerical path and per residual mode: the add with
+bf16 and E4M3 codes, with bf16 and NVFP4 codes, and with bf16 alone; the residual store with E4M3 codes; no residual with E4M3 codes and
+with bf16 and NVFP4 codes; the row form (E4M3 codes and one fp32 scale per row, formed from the row) under the add and without a
+residual.  The other thirteen forms select which buffers are written, not what is computed: `test_add_norm_quant_decode.py` runs all
+twenty-one against the references and compares each form that does not write the bf16 value with the form that does, byte for byte.
 
 What is held fixed: the row's sum of squares is one tree whose shape depends on the width alone, so no split, pick or knob selects
-another association and there is nothing to pin across batch layouts besides the operands.  Operands come from a CPU generator (an
-operand set has the same bytes on every device) and are built once per case; the cases slice and permute them.  The residual is
-in / out: every execution runs on a fresh copy.  Every output is a fresh caller-owned buffer filled with a sentinel (the NaN pattern of
-bf16 and of E4M3, `0xA5` for the packed codes; the scale buffer zero-filled, as its owner must).  A block scale's position in the 128 x 4
-scale layout follows its row index while its value does not, so batch layouts are compared on the scale bytes per row, read through the
-layout rule; the replay and golden cases compare the whole scale buffer.  The independent references are a separate check
+another association and there is nothing to pin across batch layouts besides the operands (the row form's row maximum is exact in any
+order).  Operands come from a CPU generator (an operand set has the same bytes on every device) and are built once per case; the cases
+slice and permute them.  The residual is in / out: every execution runs on a fresh copy.  Every output is a fresh caller-owned buffer
+filled with a sentinel (the NaN pattern of bf16, of E4M3 and of fp32, `0xA5` for the packed codes; the NVFP4 scale buffer zero-filled,
+as its owner must).  A block scale's position in the 128 x 4 scale layout follows its row index while its value does not, so batch
+layouts are compared on the scale bytes per row, read through the layout rule; the replay and golden cases compare the whole scale
+buffer.  A row scale of the row form sits at its row's index and is compared as it is.  The independent references are a separate check
 (`add_norm_quant_utils.assert_reference`: every `out` element one of the two bf16 neighbours of an fp64 evaluation; the residual, the
 E4M3 codes and the NVFP4 block scales bitwise the host model on the kernel's own bf16 value; every NVFP4 code inside the bracket of the
-two approximate reciprocals) and gate the goldens.
+two approximate reciprocals; the row form's row scales and codes bitwise the per-row rule on the kernel's own bf16 value) and gate the
+goldens.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_replay` | L0 | form x rows 1 / 17 / 160 / 1024; eight executions into fresh buffers under side-stream contention; then the references.  1024 rows are 1,024 thread blocks of 640 threads, three per SM: more than one scheduling wave | 24 |
-| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | form; two entries, two identical 24-row operand sets drawn afresh | 6 |
+| `test_replay` | L0 | form x rows 1 / 17 / 160 / 1024; eight executions into fresh buffers under side-stream contention; then the references.  1024 rows are 1,024 thread blocks of 640 threads, three per SM: more than one scheduling wave | 32 |
+| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | form; two entries, two identical 24-row operand sets drawn afresh | 8 |
 | `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, wait + release); the add with bf16 and NVFP4 codes at 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 3 |
-| `test_batch_invariance` | L0 | form; one 1024-row operand set: the 1024-row call replayed three times and checked against the references; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 24 / 32 / 64 / 127 / 128 / 129 / 160 rows as one call (both sides of the 128-row scale-tile edge), vs the reversed batch | 6 |
-| `test_insertion_removal_and_reordering` | L0 | form; a 130-row call (two scale tiles), then a row inserted at position 5 (row 127 moves into the second tile), rows 3 / 11 / 129 removed (rows 128 / 129 move into the first tile), a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 6 |
-| `test_duplicated_row_and_neighbour_isolation` | L0 | form; a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 6 |
-| `test_inputs_are_unmodified` | L0 | every form x launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (108 launches): `x`, `weight` and both scales hold their bytes; the residual is bitwise `bf16(x + residual)` under the add and `x` under the store | 1 |
-| `test_crosses_a_scheduling_wave` | L0 | the add with bf16 and E4M3 / NVFP4 codes; the premise (1024 rows exceed three thread blocks per SM on this part) is asserted first; eight executions at 1024 rows; the rows on both sides of every wave edge alone vs inside | 2 |
-| `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (the residual is untouched), never another provider | 1 |
-| `test_golden` | L0 | six cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the residual and of every output | 6 |
+| `test_batch_invariance` | L0 | form; one 1024-row operand set: the 1024-row call replayed three times and checked against the references; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 24 / 32 / 64 / 127 / 128 / 129 / 160 rows as one call (both sides of the 128-row scale-tile edge), vs the reversed batch | 8 |
+| `test_insertion_removal_and_reordering` | L0 | form; a 130-row call (two scale tiles), then a row inserted at position 5 (row 127 moves into the second tile), rows 3 / 11 / 129 removed (rows 128 / 129 move into the first tile), a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 8 |
+| `test_duplicated_row_and_neighbour_isolation` | L0 | form; a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 8 |
+| `test_inputs_are_unmodified` | L0 | every form x launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (144 launches): `x`, `weight` and both scales hold their bytes; the residual is bitwise `bf16(x + residual)` under the add and `x` under the store | 1 |
+| `test_crosses_a_scheduling_wave` | L0 | the add with bf16 and E4M3 / NVFP4 codes, and the add's row form; the premise (1024 rows exceed three thread blocks per SM on this part) is asserted first; eight executions at 1024 rows; the rows on both sides of every wave edge alone vs inside | 3 |
+| `test_row_ceiling_replays_and_holds_its_rows` | L0 | the add with bf16 and E4M3 / NVFP4 codes and the add's row form x rows 8192 / 8191 (the rows of one prompt of 8192 tokens, and one row below: a pad row in the last scale tile); three executions of the ONE call into fresh buffers under side-stream contention; the first row, the last row and the rows on both sides of every 1024-row boundary alone vs inside the call; each run of 1024 rows as a call of its own vs the same rows of the one call | 6 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (the residual is untouched), never another provider | 1 |
+| `test_golden` | L0 | eight cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the residual and of every output | 8 |
 
-Collected: 61 cases, all on a device.  Replay executions: `test_replay` 24 x 8 = 192; `test_batch_invariance` 6 x 3 of the 1024-row call
-and 6 x 1,024 of a row alone; `test_crosses_a_scheduling_wave` 2 x 8; `test_golden` 6 x 3.
+Collected: 86 cases, all on a device (21 of them on a row form).  Replay executions: `test_replay` 32 x 8 = 256; `test_batch_invariance`
+8 x 3 of the 1024-row call and 8 x 1,024 of a row alone; `test_crosses_a_scheduling_wave` 3 x 8;
+`test_row_ceiling_replays_and_holds_its_rows` 6 x 3; `test_golden` 8 x 3.
 
-Golden sets: `add-norm-quant-decode-h5120-<case>`, six files in `c84dd9abaee769b4/`, the first goldens of this API -- `add-bf16-e4m3-rows3`,
+Golden sets: `add-norm-quant-decode-h5120-<case>`, eight files in `c84dd9abaee769b4/`.  Six are the first goldens of this API --
+`add-bf16-e4m3-rows3`,
 `store-e4m3-rows3` and `none-e4m3-rows3` (the three residual modes with static E4M3 codes), `add-nvfp4-rows3` and `add-nvfp4-rows130`
 (NVFP4 codes in one and in two scale tiles) and `add-bf16-nvfp4-ties-rows2` (rows of `x = +-1` whose weight places the normalized value
 on chosen bf16 values: two blocks get the block scales 1.5 and 1.75 and fourteen elements each on an exact E2M1 rounding tie).  The
@@ -5457,12 +8307,23 @@ launch arms write the default's bytes inside `test_golden` and, on more shapes, 
 (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that released its dependents before it wrote the operands,
 `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so the one set holds for every arm.  The tie case's
 codes follow the part's approximate reciprocal: its hashes are a record of this runtime, not a claim across GPU architectures.  A new
-set is owed with a stated reason when the sum tree, the rounding chain or the scale layout changes.
+set is owed with a stated reason when the sum tree, the rounding chain or the scale layout changes.  The other two are the row cases,
+`add-e4m3_row-rows3` and `none-e4m3_row-rows3` (three random rows; codes and row scales under the add, with the updated residual, and
+without a residual), recorded later on the same runtime into the same directory (the last record below).  Since 2026-12-18 the two
+row cases are also committed for a cc 10.7 runtime (`1876a517df93de39/`) and a cc 10.3 runtime (`19e34709b634fbf0/`), recorded on
+those parts (the record of that date at the end of this section); the other six cases have no file on those two runtimes.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
-compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the six golden
-cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
-pytest run per command on one visible device, from `test/python`; `<suite>` = `norm/frost/test_add_norm_quant_decode_determinism.py`,
+GPU coverage: cc 10.0 (replay, batch invariance and goldens) for the eight forms of this suite, the two row forms among them.  Every
+record below but the last predates the row form, and its counts are those of the tree it was taken on (61 cases in this suite); the
+last record is the row form's and holds the counts of its tree (80 cases; the six row-ceiling cases are later).  cc 10.3 and cc 10.7
+(parts of 152 and 212 SMs): replay and batch invariance for the eight forms and, since 2026-12-18, the goldens of the two row forms
+(their first device runs are in the row-ceiling record, their goldens in the record of 2026-12-18, both at the end of this section).
+No golden of the other six cases is committed for those two runtimes: a run there skips those six golden cases -- a coverage gap,
+not a pass -- and the status page reads Supported there at the per-row FP8 forms alone.  The entry admits compute capability 10.x;
+cc 9.0 and cc 12.x are declined by type.
+Every run below
+is one pytest run per command on one visible device, from `test/python`; `<suite>` =
+`norm/frost/test_add_norm_quant_decode_determinism.py`,
 `<module>` = `norm/frost/test_add_norm_quant_decode.py`.  A command on `<suite>` alone is an in-process run
 (`CUDNN_TEST_NO_ISOLATION=1`); a command that names `<module>` runs under the suite's default per-test isolation.  The device is a
 shared development part: these are correctness runs, and no timing was taken.
@@ -5530,6 +8391,308 @@ the CUDA 13.4 compiler (135 of 135) and for `sm_100a` / `sm_103a` with the CUDA 
 under CUDA 12.9 in either version (the entry's typed decline).  `pytest <module> <suite> core/frost/test_frost_kernel_name_prefix.py -m
 L0 -q -ra` on that host: 102 passed, 138 skipped under 4.8.0 and under 4.8.1 with CUDA 13.4; 101 passed, 139 skipped under either
 version with CUDA 12.9 (the `sm_107a` rendering case skips with the entry's decline).
+
+Per-row FP8 form (`quant="e4m3_row"`), cc 10.0 record (2026-12-11 and 2026-12-12 UTC): the part and runtime of the first record (cc
+10.0, 148 SMs; torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 compiling with CUDA 13.4,
+tvm-ffi 0.1.13.post3 -- the `runtime` block of `c84dd9abaee769b4/`).  Before the two row sets existed (2026-12-11): `pytest <suite> -m
+L0 -q -ra` -> 78 passed, 2 skipped (the two row `test_golden` cases, "no golden for ...").  The set was then recorded from a clean
+tree into a new directory: `CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> -m L0 -q -ra -k golden` -> 8 passed, 72
+deselected.  The eight records were inspected before the copy: the six files of the earlier forms came out byte-identical to the
+committed ones; in the two new files the runtime block's key is the directory's name, the operand hashes equal those of the operands
+rebuilt on an x86 host from the suite's CPU generator, and the names, shapes and dtypes are the form's (E4M3 `codes` `[3, 5120]`,
+fp32 `scales` `[3, 1]`; no scale operand); `add-e4m3_row-rows3` shares its operands and its updated residual with
+`add-bf16-e4m3-rows3`, and the two row cases share `x` and the weight and differ in their codes and row scales.
+
+Run of record for the row form (2026-12-12 UTC, the same part and runtime), from a clean tree whose package, test and golden files
+are those of this change; the files changed after that tree are this report and the documentation index pages, which no case of
+`<suite>` or `<module>` reads.  The whole directory in one process, the goldens strict and the test memory gate armed:
+`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest norm/frost -n 0 -m L0 -q -ra` -> 348 passed, 1
+skipped.  `<suite>`: 80 passed, 0 skipped -- `test_replay` 32, `test_replay_on_a_fresh_entry_and_fresh_operands` 8,
+`test_launch_on_a_side_stream_writes_the_same_bytes` 3, `test_batch_invariance` 8, `test_insertion_removal_and_reordering` 8,
+`test_duplicated_row_and_neighbour_isolation` 8, `test_inputs_are_unmodified` 1, `test_crosses_a_scheduling_wave` 3,
+`test_row_ceiling_is_the_typed_decline` 1, `test_golden` 8.  `<module>`: 268 passed, 1 skipped (the two-device case: one device is
+visible).  Of the 349 cases, 49 name the row form in their id (19 in `<suite>`, 30 in `<module>`): 49 passed.  The module's
+launch-facts case compared the profiler's record of a launch with the entry's facts in 15 of 15 cells; the three cells of the row form
+read grid `(3, 1, 1)`, block `(640, 1, 1)` and 160 B of shared memory (80 B in the other forms).  The module's case behind a
+predecessor that released early compared 24 of 24 launches of the step equal to the plain step -- 8 of them launches of
+`add-e4m3_row` -- behind its positive control (4 of 4 eager launches and 4 of 4 replays read other bytes than the written ones).  The
+arms case (`test_bit_neutral_arms_write_the_default_bytes`) launched all twenty-one forms under the three launch arms.
+
+CUDA 12.9 compiler flavour for the row form (2026-12-12 UTC, the same part, runtime and tree; the DSL install without its CUDA 13
+toolchain libraries, as in the earlier record): the strict determinism command -> 80 passed, 0 skipped against the same eight files,
+so both flavours write the bytes of the two row sets too; `pytest <module> -m L0 -q -ra -k "not (test_rendering_pins_the_convention or
+test_entry_binding_compiles_the_pinned_rendering)"` -> 264 passed, 1 skipped (the two-device case).  The deselected compile-only
+cases (four ids) were not run under this flavour on that part.
+
+Not run for the row form: a cc 10.3 or cc 10.7 device (the rendering case compiles the row form for `sm_103a` and `sm_107a` on the cc
+10.0 part and launches nothing), CuTe DSL 4.8.1, and a second device.  No case of the suites places a dependent launch behind the
+release of a row form: `test_release_overlaps_a_dependent_without_changing_bytes` runs the static form.  On an x86 host with a cc 8.0
+device (every device case skips), `<module>` and `<suite>` at that tree: 141 passed, 208 skipped (140 and 208 in one run, the
+module's binding case in a run of its own).
+
+Row-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served row ceiling from 1024 to 8192 (the rows of one prompt
+of 8192 tokens, a row per token).  It changes the host limit only: the kernel source and its pinned renderings are unchanged, and the
+eight golden files are unchanged (their cases are calls of 2, 3 and 130 rows).  `<suite>` gains
+`test_row_ceiling_replays_and_holds_its_rows` (6 cases; 86 in all): ONE call of 8192 and of 8191 rows of three forms, three executions
+under side-stream contention, then the first row, the last row and the rows on both sides of every 1024-row boundary alone and each run
+of 1024 rows as a call of its own against the same rows inside the one call.  `<module>` gains
+`test_matches_the_reference_at_the_row_ceiling` (42 cases, one per form and operand kind, random and structured; 337 in all): the
+8192-row call held to the references slab by slab of 1024 rows and compared byte for byte with the entry called 1024 rows at a time,
+the 8191-row call compared with it on its rows.
+Every run below is one in-process pytest session from `test/python` of a clean tree at that commit on one visible device, the goldens
+strict and the test memory gate armed (`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700
+and nvidia-cutlass-dsl 4.8.0; these are correctness runs, and no timing was taken.
+- cc 10.0, the part and runtime of the committed set (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): `<suite>` -> 86 passed, 0
+  skipped against the unchanged eight files; the 42 row-ceiling cases of `<module>` and its typed-decline case -> 43 passed.
+- cc 10.0 (a GB200, 152 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.7 (a VR200-class part, 212 SMs; the same
+  software), `pytest norm/frost -m L0 -q -ra` on each: `<suite>` 78 passed and its eight golden cases not compared; `<module>` 336
+  passed, 1 skipped (the two-device case).
+- cc 10.3 (a GB300, 152 SMs; the same software), the same command before the structured row-ceiling cases were added, ended by its time window in the directory's other suite after both
+  modules of this step: `<suite>` 78 passed and its eight golden cases not compared; `<module>` 315 passed, 1 skipped (the two-device
+  case).
+A golden case "not compared" is a failed case under the strict variable ("no golden for ..."): no set of this suite is committed for the runtime
+key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
+
+cc 10.7 and cc 10.3 record of the row forms (2026-12-18 UTC): the parts, runtimes, environment and commands of the record at the end
+of the attention gate + row quantize decode step's section, which ran this step's suite and module with those of three other decode
+steps (one in-process run per command, `-n 0`).  The counts are the same on both parts: `<module>` whole -> 336 passed, 1 skipped
+(the two-device case); `<suite>` while recording into a new directory -> 86 passed, 0 skipped, all eight `test_golden` cases
+recorded; in a second process held strictly to that directory -> 86 passed, 0 skipped.  Committed for each runtime, as recorded: the
+two row cases, `add-e4m3_row-rows3` and `none-e4m3_row-rows3`.  Against the cc 10.0 files they differ in operand records (`residual`
+and `weight`; `weight` alone without a residual), and `add-e4m3_row-rows3` in its updated residual too: the operands are drawn on
+the host CPU, and the aarch64 hosts of these parts draw 5 of the 15,360 values of the residual and 1 of the 5,120 of the weight
+otherwise than the x86 host of the cc 10.0 record.  With the operands an x86 host builds, the eight golden cases write the cc 10.0
+bytes on both parts (that record's diagnostic run).  The six files of the other forms were recorded and are not committed: on these
+two runtimes their golden cases skip by default and fail under `CUDNN_DETERMINISM_GOLDENS`, and `-k "not golden or e4m3_row"`
+selects the 80 cases that compare the committed files alone.  The status page reads Supported on SM103 and SM107 at the per-row FP8
+forms alone.  The `store-e4m3_row` form has no case in this suite and no golden on any part; the module's 5 cases of that form
+passed on both parts.
+
+### Norm pair + quantize decode step: replay, batch invariance, locality and goldens
+
+`norm/frost/test_norm_pair_quant_decode_determinism.py` pins `cudnn.NormPairQuantDecode` (two RMSNorms and the dynamic FP8 quantization
+of their outputs side by side in one launch: bf16 `a` and `b` `[rows, 5120]`, each half under its own weight; E4M3 `codes`
+`[rows, 10240]` and ONE fp32 scale per row; rows 1 .. 1024).  Forward only: the entry is an inference step with no backward entry
+point, no gradient and no state, so there is no backward case.  Every comparison is raw bytes over both buffers a launch writes.  The
+entry has ONE kernel body; its three launch arms write the same bytes and are compared where a case says so.
+
+What is held fixed: a row's bytes are a function of its values, the two weights and `eps` -- per half the sum of squares is one fixed
+tree inside the row's thread block (a fused chain over a thread's eight elements, a butterfly over a warp's lanes, a butterfly over
+the warps: its shape depends on the width alone), the row maximum over both halves is exact in any order, and every step behind it is
+exactly specified -- so no split, pick or knob selects another association and there is nothing to pin across batch layouts besides
+the operands.  Operands are built on the host, once per case; the cases slice and permute them.  Every output is a fresh caller-owned
+buffer filled with a sentinel.  The independent reference is a separate check (`norm_pair_quant_utils.assert_composition`: every
+code byte and every scale bit against the per-row FP8 rule, with each fp32 rounding spelled, applied to the bf16 outputs of
+`cudnn.AddNormQuantDecode` in its form `add=False, bf16=True, quant=None` on each half, side by side) and gates the goldens.
+
+| Test method | Level | Parameters and purpose | Cases |
+| --- | --- | --- | ---: |
+| `test_replay` | L0 | rows 1 / 17 / 297 / 1024; eight executions into fresh buffers under side-stream contention; then the reference | 4 |
+| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh | 1 |
+| `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, release + wait); 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 3 |
+| `test_batch_invariance` | L0 | one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 / 160 rows and the rows around the part's first two scheduling-wave edges (one and two times its SM count) as one call, vs the reversed batch | 1 |
+| `test_insertion_removal_and_reordering` | L0 | a 40-row call, then a row inserted at position 5, rows 3 / 11 / 39 removed, a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 1 |
+| `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 299 among 600 redrawn neighbours; the row between two rows of the largest finite magnitude | 1 |
+| `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `a`, `b` and the two weights hold their bytes | 1 |
+| `test_one_element_moves_both_halves_of_its_own_row_only` | L0 | the changed half (`a`, `b`); one element made its row's new maximum (the first and the last vector of the half; the first, a middle and the last row: 12 elements per half): the row's scale, the element's code and codes of BOTH halves of that row move, and no byte of another row | 2 |
+| `test_the_row_ceiling_call` | L0 | eight executions at 1024 rows; rows 0 / 511 / 512 / 1023 and the rows on both sides of every scheduling-wave edge below 1024 (every multiple of the part's SM count: an edge whether one, two or three thread blocks share an SM) alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 1 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
+| `test_golden` | L0 | two cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of the codes and the scales | 2 |
+
+Collected: 18 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 3 of the 1024-row call and
+1,024 of a row alone; `test_the_row_ceiling_call` 8; `test_golden` 2 x 3.
+
+Golden sets: `norm-pair-quant-decode-h5120-<case>`, two files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
+(one random row) and `structured-rows8` (a zero row, a row of negative zeros, a half whose squares underflow beside a random half, a
+half whose sum of squares overflows beside a random half, and rows of one value in the first or the last column of either half beside
+a random or a zero other half).  The wait and the release + wait arms write the default's bytes inside `test_golden` and, on more
+shapes, in `test_norm_pair_quant_decode.py` (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that released its
+dependents before it wrote an operand, `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so the one set holds
+for every arm.  The bytes follow the part's approximate reciprocal square root, so the hashes are a record of this runtime (the
+runtime is part of a golden's key), not a claim across GPU architectures, and cannot be derived on the host.  A new set is owed with a
+stated reason when the sum tree or the rounding chain changes.  Since 2026-12-18 the two cases are also committed for a cc 10.7
+runtime (`1876a517df93de39/`) and a cc 10.3 runtime (`19e34709b634fbf0/`), recorded on those parts (the record at the end of this
+section).
+
+GPU coverage: cc 10.0 (replay, batch invariance and goldens) and, since 2026-12-18, cc 10.3 and cc 10.7 (the same cells, on parts of
+152 and 212 SMs; the record at the end of this section).  The entry admits compute capability 10.x; a run on a runtime without a set
+skips the two golden cases -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
+pytest run per command on one visible device, from `test/python`; `<suite>` = `norm/frost/test_norm_pair_quant_decode_determinism.py`,
+`<module>` = `norm/frost/test_norm_pair_quant_decode.py`.  The cc 10.0 device is a shared development part: every run below is a
+correctness run, and no timing was taken.
+
+cc 10.0 record (2026-12-11 UTC): a cc 10.0 part with 148 SMs (the device reports the name `NVIDIA Graphics Device`; x86 host, Python
+3.10) with torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi
+0.1.13.post3 (the `runtime` block of the goldens in `c84dd9abaee769b4/`).  Before the set existed: `pytest -n 0 <suite> -m L0 -q -ra`
+-> 16 passed, 2 skipped (the two `test_golden` cases, "no golden for ...").  The set was then recorded into a new directory:
+`CUDNN_DETERMINISM_RECORD=<new directory> pytest -n 0 <suite> -m L0 -q -ra -k golden` -> 2 passed, 16 deselected.  The two records
+were inspected before the copy: one runtime block whose key is the directory's name; the output names, shapes and dtypes; the operand
+hashes equal those of the operands rebuilt on an x86 host from the suite's own builder in 2 of 2 files; the two cases differ in their
+codes and in their scales.  Those two runs used this change's package and test files on an earlier base commit; the files are
+byte-identical in the tree of the runs below.
+
+Strict check and the functional module in one process, from a clean tree with the package, test and golden files of this change
+(2026-12-12 UTC, the runtime above; the two golden files are unchanged since they were recorded).
+`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest -n 0 norm/frost -m L0 -q -ra` (the four modules
+of the directory; the switch is set because other pytest processes share the device) -> 472 passed, 2 skipped.  `<suite>`: 18 passed,
+0 skipped -- `test_replay` 4, `test_replay_on_a_fresh_entry_and_fresh_operands` 1, `test_launch_on_a_side_stream_writes_the_same_bytes`
+3, `test_batch_invariance` 1, `test_insertion_removal_and_reordering` 1, `test_duplicated_row_and_neighbour_isolation` 1,
+`test_inputs_are_unmodified` 1, `test_one_element_moves_both_halves_of_its_own_row_only` 2, `test_the_row_ceiling_call` 1,
+`test_row_ceiling_is_the_typed_decline` 1, `test_golden` 2.  `<module>`: 179 passed, 1 skipped
+(`test_entry_on_another_device_launches_there_and_keeps_the_callers_device_current`: "two CUDA devices are required" -- one device is
+visible, so an entry on a device that is not the caller's current one is not covered on cc 10.0).  The directory's other two modules
+are the add + RMSNorm + quantize decode step's: its suite 61 passed against its own set, its module 214 passed and 1 skipped (its
+two-device case, for the same reason).  The module's launch-facts case compared the profiler's record of a launch with the entry's
+facts in 9 of 9 cells (one kernel per call; grid `(rows, 1, 1)`, block `(640, 1, 1)`, 240 B of shared memory).  Its two cases behind a
+predecessor that released early (`test_wait_holds_every_read_behind_a_predecessor_that_released_early`, the predecessor writing `a` or
+`b`) each compared 8 of 8 launches of the step equal to the plain step, behind their positive control: a dependent without a wait read
+other bytes than the written ones in 4 of 4 eager launches and 4 of 4 replays.  Its release case
+(`test_release_reaches_a_dependent_while_the_predecessor_still_runs`) saw the dependent start early behind the step in 4 of 4 eager
+launches and 4 of 4 replays, as behind its control.  On a part where a control does not reproduce, its case skips -- a coverage gap,
+not a pass.  `test_the_row_ceiling_call` compared 22 rows alone against the 1024-row call (rows 0, 511, 512 and 1023 and both sides of
+every multiple of the part's 148 SMs).  The suite of the row-reduction helper the kernel calls, in its default per-test isolation:
+`pytest sdpa/frost/test_tile_dsl_rowwise.py -m L0 -q -ra` -> 23 passed.
+
+CUDA 12.9 compiler flavour on the same part, runtime and tree (2026-12-12 UTC; the CuTe DSL 4.8.0 install without its CUDA 13
+toolchain libraries, so the DSL binds its CUDA 12 flavour: `CUDA_VERSION` 12.9; torch and the driver stay CUDA 13 -- this isolates DSL
+compatibility and is not a deployment that uses CUDA 12 throughout): the same directory command -> 470 passed, 4 skipped -- the two
+golden cases pass against the SAME set, whose runtime key does not name the compiler flavour, so the two flavours write the same bytes
+for those cases.  `<suite>`: 18 passed; `<module>`: 178 passed, 2 skipped
+(`test_rendering_synchronizes_twice_and_waits_before_every_row_access` for `sm_107a`: that compiler does not assemble the target, and
+the case skips with the entry's own decline; the two-device case).  The other step's suite 61 passed, its module 213 passed and 2
+skipped (its `sm_107a` rendering case and its two-device case).  The helper's suite -> 22 passed, 1 skipped (its `sm_107a` rendering
+case).
+
+Host record (2026-12-11 UTC; an x86 host with a cc 8.0 device: every device case skips, which is a coverage gap; no kernel was
+launched and no timing was taken), nvidia-cutlass-dsl 4.8.0, one pytest run per command from `test/python`.  `pytest <module> <suite>
+-m L0 -q -ra` with the CUDA 13.4 compiler flavour -> 131 passed, 67 skipped (the 49 device cases of the module and the 18 of the
+suite: "serves cc 10.x; this device is 8.0"); with the CUDA 12.9 flavour -> 130 passed, 68 skipped (the same 67 and the `sm_107a`
+rendering case: that flavour does not assemble the target, which is the entry's own typed decline on cc 10.7).  The host cases hold
+the typed declines by name, the config's limits and tables, the launch facts against the configuration arithmetic, the import
+boundary, the per-row reference on rows whose bytes are decided by construction, and the kernel's rendering: its nine renderings
+(three launch arms x `sm_100a` / `sm_103a` / `sm_107a`) compile with the CUDA 13.4 compiler and the six of `sm_100a` / `sm_103a` with
+the CUDA 12.9 compiler, with the same PTX under both flavours apart from the `.version` line; each holds two thread-block barriers
+-- the slot stores of both row sums in front of the first and their loads behind it, the row maximum's store and load around the
+second, in two disjoint slot arrays -- and in its disassembly every slot load is read in front of the next barrier; the wait has the
+two weight loads as the only global accesses in front of it; the release precedes the wait and every access; and the three arms
+differ only in those control instructions.
+
+cc 10.7 and cc 10.3 record (2026-12-18 UTC): the parts, runtimes, environment and commands of the record at the end of the attention
+gate + row quantize decode step's section, which ran this step's suite and module with those of three other decode steps (one
+in-process run per command, `-n 0`).  The counts are the same on both parts: `<module>` whole -> 185 passed, 1 skipped (the
+two-device case); `<suite>` while recording into a new directory -> 18 passed, 0 skipped; in a second process held strictly to that
+directory -> 18 passed, 0 skipped.  The two files of each runtime are committed as recorded.  Against the cc 10.0 files they differ
+in operand records (`random-rows1`: `b` and `weight_b`; `structured-rows8`: `a`, `b` and `weight_b`), and `structured-rows8` in its
+codes too: the operands are drawn on the host CPU, and the aarch64 hosts of these parts draw 1 or 2 bf16 values of each of those
+operands otherwise than the x86 host of the cc 10.0 record.  With the operands an x86 host builds, both cases write the cc 10.0 bytes
+on both parts (that record's diagnostic run).
+
+### Gated RMSNorm + quantize prefill step: replay, batch invariance, locality and goldens
+
+`norm/frost/test_gated_norm_quant_prefill_determinism.py` pins `cudnn.GatedNormQuantPrefill` (the gated RMSNorm of a linear-attention
+output per head of 128 and the static FP8 quantization of the result in one launch: bf16 `o` and `z` `[rows, 6144]` -- 48 heads of
+128 --, one bf16 weight `[128]` and one fp32 scale; E4M3 `codes` `[rows, 6144]` and, in the form that writes it, the bf16 output
+`out`; rows 1 .. 16384).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state, so
+there is no backward case.  Every comparison is raw bytes over every buffer a launch writes.  The entry has ONE kernel body in two
+forms, with and without `out`: they write the same codes and are compared where a case says so.
+
+What is held fixed: an element's bytes are a function of its head's values of `o`, its own `z` and weight, `eps` and the scale -- the
+sum of squares of a head is one fixed tree inside the row's thread block (explicitly rounded squares, a balanced tree over a thread's
+eight elements, a butterfly over the sixteen lanes of the head: its shape is that of 128 elements whatever the row count), and every
+step behind it is one fixed chain -- so no split, pick or knob selects another association and there is nothing to pin across batch
+layouts besides the operands.  Operands are built on the host, once per case; the cases slice and permute them.  Every output is a
+fresh caller-owned buffer filled with a sentinel.  The independent references are separate checks and gate the goldens: here, every
+code byte against the static FP8 rule evaluated on the host on the launch's own bf16 output
+(`gated_norm_quant_prefill_utils.assert_static_codes`); in `test_gated_norm_quant_prefill.py`, every byte of `out` and of the codes
+of both forms against the fused decode step (`cudnn.GdnDecodeFused`) on the same operands
+(`test_bytes_are_those_of_the_fused_decode_step` and its cases over eight further draws and over tiled prompt row counts), against
+rows whose bytes are decided on the host by construction, and the association of a head's sum of squares, exactly, on constructed
+heads that are zeros or values according to the order of the additions
+(`test_the_association_of_a_heads_sum_decides_constructed_heads`).
+
+| Test method | Level | Parameters and purpose | Cases |
+| --- | --- | --- | ---: |
+| `test_replay` | L0 | form (codes; `out` and codes) x rows 1 / 17 / 297 / 2048; eight executions into fresh buffers under side-stream contention; then the reference on the form that writes `out` | 8 |
+| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh | 1 |
+| `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | form; 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 2 |
+| `test_batch_invariance` | L0 | one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 / 160 rows and the rows around the part's first two scheduling-wave edges (one and two times its SM count) as one call, vs the reversed batch | 1 |
+| `test_insertion_removal_and_reordering` | L0 | a 40-row call, then a row inserted at position 5, rows 3 / 11 / 39 removed, a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 1 |
+| `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 299 among 600 redrawn neighbours; the row between two rows of values near the largest finite magnitude | 1 |
+| `test_inputs_are_unmodified` | L0 | form x rows 1 / 17 / 1024 (6 launches): `o`, `z`, the weight and the scale hold their bytes | 1 |
+| `test_one_element_moves_its_own_head_only` | L0 | 15 elements (the first, a middle and the last row x the two ends of the first vector of the first head, an element of a middle head, the two ends of the last vector of the last head): one element of `o` made its head's largest moves bytes of its own head and no byte of another head or row; one element of `z` moves its own element only | 1 |
+| `test_the_scale_moves_codes_only` | L0 | six other scales on 33 rows, the two ends of the scale's contract (`2^-100`, `2^100`) among them: `out` keeps every bit, the codes move and are the static rule under that scale | 1 |
+| `test_the_row_ceiling_call` | L0 | the 16384-row call (2048 distinct rows, eight times), three executions: every copy writes the bytes of the 2048-row call; rows 0 / 8191 / 8192 / 16383 and the rows on both sides of the part's first four and last two scheduling-wave edges alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 1 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 16385 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
+| `test_golden` | L0 | two cases: three executions, the reference, the form without `out` on the same operands, the saved hashes of `out` and of the codes | 2 |
+
+Collected: 21 cases, all on a device.  Replay executions: `test_replay` 8 x 8 = 64; `test_batch_invariance` 3 of the 1024-row call and
+1,024 of a row alone; `test_the_row_ceiling_call` 3; `test_golden` 2 x 3.
+
+Golden sets: `gated-norm-quant-prefill-h48x128-<case>`, two files in `c84dd9abaee769b4/`, the first goldens of this API --
+`random-rows1` (one random row) and `structured-rows8` (eight rows, each with one edge among random heads: a head of zeros, of
+negative zeros, of values whose squares underflow, of values whose sum of squares overflows, one value in the first or the last
+column of a head, gates of zeros, of the largest negative magnitude and of 40, and a gate that sweeps -20 .. 20).  The form without
+`out` writes the set's codes inside `test_golden` and, on more shapes, in `test_gated_norm_quant_prefill.py` (its byte cases launch
+both forms and compare their codes first), so the one set holds for both forms.  The bytes follow the part's approximate reciprocal
+square root and approximate exponential, so the hashes are a record of this runtime (the runtime is part of a golden's key), not a
+claim across GPU architectures, and cannot be derived on the host.  A new set is owed with a stated reason when the sum tree or the
+rounding chain changes.
+
+GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
+compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the two golden
+cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
+pytest run per command on one visible device, from `test/python`; `<suite>` =
+`norm/frost/test_gated_norm_quant_prefill_determinism.py`, `<module>` = `norm/frost/test_gated_norm_quant_prefill.py`.  The device is
+a shared development part: these are correctness runs, and no timing was taken.
+
+cc 10.0 record (2026-12-15 UTC): a cc 10.0 part with 148 SMs (the device reports the name `NVIDIA Graphics Device`; x86 host, Python
+3.10) with torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi
+0.1.13.post3 (the `runtime` block of the goldens in `c84dd9abaee769b4/`).  Before the set existed: `pytest -n 0 <suite> -m L0 -q -ra`
+-> 19 passed, 2 skipped (the two `test_golden` cases, "no golden for ...").  The set was then recorded into a new directory:
+`CUDNN_DETERMINISM_RECORD=<new directory> pytest -n 0 <suite> -m L0 -q -ra -k golden` -> 2 passed, 19 deselected.  The two records
+were inspected before the copy: one runtime block whose key is the directory's name; the output names, shapes and dtypes; the operand
+hashes equal those of the operands rebuilt on an x86 host from the suite's own builder in 2 of 2 files; the two cases differ in `out`
+and in their codes.
+
+Strict check from a clean tree with the package, test and golden files of this change (the same day and runtime; the two golden
+files are unchanged since they were recorded).  `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" pytest -n 0 <suite> -m L0 -q
+-ra` -> 21 passed, 0 skipped -- `test_replay` 8, `test_replay_on_a_fresh_entry_and_fresh_operands` 1,
+`test_launch_on_a_side_stream_writes_the_same_bytes` 2, `test_batch_invariance` 1, `test_insertion_removal_and_reordering` 1,
+`test_duplicated_row_and_neighbour_isolation` 1, `test_inputs_are_unmodified` 1, `test_one_element_moves_its_own_head_only` 1,
+`test_the_scale_moves_codes_only` 1, `test_the_row_ceiling_call` 1, `test_row_ceiling_is_the_typed_decline` 1, `test_golden` 2.
+`test_the_row_ceiling_call` compared eight copies of 2048 rows inside the 16384-row call and 22 rows alone against it (around
+multiples of the part's 148 SMs).  The same strict command over the suites of the directory's other two steps
+(`norm/frost/test_add_norm_quant_decode_determinism.py norm/frost/test_norm_pair_quant_decode_determinism.py`) -> 98 passed, 0
+skipped, each against its own set: this change moves no byte of theirs.  The directory in one process:
+`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest -n 0 norm/frost -m L0 -q -ra` (its six modules;
+the switch is set because other pytest processes share the device) -> 747 passed, 2 skipped.  `<suite>`: 21 passed; `<module>`: 149
+passed, 0 skipped, its three rendering cases included.  The add + RMSNorm + quantize decode step's suite 80 passed, its module 294
+passed and 1 skipped; the norm pair step's suite 18 passed, its module 185 passed and 1 skipped (the two skips are their two-device
+cases, "two CUDA devices are required": one device is visible; this step has no such case, so an entry on a device that is not the
+caller's current one is not covered on a device).  The module's launch-facts case compared the profiler's record of a launch with
+the entry's facts in 6 of 6 cells (one kernel per call; grid `(rows, 1, 1)`, block `(768, 1, 1)`, no shared memory).  The suite of
+the row-reduction helpers the kernel calls, in its default per-test isolation: `pytest sdpa/frost/test_tile_dsl_rowwise.py -m L0 -q
+-ra` -> 29 passed (the head tree's helper against a host replay of the documented tree at group sizes 2 / 4 / 8 / 16 / 32).
+
+The CUDA 12.9 compiler flavour on the same part (the same day and runtime; nvidia-cutlass-dsl 4.8.0 compiling with CUDA 12.9), one
+pytest run per command: the strict command over `<suite>` -> 21 passed, 0 skipped, against the set recorded under the CUDA 13.4
+flavour (a golden's key does not hold the compiler flavour: the two flavours write the same bytes); `pytest <module> -m L0 -q -ra`
+-> 148 passed, 1 skipped (the `sm_107a` rendering case: that flavour does not assemble the target); the helper suite -> 28 passed,
+1 skipped (its `sm_107a` rendering).
+
+Host record (2026-12-15 UTC; an x86 host with a cc 8.0 device: every device case skips, which is a coverage gap; no kernel was
+launched and no timing was taken), nvidia-cutlass-dsl 4.8.0, one pytest run per command from `test/python`.  `pytest <module> <suite>
+-m L0 -q -ra` with the CUDA 13.4 compiler flavour -> 107 passed, 63 skipped (the 42 device cases of the module and the 21 of the
+suite: "serves cc 10.x; this device is 8.0"); with the CUDA 12.9 flavour -> 106 passed, 64 skipped (the same 63 and the `sm_107a`
+rendering case: that flavour does not assemble the target, which is the entry's own typed decline on cc 10.7).  The host cases hold
+the typed declines by name, the config's limits and tables, the launch facts against the configuration arithmetic, the import
+boundary, the static rule on rows whose bytes are decided by construction, a replay of three associations of the sum on the
+constructed heads, and the kernel's rendering: its two forms compile for
+`sm_100a`, `sm_103a` and `sm_107a` with the CUDA 13.4 compiler and for `sm_100a` and `sm_103a` with the CUDA 12.9 compiler; each
+rendering holds no barrier, no shared memory and no dependent-launch control, explicitly rounded products in front of the first
+exchange of the head tree, that tree's four exchanges in their order and in front of the gate's first division, one rounding to
+bf16 in front of every conversion to E4M3, and
+the saturating nearest-even conversion alone; and the two forms differ in the store of `out`, not in their float arithmetic.
 
 ### Attention preparation decode step: replay, batch invariance and goldens per position form
 
@@ -5641,7 +8804,7 @@ images per target and flavour.  The PTX text of the two flavours is identical ap
 
 `gemm/frost/swiglu_decode/test_swiglu_fp4_decode_determinism.py` pins `cudnn.SwigluFp4Decode` (the gate / up product of a block-scaled
 FP4 MLP with SiLU(gate) x up and the FP4 re-quantization of the result: FP4 E2M1 weight and activation with E4M3 block scales, two fp32
-scalars, FP4 E2M1 `out` with E4M3 block scales; 1 .. 64 rows, one launch) at its two served geometries, `SwigluGeometry(5120, 17408)`
+scalars, FP4 E2M1 `out` with E4M3 block scales; one launch; the goldens cover 1 .. 64 rows) at its two served geometries, `SwigluGeometry(5120, 17408)`
 and `SwigluGeometry(5120, 128)`.  Forward only: the entry is an inference step with no backward entry point, so there is no backward
 case.  Every comparison is raw bytes over the entry's two results: the packed codes `out`, the live rows' block scales gathered from
 their positions in the 128 x 4 scale layout and -- where one call is compared with itself -- the whole caller-owned scale band, whose
@@ -5650,7 +8813,9 @@ operands is a separate check under a derived bound (an interval of admissible by
 utilities module beside the suite), and operands whose every intermediate is exact are compared byte for byte with a host-built
 expectation in `test_swiglu_fp4_decode.py`.  The kernel has no split and no reduction across rows.  One compiled kernel per token
 tile (8 / 16 / 32 / 64 tokens) serves every row count the tile holds, so replay has one case per token tile and launch arm, and batch
-invariance one case per served row count.  Operands come from a CPU generator, so an operand set has the same bytes on every device;
+invariance one case per row count 1 .. 64.  A call of more than 64 rows (several 64-token tiles, up to 8,192 rows) has no golden: one
+case replays such calls and compares every row with its bytes in a call of one token tile, at sampled row counts.  Operands come from a
+CPU generator, so an operand set has the same bytes on every device;
 the activation set alternates ordinary rows with an all-zero row, a row with one large value per block, a row of tiny values, a
 saturating row and a row with all-zero blocks, so every batch holds rows that take the zero rule and rows that saturate.
 
@@ -5665,18 +8830,27 @@ saturating row and a row with all-zero blocks, so every batch holds rows that ta
 | `test_duplicated_row_and_neighbour_isolation` | L0 | geometry; a row twice in one batch (both copies = alone); the other rows redrawn around it -- another draw, raw random codes and scales, rows whose scale bytes hold NaN codes -- at the head, middle and tail of 8-, 16-, 32- and 64-row batches | 2 |
 | `test_token_tile_pick_is_byte_neutral` | L0 | geometry; every row count 1 .. 64 on every token tile that holds it, against the narrowest (56 comparisons over the six tile pairs) | 2 |
 | `test_inputs_are_unmodified` | L0 | geometry; every operand holds its bytes after 24 launches (both sides of each token-tile boundary; the launch attribute; a grid cap that refills the staging ring) | 2 |
-| `test_sixty_four_to_sixty_five_rows_is_the_typed_decline` | L0 | the row ceiling is a `NotImplementedError` at the launch and at the plan-time compile, never another provider; the declined call writes nothing | 1 |
+| `test_past_the_served_rows_is_the_typed_decline` | L0 | 8,193 rows, one past the served 8,192, are a `NotImplementedError` at the launch and at the plan-time compile, never another provider; the declined call writes nothing (65 rows are served: two 64-token tiles) | 1 |
+| `test_a_token_grid_replays_and_keeps_each_rows_bytes` | L0 | geometry; 65 / 129 / 300 rows in one call (at 65 rows the second token tile holds one row; 129 rows reach a second scale-atom band); three executions each, the sentinel outside the live rows; the codes and block scales of every row equal those of the same row launched alone; the reversed batch of 300 rows; the fp64 reference under its bound at every count | 2 |
 | `test_golden` | L0 | default geometry x rows 3 / 12 / 20 / 40 (one per token tile) and the small geometry x rows 20; three executions on a fresh entry, the reference, the saved hashes (`swiglu-fp4-decode-h<HIDDEN>-i<INTERMEDIATE>-tile<T>`) | 5 |
 
-Collected: 182 cases, all on a device.  Replay executions: `test_replay` 20 x 8, `test_replay_across_scheduling_boundaries` 6 x 8,
-`test_batch_invariance` 126 x 3 of the batch, 126 x 2 of the permuted batches and 2 x 64 of a row alone; `test_golden` 5 x 3.
+Collected: 184 cases, all on a device.  Replay executions: `test_replay` 20 x 8, `test_replay_across_scheduling_boundaries` 6 x 8,
+`test_batch_invariance` 126 x 3 of the batch, 126 x 2 of the permuted batches and 2 x 64 of a row alone;
+`test_a_token_grid_replays_and_keeps_each_rows_bytes` 2 x 3 at each of its three row counts; `test_golden` 5 x 3.  The dated records
+below were taken while a call served at most 64 rows: they have no token-grid case, and their decline case is
+`test_sixty_four_to_sixty_five_rows_is_the_typed_decline` (65 rows, the row count that is a token grid now), so their suite total is 182.
 
 The remaining performance knobs (no pre-wait stages, the default L2 policy of the weight stream, a grid cap of one block, of a partial
 wave, of the part's SM count and of twice that, the launch attribute) are bitwise with the default in `test_swiglu_fp4_decode.py`
 (`test_form_and_knob_arms_write_the_default_bytes`, 12 arms at 14 row counts each), which also holds the CUDA-graph replay against
 eager, the chain with a dependent launch that waits behind the entry and copies its outputs
 (`test_dependent_that_waits_reads_the_eager_bytes`, eager and captured) and the warm-launch stress with byte references on three shapes
-that refill the staging ring inside a launch (600 warm and 600 poisoned launches per shape).
+that refill the staging ring inside a launch (600 warm and 600 poisoned launches per shape) and on three token grids (200, 129 and 300
+rows; 300 and 300 launches); in both, the codes and the whole scale band are read in the caller's two output tensors after every launch.
+The row counts of a token grid up to the ceiling are in that module as well: `test_a_token_grid_writes_the_bytes_of_the_one_tile_calls`
+(geometry; 65 / 127 / 128 / 129 / 1,000 / 8,191 / 8,192 rows of one call, codes and block scales byte for byte against the same rows in
+calls of at most 64 rows; 2 cases) and `test_a_token_grid_matches_the_fp64_reference_within_the_bound` (geometry x two operand kinds;
+8,192 and 8,191 rows against the fp64 reference under its bound; 4 cases).
 
 Golden sets: 5 files -- one per token tile at the default geometry and one at the small geometry -- recorded on cc 10.0 into
 `c84dd9abaee769b4/`, after the replay, batch-invariance and reference cases passed.  A new set is owed with a stated reason when the
@@ -5741,7 +8915,7 @@ directory the 5 golden cases skip under 4.8.1 -- a coverage gap there, not a pas
 
 `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` pins `cudnn.RowQuantizeFp4Decode` (the block-scaled FP4 quantization of
 bf16 rows under a global scale in one launch: bf16 `x` `[rows, 5120]`, one fp32 scale; packed E2M1 `codes`, E4M3 block `scales` in the
-128 x 4 layout; rows 1 .. 1024).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state,
+128 x 4 layout; rows 1 .. 8192).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state,
 so there is no backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel body; its
 three launch arms write the same bytes and are compared where a case says so.
 
@@ -5766,12 +8940,12 @@ gate the goldens.
 | `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 1 |
 | `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `x` and `scale` hold their bytes | 1 |
 | `test_one_element_moves_one_block` | L0 | one element changed (the first and the last element of the first, a middle and the last block; the first, a middle and the last row: 18 changes): the eight code bytes and the one scale byte of its block move, and no other byte of the call | 1 |
-| `test_the_row_ceiling_call` | L0 | eight executions at 1024 rows; rows 0 / 511 / 512 / 1023 and the rows on both sides of every scheduling-wave edge below 1024 (where the part has one) alone vs inside; whether the call crossed a wave is reported in the run's `measured` section, not asserted | 1 |
-| `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
+| `test_the_row_ceiling_call` | L0 | rows 1024 / 8191 / 8192 (8192 = the row ceiling, the rows of one prompt of 8192 tokens); eight executions of the ONE call; rows 0 / 511 / 512, the last row and the rows on both sides of every scheduling-wave edge inside the call (where the part has one) alone vs inside; above 1024 rows each run of 1024 rows as a call of its own vs the same rows of the one call; whether the call crossed a wave is reported in the run's `measured` section, not asserted | 3 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
 | `test_golden` | L0 | four cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the codes and of the whole scale buffer | 4 |
 
-Collected: 20 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 2 x 3 of the 1024-row call
-and 2 x 1,024 of a row alone; `test_the_row_ceiling_call` 8; `test_golden` 4 x 3.
+Collected: 22 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 2 x 3 of the 1024-row call
+and 2 x 1,024 of a row alone; `test_the_row_ceiling_call` 3 x 8; `test_golden` 4 x 3.
 
 Golden sets: `row-quantize-fp4-decode-w5120-<case>`, four files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
 (one row under a non-power-of-two global scale), `random-rows8` (eight rows under 0.25), `structured-rows130` (two scale bands, under a
@@ -5785,7 +8959,8 @@ before it wrote the operand, `test_wait_holds_every_read_behind_a_predecessor_th
 arm.  The codes follow the part's approximate reciprocal: the hashes are a record of this runtime, not a claim across GPU
 architectures.  A new set is owed with a stated reason when the rounding chain or the scale layout changes.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
+GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have no golden set
+(their first device runs are in the row-ceiling record at the end of this section): the entry admits
 compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the four golden
 cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
 pytest run per command on one visible device, from `test/python`; `<suite>` = `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py`,
@@ -5891,13 +9066,38 @@ bytes differing), and on a recycled block a pending write of the block's previou
 decline; the two-device case); the other two compilers of the records above were not run again (the kernel is unchanged).  The host
 command above: 259 passed, 246 skipped.
 
+Row-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served row ceiling from 1024 to 8192 (the rows of one prompt
+of 8192 tokens, a row per token).  It changes the host limit only: the kernel source and its pinned renderings are unchanged, and the
+four golden files are unchanged (their cases are calls of 1, 8, 130 and 854 rows).  `test_the_row_ceiling_call` of `<suite>` runs 8191
+and 8192 rows beside the 1024-row call (3 cases; 22 in all): eight executions under side-stream contention, the rows on both sides of
+every scheduling-wave edge alone, and each run of 1024 rows as a call of its own, against the same rows inside the one call.  The
+8192-row call crosses nine wave edges on a 148-SM part, eight on 152 SMs and six on 212 SMs.  `<module>` gains
+`test_matches_the_reference_at_the_row_ceiling` (2 cases; 146 in all): the call held to the reference slab by slab of 1024 rows and
+compared byte for byte with the same operands 1024 rows per call.  Every run below is one in-process pytest session from `test/python`
+of a clean tree at that commit on one visible device, the goldens strict and the test memory gate armed
+(`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700 and nvidia-cutlass-dsl 4.8.0; these
+are correctness runs, and no timing was taken.
+- cc 10.0, the part and runtime of the committed set (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): `<suite>` -> 22 passed, 0
+  skipped against the unchanged four files; the two row-ceiling cases of `<module>` and its typed-decline case -> 3 passed.
+- cc 10.0 (a GB200, 152 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.7 (a VR200-class part, 212 SMs; the same
+  software), `pytest row_quantize/frost -m L0 -q -ra` on each: `<suite>` 18 passed and its four golden cases not compared; `<module>`
+  145 passed, 1 skipped (the two-device case).
+- cc 10.3 (a GB300, 152 SMs; the same software), both modules whole: `<suite>` 18 passed and its four golden cases not
+  compared; `<module>` 145 passed, 1 skipped (the two-device case).
+A golden case "not compared" is a failed case under the strict variable ("no golden for ..."): no set of this suite is committed for the runtime
+key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
+
 ### FP8 row quantization decode step: replay, batch invariance, locality and goldens
 
 `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` pins `cudnn.RowQuantizeFp8Decode` (the dynamic FP8 quantization of
-bf16 rows in one launch, each row under its own scale: bf16 `x` `[rows, 17408]`; E4M3 `codes`, one fp32 scale per row; rows
-1 .. 1024).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state, so there is no
-backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel body; its three launch
-arms write the same bytes and are compared where a case says so.
+bf16 rows in one launch, each row under its own scale: bf16 `x` `[rows, width]` with `width` 5120, 10240 or 17408; E4M3 `codes`,
+one fp32 scale per row; rows 1 .. 1024).  Forward only: the entry is an inference step with no backward entry point, no gradient and
+no state, so there is no backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel
+body; its three launch arms write the same bytes and are compared where a case says so.
+
+Widths: each served width has its own thread plan -- one pass of a 640-thread block at 5120, two passes of a 1024-thread block at
+10240, three at 17408.  The cases whose schedule or columns follow the plan run at every served width (ids `w5120`, `w10240`,
+`w17408`); the cases that only permute the rows of one width run at 17408, the widest.
 
 What is held fixed: a row's bytes are a function of its values -- the one reduction, the row maximum of magnitudes, never leaves the
 row's thread block and is exact in any order, and every step behind it is exactly specified -- so no split, pick or knob selects
@@ -5909,36 +9109,49 @@ fp32 rounding spelled) and gates the goldens.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_replay` | L0 | rows 1 / 17 / 297 / 1024; eight executions into fresh buffers under side-stream contention; then the reference | 4 |
+| `test_replay` | L0 | width 17408: rows 1 / 17 / 297 / 1024; widths 5120 and 10240: rows 1 / 1024; eight executions into fresh buffers under side-stream contention; then the reference | 8 |
 | `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh | 1 |
 | `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, release + wait); 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 3 |
-| `test_batch_invariance` | L0 | one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 / 160 rows and the rows around the part's first two scheduling-wave edges (one and two times its SM count) as one call, vs the reversed batch | 1 |
+| `test_batch_invariance` | L0 | served width; one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 / 160 rows and the rows around the part's first scheduling-wave edges (one and two times its SM count; at width 5120, where three thread blocks can share an SM by threads, also three times) as one call, vs the reversed batch | 3 |
 | `test_insertion_removal_and_reordering` | L0 | a 40-row call, then a row inserted at position 5, rows 3 / 11 / 39 removed, a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 1 |
 | `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 299 among 600 redrawn neighbours; the row between two rows of the largest finite magnitude | 1 |
 | `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `x` holds its bytes | 1 |
-| `test_one_element_moves_only_its_own_row` | L0 | one element changed (the first and the last column of each of the kernel's three passes; the first, a middle and the last row: 18 elements, two changes each): below the row maximum its own code byte moves and no other byte of the call; as the new row maximum its row's scale and codes move and no byte of another row | 1 |
-| `test_the_row_ceiling_call` | L0 | eight executions at 1024 rows; rows 0 / 511 / 512 / 1023 and the rows on both sides of every scheduling-wave edge below 1024 (every multiple of the part's SM count: an edge whether one thread block occupies an SM or two share it) alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 1 |
-| `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
-| `test_golden` | L0 | two cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of the codes and the scales | 2 |
+| `test_locality_columns_of_every_served_width` | L0 | on the host: the columns the next case changes, as literals per served width, and the entry's served list | 1 |
+| `test_one_element_moves_only_its_own_row` | L0 | served width; one element changed (the row's first and last column and both sides of every pass boundary of the width's plan -- of the row's middle at width 5120, whose plan has one pass; the first, a middle and the last row: 18 elements at width 17408, 12 at the others, two changes each): below the row maximum its own code byte moves and no other byte of the call; as the new row maximum its row's scale and codes move and no byte of another row | 3 |
+| `test_the_row_ceiling_call` | L0 | served width; eight executions at 1024 rows; rows 0 / 511 / 512 / 1023 and the rows on both sides of every scheduling-wave edge below 1024 (every multiple of the part's SM count: an edge whether one thread block occupies an SM or several share it) alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 3 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | served width; 1025 rows is a `NotImplementedError`, zero rows and an `x` of another served width a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 3 |
+| `test_golden` | L0 | served width x two cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of the codes and the scales | 6 |
 
-Collected: 17 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 3 of the 1024-row call and
-1,024 of a row alone; `test_the_row_ceiling_call` 8; `test_golden` 2 x 3.
+Collected: 34 cases, 33 on a device and one on the host.  Replay executions: `test_replay` 8 x 8 = 64; `test_batch_invariance`, per
+width, 3 of the 1024-row call and 1,024 of a row alone; `test_the_row_ceiling_call` 8 per width; `test_golden` 6 x 3.
 
-Golden sets: `row-quantize-fp8-decode-w17408-<case>`, two files in `c84dd9abaee769b4/`, the first goldens of this API --
-`random-rows1` (one random row) and `structured-rows8` (a zero row, a row of negative zeros, a row under the floor scale, rows whose
-one dominant element sits in the last column, in the first column, in the last vector of the kernel's second pass and in the first
-vector of its third, and a row of two values of opposite sign).  The launch arms write the default's bytes inside `test_golden` and,
+Golden sets: `row-quantize-fp8-decode-w<width>-<case>`, the first goldens of this API -- `random-rows1` (one random row) and
+`structured-rows8` (a zero row, a row of negative zeros, a row under the floor scale, rows whose one dominant element sits in the
+last column, in the first column and on both sides of the row's last pass boundary -- at width 17408 the last vector of the
+kernel's second pass and the first vector of its third; at width 5120, whose plan has one pass, the two middle columns of the row --
+and a row of two values of opposite sign).  Six files in `c84dd9abaee769b4/`, two per served width; the four of widths 5120 and
+10240 were recorded after the two of width 17408, on the same runtime (the records below).  The launch arms write the default's
+bytes inside `test_golden` and,
 on more shapes, in `test_row_quantize_fp8_decode.py` (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that
 released its dependents before it wrote the operand, `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so the
 one set holds for every arm.  Every step of the rounding chain is exactly specified; the hashes are still a record of this runtime
 (the runtime is part of a golden's key).  A new set is owed with a stated reason when the rounding chain changes.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
-compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the two golden
+GPU coverage: cc 10.0 at every served width (replay, batch invariance, locality and goldens).  The kernel's rendering at every
+served width is also held by the functional module's host case on the `sm_100a`, `sm_103a` and `sm_107a` targets (the block's
+thread count, one thread-block barrier with the one shared-memory store in front of it and the one load behind it, at width 5120
+the identity of a maximum for the lanes that load no word, the scale's two correctly rounded divisions, the dependent-launch
+positions).
+cc 10.3 and cc 10.7 have not been run on a device: the entry admits
+compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the golden
 cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
 pytest run per command on one visible device, from `test/python`; `<suite>` = `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py`,
 `<module>` = `row_quantize/frost/test_row_quantize_fp8_decode.py`.  The device is a shared development part: these are correctness runs,
 and no timing was taken.
+
+Two records follow.  The first is of width 17408, the one served width when it ran: the suite then held 17 cases and the
+functional module 140, all at that width (the cases that now run at every served width ran at that one, without a width in their
+id).  The second is of the three served widths.
 
 cc 10.0 record (2026-11-22 UTC): a cc 10.0 part with 148 SMs (the device reports the name `NVIDIA Graphics Device`; x86 host, Python
 3.10) with torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi
@@ -5977,6 +9190,47 @@ the bytes are equal); the functional module with the symbol-prefix test -> 143 p
 `sm_107a` rendering case: that flavour does not assemble the target, which is the entry's own typed decline on cc 10.7); the two
 dependent-launch cases compared as under CUDA 13.4 (8 of 8 launches equal; the release read in 4 of 4 eager launches and 4 of 4
 replays, each behind its control).
+
+cc 10.0 record of the three served widths: the same part and the same runtime as in the first record (the `runtime` block is
+unchanged, so the six files share one key).  The four files of widths 5120 and 10240 were recorded into a new directory
+(`CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> -m L0 -q -ra` -> 34 passed) after the functional module's device cases and
+the suite's replay, batch-invariance and locality cases had passed at every served width on the same part.  That recording also
+wrote the two files of width 17408, byte-identical to the committed ones; the four new files were copied unchanged, and in all six
+files the sha256 of the operand and of the independent reference's codes and scales, computed on the host, are the hashes the files
+hold.  Strict check from a clean tree that holds the six files, the four modules of `row_quantize/frost` in one process with the
+suite's memory gate armed: `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest row_quantize/frost
+-m L0 -q -ra -n 0` -> 387 passed, 2 skipped.  Of these the suite: 34 passed, 0 skipped: `test_replay` 8,
+`test_replay_on_a_fresh_entry_and_fresh_operands` 1, `test_launch_on_a_side_stream_writes_the_same_bytes` 3, `test_batch_invariance`
+3, `test_insertion_removal_and_reordering` 1, `test_duplicated_row_and_neighbour_isolation` 1, `test_inputs_are_unmodified` 1,
+`test_locality_columns_of_every_served_width` 1, `test_one_element_moves_only_its_own_row` 3, `test_the_row_ceiling_call` 3
+(measured, at each served width: 22 rows compared alone against the 1024-row call: rows 0, 511, 512, 1023 and both sides of every
+multiple of 148 SMs), `test_row_ceiling_is_the_typed_decline` 3, `test_golden` 6.  The functional module: 190 passed and 1 skipped
+(the two-device case, not covered on one visible device, as in the first record).  The two modules of the FP4 row quantization
+decode step in the same directory: 163 passed and 1 skipped (that entry's two-device case).  The 52 cases of the suite and the
+functional module whose id names width 5120 or 10240 passed.  The module's launch-facts case compared the profiler's record of a
+launch with the entry's facts in 11 of 11 cells: the nine of width 17408 and one launch of the release + wait arm at each of the
+other widths (block `(640, 1, 1)` and 80 B of shared memory at width 5120; block `(1024, 1, 1)` and 128 B at width 10240).  The
+reference cases found no differing byte: every code and every scale bit of the random and structured rows at 1, 8 and 1024 rows of
+widths 5120 and 10240 and at 1 .. 1024 rows of width 17408, and the scale and the codes of all 32,640 finite bf16 magnitudes as a
+row maximum at each served width.  (The sweep over the finite magnitudes has since moved to L1 at widths 5120 and 10240: `-m L0`
+keeps it at width 17408 and holds, at the two other widths, rows whose only maximum sits in each of the 20 warps and on both
+sides of the pass boundary -- at the floor's knee, one magnitude above it and under scale 1.  The command above selects as many
+cases as before.)  The two dependent-launch cases compared as in the first record (8 of 8 launches equal; the
+release read in 4 of 4 eager launches and 4 of 4 replays, each behind its control).  Those two cases, the overlap case
+(`test_release_overlaps_a_dependent_without_changing_bytes`) and the side-stream case run at width 17408 only: at widths 5120 and
+10240 the launch arms are compared on an idle stream (`test_bit_neutral_arms_write_the_default_bytes` at 1 and 1024 rows, and inside
+`test_golden`) and in the kernel's rendering (the dependent-launch positions), and no case puts a live predecessor or dependent on
+the stream at those widths -- a coverage gap, not a pass.  The case for rows with a NaN or an infinity runs at width 17408 only.
+
+CUDA 12.9 compiler flavour at the three served widths, on the same part and runtime and bound as in the first record: the strict
+check of the suite -> 34 passed, 0 skipped against the SAME six files (`test_golden` 6 of 6; the row ceiling call compared 22 rows
+alone at each served width); the functional module, its rendering case in a pytest run of its own -> 189 passed, 2 skipped (the
+two-device case, and the `sm_107a` rendering case: that flavour does not assemble the target, which is the entry's own typed decline
+on cc 10.7; the `sm_100a` and `sm_103a` renderings passed at every served width); the 52 cases whose id names width 5120 or 10240
+passed; the launch-facts case compared 11 of 11 cells and the two dependent-launch cases compared as under CUDA 13.4 (8 of 8
+launches equal; the release read in 4 of 4 eager launches and 4 of 4 replays, each behind its control).
+
+Not run on a device at any served width: a cc 10.3 or a cc 10.7 part, and the two-device case (one device was visible).
 
 ### Row argmax decode step: replay, batch invariance, locality and goldens
 
@@ -6115,27 +9369,28 @@ out_fp32, LSE and deterministic dQ/dK/dV bytes before and after the change. On `
 fail, because K/V longer than Q is rejected, and so do the new K/V row checks of `test_indexed_contract_rejection`.
 SM100 is unverified. SM107 rejects K/V longer than Q.
 
-### DSA: 101 cases
+### DSA: 131 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_determinism.py`:
-56 `TestDSA` cases and 45 `TestDSADeterministicDKV` cases.
+78 `TestDSA` cases, 8 `TestSM90FP32DKV` cases and 45 `TestDSADeterministicDKV` cases.
 Each `TestDSA` case checks all returned forward tensors. Backward uses deterministic
 execution and checks dQ, the shared K/V latent gradient dKV, and dSink.
-The three `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
-`(64,576,64)`, and `(128,512,128)`; `(96,576,64)` and `(128,576,64)` run
-forward only. SM100 H96 forward launches the H64 kernel on heads [0, 64) and
-[32, 96), and H128 D576 forward on [0, 64) and [64, 128); their backward is
-not in this suite. The 576-wide path uses all QK dimensions
-but only the first 512 KV dimensions for values.
+The five `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
+`(64,576,64)`, `(96,512,64)`, `(96,576,64)`, and `(128,512,128)`.
+H96 and H128 use a single two-CTA forward kernel with a dynamic head count.
+`(128,576,64)` runs forward only in this table. The H128 D576 deterministic
+dKV cases below consume the public forward output and LSE. Only the first
+512 KV dimensions contribute to values.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_replay` | L0 | fprop/bprop × FP16/BF16 × three layouts, and fprop × FP16/BF16 × H96 and H128 D576; eight executions, input mutation check, numerical reference | 16 |
-| `test_batch_invariance` | L0 | Same sixteen combinations; each sequence alone, packed, reversed, and duplicated | 16 |
+| `test_replay` | L0 | fprop/bprop × FP16/BF16 × five layouts, plus FP16/BF16 H128 D576 forward. Eight executions, input mutation check and numerical reference | 22 |
+| `test_batch_invariance` | L0 | Same 22 combinations with each sequence alone, packed, reversed and duplicated | 22 |
 | `test_selection` | L0 | fprop/bprop × ragged lengths, invalid indices, empty rows, Top-K 65 tail, indexer prefix 512; replay, reference, batch checks | 10 |
 | `test_query_boundary` | L0 | fprop/bprop × H64 with 128/129/257 queries and H128 with 74/75 queries; four replays then batch checks | 10 |
 | `test_neighbor_isolation` | L0 | fprop/bprop; change neighboring Q/KV values and Top-K selection while keeping the target fixed | 2 |
-| `test_golden` | L0 | fprop/bprop; query lengths 3, 2; Top-K 16; three executions, reference, saved hashes | 2 |
+| `test_two_cta_prefix` | L0 | H96/H128 × FP16/BF16 with D512 (prefix 2048) and D576 (prefix 512), one extra token, indexer LSE replay, reference and batch checks | 8 |
+| `test_golden` | L0 | H64 D512 fprop/bprop plus H96 D512 and H128 D576 fprop, query lengths 3 and 2, Top-K 16, three executions, reference and saved hashes | 4 |
 
 Packing shifts valid Top-K indices by the sequence's KV offset. Negative and
 out-of-bounds indices stay invalid; they must not name a neighboring KV row.
@@ -6149,6 +9404,172 @@ other sequences receive zero dO. The complete dSink vector is then comparable
 to the target alone. Replay/reference cases also cover nonzero dO for every
 sequence. Empty-row sentinels retain their actual float dtype and raw bits;
 NaNs and non-finite outputs/gradients still fail.
+
+### SM90 D512 and D576 FP32 dKV writeback
+
+On NVIDIA H200 (SM90, 132 SMs), the SM90 changes on top of `a6a16d063`
+used Python 3.12.3, PyTorch 2.12.1+cu130, CUDA and NVRTC 13.0, driver
+570.148.08 (compatibility driver API 13000), cuDNN 92000 and TVM FFI 0.1.11.
+The `nvidia-cutlass-dsl` package and its base, core, cu12 and cu13 libraries
+were all 4.8.0. Each process loaded one native extension from
+`cutlass/_mlir/_mlir_libs/`. The 12.9 result covers the DSL compiler with a
+CUDA 13 framework.
+
+| Extension | `CUDA_VERSION` | Passed | Failed | Skipped |
+| --- | --- | ---: | ---: | ---: |
+| CUDA 12 extension (CPython 3.12, Linux x86-64) | 12.9 | 43 | 0 | 12 |
+| CUDA 13 extension (CPython 3.12, Linux x86-64) | 13.4 | 51 | 0 | 4 |
+
+The four FP32 dKV goldens use the runtime key `dac99fee186a1709` for
+`NVIDIA H200`.
+Updating the GPU name and directory preserved all input and output hashes.
+Strict replay under the H200 key remains unverified.
+
+From `test/python`, run in each compiler environment with fresh caches.
+For strict comparison on a matching CUDA 13.4 runtime, first set
+`export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"`.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 NVIDIA_TF32_OVERRIDE=0
+export CUTE_DSL_CACHE_DIR="$(mktemp -d)" CUDA_CACHE_PATH="$(mktemp -d)"
+d=deepseek_sparse_attention/cutedsl
+bwd="$d/test_DSA_sparse_attention_backward.py"
+det="$d/test_DSA_determinism.py"
+cases="fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan or TestSM90FP32DKV"
+cases="$cases or sm90_deterministic_compile_cache_reuses_runtime_extents or sm90_execute_allocates_nothing"
+cases="$cases or sm90_direct_fp32_dkv or sm90_fp32_dkv_dispatch"
+python -m pytest "$bwd" "$det" -k "$cases" -rs -m L0 -q --tb=short --disable-warnings --maxfail=3
+```
+
+Both runs passed 36 writeback, full-tile and graph cases and three cache
+and allocation checks. Four cases require SM100/SM103 adaptive pairing or
+chain relay. SM90 plans warm up once before capture. The writeback cases
+sum two head contributions to an exact midpoint lost on a narrow store.
+
+The direct FP32 path added four passing cases per compiler over the
+scratch-only implementation. Two tests check exact collisions at the last unpadded KV row
+and capture the warmed plan with an offset destination. Two switch between
+scratch and direct output by changing only the KV length, check all three
+gradients against autograd, and reject a short workspace before clearing
+the output. Ordinary backward uses atomics and has no replay guarantee.
+Deterministic plans keep their existing reduction and goldens.
+
+All eight `TestSM90FP32DKV` cases require the SM90 forward kernel, which
+declines the CUDA 12 compiler before JIT. On CUDA 13.4, both `records` and
+`shards` replayed bitwise eight times with varying workspace contents at H64,
+Top-K 64, BF16 D512 and FP16 D576. The four goldens with query lengths
+9 and 2 preserve the additional FP32 bits.
+Each passed forward and autograd reference checks and a fresh-process hash
+check. For each input, only the dKV hashes differ between modes.
+
+For ragged queries of lengths 129 and 3, the target at position zero matched
+alone, duplicated and with a different neighbor. Moving it behind the other
+sequence preserved forward results and dQ. dKV and dSink can change with
+position, as observed on the base revision with narrow output. For the same
+reordered batch, rounding FP32 dKV to the KV dtype matched default writeback
+bitwise and all other outputs were identical.
+
+#### SM90 FP32 dKV after the Top-K sort
+
+On 2026-12-14, updating to `ff762cca0` brought in the
+[SM90 deterministic Top-K sort](https://github.com/NVIDIA/cudnn-frontend/pull/3531).
+It changes the order of the dQ sum over selected rows. On the original
+runtime, only the four dQ hashes changed. Both modes
+changed 10 BF16 elements at D512 and 77 FP16 elements at D576, with a
+maximum absolute difference of `2^-19`. The inputs, forward results, FP32 dKV
+and dSink matched the previous hashes exactly.
+
+Disabling the sort in an isolated control reproduced the old hashes.
+Sorting the same indices before backward in that control, with forward
+results held fixed, reproduced all the new gradient hashes. The original forward results and both
+sets of gradients passed the FP32 forward and autograd reference checks. The four candidates
+were recorded separately after replay and reference checks.
+
+The CUDA 13.4 strict run below passed 8 cases and skipped 101 cases
+that require other architectures. Separate H64 checks with 65 queries repeated the same KV
+row across a 64-slot tile boundary. Both widths and both modes passed
+eight bitwise replays with changing workspace fills and the gradient
+reference.
+
+```bash
+# From test/python with the environment above
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest "$det" -m L0 -q -rs
+```
+
+#### SM90 FP32 dKV after the global rank change
+
+On 2026-12-15, [#3532](https://github.com/NVIDIA/cudnn-frontend/pull/3532)
+changed how SM90 `records` groups the writers of each KV row.
+The old schedule sent ranks 4 and above to plane 0. The new schedule sends
+rank `r` to plane `r % 4`. On the H64 goldens above, only the two `records`
+dKV hashes changed. The largest absolute differences were 2.38e-7 at D512
+and 1.79e-7 at D576. Both `shards` files, all inputs, forward outputs, dQ
+and dSink retained their hashes.
+
+Giving each query its own copy of KV and shifting its indices exposed
+bitwise identical per-query contributions on the two revisions. Summing
+those FP32 contributions in query order on each plane and then adding
+planes 0 through 3 reproduced each revision's dKV bit for bit. Both versions
+passed the forward and autograd reference checks.
+
+On the original SM90 runtime with the CUDA 13.4 compiler,
+the strict command above initially failed the two `records` comparisons.
+After recording candidates separately and updating just those two hashes,
+a fresh process passed 8 cases and skipped 101 for other architectures.
+With 129 queries sharing a repeated KV index across the 64-slot boundary,
+both widths and both modes also passed eight replays with changing workspace
+fills, the gradient reference and a comparison to default output after rounding.
+
+#### SM90 row-wise records reduction
+
+On H200 with PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0
+(CUDA 13.4 compiler) and TVM FFI 0.1.13.post3, all eight
+`TestSM90FP32DKV` cases passed against fresh, same-runtime goldens from
+the tiled reduction. All four records also matched the committed input
+and output hashes. Runtime metadata differed, so this comparison does
+not establish strict replay under the committed key.
+
+The `fp32_dkv_writeback` cases bind BF16 and FP32 destinations at a
+one-element offset and check both guards. The high-overlap cases use
+four 64-row tiles to refill both shared rank stages, with a repeated key
+spanning the first tile boundary. Both widths passed the high-overlap
+checks with the CUDA 12.9 and 13.4 DSL compilers.
+
+The CUDA 13.4 backward selection passed 101 cases and skipped four
+SM100/SM103 cases with Top-K 128 in the high-overlap test. The two
+expanded Top-K 256 cases passed separately. A warm stress run at H64,
+129 queries, 521 KV rows and Top-K 256 checked FP32 dKV, dQ and dSink
+against cold launches. BF16 D512 and FP16 D576 each had zero mismatches
+in 3,000 warm and 3,000 poisoned launches. The unsafe control failed
+200 of 200 launches. Both shapes also passed the autograd reference.
+
+From `test/python`, use the cache settings above. For a strict comparison,
+set `CUDNN_DETERMINISM_GOLDENS` to the same-runtime baseline directory.
+
+```bash
+d=deepseek_sparse_attention/cutedsl
+python -m pytest "$d/test_DSA_determinism.py::TestSM90FP32DKV" -m L0 -rs
+python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
+  -k 'sm90 or fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan'
+```
+
+### SM100 D512 and D576 FP32 dKV writeback
+
+On SM100 (CC 10.0, PyTorch 2.11.0+cu130, CUDA 13.0, CuTe DSL 4.8.1),
+the following L0 cases exercise caller-selected FP32 output with BF16 and
+FP16 inputs. From `test/python`, run:
+
+```bash
+pytest -m L0 deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py -k fp32_dkv
+```
+
+The writeback cases sum two exact head contributions at a midpoint of the
+input dtype and check the value and key coordinates against independent FP32
+values. The deterministic cases compare all three outputs byte for byte
+across eight executions with concurrent side-stream work. The prepared plans
+capture the first FP32 execute and replay after changing dO. The accumulation
+order and batch-invariance limits of each layout still apply. SM103 and SM107
+have not been measured for this output dtype.
 
 ### DSA deterministic dKV layouts: 45 cases
 
@@ -6185,9 +9606,8 @@ out-of-range indices. Duplicate selections repeat a quarter of every row's slots
 and make every query select its sequence's KV row 0 Top-K / 32 times; they
 replay the larger sequence alone, so that row is shared by every query of a
 wave. Duplicates are inside the contract of every conflict-rank layout; no
-shard case uses them. H128 D576 has no public forward kernel: its sequences
-carry reference forward results as fixed backward inputs, so these cases
-compare no forward results.
+shard case uses them. Every layout checks the public forward outputs before
+comparing the corresponding backward results.
 
 Known gaps, stated rather than tolerated:
 
@@ -6217,6 +9637,238 @@ Known gaps, stated rather than tolerated:
   `test_DSA_sparse_attention_backward.py` cover several of these paths.
 - These layouts have no golden records; their bits depend on the plan, and
   for D576 on the SM count.
+
+#### H96 and H128 single-launch forward on SM107 (2026-12-16)
+
+Tested `f341a33e7` on SM107 (208 SMs), driver 620.70.10 (API 13050),
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL 4.8.0
+and TVM FFI 0.1.14. Run from `test/python` with the checkout on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest "$dsa/test_DSA_determinism.py" -m L0 -v -rs --disable-warnings
+python -m pytest "$dsa/test_DSA_sparse_attention_forward.py" "$dsa/test_DSA_sparse_attention_backward.py" \
+  -m 'L0 or L1' -k 'd576_refill or h96_index_refill or singleton_output or head128_long_prefix' -v -rs --disable-warnings
+```
+
+The strict L0 run collected 123 cases. **73 passed, 50 skipped, 0 failed**
+in 39.78 s. SM107 uses shard storage, so 45 SM100/SM103 conflict-rank
+cases skipped. The five existing backward skips cover H128 D512 BF16
+batch invariance and H64 Q129/Q257 and H128 Q74/Q75 query boundaries.
+H96 and H128 passed FP16 and BF16 forward replay, reference and batch
+checks at D512 and D576, including all eight indexer prefix cases.
+
+The four BF16 golden records for `6a1e57dc6b07e546` passed replay and
+independent reference checks before recording in a separate directory.
+Every input and output hash matched the B200 and B300 records listed
+below. A separate strict run verified all four records.
+
+The second run passed 11 cases in 19.50 s. Only the SM100/SM103 H96
+two-CTA backward index refill skipped. H64, H96 and H128 passed both
+single-query output cache orders. All six long-prefix cases matched
+H96 to the first 96 H128 heads byte for byte. At 215 queries and Top-K
+512, H96 and H128 D576 each matched cold launches across 3,000 warm and
+3,000 poisoned launches. The two-CTA control reproduced 200/200 times.
+
+A separate diagnostic used the suite's `sequences`, `pack`, `run` and
+`piece` helpers for the five skipped BF16 D512 shapes plus H96/H128
+D576 Top-K 64 in FP16 and BF16. All nine shapes passed the reference
+and four fixed-layout replays. The first 17 queries ran alone, packed
+with the remaining queries in each order and duplicated, with only
+the target's upstream gradient active. Forward, dQ and dSink bytes
+agreed throughout. The maximum number of differing dKV bytes for
+the first sequence across those packings was as follows.
+
+| Shape | Total queries | Differing dKV bytes |
+| --- | --- | ---: |
+| H96 D576 BF16 | 20 | 2 |
+| H96 D576 FP16 | 20 | 21 |
+| H128 D576 BF16 and FP16 | 20 | 0 |
+| H128 D512 BF16 | 20 | 0 |
+| H128 D512 BF16 | 74 and 75 | 11 |
+| H64 D512 BF16 | 129 and 257 | 2 |
+
+The H96 D576 differences appeared when reversing the two sequences.
+The L0 batch check for this shape compares dKV to the numerical
+reference and checks the invariant outputs byte for byte. All existing
+skips remain in place.
+
+#### H96 and H128 single-launch forward on SM100 (2026-12-16)
+
+Tested `64541b0c2` on NVIDIA B200 (SM100, 148 SMs), driver 620.70.10
+(API 13050), PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26,
+CuTe DSL 4.8.0 and TVM FFI 0.1.14. Run from `test/python` with the checkout
+on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest "$dsa/test_DSA_determinism.py" -m L0 -v -rs --disable-warnings
+python -m pytest "$dsa/test_DSA_sparse_attention_forward.py" "$dsa/test_DSA_sparse_attention_backward.py" \
+  -m 'L0 or L1' -k 'd576_refill or h96_index_refill or singleton_output' -v -rs --disable-warnings
+```
+
+The strict L0 run collected 123 cases. **118 passed, 5 skipped, 0 failed**
+in 199.61 s. All 45 deterministic dKV layout cases passed. All eight FP16
+and BF16 prefix cases passed replay, numerical reference and batch checks
+for H96 and H128 at D512 and D576. The five existing backward skips cover
+H128 D512 BF16 batch invariance and the H64 Q129/Q257 and H128 Q74/Q75
+query boundaries.
+
+The four BF16 goldens for runtime `dc394e91a3a77a98` passed replay and
+independent reference checks before recording in a separate directory.
+All input and output hashes match the B300 records for H64 D512 forward
+and backward (`7a727a3958771fbc`) and H96 D512 and H128 D576 forward
+(`0372e77c1e6eeedd`). The strict run verified all four records.
+
+The second run passed all six cases in 23.80 s. H64, H96 and H128 each
+accepted single-query outputs in both cache orders. H96 and H128 D576
+forward and the H96 D576 backward index refill each had zero differences
+across 3,000 warm and 3,000 poisoned launches. The backward case also
+matched the exact gradient reference. The two-CTA control reproduced
+200/200 times.
+
+A separate diagnostic used the suite's `sequences`, `pack`, `run` and
+`piece` helpers to check all outputs on the five skipped shapes and H96
+D576 at Top-K 64. For each shape, four fixed-layout replays agreed. The
+first 17 queries ran alone and with the remaining queries, in both orders
+and duplicated, with only the target's upstream gradient active. All
+forward and dQ bytes agreed. The largest differing byte counts for that
+target across the three packings were as follows.
+
+| Shape | Total queries | dKV | dSink |
+| --- | ---: | ---: | ---: |
+| H96 D576 BF16 | 20 | 2 | 0 |
+| H96 D576 FP16 | 20 | 21 | 0 |
+| H128 D512 BF16 | 20 | 8 | 87 |
+| H128 D512 BF16 | 74 | 8 | 87 |
+| H128 D512 BF16 | 75 | 9 | 0 |
+| H64 D512 BF16 | 129 | 2 | 0 |
+| H64 D512 BF16 | 257 | 0 | 0 |
+
+The single Q257 observation leaves its existing skip in place. The
+backward guarantee remains repeatability for a fixed batch layout.
+
+#### H96 and H128 single-launch forward on SM103 (2026-12-16)
+
+Source based on `0b13307c0`, B300 SXM6 AC (148 SMs), driver 620.70.10,
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL
+4.8.0, TVM FFI 0.1.14. SM100 and SM107 were unavailable. Run from
+`test/python` with the checkout on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py $dsa/test_DSA_determinism.py $dsa/test_DSA_training.py -m 'L0 or L1 or L2' \
+  -k 'sparse_attention_forward or (golden and (h96 or h128)) or (native_training and (96 or 128)) or (h128 and d576 and not two_cta_prefix)'
+CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_determinism.py -m L0 \
+  -k 'h96 or two_cta_prefix'
+compute-sanitizer --tool racecheck --error-exitcode 89 --kernel-name kns=dsa_fwd_sm100_head128 \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py -m L2 \
+  -k 'executes_all_frozen_instances and (H96 or H128) and indexer0'
+PYTORCH_NO_CUDA_MEMORY_CACHING=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False compute-sanitizer --tool memcheck --error-exitcode 88 --kernel-name kns=dsa_fwd_sm100_head128 \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py -m L1 \
+  -k 'head128_long_prefix'
+# With the CUDA 12.9 CuTe DSL compiler
+CUTE_DSL_NO_CACHE=1 \
+  python -m pytest -q -rs --disable-warnings $dsa/test_DSA_sparse_attention_forward.py $dsa/test_DSA_determinism.py -m 'L0 or L1 or L2' \
+  -k 'two_cta_prefix or (h96 and not bprop and not golden) or (matches_gather_reference and (96 or 128)) or head128_long_prefix or (executes_all_frozen_instances and H128)'
+```
+
+The CUDA 13.4 forward, training and determinism run passed 147 cases.
+The H96 D512 BF16 golden records the two-CTA reduction order after
+replay and independent reference checks. Both H96 and H128 D576 used
+155 queries and Top-K 512. For each head count, all four outputs
+matched cold launches across 3,000 warm and 3,000 poisoned launches.
+The two-CTA control reproduced 200/200 times. Racecheck passed all
+four D512/D576 cases with zero hazards.
+Memcheck passed all six long-prefix cases with zero errors using uncached
+allocations. The default PyTorch expandable allocator triggered a Fabric
+handle error on its initial `cuMemCreate` probe. The CUDA 12.9 compiler
+run on the same PyTorch CUDA 13.4 build passed 49 cases.
+
+The first H96 and prefix run had 22 passes and two H96 D576 backward
+batch-invariance failures. Reversing sequences of lengths 17 and 3
+changed 2 of 111,744 dKV bytes for BF16 and 21 for FP16 on both the
+two-H64 baseline and the single-launch kernel. The FP16 byte differences
+were not identical. The forward outputs, dQ and dSink matched byte for
+byte in every ordering. H96 D576 checks dKV replay and compares every
+packing to the numerical reference. It makes no dKV batch-invariance claim.
+The final H96 and two-CTA prefix run passed 25 cases, including the
+strict H96 D512 golden check.
+
+#### H128 D576 single-launch forward on SM103 (2026-12-16)
+
+Source based on `dfb1538c2`, B300 SXM6 AC (148 SMs), driver 620.70.10,
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL
+4.8.0, TVM FFI 0.1.14. Run from `test/python` with the checkout on
+`PYTHONPATH`. SM100 and SM107 were unavailable.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+dsa=deepseek_sparse_attention/cutedsl
+python -m pytest -q -rs --disable-warnings "$dsa/test_DSA_determinism.py" -m L0 -k 'h128 and d576 and not golden'
+python -m pytest -q -rs --disable-warnings "$dsa/test_DSA_sparse_attention_forward.py" \
+  "$dsa/test_DSA_determinism.py::TestDSA::test_golden[h128-d576-fprop]" "$dsa/test_DSA_training.py" \
+  -m 'L0 or L1 or L2' -k 'sparse_attention_forward or golden or (native_training and 128 and 576)'
+```
+
+Before moving cluster initialization ahead of TMEM allocation, 14 determinism
+cases and 131 forward, training and golden cases passed with CUDA 13.4. The new
+`0372e77c1e6eeedd/dsa-h128-d576-fprop.json` records the two-CTA reduction
+order after replay and independent reference checks. Its hashes are
+separate from the H64 baselines. The BF16 Q/K tail stress case used
+155 queries and Top-K 512. All four outputs matched cold launches across
+3,000 warm and 3,000 shared-memory poison launches. The two-CTA control
+reproduced 200/200 times.
+
+Racecheck reported a barrier hazard at TMEM allocation on both the original
+D512 kernel and the D576 specialization. The following runs check the shared
+initialization order after moving the existing cluster wait before allocation.
+
+```sh
+fwd="$dsa/test_DSA_sparse_attention_forward.py"
+det="$dsa/test_DSA_determinism.py"
+python -m pytest -q -rs --disable-warnings "$fwd" "$det" "$dsa/test_DSA_training.py" -m 'L0 or L1 or L2' \
+  -k 'head128 or (h128 and (d576 or not bprop)) or (matches_gather_reference and 128) or (native_training and 128 and 576) or (indexer_lse and 128) or (128 and threshold_rescale)'
+compute-sanitizer --tool racecheck --error-exitcode 89 --kernel-name kns=dsa_fwd_sm100_head128 \
+  python -m pytest -q -rs --disable-warnings "$fwd" -m L2 -k 'executes_all_frozen_instances and H128 and indexer0'
+# With the CuTe DSL CUDA 12.9 compiler on the same PyTorch CUDA 13.4 build
+CUTE_DSL_NO_CACHE=1 python -m pytest -q -rs --disable-warnings "$fwd" "$det" -m 'L0 or L1 or L2' \
+  -k '(h128 and d576 and not bprop and not golden) or (matches_gather_reference and 128) or head128_long_prefix or (executes_all_frozen_instances and H128)'
+```
+
+The CUDA 13.4 run passed 52 cases including the strict golden check.
+Racecheck passed both H128 cases (D512 and D576) with zero hazards.
+The CUDA 12.9 compiler run passed 27 cases. Both compiler runs repeated
+the 3,000 warm and 3,000 poisoned launches with zero byte differences.
+
+#### D576 index reuse on SM103 (2026-12-16)
+
+SM103 (80 visible SMs), driver 615.71.10, CUDA 13.4, cuDNN 9.26,
+PyTorch 2.14.0a0, CuTe DSL 4.8.0 (CUDA 13.4), Compute Sanitizer 2026.3.
+Run from `test/python` with `CUDNN_TEST_NO_ISOLATION=1` and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+
+```sh
+suite=deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py
+compute-sanitizer --tool racecheck --error-exitcode 89 python -m pytest -o addopts= -q "$suite::test_DSA_sparse_attention_backward_sm100_h96_native_boundaries"
+python -m pytest -q "$suite::test_DSA_sparse_attention_backward_sm100_h96_index_refill"
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -q -m L0 deepseek_sparse_attention/cutedsl/test_DSA_determinism.py -k h128-d576
+```
+
+Racecheck passed all three H96 cases with zero hazards. The unsplit H96
+stress passed one case with an exact reference for dQ, dKV and dSink,
+3,000 warm launches and 3,000 launches after overwriting shared memory.
+The two-CTA control failed 200/200 times. The input makes atomic additions
+exact, so this does not establish general replay for ordinary dKV.
+The H128 D576 L0 subset passed 12 cases. SM100 was unavailable for this run.
 
 ### SM90 DSA conflict-rank backward: H20 and H200 validation, 2026-11-17
 
@@ -6304,7 +9956,46 @@ at K=512 passed for all three dtypes and both tie directions. Memcheck reported
 driver API errors during compilation, so the SM100 sanitizer result is inconclusive.
 SM107 and SM12x interval coverage remains unverified.
 
-### DSA BF16 indexer: 46 cases
+### Standalone DSA Top-K without workspace
+
+When `num_cols <= top_k`, the PyTorch plan and wrapper copy each eligible
+interval and pad empty slots. This forward-only operation has no backward
+API. The L0 tests in `deepseek_sparse_attention/cutedsl/test_DSA_indexer_top_k.py`
+cover the following cases.
+
+| Test | Coverage | Cases |
+| --- | --- | ---: |
+| `test_indexer_top_k_zero_scratch` | FP32, FP16 and BF16, prefix and offset bounds, three tie policies, indices with and without values | 18 |
+| `test_indexer_top_k_zero_scratch_cache_boundary` | Widths 513, 514, 513 at K=513 in one compile bucket | 1 |
+
+The interval reference checks original column IDs, signed zeros and padding.
+Eight launches with fresh outputs and concurrent work check replay. The
+wrapper checks isolated, reordered and duplicated groups of three rows,
+including a 204-row batch. CUDA Graph replay uses changed scores and bounds.
+
+The comparison used the selector on `develop` at `1e6a3a521` with its required
+workspace. Its three offset cases with values matched the input and output
+hashes of the B300 cuDNN 9.19.0 records. Each runtime used its own temporary
+baseline for strict checks with cuDNN 9.20.0, PyTorch 2.12.1+cu130 and CuTe
+DSL 4.8.0 (CUDA 13.4 compiler). Run from `test/python` with `GOLDENS` set to
+the baseline directory for the runtime.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$GOLDENS"
+suite=deepseek_sparse_attention/cutedsl/test_DSA_indexer_top_k.py
+python -m pytest -s -q -rs -m L0 "$suite" -k zero_scratch
+python -m pytest -s -q -rs -m "L0 or L1" "$suite"
+```
+
+| Compute capability | Focused L0 | Full L0/L1 | Compute Sanitizer memcheck on focused L0 |
+| --- | --- | --- | --- |
+| SM100 | 19 passed, 201 deselected | 211 passed, 9 skipped | 19 passed, zero errors |
+| SM103 (B300) | 19 passed, 201 deselected | 211 passed, 9 skipped | 19 passed, zero errors |
+
+The nine skipped cases require SM120 or SM121. Zero-workspace coverage on
+SM90, SM107, SM120 and SM121 remains unverified.
+
+### DSA BF16 indexer: 48 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_indexer_determinism.py`.
 Q/K are BF16. Forward weights use BF16 or FP32; scores are FP32. Backward
@@ -6316,7 +10007,7 @@ normalizers and the loss gradient are FP32. This BF16-input suite is separate fr
 | `test_replay` | Forward | H32/H64 × BF16/FP32 weights × ratio 1/4; eight executions and FP64 reference | 8 |
 | `test_batch_invariance` | Forward | Same eight combinations; standalone, packed, reversed, duplicate | 8 |
 | `test_boundary` | Forward | Q/K lengths 127/128/129; all-masked rows; four executions, reference, batch checks | 4 |
-| `test_ragged_batch` | Forward | BF16/FP32 weights; packed query/key lengths (3,7)/(17,129), reorder/duplicate, mask padding | 2 |
+| `test_ragged_batch` | Forward | BF16/FP32 weights × no or 40 trailing zero-length slots; packed query/key lengths (3,7)/(17,129), reorder/duplicate, mask padding | 4 |
 | `test_neighbor_isolation` | Forward | Fixed target with changed neighboring Q/K/weights | 1 |
 | `test_golden` | Forward | BF16 weights, three queries; reference, three executions, saved hash | 1 |
 | `test_replay` | Backward | Sparse H32/H64 and dense H64 × BF16/FP32 dK; reference then eight executions | 6 |
@@ -6327,7 +10018,7 @@ normalizers and the loss gradient are FP32. This BF16-input suite is separate fr
 | `test_neighbor_isolation` | Both backward APIs | Fixed target and loss scale with changed neighbors | 2 |
 | `test_golden` | Both backward APIs | One query, FP32 dK; reference, three executions, saved hashes | 2 |
 
-All 46 cases are L0. Sparse backward sets `deterministic=True`; dense backward
+All 48 cases are L0. Sparse backward sets `deterministic=True`; dense backward
 has no determinism switch. Each call restores mutable score inputs and checks
 immutable inputs. Gradient buffers start at NaN; sparse deterministic workspace
 starts at `0xA5`. Results include all three gradients and each mutated score
@@ -6341,8 +10032,33 @@ stay local. Global IDs are rebuilt for each batch order; negative padding stays
 invalid. The 193-row cases force a persistent producer to process a third row. Golden backward cases have one query; their passes do not
 establish determinism for multi-query reductions.
 
+`test_ragged_batch[trailing-empty-slots-*]` packs the sequences ahead of 40 zero-length
+slots, as callers with a static sequence capacity pass them, so the varlen score kernels
+take their token-ordered tile grid. On SM100 (GB200, 152 SMs; driver 620.78 with CUDA 13.5,
+cuDNN 9.24.0, PyTorch 2.14.1+cu130, CUTLASS DSL 4.8.1), with
+`pytest deepseek_sparse_attention/cutedsl/test_DSA_indexer_determinism.py
+deepseek_sparse_attention/cutedsl/test_DSA_indexer_fp8_determinism.py
+deepseek_sparse_attention/cutedsl/test_DSA_determinism.py -m L0`, one file per process,
+the BF16 indexer suite reported 38 passed, 7 skipped and 3 failed. The FP8 suite reported
+32 passed, 17 skipped and 2 failed, and the DSA suite 94 passed, 5 skipped and 2 failed.
+Every failure was a `test_golden` case with no committed GB200 baseline, the same as on the
+parent revision. Goldens recorded on the parent revision matched byte for byte (7 cases)
+with both the CUDA 12.9 and CUDA 13.4 DSL compiler flavors. SM103 is unverified for this change.
+
 See the [API-by-dtype results](#api-and-datatype-results) and
 [SM100 indexer failures](#indexer-failures-sm100) below.
+
+### SM90 dense indexer backward with a partial K tile
+
+With PyTorch 2.12.1+cu130 and CuTe DSL 4.8.0 on SM90, all three cases passed
+with `pytest -m L0 deepseek_sparse_attention/cutedsl/test_DSA_dense_indexer_backward.py -k sm90_dense_indexer_backward_partial_k`.
+Both shapes check dQ, dWeights, dK and the overwritten index scores against
+an exact reference. These inputs do not establish general dK repeatability or batch invariance.
+
+| B | Queries | Keys | dK | Check |
+| ---: | ---: | ---: | --- | --- |
+| 512 | 1 | 127 | BF16 and FP32 | Eight bytewise replays of a single partial tile |
+| 1 | 512 | 400 | FP32 | Warm stress with a partial tile refilling the first stage |
 
 ### DSA FP8/MXFP8 indexer: 34 cases
 
@@ -7122,7 +10838,37 @@ python -m pytest deepseek_sparse_attention/cutedsl/test_DSA_indexer_backward.py 
   -m L0 -q -rs
 ```
 
-The CUDA 12 compiler flavor was unavailable and remains unverified.
+On 2026-11-24, racecheck on an H100 (CUDA 12.9, CuTe DSL 4.8.0) caught the
+loader overwriting `sIndices` during the dK scatter on `eabae084`. Both H32
+top-k 512 replay cases and the H64 top-k 2048 deterministic FP32 case failed.
+On `e7a92d9`, all four cases passed with zero hazards.
+
+Run from `test/python` with `CUDNN_DETERMINISM_GOLDENS` set to the directory
+used to [record the H32 goldens](#golden-checks) on the uninstrumented parent.
+
+```bash
+suite=deepseek_sparse_attention/cutedsl/test_DSA_indexer_backward.py
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUTE_DSL_LINEINFO=1 \
+  compute-sanitizer --tool racecheck --error-exitcode 86 --print-limit 16 \
+  python -m pytest "$suite::test_sm90_deterministic_h32_topk512" \
+    "$suite::test_sm90_indexer_backward_dk_destination_rows" -m L0 -q -rs
+```
+
+### Hopper DSA sparse attention backward, conflict-rank dKV
+
+`deterministic=True` with the default `deterministic_dkv_mode='records'` on
+H100 80 GB HBM3 (132 SMs), PyTorch 2.15.0+cu132, cuDNN 9.26.0 and CuTe DSL
+4.8.1. The SM90 cases of the backward test file passed 59/59, including the
+high-overlap replay: every query selects the same rows, each at least twice,
+one row's copies straddle a block boundary, and every repetition poisons the
+workspace with a different byte, NaN included. dQ, dKV and dSink match the
+first run bitwise. No golden is recorded; dKV plane assignment follows query
+order, so this path is Replay only.
+
+```bash
+python -m pytest deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
+  -k sm90 -m "L0 or L1" -q
+```
 
 ### 2026-11-09: native SM107 per-tensor FP8 paged D512
 
@@ -11181,6 +14927,28 @@ method, and paged QSA capacity helper while retaining the new tests: **10 failed
 Mocked capability cases cover SM120 and SM121, but no SM12.x GPU or DSL 4.9
 run was available. Those execution scopes remain unverified.
 
+## CuTe MoK two-rank expert parallelism on SM103 — 2026-12-18
+
+On `1e6b583a0` with EP2 enabled, the L0 suite passed 33 tests per rank at
+EP2 and EP4. At EP1 it passed 32 and skipped the multi-rank barrier test.
+SM103 (driver reports NVIDIA H20G), driver 580.105.08, Torch 2.14.1+cu130,
+CUDA 13.0, cuDNN 93000, CuTe DSL 4.8.0. From `test/python` on one node:
+
+```bash
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+for ep in 1 2 4; do
+  python3 -m torch.distributed.run --nnodes=1 --nproc-per-node="$ep" --master-addr=127.0.0.1 --master-port=29163 \
+    -m pytest -m L0 -v -rs --disable-warnings -p no:cacheprovider --tb=short moe_ep/cutemok/test_cutemok.py
+done
+```
+
+At EP2 the ungated BF16 and MXFP8 CUDA graph tests compare five additional
+route patterns with an all-to-all PyTorch reference, then compare the output and
+eight gradients with eager execution byte for byte over eight successive replays.
+The destinations take turns receiving no expert rows. The tests check zero
+routed weight gradients on that rank and zero router gradients on a fully masked
+source. EP2 on SM100, batch invariance and cross-run goldens remain unverified.
+
 ## MoE MXFP8 scale-row offsets — 2026-11-21
 
 The fused Gate/Up scale loader shifted a blocked scale layout by a signed
@@ -11824,6 +15592,123 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
 
+### SM90 THD forward with score_max / score_sum_exp (issue #3085)
+
+`sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py` adds 2 L0 forward-only cases (FP16 and BF16) for the three-WG
+D512 body (engine 20540) on a causal THD graph with Stats, `score_max` and `score_sum_exp` bound at one shared offset
+tensor: 5 sequences of 1100, 64, 0, 1 and 777 tokens, 4 heads (more than one wave of 64-row units on 132 SMs). Eight replays under concurrent GPU work, then each sequence alone,
+reordered, duplicated and with a different neighbour, compared byte for byte on O, Stats and both score outputs, with
+the inputs checked unchanged. The graph class has no FROST backward, so no backward case exists. No golden files are
+recorded and the kernel has no refilled shared-memory stage beyond the existing body, so no warm-stress case was added.
+
+Runtime: NVIDIA H100 NVL (132 SMs), PyTorch 2.14.1+cu130, CUDA 13.2, cuDNN 92801, CuTe DSL 4.8.0 (compiles with CUDA 13.4).
+Branch `yanxu/i3085-sm90-score-outputs-thd`. Other GPUs unverified.
+
+```
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py   # 2 passed
+```
+
+The same L0 suite now pins engine 20541 for FP16 and BF16 nonpaged THD at D64, D128,
+D192/V128 and D256. Fresh storage, concurrent GPU work, changed batch order and
+neighbours exercise O, Stats and both score tensors. These forward graphs have no
+FROST backward. There are no new goldens.
+
+NVIDIA H200, PyTorch 2.14.1+cu130, CUDA toolkit 13.2, cuDNN 93000,
+CuTe DSL 4.8.0 (CUDA 13.4 compiler). Other configurations are unverified.
+
+```
+cd test/python
+python -m pytest -s -q sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py -x   # 10 passed across both engines
+```
+
+### SM90 MLA forward with score_max
+
+For D192/V128, engine 20540 checks O and FP32 maxima byte for byte. Dense cases compare
+FP16 and BF16 batches with individual and reordered sequences, and BF16 graph replays
+with a sink. Packed cases change lengths and maximum offsets, then overwrite the live
+rows before a fixed-input replay. Separate cases compare NATURAL and LPT at 3, 32 and
+128 heads. These are forward-only comparisons on the same device, with no saved goldens.
+
+PR #3117 on develop `d6d434e18`, NVIDIA H20-3e, PyTorch 2.9.1+cu128, CUDA 12.8,
+cuDNN 9.20.0, CuTe DSL 4.8.1 (CUDA 12.9 compiler).
+
+```sh
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -m L0 \
+    sdpa/frost/test_sdpa_fwd_score_max_sm90.py sdpa/frost/test_sdpa_fwd_thd_sm90_offsets.py \
+    -k "test_mla_score_max_batch_invariance or test_mla_score_max_replay or test_sm90_thd_mla_score_max_replay or test_sm90_packed_mla_causal_tile_order"  # 10 passed
+```
+
+### Canonical GLU and dGLU activation parity on B300 - 2026-12-09
+
+Slurm runs used one NVIDIA B300 SXM6 AC (SM103) per compiler lane, with
+driver 580.126.09, cuDNN 9.24.0, PyTorch 2.14.1+cu132, and CuTe DSL 4.8.0.
+The source was `8ca040496` plus the working-tree changes. `PYTHONPATH` selected
+the workspace `cudnn-frontend/python` ahead of the installed frontend. The CUDA
+versions below identify the DSL compiler, not the PyTorch runtime.
+
+From `test/python`, full CUDA 13.4 compiler selection:
+
+```sh
+for suite in glu_branch_layout dglu_gate_then_up dglu_bf16_determinism dglu_activation; do
+  python -m pytest -m "L0 or L1" -q -ra "gemm/cutedsl/test_grouped_gemm_${suite}.py"
+done
+```
+
+Focused CUDA 12.9 compiler selection (DSL cache disabled):
+
+```sh
+export CUTE_DSL_NO_CACHE=1
+for suite in glu_branch_layout dglu_gate_then_up dglu_bf16_determinism dglu_activation; do
+  python -m pytest -m L0 -q -ra "gemm/cutedsl/test_grouped_gemm_${suite}.py" \
+    -k "parameterized_activations or activations or dsituglu or deterministic_dprob_overlap"
+done
+```
+
+On both compiler lanes:
+
+```sh
+python -m pytest -m "L0 or L1" -q -ra \
+  gemm/cutedsl/test_grouped_gemm_wrapper_memo.py \
+  gemm/cutedsl/test_grouped_gemm_cpp_launcher.py -k "glu_bf16 or dglu_bf16"
+```
+
+CUDA 13.4 (full, Slurm job 2098698, JAX 0.9.1 enabled): **369 passed,
+0 failed, 21 skipped**. Slurm allocation time: 13m54s.
+
+- Forward branch layout: 206 passed, 21 skipped (519.04 s). The skips are
+  Rubin-only UE5M3 and admission-contract cases.
+- Backward gate-then-up: 58 passed (123.36 s).
+- Backward BF16 determinism: 25 passed (60.26 s).
+- Backward activation: 69 passed (60.18 s).
+- BF16 wrapper memo and C++ launcher: 11 passed, 45 deselected (13.93 s).
+
+CUDA 12.9 (focused, Slurm job 2098745): **46 passed, 0 failed, 0 skipped**.
+Slurm allocation time: 2m42s.
+
+- Forward branch layout: 10 passed, 217 deselected (32.14 s).
+- Backward gate-then-up: 15 passed, 43 deselected (42.36 s).
+- Backward BF16 determinism: 7 passed, 18 deselected (17.20 s).
+- Backward activation: 3 passed, 66 deselected (5.55 s).
+- BF16 wrapper memo and C++ launcher: 11 passed, 45 deselected (14.39 s).
+
+Both outer Slurm steps reported exit code 1 after all pytest summaries
+printed. On the instrumented CUDA 12.9 rerun, each pytest process and the
+aggregate test command returned 0 before that Slurm exit.
+
+The forward activation tests check replay and `interleaved_32` parity, not
+batch invariance, for `geglu` (including clamped SwiGLU) and `situglu` on
+Torch BF16, MXFP8, and NVFP4. The backward BF16 tests check bitwise D and
+deterministic dprob under replay, expert reordering, duplication, and neighbor
+changes with both default and custom SiTU β, and check the optional
+activation output numerically. The new overlap test verifies rejection
+before either caller-owned buffer changes. Block-scaled dGeGLU and
+dSiTU-GLU tests check replay of live payloads, scales, dprob, and amax at
+single-N-tile configurations, not general batch invariance. Atomic dbias
+is checked numerically only. No golden bytes changed; SM100 and SM107 were
+not qualified by these runs.
+
 ### SM107 canonical dGLU optional column outputs - 2026-12-03
 
 Rebasing onto `556667643` retains optional MXFP8 D_col/SFD_col generation
@@ -11937,3 +15822,290 @@ python -m pytest sdpa/frost/test_sdpa_bwd_thd_sm107.py -m L0 \
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_fp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_mxfp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
 ```
+
+## SM100/SM103 D256 MXFP8 backward, runtime attn_scale — 2026-12-10 (PT)
+
+`sdpa_bwd_sm100_d256_mxfp8` (20625, cc 10.0 / 10.3) and `sdpa_bwd_sm107_mxfp8` (20606, cc 10.7) serve an `attn_scale` declared
+as a pass-by-value FP32 tensor. `test_sdpa_bwd_mxfp8_runtime_scale.py` checks each plan against the MXFP8 backward reference and
+requires the runtime plan's dQ / dK / dV bytes to equal those of the plan that declares the same value. The L1 matrix covers
+D256, S_q=257, S_kv=320, B=2, H_q=8 with H_kv 8 / 4 / 2 / 1, causal and unmasked, scales 1/16, 1/8 and -1/16. Each case also
+replays the plan four times (eager and CUDA Graph, over NaN and finite stale outputs) and requires identical bytes. Re-executing a
+built plan with a new scale gives the static plan's bytes for that value. On cc 10.7 the THD graph's runtime and static plans are
+byte-identical too.
+
+The SM100 D256 kernels now zero masked probabilities after the exponent rather than writing -inf into the scores before the
+scale: a masked score times a negative or zero scale was +inf or NaN. On B300 (cc 10.3), 48 served cases (the matrix shapes plus
+S 256/256 and 384/512, scales 1/16 and 1/8) give the same dQ / dK / dV bytes with the parent revision's kernels and with this
+change. No golden was added or replaced. Batch invariance is not claimed.
+
+At attn_scale 0 the scores no longer enter P on either row (SM100 dQ and dK/dV kernels, SM107 kernel). Q = K = E4M3 1.0 under
+E8M0 scale 2^61 puts the block-scaled dot at 2^130, beyond FP32; with V = O = 0 and dO = 1 the runtime-zero plan gives dQ = dK = 0
+and dV = 1 exactly on B200, B300 and Rubin. A runtime attn_scale whose FP32 product with log2(e) is not finite is refused at
+execute, and such a static scale is not served. Against develop's kernels the same 48 positive-scale cases are byte-identical on
+B300 (SM100 kernels) and on Rubin (SM107 kernel).
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| DRIVE P2021 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0 7 passed; `test_sdpa_bwd_mxfp8_sm100.py` L0 116 passed, 2 skipped |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 35 passed, 1 skipped (THD, cc 10.7 only) |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 35 passed, 1 skipped (THD, cc 10.7 only); sm100 L0 116 passed, 2 skipped |
+| Rubin (cc 10.7) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 36 passed; `test_sdpa_bwd_mxfp8_sm107.py` L0 162 passed, 30 skipped; THD sm107 L0 158 passed, 1 skipped |
+
+From `test/python`:
+
+```bash
+python -m pytest sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py -m "L0 or L1"
+```
+
+## SM100/SM103 per-tensor FP8 D256 chain backward — 2026-12-17 (PT)
+
+`sdpa_bwd_sm100_d256_fp8` (20641, cc 10.0 / 10.3) runs the D256 MXFP8 chain with per-tensor scales. `test_sdpa_bwd_d256_fp8_sm100.py`
+checks it against the FP32 per-tensor FP8 reference for E4M3, FP16 and BF16 gradients over MHA, GQA and MQA shapes with ragged
+tails, causal and unmasked, including unmasked graphs whose S_kv or S_q ends inside a tile. Each graph runs twice into outputs and workspace filled with 0xFF and must give the same dQ / dK / dV / amax
+bytes. `test_replay_batch_and_golden` runs H_q 2, H_kv 1, S_q 17, S_kv 33, causal: each of three sequences alone, then reordered and
+duplicated batches (up to 129 sequences) replayed three times over NaN outputs and a 0xFF workspace, which must match the
+per-sequence bytes (amax as their maximum); a changed neighbour leaves sequence 0's bytes unchanged, eagerly and under CUDA Graph
+capture; and the goldens below. `test_tail_rows_stay_out_of_amax` draws positive Q and negative K, so every in-range score
+is negative and a zero-filled row past S_kv or S_q would get P > 1; the four amaxes must match the reference.
+`test_non_reciprocal_s_scales` declares `descale_s` as 2 and 0.25 times `1 / scale_s`: the graph's dS uses the unscaled P, so
+only dV moves. `test_kv_tail_golden` records B=2, H_q 4, H_kv 2, S_q 128, S_kv 200, unmasked, BF16 gradients. `test_refilled_stage` runs the warm-stress harness on a B=16, GQA 8/4, S_q 257, S_kv 385 plan.
+Goldens were recorded into a new directory per
+runtime and then checked with `CUDNN_DETERMINISM_GOLDENS` set. The dQ / dK / dV / amax hashes are the same on the 68-SM DRIVE P2021, B200 and B300; only the runtime records differ.
+
+Masking tail rows on every tile and dropping `scale_s * descale_s` from the dS multiplier left the three earlier goldens
+byte-identical on all three runtimes (strict check before re-recording); the kv-tail golden was added. Before the fix, the
+negative-score cases gave amax_dK 89824 against 4.99 (S_q 256, S_kv 129) and the short-Q random case amax_dQ 527.6 against 1.08
+(S_q 128, S_kv 200); a non-reciprocal `descale_s` doubled dQ. The MXFP8 row on the same kernels (20625) gave byte-identical
+dQ / dK / dV before and after on seven shapes covering K tails, a short Q and a causal tail.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| DRIVE P2021 (cc 10.0, 68 SMs) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | 37 passed under the strict check; 4 goldens (`7e4799ac8e754656`); D512 FP8, MXFP8 sm100, runtime-scale, SM107 FP8 harness, heuristics, analyzer and tiers L0 972 passed, 191 skipped |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 37 passed, check 37 passed (`4454e0954b1dcfc7`); D512 FP8, MXFP8 sm100 and runtime-scale L0 188 passed, 11 skipped |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 37 passed, check 37 passed (`7638ce16d5c43edb`); D512 FP8, MXFP8 sm100 and runtime-scale L0 188 passed, 11 skipped |
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py -q -rs
+```
+
+## FP8 backward with a custom dropout mask — 2026-12-15 (PT)
+
+`pygraph.sdpa_fp8_backward` with a custom dropout mask is served on cc 10.0 / 10.3 / 10.7 by the backend FP8 backward under
+`use_deterministic_algorithm` (eng5, and eng17 on cc 10.7). `test_fp8_bwd_dropout.py::test_fp8_bwd_custom_dropout_replay_and_batch_invariance`
+covers D128, H=2, S=256, p=0.5 and three sequences with independent data and masks:
+
+- 8 executions of the B=3 problem into fresh outputs under concurrent GPU work, with byte-identical dQ / dK / dV and amax;
+- each sequence alone (B=1) against its slice of the B=3 problem, and the B=3 problem reordered, byte-identical for dQ / dK / dV.
+
+amax is a whole-batch maximum, so it is compared across replays only. O and Stats are computed per sequence, so their bytes do
+not depend on the neighbours. The same test checks each B=3 gradient against an fp32 masked reference (rms relative error below
+0.06). No golden was added.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0 | L0+L1 5 passed |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0 | L0+L1 5 passed |
+| Rubin (cc 10.7) | torch 2.14.1+cu130, cuDNN 9.30.0 | L0+L1 5 passed |
+| H100 (cc 9.0) | torch 2.14.1+cu130, cuDNN 9.30.0 | custom and generated masks decline; determinism case skipped |
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest sdpa/test_fp8_bwd_dropout.py -m "L0 or L1" -rs
+```
+
+## SM100 kernel pairs without a deterministic request — 2026-12-17 (PT)
+
+`sdpa_bwd_sm100_d128_pair` (20629) and `sdpa_bwd_sm100_d128_fp8_pair` (20622) are now candidates, with their deterministic
+bytes, for every graph they serve under `use_deterministic_algorithm` when the request does not set it. No golden was added;
+the tests compare an unspecified-request launch with the deterministic one:
+- `test_sdpa_bwd_d128_pair_explicit_engine.py::test_grouped_pair_serves_an_unspecified_request`: MQA and GQA, D64 and D128,
+  BF16 and FP16, a left window, and S_q 65 / S_kv 129; dQ / dK / dV bytes equal the deterministic graph's;
+- `test_sdpa_bwd_fp8_sm100.py::test_unspecified_pair_replays_the_deterministic_bytes`: D64 E4M3, MQA with FP16 gradients and
+  windowed GQA with BF16 gradients; dQ / dK / dV bytes equal.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| cc 10.0, 148 SMs | torch 2.14 cu130, cuDNN 9.30.0, CuTe DSL 4.8.0 | 9 passed |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0 | 9 passed (within the pair, FP8 and heuristics suites: 357 passed, 6 skipped for missing goldens on this runtime key) |
+| cc 10.7 | | unverified |
+
+From `test/python`:
+
+```bash
+python -m pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_d128_pair_explicit_engine.py sdpa/frost/test_sdpa_bwd_fp8_sm100.py \
+  -k "grouped_pair_serves_an_unspecified_request or unspecified_pair_replays_the_deterministic_bytes"
+```
+
+## FROST norm SM107 enablement — 2026-11-13
+
+The graph engines now admit cc 10.7 through `norm_fprop_sm100` and
+`norm_bprop_sm100`. Norm requires public DSL 4.8.0+, including
+`cutlass.experimental.primitives` and `cutlass.memory`; SM107 also requires
+`Arch.sm_107a` and a bound CUDA compiler >=13.4. Both graph support checks and
+standalone entry points decline unsupported environments before compilation.
+
+`norm/graph/test_frost_norm_determinism.py` adds 88 L0 cases:
+
+- 72 adaptive LN, RMSNorm and InstanceNorm cases: both directions; FP16,
+  BF16 and FP32; zero-centered gamma on/off; `(3,5,33)` and `(3,1025,96)`.
+- 10 adaptive LN/RMSNorm block-scale cases: MXFP8 E4M3/E5M2 forward/backward,
+  paired row/column output, and NVFP4 row-only inference. Inputs are BF16,
+  staging is FP32, zero-centered gamma is enabled, and shape is `(3,1024,96)`.
+- Six FP32 golden cases, one per norm and direction. The names include the
+  bound CUDA compiler version to separate compiler flavors.
+
+Each replay uses fresh poisoned output buffers and concurrent GPU work.
+The suite checks independent PyTorch references, input preservation, batch
+isolation, reordering, duplication, and changed neighbors. It keeps DY and
+the mean-MSE loss scale fixed after rebatching. LN/RMSNorm backward compares
+DX bitwise; its atomic DScale/DBias reductions have no bitwise guarantee and
+retain separate numerical checks in `test_frost_norm_affine.py`. AdaIN
+checks all outputs and gradients. Quantized payload and scale comparisons
+use exact bytes. Ordinary warp, pipeline, cluster, GroupNorm and BatchNorm
+paths are outside this determinism claim.
+
+Measured on SM100 (148 SMs): Torch 2.14.1+cu130, CUDA driver API 13.3,
+cuDNN 93000, DSL 4.8.0 with CUDA 13.4 compiler, TVM FFI 0.1.12. The active
+import was this task worktree's `python/cudnn/__init__.py`, based on
+`da02c4edbed57a1a013d7a50eab5137fe702133f` plus the task diff.
+The combined run passed **113/113**, with no skips: 88 determinism cases,
+23 support/device guard cases, and two layout suites. One layout case
+contains the full dtype/shape matrix, including CGA and large-row coverage.
+The warning concerns a 256-iteration static loop's compile time.
+
+Historical recording command for the 113-case snapshot (native cu13 DSL
+environment). Use the final comparison command below for normal checks:
+
+```bash
+PYTHONPATH="$PWD/python:$PWD/test/python" \
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 \
+CUDNN_DETERMINISM_RECORD=/tmp/frost-sm107-20261113/current-goldens-sm100 \
+python -m pytest -q test/python/norm/graph/test_frost_norm_engines.py \
+  test/python/norm/cutedsl/test_norm_device_floor.py \
+  test/python/norm/graph/test_frost_norm_determinism.py \
+  test/python/norm/cutedsl/test_frost_norm_layout.py -m 'L0 or L1'
+```
+
+Recording was into a fresh directory after replay and reference checks.
+The six records were inspected and checked again with recording unset and
+`CUDNN_DETERMINISM_GOLDENS` pointing at that directory: **6/6 passed**.
+The added records are under `c1762a9c1883f659/`; they are new baselines, not
+replacements for previous output hashes.
+
+An earlier native SM107 run (DSL 4.8.0 / CUDA 13.4, forced `sm_107a`) passed
+**381/385**. Every numerical case passed. Two failures were mock-fixture
+errors, subsequently corrected; two were the existing block-scale
+graph-serialization dtype failures. That run predates the compiler guard,
+workspace-size correction and expanded suite, so it does not qualify the final
+delta or SM107 determinism. SM107 expanded qualification, SM103 execution, a
+second Rubin SM count, and performance remain unverified. No tolerance was
+relaxed.
+
+
+The final affected-source run passed **43/43**, with no skips, after adding
+the real DSL floor, NCHW BatchNorm geometry bounds, a CGA workspace regression,
+and RMS tiled boundary widths 3840 and 1920. This run used the same SM100
+runtime and `-m 'L0 or L1'` over `test_frost_norm_engines.py`,
+`test_frost_norm_lazy_import.py`, `test_norm_device_floor.py` and
+`test_frost_norm_layout.py`. The earlier 113-case run and the six strict
+golden comparisons are retained as separate evidence.
+
+The installed public DSL 4.7.0 wheel also passed four rejection probes:
+forward/backward standalone API imports and graph support checks all named
+the required 4.8.0 version before loading a DSL or norm kernel module. A
+4.7.0 import had previously failed inside `cutlass.memory`; the new norm
+floor makes that failure actionable. The CUDA 12.9/13.3 compiler refusals
+are covered by controlled tests; their physical SM107 lane did not launch.
+
+An attempted NHWC BatchNorm guard reached the generic NCHW fallback and
+failed layout preservation despite passing numerical checks. That attempt
+was removed. The NCHW fix remains: shapes that would leave a partial plane
+unwritten use the existing generic NCHW kernel, with FP16/BF16/FP32 numerical
+and layout checks. The inherited NHWC cooperative-grid limit is still open.
+
+
+Final combined validation on the final source passed **131/131**, with
+**0 failures and 0 skips**, in 200.26 seconds. This includes all 88 determinism
+cases, the six checked-in golden comparisons, the dependency guards and the
+full layout matrix. The runtime is the SM100 environment above. This closes
+the final review's evidence-record finding; it adds no native SM107 result.
+
+For normal comparison, from the active worktree root with the cu13 DSL and
+cuDNN 93000 library environment selected:
+
+```bash
+unset CUDNN_DETERMINISM_RECORD
+PYTHONPATH="$PWD/python:$PWD/test/python" \
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/test/python/determinism_goldens" \
+python -m pytest -q test/python/norm/graph/test_frost_norm_engines.py \
+  test/python/norm/graph/test_frost_norm_lazy_import.py \
+  test/python/norm/cutedsl/test_norm_device_floor.py \
+  test/python/norm/cutedsl/test_frost_norm_layout.py \
+  test/python/norm/graph/test_frost_norm_determinism.py -m 'L0 or L1'
+```
+
+The NCHW bounds also affect existing SM100 shapes whose cooperative tile
+count exceeds `2 * SMs`, including inference shapes because the geometry
+helper is shared. Their numerical fallback is checked; its performance is
+unmeasured. The fixed geometry was replayed on host from the original and
+final functions: C=32768 at 108 SMs changes from an incomplete two-plane
+write to a clean decline; the served 148-SM control is unchanged.
+
+
+## FROST norm review-fix validation — 2026-11-16
+
+The applied review fixes passed **822/822** affected regression
+cases, with **0 failures and 0 skips**, on the same 148-SM SM100 runtime described
+above (driver 610.11, cuDNN 93000, public DSL 4.8.0 / CUDA 13.4, Torch
+2.14.1+cu130). This includes all 88 norm determinism cases and six strict
+golden comparisons, 425 block-scale cases, ordinary norm graph/workspace tests,
+and the expanded forward/backward layout matrix. Golden recording was unset;
+the checked-in golden files and numerical tolerances were unchanged.
+
+The wide NHWC BatchNorm case `(2,2008,2,2)` exposed dropped TMEM allocation
+column bits. Original/corrected comparisons used the same inputs: the original
+addresses failed that shape in FP32/FP16/BF16, while corrected addresses passed
+all 24 diagnostic cases. A forced-cooperative control passed 18 cases and rejected
+six launches as too large; those six are not numerical passes.
+
+The first expanded run was 818/820. A test incorrectly required two-CTA NCHW
+TMEM occupancy, and an invalid adaptive graph received a misleading missing-scale
+diagnostic. The final tests record the NCHW occupancy actually exercised (one),
+retain its numerical and layout checks, and verify analyzer errors in both norm
+directions. A forced fallback also checked the real driver shared-memory query.
+All 54 focused follow-up cases and repository pre-commit hooks passed. Two later
+test-only reporting/compatibility refinements passed their affected tests again
+(2/2, no warnings); production sources are unchanged from the 822-case run.
+
+The previous NHWC cooperative-grid and serialization findings are resolved on
+SM100. NCHW inference no longer applies the training-only geometry bounds; wide
+inference tests passed. These results add no native SM107/SM103, mixed-device,
+NCHW TMEM-sharing or performance qualification. The existing determinism support
+rows remain unchanged.
+
+## CuTe MoK BF16 routed FC1 on SM103 — 2026-12-17
+
+`test_forward_backward[bf16]` checks width 3 (four columns, one partial group)
+against the default width 8 for the output and all eight gradients, byte for byte.
+EP1 passed 32 cases and skipped the multi-rank barrier. EP4 passed all 33 on each rank.
+GB300, driver 580.173.02, PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4,
+cuDNN 92600, CuTe DSL 4.8.0. From `test/python` on `190a5469a` plus this change:
+
+```bash
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+python3 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
+python3 -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
+```
+
+## CuTe MoK MXFP8 transposed quantization on SM103 — 2026-12-18
+
+On `f56a12702` with the BF16 packing fix, the EP1 command above passed 32 cases
+and skipped the multi-rank barrier with CuTe DSL 4.8.0 and 4.9.0 (CUDA 13.4)
+and the December 17 nightly of 4.10.0a0 (CUDA 13.5) on the same GB300 runtime.
+Before the fix, six of the eight MXFP8 cases failed on that nightly.
+With the fix, the EP4 command above with `-k mxfp8` also passed all eight
+on each rank with the nightly, including the reference and bitwise replay checks.

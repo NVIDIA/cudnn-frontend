@@ -21,8 +21,10 @@ from .helpers import (
     ragged_live_rows,
 )
 from .mxfp8_ref import compute_ref, compute_ref_backward
+from .random_config import mhas_random_fraction
+from .mhas_fuzz import execute_forward, with_rebind
 from .fp8 import BACKEND_AMAX_O_ISSUE, assert_amax_o, assert_close_fp8_grad, block_scaled_o_sf_dims, p_code_step
-from .fp16 import _apply_plan_pin
+from .fp16 import _apply_plan_pin, _first_visible_keys
 from .softmax_knobs import LN2, prefold_factor
 
 # Torch-only MXFP8 block quantization + F8_128x4 swizzle (replicates the
@@ -100,6 +102,9 @@ class GraphBwdUid(IntEnum):
     dV_amax = 122
     sink_token = 123
     dSink_token = 124
+    dropout_mask = 125
+    dropout_scale = 126
+    dropout_scale_inv = 127
 
 # Helper to compare tensors with detailed output
 def compare_tensors(actual, expected, atol, rtol, tag, disp_elems=10):
@@ -364,7 +369,7 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
                        cudnn_itype=cudnn.data_type.FP8_E4M3,
                        cudnn_otype=cudnn.data_type.HALF,
                        left_bound=None, right_bound=None, diag_align=None,
-                       with_sink_token=False):
+                       with_sink_token=False, with_dropout_mask=False):
     # Compute padded dimensions for F8_128x4 scale factors
     s_qo_padded = ceil_div(s_qo, 128) * 128
     s_kv_padded = ceil_div(s_kv, 128) * 128
@@ -529,6 +534,12 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
         sink_token = graph_bwd.tensor(uid=GraphBwdUid.sink_token, dim=(1, h_q, 1, 1), stride=(h_q, 1, 1, 1), data_type=cudnn.data_type.FLOAT)
         dSink_token = graph_bwd.tensor(uid=GraphBwdUid.dSink_token, dim=(1, h_q, 1, 1), stride=(h_q, 1, 1, 1), data_type=cudnn.data_type.FLOAT)
 
+    dropout = None
+    if with_dropout_mask:
+        scalar = lambda uid: graph_bwd.tensor(uid=uid, dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT)
+        mask = graph_bwd.tensor(uid=GraphBwdUid.dropout_mask, dim=(b, h_q, s_qo, s_kv), stride=(h_q * s_qo * s_kv, s_qo * s_kv, s_kv, 1), data_type=cudnn.data_type.FLOAT)
+        dropout = (mask, scalar(GraphBwdUid.dropout_scale), scalar(GraphBwdUid.dropout_scale_inv))
+
     dQ, dK, dV, amax_dQ, amax_dK, amax_dV = graph_bwd.sdpa_mxfp8_backward(
         q=q, q_T=q_t, k=k, k_T=k_t, v=v,
         o_f16=o, dO_f16=dO_f16, dO=dO, dO_T=dO_t,
@@ -542,6 +553,7 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
         right_bound=right_bound,
         sink_token=sink_token,
         dSink_token=dSink_token,
+        dropout=dropout,
     )
 
     # Set output tensor properties
@@ -799,7 +811,8 @@ def exec_sdpa_mxfp8_thd(cfg, request, cudnn_handle):
         graph.validate()
         graph.build_operation_graph()
         graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        _apply_plan_pin(graph, cfg)
+        # The native backend check_support-accepts THD MXFP8 it cannot execute, so no random plan here.
+        _apply_plan_pin(graph, cfg, fuzz=False)
         graph.check_support()
         graph.build_plans()
         note_frost_routing(graph, label="mxfp8-fwd")
@@ -840,7 +853,7 @@ def exec_sdpa_mxfp8_thd(cfg, request, cudnn_handle):
 
     workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     torch.cuda.synchronize()
-    graph.execute(variant_pack, workspace, handle=cudnn_handle)
+    execute_forward(graph, variant_pack, workspace, cudnn_handle)
     torch.cuda.synchronize()
 
     # Per-sequence reference through the shared mxfp8 reference; compare the
@@ -971,6 +984,7 @@ def block_scaled_o_draw(o_block_scale, *, sm, is_infer, is_paged, with_unfuse_fm
     return o_block_scale
 
 
+@with_rebind
 def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
     """Execute MXFP8 SDPA test.
 
@@ -1095,7 +1109,7 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
         if plan_pin is not None:
             plan_pin(graph_fwd)
-        _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
+        _apply_plan_pin(graph_fwd, cfg, fuzz=plan_pin is None)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
         graph_fwd.check_support()
         graph_fwd.build_plans()
         note_frost_routing(graph_fwd, label="mxfp8-fwd")
@@ -1112,6 +1126,37 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         if "CUDNN_STATUS_NOT_SUPPORTED" in str(e):
             pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
         pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
+
+    def plan_backward():
+        # Build backward graph
+        try:
+            graph_bwd = generate_graph_bwd(
+                b, h_q, h_k, h_v,
+                s_qo, s_kv, d_qk, d_vo, attn_scale_ref,
+                deterministic, block_size,
+                cudnn_itype, cudnn_otype,
+                left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
+                with_sink_token=with_sink_token,
+            )
+            graph_bwd.validate()
+            graph_bwd.build_operation_graph()
+            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            graph_bwd.check_support()
+            graph_bwd.build_plans()
+            note_frost_routing(graph_bwd, label="mxfp8-bwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"MXFP8 SDPA not supported: {e}")
+        except Exception as e:
+            # NOT_SUPPORTED can also surface at build_plans/finalize AFTER
+            # check_support accepted the graph (backend support-check gap);
+            # that is a waive, not a harness error.
+            if "CUDNN_STATUS_NOT_SUPPORTED" in str(e):
+                pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
+            pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
+        return graph_bwd
+
+    # Full runs check the forward output even when backward will decline.
+    graph_bwd = plan_backward() if not cfg.is_infer and mhas_random_fraction() < 1 else None
 
     rng_data = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
     q_f32 = torch.empty(b, h_q, s_qo, d_qk, dtype=torch.float32, device="cuda")
@@ -1166,9 +1211,14 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         block_table_gpu.copy_(torch.arange(num_pages, device="cuda", dtype=torch.int32).reshape(nblocks, 1, b, 1).transpose(0, 2))
         # The logical page id (K's slot) -> V's physical slot; the identity without the lever (one table bound twice).
         block_table_v_gpu = v_slot.to(torch.int32)[block_table_gpu.long()] if getattr(cfg, "paged_distinct_v_table", False) else block_table_gpu
+        poison_pages = []  # (batch, page): pages no per-batch length reaches, and (opt-in) pages wholly before the window
         if getattr(cfg, "paged_nan_dead_pages", False):
-            # Dead pool pages (no per-batch length reaches them): NaN data, 0xFF (E8M0 NaN) scales -- the kernel promises
-            # TMA-OOB page -1 there (mirror of fp8.create_paged_container_and_block_table's opt-in poison).  The dense
+            poison_pages += [(bi, p) for bi, L in enumerate(seq_len_kv_list) for p in range(ceil_div(int(L), paged_block_size), nblocks)]
+        if getattr(cfg, "paged_nan_before_window", False):
+            poison_pages += [(bi, p) for bi, first in enumerate(_first_visible_keys(cfg)) for p in range(min(int(first) // paged_block_size, nblocks))]
+        if poison_pages:
+            # Dead pool pages (no per-batch length reaches them) and pages wholly before the window: NaN data, 0xFF (E8M0 NaN)
+            # scales -- the kernel promises TMA-OOB page -1 there (mirror of fp8.create_paged_container_and_block_table's opt-in poison).  The dense
             # reference operands above are already extracted, so only the bound pools are poisoned.  K SF: one slab of
             # h_k * (page / 128) F8_128x4 atom sets per page; V SF: D-plane-major ACROSS THE POOL, group (page*KH + head)*m + tile.
             m = paged_block_size // 128
@@ -1177,14 +1227,13 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
             sfv_groups = sf_v_s_swizzle.view(torch.uint8).reshape(planes, num_pages * h_v * m, -1)
             assert sfk_pages.data_ptr() == sf_k_d_swizzle.data_ptr() and sfv_groups.data_ptr() == sf_v_s_swizzle.data_ptr(), "SF views must alias the bound bytes"
             v_slot_list = v_slot.tolist()
-            for bi, L in enumerate(seq_len_kv_list):
-                for p in range(ceil_div(int(L), paged_block_size), nblocks):
-                    slot_k = p * b + bi
-                    slot_v = v_slot_list[slot_k]
-                    k_pool_fp8[slot_k] = float("nan")
-                    v_pool_fp8[slot_v] = float("nan")
-                    sfk_pages[slot_k] = 0xFF
-                    sfv_groups[:, slot_v * h_v * m : (slot_v + 1) * h_v * m] = 0xFF
+            for bi, p in poison_pages:
+                slot_k = p * b + bi
+                slot_v = v_slot_list[slot_k]
+                k_pool_fp8[slot_k] = float("nan")
+                v_pool_fp8[slot_v] = float("nan")
+                sfk_pages[slot_k] = 0xFF
+                sfv_groups[:, slot_v * h_v * m : (slot_v + 1) * h_v * m] = 0xFF
         if getattr(cfg, "paged_pool_layout", None) == "nhd":
             # NHD pools: the same [num_pages, H_kv, page, D] dims over (page, head)-major storage -- EXACTLY the strides
             # generate_graph_fwd declares.  Built explicitly rather than by .permute().contiguous(): at H_kv == 1 torch treats
@@ -1285,7 +1334,7 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         times_ms = time_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
         print(f"@@@@ MXFP8 Fwd graph_fwd.execute avg_time_ms={times_ms.mean().item():.3f}")
         profile_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
-    graph_fwd.execute(variant_pack, workspace, handle=cudnn_handle)
+    execute_forward(graph_fwd, variant_pack, workspace, cudnn_handle)
     torch.cuda.synchronize()
     # Amax_O on a backend-served graph: a known backend defect xfails that check only (see BACKEND_AMAX_O_ISSUE).
     amax_known_issue = BACKEND_AMAX_O_ISSUE if getattr(graph_fwd, "selected_engine", None) is None else None
@@ -1360,31 +1409,8 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
 
         dO_f16 = dO_f32.to(torch.bfloat16)
 
-        # Build backward graph
-        try:
-            graph_bwd = generate_graph_bwd(
-                b, h_q, h_k, h_v,
-                s_qo, s_kv, d_qk, d_vo, attn_scale_ref,
-                deterministic, block_size,
-                cudnn_itype, cudnn_otype,
-                left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
-                with_sink_token=with_sink_token,
-            )
-            graph_bwd.validate()
-            graph_bwd.build_operation_graph()
-            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            graph_bwd.check_support()
-            graph_bwd.build_plans()
-            note_frost_routing(graph_bwd, label="mxfp8-bwd")
-        except cudnn.cudnnGraphNotSupportedError as e:
-            pytest.skip(f"MXFP8 SDPA not supported: {e}")
-        except Exception as e:
-            # NOT_SUPPORTED can also surface at build_plans/finalize AFTER
-            # check_support accepted the graph (backend support-check gap);
-            # that is a waive, not a harness error.
-            if "CUDNN_STATUS_NOT_SUPPORTED" in str(e):
-                pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
-            pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
+        if graph_bwd is None:
+            graph_bwd = plan_backward()
 
         # Allocate backward output tensors
         dQ_gpu = torch.empty(b, h_q, s_qo, d_qk, dtype=torch_otype, device="cuda")

@@ -21,7 +21,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 # The atom-shaped scale-factor tensor and the permutation that turns it into the

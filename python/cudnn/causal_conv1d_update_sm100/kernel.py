@@ -69,13 +69,15 @@ def _causal_conv1d_update_kernel(
     state_indices: Optional[cute.Tensor],
     n_slots: cutlass.Int32,
     n_channels: cutlass.Int32,
+    null_slot: cutlass.Int32,
     apply_silu: cutlass.Constexpr[bool],
 ) -> None:
     """Advance one 256-channel tile of a state row and emit its output tile.
 
-    ``state_indices`` is optional-specialized.  ``-1`` is a padding row: it
-    writes a zero output and does not mutate state.  Other indexed calls trap
-    on an out-of-range or duplicate slot before that CTA writes state.
+    ``state_indices`` is optional-specialized.  ``-1`` and ``null_slot`` mark a
+    padding row: it writes a zero output and neither reads nor writes state.  Other
+    indexed calls trap on an out-of-range or duplicate slot before that CTA writes state.
+    ``null_slot`` is ``-1`` when the caller reserves no null slot.
     Rejecting duplicates makes the mutation deterministic rather than allowing
     two decode rows to race on the same mutable cache slot.
     """
@@ -96,8 +98,8 @@ def _causal_conv1d_update_kernel(
 
             # Decode batches are small.  A lane-zero scan keeps the operation
             # single-kernel while failing closed on duplicate mutable slots.
-            # Padding rows do not own state, so repeated -1 entries are valid.
-            if slot >= cutlass.Int32(0) and channel_tile == cutlass.Int32(0):
+            # Padding rows do not own state, so repeated -1 or null-slot entries are valid.
+            if slot >= cutlass.Int32(0) and slot != null_slot and channel_tile == cutlass.Int32(0):
                 # A trap in the first channel tile aborts the whole launch;
                 # repeating this O(N^2) scan in every channel tile adds no
                 # validation coverage.
@@ -110,81 +112,72 @@ def _causal_conv1d_update_kernel(
                     previous_row += cutlass.Int32(1)
         cute.arch.barrier()
 
+    is_padding = cutlass.Boolean(False)
     if cutlass.const_expr(state_indices is not None):
         is_padding = slot == cutlass.Int32(-1)
-        if is_padding:
-            # Keep all later pointer arithmetic in range.  Loads from slot zero
-            # are harmless because the indexed padding branch suppresses the
-            # state store and observable convolution result.
-            slot = cutlass.Int32(0)
+        if slot == null_slot:
+            is_padding = cutlass.Boolean(True)
 
     channel = channel_tile * cutlass.Int32(THREADS) + tidx
     if channel < n_channels:
-        state_element = cutlass.Int64(slot) * cutlass.Int64(state.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(state.stride[1])
-        state_address = state.iterator.toint() + state_element * cutlass.Int64(2)
-        weight_address = weight.iterator.toint() + cutlass.Int64(channel) * cutlass.Int64(weight.stride[0]) * cutlass.Int64(2)
-        x_element = cutlass.Int64(row) * cutlass.Int64(x.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(x.stride[1])
-        x_address = x.iterator.toint() + x_element * cutlass.Int64(2)
-
-        state_01, state_23 = inline_ptx(
-            "ld.global.v2.b32 {$0, $1}, [$2];",
-            write_only_types=[cutlass.Int32, cutlass.Int32],
-            read_only_args=[state_address],
-        )
-        weight_01, weight_23 = inline_ptx(
-            "ld.global.v2.b32 {$0, $1}, [$2];",
-            write_only_types=[cutlass.Int32, cutlass.Int32],
-            read_only_args=[weight_address],
-        )
-        x_bits = inline_ptx(
-            "ld.global.u16 $0, [$1];",
-            write_only_types=[cutlass.Uint16],
-            read_only_args=[x_address],
-        )
-
-        _state_0, state_1 = f16x2_to_f32(state_01, dtype=state.element_type)
-        state_2, state_3 = f16x2_to_f32(state_23, dtype=state.element_type)
-        weight_0, weight_1 = f16x2_to_f32(weight_01, dtype=weight.element_type)
-        weight_2, weight_3 = f16x2_to_f32(weight_23, dtype=weight.element_type)
-        bias_value = cutlass.Float32(0.0)
-        if cutlass.const_expr(bias is not None):
-            bias_value = bias[channel].to(cutlass.Float32)
-        x_f32 = _word_to_f32(x_bits, x.element_type)
-
-        # The updated state is [old_1, old_2, old_3, x].  Pack from the raw
-        # 16-bit words so the shift and append are bitwise, including signed zero
-        # and NaN payloads; only the output path converts through FP32.
-        updated_01, updated_23 = inline_ptx(
-            "{ .reg .b16 s0, s1, s2, s3, xv; " "mov.b32 {s0, s1}, $2; mov.b32 {s2, s3}, $3; mov.b16 xv, $4; " "mov.b32 $0, {s1, s2}; mov.b32 $1, {s3, xv}; }",
-            write_only_types=[cutlass.Int32, cutlass.Int32],
-            read_only_args=[state_01, state_23, x_bits],
-        )
-        if cutlass.const_expr(state_indices is not None):
-            if not is_padding:
-                inline_ptx(
-                    "st.global.v2.b32 [$0], {$1, $2};",
-                    read_only_args=[state_address, updated_01, updated_23],
-                )
+        if is_padding:
+            # A padding row owns no state slot: it touches no state memory and only zeroes its output.
+            output[row, channel] = cutlass.Float32(0.0).to(output.element_type)
         else:
+            state_element = cutlass.Int64(slot) * cutlass.Int64(state.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(state.stride[1])
+            state_address = state.iterator.toint() + state_element * cutlass.Int64(2)
+            weight_address = weight.iterator.toint() + cutlass.Int64(channel) * cutlass.Int64(weight.stride[0]) * cutlass.Int64(2)
+            x_element = cutlass.Int64(row) * cutlass.Int64(x.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(x.stride[1])
+            x_address = x.iterator.toint() + x_element * cutlass.Int64(2)
+
+            state_01, state_23 = inline_ptx(
+                "ld.global.v2.b32 {$0, $1}, [$2];",
+                write_only_types=[cutlass.Int32, cutlass.Int32],
+                read_only_args=[state_address],
+            )
+            weight_01, weight_23 = inline_ptx(
+                "ld.global.v2.b32 {$0, $1}, [$2];",
+                write_only_types=[cutlass.Int32, cutlass.Int32],
+                read_only_args=[weight_address],
+            )
+            x_bits = inline_ptx(
+                "ld.global.u16 $0, [$1];",
+                write_only_types=[cutlass.Uint16],
+                read_only_args=[x_address],
+            )
+
+            _state_0, state_1 = f16x2_to_f32(state_01, dtype=state.element_type)
+            state_2, state_3 = f16x2_to_f32(state_23, dtype=state.element_type)
+            weight_0, weight_1 = f16x2_to_f32(weight_01, dtype=weight.element_type)
+            weight_2, weight_3 = f16x2_to_f32(weight_23, dtype=weight.element_type)
+            bias_value = cutlass.Float32(0.0)
+            if cutlass.const_expr(bias is not None):
+                bias_value = bias[channel].to(cutlass.Float32)
+            x_f32 = _word_to_f32(x_bits, x.element_type)
+
+            # The updated state is [old_1, old_2, old_3, x].  Pack from the raw
+            # 16-bit words so the shift and append are bitwise, including signed zero
+            # and NaN payloads; only the output path converts through FP32.
+            updated_01, updated_23 = inline_ptx(
+                "{ .reg .b16 s0, s1, s2, s3, xv; "
+                "mov.b32 {s0, s1}, $2; mov.b32 {s2, s3}, $3; mov.b16 xv, $4; "
+                "mov.b32 $0, {s1, s2}; mov.b32 $1, {s3, xv}; }",
+                write_only_types=[cutlass.Int32, cutlass.Int32],
+                read_only_args=[state_01, state_23, x_bits],
+            )
             inline_ptx(
                 "st.global.v2.b32 [$0], {$1, $2};",
                 read_only_args=[state_address, updated_01, updated_23],
             )
 
-        acc = state_1 * weight_0
-        acc = acc + state_2 * weight_1
-        acc = acc + state_3 * weight_2
-        acc = acc + x_f32 * weight_3
-        acc = acc + bias_value
-        if cutlass.const_expr(apply_silu):
-            acc = acc * sigmoid(acc)
+            acc = state_1 * weight_0
+            acc = acc + state_2 * weight_1
+            acc = acc + state_3 * weight_2
+            acc = acc + x_f32 * weight_3
+            acc = acc + bias_value
+            if cutlass.const_expr(apply_silu):
+                acc = acc * sigmoid(acc)
 
-        if cutlass.const_expr(state_indices is not None):
-            if is_padding:
-                output[row, channel] = cutlass.Float32(0.0).to(output.element_type)
-            else:
-                output[row, channel] = acc.to(output.element_type)
-        else:
             output[row, channel] = acc.to(output.element_type)
 
 
@@ -198,6 +191,7 @@ def _causal_conv1d_update_l3_kernel(
     state_indices: Optional[cute.Tensor],
     n_slots: cutlass.Int32,
     n_channels: cutlass.Int32,
+    null_slot: cutlass.Int32,
     apply_silu: cutlass.Constexpr[bool],
 ) -> None:
     """Advance a three-element ``W - 1`` state for one decode token.
@@ -216,7 +210,7 @@ def _causal_conv1d_update_l3_kernel(
         if tidx == cutlass.Int32(0):
             inline_ptx("trap;", predicate=slot < cutlass.Int32(-1))
             inline_ptx("trap;", predicate=slot >= n_slots)
-            if slot >= cutlass.Int32(0) and channel_tile == cutlass.Int32(0):
+            if slot >= cutlass.Int32(0) and slot != null_slot and channel_tile == cutlass.Int32(0):
                 # A trap in the first channel tile aborts the whole launch;
                 # repeating this O(N^2) scan in every channel tile adds no
                 # validation coverage.
@@ -229,78 +223,68 @@ def _causal_conv1d_update_l3_kernel(
                     previous_row += cutlass.Int32(1)
         cute.arch.barrier()
 
+    is_padding = cutlass.Boolean(False)
     if cutlass.const_expr(state_indices is not None):
         is_padding = slot == cutlass.Int32(-1)
-        if is_padding:
-            slot = cutlass.Int32(0)
+        if slot == null_slot:
+            is_padding = cutlass.Boolean(True)
 
     channel = channel_tile * cutlass.Int32(THREADS) + tidx
     if channel < n_channels:
-        state_element = cutlass.Int64(slot) * cutlass.Int64(state.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(state.stride[1])
-        state_address = state.iterator.toint() + state_element * cutlass.Int64(2)
-        state_token_stride_bytes = cutlass.Int64(state.stride[2]) * cutlass.Int64(2)
-        state_1_address = state_address + state_token_stride_bytes
-        state_2_address = state_address + cutlass.Int64(2) * state_token_stride_bytes
-        weight_address = weight.iterator.toint() + cutlass.Int64(channel) * cutlass.Int64(weight.stride[0]) * cutlass.Int64(2)
-        x_element = cutlass.Int64(row) * cutlass.Int64(x.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(x.stride[1])
-        x_address = x.iterator.toint() + x_element * cutlass.Int64(2)
-
-        state_0_bits = inline_ptx(
-            "ld.global.u16 $0, [$1];",
-            write_only_types=[cutlass.Uint16],
-            read_only_args=[state_address],
-        )
-        state_1_bits = inline_ptx(
-            "ld.global.u16 $0, [$1];",
-            write_only_types=[cutlass.Uint16],
-            read_only_args=[state_1_address],
-        )
-        state_2_bits = inline_ptx(
-            "ld.global.u16 $0, [$1];",
-            write_only_types=[cutlass.Uint16],
-            read_only_args=[state_2_address],
-        )
-        weight_01, weight_23 = inline_ptx(
-            "ld.global.v2.b32 {$0, $1}, [$2];",
-            write_only_types=[cutlass.Int32, cutlass.Int32],
-            read_only_args=[weight_address],
-        )
-        x_bits = inline_ptx(
-            "ld.global.u16 $0, [$1];",
-            write_only_types=[cutlass.Uint16],
-            read_only_args=[x_address],
-        )
-
-        state_0 = _word_to_f32(state_0_bits, state.element_type)
-        state_1 = _word_to_f32(state_1_bits, state.element_type)
-        state_2 = _word_to_f32(state_2_bits, state.element_type)
-        weight_0, weight_1 = f16x2_to_f32(weight_01, dtype=weight.element_type)
-        weight_2, weight_3 = f16x2_to_f32(weight_23, dtype=weight.element_type)
-        bias_value = cutlass.Float32(0.0)
-        if cutlass.const_expr(bias is not None):
-            bias_value = bias[channel].to(cutlass.Float32)
-        x_f32 = _word_to_f32(x_bits, x.element_type)
-
-        # Preserve payload bits in the state transition [old_1, old_2, x].
-        # A compact three-element channel row is only two-byte aligned for odd
-        # channels, while the prefill handoff strides across token planes. Every
-        # state access is therefore deliberately scalar and uses the compiled
-        # token stride.
-        if cutlass.const_expr(state_indices is not None):
-            if not is_padding:
-                inline_ptx(
-                    "st.global.u16 [$0], $1;",
-                    read_only_args=[state_address, state_1_bits],
-                )
-                inline_ptx(
-                    "st.global.u16 [$0], $1;",
-                    read_only_args=[state_1_address, state_2_bits],
-                )
-                inline_ptx(
-                    "st.global.u16 [$0], $1;",
-                    read_only_args=[state_2_address, x_bits],
-                )
+        if is_padding:
+            # A padding row owns no state slot: it touches no state memory and only zeroes its output.
+            output[row, channel] = cutlass.Float32(0.0).to(output.element_type)
         else:
+            state_element = cutlass.Int64(slot) * cutlass.Int64(state.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(state.stride[1])
+            state_address = state.iterator.toint() + state_element * cutlass.Int64(2)
+            state_token_stride_bytes = cutlass.Int64(state.stride[2]) * cutlass.Int64(2)
+            state_1_address = state_address + state_token_stride_bytes
+            state_2_address = state_address + cutlass.Int64(2) * state_token_stride_bytes
+            weight_address = weight.iterator.toint() + cutlass.Int64(channel) * cutlass.Int64(weight.stride[0]) * cutlass.Int64(2)
+            x_element = cutlass.Int64(row) * cutlass.Int64(x.stride[0]) + cutlass.Int64(channel) * cutlass.Int64(x.stride[1])
+            x_address = x.iterator.toint() + x_element * cutlass.Int64(2)
+
+            state_0_bits = inline_ptx(
+                "ld.global.u16 $0, [$1];",
+                write_only_types=[cutlass.Uint16],
+                read_only_args=[state_address],
+            )
+            state_1_bits = inline_ptx(
+                "ld.global.u16 $0, [$1];",
+                write_only_types=[cutlass.Uint16],
+                read_only_args=[state_1_address],
+            )
+            state_2_bits = inline_ptx(
+                "ld.global.u16 $0, [$1];",
+                write_only_types=[cutlass.Uint16],
+                read_only_args=[state_2_address],
+            )
+            weight_01, weight_23 = inline_ptx(
+                "ld.global.v2.b32 {$0, $1}, [$2];",
+                write_only_types=[cutlass.Int32, cutlass.Int32],
+                read_only_args=[weight_address],
+            )
+            x_bits = inline_ptx(
+                "ld.global.u16 $0, [$1];",
+                write_only_types=[cutlass.Uint16],
+                read_only_args=[x_address],
+            )
+
+            state_0 = _word_to_f32(state_0_bits, state.element_type)
+            state_1 = _word_to_f32(state_1_bits, state.element_type)
+            state_2 = _word_to_f32(state_2_bits, state.element_type)
+            weight_0, weight_1 = f16x2_to_f32(weight_01, dtype=weight.element_type)
+            weight_2, weight_3 = f16x2_to_f32(weight_23, dtype=weight.element_type)
+            bias_value = cutlass.Float32(0.0)
+            if cutlass.const_expr(bias is not None):
+                bias_value = bias[channel].to(cutlass.Float32)
+            x_f32 = _word_to_f32(x_bits, x.element_type)
+
+            # Preserve payload bits in the state transition [old_1, old_2, x].
+            # A compact three-element channel row is only two-byte aligned for odd
+            # channels, while the prefill handoff strides across token planes. Every
+            # state access is therefore deliberately scalar and uses the compiled
+            # token stride.
             inline_ptx(
                 "st.global.u16 [$0], $1;",
                 read_only_args=[state_address, state_1_bits],
@@ -314,20 +298,14 @@ def _causal_conv1d_update_l3_kernel(
                 read_only_args=[state_2_address, x_bits],
             )
 
-        acc = state_0 * weight_0
-        acc = acc + state_1 * weight_1
-        acc = acc + state_2 * weight_2
-        acc = acc + x_f32 * weight_3
-        acc = acc + bias_value
-        if cutlass.const_expr(apply_silu):
-            acc = acc * sigmoid(acc)
+            acc = state_0 * weight_0
+            acc = acc + state_1 * weight_1
+            acc = acc + state_2 * weight_2
+            acc = acc + x_f32 * weight_3
+            acc = acc + bias_value
+            if cutlass.const_expr(apply_silu):
+                acc = acc * sigmoid(acc)
 
-        if cutlass.const_expr(state_indices is not None):
-            if is_padding:
-                output[row, channel] = cutlass.Float32(0.0).to(output.element_type)
-            else:
-                output[row, channel] = acc.to(output.element_type)
-        else:
             output[row, channel] = acc.to(output.element_type)
 
 
@@ -349,6 +327,7 @@ class _CausalConv1dUpdateKernel:
         state_indices: Optional[cute.Tensor],
         n_slots: cutlass.Int32,
         n_channels: cutlass.Int32,
+        null_slot: cutlass.Int32,
         stream: cuda.CUstream,
     ) -> None:
         if cutlass.const_expr(self.state_len == 4):
@@ -361,6 +340,7 @@ class _CausalConv1dUpdateKernel:
                 state_indices,
                 n_slots,
                 n_channels,
+                null_slot,
                 self.apply_silu,
             ).launch(
                 grid=(x.shape[0], cute.ceil_div(x.shape[1], THREADS), 1),
@@ -377,6 +357,7 @@ class _CausalConv1dUpdateKernel:
                 state_indices,
                 n_slots,
                 n_channels,
+                null_slot,
                 self.apply_silu,
             ).launch(
                 grid=(x.shape[0], cute.ceil_div(x.shape[1], THREADS), 1),

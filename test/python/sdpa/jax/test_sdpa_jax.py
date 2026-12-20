@@ -14,6 +14,7 @@ import pytest
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_missing_ffi_header(monkeypatch, tmp_path):
     from cudnn._cake import loader
     from cudnn.sdpa import jax_runtime
@@ -33,6 +34,7 @@ def test_missing_ffi_header(monkeypatch, tmp_path):
     assert "Install compatible JAX and jaxlib" in str(error.value)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("library_dir", ["lib", "lib64", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu"])
 def test_bridge_links_cudnn_from_library_dir(monkeypatch, tmp_path, library_dir):
     from cudnn._cake import loader
@@ -57,8 +59,17 @@ def test_bridge_links_cudnn_from_library_dir(monkeypatch, tmp_path, library_dir)
     assert "-Wl,-rpath," + str(library.parent) in command
 
 
-@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
-@pytest.mark.parametrize("feature", ["plain", "causal", "gqa", "mqa", "cross", "bias", "bias_mask", "mask", "padding", "window", "unbatched"])
+def _route_cases():
+    from sdpa.ci_mode import mhas_random_fraction
+
+    reduced = mhas_random_fraction() < 1
+    for feature in ("plain", "causal", "gqa", "mqa", "cross", "bias", "bias_mask", "mask", "padding", "window", "unbatched"):
+        for dtype in (jnp.float16, jnp.bfloat16):
+            if not reduced or feature == "plain" or dtype == jnp.bfloat16:
+                yield feature, dtype
+
+
+@pytest.mark.parametrize("feature,dtype", tuple(_route_cases()))
 def test_routes(monkeypatch, dtype, feature):
     import cudnn.ops
 

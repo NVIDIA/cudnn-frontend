@@ -551,9 +551,10 @@ class BlockScaledMoeWgradMainloop(KernelComponent):
         the s2t copies never wrote. On a B-reuse tile SFA doubles with the M repeat while
         SFB, being shared, does not, which is exactly the asymmetry worth pinning down.
 
-        Measured in TMEM columns: recast the layout to 32 bits so cosize counts columns
-        rather than scale-factor bytes, then mask off the TMEM lane bits, since a TMEM
-        address is ``(lane << 16) | column``.
+        Measured the way the Rubin reference kernel does (``rubin/kernel/blockscaled_gemm/
+        dense_blockscaled_gemm_persistent.py``): recast the layout to 32 bits so cosize
+        counts columns rather than scale-factor bytes, then mask off the TMEM lane bits,
+        since a TMEM address is ``(lane << 16) | column``.
         """
         sf_window_tiler_mnk = (self.mma_tiler_mnk[0], self.mma_tiler_mnk[1], self.sf_window_k)
         for operand_name, make_smem_layout, make_tmem_layout, planned_columns in (
@@ -966,6 +967,33 @@ class BlockScaledMoeWgradMainloop(KernelComponent):
             )
         return ab_pipeline_state
 
+    def tma_setup(self, *, tma_a_tensor, tma_a_atom, tma_b_tensor, tma_b_atom, tma_sfa_tensor, tma_sfa_atom,
+                  tma_sfb_tensor, tma_sfb_atom, real_tensors: tuple) -> dict:
+        """Per-launch part of ``run_tma`` for this GEMM's operands (multicast masks, atom / tensor / layout bundles).
+
+        Plain Python, inlined into the jitted caller; returns the keyword arguments of ``tma_tile``. A kernel that
+        drives several GEMMs from one warp loop calls it once per GEMM."""
+        multicast_masks = (None, None, None, None)
+        if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast or self.use_2cta_instrs):
+            fallback_shape = self.resolved_fallback_cluster_shape_mn if self.is_mixed_cga else None
+            # The multicast helper takes the preferred polarity; dynamic Booleans negate with ~.
+            is_preferred = ~self.is_fallback_cluster if self.is_mixed_cga else None
+            multicast_masks = tuple(
+                tma_multicast_mask(
+                    self.cluster_shape_mn, fallback_shape, self.cta_coord_in_cluster,
+                    is_preferred, self.use_2cta_instrs, tensor_role,
+                )
+                for tensor_role in ("a", "b", "sfa", "sfb")
+            )
+        return dict(
+            tma_atoms=(tma_a_atom, tma_b_atom, tma_sfa_atom, tma_sfb_atom),
+            tma_tensors=(tma_a_tensor, tma_b_tensor, tma_sfa_tensor, tma_sfb_tensor),
+            real_tensors=real_tensors,
+            multicast_masks=multicast_masks,
+            preferred_layouts=(self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk),
+            fallback_layouts=(self.fallback_cluster_layout_vmnk, self.fallback_cluster_layout_sfb_vmnk),
+        )
+
     @cute.jit
     def run_tma(
         self,
@@ -990,66 +1018,57 @@ class BlockScaledMoeWgradMainloop(KernelComponent):
         ``real_tensors`` = ``(a, b, sfa, sfb)`` launch-time GMEM tensors for the override
         operands (None for plain TMA operands).
         """
-        multicast_masks = (None, None, None, None)
-        if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast or self.use_2cta_instrs):
-            fallback_shape = self.resolved_fallback_cluster_shape_mn if self.is_mixed_cga else None
-            # The multicast helper takes the preferred polarity; dynamic Booleans negate with ~.
-            is_preferred = ~self.is_fallback_cluster if self.is_mixed_cga else None
-            multicast_masks = tuple(
-                tma_multicast_mask(
-                    self.cluster_shape_mn, fallback_shape, self.cta_coord_in_cluster,
-                    is_preferred, self.use_2cta_instrs, tensor_role,
-                )
-                for tensor_role in ("a", "b", "sfa", "sfb")
-            )
-
-        tma_atoms = (tma_a_atom, tma_b_atom, tma_sfa_atom, tma_sfb_atom)
-        tma_tensors = (tma_a_tensor, tma_b_tensor, tma_sfa_tensor, tma_sfb_tensor)
-        preferred_layouts = (self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk)
-        fallback_layouts = (self.fallback_cluster_layout_vmnk, self.fallback_cluster_layout_sfb_vmnk)
+        ctx = self.tma_setup(
+            tma_a_tensor=tma_a_tensor, tma_a_atom=tma_a_atom, tma_b_tensor=tma_b_tensor, tma_b_atom=tma_b_atom,
+            tma_sfa_tensor=tma_sfa_tensor, tma_sfa_atom=tma_sfa_atom, tma_sfb_tensor=tma_sfb_tensor,
+            tma_sfb_atom=tma_sfb_atom, real_tensors=real_tensors,
+        )
         work_tile = sched_consumer.consume_work()
         while work_tile.is_valid_tile:
-            # Exact token range of the expert: the override copies zero-fill the K tail past it.
-            token_offset, token_count = kernel_extension.expert_token_range(expert_token_offsets, work_tile.expert_idx)
-            if cutlass.const_expr(self.is_mixed_cga):
-                # Each atom is a (preferred, fallback) pair; the physical cluster picks one.
-                if self.is_fallback_cluster:
-                    ab_pipeline_state = self.load_one_tma_tile(
-                        tma_atoms=tuple(atom[1] for atom in tma_atoms), active_cluster_layouts=fallback_layouts,
-                        tma_tensors=tma_tensors, real_tensors=real_tensors, kernel_extension=kernel_extension,
-                        token_offset=token_offset, token_count=token_count, multicast_masks=multicast_masks,
-                        work_tile=work_tile, ab_pipeline=ab_pipeline, ab_pipeline_state=ab_pipeline_state,
-                    )
-                else:
-                    ab_pipeline_state = self.load_one_tma_tile(
-                        tma_atoms=tuple(atom[0] for atom in tma_atoms), active_cluster_layouts=preferred_layouts,
-                        tma_tensors=tma_tensors, real_tensors=real_tensors, kernel_extension=kernel_extension,
-                        token_offset=token_offset, token_count=token_count, multicast_masks=multicast_masks,
-                        work_tile=work_tile, ab_pipeline=ab_pipeline, ab_pipeline_state=ab_pipeline_state,
-                    )
-            else:
-                ab_pipeline_state = self.load_one_tma_tile(
-                    tma_atoms=tma_atoms, active_cluster_layouts=preferred_layouts,
-                    tma_tensors=tma_tensors, real_tensors=real_tensors, kernel_extension=kernel_extension,
-                    token_offset=token_offset, token_count=token_count, multicast_masks=multicast_masks,
-                    work_tile=work_tile, ab_pipeline=ab_pipeline, ab_pipeline_state=ab_pipeline_state,
-                )
-
+            ab_pipeline_state = self.tma_tile(
+                work_tile, ab_pipeline, ab_pipeline_state, kernel_extension=kernel_extension,
+                expert_token_offsets=expert_token_offsets, **ctx)
             work_tile = sched_consumer.consume_work()
 
         ab_pipeline.producer_tail(ab_pipeline_state)
 
     @cute.jit
-    def run_mma(
-        self,
-        *,
-        tmem_allocator,
-        ab_pipeline,
-        ab_pipeline_state: pipeline.PipelineState,
-        acc_pipeline,
-        sched_consumer: SchedulerConsumer,
-    ) -> None:
-        """Copy scale factors to TMEM and execute block-scaled weight-gradient MMA."""
+    def tma_tile(self, work_tile, ab_pipeline, ab_pipeline_state, *, kernel_extension, expert_token_offsets,
+                 tma_atoms, tma_tensors, real_tensors, multicast_masks, preferred_layouts, fallback_layouts):
+        """Load one work tile (all its K stages). Returns the advanced producer state."""
+        # Exact token range of the expert: the override copies zero-fill the K tail past it.
+        token_offset, token_count = kernel_extension.expert_token_range(expert_token_offsets, work_tile.expert_idx)
+        if cutlass.const_expr(self.is_mixed_cga):
+            # Each atom is a (preferred, fallback) pair; the physical cluster picks one.
+            if self.is_fallback_cluster:
+                ab_pipeline_state = self.load_one_tma_tile(
+                    tma_atoms=tuple(atom[1] for atom in tma_atoms), active_cluster_layouts=fallback_layouts,
+                    tma_tensors=tma_tensors, real_tensors=real_tensors, kernel_extension=kernel_extension,
+                    token_offset=token_offset, token_count=token_count, multicast_masks=multicast_masks,
+                    work_tile=work_tile, ab_pipeline=ab_pipeline, ab_pipeline_state=ab_pipeline_state,
+                )
+            else:
+                ab_pipeline_state = self.load_one_tma_tile(
+                    tma_atoms=tuple(atom[0] for atom in tma_atoms), active_cluster_layouts=preferred_layouts,
+                    tma_tensors=tma_tensors, real_tensors=real_tensors, kernel_extension=kernel_extension,
+                    token_offset=token_offset, token_count=token_count, multicast_masks=multicast_masks,
+                    work_tile=work_tile, ab_pipeline=ab_pipeline, ab_pipeline_state=ab_pipeline_state,
+                )
+        else:
+            ab_pipeline_state = self.load_one_tma_tile(
+                tma_atoms=tma_atoms, active_cluster_layouts=preferred_layouts,
+                tma_tensors=tma_tensors, real_tensors=real_tensors, kernel_extension=kernel_extension,
+                token_offset=token_offset, token_count=token_count, multicast_masks=multicast_masks,
+                work_tile=work_tile, ab_pipeline=ab_pipeline, ab_pipeline_state=ab_pipeline_state,
+            )
+
+        return ab_pipeline_state
+
+    def mma_setup(self, tmem_allocator, wait_alloc: bool = True) -> dict:
+        """Per-launch part of ``run_mma``: fragments over this GEMM's SMEM layouts, SF TMEM views and S2T copies.
+
+        Plain Python, inlined into the jitted caller; returns the keyword arguments of ``mma_tile``.
+        ``wait_alloc``: wait for the TMEM allocation (a kernel driving several GEMMs waits once)."""
         tiled_mma = self.make_tiled_mma()
         tiled_mma_bkeep = None
         tiled_mma_breuse = None
@@ -1058,7 +1077,8 @@ class BlockScaledMoeWgradMainloop(KernelComponent):
         fragment_a = tiled_mma.make_fragment_A(self.a_smem_tensor)
         fragment_b = tiled_mma.make_fragment_B(self.b_smem_tensor)
 
-        tmem_allocator.wait_for_alloc()
+        if wait_alloc:
+            tmem_allocator.wait_for_alloc()
         accumulator_pointer = tmem_allocator.retrieve_ptr(self.acc_dtype)
         accumulator_base = cute.make_tensor(accumulator_pointer, self.accumulator_mma_layout_staged)
 
@@ -1102,103 +1122,135 @@ class BlockScaledMoeWgradMainloop(KernelComponent):
             self.num_sf_windows_per_ab_stage * sf_copies_per_window
         )
 
+        return dict(
+            tiled_mma=tiled_mma, tiled_mma_bkeep=tiled_mma_bkeep, tiled_mma_breuse=tiled_mma_breuse,
+            fragment_a=fragment_a, fragment_b=fragment_b, accumulator_base=accumulator_base, tmem_sfa=tmem_sfa,
+            tmem_sfb=tmem_sfb, tiled_copy_sfa=tiled_copy_sfa, partitioned_smem_sfa=partitioned_smem_sfa,
+            partitioned_tmem_sfa=partitioned_tmem_sfa, tiled_copy_sfb=tiled_copy_sfb,
+            partitioned_smem_sfb=partitioned_smem_sfb, partitioned_tmem_sfb=partitioned_tmem_sfb,
+            sf_copies_per_window=sf_copies_per_window,
+        )
+
+    @cute.jit
+    def mma_tile(
+        self, work_tile, ab_pipeline, ab_pipeline_state, acc_pipeline, acc_producer_state, *, tiled_mma,
+        tiled_mma_bkeep, tiled_mma_breuse, fragment_a, fragment_b, accumulator_base, tmem_sfa, tmem_sfb,
+        tiled_copy_sfa, partitioned_smem_sfa, partitioned_tmem_sfa, tiled_copy_sfb, partitioned_smem_sfb,
+        partitioned_tmem_sfb, sf_copies_per_window,
+    ):
+        """MMA of one work tile into the next accumulator stage. Returns (ab_pipeline_state, acc_producer_state)."""
+        k_tile_count = work_tile.k_tile_count
+        accumulator_stage_index = acc_producer_state.index
+
+        if self.is_leader_cta:
+            accumulator = accumulator_base[(None, None, None, accumulator_stage_index)]
+            full_status = cutlass.Boolean(1)
+            next_ab_pipeline_state = ab_pipeline_state.clone()
+            next_ab_pipeline_state.advance()
+            if k_tile_count > 0:
+                full_status = ab_pipeline.consumer_try_wait(ab_pipeline_state)
+                acc_pipeline.producer_acquire(acc_producer_state)
+
+            for k_tile_index in cutlass.range(k_tile_count, unroll=1):
+                ab_pipeline.consumer_wait(ab_pipeline_state, full_status)
+                next_full_status = cutlass.Boolean(1)
+                if k_tile_index + 1 < k_tile_count:
+                    next_full_status = ab_pipeline.consumer_try_wait(next_ab_pipeline_state)
+
+                sf_stage_index = ab_pipeline_state.index
+
+                if cutlass.const_expr(not self.enable_breuse and self.num_sf_windows_per_ab_stage == 1):
+                    # One SF window per stage: stage every scale factor, then one MMA call
+                    # covers the whole K of the stage.
+                    s2t_stage_coord = (None, None, None, None, sf_stage_index)
+                    cute.copy(tiled_copy_sfa, partitioned_smem_sfa[s2t_stage_coord], partitioned_tmem_sfa)
+                    cute.copy(tiled_copy_sfb, partitioned_smem_sfb[s2t_stage_coord], partitioned_tmem_sfb)
+                    tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile_index != 0)
+                    ab_stage_coord = (None, None, None, ab_pipeline_state.index)
+                    cute.gemm(
+                        tiled_mma,
+                        accumulator,
+                        [fragment_a[ab_stage_coord], tmem_sfa],
+                        [fragment_b[ab_stage_coord], tmem_sfb],
+                        accumulator,
+                    )
+                else:
+                    # Stage one SF window, then issue one MMA per instruction K block and
+                    # per M repeat. With B reuse the two repeats share one B operand: bkeep
+                    # fills the collector buffer, breuse consumes it. SFA is per repeat (the
+                    # repeat mode of the S2T copy stays free, so one copy stages both), SFB
+                    # is shared.
+                    for sf_window_index in cutlass.range_constexpr(self.num_sf_windows_per_ab_stage):
+                        for copy_k in cutlass.range_constexpr(sf_copies_per_window):
+                            source_copy_k = sf_window_index * sf_copies_per_window + copy_k
+                            s2t_source_coord = (None, None, None, source_copy_k, sf_stage_index)
+                            s2t_destination_coord = (None, None, None, copy_k)
+                            cute.copy(
+                                tiled_copy_sfa,
+                                partitioned_smem_sfa[s2t_source_coord],
+                                partitioned_tmem_sfa[s2t_destination_coord],
+                            )
+                            cute.copy(
+                                tiled_copy_sfb,
+                                partitioned_smem_sfb[s2t_source_coord],
+                                partitioned_tmem_sfb[s2t_destination_coord],
+                            )
+
+                        for window_k_block in cutlass.range_constexpr(self.num_mma_instructions_per_sf_window):
+                            stage_k_block = (
+                                sf_window_index * self.num_mma_instructions_per_sf_window + window_k_block
+                            )
+                            accumulate = k_tile_index != 0 if stage_k_block == 0 else True
+                            b_coord = (None, 0, stage_k_block, ab_pipeline_state.index)
+                            for m_repeat_index in cutlass.range_constexpr(self.m_repeat):
+                                repeat_mma = tiled_mma
+                                if cutlass.const_expr(self.enable_breuse):
+                                    repeat_mma = tiled_mma_bkeep if m_repeat_index == 0 else tiled_mma_breuse
+                                repeat_mma.set(tcgen05.Field.ACCUMULATE, accumulate)
+                                repeat_accumulator = accumulator[(None, m_repeat_index, 0)]
+                                cute.gemm(
+                                    repeat_mma,
+                                    repeat_accumulator,
+                                    [
+                                        fragment_a[(None, m_repeat_index, stage_k_block, ab_pipeline_state.index)],
+                                        tmem_sfa[(None, m_repeat_index, window_k_block)],
+                                    ],
+                                    [fragment_b[b_coord], tmem_sfb[(None, 0, window_k_block)]],
+                                    repeat_accumulator,
+                                )
+
+                ab_pipeline.consumer_release(ab_pipeline_state)
+                ab_pipeline_state.advance()
+                next_ab_pipeline_state.advance()
+                full_status = next_full_status
+
+            if k_tile_count > 0:
+                acc_pipeline.producer_commit(acc_producer_state)
+
+        if k_tile_count > 0:
+            acc_producer_state.advance()
+        return ab_pipeline_state, acc_producer_state
+
+    @cute.jit
+    def run_mma(
+        self,
+        *,
+        tmem_allocator,
+        ab_pipeline,
+        ab_pipeline_state: pipeline.PipelineState,
+        acc_pipeline,
+        sched_consumer: SchedulerConsumer,
+    ) -> None:
+        """Copy scale factors to TMEM and execute block-scaled weight-gradient MMA."""
+        ctx = self.mma_setup(tmem_allocator)
         acc_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_accumulator_pipeline_stages
         )
         work_tile = sched_consumer.consume_work()
         while work_tile.is_valid_tile:
-            k_tile_count = work_tile.k_tile_count
-            accumulator_stage_index = acc_producer_state.index
-
-            if self.is_leader_cta:
-                accumulator = accumulator_base[(None, None, None, accumulator_stage_index)]
-                full_status = cutlass.Boolean(1)
-                next_ab_pipeline_state = ab_pipeline_state.clone()
-                next_ab_pipeline_state.advance()
-                if k_tile_count > 0:
-                    full_status = ab_pipeline.consumer_try_wait(ab_pipeline_state)
-                    acc_pipeline.producer_acquire(acc_producer_state)
-
-                for k_tile_index in cutlass.range(k_tile_count, unroll=1):
-                    ab_pipeline.consumer_wait(ab_pipeline_state, full_status)
-                    next_full_status = cutlass.Boolean(1)
-                    if k_tile_index + 1 < k_tile_count:
-                        next_full_status = ab_pipeline.consumer_try_wait(next_ab_pipeline_state)
-
-                    sf_stage_index = ab_pipeline_state.index
-
-                    if cutlass.const_expr(not self.enable_breuse and self.num_sf_windows_per_ab_stage == 1):
-                        # One SF window per stage: stage every scale factor, then one MMA call
-                        # covers the whole K of the stage.
-                        s2t_stage_coord = (None, None, None, None, sf_stage_index)
-                        cute.copy(tiled_copy_sfa, partitioned_smem_sfa[s2t_stage_coord], partitioned_tmem_sfa)
-                        cute.copy(tiled_copy_sfb, partitioned_smem_sfb[s2t_stage_coord], partitioned_tmem_sfb)
-                        tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile_index != 0)
-                        ab_stage_coord = (None, None, None, ab_pipeline_state.index)
-                        cute.gemm(
-                            tiled_mma,
-                            accumulator,
-                            [fragment_a[ab_stage_coord], tmem_sfa],
-                            [fragment_b[ab_stage_coord], tmem_sfb],
-                            accumulator,
-                        )
-                    else:
-                        # Stage one SF window, then issue one MMA per instruction K block and
-                        # per M repeat. With B reuse the two repeats share one B operand: bkeep
-                        # fills the collector buffer, breuse consumes it. SFA is per repeat (the
-                        # repeat mode of the S2T copy stays free, so one copy stages both), SFB
-                        # is shared.
-                        for sf_window_index in cutlass.range_constexpr(self.num_sf_windows_per_ab_stage):
-                            for copy_k in cutlass.range_constexpr(sf_copies_per_window):
-                                source_copy_k = sf_window_index * sf_copies_per_window + copy_k
-                                s2t_source_coord = (None, None, None, source_copy_k, sf_stage_index)
-                                s2t_destination_coord = (None, None, None, copy_k)
-                                cute.copy(
-                                    tiled_copy_sfa,
-                                    partitioned_smem_sfa[s2t_source_coord],
-                                    partitioned_tmem_sfa[s2t_destination_coord],
-                                )
-                                cute.copy(
-                                    tiled_copy_sfb,
-                                    partitioned_smem_sfb[s2t_source_coord],
-                                    partitioned_tmem_sfb[s2t_destination_coord],
-                                )
-
-                            for window_k_block in cutlass.range_constexpr(self.num_mma_instructions_per_sf_window):
-                                stage_k_block = (
-                                    sf_window_index * self.num_mma_instructions_per_sf_window + window_k_block
-                                )
-                                accumulate = k_tile_index != 0 if stage_k_block == 0 else True
-                                b_coord = (None, 0, stage_k_block, ab_pipeline_state.index)
-                                for m_repeat_index in cutlass.range_constexpr(self.m_repeat):
-                                    repeat_mma = tiled_mma
-                                    if cutlass.const_expr(self.enable_breuse):
-                                        repeat_mma = tiled_mma_bkeep if m_repeat_index == 0 else tiled_mma_breuse
-                                    repeat_mma.set(tcgen05.Field.ACCUMULATE, accumulate)
-                                    repeat_accumulator = accumulator[(None, m_repeat_index, 0)]
-                                    cute.gemm(
-                                        repeat_mma,
-                                        repeat_accumulator,
-                                        [
-                                            fragment_a[(None, m_repeat_index, stage_k_block, ab_pipeline_state.index)],
-                                            tmem_sfa[(None, m_repeat_index, window_k_block)],
-                                        ],
-                                        [fragment_b[b_coord], tmem_sfb[(None, 0, window_k_block)]],
-                                        repeat_accumulator,
-                                    )
-
-                    ab_pipeline.consumer_release(ab_pipeline_state)
-                    ab_pipeline_state.advance()
-                    next_ab_pipeline_state.advance()
-                    full_status = next_full_status
-
-                if k_tile_count > 0:
-                    acc_pipeline.producer_commit(acc_producer_state)
-
-            if k_tile_count > 0:
-                acc_producer_state.advance()
+            ab_pipeline_state, acc_producer_state = self.mma_tile(
+                work_tile, ab_pipeline, ab_pipeline_state, acc_pipeline, acc_producer_state, **ctx)
             work_tile = sched_consumer.consume_work()
-
         acc_pipeline.producer_tail(acc_producer_state)
 
 

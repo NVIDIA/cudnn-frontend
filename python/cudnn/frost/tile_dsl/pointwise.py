@@ -609,6 +609,21 @@ def vec_fma_pair(vec, a, c, N):
     return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
 
 
+def vec_mul_vec_pair(a, b, N):
+    """``mul.rn.f32x2(a, b)`` per element pair of two ``N``-element fp32 Vectors: one rounding per element."""
+    assert N % 2 == 0, f"vec_mul_vec_pair: N={N} must be even"
+    paired_ty = _ir.VectorType.get([N // 2, 2], T_.f32())
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    pa = vector.shape_cast(paired_ty, a.ir_value())
+    pb = vector.shape_cast(paired_ty, b.ir_value())
+    result = pa
+    for i in range(N // 2):
+        x = vector.extract(pa, dynamic_position=[], static_position=[i])
+        y = vector.extract(pb, dynamic_position=[], static_position=[i])
+        result = vector.insert(_packed_f32x2(nvvm_ops.mul_packed_f32x2, x, y), result, dynamic_position=[], static_position=[i])
+    return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
+
+
 def vec_fma_vec_pair(a, b, c):
     """``fma.rn.f32x2(a, b, c)`` on three 2-element fp32 Vectors: one explicit FFMA2, never left to contraction."""
     if _PACKED_RES_FIRST:
@@ -1684,3 +1699,59 @@ def min_xorsign_abs_f32(a: cutlass.Float32, b: cutlass.Float32) -> cutlass.Float
     it changes no code; a kernel carries it when its stream follows a reference that clamps.  NaN operands are outside the
     contract.  The instruction needs PTX ISA 7.2 and a target of compute capability 8.6 or newer."""
     return inline_ptx("min.xorsign.abs.f32 $0, $1, $2;", write_only_types=[cutlass.Float32], read_only_args=[a, b])
+
+
+# exp2 landing: P without MUFU or an FP32 P.  For x = log2(p) (<= 8) one fma.rn.f32x2 against the subnormal
+# multiplier 2^-139 puts round(1024 * x + bias) in the bits of an FP32 subnormal, which read as an FP16 pattern
+# is c * 2^x with a linear mantissa: c stays within [0.965, 1.025] (a 52-unit bias shift centres the linear
+# mantissa's 0..6.2 % excess; the factor cancels in the softmax because the row sum uses the same values).
+# A saturating u16 pack takes x < -15 to +0, and a masked -inf too.  The idea is TRT-LLM DeCo-Attention's I-ExpCast.
+LAND_SCALE_BITS = 0x00000400  # 2^-139
+LAND_BIAS_BITS = 0x00003BCC  # (15 * 1024 - 52) * 2^-149: centres the landing error on 1
+
+
+def exp2_land_e4m3x16(vals):
+    """16 FP32 ``x`` -> (four words of four E4M3 bytes holding 2^x, one f16x2 word with the lane-pair sums).
+
+    Element 2k sits in the low byte/half of its word.  The f16 sum is exact enough for the softmax
+    denominator (each term <= 2^8, sixteen terms <= 4096)."""
+    assert len(vals) == 16, f"exp2_land_e4m3x16: expected 16 values, got {len(vals)}"
+    body = [
+        "{ .reg .b64 pa, pz, pA, pB; .reg .b32 z0, z1, w<8>, s<8>; .reg .b16 lo, hi; "
+        f"mov.b32 z0, 0f{LAND_SCALE_BITS:08X}; mov.b64 pA, {{z0, z0}}; mov.b32 z0, 0f{LAND_BIAS_BITS:08X}; mov.b64 pB, {{z0, z0}}; "
+    ]
+    for k in range(8):
+        body.append(f"mov.b64 pa, {{${5 + 2 * k}, ${6 + 2 * k}}}; fma.rn.f32x2 pz, pa, pA, pB; mov.b64 {{z0, z1}}, pz; cvt.pack.sat.u16.s32 w{k}, z1, z0; ")
+    for j in range(4):
+        body.append(f"cvt.rn.satfinite.e4m3x2.f16x2 lo, w{2 * j}; cvt.rn.satfinite.e4m3x2.f16x2 hi, w{2 * j + 1}; mov.b32 ${j}, {{lo, hi}}; ")
+    body.append(
+        "add.rn.f16x2 s0, w0, w1; add.rn.f16x2 s1, w2, w3; add.rn.f16x2 s2, w4, w5; add.rn.f16x2 s3, w6, w7; "
+        "add.rn.f16x2 s4, s0, s1; add.rn.f16x2 s5, s2, s3; add.rn.f16x2 $4, s4, s5; }"
+    )
+    *words, ssum = inline_ptx(
+        "".join(body),
+        write_only_types=[cutlass.Int32] * 5,
+        read_only_args=list(vals),
+    )
+    return cutlass.Vector.from_elements(tuple(words), cutlass.Int32), ssum
+
+
+@cute.jit
+def f16x2_sum_to_f32_pair(word_a, word_b):
+    """Two f16x2 words (f16 lane sums) -> FP32 pair (even lane, odd lane) of their sum."""
+    return inline_ptx(
+        "{ .reg .b32 s; .reg .b16 l, h; add.rn.f16x2 s, $2, $3; mov.b32 {l, h}, s; cvt.f32.f16 $0, l; cvt.f32.f16 $1, h; }",
+        write_only_types=[cutlass.Float32, cutlass.Float32],
+        read_only_args=[word_a, word_b],
+    )
+
+
+def exp2_land_chunk64(chunk_x):
+    """16 words of E4M3 P and the FP32 row-sum pair (even, odd lane) of one 64-column chunk of shifted log2 scores."""
+    groups = [exp2_land_e4m3x16(tuple(cutlass.Float32(chunk_x[16 * g + i]) for i in range(16))) for g in (0, 1, 2, 3)]
+    words = [w[j] for w, _ in groups for j in (0, 1, 2, 3)]
+    sums = [sm for _, sm in groups]
+    p01 = f16x2_sum_to_f32_pair(sums[0], sums[1])
+    p23 = f16x2_sum_to_f32_pair(sums[2], sums[3])
+    pair = cutlass.Vector.from_elements((p01[0] + p23[0], p01[1] + p23[1]), cutlass.Float32)
+    return cutlass.Vector.from_elements(tuple(words), cutlass.Int32), pair

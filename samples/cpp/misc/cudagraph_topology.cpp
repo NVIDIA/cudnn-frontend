@@ -1919,6 +1919,10 @@ TEST_CASE("186 G07: failure paths keep ownership and do not disturb the caller g
     ev("[186][G07b] update against a foreign graph code=" +
        std::to_string(static_cast<int>(foreign_update.get_code())) + " message=" + foreign_update.get_message());
     REQUIRE(foreign_update.is_bad());
+    // The refusal must not leave a CUDA runtime error pending on this thread, where a later call in the caller (or
+    // in cuDNN) would report it as its own failure.
+    REQUIRE(cudaGetLastError() == cudaSuccess);
+    REQUIRE(foreign_update.get_code() == fe::error_code_t::INVALID_VALUE);
     REQUIRE(count_nodes(foreign_graph) == 1);
     CUDA_CHECK(cudaGraphDestroy(foreign_graph));
     ev("[186][G07b] PASS foreign graph rejected and left untouched");

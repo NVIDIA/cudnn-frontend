@@ -19,6 +19,8 @@ jax = pytest.importorskip("jax")
 ml_dtypes = pytest.importorskip("ml_dtypes")
 import jax.numpy as jnp
 
+pytestmark = pytest.mark.cpu_only_test
+
 
 def make_jax_inputs(m=256, n=256, k=128, experts=2):
     """Plausible (physical-layout) inputs; rejection fires before shape validation."""

@@ -44,6 +44,7 @@ def _strategy_device(arch=100, name="NVIDIA B200", sm_count=148):
     return DeviceProperties(arch=arch, name=name, sm_count=sm_count, l2_bytes=132644864)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_every_cost_profile_lies_inside_the_published_planner_envelope():
     """``tile_config`` publishes the planner's shape envelope (``PLANNER_MN_BOUNDS`` / ``PLANNER_K_BOUNDS`` / ``PLANNER_MAX_BATCH``, the
@@ -84,6 +85,7 @@ def calibrated_device(request):
     return _strategy_device()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype,block_size,sf_dtype", [("fp4_e2m1", 16, "fp8_e4m3"), ("fp4_e2m1", 32, "fp8_e8m0"), ("fp8_e4m3", 32, "fp8_e8m0")])
 def test_block_scale_joint_profile_and_legal_geometry(calibrated_device, dtype, block_size, sf_dtype):
@@ -117,6 +119,7 @@ def test_block_scale_joint_profile_and_legal_geometry(calibrated_device, dtype, 
     assert len(planning.select_strategies(chain, baseline, device=device, probe=lambda chain, config: None)) == 8
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_block_scale_cost_accounts_for_padded_scale_storage_and_staging():
     from cudnn.gemm.frost.planning import cost_features, split_candidates
@@ -132,6 +135,7 @@ def test_block_scale_cost_accounts_for_padded_scale_storage_and_staging():
     assert list(split_candidates(chain, config)) == [1, 2, 3, 4, 5]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "a_dtype,b_dtype", [("fp4_e2m1", "fp4_e2m1"), ("fp8_e4m3", "fp8_e4m3"), ("fp8_e5m2", "fp8_e5m2"), ("fp8_e4m3", "fp8_e5m2"), ("fp8_e5m2", "fp8_e4m3")]
@@ -173,6 +177,7 @@ def test_block_scale_profiles_share_widths_and_preserve_unmeasured_paths(calibra
     assert all(planning.profile_for(chain, baseline, _strategy_device(arch=arch)) is None for arch in (103, 110, 120))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("input_dtype,output_dtype", [("bf16", "fp16"), ("fp16", "bf16"), ("fp16", "fp16")])
 def test_same_bit_widths_share_strategy_parameters(calibrated_device, input_dtype, output_dtype):
@@ -193,6 +198,7 @@ def test_same_bit_widths_share_strategy_parameters(calibrated_device, input_dtyp
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("a_dtype", ["fp8_e4m3", "fp8_e5m2"])
 @pytest.mark.parametrize("b_dtype", ["fp8_e4m3", "fp8_e5m2"])
@@ -220,6 +226,7 @@ def test_fp8_formats_share_parameters_but_not_integer_accumulation(calibrated_de
     assert profile_for(integer, config, device) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "arch,pipeline,name,calibrated",
@@ -247,6 +254,7 @@ def test_strategy_profiles_do_not_alias_gpu_arch_and_pipeline(arch, pipeline, na
     assert (profile_for(_plain_strategy_chain(), config, _strategy_device(arch, name)) is not None) == calibrated
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_strategy_device_facts_follow_build_device(monkeypatch):
     from cudnn.frost import device
@@ -264,6 +272,7 @@ def test_strategy_device_facts_follow_build_device(monkeypatch):
     assert current_device_properties() is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_joint_candidates_include_every_integer_and_both_orientations(calibrated_device):
     from cudnn.gemm.frost.planning import candidate_configs, profile_for
@@ -279,6 +288,7 @@ def test_joint_candidates_include_every_integer_and_both_orientations(calibrated
     assert replace(baseline, split_k_slices=13) in configs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("K,batch,maximum", [(64, 1, 1), (129, 1, 3), (1024, 1, 16), (16384, 1, 32), (16384, 24000, 2), (16384, 60000, 1)])
 def test_split_candidates_respect_k_tiles_and_grid_z(K, batch, maximum):
@@ -289,6 +299,7 @@ def test_split_candidates_respect_k_tiles_and_grid_z(K, batch, maximum):
     assert list(split_candidates(chain, config)) == list(range(1, maximum + 1))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dtype_width_changes_k_partition_and_input_traffic_only():
     from cudnn.gemm.frost.planning import cost_features, split_candidates
@@ -308,6 +319,7 @@ def test_dtype_width_changes_k_partition_and_input_traffic_only():
     assert list(split_candidates(integer, config)) == [1]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_candidate_geometry_preserves_pipeline_and_mma_k_width():
     from cudnn.gemm.frost.planning import candidate_configs, profile_for
@@ -321,6 +333,7 @@ def test_candidate_geometry_preserves_pipeline_and_mma_k_width():
     assert {cfg.mma_tile_k_bytes for cfg in configs} == {64}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_strategy_cost_counts_cluster_padding_batch_and_integer_k():
     from cudnn.gemm.frost.planning import cost_features
@@ -337,6 +350,7 @@ def test_strategy_cost_counts_cluster_padding_batch_and_integer_k():
     assert small_cache.partial_cache_mb == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_strategy_cost_uses_transformed_output_layout():
     from cudnn.gemm.frost.fusion_ir import swap_ab
@@ -350,6 +364,7 @@ def test_strategy_cost_uses_transformed_output_layout():
     assert original.input_mb == swapped.input_mb
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_joint_selection_reuses_support_probe_on_original_chain():
     from cudnn.gemm.frost.planning import select_strategy
@@ -369,6 +384,7 @@ def test_joint_selection_reuses_support_probe_on_original_chain():
     assert any(c.split_k_slices == 4 for c in seen)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_joint_selection_does_not_hide_probe_bugs():
     from cudnn.gemm.frost.planning import select_strategy
@@ -380,6 +396,7 @@ def test_joint_selection_does_not_hide_probe_bugs():
         select_strategy(_plain_strategy_chain(), select_config(128, 128, 1), device=_strategy_device(), probe=probe)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", [103, 110, 120])
 def test_uncalibrated_architecture_preserves_existing_recommendation(arch):
@@ -394,6 +411,7 @@ def test_uncalibrated_architecture_preserves_existing_recommendation(arch):
     assert select_strategies(_plain_strategy_chain(), baseline, device=_strategy_device(arch), probe=probe) == [baseline]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_shortlist_covers_strategies_and_keeps_first_choice():
     from cudnn.gemm.frost.planning import profile_for, rank_candidates, select_strategies, select_strategy
@@ -411,6 +429,7 @@ def test_shortlist_covers_strategies_and_keeps_first_choice():
     assert configs[1:] == [cfg for _, cfg in ranked]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_shortlist_returns_only_supported_configs_without_padding():
     from cudnn.gemm.frost.planning import select_strategies
@@ -434,6 +453,7 @@ def test_shortlist_returns_only_supported_configs_without_padding():
         select_strategies(chain, baseline, device=_strategy_device(), probe=probe)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_strategy_profile_preserves_unmeasured_graph_paths(calibrated_device):
     from cudnn.gemm.frost.fusion_ir import FusionOp, OutputSpec
@@ -458,6 +478,7 @@ def test_strategy_profile_preserves_unmeasured_graph_paths(calibrated_device):
     assert all(profile_for(view, baseline, calibrated_device) is None for view in outside)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_shared_width_profile_does_not_override_dtype_support(monkeypatch):
     from cudnn.gemm.frost import kernel_registry, planning
@@ -519,6 +540,7 @@ def test_both_compilers_delegate_joint_selection_but_replay_and_dynamic_bypass_i
     assert shape_facts == [True, True]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("family", ["sm100", "sm120"])
 @pytest.mark.parametrize("dynamic,override", [(False, False), (False, True), (True, False), (True, True)])
@@ -584,6 +606,7 @@ def test_joint_planner_runs_real_support_gates(monkeypatch, batch, M, N, K):
         assert by_name(config.name) == config
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_swap_ab_is_a_named_tile_config_option():
     base = by_name("CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma")
@@ -594,6 +617,7 @@ def test_swap_ab_is_a_named_tile_config_option():
     assert as_pipeline(swapped, "sm120").swap_ab is True
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_swap_ab_transforms_the_fusion_ir_without_moving_storage():
     from cudnn.gemm.frost.fusion_ir import FusionChain, FusionOp, MatmulSpec, OutputSpec, TensorRef, swap_ab
@@ -618,6 +642,7 @@ def test_swap_ab_transforms_the_fusion_ir_without_moving_storage():
     assert not swapped.mainloop_a_ops and swapped.mainloop_b_ops == chain.mainloop_a_ops
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("block_scale", [False, True])
 def test_analytic_selection_is_always_runnable(block_scale):
@@ -632,6 +657,7 @@ def test_analytic_selection_is_always_runnable(block_scale):
                     assert cfg.cta_tile_m % 128 == 0 and cfg.cta_tile_n % 128 == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_omitting_k_is_accepted():
     """K is optional for callers that do not have it to hand: the small-K bias goes
@@ -645,6 +671,7 @@ def test_omitting_k_is_accepted():
                     assert cfg.cga_size_m % 2 == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_multi_gemm_budget_and_constraints():
     """One selection path, but the multi-GEMM support constraints still hold: the N
@@ -658,6 +685,7 @@ def test_multi_gemm_budget_and_constraints():
             assert cfg.cta_group == 1, "multi-GEMM is 1ctamma-only"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("M", [384, 768, 1408])
 def test_terminal_quant_strategy_can_select_one_cta(M):
@@ -668,6 +696,7 @@ def test_terminal_quant_strategy_can_select_one_cta(M):
     assert by_name(config.name) is config
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_force_cta_group_rejects_invalid_or_unsupported_values():
     """Invalid overrides and a 2-CTA multi-GEMM request fail explicitly."""
@@ -723,6 +752,7 @@ def _block_scaled_chain(*, M, N=5120, K=2048, batch=1, quantized=True, moe_group
     return FusionChain(matmul=matmul, block_scale=block_scale, moe=moe, quants=quants, output_specs=[output])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("tokens", [1, 8, 9, 16, 17, 32])
 @pytest.mark.parametrize("shapes_fixed", [False, True])
@@ -745,6 +775,7 @@ def test_small_m_block_scale_plan_uses_token_width_and_one_wave(tokens, shapes_f
     assert GemmKnobs.from_public(GemmKnobs.from_config(chosen).to_public()).to_config() == chosen
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("shapes_fixed,extra", [(False, 0), (False, 1), (True, 8192)])
 def test_small_m_override_rule_bounds_weight_tiles(shapes_fixed, extra):
@@ -761,6 +792,7 @@ def test_small_m_override_rule_bounds_weight_tiles(shapes_fixed, extra):
         assert selected.swap_ab and selected.cta_tile_n >= 8
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("shapes_fixed", [False, True])
 def test_small_m_other_gpus_retain_incumbent_and_offer_candidate(shapes_fixed):
@@ -776,6 +808,7 @@ def test_small_m_other_gpus_retain_incumbent_and_offer_candidate(shapes_fixed):
     assert planning.select_strategy(chain, baseline, device=device, shapes_fixed=shapes_fixed, probe=lambda chain, config: None) == baseline
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("K", [256, 512, 768, 1024, 8192])
 def test_small_m_split_k_respects_k_tiles(K):
@@ -789,6 +822,7 @@ def test_small_m_split_k_respects_k_tiles(K):
     assert 1 <= selected.split_k_slices <= max(1, k_tiles) and not selected.cluster_k_reduce
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("reject", ["candidate", "baseline", "both", "bug"])
 def test_small_m_plan_support_probe_and_fallback(reject):
@@ -817,6 +851,7 @@ def test_small_m_plan_support_probe_and_fallback(reject):
             assert len(selected) == 1 and selected[0].swap_ab
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("case", ["plain", "large_m", "batch", "moe", "quant", "fake_sf", "compact_sf", "n_major_b", "sm103", "sm120"])
 def test_small_m_rule_preserves_other_paths(case):
@@ -899,6 +934,7 @@ def test_non_quantizing_graph_keeps_default_cta_policy(monkeypatch):
     assert config.cta_group == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_n_major_b_lifts_the_n_tile():
     """N-major B is TMA-loaded a swizzle group at a time, so the per-CTA N extent must
@@ -910,6 +946,7 @@ def test_n_major_b_lifts_the_n_tile():
             assert cfg.cta_tile_n % (group_elems * cfg.cta_group) == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_new_pipeline_must_register_its_hardware_facts():
     """A family that registers a config class but forgets a per-pipeline table
@@ -936,6 +973,7 @@ def _dense_fp8_chain(M, N, K):
     return replace(chain, matmul=replace(chain.matmul, a_dtype="fp8_e4m3", b_dtype="fp8_e4m3"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "m,n,k", [(256, 256, 256), (512, 4096, 8192), (1000, 17408, 4096), (4096, 17408, 4096), (16, 32, 256), (129, 10240, 1024), (8192, 8192, 8192)]
@@ -961,6 +999,7 @@ def test_dense_fp8_auto_pick_keeps_the_k_width_select_config_chose(monkeypatch, 
     assert (config.cta_tile_mn, config.cga_size_mn, config.cta_group) == (pick.cta_tile_mn, pick.cga_size_mn, pick.cta_group)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dense_fp8_auto_pick_takes_the_64_byte_mma_k_inside_its_envelope(monkeypatch):
     """The 64-byte-K form is still TAKEN where it belongs (a machine-filling 128-tall pair on
@@ -1009,6 +1048,7 @@ def _same_geometry(config, name):
     return replace(config, split_k_slices=1) == replace(by_name(name), split_k_slices=1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("N,K", _SM120_DECODE_GEMMS)
 @pytest.mark.parametrize("M", [1, 6, 24, 32])
@@ -1033,6 +1073,7 @@ def test_uncalibrated_sm120_part_plans_the_small_m_block_scale_tile(M, N, K):
     assert GemmKnobs.from_public(GemmKnobs.from_config(chosen).to_public()).to_config() == chosen
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_small_m_rule_leaves_calibrated_and_other_parts_byte_identical():
     """The rule is scoped to an uncalibrated CC 12.x part: the RTX PRO 6000 keeps its cost profile AND its 128-row small-M pick, a
@@ -1095,6 +1136,7 @@ def test_sm120_small_m_rule_leaves_calibrated_and_other_parts_byte_identical():
         planning.select_strategies(decode, baseline, device=rtx5090, shapes_fixed=True, probe=lambda c, cfg: (_ for _ in ()).throw(RuntimeError("probe bug")))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", [120, 121])
 @pytest.mark.parametrize("N,K", _SM120_DECODE_GEMMS)
@@ -1141,6 +1183,7 @@ def _sm120_fp8_baseline(M, N, K, sm_count=170):
     return select_config(M, N, 1, K=K, b_elem_bytes=1, sm_count=sm_count, _pipeline="sm120")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("M", [1, 2, 4, 6, 8, 16])
 @pytest.mark.parametrize("a_dtype,b_dtype", _SM120_FP8_PAIRS)
@@ -1170,6 +1213,7 @@ def test_uncalibrated_sm120_part_plans_the_16_row_tile_for_small_m_fp8(M, a_dtyp
     assert chosen.name not in {config.name for config in CATALOG} and by_name(chosen.name) == chosen
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_small_m_fp8_rule_leaves_wide_shapes_calibrated_and_other_parts_byte_identical():
     """The fp8 rule is scoped to an uncalibrated CC 12.x part and to the GEMMs that need split-K to fill it: the wide-N fp8 GEMMs (128 and 112
@@ -1247,6 +1291,7 @@ def test_sm120_small_m_fp8_rule_leaves_wide_shapes_calibrated_and_other_parts_by
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("sm_count", [170, 188, 84])
 @pytest.mark.parametrize(
@@ -1271,6 +1316,7 @@ def test_sm120_small_m_fp8_split_k_fills_one_wave_on_any_sm_count(sm_count, N, K
     assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=lambda c, cfg: None) == [config, baseline]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", [120, 121])
 @pytest.mark.parametrize("M", [1, 8, 16])
@@ -1310,6 +1356,7 @@ def test_sm120_compiler_plans_the_small_m_fp8_tile_through_its_real_gates(monkey
     assert (dynamic.pipeline, dynamic.split_k_slices) == ("sm120", 1) and not _same_geometry(dynamic, planning._SM120_SMALL_M_FP8_GEOMETRY)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_small_m_rules_gate_on_the_cc_12_x_family_not_the_exact_sm_version():
     """Both rules key on ``family_for_arch`` (every SM 12.x -> the sm120 tree) and on ``_calibrated`` (a profile keyed on the exact SM version
@@ -1336,6 +1383,7 @@ def test_sm120_small_m_rules_gate_on_the_cc_12_x_family_not_the_exact_sm_version
     assert planning._sm120_small_m_fp8_config(chain, baseline, replace(cc121, arch=103), True) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("a_dtype,b_dtype", _SM120_FP8_PAIRS)
 def test_sm120_small_m_fp8_k_floor_matches_the_compiler_auto_split_k(a_dtype, b_dtype):
@@ -1361,6 +1409,7 @@ def test_sm120_small_m_fp8_k_floor_matches_the_compiler_auto_split_k(a_dtype, b_
         assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=accept) == expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_small_m_fp8_override_shape_hedge_flips_at_the_weight_tile_bound():
     """An override-shape graph takes the block-scale rule's weight-grid hedge at the same constant: a grid of exactly

@@ -33,9 +33,17 @@ from cudnn.sdpa.bwd.config_sm120 import (
     padded_head_dims as _sm120_padded_head_dims,
 )
 from cudnn.sdpa.fwd.api_dsl import WorkspaceCarver, _torch_stream_context, ws_align
+from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
 from cudnn.sdpa.fwd import config_sm80 as _fwd_config_sm80
 
 from .kernels.sm120.f16_fused.contract import KERNEL_FILE as _SM120_KERNEL_FILE
+
+
+def _positive_in_fp32(scale: float) -> bool:
+    from cudnn.sdpa.graph_analyzer import attn_scale_positive_in_fp32
+
+    return attn_scale_positive_in_fp32(scale)
+
 
 _SM120_DTYPE_QKV_CODE = {
     torch.bfloat16: DTYPE_BF16,
@@ -95,6 +103,7 @@ class SdpaBwdDsl(APIBase):
         max_total_seq_len_kv: Optional[int] = None,
         thd_stats_token_major: bool = False,
         thd_stats_head_stride: Optional[int] = None,
+        runtime_scale: bool = False,
     ) -> None:
         super().__init__()
         self._warn_experimental_api()
@@ -120,6 +129,8 @@ class SdpaBwdDsl(APIBase):
         self.window_size_right = None if window_size_right is None else int(window_size_right)
         self.deterministic = bool(deterministic)
         self.scale_softmax = scale_softmax
+        # The graph binds attn_scale as a tensor: its value, sign included, arrives only at execute.
+        self.runtime_scale = bool(runtime_scale)
         self.tile_m = None if tile_m is None else int(tile_m)
         self.tile_n = None if tile_n is None else int(tile_n)
         self.seq_kv_lens_present = bool(seq_kv_lens_present)
@@ -263,10 +274,6 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
         self._value_error_if(
             h_q % h_kv != 0,
             f"SM120 DSL SDPA backward requires H_q to be a multiple of H_kv (GQA / MQA); got H_q={h_q}, H_kv={h_kv}",
-        )
-        self._value_error_if(
-            d_v > d_qk,
-            f"SM120 DSL SDPA backward requires D_QK >= D_V (MLA-style rectangular head dims); got D_QK={d_qk}, D_V={d_v}",
         )
         self._value_error_if(
             d_qk % 8 != 0 or _sm120_padded_head_dim(int(d_qk)) is None,
@@ -473,6 +480,8 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
         if self._compiled_kernel is not None:
             return
 
+        from cudnn.frost.pdl import graph_pdl_default
+
         params = Sm120TemplateParams(
             dtype_qkv=_SM120_DTYPE_QKV_CODE[self.dtype],
             is_causal=self.is_causal,
@@ -491,7 +500,10 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
             dbias_present=self.dbias_desc is not None,
             bias_is_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             dbias_is_fp32=self.dbias_desc is not None and self.dbias_desc.dtype == torch.float32,
+            use_pdl=graph_pdl_default(),
+            signed_scale=self.runtime_scale or not _positive_in_fp32(self.scale_softmax),
         )
+        self._signed_scale = params.signed_scale
         self._k_mod = _load_sm120_kernel_module(params)
         self._compiled_kernel = self._k_mod.compile(
             compute_capability=self.compute_capability,
@@ -584,6 +596,9 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
 
         if self._compiled_kernel is None:
             raise RuntimeError("SdpaBwdDslSm120 kernel is not compiled")
+        # The positive-scale kernel multiplies after the mask: a scale <= 0 would turn a masked -inf into +inf or NaN.
+        if scale_softmax is not None and not self._signed_scale and not _positive_in_fp32(scale_softmax):
+            raise ValueError(f"scale_softmax = {scale_softmax}: this plan was compiled for a positive scale_softmax; compile it with the scale it runs")
 
         from cudnn.sdpa.fwd.prepared import facts_of_tensor
         from .prepared import ROLES, execute
@@ -1451,24 +1466,8 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
                 deterministic=self.deterministic,
             ),
         )
-        if self._lse_stride is not None or self.thd:
+        if self._lse_stride is not None or self.thd or not self._d64_body:
             self._use_d64 = False  # preserve the dense, packed-Stats selection boundary
-        self._smem_levers = None
-        from cudnn.sdpa.native_sm80 import smem_budget_bytes
-
-        budget = smem_budget_bytes(self._device_cc)
-        if budget is not None and not self._use_d64 and "qo_stages" not in dict(getattr(self, "_native_template_overrides", ())):
-            from cudnn.sdpa.bwd.config_sm80 import default_levers, levers_within_budget, pipeline_smem_bytes
-
-            levers = levers_within_budget(self.flavor_d_qk, self.flavor_d_v, budget, has_rope=self._has_rope)
-            self._not_implemented_error_if(
-                levers is None,
-                f"SM80 backward at D_QK={self.flavor_d_qk}/D_V={self.flavor_d_v} needs "
-                f"{pipeline_smem_bytes(self.flavor_d_qk, self.flavor_d_v, 1, False, has_rope=self._has_rope)} bytes of shared memory per CTA; "
-                f"cc {self._device_cc[0]}.{self._device_cc[1]} provides {budget}",
-            )
-            if levers != default_levers(self.flavor_d_qk):
-                self._smem_levers = levers
         from .prepared_sm80 import native_decline_reason
 
         reason = native_decline_reason(self)
@@ -1486,6 +1485,7 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
         self._value_error_if(reason is not None, f"{reason} on {device}")
 
     _native_flavor_dims = _SM80_BWD_FLAVOR_DIMS
+    _d64_body = True  # False on a row that owns the two-subgroup body alone
 
     def _check_native_tiles(self):
         self._value_error_if(self.tile_m is not None or self.tile_n is not None, "SM80 BPROP wires no tile knobs; tile_m/tile_n must be unset")
@@ -1527,7 +1527,6 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
             deterministic=self.deterministic,
             thd_varlen=self.thd,
             sched_policy=sched,
-            **({"qo_stages": self._smem_levers[0], "dq_smem_coalesce": self._smem_levers[1]} if self._smem_levers else {}),
             **dict(getattr(self, "_native_template_overrides", ())),
         )
         # RoPE preconditions the old backward() asserted (the params validator
@@ -2076,13 +2075,16 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
 
     @staticmethod
     def _bshd_physical_ok(desc: TensorDesc) -> bool:
-        """True when a logical-BHSD desc sits on compact BSHD storage.
+        """True when a THD desc is addressable as packed BSHD rows.
 
-        Same predicate the SM120 adapter uses; defined here rather than shared
-        because this row retains the compact packed-token contract.
+        Same rule as the row gate in ``engines.mismatch`` (a view into a wider per-token record, e.g. the K or V
+        slice of an interleaved ``[T, 2, H, D]`` buffer, is served at its own token stride). The batch stride is
+        not consulted: the prepared geometry rebuilds it from the token stride.
         """
-        b, h, s, d = (int(x) for x in desc.shape)
-        return tuple(int(x) for x in desc.stride) == (s * h * d, d, h * d, 1)
+        _, h, _, d = (int(x) for x in desc.shape)
+        stride = tuple(int(x) for x in desc.stride)
+        head_ok = h == 1 or stride[1] == d
+        return stride[3] == 1 and head_ok and stride[2] >= h * d and stride[2] % 8 == 0
 
     def _initialize_implementation(self) -> None:
         q_shape = tuple(int(x) for x in self.q_desc.shape)  # logical BHSD
@@ -2275,7 +2277,7 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
             total += 2 * ws_align(_kv_rows * self.h_q * self.head_dim_qk * self._bpe)
         if self.thd and self._thd_ro_spec:
             total += ws_align(9 * self.batch_size * 8)  # the Int64 [9, B] token origins the setup launch materializes
-        return total
+        return total + WORKSPACE_SLACK  # the prepared host rounds the caller's base up to WORKSPACE_ALIGNMENT
 
     # --- stage-2 template selection -------------------------------------------
     # The row's name: the spec's, the prepared artifact's symbol (``frost_<name>_prepared``, Rule 6) and the launch

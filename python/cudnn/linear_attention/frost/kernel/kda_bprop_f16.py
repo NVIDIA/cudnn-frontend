@@ -146,6 +146,7 @@ from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b, swizzle_xor_32b
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.pointwise import (
     sigmoid,
+    sigmoid2,
     f16x2_to_f32,
     fadd2,
     ffma2,
@@ -156,8 +157,9 @@ from cudnn.frost.tile_dsl.pointwise import (
 )
 
 from ..common.residual import residual_operand, residual_pair
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
@@ -1677,8 +1679,12 @@ def compute0_warp_group(
     if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
         channel_active = lane_idx < cutlass.Int32(channel_rows)
         channel_dim = cg0_warp * channel_rows + lane_idx % channel_rows
-    cg0_a_log_exp = cutlass.Float32(1.0)
-    cg0_dt_bias_value = cutlass.Float32(0.0)
+    # Keep the gate defaults and scale in registers for packed PTX.
+    gate_zero = opaque_f32_zero()
+    gate_one = gate_zero + cutlass.Float32(1.0)
+    gate_scale_log2 = gate_one * cutlass.Float32(cfg.gate_scale_log2)
+    cg0_a_log_exp = gate_one
+    cg0_dt_bias_value = gate_zero
     nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
     tmem_base = tmem_base_holder.load()
     tmem_col = tmem_base & 0xFFFF
@@ -1725,7 +1731,7 @@ def compute0_warp_group(
                     if token_idx < batch_seqlen:
                         beta_value = mBeta[batch_start + token_idx, head_idx].to(cutlass.Float32)
                         if cutlass.const_expr(cfg.beta_sigmoid):
-                            beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                            beta_value = sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)
                     sBeta_raw[beta_stage * cfg.b_t + lane_idx] = beta_value
                 bars.mb_beta_ready[beta_stage].arrive()
 
@@ -1762,14 +1768,12 @@ def compute0_warp_group(
                 token_idx0 = chunk_idx * cutlass.Int32(cfg.b_t) + row0
                 token_idx1 = chunk_idx * cutlass.Int32(cfg.b_t) + row1
                 if cutlass.const_expr(cfg.safe_gate):
-                    if token_idx0 < batch_seqlen:
-                        gate0 = gate_scale(cfg, cg0_a_log_exp * (gate0 + cg0_dt_bias_value))
-                    else:
-                        gate0 = cutlass.Float32(0.0)
-                    if token_idx1 < batch_seqlen:
-                        gate1 = gate_scale(cfg, cg0_a_log_exp * (gate1 + cg0_dt_bias_value))
-                    else:
-                        gate1 = cutlass.Float32(0.0)
+                    y0, y1 = fadd2(gate0, gate1, cg0_dt_bias_value, cg0_dt_bias_value)
+                    z0, z1 = fmul2(cg0_a_log_exp, cg0_a_log_exp, y0, y1)
+                    sig0, sig1 = sigmoid2(z0, z1)
+                    g_log0, g_log1 = fmul2(sig0, sig1, gate_scale_log2, gate_scale_log2)
+                    gate0 = g_log0 if token_idx0 < batch_seqlen else cutlass.Float32(0.0)
+                    gate1 = g_log1 if token_idx1 < batch_seqlen else cutlass.Float32(0.0)
                 else:
                     if token_idx0 < batch_seqlen:
                         gate0 = gate_scale(cfg, gate0)

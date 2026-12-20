@@ -491,6 +491,18 @@ class INode {
         return {-1, {}};
     }
 
+    // An SDPA forward with one query row (decode); Graph::create_execution_plans reads it.
+    virtual bool
+    is_single_row_sdpa_forward() const {
+        return false;
+    }
+
+    // A per-tensor FP8 SDPA (forward or backward) with a dropout probability, 0 included; Graph reads it to decline.
+    virtual bool
+    is_fp8_dropout_sdpa() const {
+        return false;
+    }
+
     std::shared_ptr<Tensor_attributes> matmul(std::shared_ptr<Tensor_attributes>,
                                               std::shared_ptr<Tensor_attributes>,
                                               Matmul_attributes);

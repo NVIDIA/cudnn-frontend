@@ -29,6 +29,8 @@ class SdpaBwdBinder : private FixedSdpaOperands {
     // Native SM80 and large-head chains write gradients directly. Their declared address sets must be
     // disjoint, including after rebinding raw graph pointers. Bounding spans
     // alone cannot distinguish legal interleaved Q/K/V gradient storage.
+    // When any gradient is bound below its declared capacity, every gradient is checked here on every
+    // row: the launch guards see only that gradient's first element.
     struct Output {
         size_t index;
         int64_t block, period = 0;
@@ -41,6 +43,7 @@ class SdpaBwdBinder : private FixedSdpaOperands {
     int64_t workspace_bytes_;
     double scale_;
     bool scale_log2_, length_form_;
+    std::vector<int64_t> runtime_ints_;  // framed before the stream (BwdLaunchSpec.runtime_ints)
 
     int64_t
     numel(const NativeOperandView &f) const {
@@ -61,9 +64,14 @@ class SdpaBwdBinder : private FixedSdpaOperands {
         return true;
     }
 
+    static int64_t
+    bound_extent(const Operand &op, const NativeOperandView &f) {
+        return op.required < op.bytes && f.observed_bytes >= 0 ? std::min(op.bytes, f.observed_bytes) : op.bytes;
+    }
+
     bool
-    overlaps(const Output &a, int64_t ap, const Output &b, int64_t bp) const {
-        if (end(ap, operands_[a.index].bytes) <= bp || end(bp, operands_[b.index].bytes) <= ap) return false;
+    overlaps(const Output &a, int64_t ap, int64_t abytes, const Output &b, int64_t bp, int64_t bbytes) const {
+        if (end(ap, abytes) <= bp || end(bp, bbytes) <= ap) return false;
         const auto period = std::gcd(a.period, b.period);
         if (period > 0) {
             auto delta = bp % period - ap % period;
@@ -116,13 +124,23 @@ class SdpaBwdBinder : private FixedSdpaOperands {
           workspace_bytes_(py::cast<int64_t>(spec.attr("workspace_bytes"))),
           scale_(py::cast<double>(spec.attr("scale"))),
           scale_log2_(py::cast<bool>(spec.attr("scale_log2"))),
-          length_form_(py::cast<bool>(spec.attr("length_form"))) {
+          length_form_(py::cast<bool>(spec.attr("length_form"))),
+          runtime_ints_(py::cast<std::vector<int64_t>>(py::getattr(spec, "runtime_ints", py::tuple()))) {
         if (workspace_bytes_ < 0 || device_ < 0) invalid("invalid fixed backward workspace or device");
         const auto roles = py::cast<std::vector<std::string>>(spec.attr("roles"));
         const auto ops   = py::cast<py::tuple>(spec.attr("operands"));
         if (roles.size() < ops.size() || declared.size() < ops.size()) invalid("invalid backward operand declarations");
         operands_.reserve(ops.size());
         carriers_.reserve(ops.size());
+        bool bucketed = false;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const auto value = ops[i];
+            if (!value.is_none() && (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv") &&
+                py::hasattr(value, "min_span")) {
+                const auto min_span = py::cast<int64_t>(value.attr("min_span"));
+                bucketed |= min_span >= 0 && min_span < py::cast<int64_t>(value.attr("span"));
+            }
+        }
         for (size_t i = 0; i < ops.size(); ++i) {
             const auto value = ops[i];
             Carrier carrier;
@@ -140,8 +158,9 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             add_operand(roles[i], value, declared[i]);
             if (!value.is_none() && py::cast<int64_t>(value.attr("itemsize")) != operands_.back().bits / 8)
                 invalid("operand dtype and element width disagree");
-            if ((name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" || name_ == "sdpa_bwd_sm107_d512") &&
-                !value.is_none() && (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv")) {
+            if (!value.is_none() &&
+                (name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" || name_ == "sdpa_bwd_sm107_d512" || bucketed) &&
+                (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv")) {
                 auto shape   = py::cast<std::vector<int64_t>>(value.attr("shape"));
                 auto strides = py::cast<std::vector<int64_t>>(value.attr("strides"));
                 if (shape.size() > 4 || shape.size() != strides.size()) invalid("invalid gradient geometry");
@@ -228,10 +247,13 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             // B+1 prefix includes one more live element than the graph's B lengths.
             const auto bytes = !raw_storage && !f.shape.empty() && !carrier.allowed_numels.empty()
                                    ? multiply(elements, op.bits / 8)
-                                   : op.bytes;
+                                   : op.required;
             if (f.observed_bytes >= 0 && f.observed_bytes < bytes)
                 invalid(op.name + " backing storage is too small for the bound length form");
-            const auto operand_end = end(f.pointer, bytes);
+            // The live extent: a port bound below its declared capacity (``required`` < ``bytes``) occupies the storage
+            // it was bound with, not the one element its admission needs.
+            const auto live_bytes  = op.required < op.bytes ? std::max(bytes, bound_extent(op, f)) : bytes;
+            const auto operand_end = end(f.pointer, live_bytes);
             if (workspace_bytes_ > 0 && workspace < operand_end && f.pointer < workspace_end)
                 invalid("caller workspace overlaps " + op.name);
             frame.append(py::int_(f.pointer));
@@ -240,7 +262,11 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             for (size_t j = i + 1; j < outputs_.size(); ++j) {
                 const auto &a = outputs_[i];
                 const auto &b = outputs_[j];
-                if (overlaps(a, facts[a.index].pointer, b, facts[b.index].pointer))
+                // A port bound below its declared capacity (``required`` < ``bytes``) is bounded by the storage it was
+                // bound with.
+                const auto abytes = bound_extent(operands_[a.index], facts[a.index]);
+                const auto bbytes = bound_extent(operands_[b.index], facts[b.index]);
+                if (overlaps(a, facts[a.index].pointer, abytes, b, facts[b.index].pointer, bbytes))
                     invalid(operands_[a.index].name + " overlaps " + operands_[b.index].name);
             }
         }
@@ -251,6 +277,7 @@ class SdpaBwdBinder : private FixedSdpaOperands {
         if (length_form_)
             frame.append(
                 py::int_(length_form));  // Graph declarations bind B lengths; standalone also accepts B+1 prefixes.
+        for (auto value : runtime_ints_) frame.append(py::int_(value));
         frame.append(py::int_(stream));
         return py::tuple(frame);
     }
@@ -273,6 +300,7 @@ init_sdpa_bwd_binding(py::module_ &m) {
     py::class_<SdpaBwdBinder>(m, "_SdpaBwdBinder")
         .def(py::init<const py::object &, const py::tuple &>())
         .def_prop_ro_static("supports_zero_workspace", [](py::object) { return true; })
+        .def_prop_ro_static("supports_runtime_ints", [](py::object) { return true; })
         .def("bind",
              &SdpaBwdBinder::bind,
              py::arg("pack"),

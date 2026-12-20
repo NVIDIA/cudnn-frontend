@@ -24,9 +24,9 @@ Current D512 quantized backward declaration limits are documented in [SM100/SM10
 `sdpa_fwd_sm90_d64_one_wg` (20539) owns the existing nonpaged native D64
 FP16/BF16 subset. `sdpa_fwd_sm90_f16_three_wg` (20540) owns the existing
 64 x 64 tile domain: exact D64 paged KV, wider native heads and bounded
-head envelopes, and unsplit, unpaged packed THD 192×128 MLA with a single FP32 `score_max` row output.
+head envelopes, with the same dense/THD/paged/split/packing restrictions.
 `sdpa_fwd_sm90_d128_multi_q` (20541) owns the dedicated dense 128 x 128
-D128 pipeline and the 128 x 64 dense MLA score-max pipeline (Dqk=192, Dv=128). Each public record fixes its body; shared binding, caching
+D128 pipeline. Each public record fixes its body; shared binding, caching
 and launch services remain common.
 
 Legacy ID 20517 is retired, reserved and never reused. Old recipes must
@@ -392,7 +392,9 @@ row max (the sink folded in as one more column) and the row-sum of `exp(s − ma
 the two operands the LSE is built from, so `Stats = score_max + ln(score_sum_exp)`
 to fp32 rounding; a keyless row reads `−inf` / `0` (with a sink `sink_logit` / `1`),
 `stats_use_log2` leaves them untouched. Dense, unsplit, unpaged plans of the 2-CTA
-prefill tile. On dense graphs SM90 serves `score_max` alone or alongside Stats on its three-warpgroup tile and on the dedicated 128 x 64 MLA tile. Packed THD 192×128 on the three-warpgroup tile serves `score_max` alone. The graph-level contract and the masked-row conventions of the other
+prefill tile on those architectures. [SM90](support/sm90.md) also serves a dense
+`score_max` with optional Stats and nonpaged packed score outputs with shared
+row-statistic offsets (unsplit FP16/BF16 forward). The graph-level contract and the masked-row conventions of the other
 implementations are in `docs/operations/Attention.md`.
 
 **An explicit `attn_scale = 0`** (`zero_scale`) is a zero scale (uniform P), never the 1/sqrt(d) default.
@@ -591,18 +593,7 @@ plan time · — not applicable · ⁿ footnote.
 ## SM90 (Hopper, cc 9.0 exactly)
 
 Engines: **20539** native D64, **20540** three-WG split-output, and **20541**
-dedicated D128. Engine 20540 stores optional FP32 `score_max` directly from its sign-aware row extrema on dense,
-unsplit, unpaged FP16/BF16 graphs (including 192×128 MLA). Sinks count as an extra key for live queries.
-A trimmed dense query or keyless row without a sink receives −∞.
-For packed THD 192×128, the same engine writes either Stats or `score_max` through its packed FP32 row port.
-Each sequence uses the output’s own offsets and live Q length. Token-major and head-major packing are supported.
-For causal packed MLA with `score_max`, engine 20540 also offers plain LPT. It dispatches high query tiles
-first across heads and sequences while retaining the THD grid and the within-row reduction order.
-The heuristic prefers LPT for plain causal MLA with at least 2048 declared query positions and at most 128 query heads.
-Packed score-max plans with at least 256 head/query-tile pairs in the declared Q extent use a two-CTA-per-SM launch bound. Smaller problems retain the larger register budget per CTA.
-Engine 20541 also serves this output at Dqk=192, Dv=128 for dense full or causal prefill, optionally with Stats.
-One CTA computes 128 query rows in two independent 64-row warpgroups and streams keys in 64-token tiles.
-Bias, explicit lengths, windows, sinks, packing and split KV are outside this MLA specialization. The three engines are default candidates ranked using the retained historical
+dedicated D128. All are default candidates ranked using the retained historical
 SM90 policy and `placement._place_sm90_f16`; ID 20517 is retired.
 Dense and THD execute through the shared prepared pointer binder; graph shape/stride
 overrides remain unsupported. The scheduler keeps its declared batch and dense
@@ -633,8 +624,7 @@ a dedicated D128 template (#378), described after the D64 specialization below:
 |---|---|
 | D64 | exact (64,64) nonpaged, with the narrower feature domain below; paged uses the D128 body |
 | D128 | [64,128]; exact (64,64) nonpaged retains its dedicated row domain |
-| D192/V128 | Exact dense unsplit MLA with score_max, native contraction and output widths |
-| D256 | [128,256], using the smaller native tile when applicable |
+| D256 | [128,256], using D128 when both dimensions fit there |
 | D512 | (256,512] |
 
 D192/V128 therefore uses D256; D120/V72 uses D128. Mixed pairs outside these
@@ -773,14 +763,14 @@ The following are **declined, pending**:
 | Tight-tail dense layouts outside `dense_flex` | Shared eligibility; native declaration |
 | THD PackGQA and THD split-KV | Shared eligibility; native declaration |
 | Head-major THD data, including `S_max == 1` | Shared eligibility where detectable; native declaration always |
-| THD with `SCHED_LPT_L2`, or `SCHED_LPT` outside causal packed MLA score_max | Shared scheduler domain and native declaration |
+| THD with `SCHED_LPT` or `SCHED_LPT_L2` | Native declaration at build |
 
 Explicit records stay partial: `{}` exports `{}` before and after build.
 The adapter defaults to unpacked execution. Dense causal and right-widened
 declarations take LPT_L2 while one KV head's K+V (`S_kv·(D_QK+D_V)·2` bytes)
 fits 50 MiB and LPT above it, the shared SM100/SM120 rule; others take NATURAL. Heuristics use the shared
 ordering (for example, 8/2 GQA packs first at `S_q=32`, unpacked first at `S_q=1024`), and
-causal packed MLA score_max additionally offers plain LPT. Requested values remain unchanged; public
+THD offers NATURAL/unpacked only. Requested values remain unchanged; public
 float and string knob keys follow shared integer coercion. Tiles are 64/64, plus
 128/128 at exact (128, 128) (the dedicated D128 template, offered unpacked and
 unsplit and proposed first where it serves the graph),
@@ -1267,7 +1257,7 @@ MMA as d=512.
 | **Decode tile** (decode + MTP; f16/bf16, dense or paged: d128 `S_q · PACK_G ≤ 128`ᵈᵗ, d256 `S_q · G` within the routed rowsᵈ) | ❌ (prefill tile) | ✅ᵈ⁶⁴ **native** (f16/bf16; an explicit cga2 runs the prefill tile) | ✅ᵈᵗ **native** | ❌ (prefill tile) | ✅ᵈ (d256 decode tile, swap-AB) | ❌ (prefill tile) | — |  —  |
 | Paged KV cache (`paged_attention_k/v_table` + padding mask)ᵖ | via the native d64 flavorᵗ⁰ | ✅ᵖ f16 + fp8 (native d64; mxfp8 d64 is unpaged) | ✅ᵖ f16 + fp8 + mxfp8 | ✅ᵖ f16 + mxfp8 (native (192, 128)) | ✅ᵖ ᵈ f16 + fp8 + mxfp8 | ✅ᵖ f16 + fp8 + mxfp8 (native 512; (256, 512] envelope; FP8 dense Q only) | ❌ |  ❌  |
 | Fused epilogue gate (sdpa virtual `O_v` → `mul(O_v, sigmoid(G))`; the SM107 rows serve it, see the SM107 table) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |  ❌  |
-| Index-list sparse attention (QSA: per-query lists of 4-token blocks + the open tail; frontend-only, the SM100 / SM103 / SM107 engine behind `cudnn.ops.qsa_backward` and `qsa_indexed_backward` (`QSA/_backward.py` launching the kernels of `QSA/kernels/bprop_sm100.py`, and on SM107 the dense pair and key-major kernels of `QSA/kernels/bprop_sm107.py`), no graph form) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | bf16 ✅ (SM100, SM103 and SM107, cc 10.0 / 10.3 / 10.7; 24 Q / 2 KV heads, 12 Q / 1 KV head or 6 Q / 1 KV head (the two- and four-way tensor-parallel shards; the 6-head shard pads the 12-row query tiles; CuTe DSL CUDA 13 compiler required), any softmax scale, one sequence or packed sequences (`cu_seqlens` of the indexed entry, `tok_base` of the bitmap entry) of `T <= 349525` rows (`699050` at 12 / 1, `1398101` at 6 / 1); blocks may start anywhere and the key bounds may cut them, keys after the query within `hi` are attended, a query past the dense prefix holds at most 513 blocks (a longer list contributes nothing and its dQ is NaN); with `deterministic=True` the gradients repeat bitwise for fixed inputs and a fixed packed layout; no context parallel) |
+| Index-list sparse attention (QSA: per-query lists of 4-token blocks + the open tail; frontend-only, the SM100 / SM103 / SM107 engine behind `cudnn.ops.qsa_backward` and `qsa_indexed_backward` (`QSA/_backward.py` launching the kernels of `QSA/kernels/bprop_sm100.py`, and on SM107 the dense pair and key-major kernels of `QSA/kernels/bprop_sm107.py`), no graph form) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | bf16 / fp16 ✅ (SM100, SM103 and SM107, cc 10.0 / 10.3 / 10.7; 24Q/2KV, 12Q/1KV and 6Q/1KV for Qwen3.8-Flash-Next, 16Q/2KV and 8Q/1KV for Qwen4-35B-A3B; indexed backward and one-KV bitmap backward require the CuTe DSL CUDA 13 compiler, any softmax scale, one sequence or packed sequences (`cu_seqlens` of the indexed entry, `tok_base` of the bitmap entry) of `T * Hq * 256 <= INT32_MAX`; blocks may start anywhere and the key bounds may cut them, keys after the query within `hi` are attended, a query past the dense prefix holds at most 513 blocks (a longer list contributes nothing and its dQ is NaN); with `deterministic=True` the gradients repeat bitwise for fixed inputs and a fixed packed layout; no context parallel) |
 
 ᵗ⁰ **The 32-wide small tile on SM100 / SM103 (`sm100/prefill_d128_f16.py` at `d_flavor = 32`; `config_sm100.make_cfg_d32`).** The SM100 twin
 of the Rubin small tile (ᵗ in the SM107 table), landed 2026-10-13 as the first step of the small-tile port: the f16/bf16 d128 FILE at `TILE_K =
@@ -3550,7 +3540,7 @@ THD graphs.
 | d=64 quantized THD; d=64 MXFP8 paged / split-KV | SM100/SM103 (`thd_d_shapes` of both quantized rows, the MXFP8 row's `paged_d_shapes` / `split_d_shapes`, mirrored by `check_support`); every d=64 MXFP8 graph on SM107 (exact-shape gates) |
 | Bias forward | SM90; on SM120 every flavor except dense exact D128 FP16/BF16 unsplit, unpacked prefill (ᵇ); on SM100 / SM103 every flavor except the f16/bf16 32- / 64-wide tiles (ᵗ⁰: the resident row-block up to S_kv 256 / 320 at the 32-wide tile's cga1 (TILE_N 128 / 64), 128 at the 64-wide tile's cga2 and 192 at its cga1 at TILE_N 64, the 2- / 3-stage streamed ring above the block at any S_kv, the one-batch-entry item); on SM107 every flavor except the f16/bf16 32- / 64-wide tiles, which serve it as a resident row-block up to S_kv 768 / 384 (the 32- / 64-wide tile; the (n, n+1) pair work item for a batch-broadcast bias on >= 2 flattened batch rows at cga1) or 384 / 128 (cga1) / 256 (cga2) for a per-batch bias, a single row or a requested cga2 (the one-batch-entry item) together with the per-key `kv_mask` in its BOOLEAN or additive (io dtype / fp32 vector) form (ᵗᵇ; the `kv_mask` ALONE has no S_kv bound there -- nothing is staged) -- above the block the same tiles stream the bias as a 2- / 3-stage per-kv-tile ring (any S_kv; a per-batch bias at the 64-wide tile above 256 on cga2 only), the d128 / d192 / d256 / d512 flavors decline; a compact bias at S_kv % 8 != 0 declines (TMA stride rule; pad the row stride) |
 | Forward with more than 65535 heads, or batch × split_kv (#1573) | every arch: CUDA caps `gridDim.y/z` at 65535 and `SCHED_POLICY=NATURAL` launches heads and batch × split_kv there, so `mismatch` (`launch_grid_mismatch`) declines a NATURAL set and the heuristic re-emits each unsplit set under LPT (flat grid). Declined outright: a flavor whose scheduler domain is NATURAL only, the d256 decode tile past 65535 batch (batch on `gridDim.y` under every policy), ragged graphs on SM80 / SM90 (3-D grid under every policy) and split_kv > 1 past 65535 heads or batch (the combine launches both on `gridDim.y/z` under every policy); the packed THD split combine launches only heads on `gridDim.y`, so it is declined past 65535 heads only. Measured 2026-10-11, cuDNN 9.27, b or h = 65536: NATURAL fails to launch on B200 (d64 / d128, prefill and `S_q = 1`), A100 (d64 / d128) and H100 (d512); LPT and LPT_L2 match the fp64 reference (max error ≤ 5.3e-4) |
-| Score side outputs (`score_max` / `score_sum_exp`) outside the f16/bf16 d128 prefill flavor — the d192×d128 / d256 / d512 files, the decode tiles (`cga = 1`), THD, paged KV, `split_kv > 1`, the native SM100 d64 flavor, every quantized row | every arch (the d128 f16/bf16 FPROP on SM100 / SM103 / SM107 serves them, ˢᶜ; SM107 d ≤ 64 through its d128 flavor, ᵗ); SM80 / SM120 entirely; SM90 serves `score_max` on dense unsplit engine 20540, packed unsplit 192×128 MLA on 20540, and dense 192×128 MLA on 20541 |
+| Score side outputs (`score_max` / `score_sum_exp`) outside the f16/bf16 d128 prefill flavor — the d192×d128 / d256 / d512 files, the decode tiles (`cga = 1`), THD, paged KV, `split_kv > 1`, the native SM100 d64 flavor, every quantized row | every arch (the d128 f16/bf16 FPROP on SM100 / SM103 / SM107 serves them, ˢᶜ; SM107 d ≤ 64 through its d128 flavor, ᵗ); SM80 / SM90 / SM120 entirely |
 | Dropout, ALiBi, `block_mask`, `score_mod` | every arch, both passes |
 | Paged KV cache | SM120 serves half widths divisible by eight through128 on unsplit prefill tiles or through256 on M16/M32 decode tiles with optional split-KV, with dense Q (independent K/V tables and HND/NHD pools, equal pool capacities); SM107 serves half THD D128/D256 with or without an attention sink, plus decode-shaped dense-Q half d256 graphs (`S_q · G` within the Rubin route ᵐᵗᵖ: ≤ 16, the 32-column tile, a packed MTP step of two token units; sink included) on the d256 decode tile (ᵈʳ) (other dense paged queries and the d192×128 / d512 half pools stay declined there) and MXFP8 pools on D128 / D256 with dense queries (`page_size % 128`, 128 / 256 / 384 / 512 validated, HND / NHD, sinks compose; THD queries over MXFP8 pools and the d192×d128 / d512 MXFP8 pools are the SM107 follow-ups below); otherwise every arch except SM100/SM103 forward on f16/bf16 d128 / d192×d128 / d256 / d512, per-tensor FP8 d64 / d128 / d256 / d512 and MXFP8 on every native flavor (see ᵖ); FP8 D512 THD queries (dense Q is served on SM100/SM103/SM107), MXFP8 pools with unreordered SF or page_size < 128 (page 64 included: a 64-row page cannot hold an F8_128x4 atom set, so a product page-64 contract needs a different SF encoding, not a half-page re-addressing of a 128-declared pool), THD queries over MXFP8 pools, packed (ragged-offset) block tables everywhere (THD queries over f16/bf16 pools ARE served — see ᵖ); THD queries over per-tensor FP8 pools, a block-scaled O (`sf_o`) over FP8 and MXFP8 pools |
 | Fused epilogue gate (`O * sigmoid(G)` tail) | every arch and flavor except SM107 d256 f16/bf16, per-tensor FP8 and MXFP8, exact (256, 256), dense / unsplit / non-PackGQA / non-paged -- plus, f16/bf16 only, the d256 decode tile's split (`S_q · G` within the Rubin route ᵐᵗᵖ: ≤ 16 rows on the 16-column tile, (16, 32] on the 32-column tile, a packed MTP step of up to two token units; split_kv ≥ 2; not with execute-time shape overrides -- the combine binds G to the declared (B, H_q, S_q, D_v)), whose combine applies the gate over a dense or paged cache, packed or not (see the SM107 table, ᵈʳ) |

@@ -13,7 +13,7 @@ cutlass = pytest.importorskip("cutlass", minversion="4.6.2")
 from cutlass import cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _KERNEL_DIR = Path(__file__).resolve().parents[4] / "python/cudnn/gemm/cutedsl/dense/proj_rope_mxfp8"
 
@@ -22,6 +22,7 @@ _KERNEL_DIR = Path(__file__).resolve().parents[4] / "python/cudnn/gemm/cutedsl/d
     "variant,weight_order",
     [("", (0, 1)), ("", (1, 0)), ("_bf16in", (0, 1)), ("_bf16in", (1, 0)), ("_mxfp8in", (1, 0))],
 )
+@pytest.mark.host_only(100)
 def test_projection_rope_kernel_compiles(variant, weight_order, monkeypatch):
     # Importing a decorated kernel never evaluates its device body. Compile the
     # real host entry to cover allocator lookups and scheduler serialization.

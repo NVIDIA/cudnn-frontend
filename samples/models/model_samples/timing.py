@@ -18,7 +18,8 @@ The **text path** is timed where it runs: **render** = chat messages to prompt t
 produced token, inside the loop, so with whatever the step left in the processor's caches.  With a checkpoint's template and
 tokenizer the first call of a process pays for caches the library builds; the same call repeated is printed beside it.
 The **first token** line states the prefill route: while the prompt goes through the decode step, one step per token, its
-time is not a time to first token of record.
+time is not a time to first token of record.  Of a prompt that was fed in prompt passes the line names the route and the
+parts; while every block of a pass is a reference chain that time is no time to first token of record either.
 
 The GPU side comes from one **traced pass**: the first steps of the run are replayed from a zero state under the PyTorch
 profiler with kernel activity records only (no CPU-side records, so the pass adds little to a step).  A step of this loop
@@ -286,7 +287,7 @@ class Report:
         ``drafter``: such a session has a drafter, so its steps are whole steps of speculative decoding.  Its report then
         has the acceptance lines (from ``accepted``: the count every step kept; ``scheduled``: some step verified drafted
         tokens of its caller's, so nothing was measured), the bytes of such a step (``bytes`` at the step's tokens and
-        ``pass_bytes``, a draft pass's), and says why no rate is printed while the drafter runs on reference blocks."""
+        ``pass_bytes``, a draft pass's), and says why no rate is printed while blocks of the drafter run on reference chains."""
         self.tag, self.reduced, self.tokens, self.draft_tokens = tag, reduced, tokens, draft_tokens
         self.drafter = drafter
         self.accepted: List[int] = []  # of every step: the drafted tokens it kept
@@ -295,6 +296,7 @@ class Report:
         self.text_path: Dict[str, float] = {}
         self.prompt_tokens = 0
         self.prefill_route = "decode step"
+        self.prefill_parts = ""  # of a prompt fed in prompt passes: its parts, as the session names them (``loop.parts_text``)
         self.prefill_seconds = 0.0
         self.clock = StepClock()
         self.calls_per_step = 0
@@ -306,6 +308,15 @@ class Report:
         #: that sequence holds as the installation states it (``None``: not stated)
         self.replayed = False
         self.launches: Optional[int] = None
+        #: of a session with a drafter whose verify steps were replays of the recorded verify step: ``(the launches of that
+        #: sequence as the installation states it, or None; the block calls of the drafter's passes, launched from Python
+        #: in every step)``; ``None`` where the whole step was launched from Python
+        self.mixed: Optional[tuple] = None
+        #: ... and whether the decode steps of its prompt were replays of the recorded prompt step
+        self.prompt_replayed = False
+        #: ... and, where the drafter's passes of a step were ONE replay of their recorded sequence too, the launches of that
+        #: sequence as the installation states it (0: not stated); ``None`` where the passes were launched from Python
+        self.drafted: Optional[int] = None
 
     def text(self) -> str:
         prefix = "reduced model: " if self.reduced else ""
@@ -330,10 +341,21 @@ class Report:
         behind_prompt = self.draft_tokens is not None  # ... unless the session fed its prompt through decode steps in front of them
         if several and not behind_prompt:
             lines.append(f"first token           not stated: a session of {self.tokens} tokens per sequence prefills nothing (its steps are verify steps)")
-        else:
+        elif self.prefill_parts:  # a prompt fed in prompt passes: the route and the parts, each of two tokens or more one pass
             lines.append(
-                f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens x one {'replayed ' if self.replayed else ''}step"
-                + (", each but the first behind one pass of the drafter over the position in front of it" if self.drafter else "")
+                f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens as {self.prefill_parts}"
+                + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
+            )
+        else:
+            replayed = "replayed " if self.replayed or self.prompt_replayed else ""
+            lines.append(
+                f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens x one {replayed}step"
+                + (
+                    f", each but the first behind one pass of the drafter{', launched from Python,' if self.prompt_replayed else ''} "
+                    "over the position in front of it"
+                    if self.drafter
+                    else ""
+                )
                 + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
             )
         s = self.clock.summary()
@@ -342,6 +364,22 @@ class Report:
             if self.replayed:  # one launch of the recorded sequence: the block calls of a step are inside it
                 made = (
                     "one replay" + (f" of {self.launches} launches" if self.launches is not None else " of the recorded step") + " and one host read per step"
+                )
+            elif self.mixed is not None and self.drafted is not None:  # both parts of the step are one launch of a recorded sequence each
+                held, calls = self.mixed
+                made = (
+                    "the drafter's passes as one replay"
+                    + (f" of {self.drafted} launches" if self.drafted else " of their recorded sequence")
+                    + ", then the verify step as one replay"
+                    + (f" of {held} launches" if held is not None else " of the recorded verify step")
+                    + f", and one host read per step ({calls} block calls launched from Python)"
+                )
+            elif self.mixed is not None:  # the verify step is one launch of its recorded sequence; the drafter's passes are not
+                held, calls = self.mixed
+                made = (
+                    f"the drafter's passes launched from Python ({calls} block calls), then the verify step as one replay"
+                    + (f" of {held} launches" if held is not None else " of the recorded verify step")
+                    + ", and one host read per step"
                 )
             lines.append(
                 f"steps ({len(self.clock.launch)})            {prefix}period {s['period_median']:.3f} ms median / {s['period_mean']:.3f} mean | "
@@ -361,6 +399,15 @@ class Report:
                     f"                      {prefix}{r.steps} of them replayed under the profiler: GPU busy {r.busy:.3f} ms | "
                     f"{r.kernels} kernel launches + {r.copies} copies per step"
                 )
+        elif self.trace is not None and self.mixed is not None:
+            # one GPU-busy figure with its launches, and nothing set against the period: the steps under the profiler were
+            # launched from Python block by block, the run's own verify steps were replays and are not traced
+            t = self.trace
+            lines.append(
+                f"traced pass ({t.steps})      {prefix}the first {t.steps} steps again, launched from Python under the profiler (the run's own verify "
+                f"steps were replays, which are not traced): GPU busy {t.busy:.3f} ms | {t.kernels} kernel launches + {t.copies} copies per step"
+                + (f" | behind the prompt's {self.prompt_tokens} decode steps, replayed untraced" if behind_prompt else "")
+            )
         elif self.trace is not None:
             t = self.trace
             period = s["period_median"] if s is not None else t.period
@@ -379,7 +426,7 @@ class Report:
             lines.append(f"traced pass           not available: {self.trace_missing}")
         if self.drafter:
             lines += self.acceptance()
-            lines.append("rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)")
+            lines.append("rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)")
         elif behind_prompt:  # no drafter runs: what a step keeps follows the tokens its caller drafted
             lines.append(f"rate                  not printed: the drafted tokens of these steps are their caller's ({self.tokens} tokens per sequence a step)")
         elif several:  # how many tokens a verify step keeps is its caller's: steps per second would not be tokens per second
@@ -425,7 +472,9 @@ class Report:
             bound = f"host-exposed {share:.0%} of the period: the launch path from Python bounds this step, not the GPU"
         else:
             bound = f"GPU busy {1 - share:.0%} of the period: the GPU work of this stack bounds this step, not the launch path"
-        if not self.replayed:  # of a replayed run nothing is said about what bounds a step: the two GPU-busy figures stand beside the period
+        # of a run whose steps, or whose verify steps, were replays nothing is said about what bounds a step: the GPU-busy
+        # figures stand beside the period
+        if not self.replayed and self.mixed is None:
             lines.append(f"note                  {bound}; no floor and no speed-of-light figure is printed")
         lines.extend(self.notes)
         return "\n".join(lines)

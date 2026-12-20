@@ -335,8 +335,12 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         bias_present: bool = False,
         dbias_present: bool = False,
         bias_is_fp32: bool = False,
+        signed_scale: bool = False,
     ):
         self.in_dtype = in_dtype
+        # attn_scale may be <= 0: exp2 reads the unmasked logit and the mask selects 0 after it (a masked -inf times a
+        # negative scale is +inf). Unmasked lanes run the positive variant's arithmetic.
+        self.signed_scale = bool(signed_scale)
         # causal mask
         self.is_causal = is_causal
         self.causal_top_left = bool(causal_top_left)
@@ -481,6 +485,9 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         attn_scale: cutlass.Float32,  # linear scale (dq/dk output)
         tma_dsws_desc: Optional[cutlass.GridConstant[cuda.TensorMap]],  # dS workspace store map (det_2kernel only)
     ) -> None:
+        if cutlass.const_expr(self.use_pdl):
+            # Before any global access on every warp role: the lengths, Q / K / V / dO / LSE and delta are earlier launches' outputs.
+            cute.arch.griddepcontrol_wait()
         io_dtype = self.in_dtype
         D_QK = self.d_qk
         D_V = self.d_v
@@ -825,9 +832,6 @@ class SM120FusedMultiHeadAttentionFP16Backward:
             acc_dp = cutlass.Array(cutlass.Float32, SDP_ROW_BLOCKS * SDP_COL_FRAGS * 4, alignment=16)
             acc_dq = cutlass.Array(cutlass.Float32, DQ_ROW_BLOCKS * DQ_COL_FRAGS * 4, alignment=16)
 
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
-
             # ---- main loop: q_block descending --------------------------------
             math_step = cutlass.Int32(0)
             while math_step < num_q_blocks:
@@ -923,6 +927,8 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         s1 = acc_s[off + 1]
                         s2 = acc_s[off + 2]
                         s3 = acc_s[off + 3]
+                        if cutlass.const_expr(self.signed_scale):
+                            u0, u1, u2, u3 = s0, s1, s2, s3
                         if cutlass.const_expr(self.is_causal):
                             if do_mask_causal:
                                 hi0 = r0 + diag_off + self.right_slack
@@ -962,6 +968,9 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                             if kv_a1 >= S_KV:
                                 s1 = neg_inf
                                 s3 = neg_inf
+                        if cutlass.const_expr(self.signed_scale):
+                            k0, k1, k2, k3 = s0 != neg_inf, s1 != neg_inf, s2 != neg_inf, s3 != neg_inf
+                            s0, s1, s2, s3 = u0, u1, u2, u3
                         lse0 = lse_r[row_blk * 2 + 0]
                         lse8 = lse_r[row_blk * 2 + 1]
                         if cutlass.const_expr(self.bias_present):
@@ -992,6 +1001,12 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                             p1 = cute.math.exp2(s1 * softmax_scale_log2 - lse0, fastmath=True)
                             p2 = cute.math.exp2(s2 * softmax_scale_log2 - lse8, fastmath=True)
                             p3 = cute.math.exp2(s3 * softmax_scale_log2 - lse8, fastmath=True)
+                        if cutlass.const_expr(self.signed_scale):
+                            zero = cutlass.Float32(0.0).ir_value()
+                            p0 = cutlass.Float32(arith.select(k0.ir_value(), p0.ir_value(), zero))
+                            p1 = cutlass.Float32(arith.select(k1.ir_value(), p1.ir_value(), zero))
+                            p2 = cutlass.Float32(arith.select(k2.ir_value(), p2.ir_value(), zero))
+                            p3 = cutlass.Float32(arith.select(k3.ir_value(), p3.ir_value(), zero))
                         acc_s[off + 0] = p0
                         acc_s[off + 1] = p1
                         acc_s[off + 2] = p2
@@ -1548,6 +1563,7 @@ def compile(  # noqa: A001
         bias_present=PARAMS.bias_present,
         dbias_present=PARAMS.dbias_present,
         bias_is_fp32=PARAMS.bias_is_fp32,
+        signed_scale=PARAMS.signed_scale,
     )
     if PARAMS.bias_present and bias_batch not in (1, b):
         raise ValueError(f"bias_batch must be 1 (broadcast) or B={b}; got {bias_batch}")

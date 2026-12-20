@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fixed SM90 dedicated D128 identity, with lightweight legality and geometry."""
+"""SM90 multi-Q identity (D128 and the wide geometries of config_sm90.MULTI_Q_GEOMETRY), with lightweight legality and
+geometry."""
 
 from dataclasses import dataclass, replace
 from cudnn import data_type
-from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, MLA_PREFILL_SHAPE, flavor_tiles
 
 NAME = "sdpa_fwd_sm90_d128_multi_q"
 TEMPLATE_NAME = "prefill_d128_f16"
@@ -14,9 +14,11 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 
 
 def in_domain(facts):
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_geometry
+
     return (
         facts.device_cc == (9, 0)
-        and ((facts.d_qk, facts.d_v) == (128, 128) or ((facts.d_qk, facts.d_v) == MLA_PREFILL_SHAPE and facts.has_score_max))
+        and (facts.d_qk, facts.d_v) in multi_q_geometry(facts.thd, facts.has_score_max)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
     )
@@ -33,15 +35,12 @@ class Geometry:
     cga: int = 1
     flavor: tuple = (128, 128)
     native_d64: bool = False
-
-    @classmethod
-    def for_shape(cls, d_qk, d_v):
-        return cls(kv_tile=flavor_tiles(D128_FLAVOR, (d_qk, d_v))[1])
+    runtime_scale: bool = False
 
     def canonical_knobs(self, knobs):
         return replace(
             knobs,
-            tile_m=128,
+            tile_m=self.query_tile,
             tile_n=self.kv_tile,
             cga=1,
             pack_gqa=False if knobs.pack_gqa is None else knobs.pack_gqa,
@@ -74,13 +73,27 @@ class Geometry:
         return config, None if config == expected else f"expected {expected}"
 
 
+def geometry(facts) -> Geometry:
+    """The geometry of ``facts``' head pair: D128's, or a wide pair's KV tile under its own flavor."""
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_geometry
+
+    shape = (facts.d_qk, facts.d_v)
+    geometries = multi_q_geometry(facts.thd, facts.has_score_max)
+    if shape not in geometries:
+        return Geometry()
+    # THD compiles the signed runtime-scale body; dense keeps the constant plan's kernel (positive scale only).
+    return Geometry(kv_tile=geometries[shape][0], flavor=shape, runtime_scale=facts.dynamic_scale and facts.thd)
+
+
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires SM90 FP16/BF16 with exact D128/V128, or D192/V128 with score_max"
+        return "requires exact D128/V128 or D256/V256, dense D192/V192 or THD D64/V64 or D192/V128 (THD or dense score_max) FP16/BF16 on SM90"
     if knobs is not None:
-        tile_m, tile_n = flavor_tiles(D128_FLAVOR, (facts.d_qk, facts.d_v))
-        if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
-            return f"SM90 {NAME} requires TILE_M={tile_m}, TILE_N={tile_n}"
+        kv_tile = geometry(facts).kv_tile
+        if (facts.d_qk, facts.d_v) == (128, 128) and (knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128)):
+            return "SM90 sdpa_fwd_sm90_d128_multi_q requires TILE_M=TILE_N=128"
+        if knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, kv_tile):
+            return f"SM90 sdpa_fwd_sm90_d128_multi_q requires TILE_M=128, TILE_N={kv_tile} at D{facts.d_qk}"
         if knobs.cga not in (None, 1):
             return "SM90 sdpa_fwd_sm90_d128_multi_q requires one-CTA clusters"
     return None
@@ -89,6 +102,6 @@ def mismatch(facts, knobs):
 def declaration_mismatch(facts):
     # Common band and storage diagnostics run before graph-only body limits.
     # Pack/split are already refused by this owner's declared knob domains.
-    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, multi_q_graph_decline
 
-    return d128_graph_decline(facts)
+    return d128_graph_decline(facts) if not facts.thd and (facts.d_qk, facts.d_v) == (128, 128) else multi_q_graph_decline(facts)

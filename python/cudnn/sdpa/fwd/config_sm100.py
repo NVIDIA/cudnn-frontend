@@ -192,12 +192,12 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
 
 
 def supports_dense_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h_q, h_kv, pack_gqa, cga, tile_n):
-    """Dense D64/D128 decode with all live query rows in one eight-column unit."""
+    """D64/D128 decode with all live query rows in one eight-column unit; paged KV on cc 10.7 D128 with the GQA group packed."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
         device_cc in ((10, 0), (10, 3), (10, 7))
         and shape in ((64, 64), (128, 128))
-        and not paged
+        and (not paged or (device_cc == (10, 7) and shape == (128, 128) and (pack_gqa or h_q == h_kv)))
         and not thd
         and 0 < batch_size <= 65535
         and cga == 1
@@ -286,8 +286,13 @@ def supports_thd_split_sink(d_shape, *, device_cc, fp8, thd, paged, max_q):
 
 def supports_paged_prefill_cga1(d_shape, *, device_cc, fp8, thd, paged, split_kv, max_q):
     """The two-slab D128 prefill body, distinct from its split/decode tile."""
-    # SM100 Q=1 keeps the existing ragged-Q decode/combine contract.
-    return (device_cc == (10, 7) or (device_cc == (10, 0) and max_q > 1)) and d_shape == (128, 128) and not fp8 and thd and paged and split_kv == 1
+    # SM100 / SM103 Q=1 keeps the existing ragged-Q decode/combine contract.
+    return (device_cc == (10, 7) or (device_cc in ((10, 0), (10, 3)) and max_q > 1)) and d_shape == (128, 128) and not fp8 and thd and paged and split_kv == 1
+
+
+def supports_bi_ragged_d128_thd_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, split_kv, max_q):
+    """The SM100 / SM103 batch-invariant single-Q body packs nonpaged (ragged) D128 THD queries as it packs paged ones."""
+    return device_cc in ((10, 0), (10, 3)) and max_q > 1 and d_shape == (128, 128) and not fp8 and thd and not paged and split_kv == 1
 
 
 def supports_paged_d256_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, cga, split_kv):
@@ -440,6 +445,26 @@ def paged_pool_layout(shape, strides, elem_bytes, hnd, kh, page_size, d):
     bs, ss, hs = (bound[0], bound[2], bound[1]) if hnd else bound
     need = (shape[0] - 1) * bs + (page_size - 1) * ss + (kh - 1) * hs + d
     return (bs, ss, hs), need
+
+
+def native_thd_pool_strides_ok(shape, strides, elem_bytes) -> bool:
+    """Whether the native THD binder (``pool_geometry`` in python/pygraph/sdpa_thd_binding.cpp) binds a
+    (n_pages, H_kv, page_size, D) pool: head dim contiguous, then the strides nested in storage order with the page
+    axis outermost, each stepped axis 16-byte aligned. Unlike ``paged_pool_layout``, no other axis order is accepted."""
+    pages, kh, page_size, d = (int(x) for x in shape)
+    if strides[3] != 1:
+        return False
+    hnd = strides[1] > strides[2]
+    h, seq = (page_size, kh) if hnd else (kh, page_size)
+    bs, hs, ss = strides[0], strides[2] if hnd else strides[1], strides[1] if hnd else strides[2]
+    if h == 1:
+        hs = d
+    if seq == 1:
+        ss = h * hs
+    if pages == 1:
+        bs = seq * ss
+    align = max(1, 16 // elem_bytes)
+    return hs >= d and ss >= h * hs and bs >= seq * ss and not (hs % align or ss % align or (pages > 1 and bs % align))
 
 
 def cga_tile_m(d_qk: int, cta_mma: Optional[int] = None) -> int:
@@ -2136,6 +2161,12 @@ def sm100_bias_auto_cga(
 SM100_BIAS_D_SHAPES = frozenset(
     shape for shape in SM100_F16_SMALL_D_SHAPES if any(sm100_bias_resident_tiles(shape[0], cga) > 0 for cga in SM100_SMALL_D_CGAS[shape])
 )
+
+# The shapes whose operands leave a staged block no SMEM -- the 128-wide tile, the D192/V128 multi-Q body and the D256 lookahead
+# body: the bias is read per lane from GMEM (``BIAS_MODE_GMEM``) and the per-key kv_mask stages nothing.
+SM100_GMEM_BIAS_D_SHAPES = frozenset({(128, 128), (192, 128), (256, 256)})
+# Every shape that serves a bias or a kv_mask on this line.
+SM100_MASKED_D_SHAPES = SM100_BIAS_D_SHAPES | SM100_GMEM_BIAS_D_SHAPES
 
 
 @dataclass(frozen=True)
