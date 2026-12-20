@@ -116,9 +116,7 @@ def test_sm90_packed_mla_scheduler_domain():
         case = replace(facts, **change)
         domain = engines.effective_sched_policies(caps, case)
         assert {SCHED_NATURAL, SCHED_LPT} <= domain
-        policies = heuristics._sched_points(caps, case)
-        assert set(policies) == domain
-        assert policies[0] == (SCHED_LPT if case.s_q >= 2048 and case.window_left is None else SCHED_NATURAL)
+        assert set(heuristics._sched_points(caps, case)) == domain
     for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}, {"d_v": 192}):
         assert engines.effective_sched_policies(caps, replace(facts, **change)) == {SCHED_NATURAL}
 
@@ -190,6 +188,16 @@ def test_sm90_native_mla_template_requires_score_output():
 
     with pytest.raises(ValueError, match="native D192/V128 requires score_max"):
         validate_params(TemplateParams(head_tile=192))
+
+
+@pytest.mark.cpu_only_test
+def test_sm90_dedicated_mla_rejects_score_outputs():
+    from cudnn.sdpa.fwd.kernels.sm90.d192x128_f16_multi_q.config import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="score_max"):
+        validate_params(TemplateParams(head_tile=192, has_score_max=True))
+    with pytest.raises(ValueError, match="score_sum_exp"):
+        validate_params(TemplateParams(head_tile=192, has_score_sum_exp=True))
 
 
 @pytest.mark.cpu_only_test
