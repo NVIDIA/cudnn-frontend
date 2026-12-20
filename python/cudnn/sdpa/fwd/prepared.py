@@ -1845,6 +1845,8 @@ def _dense_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], b: int, s_q: i
         _on_plan_device(spec, name, lse)
         if lse.dtype != "float32":
             raise ValueError(f"cudnn.sdpa: {name} must be float32; got {lse.dtype}")
+        if not lse.ptr and b and spec.qh and s_q:
+            raise ValueError(f"cudnn.sdpa: {name} must have a non-null address")
         if lse.ptr % _ALIGN_F32 != 0:
             raise ValueError(f"cudnn.sdpa: {name} must be 4-byte aligned")
         strides, need = _dense_lse_layout(tuple(lse.shape), tuple(lse.strides), b, s_q, spec.qh, name)
