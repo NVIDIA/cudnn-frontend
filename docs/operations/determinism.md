@@ -1263,6 +1263,9 @@ for replay, batch-invariance, and stress-test results.
   prepared backward API. Other architectures are rejected by contract.
 - DSA sparse attention forward/backward accepts FP16/BF16 inputs. FP8/MXFP8
   inputs are unsupported on all listed GPUs.
+- On SM100, deterministic sparse indexer backward with 96 dK planes passed
+  fixed-layout replay across serial row reuse at top-k 896, 1024 and 2048.
+  Changing the batch order can still change which plane receives each row.
 - DSA sparse/dense indexer backward requires BF16 Q/K/weights and supports
   BF16 or FP32 dK. FP8/MXFP8 inputs are unsupported on all listed GPUs.
 - Block-sparse attention blk64: no determinism switch. The rows cover

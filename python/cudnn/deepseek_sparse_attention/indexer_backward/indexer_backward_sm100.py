@@ -102,6 +102,7 @@ import cutlass._mlir.dialects.cute as _cute_ir
 import cutlass._mlir.dialects.cute_nvgpu as _cute_nvgpu_ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.nvgpu.cpasync.copy import (
     CopyBulkTensorTileG2SNonExecTrait,
@@ -124,6 +125,13 @@ from cudnn.deepseek_sparse_attention.utils.copy import cpasync_reduce_bulk_add_f
 
 mul_packed_f32x2 = partial(cute.arch.mul_packed_f32x2, rnd="rn")
 fma_packed_f32x2 = partial(cute.arch.fma_packed_f32x2, rnd="rn")
+
+
+@dsl_user_op
+def _sync_warp_subset(barrier, *, loc=None, ip=None):
+    # Only the participating warps execute this instruction. NamedBarrier's
+    # aligned bar.sync requires convergence across the entire CTA.
+    prims.barrier_cta_sync(barrier.barrier_id, thread_count=barrier.num_threads, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1079,7 +1087,7 @@ class IndexerBackwardSm100:
         if warp_idx == self.compute_warp_id[0]:
             tmem.allocate(self.tmem_alloc_cols)
         if warp_idx == self.mma_warp_id or warp_idx in self.compute_warp_id or warp_idx in self.reduce_warp_id:
-            tmem.wait_for_alloc()
+            _sync_warp_subset(self.tmem_alloc_barrier)
 
         # =============================================================
         # Warp dispatch — setmaxnreg rebalances registers across WGs.
@@ -1220,7 +1228,7 @@ class IndexerBackwardSm100:
             cute.arch.setmaxregister_decrease(self.num_regs_wg0)
 
         if const_expr(self.use_persistent):
-            # The local-id fallback fully drains each row before reusing the
+            # The serial path fully drains each row before reusing the
             # single operand set; TMEM remains allocated across rows.
             cute.arch.sync_threads()
             row_stride = cute.arch.grid_dim()[0]
@@ -1449,12 +1457,12 @@ class IndexerBackwardSm100:
             sQ_layout.outer,
         )
 
-        # Keep the 288 TMEM-consuming threads on one static BAR.SYNC before
+        # Keep the 288 TMEM-consuming threads on one counted barrier before
         # the role-specific loops diverge.
         if warp_idx == self.compute_warp_id[0]:
             tmem.allocate(self.tmem_alloc_cols)
         if warp_idx == self.mma_warp_id or warp_idx in self.compute_warp_id or warp_idx in self.reduce_warp_id:
-            tmem.wait_for_alloc()
+            _sync_warp_subset(self.tmem_alloc_barrier)
 
         if warp_idx == self.load_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_wg0)
@@ -1868,6 +1876,15 @@ class IndexerBackwardSm100:
         warp_idx,
     ):
         """Run one fully drained row in a persistent CTA."""
+        # The caller drained the preceding row. Retire its live barriers before
+        # recreating them, including both words initialized by PipelineTmaUmma.
+        # Assign each word to a single lane of warp 0.
+        if tidx <= MBAR_DS_HALF_1:
+            prims.mbarrier_inval(mbar + tidx)
+        if tidx < self.Q_mbar_size:
+            prims.mbarrier_inval(Q_mbar_ptr + tidx)
+        # PipelineTmaUmma can elect a different lane to initialize its words.
+        cute.arch.sync_threads()
         Q_pipeline = pipeline.PipelineTmaUmma.create(
             barrier_storage=Q_mbar_ptr,
             num_stages=1,
@@ -2174,9 +2191,13 @@ class IndexerBackwardSm100:
         _tcgen05_fence_after_thread_sync()
 
     @cute.jit
-    def _commit_k_consumed(self, mbar, stage):
-        with cute.arch.elect_one():
-            tcgen05.commit(mbar + MBAR_K_CONSUMED_0 + stage)
+    def _commit_k_consumed(self, mbar, stage, block: cutlass.Constexpr):
+        # A serial row restarts the three K stages. Its last use of each stage
+        # has no matching loader wait, so do not leave an asynchronous arrival
+        # targeting a barrier that the next row will invalidate.
+        if const_expr(not self.use_persistent or self.use_cross_row_persistent or block + 3 < self.num_topk_blocks):
+            with cute.arch.elect_one():
+                tcgen05.commit(mbar + MBAR_K_CONSUMED_0 + stage)
 
     @cute.jit
     def _mma_warp(
@@ -2440,7 +2461,7 @@ class IndexerBackwardSm100:
                     )
                     tmma3.set(tcgen05.Field.ACCUMULATE, True)
                 # Release the continuously rotating sparse-K stage.
-                self._commit_k_consumed(mbar, drain_k_stage)
+                self._commit_k_consumed(mbar, drain_k_stage, bi - 1)
             else:
                 # Prev TMEM stage 1
                 if const_expr(self.use_ds_half):
@@ -2497,7 +2518,7 @@ class IndexerBackwardSm100:
                     )
                     tmma3.set(tcgen05.Field.ACCUMULATE, True)
                 # Release the continuously rotating sparse-K stage.
-                self._commit_k_consumed(mbar, drain_k_stage)
+                self._commit_k_consumed(mbar, drain_k_stage, bi - 1)
 
         # =============================================================
         # Epilogue: Drain last block
@@ -2565,7 +2586,7 @@ class IndexerBackwardSm100:
                     row_iteration,
                 )
                 tmma3.set(tcgen05.Field.ACCUMULATE, True)
-            self._commit_k_consumed(mbar, last_sk_stage)
+            self._commit_k_consumed(mbar, last_sk_stage, self.num_topk_blocks - 1)
             with cute.arch.elect_one():
                 tcgen05.commit(dq_done_barrier)
         else:
@@ -2616,7 +2637,7 @@ class IndexerBackwardSm100:
                     row_iteration,
                 )
                 tmma3.set(tcgen05.Field.ACCUMULATE, True)
-            self._commit_k_consumed(mbar, last_sk_stage)
+            self._commit_k_consumed(mbar, last_sk_stage, self.num_topk_blocks - 1)
             with cute.arch.elect_one():
                 tcgen05.commit(dq_done_barrier)
 
@@ -2955,14 +2976,14 @@ class IndexerBackwardSm100:
             # whole compute warpgroup.
             if warp_idx == compute_warp0:
                 dQ_store_pipeline.producer_acquire()
-            self.compute_sync_barrier.arrive_and_wait()
+            _sync_warp_subset(self.compute_sync_barrier)
 
         tRDQ_rdQ = tiled_smem_store_dq.retile(tDQrDQ_bf16)
         cute.copy(tiled_smem_store_dq, tRDQ_rdQ, tRDQ_sdQ)
 
-        self.compute_sync_barrier.arrive_and_wait()
+        _sync_warp_subset(self.compute_sync_barrier)
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.compute_sync_barrier.arrive_and_wait()
+        _sync_warp_subset(self.compute_sync_barrier)
 
         if warp_idx == compute_warp0:
             if const_expr(not self.use_cross_row_persistent):
@@ -3175,7 +3196,7 @@ class IndexerBackwardSm100:
             # Every dK lane has completed its asynchronous reduction before
             # any warp begins the CTA's next fixed row. Cross-row collisions
             # can map to different warps even though the plane is CTA-private.
-            self.dk_row_barrier.arrive_and_wait()
+            _sync_warp_subset(self.dk_row_barrier)
 
     # =========================================================================
     # Warps 8-11: K loading warpgroup (3-stage sK)
