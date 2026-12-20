@@ -104,13 +104,22 @@ def test_sm90_packed_mla_scheduler_domain():
 
     caps = _caps(NAME)
     facts = _facts(device_cc=(9, 0), thd=True, causal=True, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
-    for change in ({}, {"s_q": 128}, {"h_q": 128, "h_kv": 128}, {"window_left": 64}):
+    for change in (
+        {},
+        {"s_q": 128},
+        {"h_q": 128, "h_kv": 128},
+        {"window_left": 64},
+        {"has_score_sum_exp": True},
+        {"has_score_max": False, "has_score_sum_exp": True},
+        {"has_score_sum_exp": True, "wants_stats": True},
+    ):
         case = replace(facts, **change)
         domain = engines.effective_sched_policies(caps, case)
         assert {SCHED_NATURAL, SCHED_LPT} <= domain
         policies = heuristics._sched_points(caps, case)
-        assert policies and set(policies) <= domain
-    for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}, {"wants_stats": True}, {"has_score_sum_exp": True}):
+        assert set(policies) == domain
+        assert policies[0] == (SCHED_LPT if case.s_q >= 2048 and case.window_left is None else SCHED_NATURAL)
+    for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}, {"d_v": 192}):
         assert engines.effective_sched_policies(caps, replace(facts, **change)) == {SCHED_NATURAL}
 
 
@@ -176,7 +185,7 @@ def test_sm90_packed_mla_compile_key_buckets_query_work(monkeypatch):
 
 
 @pytest.mark.cpu_only_test
-def test_sm90_native_mla_template_requires_score_max():
+def test_sm90_native_mla_template_requires_score_output():
     from cudnn.sdpa.fwd.config_sm90 import TemplateParams, validate_params
 
     with pytest.raises(ValueError, match="native D192/V128 requires score_max"):

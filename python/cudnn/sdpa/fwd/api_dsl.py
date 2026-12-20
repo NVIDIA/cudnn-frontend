@@ -6381,6 +6381,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
     the three-warpgroup body, including at D64 and D128. The graph API can also select
     the 128 x 64 multi-Q tile for dense D192/V128 maxima. Packed score outputs share
     the Stats layout and offsets, with separate storage for each requested output.
+    The three-warpgroup body uses native D192/V128 widths for either packed score output
+    and supports NATURAL and LPT scheduling on causal plans of that shape.
     The choice is made once in ``check_support``.
 
     Q, K, V and O keep their declared strides: the kernel binds native TMA
@@ -6500,12 +6502,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         right = None if self.window_right is None or self.window_right >= envelope else int(self.window_right)
 
         dense_max = self.score_max_desc is not None and not self.thd
-        native_mla = (
-            (d_qk, d_v) == _SM90_D192_128_FLAVOR
-            and self.score_max_desc is not None
-            and self.score_sum_exp_desc is None
-            and (not self.thd or self.lse_desc is None)
-        )
+        native_mla = (d_qk, d_v) == _SM90_D192_128_FLAVOR and (self.score_max_desc is not None or self.score_sum_exp_desc is not None)
         # The template this declaration lowers onto, decided once. A candidate has a template
         # (_SM90_KERNEL_FILES) and owns any pinned tile; pick_flavor takes the smallest candidate
         # that covers the head dims and serves every declared feature, else the D512 body. A pinned
@@ -6824,7 +6821,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         )
         self._not_implemented_error_if(
             self.thd and sched != SCHED_NATURAL and not (native_mla and self.flavor == _SM90_D512_FLAVOR and band["causal"] and sched == SCHED_LPT),
-            "SM90 SDPA: THD requires NATURAL except for causal three-WG MLA with score_max alone, which also serves LPT",
+            "SM90 SDPA: THD requires NATURAL except for causal three-WG MLA with score outputs, which also serves LPT",
         )
         # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
         right_widened = bool(self.window_right)

@@ -1548,9 +1548,7 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         if (
             capabilities.implementation != _sm90_d128_owner.NAME
             and facts.causal
-            and facts.has_score_max
-            and not facts.has_score_sum_exp
-            and not facts.wants_stats
+            and (facts.has_score_max or facts.has_score_sum_exp)
             and (facts.d_qk, facts.d_v) == D192_128_FLAVOR
         ):
             return frozenset({SCHED_NATURAL, SCHED_LPT})

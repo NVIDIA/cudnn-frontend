@@ -79,7 +79,7 @@ def _run_padded_full(
     stats_log2=False,
     multi_q=False,
     packed_kv=False,
-    max_only=False,
+    score_ports=("score_max", "score_sum_exp"),
     scale=None,
     sched_policy=None,
 ):
@@ -89,7 +89,7 @@ def _run_padded_full(
     rewrite a port's offset values after the geometry is laid out; ``lead`` gives a port empty
     rows before its first sequence; ``slack`` adds spare rows to every buffer. ``scores`` is None or the
     packed Stats layout (``"token_major"`` / ``"head_major"``) of the ``score_max`` / ``score_sum_exp``
-    outputs (only the maximum with ``max_only``), which share the Stats port's offsets (storage ``stor["score_max"]`` / ``stor["score_sum_exp"]``). The fourth value
+    outputs requested by ``score_ports``, which share the Stats port's offsets. The fourth value
     is None, or with ``handles`` the graph, its variant pack, workspace, offset and length tensors
     and token strides, for a caller that re-executes or captures the plan. ``inputs`` gives the packed Q/K/V by port
     instead of random data. ``d_qk`` / ``d_v`` (default the module's D) set the Q/K and V/O head dims; ``stats_log2``
@@ -181,7 +181,7 @@ def _run_padded_full(
     score_kwargs, score_nodes = {}, {}
     if scores is not None:
         rows = tot["stats"] + s_max_q + slack
-        for name in (("score_max",) if max_only else ("score_max", "score_sum_exp")):
+        for name in score_ports:
             if scores == "token_major":
                 stor[name] = torch.full((rows, h_q), _SENTINEL, device=dev, dtype=torch.float32)
                 dim_stride = ([b, h_q, s_max_q, 1], [s_max_q * h_q, 1, h_q, 1], h_q)
@@ -572,76 +572,105 @@ def test_sm90_multi_q_runtime_scale():
             start += count
 
 
-def _check_packed_score_max(stor, geom, q_lens, kv_lens, maxima, starts, scale, *, causal=False):
-    expected = torch.full_like(maxima, _SENTINEL, dtype=torch.float64)
+def _check_packed_mla_scores(stor, geom, q_lens, kv_lens, scores, starts, scale, *, causal=False):
+    expected = {name: torch.full_like(t, _SENTINEL, dtype=torch.float64) for name, t in scores.items()}
     for nq, nk, q0, k0, m0 in zip(q_lens, kv_lens, geom["q"][0], geom["k"][0], starts, strict=True):
-        if nk:
-            q = stor["q"][q0 : q0 + nq].double().transpose(0, 1)
-            k = stor["k"][k0 : k0 + nk].double().permute(1, 2, 0)
-            logits = (q @ k) * scale
-            if causal:
-                hidden = torch.ones((nq, nk), dtype=torch.bool, device=q.device).triu(1)
-                logits.masked_fill_(hidden, -torch.inf)
-            expected[m0 : m0 + nq] = logits.amax(-1).T
-        else:
-            expected[m0 : m0 + nq] = -torch.inf
-    torch.testing.assert_close(maxima.double(), expected, atol=1e-5, rtol=1e-5)
-    assert (maxima[expected == _SENTINEL] == _SENTINEL).all()
+        q = stor["q"][q0 : q0 + nq].double().transpose(0, 1)
+        k = stor["k"][k0 : k0 + nk].double().permute(1, 2, 0)
+        logits = (q @ k) * scale
+        if causal:
+            logits.masked_fill_(torch.ones((nq, nk), dtype=torch.bool, device=q.device).triu(1), -torch.inf)
+        peak = logits.amax(-1) if nk else torch.full(logits.shape[:2], -torch.inf, device=q.device)
+        if "score_max" in scores:
+            expected["score_max"][m0 : m0 + nq] = peak.T
+        if "score_sum_exp" in scores:
+            expected["score_sum_exp"][m0 : m0 + nq] = (logits - peak.unsqueeze(-1)).exp().sum(-1).T
+    for name, ref in expected.items():
+        torch.testing.assert_close(scores[name].double(), ref, atol=1e-5, rtol=1e-5)
+        assert (scores[name][ref == _SENTINEL] == _SENTINEL).all()
+
+
+_MAX = ("score_max",)
+_BOTH = ("score_max", "score_sum_exp")
 
 
 @pytest.mark.parametrize(
-    ("packing", "dtype", "scale", "heads"),
-    [("token_major", torch.bfloat16, 0.125, 2), ("head_major", torch.float16, -0.125, 2), ("token_major", torch.bfloat16, 0.125, 128)],
+    ("packing", "dtype", "scale", "heads", "ports"),
+    [
+        ("token_major", torch.bfloat16, 0.125, 2, _MAX),
+        ("head_major", torch.float16, -0.125, 2, _MAX),
+        ("token_major", torch.bfloat16, 0.125, 128, _MAX),
+        ("head_major", torch.float16, -0.125, 2, _BOTH),
+        ("token_major", torch.bfloat16, 0.125, 128, _BOTH),
+        ("token_major", torch.bfloat16, 0.0, 2, ("score_sum_exp",)),
+    ],
 )
-def test_sm90_thd_mla_score_max_replay(packing, dtype, scale, heads):
-    # Different Q/O/max origins exercise the packed row port independently of output storage.
+def test_sm90_thd_mla_score_max_replay(packing, dtype, scale, heads, ports):
+    # Q, O and the score outputs have independent origins.
     q_lengths, kv_lengths = [71, 37, 5], [85, 23, 0]
     pads = {"q": [2, 0, 1], "k": [5, 3, 0], "v": [0, 7, 0], "o": [6, 2, 0], "stats": [9, 3, 0]}
     _, stor, geom, h = _run_padded_full(
-        q_lengths, kv_lengths, pads, h_q=heads, h_kv=heads, dtype=dtype, scores=packing, max_only=True, d_qk=192, d_v=128, scale=scale, slack=24, handles=True
+        q_lengths,
+        kv_lengths,
+        pads,
+        h_q=heads,
+        h_kv=heads,
+        dtype=dtype,
+        scores=packing,
+        score_ports=ports,
+        d_qk=192,
+        d_v=128,
+        scale=scale,
+        slack=24,
+        handles=True,
     )
-    maxima = stor["score_max"] if packing == "token_major" else stor["score_max"].T
+    scores = {name: stor[name] if packing == "token_major" else stor[name].T for name in ports}
 
     starts = geom["stats"][0]
-    _check_packed_score_max(stor, geom, q_lengths, kv_lengths, maxima, starts, scale)
+    _check_packed_mla_scores(stor, geom, q_lengths, kv_lengths, scores, starts, scale)
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph):
             h.g.execute(h.vp, h.workspace)
-        # Change lengths and only the maximum's physical offsets in-place after capture.
+        # Change lengths and only the score outputs' physical offsets in-place after capture.
         q_lengths, kv_lengths = [65, 9, 5], [17, 21, 0]
         new_starts = [x + 4 for x in starts]
         h.slq.copy_(torch.tensor(q_lengths, device="cuda").view_as(h.slq))
         h.slk.copy_(torch.tensor(kv_lengths, device="cuda").view_as(h.slk))
         offsets = h.ro["stats"]
         offsets.copy_((torch.tensor(new_starts + [geom["stats"][1] + 4], device="cuda") * h.ts["stats"]).view_as(offsets))
-        outputs = {"O": stor["o"], "score_max": maxima}
+        outputs = {"O": stor["o"], **scores}
         for tensor in outputs.values():
             tensor.fill_(_SENTINEL)
         graph.replay()
-        _check_packed_score_max(stor, geom, q_lengths, kv_lengths, maxima, new_starts, scale)
+        _check_packed_mla_scores(stor, geom, q_lengths, kv_lengths, scores, new_starts, scale)
         previous = snapshot(outputs, allowed_inf={"score_max": -torch.inf})
         # Poison just the live rows. Gaps retain their sentinel for the full-buffer comparison.
         for n, o0, m0 in zip(q_lengths, geom["o"][0], new_starts, strict=True):
             stor["o"][o0 : o0 + n].fill_(float("nan"))
-            maxima[m0 : m0 + n].fill_(float("nan"))
+            for tensor in scores.values():
+                tensor[m0 : m0 + n].fill_(float("nan"))
         graph.replay()
         assert_bitwise(outputs, previous, "packed MLA fixed-input replay")
     finally:
         graph.reset()
 
 
-@pytest.mark.parametrize("heads", [3, 32, 128])
-def test_sm90_packed_mla_causal_tile_order(heads):
+@pytest.mark.parametrize(
+    ("heads", "ports", "stats"),
+    [(3, _MAX, None), (32, _MAX, None), (128, _MAX, None), (4, _BOTH, None), (128, _BOTH, None), (4, ("score_sum_exp",), None), (4, _BOTH, "token_major")],
+)
+def test_sm90_packed_mla_causal_tile_order(heads, ports, stats):
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
 
     # Unequal lengths, partial tiles and a zero-Q sequence. Padded gaps also catch writes by idle CTAs.
     args = ([89, 0, 131], [97, 5, 80], {"q": [0, 8, 2], "o": [4, 2, 11], "stats": [2, 12, 1]})
 
-    options = dict(h_q=heads, h_kv=heads, mask="causal", scores="token_major", max_only=True, d_qk=192, d_v=128)
+    options = dict(h_q=heads, h_kv=heads, mask="causal", stats=stats, scores="token_major", score_ports=ports, d_qk=192, d_v=128)
     packed, natural, geom = _run_padded(*args, **options, sched_policy=SCHED_NATURAL)
-    _check(args[0], args[1], packed, natural, geom, "causal")
-    _check_packed_score_max(natural, geom, args[0], args[1], natural["score_max"], geom["stats"][0], 1.0 / math.sqrt(packed["q"].size(-1)), causal=True)
-    expected = snapshot({port: natural[port] for port in ("o", "score_max")})
+    _check(args[0], args[1], packed, natural, geom, "causal", stats=stats)
+    scores = {name: natural[name] for name in ports}
+    _check_packed_mla_scores(natural, geom, args[0], args[1], scores, geom["stats"][0], 1.0 / math.sqrt(packed["q"].size(-1)), causal=True)
+    expected = snapshot({name: natural[name] for name in ("o", *ports, "stats") if name in natural})
     _, lpt, _ = _run_padded(*args, **options, sched_policy=SCHED_LPT, inputs=packed)
     assert_bitwise({port: lpt[port] for port in expected}, expected, "packed MLA NATURAL vs LPT")

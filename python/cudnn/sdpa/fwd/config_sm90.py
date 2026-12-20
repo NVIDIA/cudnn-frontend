@@ -950,8 +950,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
     if type(params.head_tile) is not int or params.head_tile not in (128, 192, 256, 512, 576):
         raise ValueError("SM90 head_tile must be 128, 192, 256, 512 or 576")
-    if params.head_tile == 192 and (not params.has_score_max or params.has_score_sum_exp or (params.thd_varlen and params.has_lse)):
-        raise ValueError("SM90 native D192/V128 requires score_max alone or with dense Stats")
+    if params.head_tile == 192 and not (params.has_score_max or params.has_score_sum_exp):
+        raise ValueError("SM90 native D192/V128 requires score_max or score_sum_exp")
     if params.head_tile == 576 and (flavor != D512_FLAVOR or params.thd_varlen):
         raise ValueError("SM90 D576 requires dense Q and the three-warpgroup D512 body")
     if params.bias_fp32 and not params.has_bias:
