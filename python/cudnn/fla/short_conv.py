@@ -19,6 +19,7 @@ import torch
 
 import cudnn
 from cudnn._causal_conv1d_arch import (
+    cutedsl_target_requirement_error,
     is_supported_causal_conv1d_update_compute_capability,
 )
 
@@ -81,7 +82,8 @@ def _native_input_view(x: torch.Tensor, weight: torch.Tensor, cache: torch.Tenso
         raise ValueError("non-cuda")
     if not (x.device == weight.device == cache.device):
         raise ValueError("device")
-    if not is_supported_causal_conv1d_update_compute_capability(_device_capability(x.device)):
+    capability = _device_capability(x.device)
+    if not is_supported_causal_conv1d_update_compute_capability(capability) or cutedsl_target_requirement_error(capability) is not None:
         raise ValueError("unsupported-arch")
     if not (weight.is_contiguous() and cache.is_contiguous()):
         raise ValueError("noncontiguous")

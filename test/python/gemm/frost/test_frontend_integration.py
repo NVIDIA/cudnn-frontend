@@ -144,13 +144,14 @@ def _first_backend_index(g):
     return next(i for i, p in enumerate(g.plans) if is_backend_engine(p.engine_id))
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_in_the_manifest():
     """The engine ships in the library's static table — discovery is the
     library's job, not a registration call the user has to make."""
     (row,) = [r for r in MANIFEST if r.name == _FROST]
     assert is_python_engine(row.engine_id)
     assert row.module == "cudnn.gemm.frost.engine" and row.factory == "FrostGemmEngines"
-    assert list(row.slots) == [_FROST], "the manifest assigns this engine its id"
+    assert row.slots[_FROST].slot == 0
 
 
 @_GPU
@@ -712,6 +713,7 @@ def test_override_shape_inside_a_max_allocation_matches_the_backend():
         torch.testing.assert_close(got, ref, atol=0, rtol=0, msg=lambda s, name=name: f"{name} ran the wrong shape\n{s}")
 
 
+@pytest.mark.cpu_only_test
 def test_moe_kernel_order_compares_the_declaration_in_storage_slots():
     """A graph-described B operand arrives in the graph's [b, k, n] order and is
     permuted to the kernel's (b, n, k); an fp4 declaration spells elements while

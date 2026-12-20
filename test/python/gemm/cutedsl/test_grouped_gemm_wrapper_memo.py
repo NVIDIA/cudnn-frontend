@@ -185,6 +185,9 @@ def test_memo_key_covers_every_wrapper_parameter():
             params = set(inspect.signature(func).parameters) - NOT_CACHE_DIMENSIONS
             if name != "grouped_gemm_dglu_wrapper_sm100":
                 params.discard("linear_offset")
+            # WGrad's streaming_signal is a per-call tensor; streaming_signal_rows, which is in the key, decides whether it is passed.
+            if name == "grouped_gemm_wgrad_wrapper_sm100":
+                params.discard("streaming_signal")
             missing = sorted(p for p in params if not re.search(rf"\b{p}\b", key_source))
             assert not missing, f"{name} parameters missing from its memo key: {missing}"
             checked.append(name)
@@ -243,6 +246,14 @@ class CountingMemo(dict):
 
 
 def install_memo(monkeypatch, module, name):
+    """A counting memo, with the C++ launcher out of the way: a recording answers before the memo."""
+    import importlib
+    import inspect
+
+    cudnn = importlib.import_module("cudnn")
+    for kind in ("", "glu_", "dglu_", "quant_", "wgrad_"):
+        attr = f"grouped_gemm_{kind}wrapper_sm100"
+        monkeypatch.setattr(cudnn, attr, inspect.unwrap(getattr(cudnn, attr)))
     memo = CountingMemo()
     monkeypatch.setattr(module, name, memo)
     return memo
@@ -257,13 +268,17 @@ def assert_hit_matches_cold(monkeypatch, module, memo_name, call, inputs_a, inpu
     memo.clear()
     cold = pick(call(inputs_b))
     assert memo.stores == 2
+    assert_same_results(warm, cold)
+
+
+def assert_same_results(actual, expected):
     torch.cuda.synchronize()
-    assert warm.keys() == cold.keys()
-    for name in warm:
+    assert actual.keys() == expected.keys()
+    for name in actual:
         if name == "dbias_tensor":
-            torch.testing.assert_close(warm[name].float(), cold[name].float(), rtol=0.02, atol=cold[name].float().abs().max().item() * 0.02)
+            torch.testing.assert_close(actual[name].float(), expected[name].float(), rtol=0.02, atol=expected[name].float().abs().max().item() * 0.02)
         else:
-            assert torch.equal(raw_bytes(warm[name]), raw_bytes(cold[name])), name
+            assert torch.equal(raw_bytes(actual[name]), raw_bytes(expected[name])), name
 
 
 def glu_block_scaled_call(inputs, **overrides):
@@ -491,3 +506,239 @@ def test_wgrad_memo_misses_on_plan_time_change(monkeypatch):
     fp16_out = wgrad_call(wgrad_inputs([256, 384]), wgrad_dtype=torch.float16)
     assert memo.stores == 3 and fp16_out["wgrad_tensor"].dtype == torch.float16 and accumulate["wgrad_tensor"].dtype == torch.bfloat16
     assert len(memo) == 3
+
+
+# ---- Offsets dtype ------------------------------------------------------------------
+#
+# int64 offsets (the dtype torch.cumsum returns for int64 counts) compile their own
+# kernel, so they take a different key, and must produce the bytes int32 offsets produce.
+
+
+def quant_block_scaled_call(inputs, **overrides):
+    from cudnn import grouped_gemm_quant_wrapper_sm100
+
+    kwargs = dict(
+        a_tensor=inputs["a_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        b_tensor=inputs["b_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        norm_const_tensor=inputs["norm_const_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        d_dtype=torch.float8_e4m3fn,
+        sf_vec_size=32,
+    )
+    kwargs.update(overrides)
+    return grouped_gemm_quant_wrapper_sm100(**kwargs)
+
+
+def offsets_dtype_case(operation):
+    """(api module, memo name, inputs, offsets key, call, pick) for one wrapper."""
+    if operation == "unfused":
+        b, b_ptrs = _weights()
+        call = lambda inputs, b=b: _call(TENSOR_M, b_ptrs, operands=inputs)
+        return "unfused", "_wrapper_memo", _operands(TENSOR_M), "padded_offsets", call, lambda out: {"d_tensor": out["d_tensor"]}
+    if operation == "wgrad":
+        return "wgrad", "_wgrad_wrapper_memo", wgrad_inputs([384, 256]), "offsets_tensor", wgrad_call, lambda out: out
+    group_m_list = [512, 256, 512, 256]
+    inputs = dglu_block_scaled_inputs(group_m_list) if operation == "dglu" else mxfp8_inputs(group_m_list)
+    call = {"glu": glu_block_scaled_call, "dglu": dglu_block_scaled_call, "quant": quant_block_scaled_call}[operation]
+    return operation, f"_{operation}_wrapper_memo", inputs, "padded_offsets_tensor", call, lambda out: block_scaled_result(out, inputs["valid_m"])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("operation", ["unfused", "glu", "dglu", "quant", "wgrad"])
+def test_memo_keys_on_offsets_dtype(monkeypatch, operation):
+    import importlib
+
+    module_name, memo_name, inputs, offsets_key, call, pick = offsets_dtype_case(operation)
+    module = importlib.import_module(f"cudnn.gemm.cutedsl.grouped.{module_name}.api")
+    memo = install_memo(monkeypatch, module, memo_name)
+    assert inputs[offsets_key].dtype == torch.int32
+    int32_result = {name: tensor.clone() for name, tensor in pick(call(inputs)).items()}
+    int64_inputs = dict(inputs, **{offsets_key: inputs[offsets_key].to(torch.int64)})
+    int64_result = dict(pick(call(int64_inputs)).items())
+    assert memo.stores == 2 and len(memo) == 2
+    assert_same_results(int64_result, int32_result)
+
+
+@pytest.mark.L0
+def test_glu_bf16_wrapper_reuses_compile_for_runtime_geglu_scalars(monkeypatch):
+    """Varying runtime GeGLU scalars on BF16 reuses a single compiled kernel and hits memo on repeat/linear_offset."""
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from gemm.cutedsl.test_grouped_gemm_glu_bf16_utils import (
+        assert_grouped_gemm_glu_close,
+        grouped_gemm_glu_bf16_reference,
+        make_grouped_gemm_glu_bf16_problem,
+    )
+
+    memo = install_memo(monkeypatch, glu_api, "_glu_wrapper_memo")
+    monkeypatch.setattr(glu_api, "_cache_of_GroupedGemmGluSm100Objects", {})
+
+    compile_count = 0
+    original_compile = glu_api.GroupedGemmGluSm100.compile
+
+    def counted_compile(self, *args, **kwargs):
+        nonlocal compile_count
+        compile_count += 1
+        return original_compile(self, *args, **kwargs)
+
+    monkeypatch.setattr(glu_api.GroupedGemmGluSm100, "compile", counted_compile)
+
+    problem = make_grouped_gemm_glu_bf16_problem(enable_bias=True, scale=1.0)
+    common = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        act_func="geglu",
+        generate_c=True,
+    )
+
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+
+    scalar_sets = [
+        dict(geglu_alpha=1.702, glu_clamp_min=-7.0, glu_clamp_max=7.0, linear_offset=1.0),
+        dict(geglu_alpha=1.0, glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=0.0),
+        # Changing only linear_offset (not in memo_key) must hit the memo and update output.
+        dict(geglu_alpha=1.702, glu_clamp_min=-7.0, glu_clamp_max=7.0, linear_offset=2.0),
+        # Omitting all GeGLU scalars (linear_offset=None) on a warm memo hit must reset to GPT-OSS defaults.
+        dict(),
+    ]
+    outputs = []
+    observed_memo_stores = []
+    for scalars in scalar_sets:
+        out = grouped_gemm_glu_wrapper_sm100(**common, **scalars)
+        torch.cuda.synchronize()
+        assert compile_count == 1
+        observed_memo_stores.append(memo.stores)
+        ref_kwargs = {"linear_offset": 1.0, **scalars}
+        expected_c, expected_d = grouped_gemm_glu_bf16_reference(problem, act_func="geglu", **ref_kwargs)
+        assert_grouped_gemm_glu_close(out["c_tensor"], expected_c)
+        assert_grouped_gemm_glu_close(out["d_tensor"], expected_d)
+        outputs.append(out["d_tensor"].clone())
+
+    assert observed_memo_stores == [1, 2, 2, 2]
+    assert len(glu_api._cache_of_GroupedGemmGluSm100Objects) == 1
+    assert not torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[1]))
+    assert not torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[2]))
+    assert torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[3]))
+
+
+@pytest.mark.L0
+def test_glu_bf16_wrapper_cache_specializes_situ_beta1_only(monkeypatch):
+    """BF16 SiTU-GLU compiles per situ_beta1, reuses across situ_beta2, and hits memo for both 4.0 and custom beta1."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SiTU-GLU requires SM100/SM103")
+
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from gemm.cutedsl.test_grouped_gemm_glu_bf16_utils import (
+        assert_grouped_gemm_glu_close,
+        grouped_gemm_glu_bf16_reference,
+        make_grouped_gemm_glu_bf16_problem,
+    )
+
+    memo = install_memo(monkeypatch, glu_api, "_glu_wrapper_memo")
+    monkeypatch.setattr(glu_api, "_cache_of_GroupedGemmGluSm100Objects", {})
+
+    compile_count = 0
+    original_compile = glu_api.GroupedGemmGluSm100.compile
+
+    def counted_compile(self, *args, **kwargs):
+        nonlocal compile_count
+        compile_count += 1
+        return original_compile(self, *args, **kwargs)
+
+    monkeypatch.setattr(glu_api.GroupedGemmGluSm100, "compile", counted_compile)
+
+    problem = make_grouped_gemm_glu_bf16_problem(enable_bias=True, scale=1.0)
+    common = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        act_func="situglu",
+        generate_c=True,
+    )
+
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+
+    observed_counts = []
+    observed_memo_stores = []
+    outputs = []
+    # Starts with omitted defaults (), reuses compile for beta2=8.0, specializes beta1=2.0, then hits memo on both.
+    cases = [
+        dict(),
+        dict(situ_beta1=4.0, situ_beta2=8.0),
+        dict(situ_beta1=2.0, situ_beta2=8.0),
+        dict(situ_beta1=4.0, situ_beta2=25.0),
+        dict(situ_beta1=2.0, situ_beta2=8.0),
+    ]
+    for scalars in cases:
+        out = grouped_gemm_glu_wrapper_sm100(**common, **scalars)
+        torch.cuda.synchronize()
+        observed_counts.append(compile_count)
+        observed_memo_stores.append(memo.stores)
+        expected_c, expected_d = grouped_gemm_glu_bf16_reference(
+            problem,
+            act_func="situglu",
+            linear_offset=0.0,
+            situ_beta1=scalars.get("situ_beta1", 4.0),
+            situ_beta2=scalars.get("situ_beta2", 25.0),
+        )
+        assert_grouped_gemm_glu_close(out["c_tensor"], expected_c)
+        assert_grouped_gemm_glu_close(out["d_tensor"], expected_d)
+        outputs.append(out["d_tensor"].clone())
+
+    assert observed_counts == [1, 1, 2, 2, 2]
+    assert observed_memo_stores == [1, 2, 3, 3, 3]
+    assert len(glu_api._cache_of_GroupedGemmGluSm100Objects) == 2
+    assert not torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[1]))
+    assert not torch.equal(raw_bytes(outputs[1]), raw_bytes(outputs[2]))
+    assert torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[3]))
+    assert torch.equal(raw_bytes(outputs[2]), raw_bytes(outputs[4]))
+
+
+@pytest.mark.L0
+def test_dglu_bf16_wrapper_specializes_both_situ_betas(monkeypatch):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103")
+
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+    from gemm.cutedsl.test_grouped_gemm_dglu_gate_then_up import bf16_activation_inputs
+
+    memo = install_memo(monkeypatch, dglu_api, "_dglu_wrapper_memo")
+    monkeypatch.setattr(dglu_api, "_cache_of_GroupedGemmDgluSm100Objects", {})
+    p, common = bf16_activation_inputs(n=128)
+    # Bypass the independent C++ replay cache so this test observes the wrapper
+    # memo and compiled plan selection for every invocation.
+    import inspect
+
+    call = inspect.unwrap(dglu_api.grouped_gemm_dglu_wrapper_sm100)
+
+    def invoke(**betas):
+        result = call(**common, c_tensor=p["c"], dprob_tensor=torch.zeros_like(p["dprob"]), act_func="dsituglu", d_dtype=torch.float32, **betas)
+        return result["d_row_tensor"]
+
+    first = invoke()
+    second = invoke(situ_beta2=8.0)
+    third = invoke(situ_beta1=2.0, situ_beta2=8.0)
+    assert memo.stores == len(dglu_api._cache_of_GroupedGemmDgluSm100Objects) == 3
+    assert not torch.equal(first, second)
+    assert not torch.equal(second, third)
+    for expected, betas in ((first, {}), (second, {"situ_beta2": 8.0}), (third, {"situ_beta1": 2.0, "situ_beta2": 8.0})):
+        assert torch.equal(raw_bytes(invoke(**betas)), raw_bytes(expected))
+    assert memo.stores == 3

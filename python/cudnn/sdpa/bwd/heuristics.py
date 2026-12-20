@@ -25,17 +25,19 @@ from __future__ import annotations
 
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
+import cudnn
 from cudnn.engines.base import PlanConfig
 
-from .engines import ENGINE_SPECS, EngineSpec, SdpaBwdKnobs, mismatch
+from .engines import ENGINE_SPECS, EngineSpec, SdpaBwdKnobs, legal_implementations, mismatch, policy_name
 
 
 def _sm120_default_tiles(facts) -> Optional[Tuple[int, int]]:
     """The SM120 f16 kernel's default (q_tile, kv_tile) for these head dims
     (``config_sm120.DEFAULT_TILES``, keyed by the padded d_qk the kernel runs at)."""
     from .config_sm120 import DEFAULT_TILES, padded_head_dims
+    from .sm120_wide_contract import is_wide
 
-    if facts.d_qk > 256:
+    if is_wide(facts.d_qk, facts.d_v):
         return (16, 16)
     if facts.thd:
         from .sm120_thd_contract import native_tiles
@@ -60,7 +62,7 @@ def default_knobs(spec: EngineSpec, facts) -> Optional[SdpaBwdKnobs]:
     caps = spec.capabilities
     if not caps.tile_ms and not caps.tile_ns:
         return None
-    resolver = _DEFAULT_TILE_RESOLVERS.get(spec.name)
+    resolver = _DEFAULT_TILE_RESOLVERS.get(policy_name(spec))
     if resolver is not None:
         tiles = resolver(facts)
         if tiles is None:
@@ -77,6 +79,14 @@ def _eligible(facts, offered: Dict[str, int]) -> Iterator[Tuple[int, EngineSpec]
         engine_id = offered.get(spec.name)
         if engine_id is not None and mismatch(spec.capabilities, facts, None) is None:
             yield engine_id, spec
+
+
+def _placement_row(spec: EngineSpec) -> str:
+    # The Ada D64 study timed the dedicated body. Its shared policy still
+    # governs the generic owner and fallback order.
+    if spec.name == "sdpa_bwd_sm89_f16_d64":
+        return spec.name
+    return policy_name(spec)
 
 
 def _leads(spec: EngineSpec, facts) -> bool:
@@ -103,23 +113,49 @@ def _leads(spec: EngineSpec, facts) -> bool:
     A measured entry in ``cudnn.sdpa.placement_table`` answers first; the rules above decide every graph without one."""
     from cudnn.sdpa import placement_table
 
-    measured = placement_table.lookup(spec.name, facts)
+    name = policy_name(spec)
+    measured = placement_table.lookup(_placement_row(spec), facts)
     if measured is not None:
         return measured
-    if spec.name == "sdpa_bwd_sm100_d128":
+    if name == "sdpa_bwd_sm100_d128":
         return facts.device_cc in D128_LEAD_CCS and facts.thd and facts.window_left is None and (facts.d_qk, facts.d_v) == (128, 128)
-    if spec.name == "sdpa_bwd_sm100_d256":
+    if name == "sdpa_bwd_sm100_d256":
         return _d256_leads(facts)
-    return spec.name not in TRAIL_ONLY_ROWS
+    if name in SM100_QUANTIZED_ROWS:
+        return _sm100_quantized_leads(facts)
+    return name not in TRAIL_ONLY_ROWS
 
 
-TRAIL_ONLY_ROWS = frozenset({"sdpa_bwd_sm80", "sdpa_bwd_sm120", "sdpa_bwd_sm107", "sdpa_bwd_sm107_d512"})
+TRAIL_ONLY_ROWS = frozenset(
+    {
+        "sdpa_bwd_sm80",
+        "sdpa_bwd_sm89",
+        "sdpa_bwd_sm120",
+        "sdpa_bwd_sm107",
+        "sdpa_bwd_sm107_d512",
+        "sdpa_bwd_sm100_mxfp8",
+        "sdpa_bwd_sm100_d192_fp8",
+        "sdpa_bwd_sm100_d128_fp8",
+        "sdpa_bwd_sm107_fp8",
+        "sdpa_bwd_sm107_mxfp8",
+        "sdpa_bwd_sm107_d192",
+        "sdpa_bwd_sm107_d256_envelope",
+        "sdpa_bwd_sm90",
+        "sdpa_bwd_sm100_d256_fp8",
+        "sdpa_bwd_sm90_f16_two_subgroup",
+        "sdpa_bwd_sm100_f16_two_subgroup",
+        "sdpa_bwd_d512_fp8",
+        "sdpa_bwd_d512_mxfp8",
+        "sdpa_bwd_sm120_fp8",
+        "sdpa_bwd_sm120_mxfp8",
+    }
+)
 """Default-offered rows with no hand-written lead shard: ranked after the backend's block, so they serve a graph only when the
 backend declines it (a correctness fallback, not a performance claim) -- except where a measured ``placement_table`` entry
-leads the graph's class (:func:`_measured_lead`)."""
+leads the graph's class (:func:`_measured_lead`) or the graph is in the quantized lead box (:func:`_sm100_quantized_leads`)."""
 
 
-SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_")
+SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_", "sm120_det_bwd_", "sm80_det_bwd_", "sm90_bwd_")
 """Study name prefixes whose train and holdout timed square graphs only. ``class_key`` excludes squareness (Rule S12: a feature the key does not
 hold), so a non-square graph that one of their entries answers for keeps trailing. A100 under a left window: every square holdout case ran faster
 than the backend, while q < kv ran up to 1.45x slower in the same classes (b12 40/8 d64 q128 kv8960, 7.0 vs 4.8 ms). RTX 5090 (cc 12.0): the
@@ -128,15 +164,93 @@ studies timed s_q == s_kv only, and an earlier single-timing sweep had 2 of 200 
 
 
 def _measured_lead(spec: EngineSpec, facts) -> bool:
-    """A trail-only row whose class a ``placement_table`` study measured as a lead goes ahead of the backend like any row. The
-    studies time full-length graphs, and ``class_key`` does not see runtime lengths, so a graph with them keeps trailing. The
-    same goes for a non-square graph whose entry comes from a study in :data:`SQUARE_ONLY_STUDIES`."""
+    """A trail-only row whose class a ``placement_table`` study measured as a lead goes ahead of the backend like any row. A
+    BSHD graph with runtime lengths (a padding mask, or ``seq_len_q`` without one) keeps trailing: ``class_key`` files it with
+    the full-length graphs its class's study timed and does not see the lengths. A THD graph keys ``thd`` / ``thd_ragged``,
+    classes only a study that timed THD graphs answers, so it follows its entry. A non-square graph whose entry comes from a
+    study in :data:`SQUARE_ONLY_STUDIES` keeps trailing too."""
     from cudnn.sdpa import placement_table
 
-    entry = placement_table.matched_entry(spec.name, facts)
+    name = _placement_row(spec)
+    entry = placement_table.matched_entry(name, facts)
     if entry is not None and facts.s_q != facts.s_kv and entry.study.startswith(SQUARE_ONLY_STUDIES):
         return False
-    return not facts.padded and not facts.seq_q_trim and placement_table.lookup(spec.name, facts) is True
+    runtime_lengths = (facts.padded and not facts.thd) or facts.seq_q_trim
+    return not runtime_lengths and placement_table.lookup(name, facts) is True
+
+
+SM100_QUANTIZED_ROWS = ("sdpa_bwd_sm100_d128_fp8", "sdpa_bwd_sm100_mxfp8")
+
+
+def _sm100_quantized_leads(facts) -> bool:
+    """The measured lead box of the SM100 / SM103 per-tensor FP8 and MXFP8 backward rows (study sm100_fp8_bwd_default_v2_20261201):
+    square, full-length graphs in the classes where FROST led the backend on two holdouts. Inside it: a sliding window with
+    GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
+    backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
+    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8. A deterministic per-tensor FP8 graph trails: the
+    study timed none. Off the 128-key tile the box widens (:func:`_sm100_quantized_off_tile_leads`), and on cc 10.0 so does
+    unwindowed D64 GQA with the per-tensor FP8 row (:func:`_sm100_fp8_d64_gqa_leads`)."""
+    if _sm100_fp8_d64_gqa_leads(facts):
+        return True
+    if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
+        return False
+    if facts.is_fp8 and facts.deterministic:
+        return False
+    if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)) or facts.right_band_widening:
+        return False
+    if facts.dtype_o != (cudnn.data_type.FP8_E4M3 if facts.is_fp8 else cudnn.data_type.BFLOAT16):
+        return False
+    gqa = facts.h_q != facts.h_kv
+    if facts.window_left is not None:
+        box = gqa or (facts.d_qk == 64 and facts.is_fp8)
+    else:
+        box = facts.d_qk == 128 and facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
+    return box or (facts.s_q % 128 != 0 and _sm100_quantized_off_tile_leads(facts, gqa))
+
+
+SM100_FP8_D64_GQA_HALF_GRAD_LEADS = {
+    # S_kv off the 128-key tile -> conditions on placement_table.FEATURES that must all hold (mask-free graphs only)
+    False: (("le", 8.5, "q"), ("ge", 6.5, "tiles")),
+    True: (("ge", 6.533, "kv_tiles"),),
+}
+
+
+def _sm100_fp8_d64_gqa_leads(facts) -> bool:
+    """Unwindowed D64 GQA on the per-tensor FP8 row, cc 10.0, no determinism request (study sm100_bwd_pair_unspec_20261217,
+    B200 against cuDNN 9.24.0.43 and 9.30.0.26). With E4M3 gradients the row's accumulation body leads on causal squares
+    (S_q == S_kv) and on mask-free graphs with S_kv >= S_q. With FP16 gradients only the pair serves; it leads mask-free graphs
+    with S_kv >= S_q where the conditions hold, and never causal ones (2.2x slower than the backend at h_kv = 1). placement_table keys no FP8
+    class, hence the hand-written conditions."""
+    if not facts.is_fp8 or facts.device_cc != (10, 0) or facts.deterministic or facts.thd or facts.padded or facts.seq_q_trim:
+        return False
+    if (facts.d_qk, facts.d_v) != (64, 64) or facts.h_q == facts.h_kv or facts.window_left is not None or facts.right_band_widening:
+        return False
+    if facts.s_q != facts.s_kv if facts.causal else facts.s_kv < facts.s_q:
+        return False
+    if facts.dtype_o == cudnn.data_type.FP8_E4M3:
+        return True
+    if facts.dtype_o != cudnn.data_type.HALF or facts.causal:
+        return False
+    from cudnn.sdpa import placement_table
+
+    conditions = SM100_FP8_D64_GQA_HALF_GRAD_LEADS[facts.s_kv % 128 != 0]
+    return all(placement_table._holds(d, t, feature, facts) for d, t, feature in conditions)
+
+
+def _sm100_quantized_off_tile_leads(facts, gqa: bool) -> bool:
+    """Classes of the quantized box's graphs that lead only when S is not a multiple of 128 (study
+    sm100_fp8_bwd_offtile_20261201): the backend's partial last key tile costs it more than FROST. Every timed class leads
+    except mask-free GQA with MXFP8. Untimed: a window at D128 without GQA, and deterministic D64 without a window."""
+    if facts.window_left is not None:
+        return facts.d_qk == 64
+    if facts.deterministic and facts.d_qk == 64:
+        return False
+    return not (facts.is_mxfp8 and gqa and not facts.causal)
+
+
+def _lifted(spec: EngineSpec, facts) -> bool:
+    """A trail-only row that leads this graph: a measured ``placement_table`` class or the quantized lead box."""
+    return _measured_lead(spec, facts) or (policy_name(spec) in SM100_QUANTIZED_ROWS and _sm100_quantized_leads(facts))
 
 
 D128_LEAD_CCS = ((10, 0), (10, 3), (10, 7))
@@ -148,12 +262,25 @@ parity against the backend (+1.6 % at 16K, noise at 8K) and trail, as on cc 10.0
 
 SM100_D256_BWD_RAGGED_MASKFREE_MAX_S_Q = 4095  # mask-free ragged THD d256 past this length: 0.95-1.10 of the backend
 
+SM100_D256_CAPACITY_MIN_B = 4
+
+
+def thd_capacity_shaped(facts, min_b: int) -> bool:
+    """A THD graph whose per-sequence extent S_q spans the whole declared token total, over at least ``min_b`` sequences
+    (TransformerEngine's backward declares B a bucket of 32 and S_q the token capacity). The d256 backward's grids follow
+    B x S_q, not the packed totals, so its lead box leaves such graphs to the backend. (The d128 backward sizes its grids by
+    the packed totals and keeps them.)"""
+    total = facts.max_total_seq_len_q
+    return bool(facts.thd and total is not None and facts.s_q >= int(total) and facts.b >= min_b)
+
 
 def _d256_leads(facts) -> bool:
     """The measured d256 lead box for ``sdpa_bwd_sm100_d256`` (see :func:`_leads`)."""
     if (facts.d_qk, facts.d_v) != (256, 256) or facts.device_cc != (10, 0):
         return False
     if facts.deterministic or facts.has_bias or facts.has_dropout or facts.has_sink or facts.window_left is not None:
+        return False
+    if thd_capacity_shaped(facts, SM100_D256_CAPACITY_MIN_B):
         return False
     ragged = facts.thd and facts.max_total_seq_len_q is not None and facts.max_total_seq_len_q < facts.b * facts.s_q
     return not (ragged and not facts.causal and facts.s_q > SM100_D256_BWD_RAGGED_MASKFREE_MAX_S_Q)
@@ -170,7 +297,7 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     from cudnn.engines.heuristics import BACKEND, LAST_RESORT
 
     spec_of = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
-    last = [p for p in ours if spec_of[p.engine_id].name in TRAIL_ONLY_ROWS and not _measured_lead(spec_of[p.engine_id], facts)]
+    last = [p for p in ours if policy_name(spec_of[p.engine_id]) in TRAIL_ONLY_ROWS and not _lifted(spec_of[p.engine_id], facts)]
     lead = [p for p in ours if p not in last and _leads(spec_of[p.engine_id], facts)]
     trail = [p for p in ours if p not in last and p not in lead]
     if last:
@@ -178,19 +305,37 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return lead + [BACKEND] + trail if trail else lead
 
 
-def _lists_last(spec: EngineSpec, facts) -> bool:
+def _lists_last(spec: EngineSpec, facts) -> int:
     """Rows listed after the other eligible rows: the d192 half row on a dense graph, where the d256 row's native
-    192/128 geometry serves the same declaration."""
-    return spec.name == "sdpa_bwd_sm100_d192" and not facts.thd
+    192/128 geometry serves the same declaration, and the d256 row on a head pair below its native geometries, which
+    the rows native to that pair serve first. The SM80 body compiled for a later part lists after all of them."""
+    name = policy_name(spec)
+    if name in ("sdpa_bwd_sm90_f16_two_subgroup", "sdpa_bwd_sm100_f16_two_subgroup"):
+        return 2
+    if name == "sdpa_bwd_sm100_d256":
+        return (facts.d_qk, facts.d_v) not in ((256, 256), (192, 128))
+    if name == "sdpa_bwd_sm107_d256_envelope":
+        return True  # every pair it serves is below the native geometries
+    return name == "sdpa_bwd_sm100_d192" and not facts.thd
+
+
+def _default_rank(spec: EngineSpec, facts) -> int:
+    """An explicit engine's place among its row's legal bodies for ``facts`` (0 = the row's default)."""
+    legal = legal_implementations(spec.capabilities, facts)
+    return legal.index(spec.capabilities.implementation) if spec.capabilities.implementation in legal else 0
 
 
 def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
-    """One complete entry per eligible row, in ``ENGINE_SPECS`` order except for :func:`_lists_last`; ``kind``
-    does not change the answer (no runner-up candidates to thin out)."""
+    """One complete entry per eligible engine, in ``ENGINE_SPECS`` order except for :func:`_lists_last` and, among
+    owners legal for the same graph, the row's default first; ``kind`` does not change the answer (no runner-up
+    candidates to thin out)."""
     out: List[Tuple[EngineSpec, PlanConfig]] = []
     for engine_id, spec in _eligible(facts, offered):
         knobs = default_knobs(spec, facts)
         if knobs is None or mismatch(spec.capabilities, facts, knobs) is None:
             out.append((spec, PlanConfig(engine_id, knobs)))
-    out.sort(key=lambda entry: _lists_last(entry[0], facts))
+    row_position = {}
+    for position, spec in enumerate(ENGINE_SPECS):
+        row_position.setdefault(policy_name(spec), position)
+    out.sort(key=lambda entry: (_lists_last(entry[0], facts), row_position[policy_name(entry[0])], _default_rank(entry[0], facts)))
     return [plan for _, plan in out]

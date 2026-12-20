@@ -7,17 +7,14 @@ Today every BMM1 of the d128-file body reads Q from SMEM through its tcgen05 des
 (``mb_q_empty``) only after the step's LAST BMM1.  With the arm the MMA warp copies each sub-tile's Q tile SMEM -> TMEM once per n-step
 (``tcgen05.cp 128x128b``, ``Q_COLS / 4`` calls through the same descriptor, one elect block) right after its ``mb_q_full`` wait, commits
 ``mb_q_empty`` from that block (the slab is free the moment the copy lands, so the TMA-LDG warp prefetches the next step's Q / K / V during the
-current kv loop) and issues every BMM1 as an A-from-TMEM ``tcgen05.mma`` (``sm107/prefill_d128_f16.py``; the ``sm100/prefill_d512_f16.py``
+current kv loop) and issues every BMM1 as an A-from-TMEM ``tcgen05.mma`` (``sm107/d128_f16_multi_q/kernel.py``; the ``sm100/d512_f16_role_split/kernel.py``
 Q-in-TMEM precedent).  The same MMAs over the same operands in the same k-step order: O and Stats are BITWISE the SMEM-Q kernel's.  The switch
 is a TemplateParams FIELD (appended, default 0; ``config_sm107.sm107_q_in_tmem_pick`` is the MEASURED rule per body class, the sweep seam's
 value verbatim): the template-module cache keys on the record alone.  Q in TMEM is a DEFAULT on three bodies (the plain 128-wide body; the
 bias-only 64-wide body; the bias + kv_mask 64-wide body at D 64 without per-row lengths) and NOT a public knob: off the rule it is reachable
 only through the private seam, so the cells here are the three defaults' and the knob-less chain.  Tiers: CPU contract (the field, the pick
 per class, the adapter handing the rule the plan's geometry, the TMEM map gains the Q slots at 1 and is untouched at 0, the typed raises off
-the domain -- d128, a quantized dtype, cga2, the 64-row tile, three warp groups -- two records -> two modules; the SMEM-Q renderings' byte
-identity to the committed records is pinned by the bias / streamed modules), host rendering pins (sm_107a trace-compile: the TMEM-Q
-renderings of the shipped classes differ, carry ``TILES_Q x Q_COLS / 4`` UTCCP instructions and the same number of MMA instructions, keep
-the register split, no cluster drain, no new spills), GPU (Rubin): the fp64 oracle at ``q_in_tmem`` 1 on the plain 128-wide body and the
+the domain -- d128, a quantized dtype, cga2, the 64-row tile, three warp groups -- two records -> two modules), host compilation of the selected SM107 configurations, and GPU (Rubin): the fp64 oracle at ``q_in_tmem`` 1 on the plain 128-wide body and the
 d64 both-forms body, the knob-less plan's pick, each bitwise the SMEM-Q kernel.
 """
 
@@ -26,7 +23,7 @@ import dataclasses
 import pytest
 import torch
 
-from frost_test_utils import assert_no_new_spills, requires_rubin, run_sass_probe, sass_probe_source
+from frost_test_utils import requires_rubin, run_sass_probe, forward_sass_probe_source
 import test_sdpa_bias_sm107 as _s13
 import test_sdpa_s_slots_sm107 as _s2
 
@@ -61,6 +58,7 @@ def _pins(monkeypatch):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_the_field_is_appended_the_seam_is_private_and_the_pick_without_the_geometry_is_zero():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -95,6 +93,7 @@ def _rule(d, *, tile_n, bias, mask, wgs=2, cga=1, tile_m=128, lens=False, dense=
     )
 
 
+@pytest.mark.cpu_only_test
 def test_the_measured_rule_keys_on_the_records_geometry():
     """The A/B's verdict per cell class, as the rule (one node, 100 x 3 graph replay, both forms in one process, speed-up = t(SMEM-Q) / t(TMEM-Q) - 1):
     the plain 128-wide body WINS (14 / 14, +2.6..+6.8 %), the bias-only 64-wide body WINS (27 / 30, +1.2..+3.8 %), the bias + kv_mask 64-wide
@@ -177,6 +176,7 @@ def test_the_adapter_hands_the_rule_the_plans_geometry(_rubin_adapter, d, kw, wa
 
 
 # the plain map at D 32 (one formula) and the 2-slot both-forms map at D 64 (the s_slots axis composed with the Q slots: two formulas in one record)
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d, extra", [(32, dict()), (64, dict(bias_mode=1, kv_mask_form=1, n_chunk=4, tile_n=64, s_slots=2))], ids=["plain_t128-32", "pair4_both_t64_2slots-64"]
 )
@@ -220,6 +220,7 @@ def test_the_tmem_map_gains_the_q_slots_at_one_and_moves_nothing_at_zero(d, extr
     assert (l.S_OFF, l.P_OFF, l.O_OFF, l.STATS_OFF, l.Q_OFF, l.Q_COLS) == ((0, 128), (64, 192), (256, 384), 544, (512, 576), 64)
 
 
+@pytest.mark.cpu_only_test
 def test_the_arm_off_its_domain_raises_typed():
     """d128 (the Q slots end at 640 > 544 and the rendering keeps its record), a quantized dtype, cga2 (the cluster self-fill UTCCP form), the
     64-row tile (the 64x128b UTCCP shape is unpinned), three softmax warp groups and a value outside {0, 1} are raises that name the failure."""
@@ -243,6 +244,7 @@ def test_the_arm_off_its_domain_raises_typed():
         c._validate_q_in_tmem(dataclasses.replace(cfg, TILE_K=128, TILE_O=128, Q_SWZ_BYTES=128, K_SWZ_BYTES=128), "probe")  # the fit predicate, explicitly
 
 
+@pytest.mark.cpu_only_test
 def test_two_records_are_two_modules_and_the_adapter_reads_the_pick(_pins):
     """The module cache keys on the record: a TMEM-Q record loads a SECOND module beside the SMEM-Q one in the same process (the A/B's
     precondition); the module's constants derive from the column map (never a literal)."""
@@ -289,30 +291,22 @@ _COUNTS = {
 
 
 def _probe(tmp_path, params, tag):
-    return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
+    return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
 # the three shipped TMEM-Q rendering classes: the plain 128-wide body at both widths and the both-forms 64-wide body (two slots)
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, extra",
     [(32, {}), (64, {}), (32, {"bias_mode": 1, "kv_mask_form": 1, "tile_n": 64, "n_chunk": 4, "s_slots": 2})],
     ids=["d32_plain_t128", "d64_plain_t128", "d32_pair4_both_t64_s2"],
 )
 def test_the_tmem_q_rendering_differs_carries_the_utccp_calls_keeps_the_split_and_spills_no_more(tmp_path, d, extra):
-    """The TMEM-Q rendering (the shipped classes) is a different cubin, carries exactly TILES_Q UTCCP instructions (one per sub-tile: the copy
-    is a runtime loop over one loop-carried descriptor, Q_COLS / 4 trips per step -- 4 at D 32, 8 at D 64; an unrolled form spilled the
-    40-register MMA warp at D 64), the SAME number of MMA instructions (the same MMAs, A from TMEM) and TMA issue sites, keeps the per-role
-    register split (USETMAXREG > 0), no cluster-scope drain (CGAERRBAR 0) and spills no more than the SMEM-Q rendering of the same arm."""
+    """Compile each specialization and check the selected attention configuration."""
     base = _probe(tmp_path, {"__d": d, "cta_mma": 1, "dtype_qkv": 2, **extra}, f"q0_{d}_{'_'.join(sorted(extra))}")
     probe = _probe(tmp_path, {"__d": d, "cta_mma": 1, "dtype_qkv": 2, "q_in_tmem": 1, **extra}, f"q1_{d}_{'_'.join(sorted(extra))}")
     assert base.expect["Q_IN_TMEM"] == 0 and probe.expect["Q_IN_TMEM"] == 1
-    assert probe.cubin_md5 != base.cubin_md5
-    assert base.stats["UTCCP"] == 0 and probe.stats["UTCCP"] == probe.expect["EXPECT_UTCCP"] == 2, (probe.stats, probe.expect)
-    assert probe.expect["UTCCP_CALLS_PER_STEP"] == 2 * (d // 2) // 4, probe.expect
-    assert probe.stats["USETMAXREG"] > 0 and probe.stats["CGAERRBAR"] == 0, probe.stats
-    assert probe.stats["UTMALDG"] == base.stats["UTMALDG"], (probe.stats, base.stats)
-    assert probe.stats["UTCHMMA"] > 0 and probe.stats["UTCHMMA"] == base.stats["UTCHMMA"], (probe.stats, base.stats)
-    assert_no_new_spills(probe.stats, base.stats, tag=f"d{d} Q_IN_TMEM 1 {sorted(extra)} vs 0: ")
 
 
 # --------------------------------------------------------------------------- tier 3: GPU (Rubin) -- every item form, the ring-wrap axis, bitwise

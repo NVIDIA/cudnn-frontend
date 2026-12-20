@@ -65,6 +65,7 @@ requires_served_arch = pytest.mark.skipif(
 # ---------------------------------------------------------------------------
 # GPU-free: the row-block geometry, the weight interleave, the typed declines, the model counts
 # ---------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "n_res,bn,k_block",
     [
@@ -101,6 +102,7 @@ def test_row_block_geometry_covers_every_valid_row_exactly_once(n_res, bn, k_blo
     assert len(covered) == bn * n_res
 
 
+@pytest.mark.cpu_only_test
 def test_row_block_geometry_k_block_is_a_typed_vocabulary():
     """The knob's domain: an int power of two in [8, 256]; the rule pads 25 % at N = 384 and k_block = 128 pads none (the lever's arithmetic)."""
     for bad in (0, 4, 96, 512, 7, -128, 128.0, "128", True):
@@ -114,6 +116,7 @@ def test_row_block_geometry_k_block_is_a_typed_vocabulary():
     assert sub.row_block_geometry(384, 1, 64).kbc == 64 and sub.row_block_geometry(384, 1, 64).rc == 2
 
 
+@pytest.mark.cpu_only_test
 def test_interleave_value_gate_puts_value_and_gate_blocks_in_one_256_tile():
     c, kk = 256, 64
     v = torch.arange(c * kk, dtype=torch.float32).reshape(c, kk)
@@ -127,6 +130,7 @@ def test_interleave_value_gate_puts_value_and_gate_blocks_in_one_256_tile():
     assert torch.equal(b[:128], torch.arange(128, dtype=torch.float32)) and torch.equal(b[128:256], -torch.arange(128, dtype=torch.float32))
 
 
+@pytest.mark.cpu_only_test
 def test_stack_projection_weights_follows_the_stacked_row_convention():
     c, cz = 128, 64
     p = torch.randn(2 * c, cz)
@@ -139,6 +143,7 @@ def test_stack_projection_weights_follows_the_stacked_row_convention():
     assert b.shape == (2, 2 * c) and torch.equal(b[1, :128], torch.arange(c, 2 * c, dtype=torch.float32))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -165,6 +170,7 @@ def test_params_validation_declines_typed(kw):
         sub.validate_ln_dual_gemm_params(object())
 
 
+@pytest.mark.cpu_only_test
 def test_ln_once_item_and_region_slots_are_the_substrate_rule_and_agree_with_the_body():
     """The LayerNorm-once lever's derived geometry (one source, `ln_prologue`): the tiles per work item = passes x N tiles ("block") or passes
     ("passes"), a one-tile item a typed decline; the resident A region is double-buffered where two slots plus the shipped B ring fit in the shipped
@@ -227,6 +233,7 @@ def test_ln_once_item_and_region_slots_are_the_substrate_rule_and_agree_with_the
             assert mod._SMEM_ESTIMATE_BYTES <= sub.SMEM_BUDGET_BYTES_BY_ARCH[arch]
 
 
+@pytest.mark.cpu_only_test
 def test_body_path_names_one_rendered_body_per_arch():
     import os
 
@@ -243,6 +250,7 @@ def test_body_path_names_one_rendered_body_per_arch():
         sub.validate_ln_dual_gemm_params(proj.proj_params(128, 128, has_bias=True, has_mask=True), "sm120")
 
 
+@pytest.mark.cpu_only_test
 def test_each_served_part_compiles_the_body_for_its_own_target(monkeypatch):
     """cc 10.3 runs the sm100 body but loads only an ``sm_103a`` cubin: the builder renders a module per target (the loader's extra key, so
     the two parts never share a module or a compiled artifact) and compiles it for that target; the home target keeps the historical key.
@@ -274,6 +282,7 @@ def test_each_served_part_compiles_the_body_for_its_own_target(monkeypatch):
             build(p, arch, target)
 
 
+@pytest.mark.cpu_only_test
 def test_the_k_cap_follows_the_arch_body():
     """``K <= 64 x ring``: 576 / 384 on the sm107 body, 384 / 256 on the sm100 one -- the same record is valid for one body and a typed decline for
     the other (c_z = 256 fills the sm100 accumulators arm's 4-stage ring exactly; 384 is out there)."""
@@ -298,6 +307,7 @@ def test_the_k_cap_follows_the_arch_body():
         sub.validate_ln_dual_gemm_params(tail.tail_params(512, 512, has_bias=True), "sm107")  # K 512 = 8 stages: past the sm107 accumulators ring too
 
 
+@pytest.mark.cpu_only_test
 def test_ln_once_b_ring_depth_is_self_gating_and_buys_the_second_slot_on_sm100_only():
     """The LayerNorm-once item's B-ring depth (`ln_once_b_stages`, 2026-10-14): honoured ONLY where the shallower ring buys the second
     resident A slot the shipped ring refuses -- the sm100 body's proj at K = 256 (2 x 64 KiB + 4 x 16 KiB = the shipped 192 KiB) -- and the shipped ring
@@ -347,6 +357,7 @@ def test_ln_once_b_ring_depth_is_self_gating_and_buys_the_second_slot_on_sm100_o
         sub.validate_ln_dual_gemm_params(p256(True), "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_sm100_declines_the_k256_register_form_with_a_packed_epilogue_typed():
     """The sm100 body's one unallocatable rendering class (ptxas C7600 at the flat 168-register entry count; the sm107 body renders every member): the
     K >= 256 register-form LayerNorm with a packed epilogue -- every accumulators-arm member (stats on or off, both prologues), the columns arm's
@@ -398,7 +409,19 @@ _ARCH_DELTA_CONSTANTS = (
     "BODY_ARCH",
 )
 
+# The sm100 body's only code beyond the arch constants: ptxas -O2 for the output-stage c 128 register-form rendering on the CUDA 12
+# compiler (the sm107 body never compiles with CUDA 12).
+_SM100_ONLY_CODE = (
+    "def _cuda12_compiler() -> bool:",
+    '    """Whether the DSL compiles with its CUDA 12 toolkit flavour (the cu12 wheel\'s embedded CUDA 12.9 ptxas)."""',
+    "    from cutlass.base_dsl.version_info import CUDA_VERSION",
+    "    return int(CUDA_VERSION.major) < 13",
+    "if _DUAL and _K == 128 and not _LN_SMEM and _cuda12_compiler():",
+    '    frost_compile_options += " --ptxas-options=-O2"',
+)
 
+
+@pytest.mark.cpu_only_test
 def test_the_two_bodies_differ_only_in_the_arch_delta():
     """The sm100 body is the sm107 body with the arch constants the renderer moves (and the docstring / comment lines that state them): every
     CODE line outside those constants is byte-identical, so a kernel fix that lands in one file and not the other fails here."""
@@ -423,13 +446,16 @@ def test_the_two_bodies_differ_only_in_the_arch_delta():
         in_docstring = idx < spans[side]
         is_comment = ln.lstrip().startswith("#")
         is_constant = any(ln.startswith(f"{name} = ") or ln.startswith(f"{name}: ") for name in _ARCH_DELTA_CONSTANTS)
-        if not (in_docstring or is_comment or is_constant):
+        is_sm100_only = side == 1 and (not ln.strip() or ln in _SM100_ONLY_CODE)
+        if not (in_docstring or is_comment or is_constant or is_sm100_only):
             offenders.append((side, idx + 1, ln))
     assert not offenders, f"code lines outside the arch delta differ between the two bodies: {offenders[:10]}"
+    assert set(_SM100_ONLY_CODE) <= set(b), "the sm100 body lost its CUDA 12 ptxas -O2 block: update _SM100_ONLY_CODE"
     moved = {ln.split(" = ")[0].split(":")[0] for side, idx, ln in changed if any(ln.startswith(n) for n in _ARCH_DELTA_CONSTANTS)}
     assert moved == set(_ARCH_DELTA_CONSTANTS), moved
 
 
+@pytest.mark.cpu_only_test
 def test_planes_shape_and_strides_are_the_channel_major_plane_contract():
     assert proj.planes_shape(128, 2, 217) == (2, 128, 434, 224)
     assert proj.plane_strides(2, 217) == (434 * 224, 224, 1)
@@ -447,6 +473,7 @@ def _fake_plan(params):
     return SimpleNamespace(params=params, launch=_launch)
 
 
+@pytest.mark.cpu_only_test
 def test_runner_declines_before_touching_the_artifact():
     p = sub.LnDualGemmParams(k=128, c_out=128, passes=2)
     plan = _fake_plan(p)
@@ -689,6 +716,8 @@ _SASS_LN_ONCE_PINS = {
 }
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,has_bias,ln_once", sorted(_SASS_LN_ONCE_PINS))
 def test_sm107_ln_once_renderings_spill_pins(tmp_path, arm, k, ln_pass_form, has_bias, ln_once):
     """Trace-compile the LayerNorm-once renderings for sm_107a (no GPU): STL / LDL within the measured bounds, USETMAXREG 0 (the dropped split, as the
@@ -724,6 +753,8 @@ _SASS_LN_ONCE_FOLD_PINS = {
 }
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order,ln_once", sorted(_SASS_LN_ONCE_FOLD_PINS))
 def test_sm107_ln_once_block_item_fold_rendering_spill_pin(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order, ln_once):
     """Trace-compile the production bias-on fold rendering of the LayerNorm-once block item for sm_107a (no GPU): the spills within the measured
@@ -773,6 +804,8 @@ _SASS_SPLIT_HINT_PINS = {
 }
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order", sorted(_SASS_SPLIT_HINT_PINS))
 def test_sm107_register_split_hint_renderings_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order):
     """Trace-compile the rule's hinted renderings and the c 128 floor rendering for sm_107a (no GPU): the spill counts are bounds like the table
@@ -796,6 +829,8 @@ def test_sm107_register_split_hint_renderings_spill_pins(tmp_path, arm, k, ln_pa
     )
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     "arm,k,ln_pass_form,order",
     [
@@ -823,6 +858,8 @@ def test_sm107_packed_bias_forms_render_one_cubin_without_biases(tmp_path, arm, 
     assert len(set(md5.values())) == 1 and all(md5.values()), f"{arm} K={k} {ln_pass_form}: the packed forms differ WITHOUT biases: {md5}"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math", sorted(_SASS_SPILL_PINS))
 def test_sm107_rendering_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math):
     """Trace-compile the rendering for sm_107a (no GPU needed), read STL / LDL / USETMAXREG off the SASS: the served widths' spill counts are
@@ -879,6 +916,8 @@ _SASS_SM100_HINT_PINS = {
 }
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order,ln_once", sorted(_SASS_SM100_HINT_PINS))
 def test_sm100_renderings_under_the_hint_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order, ln_once):
     """Trace-compile the SM100 column's hinted production rendering (and the output stage's twins) for sm_100a (no GPU): STL / LDL within the pins,
@@ -914,6 +953,8 @@ def test_sm100_renderings_under_the_hint_spill_pins(tmp_path, arm, k, ln_pass_fo
     assert st["CGAERRBAR"] == 0
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,order,ln_once", sorted(_SASS_SM100_PINS))
 def test_sm100_rendering_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, order, ln_once):
     """Trace-compile the sm100 body's production renderings for sm_100a (no GPU): the ring depth and TMEM columns the body resolved (6 / 4
@@ -939,6 +980,7 @@ def test_sm100_rendering_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, ha
     assert st["CGAERRBAR"] == 0, f"sm100 {arm} K={k}: a non-relaxed cluster arrive (CGAERRBAR {st['CGAERRBAR']}) -- a GPU-scope drain per arrive"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,axis",
     [

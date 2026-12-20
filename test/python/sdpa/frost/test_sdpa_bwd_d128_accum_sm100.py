@@ -23,6 +23,7 @@ def _require_accumulation():
         pytest.skip(f"dense d128 accumulation requires cc in {ACCUMULATION_CCS} and public CuTeDSL >= 4.8; got {torch.cuda.get_device_capability()}")
 
 
+@pytest.mark.cpu_only_test
 def test_implementation_selection_is_plan_time():
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION, RECOMPUTE, select_implementation
 
@@ -32,7 +33,7 @@ def test_implementation_selection_is_plan_time():
     assert select_implementation(**(args | {"cc": (10, 7)})) == ACCUMULATION  # Rubin: admitted by name, the same bodies compiled for sm_107a
     for changed in (
         {"cc": (10, 1)},
-        {"cc": (11, 0)},
+        {"cc": (11, 5)},
         {"dsl_version": ("nvidia-cutlass-dsl", "4.7.1")},
         {"dsl_version": ("nvidia-cutlass-dsl-internal", "0.3.0")},
         {"dsl_version": None},
@@ -54,6 +55,7 @@ def test_implementation_selection_is_plan_time():
         assert select_implementation(**(args | changed)) == ACCUMULATION, changed
 
 
+@pytest.mark.cpu_only_test
 def test_accumulation_sequence_scalars_fit_int32():
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION, RECOMPUTE, select_implementation
 
@@ -64,6 +66,7 @@ def test_accumulation_sequence_scalars_fit_int32():
         assert select_implementation(**(args | {field: 2**31 + 128})) == RECOMPUTE
 
 
+@pytest.mark.cpu_only_test
 def test_accumulation_scheduler_divisor_fits_int32():
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION, RECOMPUTE, select_implementation
 
@@ -103,7 +106,7 @@ def test_accumulation_tail_keys_with_negative_lse(dt):
     well conditioned: with a constant K the oracle's dQ is a pure cancellation residual.)"""
     _require_accumulation()
     from frost_test_utils import select_engine
-    from test_sdpa_bwd_d128_sm100 import _ENGINE
+    from test_sdpa_bwd_d128_sm100 import _ACCUMULATION_ENGINE as _ENGINE
     from test_sdpa_bwd_dsl_sm107 import _bshd_empty, _build_graph, _check
 
     b, h, sq, sk = 1, 1, 65, 129

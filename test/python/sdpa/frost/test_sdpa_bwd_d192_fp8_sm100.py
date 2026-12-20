@@ -39,6 +39,7 @@ def _mismatch(monkeypatch, cc=_SM100_CC, **kw):
     return engines.mismatch(_spec().capabilities, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_registered():
     c = _spec().capabilities
     assert c.is_fp8 and not c.is_mxfp8
@@ -46,9 +47,10 @@ def test_engine_is_registered():
     assert c.dtypes == frozenset({cudnn.data_type.FP8_E4M3})
     assert c.out_dtypes == frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
     assert c.amax_dgrad and c.causal and c.deterministic and not c.gqa and not c.swa and not c.bottom_right and not c.thd
-    assert (c.sm_lo, c.sm_hi) == (100, 119)
+    assert (c.sm_lo, c.sm_hi) == (100, 109)
 
 
+@pytest.mark.cpu_only_test
 def test_row_ranks_right_behind_the_half_row():
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
 
@@ -56,6 +58,7 @@ def test_row_ranks_right_behind_the_half_row():
     assert names.index("sdpa_bwd_sm100_d192") + 1 == names.index(_ENGINE) < names.index("sdpa_bwd_sm100_d256")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [_SM100_CC, _SM103_CC, _SM107_CC], ids=["sm100", "sm103", "sm107"])
 def test_row_admits_dense_d192_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc) is None
@@ -65,13 +68,14 @@ def test_row_admits_dense_d192_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc, deterministic=True) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,needle",
     [
         (dict(d=128, d_v=128), ""),
         (dict(d=256, d_v=256), ""),
-        (dict(cc=(12, 0)), "requires SM100-119"),
-        (dict(cc=(9, 0)), "requires SM100-119"),
+        (dict(cc=(12, 0)), "requires SM100-109"),
+        (dict(cc=(9, 0)), "requires SM100-109"),
         (dict(h=4, hkv=2), ""),
         (dict(left_bound=64), ""),
         (dict(bottom_right=True), ""),
@@ -83,6 +87,7 @@ def test_row_declines(monkeypatch, kw, needle):
     assert reason is not None and needle.lower() in reason.lower(), reason
 
 
+@pytest.mark.cpu_only_test
 def test_pair_host_binds_one_kernel_pair_per_specialization(monkeypatch):
     import cutlass
 

@@ -3,7 +3,7 @@
 
 """Benchmark the native SM120 blk128 BF16 block-sparse attention kernel against PyTorch's cuDNN dense SDPA backend.
 
-Requires an SM120 GPU, a CUDA-enabled PyTorch build and CuTe DSL >= 4.7.0.  With several editable checkouts, verify
+Requires an SM120 GPU, a CUDA-enabled PyTorch build and CuTe DSL >= 4.8.0.  With several editable checkouts, verify
 the imported kernel path first:
 
     python -c 'import cudnn.block_sparse_attention.csrc.fwd.sm120_blk128.bsa_fwd_sm120_fa4 as k; print(k.__file__)'
@@ -92,15 +92,20 @@ def _validate_samples(
     lse: torch.Tensor,
     block_indices: torch.Tensor,
     block_size: int,
+    *,
+    counts: Sequence[int] | None = None,
+    sample_pairs: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[float, float]:
-    """Check two boundary query/head pairs against FP32 sparse attention."""
-    sample_pairs = ((0, 0), (q.shape[1] - 1, q.shape[2] - 1))
+    """Check selected (head, token) pairs against FP32 sparse attention with optional per-block counts shared by all heads."""
+    if sample_pairs is None:
+        sample_pairs = ((0, 0), (q.shape[1] - 1, q.shape[2] - 1))
     within_block = torch.arange(block_size, device=q.device, dtype=torch.int64)
     max_out_error = 0.0
     max_lse_error = 0.0
     for head, row in sample_pairs:
         q_block = row // block_size
-        selected = block_indices[0, head, q_block].to(torch.int64)
+        width = counts[q_block] if counts is not None else block_indices.shape[-1]
+        selected = block_indices[0, head, q_block, :width].to(torch.int64)
         token_indices = (selected[:, None] * block_size + within_block[None, :]).reshape(-1)
         scores = torch.mv(k[0, head, token_indices].float(), q[0, head, row].float()) * (q.shape[-1] ** -0.5)
         ref_lse = torch.logsumexp(scores, dim=0)

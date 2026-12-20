@@ -22,7 +22,8 @@ import torch
 
 from cudnn.frost.compiled_cache import positional_entry
 
-from frost_test_utils import launch_f16, requires_pre_rubin_blackwell, requires_dsl
+from frost_test_utils import launch_f16, requires_pre_rubin_blackwell, requires_dsl, uncached_compile
+from sdpa_split_partial_test_utils import _partial_kwargs, _partial_o_dtype, _partial_tag
 
 # Pre-Rubin Blackwell only. Most of this module drives the SM100 kernel modules
 # directly (_kernel_module loads prefill_*_sm100.py), which cc10.7 never runs --
@@ -68,43 +69,12 @@ def _ref_sdpa(q, k, v, scale, is_causal, kh, sinks=None):
     return torch.matmul(p, vb).permute(0, 2, 1, 3)
 
 
-def _partial_o_dtype(splits, o_dtype):
-    """The dtype the compiled kernel WRITES its O argument in.
-
-    Under a split the epilogue stores its fp32 accumulator registers straight to
-    the partial workspace; unsplit it TMA-stores the staged SMEM tile in O's own
-    dtype.  These tests drive the compiled kernel directly, so they have to hand
-    it the buffer the template's ABI expects rather than the caller-facing one.
-    """
-    return torch.float32 if splits > 1 else o_dtype
-
-
-def _partial_kwargs(splits, o_p):
-    """The extra ``o_partial_f32`` argument a split-compiled kernel carries.
-
-    Keyword, not positional: the slot is LAST in the kernel signature precisely
-    so the THD tensors ahead of it do not shift when it is absent.
-    """
-    return {"o_partial_f32": o_p} if splits > 1 else {}
-
-
-def _partial_tag(splits, o_dtype):
-    """The matching ``dtype_partial`` for ``sm100/split_combine.compile_ptr``.
-
-    Compiling the combine for the wrong width reinterprets the workspace and
-    yields garbage rather than an error, so it has to track _partial_o_dtype.
-    """
-    if splits > 1:
-        return "f32"
-    return "f16" if o_dtype == torch.float16 else "bf16"
-
-
 def _kernel_module(splits, dtype_qkv, causal, cta_mma=2, pack_gqa=False, qh_per_kh=1, stats_log2=False, has_sink=False):
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.fwd import api_dsl
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
 
-    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm100/prefill_d128_f16.py")
+    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm100/d128_f16_multi_q/kernel.py")
     kw = {
         "dtype_qkv": dtype_qkv,
         "split_kv": splits,
@@ -160,8 +130,6 @@ def _run(splits, B, H, KH, SQ, SKV, dtype, causal, cta_mma=2, pack_gqa=False, si
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(splits, o_p),
         stream=stream,
-        # The compiled callable's generic signature hides the pointer arguments from launch_f16's
-        # inspection on the released DSL (4.7.x); the host entry carries the real one.
         host=mod._host,
     )
     if splits == 1:
@@ -421,7 +389,8 @@ def test_split_kv_and_cta_mma_flavor_gating():
     # record keeps the role-split CfgD512; mma_2x2=True builds the CfgD512X2 and still honours split_kv (the fp32-partials
     # arm is in the kernel body; the ADAPTER twin keeps split plans on the role split in phase 1 -- see
     # test_sdpa_fwd_d512_2x2_sm100.test_twin_declines_split_and_g128).
-    from cudnn.sdpa.fwd.config_sm100 import CfgD512, CfgD512X2
+    from cudnn.sdpa.fwd.config_sm100 import CfgD512X2
+    from cudnn.sdpa.fwd.kernels.sm100.d512_f16_role_split.config import CfgD512
 
     assert isinstance(make_cfg_d512(TemplateParams())[0], CfgD512) and not isinstance(make_cfg_d512(TemplateParams())[0], CfgD512X2)
     cfg_2x2 = make_cfg_d512(TemplateParams(mma_2x2=True))[0]
@@ -442,10 +411,10 @@ def test_split_kv_and_cta_mma_flavor_gating():
 # a regression here shows up as a HANG, not a wrong number.
 
 _F16_FLAVORS = {
-    "d128": ("sm100/prefill_d128_f16.py", 128, 128),
-    "d192": ("sm100/prefill_d192_d128_f16.py", 192, 128),
-    "d256": ("sm100/prefill_d256_f16.py", 256, 256),
-    "d512": ("sm100/prefill_d512_f16.py", 512, 512),
+    "d128": ("sm100/d128_f16_multi_q/kernel.py", 128, 128),
+    "d192": ("sm100/d192_f16_multi_q/kernel.py", 192, 128),
+    "d256": ("sm100/d256_f16_lookahead/kernel.py", 256, 256),
+    "d512": ("sm100/d512_f16_role_split/kernel.py", 512, 512),
 }
 
 
@@ -498,6 +467,7 @@ def test_empty_splits_every_flavor(flavor):
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(S, o_p),
         stream=stream,
+        host=mod._host,
     )
     o_out = torch.zeros(B, SQ, H, d_v, device=dev, dtype=torch.float16)
     cfn = positional_entry(comb.compile_ptr(dtype_o="f16", has_lse=False, dtype_partial=_partial_tag(S, torch.float16)))
@@ -615,7 +585,8 @@ def _fp8_family_split(kfile, dtype_qkv, splits, cta_mma, mx, *, d_qk=128, d_v=12
 
         # Bind the pointer ABI directly to preserve inspection of partial O/LSE
         # before combine. Keep every scalar owner alive until the final sync.
-        scales = [torch.ones(1, dtype=torch.float32, device=dev) for _ in range(4)]
+        # descale_q/k/v, scale_o, then descale_s/scale_s after amax_o.
+        scales = [torch.ones(1, dtype=torch.float32, device=dev) for _ in range(6)]
         o_desc = torch.zeros(1, dtype=torch.int64, device=dev)
 
         fn(
@@ -645,12 +616,19 @@ def _fp8_family_split(kfile, dtype_qkv, splits, cta_mma, mx, *, d_qk=128, d_v=12
             None,
             (cutlass.Int64(0), cutlass.Int64(0)),
             cutlass.Int32(0),
-            *(ptr(t, cutlass.Float32, 4) for t in scales),
+            *(ptr(t, cutlass.Float32, 4) for t in scales[:4]),
             ptr(amax_o, cutlass.Float32, 4),
+            *(ptr(t, cutlass.Float32, 4) for t in scales[4:]),
             None,
             None,
             (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             None,
+            None,  # thd_origin_ptrs
+            # final O / Stats of the in-launch reduction: unused by the two-launch form, but the stride slots stay typed.
+            None,
+            None,
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             stream=stream,
         )
         qf, kf, vf = (t.float().permute(0, 2, 1, 3) for t in (q, k, v))
@@ -769,7 +747,7 @@ def _assert_amax_is_of_the_output(amax_o, got):
 def test_split_kv_fp8(splits, cta_mma):
     from cudnn.frost.tile_dsl.constants import DTYPE_E4M3
 
-    got, ref, amax_o = _fp8_family_split("sm100/prefill_d128_fp8.py", DTYPE_E4M3, splits, cta_mma, mx=False)
+    got, ref, amax_o = _fp8_family_split("sm100/d128_fp8_multi_q/kernel.py", DTYPE_E4M3, splits, cta_mma, mx=False)
     assert (got - ref).abs().max().item() <= 5e-2
     _assert_amax_is_of_the_output(amax_o, got)
 
@@ -781,7 +759,7 @@ def test_split_kv_fp8_d192(splits, causal):
     from cudnn.frost.tile_dsl.constants import DTYPE_E4M3
 
     got, ref, amax_o = _fp8_family_split(
-        "sm100/prefill_d192_d128_fp8.py",
+        "sm100/d192_fp8_multi_q/kernel.py",
         DTYPE_E4M3,
         splits,
         2,
@@ -805,7 +783,7 @@ def test_split_kv_mxfp8_d192(in_key, splits, causal):
     dtype_qkv = DTYPE_E5M2 if in_key == "e5m2" else DTYPE_E4M3
 
     got, ref, amax_o = _fp8_family_split(
-        "sm100/prefill_d192_d128_mxfp8.py",
+        "sm100/d192_mxfp8_multi_q/kernel.py",
         dtype_qkv,
         splits,
         2,
@@ -826,7 +804,7 @@ def test_split_kv_mxfp8_d192_rejects_dense_lse_stride():
     from cudnn.sdpa.fwd import api_dsl
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
 
-    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm100/prefill_d192_d128_mxfp8.py")
+    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm100/d192_mxfp8_multi_q/kernel.py")
     params = TemplateParams(dtype_qkv=DTYPE_E4M3, dtype_o=DTYPE_FP16, split_kv=2, cta_mma=2)
     mod = load_template(path, params, tag="d192_mxfp8_split_lse_stride_reject")
     with pytest.raises(ValueError, match="dense unsplit Stats"):
@@ -839,7 +817,7 @@ def test_split_kv_mxfp8_d192_rejects_dense_lse_stride():
 def test_split_kv_mxfp8(splits, cta_mma):
     from cudnn.frost.tile_dsl.constants import DTYPE_E4M3
 
-    got, ref, amax_o = _fp8_family_split("sm100/prefill_d128_mxfp8.py", DTYPE_E4M3, splits, cta_mma, mx=True)
+    got, ref, amax_o = _fp8_family_split("sm100/d128_mxfp8_multi_q/kernel.py", DTYPE_E4M3, splits, cta_mma, mx=True)
     assert (got - ref).abs().max().item() <= 1.5e-1
     _assert_amax_is_of_the_output(amax_o, got)
 
@@ -892,8 +870,6 @@ def test_combine_lse_matches_reference(splits, stats_log2):
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(splits, o_p),
         stream=stream,
-        # The compiled callable's generic signature hides the pointer arguments from launch_f16's
-        # inspection on the released DSL (4.7.x); the host entry carries the real one.
         host=mod._host,
     )
 
@@ -969,6 +945,7 @@ def test_even_splits_every_flavor_batched(flavor, dtype):
         0,  # seq_q_lens_addr: no per-batch Q lengths
         **_partial_kwargs(S, o_p),
         stream=stream,
+        host=mod._host,
     )
     o_out = torch.zeros(B, SQ, H, d_v, device=dev, dtype=dtype)
     cfn = positional_entry(comb.compile_ptr(dtype_o="f16" if dtype == torch.float16 else "bf16", has_lse=False, dtype_partial=_partial_tag(S, dtype)))
@@ -1032,6 +1009,7 @@ def _run_masked(kfile, d_qk, d_v, splits, *, B, H, KH, SQ, SKV, tp_kwargs, seq_k
         (seq_q_lens.data_ptr() if seq_q_lens is not None else 0),  # seq_q_lens_addr
         **_partial_kwargs(splits, o_p),
         stream=stream,
+        host=mod._host,
     )
     if splits == 1:
         torch.cuda.synchronize()
@@ -1057,7 +1035,7 @@ def test_split_kv_swa_causal(splits):
     W = 256
     B, H, SQ, SKV = 1, 4, 1024, 1024
     got, q, k, v, scale = _run_masked(
-        "sm100/prefill_d128_f16.py", 128, 128, splits, B=B, H=H, KH=H, SQ=SQ, SKV=SKV, tp_kwargs=dict(window_right=0, window_left=W)
+        "sm100/d128_f16_multi_q/kernel.py", 128, 128, splits, B=B, H=H, KH=H, SQ=SQ, SKV=SKV, tp_kwargs=dict(window_right=0, window_left=W)
     )
     ref = _ref_sdpa_full(_bhsd(q), _bhsd(k), _bhsd(v), scale=scale, is_causal=True, swa_window=W)
     assert (got - ref.float().permute(0, 2, 1, 3)).abs().max().item() <= 2e-2
@@ -1071,7 +1049,7 @@ def test_split_kv_bottom_right_causal(splits):
 
     B, H, SQ, SKV = 1, 4, 128, 2048
     got, q, k, v, scale = _run_masked(
-        "sm100/prefill_d128_f16.py", 128, 128, splits, B=B, H=H, KH=H, SQ=SQ, SKV=SKV, tp_kwargs=dict(window_right=0, bottom_right=True)
+        "sm100/d128_f16_multi_q/kernel.py", 128, 128, splits, B=B, H=H, KH=H, SQ=SQ, SKV=SKV, tp_kwargs=dict(window_right=0, bottom_right=True)
     )
     ref = _ref_sdpa_full(_bhsd(q), _bhsd(k), _bhsd(v), scale=scale, is_causal=True, bottom_right=True)
     assert (got - ref.float().permute(0, 2, 1, 3)).abs().max().item() <= 2e-2
@@ -1086,7 +1064,7 @@ def test_split_kv_padded_kv(splits):
     B, H, SQ, SKV = 2, 4, 128, 2048
     lens = torch.tensor([2048, 1531], dtype=torch.int32, device="cuda")  # 2nd ends mid-tile
     got, q, k, v, scale = _run_masked(
-        "sm100/prefill_d128_f16.py", 128, 128, splits, B=B, H=H, KH=H, SQ=SQ, SKV=SKV, tp_kwargs=dict(seq_kv_lens_present=True), seq_kv_lens=lens
+        "sm100/d128_f16_multi_q/kernel.py", 128, 128, splits, B=B, H=H, KH=H, SQ=SQ, SKV=SKV, tp_kwargs=dict(seq_kv_lens_present=True), seq_kv_lens=lens
     )
     ref = _ref_sdpa_full(_bhsd(q), _bhsd(k), _bhsd(v), scale=scale, seq_kv_lens=lens)
     assert (got - ref.float().permute(0, 2, 1, 3)).abs().max().item() <= 2e-2
@@ -1169,7 +1147,18 @@ def test_split_kv_cga1_empty_splits_multiwave(splits):
     B, H, SQ, SKV = 3, 8, 1, 4224
     lens = torch.tensor([4000, 1, 129], dtype=torch.int32, device="cuda")
     got, q, k, v, scale = _run_masked(
-        "sm100/prefill_d128_f16.py", 128, 128, splits, B=B, H=H, KH=H, SQ=SQ, SKV=SKV, tp_kwargs=dict(seq_kv_lens_present=True), seq_kv_lens=lens, cta_mma=1
+        "sm100/d128_f16_multi_q/kernel.py",
+        128,
+        128,
+        splits,
+        B=B,
+        H=H,
+        KH=H,
+        SQ=SQ,
+        SKV=SKV,
+        tp_kwargs=dict(seq_kv_lens_present=True),
+        seq_kv_lens=lens,
+        cta_mma=1,
     )
     ref = _ref_sdpa_full(_bhsd(q), _bhsd(k), _bhsd(v), scale=scale, seq_kv_lens=lens)
     assert (got - ref.float().permute(0, 2, 1, 3)).abs().max().item() <= 2e-3
@@ -1832,3 +1821,16 @@ def test_split_does_not_overrun_a_narrow_head_dim(split, d):
     ref = torch.softmax(qf @ kf.transpose(-1, -2) / math.sqrt(d), dim=-1) @ vf
     assert (ws_full[wsb:] == 0xA5).all().item(), "the partial store wrote past the workspace reservation"
     assert (o.double() - ref).abs().max().item() <= 5e-3
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("launch", ["empty_splits", "even_splits", "masked"])
+def test_direct_launch_uncached_compile(monkeypatch, launch):
+    """Each direct launch with the compiled cache off, where ``mod.compile`` returns the DSL's in-process callable."""
+    uncached_compile(monkeypatch)
+    if launch == "empty_splits":
+        test_empty_splits_every_flavor("d128")
+    elif launch == "even_splits":
+        test_even_splits_every_flavor_batched("d128", torch.float16)
+    else:
+        test_split_kv_swa_causal(4)

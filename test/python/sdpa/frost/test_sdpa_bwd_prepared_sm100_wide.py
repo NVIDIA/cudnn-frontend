@@ -36,7 +36,7 @@ def test_prepared_sm100_physical_batch_stride(role, wide_product, hkv):
 # vector index were Int32 product chains that the DSL sign-extends only at the byte multiply (``mul.wide.s32 ..., 2``),
 # so the rows past 2^31 elements read 8 GiB below the tensor: a silently wrong delta (B1 S64K H72 / H96 d512 passed the
 # lane's probes with a 2-3x larger dq error) and a Warp MMU fault once the span reaches 2^32 (B1 S64K H128, B2 S32K H128,
-# B32 S2K H128 -- cuda-gdb on the coredump: ``cudnn_kernel_dot_do_o_kernel`` grid (16, 128, 32), block (15, 6, 29) = batch
+# B32 S2K H128 -- cuda-gdb on the coredump: ``cudnn_kernel_cutlass_dot_do_o_kernel`` grid (16, 128, 32), block (15, 6, 29) = batch
 # 29; the first batch whose base passes 2^31 is 16).  Detectors below: the chain's delta region against torch's rowsum
 # (a wrong read is O(100 %) off; the true values agree to 1e-3) and dQ/dK/dV of the FIRST and LAST batch against the fp32
 # reference.  Memory: ~77 GiB (MHA) / ~45 GiB (GQA) of device memory, so the test skips where that is not free.
@@ -50,7 +50,8 @@ _COMPACT_SHAPES = {
 
 def _forward_graph(q, k, v, scale):
     """o and Stats from the FROST d512 prefill engine (an fp32 torch forward over 2^32 elements would not fit)."""
-    from test_sdpa_bwd_dsl_sm100 import _bshd, _plan_index
+    from test_sdpa_bwd_dsl_sm100 import _bshd
+    from frost_test_utils import select_engine
 
     import cudnn
 
@@ -65,9 +66,7 @@ def _forward_graph(q, k, v, scale):
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    idx = _plan_index(g, "sdpa_fwd_prefill_sm100")
-    assert idx is not None, "the SM100 d512 prefill engine is not offered for the forward"
-    g.select_plan(idx)
+    select_engine(g, ("sdpa_fwd_sm100_d512_role_split", "sdpa_fwd_sm100_d512_2x2"))
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
@@ -130,3 +129,67 @@ def test_prepared_sm100_compact_io_past_int32_elements(shape):
             cos = torch.nn.functional.cosine_similarity(got.flatten(), want.flatten(), dim=0).item()
             rel = ((got - want).abs().max() / max(want.abs().max().item(), 1e-30)).item()
             assert cos > _TOL_COS and rel < _TOL_REL, f"{name} batch {bi} kv head {kvh}: cos={cos:.6f} max_rel_err={rel:.2e}"
+
+
+@pytest.mark.parametrize("skv", [32768, 32896], ids=["at_2^31", "past_2^31"])
+def test_fp8_d64_gqa_fold_past_int32_elements(skv):
+    """The grouped per-tensor FP8 accumulation body folds dK / dV over compact [B, S_kv, H_kv, D] outputs. At S_kv = 32896
+    the last batch's second half sits past 2^31 elements, where an Int32 vector index wraps; at 32768 the span ends at
+    exactly 2^31. The last batch of the full launch must equal a one-batch launch of the same operands byte for byte."""
+    import gc
+
+    import cudnn
+    import test_sdpa_bwd_fp8_sm107 as rubin
+    from frost_test_utils import select_engine
+
+    b, hq, hkv, sq, d = 128, 16, 8, 128, 64
+    gc.collect()
+    torch.cuda.empty_cache()
+    # fp8 K / V / dK / dV, the two bf16 per-q-head partials (4x a KV tensor each), q-sized tensors and a margin.
+    need = 4 * b * skv * hkv * d + 2 * 2 * b * skv * hq * d + (4 << 30)
+    free, _ = torch.cuda.mem_get_info()
+    if need > free:
+        pytest.skip(f"the compact 2^31-element probe needs ~{need / 2**30:.0f} GiB free, have {free / 2**30:.0f}")
+    gen = torch.Generator(device="cuda").manual_seed(1032)
+
+    def draw(bb, s, h, std):
+        return (torch.randn(bb, s, h, d, generator=gen, device="cuda", dtype=torch.bfloat16) * std).to(torch.float8_e4m3fn)
+
+    q, o, do = draw(b, sq, hq, 0.1), draw(b, sq, hq, 1.0), draw(b, sq, hq, 1.0)
+    k, v = draw(b, skv, hkv, 1.0), draw(b, skv, hkv, 1.0)
+    # Stats = 0 keeps P = exp(S) near 1 (|S| << 1), so every gradient lands well inside E4M3 at unit scales.
+    scalars = {n: 1.0 for n in rubin._SCALARS}
+    scalars.update(scale_s=256.0, descale_s=1.0 / 256.0)
+
+    def run(lo, hi):
+        bb = hi - lo
+        g, ts = rubin._graph_and_ports(bb, hq, sq, d, hkv=hkv, skv=skv, causal=False, request_amax=(), scale=0.125)
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        select_engine(g, "sdpa_bwd_sm100_d128_fp8_accumulation")
+        g.check_support()
+        g.build_plans()
+        ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+        dq = torch.empty(bb, sq, hq, d, device="cuda", dtype=torch.float8_e4m3fn)
+        dk, dv = (torch.full((bb, skv, hkv, d), float("nan"), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn) for _ in range(2))
+        stats = torch.zeros(bb, hq, sq, 1, device="cuda", dtype=torch.float32)
+        pack = {ts[n]: x[lo:hi].permute(0, 2, 1, 3) for n, x in (("q", q), ("k", k), ("v", v), ("o", o), ("dO", do))}
+        pack.update({ts["stats"]: stats, ts["dQ"]: dq.permute(0, 2, 1, 3), ts["dK"]: dk.permute(0, 2, 1, 3), ts["dV"]: dv.permute(0, 2, 1, 3)})
+        pack.update({ts[n]: rubin._sc(x) for n, x in scalars.items()})
+        g.execute(pack, ws)
+        torch.cuda.synchronize()
+        del ws, dq
+        return dk, dv
+
+    dk, dv = run(0, b)
+    last = (dk[b - 1].clone(), dv[b - 1].clone())
+    del dk, dv
+    gc.collect()
+    torch.cuda.empty_cache()
+    want = run(b - 1, b)
+    for name, got, ref in zip(("dK", "dV"), last, want):
+        ref = ref[0]
+        assert torch.isfinite(ref.float()).all() and (ref.float() != 0).float().mean() > 0.5, f"{name}: the one-batch launch is vacuous"
+        bad = (got.view(torch.uint8) != ref.view(torch.uint8)).any(dim=(1, 2))
+        assert not bad.any(), f"{name}: last batch differs from the one-batch launch on {int(bad.sum())} of {skv} key rows (first {int(bad.nonzero()[0])})"

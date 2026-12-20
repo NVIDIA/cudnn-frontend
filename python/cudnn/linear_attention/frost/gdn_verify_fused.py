@@ -55,7 +55,10 @@ from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
+from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
+from .gdn_tickets import ReaderTickets
 from .kernel.gdn_geometry import DEFAULT_GEOMETRY, Geometry
 from .kernel.gdn_verify_fused_config import (
     CFG,
@@ -117,7 +120,7 @@ OPERANDS = (
 
 
 def _dsl_version_error() -> Optional[str]:
-    """The Rule-7 gate of this kernel: its own floor (``DSL_FLOOR`` = 4.8.0, the public wheel every consumer pins, above the library's
+    """The Rule-7 gate of this kernel: its own floor (``DSL_FLOOR`` = 4.8.0, the public wheel every consumer pins, not below the library's
     ``CUTEDSL_MIN_VERSION``) through the one version parser of :mod:`cudnn.frost.buffers`; None when the installed DSL serves."""
     installed, _ = cutedsl_state()
     if not installed:
@@ -208,6 +211,13 @@ def resolve_geometry(geometry, cfg: Optional[Cfg] = None) -> Geometry:
     if geometry is not None:
         return geometry
     return cfg.GEOM if cfg is not None else DEFAULT_GEOMETRY
+
+
+def check_requests(requests: int) -> int:
+    """``requests`` when the kernel's grid holds it: at most ``MAX_REQUESTS`` (``NotImplementedError``: one grid row per request)."""
+    if requests > MAX_REQUESTS:
+        raise NotImplementedError(f"{NAME} launches one grid row per request, at most {MAX_REQUESTS} (CUDA's grid Y limit); got requests={requests}")
+    return requests
 
 
 def step_shape(state_indices) -> Tuple[int, int]:
@@ -307,8 +317,7 @@ def check_binding(
     requests, tokens = step_shape(state_indices)
     if requests < 1:
         raise ValueError(f"{NAME}: state_indices must hold at least one request; got {tuple(state_indices.shape)}")
-    if requests > MAX_REQUESTS:
-        raise NotImplementedError(f"{NAME} launches one grid row per request, at most {MAX_REQUESTS} (CUDA's grid Y limit); got requests={requests}")
+    check_requests(requests)
     if state_indices.stride(1) != 1:
         raise NotImplementedError(f"{NAME} needs the tokens of a request contiguous in state_indices; got strides {tuple(state_indices.stride())}")
     if cfg is None and tokens > CFG.max_tokens():  # a check without a form: the module default form's bound, never a statement about a part
@@ -462,7 +471,9 @@ class GdnVerifyFused:
     opt-in; a part holding none is a typed ``NotImplementedError`` at construction).  An entry built for a non-CUDA device (host tests)
     has no SM count to pick by and keeps the one-CTA form ``CFG`` on the cc 10.0 readings.  The device is resolved to a concrete CUDA
     ordinal at construction (:func:`resolve_device`), and every operand of every compile / launch must live on exactly it.  ``pdl`` /
-    ``pdl_release`` (None = the form's own fields) are the launch knobs on top of the form that serves."""
+    ``pdl_release`` (None = the form's own fields) are the launch knobs on top of the form that serves.  What a step shape launches is
+    readable without a launch: :meth:`kernel_symbols_for`, :meth:`form_for` and :meth:`launch_shape_for` (the launch facts of
+    :mod:`cudnn.frost.launch_facts`)."""
 
     def __init__(
         self,
@@ -502,11 +513,12 @@ class GdnVerifyFused:
         # shared-memory bound), a plan-time fact that ``__call__`` would otherwise recompute on every launch
         self.picks: Dict[tuple, Cfg] = {}
         self.compiled: Dict[tuple, Any] = {}
+        self.reader_tickets = ReaderTickets()
         self.buffers: Dict[Tuple[int, int], Dict[str, Any]] = {}
 
     def _on_this_part(self, cfg: Cfg) -> Cfg:
         """``cfg`` with this part's shared-memory readings, the entry's geometry, the debug flag and the launch knobs, validated."""
-        cfg = replace(cfg, DEBUG=self.debug_flag, GEOM=self.geometry, **self.part, **self.launch_fields(cfg))
+        cfg = cleared(replace(cfg, DEBUG=self.debug_flag, GEOM=self.geometry, **self.part, **self.launch_fields(cfg)))
         validate_cfg(cfg)
         return cfg
 
@@ -551,17 +563,58 @@ class GdnVerifyFused:
             return self.cfg.max_tokens()
         return max_tokens_served(requests, self.sm_count, *self.readings, self.geometry)
 
+    # ---- launch facts (cudnn.frost.launch_facts): three read-only answers per served step shape ----
+    def _step_form(self, requests: int, tokens: int) -> Cfg:
+        """The config of the step shape a launch fact is asked for, behind the typed declines of a step shape the entry does not serve:
+        ``ValueError`` for a ``requests`` that is not a positive int or a ``tokens`` that is not an int, ``NotImplementedError`` for more
+        requests than the grid holds and for a tokens count the form of that step shape cannot hold on this part (``validate_tokens``,
+        the bound :meth:`max_tokens_for` names).  ``tokens`` is REQUIRED here, ``None`` included in the ``ValueError``: :meth:`cfg_for`
+        reads a missing tokens count as the minimum because the config rarely depends on it, but the launch does (the shared memory of
+        a thread block, the compiled kernel), and a fact answers for the step it is given, never for an assumed one."""
+        if isinstance(requests, bool) or not isinstance(requests, int) or requests < 1:
+            raise ValueError(f"{NAME}: requests must be a positive int, got {requests!r}")
+        if isinstance(tokens, bool) or not isinstance(tokens, int):
+            raise ValueError(f"{NAME}: tokens must be an int, the tokens per request of the step (a launch fact assumes none), got {tokens!r}")
+        cfg = self.cfg_for(check_requests(requests), tokens)
+        validate_tokens(cfg, tokens)
+        return cfg
+
+    def kernel_symbols_for(self, requests: int, tokens: int) -> Tuple[str, ...]:
+        """The symbols of the kernels this entry has compiled for the step shape ``(requests, tokens)`` in the form :meth:`cfg_for`
+        names: without repeats, in compile order, empty until a form of that step shape is compiled.  One step shape compiles once per
+        operand layout and parameter dtype set, so several compiled kernels can stand behind it; they share one symbol wherever what
+        tells them apart sits behind the symbol's cut -- as the tokens per request and the launch knobs do, so the symbol never proves a
+        form (:meth:`form_for` states it).  ``tokens`` is required: a kernel compiled for one tokens count is not another's."""
+        cfg = self._step_form(requests, tokens)
+        return kernel_symbols((fn for key, fn in self.compiled.items() if key[:3] == (requests, tokens, cfg)), NAME)
+
+    def form_for(self, requests: int, tokens: int) -> Dict[str, Any]:
+        """The form of the step shape as plain data: every field of the config :meth:`cfg_for` returns (the pick or the caller's
+        ``cfg``, its ``NORM_FORM`` resolved for ``requests``, with this part's readings, the geometry as a nested ``dict`` and the launch
+        knobs applied) plus ``REQUESTS``, ``TOKENS`` and ``EPS``, the facts of the compile key the config does not hold.  The operand
+        strides and parameter dtypes a compile is also keyed on belong to a call, not to a step shape.  ``tokens`` is required."""
+        cfg = self._step_form(requests, tokens)
+        return plain_form(cfg, REQUESTS=requests, TOKENS=tokens, EPS=self.eps)
+
+    def launch_shape_for(self, requests: int, tokens: int) -> LaunchShape:
+        """``(grid, block, shared memory)`` of the launch of the step shape: one thread block per (V head, request) -- two per V head on
+        the two-CTAs-per-head form -- so grid ``(V_HEADS x CTAS_PER_HEAD, requests, 1)``; 256 threads; ``smem_bytes(tokens)`` of shared
+        memory per thread block (the per-token buffers, the state ring and the occupancy pad of the form: it grows with ``tokens``,
+        which is why ``tokens`` is required -- one config can stand behind every tokens count, one launch shape cannot)."""
+        cfg = self._step_form(requests, tokens)
+        return LaunchShape((cfg.GEOM.V_HEADS * cfg.CTAS_PER_HEAD, requests, 1), (cfg.THREADS, 1, 1), cfg.smem_bytes(tokens))
+
     @property
     def debug(self) -> bool:
         return self.cfg.DEBUG
 
     def outputs(self, requests: int, tokens: int):
-        """The entry-owned buffers of a step shape at the entry's geometry (V V heads, QKV channels): ``qout`` fp8 [rows, V, 128] and
-        ``out`` bf16 (the defaults when the caller passes no ``out`` / ``out_bf16``), ``counts`` int32 [requests * 512] (the conv-history
-        reader tickets, zero between launches) and, under ``DEBUG`` only, the debug buffers ``raw`` [rows, V, 128] bf16, ``convout`` [rows,
-        QKV] bf16, ``baout`` [rows, 2 V] bf16 -- without ``DEBUG`` the kernel's debug slots are compiled out (``None``), never bound to an
-        allocation.  Entry-owned scratch, allocated once per step shape at the first compile / call for it (outside any capture; a
-        FlashInfer runner has no workspace contract to carve it from)."""
+        """Borrowed output buffers for this shape. With R = requests * tokens, the defaults are ``qout`` [R, V, 128] fp8 and
+        ``out`` [R, V, 128] bf16. Debug mode adds ``raw`` [R, V, 128], ``convout`` [R, QKV] and ``baout`` [R, 2 V], all bf16.
+        These buffers are overwritten by later calls. Order accesses when using the same borrowed output or debug buffer.
+
+        ``counts`` [requests * 512] int32 contains the reader tickets from first binding. Each eager stream and each stream inside
+        a graph capture uses its own zero-ending tickets. A capture records their initialization on first use for that size and stream."""
         shape = (requests, tokens)
         if shape not in self.buffers:
             import torch
@@ -572,7 +625,7 @@ class GdnVerifyFused:
             buffers = dict(
                 qout=torch.empty(rows, g.V_HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev),
                 out=torch.empty(rows, g.V_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=dev),
-                counts=torch.zeros(requests * TICKET_STRIDE, dtype=torch.int32, device=dev),
+                counts=self.reader_tickets.get(requests * TICKET_STRIDE, dev),
             )
             if self.debug:
                 buffers.update(
@@ -645,7 +698,7 @@ class GdnVerifyFused:
             _flat(num_accepted_tokens),
             _flat(norm_weight),
             _flat(out_scale),
-            _flat(b["counts"]),
+            _flat(self.reader_tickets.get(requests * TICKET_STRIDE, self.device)),
             _flat(outb),
             _flat(qout.view(torch.uint8)),
             _flat(conv_state),

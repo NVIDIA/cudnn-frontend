@@ -6,7 +6,7 @@
 The graph is cuDNN's own paged-cache contract — ``graph.sdpa(..., k=<page pool>,
 v=<page pool>, use_padding_mask=True, seq_len_q=, seq_len_kv=,
 paged_attention_k_table=, paged_attention_v_table=,
-paged_attention_max_seq_len_kv=)`` — served by ``sdpa_fwd_prefill_sm100``
+paged_attention_max_seq_len_kv=)`` — served by the SM100 half implementation owners
 through the d128 / d192x128 / d256 kernels' ``PAGED_KV`` specialization:
 block-table indirection on the K/V TMA loads, HND and NHD page layouts,
 per-batch lengths read on device, KV split + combine.  The K and V pools may
@@ -26,13 +26,16 @@ empty ranges, cga1, page sizes across the 128-row tile.
 import math
 import os
 
+from frost_test_utils import mxfp8_engine_name, mxfp8_engine_names
+from frost_test_utils import fp8_engine_names, half_engine_names
+
 import pytest
 
 import torch
 
 from cudnn.frost.compiled_cache import positional_entry
 
-from frost_test_utils import launch_f16, requires_dsl, requires_pre_rubin_blackwell, select_engine
+from frost_test_utils import launch_f16, requires_dsl, requires_pre_rubin_blackwell, select_engine, uncached_compile
 
 pytestmark = [requires_pre_rubin_blackwell, requires_dsl]
 
@@ -141,6 +144,8 @@ def _run_graph(
     replay=False,
     explicit_knobs=None,
     arch="sm100",
+    record=None,
+    extra_checks=None,
 ):
     """Build, pin the FROST engine, execute, compare every Q row against ``_ref_rows``.
 
@@ -212,18 +217,57 @@ def _run_graph(
         st.set_output(True).set_dim(stats_gpu.shape).set_stride(stats_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
     g.validate()
     g.build_operation_graph()
-    if explicit_knobs is None:
+    if record is not None:
+        assert explicit_knobs is None, "provide a public record or native knobs, not both"
+        g.create_execution_plan(*record)
+    elif explicit_knobs is None:
         g.create_execution_plans([cudnn.heur_mode.A])
     else:
-        from cudnn.engines.manifest import family_for
+        from collections.abc import Mapping
 
-        g.create_execution_plan(family_for(g).offered_ids()[engine_name(arch=arch)], explicit_knobs)
-    plan = select_engine(g, engine_name(arch=arch), pack_gqa=pack_gqa)
+        from cudnn.engines.manifest import family_for
+        from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+        if isinstance(explicit_knobs, Mapping):
+            explicit_knobs = SdpaFwdKnobs.from_public(explicit_knobs)
+
+        explicit_name = engine_name(arch=arch)
+        if arch == "sm100":
+            explicit_name = {
+                (192, 128): "sdpa_fwd_sm100_d192_multi_q",
+                (256, 256): "sdpa_fwd_sm100_d256_lookahead",
+                (512, 512): "sdpa_fwd_sm100_d512_role_split",
+                (576, 512): "sdpa_fwd_sm100_d512_2x2",
+            }.get((d, d_v), explicit_name)
+            if d == d_v and d in (32, 64, 128):
+                # Explicit layout fixtures request the single-Q or multi-Q body directly.
+                explicit_name = "sdpa_fwd_sm100_d128_single_q" if explicit_knobs.cga == 1 else "sdpa_fwd_sm100_d128_multi_q"
+        if arch == "sm107":
+            from cudnn.sdpa.graph_analyzer import analyze
+            from cudnn.sdpa.fwd.kernels.sm107.half_flavor_contract import padded_shape
+
+            # Pin the body for the covering tile while retaining logical widths
+            # in the graph and numerical reference (including scalar-tail cases).
+            facts = analyze(g)
+            physical_shape = padded_shape(facts)
+            if physical_shape in ((32, 32), (64, 64), (128, 128)):
+                explicit_name = "sdpa_fwd_sm107_d128_multi_q"
+            elif physical_shape == (192, 128):
+                explicit_name = "sdpa_fwd_sm107_d128_multi_q" if facts.has_paged_kv else "sdpa_fwd_sm107_d192_multi_q"
+        if arch == "sm107" and (d, d_v) == (256, 256):
+            explicit_name = "sdpa_fwd_sm107_d256_swap_ab" if explicit_knobs.tile_m in (16, 32, 64) else "sdpa_fwd_sm107_d256_lookahead"
+        if arch == "sm107" and physical_shape in ((512, 512), (576, 512)):
+            from dataclasses import replace
+
+            explicit_name = "sdpa_fwd_sm107_d512_2x2"
+            explicit_knobs = replace(explicit_knobs, tile_m=64, cga=2 if d == 576 else 4)
+        g.create_execution_plan(family_for(g).offered_ids()[explicit_name], explicit_knobs.to_public())
+    plan = select_engine(g, half_engine_names(arch), pack_gqa=pack_gqa)
     if lead_split is not None:
         assert plan.knobs.split_kv == lead_split, f"expected the heuristics to lead with split_kv={lead_split}; got {plan.knobs}"
     if want_split is not None:
         names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-        idx = next((i for i, n in enumerate(names) if n.startswith(engine_name(arch=arch)) and g.plans[i].knobs.split_kv == want_split), None)
+        idx = next((i for i, n in enumerate(names) if n.startswith(half_engine_names(arch)) and g.plans[i].knobs.split_kv == want_split), None)
         assert idx is not None, f"no {engine_name(arch=arch)} plan with split_kv={want_split}; knobs={[p.knobs for p in g.plans]}"
         g.select_plan(idx)
         plan = g.plans[idx]
@@ -300,6 +344,8 @@ def _run_graph(
         if stats:
             torch.testing.assert_close(stats_gpu.view(B, H, s_q), ref_lse, atol=5e-3, rtol=0)
         captured.reset()
+    if extra_checks is not None:
+        extra_checks(g, vp, ws)
     return plan
 
 
@@ -447,7 +493,6 @@ def test_paged_graph_prefill_shaped_s_q():
     prefill); all q rows attend the whole live KV (no causal mask)."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
-    from cudnn.sdpa.fwd.engines import engine_name
 
     B, H, KH, P, max_pages, s_q = 2, 4, 4, 16, 8, 3
     dev, dtype = "cuda", torch.float16
@@ -478,7 +523,7 @@ def test_paged_graph_prefill_shaped_s_q():
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(g, engine_name())
+    select_engine(g, half_engine_names())
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -618,8 +663,7 @@ def test_paged_graph_declines_off_contract():
     """Plan-time declines stay plan-time: no engine plan is offered, nothing compiles."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
-    from cudnn.sdpa.fwd.engines import engine_name
-    from frost_test_utils import offers_engine
+    from frost_test_utils import half_engine_names, offers_engine
 
     def _build(P, d=D, H=8, KH=2, hnd=False, padding=True, sink=False, d_v=None):
         B, max_pages = 2, 8
@@ -663,7 +707,7 @@ def test_paged_graph_declines_off_contract():
         return g
 
     def _offers(g):
-        return g is not None and offers_engine(g, engine_name())
+        return g is not None and any(offers_engine(g, name) for name in half_engine_names("sm100"))
 
     assert _offers(_build(16))
     # Lifted: paged KV + attention sink at s_q == 1 is offered (the decline
@@ -685,6 +729,346 @@ def test_paged_graph_declines_off_contract():
     assert _offers(_build(16, d=384)), "d=384 rides the d512 flavor envelope"
     assert not _offers(_build(16, d=576)), "no kernel-flavor envelope covers d_qk=576"
     assert not _offers(_build(16, padding=False)), "paged KV requires the padding mask"
+
+
+# --- pages of 1 / 2 / 4 keys ------------------------------------------------------
+#
+# Below one 8-row TMA box the single-Q body's TMA-LDG warp (D128) and the swap-AB decode body's gather warps (D128 / D256)
+# copy K / V rows with cp.async into the layout the boxes write, so a plan stores the same bytes at page 1 as at page 16.
+
+SMALL_PAGE_CASES = {
+    # name: (d, B, H, KH, s_q, lens, hnd, kwargs)
+    "decode": (128, 5, 8, 2, 1, [300, 77, 0, 1, 1024], False, dict(stats=True)),
+    "mtp_sink": (128, 4, 32, 8, 4, [517, 4, 130, 2049], True, dict(causal_br=True, sink=True, stats=True)),
+    "window": (128, 3, 16, 2, 2, [700, 129, 2048], False, dict(causal_br=True, window_left=33)),
+    "prefill": (128, 2, 8, 8, 96, [96, 1000], True, dict(causal_br=True, stats=True)),
+    "d256_decode": (256, 4, 16, 2, 1, [300, 1, 0, 1500], False, dict(stats=True)),
+    "d256_mtp_window": (256, 3, 8, 2, 4, [700, 4, 2048], True, dict(causal_br=True, window_left=100)),
+}
+
+
+def _check_small_pages(page, case):
+    d, B, H, KH, s_q, lens, hnd, kw = SMALL_PAGE_CASES[case]
+    _run_graph(B, H, KH, d, page, -(-max(lens) // page) + 1, lens, hnd, dtype=torch.bfloat16, s_q=s_q, replay=True, **kw)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("case", ["decode", "d256_decode"])
+def test_paged_graph_small_pages(case):
+    """A page of one key: D128 and D256 decode with Stats, empty and one-key sequences, under CUDA graph replay."""
+    _check_small_pages(1, case)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("case", list(SMALL_PAGE_CASES))
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_paged_graph_small_pages_sweep(page, case):
+    """Pages of 1, 2 and 4 keys on decode, multi-token decode with a sink, a sliding window and prefill-shaped rows."""
+    _check_small_pages(page, case)
+
+
+def _small_page_graph(q_gpu, k_pool, v_pool, bt, lens, page, s_q, bt_v=None):
+    """The bottom-right causal graph over NHD pools of ``page``-key pages laid out by ``bt`` (V by ``bt_v`` when given); returns
+    (graph, variant pack, O)."""
+    bt_v = bt if bt_v is None else bt_v
+    import cudnn
+    import cudnn.sdpa  # noqa: F401
+
+    B, H, d = q_gpu.shape[0], q_gpu.shape[1], q_gpu.shape[-1]
+    k_c, v_c = k_pool.permute(0, 2, 1, 3), v_pool.permute(0, 2, 1, 3)
+    o_gpu = torch.empty(B, s_q, H, d, device="cuda", dtype=q_gpu.dtype).transpose(1, 2)
+    slq = torch.full((B, 1, 1, 1), s_q, dtype=torch.int32, device="cuda")
+    slk = torch.tensor(lens, dtype=torch.int32, device="cuda").view(B, 1, 1, 1)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q, k, v, tk, tv = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c), g.tensor_like(bt), g.tensor_like(bt_v)
+    sq_t, sk_t = g.tensor_like(slq), g.tensor_like(slk)
+    o, _ = g.sdpa(
+        name="sdpa",
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=False,
+        attn_scale=1.0 / math.sqrt(d),
+        use_padding_mask=True,
+        seq_len_q=sq_t,
+        seq_len_kv=sk_t,
+        paged_attention_k_table=tk,
+        paged_attention_v_table=tv,
+        paged_attention_max_seq_len_kv=bt.shape[2] * page,
+        diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        diagonal_band_right_bound=0,
+    )
+    o.set_output(True).set_dim(o_gpu.shape).set_stride(o_gpu.stride())
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    return g, {q: q_gpu, k: k_c, v: v_c, tk: bt, tv: bt_v, sq_t: slq, sk_t: slk, o: o_gpu}, o_gpu
+
+
+def _execute(g, vp, o, index):
+    g.select_plan(index)
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    o.fill_(float("nan"))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    return o.clone()
+
+
+def _small_page_pair(d, page, s_q, lens, H=32, KH=8):
+    """The same requests over page-16 pools and over ``page``-key pools holding the same K / V rows in shuffled pages; the
+    table slots past each request's pages point at NaN pages. K and V pages are shuffled independently and bound through
+    their own tables. Returns the page-16 and small-page (graph, pack, O)."""
+    torch.manual_seed(0)
+    B, big = len(lens), 16
+    pages16 = -(-max(lens) // big)
+    q_gpu = torch.randn(B, s_q, H, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k16 = torch.randn(B * pages16, big, KH, d, device="cuda", dtype=torch.bfloat16)
+    v16 = torch.randn_like(k16)
+    bt16 = torch.arange(B * pages16, device="cuda", dtype=torch.int32).view(B, 1, pages16, 1)
+    per, spare = big // page, 7
+    n_small = B * pages16 * per
+    k_small = torch.full((n_small + spare, page, KH, d), float("nan"), device="cuda", dtype=torch.bfloat16)
+    v_small = torch.full_like(k_small, float("nan"))
+    tables = []
+    for small, big_pool in ((k_small, k16), (v_small, v16)):
+        perm = torch.randperm(n_small + spare, device="cuda")
+        small[perm[:n_small]] = big_pool.reshape(-1, page, KH, d)
+        table = perm[:n_small].to(torch.int32).view(B, 1, pages16 * per, 1).contiguous()
+        for b, n in enumerate(lens):
+            table[b, 0, -(-n // page) :, 0] = perm[n_small + b % spare].to(torch.int32)
+        tables.append(table)
+    small = _small_page_graph(q_gpu, k_small, v_small, tables[0], lens, page, s_q, bt_v=tables[1])
+    return _small_page_graph(q_gpu, k16, v16, bt16, lens, big, s_q), small
+
+
+def _check_small_page_bytes(d, page, s_q):
+    """Every FROST plan offered at ``page`` stores the bytes the same plan (engine and knobs) stores at page 16."""
+    (ref_g, ref_vp, ref_o), (g, vp, o) = _small_page_pair(d, page, s_q, [1, 517, 2048, 130])
+    seen = []
+    for i in range(len(g.plans)):
+        name = g.get_plan_name_at_index(i)
+        if not name.startswith("sdpa_fwd_sm100_"):
+            continue
+        engine, knobs = g.get_engine_and_knobs_at_index(i)
+        got = _execute(g, vp, o, i)
+        ref_g.create_execution_plan(engine, knobs)
+        want = _execute(ref_g, ref_vp, ref_o, len(ref_g.plans) - 1)
+        assert not torch.isnan(got).any(), name
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), f"page {page}, plan {name}"
+        seen.append(name)
+    assert seen, f"no FROST plan at page {page}"
+    return seen
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [128, 256])
+def test_paged_graph_small_pages_keep_the_page16_bytes(d):
+    """Decode with eight packed rows: the swap-AB decode body's gather warps, and at D128 the single-Q body's warp gather."""
+    seen = _check_small_page_bytes(d, 1, 2)
+    assert any(n.startswith("sdpa_fwd_sm100_d256_swap_ab") for n in seen), seen
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d, page, s_q", [(128, 2, 2), (128, 4, 2), (256, 4, 2), (128, 1, 64), (128, 4, 300)])
+def test_paged_graph_small_pages_keep_the_page16_bytes_sweep(d, page, s_q):
+    """Pages of 2 and 4 keys, and prefill-shaped rows on the single-Q body."""
+    _check_small_page_bytes(d, page, s_q)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_paged_adapter_small_pages_single_q_needs_the_d128_row(page):
+    """Standalone planning outside the batch-invariant class: the half single-Q gather copies whole 128-element rows at one
+    CTA, so a narrower head and an explicit two-CTA width decline at pages of 1 / 2 / 4 keys; exact D128 is the control."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    B, H, KH, s_q, pages = 2, 8, 8, 64, 16
+
+    def _api(d, **kw):
+        q = torch.empty(B, s_q, H, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+        pool = torch.empty(B * pages, page, KH, d, device="cuda", dtype=torch.bfloat16).permute(0, 2, 1, 3)
+        return SdpaFwdDslSm100(
+            sample_q=q,
+            sample_k=pool,
+            sample_v=pool,
+            sample_o=torch.empty_like(q),
+            seq_kv_lens_present=True,
+            seq_q_lens_present=True,
+            paged_page_size=page,
+            paged_max_seq_len_kv=pages * page,
+            **kw,
+        )
+
+    assert _api(128).check_support()
+    with pytest.raises(NotImplementedError, match="D128/V128"):
+        _api(96).check_support()
+    with pytest.raises(NotImplementedError, match="gather stage"):
+        _api(128, cga=2).check_support()
+
+
+def _small_page_api(layout, d, s_q, page, *, d_v=None, cga=None, split_kv=None, B=3, H=8, KH=2, pages=24):
+    """A standalone BF16 plan over ``page``-key pools, bottom-right causal, dense or compact-THD Q."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    d_v = d if d_v is None else d_v
+    thd = layout == "thd"
+    q_buf = torch.randn(B, s_q, H, d, device="cuda", dtype=torch.bfloat16)
+    o_buf = torch.empty(B, s_q, H, d_v, device="cuda", dtype=torch.bfloat16)
+    k_pool = torch.randn(B * pages, page, KH, d, device="cuda", dtype=torch.bfloat16)
+    v_pool = torch.randn(B * pages, page, KH, d_v, device="cuda", dtype=torch.bfloat16)
+    api = SdpaFwdDslSm100(
+        sample_q=q_buf.transpose(1, 2),
+        sample_k=k_pool.permute(0, 2, 1, 3),
+        sample_v=v_pool.permute(0, 2, 1, 3),
+        sample_o=o_buf.transpose(1, 2),
+        is_causal=True,
+        causal_bottom_right=True,
+        seq_kv_lens_present=True,
+        seq_q_lens_present=not thd,
+        thd=thd,
+        max_total_seq_len_q=B * s_q if thd else None,
+        paged_page_size=page,
+        paged_max_seq_len_kv=pages * page,
+        cga=cga,
+        split_kv=split_kv,
+    )
+    return api, q_buf, o_buf, k_pool, v_pool
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [1, 2, 4, 16])
+def test_paged_adapter_small_pages_decline_the_unsplit_thd_multi_q(page):
+    """Unsplit THD D128 at one CTA lowers onto the multi-Q body, whose K / V loads are page-sized TMA boxes: pages of 1 / 2 / 4
+    keys decline, page 16 is the control."""
+    api = _small_page_api("thd", 128, 64, page, cga=1, split_kv=1)[0]
+    if page == 16:
+        assert api.check_support()
+        return
+    with pytest.raises(NotImplementedError, match="gather stage"):
+        api.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_paged_adapter_small_pages_keep_the_d128_envelope_swap_ab(page):
+    """Dense D96 with one query row lowers onto the swap-AB decode body, whose gather predicates each column: accepted."""
+    api = _small_page_api("dense", 96, 1, page)[0]
+    assert api.check_support()
+    from cudnn.sdpa.fwd.api_dsl import _SM100_DECODE_KERNEL_FILES, _sm100_kernel_choice
+
+    assert _sm100_kernel_choice(api.flavor, api.template_params())[0] == _SM100_DECODE_KERNEL_FILES[(256, 256)]
+
+
+SMALL_PAGE_MATRIX_D = {"d64": (64, 64), "d96": (96, 96), "d128": (128, 128), "d192": (192, 128), "d256": (256, 256)}
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("s_q", [1, 4, 64])
+@pytest.mark.parametrize("dims", list(SMALL_PAGE_MATRIX_D))
+@pytest.mark.parametrize("layout", ["dense", "thd"])
+def test_paged_adapter_small_pages_admission_matrix(layout, dims, s_q):
+    """Every standalone plan accepted at pages of 1 / 2 / 4 keys (any CGA / split request) runs and matches the reference with
+    K and V on independent page orders and NaN in every page no table slot reaches; every decline is a support error."""
+    from cudnn.sdpa.fwd.api_dsl import _sm100_kernel_choice
+
+    d, d_v = SMALL_PAGE_MATRIX_D[dims]
+    B, H, KH, pages = 3, 8, 2, 160
+    accepted = []
+    for page in (1, 2, 4):
+        lens = [s_q + 5, s_q + 77, s_q]
+        for cga in (None, 1, 2):
+            for split_kv in (None, 2):
+                api, q_buf, o_buf, k_pool, v_pool = _small_page_api(layout, d, s_q, page, d_v=d_v, cga=cga, split_kv=split_kv, B=B, H=H, KH=KH, pages=pages)
+                try:
+                    api.check_support()
+                except (NotImplementedError, ValueError):
+                    continue
+                body = _sm100_kernel_choice(api.flavor, api.template_params())[0]
+                torch.manual_seed(page)
+                n_live = [-(-n // page) for n in lens]
+                tables = []
+                for pool in (k_pool, v_pool):
+                    perm = torch.randperm(B * pages, device="cuda")
+                    table = torch.empty(B, pages, dtype=torch.int32, device="cuda")
+                    live = torch.zeros(B * pages, dtype=torch.bool, device="cuda")
+                    cur = 0
+                    for b, n in enumerate(n_live):
+                        table[b, :n] = perm[cur : cur + n].to(torch.int32)
+                        live[perm[cur : cur + n]] = True
+                        cur += n
+                    table[:, :] = torch.where(
+                        torch.arange(pages, device="cuda").view(1, -1) < torch.tensor(n_live, device="cuda").view(-1, 1), table, perm[cur].to(torch.int32)
+                    )
+                    pool[~live] = float("nan")
+                    tables.append(table)
+                api.compile()
+                ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
+                o_buf.fill_(float("nan"))
+                seq_kv = torch.tensor(lens, dtype=torch.int32, device="cuda")
+                seq_q = torch.full((B,), s_q, dtype=torch.int32, device="cuda")
+                thd = layout == "thd"
+                ragged = {}
+                if api.thd_decode_leg:
+                    # The decode tile's ragged-Q leg takes each sequence's first token row.
+                    starts = torch.arange(B + 1, dtype=torch.int32, device="cuda").view(B + 1, 1, 1, 1) * s_q
+                    ragged = dict(ragged_q=starts, ragged_o=starts)
+                api.execute(
+                    q_buf.view(-1, H, d) if thd else q_buf.transpose(1, 2),
+                    k_pool.permute(0, 2, 1, 3),
+                    v_pool.permute(0, 2, 1, 3),
+                    o_buf.view(-1, H, d_v) if thd else o_buf.transpose(1, 2),
+                    seq_kv_lens=seq_kv,
+                    seq_q_lens=seq_q,
+                    block_table=tables[0],
+                    block_table_v=tables[1],
+                    workspace=ws,
+                    **ragged,
+                )
+                torch.cuda.synchronize()
+                v_aligned = torch.zeros_like(v_pool)
+                for b, n in enumerate(n_live):
+                    v_aligned[tables[0][b, :n].long()] = v_pool[tables[1][b, :n].long()]
+                ref, _ = _ref_rows(q_buf.transpose(1, 2), k_pool, v_aligned, tables[0], seq_kv, False, 1.0 / math.sqrt(d), causal_br=True)
+                got = o_buf.transpose(1, 2).float()
+                tag = f"{layout} {dims} s_q {s_q} page {page} cga {cga} split {split_kv}: {body}"
+                assert not torch.isnan(got).any(), tag
+                torch.testing.assert_close(got, ref, atol=2e-2, rtol=0, msg=lambda m: f"{tag}\n{m}")
+                accepted.append(tag)
+    print("\n".join(["accepted:"] + accepted))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("body, s_q", [("d256_swap_ab", 1), ("d128_single_q", 64)])
+def test_paged_graph_small_pages_under_warm_stress(body, s_q):
+    """Page 1: the gather warps refill the K / V ring many times per CTA. Warm launches and launches behind a shared-memory
+    poison store the bytes the same plan stores at page 16."""
+    import re
+
+    import warm_stress
+
+    lens = [2048, 1999, 1024, 777, 2047, 1500, 64, 2048] * (8 if s_q == 1 else 4)
+    (ref_g, ref_vp, ref_o), (g, vp, o) = _small_page_pair(128, 1, s_q, lens)
+    index = next((i for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith(f"sdpa_fwd_sm100_{body}")), None)
+    assert index is not None, [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    name = g.get_plan_name_at_index(index)
+    engine, knobs = g.get_engine_and_knobs_at_index(index)
+    ref_g.create_execution_plan(engine, knobs)
+    want = _execute(ref_g, ref_vp, ref_o, len(ref_g.plans) - 1)
+    _execute(g, vp, o, index)
+    ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    knob = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", name)}
+    B, H, KH = len(lens), o.shape[1], 8
+    rows = s_q * (H // KH if knob["PACK_GQA"] else 1)
+    case = warm_stress.StressCase(
+        name=f"non-BI page-1 gather ({name}, S_q {s_q})",
+        launch=lambda: g.execute(vp, ws),
+        outputs={"o": o.transpose(1, 2)},
+        thread_blocks=B * (KH if knob["PACK_GQA"] else H) * -(-rows // knob["TILE_M"]) * knob["SPLIT_KV"],
+        refills_per_launch=2 * (KH if knob["PACK_GQA"] else H) * -(-rows // knob["TILE_M"]) * sum(-(-n // knob["TILE_N"]) for n in lens),
+        reference={"o": want.transpose(1, 2).contiguous()},
+    )
+    warm_stress.assert_warm_stress(case)
 
 
 # --- decode-shaped launches on the graph path ---------------------------------
@@ -761,19 +1145,15 @@ def _sm_count():
     return device_info(torch.cuda.current_device()).sm_count
 
 
-_B200_SMS = 148  # the part the split choices below were measured on
+# The cc 10.0 SM counts the split tests plan for whatever GPU runs them: a 68-SM part, B200 (148; the split model has its own
+# decode constants there) and GB200 (152). Planning is host-only, so every lane covers each part's model.
+_SM100_SPLIT_PARTS = (68, 148, 152)
 
 
-def _device_lead_split(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.float16, page_size=16):
-    """The KV split the heuristics lead with for this paged graph ON THIS DEVICE:
-    ``recommend`` fed the graph's facts and the device's SM count. A split is a
-    wave-count decision -- the 64-CTA launch that idles half of a 148-SM part
-    and splits in two fills a 68-SM part and stays unsplit -- so the graph
-    tests below assert the lead against the model rather than against one
-    part's number (the fixed 148-SM choices stay pinned in
-    test_sdpa_fwd_heuristics) and run whatever the device leads with."""
+def _lead_knobs(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.float16, page_size=16, device_cc=None, sm_count=None):
+    """The knobs the heuristics lead with for this paged graph: ``recommend`` fed the graph's facts, on the
+    given part (default: the device running the test)."""
     import cudnn
-    from cudnn.sdpa.fwd.engines import engine_name
     from cudnn.sdpa.fwd.heuristics import recommend
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
@@ -792,31 +1172,33 @@ def _device_lead_split(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.fl
         has_paged_kv=True,
         page_size=page_size,
         wants_stats=True,
-        device_cc=torch.cuda.get_device_capability(),
-        device_sm_count=_sm_count(),
+        device_cc=device_cc or torch.cuda.get_device_capability(),
+        device_sm_count=sm_count or _sm_count(),
     )
-    plans = recommend("A", facts, {engine_name(): 0})
+    plans = recommend("A", facts, {name: i for i, name in enumerate(half_engine_names())})
     assert plans, "the f16 row must serve this graph"
-    return plans[0].knobs.split_kv
+    return plans[0].knobs
+
+
+def _device_lead_split(B, H, KH, s_kv, **kw):
+    """The KV split the heuristics lead with for this paged graph ON THIS DEVICE. A split is a wave-count decision, so the
+    graph tests below run whatever the device leads with and check properties of the lead on each part, not one part's
+    number."""
+    return _lead_knobs(B, H, KH, s_kv, **kw).split_kv
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("s_q,b200_split,cga", [(64, 1, 2), (16, 2, 1)], ids=["chunk64_unsplit_prefill_tile", "chunk16_split2_decode_tile"])
-def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_q, b200_split, cga):
-    """b=8, GQA 32:8 (PACK_G=4), bottom-right causal over a 4k paged cache: a
-    launch that leaves half of a B200 idle. The S_q=16 chunk (64 rows per
-    unit) rides the decode tile and the wave model splits it in two (4096
-    combine rows); the S_q=64 chunk (256 rows, one cga2 cluster) rides the
-    prefill tile on the plain scheduler -- the one-cluster rule -- and stays
-    unsplit: the unsplit leg pays no combine (16384 combine rows; see
-    heuristics.choose_split_kv for the B200 measurements). The ids name those
-    148-SM choices, pinned when the device is that part; on any other part
-    the lead is the model's own for its SM count (a 68-SM part fills with the
-    64 CTAs and leaves both chunks unsplit). Both run under the sync-debug
-    guard and check every row, keyless ones included."""
+@pytest.mark.parametrize("s_q,cga", [(64, 2), (16, 1)], ids=["chunk64_prefill_tile", "chunk16_decode_tile"])
+def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_q, cga):
+    """b=8, GQA 32:8 (PACK_G=4), bottom-right causal over a 4k paged cache. The S_q=16 chunk (64 rows per unit) rides the
+    decode tile; the S_q=64 chunk (256 rows, one cga2 cluster) rides the prefill tile on the plain scheduler -- the
+    one-cluster rule -- and its split pays four times the combine rows. On every SM100 part the S_q=64 chunk therefore
+    never splits more than the S_q=16 one. Both run the device's lead under the sync-debug guard and check every row,
+    keyless ones included."""
+    for sms in _SM100_SPLIT_PARTS:
+        chunk = {q: _device_lead_split(8, 32, 8, 4096, s_q=q, causal_br=True, device_cc=(10, 0), sm_count=sms) for q in (16, 64)}
+        assert chunk[64] <= chunk[16], f"{sms} SMs: the cluster chunk splits more than the decode chunk: {chunk}"
     lead_split = _device_lead_split(8, 32, 8, 4096, s_q=s_q, causal_br=True)
-    if _sm_count() == _B200_SMS:
-        assert lead_split == b200_split, f"the measured 148-SM choice moved: split_kv={lead_split}"
     plan = _run_graph(
         8, 32, 8, D, 16, 256, [4096, 3000, 77, 0, 1, 4095, 129, 2048], hnd=False, stats=True, s_q=s_q, causal_br=True, want_cga=cga, lead_split=lead_split
     )
@@ -824,20 +1206,21 @@ def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("H,KH,s_kv,b200_split", [(16, 2, 32768, 32), (64, 4, 4096, 8)], ids=["b1_16_2_32k_split32", "b1_64_4_4k_split8"])
-def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv, b200_split):
-    """b=1 decode with two or four KV heads: the whole launch is a handful of
-    decode-tile CTAs (cga1), so the wave model splits the KV loop across the idle SMs -- and
-    stops where a finer split's partials cost the lone combine block more than
-    the loop saves (choose_split_kv's COMBINE_FLOOR): on a B200, 32 splits over
-    the 32k cache (39.7 us; 64 measured 50.8) and 8 over the 4k one (20.3 us;
-    16 measured 22.3) -- the ids name those 148-SM choices, pinned when the
-    device is that part; on any other part the lead is the model's own for its
-    SM count. Runs the lead under the sync-debug guard and checks O and Stats
-    against the fp32 gather reference."""
+@pytest.mark.parametrize("H,KH,s_kv", [(16, 2, 32768), (64, 4, 4096)], ids=["b1_16_2_32k", "b1_64_4_4k"])
+def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv):
+    """b=1 decode with two or four KV heads: the whole launch is a handful of decode-tile CTAs (cga1), so the wave model
+    splits the KV loop across the idle SMs and stops where a finer split's partials cost the lone combine block more than
+    the loop saves (choose_split_kv's COMBINE_FLOOR). On every SM100 part the lead splits, keeps the split grid within one
+    wave, and never splits a twice-longer cache less. Runs the device's lead under the sync-debug guard and checks O and
+    Stats against the fp32 gather reference."""
+    for sms in _SM100_SPLIT_PARTS:
+        knobs = _lead_knobs(1, H, KH, s_kv, dtype=torch.bfloat16, device_cc=(10, 0), sm_count=sms)
+        longer = _device_lead_split(1, H, KH, 2 * s_kv, dtype=torch.bfloat16, device_cc=(10, 0), sm_count=sms)
+        units = KH * -(-(H // KH) // knobs.tile_m)
+        assert knobs.split_kv > 1, f"{sms} SMs: {units} units over {s_kv} keys left unsplit"
+        assert units * knobs.split_kv <= sms, f"{sms} SMs: split {knobs.split_kv} of {units} units spills past one wave"
+        assert longer >= knobs.split_kv, f"{sms} SMs: {2 * s_kv} keys split {longer}, fewer than {s_kv} keys' {knobs.split_kv}"
     lead_split = _device_lead_split(1, H, KH, s_kv, dtype=torch.bfloat16)
-    if _sm_count() == _B200_SMS:
-        assert lead_split == b200_split, f"the measured 148-SM choice moved: split_kv={lead_split}"
     plan = _run_graph(1, H, KH, D, 16, s_kv // 16, [s_kv], hnd=False, dtype=torch.bfloat16, stats=True, want_cga=1, lead_split=lead_split)
     assert plan.knobs.pack_gqa is True and plan.knobs.sched_policy == 0, plan.knobs
 
@@ -849,7 +1232,12 @@ def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv, b
 # and page sizes on both sides of the tile.  Mirrors test_sdpa_fwd_split_kv_sm100.
 
 
-_KERNEL_FILES = {128: "prefill_d128_f16.py", 192: "prefill_d192_d128_f16.py", 256: "prefill_d256_f16.py", 512: "prefill_d512_f16.py"}
+_KERNEL_FILES = {
+    128: "d128_f16_multi_q/kernel.py",
+    192: "d192_f16_multi_q/kernel.py",
+    256: "d256_f16_lookahead/kernel.py",
+    512: "d512_f16_role_split/kernel.py",
+}
 
 
 def _run_kernel(B, H, KH, P, max_pages, lens, hnd, splits, *, cta_mma=1, dtype=torch.float16, d=128, d_v=None, expect_pack_g=None):
@@ -893,7 +1281,7 @@ def _run_kernel(B, H, KH, P, max_pages, lens, hnd, splits, *, cta_mma=1, dtype=t
     # The pools' strides in the kernel's [num_pages, page_size, H_kv, d] order carry the layout (HND vs NHD).
     fn = mod.compile(d_qk=d, d_v=d_v, has_lse=True, lse_kind="dense", paged_hnd=k_view.stride(1) < k_view.stride(2))
     # Split partials are fp32 on SM100 (#891); the combine must be compiled for that width.
-    from test_sdpa_fwd_split_kv_sm100 import _partial_kwargs, _partial_o_dtype, _partial_tag
+    from sdpa_split_partial_test_utils import _partial_kwargs, _partial_o_dtype, _partial_tag
 
     o_p = torch.zeros(splits * B, 1, H, d_v, device=dev, dtype=_partial_o_dtype(splits, dtype))
     lse_p = torch.zeros(splits * B, H, 1, device=dev, dtype=torch.float32)
@@ -917,6 +1305,7 @@ def _run_kernel(B, H, KH, P, max_pages, lens, hnd, splits, *, cta_mma=1, dtype=t
         block_table_v_tensor=bt,
         page_size=P,
         stream=stream,
+        host=mod._host,
     )
     if splits == 1:
         o_out, lse_out = o_p, lse_p
@@ -938,6 +1327,13 @@ def test_paged_kernel_page_sizes(page_size):
     """Pages narrower than the tile (several row boxes per tile) and wider than it
     (one box inside the page, runtime row offset)."""
     _run_kernel(2, 8, 2, page_size, -(-1100 // page_size), [1000, 77], hnd=page_size == 256, splits=2, cta_mma=2)
+
+
+@pytest.mark.L0
+def test_paged_kernel_uncached_compile(monkeypatch):
+    """The direct launch with the compiled cache off, where ``mod.compile`` returns the DSL's in-process callable."""
+    uncached_compile(monkeypatch)
+    _run_kernel(2, 8, 2, 8, -(-1100 // 8), [1000, 77], hnd=False, splits=2, cta_mma=2)
 
 
 @pytest.mark.L0
@@ -1190,7 +1586,7 @@ def _run_thd_graph(dims, hnd, *, q_lens, kv_lens, H=8, KH=2, P=16, max_pages=20,
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    plan = select_engine(g, engine_name(arch=arch), pack_gqa=pack_gqa)
+    plan = select_engine(g, half_engine_names(arch), pack_gqa=pack_gqa)
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -1284,7 +1680,6 @@ def test_paged_graph_batch_innermost_block_table():
     as views: the table strides are part of the compile key, not a contract."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
-    from cudnn.sdpa.fwd.engines import engine_name
 
     dev, dtype = "cuda", torch.float16
     B, H, KH, P, max_pages = 3, 8, 2, 32, 12
@@ -1318,7 +1713,7 @@ def test_paged_graph_batch_innermost_block_table():
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(g, engine_name())
+    select_engine(g, half_engine_names())
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -1532,6 +1927,10 @@ def _run_graph_fp8(
     d_v=None,
     head_padding=False,
     softmax_precision=None,
+    amax=True,
+    stats_log2=False,
+    explicit_swap_ab=None,
+    record=None,
 ):
     """``causal``: None, "top_left" or "bottom_right" -- a causal upper bound (``right_bound=0``)
     with that diagonal alignment; ``window_left``: W adds the left sliding window (``left_bound=W``).
@@ -1543,7 +1942,8 @@ def _run_graph_fp8(
     import cudnn.sdpa  # noqa: F401 — registers the FROST engines
     from cudnn.sdpa.fwd.engines import engine_name
 
-    target_engine = engine_name(arch="sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100", fp8=True)
+    cc = torch.cuda.get_device_capability()
+    target_engine = fp8_engine_names(arch="sm107" if cc == (10, 7) else "sm120" if cc[0] == 12 else "sm100")
     dev = "cuda"
     scale = 1.0 / math.sqrt(d)
     d_v = d if d_v is None else d_v
@@ -1576,14 +1976,19 @@ def _run_graph_fp8(
         compute_data_type=cudnn.data_type.FLOAT,
         is_override_shape_enabled=override,
     )
-    q, k, v = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c)
     bt_v = bt
-    if v_table_layout == "strided":
+    if v_table_layout == "reverse_pool":
+        # Reverse the physical V page IDs while preserving each logical token.
+        # The FP64 reference still gathers the original unreversed pool.
+        v_c = v_c.view(torch.uint8).flip((0,)).view(v_c.dtype)
+        bt_v = v_c.shape[0] - 1 - bt
+    elif v_table_layout == "strided":
         raw = torch.full((B, 1, max_pages * 2 + 1, 1), -1, device=dev, dtype=torch.int32)
         bt_v = raw[:, :, 1::2, :]
         bt_v.copy_(bt)
     elif v_table_layout == "batch_inner":
         bt_v = bt.transpose(0, 2).contiguous().transpose(0, 2)
+    q, k, v = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c)
     tk, tv = g.tensor_like(bt), g.tensor_like(bt_v)
     sq_t, sk_t = g.tensor_like(slq), g.tensor_like(slk)
 
@@ -1606,6 +2011,7 @@ def _run_graph_fp8(
         scale_o=son,
         attn_scale=scale,
         generate_stats=stats,
+        stats_use_log2=stats_log2,
         use_padding_mask=True,
         seq_len_q=sq_t,
         seq_len_kv=sk_t,
@@ -1620,10 +2026,14 @@ def _run_graph_fp8(
         lse = torch.empty(B, H, s_q, 1, device=dev, dtype=torch.float32)
         st.set_output(True).set_dim([B, H, s_q, 1]).set_stride(list(lse.stride())).set_data_type(cudnn.data_type.FLOAT)
     amax_o = torch.full((1, 1, 1, 1), float("nan"), device=dev, dtype=torch.float32)
-    amx_o.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    if amax:
+        amx_o.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
     g.validate()
     g.build_operation_graph()
-    g.create_execution_plans([cudnn.heur_mode.A])
+    if record is None:
+        g.create_execution_plans([cudnn.heur_mode.A])
+    else:
+        g.create_execution_plan(*record)
     if pin:
         select_engine(g, target_engine)
     if want_split is not None:
@@ -1634,7 +2044,7 @@ def _run_graph_fp8(
         )
         assert idx is not None, f"no {target_engine} plan with split_kv={want_split}; knobs={[p.knobs for p in g.plans]}"
         g.select_plan(idx)
-    if explicit_split is not None or explicit_pack is not None or explicit_cga is not None:
+    if explicit_split is not None or explicit_pack is not None or explicit_cga is not None or explicit_swap_ab is not None:
         from dataclasses import replace
 
         selected = g.plans[g._plan_index]
@@ -1645,7 +2055,25 @@ def _run_graph_fp8(
             knobs = replace(knobs, pack_gqa=explicit_pack)
         if explicit_cga is not None:
             knobs = replace(knobs, cga=explicit_cga)
-        g.create_execution_plan(selected.engine_id, knobs)
+        if explicit_swap_ab is not None:
+            knobs = replace(knobs, swap_ab=explicit_swap_ab)
+        engine_id = selected.engine_id
+        if record is None:
+            from cudnn.engines.manifest import family_for
+            from cudnn.sdpa import graph_analyzer
+            from cudnn.sdpa.fwd.heuristics import select_sm100_small_fp8_geometry
+            from cudnn.sdpa.fwd.kernels.sm100.small_fp8_contract import in_domain
+            from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
+
+            facts = graph_analyzer.analyze(g)
+            if in_domain(facts):
+                # Fixture arguments describe a legacy body choice. Resolve them once,
+                # then create/replay the canonical fixed implementation record.
+                knobs = replace(knobs, tile_m=128)
+                geometry = SwapAB(d_flavor=d) if explicit_swap_ab == 1 else select_sm100_small_fp8_geometry(facts, knobs)
+                knobs = geometry.canonical_knobs(knobs)
+                engine_id = family_for(g).offered_ids()[geometry.implementation]
+        g.create_execution_plan(engine_id, knobs.to_public())
         g.select_plan(len(g.plans) - 1)
     g.check_support()
     g.build_plans()
@@ -1668,6 +2096,8 @@ def _run_graph_fp8(
         ssn: _sc(1.0),
         son: _sc(1.0),
     }
+    if not amax:
+        vp.pop(amx_o)
     if sink_t is not None:
         vp[sink_t] = sinks
     if stats:
@@ -1724,9 +2154,12 @@ def _run_graph_fp8(
         assert torch.count_nonzero(out[dead]).item() == 0, "trimmed and sink-only rows must write exact zero O"
     # Amax_O is produced in-kernel (atomicMax over the pre-cast fp32 values; the
     # recombined O's under a split), so it matches the fp32 reference for every O dtype.
-    assert abs(amax_o.item() - ref_o.abs().max().item()) <= 0.03, f"amax_o {amax_o.item():.4f} vs ref {ref_o.abs().max().item():.4f}"
+    if amax:
+        assert abs(amax_o.item() - ref_o.abs().max().item()) <= 0.03, f"amax_o {amax_o.item():.4f} vs ref {ref_o.abs().max().item():.4f}"
     if stats:
         got_lse = lse.view(B, H, s_q)
+        if stats_log2:
+            ref_lse = ref_lse * math.log2(math.e)
         lse_atol = _fp8_lse_atol(256 if max(d, d_v) > 128 else d)
         torch.testing.assert_close(got_lse[live], ref_lse[live], atol=lse_atol, rtol=0)
         if (~live).any():
@@ -1739,14 +2172,16 @@ def _run_graph_fp8(
             tensors["sinks"] = sink_t
         if stats:
             tensors["lse"] = st
-        return g, vp, ws, {name: vp[tensor] for name, tensor in tensors.items()}, tensors
+        buffers = {name: vp[tensor] for name, tensor in tensors.items() if tensor in vp}
+        buffers["amax_o"] = amax_o
+        return g, vp, ws, buffers, tensors
     return (plan, g) if return_graph else plan
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("in_key", ["e4m3", "e5m2"])
 @pytest.mark.parametrize("hnd", [False, True], ids=["NHD", "HND"])
-@pytest.mark.parametrize("page_size", [16, 128])
+@pytest.mark.parametrize("page_size", [8, 16, 128])
 def test_paged_graph_fp8_matches_reference(in_key, hnd, page_size):
     """FP8 twin of test_paged_graph_matches_reference: mixed lengths incl. 0 and 1
     (partial last pages, dead pages NaN-filled), GQA 8:2 (PackGQA), a tile-unaligned
@@ -1835,7 +2270,7 @@ def _is_frost_fp8(g, index) -> bool:
     from cudnn.sdpa.fwd.engines import engine_name
     from frost_test_utils import _is_plan_for
 
-    return _is_plan_for(g.get_plan_name_at_index(index), engine_name(fp8=True))
+    return _is_plan_for(g.get_plan_name_at_index(index), fp8_engine_names())
 
 
 def _assert_frost_fp8_led_and_served(g):
@@ -1843,7 +2278,7 @@ def _assert_frost_fp8_led_and_served(g):
 
     names = _plan_names(g)
     assert _is_frost_fp8(g, 0), names
-    assert g.selected_engine is not None and g.selected_engine.name == engine_name(fp8=True), names
+    assert g.selected_engine is not None and g.selected_engine.name in fp8_engine_names(), names
 
 
 @pytest.mark.L0
@@ -1940,18 +2375,22 @@ def test_paged_graph_fp8_declines_off_contract():
     from cudnn.sdpa.fwd.engines import engine_name
     from frost_test_utils import offers_engine
 
-    def _offers(g):
-        return g is not None and offers_engine(g, engine_name(fp8=True))
+    def _offers(g, d=D):
+        owner = {
+            256: "sdpa_fwd_sm100_d256_fp8_single_q",
+            512: "sdpa_fwd_sm100_d512_fp8_role_split",
+        }.get(d, fp8_engine_names())
+        return g is not None and offers_engine(g, owner)
 
     assert _offers(_build_fp8_paged_graph(16))
     assert _offers(_build_fp8_paged_graph(128, hnd=True))
     assert not _offers(_build_fp8_paged_graph(48)), "page_size 48 neither divides nor is a multiple of the 128-row tile"
-    assert _offers(_build_fp8_paged_graph(16, d=256))
-    assert _offers(_build_fp8_paged_graph(16, d=512))
-    assert not _offers(_build_fp8_paged_graph(16, d=512, thd=True)), "paged D512 FP8 requires dense Q"
+    assert _offers(_build_fp8_paged_graph(16, d=256), d=256)
+    assert _offers(_build_fp8_paged_graph(16, d=512), d=512)
+    assert not _offers(_build_fp8_paged_graph(16, d=512, thd=True), d=512), "paged D512 FP8 requires dense Q"
     for d in (128, 256):
-        assert _offers(_build_fp8_paged_graph(16, d=d, thd=True))
-    assert not _offers(_build_fp8_paged_graph(16, d=64, thd=True)), "THD requires an exact native FP8 width"
+        assert _offers(_build_fp8_paged_graph(16, d=d, thd=True), d=d)
+    assert not _offers(_build_fp8_paged_graph(16, d=64, thd=True), d=64), "THD requires an exact native FP8 width"
     # Masks ride the same row: a causal bound (either alignment) and a left window are
     # offered.  Bottom-right alignment is a property of the band's diagonal: with no band
     # at all it is inert (the analyzer records an unmasked graph, which is offered); with a
@@ -1965,7 +2404,7 @@ def test_paged_graph_fp8_declines_off_contract():
     assert _offers(_build_fp8_paged_graph(16, mask_kw=dict(right_bound=0, left_bound=64)))
     assert _offers(_build_fp8_paged_graph(16, mask_kw=dict(diagonal_alignment=br)))
     g_br_window_only = _build_fp8_paged_graph(16, mask_kw=dict(left_bound=64, diagonal_alignment=br))
-    assert g_br_window_only is not None and not offers_engine(g_br_window_only, engine_name(fp8=True)), "bottom-right alignment requires a causal upper bound"
+    assert g_br_window_only is not None and not offers_engine(g_br_window_only, fp8_engine_names()), "bottom-right alignment requires a causal upper bound"
     # The f16/bf16 engine never sees an sdpa_fp8 graph: its row is a different quantization family.
     assert not offers_engine(_build_fp8_paged_graph(16), engine_name())
 
@@ -1974,16 +2413,11 @@ def test_paged_graph_fp8_declines_off_contract():
 # dtype code its family takes (0 = E4M3 for the quantized files, 2 = BF16 for f16/bf16)
 # and the CTA-MMA topology its config accepts before the module body runs (the quantized
 # d192x128 / d256 kernels are probed at cga1); the guard under test is the module's own.
-# The SM100 d192x128 quantized files are listed because config_sm100._PAGED_KV_FLAVORS
-# names "d192" for the f16/bf16 kernel, so their config no longer refuses paged_kv.
 _PAGED_UNWIRED_KERNELS = [
-    ("sm100/prefill_d192_d128_fp8.py", 0, 1),
-    ("sm100/prefill_d512_f16_2x2.py", 2, 2),
-    ("sm107/prefill_d128_fp8.py", 0, 2),
-    ("sm107/prefill_d192_d128_mxfp8.py", 0, 2),
-    ("sm107/prefill_d256_f16.py", 2, 2),
-    ("sm107/prefill_d256_fp8.py", 0, 1),
-    ("sm107/prefill_d512_mxfp8.py", 0, 2),
+    ("sm100/d512_f16_2x2/kernel.py", 2, 2),
+    ("sm107/d192_mxfp8_multi_q/kernel.py", 0, 2),
+    ("sm107/d256_f16_lookahead/kernel.py", 2, 2),
+    ("sm107/d512_mxfp8_role_split/kernel.py", 0, 2),
 ]
 
 
@@ -1994,9 +2428,9 @@ def test_paged_unwired_kernels_refuse_paged_params(rel, dtype_qkv, cta_mma):
     family (per-tensor FP8 d128 is wired now, MXFP8 shares its dtype codes) and names
     the d192 flavor for the f16/bf16 kernel, so each d128 / d192x128 / d256 / d512 kernel
     file WITHOUT the PAGED_KV specialization -- the d192x128 / d512 FP8 flavors, the
-    d512 2x2-datapath twin, the SM107 d256 half and d128 / d256 per-tensor FP8 siblings and
-    the SM107 d192x128 / d512 MXFP8 siblings (the SM107 d128 / d256 MXFP8 siblings carry
-    their own PAGED_KV loader) -- must refuse a paged TemplateParams itself, at module scope
+    d512 2x2-datapath twin, the SM107 d256 half sibling and the SM107 d192x128 / d512 MXFP8
+    siblings (the SM107 d128 / d256 MXFP8 and per-tensor FP8 siblings carry their own
+    PAGED_KV loader) -- must refuse a paged TemplateParams itself, at module scope
     (or in its config backstop) -- never load its dense K/V descriptors over a page pool."""
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.fwd import api_dsl
@@ -2004,15 +2438,14 @@ def test_paged_unwired_kernels_refuse_paged_params(rel, dtype_qkv, cta_mma):
 
     path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", *rel.split("/"))
     params = TemplateParams(dtype_qkv=dtype_qkv, dtype_o=2, seq_kv_lens_present=True, paged_kv=True, page_size=16, cta_mma=cta_mma)
-    expected_error = "native paged half prefill requires half inputs and d_flavor=128" if rel == "sm107/prefill_d128_fp8.py" else "paged_kv is not wired"
-    with pytest.raises(ValueError, match=expected_error):
+    with pytest.raises(ValueError, match="paged_kv is not wired"):
         load_template(path, params, tag=f"paged_unwired_probe_{rel.replace('/', '_')}")
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("fp8", [False, True], ids=["f16", "fp8"])
 def test_paged_adapter_sm107_device_contract(monkeypatch, fp8):
-    """Native half D128 accepts dense Q; per-tensor FP8 D128 retains its decline."""
+    """Native half D128 and per-tensor FP8 D128 accept dense-Q page pools on cc 10.7."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     B, H, KH, P, max_pages = 2, 8, 2, 16, 8
@@ -2050,11 +2483,7 @@ def test_paged_adapter_sm107_device_contract(monkeypatch, fp8):
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (10, 7))
-    if fp8:
-        with pytest.raises(NotImplementedError, match="Rubin paged KV"):
-            _api().check_support()
-    else:
-        assert _api().check_support()
+    assert _api().check_support()
 
 
 @pytest.mark.L0
@@ -2588,7 +3017,7 @@ def _run_graph_mxfp8(B, H, KH, P, max_pages, lens, hnd, *, want_split=None, **bu
     from cudnn.sdpa.fwd.engines import engine_name
 
     g, vp, Ob, stats_gpu, amax, ref_in = _build_mxfp8(B, H, KH, P, max_pages, lens, hnd, **build_kw)
-    name = engine_name(mxfp8=True)
+    name = mxfp8_engine_name("sm100", build_kw.get("d_qk", 256), build_kw.get("d_v", 256))
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
@@ -2919,7 +3348,7 @@ def test_paged_mxfp8_graph_declines_off_contract():
         return g
 
     def _offers(g):
-        return g is not None and offers_engine(g, engine_name(mxfp8=True))
+        return g is not None and offers_engine(g, mxfp8_engine_names())
 
     assert _offers(_plans(128))
     assert not _offers(_plans(64)), "F8_128x4 pools hold whole 128-row SF atoms: page_size 64 is off-contract"
@@ -2941,7 +3370,7 @@ def test_paged_mxfp8_graph_declines_off_contract():
         (192, 128, 2, 3, 1),
         (256, 256, 2, 33, 1),
         (256, 256, 2, 3, 2),
-        (512, 512, 2, 3, 1),
+        (512, 512, 4, 3, 1),
     ],
 )
 def test_paged_independent_pool_layouts(k_hnd, v_hnd, kh, dtype, d, d_v, cga, s_q, split):
@@ -3117,6 +3546,38 @@ def test_paged_graph_fp8_sink_rebind_replay(d, cga, split=1):
     finally:
         captured.reset()
         cudnn.destroy_handle(handle)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "page_size,hnd,q_tokens,pack,split,cga",
+    [(16, False, 1, True, 1, 1), (8, True, 2, False, 1, 2), (128, False, 8, True, 2, 2)],
+)
+def test_paged_graph_fp8_d192_mimo(page_size, hnd, q_tokens, pack, split, cga):
+    """Exercise both unequal-width pools with scattered pages, dead slots and a partial final page."""
+    sink = torch.linspace(-3, 3, 64, device="cuda").view(1, 64, 1, 1) if q_tokens == 8 else None
+    plan = _run_graph_fp8(
+        3,
+        64,
+        4,
+        192,
+        page_size,
+        -(-273 // page_size),
+        [273, 129, 0],
+        hnd,
+        v_table_layout="reverse_pool",
+        sinks=sink,
+        window_left=129 if sink is not None else None,
+        d_v=128,
+        v_hnd=not hnd,
+        s_q=q_tokens,
+        out_dt=torch.float8_e4m3fn,
+        causal="bottom_right",
+        explicit_pack=pack,
+        explicit_split=split,
+        explicit_cga=cga,
+    )
+    assert plan.engine_id == 20525
 
 
 @pytest.mark.L0

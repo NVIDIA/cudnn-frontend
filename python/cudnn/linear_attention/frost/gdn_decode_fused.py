@@ -43,7 +43,10 @@ from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
+from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
+from .gdn_tickets import ReaderTickets
 from .kernel.gdn_decode_fused_config import (
     CFG,
     CONV_WIDTH,
@@ -88,7 +91,7 @@ def cc_supported(cc) -> bool:
 
 
 def _dsl_version_error() -> Optional[str]:
-    """The Rule-7 gate of this kernel: its own floor (``DSL_FLOOR`` = 4.8.0, the public wheel every consumer pins, above the library's
+    """The Rule-7 gate of this kernel: its own floor (``DSL_FLOOR`` = 4.8.0, the public wheel every consumer pins, not below the library's
     ``CUTEDSL_MIN_VERSION``) through the one version parser of :mod:`cudnn.frost.buffers`; None when the installed DSL serves."""
     installed, _ = cutedsl_state()
     if not installed:
@@ -178,6 +181,17 @@ def max_rows_for(x_stride: int, z_stride: int, geometry: Geometry) -> int:
     return min(MAX_ROWS, ROW_ADDRESS_LIMIT // widest)
 
 
+def check_rows(rows) -> int:
+    """``rows`` when it is a row count the kernel's grid serves: a positive ``int`` (``ValueError`` otherwise) of at most ``MAX_ROWS``
+    (``NotImplementedError``: one grid row per request).  The row-address bound of a row-strided operand (:func:`max_rows_for`) is a fact
+    of a call's operands and stays with :func:`check_binding`."""
+    if not isinstance(rows, int) or rows < 1:
+        raise ValueError(f"{NAME}: rows must be a positive int, got {rows!r}")
+    if rows > MAX_ROWS:
+        raise NotImplementedError(f"{NAME} launches one grid row per request, at most {MAX_ROWS} (CUDA's grid Y limit); got rows={rows}")
+    return rows
+
+
 def _check_device(tensors, device, anchor) -> None:
     """Every operand on ONE device: ``device`` (an entry's, resolved) when given, else the ``anchor`` operand's.  A ``torch.device``
     compares by type AND index, so a CPU tensor or one on another CUDA device is a ``ValueError`` naming the operand and both devices
@@ -201,10 +215,7 @@ def check_binding(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw,
     import torch
 
     g = resolve_geometry(geometry)
-    if not isinstance(rows, int) or rows < 1:
-        raise ValueError(f"{NAME}: rows must be a positive int, got {rows!r}")
-    if rows > MAX_ROWS:
-        raise NotImplementedError(f"{NAME} launches one grid row per request, at most {MAX_ROWS} (CUDA's grid Y limit); got rows={rows}")
+    check_rows(rows)
     tensors = dict(x=x, cs=cs, cw=cw, al=al, dt=dt, state=state, idx=idx, z=z, w=w, scale=scale, hidden=hidden, baw=baw)
     for name, t in tensors.items():
         if not isinstance(t, torch.Tensor):
@@ -307,7 +318,8 @@ class GdnDecodeFused:
     holding none is a typed ``NotImplementedError`` at construction).  An entry built for a non-CUDA device (host tests) has no SM count
     to pick by and keeps ``CFG`` on the cc 10.0 readings.  The device is resolved to a concrete CUDA ordinal at construction
     (:func:`resolve_device`), and every operand of every compile / launch must live on exactly it.  ``pdl`` / ``pdl_release`` (None = the
-    form's own fields) are the launch knobs on top of the form that serves."""
+    form's own fields) are the launch knobs on top of the form that serves.  What a rows count launches is readable without a launch:
+    :meth:`kernel_symbols_for`, :meth:`form_for` and :meth:`launch_shape_for` (the launch facts of :mod:`cudnn.frost.launch_facts`)."""
 
     def __init__(
         self,
@@ -345,11 +357,12 @@ class GdnDecodeFused:
         self.forms: Dict[Cfg, Cfg] = {}  # the picked forms on this part, by their module form
         self.picks: Dict[tuple, Cfg] = {}  # the picks by (rows, the readings they were made on)
         self.compiled: Dict[tuple, Any] = {}
+        self.reader_tickets = ReaderTickets()
         self.buffers: Dict[int, Dict[str, Any]] = {}
 
     def _on_this_part(self, cfg: Cfg) -> Cfg:
         """``cfg`` with this part's shared-memory readings, the entry's geometry, the debug flag and the launch knobs, validated."""
-        cfg = replace(cfg, DEBUG=self.debug_flag, GEOM=self.geometry, **self.part, **self.launch_fields(cfg))
+        cfg = cleared(replace(cfg, DEBUG=self.debug_flag, GEOM=self.geometry, **self.part, **self.launch_fields(cfg)))
         validate_cfg(cfg)
         return cfg
 
@@ -378,17 +391,55 @@ class GdnDecodeFused:
             self.forms[form] = self._on_this_part(form)
         return self.forms[form]
 
+    # ---- launch facts (cudnn.frost.launch_facts): three read-only answers per served rows count ----
+    def _fact_cfg(self, rows) -> Cfg:
+        """The config of the rows count a launch fact is asked for, behind the typed declines of a rows count NO launch of this entry
+        serves: ``ValueError`` for a ``rows`` that is not a positive ``int`` (a ``bool`` included), ``NotImplementedError`` past the
+        grid's limit (:func:`check_rows`) and past the 32-bit row-address bound of the entry's geometry (:func:`max_rows_for` at the
+        geometry's own row widths: below the grid's limit only on a hidden width past 32768).  A call's operand strides can bound the
+        rows count lower still; that decline belongs to the call (:func:`check_binding`)."""
+        if isinstance(rows, bool):
+            raise ValueError(f"{NAME}: rows must be a positive int, got {rows!r}")
+        check_rows(rows)
+        row_max = max_rows_for(0, 0, self.geometry)
+        if rows > row_max:
+            raise NotImplementedError(
+                f"{NAME} forms its row addresses in 32-bit arithmetic: at most {row_max} rows at {self.geometry.describe()}; got rows={rows}"
+            )
+        return self.cfg_for(rows)
+
+    def kernel_symbols_for(self, rows: int) -> Tuple[str, ...]:
+        """The symbols of the kernels this entry has compiled for ``rows`` in the form :meth:`cfg_for` names: without repeats, in compile
+        order, empty until a form of that rows count is compiled.  One rows count compiles once per operand layout (the row strides are
+        compile-time constants), so several compiled kernels can stand behind it; they share one symbol wherever the layout sits behind
+        the symbol's cut.  The symbol carries the head of the config's text only: it never proves a form (:meth:`form_for` states it)."""
+        cfg = self._fact_cfg(rows)
+        return kernel_symbols((fn for key, fn in self.compiled.items() if key[0] == rows and key[1] == cfg), NAME)
+
+    def form_for(self, rows: int) -> Dict[str, Any]:
+        """The form of ``rows`` as plain data: every field of the config :meth:`cfg_for` returns (the pick or the caller's ``cfg``, with
+        this part's readings, the geometry as a nested ``dict`` and the launch knobs applied) plus ``ROWS`` and ``EPS``, the two facts of
+        the compile key the config does not hold.  The operand strides a compile is also keyed on belong to a call, not to a rows count."""
+        return plain_form(self._fact_cfg(rows), ROWS=int(rows), EPS=self.eps)
+
+    def launch_shape_for(self, rows: int) -> LaunchShape:
+        """``(grid, block, shared memory)`` of the launch of ``rows``: one thread block per (V head, request row) -- two per V head on the
+        two-CTAs-per-head form -- so grid ``(V_HEADS x CTAS_PER_HEAD, rows, 1)``; ``THREADS`` threads; ``SMEM_BYTES`` of shared memory
+        per thread block (the kernel's buffers plus the occupancy pad of the form)."""
+        cfg = self._fact_cfg(rows)
+        return LaunchShape((cfg.GEOM.V_HEADS * cfg.CTAS_PER_HEAD, int(rows), 1), (cfg.THREADS, 1, 1), cfg.SMEM_BYTES)
+
     @property
     def debug(self) -> bool:
         return self.cfg.DEBUG
 
     def outputs(self, rows: int):
-        """The per-rows output buffers (the reference kernel's set) at the entry's geometry (V V heads, QKV channels): ``qout`` fp8
-        [rows, V, 128], ``out`` bf16 [rows, V, 128], ``counts`` int32 [rows * 512] (the reader tickets, zero between launches) and, under
-        ``DEBUG`` only, the debug buffers ``raw`` [rows, V, 128] bf16, ``convout`` [rows, QKV] bf16, ``baout`` [rows, 2 V] bf16 -- without
-        ``DEBUG`` the kernel's debug slots are compiled out (``None``), never bound to an allocation.  Entry-owned scratch, allocated once
-        per rows count at the first compile / call for it (outside any capture; a FlashInfer runner has no workspace contract to carve it
-        from)."""
+        """Borrowed output buffers for this shape. With R = rows, the defaults are ``qout`` [R, V, 128] fp8 and
+        ``out`` [R, V, 128] bf16. Debug mode adds ``raw`` [R, V, 128], ``convout`` [R, QKV] and ``baout`` [R, 2 V], all bf16.
+        These buffers are overwritten by later calls. Order accesses when using the same borrowed output or debug buffer.
+
+        ``counts`` [rows * 512] int32 contains the reader tickets from first binding. Each eager stream and each stream inside
+        a graph capture uses its own zero-ending tickets. A capture records their initialization on first use for that size and stream."""
         if rows not in self.buffers:
             import torch
 
@@ -397,7 +448,7 @@ class GdnDecodeFused:
             buffers = dict(
                 qout=torch.empty(rows, g.V_HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev),
                 out=torch.empty(rows, g.V_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=dev),
-                counts=torch.zeros(rows * TICKET_STRIDE, dtype=torch.int32, device=dev),
+                counts=self.reader_tickets.get(rows * TICKET_STRIDE, dev),
             )
             if self.debug:
                 buffers.update(
@@ -432,7 +483,7 @@ class GdnDecodeFused:
             _flat(z),
             _flat(w),
             _flat(scale),
-            _flat(b["counts"]),
+            _flat(self.reader_tickets.get(rows * TICKET_STRIDE, self.device)),
             _flat(b["out"]),
             _flat(b["qout"].view(torch.uint8)),
             _flat(hidden),

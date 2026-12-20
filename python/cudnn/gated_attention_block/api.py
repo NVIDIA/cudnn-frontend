@@ -128,7 +128,7 @@ is wired in TWO configurations** -- pass an e4m3 ``h``/weights and a
   rotates AND quantizes in its epilogue -- e4m3 Q / K / V into COMPACT
   per-tensor ``q8`` / ``k8`` / ``v8`` (each == compact BSHD ``[B, S, H, d]``,
   exactly what the unfused FP8 SDPA reads), the GATE as bf16 into ``gate16``
-  -- and the production FP8 d256 SDPA (``prefill_d256_fp8.py`` with
+  -- and the production FP8 d256 SDPA (``sm107/d256_fp8_single_q/kernel.py`` with
   ``epilogue_gate`` on and ``has_amax_o=False``: the block runs static scales
   and reads no ``Amax_O``, so the atomic is compiled out) reads those compact
   buffers, multiplies by ``sigmoid(gate16)`` after the dead-row select and
@@ -161,7 +161,7 @@ declaration, ``h_sf`` / ``w_qkvg_sf`` at execute) and an :class:`MxQuantSpec`:
   write compact e4m3 ``q8`` / ``k8`` / ``v8`` + the SDPA's own F8_128x4 SF
   blobs (``sf_q`` / ``sf_k`` / ``sf_v``, one 1 KiB tile per ``(b, h, 128-row
   tile)``; V's is D-PLANE-MAJOR, ``mma-tma-matrix.md`` § 7); the production
-  ``sm107/prefill_d256_mxfp8.py`` (``SdpaFwdDslSm100(pertensor_fp8=False)``,
+  ``sm107/d256_mxfp8_single_q/kernel.py`` (``SdpaFwdDslSm100(pertensor_fp8=False)``,
   NATURAL at (256, 256), the 2-CTA pair on dense legs) writes bf16 O; the bf16 gate; a PER-TENSOR
   ``quantize_o`` (``MxQuantSpec.scale_o``; D1 -- never the rowwise recipe) and
   the per-tensor FP8 ``out_proj`` with ``alpha_o = descale_w_o / scale_o``.
@@ -635,13 +635,13 @@ it (and wherever no two-unit route holds the step, whatever the batch).  ``decod
 batch the route was decided at; without a batch (the envelope's ``routes``) the route is the small-batch one."""
 
 DECODE_TILE = "decode_d256_f16"
-"""``kernel_template`` of the d256 decode tile: the Rubin rendering ``sdpa/fwd/kernels/sm107/decode_d256_f16.py`` on cc 10.7 and its
-SM100 sibling ``sdpa/fwd/kernels/sm100/decode_d256_f16.py`` on cc 10.0 (the swap-AB tile; ONE template name, the adapter picks the file
+"""``kernel_template`` of the d256 decode tile: the Rubin rendering ``sdpa/fwd/kernels/sm107/d256_f16_swap_ab/kernel.py`` on cc 10.7 and its
+SM100 sibling ``sdpa/fwd/kernels/sm100/d256_f16_swap_ab/kernel.py`` on cc 10.0 (the swap-AB tile; ONE template name, the adapter picks the file
 by the device -- the readback ``_Sdpa._impl._k_mod.__file__`` names which)."""
 
 PREFILL_TILE = "prefill_d256_f16"
 """``kernel_template`` of the paged d256 prefill tile the DECODE form's prefill route runs: the shared SM100 half d256 body
-(``sdpa/fwd/kernels/sm100/prefill_d256_f16.py``) on its paged THD arm with PackGQA -- the EXTEND form's kernel."""
+(``sdpa/fwd/kernels/sm100/d256_f16_lookahead/kernel.py``) on its paged THD arm with PackGQA -- the EXTEND form's kernel."""
 
 DECODE_ROUTE_SINGLE_UNIT = "single_unit"
 """The default route policy: one KV stream per sequence and KV head wherever a kernel offers it AND the step fills the part -- the
@@ -736,13 +736,13 @@ def _resolve_decode_route_policy(policy: Optional[str]) -> str:
 @dataclass(frozen=True)
 class DecodeRoute:
     """Which SDPA kernel serves a DECODE step of ``s_q`` tokens at a geometry under a route policy -- the Rubin decode tile
-    (``sdpa/fwd/kernels/sm107/decode_d256_f16.py``, the swap-AB tile: ``config_sm107.D256_DECODE_SINGLE_UNIT_Q_TILES`` names the
+    (``sdpa/fwd/kernels/sm107/d256_f16_swap_ab/kernel.py``, the swap-AB tile: ``config_sm107.D256_DECODE_SINGLE_UNIT_Q_TILES`` names the
     widths it takes in ONE token unit, ``config_sm107.decode_d256_q_tile`` the adapter's token-unit arm past them) or the paged d256
     PREFILL tile with the group packed (the EXTEND form's kernel at the dense step's envelope); ``_Sdpa.compile`` pins the compiled
     ``kernel_template`` against this record.  ``kv_streams`` is the figure the HBM-bound decode step is priced by: how many times the
     KV range of a (sequence, KV head) is streamed -- the token units on the packed decode tile, the group on the unpacked arm (one
     head per CTA), one on the prefill tile and on the single-unit decode tile.  On the SM100 line (``device_cc`` cc 10.0, appended
-    2026-10-29) the same record names the SM100 decode tile (``sm100/decode_d256_f16.py`` at 16 columns; its 32-column arm is a typed
+    2026-10-29) the same record names the SM100 decode tile (``sm100/d256_f16_swap_ab/kernel.py`` at 16 columns; its 32-column arm is a typed
     decline there until its cells run, :data:`DECODE_WIDE_TILE_CCS`) or the prefill tile under the line's own rule (:func:`decode_route`);
     ``claimed`` is False on every SM100 cell."""
 
@@ -1044,7 +1044,7 @@ def _decode_unpacked_decline_sm100(cc: Tuple[int, int], s_q: int, group: int, ba
 
 def _decode_wide_arm_decline_sm100(cc: Tuple[int, int], s_q: int, group: int, packed: bool, batch: int, heads: int, max_kv_len: int) -> str:
     """The SM100 line's reason for a step the SDPA adapter's rule puts on the 32-COLUMN decode tile at a WIDE launch
-    (``sm100/decode_d256_f16.py`` at ``N_Q`` 32: 17 .. 32 packed rows with the group packed, or an UNPACKED step of 17 .. 32 tokens) on a
+    (``sm100/d256_f16_swap_ab/kernel.py`` at ``N_Q`` 32: 17 .. 32 packed rows with the group packed, or an UNPACKED step of 17 .. 32 tokens) on a
     part off :data:`DECODE_WIDE_TILE_CCS` -- the arm's plumbing is in place and its cc 10.0 accept cells have not run, so the block
     declines it by name until they do (a served route has an accept test that ran); the envelope's ``route(s_q, batch, max_kv_len)``
     predicts it, the declaration raises it."""
@@ -5046,7 +5046,7 @@ _SM107_CC = (10, 7)
 # same knobs declined; its accept cells (the dense, EXTEND and DECODE oracle rows) ran on a B300 -- functional only, UNMEASURED there.
 DENSE_SERVING_CCS: Tuple[Tuple[int, int], ...] = ((10, 7), (10, 0), (10, 3))
 # The Blackwell-line parts whose 32-COLUMN SM100 decode arm the block ROUTES (2026-10-29, the review follow-up of the cc 10.0 admission):
-# the SDPA adapter's own rule off cc 10.7 takes the 32-column decode tile (`sm100/decode_d256_f16.py` at N_Q 32) for 17 .. 32 packed rows
+# the SDPA adapter's own rule off cc 10.7 takes the 32-column decode tile (`sm100/d256_f16_swap_ab/kernel.py` at N_Q 32) for 17 .. 32 packed rows
 # and for an UNPACKED step of 17 .. 32 tokens on a WIDE launch (config_sm100.d256_wide_decode_launch), but no cc 10.0 cell of the block
 # has run that arm (the 2026-10-29 cc 10.0 run read every DECODE cell at the small-launch reading: the 16-column tile packed / unpacked
 # and the paged prefill tile packed), so `decode_route` declines it by name on every part off this tuple.  cc 10.3 (B300, 2026-11-01):
@@ -5209,12 +5209,12 @@ class _Sdpa(_Stage):
     the SM107 sibling kernels automatically from the live device —
     ``rubin=(self._device_cc == (10, 7))`` in ``SdpaFwdDslSm100.compile`` — so the
     ``(256, 256)`` flavor Qwen3.5 needs lands on
-    ``sdpa/fwd/kernels/sm107/prefill_d256_f16.py`` (bf16 / f16) or, under
-    ``pertensor_fp8=True``, ``prefill_d256_fp8.py`` (e4m3).  There is no flag to
+    ``sdpa/fwd/kernels/sm107/d256_f16_lookahead/kernel.py`` (bf16 / f16) or, under
+    ``pertensor_fp8=True``, ``d256_fp8_single_q/kernel.py`` (e4m3).  There is no flag to
     pass; there IS an arch to check, which :meth:`check_support` does: the
     bf16 / f16 stage is served on the parts of :data:`DENSE_SERVING_CCS` (on
-    cc 10.0 the adapter's own SM100 kernels -- ``sm100/prefill_d256_f16.py``
-    dense / paged THD, ``sm100/decode_d256_f16.py`` over the pools --; 2026-10-29),
+    cc 10.0 the adapter's own SM100 kernels -- ``sm100/d256_f16_lookahead/kernel.py``
+    dense / paged THD, ``sm100/d256_f16_swap_ab/kernel.py`` over the pools --; 2026-10-29),
     the quantized stage on cc 10.7 alone (the Rubin FP8 / MXFP8 d256 rows).
 
     **``fuse_gate=True`` is the SAME adapter with a gate descriptor.**  The
@@ -5231,7 +5231,7 @@ class _Sdpa(_Stage):
     happens anywhere -- and stage (5) disappears.
 
     **MXFP8** (``mxfp8=True``, e4m3 codes + F8_128x4 E8M0 scale factors): the
-    SAME adapter with ``pertensor_fp8=False`` -> ``sm107/prefill_d256_mxfp8.py``
+    SAME adapter with ``pertensor_fp8=False`` -> ``sm107/d256_mxfp8_single_q/kernel.py``
     (the production block-scale kernel; the per-tensor fork machinery is gone,
     so nothing can route block-scaled data into the per-tensor kernel).  The
     three SF blobs ride ``execute(sf_q=, sf_k=, sf_v=)`` and are REQUIRED;
@@ -5503,8 +5503,8 @@ class _Sdpa(_Stage):
         ts = self.token_stride
         # has_amax_o=False: static scales, no Amax_O consumer -> the FP8 kernel
         # compiles the atomicMax out (and execute() refuses an amax_o tensor).
-        # pertensor_fp8 picks the kernel FAMILY: True -> prefill_d256_fp8.py
-        # (scalar descales), False -> prefill_d256_mxfp8.py (block scales).
+        # pertensor_fp8 picks the kernel FAMILY: True -> sm107/d256_fp8_single_q/kernel.py
+        # (scalar descales), False -> sm107/d256_mxfp8_single_q/kernel.py (block scales).
         kw = dict(pertensor_fp8=self.pertensor, dtype_o=self.o_dtype, has_amax_o=False) if self.fp8 else {}
         if self.use_pdl:
             # a decode-tile route (the block never hands the switch to a prefill tile: pdl_capable); the adapter declines at compile()
@@ -9411,7 +9411,7 @@ class GatedAttentionBlockFwd(APIBase):
     typed declines are the same table's rows (:data:`_EXTEND_DECLINES`) a dense declaration can hit -- the diagonal, a
     window, another head dim, an LSE, a step wider than ``DECODE_MAX_ROWS`` -- and :meth:`serving_envelope`
     publishes them with the route per ``S_q`` (``decode``).  **On cc 10.0 (2026-10-29; :data:`DENSE_SERVING_CCS`)** the same
-    form runs the SM100 d256 decode tile (``sm100/decode_d256_f16.py``) under the SM100 line's route (:func:`decode_route` with
+    form runs the SM100 d256 decode tile (``sm100/d256_f16_swap_ab/kernel.py``) under the SM100 line's route (:func:`decode_route` with
     ``device_cc``: the 16-column tile to 16 packed rows, the paged prefill tile packed for a group dividing 128, the 16-column tile
     unpacked past them; the 32-column arm a wide launch would take is a typed decline until its cells run,
     :data:`DECODE_WIDE_TILE_CCS`; no cap, no token units) with the split combine in the combine module's own forms (the decode-grid
@@ -9556,7 +9556,7 @@ class GatedAttentionBlockFwd(APIBase):
         (1)  proj          h8+sf_h, W8+sf_w -> PROJ [T, N] bf16   block-scale FROST GEMM (E8M0 dequant in-MMA, no alpha)
         (2+3) norm+rope    in place (out of place into compact bf16 Q/K under save_for_backward)   this block's kernel
         (3q) quantize x3   PROJ[Q]/[K] rowwise, PROJ[V] columnwise -> q8/k8/v8 + sf_q/sf_k/sf_v   kernels/quantize_mxfp8.py
-        (4)  sdpa          q8,k8,v8 + SF -> O bf16                 production prefill_d256_mxfp8.py (NATURAL, pair on dense legs)
+        (4)  sdpa          q8,k8,v8 + SF -> O bf16                 production sm107/d256_mxfp8_single_q (NATURAL, pair on dense legs)
         (5)  gate          O, PROJ[G] -> O in place                this block's kernel
         (5q) quantize_o    O -> o8 (PER-TENSOR scale_o, D1)        kernels/quantize.py
         (6)  out_proj      o8 -> out (alpha_o = descale_w_o / scale_o)   per-tensor FP8 FROST GEMM
@@ -12486,6 +12486,129 @@ class GatedAttentionBlockFwd(APIBase):
         if workspace.numel() < need:
             raise ValueError(f"workspace is {workspace.numel()} bytes; the stage-(1) slab ends at byte {need}")
         return index_k_raw_view(_view(workspace, lay.proj, (t, g.n_qkvg), self.act_dtype), g, self.batch, self.seq_len)
+
+    def stage_views(self, workspace: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """The stage outputs an ``execute`` leaves in ``workspace``, as NAMED strided views of the caller's buffer: what a caller needs
+        to judge a call stage by stage instead of at ``out`` alone.  Views only -- nothing is copied, allocated, launched or
+        synchronised, and a write through a view is a write into ``workspace``.  Their layout is a fact of the declaration, so the
+        method answers on a declared block; their CONTENTS are those of the last ``execute`` of this declaration on that workspace,
+        until the next one overwrites them (one set of views stays valid across executes and shows each call's values).  A reader
+        orders itself behind the execute's stream as for any other output of the call.
+
+        Served on the paged serving forms (``kv_source="paged"`` on a dense geometry with the norm in place) declared without a
+        fusion of the projection or the gate (``fuse_norm_rope=False`` and ``fuse_gate=False``, the defaults): the EXTEND form (a
+        packed declaration) and the DECODE form (a dense ``[B, S_q]`` one), bf16 / f16 and the FP8-projection + bf16-attention mode.
+        Every view has one leading row per token of the declaration, ``T = batch x seq_len`` rows in the call's token order (EXTEND:
+        the token capacity, packed order; DECODE: ``B x S_q``, row ``b x S_q + i``)::
+
+            key                 shape, dtype           holds
+            "q"                 [T, H_q,  D]  act      the Q the attention stage reads: behind the norm and the rotation the geometry declares
+            "gate"              [T, H_q,  D]  act      the GATE band of the projection
+            "k"                 [T, H_kv, D]  act      the K of the call's tokens behind the same norm and rotation: the rows written through to the pool
+            "v"                 [T, H_kv, D]  act      the V of the call's tokens: the rows written through to the pool
+            "gated"             [T, H_q,  D]  act      the gated attention output: the out projection's input where the form has no 8-bit cast
+            "gated_quantized"   [T, H_q,  D]  e4m3     the e4m3 cast of "gated" at scale_o: the FP8 out projection's input
+
+        ``act`` is the activation dtype (bf16 / f16).  ``"q"`` / ``"gate"`` / ``"k"`` / ``"v"`` are column bands of the projection
+        slab (token stride ``n_qkvg``, not contiguous); ``"gated"`` and ``"gated_quantized"`` are contiguous.  A stage a form does not
+        keep as a readable buffer has NO key -- never ``None``, never a stale buffer: ``"gated_quantized"`` exists under
+        ``QuantSpec.bf16_attention`` only, and no form here keeps the raw projection of Q / K (normed in place in the slab) or the
+        attention output in front of the gate (gated in place).  The rows a call did not serve -- the pad rows of a packed call, a
+        padded entry's rows, the rows past ``num_tokens_live`` -- hold no promised value.
+
+        ``ValueError`` for a ``workspace`` that is not a 1-D contiguous uint8 tensor on the block's device, starts at a byte of its
+        storage or at an address the activation dtype cannot be viewed at (a byte buffer borrowed at an odd address is at storage
+        offset 0), or is too small to hold the views; ``NotImplementedError``, naming the knob,
+        on a declaration whose stages are not handed out: the self-attention forms (``kv_source="self"``), a ``QsaSpec`` geometry,
+        ``inplace_qkv=False``, and the chains that fold a stage into another stage's kernel (``fuse_norm_rope=True``,
+        ``fuse_gate=True``, as declared)."""
+        why = self._stage_views_decline()
+        if why is not None:
+            raise NotImplementedError(why)
+        if (
+            not isinstance(workspace, torch.Tensor)
+            or workspace.dim() != 1
+            or workspace.dtype != torch.uint8
+            or not workspace.is_contiguous()
+            or workspace.device != self.device
+        ):
+            got = (
+                f"{tuple(workspace.shape)} {workspace.dtype} on {workspace.device}, contiguous={workspace.is_contiguous()}"
+                if isinstance(workspace, torch.Tensor)
+                else type(workspace).__name__
+            )
+            raise ValueError(f"stage_views: workspace must be a 1-D contiguous uint8 tensor on {self.device}, got {got}")
+        g, act = self.geom, self.act_dtype
+        # The item sizes are read off the dtypes and recorded in the module's memo BEFORE the carve and the view builders ask it: the
+        # memo's own first answer for a dtype comes from a scratch tensor on the default device, and this call makes no tensor.
+        size = _ITEMSIZE.setdefault(act, act.itemsize)
+        lay = self._layout()
+        if workspace.storage_offset() % size:
+            raise ValueError(
+                f"stage_views: workspace starts at byte {workspace.storage_offset()} of its storage; the {act} views need a start divisible by {size}"
+            )
+        if workspace.data_ptr() % size:  # a borrowed buffer is at storage offset 0 wherever its bytes lie
+            raise ValueError(f"stage_views: workspace starts at the address {workspace.data_ptr():#x}; the {act} views need an address divisible by {size}")
+        t = self.batch * self.seq_len
+        o_rows = (t, g.h_q, g.d_head)
+        need = max(lay.proj + t * g.n_qkvg * size, lay.o + t * g.h_q * g.d_head * size)
+        if lay.o8 >= 0:
+            need = max(need, lay.o8 + t * g.h_q * g.d_head)
+        if workspace.numel() < need:
+            raise ValueError(f"stage_views: workspace is {workspace.numel()} bytes; the stage views end at byte {need}")
+        proj = _view(workspace, lay.proj, (t, g.n_qkvg), act)
+        o_q, o_g, o_k, o_v = g.qkvg_offsets[:4]
+        views = {
+            "q": _cols(proj, o_q, g.h_q, g.d_head),
+            "gate": _cols(proj, o_g, g.h_q, g.d_head),
+            "k": _cols(proj, o_k, g.h_kv, g.d_head),
+            "v": _cols(proj, o_v, g.h_kv, g.d_head),
+            "gated": _view(workspace, lay.o, o_rows, act),
+        }
+        if lay.o8 >= 0:
+            _ITEMSIZE.setdefault(torch.float8_e4m3fn, torch.float8_e4m3fn.itemsize)  # as for the activation dtype, before the 8-bit view
+            views["gated_quantized"] = _view(workspace, lay.o8, o_rows, torch.float8_e4m3fn)
+        return views
+
+    def _stage_views_decline(self) -> Optional[str]:
+        """Why :meth:`stage_views` does not hand out this declaration's stages, or ``None`` where it does.  The views are stated
+        where the stages are the slab's bands and the O slot of the caller's workspace as the unfused chain writes them: the paged
+        serving forms on a dense geometry with the norm in place, ``fuse_norm_rope`` and ``fuse_gate`` left at their defaults.
+        Everywhere else a stage lives in another buffer -- compact copies, a caller's training record, e4m3 operands -- or is
+        written by another stage's kernel, and a view of the slots above would show a stage the call did not run.  The rows read
+        the DECLARATION (``fuse_norm_rope`` / ``fuse_gate`` as given, not what a part or a row count resolves them to), so a
+        declaration reads the same on every part."""
+        if self.kv_source != KV_SOURCE_PAGED:
+            return (
+                f"stage_views with kv_source={self.kv_source!r}: the stage views are stated for the paged serving forms (kv_source='paged': the "
+                "DECODE form on a dense [B, S_q] declaration and the EXTEND form on a packed one); the self-attention forms keep their stages "
+                "in other buffers on several pipelines -- compact Q / K / V out of place, the caller's record under save_for_backward, e4m3 "
+                "operands on the quantized pipelines -- (the lift: the views of those pipelines with their cells)"
+            )
+        if self.qsa is not None:
+            return (
+                "stage_views on a QsaSpec geometry over the pools: the block-sparse serving forms run further stages (the indexer, the "
+                "gathered cast over an e4m3 cache) whose buffers these keys do not name (the lift: the views of the sparse forms with their cells)"
+            )
+        if not self.inplace_qkv:
+            return (
+                "stage_views with inplace_qkv=False: the attention stage then reads compact Q / K / V copies while the slab keeps the "
+                "projection in front of the norm (the lift: the views of the out-of-place pipeline with their cells); declare inplace_qkv "
+                "None / True for the views"
+            )
+        if self.fuse_norm_rope:
+            return (
+                "stage_views with fuse_norm_rope=True: the projection's fork can then norm and rotate Q / K in its own epilogue and write "
+                "the pools from there, so the Q / K / V bands are another kernel's output than the one the views are stated for (the "
+                "lift: the views of the fork with their cells); declare fuse_norm_rope=False, the default, for the views"
+            )
+        if self.fuse_gate:
+            return (
+                "stage_views with fuse_gate=True: the gate can then run inside the attention stage or its split's combine, so the O slot "
+                "is another kernel's output than the one the views are stated for (the lift: the views of that chain with their "
+                "cells); declare fuse_gate=False, the default, for the views"
+            )
+        return None
 
     # -- support ------------------------------------------------------------
 

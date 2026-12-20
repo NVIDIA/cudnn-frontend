@@ -9,6 +9,7 @@ layout copies, allocation, compilation or stream state belong to the spec.
 from dataclasses import dataclass, field
 
 from cudnn.frost.compiled_cache import positional_entry
+from cudnn.sdpa.graph_analyzer import read_runtime_scale
 
 ROLES = ("q", "k", "v", "o", "stats", "seq_kv", "seq_q", "sink", "bias")
 PAGED_ROLES = ROLES + ("paged_k", "paged_v")
@@ -69,8 +70,8 @@ def build_spec(api):
         operands.append(None)
         geometry.append(None)
     for enabled, count, dtype in (
-        (api.seq_kv_lens_present, api.batch_size, "int32"),
-        (api.seq_q_lens_present, api.batch_size, "int32"),
+        (api.seq_kv_lens_present, api.batch_size + int(api.cu_seq_kv_lens), "int32"),
+        (api.seq_q_lens_present, api.batch_size + int(api.cu_seq_q_lens), "int32"),
         (api.has_sink, api.h_q, "float32"),
     ):
         if enabled:
@@ -131,27 +132,42 @@ def _check_workspace_pointer(spec, workspace_ptr):
 
 
 class PreparedSm80Launch:
-    def __init__(self, spec, binding):
+    def __init__(self, spec, binding, *, runtime_scale=None):
         self.spec = spec
+        # runtime_scale: the adapter's runtime_scale_arg for an attn_scale read from the pack at every execute (None: static).
+        self._runtime_scale = runtime_scale
+        self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
+        self._scale_index = None
         attributes = ("q", "k", "v", "o", "stats", "seq_len_kv", "seq_len_q", "sink_token", "bias", "paged_k_table", "paged_v_table")
         tensors = [getattr(binding, name) for name in attributes[: len(spec.operands)]]
+        for index, name in ((5, "cu_seq_len_kv"), (6, "cu_seq_len_q")):
+            cumulative = getattr(binding, name)
+            if cumulative is not None:
+                tensors[index] = cumulative
         self._roles = [name for name, t in zip(PAGED_ROLES, tensors) if t is not None]
         self._uids = [t.get_uid() for t in tensors if t is not None]
         self._indices = None
         self._native_indices = None
 
+    @property
+    def reads_runtime_scale(self) -> bool:
+        return self._runtime_scale is not None
+
     def execute(self, pack, workspace_ptr, stream, stream_int):
         if self._indices is None:
             self._indices = [pack.index_of(uid) for uid in self._uids]
+            if self._scale_uid is not None:
+                self._scale_index = pack.index_of(self._scale_uid)
+        scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
         if self._native_indices is None:
             roles = dict(zip(self._roles, self._indices))
             self._native_indices = tuple(roles.get(role, -1) for role in PAGED_ROLES[: len(self.spec.operands)])
         if self.spec.workspace_bytes:
             _check_workspace_pointer(self.spec, workspace_ptr)
-            frame = self.spec.native.bind(pack.native, self._native_indices, stream_int, None, tuple(pack.overridden), True)
+            frame = self.spec.native.bind(pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True)
             self.spec.fn(*frame, workspace_ptr)
         else:
-            self.spec.native.execute(pack.native, self._native_indices, stream_int, None, tuple(pack.overridden), True)
+            self.spec.native.execute(pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True)
 
 
 def execute_tensors(spec, buffers, stream_int, *, scale=None, workspace=None):

@@ -19,7 +19,7 @@ if requirement_error:
 import cutlass.cute as cute
 from cutlass.cute.typing import BFloat16, Float16, Int32
 
-from cudnn.jax import TensorSpec, call, zeros_init
+from cudnn._jax import TensorSpec, call, zeros_init
 from ._kernels.hstu_bwd import HSTUAttentionBackwardSm100
 from ._kernels.hstu_fwd import HSTUAttentionForwardSm100
 
@@ -175,7 +175,8 @@ class Backward:
             is_local=c.is_local,
             use_2cta_instrs=c.head_dim == 128,
         )
-        problem_shape = (Int32(c.max_seqlen_q), Int32(c.max_seqlen_k), Int32(c.head_dim), ((Int32(1), Int32(c.heads)), Int32(c.batch)))
+        # Batch and head counts are static JAX dimensions used in the conversion grid.
+        problem_shape = (Int32(c.max_seqlen_q), Int32(c.max_seqlen_k), Int32(c.head_dim), ((1, c.heads), c.batch))
         kernel(
             problem_shape,
             q,

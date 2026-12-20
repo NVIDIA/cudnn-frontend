@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Public MoE format names to Rubin combine-wire encodings."""
+"""Public MoE formats to MegaMoE operand types and combine-wire encodings."""
 
 from __future__ import annotations
 
@@ -13,10 +13,18 @@ _COMBINE_WIRE_FORMATS = {
 }
 
 
+def operand_dtype(value: MoeFormat):
+    """Resolve the kernel payload type only after the DSL compatibility check."""
+
+    import cutlass
+
+    return {MoeFormat.MXFP8: cutlass.Float8E4M3FN, MoeFormat.MXFP8_E5M2: cutlass.Float8E5M2}[value]
+
+
 def combine_wire_format(value: MoeFormat | str) -> str:
     """Return the kernel encoding for one public combine format."""
 
     return _COMBINE_WIRE_FORMATS[parse_format(value)]
 
 
-__all__ = ["combine_wire_format"]
+__all__ = ["combine_wire_format", "operand_dtype"]

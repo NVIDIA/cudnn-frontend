@@ -20,6 +20,7 @@ import torch
 import cuda.bindings.driver as cuda
 
 from cudnn.tensor_adapter import has_tcgen05
+from cudnn.deepseek_sparse_attention.utils.compiler import gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.runtime import (
     device_capability,
     maybe_contiguous,
@@ -39,17 +40,19 @@ from ._block_scaled import BLOCK_SCALED_PRECISION_NAMES
 
 
 def _check_score_arch(api: APIBase) -> None:
-    major, _ = torch.cuda.get_device_capability()
+    major, _ = device_capability(api.q_desc.device)
     api._runtime_error_if(
         major != 9 and not has_tcgen05(major),
         f"{type(api).__name__} requires SM90 or SM100+ compute capability with tcgen05 (not cc 12.x), found SM{major}",
     )
+    # This also rejects capabilities without an architecture-specific compiler target (for example SM110).
+    gpu_arch_flag(api.q_desc.device)
 
 
 def _check_sm100_bf16_indexer_tile(api: APIBase, q_desc, k_desc, is_thd: bool) -> None:
     """The SM100 BF16 indexer kernel packs 128 // H tokens per 128-row tile: head groups 4..64, and a head dim
     whose Q tile plus two K blocks fit shared memory (SM90 runs its own kernel)."""
-    major, _ = torch.cuda.get_device_capability()
+    major, _ = device_capability(q_desc.device)
     if major == 9:
         return
     from cudnn.deepseek_sparse_attention.indexer_forward._support import SUPPORTED_QHEAD_PER_KV_HEAD_BF16
@@ -932,7 +935,7 @@ def _check_dense_thd_plan(api: APIBase) -> None:
         api.max_seqlen_k != out_k,
         f"{name}: max_seqlen_k ({api.max_seqlen_k}) must equal sample_out.shape[1] ({out_k})",
     )
-    major, _ = torch.cuda.get_device_capability()
+    major, _ = device_capability(api.q_desc.device)
     api._not_implemented_error_if(major == 9, _SM90_THD_DECLINE.format(name=name))
 
 
@@ -1147,7 +1150,7 @@ def dense_indexer_score_recompute_wrapper(
     k_scale: Optional[torch.Tensor] = None,
     cu_seqlens_q_scale_padded: Optional[torch.Tensor] = None,
     cu_seqlens_k_scale_padded: Optional[torch.Tensor] = None,
-    sf_vec_size: int = 32,
+    sf_vec_size: Optional[int] = None,
     stream: Optional[cuda.CUstream] = None,
 ) -> TupleDict:
     """High-level wrapper. Returns ``{'out': scores, 'denom': logsumexp}``.
@@ -1156,7 +1159,10 @@ def dense_indexer_score_recompute_wrapper(
     precision: ``"mxfp8"`` (E4M3 Q/K) or ``"mxfp4"``
     (``torch.float4_e2m1fn_x2`` Q/K with last dim ``head_dim // 2``), both with
     one E8M0 scale per 32 head_dim values (``head_dim // 32`` per row, for
-    MXFP4 too). Block-scaled precisions take packed
+    MXFP4 too), or ``"nvfp4"`` (packed E2M1 Q/K as for MXFP4, one non-negative
+    E4M3 scale per 16 head_dim values; fold the product of its per-tensor global
+    decode scales, which multiply the block-scaled values back to real values,
+    into ``sm_scale``). Block-scaled precisions take packed
     ``q_scale`` / ``k_scale`` (and, for THD, ``cu_seqlens_*_scale_padded``).
 
     THD (``cu_seqlens_q``/``cu_seqlens_k`` given) runs natively on SM100+; on

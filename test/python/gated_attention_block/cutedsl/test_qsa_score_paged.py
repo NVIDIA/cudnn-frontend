@@ -267,6 +267,7 @@ def _step_kv_lens(n_blocks_max, rows, batch=4):
 # --------------------------------------------------------------------------------------------- host cells
 
 
+@pytest.mark.cpu_only_test
 def test_query_row_map_is_a_bijection_and_the_head_sum_geometry_follows_the_head_count():
     """The (s, h) -> (m-tile, padded row) map the kernel loads its A fragments by: every (s, h) lands on exactly one padded row, every
     other padded row is a padding row (``row_of`` None), the inverse agrees; the heads of one query sit on the lane's two rows
@@ -316,6 +317,7 @@ def test_query_row_map_is_a_bijection_and_the_head_sum_geometry_follows_the_head
     assert sp.keys_per_warp is fd.keys_per_warp and sp.THREADS == fd.THREADS == 128 and sp.INDEX_HEAD_DIM == D
 
 
+@pytest.mark.cpu_only_test
 def test_default_units_is_one_everywhere_and_the_rule_keeps_its_arguments():
     """The knob's default (fit on the 2026-10-21 decode ranking): ONE unit per warp on every cell -- the function keeps the step's key
     count, the SM count and the rows per sequence for a refit; the one-argument call still resolves."""
@@ -325,6 +327,7 @@ def test_default_units_is_one_everywhere_and_the_rule_keeps_its_arguments():
     assert fd.default_units_per_warp(8) == 1 and fd.default_units_per_warp(32768, 32) == 1 and fd.UNITS_DEFAULT in fd.UNITS_PER_WARP_CHOICES
 
 
+@pytest.mark.cpu_only_test
 def test_validate_params_rejects_outside_the_envelope_and_accepts_inside():
     with pytest.raises(ValueError, match="s_q x h_i"):
         fd.validate_params(h_i=4, s_q=17, page_size=16, units_per_warp=1)
@@ -357,6 +360,7 @@ def test_validate_params_rejects_outside_the_envelope_and_accepts_inside():
         fd.validate_params(h_i=h_i, s_q=s_q, page_size=page, units_per_warp=units)
 
 
+@pytest.mark.cpu_only_test
 def test_moved_bytes_counts_the_streamed_rows_and_the_written_logits():
     """Two sequences of two rows: the compressed rows of a sequence are counted once (its last row's count), the logits per row."""
     n = fd.moved_bytes([9, 10, 0, 0], s_q=2, h_i=4, n_blocks_max=64, page_size=16, units_per_warp=1)
@@ -371,6 +375,7 @@ def test_moved_bytes_counts_the_streamed_rows_and_the_written_logits():
         fd.moved_bytes([1, 2, 3], s_q=2, h_i=4, n_blocks_max=64, page_size=16)
 
 
+@pytest.mark.cpu_only_test
 def test_compile_site_keys_on_the_module_digest():
     """The persistent compiled-plan cache needs a key: the kernel module names its own source identity (``FROST_SOURCE_DIGEST``, the
     file's sha256 prefix, the neighbours' line), so ``template_key`` yields one for the compile site -- ``None`` would send every compile
@@ -444,7 +449,7 @@ kv_lens = torch.tensor([9], dtype=torch.int32, device="cuda")
 try:
     fd.qsa_select_decode_paged_forward(qi, pool, table, kv_lens, seq_q=1)
 except NotImplementedError as error:
-    assert "qsa_select_decode_paged_forward requires nvidia-cutlass-dsl >= 4.7.0; found 4.6.2" in str(error), str(error)
+    assert "qsa_select_decode_paged_forward requires nvidia-cutlass-dsl >= 4.8.0; found 4.6.2" in str(error), str(error)
 else:
     raise AssertionError("the selector ran on a sub-floor DSL")
 assert KERNEL not in sys.modules, "the decline imported the kernel module"
@@ -473,7 +478,7 @@ kv_lens = torch.tensor([9], dtype=torch.int32, device="cuda")
 try:
     dense.qsa_select_decode_forward(qi, kbar, kv_lens)
 except NotImplementedError as error:
-    assert "qsa_select_decode_forward requires nvidia-cutlass-dsl >= 4.7.0; found 4.6.2" in str(error), str(error)
+    assert "qsa_select_decode_forward requires nvidia-cutlass-dsl >= 4.8.0; found 4.6.2" in str(error), str(error)
 else:
     raise AssertionError("the dense selector ran on a sub-floor DSL")
 assert not _dsl_modules(), f"the decline imported the DSL: {_dsl_modules()}"
@@ -495,12 +500,12 @@ def test_rule7_gates_run_before_any_compile(monkeypatch):
     monkeypatch.setattr(sp, "_bundled_cuda_version", lambda: (13, 3))  # the hint's decline is live from here on
     assert sp.l2_hint_requirement_error() is not None
     for mod in (sp, fd):
-        monkeypatch.setattr(mod, "cutedsl_requirement_error", lambda what: f"{what} requires nvidia-cutlass-dsl >= 4.7.0; found 4.6.2")
-    with pytest.raises(NotImplementedError, match="qsa_score_paged requires nvidia-cutlass-dsl >= 4.7.0; found 4.6.2"):
+        monkeypatch.setattr(mod, "cutedsl_requirement_error", lambda what: f"{what} requires nvidia-cutlass-dsl >= 4.8.0; found 4.6.2")
+    with pytest.raises(NotImplementedError, match="qsa_score_paged requires nvidia-cutlass-dsl >= 4.8.0; found 4.6.2"):
         sp.compile_qsa_score_paged(h_i=H, s_q=1, page_size=16)
-    with pytest.raises(NotImplementedError, match="qsa_score_paged requires nvidia-cutlass-dsl >= 4.7.0; found 4.6.2"):
+    with pytest.raises(NotImplementedError, match="qsa_score_paged requires nvidia-cutlass-dsl >= 4.8.0; found 4.6.2"):
         sp.compile_qsa_score_paged(h_i=H, s_q=1, page_size=16, l2_hint=True)
-    with pytest.raises(NotImplementedError, match="qsa_select_decode_paged_forward requires nvidia-cutlass-dsl >= 4.7.0; found 4.6.2"):
+    with pytest.raises(NotImplementedError, match="qsa_select_decode_paged_forward requires nvidia-cutlass-dsl >= 4.8.0; found 4.6.2"):
         fd.qsa_select_decode_paged_forward(case.qi, case.pool, case.table, case.kv_lens, **kw)
     for mod in (sp, fd):
         monkeypatch.setattr(mod, "cutedsl_requirement_error", lambda what: None)
@@ -1140,13 +1145,24 @@ def test_e4m3_arm_smem_is_half_the_bf16_arms(units, want16, want8):
 
 
 def _skip_past_the_sm120_selector_cap(n_blocks_max):
-    """The selector runs the deterministic FP32 IndexerTopK, which on SM120 serves at most
-    _SM120_DETERMINISTIC_MAX_NUM_COLS columns and declines wider rows in check_support(); skip those cells there."""
+    """Respect the deterministic FP32 IndexerTopK column limit on SM12.x."""
     from cudnn.deepseek_sparse_attention.indexer_top_k import api as topk_api
 
     cap = topk_api._SM120_DETERMINISTIC_MAX_NUM_COLS[torch.float32]
-    if _cc() == (12, 0) and n_blocks_max > cap:
-        pytest.skip(f"deterministic IndexerTopK on SM120 serves at most {cap} columns; this cell selects over {n_blocks_max}")
+    capability = _cc()
+    if capability in ((12, 0), (12, 1)) and n_blocks_max > cap:
+        pytest.skip(f"deterministic IndexerTopK on SM12.x serves at most {cap} columns; this cell selects over {n_blocks_max}")
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (12, 0), (12, 1)])
+@pytest.mark.parametrize("n_blocks_max", [16384, 32768])
+def test_paged_selector_column_limit_gate(monkeypatch, capability, n_blocks_max):
+    monkeypatch.setattr(sys.modules[__name__], "_cc", lambda: capability)
+    if capability in ((12, 0), (12, 1)) and n_blocks_max > 16384:
+        with pytest.raises(pytest.skip.Exception, match="at most 16384 columns"):
+            _skip_past_the_sm120_selector_cap(n_blocks_max)
+    else:
+        _skip_past_the_sm120_selector_cap(n_blocks_max)
 
 
 @needs_selector

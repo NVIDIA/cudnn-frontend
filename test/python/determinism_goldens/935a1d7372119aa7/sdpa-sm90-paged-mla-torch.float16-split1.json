@@ -1,0 +1,110 @@
+{
+  "inputs": {
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "b571f9733d7ea4aea4a8c36fd522672cc45c35e1c978aec8c828d9aeaa8175ae",
+      "shape": [
+        9,
+        1,
+        64,
+        576
+      ]
+    },
+    "kl": {
+      "dtype": "torch.int32",
+      "sha256": "d17053f62f3264b3a99a5d2180d4c3abcc0eb49c86d997963cbec3d60007f833",
+      "shape": [
+        2,
+        1,
+        1,
+        1
+      ]
+    },
+    "kt": {
+      "dtype": "torch.int32",
+      "sha256": "0bfb563ec999dac25cba9638976a08d2c79f9020cb8f6b8ac0c29c6b7b7c56cc",
+      "shape": [
+        2,
+        1,
+        3,
+        1
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "0009fcf48bff8e6b55139535f6b5cd4be84c6ebabb9728408daddbc80d3dc5a5",
+      "shape": [
+        2,
+        16,
+        4,
+        576
+      ]
+    },
+    "ql": {
+      "dtype": "torch.int32",
+      "sha256": "4f9fe0685bdf4ceba1148f85eec2f482d24fe4d3ef625e4b8f21512a790f35c5",
+      "shape": [
+        2,
+        1,
+        1,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "62ce53dc75297a621b39e90b6e569ab9e15831bc2c622526f0c03eea1bbf7c34",
+      "shape": [
+        9,
+        1,
+        64,
+        512
+      ]
+    },
+    "vt": {
+      "dtype": "torch.int32",
+      "sha256": "79c881952ada00996d0c5a805ebe7ca7ee87c26ae678d4fe8909024b32f52a1b",
+      "shape": [
+        2,
+        1,
+        3,
+        1
+      ]
+    }
+  },
+  "outputs": {
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "a1951296090ce15fa0fe021f4276b5182365021be313f14ff2b8978bd522e442",
+      "shape": [
+        2,
+        16,
+        4
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "24ef4ab361f489f554f4d1eddcfc670847bfeb541728c0b62cc3f75083eda189",
+      "shape": [
+        2,
+        16,
+        4,
+        512
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13040,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "sm": [
+      9,
+      0
+    ],
+    "sm_count": 132,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

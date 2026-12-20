@@ -27,7 +27,11 @@ from ._types import (
     MoeEpNativeWeight,
     MoeEpNativeWeightLayout,
     MoeEpTrainingBackwardOutputs,
+    MoeEpTrainingDiscreteWgradOutputs,
     MoeEpTrainingForwardOutputs,
+    MoeEpTrainingWgradOperands,
+    MoeEpTrainingWgradOutputs,
+    MoeEpWgradLayout,
     MoeFormat,
     MoeTensor,
     _block_scaled_representation,
@@ -164,6 +168,11 @@ def _validate_routes(
         _validate_expert_ids(config, topk_idx)
 
 
+def _validate_operand_format(name: str, actual: MoeFormat, expected: MoeFormat) -> None:
+    if actual is not expected:
+        raise ValueError(f"{name}.format must match operand_format={expected.value!r}, got {actual.value!r}")
+
+
 def validate_forward(
     config: ResolvedMoeEpConfig,
     activation: MoeTensor,
@@ -201,7 +210,10 @@ def validate_forward(
             model.hidden_size,
         ),
     )
-    if layout is MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32 and (not isinstance(fc1_weight, BlockScaledTensor) or fc1_weight.format is not MoeFormat.MXFP8):
+    for name, tensor in (("activation", activation), ("fc1_weight", fc1_weight), ("fc2_weight", fc2_weight)):
+        if isinstance(tensor, BlockScaledTensor) and tensor.format._is_mxfp8:
+            _validate_operand_format(name, tensor.format, config.public_config.data_path.operand_format)
+    if layout is MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32 and (not isinstance(fc1_weight, BlockScaledTensor) or not fc1_weight.format._is_mxfp8):
         raise ValueError("fc1_weight_layout=GATE_UP_INTERLEAVED_32 requires an MXFP8 " "BlockScaledTensor for fc1_weight")
     _validate_routes(
         config,
@@ -242,21 +254,24 @@ def _validate_source_weight(
     name: str,
     tensor: BlockScaledTensor,
     shape: Tuple[int, ...],
+    operand_format: MoeFormat,
 ) -> None:
     _validate_tensor_representation(name, tensor, shape)
     if not isinstance(tensor, BlockScaledTensor):
         raise TypeError(f"{name} must be an MXFP8 BlockScaledTensor")
-    if tensor.format is not MoeFormat.MXFP8:
-        raise NotImplementedError(f"{name} must use format='mxfp8', got {tensor.format.value!r}")
+    if not tensor.format._is_mxfp8:
+        raise NotImplementedError(f"{name} must use MXFP8 block scaling, got {tensor.format.value!r}")
+    _validate_operand_format(name, tensor.format, operand_format)
     if not tensor.data.is_contiguous() or not tensor.scale.is_contiguous():
         raise ValueError(f"{name} data and scale must be contiguous")
 
 
 def _validate_source_weight_pair(
     expected: tuple[_SourceWeightSpec, _SourceWeightSpec],
+    operand_format: MoeFormat,
 ) -> torch.device:
     for name, tensor, shape in expected:
-        _validate_source_weight(name, tensor, shape)
+        _validate_source_weight(name, tensor, shape, operand_format)
     device = expected[0][1].device
     second_name, second_tensor, _ = expected[1]
     if second_tensor.device != device:
@@ -278,7 +293,7 @@ def validate_forward_source_weights(
         ("weights.fc1", weights.fc1, (experts, model.hidden_size, 2 * model.intermediate_size)),
         ("weights.fc2", weights.fc2, (experts, model.intermediate_size, model.hidden_size)),
     )
-    return _validate_source_weight_pair(expected)
+    return _validate_source_weight_pair(expected, config.public_config.data_path.operand_format)
 
 
 def validate_backward_source_weights(
@@ -295,7 +310,7 @@ def validate_backward_source_weights(
         ("weights.w2_transpose", weights.w2_transpose, (experts, model.hidden_size, model.intermediate_size)),
         ("weights.w1_transpose", weights.w1_transpose, (experts, 2 * model.intermediate_size, model.hidden_size)),
     )
-    return _validate_source_weight_pair(expected)
+    return _validate_source_weight_pair(expected, config.public_config.data_path.operand_format)
 
 
 def _blocked_scale_elements(raw_rows: int, raw_columns: int) -> int:
@@ -310,6 +325,7 @@ def _validate_native_weight(
     payload_shape: Tuple[int, ...],
     payload_stride: Tuple[int, ...],
     scale_elements: int,
+    payload_dtype: torch.dtype,
     scale_dtype: torch.dtype,
     device: torch.device | None,
 ) -> torch.device:
@@ -323,9 +339,8 @@ def _validate_native_weight(
         raise ValueError(f"{name}.payload shape must be {payload_shape}, " f"got {tuple(weight.payload.shape)}")
     if tuple(weight.payload.stride()) != payload_stride:
         raise ValueError(f"{name}.payload stride must be {payload_stride}, " f"got {tuple(weight.payload.stride())}")
-    expected_payload_dtype = _require_torch_dtype("float8_e4m3fn")
-    if weight.payload.dtype is not expected_payload_dtype:
-        raise ValueError(f"{name}.payload must have dtype {expected_payload_dtype}, " f"got {weight.payload.dtype}")
+    if weight.payload.dtype is not payload_dtype:
+        raise ValueError(f"{name}.payload must have dtype {payload_dtype}, got {weight.payload.dtype}")
     expected_scale_shape = (payload_shape[0], scale_elements)
     if tuple(weight.scale.shape) != expected_scale_shape:
         raise ValueError(f"{name}.scale shape must be {expected_scale_shape}, " f"got {tuple(weight.scale.shape)}")
@@ -347,6 +362,7 @@ def _validate_native_weight(
 def _validate_native_weight_pair(
     expected: tuple[_NativeWeightSpec, _NativeWeightSpec],
     *,
+    payload_dtype: torch.dtype,
     scale_dtype: torch.dtype,
     device: torch.device | None,
 ) -> torch.device:
@@ -359,6 +375,7 @@ def _validate_native_weight_pair(
             payload_shape=payload_shape,
             payload_stride=payload_stride,
             scale_elements=scale_elements,
+            payload_dtype=payload_dtype,
             scale_dtype=scale_dtype,
             device=resolved,
         )
@@ -400,6 +417,7 @@ def validate_native_forward_weights(
     )
     return _validate_native_weight_pair(
         expected,
+        payload_dtype=config.public_config.data_path.operand_format._mxfp8_dtype,
         scale_dtype=sf_dtype,
         device=device,
     )
@@ -439,6 +457,7 @@ def validate_native_backward_weights(
     )
     return _validate_native_weight_pair(
         expected,
+        payload_dtype=config.public_config.data_path.operand_format._mxfp8_dtype,
         scale_dtype=sf_dtype,
         device=device,
     )
@@ -448,6 +467,7 @@ def _validate_discrete_weight(
     name: str,
     weight: MoeEpNativeDiscreteWeight,
     *,
+    operand_format: MoeFormat,
     layout_id: MoeEpNativeWeightLayout,
     experts: int,
     device: torch.device | None,
@@ -457,6 +477,8 @@ def _validate_discrete_weight(
         raise TypeError(f"{name} must be a MoeEpNativeDiscreteWeight, " f"got {type(weight).__name__}")
     if weight.layout_id is not layout_id:
         raise ValueError(f"{name}.layout_id must be {layout_id.value!r}, " f"got {weight.layout_id.value!r}")
+    if weight.operand_format is not operand_format:
+        raise ValueError(f"{name}.operand_format must be {operand_format.value!r}, got {weight.operand_format.value!r}")
     for field_name, table in (
         ("payload_ptrs", weight.payload_ptrs),
         ("scale_ptrs", weight.scale_ptrs),
@@ -501,6 +523,7 @@ def validate_native_discrete_forward_weights(
         weights.fc1,
         layout_id=MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1,
         experts=config.topology.experts_per_rank,
+        operand_format=config.public_config.data_path.operand_format,
         device=device,
         validate_pointees=validate_pointees,
     )
@@ -509,6 +532,7 @@ def validate_native_discrete_forward_weights(
         weights.fc2,
         layout_id=MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1,
         experts=config.topology.experts_per_rank,
+        operand_format=config.public_config.data_path.operand_format,
         device=resolved,
         validate_pointees=validate_pointees,
     )
@@ -532,6 +556,7 @@ def validate_native_discrete_backward_weights(
         weights.w2_transpose,
         layout_id=MoeEpNativeWeightLayout.BACKWARD_W2_DGRAD_NK_ROW_MAJOR_V1,
         experts=config.topology.experts_per_rank,
+        operand_format=config.public_config.data_path.operand_format,
         device=device,
         validate_pointees=validate_pointees,
     )
@@ -540,6 +565,7 @@ def validate_native_discrete_backward_weights(
         weights.w1_transpose,
         layout_id=(MoeEpNativeWeightLayout.BACKWARD_W1_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1),
         experts=config.topology.experts_per_rank,
+        operand_format=config.public_config.data_path.operand_format,
         device=resolved,
         validate_pointees=validate_pointees,
     )
@@ -561,8 +587,9 @@ def validate_training_input(
         raise ValueError(f"{name} logical shape must be (T, {hidden_size}), " f"got {logical_shape}")
     _validate_tensor_representation(name, value, logical_shape)
     if isinstance(value, BlockScaledTensor):
-        if value.format is not MoeFormat.MXFP8:
+        if not value.format._is_mxfp8:
             raise NotImplementedError(f"{name} only supports MXFP8 block scaling")
+        _validate_operand_format(name, value.format, config.public_config.data_path.operand_format)
         if not value.data.is_contiguous():
             raise ValueError(f"{name} MXFP8 data must be contiguous")
         if not _is_training_mxfp8_scale_layout(value.scale):
@@ -623,24 +650,25 @@ def _validate_named_buffers(
     requirements: Mapping[str, tuple[Tuple[int, ...], Tuple[int, ...], torch.dtype, int]],
     *,
     device: torch.device,
+    prefix: str = "out",
 ) -> None:
     ranges: list[tuple[int, int, str]] = []
     for name, requirement in requirements.items():
         tensor = tensors[name]
+        qualified_name = f"{prefix}.{name}"
         if not isinstance(tensor, torch.Tensor):
-            raise TypeError(f"out.{name} must be a torch.Tensor")
+            raise TypeError(f"{qualified_name} must be a torch.Tensor")
         shape, stride, dtype, alignment = requirement
         if tuple(tensor.shape) != tuple(shape):
-            raise ValueError(f"out.{name} shape must be {tuple(shape)}, got {tuple(tensor.shape)}")
+            raise ValueError(f"{qualified_name} shape must be {tuple(shape)}, got {tuple(tensor.shape)}")
         if tuple(tensor.stride()) != tuple(stride):
-            raise ValueError(f"out.{name} stride must be {tuple(stride)}, " f"got {tuple(tensor.stride())}")
+            raise ValueError(f"{qualified_name} stride must be {tuple(stride)}, " f"got {tuple(tensor.stride())}")
         if tensor.dtype is not dtype:
-            raise ValueError(f"out.{name} dtype must be {dtype}, got {tensor.dtype}")
+            raise ValueError(f"{qualified_name} dtype must be {dtype}, got {tensor.dtype}")
         if tensor.device != device:
-            raise ValueError(f"out.{name} must be on {device}, got {tensor.device}")
+            raise ValueError(f"{qualified_name} must be on {device}, got {tensor.device}")
         if tensor.data_ptr() % alignment:
-            raise ValueError(f"out.{name} must be {alignment}-byte aligned")
-        qualified_name = f"out.{name}"
+            raise ValueError(f"{qualified_name} must be {alignment}-byte aligned")
         byte_start, byte_end = _tensor_byte_range(tensor)
         _assert_no_overlap(qualified_name, (byte_start, byte_end), ranges)
         ranges.append((byte_start, byte_end, qualified_name))
@@ -718,6 +746,133 @@ def validate_training_backward_outputs(
     _validate_output_buffers(output, requirements, device=device)
 
 
+_WGRAD_OPERAND_NAMES = (
+    "fc1_a",
+    "fc1_sfa",
+    "fc1_b",
+    "fc1_sfb",
+    "fc2_a",
+    "fc2_sfa",
+    "fc2_b",
+    "fc2_sfb",
+    "valid_route_counts",
+    "expert_offsets",
+)
+_WGRAD_OUTPUT_DTYPES = (torch.bfloat16, torch.float32)
+_WGRAD_OUTPUT_ALIGNMENT = 16
+
+
+def validate_training_wgrad_operands(
+    operands: MoeEpTrainingWgradOperands,
+    requirements: Mapping[str, tuple[Tuple[int, ...], Tuple[int, ...], torch.dtype, int]],
+    *,
+    device: torch.device,
+) -> None:
+    """Require the exact producer ABI so the kernel can read every operand in place."""
+
+    if not isinstance(operands, MoeEpTrainingWgradOperands):
+        raise TypeError("operands must be a MoeEpTrainingWgradOperands, " f"got {type(operands).__name__}")
+    _validate_named_buffers(
+        {name: getattr(operands, name) for name in _WGRAD_OPERAND_NAMES},
+        {name: requirements[name] for name in _WGRAD_OPERAND_NAMES},
+        device=device,
+        prefix="operands",
+    )
+
+
+def wgrad_gemm_shapes(config: ResolvedMoeEpConfig) -> dict[str, tuple[int, int, int]]:
+    """Logical ``(E_local, M, N)`` GEMM shapes of dW1 and dW2."""
+
+    model = config.public_config.model
+    experts = config.topology.experts_per_rank
+    return {
+        "fc1": (experts, model.hidden_size, 2 * model.intermediate_size),
+        "fc2": (experts, model.intermediate_size, model.hidden_size),
+    }
+
+
+def _dense_wgrad_layout(name: str, tensor: torch.Tensor, shape: tuple[int, int, int]) -> MoeEpWgradLayout:
+    experts, m, n = shape
+    if tuple(tensor.shape) != shape:
+        raise ValueError(f"out.{name} shape must be {shape}, got {tuple(tensor.shape)}")
+    stride = tuple(tensor.stride())
+    if stride == (m * n, n, 1):
+        return MoeEpWgradLayout.GEMM_ROW_MAJOR
+    if stride == (m * n, 1, m):
+        return MoeEpWgradLayout.WEIGHT_ROW_MAJOR
+    raise ValueError(
+        f"out.{name} stride must be {(m * n, n, 1)} (GEMM row-major) or " f"{(m * n, 1, m)} (a transposed contiguous weight-oriented buffer), got {stride}"
+    )
+
+
+def validate_training_wgrad_outputs(
+    config: ResolvedMoeEpConfig,
+    out: MoeEpTrainingWgradOutputs,
+    *,
+    device: torch.device,
+) -> dict[str, tuple[torch.dtype, MoeEpWgradLayout]]:
+    """Validate dense dW destinations and return each one's dtype and layout."""
+
+    if not isinstance(out, MoeEpTrainingWgradOutputs):
+        raise TypeError("out must be a MoeEpTrainingWgradOutputs or " f"MoeEpTrainingDiscreteWgradOutputs, got {type(out).__name__}")
+    resolved: dict[str, tuple[torch.dtype, MoeEpWgradLayout]] = {}
+    for name, shape in wgrad_gemm_shapes(config).items():
+        tensor = getattr(out, name)
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"out.{name} must be a torch.Tensor")
+        if tensor.dtype not in _WGRAD_OUTPUT_DTYPES:
+            raise ValueError(f"out.{name} dtype must be one of {_WGRAD_OUTPUT_DTYPES}, got {tensor.dtype}")
+        if tensor.device != device:
+            raise ValueError(f"out.{name} must be on {device}, got {tensor.device}")
+        if tensor.data_ptr() % _WGRAD_OUTPUT_ALIGNMENT:
+            raise ValueError(f"out.{name} must be {_WGRAD_OUTPUT_ALIGNMENT}-byte aligned")
+        resolved[name] = (tensor.dtype, _dense_wgrad_layout(name, tensor, shape))
+    return resolved
+
+
+def validate_training_discrete_wgrad_outputs(
+    config: ResolvedMoeEpConfig,
+    out: MoeEpTrainingDiscreteWgradOutputs,
+    *,
+    device: torch.device | None = None,
+    validate_pointees: bool = True,
+) -> torch.device:
+    """Validate dW pointer tables; pointee extents remain caller-owned ABI."""
+
+    if not isinstance(out, MoeEpTrainingDiscreteWgradOutputs):
+        raise TypeError("out must be a MoeEpTrainingDiscreteWgradOutputs, " f"got {type(out).__name__}")
+    if out.dtype not in _WGRAD_OUTPUT_DTYPES:
+        raise ValueError(f"out.dtype must be one of {_WGRAD_OUTPUT_DTYPES}, got {out.dtype}")
+    experts = config.topology.experts_per_rank
+    resolved = device
+    for name in ("fc1_ptrs", "fc2_ptrs"):
+        table = getattr(out, name)
+        if not isinstance(table, torch.Tensor):
+            raise TypeError(f"out.{name} must be a torch.Tensor")
+        _validate_strided(f"out.{name}", table)
+        if tuple(table.shape) != (experts,):
+            raise ValueError(f"out.{name} shape must be ({experts},), got {tuple(table.shape)}")
+        if table.dtype is not torch.int64:
+            raise ValueError(f"out.{name} must have dtype torch.int64, got {table.dtype}")
+        if not table.is_contiguous():
+            raise ValueError(f"out.{name} must be contiguous")
+        if table.device.type != "cuda":
+            raise ValueError(f"out.{name} must be a CUDA tensor, got {table.device}")
+        if table.data_ptr() % 8:
+            raise ValueError(f"out.{name} address must be 8-byte aligned")
+        if resolved is not None and table.device != resolved:
+            raise ValueError(f"out.{name} must be on {resolved}, got {table.device}")
+        resolved = table.device
+        if validate_pointees and table.numel():
+            pointees = table.detach()
+            if bool((pointees <= 0).any().item()):
+                raise ValueError(f"out.{name} must contain positive, non-null pointers")
+            if bool((pointees.remainder(_WGRAD_OUTPUT_ALIGNMENT) != 0).any().item()):
+                raise ValueError(f"out.{name} pointees must be {_WGRAD_OUTPUT_ALIGNMENT}-byte aligned")
+    assert resolved is not None
+    return resolved
+
+
 __all__ = [
     "validate_backward_source_weights",
     "validate_forward",
@@ -728,5 +883,9 @@ __all__ = [
     "validate_training_forward_outputs",
     "validate_training_forward_state",
     "validate_training_input",
+    "validate_training_discrete_wgrad_outputs",
     "validate_training_non_aliasing",
+    "validate_training_wgrad_operands",
+    "validate_training_wgrad_outputs",
+    "wgrad_gemm_shapes",
 ]

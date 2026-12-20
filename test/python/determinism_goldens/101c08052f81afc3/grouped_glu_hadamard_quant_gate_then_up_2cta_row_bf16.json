@@ -1,0 +1,119 @@
+{
+  "inputs": {
+    "a_tensor": {
+      "dtype": "torch.float4_e2m1fn_x2",
+      "sha256": "7d04ede0d0e3269bd03a5c75e38fa04da6ddf151a50a00d067aacb4ba4852056",
+      "shape": [
+        512,
+        256
+      ]
+    },
+    "alpha_tensor": {
+      "dtype": "torch.float32",
+      "sha256": "8fa5ad727ed4cd9444c4660ca8ff915c7519732bc0f03e9caf91a0383f80e702",
+      "shape": [
+        3
+      ]
+    },
+    "b": {
+      "dtype": "torch.float4_e2m1fn_x2",
+      "sha256": "2ca3af368ddba5d4120d92573582c4239bee632badf56fc2a1467917cc8c7238",
+      "shape": [
+        3,
+        256,
+        256
+      ]
+    },
+    "bias_tensor": {
+      "dtype": "torch.bfloat16",
+      "sha256": "6716849fe6f2e67efe23b31038863a1f4e60779fd68a1ab6dceb04122964521c",
+      "shape": [
+        256,
+        3
+      ]
+    },
+    "padded_offsets": {
+      "dtype": "torch.int32",
+      "sha256": "823106576949b39d04d40a0641d26d3f019360743d56915468e3b9824b5bf3b6",
+      "shape": [
+        3
+      ]
+    },
+    "prob_tensor": {
+      "dtype": "torch.float32",
+      "sha256": "6c8240454ac90a665d8996f74e11c6a5e368e53c4cd0b2bfb9280e76455a1d3c",
+      "shape": [
+        512
+      ]
+    },
+    "sa": {
+      "dtype": "torch.float8_e4m3fn",
+      "sha256": "a7d5d0d2486b613aa29bb7793b59fdf5d2251dbbbc555a4ac2bdf07c2a5064ed",
+      "shape": [
+        1,
+        512,
+        32
+      ]
+    },
+    "sb": {
+      "dtype": "torch.float8_e4m3fn",
+      "sha256": "c660c790a1c6af2cfeba98196cf71c4a7ff854aa80b7488739e92aa49c63eda8",
+      "shape": [
+        3,
+        256,
+        32
+      ]
+    },
+    "sfa_tensor": {
+      "dtype": "torch.float8_e4m3fn",
+      "sha256": "7a182c2334896f2895b5892066149e8eeab696ff74520cd97556af2d5aa4e0f7",
+      "shape": [
+        16384
+      ]
+    }
+  },
+  "outputs": {
+    "c_tensor": {
+      "dtype": "torch.bfloat16",
+      "sha256": "61f12965269330274dc0b5fde811f98e3b1d528160e228a3e5ae39d40860f041",
+      "shape": [
+        512,
+        256,
+        1
+      ]
+    },
+    "d_tensor": {
+      "dtype": "torch.bfloat16",
+      "sha256": "3aef6e1b7b27d9f36063231ce6ebbb9cd8d89bd886378a0b7d67660b40b4c579",
+      "shape": [
+        512,
+        128,
+        1
+      ]
+    },
+    "rht_rowwise_tensor": {
+      "dtype": "torch.bfloat16",
+      "sha256": "cfb9eac128183e3f8744e9c06129a0fee2ce2450ac00c0a749cd86e1cd5f32f1",
+      "shape": [
+        512,
+        128,
+        1
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.3",
+    "cuda_driver": 13030,
+    "cudnn": 92600,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA GB200",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 152,
+    "torch": "2.13.0a0+8145d630e8.nv26.06",
+    "tvm_ffi": "0.1.11"
+  },
+  "schema": 1
+}

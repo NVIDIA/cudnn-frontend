@@ -22,10 +22,11 @@ the device, the torch reference and determinism per step shape, every form famil
 each of those geometries."""
 
 import importlib.util
+import json
 import os
 import re
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,7 @@ cudnn = pytest.importorskip("cudnn")
 from cudnn.linear_attention.frost import gdn_verify_fused as entry  # noqa: E402
 from cudnn.linear_attention.frost.kernel import gdn_geometry  # noqa: E402
 from cudnn.linear_attention.frost.kernel import gdn_verify_fused_config as kcfg  # noqa: E402
+from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 pytestmark = [pytest.mark.L0]
 
@@ -284,12 +286,14 @@ def call_check(ops, device_cc=(10, 0), cfg=None):
     return entry.check_support(**ops, device_cc=device_cc, cfg=cfg)
 
 
+@pytest.mark.cpu_only_test
 def test_served_geometry_passes_the_host_checks():
     call_check(make_operands())
     call_check(make_operands(requests=1, tokens=8))
     call_check(make_operands(requests=4, tokens=6, param_dtypes=(torch.bfloat16, torch.float32, torch.float32)))
 
 
+@pytest.mark.cpu_only_test
 def test_default_cfg_picks_the_pair_then_the_one_cta_form_then_the_two_ctas_per_sm_form():
     cfg = kcfg.CFG
     assert (cfg.TPR, cfg.NBUF, cfg.STATE_STREAM, cfg.MIN_CTAS_PER_SM, cfg.CTAS_PER_SM, cfg.BA_PREFETCH_CHUNKS) == (4, 3, False, 1, 1, 3)
@@ -330,6 +334,7 @@ def test_default_cfg_picks_the_pair_then_the_one_cta_form_then_the_two_ctas_per_
         kcfg.default_cfg(1, 0)
 
 
+@pytest.mark.cpu_only_test
 def test_default_cfg_on_the_cc100_reading_is_the_measured_pick_at_every_sm_count():
     """The cc 10.0 readings, explicit and as the defaults: the primary form of every regime is admissible there, so the pick is PAIR_CFG /
     CFG / TWO_CTA_CFG by the SM-count rule alone at every requests count -- whatever the step's token count says -- and the served token
@@ -356,6 +361,7 @@ def test_default_cfg_on_the_cc100_reading_is_the_measured_pick_at_every_sm_count
     assert kcfg.part_readings(per_sm, optin) == _on(SM100_READING)
 
 
+@pytest.mark.cpu_only_test
 def test_default_cfg_on_the_cc120_reading_walks_the_ladders_token_aware():
     """The cc 12.0 readings (100 KB per SM, 99 KB opt-in) on 84 / 170 / 188 SMs: no regime's primary form is admissible (the 3-deep rings
     do not fit; two TWO_CTA_CFG footprints do not share the SM), so the pick walks the ladder, token-aware -- the pair with the 2-deep
@@ -422,6 +428,7 @@ def test_default_cfg_on_the_cc120_reading_walks_the_ladders_token_aware():
         kcfg.max_tokens_served(1, 170, per_sm, 0)
 
 
+@pytest.mark.cpu_only_test
 def test_norm_form_follows_the_reference_ctas_policy_and_resolves_per_requests():
     assert kcfg.norm_form_for(1) == "ctas2" and kcfg.norm_form_for(2) == "ctas1" and kcfg.norm_form_for(16) == "ctas1"
     assert kcfg.norm_chain_rows("ctas2") == 4 and kcfg.norm_chain_rows("ctas1") == 8
@@ -435,6 +442,7 @@ def test_norm_form_follows_the_reference_ctas_policy_and_resolves_per_requests()
         kcfg.resolve_cfg(kcfg.CFG, 0)
 
 
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     assert cudnn.GdnVerifyFused is entry.GdnVerifyFused, "the lazy cudnn-level export (import cudnn; cudnn.GdnVerifyFused) is the entry class"
 
@@ -442,6 +450,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
 # ---------------------------------------------------------------------------------------------------------------------------
 # the geometry: the default unchanged, the per-rank geometries derived, admitted and keyed; the BA partition's coverage
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_the_default_geometry_is_the_validated_one_and_its_constants_are_unchanged():
     """The default ``Geometry`` (16 K / 48 V / hidden 5120, the one every form was validated at) is the one the module constants name and
     every module form carries (the SAME object, so a default-geometry pick is the module form itself: the forms cache and the compile keys
@@ -459,6 +468,7 @@ def test_the_default_geometry_is_the_validated_one_and_its_constants_are_unchang
     assert kcfg.max_tokens_served(1, 148, geometry=g) == kcfg.max_tokens_served(1, 148) == 35
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", RANK_GEOMETRIES, ids=_gid)
 def test_a_rank_geometry_derives_its_forms_ladder_and_token_bounds(g):
     """A form compiled for a per-rank geometry differs from the module form in ``GEOM`` alone (the shared-memory budget per token count,
@@ -512,6 +522,7 @@ def test_a_rank_geometry_derives_its_forms_ladder_and_token_bounds(g):
         kcfg.max_tokens_served(1, 152, geometry="k1v8h8192")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", RANK_GEOMETRIES, ids=_gid)
 def test_host_checks_accept_the_rank_geometry_operands_and_decline_a_mismatch(g):
     """The entry's binding checks at a per-rank geometry: its operand shapes pass -- named by ``geometry`` or carried by the ``cfg`` --
@@ -542,6 +553,7 @@ def test_host_checks_accept_the_rank_geometry_operands_and_decline_a_mismatch(g)
     assert entry.resolve_geometry(None, kcfg.resolve_cfg(kcfg.with_geometry(kcfg.CFG, g), 2)) is g and entry.resolve_geometry(None) is kcfg.DEFAULT_GEOMETRY
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g", RANK_GEOMETRIES, ids=_gid)
 def test_entry_takes_the_geometry_and_keys_every_form_by_it(g):
     """An entry built for a per-rank geometry stamps it into every form it picks (the pick ladder and token bounds at the geometry's V
@@ -588,6 +600,7 @@ def verify_ba_partition(g, half_live):
     return seen
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("hidden", [1024, 2048, 3072, 4096, 5120, 6144, 8192])
 def test_verify_ba_partition_covers_every_hidden_index_once_with_the_kernels_half_chunk_predicate(hidden):
     """With the kernel's one predicate (``Geometry.ba_verify_half_live``: a chunk has its second half unless it is a trailing half chunk)
@@ -610,6 +623,7 @@ def test_verify_ba_partition_covers_every_hidden_index_once_with_the_kernels_hal
         assert missing == list(range(hidden - 1024, hidden)), (hidden, len(missing))
 
 
+@pytest.mark.cpu_only_test
 def test_verify_kernel_reads_the_one_half_chunk_predicate_at_every_ba_site():
     """Source tripwire (no DSL import): the verify kernel's BA role spells the second virtual thread's liveness through
     ``ba_verify_half_live`` at every site -- the weight loads, the prefetched and the streamed hidden loads, the weight unpack, the dot
@@ -624,6 +638,7 @@ def test_verify_kernel_reads_the_one_half_chunk_predicate_at_every_ba_site():
         assert not re.search(rf"\b{name}\b", imports), f"the kernel imports the default geometry's {name}; every geometry fact reaches it through cfg.GEOM"
 
 
+@pytest.mark.cpu_only_test
 def test_host_entry_keeps_the_one_cta_form_and_a_given_cfg_overrides_the_pick():
     k = entry.GdnVerifyFused("cpu", 1e-6)
     assert k.sm_count is None and not k.cfg_given
@@ -641,6 +656,7 @@ def test_host_entry_keeps_the_one_cta_form_and_a_given_cfg_overrides_the_pick():
     assert k8.max_tokens_for(1) == k8.max_tokens_for(8) == given.max_tokens() and entry.GdnVerifyFused("cpu", 1e-6).max_tokens_for(1) == 8
 
 
+@pytest.mark.cpu_only_test
 def test_entry_on_a_99kb_part_starts_from_the_fitting_one_cta_form_and_picks_per_step_shape(monkeypatch):
     """Host-only, the device readers stubbed to the cc 12.0 readings and 170 SMs: the entry constructs (its start form is the one-CTA
     landing-slab form, not CFG, whose 3-deep ring the part does not hold), ``cfg_for`` is token-aware (the 2-deep-ring pair at one request
@@ -703,6 +719,7 @@ def test_entry_on_a_99kb_part_starts_from_the_fitting_one_cta_form_and_picks_per
         entry.GdnVerifyFused("cuda:0", 1e-6, cfg=kcfg.PAIR_NBUF1_CFG)
 
 
+@pytest.mark.cpu_only_test
 def test_pdl_launch_knobs_apply_on_top_of_the_pick_and_of_a_given_cfg():
     """``pdl`` / ``pdl_release`` are launch knobs on top of whatever form serves: ``pdl=True`` sets ``PDL`` and ``PDL_RELEASE`` on the pick
     of every requests count (the one-CTA and the two-CTA forms; the release follows ``pdl`` unless said otherwise), a knob left None
@@ -722,6 +739,7 @@ def test_pdl_launch_knobs_apply_on_top_of_the_pick_and_of_a_given_cfg():
     assert _key(plain, ops) != _key(pdl, ops)
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_knobs_validate_and_the_smem_budget_follows_the_tokens():
     for tpr in (2, 4, 8, 16):
         c = kcfg.make_cfg(TPR=tpr, NBUF=1)
@@ -798,6 +816,7 @@ def test_cfg_knobs_validate_and_the_smem_budget_follows_the_tokens():
     assert kcfg.make_cfg(TWO_CTAS_PER_HEAD=True, TPR=16, CTAS_PER_SM=0).R == 4
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("per_sm, optin", PART_READINGS)
 @pytest.mark.parametrize("tokens", (2, 6))
 def test_occupancy_pad_caps_the_ctas_per_sm_on_every_part_reading(per_sm, optin, tokens):
@@ -818,6 +837,7 @@ def test_occupancy_pad_caps_the_ctas_per_sm_on_every_part_reading(per_sm, optin,
         assert per_sm // per_cta == n and c.co_resident_ctas(tokens) == min(n, c.MIN_CTAS_PER_SM), "the pad admits exactly n by shared memory"
 
 
+@pytest.mark.cpu_only_test
 def test_cc120_reading_footprints_and_co_residency():
     """The cc 12.0 readings (100 KB per SM, 99 KB per-CTA opt-in) through the module's own arithmetic: the footprint law ``6,464 + 3,536 T
     + ring (+ 144 on the pair)`` with ``ring = NBUF x 65,664`` (one CTA) or ``NBUF x 32,896`` (the pair), the token bounds of the forms a
@@ -859,6 +879,7 @@ def test_cc120_reading_footprints_and_co_residency():
     assert replace(kcfg.CFG, **_on(SM100_READING)).co_resident_ctas(2) == replace(kcfg.PAIR_CFG, **_on(SM100_READING)).co_resident_ctas(2) == 1
 
 
+@pytest.mark.cpu_only_test
 def test_state_box_bank_map_is_conflict_free_at_every_tpr():
     """The 8 lanes of a 128-bit shared-memory phase read 8 distinct bank quads: bank = 4 rg + (128 / TPR) tpr + 4 c4 (mod 32) -- on the
     one-CTA form and on the two-CTAs-per-head pair (half-size boxes, the same 16-B pad)."""
@@ -875,6 +896,7 @@ def test_state_box_bank_map_is_conflict_free_at_every_tpr():
                     assert len(quads) == 8, (tpr, two, c4, m, phase, sorted(quads))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation, exc, token",
     [
@@ -927,6 +949,7 @@ def test_typed_declines_name_the_operand(mutation, exc, token):
         call_check(ops)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_tokens_count_the_form_cannot_hold():
     ops = make_operands(requests=1, tokens=9)
     with pytest.raises(NotImplementedError, match="module default form .* at most 8"):
@@ -936,6 +959,7 @@ def test_declines_a_tokens_count_the_form_cannot_hold():
         call_check(ops, cfg=kcfg.CFG)  # the same form given explicitly: validate_tokens' per-form bound
 
 
+@pytest.mark.cpu_only_test
 def test_a_table_of_fewer_tokens_than_the_minimum_is_check_bindings_typed_decline_on_a_cuda_entry(monkeypatch):
     """A ``[requests, 0]`` slot table on an entry that picks per step shape without a given form: the pick runs at the minimum token count
     (``cfg_for`` clamps the table's count, never raising on it) so ``check_binding`` keeps the typed ``NotImplementedError`` naming the
@@ -957,6 +981,7 @@ def test_a_table_of_fewer_tokens_than_the_minimum_is_check_bindings_typed_declin
             k.cfg_for(1, 2.0)
 
 
+@pytest.mark.cpu_only_test
 def test_rows_bounds_a_ragged_or_padded_step_instead_of_requests_times_tokens():
     """A serving engine's ragged step (its warm-up pass: two speculative requests of ONE token each, so the operands carry 2 rows
     for requests x T = 8) or a padded one (rows beyond the requests) is bounded by the caller's ``rows``; without it the FlashInfer
@@ -989,6 +1014,7 @@ def test_rows_bounds_a_ragged_or_padded_step_instead_of_requests_times_tokens():
     entry.check_support(**padded, out=out10, out_bf16=torch.empty(10, kcfg.V_HEADS, kcfg.HEAD_DIM, dtype=torch.bfloat16), device_cc=(10, 0), rows=10)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     """The admission is two closed ranges of ``10 * major + minor``: SM100-class (cc 10.x) and SM120-class (cc 12.x) -- cc 12.0 is served,
     cc 12.1 structurally with it, while cc 9.x, 11.x (these kernels never ran there) and 13.x are declined by name, the decline naming
@@ -1004,11 +1030,13 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert not entry.cc_supported(None) and not hasattr(entry, "SUPPORTED_CC_MAJOR")
 
 
+@pytest.mark.cpu_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="CUDA tensors only"):
         call_check(make_operands(), device_cc=None)
 
 
+@pytest.mark.cpu_only_test
 def test_every_launch_re_checks_the_binding():
     """A compiled DSL entry accepts a tensor of another dtype or footprint silently, so the entry re-runs the binding checks on every
     launch, before the compiled kernel sees the pointers: with a kernel planted under the binding's compile key (the step shape, the
@@ -1040,6 +1068,7 @@ def test_every_launch_re_checks_the_binding():
         k(**ops, rows=0)
 
 
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     """With the entry's device given (a concrete CUDA ordinal), every operand must live on exactly it, type AND index: CPU operands of
     the served shapes and strides are a ``ValueError`` naming the operand and both devices -- host-only, no CUDA needed."""
@@ -1053,6 +1082,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
         entry.check_binding(**dict(ops, cu_seqlens=ops["cu_seqlens"].to("meta")))  # without a device: qkv's
 
 
+@pytest.mark.cpu_only_test
 def test_entry_device_is_a_concrete_ordinal_that_guards_a_warm_cache_too(monkeypatch):
     """A CUDA entry resolves ``cuda`` to the current ordinal at construction, and a WARM entry (a kernel under the binding's compile key)
     still runs the device check before the compiled callable is looked up: CPU operands of the same shapes, strides and dtypes (the key
@@ -1076,6 +1106,7 @@ def test_entry_device_is_a_concrete_ordinal_that_guards_a_warm_cache_too(monkeyp
     assert not calls, "the planted kernel was never invoked"
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     """The kernel's 4.8.0 floor runs through the library's one version parser (cudnn.frost.buffers.cutedsl_too_old with the kernel's
     floor), so a prerelease of the floor compares as the floor and an internal build is never judged by the public numbering."""
@@ -1096,14 +1127,15 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert entry._dsl_version_error() is None
     installed((False, None))
     assert "not installed" in entry._dsl_version_error()
-    assert entry.DSL_FLOOR > buffers.CUTEDSL_MIN_VERSION, "the kernel's floor is above the library's: one call covers both"
-    assert buffers.cutedsl_too_old(("nvidia-cutlass-dsl", "4.7.9"), floor=entry.DSL_FLOOR) and not buffers.cutedsl_too_old(("nvidia-cutlass-dsl", "4.7.9"))
+    assert entry.DSL_FLOOR >= buffers.CUTEDSL_MIN_VERSION, "the kernel's floor is not below the library's: one call covers both"
+    assert buffers.cutedsl_too_old(("nvidia-cutlass-dsl", "4.7.9"), floor=entry.DSL_FLOOR)
 
 
 def _key(k, o):
     return k.key(o["qkv"], o["z"], o["A_log"], o["dt_bias"], o["ssm_state"], o["state_indices"], o["norm_weight"], o["conv_state"])
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     k = entry.GdnVerifyFused("cpu", 1e-6)
     a = make_operands(seed=1)
@@ -1123,6 +1155,7 @@ def test_compile_key_is_plan_time_only():
     assert entry.step_shape(a["state_indices"]) == (2, 4)
 
 
+@pytest.mark.cpu_only_test
 def test_debug_buffers_exist_under_debug_only():
     """Without DEBUG the kernel's three debug slots are compiled out (None), never bound to an allocation; a debug entry allocates them."""
     plain, debug = entry.GdnVerifyFused("cpu", 1e-6), entry.GdnVerifyFused("cpu", 1e-6, debug=True)
@@ -1132,6 +1165,7 @@ def test_debug_buffers_exist_under_debug_only():
     assert tuple(debug.outputs(2, 4)["raw"].shape) == (8, kcfg.V_HEADS, kcfg.HEAD_DIM) and tuple(debug.outputs(2, 4)["baout"].shape) == (8, 2 * kcfg.V_HEADS)
 
 
+@pytest.mark.cpu_only_test
 def test_torch_reference_conditioning_and_padding_bookkeeping():
     ops = make_operands(requests=4, tokens=4, seed=3, pad="last", skip="mid")
     moved = condition_conv_inputs(ops)
@@ -1145,6 +1179,173 @@ def test_torch_reference_conditioning_and_padding_bookkeeping():
     out, q, ssm, conv, live = reference(ops)
     assert live[:12].all() and not live[12:].any()
     assert torch.equal(q.view(torch.uint8), quant_fp8(out, ops["out_scale"]).view(torch.uint8))
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# host-only: the launch facts (cudnn.frost.launch_facts) -- the symbols of the compiled forms, the form as plain data, the launch shape
+# ---------------------------------------------------------------------------------------------------------------------------
+def _launch_arithmetic(cfg, requests, tokens):
+    """The launch of ``kernel/gdn_verify_fused_f16.py`` restated from the config's FIELDS and its shared-memory ledger: one thread block
+    per (V head, request), two per V head on the two-CTAs-per-head form; 256 threads; the per-token buffers and the ring plus the
+    occupancy pad, at ``tokens`` per request."""
+    grid = (cfg.GEOM.V_HEADS * (2 if cfg.TWO_CTAS_PER_HEAD else 1), requests, 1)
+    return (grid, (kcfg.THREADS, 1, 1), cfg.natural_smem_bytes(tokens) + cfg.smem_pad_bytes(tokens))
+
+
+def _plain_ints(shape):
+    return all(type(v) is int for v in (*shape.grid, *shape.block, shape.shared_memory))
+
+
+@pytest.mark.cpu_only_test
+def test_launch_facts_equal_the_configuration_arithmetic_at_every_step_shape():
+    """Every served tokens-per-request count (2 .. ``max_tokens_for``) of every requests count up to 32, then of the powers of two up
+    to the grid's limit, on the cc 10.0 readings at 148 SMs (the pick walks its three regimes by requests 4 there; past them the facts
+    move with ``requests`` only through the grid's y extent): the launch shape is the configuration arithmetic of the form ``cfg_for``
+    returns for the step shape, and the form is that config's fields (the geometry nested, ``NORM_FORM`` resolved) plus the requests,
+    the tokens per request and the norm epsilon -- the compile-key facts the config does not hold."""
+    k = entry.GdnVerifyFused("cpu", 1e-6)
+    k.sm_count = 148
+    fields, regimes = {}, set()
+    for requests in [*range(1, 33), *(2**p for p in range(6, 16)), entry.MAX_REQUESTS]:
+        top = k.max_tokens_for(requests)
+        regimes.add(top)
+        for tokens in range(kcfg.TOKENS_MIN, top + 1):
+            cfg = k.cfg_for(requests, tokens)
+            if cfg not in fields:
+                fields[cfg] = asdict(cfg)
+            assert k.launch_shape_for(requests, tokens) == _launch_arithmetic(cfg, requests, tokens), (requests, tokens)
+            assert k.form_for(requests, tokens) == {**fields[cfg], "REQUESTS": requests, "TOKENS": tokens, "EPS": 1e-6}, (requests, tokens)
+        with pytest.raises(NotImplementedError, match=f"serves at most {top} on this part"):
+            k.launch_shape_for(requests, top + 1)
+    assert len(regimes) == 3 and {(c.TWO_CTAS_PER_HEAD, c.MIN_CTAS_PER_SM, c.NORM_FORM) for c in fields} >= {
+        (True, 1, "ctas2"),
+        (False, 1, "ctas1"),
+        (False, 2, "ctas1"),
+    }
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("pdl", (None, True))
+@pytest.mark.parametrize("g", [kcfg.DEFAULT_GEOMETRY] + RANK_GEOMETRIES, ids=_gid)
+@pytest.mark.parametrize("reading, sm_count", [(SM100_READING, 148), (SM100_READING, 152), (SM100_READING, 212), (SM120_READING, 170)])
+def test_launch_facts_follow_the_part_the_geometry_and_the_launch_knobs(monkeypatch, reading, sm_count, g, pdl):
+    """The same equality where the pick moves: per part reading and SM count (the device readers stubbed, as an entry on that part reads
+    them -- on a 99 KB opt-in the pick is token-aware), per geometry and with the PDL launch knob, at the requests counts around every
+    switch of the pick ladder and at the grid's limit, for the smallest, a middle and the largest served tokens count.  The shape is
+    asserted against the LIVE pick (``cfg_for``), never against a pick table: a retuned pick moves both sides."""
+    monkeypatch.setattr(entry, "device_shared_memory", lambda device: reading)
+    monkeypatch.setattr(entry, "device_multiprocessor_count", lambda device: sm_count)
+    k = entry.GdnVerifyFused("cuda:0", 1e-6, geometry=g, pdl=pdl)
+    pair_requests, one_requests = sm_count // (2 * g.V_HEADS), sm_count // g.V_HEADS  # the last requests count of the pair / one-CTA grid
+    for requests in sorted({1, 2, 3, 4, 8, 16, max(pair_requests, 1), pair_requests + 1, max(one_requests, 1), one_requests + 1, entry.MAX_REQUESTS}):
+        top = k.max_tokens_for(requests)
+        for tokens in sorted({kcfg.TOKENS_MIN, min(6, top), min(9, top), top}):
+            cfg = k.cfg_for(requests, tokens)
+            shape = k.launch_shape_for(requests, tokens)
+            assert shape == _launch_arithmetic(cfg, requests, tokens) and _plain_ints(shape), (requests, tokens, shape)
+            assert shape.grid[0] * shape.grid[1] == requests * g.V_HEADS * cfg.CTAS_PER_HEAD and shape.shared_memory <= reading[1]
+            form = k.form_for(requests, tokens)
+            assert form == {**asdict(cfg), "REQUESTS": requests, "TOKENS": tokens, "EPS": 1e-6}, (requests, tokens)
+            assert form["GEOM"] == dict(K_HEADS=g.K_HEADS, V_HEADS=g.V_HEADS, HIDDEN=g.HIDDEN) and form["NORM_FORM"] in kcfg.NORM_FORMS
+            assert (form["PDL"], form["PDL_RELEASE"]) == (bool(pdl), bool(pdl)), "the launch knob is part of the form"
+            assert (form["SMEM_PER_SM_BYTES"], form["SMEM_OPTIN_BYTES"]) == reading, "the part's readings are part of the form"
+
+
+@pytest.mark.cpu_only_test
+def test_launch_shape_of_the_module_forms_on_the_cc100_readings():
+    """The shapes of two module forms, each given as an explicit ``cfg`` on the cc 10.0 readings: the values a profiler recorded for
+    their launches on a cc 10.0 part (the pair at one request x 6 tokens, the one-CTA form at two requests x 2 tokens; the device cell
+    below repeats the comparison on whatever part runs it), and the shared memory growing with the tokens per request."""
+    pair = entry.GdnVerifyFused("cpu", 1e-6, cfg=kcfg.PAIR_CFG)
+    assert pair.launch_shape_for(1, 6) == ((96, 1, 1), (256, 1, 1), 126512)
+    one = entry.GdnVerifyFused("cpu", 1e-6, cfg=kcfg.CFG)
+    assert one.launch_shape_for(2, 2) == ((48, 2, 1), (256, 1, 1), 210528)
+    grown = [pair.launch_shape_for(1, t).shared_memory for t in range(kcfg.TOKENS_MIN, pair.max_tokens_for(1) + 1)]
+    assert grown == sorted(grown) and len(set(grown)) == len(grown), "every token adds its buffers to the pair's footprint"
+    assert (pair.form_for(1, 6)["NORM_FORM"], pair.form_for(2, 6)["NORM_FORM"]) == ("ctas2", "ctas1"), "the form states the resolved norm association"
+
+
+@pytest.mark.cpu_only_test
+def test_launch_facts_take_the_tokens_per_request_and_never_assume_it():
+    """``cfg_for`` reads a missing ``tokens`` as the minimum, and on the cc 10.x readings it returns ONE config for every tokens count --
+    yet the launch differs per tokens count (the shared memory of a thread block, the compiled kernel).  So the three facts take the
+    step shape whole: a call without ``tokens`` is a ``TypeError`` (a missing argument), ``tokens=None`` a ``ValueError``, and a
+    compiled 6-token kernel is named by the 6-token step only.  A fact never answers for a step the caller did not name."""
+    k = entry.GdnVerifyFused("cpu", 1e-6, cfg=kcfg.PAIR_CFG)
+    assert k.cfg_for(1) == k.cfg_for(1, kcfg.TOKENS_MIN) == k.cfg_for(1, 6), "one config behind every tokens count on these readings"
+    assert (k.launch_shape_for(1, kcfg.TOKENS_MIN).shared_memory, k.launch_shape_for(1, 6).shared_memory) == (112368, 126512), "two launch shapes behind it"
+    assert (k.form_for(1, kcfg.TOKENS_MIN)["TOKENS"], k.form_for(1, 6)["TOKENS"]) == (kcfg.TOKENS_MIN, 6)
+    ops = make_operands(requests=1, tokens=6)
+    k.compiled[_key(k, ops)] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_T6_0")
+    assert k.kernel_symbols_for(1, 6) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_T6_0",) and k.kernel_symbols_for(1, kcfg.TOKENS_MIN) == ()
+    for fact in (k.kernel_symbols_for, k.form_for, k.launch_shape_for):
+        with pytest.raises(TypeError, match="missing 1 required positional argument: 'tokens'"):
+            fact(1)
+        for tokens in (None, True, 6.0, "6"):
+            with pytest.raises(ValueError, match="tokens must be an int"):
+                fact(1, tokens)
+
+
+@pytest.mark.cpu_only_test
+def test_launch_facts_are_plain_fresh_and_decline_an_unserved_step_shape():
+    """The facts are plain data (ints, a JSON-serialisable form), a fresh object per call (a caller's edit reaches nothing of the entry)
+    and the entry's typed declines for a step shape it does not serve: ``ValueError`` for a requests count below one or off the integers
+    and for a tokens count that is not an int, ``NotImplementedError`` past the grid's limit, below two tokens and past the form's bound."""
+    k = entry.GdnVerifyFused("cpu", 1e-6, pdl=True)
+    form = k.form_for(2, 4)
+    assert json.loads(json.dumps(form)) == form and type(form) is dict and type(form["GEOM"]) is dict
+    form["PDL"], form["GEOM"]["V_HEADS"] = "edited", 0
+    assert k.form_for(2, 4)["PDL"] is True and k.form_for(2, 4)["GEOM"]["V_HEADS"] == kcfg.V_HEADS and k.cfg_for(2, 4).GEOM.V_HEADS == kcfg.V_HEADS
+    assert _plain_ints(k.launch_shape_for(2, 4)) and all(type(k.form_for(2, 4)[name]) is int for name in ("REQUESTS", "TOKENS"))
+    for fact in (k.kernel_symbols_for, k.form_for, k.launch_shape_for):
+        for requests in (0, -1, 1.0, "1", None, True):
+            with pytest.raises(ValueError, match="requests must be a positive int"):
+                fact(requests, 4)
+        for tokens in (4.0, "4", None):
+            with pytest.raises(ValueError, match="tokens must be an int"):
+                fact(2, tokens)
+        with pytest.raises(NotImplementedError, match="at most 65535"):
+            fact(entry.MAX_REQUESTS + 1, 4)
+        with pytest.raises(NotImplementedError, match="serves at least 2 tokens per request"):
+            fact(2, 1)
+        with pytest.raises(NotImplementedError, match=f"serves at most {k.max_tokens_for(2)} on this part"):
+            fact(2, k.max_tokens_for(2) + 1)
+        fact(entry.MAX_REQUESTS, k.max_tokens_for(entry.MAX_REQUESTS))
+
+
+class _CompiledStandIn:
+    """What the entry keeps per compile key, as far as the launch facts read it: a compiled DSL host function carries ``kernel_info``,
+    keyed by the symbols of the kernels it launches."""
+
+    def __init__(self, *symbols):
+        self.kernel_info = {symbol: {} for symbol in symbols}
+
+
+@pytest.mark.cpu_only_test
+def test_kernel_symbols_are_those_of_the_forms_compiled_for_the_step_shape():
+    """Host-only, with stand-ins in the entry's compile cache: nothing compiled -> an empty tuple; the symbols of every compiled form of
+    THAT step shape in THAT config, in compile order, without repeats (two parameter dtype sets of one step shape are two compiled
+    kernels); a compiled form of another tokens count, another requests count or another config is not named; a compiled object that
+    does not expose its kernels is the typed decline, never a guess."""
+    k = entry.GdnVerifyFused("cpu", 1e-6)
+    k.sm_count = 148
+    assert k.kernel_symbols_for(2, 4) == () and k.kernel_symbols_for(2, kcfg.TOKENS_MIN) == ()
+    ops = make_operands(requests=2, tokens=4)
+    native, fp32 = _key(k, ops), _key(k, dict(ops, dt_bias=ops["dt_bias"].float()))  # another parameter dtype set: another compile key
+    assert native != fp32 and native[:3] == fp32[:3] == (2, 4, k.cfg_for(2, 4))
+    k.compiled[native] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0")
+    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0",)
+    assert k.kernel_symbols_for(2, 6) == () == k.kernel_symbols_for(4, 4) == k.kernel_symbols_for(2, kcfg.TOKENS_MIN), "another step shape names nothing"
+    k.compiled[fp32] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0")
+    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0",), "two dtype sets behind one symbol: named once"
+    k.compiled[fp32] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_B_0")
+    assert k.kernel_symbols_for(2, 4) == ("cudnn_kernel_cutlass_frost_gdn_verify_fused_A_0", "cudnn_kernel_cutlass_frost_gdn_verify_fused_B_0")
+    other_cfg = (2, 4, replace(k.cfg_for(2, 4), PDL=True, PDL_RELEASE=True), *native[3:])
+    k.compiled[other_cfg] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_verify_fused_PDL_0")
+    assert "cudnn_kernel_cutlass_frost_gdn_verify_fused_PDL_0" not in k.kernel_symbols_for(2, 4), "a form the step shape does not run is not named"
+    k.compiled[native] = object()
+    with pytest.raises(NotImplementedError, match="the fused GDN verify step: the installed CuTe DSL .* does not expose the kernel symbols"):
+        k.kernel_symbols_for(2, 4)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -1426,6 +1627,49 @@ def test_padding_and_skipped_slots_touch_nothing_else(form):
     assert not bufs["counts"].any()
 
 
+@pytest.mark.parametrize("mode", ["decode", "verify"])
+def test_independent_eager_streams_and_graphs_bind_private_reader_tickets(monkeypatch, mode):
+    """Inspect the counter passed to the actual kernel, independently of whether CTAs happened to overlap."""
+    from linear_attention.frost import test_gdn_decode_fused as dec
+
+    dev = _device_or_skip()
+    if mode == "decode":
+        module = dec.entry
+        step = module.GdnDecodeFused(dev, 1e-6)
+        inputs = dec.make_operands(2, dev)
+        run = dec._run
+    else:
+        module = entry
+        step = module.GdnVerifyFused(dev, 1e-6)
+        inputs = make_operands(2, 4, dev)
+        run = _run
+    run(step, inputs)
+    torch.cuda.synchronize()
+    pointers = []
+    flatten = module._flat
+
+    def record(t):
+        if t.dtype == torch.int32 and t.numel() == 2 * kcfg.TICKET_STRIDE:
+            pointers.append(t.data_ptr())
+        return flatten(t)
+
+    monkeypatch.setattr(module, "_flat", record)
+    streams = [torch.cuda.Stream() for _ in range(2)]
+    for stream in streams:
+        with torch.cuda.stream(stream):
+            run(step, inputs)
+            run(step, inputs)
+        stream.synchronize()  # the two calls update the same input pools in this binding test
+    graphs = [torch.cuda.CUDAGraph() for _ in range(2)]
+    for graph in graphs:
+        with torch.cuda.graph(graph, stream=streams[0]):
+            run(step, inputs)
+            run(step, inputs)
+    assert len(pointers) == 8
+    assert pointers[::2] == pointers[1::2]
+    assert len(set(pointers[::2])) == 4
+
+
 def test_deterministic_and_graph_replay_over_distinct_layers_matches_eager():
     dev = _device_or_skip()
     k = entry.GdnVerifyFused(dev, 1e-6)
@@ -1584,6 +1828,7 @@ def _reference_sets():
     return [t for t in tags if os.path.exists(os.path.join(d, f"ref_{t}.pt"))]
 
 
+@pytest.mark.cpu_only_test
 def test_cfg_knobs_reject_a_ring_the_opt_in_cannot_hold():
     with pytest.raises(ValueError, match="does not fit"):
         kcfg.make_cfg(NBUF=4)  # four 64 KB slabs: 262 KB of ring at any TPR (a buffer is a whole slab)
@@ -1758,3 +2003,23 @@ def test_rank_geometry_requests_are_batch_invariant(g):
             if slot > 0:
                 assert torch.equal(snap1["ssm"][slot], snap4["ssm"][slot]), f"{_gid(g)} request {n}: state slot {slot}"
         assert torch.equal(snap1["conv"][int(idx[n, 0])], snap4["conv"][int(idx[n, 0])]), f"{_gid(g)} request {n}: the conv slot"
+
+
+@pytest.mark.parametrize("requests, tokens, pdl", [(1, 6, True), (2, 2, None)], ids=["req1-tok6-pdl", "req2-tok2"])
+def test_launch_facts_equal_the_profilers_record_of_a_launch(requests, tokens, pdl):
+    """On the device: one launch of the entry's pick for the step shape on THIS part (the PDL form at one request x 6 tokens, the plain
+    pick at two requests x 2 tokens) is ONE kernel whose profiler record -- name, grid, block, shared memory -- equals the entry's
+    launch facts; nothing is named before the first compile, and the form states the tokens per request and the launch knob the symbol
+    does not.  The helper synchronises between its warm launch and the recorded one, so the PDL form's predecessor has completed (the
+    config docstring's obligation)."""
+    dev = _device_or_skip()
+    k = entry.GdnVerifyFused(dev, 1e-6, pdl=pdl)
+    if tokens > k.max_tokens_for(requests):
+        pytest.skip(f"this part's shared memory holds at most {k.max_tokens_for(requests)} tokens per request at {requests} requests, not {tokens}")
+    ops = make_operands(requests=requests, tokens=tokens, device=dev, accepted="full")
+    assert k.kernel_symbols_for(requests, tokens) == (), "nothing is compiled yet"
+    record = assert_facts_equal_the_launch(k, lambda: _run(k, ops), requests, tokens, what=entry.NAME)
+    assert record.name.startswith("cudnn_kernel_cutlass_frost_gdn_verify_fused_"), record.name
+    form = k.form_for(requests, tokens)
+    assert form == {**asdict(k.cfg_for(requests, tokens)), "REQUESTS": requests, "TOKENS": tokens, "EPS": 1e-6}
+    assert (form["PDL"], form["PDL_RELEASE"]) == (bool(pdl), bool(pdl))

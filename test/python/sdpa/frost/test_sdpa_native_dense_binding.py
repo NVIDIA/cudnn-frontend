@@ -40,7 +40,7 @@ def _fixture(dtype="bfloat16", paged=False, hnd=False, lse=True, lengths=True, d
     s.ragged = s.fp32_partial = s.shape_fixed = s.lpt_grid_fixed = s.kv_tail_native = s.causal = s.causal_bottom_right = False
     s.gate_expect = s.quant = s.combine = None
     s.expect = dict.fromkeys(("q", "k", "v", "o"), dtype)
-    host_name = "prefill_d512_f16_2x2.py" if d > 512 else f"decode_d{256 if d == 256 else 128}_f16.py"
+    host_name = "d512_f16_2x2/kernel.py" if d > 512 else "d256_f16_swap_ab/kernel.py" if d == 256 else "d128_f16_single_q/kernel.py"
     host_path = Path(prep.__file__).parent / "kernels/sm100" / host_name
     host = next(n for n in ast.parse(host_path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
     s.order = [arg.arg for arg in host.args.args if arg.annotation is None or "Constexpr" not in ast.unparse(arg.annotation)]
@@ -91,6 +91,7 @@ def _equal(s, facts, stream=17):
     return actual
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("paged,hnd,v_hnd", [(False, False, False), (True, False, False), (True, True, True), (True, False, True), (True, True, False)])
 @pytest.mark.parametrize("lse", [False, True])
@@ -106,6 +107,7 @@ def test_native_dense_matches_python_and_rebinds(dtype, paged, hnd, lse, lengths
     assert first[s.index["stream"]] == 17 and second[s.index["stream"]] == 23
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "k", "v", "o", "lse", "seq_q_lens", "seq_kv_lens", "block_table", "block_table_v"])
 @pytest.mark.parametrize("change", ["missing", "short", "misaligned", "wrong_device", "host", "wrong_dtype"])
 @pytest.mark.parametrize("d,sq", [(128, 1), (64, 1), (256, 4)])
@@ -132,6 +134,7 @@ def test_native_dense_rechecks_current_storage_after_warmup(role, change, d, sq)
     assert frames == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "role,updates",
     [
@@ -165,6 +168,7 @@ def test_native_dense_geometry_errors_match_python(role, updates):
         _native(s, changed)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_native_dense_wide_independent_tables_and_dynamic_geometry(d):
     s, facts, _ = _fixture(paged=True, d=d)
@@ -182,6 +186,7 @@ def test_native_dense_wide_independent_tables_and_dynamic_geometry(d):
         assert actual[s.index["problem_size"]][0] == batch
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fixed", [None, "shape_fixed", "lpt_grid_fixed"])
 def test_native_decode_query_overrides_respect_plan_specialization(fixed):
     s, facts, _ = _fixture(d=256, sq=4)
@@ -202,6 +207,7 @@ def test_native_decode_query_overrides_respect_plan_specialization(fixed):
     _equal(s, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_native_standalone_scale_override_does_not_mutate_plan():
     s, facts, frames = _fixture(d=256, sq=4)
     s.template[s.index["scale_softmax_log2"]] = 0.5
@@ -213,6 +219,7 @@ def test_native_standalone_scale_override_does_not_mutate_plan():
     assert _equal(s, facts)[s.index["scale_softmax_log2"]] == 0.5
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_geometry_cache_never_caches_observations(monkeypatch):
     original = prep._dense_role_layout
     calls = []
@@ -238,6 +245,7 @@ def test_native_dense_geometry_cache_never_caches_observations(monkeypatch):
     assert _equal(s, facts)[s.index["problem_size"]][0] == 4
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypatch):
     s, facts, frames = _fixture(paged=True)
     launch = prep.PreparedDenseLaunch.__new__(prep.PreparedDenseLaunch)
@@ -246,6 +254,9 @@ def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypat
     launch._uids = tuple(range(len(launch._roles)))
     launch._indices = None
     launch._native_indices = None
+    launch._runtime_scale = launch._scale_uid = launch._scale_index = None
+    launch._kv_descale = None
+    launch._kv_block_scales = None
     monkeypatch.setattr(prep, "facts_of_roles", lambda *args: pytest.fail("native graph path rebuilt Python facts"))
     monkeypatch.setattr(prep, "bind_dense", lambda *args: pytest.fail("native graph path used Python binder"), raising=False)
     launch.execute(SimpleNamespace(native=_pack(facts), index_of=launch._uids.index), 0, 17, 17)
@@ -255,6 +266,7 @@ def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypat
     assert len(frames) == 1
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_frames_are_per_call():
     s, facts, frames = _fixture(paged=True)
     _native(s, facts)  # initialize pure geometry before concurrent entry
@@ -268,6 +280,7 @@ def test_native_dense_frames_are_per_call():
     assert {(f[s.index["q_ptr"]], f[s.index["stream"]]) for f in frames} == {(facts["q"].ptr + i * 0x100000, 17 + i) for i in range(12)}
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_optional_and_tail_contract():
     s, facts, _ = _fixture(lse=False, lengths=False)
     _equal(s, facts)
@@ -286,6 +299,7 @@ def test_native_dense_optional_and_tail_contract():
         binding_reference.bind_dense(s, changed, 17, 17)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("right", [-4, -1, 0, 1])
 def test_native_dense_signed_causal_tail_contract(right):
     s, facts, _ = _fixture(lengths=False)
@@ -296,6 +310,7 @@ def test_native_dense_signed_causal_tail_contract(right):
     _equal(s, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_empty_geometry_and_observed_bytes():
     s, facts, _ = _fixture()
     changed = dict(facts, q=facts["q"]._replace(shape=(), strides=()))
@@ -314,6 +329,7 @@ def test_native_dense_empty_geometry_and_observed_bytes():
         s.native.bind(pack, tuple(range(len(prep._NATIVE_DENSE_ROLES))), 17)
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_shared_table_stride_host_contract():
     s, facts, _ = _fixture(paged=True)
     assert "table_v_strides" not in s.index
@@ -431,12 +447,53 @@ def test_native_dense_graph_fresh_bindings_and_changed_replay(
     stats.set_uid(101).set_output(True).set_dim(lse.shape).set_stride(lse.stride()).set_data_type(cudnn.data_type.FLOAT)
     graph.validate()
     graph.build_operation_graph()
-    # Manifest slot 15 is the distinct Rubin half engine.
+    # Legacy rows below are replaced by the explicit body owners where split.
     engine_id = 20505 if cc[0] == 12 else (20515 if cc == (10, 7) else _SM100_ID)
     if cc[0] == 12:
+        from cudnn.engines.manifest import MANIFEST
+        from frost_test_utils import sm120_half_owner
+
         tile_m, tile_n, cga = 64, 32 if d > 256 else 64, 1
+        # Native tiles and their padded envelopes have explicit owners.
+        engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[sm120_half_owner(d, d_v, tile_m)]
     else:
         tile_m, tile_n, cga = 128, 128, 2 if prefill or d == 256 else 1
+    if cc in ((10, 0), (10, 3)):
+        from cudnn.sdpa.fwd.kernels.sm100.half_flavor_contract import padded_shape
+
+        physical_shape = padded_shape(SimpleNamespace(d_qk=d, d_v=d_v))
+        if physical_shape == (192, 128):
+            engine_id = 20531
+        elif physical_shape in ((32, 32), (64, 64), (128, 128)):
+            # Preserve this fixture's native prefill/single-Q ABI. Short D64
+            # packed rows use the separate quadrant body.
+            engine_id = 20535 if prefill else 20532
+            if not prefill and physical_shape[0] <= 64 and sq * (h // kh) <= 32:
+                # The quadrant body admits 32 live rows in a physical M128 tile.
+                engine_id, tile_m = 20536, 128
+            elif not prefill and physical_shape == (128, 128) and paged and sq * (h // kh) <= 8:
+                engine_id, tile_m = 20520, 16
+        elif physical_shape == (256, 256):
+            # Pin the same body this fixture exercised before the row split.
+            # Its short packed Q rows used swap-AB even with the old CGA2 knob.
+            engine_id, tile_m, cga = (20519, 128, 2) if prefill else (20520, 16, 1)
+        elif physical_shape == (512, 512):
+            # Preserve this native-binder fixture's original role-split ABI.
+            engine_id, tile_m, cga = 20521, 128, 4
+    elif cc == (10, 7):
+        from cudnn.sdpa.fwd.kernels.sm107.half_flavor_contract import padded_shape
+
+        physical_shape = padded_shape(SimpleNamespace(d_qk=d, d_v=d_v))
+        # These callers exercise native multi-Q / role-split prefill, including
+        # split-KV. Keep the same host ABI after the legacy Rubin row delegates.
+        engine_id, cga = {
+            (32, 32): (20559, 1),
+            (64, 64): (20559, 2),
+            (128, 128): (20559, 2),
+            (192, 128): (20556, 2),
+            (256, 256): (20557, 2),
+            (512, 512): (20554, 4),
+        }[physical_shape]
     graph.create_execution_plan(engine_id, SdpaFwdKnobs(sched_policy=0, tile_m=tile_m, tile_n=tile_n, cga=cga, pack_gqa=cc != (10, 7), split_kv=splits))
     graph.build_plan_at_index(0)
     launch = graph._compiled_plans[graph._plan_index]._prepared
@@ -559,23 +616,21 @@ def test_native_dense_graph_fresh_bindings_and_changed_replay(
         check()
     completions.clear()
 
-    # Unsplit permits a smaller effective batch. Split partial workspace is
-    # declared-size and must reject that override before either launch.
+    # A smaller effective batch runs on the same artifact, split or not: the split partials of a smaller batch are a prefix of the
+    # declared-size slab.
     smaller = tuple(t if (paged and i in (1, 2)) or (has_sink and i == len(inputs) - 1) else t[:1] for i, t in enumerate((*inputs, o, lse)))
     poison()
+    # The length tensors ride the pack on every case but are graph operands only when the graph declares them.
+    declared = [i for i in range(len(smaller)) if use_lengths or i not in (3, 4)]
     overrides = dict(
-        buffers=smaller, override_uids=uids, override_shapes=tuple(tuple(t.shape) for t in smaller), override_strides=tuple(tuple(t.stride()) for t in smaller)
+        buffers=smaller,
+        override_uids=tuple(uids[i] for i in declared),
+        override_shapes=tuple(tuple(smaller[i].shape) for i in declared),
+        override_strides=tuple(tuple(smaller[i].stride()) for i in declared),
     )
-    if splits > 1:
-        with pytest.raises(ValueError):
-            call(**overrides)
-        torch.cuda.synchronize()
-        assert torch.all(workspace == 37).item()
-        assert torch.all(o_storage == 123).item()
-    else:
-        call(**overrides)
-        check(active_batch=1)
-        assert torch.all(o_storage[1:] == 123).item()
+    call(**overrides)
+    check(active_batch=1)
+    assert torch.all(o_storage[1:] == 123).item()
     call()
     check()
     assert not completions or splits > 1
@@ -615,6 +670,13 @@ def test_native_dense_graph_fresh_bindings_and_changed_replay(
     del owners
 
 
+@pytest.mark.parametrize("d,d_v,sq,prefill", [(40, 56, 1, False), (80, 112, 1, False), (176, 112, 129, True), (224, 224, 4, False), (384, 320, 129, True)])
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
+def test_native_dense_envelope_owners_rebind_and_replay(d, d_v, sq, prefill, dtype_name, monkeypatch, request):
+    test_native_dense_graph_fresh_bindings_and_changed_replay(False, d, sq, dtype_name, monkeypatch, request, d_v=d_v, prefill=prefill)
+
+
+@pytest.mark.cpu_only_test
 def test_native_dense_unknown_storage_contract_is_preserved():
     s, facts, _ = _fixture(paged=True)
     _equal(s, {name: f._replace(span=-1, device=(-1, -1)) for name, f in facts.items()})
@@ -778,6 +840,7 @@ def test_native_decode_new_flavors_keep_int64_table_stride(d, monkeypatch, reque
     test_native_dense_graph_fresh_bindings_and_changed_replay(True, d, 1, "bfloat16", monkeypatch, request, wide_tables=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("paged,hnd,v_hnd", [(False, False, False), (True, False, True), (True, True, False)])
 @pytest.mark.parametrize("d,d_v", [(576, 512), (576, 504), (568, 512), (520, 264)])
 def test_native_d576_dense_binding(paged, hnd, v_hnd, d, d_v):
@@ -788,6 +851,7 @@ def test_native_d576_dense_binding(paged, hnd, v_hnd, d, d_v):
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d,d_v", [(576, 576), (584, 512), (576, 256), (575, 512), (576, 510)])
 def test_native_d576_binding_rejects_outside_envelope(d, d_v):
     with pytest.raises(ValueError, match="supported half attention head dimension pair"):

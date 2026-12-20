@@ -23,8 +23,9 @@ single BF16 rounding. Token tile and reduction choices are a small static
 schedule, not an autotuner.
 
 Packed metadata validation is deliberately device-only. A prefix sum that
-does not start at zero, does not end at ``total_T``, is not strictly
-increasing, or describes an empty sequence executes a device ``trap``. This is
+does not start at zero, does not end at ``total_T``, or decreases executes a
+device ``trap``. Zero-length sequences are admitted: they own no token tile, and
+their upstream final-state gradient passes straight to ``d_initial_state``. This is
 an asynchronous, sticky CUDA failure rather than a recoverable Python
 exception; callers must discard the affected CUDA context before doing more
 work.
@@ -42,6 +43,8 @@ from cudnn.sdpa.utils import atomic_add_fp32
 
 WIDTH = 4
 PACKED_TILE_DESCRIPTOR_WIDTH = 4
+# Static extent for N-sized flat workspaces; the host validates their real size.
+_FLAT_WORKSPACE_EXTENT = 2**31 - 1
 
 
 @cute.kernel
@@ -55,8 +58,9 @@ def _build_packed_tile_map_kernel(
 ) -> None:
     """Validate packed boundaries and serialize exact per-sequence tiles.
 
-    A descriptor is ``[sequence, start, end, tile_start]``. The capacity is the
-    tight shape-only upper bound ``N + floor((total-N)/BT)``; unused entries
+    A descriptor is ``[sequence, start, end, tile_start]``. With ``K = min(N,
+    total)`` non-empty sequences at most, the capacity is the tight shape-only
+    upper bound ``K + floor((total-K)/BT)``; unused entries
     are filled with empty tiles at ``total_tokens`` so the following launch
     needs no host read or dynamic grid size.
     """
@@ -77,7 +81,7 @@ def _build_packed_tile_map_kernel(
             sequence_start = cutlass.Int64(cu_seqlens[sequence])
             sequence_end = cutlass.Int64(cu_seqlens[sequence + cutlass.Int32(1)])
             inline_ptx("trap;", predicate=sequence_start < cutlass.Int64(0))
-            inline_ptx("trap;", predicate=sequence_end <= sequence_start)
+            inline_ptx("trap;", predicate=sequence_end < sequence_start)
             inline_ptx("trap;", predicate=sequence_end > total_tokens)
 
             tile_start = sequence_start
@@ -280,8 +284,8 @@ def _causal_conv1d_bulk_state_bwd_kernel(
     One thread owns one ``[sequence, channel]`` pair. It recomputes only the
     first three output derivatives that can depend on initial state, then maps
     the upstream final-state lanes backed by initial state to their unique
-    sources. Positive sequence lengths make initial-state lane zero
-    unobservable, so it is always written as zero.
+    sources. Initial-state lane zero is observable only through the final
+    state of a zero-length sequence.
     """
 
     sequence = cutlass.Int32(cute.arch.block_idx()[0])
@@ -294,6 +298,7 @@ def _causal_conv1d_bulk_state_bwd_kernel(
             sequence_end = cutlass.Int64(cu_seqlens[sequence + cutlass.Int32(1)])
         length = sequence_end - sequence_start
 
+        d_initial_0 = cutlass.Float32(0.0)
         d_initial_1 = cutlass.Float32(0.0)
         d_initial_2 = cutlass.Float32(0.0)
         d_initial_3 = cutlass.Float32(0.0)
@@ -348,7 +353,9 @@ def _causal_conv1d_bulk_state_bwd_kernel(
                 source = length + cutlass.Int64(final_lane)
                 if source < cutlass.Int64(WIDTH):
                     if cutlass.const_expr(d_initial_state is not None):
-                        if source == cutlass.Int64(1):
+                        if source == cutlass.Int64(0):
+                            d_initial_0 = d_initial_0 + grad
+                        elif source == cutlass.Int64(1):
                             d_initial_1 = d_initial_1 + grad
                         elif source == cutlass.Int64(2):
                             d_initial_2 = d_initial_2 + grad
@@ -357,7 +364,7 @@ def _causal_conv1d_bulk_state_bwd_kernel(
                 final_lane += cutlass.Int32(1)
 
         if cutlass.const_expr(d_initial_state is not None):
-            d_initial_state[sequence, channel, cutlass.Int32(0)] = cutlass.Float32(0.0).to(cutlass.BFloat16)
+            d_initial_state[sequence, channel, cutlass.Int32(0)] = d_initial_0.to(cutlass.BFloat16)
             d_initial_state[sequence, channel, cutlass.Int32(1)] = d_initial_1.to(cutlass.BFloat16)
             d_initial_state[sequence, channel, cutlass.Int32(2)] = d_initial_2.to(cutlass.BFloat16)
             d_initial_state[sequence, channel, cutlass.Int32(3)] = d_initial_3.to(cutlass.BFloat16)
@@ -409,8 +416,6 @@ class CausalConv1dBulkBackwardKernel:
         *,
         batch_size: int,
         sequence_length: int,
-        num_sequences: int,
-        packed_tile_capacity: int,
         threads: int = 256,
         tokens_per_cta: int = 64,
         use_dweight_partials: bool = False,
@@ -418,8 +423,6 @@ class CausalConv1dBulkBackwardKernel:
     ):
         self.batch_size = batch_size
         self.sequence_length = sequence_length
-        self.num_sequences = num_sequences
-        self.packed_tile_capacity = packed_tile_capacity
         self.threads = threads
         self.tokens_per_cta = tokens_per_cta
         self.use_dweight_partials = use_dweight_partials
@@ -444,21 +447,30 @@ class CausalConv1dBulkBackwardKernel:
         stream: cuda.CUstream,
     ) -> None:
         tiles_per_sequence = (self.sequence_length - 1) // self.tokens_per_cta + 1
-        n_partials = self.batch_size * tiles_per_sequence
+        num_sequences = cutlass.Int32(self.batch_size)
+        n_partials = cutlass.Int32(self.batch_size * tiles_per_sequence)
         if cutlass.const_expr(cu_seqlens is not None):
+            # Packed N is runtime: one compiled plan serves every sequence count.
+            # A symbolic workspace extent costs ~10-15% in the bwd loop's index math.
+            packed_tile_map = cute.make_tensor(packed_tile_map.iterator, cute.make_layout(_FLAT_WORKSPACE_EXTENT))
+            if cutlass.const_expr(dw_partials is not None):
+                dw_partials = cute.make_tensor(dw_partials.iterator, cute.make_layout(_FLAT_WORKSPACE_EXTENT))
+            total_tokens = self.batch_size * self.sequence_length
+            num_sequences = cutlass.Int32(cu_seqlens.shape[0]) - cutlass.Int32(1)
+            tiled_sequences = cutlass.min(num_sequences, cutlass.Int32(total_tokens))
+            n_partials = tiled_sequences + (cutlass.Int32(total_tokens) - tiled_sequences) // cutlass.Int32(self.tokens_per_cta)
             _build_packed_tile_map_kernel(
                 cu_seqlens,
                 packed_tile_map,
-                cutlass.Int32(self.num_sequences),
-                cutlass.Int64(self.batch_size * self.sequence_length),
+                num_sequences,
+                cutlass.Int64(total_tokens),
                 cutlass.Int32(self.tokens_per_cta),
-                cutlass.Int32(self.packed_tile_capacity),
+                n_partials,
             ).launch(
                 grid=(1, 1, 1),
                 block=(1, 1, 1),
                 stream=stream,
             )
-            n_partials = self.packed_tile_capacity
         if cutlass.const_expr(self.use_dweight_partials):
             _causal_conv1d_bulk_bwd_kernel(
                 x,
@@ -483,7 +495,7 @@ class CausalConv1dBulkBackwardKernel:
             _reduce_dweight_partials_kernel(
                 dw_partials,
                 dw_accum,
-                cutlass.Int32(n_partials),
+                n_partials,
                 cutlass.Int32(x.shape[1]),
             ).launch(
                 grid=(cute.ceil_div(x.shape[1], self.reduction_threads), 1, 1),
@@ -522,10 +534,10 @@ class CausalConv1dBulkBackwardKernel:
                 d_initial_state,
                 cu_seqlens,
                 cutlass.Int32(self.sequence_length),
-                cutlass.Int32(self.num_sequences),
+                num_sequences,
                 cutlass.Int32(x.shape[1]),
             ).launch(
-                grid=(self.num_sequences, cute.ceil_div(x.shape[1], self.threads), 1),
+                grid=(num_sequences, cute.ceil_div(x.shape[1], self.threads), 1),
                 block=(self.threads, 1, 1),
                 stream=stream,
             )

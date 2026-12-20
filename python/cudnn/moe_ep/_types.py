@@ -20,7 +20,20 @@ class MoeFormat(str, Enum):
 
     BF16 = "bf16"
     MXFP8 = "mxfp8"
+    MXFP8_E5M2 = "mxfp8_e5m2"
     NVFP4 = "nvfp4"
+
+    @property
+    def _is_mxfp8(self) -> bool:
+        return self in (MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2)
+
+    @property
+    def _mxfp8_dtype(self) -> torch.dtype:
+        if self is MoeFormat.MXFP8:
+            return torch.float8_e4m3fn
+        if self is MoeFormat.MXFP8_E5M2:
+            return torch.float8_e5m2
+        raise ValueError(f"{self.value} is not an MXFP8 operand format")
 
 
 def parse_format(value: Union[MoeFormat, str]) -> MoeFormat:
@@ -56,8 +69,8 @@ def _block_scaled_representation(
     if fmt is MoeFormat.BF16:
         raise ValueError("BlockScaledTensor only represents mxfp8 or nvfp4")
     logical_extent = logical_shape[axis]
-    block_size = 32 if fmt is MoeFormat.MXFP8 else 16
-    payload_extent = logical_extent if fmt is MoeFormat.MXFP8 else ceil_div(logical_extent, 2)
+    block_size = 32 if fmt._is_mxfp8 else 16
+    payload_extent = logical_extent if fmt._is_mxfp8 else ceil_div(logical_extent, 2)
     data_shape = list(logical_shape)
     data_shape[axis] = payload_extent
     scale_shape = list(logical_shape)
@@ -66,11 +79,11 @@ def _block_scaled_representation(
     e4m3_dtype = getattr(torch, "float8_e4m3fn", None)
     if e4m3_dtype is None:
         raise RuntimeError("this PyTorch build does not provide torch.float8_e4m3fn")
-    if fmt is MoeFormat.MXFP8:
+    if fmt._is_mxfp8:
         scale_dtype = getattr(torch, "float8_e8m0fnu", None)
         if scale_dtype is None:
             raise RuntimeError("this PyTorch build does not provide torch.float8_e8m0fnu")
-        data_dtype = e4m3_dtype
+        data_dtype = fmt._mxfp8_dtype
     else:
         data_dtype = torch.uint8
         scale_dtype = e4m3_dtype
@@ -142,7 +155,7 @@ class BlockScaledTensor:
 
     @property
     def block_size(self) -> int:
-        return 32 if self.format is MoeFormat.MXFP8 else 16
+        return 32 if self.format._is_mxfp8 else 16
 
     def dequantize(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """Decode the logical, unswizzled block-scaled representation."""
@@ -154,7 +167,7 @@ class BlockScaledTensor:
             dim=-1,
         )[..., :logical_extent]
 
-        if self.format is MoeFormat.MXFP8:
+        if self.format._is_mxfp8:
             values = self.data.movedim(self.axis, -1).float()
         else:
             packed = self.data.movedim(self.axis, -1)
@@ -286,8 +299,11 @@ class MoeEpNativeDiscreteWeight:
     payload_ptrs: torch.Tensor
     scale_ptrs: torch.Tensor
     layout_id: Union[MoeEpNativeWeightLayout, str]
+    operand_format: MoeFormat = MoeFormat.MXFP8
 
     def __post_init__(self) -> None:
+        if not isinstance(self.operand_format, MoeFormat) or not self.operand_format._is_mxfp8:
+            raise ValueError("operand_format must be MXFP8 or MXFP8_E5M2")
         if not isinstance(self.payload_ptrs, torch.Tensor):
             raise TypeError("payload_ptrs must be a torch.Tensor, " f"got {type(self.payload_ptrs).__name__}")
         if not isinstance(self.scale_ptrs, torch.Tensor):
@@ -377,10 +393,11 @@ class MoeEpTrainingWgradOperands:
     outputs are ``fc1_b=(T, 2I)`` and ``fc2_b=(T, H)``.
 
     For expert ``e``, the physical segment starts at zero or
-    ``expert_offsets[e - 1]``.  Only the next ``valid_route_counts[e]`` rows
-    are defined; per-expert padding and the final capacity tail are
-    unspecified.  Consumers must use both metadata tensors when reading the
-    operands.
+    ``expert_offsets[e - 1]`` and ends at ``expert_offsets[e]``.  The first
+    ``valid_route_counts[e]`` rows carry routed data.  The remaining padding
+    rows of the segment are zero-contribution rows: zero payload with finite
+    scales, so a consumer may reduce over the whole padded segment.  The
+    capacity tail after ``expert_offsets[-1]`` is unspecified.
     """
 
     fc1_a: torch.Tensor
@@ -393,6 +410,57 @@ class MoeEpTrainingWgradOperands:
     fc2_sfb: torch.Tensor
     expert_offsets: torch.Tensor
     valid_route_counts: torch.Tensor
+
+
+class MoeEpWgradLayout(str, Enum):
+    """Storage order of one expert's weight gradient.
+
+    ``GEMM_ROW_MAJOR`` stores dW1 as ``(H, 2I)`` and dW2 as ``(I, H)``, last
+    dimension contiguous. ``WEIGHT_ROW_MAJOR`` stores the transposes, dW1 as
+    ``(2I, H)`` and dW2 as ``(H, I)``: the orientation of the source weights.
+    """
+
+    GEMM_ROW_MAJOR = "gemm_row_major"
+    WEIGHT_ROW_MAJOR = "weight_row_major"
+
+
+@dataclass(frozen=True)
+class MoeEpTrainingWgradOutputs:
+    """Contiguous-expert weight-gradient destinations in GEMM orientation.
+
+    ``fc1`` has logical shape ``(E_local, H, 2I)`` and ``fc2`` has
+    ``(E_local, I, H)``. Each is either row-major in that shape
+    (``MoeEpWgradLayout.GEMM_ROW_MAJOR``) or the transpose of a contiguous
+    weight-oriented buffer, e.g. ``grad_w1.transpose(1, 2)`` for a contiguous
+    ``(E_local, 2I, H)`` gradient (``WEIGHT_ROW_MAJOR``). The dW1 columns
+    follow ``fc1_b``: gate and up interleaved in 32-column strips.
+    """
+
+    fc1: torch.Tensor
+    fc2: torch.Tensor
+
+
+@dataclass(frozen=True)
+class MoeEpTrainingDiscreteWgradOutputs:
+    """Per-expert weight-gradient destinations addressed through pointer tables.
+
+    ``fc1_ptrs`` and ``fc2_ptrs`` are CUDA ``int64[E_local]`` tables. Each
+    entry addresses one expert's dense dW1 or dW2 buffer of ``dtype`` stored
+    in ``layout``. MoeEp owns neither the tables nor the buffers.
+    """
+
+    fc1_ptrs: torch.Tensor
+    fc2_ptrs: torch.Tensor
+    dtype: torch.dtype
+    layout: Union[MoeEpWgradLayout, str] = MoeEpWgradLayout.WEIGHT_ROW_MAJOR
+
+    def __post_init__(self) -> None:
+        try:
+            layout = MoeEpWgradLayout(self.layout)
+        except (TypeError, ValueError) as exc:
+            choices = ", ".join(value.value for value in MoeEpWgradLayout)
+            raise ValueError(f"unsupported WGrad layout {self.layout!r}; expected one of: {choices}") from exc
+        object.__setattr__(self, "layout", layout)
 
 
 MoeTensor = Union[torch.Tensor, BlockScaledTensor]
@@ -413,8 +481,11 @@ __all__ = [
     "MoeEpNativeWeightLayout",
     "MoeEpNativeWeightStorageMode",
     "MoeEpTrainingBackwardOutputs",
+    "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",
     "MoeEpTrainingWgradOperands",
+    "MoeEpTrainingWgradOutputs",
+    "MoeEpWgradLayout",
     "MoeFormat",
     "MoeTensor",
     "parse_native_weight_storage_mode",

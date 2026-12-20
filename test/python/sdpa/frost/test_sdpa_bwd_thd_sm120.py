@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM not in (120, 
 
 
 def _graph_case(case):
-    graph, refs = make_graph(case, engine_name="sdpa_bwd_sm120", engine_id=20600)
+    graph, refs = make_graph(case, engine_name="sdpa_bwd_sm120_f16_two_subgroup", engine_id=20621)
     spec = graph._compiled_plans[graph._plan_index]._prepared.spec
     assert spec.name == "sdpa_bwd_sm80"  # The shared native ABI retains its output-alias guards.
     assert len(spec.roles) == 24 and spec.native is not None
@@ -71,6 +71,42 @@ def test_frost_thd_independent_origins(lens_q, lens_kv, dtype, causal, stats_lay
     envelope = (128, 128) if not any(lens_q) and not any(lens_kv) else None
     case = make_case(lens_q, lens_kv, dtype=dtype, causal=causal, stats_layout=stats_layout, envelope=envelope)
     assert len(set(case.origins.values())) == len(ROLES)
+    graph, _, pack, workspace = _graph_case(case)
+    for _ in range(2):
+        poison(case, workspace)
+        graph.execute(pack, workspace.tensor)
+        check_case(case, workspace)
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        dict(d_qk=64, d_v=128),
+        dict(d_qk=8, d_v=256, kv_heads=1, causal=True),
+        dict(window_left=5, causal=True),
+        dict(window_left=40, causal=True, bottom_right=True, d_qk=256, d_v=256),
+        dict(window_left=3, d_qk=64, d_v=64),
+        dict(scale=-0.1, causal=True),
+        dict(scale=-0.1, d_qk=256, d_v=256),
+        dict(scale=0.0, causal=True, d_qk=256, d_v=256),
+        dict(scale=0.0),
+    ],
+    ids=[
+        "d64x128",
+        "d8x256-mqa-causal",
+        "window",
+        "d256-bottom-right-window",
+        "d64-left-window",
+        "negative-scale-causal",
+        "d256-negative-scale",
+        "d256-zero-scale-causal",
+        "zero-scale",
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_frost_thd_head_pairs_windows_and_scale_signs(dtype, declared):
+    """D_QK < D_V, sliding windows and attn_scale <= 0 on packed graphs up to D256: every gradient against the FP64 oracle."""
+    case = make_case((65, 0, 130, 1), (70, 129, 140, 0), dtype=dtype, **declared)
     graph, _, pack, workspace = _graph_case(case)
     for _ in range(2):
         poison(case, workspace)
@@ -178,7 +214,7 @@ def test_frost_thd_standalone_prefixes_stay_independent(prefix_q, prefix_kv, off
     check_case(case, workspace)
 
 
-@pytest.mark.parametrize("invalid", ["missing_length", "short_length", "stats_dtype", "short_origin", "short_dv", "gradient_alias", "workspace"])
+@pytest.mark.parametrize("invalid", ["missing_length", "short_length", "stats_dtype", "short_origin", "empty_dv", "gradient_alias", "workspace"])
 def test_frost_thd_current_bindings_validate_before_writes(invalid):
     case = make_case((65, 0, 3), (17, 129, 0), stats_layout="HN")
     graph, refs, pack, workspace = _graph_case(case)
@@ -197,8 +233,10 @@ def test_frost_thd_current_bindings_validate_before_writes(invalid):
         pack[refs["stats"]] = case.tensors["stats"].half()
     elif invalid == "short_origin":
         pack[refs["q_ro"]] = case.offsets["q"][:-1]
-    elif invalid == "short_dv":
-        pack[refs["dv"]] = torch.empty(16, dtype=case.dtype, device="cuda")
+    elif invalid == "empty_dv":
+        # A gradient at ragged offsets may hold only the rows below offsets[B], which the host does not read; empty is the
+        # one size it can refuse.
+        pack[refs["dv"]] = torch.empty(0, dtype=case.dtype, device="cuda")
     elif invalid == "gradient_alias":
         pack[refs["dv"]] = case.tensors["dk"]
     else:
@@ -249,7 +287,7 @@ def test_frost_thd_changed_prefix_replay():
         capture.reset()
 
 
-@pytest.mark.parametrize("invalid", ["length_dtype", "scale_zero", "scale_negative", "scale_nan"])
+@pytest.mark.parametrize("invalid", ["length_dtype", "scale_nan", "scale_inf"])
 def test_frost_thd_standalone_rejects_current_metadata(invalid):
     from cudnn.sdpa.bwd.api_dsl_sm120_thd import SdpaBwdDslSm120Thd
 
@@ -264,7 +302,7 @@ def test_frost_thd_standalone_rejects_current_metadata(invalid):
     if invalid == "length_dtype":
         args["seq_q_lens"] = case.lengths["seq_q"].long()
     else:
-        args["scale_softmax"] = {"scale_zero": 0.0, "scale_negative": -0.1, "scale_nan": float("nan")}[invalid]
-    with pytest.raises(ValueError, match="int32|positive"):
+        args["scale_softmax"] = {"scale_nan": float("nan"), "scale_inf": float("inf")}[invalid]
+    with pytest.raises(ValueError, match="int32|finite"):
         api.execute(**args, workspace=workspace.tensor)
     torch.testing.assert_close(workspace.raw, saved, rtol=0, atol=0)

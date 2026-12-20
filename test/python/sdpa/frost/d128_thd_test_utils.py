@@ -14,7 +14,7 @@ D = 128
 SCALE = D**-0.5
 
 
-def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v=D, kv_heads=None, bottom_right=False, window_left=None):
+def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v=D, kv_heads=None, bottom_right=False, window_left=None, scale=None):
     """FP64 autograd on CPU, independently for each sequence.
 
     Inputs are rounded to the caller's storage dtype before the oracle sees
@@ -35,7 +35,7 @@ def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v
             q64, k64, v64 = (x.transpose(0, 1).double().requires_grad_() for x in (q, k, v))
             k_grouped = k64.repeat_interleave(heads // kv_heads, dim=0) if kv_heads != heads else k64
             v_grouped = v64.repeat_interleave(heads // kv_heads, dim=0) if kv_heads != heads else v64
-            scores = (q64 @ k_grouped.transpose(-1, -2)) * d_qk**-0.5
+            scores = (q64 @ k_grouped.transpose(-1, -2)) * (d_qk**-0.5 if scale is None else scale)
             if causal:
                 keep = torch.arange(nk)[None, :] <= torch.arange(nq)[:, None] + (nk - nq if bottom_right else 0)
                 scores = scores.masked_fill(~keep, float("-inf"))
@@ -80,6 +80,7 @@ def make_case(
     sequences=None,
     window_left=None,
     deterministic=False,
+    scale=None,
 ):
     """Each port has independent origins, including a nonzero first origin.
 
@@ -95,7 +96,9 @@ def make_case(
     envelope = envelope or (max(max(lens_q), 1), max(max(lens_kv), 1))
     assert max(lens_q) <= envelope[0] and max(lens_kv) <= envelope[1]
     kv_heads = heads if kv_heads is None else kv_heads
-    seqs = reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk, d_v, kv_heads, bottom_right, window_left) if sequences is None else sequences
+    if sequences is None:
+        sequences = reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk, d_v, kv_heads, bottom_right, window_left, scale)
+    seqs = sequences
     assert len(seqs) == len(lens_q)
     origins, ends = {}, {}
     for index, role in enumerate(ROLES):
@@ -162,7 +165,7 @@ def make_case(
     return SimpleNamespace(
         d_qk=d_qk,
         d_v=d_v,
-        scale=d_qk**-0.5,
+        scale=d_qk**-0.5 if scale is None else scale,
         lens_q=lens_q,
         lens_kv=lens_kv,
         batch=len(lens_q),
@@ -200,7 +203,7 @@ def declaration(case, role):
     return (b, h, s, width), (s * h * width, width, h * width, 1)
 
 
-def make_adapter(case, api_type=None, *, tile_m=None, tile_n=None):
+def make_api(case, api_type=None, *, tile_m=None, tile_n=None):
     from cudnn.api_base import TensorDesc
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
 
@@ -231,6 +234,11 @@ def make_adapter(case, api_type=None, *, tile_m=None, tile_n=None):
         thd_stats_head_stride=case.head_pitch if case.stats_layout == "HN" else None,
         thd_ragged_offsets=case.offset_declarations,
     )
+    return api
+
+
+def make_adapter(case, api_type=None, *, tile_m=None, tile_n=None):
+    api = make_api(case, api_type, tile_m=tile_m, tile_n=tile_n)
     assert api.check_support()
     api.compile()
     assert api._prepared.native is not None
@@ -244,7 +252,7 @@ def adapter_arguments(case):
     return args
 
 
-def make_graph(case, engine_name="sdpa_bwd_sm100_d128", engine_id=20609):
+def make_graph(case, engine_name="sdpa_bwd_sm100_d128_accumulation", engine_id=20630):
     import cudnn
     from frost_test_utils import select_engine
 

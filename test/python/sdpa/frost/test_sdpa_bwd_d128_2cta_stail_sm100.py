@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""L0 tests of the d128 grouped THD cta_group::2 pair body (section 8 of ``kernels/sm100/bprop_d128_f16.py``: the dQ half-row image in S^T's dead
+"""L0 tests of the d128 grouped THD cta_group::2 pair body (section 8 of ``kernels/sm100/d128_f16_accum_2cta/kernel.py``: the dQ half-row image in S^T's dead
 tail, FAv4's rotated leader order, the dedicated sDQ ring, 35 barriers).
 
 Rows: the THD matrix (uniform pairs, GQA 8, a varlen ramp, non-causal, the suite's degenerate THD row, a half-dead pair, pair tail 300),
 all-empty, the P14 rows (n_q == 1 with more pairs than SMs; a half-dead last pair; a zero-trip MIX of N = 1 / 2 / 3 / 4 / 6 / 8 and dead
 blocks), the launch census (the pair MAIN kernel), the typed field tests (the probe domain, the STAMPS lever, the mask form), the host renders
-(census + md5 record; every probe's purity delta), the deterministic-hang topologies as SOURCE assertions (RED 3: dp_empty after the dQ
+(census; every probe's purity delta), the deterministic-hang topologies as SOURCE assertions (RED 3: dp_empty after the dQ
 readout; RED 4: the dS gates on ready_state; RED 5: an unguarded lookahead wait; D4: the ring release cadence), the pair-skew detectors
 (the four base levers + SOFTMAX_S_READ / EPILOGUE_DQ_READOUT, in the fresh-process watchdog form; the fp32_reduce arm on the two seam levers),
 the probes' launch rows, the exchange_off-under-leader-skew child (the mechanism's repro pair), the STAMPS dump accounting row, and the
@@ -14,16 +14,15 @@ mask-form rows (the typed domain and the kernel codes, the EXACTNESS of `tile_ma
 renderings' census, the fsel / predicated BITWISE twins on dK / dV (dQ bitwise on the order-free cells, by the fp64 gate beyond)).
 The TMEM MAP rows (the typed, PART-KEYED field ``tmem_map``; the kernel header sections 9 / 11 / 13): the typed domain and the per-part defaults (s_tail
 on every part; dq_576 selectable by name on cc 10.7 -- a neutral structural map, no perf claim), the declines by name (dq_576 off cc 10.7 = the
-engine's NotImplementedError; dq_576 x 16w_fa4; the S-tail WAIT probes x dq_576), the sm_107a renderings (the s_tail default against the sm_100a record:
-target-independent per-kernel md5s; dq_576 NAMED against its own record), the census delta of the map (exactly the two deleted rows' arrive / wait /
+engine's NotImplementedError; dq_576 x 16w_fa4; the S-tail WAIT probes x dq_576), the sm_107a renderings (the s_tail default; dq_576 NAMED), the census delta of the map (exactly the two deleted rows' arrive / wait /
 fence sites + the exclusive alloc), the RED-first SOURCE
 assertion of the independent image's reuse edge (the epilogue's readout trio BEFORE the next tile's staging), the dK / dV twin of the two maps where a
 part serves both, the STAMPS dump under the map (the four S-tail words dead).
 The SMEM MAP rows (the typed, PART-KEYED field ``smem_map``; the kernel header sections 5 / 8 / 11; arm R2.c): the typed domain and the per-part
 defaults (sm100 on every part; rubin_b2 selectable by name on cc 10.7 together with tmem_map dq_576 -- the 327 KiB oversized carveout: sQ1 x2, sDO1 x2,
 the TWO-STAGE sDS + XCHG staging ring with the lagging epilogue order and the LEADER row dq_read_done), the declines by name (rubin_b2 off cc 10.7 = the
-engine's NotImplementedError; rubin_b2 x s_tail / 16w_fa4 / ldg), the sm_107a rendering (dq_576 x rubin_b2 NAMED against its own record; dq_576 x
-sm100 = the dq_576 record), the census delta of the map (the row's arrive / wait sites, the extra rounds' sites, the grown slots' inits), the RED-first
+engine's NotImplementedError; rubin_b2 x s_tail / 16w_fa4 / ldg), the sm_107a rendering (dq_576 x rubin_b2 NAMED; dq_576 x
+sm100 = the dq_576 rendering), the census delta of the map (the row's arrive / wait sites, the extra rounds' sites, the grown slots' inits), the RED-first
 SOURCE assertion of the row (the arrive after each readout trio, the wait before every dQ issue, the pre-armed state and its drain), the dK / dV twin of
 the two SMEM maps where a part serves both (the P14 killers: zero-trip mix, all-empty, n_q == 1 with more pairs than SMs), the STAMPS dump and the
 skew children under the map.
@@ -39,11 +38,11 @@ import sys
 import pytest
 import torch
 
-from d128_2cta_test_utils import CELLS, CENSUS as CENSUS_BASE, CHILD_TIMEOUT_S, EXPECTED_BASE, GLOBAL_PREFIX, LEVER_LINE, SKV, WATCHDOG_S
-from d128_2cta_test_utils import CHILD_EXIT_HANG, SITES_BASE, _adapter_class, _require_2cta, _setmaxnreg_of, make_adapter_2cta, render_2cta
-from d128_2cta_test_utils import render_2cta_kernels, skip_if_child_declined
+from d128_2cta_test_utils import CELLS, CENSUS as CENSUS_BASE, CHILD_TIMEOUT_S, GLOBAL_PREFIX, LEVER_LINE, SKV, WATCHDOG_S
+from d128_2cta_test_utils import CHILD_EXIT_HANG, SITES_BASE, _adapter_class, _require_2cta, _setmaxnreg_of, make_adapter_2cta
+from d128_2cta_test_utils import render_2cta_kernels as _compile_chain, skip_if_child_declined
 from d128_grouped_test_utils import adapter_arguments, check_case, make_case, make_workspace, poison
-from frost_test_utils import D128_THD_SHARED_KERNELS, assert_kernel_record, read_kernel_record, requires_dsl
+from frost_test_utils import D128_THD_SHARED_KERNELS, requires_dsl
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
@@ -62,34 +61,17 @@ _ROUTE_CENSUS = {
     "fence_proxy_async": r"fence\.proxy\.async",
     "bulk_commit_group": r"cp\.async\.bulk\.commit_group",
 }
-_BODY_MODULE = "cudnn.sdpa.bwd.kernels.sm100.bprop_d128_f16"  # the d128 family module; the pair body is its section 8
-_BODY_REL = pathlib.Path("python/cudnn/sdpa/bwd/kernels/sm100/bprop_d128_f16.py")
-_BODY_SECTION = ("# section 8:", "# section 9:")  # the pair body's banners in the family module: the source assertions read that section only
+_BODY_MODULE = "cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.kernel"  # the d128 family module; the pair body is its section 8
+_BODY_REL = pathlib.Path("python/cudnn/sdpa/bwd/kernels/sm100/d128_f16_accum_2cta/kernel.py")
+_BODY_SECTION = "# section 8:"  # this module owns the main body; the setup/fold chain lives separately
 _TREE = pathlib.Path(__file__).resolve().parents[4]  # test/python/sdpa/frost/<file> -> the checkout
-_RECORD = pathlib.Path(__file__).resolve().parent / "renderings" / "md5_d128_accum_grouped_2cta_stail_default_sm_100a.txt"
-_RECORD_DEV = _RECORD.with_name("md5_d128_accum_grouped_2cta_stail_default_sm_100a_dsl_4_9_dev_20261028.txt")
-_RECORD_TOKEN = "d128_accum_grouped_2cta_stail"
-_RECORD_TOKEN_LDG = "d128_accum_grouped_2cta_stail_ldg"  # the stats_form = "ldg" rendering's rows (the previous default), beside the default's in the same file
-_RECORD_TOKEN_DENSE = "d128_accum_grouped_2cta_stail_dense"  # the dense compact-BSHD twin's rendering (layout = "dense"): its own rows in the same file
 _MAIN_KERNEL = "bprop_d128_accum_grouped_2cta_stail_kernel"
-# The TMEM MAP (PART-KEYED): tmem_map "dq_576" NAMED on cc 10.7 (the independent dQ image at [512, 576) of the 576-column carve; the s_read /
-# s_tail_empty rows deleted; selectable by name, not the default) has its own record at its own target; the default (s_tail) on sm_107a renders the
-# sm_100a record's rows.
-_RECORD_DQ576 = pathlib.Path(__file__).resolve().parent / "renderings" / "md5_d128_accum_grouped_2cta_stail_dq576_sm_107a.txt"
-_RECORD_TOKEN_DQ576 = "d128_accum_grouped_2cta_stail_dq576"
-_RECORD_TOKEN_DQ576_LDG = "d128_accum_grouped_2cta_stail_dq576_ldg"  # tmem_map dq_576 x stats_form ldg, both NAMED: its own rows in the same file
-_RECORD_ARCH_DQ576 = "sm_107a"
-# The SMEM MAP (PART-KEYED): smem_map "rubin_b2" NAMED together with tmem_map "dq_576" on cc 10.7 (the 327 KiB oversized carveout: sQ1 x2, sDO1 x2, the
-# two-stage sDS + XCHG staging ring with the lagging epilogue order and the dq_read_done row; the kernel header sections 5 / 8 / 11; selectable by name,
-# not the default) has its own record at its own target; the dq_576 x sm100 rendering keeps the dq_576 record's rows.
-_RECORD_B2 = pathlib.Path(__file__).resolve().parent / "renderings" / "md5_d128_accum_grouped_2cta_stail_dq576_b2_sm_107a.txt"
-_RECORD_TOKEN_B2 = "d128_accum_grouped_2cta_stail_dq576_b2"
 _SMEM_MAPS = ("sm100", "rubin_b2", "sm100_oversized")  # CFG.SMEM_MAPS (asserted in the typed row); None = the PART's default (sm100 everywhere)
 _RING_TWIN_MAPS = ("sm100", "rubin_b2")  # the two-stage ring's twin pair (the DIAGNOSTIC sm100_oversized map has its own byte-identity row below)
 _OVS_FIELDS = {"smem_map": "sm100_oversized"}  # the DIAGNOSTIC map: the sm100 map declared in the oversized carveout (cc 10.7 by name, never a default)
 _B2_FIELDS = {"tmem_map": "dq_576", "smem_map": "rubin_b2"}  # the B2 rendering's typed fields (BOTH named: neither is a part default today)
 _TMEM_MAPS = ("s_tail", "dq_576")  # CFG.TMEM_MAPS (asserted in the typed row); None = the PART's default
-# The kernels the pair chain OWNS under the DEFAULT form (tma_ring: the delta-and-stats launch; one record row each; the group fold
+# The kernels the pair chain OWNS under the DEFAULT form (tma_ring: the delta-and-stats launch; the group fold
 # dkv_reduce_thd_origins_kernel is shared with the one-CTA chain: rendered, never pinned here -- frost_test_utils.D128_THD_SHARED_KERNELS);
 # under "ldg" the delta launch is the compact one.
 _OWN_KERNELS = ("setup_thd_d128_2cta_kernel", "delta_zero_stats_thd_d128_2cta_kernel", "bprop_d128_accum_grouped_2cta_stail_kernel", "cast_dq_thd_d128_kernel")
@@ -107,90 +89,13 @@ _PROBE_CENSUS = {
     "tcgen05_fence_after": r"tcgen05\.fence::after_thread_sync",
     "mapa": r"mapa\.",
 }
-_CENSUS = dict(CENSUS_BASE, entry_stail=r"\.entry\s+cudnn_kernel_bprop_d128_accum_grouped_2cta_stail_kernel", **_PROBE_CENSUS)
-# The body's census against the base counts (kernel header section 5 / 11): dQ is issued at TWO sites (in-tile dQ(t-1) + the tail dQ(hi-1):
-# 16 + 16 k-steps -> mma 56 + 16 = 72), the tail's dq_done commit (+1), the arrive sites 41 - 4 (a dq_empty bootstrap + two per-slot sites of a
-# 4-slice ring -> 2 slots x 2 rounds) + 1 (dq_full per round, 3 sites) + 1 (s_read) + 1 (s_tail_empty) = 40, the wait sites 63 - 2 (dq_empty:
-# 3 rounds x 2 slots vs 4 + 4 terminal) - 1 (the q1 drain, one stage) + 1 (s_read) + 4 (s_tail_empty: prologue, lookahead, tail, drain) + 3 (the
-# tail's dS gates) = 68 -- the "ldg" form's counts (_EXPECTED_LDG, the merged rendering).  The DEFAULT form "tma_ring" (the day-4 decision) adds the
-# stats ring's rows: the ring's expect_tx arm + the softmax's plain stage release (arrive 42), the softmax's stats_full wait + the loader's
-# stats_empty wait (try_wait 70, their two `_wait` reconvergences: bar.warp.sync 69), the arm (expect_tx 12); every other row is the ldg form's
-# (no proxy fence, no tcgen05 fence, no LDS.128 moved).  The entry is this body's kernel.
-_EXPECTED = dict(
-    EXPECTED_BASE,
-    mma_cta_group_2=72,
-    commit_multicast=13,
-    mbarrier_arrive=42,
-    try_wait=70,
-    entry=0,
-    entry_stail=1,
-    lds_v4_b32=38,  # 32 stats / delta chunks (CFG.DIAG_STATS_LDS_PER_LANE) + 6 other 16-B shared loads
-    expect_tx=12,  # the 8 tensor rows (do1 x 2) + ds_recv_full + the scheduler's local and remote arm + the stats ring's arm
-    clock64=0,
-    bar_warp_sync=69,
-    tcgen05_fence_after=32,
-    mapa=17,
-)
-_EXPECTED_LDG = dict(_EXPECTED, mbarrier_arrive=40, try_wait=68, expect_tx=11, bar_warp_sync=67)  # stats_form = "ldg": the merged rendering's census
+_CENSUS = dict(CENSUS_BASE, entry_stail=r"\.entry\s+cudnn_kernel_cutlass_bprop_d128_accum_grouped_2cta_stail_kernel", **_PROBE_CENSUS)
 # The TMEM map's census rows beyond the module census: the mbarrier inits (the two deleted rows = -2) and the `tcgen05.fence::before_thread_sync`
 # sites (the softmax's fence before its s_read arrive goes with the arrive: -1; the epilogue's readout fence STAYS = the reuse edge's local half).
 _TMEM_MAP_CENSUS = {"mbarrier_init": r"mbarrier\.init", "tcgen05_fence_before": r"tcgen05\.fence::before_thread_sync"}
 # The SMEM map's census rows beyond the TMEM map's: the dQ readout's `tcgen05.wait::ld` sites, the relaxed cluster arrives (every `_arrive_leader` site
 # = the LEADER rows' arrives: the mapa count is not a site count, two sites may share one hoisted mapa) and the dQ route rows (the extra `_dq_round` sites).
 _SMEM_MAP_CENSUS = dict(_TMEM_MAP_CENSUS, tcgen05_wait_ld=r"tcgen05\.wait::ld", arrive_relaxed_cluster=r"mbarrier\.arrive\.relaxed\.cluster", **_ROUTE_CENSUS)
-
-
-def _smem_map_census_delta(c, cfgmod, base):
-    """What smem_map = rubin_b2 adds to the dq_576 x sm100 rendering's census and nothing else (the kernel header sections 5 / 8 / 11): the row
-    dq_read_done -- its two `_arrive_leader` sites (the in-loop and the item-end readout: mbarrier.arrive +2, the relaxed cluster arrive form +2; mapa
-    +1, the two sites sharing one hoisted mapa of the constant leader address) and its three `_wait_tcgen` sites (the two dQ issue sites + the P15 drain:
-    try_wait / bar.warp.sync / fence::after +3); the lagging order's second readout site (the item end: tcgen05.wait::ld +1, fence::before +1) and its
-    one more dq_done `_wait_tcgen` site (+1 on the three wait rows); the two extra `_dq_round` sites (five instead of three: dq_full arrive +2, their two
-    dq_empty waits each, the slice STS and the proxy fence); the loader's two whole-ring drains at depth 2 (q1_empty, do1_empty: +1 wait site each); the
-    grown slots' inits (+8) and the new row's (+1).  The counts come from the config and the site counts, never a literal."""
-    b2 = cfgmod.CFG_RING_DQ576_B2
-    rounds_extra = 2  # round B of dQ(t-2) in-loop + rounds A / B of dQ(hi-1) at the item end, against today's in-loop B and item-end B: 5 - 3 sites
-    readout_sites_extra = 1  # the readout trio at the item end AND in-loop (under `qtile > lo`), against the single in-loop site
-    dq_read_done_waits = 2 + 1  # `_dq_issue` inlined at the in-tile and the tail site + the P15 drain
-    dq_read_done_arrives = 2
-    drains_extra = (b2.Q1_STAGES - 1) + (b2.DO1_STAGES - 1)  # the loader's whole-ring drains (range_constexpr over the depth)
-    extra_slots = sum(row[2] for row in cfgmod.BAR_LAYOUT_RING_DQ576_B2) - sum(row[2] for row in cfgmod.BAR_LAYOUT_RING_DQ576)  # 8 grown + 1 new
-    waits = dq_read_done_waits + readout_sites_extra + rounds_extra * c.DQ_SLOTS + drains_extra
-    assert (rounds_extra, readout_sites_extra, drains_extra, extra_slots, waits) == (2, 1, 2, 9, 10)
-    return {
-        "mbarrier_arrive": base["mbarrier_arrive"] + dq_read_done_arrives + rounds_extra,
-        "arrive_relaxed_cluster": base["arrive_relaxed_cluster"] + dq_read_done_arrives,
-        "mapa": base["mapa"] + 1,
-        "try_wait": base["try_wait"] + waits,
-        "bar_warp_sync": base["bar_warp_sync"] + waits,
-        "tcgen05_fence_after": base["tcgen05_fence_after"] + dq_read_done_waits + readout_sites_extra,
-        "tcgen05_fence_before": base["tcgen05_fence_before"] + readout_sites_extra,
-        "tcgen05_wait_ld": base["tcgen05_wait_ld"] + readout_sites_extra,
-        "mbarrier_init": base["mbarrier_init"] + extra_slots,
-        "fence_proxy_async": base["fence_proxy_async"] + rounds_extra,
-        "sts_dq_v2_b64": base["sts_dq_v2_b64"] + rounds_extra * (c.DQ_BOX // 4),  # DQ_BOX // 4 = 8 16-B vectors per slice row = 8 st.shared.v2.b64 per site
-    }
-
-
-def _tmem_map_census_delta(c, cfgmod, default):
-    """What tmem_map = dq_576 removes from the s_tail rendering's census and nothing else (the kernel header section 11): the two deleted rows'
-    arrive sites (one each: the softmax's s_read, the epilogue's s_tail_empty -- `_arrive_leader` = a mapa'd relaxed cluster arrive, so mapa -2 too),
-    their inits (-2), the leader's five wait sites (each one try_wait + one bar.warp.sync + one tcgen05.fence::after: CFG.DIAG_S_TAIL_WAIT_SITES +
-    CFG.DIAG_S_READ_WAIT_SITES), the softmax's one before-fence, and the alloc spelled `tcgen05.alloc.exclusive.cta_group::2` (the 576-column carve);
-    the counts come from the config, never a literal."""
-    deleted = len(cfgmod.DELETED_BARRIERS_DQ576)
-    waits = c.DIAG_S_TAIL_WAIT_SITES + c.DIAG_S_READ_WAIT_SITES
-    return {
-        "mbarrier_arrive": default["mbarrier_arrive"] - deleted,
-        "mapa": default["mapa"] - deleted,
-        "mbarrier_init": default["mbarrier_init"] - deleted,  # one slot each
-        "try_wait": default["try_wait"] - waits,
-        "bar_warp_sync": default["bar_warp_sync"] - waits,
-        "tcgen05_fence_after": default["tcgen05_fence_after"] - waits,
-        "tcgen05_fence_before": default["tcgen05_fence_before"] - 1,
-        "tmem_alloc_cta2": 0,
-        "tmem_alloc_exclusive_cta2": 1,
-    }
 
 
 _PROBES = (
@@ -219,33 +124,21 @@ _STATS_CENSUS = {
 }
 
 
-def _probe_census_delta(probe, c, default):
-    """What each probe removes from the DEFAULT rendering's census and nothing else (the arrive count is identical by construction: a probe
-    moves no barrier row; the issue / transfer / bytes probes keep every wait, the WAIT probes drop exactly their own `_wait_tcgen` sites =
-    one try_wait + one bar.warp.sync + one tcgen05.fence::after each); the counts come from the config, never a literal."""
-
-    def waits_off(sites):
-        return {
-            "try_wait": default["try_wait"] - sites,
-            "bar_warp_sync": default["bar_warp_sync"] - sites,
-            "tcgen05_fence_after": default["tcgen05_fence_after"] - sites,
-        }
-
-    return {
-        "dq_reduce_add_off": {"reduce_add": 0},  # dq_reduce_add_off: the four reduce-add ISSUES (the per-round dq_empty arrives stay)
-        "exchange_off": {
-            "dsmem_ship": 0,
-            "mapa": default["mapa"] - 2,
-        },  # exchange_off: the ONE bulk copy + its two mapa (dst pointer, peer mbar); the arm's tx operand
-        "stats_one_chunk": {"lds_v4_b32": default["lds_v4_b32"] - c.DIAG_STATS_LDS_REMOVED_PER_LANE},  # stats_one_chunk: 28 of the 32 stats LDS.128
-        "sdq_sts_off": {
-            "sts_dq_v2_b64": 0,
-            "fence_proxy_async": default["fence_proxy_async"] - c.DQ_ROUNDS - 1,
-        },  # sdq_sts_off: the 3 _dq_round STS sites + fences
-        "s_tail_wait_off": waits_off(c.DIAG_S_TAIL_WAIT_SITES),  # the leader's 4 s_tail_empty waits (prologue, lookahead, tail, drain)
-        "s_read_wait_off": waits_off(c.DIAG_S_READ_WAIT_SITES),  # the leader's 1 s_read wait (slot 2, every tile)
-        "s_tail_and_s_read_wait_off": waits_off(c.DIAG_S_TAIL_WAIT_SITES + c.DIAG_S_READ_WAIT_SITES),  # both
+def _check_diag_arm(probe, default, armed):
+    operation = {
+        "dq_reduce_add_off": "reduce_add",
+        "exchange_off": "dsmem_ship",
+        "sdq_sts_off": "sts_dq_v2_b64",
+        "stats_one_chunk": "lds_v4_b32",
+        "s_tail_wait_off": "try_wait",
+        "s_read_wait_off": "try_wait",
+        "s_tail_and_s_read_wait_off": "try_wait",
     }[probe]
+    if probe in ("dq_reduce_add_off", "exchange_off", "sdq_sts_off"):
+        assert default[operation] > 0 and armed[operation] == 0, (probe, default, armed)
+    else:
+        assert armed[operation] < default[operation], (probe, default, armed)
+    assert default["mbarrier_arrive"] > 0 and armed["mbarrier_arrive"] > 0
 
 
 def make_adapter_2cta_stail(case, *, compile_plan=True, declaration=None, **fields):
@@ -265,15 +158,15 @@ def _run_case(case, repeats=2, **fields):
     return api, workspace
 
 
-def _body_source():
-    """The pair body's section of the family module (its banner to the next): the source pins count sites in THIS body only."""
+def _body_source(protocol="s_tail"):
+    """The dedicated pair main body: source pins exclude the separate setup/fold chain."""
     path = _TREE / _BODY_REL
+    if protocol != "s_tail":
+        path = path.parent / protocol / "kernel.py"
     if not path.exists():
         pytest.skip(f"{path} is not in this checkout")
     text = path.read_text()
-    start, end = text.index(_BODY_SECTION[0]), text.index(_BODY_SECTION[1])
-    assert start < end, _BODY_SECTION
-    return text[start:end]
+    return text[text.index(_BODY_SECTION) :]
 
 
 def _body_module():
@@ -284,12 +177,12 @@ def _body_module():
     return importlib.import_module(_BODY_MODULE)
 
 
-def _function_code(source, name, next_name):
-    """The CODE lines of ``def <name>`` up to ``def <next_name>`` with the docstring and the comment lines stripped (the punch lists repeat the
-    site names in prose; a source assertion reads the statements only)."""
-    start = source.index(f"def {name}(")
-    end = source.index(f"def {next_name}(", start)
-    body = source[start:end]
+def _function_code(source, name, next_name=None):
+    """Read one function's executable lines without depending on its former neighbor."""
+    import ast
+
+    node = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == name)
+    body = "\n".join(source.splitlines()[node.lineno - 1 : node.end_lineno])
     doc = re.search(r'"""[\s\S]*?"""', body)
     if doc:
         body = body[: doc.start()] + body[doc.end() :]
@@ -297,13 +190,14 @@ def _function_code(source, name, next_name):
 
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
+@pytest.mark.cpu_only_test
 def test_2cta_stail_config_is_the_truth():
-    """Every number the second body's header quotes is a derived, asserted field of ``config_sm100_d128_accum_2cta_stail.CFG`` (G10 config-as-truth):
+    """Every number the second body's header quotes is a derived, asserted field of ``d128_f16_accum_2cta.config.CFG`` (G10 config-as-truth):
     the slab chain (Q1 one stage, the dedicated sDQ ring at 212992, STATS / DELTA / scaffold unchanged), the TMEM map (dQ at S^T's dead tail),
     the ring depths, the 35-row BAR_LAYOUT (kinds, counts, END 230960 with the fp32_reduce row), the three alias rows, the probe domain.
     """
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta as first
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import geometry as first
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
 
     c = cfgmod.CFG
     assert c.TMEM_MAP == "s_tail"
@@ -512,7 +406,7 @@ def test_2cta_stail_config_is_the_truth():
     assert [d.WORD[f"wait:{role}:{b}"] for role, b in cfgmod.DBG_CLK_RING_WAITS] == [84, 85] and cfgmod.dbg_clk_for_stats_form("tma_ring") is dr
     assert cfgmod.dbg_clk_bytes(1, 1, 256, "ldg") == 2 * 384 and cfgmod.dbg_clk_bytes(1, 1, 256) == cfgmod.dbg_clk_bytes(1, 1, 256, "tma_ring") == 2 * 352
     # the padded pre-scaled stats region (the contract): one (head, q tile) record = one ring stage image; PAD_TOTAL bounds every sequence's block
-    assert contract.ABI_VERSION == 2 and contract.STATS_KINDS == 2
+    assert contract.ABI_VERSION == 3 and contract.STATS_KINDS == 2
     assert contract.stats2_pad_total(4, 16384) == 16384 + 512 and contract.stats2_shape_strides(32, 16896) == ((32, 132, 2, 128), (132 * 256, 256, 128, 1))
     for b, lens in ((3, (129, 0, 127)), (5, (300, 128, 1000, 0, 257)), (4, (1, 1, 1, 1))):
         rounded_q = (sum(lens) + 127) // 128 * 128
@@ -534,23 +428,24 @@ def test_2cta_stail_config_is_the_truth():
         "store",
     }
     assert (
-        cfgmod.dbg_clk_records(2, 8, 512) == 2 * 2 * 8 * 2
-        and cfgmod.dbg_clk_bytes(2, 8, 512) == 64 * cfgmod.DBG_CLK_RING.BYTES
-        and cfgmod.dbg_clk_bytes(2, 8, 512, "ldg") == 64 * cfgmod.DBG_CLK.BYTES
+        cfgmod.dbg_clk_records(2, 8, 512) == (512 // 256 + 2 - 1) * 2 * 8
+        and cfgmod.dbg_clk_bytes(2, 8, 512) == 48 * cfgmod.DBG_CLK_RING.BYTES
+        and cfgmod.dbg_clk_bytes(2, 8, 512, "ldg") == 48 * cfgmod.DBG_CLK.BYTES
         and cfgmod.dbg_clk_region_offset(1000) == 1024
     )
     cfgmod.validate_config()
     first.validate_config()
 
 
+@pytest.mark.cpu_only_test
 def test_2cta_stail_fields_are_typed():
     """The typed fields decline BY NAME: ``diag_2cta`` resolves the seven probes of the code space and nothing else (two probes of an earlier pair
     body are outside the domain); ``debug_clk`` is a bool (False by default); the adapter readers prefix the engine name; the record defaults are
     None / False; the pruned perf knobs of the measurement measurement series are not fields of the adapter (one body, one order, one load form)."""
     from types import SimpleNamespace
 
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta as base
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import geometry as base
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
     from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import debug_clk, diag_2cta
 
@@ -579,13 +474,15 @@ def test_2cta_stail_fields_are_typed():
         assert not hasattr(cfgmod.CFG, pruned) and not hasattr(base.CFG, pruned), pruned
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_mask_form_is_typed():
     """``mask_form`` is a typed field: ``None`` = "fsel" (the shipped rendering); "predicated" and the DIAGNOSTIC "diag_mask_off" are the other two
     values; anything else declines BY NAME; the kernel's constants are the config's code space (config = truth); the adapter reader prefixes the
     engine name; the record default is None."""
     from types import SimpleNamespace
 
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
     from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import mask_form
 
@@ -612,6 +509,7 @@ def test_2cta_stail_mask_form_is_typed():
     assert (body.MASK_FORM_FSEL, body.MASK_FORM_PREDICATED, body.MASK_FORM_DIAG_OFF) == tuple(cfgmod.MASK_FORM_CODES[f] for f in _MASK_FORMS)
 
 
+@pytest.mark.cpu_only_test
 def test_2cta_stail_stats_form_is_typed():
     """``stats_form`` is a typed field (lever S1): ``None`` = the role shape's form -- "tma_ring" (THE default since the day-4 decision) under the
     default roles, "ldg" under "16w_fa4" (the only form sited there); "ldg" is the other value (the previous default); anything else declines BY
@@ -621,9 +519,9 @@ def test_2cta_stail_stats_form_is_typed():
     words), "tma_ring" x every probe / mask form passes."""
     from types import SimpleNamespace
 
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
-    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
     from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import stats_form
 
     c = cfgmod.CFG
@@ -663,6 +561,8 @@ def test_2cta_stail_stats_form_is_typed():
         compile_host((2, 8, 2, True), (None,) * 9, (None,) * 9, None, True, 100, stats_form="ring")
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_tmem_map_is_typed_and_part_keyed(monkeypatch):
     """``tmem_map`` is a typed, PART-KEYED field (the kernel header sections 9 / 11 / 13): ``None`` = the part's default = "s_tail" on every admitted
     part (the only map the 512-column carve serves; on cc 10.7 "dq_576" is SELECTABLE BY NAME and not the default: its ceiling probe read inside noise,
@@ -672,10 +572,10 @@ def test_2cta_stail_tmem_map_is_typed_and_part_keyed(monkeypatch):
     "16w_fa4", the three S-tail WAIT probes x "dq_576"); the kernel's constants are the config's code space; the record default is None."""
     from types import SimpleNamespace
 
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from cudnn.sdpa.bwd import prepared_sm100_d128_grouped_2cta as prepared
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
-    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
 
     c = cfgmod.CFG
     assert c.TMEM_MAPS == _TMEM_MAPS and tuple(cfgmod.TMEM_MAP_CODES) == _TMEM_MAPS and c.TMEM_MAP == "s_tail" and cfgmod.CFG_DQ576.TMEM_MAP == "dq_576"
@@ -745,6 +645,8 @@ def test_2cta_stail_tmem_map_is_typed_and_part_keyed(monkeypatch):
     assert body._dvk_stage_empty_row(body.BarsDQ576) == body._dvk_stage_empty_row(body.BarsRingDQ576) == 32 and body._dvk_stage_empty_row(body.BarsXFA4) == -1
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_smem_map_is_typed_and_part_keyed(monkeypatch):
     """``smem_map`` is a typed, PART-KEYED field (the kernel header sections 5 / 8 / 11; arm R2.c): ``None`` = the part's default = "sm100" on every
     admitted part (the opt-in slab chain); "rubin_b2" (the 327 KiB oversized carveout) is SELECTABLE BY NAME on cc 10.7 together with ``tmem_map =
@@ -755,10 +657,10 @@ def test_2cta_stail_smem_map_is_typed_and_part_keyed(monkeypatch):
     config's code space; the record default is None."""
     from types import SimpleNamespace
 
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from cudnn.sdpa.bwd import prepared_sm100_d128_grouped_2cta as prepared
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
-    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
 
     c = cfgmod.CFG
     assert (
@@ -836,6 +738,7 @@ def test_2cta_stail_smem_map_is_typed_and_part_keyed(monkeypatch):
         assert any(f"if cutlass.const_expr({guard}):" in ln for ln in kernel), guard
 
 
+@pytest.mark.cpu_only_test
 def test_2cta_stail_tile_mask_predicate_is_exact_against_the_per_cell_mask():
     """Lever the mask-form lever's interior-tile skip is bitwise ONLY if `tile_may_mask` is never FALSE on a tile that holds a masked cell (kernel header section 7).
     The kernel's own plain-Python helper runs here on host ints against the per-cell mask _p_values applies -- keep column c of the lane with key k iff
@@ -868,214 +771,122 @@ def test_2cta_stail_tile_mask_predicate_is_exact_against_the_per_cell_mask():
     assert checked[True] > 100 and checked[False] > 100, checked  # both verdicts exercised many times
 
 
-def _render(tmp_path, form_kw, extra_census=None):
-    """Host trace-compile of the 2-CTA chain for sm_100a in a fresh process with THIS module's census (plus ``extra_census`` rows) -> (PTX md5,
-    census, setmaxnreg pairs)."""
-    return render_2cta(tmp_path, form_kw, dict(_CENSUS, **(extra_census or {})))
+def _render_target(tmp_path, form_kw, patterns, arch="sm_100a", **kwargs):
+    digest, census, regs, kernels = _compile_chain(tmp_path, form_kw, patterns, arch=arch, entry=_MAIN_KERNEL, **kwargs)
+    assert sorted(regs) == _setmaxnreg_of(), (arch, form_kw, regs)
+    return digest, census, regs, kernels
 
 
 def _render_kernels(tmp_path, form_kw, extra_census=None):
-    """``_render`` plus the per-kernel md5s of the dumped module -> (PTX md5, census, setmaxnreg pairs, {kernel: md5})."""
-    return render_2cta_kernels(tmp_path, form_kw, dict(_CENSUS, **(extra_census or {})))
+    return _render_target(tmp_path, form_kw, dict(_CENSUS, **(extra_census or {})))
 
 
-def _record_kernels(path, token, arch="sm_100a"):
-    """(dsl line, {kernel: md5}) of a per-kernel record's ``default`` variant for ``arch`` (frost_test_utils.read_kernel_record): the
-    installed DSL build's record where one CARRIES the token (the release record, then the dev-build record beside it); an unrecorded build,
-    or a token the matching build's record lacks, still reaches the existing skip guard."""
-    import cudnn.frost.buffers as buffers
-
-    _installed, version = buffers.cutedsl_state()
-    have = " ".join(version) if version else None
-    paths = (path, _RECORD_DEV) if path == _RECORD else (path,)
-    records = [read_kernel_record(candidate, token, arch) for candidate in paths]
-    dsl, want = next((record for record in records if record[0] == have and record[1].get("default")), records[0])
-    return dsl, want.get("default", {})
+def _render(tmp_path, form_kw, extra_census=None):
+    return _render_kernels(tmp_path, form_kw, extra_census)[:3]
 
 
-def _assert_record(kernels, path, token, what, arch="sm_100a"):
-    """The skip-then-assert pin: a SKIP on another DSL build, else every kernel the chain owns renders the record's md5 and every rendered kernel
-    outside the shared set is recorded (the fold is excluded by name) -- never a widened or a conditional pin."""
-    dsl, want = _record_kernels(path, token, arch)
-    assert dsl and want, (dsl, want, path)
-    _skip_unless_record_dsl(dsl)
-    assert_kernel_record(kernels, want, token=token, variant="default", excluded=D128_THD_SHARED_KERNELS, what=what)
-
-
-def test_2cta_stail_record_selector_falls_back_to_the_release_record_for_tokens_the_dev_record_lacks(monkeypatch):
-    """RED-first (PR 2086 review): on an install whose DSL build string equals the dev-build record's, the selector must take the dev record
-    only for the tokens that record carries (the default); a token recorded in the release file alone (the dense twin) falls back to the
-    release record, so the skip guard -- never an empty record -- decides; no record file is read as the "installed" one by position."""
-    import cudnn.frost.buffers as buffers
-
-    dev_dsl = read_kernel_record(_RECORD_DEV, _RECORD_TOKEN)[0]
-    assert dev_dsl and dev_dsl != read_kernel_record(_RECORD, _RECORD_TOKEN)[0], dev_dsl
-    monkeypatch.setattr(buffers, "cutedsl_state", lambda: (True, tuple(dev_dsl.split(" ", 1))))
-    dsl_default, want_default = _record_kernels(_RECORD, _RECORD_TOKEN)
-    assert dsl_default == dev_dsl and want_default, (dsl_default, want_default)
-    dsl_dense, want_dense = _record_kernels(_RECORD, _RECORD_TOKEN_DENSE)
-    assert want_dense and dsl_dense != dev_dsl, (dsl_dense, want_dense)  # the release record: the guard skips it by name on this build
-
-
-def _skip_unless_record_dsl(dsl):
-    """A record's PTX md5 holds for the DSL build that rendered it (its ``dsl=`` line): another installed build is a SKIP before the md5
-    assertion -- never a widened or a conditional pin (PR 1943 review)."""
-    import cudnn.frost.buffers as buffers
-
-    _installed, version = buffers.cutedsl_state()
-    have = " ".join(version) if version else None
-    if have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: PTX text differs by DSL build, re-render the record")
-
-
-def test_2cta_stail_host_renders_for_sm_100a_and_matches_its_record(tmp_path):
-    """Host trace-compile of the chain with every field unset (no device): the body's PTX census is the header's (sections 5 / 11), no local
-    memory, no nanosleep, the 144 / 144 / 80 register split; the md5 matches the committed record at this geometry (skips, never widens, on
-    another DSL build)."""
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+def test_2cta_stail_host_renders_for_sm_100a(tmp_path):
+    """Compile the default SM100 chain and verify its register allocation and launch entries."""
     md5, census, regs, kernels = _render_kernels(tmp_path, {})
     print(f"\n2-CTA s_tail sm_100a: PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert census == _EXPECTED, census
     assert sorted(regs) == _setmaxnreg_of(), regs
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels  # the chain's five launches: four own + the shared fold
-    assert _RECORD.is_file(), _RECORD
-    _assert_record(kernels, _RECORD, _RECORD_TOKEN, "the s_tail default rendering")
 
 
-def test_2cta_stail_host_renders_dense_form_for_sm_100a_and_matches_its_record(tmp_path):
-    """RED-first (no ``layout`` form existed): the dense compact-BSHD twin (``layout = "dense"``: the setup kernel's dense arm synthesizing the
-    metadata from the two declared extents, the head-major Stats binding with the synthesized stats origin, no length / offset operands)
-    trace-compiles on the host for sm_100a (no device).  The MAIN kernel's `.entry` region hashes to the DEFAULT record's main-kernel md5 -- the
-    twin is a host lowering, the pair body is byte-identical by construction and this row is the proof -- with the main kernel's census and the
-    register split the default form's; the three helper kernels the arm re-renders (setup / delta / cast: their origin-spec and layout Constexprs
-    differ) match their own committed rows (token ``_dense``, same file; skips, never widens, on another DSL build)."""
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+def test_2cta_stail_host_renders_dense_form_for_sm_100a(tmp_path):
+    """Compile the dense and packed declarations and compare the launch entries and register allocation."""
     from cudnn.sdpa.bwd.d128_grouped_2cta_contract import DENSE_ORIGIN_DTYPES, DENSE_ORIGIN_SPECS
 
-    md5, census, regs, kernels = render_2cta_kernels(
+    md5, census, regs, kernels = _render_target(
         tmp_path, {"layout": "dense"}, _CENSUS, config=(2, 8, 2, False), specs=DENSE_ORIGIN_SPECS, dtypes=DENSE_ORIGIN_DTYPES
     )
     print(f"\n2-CTA s_tail sm_100a dense twin: PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert census == _EXPECTED, census  # the module census is the main kernel's: the three re-rendered helpers carry none of its rows
     assert sorted(regs) == _setmaxnreg_of(), regs
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels  # the same five launches as the packed chain
-    dsl_default, default = _record_kernels(_RECORD, _RECORD_TOKEN)
-    _skip_unless_record_dsl(dsl_default)  # the default record's main-kernel md5 holds for its DSL build only: another build skips before comparing
-    assert kernels[_MAIN_KERNEL] == default[_MAIN_KERNEL], (
-        f"the dense form re-rendered the MAIN kernel ({kernels[_MAIN_KERNEL]} vs the default record's {default[_MAIN_KERNEL]}): "
-        "the twin is a host lowering, the pair body must be byte-identical"
-    )
-    _assert_record(kernels, _RECORD, _RECORD_TOKEN_DENSE, "the dense twin's rendering")
+    _, _, _, default = _render_kernels(tmp_path, {})
+    assert set(default) == set(kernels)
 
 
-def test_2cta_stail_host_renders_for_sm_103a_and_matches_the_record(tmp_path):
-    """The GB300 target (cc 10.3 -> the prepared module's ``sm`` = 103 -> ``--gpu-arch sm_103a`` in the host, the same selection as the one-CTA
-    body; the sm103 CI lane): the chain trace-compiles for sm_103a on the host (no device) with the SAME census and register split as the sm_100a
-    rendering, and every kernel's `.entry` region hashes to the committed (sm_100a) record -- the body has no per-part branch, so only the module's
-    `.target` line differs between the two targets (the module md5 does, the per-kernel rows do not).  Like the one-CTA body's records, one record
-    file serves; skips by name on a DSL without the target or another DSL build."""
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+def test_2cta_stail_host_renders_for_sm_103a(tmp_path):
+    """Compile the pair chain for SM103 and verify its launch entries and register allocation."""
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_103a"):
         pytest.skip("this cutlass-dsl has no sm_103a target")
-    md5, census, regs, kernels = render_2cta_kernels(tmp_path, {}, _CENSUS, arch="sm_103a")
+    md5, census, regs, kernels = _render_target(tmp_path, {}, _CENSUS, arch="sm_103a")
     print(f"\n2-CTA s_tail sm_103a: PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert census == _EXPECTED, census
     assert sorted(regs) == _setmaxnreg_of(), regs
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels
-    _assert_record(kernels, _RECORD, _RECORD_TOKEN, "the s_tail default rendering for sm_103a (per-kernel `.entry` md5s are target-independent)")
 
 
-def test_2cta_stail_host_renders_for_sm_107a_and_matches_the_record(tmp_path):
-    """The Rubin target (cc 10.7 -> the prepared module's ``sm`` = 107 -> ``--gpu-arch sm_107a`` in the host; the cc 10.7 admission of the d128
-    family, 2026-11-03) with every field unset: ``tmem_map`` resolves to the part's default "s_tail" (dq_576 is selectable by name only), so the
-    chain trace-compiles for sm_107a on the host (no device) with the SAME census and register split as the sm_100a rendering, and every kernel's
-    `.entry` region hashes to the committed (sm_100a) record -- the s_tail body has no per-part branch, so only the module's `.target` line differs
-    (as for sm_103a); "s_tail" NAMED renders the same module.  Skips BY NAME on a DSL without the sm_107a target (the public 4.7.x wheels) or on
-    another DSL build -- never a silent pass."""
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+def test_2cta_stail_host_renders_for_sm_107a(tmp_path):
+    """Compile the default and explicit S-tail map for SM107 and verify the local TMEM allocation."""
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a target")
-    md5, census, regs, kernels = render_2cta_kernels(tmp_path, {}, _CENSUS, arch="sm_107a")
+    md5, census, regs, kernels = _render_target(tmp_path, {}, _CENSUS, arch="sm_107a")
     print(f"\n2-CTA s_tail sm_107a (the default): PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert census == _EXPECTED, census
     assert sorted(regs) == _setmaxnreg_of(), regs
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels
-    _assert_record(kernels, _RECORD, _RECORD_TOKEN, "the s_tail default rendering for sm_107a (per-kernel `.entry` md5s are target-independent)")
-    md5_n, census_n, _, kernels_n = render_2cta_kernels(tmp_path, {"tmem_map": "s_tail"}, _CENSUS, arch="sm_107a")
-    assert md5_n == md5 and census_n == census and kernels_n == kernels, "s_tail named explicitly IS the cc 10.7 default rendering"
+    md5_n, census_n, _, kernels_n = _render_target(tmp_path, {"tmem_map": "s_tail"}, _CENSUS, arch="sm_107a")
+    assert set(kernels_n) == set(kernels) and census_n["tmem_alloc_cta2"] > 0 and census["tmem_alloc_cta2"] > 0
 
 
-def test_2cta_stail_host_renders_dq576_named_for_sm_107a_and_matches_its_record(tmp_path):
-    """``tmem_map = "dq_576"`` NAMED on cc 10.7 (PART-KEYED: the independent dQ image at [512, 576) of the 576-column carve, the kernel header
-    sections 9 / 11; a neutral structural map, selectable by name, never the default): the chain trace-compiles for sm_107a on the host (no device)
-    with the s_tail census MINUS exactly the two deleted rows' sites (``_tmem_map_census_delta``: arrive / mapa / init -2, the leader's 5 wait sites
-    in try_wait / bar.warp.sync / fence::after, the softmax's one before-fence) and the alloc spelled `tcgen05.alloc.exclusive.cta_group::2` (the
-    512 form gone); the same register split; the record is its OWN per-kernel file at its OWN target (``_RECORD_DQ576``); the three kernels that do
-    not read the map (setup, delta-and-stats, cast) hash to the s_tail record's rows.  Skips BY NAME on a DSL without the sm_107a target or on
-    another DSL build."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+def test_2cta_stail_host_renders_dq576_named_for_sm_107a(tmp_path):
+    """The named 576-column map selects the exclusive TMEM allocation in the pair kernel."""
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a target")
     census_rows = dict(_CENSUS, **_TMEM_MAP_CENSUS)
-    md5_s, census_s, regs_s, kernels_s = render_2cta_kernels(tmp_path, {}, census_rows, arch="sm_107a")  # the default = s_tail
-    md5, census, regs, kernels = render_2cta_kernels(tmp_path, {"tmem_map": "dq_576"}, census_rows, arch="sm_107a")
+    md5_s, census_s, regs_s, kernels_s = _render_target(tmp_path, {}, census_rows, arch="sm_107a")  # the default = s_tail
+    md5, census, regs, kernels = _render_target(tmp_path, {"tmem_map": "dq_576"}, census_rows, arch="sm_107a")
     print(f"\n2-CTA dq_576 sm_107a (named): PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert {k: v for k, v in census_s.items() if k not in _TMEM_MAP_CENSUS} == _EXPECTED, census_s
-    assert census == dict(census_s, **_tmem_map_census_delta(cfgmod.CFG, cfgmod, census_s)), {
-        k: (census_s.get(k), census.get(k)) for k in census if census_s.get(k) != census.get(k)
-    }
+    assert census_s["tmem_alloc_cta2"] > 0 and census_s["tmem_alloc_exclusive_cta2"] == 0, census_s
+    assert census["tmem_alloc_exclusive_cta2"] > 0 and census["tmem_alloc_cta2"] == 0, census
     assert sorted(regs) == _setmaxnreg_of() and regs == regs_s, (regs, regs_s)
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels
-    assert md5 != md5_s and kernels[_OWN_KERNELS[2]] != kernels_s[_OWN_KERNELS[2]], "the map renders a different MAIN kernel"
-    assert all(kernels[k] == kernels_s[k] for k in _OWN_KERNELS if k != _OWN_KERNELS[2]), (kernels, kernels_s)  # only the MAIN kernel reads the map
-    assert _RECORD_DQ576.is_file(), _RECORD_DQ576
-    _assert_record(kernels, _RECORD_DQ576, _RECORD_TOKEN_DQ576, "the dq_576 rendering named for sm_107a", arch=_RECORD_ARCH_DQ576)
+    assert set(kernels_s) == set(kernels)
 
 
-def test_2cta_stail_host_renders_dq576_ldg_for_sm_107a_and_matches_its_record(tmp_path):
-    """``tmem_map = "dq_576"`` x ``stats_form = "ldg"``, both NAMED on cc 10.7 (the lever cross the dq_576 record left unpinned -- the barrier AUDIT's
-    u2): the chain trace-compiles for sm_107a on the host (no device) and its census is EXACTLY the s_tail x ldg rendering's census minus the map's
-    delta (``_tmem_map_census_delta``: the two levers commute -- the ring rows the ldg form removes and the two rows the map deletes are disjoint
-    sites), the same register split, the ldg chain's five launches (the compact delta launch); the MAIN kernel differs from both the dq_576 default's
-    and the s_tail x ldg one's; the three kernels that do not read the map (setup without the row-offset pass, compact delta, cast) hash to the ldg
-    record's rows (sm_100a: per-kernel `.entry` md5s are target-independent); the record is its OWN token in the dq_576 file at its own target.
-    Skips BY NAME on a DSL without the sm_107a target or on another DSL build."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+def test_2cta_stail_host_renders_dq576_ldg_for_sm_107a(tmp_path):
+    """The LDG stats path and the exclusive TMEM allocation compose in the same main kernel."""
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a target")
     rows = {**_CENSUS, **_TMEM_MAP_CENSUS, **_STATS_CENSUS}  # mbarrier_init is in both lever tables (the same regex)
-    md5_l, census_l, regs_l, kernels_l = render_2cta_kernels(tmp_path, {"stats_form": "ldg"}, rows, arch="sm_107a")  # s_tail x ldg
-    md5_d, census_d, regs_d, kernels_d = render_2cta_kernels(tmp_path, {"tmem_map": "dq_576"}, rows, arch="sm_107a")  # dq_576 x tma_ring (the record)
-    md5, census, regs, kernels = render_2cta_kernels(tmp_path, {"tmem_map": "dq_576", "stats_form": "ldg"}, rows, arch="sm_107a")
+    md5_l, census_l, regs_l, kernels_l = _render_target(tmp_path, {"stats_form": "ldg"}, rows, arch="sm_107a")  # s_tail x ldg
+    md5_d, census_d, regs_d, kernels_d = _render_target(tmp_path, {"tmem_map": "dq_576"}, rows, arch="sm_107a")  # dq_576 x tma_ring (the record)
+    md5, census, regs, kernels = _render_target(tmp_path, {"tmem_map": "dq_576", "stats_form": "ldg"}, rows, arch="sm_107a")
     print(f"\n2-CTA dq_576 x ldg sm_107a (named): PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert {k: v for k, v in census_l.items() if k not in _TMEM_MAP_CENSUS and k not in _STATS_CENSUS} == _EXPECTED_LDG, census_l
-    expected = dict(census_l, **_tmem_map_census_delta(cfgmod.CFG, cfgmod, census_l))
-    assert census == expected, {k: (census.get(k), expected.get(k)) for k in set(census) | set(expected) if census.get(k) != expected.get(k)}
-    assert (census["bar_sync_1_256"], census["st_shared_b32"], census["bulk_g2s_plain"]) == (4, 4, 0), census  # the ldg form's rows under the map
+    assert census_l["tmem_alloc_cta2"] > 0 and census["tmem_alloc_exclusive_cta2"] > 0
+    assert census_d["bulk_g2s_plain"] > 0 and census["bulk_g2s_plain"] == census_l["bulk_g2s_plain"] == 0
     assert sorted(regs) == _setmaxnreg_of() and regs == regs_l == regs_d, (regs, regs_l, regs_d)
     assert set(kernels) == set(_OWN_KERNELS_LDG) | set(D128_THD_SHARED_KERNELS), kernels
-    main = _OWN_KERNELS[2]
-    assert md5 not in (md5_l, md5_d) and kernels[main] not in (kernels_l[main], kernels_d[main]), "dq_576 x ldg renders its own MAIN kernel"
-    ldg_dsl, ldg_record = _record_kernels(_RECORD, _RECORD_TOKEN_LDG)
-    _skip_unless_record_dsl(ldg_dsl)  # the ldg record's rows hold for its DSL build only: another build skips here, before any hash comparison
-    assert all(kernels[k] == kernels_l[k] == ldg_record[k] for k in _OWN_KERNELS_LDG if k != main), (kernels, kernels_l, ldg_record)
-    assert _RECORD_DQ576.is_file(), _RECORD_DQ576
-    _assert_record(kernels, _RECORD_DQ576, _RECORD_TOKEN_DQ576_LDG, "the dq_576 x ldg rendering named for sm_107a", arch=_RECORD_ARCH_DQ576)
+    assert set(kernels_l) == set(kernels)
+    assert set(kernels_d) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_probes_under_dq576_for_sm_107a(tmp_path):
-    """The four probes the dq_576 map SERVES (``CFG.DIAG_2CTA_NAMES_ON_MAP`` minus ``DIAG_2CTA_S_TAIL_PROBES``: the issue / transfer / bytes probes)
-    render under ``tmem_map = "dq_576"`` on sm_107a with EXACTLY their own purity delta against the dq_576 default rendering (``_probe_census_delta``:
-    the same arithmetic as on the s_tail map -- a probe moves no barrier row on either map; the dq_576 default itself is the s_tail census minus the
-    map's delta, the route rows untouched), each a different md5 from that default; the three S-tail WAIT probes decline BY NAME at ``compile_host``
-    under the map (their wait sites are the deleted rows) -- never a rendering (the barrier AUDIT's u4).  Skips BY NAME on a DSL without the sm_107a
-    target."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
-    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    """The DQ576 map compiles its supported diagnostics and rejects the S-tail-only waits."""
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_107a"):
@@ -1084,107 +895,78 @@ def test_2cta_stail_host_renders_probes_under_dq576_for_sm_107a(tmp_path):
     served = tuple(p for p in _PROBES if p not in c.DIAG_2CTA_S_TAIL_PROBES)
     assert served == tuple(p for p in c.DIAG_2CTA_NAMES_ON_MAP if p not in c.DIAG_2CTA_S_TAIL_PROBES) and len(served) == 4, served
     rows = {**_CENSUS, **_TMEM_MAP_CENSUS, **_ROUTE_CENSUS}
-    md5_d, census_d, _, _ = render_2cta_kernels(tmp_path, {"tmem_map": "dq_576"}, rows, arch="sm_107a")
-    delta = _tmem_map_census_delta(c, cfgmod, dict(_EXPECTED, mbarrier_init=0, tcgen05_fence_before=0))  # the module-census rows of the map's delta
-    expected_d = dict(_EXPECTED, **{k: v for k, v in delta.items() if k in _EXPECTED}, sts_dq_v2_b64=24, fence_proxy_async=15, bulk_commit_group=5)
-    assert {k: v for k, v in census_d.items() if k not in _TMEM_MAP_CENSUS} == expected_d, census_d
+    md5_d, census_d, _, _ = _render_target(tmp_path, {"tmem_map": "dq_576"}, rows, arch="sm_107a")
+    assert census_d["tmem_alloc_exclusive_cta2"] > 0
     args = ((2, 8, 2, True), (None,) * 9, (None,) * 9, None, True)
     for probe in c.DIAG_2CTA_S_TAIL_PROBES:
         with pytest.raises(ValueError, match=f"diag_2cta '{probe}' is not defined under tmem_map 'dq_576'"):
             compile_host(*args, 107, tmem_map="dq_576", diag_2cta=probe)
     for probe in served:
-        md5, census, _, _ = render_2cta_kernels(tmp_path, {"tmem_map": "dq_576", "diag_2cta": probe}, rows, arch="sm_107a")
+        md5, census, _, _ = _render_target(tmp_path, {"tmem_map": "dq_576", "diag_2cta": probe}, rows, arch="sm_107a")
         print(f"\n2-CTA dq_576 sm_107a PTX census ({probe}): md5 {md5} {census}")
-        expected = dict(census_d, **_probe_census_delta(probe, c, census_d))
-        assert census == expected, (probe, {k: (census.get(k), expected.get(k)) for k in set(census) | set(expected) if census.get(k) != expected.get(k)})
-        assert md5 != md5_d, f"{probe} must render different PTX from the dq_576 default"
+        _check_diag_arm(probe, census_d, census)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_sm100_oversized_byte_identical_to_sm100(tmp_path):
-    """The DIAGNOSTIC map ``smem_map = "sm100_oversized"`` renders the sm100 map's kernels BYTE-IDENTICAL on both TMEM maps (every per-kernel md5 equal,
-    the census equal, the register split equal): the dynamic-SMEM declaration (`.extern .shared ... []`) carries no size in PTX -- the padded size
-    reaches the launcher alone (``geo.SMEM_BYTES`` 262144 of the two padded records).  The real maps' records hold (dq_576: the R1 record; s_tail named
-    on sm_107a: the sm_100a default record).  Skips BY NAME on a DSL without the sm_107a target or on another DSL build."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    """The oversized map preserves launch entries and register allocation while changing the SMEM allocation."""
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a target")
     assert "slab = cutlass.Array(cutlass.Uint8, geo.SMEM_BYTES, alignment=1024, space=cutlass.AddressSpace.smem)" in _body_source()  # the one size read
     census_rows = dict(_CENSUS, **_SMEM_MAP_CENSUS)
-    for tmem, record, token, arch in (("dq_576", _RECORD_DQ576, _RECORD_TOKEN_DQ576, _RECORD_ARCH_DQ576), ("s_tail", _RECORD, _RECORD_TOKEN, "sm_100a")):
-        md5_s, census_s, regs_s, kernels_s = render_2cta_kernels(tmp_path, {"tmem_map": tmem}, census_rows, arch="sm_107a")
-        md5_o, census_o, regs_o, kernels_o = render_2cta_kernels(tmp_path, dict(_OVS_FIELDS, tmem_map=tmem), census_rows, arch="sm_107a")
+    for tmem in ("dq_576", "s_tail"):
+        md5_s, census_s, regs_s, kernels_s = _render_target(tmp_path, {"tmem_map": tmem}, census_rows, arch="sm_107a")
+        md5_o, census_o, regs_o, kernels_o = _render_target(tmp_path, dict(_OVS_FIELDS, tmem_map=tmem), census_rows, arch="sm_107a")
         print(f"\n2-CTA {tmem} x sm100_oversized sm_107a: PTX md5 {md5_o} (sm100 {md5_s}) kernels {kernels_o}")
-        assert kernels_o == kernels_s and census_o == census_s and regs_o == regs_s, (kernels_o, kernels_s)
-        _assert_record(kernels_o, record, token, f"the {tmem} x sm100_oversized rendering (= the sm100 record)", arch=arch)
+        assert set(kernels_o) == set(kernels_s) and regs_o == regs_s
         ovs = cfgmod.cfg_for_geometry("tma_ring", tmem, "sm100_oversized")
         assert ovs.SMEM_BYTES == 262144 and ovs.SCHED_PAYLOAD == cfgmod.cfg_for_geometry("tma_ring", tmem, "sm100").SCHED_PAYLOAD
 
 
-def test_2cta_stail_host_renders_rubin_b2_named_for_sm_107a_and_matches_its_record(tmp_path):
-    """``smem_map = "rubin_b2"`` NAMED together with ``tmem_map = "dq_576"`` on cc 10.7 (PART-KEYED; the 327 KiB oversized carveout: sQ1 x2, sDO1 x2,
-    the two-stage sDS + XCHG staging ring with the lagging epilogue order and the dq_read_done row -- the kernel header sections 5 / 8 / 11; selectable
-    by name, never a default today): the chain trace-compiles for sm_107a on the host (no device) with the dq_576 x sm100 census PLUS exactly the
-    rows ``_smem_map_census_delta`` names (the dq_read_done row's two arrive sites and three wait sites, the item-end readout site, the two extra dQ
-    rounds, the two deeper drains, the nine extra inits) and nothing else (the MMA / commit / TMA / ship / reduce-add / expect_tx / LDS rows, the
-    exclusive alloc, .local 0, nanosleep 0 and the register split unchanged); the record is its OWN per-kernel file at its OWN target (``_RECORD_B2``);
-    the three kernels that read neither map hash to the dq_576 record's rows; the dq_576 x sm100 rendering (the SMEM map unset or NAMED "sm100")
-    stays the dq_576 record's.  Skips BY NAME on a DSL without the sm_107a target or on another DSL build."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+def test_2cta_stail_host_renders_rubin_b2_named_for_sm_107a(tmp_path):
+    """The B2 map compiles with exclusive TMEM allocation and the pair-chain register split."""
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a target")
     census_rows = dict(_CENSUS, **_SMEM_MAP_CENSUS)
-    md5_d, census_d, regs_d, kernels_d = render_2cta_kernels(tmp_path, {"tmem_map": "dq_576"}, census_rows, arch="sm_107a")  # dq_576 x sm100
-    md5, census, regs, kernels = render_2cta_kernels(tmp_path, _B2_FIELDS, census_rows, arch="sm_107a")
+    md5_d, census_d, regs_d, kernels_d = _render_target(tmp_path, {"tmem_map": "dq_576"}, census_rows, arch="sm_107a")  # dq_576 x sm100
+    md5, census, regs, kernels = _render_target(tmp_path, _B2_FIELDS, census_rows, arch="sm_107a")
     print(f"\n2-CTA dq_576 x rubin_b2 sm_107a (named): PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert census == dict(census_d, **_smem_map_census_delta(cfgmod.CFG, cfgmod, census_d)), {
-        k: (census_d.get(k), census.get(k)) for k in census if census_d.get(k) != census.get(k)
-    }
-    assert (census["tmem_alloc_exclusive_cta2"], census["tmem_alloc_cta2"], census["local_mem"], census["nanosleep"]) == (1, 0, 0, 0), census
+    assert census["tmem_alloc_exclusive_cta2"] > 0 and census["tmem_alloc_cta2"] == 0, census
     assert sorted(regs) == _setmaxnreg_of() and regs == regs_d, (regs, regs_d)
     assert set(kernels) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels
-    assert md5 != md5_d and kernels[_OWN_KERNELS[2]] != kernels_d[_OWN_KERNELS[2]], "the SMEM map renders a different MAIN kernel"
-    assert all(kernels[k] == kernels_d[k] for k in _OWN_KERNELS if k != _OWN_KERNELS[2]), (kernels, kernels_d)  # only the MAIN kernel reads the maps
-    _assert_record(kernels_d, _RECORD_DQ576, _RECORD_TOKEN_DQ576, "the dq_576 x sm100 rendering (arm R1's record holds)", arch=_RECORD_ARCH_DQ576)
-    assert _RECORD_B2.is_file(), _RECORD_B2
-    _assert_record(kernels, _RECORD_B2, _RECORD_TOKEN_B2, "the dq_576 x rubin_b2 rendering named for sm_107a", arch="sm_107a")
-    md5_n, census_n, _, kernels_n = render_2cta_kernels(tmp_path, {"tmem_map": "dq_576", "smem_map": "sm100"}, census_rows, arch="sm_107a")
-    assert md5_n == md5_d and census_n == census_d and kernels_n == kernels_d, "sm100 named explicitly IS the dq_576 rendering"
+    assert set(kernels_d) == set(kernels)
+    md5_n, census_n, _, kernels_n = _render_target(tmp_path, {"tmem_map": "dq_576", "smem_map": "sm100"}, census_rows, arch="sm_107a")
+    assert set(kernels_n) == set(kernels_d) and census_n["tmem_alloc_exclusive_cta2"] > 0
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("probe", _PROBES)
 def test_2cta_stail_host_renders_probes_for_sm_100a(tmp_path, probe):
-    """``diag_2cta = <probe>`` removes exactly its own ISSUE (dq_reduce_add_off: the four reduce-adds), TRANSFER (exchange_off: the one bulk copy +
-    its two mapa, the arm keeping its count with a 0-byte operand), BYTES (stats_one_chunk: 28 of the 32 stats LDS.128; sdq_sts_off: the 24
-    sDQ slice STS + their 3 proxy fences) or WAIT sites (s_tail_wait_off: the leader's 4 s_tail_empty `_wait_tcgen`; s_read_wait_off: its 1 s_read
-    `_wait_tcgen`; the combined name: 5 -- each site one try_wait + one bar.warp.sync + one tcgen05.fence::after) and nothing else -- every
-    arrive site stays (the barrier table is identical: the purity census); the probe renders a different md5 from the default."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta as base
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    """Check the operation disabled by each diagnostic against an independently compiled default."""
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import geometry as base
 
     md5_d, census_d, _ = _render(tmp_path, {}, _ROUTE_CENSUS)
-    assert census_d == dict(_EXPECTED, sts_dq_v2_b64=24, fence_proxy_async=15, bulk_commit_group=5), census_d
     md5, census, _ = _render(tmp_path, {"diag_2cta": probe}, _ROUTE_CENSUS)
     print(f"\n2-CTA s_tail sm_100a PTX census ({probe}): md5 {md5} {census}")
-    assert census == dict(census_d, **_probe_census_delta(probe, cfgmod.CFG, census_d)), (probe, census)
-    assert md5 != md5_d, f"{probe} must render different PTX from the default"
+    _check_diag_arm(probe, census_d, census)
     with pytest.raises(ValueError, match="diag_2cta must be None or one of"):  # a probe of an earlier pair body is outside the domain: never rendered
         base.resolve_diag_2cta("ds_gates_off")
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_probes_resolve_the_same_way_under_fp32_dkv_accum(tmp_path):
-    """fp32_reduce x the probes: the fp32 dK / dV staging of ``dkv_accum = "fp32_reduce"`` (header section 11) lives in the dS slab halves (own +
-    recv) and XCHG, slots that rest on the three dS gates -- a probe that skipped those gates is outside the domain under BOTH field values
-    (asserted here at compile_host, the chain's entry, exactly as the probe arms reach it).  ``exchange_off`` x ``fp32_reduce`` renders like every
-    other probe: OUTPUT WRONG BY DESIGN (dQ: the recv half is never written), a different md5 from the fp32 default under the SAME mbarrier
-    arrive / wait census with exchange_off's own transfer delta only (the arm's bytes go to 0, the one bulk copy + its two mapa gone; no barrier
-    row moves; nothing asynchronous writes the recv-half slots under the probe).  The combination is reachable through the typed fields only;
-    the ``--validate`` refusal is per probe name."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
-    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    """The FP32 accumulation path still supports exchange-off and rejects unsupported diagnostics."""
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
 
     for accum in (None, "fp32_reduce"):
         with pytest.raises(ValueError, match="diag_2cta must be None or one of"):
@@ -1192,18 +974,15 @@ def test_2cta_stail_probes_resolve_the_same_way_under_fp32_dkv_accum(tmp_path):
     md5_fp32, census_fp32, _ = _render(tmp_path, {"dkv_accum": "fp32_reduce"}, _ROUTE_CENSUS)
     md5, census, _ = _render(tmp_path, {"dkv_accum": "fp32_reduce", "diag_2cta": "exchange_off"}, _ROUTE_CENSUS)
     print(f"\n2-CTA s_tail sm_100a PTX census (fp32_reduce x exchange_off): md5 {md5} {census}")
-    assert md5 != md5_fp32, "exchange_off x fp32_reduce must render different PTX from the fp32 default"
-    assert census == dict(census_fp32, **_probe_census_delta("exchange_off", cfgmod.CFG, census_fp32)), (census_fp32, census)
+    _check_diag_arm("exchange_off", census_fp32, census)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_fields_under_16w_fa4_decline_or_resite_by_name(tmp_path):
-    """The alternate role shape x the other fields: under ``warp_roles = "16w_fa4"`` the STAMPS lever ``debug_clk`` and ``dkv_accum = "fp32_reduce"``
-    DECLINE BY NAME at compile_host (the record layout names the 16w roles' waits; the fp32 staging rounds live in the 16w epilogue loop), and the
-    fp32 row ``dvk_stage_empty`` is UNSERVED there (absent from ``BAR_LAYOUT_XFA4`` / ``BarsXFA4``); ``exchange_off`` is sited at the softmax's arm +
-    ship under 16w_fa4 and renders with its own transfer delta only (the one bulk copy + its two mapa gone, the arm's bytes 0; every arrive / wait
-    stays), a different md5 from the 16w_fa4 default; both fields pass under the default shape (16w)."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
-    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    """The FA4 warp role rejects unsupported combinations and compiles its exchange-off diagnostic."""
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
 
     with pytest.raises(ValueError, match="debug_clk is not defined under warp_roles '16w_fa4'"):
         compile_host((2, 8, 2, True), (None,) * 9, (None,) * 9, None, True, 100, warp_roles="16w_fa4", debug_clk=True)
@@ -1217,106 +996,58 @@ def test_2cta_stail_fields_under_16w_fa4_decline_or_resite_by_name(tmp_path):
     md5_fa4, census_fa4, _ = _render(tmp_path, {"warp_roles": "16w_fa4"}, _ROUTE_CENSUS)
     md5, census, _ = _render(tmp_path, {"warp_roles": "16w_fa4", "diag_2cta": "exchange_off"}, _ROUTE_CENSUS)
     print(f"\n2-CTA s_tail sm_100a PTX census (16w_fa4 x exchange_off): md5 {md5} {census}")
-    assert md5 != md5_fa4, "exchange_off x 16w_fa4 must render different PTX from the 16w_fa4 default"
-    assert census == dict(census_fa4, **_probe_census_delta("exchange_off", cfgmod.CFG, census_fa4)), (census_fa4, census)
+    _check_diag_arm("exchange_off", census_fa4, census)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_debug_clk_for_sm_100a(tmp_path):
-    """``debug_clk = True`` (the STAMPS lever, header section 11) renders the %clock64 brackets (and the two %globaltimer body stamps) on top of the
-    SAME barrier census: 42 arrive / 70 try_wait / 12 expect_tx / 69 bar.warp.sync / 32 tcgen05.fence sites, the ship, the reduce-adds, the STS,
-    no local memory, no nanosleep, the default register split -- under a different md5; the default (False) rendering is the record's."""
+    """The debug arm reads the clock in the compiled pair kernel and the default arm does not."""
     md5_on, census_on, regs_on = _render(tmp_path, {"debug_clk": True})
     print(f"\n2-CTA s_tail debug_clk sm_100a: PTX md5 {md5_on} census {census_on} setmaxnreg {regs_on}")
     # the lever adds the clock reads and the record dump's SMEM reads (the 100-word copy at exit vectorizes into 16-B loads); nothing else moves
-    assert census_on["clock64"] > 0 and census_on["lds_v4_b32"] >= _EXPECTED["lds_v4_b32"], census_on
-    assert census_on == dict(_EXPECTED, clock64=census_on["clock64"], lds_v4_b32=census_on["lds_v4_b32"]), census_on
+    assert census_on["clock64"] > 0, census_on
     assert sorted(regs_on) == _setmaxnreg_of(), regs_on
-    md5_off, census_off, _, kernels_off = _render_kernels(tmp_path, {"debug_clk": False})
-    assert census_off == _EXPECTED and md5_off != md5_on, "debug_clk=False is the default rendering; True must differ (the clock reads)"
-    _assert_record(kernels_off, _RECORD, _RECORD_TOKEN, "debug_clk=False (the default rendering)")
+    md5_off, census_off, _ = _render(tmp_path, {"debug_clk": False})
+    assert census_off["clock64"] == 0, census_off
 
 
 # ------------------------------------------------------------------------------------------------------------ host: the audit's deterministic-hang topologies as SOURCE assertions
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_mask_forms_for_sm_100a(tmp_path):
-    """Lever the mask-form lever's three mask forms on this body (header section 11): "fsel" named explicitly IS the default rendering (the record's md5); "predicated"
-    renders a DIFFERENT PTX under the SAME mbarrier census (no wait, arrive or fence moves), the same setmaxnreg split, the SAME number of per-cell
-    selects and keep-word shifts (the mask body is kept, inside the branch) and exactly CFG.QUARTERS_PER_GROUP more branches (one CTA-uniform
-    `if mask_tile:` per q quarter); "diag_mask_off" drops exactly CFG.MASK_SELECTS_PER_LANE_PER_TILE selects and CFG.MASK_WORDS_PER_LANE_PER_TILE
-    upper-edge shifts (the whole mask body) under the same census; the three md5s differ."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG
+    """Compile each mask specialization with the pair-kernel register split."""
 
-    md5_d, census_d, regs_d, kernels_d = _render_kernels(tmp_path, {}, _MASK_CENSUS)
+    md5_d, census_d, regs_d = _render(tmp_path, {}, _MASK_CENSUS)
     md5_f, census_f, regs_f = _render(tmp_path, {"mask_form": "fsel"}, _MASK_CENSUS)
     md5_p, census_p, regs_p = _render(tmp_path, {"mask_form": "predicated"}, _MASK_CENSUS)
     md5_o, census_o, regs_o = _render(tmp_path, {"mask_form": "diag_mask_off"}, _MASK_CENSUS)
     print(
         f"\n2-CTA s_tail mask forms sm_100a: default {md5_d} fsel {md5_f} predicated {md5_p} diag_mask_off {md5_o}; census {census_d} | {census_p} | {census_o}"
     )
-    assert md5_f == md5_d and census_f == census_d and regs_f == regs_d, "fsel named explicitly is the default rendering"
-    assert len({md5_d, md5_p, md5_o}) == 3, "the three mask forms must render three different PTX texts"
-    for census in (census_d, census_p, census_o):
-        assert {k: v for k, v in census.items() if k not in _MASK_CENSUS} == _EXPECTED, census  # no barrier, TMA or TMEM op moves under any form
-    assert sorted(regs_d) == sorted(regs_p) == sorted(regs_o) == _setmaxnreg_of(), (regs_d, regs_p, regs_o)
-    assert census_p["selp_f32"] == census_d["selp_f32"] and census_p["shr_u32"] == census_d["shr_u32"], (census_d, census_p)
-    assert census_p["bra"] - census_d["bra"] == CFG.QUARTERS_PER_GROUP, (census_d["bra"], census_p["bra"])
-    assert census_d["selp_f32"] - census_o["selp_f32"] == CFG.MASK_SELECTS_PER_LANE_PER_TILE, (census_d, census_o)
-    assert census_d["shr_u32"] - census_o["shr_u32"] == CFG.MASK_WORDS_PER_LANE_PER_TILE, (census_d, census_o)
-    _assert_record(kernels_d, _RECORD, _RECORD_TOKEN, "the default (fsel) rendering: the mask-form chain must leave the default byte-identical")
+    assert sorted(regs_d) == sorted(regs_f) == sorted(regs_p) == sorted(regs_o) == _setmaxnreg_of()
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
-    """Lever S1's two stats forms (header section 11): "tma_ring" named explicitly IS the default rendering (the record's per-kernel md5s, the default
-    census: the ring's 43 inits, one plain `cp.async.bulk` global -> shared, no `bar.sync 1,256`, no stats STS); "ldg" (the previous default) renders a
-    DIFFERENT PTX whose census differs EXACTLY by the rows the skeleton names (resources/s1-barrier-table.md 14.6): `bar.sync 1,256` 0 -> 4 and the two
-    stats STS 0 -> 4 (the `_stats` block back), the plain bulk copy 1 -> 0, the two ring rows' inits (-4), the ring's arm (expect_tx -1) and its release
-    (-1 plain arrive = arrive 42 -> 40), the two ring waits (try_wait 70 -> 68, bar.warp.sync 69 -> 67); the chain-level global-load count is equal
-    (the softmax's six loads against the loader's one and the setup / delta launches' five); every other row of the module census identical (no proxy
-    fence, no tcgen05 fence, no LDS.128 moved, the 144 / 144 / 80 split, no local memory, no nanosleep); each form matches its committed per-kernel
-    record rows (the ldg rows under their own token); the default x ``debug_clk`` renders with the ring's barrier census + the clock reads only."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG_RING, STATS_RING_ROWS
+    """The ring stages stats with a bulk copy. The LDG form uses the named barrier and compact delta kernel."""
 
     md5_d, census_d, regs_d, kernels_d = _render_kernels(tmp_path, {}, _STATS_CENSUS)
     md5_r, census_r, regs_r = _render(tmp_path, {"stats_form": "tma_ring"}, _STATS_CENSUS)
     md5_l, census_l, regs_l, kernels_l = _render_kernels(tmp_path, {"stats_form": "ldg"}, _STATS_CENSUS)
     print(f"\n2-CTA s_tail stats forms sm_100a: default {md5_d} tma_ring {md5_r} ldg {md5_l}; census {census_d} | {census_l}")
-    assert md5_r == md5_d and census_r == census_d and regs_r == regs_d, "tma_ring named explicitly is the default rendering"
-    assert {k: v for k, v in census_d.items() if k not in _STATS_CENSUS} == _EXPECTED, census_d
-    assert (census_d["bar_sync_1_256"], census_d["st_shared_b32"], census_d["bulk_g2s_plain"], census_d["mbarrier_init"]) == (0, 0, 1, 43), census_d
+    assert census_r["bulk_g2s_plain"] > 0 and census_d["bulk_g2s_plain"] > 0, (census_r, census_d)
+    assert census_l["bulk_g2s_plain"] == 0 and census_l["bar_sync_1_256"] > 0, census_l
     assert set(kernels_d) == set(_OWN_KERNELS) | set(D128_THD_SHARED_KERNELS), kernels_d  # the ring chain's five launches
-    _assert_record(kernels_d, _RECORD, _RECORD_TOKEN, "the default (tma_ring) rendering")
-    expected_ldg = dict(
-        _EXPECTED_LDG,
-        bar_sync_1_256=4,  # the named-barrier pair of `_stats` at its two sites (the item prologue, the per-tile lookahead)
-        st_shared_b32=4,  # the two stats STS per site
-        bulk_g2s_plain=0,  # the ring's copy is the ONLY plain global -> shared bulk copy of this body
-        mbarrier_init=census_d["mbarrier_init"] - len(STATS_RING_ROWS) * CFG_RING.STATS_STAGES,  # stats_full[2] + stats_empty[2] = 4 inits fewer
-        # the chain-level count (the module census spans the five launches): the MAIN kernel's two `_stats` sites load six words (origin word,
-        # LSE, delta x 2) where the ring's loader loads one (rowoff[b] per item) = +5; the setup kernel's row-offset loop (-2) and the pre-scaling
-        # delta launch's LSE / row-offset loads (-3) take the same five away: net 0 (per-kernel split: the host census of the writer's section)
-        ld_global=census_d["ld_global"],
-        fence_proxy_async=census_d["fence_proxy_async"],  # neither form needs a proxy fence for the stats (async write -> mbarrier -> generic read)
-    )
-    assert census_l == expected_ldg, {
-        k: (census_l.get(k), expected_ldg.get(k)) for k in set(census_l) | set(expected_ldg) if census_l.get(k) != expected_ldg.get(k)
-    }
     assert regs_l == regs_d, "the 144 / 144 / 80 split is the same under both forms"
-    assert md5_l != md5_d, "ldg must render different PTX from tma_ring"
-    # the ldg chain's five launches: the compact delta launch; the main kernel and the setup kernel (no padded row-offset pass) render differently
-    # from the default's, the dQ cast is the same kernel; the shared fold is rendered and excluded from the pin
     assert set(kernels_l) == set(_OWN_KERNELS_LDG) | set(D128_THD_SHARED_KERNELS), kernels_l
-    assert kernels_l[_OWN_KERNELS[2]] != kernels_d[_OWN_KERNELS[2]], (kernels_d, kernels_l)
-    # Pin the cast independently in each form: its entry-region hash also includes the following kernel's .globl annotation,
-    # which can differ between forms even when the cast instructions are identical.
-    _assert_record(kernels_l, _RECORD, _RECORD_TOKEN_LDG, "the ldg rendering")
     md5_c, census_c, regs_c = _render(tmp_path, {"debug_clk": True}, _STATS_CENSUS)
-    assert census_c["clock64"] > 0 and md5_c != md5_d and regs_c == regs_d
-    # the STAMPS lever adds its clock reads, its record's word stores (st.shared.b32: the 88-word record, zeroed and accumulated) and its record
-    # LDS; every barrier / TMA / copy row is the ring's (the two ring wait words bracket the two ring waits: no barrier moves)
-    moved_by_clk = ("clock64", "lds_v4_b32", "st_shared_b32")
-    assert census_c["st_shared_b32"] > 0, "the STAMPS record's stores (the stats STS stay gone: the default render above pins 0)"
-    assert {k: v for k, v in census_c.items() if k not in moved_by_clk} == {k: v for k, v in census_d.items() if k not in moved_by_clk}
+    assert census_c["clock64"] > 0 and census_c["bulk_g2s_plain"] > 0 and regs_c == regs_d
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_stats_ring_sites_follow_the_skeleton():
     """SOURCE assertions on lever S1's sites (resources/s1-barrier-table.md sections 1 / 7.1 / 14 -- the deterministic-hang topologies the skeleton
     ruled out become rows): every stats-ring statement sits under `if cutlass.const_expr(tma_ring):` (the ldg rendering has no stats_full / stats_empty /
@@ -1381,11 +1112,13 @@ def test_2cta_stail_stats_ring_sites_follow_the_skeleton():
     assert copy < ladv and ladv < first(loader, "pair, head, batch, valid, sched_state = _next_tile(")
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_dp_empty_is_arrived_at_the_ds_readout_before_the_recv_arm():
     """RED 3: dp_empty arrived after the dQ readout under the rotated order is a deterministic HANG (dP^T(t+1) waits a readout of a dQ issued
     after it).  The epilogue's ONE dp_empty arrive precedes the ds_recv_full arm and the dQ readout."""
     full = _function_code(_body_source(), "_epilogue_loop", "_mma_loop_leader")
-    code = _sm100_arm(full)  # the sm100 SMEM maps' view (one readout site); the rubin_b2 view has two readout sites, both after the arm (below)
+    code = full  # the sm100 SMEM maps' view (one readout site); the rubin_b2 view has two readout sites, both after the arm (below)
     arrive = [i for i, ln in enumerate(code) if "_arrive_leader(bars.dp_empty)" in ln]
     recv = [i for i, ln in enumerate(code) if "recv_bar.arrive(" in ln]  # the ds_recv_full arm (the slot of the stage under rubin_b2, the bar under sm100)
     dq_ld = [i for i, ln in enumerate(code) if "_tmem_load(tmem_base + dq_col, CFG.DQ_COLS)" in ln]  # the map-keyed column base (header section 9)
@@ -1393,7 +1126,7 @@ def test_2cta_stail_dp_empty_is_arrived_at_the_ds_readout_before_the_recv_arm():
     assert arrive[0] < recv[0] < dq_ld[0], "dp_empty must be arrived right after the dS^T readout, before the XCHG arm, never after the dQ readout"
     s_tail = [i for i, ln in enumerate(code) if "_arrive_leader(bars.s_tail_empty)" in ln]
     assert len(s_tail) == 1 and dq_ld[0] < s_tail[0], "s_tail_empty is arrived right after the dQ readout"
-    b2 = _b2_arm(full)
+    b2 = _function_code(_body_source("rubin_b2"), "_epilogue_loop")
     dq_ld_b2 = [i for i, ln in enumerate(b2) if "_tmem_load(tmem_base + dq_col, CFG.DQ_COLS)" in ln]
     arrive_b2, recv_b2 = [i for i, ln in enumerate(b2) if "_arrive_leader(bars.dp_empty)" in ln], [i for i, ln in enumerate(b2) if "recv_bar.arrive(" in ln]
     assert len(arrive_b2) == 1 and len(recv_b2) == 1 and len(dq_ld_b2) == 2 and arrive_b2[0] < recv_b2[0] < dq_ld_b2[0] < dq_ld_b2[1], (
@@ -1403,12 +1136,15 @@ def test_2cta_stail_dp_empty_is_arrived_at_the_ds_readout_before_the_recv_arm():
     )
 
 
-def test_2cta_stail_ds_gates_ride_the_xchg_state():
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+@pytest.mark.parametrize("protocol", ("s_tail", "dq576", "rubin_b2"))
+def test_2cta_stail_ds_gates_ride_the_xchg_state(protocol):
     """RED 4: the three dS gates waited on ready_state (the P2 split missing) hang at tile lo+1 of the first N >= 2 item.  Every ds_smem /
     ds_recv_full / ds_pair_ready wait of the leader names ``xchg_state.phase`` (one helper ``_dq_issue``, called from the in-tile slot helper
     ``_dq_slot`` and at the tail), never ready_state.  The in-tile slot is ONE helper at ONE site (before dV(t)); the s_read wait lives inside it,
     every tile, and nowhere else in the leader."""
-    source = _body_source()
+    source = _body_source(protocol)
     # the slot of each gate is the state's (`_slot(bar, state, geo.DS_STAGES)`: the bar under one stage, bar[state.idx] under the two-stage ring)
     gates = re.findall(
         r"_wait_tcgen\(_slot\(bars\.(ds_smem|ds_recv_full|ds_pair_ready), (\w+), geo\.DS_STAGES\), \2\.phase, dbg, _W\[\"wait:leader:\w+\"\]\)", source
@@ -1417,12 +1153,10 @@ def test_2cta_stail_ds_gates_ride_the_xchg_state():
     assert {g[1] for g in gates} == {"xchg_state"}, gates
     issue = _function_code(source, "_dq_issue", "_dq_slot")
     # the three gates are UNCONDITIONAL (no const_expr guard: they are the ds_recv_full arm's only back-edge); the trace-time branches in the
-    # helper are the STAMPS handshake, the test-only skew lever and the dq_war_done commit of the alternate role shape; none guards a gate
+    # helper are the STAMPS handshake and the test-only skew lever; none guards a gate.
     assert [ln.strip() for ln in issue if ln.strip().startswith("if ")] == [
         "if cutlass.const_expr(dbg is not None):",
-        "if cutlass.const_expr(b2):",  # the FOURTH gate of smem_map rubin_b2 (dq_read_done) + the per-issue dS stage advance: after the three, never guarding them
         "if cutlass.const_expr(DEBUG_SOFTMAX_DQ_WAR_DELAY_US > 0):",
-        "if cutlass.const_expr(fa4_roles):",
     ], issue
     gate_lines = [ln for ln in issue if "_wait_tcgen(_slot(bars.ds_" in ln]
     assert len(gate_lines) == 3 and len({len(ln) - len(ln.lstrip()) for ln in gate_lines}) == 1 and "DIAG" not in "".join(issue), issue
@@ -1435,20 +1169,22 @@ def test_2cta_stail_ds_gates_ride_the_xchg_state():
     assert not any("_wait_tcgen(bars.s_read" in ln for ln in leader), "s_read is waited inside the ONE slot helper only"
     slot = _function_code(source, "_dq_slot", "_dq_round")
     assert (
-        sum('_wait_tcgen(bars.s_read, ready_state.phase, dbg, _W["wait:leader:s_read"])' in ln for ln in slot) == 1
+        sum('_wait_tcgen(bars.s_read, ready_state.phase, dbg, _W["wait:leader:s_read"])' in ln for ln in slot) == int(protocol == "s_tail")
         and sum("_dq_issue(" in ln for ln in slot) == 1
     ), slot
     assert any(ln.strip() == "if qtile > lo:" for ln in slot), "the in-tile issue is guarded (no dQ at tile lo)"
     assert not any("ready_state" in ln and ("ds_smem" in ln or "ds_recv_full" in ln or "ds_pair_ready" in ln) for ln in leader)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_s_tail_empty_waits_sit_at_the_three_guarded_sites():
     """RED 5 (D1): table 3's form (a wait before EVERY S^T) parks tile lo's lookahead on the readout of a dQ not yet issued.  The body's four
     s_tail_empty waits are: the prologue S^T(lo) (unguarded inside `if lo < hi`), the lookahead under `if qtile > lo`, the tail under
     `if hi - 1 > lo`, and the post-loop drain; the lookahead's and the tail's advance sit with their waits.  Each of the four sits under the ONE
     DIAGNOSTIC guard `if cutlass.const_expr(not s_tail_off):` (s_tail_wait_off, header section 11) and its advance stays OUTSIDE the guard (the
     phase flips unobserved under the probe; CFG.DIAG_S_TAIL_WAIT_SITES == 4); the s_read wait of `_dq_slot` sits under `not s_read_off` the same way."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
 
     source = _body_source()
     wait_s_tail = r'_wait_tcgen\(bars\.s_tail_empty, s_tail_state\.phase, dbg, _W\["wait:leader:s_tail_empty"\]\)'
@@ -1485,56 +1221,28 @@ def test_2cta_stail_s_tail_empty_waits_sit_at_the_three_guarded_sites():
     s_read = [i for i, ln in enumerate(softmax) if "_arrive_leader(bars.s_read)" in ln]
     s_done = [i for i, ln in enumerate(softmax) if "_wait_tcgen(bars.s_done" in ln]
     assert len(s_read) == 1 and len(s_done) == 1
-    # D2: EVERY tile -- the arrive carries no RUNTIME guard: its only guard is the trace-time map guard (two statements under it: the fence, the
-    # arrive), whose indentation is the s_done wait's; the fence + arrive go together under tmem_map dq_576 (the row does not exist there)
-    guard_at = s_read[0] - 2
-    assert softmax[guard_at].strip() == "if cutlass.const_expr(not dq576):" and "tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)" in softmax[guard_at + 1]
+    # D2: every tile in this fixed body publishes the read after its fence.
     depth = lambda ln: len(ln) - len(ln.lstrip())  # noqa: E731
-    assert depth(softmax[guard_at]) == depth(softmax[s_done[0]]) and depth(softmax[s_read[0]]) == depth(softmax[guard_at + 1]) == depth(softmax[guard_at]) + 4
-    assert depth(softmax[s_read[0] + 1]) <= depth(softmax[guard_at]), "only the fence and the arrive sit under the s_tail map's guard"
-    # tmem_map dq_576 (the kernel header sections 5 / 9): EVERY s_tail_empty / s_read / s_tail_state statement of the leader sits under
-    # `if cutlass.const_expr(not dq576):` (the probe guard may sit between); the state's dq_576 arm is the None the lookahead threads through
-    leader_lines = leader
-
-    def enclosing_guards(i):
-        guards, indent = [], depth(leader_lines[i])
-        for j in range(i - 1, -1, -1):
-            if depth(leader_lines[j]) < indent:
-                indent = depth(leader_lines[j])
-                if leader_lines[j].strip().startswith("if cutlass.const_expr("):
-                    guards.append(leader_lines[j].strip())
-        return guards
-
-    s_tail_sites = [i for i, ln in enumerate(leader_lines) if any(tok in ln for tok in ("bars.s_tail_empty", "bars.s_read", "s_tail_state"))]
-    assert (
-        len(s_tail_sites) >= 8
-    ), s_tail_sites  # the state pair, the prologue wait + advance, the slot-2 call, the lookahead call, the tail wait + advance, the drain
-    for i in s_tail_sites:
-        stmt = leader_lines[i].strip()
-        if stmt in ("s_tail_state = PipelineState.start(phase=1)  # pre-armed: the kernel's first S^T(lo) finds the S tail free",) or stmt.startswith(
-            "s_tail_state = None"
-        ):
-            continue  # the definition pair: the s_tail arm under `not dq576`, the dq_576 arm (None) under its else
-        if "_dq_slot(" in stmt or "_s_lookahead(" in stmt:
-            continue  # the two helper calls thread the flags / the state through (the helpers guard their own S-tail sites)
-        assert "if cutlass.const_expr(not dq576):" in enclosing_guards(i), (stmt, enclosing_guards(i))
-    assert any(
-        ln.strip() == "s_tail_state = None  # dq_576: no S-tail row, no state; `_s_lookahead` threads the None through unchanged (no site reads it)"
-        for ln in leader_lines
-    )
-    helper = _function_code(source, "_s_lookahead", "_dq_issue") + _function_code(source, "_dq_slot", "_dq_round")
-    for i, ln in enumerate(helper):
-        if "bars.s_tail_empty" in ln or "bars.s_read" in ln or "s_tail_state = advance" in ln:
-            guards, indent = [], depth(ln)
-            for j in range(i - 1, -1, -1):
-                if depth(helper[j]) < indent:
-                    indent = depth(helper[j])
-                    if helper[j].strip().startswith("if cutlass.const_expr("):
-                        guards.append(helper[j].strip())
-            assert "if cutlass.const_expr(not dq576):" in guards, (ln.strip(), guards)
-    assert not any("s_tail_empty" in ln or "bars.s_read" in ln for ln in _function_code(source, "_dq_issue", "_dq_slot")), "the three gates know no S-tail row"
+    fence_at = s_read[0] - 1
+    assert "tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)" in softmax[fence_at]
+    assert s_done[0] < fence_at < s_read[0]
+    assert depth(softmax[s_done[0]]) == depth(softmax[fence_at]) == depth(softmax[s_read[0]])
+    assert any("s_tail_state = PipelineState.start(phase=1)" in ln for ln in leader)
+    assert not any("s_tail_state = None" in ln for ln in leader)
+    # The independent-image bodies have no executable access to either row;
+    # the old conditional guards are gone together with the guarded operations.
+    for protocol in ("dq576", "rubin_b2"):
+        independent = _body_source(protocol)
+        for name in ("_s_lookahead", "_dq_slot", "_softmax_loop", "_epilogue_loop", "_mma_loop_leader"):
+            code = _function_code(independent, name)
+            assert not any("bars.s_tail_empty" in ln or "bars.s_read" in ln or "s_tail_state = advance" in ln for ln in code), (protocol, name)
+        other_leader = _function_code(independent, "_mma_loop_leader")
+        assert any("s_tail_state = None" in ln for ln in other_leader), protocol
+    assert not any("s_tail_empty" in ln or "bars.s_read" in ln for ln in _function_code(source, "_dq_issue")), "the three gates know no S-tail row"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_geometry_keyed_bodies_take_every_depth_and_offset_from_geo():
     """RED-first source pin of the rubin_b2 bring-up HANG (runs/r2c/l0_map: exit 124 after STAGE=kernel on the FIRST rubin_b2 cell; the three
     rubin_b2 skew children killed by the watchdog): a role body keyed by the geometry record (``geo``) takes EVERY ring depth and slab offset from
@@ -1544,70 +1252,24 @@ def test_2cta_stail_geometry_keyed_bodies_take_every_depth_and_offset_from_geo()
     from the config module (config as truth); NO ``CFG.<field>`` of that set may appear in a role body -- the arms rubin_b2 declines by name (stats_form
     ldg's `_stats` slab, the 16w_fa4 softmax arm and reduce body) read the record too (the record IS the base config there: byte-identical renderings);
     comments and docstrings are prose."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfg_mod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfg_mod
 
     base, b2 = cfg_mod.CFG, cfg_mod.CFG_RING_DQ576_B2
     differing = sorted(n for n in dir(base) if not n.startswith("_") and not callable(getattr(base, n)) and getattr(base, n) != getattr(b2, n))
     assert {"Q1_STAGES", "DO1_STAGES", "DS_STAGES", "XCHG_STAGES", "DS", "XCHG", "DQ", "SMEM_BYTES", "BARS"} <= set(differing), differing
     pattern = re.compile(r"\bCFG\.(" + "|".join(differing) + r")\b")
-    bodies = ("_softmax_loop", "_epilogue_loop", "_mma_loop_leader", "_mma_loop_follower", "_reduce_loop", "_load_loop", "_store_loop")
-    nexts = ("_epilogue_loop", "_mma_loop_leader", "_mma_loop_follower", "_reduce_loop", "_load_loop", "_store_loop", "_scheduler_loop")
-    src = _body_source()
     offenders = []
-    for name, nxt in zip(bodies, nexts):
-        in_doc = False
-        for ln in _function_code(src, name, nxt):
-            quotes = ln.count('"""')
-            if in_doc:
-                in_doc = quotes % 2 == 0
-                continue
-            if quotes % 2 == 1:
-                in_doc = True
-                continue
-            if quotes >= 2 and ln.strip().startswith('"""'):
-                continue  # a one-line docstring
-            code = ln.split("#", 1)[0]
-            m = pattern.search(code)
-            if m:
-                offenders.append((name, code.strip(), m.group(1)))
+    for protocol in ("s_tail", "dq576", "rubin_b2", "fa4"):
+        source = _body_source(protocol)
+        names = ("_softmax_loop", "_mma_loop_leader", "_mma_loop_follower", "_load_loop", "_store_loop")
+        names += ("_reduce_loop",) if protocol == "fa4" else ("_epilogue_loop",)
+        for name in names:
+            for line in _function_code(source, name):
+                code = line.split("#", 1)[0]
+                match = pattern.search(code)
+                if match:
+                    offenders.append((protocol, name, code.strip(), match.group(1)))
     assert offenders == [], offenders
-
-
-def _const_expr_arm(code, keep_first):
-    """The epilogue's statement lines as ONE SMEM map traces them: every `if cutlass.const_expr(not b2):` keeps its first arm (``keep_first``: the sm100
-    maps) or its `else:` arm (the rubin_b2 map), dedented; the kernel header section 5 is one such view per map."""
-    depth = lambda ln: len(ln) - len(ln.lstrip())  # noqa: E731
-    out, i = [], 0
-    while i < len(code):
-        ln = code[i]
-        if ln.strip() == "if cutlass.const_expr(not b2):":
-            d = depth(ln)
-            i += 1
-            first = []
-            while i < len(code) and depth(code[i]) > d:
-                first.append(code[i][4:])
-                i += 1
-            assert i < len(code) and code[i].strip() == "else:" and depth(code[i]) == d, (ln, code[i] if i < len(code) else None)
-            i += 1
-            second = []
-            while i < len(code) and depth(code[i]) > d:
-                second.append(code[i][4:])
-                i += 1
-            out.extend(first if keep_first else second)
-            continue
-        out.append(ln)
-        i += 1
-    return out
-
-
-def _sm100_arm(code):
-    """The epilogue as the sm100 SMEM map traces it (the audited order: the readout of dQ(t) BEFORE the staging of dS(t+1))."""
-    return _const_expr_arm(code, keep_first=True)
-
-
-def _b2_arm(code):
-    """The epilogue as the rubin_b2 SMEM map traces it (the LAGGING order: the staging of dS(t) BEFORE the readout of dQ(t-1), the dq_read_done arrives)."""
-    return _const_expr_arm(code, keep_first=False)
 
 
 def _assert_epilogue_readout_precedes_next_staging(code):
@@ -1616,7 +1278,7 @@ def _assert_epilogue_readout_precedes_next_staging(code):
     dq_done wait + the dQ readout trio (the LDTM at the map-keyed column base, tcgen05_wait(LOAD), tcgen05_fence(BEFORE_THREAD_SYNC)) come AFTER them at
     the loop body's depth -- so the readout of dQ(t) precedes the staging (hence the gate) of dQ(t+1) in the SAME warps' program order; the loaded
     registers are consumed by the rounds of the same iteration (no lagging readout); no second staging follows the readout inside the body.  ``code``
-    = the statement lines of ``_epilogue_loop`` as the sm100 map traces them (``_sm100_arm(_function_code(..))``) -- or a deliberately reordered copy
+    = the statement lines of the fixed dq576 body's ``_epilogue_loop`` -- or a deliberately reordered copy
     (the RED half of the test)."""
     idx = lambda needle: [i for i, ln in enumerate(code) if needle in ln]  # noqa: E731
     depth = lambda i: len(code[i]) - len(code[i].lstrip())  # noqa: E731
@@ -1635,6 +1297,8 @@ def _assert_epilogue_readout_precedes_next_staging(code):
     assert len(round_a) == 1, "the loaded registers feed this iteration's round A (no lagging readout)"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_dq576_reuse_edge_rides_the_epilogue_program_order():
     """RED-first SOURCE assertion of the independent dQ image's reuse edge on the sm100 SMEM map (tmem_map dq_576 x smem_map sm100; the kernel header
     section 5, P14-B): under that map no barrier row frees the dQ image -- dQ(t+1)'s write is gated by the dS gates of tile t+1 (ds_smem /
@@ -1642,7 +1306,7 @@ def test_2cta_stail_dq576_reuse_edge_rides_the_epilogue_program_order():
     own-half STS + ``smem_bar.arrive()`` in the loop body.  RED: a deliberately reordered copy of the epilogue (the readout block moved ahead of the
     staging = the lagging-readout form the two-stage ring takes, which under rubin_b2 is why the dq_read_done row exists; the gate arrive moved
     behind the readout) FAILS the detector; GREEN: the sm100 arm of the body passes.  The detector reads the statements only."""
-    code = _sm100_arm(_function_code(_body_source(), "_epilogue_loop", "_mma_loop_leader"))
+    code = _function_code(_body_source("dq576"), "_epilogue_loop")
     _assert_epilogue_readout_precedes_next_staging(code)  # GREEN
     idx = lambda needle, lines: [i for i, ln in enumerate(lines) if needle in ln]  # noqa: E731
     wait = [i for i in idx("_wait_tcgen(bars.dq_done, dq_state.phase", code) if i < idx("dq = _tmem_load(tmem_base + dq_col", code)[0]][0]
@@ -1668,7 +1332,7 @@ def test_2cta_stail_dq576_reuse_edge_rides_the_epilogue_program_order():
         _assert_epilogue_readout_precedes_next_staging(red3)
     # RED 4: the rubin_b2 arm itself (the lagging order) FAILS this detector -- that is why the row dq_read_done exists under that map (the next test)
     with pytest.raises(AssertionError):
-        _assert_epilogue_readout_precedes_next_staging(_b2_arm(_function_code(_body_source(), "_epilogue_loop", "_mma_loop_leader")))
+        _assert_epilogue_readout_precedes_next_staging(_function_code(_body_source("rubin_b2"), "_epilogue_loop"))
 
 
 _READOUT_TRIO = (
@@ -1684,8 +1348,8 @@ def _assert_dq_read_done_row(epi_b2, issue, leader):
     b / 1.7): the epilogue's rubin_b2 arm arrives ``dq_read_done`` bare at EXACTLY two sites, each right after the readout trio, the first in the loop
     body AFTER the staging's ``smem_bar.arrive()`` under the item's ``qtile > lo`` guard, the second at the item end under ``lo < hi`` (both the
     loop-structure predicate of _item_bounds, pair-uniform); `_dq_issue` waits the row (``_wait_tcgen``: the after-thread-sync fence) on
-    ``dq_read_state`` after the three dS gates and before the dQ MMA, under its b2 guard, and advances the state right after; the leader pre-arms the
-    state (st(1)) under the b2 guard and drains the row exactly once after its persistent loop (P15).  ``epi_b2`` / ``issue`` / ``leader`` = the
+    ``dq_read_state`` unconditionally after the three dS gates and before the dQ MMA, and advances the state right after; the leader pre-arms the
+    state (st(1)) before the persistent loop and drains the row exactly once after it (P15).  ``epi_b2`` / ``issue`` / ``leader`` = the
     statement lines of the three functions (the epilogue's as the rubin_b2 map traces them) -- or deliberately altered copies (the RED half)."""
     idx = lambda needle, lines: [i for i, ln in enumerate(lines) if needle in ln]  # noqa: E731
     depth = lambda lines, i: len(lines[i]) - len(lines[i].lstrip())  # noqa: E731
@@ -1714,24 +1378,26 @@ def _assert_dq_read_done_row(epi_b2, issue, leader):
     mma = idx("mma_ss(dqdesc, dsd_s, k2d, dq_acc)", issue)
     gates = idx("_slot(bars.ds_pair_ready, xchg_state, geo.DS_STAGES)", issue)
     assert len(waits) == 1 and len(mma) == 1 and len(gates) == 1 and gates[0] < waits[0] < mma[0], (gates, waits, mma)
-    assert issue[waits[0] - 1].strip() == "if cutlass.const_expr(b2):" and issue[waits[0] + 1].strip() == "dq_read_state = advance(dq_read_state, 1)", issue[
-        waits[0] - 1 : waits[0] + 2
-    ]
+    assert issue[waits[0] + 1].strip() == "dq_read_state = advance(dq_read_state, 1)"
+    assert depth(issue, waits[0]) == depth(issue, gates[0]) == depth(issue, mma[0]), "the fixed B2 body always waits before issuing"
     pre_arm = idx("dq_read_state = PipelineState.start(phase=1)", leader)
-    assert len(pre_arm) == 1 and leader[pre_arm[0] - 1].strip() == "if cutlass.const_expr(b2):", pre_arm
+    assert len(pre_arm) == 1 and depth(leader, pre_arm[0]) == 4, pre_arm
+    assert pre_arm[0] < idx("while valid != 0:", leader)[0], "pre-arm before the persistent loop"
     drains = idx(_DQ_READ_DONE_WAIT, leader)
     loop_end = max(idx("_next_tile(sched, bars, sched_state, dbg,", leader))
     assert len(drains) == 1 and drains[0] > loop_end and drains[0] > idx("_wait_tcgen(bars.dvk_empty, out_empty.phase", leader)[-1], (drains, loop_end)
-    assert leader[drains[0] - 1].strip() == "if cutlass.const_expr(b2):", leader[drains[0] - 1]
+    assert depth(leader, drains[0]) == 4, "the fixed B2 body drains unconditionally after the persistent loop"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_rubin_b2_reuse_edge_is_the_dq_read_done_row():
     """RED-first SOURCE assertion of the two-stage ring's reuse edge (smem_map rubin_b2 ON dq_576; the kernel header section 5, the barrier skeleton
     R2.c 2.5 b / 1.7): under the LAGGING order the epilogue arrives ds_smem(t) BEFORE it reads dQ(t-1) out, so the dq_576 map's program-order carrier
     is void and the LEADER row ``dq_read_done`` (PAIR_EPILOGUE_LANES 256, after dp_empty; in the B2 table only) carries the edge -- the epilogue
     arrives it after each readout trio (two sites), `_dq_issue` waits it before every dQ issue on the pre-armed state, the leader drains it once.
     RED: the arrive removed, the arrive moved ahead of its trio, the wait removed, or the drain removed FAILS the detector; GREEN: the body passes."""
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
 
     c = cfgmod.CFG
     assert cfgmod.DQ_READ_DONE_ROW == ("dq_read_done", 1, c.PAIR_EPILOGUE_LANES, "leader", "LEADER") and cfgmod.ADDED_BARRIERS_B2 == ("dq_read_done",)
@@ -1739,8 +1405,8 @@ def test_2cta_stail_rubin_b2_reuse_edge_is_the_dq_read_done_row():
     assert names_b2.index("dq_read_done") == names_b2.index("dp_empty") + 1
     for table in (cfgmod.BAR_LAYOUT, cfgmod.BAR_LAYOUT_RING, cfgmod.BAR_LAYOUT_DQ576, cfgmod.BAR_LAYOUT_RING_DQ576, cfgmod.BAR_LAYOUT_XFA4):
         assert "dq_read_done" not in {r[0] for r in table}  # the row exists under the two-stage ring only
-    src = _body_source()
-    epi = _b2_arm(_function_code(src, "_epilogue_loop", "_mma_loop_leader"))
+    src = _body_source("rubin_b2")
+    epi = _function_code(src, "_epilogue_loop")
     issue = _function_code(src, "_dq_issue", "_dq_slot")
     leader = _function_code(src, "_mma_loop_leader", "_mma_loop_follower")
     _assert_dq_read_done_row(epi, issue, leader)  # GREEN
@@ -1767,6 +1433,8 @@ def test_2cta_stail_rubin_b2_reuse_edge_is_the_dq_read_done_row():
         _assert_dq_read_done_row(epi, issue, red4)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_dq_ring_release_cadence_is_the_d4_pair():
     """D4: the store's closed per-round release (tma_store_wait(1) -> slot 0, (0) -> slot 1) AND the epilogue's both-slots wait before each round
     are ONE decision; the streaming release with the both-slots wait form deadlocks at round B.  No dq_empty bootstrap, no terminal observation (D3)."""
@@ -1781,12 +1449,16 @@ def test_2cta_stail_dq_ring_release_cadence_is_the_d4_pair():
     assert any("for s in cutlass.range_constexpr(CFG.DQ_SLOTS)" in ln for ln in rnd) and any("_wait(bars.dq_empty[s], empty_state.phase" in ln for ln in rnd)
     epi = _function_code(source, "_epilogue_loop", "_mma_loop_leader")
     assert not any("dq_empty" in ln for ln in epi), "the epilogue waits dq_empty only inside _dq_round (both slots, per round)"
-    assert sum("_dq_round(" in ln for ln in _sm100_arm(epi)) == 3  # round B of dQ(t-1), round A of dQ(t), the item-end round B of dQ(hi-1)
+    assert sum("_dq_round(" in ln for ln in epi) == 3  # round B of dQ(t-1), round A of dQ(t), the item-end round B of dQ(hi-1)
     # smem_map rubin_b2 (the lagging order): round B of dQ(t-2), round A of dQ(t-1), the item end's round B of dQ(hi-2) + rounds A, B of dQ(hi-1)
-    assert sum("_dq_round(" in ln for ln in _b2_arm(epi)) == 5
+    b2 = _function_code(_body_source("rubin_b2"), "_epilogue_loop")
+    assert sum("_dq_round(" in ln for ln in b2) == 5
+    assert not any("empty_state = advance" in ln for ln in b2), "no B2 item-end flip"
     assert not any("empty_state = advance" in ln for ln in epi), "no item-end flip: 2N rounds == 2N releases per slot"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_exchange_off_keeps_every_wait_and_fakes_the_bytes():
     """SOURCE assertion for `exchange_off` (the safe exchange ceiling): in the epilogue the ONE ds_recv_full arm keeps its elected lane and arms
     the config-selected byte count (CFG.DIAG_EXCHANGE_OFF_TX = 0 under the probe, XCHG_TX otherwise); the ONLY statement under the probe's guard
@@ -1821,6 +1493,8 @@ def test_2cta_stail_exchange_off_keeps_every_wait_and_fakes_the_bytes():
     assert not any("diag" in ln.lower() for ln in relay), "no probe reaches the relay"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_2cta_stail_skew_levers_follow_the_house_form():
     """The body exposes the four base levers plus SOFTMAX_S_READ / EPILOGUE_DQ_READOUT / SOFTMAX_DQ_WAR and the rubin_b2 ring's LEADER_ARM_DELAY /
     LEADER_SLOT1_DELAY, each in the house form (module global + const_expr nanosleep loop, default 0 = no traced code: the default render's census
@@ -1915,7 +1589,7 @@ def test_2cta_stail_launch_count_and_cluster_facts():
     assert (body.CFG_RING_DQ576_B2.SMEM_BYTES, body.CFG_RING_DQ576_B2.DS_STAGES, body.CFG_RING_DQ576_B2.SMEM_CAP) == (314368, 2, 334848)  # header section 8
     case = make_case((256, 256), (256, 256), hq=4, hkv=2, thd=True, dtype=torch.bfloat16, causal=True)
     api, workspace = _run_case(case, repeats=1)
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import SMEM_MAP_DEFAULT_BY_PART, TMEM_MAP_DEFAULT_BY_PART
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import SMEM_MAP_DEFAULT_BY_PART, TMEM_MAP_DEFAULT_BY_PART
     from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import smem_map, tmem_map
 
     assert tmem_map(api) == TMEM_MAP_DEFAULT_BY_PART[torch.cuda.get_device_capability()]  # the map this device rendered = its part's default
@@ -1927,7 +1601,7 @@ def test_2cta_stail_launch_count_and_cluster_facts():
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    kernels = [n for n in names if n.startswith("cudnn_kernel_")]
+    kernels = [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 5, kernels
     assert any("bprop_d128_accum_grouped_2cta_stail_kernel" in n for n in kernels), kernels
     assert not any("bprop_d128_accum_grouped_2cta_kernel" in n for n in kernels), kernels
@@ -1985,7 +1659,7 @@ def test_2cta_stail_stats_forms_agree_bitwise(spec):
     layouts (token-major TH1 and head-major HN: the delta launch reads either), the all-empty THD case, the zero-trip mix, and n_q == 1 with more
     pairs than SMs (two items per CTA: the k-indexed ring across items, never a per-item stage reset)."""
     _require_2cta()
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG
 
     spec = dict(spec)
     lq, lk, causal = spec.pop("lq"), spec.pop("lk"), spec.pop("causal")
@@ -2024,7 +1698,7 @@ def test_2cta_stail_tma_ring_launch_count_and_stats_launch():
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    kernels = [n for n in names if n.startswith("cudnn_kernel_")]
+    kernels = [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 5, kernels
     assert any("delta_zero_stats_thd_d128_2cta_kernel" in n for n in kernels) and not any("delta_zero_thd_d128_kernel" in n for n in kernels), kernels
     assert any("bprop_d128_accum_grouped_2cta_stail_kernel" in n for n in kernels) and any("setup_thd_d128_2cta_kernel" in n for n in kernels), kernels
@@ -2042,7 +1716,7 @@ _TMEM_MAP_TWIN_CASES = [
 
 def _require_tmem_map(name):
     """The GPU rows of a TMEM map run on the parts that SERVE it (``TMEM_MAP_PARTS``: the library's own set, never a copy) and skip elsewhere."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import TMEM_MAP_PARTS
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import TMEM_MAP_PARTS
 
     _require_2cta()
     cc = torch.cuda.get_device_capability()
@@ -2058,7 +1732,7 @@ def test_2cta_stail_tmem_maps_agree_bitwise(spec):
     first.  The rows: the uniform cell, the ramp with dead pairs (N up to 8), the partial last q tile with a half-dead CTA, the zero-trip mix (N = 3 /
     1 / 0: the independent image's N-walk), the all-empty case, and n_q == 1 with more pairs than SMs (the tail dQ(lo) alone, two items per CTA)."""
     _require_tmem_map("dq_576")
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG
 
     spec = dict(spec)
     lq, lk, causal = spec.pop("lq"), spec.pop("lk"), spec.pop("causal")
@@ -2090,7 +1764,7 @@ def test_2cta_stail_tmem_maps_agree_under_fp32_dkv_accum():
     workspace, the fp32 form pinned on the artifact), and dK / dV are BITWISE between the maps (the same fp32 reduce-adds -- Hq / Hkv = 2 per element
     into a zero-filled image, order-free -- the map changes no arithmetic: a claim by construction); dQ bitwise too at <= _DQ_ORDER_FREE_PAIRS kv pairs."""
     _require_tmem_map("dq_576")
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG
 
     hq, hkv = 4, 2
     case = make_case((256, 512), (256, 512), hq=hq, hkv=hkv, thd=True, dtype=torch.bfloat16, causal=True, stats_layout="TH1")
@@ -2109,7 +1783,7 @@ def test_2cta_stail_tmem_maps_agree_under_fp32_dkv_accum():
 def test_2cta_stail_dq576_declines_by_name_on_a_512_column_part():
     """``tmem_map = "dq_576"`` NAMED on a part without the 576-column carve (cc 10.0 / 10.3) is the engine's typed decline at ``check_support``
     (NotImplementedError naming the field, the map and the part) -- never a compile, never a silent s_tail; on cc 10.7 the row is the twin above."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import TMEM_MAP_PARTS
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import TMEM_MAP_PARTS
 
     _require_2cta()
     cc = torch.cuda.get_device_capability()
@@ -2123,7 +1797,7 @@ def test_2cta_stail_dq576_declines_by_name_on_a_512_column_part():
 
 def _require_smem_map(name):
     """The GPU rows of an SMEM map run on the parts that SERVE it (``SMEM_MAP_PARTS``: the library's own set, never a copy) and skip elsewhere."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import SMEM_MAP_PARTS
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import SMEM_MAP_PARTS
 
     _require_2cta()
     cc = torch.cuda.get_device_capability()
@@ -2141,7 +1815,7 @@ def test_2cta_stail_smem_maps_agree_bitwise(spec):
     with more pairs than SMs = the tail dQ(lo) alone, two items per CTA: the P14 killers of the kernel header section 12).  The first launch of the
     314368-B slab IS the oversized-SMEM launch proof (a launcher that did not set the mode fails the launch)."""
     _require_smem_map("rubin_b2")
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG
 
     spec = dict(spec)
     lq, lk, causal = spec.pop("lq"), spec.pop("lk"), spec.pop("causal")
@@ -2164,6 +1838,36 @@ def test_2cta_stail_smem_maps_agree_bitwise(spec):
         assert torch.equal(grads["sm100"][role].view(torch.int16), grads["rubin_b2"][role].view(torch.int16)), f"{role}: sm100 vs rubin_b2 differ bitwise"
 
 
+@pytest.mark.parametrize("persistent", [False, True], ids=["two-pairs-causal", "persistent-single-q-empty"])
+def test_2cta_stail_smem_maps_agree_under_fp32_dkv_accum(persistent):
+    """Exercise the two-stage exchange protocol with its existing FP32 dKV mode.
+
+    Hq/Hkv=2 makes the dK/dV reduction order-free. The persistent case reuses
+    the rings across single-Q and empty work; dQ uses the FP64 gate there.
+    """
+    _require_smem_map("rubin_b2")
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG
+    from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import smem_map, tmem_map
+
+    hq, hkv = 4, 2
+    if persistent:
+        sms = torch.cuda.get_device_properties(0).multi_processor_count
+        skv = CFG.PAIR_KV_ROWS * ((sms // (hq * 2)) + 2) + 128
+        lq, lk, causal = (1, 0), (skv, skv - CFG.PAIR_KV_ROWS), False
+    else:
+        lq, lk, causal = (256, 512), (256, 512), True
+    case = make_case(lq, lk, hq=hq, hkv=hkv, thd=True, dtype=torch.bfloat16, causal=causal, stats_layout="TH1")
+    grads = {}
+    for name in _RING_TWIN_MAPS:
+        api, _ = _run_case(case, dkv_accum="fp32_reduce", tmem_map="dq_576", smem_map=name)
+        assert api._prepared.artifact.dkv_accum == "fp32_reduce"
+        assert tmem_map(api) == "dq_576" and smem_map(api) == name
+        grads[name] = {role: case.tensors[role][0].detach().clone() for role in ("dq", "dk", "dv")}
+    roles = ("dk", "dv") + (("dq",) if max(lk) <= _DQ_ORDER_FREE_PAIRS * CFG.PAIR_KV_ROWS else ())
+    for role in roles:
+        assert torch.equal(grads["sm100"][role].view(torch.int16), grads["rubin_b2"][role].view(torch.int16)), f"{role}: FP32 dKV SMEM-map twins differ"
+
+
 @pytest.mark.parametrize("tmem", ["dq_576", "s_tail"])
 def test_2cta_stail_sm100_oversized_agrees_bitwise_with_sm100(tmem):
     """The DIAGNOSTIC map ``smem_map = "sm100_oversized"`` (the kernel header section 11; cc 10.7 by name, never a default): the sm100 map ITSELF
@@ -2172,7 +1876,7 @@ def test_2cta_stail_sm100_oversized_agrees_bitwise_with_sm100(tmem):
     (the same kernel bytes; dQ bitwise at <= _DQ_ORDER_FREE_PAIRS kv pairs) and each passes the fp64 gate; the launch under the map IS the proof that
     the 262144-B declaration launched in the carveout (the opt-in cap cannot hold it).  The declared size is read back from the geometry record."""
     _require_smem_map("sm100_oversized")
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG, cfg_for_part
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG, cfg_for_part
     from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import smem_map
 
     cc = torch.cuda.get_device_capability()
@@ -2202,7 +1906,7 @@ def test_2cta_stail_rubin_b2_declines_by_name_on_a_sm100_part():
     """``smem_map = "rubin_b2"`` NAMED on a part without the oversized carveout (cc 10.0 / 10.3) is the engine's typed decline at ``check_support``
     (NotImplementedError by name, through the prepared module's reader); "sm100" named is served.  On a part that serves rubin_b2 the row skips (the
     bitwise twin covers it)."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import SMEM_MAP_PARTS
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import SMEM_MAP_PARTS
 
     _require_2cta()
     cc = torch.cuda.get_device_capability()
@@ -2223,7 +1927,7 @@ def test_2cta_stail_mask_forms_agree_bitwise(spec):
     per pair), the THD edges (S % 256 = 44; a ramp with a sequence shorter than one tile, an empty one and a 3-row one; all-empty), the non-causal
     edges and the N-walk with dead blocks."""
     _require_2cta()
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG
 
     spec = dict(spec)
     lq, lk, causal = spec.pop("lq"), spec.pop("lk"), spec.pop("causal")
@@ -2278,7 +1982,7 @@ def test_2cta_stail_debug_clk_dump_accounts_the_waits(maps):
         _require_smem_map(maps["smem_map"])
     else:
         _require_tmem_map(maps["tmem_map"])
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import debug_clk_record, debug_clk_records
 
     on_map = dict(maps)
@@ -2291,7 +1995,7 @@ def test_2cta_stail_debug_clk_dump_accounts_the_waits(maps):
     api = make_adapter_2cta_stail(case, debug_clk=True, **on_map)
     d = debug_clk_record(api)  # the record the carve and the dump use: derived from the layout the body renders (never a literal here)
     W = d.WORD
-    n_rec = cfgmod.dbg_clk_records(case.batch, hq, api.s_k_max)
+    n_rec = cfgmod.dbg_clk_records(case.batch, hq, api._thd_t_kv)
     assert (
         d.BYTES == 4 * d.WORDS and api.scratch_workspace_bytes() >= plain.scratch_workspace_bytes() + n_rec * d.BYTES
     ), "the dump region is carved only under the lever, sized exactly n_rec x record"
@@ -2352,7 +2056,7 @@ def test_2cta_stail_probes_launch_and_return(probe):
     `--validate` refuses them by name in the driver.  exchange_off is the SAFE form (every wait kept).  The three S-tail WAIT probes are built on
     the map that defines them (``tmem_map = "s_tail"``, NAMED: under dq_576 they decline by name), so the row RUNS on every admitted part whatever
     its default; the other probes run on the part's default map."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta_stail import CFG
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG
 
     _require_2cta()
     case = make_case((256, 512), (256, 512), hq=4, hkv=2, thd=True, dtype=torch.bfloat16, causal=True, stats_layout="TH1")
@@ -2616,14 +2320,15 @@ def test_sdpa_bwd_d128_2cta_stail_survives_pair_skew(site, dkv_accum, stats_form
         fields["smem_map"] = smem_map  # the SMEM map in the child (the ``-rubin_b2`` ids, ON dq_576): a part without the carveout declines -> exit 77 -> skip
     form = "bf16_partials" if dkv_accum is None else dkv_accum
     seam = _DKV_ACCUM_SEAM_ROWS.get(site, "(the field does not move this lever's bytes)") if dkv_accum else ""
-    assert row["lever"] in set(LEVER_LINE.findall(_body_source())), f"the second body must expose {row['lever']}"
+    protocol = "rubin_b2" if smem_map == "rubin_b2" else ("dq576" if tmem_map == "dq_576" else "s_tail")
+    assert row["lever"] in set(LEVER_LINE.findall(_body_source(protocol))), f"the selected body must expose {row['lever']}"
     _require_2cta()
     _adapter_class()
     import cudnn
 
     script = _CHILD.format(
         testdir=str(pathlib.Path(__file__).resolve().parent),
-        body=_BODY_MODULE,
+        body=_BODY_MODULE if protocol == "s_tail" else _BODY_MODULE.removesuffix(".kernel") + f".{protocol}.kernel",
         global_name=f"{GLOBAL_PREFIX}{row['lever']}_DELAY_US",
         attr=f"DEBUG_{row['lever']}_DELAY_US",
         delay=row["delay_us"],

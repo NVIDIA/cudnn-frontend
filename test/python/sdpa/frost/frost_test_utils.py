@@ -12,6 +12,7 @@ while the engines they test serve the whole line.
 
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -137,6 +138,51 @@ def process_watchdog(seconds: float, what: str):
         timer.cancel()
 
 
+@contextlib.contextmanager
+def tensor_ending_at_unmapped_page(like):
+    """A copy of the contiguous CUDA tensor ``like`` whose last byte is the last mapped byte of its reservation.
+
+    The next granule is reserved but never mapped, so a kernel that reads past the tensor's end faults on every run,
+    where an ordinary allocation usually hides the read inside a neighbouring block.
+    """
+    import torch
+    from cuda.bindings import driver as cu
+
+    def ok(result):
+        err, *value = result if isinstance(result, tuple) else (result,)
+        assert err == cu.CUresult.CUDA_SUCCESS, err
+        return value[0] if value else None
+
+    assert like.is_cuda and like.is_contiguous()
+    prop = cu.CUmemAllocationProp()
+    prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = like.device.index
+    gran = ok(cu.cuMemGetAllocationGranularity(prop, cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM))
+    nbytes = like.numel() * like.element_size()
+    size = -(-nbytes // gran) * gran
+    handle = ok(cu.cuMemCreate(size, prop, 0))
+    base = ok(cu.cuMemAddressReserve(size + gran, 0, 0, 0))
+    try:
+        ok(cu.cuMemMap(base, size, 0, handle, 0))
+        access = cu.CUmemAccessDesc()
+        access.location = prop.location
+        access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        ok(cu.cuMemSetAccess(base, size, [access], 1))
+
+        class _View:
+            __cuda_array_interface__ = dict(shape=(nbytes,), typestr="|u1", data=(int(base) + size - nbytes, False), version=3, strides=None)
+
+        tail = torch.as_tensor(_View(), device=like.device).view(like.dtype).view(like.shape)
+        tail.copy_(like)
+        yield tail
+        torch.cuda.synchronize(like.device)
+    finally:
+        cu.cuMemUnmap(base, size)
+        cu.cuMemAddressFree(base, size + gran)
+        cu.cuMemRelease(handle)
+
+
 def _dsl_installed() -> bool:
     """For the few call sites that gate inside a test body rather than on it."""
     return _DSL_OK
@@ -145,11 +191,197 @@ def _dsl_installed() -> bool:
 def _is_plan_for(plan_name, engine) -> bool:
     """A plan reads ``<engine>[<knobs>]``: the heuristics name a concrete config
     for every entry, so match on the engine, not on the whole plan name."""
+    if isinstance(engine, tuple):
+        return any(_is_plan_for(plan_name, name) for name in engine)
     return plan_name == engine or plan_name.startswith(engine + "[")
 
 
+def mxfp8_engine_names(arch="sm100") -> tuple[str, ...]:
+    """Allowed MXFP8 engines for feature tests that exercise default selection: the row and its exact owners."""
+    row = f"sdpa_fwd_prefill_{arch}_mxfp8"
+    if arch == "sm100":
+        return (
+            row,
+            "sdpa_fwd_sm100_d128_mxfp8_multi_q",
+            "sdpa_fwd_sm100_d192_mxfp8_multi_q",
+            "sdpa_fwd_sm100_d256_mxfp8_single_q",
+            "sdpa_fwd_sm100_d512_mxfp8_slice_recompute",
+            "sdpa_fwd_sm100_d512_mxfp8_retained_p",
+        )
+    if arch == "sm107":
+        return (
+            row,
+            "sdpa_fwd_sm107_d128_mxfp8_multi_q",
+            "sdpa_fwd_sm107_d192_mxfp8_multi_q",
+            "sdpa_fwd_sm107_d256_mxfp8_single_q",
+            "sdpa_fwd_sm107_d512_mxfp8_role_split",
+        )
+    return (row,)
+
+
+def sm100_mxfp8_owner(d_qk, d_v, *, retained_p=False) -> str:
+    """The SM100 MXFP8 engine that serves these head dims (legality only); exact top-left SWA of one KV tile, unsplit, is retained P."""
+    if (d_qk, d_v) != (512, 512):
+        return mxfp8_engine_name("sm100", d_qk, d_v)
+    return "sdpa_fwd_sm100_d512_mxfp8_retained_p" if retained_p else "sdpa_fwd_sm100_d512_mxfp8_slice_recompute"
+
+
+def sm107_mxfp8_owner(d_qk, d_v) -> str:
+    """The SM107 MXFP8 engine that serves exact head dims: one body per native shape; the row keeps anything else."""
+    owners = {
+        (128, 128): "sdpa_fwd_sm107_d128_mxfp8_multi_q",
+        (192, 128): "sdpa_fwd_sm107_d192_mxfp8_multi_q",
+        (256, 256): "sdpa_fwd_sm107_d256_mxfp8_single_q",
+        (512, 512): "sdpa_fwd_sm107_d512_mxfp8_role_split",
+    }
+    return owners.get((d_qk, d_v), "sdpa_fwd_prefill_sm107_mxfp8")
+
+
+def half_engine_names(arch="sm100") -> tuple[str, ...]:
+    """Allowed half engines for feature tests that exercise default selection.
+
+    Implementation/routing tests pin a single concrete name instead. This
+    list only follows ownership; it contains no shape or performance policy.
+    """
+    if arch == "sm100":
+        return (
+            "sdpa_fwd_prefill_sm100",
+            "sdpa_fwd_sm100_d128_multi_q",
+            "sdpa_fwd_sm100_d64_quadrant",
+            "sdpa_fwd_sm100_d192_multi_q",
+            "sdpa_fwd_sm100_d128_single_q",
+            "sdpa_fwd_sm100_d256_lookahead",
+            "sdpa_fwd_sm100_d256_swap_ab",
+            "sdpa_fwd_sm100_d512_role_split",
+            "sdpa_fwd_sm100_d512_2x2",
+        )
+    if arch == "sm107":
+        return (
+            "sdpa_fwd_prefill_sm107",
+            "sdpa_fwd_sm107_d128_multi_q",
+            "sdpa_fwd_sm107_small_batch_pair",
+            "sdpa_fwd_sm107_d192_multi_q",
+            "sdpa_fwd_sm107_d256_lookahead",
+            "sdpa_fwd_sm107_d256_swap_ab",
+            "sdpa_fwd_sm107_shared_single_q",
+            "sdpa_fwd_sm107_shared_d256_lookahead",
+            "sdpa_fwd_sm107_d512_role_split",
+            "sdpa_fwd_sm107_d512_2x2",
+        )
+    if arch == "sm120":
+        return (
+            "sdpa_fwd_prefill_sm120",
+            "sdpa_fwd_sm120_d512_paired",
+            "sdpa_fwd_sm120_d256_all_compute",
+            "sdpa_fwd_sm120_decode_key_group",
+            "sdpa_fwd_sm120_f16_general",
+        )
+    if arch == "sm90":
+        return ("sdpa_fwd_sm90_d64_one_wg", "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q", "sdpa_fwd_sm90_d192x128_multi_q")
+    if arch == "sm80":
+        return ("sdpa_fwd_prefill_sm80", "sdpa_fwd_sm80_f16_k_prefetch", "sdpa_fwd_sm80_d256_kv_prefetch", "sdpa_fwd_sm80_wide_cooperative")
+    return (f"sdpa_fwd_prefill_{arch}",)
+
+
+def mxfp8_engine_name(arch, d_qk, d_v) -> str:
+    """Exact implementation owner for a block-scaled forward test declaration."""
+    if arch == "sm107":
+        return sm107_mxfp8_owner(d_qk, d_v)
+    if arch == "sm100":
+        owner = {
+            (64, 64): "sdpa_fwd_sm100_d128_mxfp8_multi_q",
+            (128, 128): "sdpa_fwd_sm100_d128_mxfp8_multi_q",
+            (192, 128): "sdpa_fwd_sm100_d192_mxfp8_multi_q",
+            (256, 256): "sdpa_fwd_sm100_d256_mxfp8_single_q",
+            (512, 512): "sdpa_fwd_sm100_d512_mxfp8_slice_recompute",
+        }.get((d_qk, d_v))
+        if owner is not None:
+            return owner
+    return sm120_owner(f"sdpa_fwd_prefill_{arch}_mxfp8", d_qk, d_v) if arch == "sm120" else f"sdpa_fwd_prefill_{arch}_mxfp8"
+
+
+def sm80_owner(d_qk, d_v):
+    """The SM80 forward engine that serves these head dims (legality only, no ranking)."""
+    from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
+
+    return half.implementation_for(d_qk, d_v) or half.LEGACY_ROW
+
+
+def sm120_owner(row, d_qk, d_v, tile_m=None):
+    """The SM120 forward engine that may serve these head dims for ``row``'s input type (legality only, no ranking).
+
+    Half head tiles and their envelopes have two owners named by TILE_M; without one, both are returned for a ranked pin."""
+    from cudnn.sdpa.fwd.kernels.sm120 import half_exact_contract as exact
+    from cudnn.sdpa.fwd.kernels.sm120.d512_f16_paired import contract as half
+    from cudnn.sdpa.fwd.kernels.sm120.d512_fp8_paired import contract as fp8
+    from cudnn.sdpa.fwd.kernels.sm120.d512_mxfp8_paired import contract as mxfp8
+
+    from types import SimpleNamespace
+
+    facts = SimpleNamespace(d_qk=d_qk, d_v=d_v)
+    shape = exact.padded_shape(facts)
+    if row == exact.LEGACY_ROW and shape is not None:
+        prefill = exact.ALL_COMPUTE if shape == exact.D256 else exact.GENERAL
+        if tile_m is None:
+            return (prefill, exact.KEY_GROUP)
+        return exact.KEY_GROUP if tile_m in exact.key_group.QUERY_TILES else prefill
+    from cudnn.sdpa.fwd.kernels.sm120 import quantized_general_contract as quant
+
+    if quant.padded_shape(facts) is not None:
+        general = {quant.fp8.LEGACY_ROW: quant.FP8, quant.mxfp8.LEGACY_ROW: quant.MXFP8}
+        if row in general:
+            return general[row]
+    wide = {half.LEGACY_ROW: half, fp8.LEGACY_ROW: fp8, mxfp8.LEGACY_ROW: mxfp8}.get(row)
+    return wide.NAME if wide is not None and wide.padded_shape(facts) is not None else row
+
+
+def sm90_half_owner(d_qk, d_v, *, paged=False) -> str:
+    if (d_qk, d_v) == (64, 64):
+        return "sdpa_fwd_sm90_f16_three_wg" if paged else "sdpa_fwd_sm90_d64_one_wg"
+    return "sdpa_fwd_sm90_f16_three_wg"
+
+
+def sm120_half_owner(d_qk, d_v, tile_m=None):
+    return sm120_owner("sdpa_fwd_prefill_sm120", d_qk, d_v, tile_m)
+
+
+def fp8_engine_names(arch="sm100") -> tuple[str, ...]:
+    """Per-tensor FP8 owners for feature tests; routing tests pin one name."""
+    if arch == "sm100":
+        return (
+            "sdpa_fwd_prefill_sm100_fp8",
+            "sdpa_fwd_sm100_d512_fp8_role_split",
+            "sdpa_fwd_sm100_d256_fp8_single_q",
+            "sdpa_fwd_sm100_d192_fp8_multi_q",
+            "sdpa_fwd_sm100_d128_fp8_multi_q",
+            "sdpa_fwd_sm100_d128_fp8_dual_kv",
+            "sdpa_fwd_sm100_d128_fp8_swap_ab",
+        )
+    if arch == "sm120":
+        return ("sdpa_fwd_prefill_sm120_fp8", "sdpa_fwd_sm120_d512_fp8_paired", "sdpa_fwd_sm120_fp8_general")
+    if arch == "sm90":
+        return ("sdpa_fwd_sm90_d128_fp8",)
+    if arch == "sm107":
+        return (
+            "sdpa_fwd_prefill_sm107_fp8",
+            "sdpa_fwd_sm107_d128_fp8_multi_q",
+            "sdpa_fwd_sm107_d128_fp8_swap_ab",
+            "sdpa_fwd_sm107_d192_fp8_multi_q",
+            "sdpa_fwd_sm107_d256_fp8_single_q",
+            "sdpa_fwd_sm107_d512_fp8_role_split",
+        )
+    return (f"sdpa_fwd_prefill_{arch}_fp8",)
+
+
+# The SM80 backward row's bodies; a pin to the pair takes whichever the graph selects.
+SM80_BWD_OWNERS = ("sdpa_bwd_sm80_f16_d64", "sdpa_bwd_sm80_f16_two_subgroup")
+# The SM80 bodies compiled for a later part: each lists after every row written for that part. The contract tests of
+# those rows set these aside; test_sdpa_fwd_thd_sm80.py and test_sdpa_bwd_wide_sm80.py pin them.
+SM80_BODY_TRAIL_ROWS = frozenset({"sdpa_fwd_prefill_sm80_later_parts", "sdpa_bwd_sm90_f16_two_subgroup", "sdpa_bwd_sm100_f16_two_subgroup"})
+
+
 def select_engine(graph, name, tiles=None, pack_gqa=None, split_kv=None, sched_policy=None):
-    """Pin the ranked entry for engine ``name`` (graph.plans holds the backend's
+    """Pin the ranked entry for engine ``name`` (or an explicit tuple of names; graph.plans holds the backend's
     plans and the python engines' in one list). A pin is strict: check_support /
     build_plans raise if that engine declines the graph.
 
@@ -226,6 +458,16 @@ def check_decode_q_rows(host, sq):
         raise ValueError(f"decode Q rows exceed the compiled {namespace['N_Q']}-row tile")
 
 
+def uncached_compile(monkeypatch):
+    """Compile every template kernel afresh for the rest of the test, with the compiled cache and the in-process memo off:
+    ``mod.compile`` then returns the DSL's in-process callable instead of a reloaded export."""
+    from cudnn.frost import template_loader
+
+    monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    monkeypatch.setattr(template_loader, "_MODULES", {})
+
+
 def launch_f16(
     fn,
     q,
@@ -246,12 +488,16 @@ def launch_f16(
     block_table_v_tensor=None,
     page_size=0,
     stream=None,
-    host=None,
+    host,
 ):
     """Drive an EXPLICIT_ABI f16 host from BSHD torch tensors: the same operand
     list the old tensor entry took, translated to pointers plus (batch, seq, head) strides.
     Dense (padded) only — THD goes through the adapter. Direct tests must honor the
-    compiled head packing and decode tile; production validates these in the binder."""
+    compiled head packing and decode tile; production validates these in the binder.
+
+    ``host`` is the template module's ``_host``: its signature names the ABI slots this
+    passes. ``fn``'s may not -- with the compiled cache off, ``fn`` is the DSL's in-process
+    callable, whose signature is ``(*args, **kwargs)``."""
     import inspect
 
     import cutlass
@@ -265,12 +511,11 @@ def launch_f16(
 
     paged = block_table_tensor is not None
     b, h, kh, sq, skv, _ = problem_size
-    if host is not None:
-        namespace = inspect.unwrap(host).__globals__
-        cfg = namespace["CFG"]
-        if cfg.PACK_GQA and h != kh * cfg.QH_PER_KH:
-            raise ValueError(f"PACK_GQA requires H_q == H_kv * {cfg.QH_PER_KH}; got H_q={h}, H_kv={kh}")
-        check_decode_q_rows(host, sq)
+    namespace = inspect.unwrap(host).__globals__
+    cfg = namespace["CFG"]
+    if cfg.PACK_GQA and h != kh * cfg.QH_PER_KH:
+        raise ValueError(f"PACK_GQA requires H_q == H_kv * {cfg.QH_PER_KH}; got H_q={h}, H_kv={kh}")
+    check_decode_q_rows(host, sq)
     if paged:
         skv, n_pages = block_table_tensor.shape[1] * page_size, k.shape[0]
         k_st, v_st = (k.stride(0), k.stride(1), k.stride(2)), (v.stride(0), v.stride(1), v.stride(2))
@@ -340,7 +585,7 @@ def launch_f16(
         final_o_strides=(0, 0, 0),
         final_lse_strides=(0, 0, 0),
     )
-    params = set(inspect.signature(host if host is not None else fn).parameters)
+    params = set(inspect.signature(host).parameters)
     fn(**{name: value for name, value in kw.items() if name in params}, stream=stream)
 
 
@@ -409,6 +654,7 @@ for c in cands:
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
 sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+%(scope)s
 def cnt(*subs):
     if subs and subs[0] == "regex:":  # ("regex:", <pattern>): one match per line
         pat = re.compile(subs[1])
@@ -420,13 +666,54 @@ print("SASS LINES", len(sass))
 """
 
 
+def kernel_sass(lines, symbol_prefix="cudnn_kernel_cutlass__kernel", *, numbered_renderings=False):
+    """Return one kernel's instructions. For aggregate diagnostics, include its numbered renderings when requested."""
+    import re
+
+    entries = {}
+    current = None
+    for line in lines:
+        if re.match(r"\s*\.section\s+", line):
+            match = re.match(r"\s*\.section\s+\.text\.([^,\s]+)", line)
+            current = match.group(1) if match else None
+            if current is None:
+                continue
+            # Implementation-owned attention kernels add their public name before the kernel symbol.
+            owned = symbol_prefix == "cudnn_kernel_cutlass__kernel" and re.match(r"cudnn_sdpa_(?:fwd|bwd)_\w+_kernel_cutlass__kernel(?:_|$)", current)
+            if owned or current == symbol_prefix or current.startswith(symbol_prefix + "_"):
+                if current in entries:
+                    raise AssertionError(f"duplicate attention text section {current}")
+                entries[current] = []
+        elif current in entries:
+            entries[current].append(line)
+    if numbered_renderings and len(entries) > 1:
+        stems = {re.sub(r"_\d+$", "", name) for name in entries}
+        if len(stems) != 1 or not all(re.search(r"_\d+$", name) for name in entries):
+            raise AssertionError(f"expected numbered renderings of one attention kernel, found {list(entries)}")
+    elif len(entries) != 1:
+        raise AssertionError(f"expected one nonempty attention text section, found {list(entries)}")
+    for name, section in entries.items():
+        if not any(re.search(r"/\*\s*[0-9a-fA-F]+\s*\*/", line) and ";" in line for line in section):
+            raise AssertionError(f"empty attention text section {name}")
+    return [line for section in entries.values() for line in section]
+
+
 def sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> str:
     """The source of a SASS-probe subprocess.  ``body`` (dedented, column-0 statements) builds ``params`` from
     ``TemplateParams(..., **params_kw)``, loads the module with ``_load_sm100_kernel_module``, prints any
     module-derived expectation as ``<UPPER_NAME> <int>`` lines (e.g. ``EXPECT_MUFU_EX2 194``) and calls
     ``mod.compile(...)``; the template around it fixes the arch, dumps the cubin, picks an nvdisasm and prints one
     ``SASS <key> <count>`` line per entry of ``counts``."""
-    return _SASS_PROBE_TEMPLATE % {"body": textwrap.dedent(body).strip("\n"), "counts": json.dumps(counts)}
+    return _SASS_PROBE_TEMPLATE % {"body": textwrap.dedent(body).strip("\n"), "counts": json.dumps(counts), "scope": ""}
+
+
+def forward_sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> str:
+    """Generate a forward probe that counts only instructions in its attention entry."""
+    return _SASS_PROBE_TEMPLATE % {
+        "body": textwrap.dedent(body).strip("\n"),
+        "counts": json.dumps(counts),
+        "scope": inspect.getsource(kernel_sass) + "\nsass = kernel_sass(sass)",
+    }
 
 
 def nvdisasm_candidates() -> list:
@@ -468,6 +755,44 @@ def assert_no_new_spills(stats: dict, pins: dict, tag: str = "") -> None:
             f"{tag}{key} {stats[key]} > {pins[key]} + {SPILL_TOLERANCE}: new spills -- the pin is the count measured on the branch's own "
             f"toolchain, the tolerance the DSL / ptxas jitter (SPILL_TOLERANCE): {stats}"
         )
+
+
+def cubin_frames(path) -> dict:
+    """``{function: (stack frame bytes, local memory bytes)}`` read from a cubin's ELF, no toolkit binary needed.
+
+    The global ``.nv.info`` section carries EIATTR_FRAME_SIZE (0x11) and EIATTR_MIN_STACK_SIZE (0x12) records, each
+    ``(symbol index, bytes)``; local arrays are the ``.nv.local.<function>`` sections. These are the STACK and LOCAL columns
+    of ``cuobjdump -res-usage``."""
+    import struct
+
+    with open(path, "rb") as f:
+        blob = f.read()
+    shoff = struct.unpack_from("<Q", blob, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
+    heads = [struct.unpack_from("<IIQQQQIIQQ", blob, shoff + i * shentsize) for i in range(shnum)]
+
+    def cstr(base, off):
+        return blob[base + off : blob.index(b"\0", base + off)].decode()
+
+    secs = {cstr(heads[shstrndx][4], h[0]): h for h in heads}
+    symtab, strtab = secs[".symtab"], secs[".strtab"]
+    names = [cstr(strtab[4], struct.unpack_from("<I", blob, symtab[4] + 24 * k)[0]) for k in range(symtab[5] // 24)]
+    frames = {}
+    info = secs[".nv.info"]
+    data, i = blob[info[4] : info[4] + info[5]], 0
+    while i + 2 <= len(data):
+        fmt, attr = data[i], data[i + 1]
+        i += 2
+        if fmt == 4:  # EIFMT_SVAL: u16 size, then the payload
+            size = struct.unpack_from("<H", data, i)[0]
+            if attr in (0x11, 0x12) and size == 8:
+                sym, value = struct.unpack_from("<II", data, i + 2)
+                frames[names[sym]] = max(frames.get(names[sym], 0), value)
+            i += 2 + size
+        else:  # EIFMT_NVAL / BVAL / HVAL: 0 / 1 / 2 payload bytes
+            i += {1: 0, 2: 1, 3: 2}[fmt]
+    local = {name[len(".nv.local.") :]: h[5] for name, h in secs.items() if name.startswith(".nv.local.")}
+    return {fn: (frames.get(fn, 0), local.get(fn, 0)) for fn in set(frames) | set(local)}
 
 
 class SassProbe(NamedTuple):
@@ -578,8 +903,9 @@ def run_d512_delayed_observer(tmp_path, engine):
 
         def delayed(path, params, tag="template"):
             p = Path(path)
-            if p.name == "bprop_d512_f16_2x2.py":
-                assert p.parent.name == ("sm107" if engine == "sdpa_bwd_sm107_d512" else "sm100")
+            relative = p.relative_to(Path(api_dsl.__file__).parent / "kernels").as_posix()
+            expected = "sm107/d512_f16_2x2/kernel.py" if engine == "sdpa_bwd_sm107_d512" else "sm100/d512_f16_2x2/kernel.py"
+            if relative == expected:
                 source = p.read_text()
                 begin = source.index("def _ldg_kv_tile(")
                 end = source.index("\n@cute.jit\ndef _tmaldg_warp_group(", begin)
@@ -657,62 +983,73 @@ def run_d512_delayed_observer(tmp_path, engine):
     assert proc.returncode == 0 and "DELAYED_OBSERVER_PASS" in proc.stdout, f"rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
 
 
-# ------------------------------------------------------------------------------------------------------------ per-kernel PTX md5 records
-# A chain's dumped PTX module holds one `.visible .entry` per kernel it launches.  A rendering record pins each kernel the module under test
-# OWNS by the md5 of that kernel's entry region alone, so a change to a kernel SHARED with other chains (listed below) never reddens the rows
-# of every chain that launches it: #1925 changed the grouped THD dK / dV fold and reddened the chain-wide records of three unrelated modules.
-# The module preamble (compiler banner, `.version` / `.target`, the dynamic-SMEM declaration) is the DSL build's -- the record's ``dsl=``
-# line -- and is not a kernel: not recorded.  Record row: ``<token> <arch> <variant> kernel=<name> rc=0 ptx_md5=<32 hex>``.
+# ------------------------------------------------------------------------------------------------------------ per-kernel PTX hashes
+# A chain's dumped PTX module holds one `.visible .entry` per kernel it launches.  Two renderings are compared kernel by kernel through the md5 of
+# each kernel's entry region alone; the module preamble (compiler banner, `.version` / `.target`, the dynamic-SMEM declaration) is not a kernel.
 D128_THD_SHARED_KERNELS = ("dkv_reduce_thd_origins_kernel",)  # the dK / dV group fold launched by the one-CTA AND the pair grouped THD chains
 _PTX_ENTRY = re.compile(r"^(?:\.visible )?\.entry (\S+?)\(", re.M)
-_KERNEL_NAME = re.compile(r"^cudnn_kernel_(\w+?_kernel)(?:_|$)")
-_RECORD_ROW = re.compile(r"^(\S+) (sm_\w+) (\S+) kernel=(\S+) rc=0 ptx_md5=([0-9a-f]{32})$")
+_KERNEL_NAME = re.compile(r"^cudnn_kernel_cutlass_(\w+?_kernel)(?:_|$)")
 
 
 def ptx_kernel_name(mangled: str) -> str:
-    """The DSL function's name from a mangled entry symbol: ``cudnn_kernel_<name>_kernel<type mangling>`` -> ``<name>_kernel``."""
+    """The DSL function's name from a mangled entry symbol: ``cudnn_kernel_cutlass_<name>_kernel<type mangling>`` -> ``<name>_kernel``."""
     m = _KERNEL_NAME.match(mangled)
     return m.group(1) if m else mangled
 
 
+def ptx_entry(text: str, symbol_prefix: str) -> tuple[str, str]:
+    """Return the symbol and body of one PTX entry, excluding siblings and out-of-line functions."""
+    import re
+
+    entries = list(re.finditer(r"(?m)^[ \t]*(?:\.(?:visible|weak)\s+)?\.entry\s+([^\s(]+)", text))
+    matches = [i for i, entry in enumerate(entries) if entry[1] == symbol_prefix or entry[1].startswith(symbol_prefix + "_")]
+    assert len(matches) == 1, f"expected one PTX entry for {symbol_prefix}, found {[entry[1] for entry in entries]}"
+    index = matches[0]
+    end = entries[index + 1].start() if index + 1 < len(entries) else len(text)
+    region = text[entries[index].end() : end]
+    depth = 0
+    for token in re.finditer(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|[{}]', region, re.S):
+        if token[0] == "{":
+            if depth == 0:
+                start = token.end()
+            depth += 1
+        elif token[0] == "}":
+            depth -= 1
+            if depth == 0:
+                body = region[start : token.start()]
+                assert body.strip(), f"empty PTX body for {symbol_prefix}"
+                return entries[index][1], body
+    raise AssertionError(f"incomplete PTX body for {symbol_prefix}")
+
+
 def ptx_kernel_md5s(text: str) -> dict:
-    """{kernel: md5} over the entry regions of ONE dumped PTX module (text), in entry order: a region runs from its ``.entry`` line to the next
-    entry (or the end of the module); the preamble before the first entry is not a kernel and is not hashed."""
+    """Hash every entry region. The shared THD fold has straight-line and
+    grid-stride specializations in one module, selected by a runtime bound;
+    both are hashed together in symbol order. Duplicate symbols and
+    unrecognized multiple specializations remain errors.
+    """
     entries = list(_PTX_ENTRY.finditer(text))
-    out = {}
+    regions = {}
+    symbols = set()
     for i, m in enumerate(entries):
         end = entries[i + 1].start() if i + 1 < len(entries) else len(text)
-        name = ptx_kernel_name(m.group(1))
-        assert name not in out, f"two entries named {name} in one module"
-        out[name] = hashlib.md5(text[m.start() : end].encode()).hexdigest()
-    return out
+        symbol = m.group(1)
+        assert symbol not in symbols, f"duplicate PTX entry symbol {symbol}"
+        symbols.add(symbol)
+        name = ptx_kernel_name(symbol)
+        variants = regions.setdefault(name, [])
+        assert not variants or (name in D128_THD_SHARED_KERNELS and len(variants) == 1), f"unexpected multiple entries named {name} in one module"
+        variants.append((symbol, text[m.start() : end]))
+    return {name: hashlib.md5("".join(region for _, region in sorted(variants)).encode()).hexdigest() for name, variants in regions.items()}
 
 
-def read_kernel_record(path, token: str, arch: str = "sm_100a") -> tuple:
-    """(dsl line or None, {variant: {kernel: md5}}) of a per-kernel record file for ``token`` / ``arch``; `#` lines are comments."""
-    dsl, want = None, {}
-    with open(path) as f:
-        for ln in f.read().splitlines():
-            if ln.startswith("dsl="):
-                dsl = ln[len("dsl=") :].strip()
-                continue
-            m = _RECORD_ROW.match(ln)
-            if m and m.group(1) == token and m.group(2) == arch:
-                want.setdefault(m.group(3), {})[m.group(4)] = m.group(5)
-    return dsl, want
+@pytest.fixture
+def packed_offsets_rows(monkeypatch):
+    """Let the prefix-only THD backward rows (``thd`` without ``thd_ragged_offsets``) be offered THD graphs.
 
+    In production those rows decline THD graphs: they address sequences at the length prefixes, so a padded layout would be
+    mis-addressed. A suite that drives their lowering with PACKED offsets (offsets == prefix(lengths)) turns the gate off here.
+    """
+    from cudnn.sdpa.bwd import engines
 
-def kernel_record_rows(token: str, variant: str, kernels: dict, excluded=(), arch: str = "sm_100a") -> list:
-    """The record rows of a rendering (every kernel outside ``excluded``, in entry order): what a deliberate re-pin pastes into the file."""
-    return [f"{token} {arch} {variant} kernel={k} rc=0 ptx_md5={v}" for k, v in kernels.items() if k not in excluded]
-
-
-def assert_kernel_record(kernels: dict, want: dict, *, token: str, variant: str, excluded=(), what: str = "the rendering") -> None:
-    """Every recorded kernel renders the recorded md5 and every rendered kernel outside ``excluded`` is recorded (a new launch in a chain is a
-    protocol change, re-pinned deliberately); a shared kernel in ``excluded`` is never compared.  The message names the moved / new / missing
-    kernels and carries the rows a deliberate re-pin pastes into the record."""
-    own = {k: v for k, v in kernels.items() if k not in excluded}
-    moved = {k: (want[k], own[k]) for k in want if k in own and own[k] != want[k]}
-    new, missing = sorted(set(own) - set(want)), sorted(set(want) - set(own))
-    rows = "\n".join(kernel_record_rows(token, variant, kernels, excluded))
-    assert not moved and not new and not missing, f"{what}: moved (record -> rendered) {moved}; new {new}; missing {missing}; rendered rows:\n{rows}"
+    monkeypatch.setattr(engines, "_thd_offsets_mismatch", lambda capabilities, facts: None)

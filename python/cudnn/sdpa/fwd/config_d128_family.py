@@ -1,7 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
 """The arch-NEUTRAL half of the f16/bf16 d128-FILE prefill configuration: the small-tile seams the Rubin and Blackwell
-d128-file kernels share (``sm107/prefill_d128_f16.py``, ``sm100/prefill_d128_f16.py``) -- the additive bias / kv_mask arms,
+d128-file kernels share (``sm107/d128_f16_multi_q/kernel.py``, ``sm107/small_f16_batch_pair/kernel.py``,
+``sm100/d128_f16_multi_q/kernel.py``) -- the additive bias / kv_mask arms,
 the (n, n+1) pair item, the streamed ring, the row-max forms, the padded tail and dead-sub-tile forms, the double-buffered S,
 Q in TMEM, the third softmax warp group -- as ONE field block, ONE TMEM map formula, ONE set of budgets and ONE set of
 validators, each taking the arch's BUDGET (:class:`D128FamilyArch`) as a parameter.
@@ -39,6 +40,7 @@ __all__ = [
     "D128FamilySmallTileFields",
     "D128FamilyTmemLayout",
     "d128_family_tmem_layout",
+    "BIAS_MODE_GMEM",
     "BIAS_MODE_NONE",
     "BIAS_MODE_RESIDENT",
     "BIAS_MODE_STREAMED",
@@ -142,6 +144,10 @@ BIAS_MODE_NONE, BIAS_MODE_RESIDENT, BIAS_MODE_STREAMED = 0, 1, 2
 # form until its A/B says otherwise (the Rubin pick never picks it by itself).
 BIAS_MODE_STREAMED_MULTICAST = 3
 BIAS_MODES = frozenset({BIAS_MODE_NONE, BIAS_MODE_RESIDENT, BIAS_MODE_STREAMED, BIAS_MODE_STREAMED_MULTICAST})
+# The bias read straight from GMEM (``bias_mode = 4``): each softmax lane loads its own row's 16-byte granules beside the raw
+# scores -- no SMEM block, no barrier row, any S_kv.  The form of the tiles whose operands leave a staged block no room; not
+# one of the staged ``BIAS_MODES``.
+BIAS_MODE_GMEM = 4
 # The two forms that stream ONE bias tile per kv tile through the STAGES_BIAS-deep ring (the multicast form is the ring with a
 # cluster-wide issue): every "is this the ring" seam reads this set, never ``== BIAS_MODE_STREAMED``.
 BIAS_STREAMED_MODES = frozenset({BIAS_MODE_STREAMED, BIAS_MODE_STREAMED_MULTICAST})

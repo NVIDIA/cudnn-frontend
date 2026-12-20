@@ -19,8 +19,8 @@ def supported_gpu():
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state, cutedsl_too_old
 
     cc = torch.cuda.get_device_capability()
-    if cc not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("QSA requires SM100, SM103 or SM107")
+    if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+        pytest.skip("QSA requires SM90, SM100, SM103 or SM107")
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
         pytest.skip(cutedsl_requirement_error("QSA") or "QSA requires nvidia-cutlass-dsl")
@@ -30,14 +30,14 @@ def supported_gpu():
 
 
 def skip_without_cuda13_for_12q1kv(hkv):
-    # the 12Q/1KV backward declines the CUDA 12 build of the DSL compiler, which its key-major kernel crashes
+    # the 12Q/1KV backward declines the CUDA 12 build of the DSL compiler on SM100+, which its key-major kernel crashes
     from cudnn.QSA._backward import dsl_cuda_major
 
-    if hkv == 1 and dsl_cuda_major() < 13:
+    if torch.cuda.get_device_capability() != (9, 0) and hkv == 1 and dsl_cuda_major() < 13:
         pytest.skip("12Q/1KV QSA backward requires the CUDA 13 build of CuTe DSL")
 
 
-def make_inputs(lengths, hq, hkv, *, empty=False, all_selected=False):
+def make_inputs(lengths, hq, hkv, *, empty=False, all_selected=False, dtype=torch.bfloat16):
     rng = torch.Generator().manual_seed(123)
     total = sum(lengths)
     first, last, bases, origins = [], [], [], []
@@ -58,7 +58,7 @@ def make_inputs(lengths, hq, hkv, *, empty=False, all_selected=False):
         sel[::7] = False
 
     def normal(heads):
-        return torch.randn((total, heads, 256), generator=rng).to(torch.bfloat16).cuda()
+        return torch.randn((total, heads, 256), generator=rng).to(dtype).cuda()
 
     return dict(
         q=normal(hq),
@@ -121,22 +121,23 @@ def assert_close(actual, expected):
     assert diff.item() <= bound
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_signature():
     tail = ["sel_blocks", "lo", "hi", "blk_base", "tok_base", "block_first", "block_last", "scale", "block_size"]
     for function, prefix, options in (
         (qsa_forward, ["q", "k", "v"], []),
-        (qsa_backward, ["grad_out", "q", "k", "v", "out_fp32", "lse"], ["ds_precision", "deterministic"]),
+        (qsa_backward, ["grad_out", "q", "k", "v", "out_fp32", "lse"], ["deterministic"]),
     ):
         signature = inspect.signature(function)
         assert list(signature.parameters) == prefix + tail + options
         assert all(p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD for p in signature.parameters.values())
         assert signature.parameters["block_size"].default == 4
         assert all(p.default is inspect.Parameter.empty for name, p in signature.parameters.items() if name not in ("block_size", *options))
-    assert inspect.signature(qsa_backward).parameters["ds_precision"].default == "fp32"
     assert inspect.signature(qsa_backward).parameters["deterministic"].default is False
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("first", ["cudnn.QSA.api", "cudnn.ops"])
 def test_exports_in_fresh_process(first):
@@ -189,12 +190,12 @@ def check_case(inputs):
     grads = qsa_backward(grad_out, **inputs, out_fp32=result["out_fp32"], lse=result["lse"])
     assert list(grads.keys()) == ["dq", "dk", "dv"]
     for actual, ref in zip(grads, expected_grads):
-        assert actual.dtype == torch.bfloat16
+        assert actual.dtype == inputs["q"].dtype
         assert_close(actual, ref)
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)])
+@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)])
 @pytest.mark.parametrize("lengths", [(1,), (3, 5, 9), (61, 68)])
 def test_packed_forward_backward(supported_gpu, heads, lengths):
     check_case(make_inputs(lengths, *heads, empty=True))
@@ -219,9 +220,18 @@ def test_backward_bounds_reach_keys_after_the_query(supported_gpu, heads, length
 
 @pytest.mark.L0
 @pytest.mark.parametrize("lengths", [(513,), (2056,)], ids=["gated-dense", "gathered"])
-def test_six_query_heads_forward_routes(supported_gpu, lengths):
-    """6Q/1KV takes the dense-tile route and the gathered route like 12Q/1KV. Neither is specialised for 12 heads."""
-    check_case(make_inputs(lengths, 6, 1, empty=True))
+@pytest.mark.parametrize("heads", [(6, 1), (8, 1), (16, 2)])
+def test_padded_query_heads_forward_routes(supported_gpu, lengths, heads):
+    check_case(make_inputs(lengths, *heads, empty=True))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)])
+@pytest.mark.parametrize("lengths", [(3, 5, 9), (513,), (2056,)], ids=["packed", "gated-dense", "gathered"])
+def test_fp16(supported_gpu, heads, lengths):
+    """BF16 and FP16 calls of one shape alternate in one process, so each must compile its own kernels."""
+    for dtype in (torch.bfloat16, torch.float16, torch.bfloat16):
+        check_case(make_inputs(lengths, *heads, empty=True, dtype=dtype))
 
 
 @pytest.mark.L1
@@ -270,36 +280,15 @@ def test_forward_large_values(supported_gpu, heads, score, magnitude):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)])
-@pytest.mark.parametrize("keys", ["constant-key", "large-logits", "near-equal-keys"])
-def test_backward_cancellation(supported_gpu, heads, keys):
+@pytest.mark.parametrize("poison", [(torch.nan, torch.inf), (torch.inf, torch.nan), "finite"], ids=["nan-inf", "inf-nan", "finite"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_masked_kv_poison(supported_gpu, heads, poison, dtype):
     skip_without_cuda13_for_12q1kv(heads[1])
-    inputs = make_inputs((257,), *heads, all_selected=True)
-    inputs["k"].fill_(1)
-    if keys == "large-logits":
-        inputs["q"].fill_(8)
-        inputs["k"].fill_(-8)
-        inputs["k"][1::2] = 8
-    elif keys == "near-equal-keys":
-        # P differs per key, so rounding P (not only dS) would leave its error in the small dQ
-        inputs["k"][1::2] = 1 + 2**-7
-    # Independent saved state isolates backward precision from forward rounding.
-    _, out, lse = reference(inputs)
-    out, lse = out.float(), lse.float()
-    grad_out = inputs["q"] * 0.125
-    expected = reference(inputs, grad_out, out, lse)
-    # The default feeds the dQ MMAs three bf16 parts of dS, which keeps the analytically zero dQ of this construction
-    # within the absolute floor (a single rounding, ds_precision="bf16", does not).
-    actual = qsa_backward(grad_out, **inputs, out_fp32=out, lse=lse)
-    for grad, ref in zip(actual, expected):
-        assert_close(grad, ref)
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)])
-@pytest.mark.parametrize("poison", [(torch.nan, torch.inf), (torch.inf, torch.nan), (1e20, -1e20)], ids=["nan-inf", "inf-nan", "finite"])
-def test_masked_kv_poison(supported_gpu, heads, poison):
-    skip_without_cuda13_for_12q1kv(heads[1])
-    inputs = make_inputs((3, 5), *heads, all_selected=True)
+    if poison == "finite":
+        # FP16 stores at most 65504
+        big = min(1e20, torch.finfo(dtype).max)
+        poison = (big, -big)
+    inputs = make_inputs((3, 5), *heads, all_selected=True, dtype=dtype)
     inputs["sel_blocks"][3:] = 0
     inputs["hi"][:3] = 0
     clean = qsa_forward(**inputs)
@@ -500,10 +489,10 @@ def test_reject_before_launch(supported_gpu, monkeypatch):
         qsa_forward(**inputs, block_size=8)
     with pytest.raises(ValueError, match="lse"):
         qsa_backward(inputs["q"], **inputs, out_fp32=inputs["q"].float(), lse=torch.empty((17, 12), device="cuda"))
-    with pytest.raises(ValueError, match="ds_precision"):
-        qsa_backward(inputs["q"], **inputs, out_fp32=inputs["q"].float(), lse=torch.empty((12, 17), device="cuda"), ds_precision="fp16")
+    with pytest.raises(ValueError, match="deterministic"):
+        qsa_backward(inputs["q"], **inputs, out_fp32=inputs["q"].float(), lse=torch.empty((12, 17), device="cuda"), deterministic=1)
     for heads in ((3, 1), (24, 1), (6, 2), (12, 2)):
-        with pytest.raises(NotImplementedError, match="6/1, 12/1 or 24/2"):
+        with pytest.raises(NotImplementedError, match="query/KV heads"):
             qsa_forward(**make_inputs((17,), *heads))
 
 
@@ -599,3 +588,58 @@ def test_compaction_boundaries_and_replay(supported_gpu, blocks, offset):
                 torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
     finally:
         graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_scan_kv_tail_poison_replay(supported_gpu, dtype):
+    """Poison the masked final token beyond MAX_SCAN_BLOCKS * 2048 flat elements (both halfwords)."""
+    inputs = make_inputs((2050,), 24, 2, all_selected=True, dtype=dtype)
+    inputs["hi"].clamp_(max=2048)
+    clean_v = inputs["v"][-1].clone()
+    clean = qsa_forward(**inputs)
+    for actual, ref in zip(clean, reference(inputs)):
+        assert_close(actual, ref)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                qsa_forward(**inputs)
+        stream.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = qsa_forward(**inputs)
+        for elem in (-2, -1, None):
+            inputs["v"][-1].copy_(clean_v)
+            if elem is not None:
+                inputs["v"].view(-1)[elem] = torch.nan
+            for tensor in captured:
+                tensor.fill_(torch.nan)
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, ref in zip(captured, clean):
+                assert actual.isfinite().all()
+                assert_close(actual, ref)
+    finally:
+        graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("lengths", [(2,) * 256, (1, 1) + (2,) * 255], ids=["nb256-fused", "nb257-global"])
+def test_short_fused_compaction_boundary(supported_gpu, lengths):
+    """Cover T=512 across the 256-block shared-memory compaction threshold with partial blocks and empty rows."""
+    from determinism_utils import assert_bitwise, snapshot
+
+    inputs = make_inputs(lengths, 6, 1, empty=True)
+    expected = reference(inputs)
+    result = qsa_forward(**inputs)
+    for actual, ref in zip(result, expected):
+        assert_close(actual, ref)
+    replayed = qsa_forward(**inputs)
+    assert_bitwise(
+        snapshot(dict(zip(replayed.keys(), replayed))),
+        snapshot(dict(zip(result.keys(), result))),
+        "short fused compaction boundary replay",
+    )

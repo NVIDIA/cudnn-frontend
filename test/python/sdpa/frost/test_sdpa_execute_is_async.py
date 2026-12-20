@@ -72,7 +72,7 @@ def _build(d):
     q = g.tensor(dim=dims, stride=strides, data_type=_HALF, name="q")
     k = g.tensor(dim=dims, stride=strides, data_type=_HALF, name="k")
     v = g.tensor(dim=dims, stride=strides, data_type=_HALF, name="v")
-    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), generate_stats=False, use_causal_mask=True)
     o.set_output(True).set_dim(dims).set_stride(strides)
     g.validate()
     g.build_operation_graph()

@@ -12,6 +12,7 @@ import torch
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDsl, SdpaFwdDslSm80, SdpaFwdDslSm100, SdpaFwdDslSm120
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("fp8", [False, True])
 def test_compile_parameter_names_reused_across_plans_and_refreshed_for_new_entry(monkeypatch, fp8):
@@ -45,6 +46,7 @@ def test_compile_parameter_names_reused_across_plans_and_refreshed_for_new_entry
     assert inspected == [compile_entry, replacement]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_new_constructor_parameters_follow_the_legacy_positional_prefix():
     """New optional operands must not change legacy positional bindings."""
@@ -83,10 +85,12 @@ def test_pv_bf16_rejects_unsupported_architectures(monkeypatch, api_cls, device_
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
     """The hybrid D192 specialization must compile out unused P/V SF traffic."""
-    kernel = Path(__file__).parents[4] / "python/cudnn/sdpa/fwd/kernels/sm100/prefill_d192_d128_mxfp8.py"
+    kernel = Path(__file__).parents[4] / "python/cudnn/sdpa/fwd/kernels/sm100/d192_mxfp8_multi_q/kernel.py"
     source = kernel.read_text()
 
     assert "sP_SF = sQ_SF" in source
@@ -94,6 +98,7 @@ def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
     assert "V_SF_EXPECT_BYTES = 0 if CFG.PV_BF16 else" in source
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_hybrid_execute_elides_v_scale_factor_dummy(monkeypatch):
     """Hybrid execution specializes away the unused V scale-factor operand."""
@@ -102,6 +107,7 @@ def test_hybrid_execute_elides_v_scale_factor_dummy(monkeypatch):
     assert arguments["sf_v_ptr"] is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
     """sdpa_mxfp8's scale_o is optional. A graph that declares none must get the
@@ -117,8 +123,8 @@ def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
     # ragged-Q decode leg's plan-time facts (defaulted) follow it, then the Rubin decode
     # route's width cap and the programmatic-dependent-launch switch (the public tree's
     # tail), then the score side outputs (sample_score_max / sample_score_sum_exp), then
-    # the Rubin small tiles' resident-block operands and their knobs in landing order --
-    # the newest tail.
+    # the Rubin small tiles' resident-block operands and their knobs in landing order, then
+    # the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch, then the FP8 K/V output rescale (o_scale), then the key mask and the NVFP4 / per-key K/V scale switches, then the device-chosen THD split count (split_kv_runtime) -- the newest tail.
     params = list(inspect.signature(SdpaFwdDsl.__init__).parameters)
     i = params.index("sample_scale_o")
     assert params[i : i + 5] == ["sample_scale_o", "ragged_divisors", "ragged_offsets_int64", "decode_q_tile_max", "use_pdl"], params[i : i + 6]
@@ -134,7 +140,17 @@ def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
         "dead_subtile_quiet",
         "bias_max_form",
         "softmax_wgs",
+        "swap_ab",
+        "causal_exclude_own_block",
+        "cluster_reduce",
+        "batch_invariant",
+        "o_scale",
+        "sample_key_mask",
+        "nvfp4_v_sf_swizzled",
+        "kv_scale_th",
+        "split_kv_runtime",
     ], params[j + 2 :]
+    assert inspect.signature(SdpaFwdDsl.__init__).parameters["o_scale"].default is False
 
 
 def _prepared_mxfp8_compile_arguments(monkeypatch, *, pv_bf16=False):
@@ -167,6 +183,7 @@ def _prepared_mxfp8_compile_arguments(monkeypatch, *, pv_bf16=False):
     return captured
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("api_cls", [SdpaFwdDslSm100, SdpaFwdDslSm120], ids=["sm100", "sm120"])
 def test_block_scaled_o_keyword_reaches_every_lowering_that_advertises_it(api_cls):
@@ -188,15 +205,15 @@ def test_block_scaled_o_keyword_reaches_every_lowering_that_advertises_it(api_cl
     exec_params = list(inspect.signature(api_cls.execute).parameters)
     tail = exec_params[exec_params.index("sf_o") :]
     if api_cls is SdpaFwdDslSm120:
-        assert tail == ["sf_o", "block_table", "block_table_v"], tail
-        assert params["block_table"].default is None
-        assert params["block_table_v"].default is None
+        # Physical origins follow the existing sf_o / paged-table prefix.
+        assert tail[:8] == ["sf_o", "block_table", "block_table_v", "ragged_q", "ragged_k", "ragged_v", "ragged_o", "ragged_lse"], tail
+        for name in tail[1:8]:
+            assert params[name].default is None
+        assert tail[8:9] == ["bias_tensor"], tail
+        assert params["bias_tensor"].default is None
     else:
         # SM100 appends ragged-Q offsets, score side outputs and resident-block operands.
-        assert tail in (
-            ["sf_o"],
-            ["sf_o", "ragged_q", "ragged_o", "ragged_lse", "score_max_tensor", "score_sum_exp_tensor", "bias_tensor", "kv_mask_tensor"],
-        ), tail
+        assert tail[:8] == ["sf_o", "ragged_q", "ragged_o", "ragged_lse", "score_max_tensor", "score_sum_exp_tensor", "bias_tensor", "kv_mask_tensor"], tail
 
 
 @pytest.mark.L0
@@ -230,3 +247,73 @@ def test_ordinary_paths_do_not_need_the_packed_fp4_dtype(monkeypatch, api_cls, d
         return  # an arch-specific decline of this shape on this box is fine; only the eager lookup is not
     if api_cls is SdpaFwdDslSm100:
         assert supported
+
+
+@pytest.fixture
+def fp8_host_compiler(monkeypatch):
+    import cutlass.cute as cute
+    from cudnn.frost import compiled_cache
+
+    calls = []
+    monkeypatch.setattr(cute, "compile", lambda fn, *args, **kwargs: calls.append((fn, args, kwargs)) or object())
+    monkeypatch.setattr(compiled_cache, "_memo_device", lambda: (0, 0))
+    monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    compiled_cache.clear_memo()
+    compiled_cache.reset_stats()
+    yield calls, compiled_cache
+    compiled_cache.clear_memo()
+    compiled_cache.reset_stats()
+
+
+def _compile_fp8_host(kernel, cache_key, amax_prescaled):
+    import cutlass
+    from types import SimpleNamespace
+    from cudnn.sdpa.fwd.kernels._fp8_host import compile_host
+
+    return compile_host(
+        kernel,
+        SimpleNamespace(SPLIT_KV=1, THD_VARLEN=False),
+        cutlass.Float8E4M3FN,
+        cutlass.BFloat16,
+        False,
+        cache_key,
+        128,
+        128,
+        True,
+        "dense",
+        True,
+        amax_prescaled=amax_prescaled,
+    )
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("amax_prescaled", [False, True])
+def test_uncacheable_fp8_hosts_do_not_reuse_another_kernel(fp8_host_compiler, amax_prescaled):
+    calls, cache = fp8_host_compiler
+    first_kernel, second_kernel = object(), object()
+    first = _compile_fp8_host(first_kernel, None, amax_prescaled)
+    second = _compile_fp8_host(second_kernel, None, amax_prescaled)
+    repeated = _compile_fp8_host(first_kernel, None, amax_prescaled)
+    assert len(calls) == 3
+    assert len({id(first), id(second), id(repeated)}) == 3
+    assert cache.stats()["bypassed"] == 3 and cache.stats()["memo_hits"] == 0
+    assert not cache._MEMO
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_identified_fp8_hosts_reuse_only_their_amax_variant(fp8_host_compiler):
+    calls, cache = fp8_host_compiler
+    kernel = object()
+    ordinary = _compile_fp8_host(kernel, "fp8-test-digest", False)
+    prescaled = _compile_fp8_host(kernel, "fp8-test-digest", True)
+    assert ordinary is not prescaled
+    assert _compile_fp8_host(kernel, "fp8-test-digest", False) is ordinary
+    assert _compile_fp8_host(kernel, "fp8-test-digest", True) is prescaled
+    assert len(calls) == 2 and cache.stats()["memo_hits"] == 2
+    assert {part for key in cache._MEMO for part in key if isinstance(part, str) and part.startswith("fp8-test-digest")} == {
+        "fp8-test-digest",
+        "fp8-test-digest:amax_prescaled",
+    }

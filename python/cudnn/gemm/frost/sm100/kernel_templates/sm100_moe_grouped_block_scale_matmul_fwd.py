@@ -43,6 +43,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 
 # @@INJECT_TILE_CONSTANTS@@
 
@@ -51,9 +52,14 @@ _CTA_GROUP = nvvm.CTAGroup.CTA_2 if cta_group == 2 else nvvm.CTAGroup.CTA_1
 # The scheduler warp of cluster rank 0 publishes each claimed tile into every
 # cluster CTA's broadcast slot through mapa and arrives on that CTA's barrier,
 # a cluster-scope release by a thread of another CTA. The waits on the
-# broadcast ring must acquire at cluster scope too, or the slot read (and
-# the producer's reuse of the slot) is not ordered against the peer's access.
-_SCHED_BCAST_SCOPE = nvvm.MBarrierScope.CLUSTER if cluster_shape_mnk[0] * cluster_shape_mnk[1] * cluster_shape_mnk[2] > 1 else None
+# broadcast ring poll that barrier at cluster scope with relaxed ordering and
+# then acquire through a fence restricted to shared::cluster memory. That
+# orders the slot read (and the producer's reuse of the slot) after the peer's
+# access just like an acquire-ordered cluster-scope wait, without the L1
+# invalidation such a wait costs on every poll.
+_SCHED_BCAST_CLUSTER = cluster_shape_mnk[0] * cluster_shape_mnk[1] * cluster_shape_mnk[2] > 1
+_SCHED_BCAST_SCOPE = nvvm.MBarrierScope.CLUSTER if _SCHED_BCAST_CLUSTER else None
+_SCHED_BCAST_ORDER = nvvm.MemOrder.RELAXED if _SCHED_BCAST_CLUSTER else None
 _sf_words_resident = sf_word_stride_cols > 0
 _sf_word_slots = num_sf_atoms if _sf_words_resident else 1
 _sfa_word_stride = 0 if fake_dequant_a else sf_word_stride_cols
@@ -69,7 +75,7 @@ SCHED_STAGES = 2
 SCHED_BCAST_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 EPI_SMEM_STAGES = 2
 EPI_SYNC_BAR_ID = 1
 TMEM_ALLOC_BARRIER_ID = 2
@@ -457,6 +463,9 @@ def _kernel(
     first_token_arr = cutlass.make_array_view(first_token_offset)
 
     if warp_idx == scheduler_warp_id:
+        if cutlass.const_expr(USE_PDL):
+            # Before the ticket claim and the offset reads: the counter's zero and the offsets are earlier launches' writes.
+            nvvm.griddepcontrol("wait")
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
         full_warp_mask = 0xFFFFFFFF
         shfl_idx_clamp = 0x1F
@@ -494,8 +503,11 @@ def _kernel(
                     bcast_empty_phase,
                     time_limit=10_000_000,
                     scope=_SCHED_BCAST_SCOPE,
+                    order=_SCHED_BCAST_ORDER,
                 ):
                     pass
+                if cutlass.const_expr(_SCHED_BCAST_CLUSTER):
+                    nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
                 claimed = cutlass.Int32(0)
                 if lane == 0:
                     claimed = nvvm.atomicrmw(
@@ -514,8 +526,11 @@ def _kernel(
                 bcast_full_phase,
                 time_limit=10_000_000,
                 scope=_SCHED_BCAST_SCOPE,
+                order=_SCHED_BCAST_ORDER,
             ):
                 pass
+            if cutlass.const_expr(_SCHED_BCAST_CLUSTER):
+                nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
             linear_idx = (sched_bcast_slot.subview(bcast_stage)).load()
             # Finish every lane's slot reads before the elected release.
             nvvm.bar_warp_sync(0xFFFFFFFF)
@@ -724,8 +739,11 @@ def _kernel(
                     last_bcast_empty_done_phase,
                     time_limit=10_000_000,
                     scope=_SCHED_BCAST_SCOPE,
+                    order=_SCHED_BCAST_ORDER,
                 ):
                     pass
+                if cutlass.const_expr(_SCHED_BCAST_CLUSTER):
+                    nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
 
     if warp_idx == tma_warp_id:
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
@@ -1913,12 +1931,18 @@ def _kernel(
             nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
             if elect_one:
                 nvvm.mbarrier_arrive(tmem_dealloc_mbar_ptr)
+        # @@TMA_STORE_ONLY:BEGIN@@
+        # Up to EPI_SMEM_STAGES - 1 store groups can still be reading smem_d here:
+        # wait for them before this warp returns and the CTA can exit.
+        if warp_idx == 0:
+            nvvm.cp_async_bulk_wait_group(0, read=True)
+        # @@TMA_STORE_ONLY:END@@
 
     if warp_idx == unused_warp_id:
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``sdpa_bwd_sm100`` THD / varlen: the packed backward, end to end.
+"""Explicit SM100 D512 half owners, and the cc 10.7 ``sdpa_bwd_sm107_d512`` row, on THD / varlen: the packed backward, end to end.
 
 Two surfaces, deliberately both:
 
@@ -23,19 +23,34 @@ per sequence.
 from __future__ import annotations
 
 import math
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 from cudnn.frost.tile_dsl.thd import THD_BWD_META_WORDS
 
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
+from frost_test_utils import _SM, requires_bwd_engine_row, requires_dsl, requires_pre_rubin_blackwell
 
 import cudnn
 
-pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
+_SM107_ROW = "sdpa_bwd_sm107_d512"
+_ON_SM107_ROW = _SM is not None and 107 <= _SM <= 109  # the row's sm_lo / sm_hi (requires_bwd_engine_row pins the arm to it)
+pytestmark = [
+    pytest.mark.L0,
+    pytest.mark.skipif(not (_ON_SM107_ROW or (_SM is not None and 100 <= _SM <= 106)), reason="needs a pre-Rubin SM100-line GPU or cc 10.7"),
+    requires_dsl,
+]
 
-_ENGINE = "sdpa_bwd_sm100"
+
+@pytest.fixture(autouse=True)
+def _cc107_runs_only_its_row(request):
+    """On cc 10.7 only the ``sm107`` arm of ``stage2_datapath`` has a row; every direct SM100-adapter leg is pre-Rubin."""
+    if _ON_SM107_ROW and "stage2_datapath" not in request.fixturenames:
+        pytest.skip("cc 10.7 runs the sdpa_bwd_sm107_d512 arm of stage2_datapath only")
+
+
+_ENGINE = "sdpa_bwd_sm100_d512_role_split"
 _D = 512
 _TOL_COS = 0.999
 
@@ -94,7 +109,7 @@ def _cos(a, b):
     return float((a @ b) / (a.norm() * b.norm() + 1e-30))
 
 
-def _run(lens_q, lens_kv, h=2, d=_D, dtype=torch.bfloat16, token_major_stats=False):
+def _run(lens_q, lens_kv, h=2, d=_D, dtype=torch.bfloat16, token_major_stats=False, adapter=None):
     from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm100
 
     dev, b = "cuda", len(lens_q)
@@ -138,7 +153,7 @@ def _run(lens_q, lens_kv, h=2, d=_D, dtype=torch.bfloat16, token_major_stats=Fal
     # kernel garbage that looks correctly shaped.
     stats = lse_p[0].transpose(0, 1).contiguous() if token_major_stats else lse_p
 
-    api = SdpaBwdDslSm100(
+    api = (adapter or SdpaBwdDslSm100)(
         sample_q=eq,
         sample_k=ekv,
         sample_v=ekv,
@@ -196,6 +211,28 @@ def _run(lens_q, lens_kv, h=2, d=_D, dtype=torch.bfloat16, token_major_stats=Fal
             bad.append(f"seq {i} {name}: cos {_cos(got, want):.6f} (lens q={lens_q[i]} kv={lens_kv[i]})")
     failures = [m for m in bad if _below_tol(m)]
     assert not failures, "\n".join(bad)
+
+
+@pytest.mark.parametrize("twin", [False, True], ids=["role_split", "2x2"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("token_major_stats", [False, True])
+def test_fixed_d512_thd_envelope(twin, dtype, token_major_stats, monkeypatch):
+    from cudnn.sdpa.bwd import api_dsl
+    from cudnn.sdpa.bwd.kernels.sm100.d512_f16_2x2.host import SdpaBwdDslSm100D512TwoByTwo
+    from cudnn.sdpa.bwd.kernels.sm100.d512_f16_role_split.host import SdpaBwdDslSm100D512RoleSplit
+
+    Adapter = SdpaBwdDslSm100D512TwoByTwo if twin else SdpaBwdDslSm100D512RoleSplit
+    monkeypatch.setattr(api_dsl, "STAGE2_2X2", not twin)
+    served, original = [], api_dsl.load_template
+
+    def spy(path, params, tag="template"):
+        if tag == Adapter._STAGE2_TAG:
+            served.append(path.rsplit("/kernels/", 1)[-1])
+        return original(path, params, tag)
+
+    monkeypatch.setattr(api_dsl, "load_template", spy)
+    _run([128, 64], [96, 192], d=384, dtype=dtype, token_major_stats=token_major_stats, adapter=Adapter)
+    assert served == ["sm100/d512_f16_2x2/kernel.py" if twin else "sm100/d512_f16_role_split/kernel.py"]
 
 
 @pytest.mark.parametrize("dt", (torch.bfloat16, torch.float16), ids=("bf16", "fp16"))
@@ -256,7 +293,8 @@ def test_thd_requires_declared_totals():
 # ---------------------------------------------------------------------------
 
 
-def _plan_index(g, name=_ENGINE):
+def _plan_index(g, name=None):
+    name = _ENGINE if name is None else name
     for i in range(g.get_execution_plan_count()):
         if name in g.get_plan_name_at_index(i):
             return i
@@ -278,6 +316,7 @@ def _thd_case(
     window_left=None,
     window_right=None,
     hkv=None,
+    tail_underflow=False,
 ):
     """Packed Q/K/V/dO plus the forward's O and packed LSE, per sequence in fp64.
 
@@ -312,6 +351,15 @@ def _thd_case(
     o_p = torch.full_like(q_p, float("nan") if poison else 0.0)
     lse_p = torch.full((1, h, cap_q), float("nan") if poison else 0.0, device=dev, dtype=torch.float32)
     scale = 1.0 / math.sqrt(d)
+    if tail_underflow:
+        # The last q row of every sequence has all scores far below the fp32 exp2 range (LSE about -350): a padded lane of
+        # the same tile reuses that LSE, so its exp2(score - LSE) overflows.
+        k_p[..., 0] = 1.0
+        for i in range(b):
+            if lens_q[i]:
+                row = cu_q[i] + lens_q[i] - 1
+                q_p[0, row] = 0.0
+                q_p[0, row, :, 0] = -8000.0
     for i in range(b):
         if lens_q[i] == 0 or lens_kv[i] == 0:
             continue
@@ -383,7 +431,7 @@ def _check(case, dq, dk, dv, hkv=None):
     assert not failures, "\n".join(bad)
 
 
-def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True, hkv=None, **sdpa_kwargs):
+def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True, hkv=None, packed_kv=False, **sdpa_kwargs):
     """A ragged backward graph over ``case``'s packed buffers.
 
     Everything is declared as the ENVELOPE (B, H, S_max, D) plus a per-tensor
@@ -396,11 +444,12 @@ def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True
     io = cudnn.data_type.HALF if case.dtype == torch.float16 else cudnn.data_type.BFLOAT16
     s_max_q, s_max_kv = max(max(case.lens_q), 1), max(max(case.lens_kv), 1)
     st_q = [s_max_q * h * d, d, h * d, 1]
-    st_kv = [s_max_kv * hkv * d, d, hkv * d, 1]
+    kv_width = 2 if packed_kv else 1  # packed_kv: K/V (and dK/dV) are the two halves of a [T, 2, H, D] record
+    st_kv = [s_max_kv * kv_width * hkv * d, d, kv_width * hkv * d, 1]
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 
     ro_q_t = (torch.tensor(case.cu_q, dtype=torch.int64, device=dev) * (h * d)).view(b + 1, 1, 1, 1)
-    ro_k_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (hkv * d)).view(b + 1, 1, 1, 1)
+    ro_k_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (kv_width * hkv * d)).view(b + 1, 1, 1, 1)
     vp, t = {}, {}
 
     def _ragged(name, s_max, stride, nh, ro_t):
@@ -523,34 +572,62 @@ def _run_graph(lens_q, lens_kv, *, h=2, hkv=None, d=_D, dtype=torch.bfloat16, st
 _TWIN_WATCHDOG_S = 900.0  # see test_sdpa_bwd_dsl_sm100._TWIN_WATCHDOG_S
 
 
-@pytest.fixture(params=[False, True], ids=["4x1", "2x2"])
+_SM107_D512 = "sm107"  # stage2_datapath's cc 10.7 arm: the sdpa_bwd_sm107_d512 row (the SM100 chain over the cc 10.7 2x2 fork)
+
+
+# Each arm carries its own arch gate; an indirect parametrization reuses these (a bare value would drop the mark).
+STAGE2_ARMS = {
+    "4x1": pytest.param(False, id="4x1", marks=requires_pre_rubin_blackwell),
+    "2x2": pytest.param(True, id="2x2", marks=requires_pre_rubin_blackwell),
+    "sm107": pytest.param(_SM107_D512, id="sm107", marks=requires_bwd_engine_row(_SM107_ROW)),
+}
+
+
+@pytest.fixture(params=list(STAGE2_ARMS.values()))
 def stage2_datapath(request, monkeypatch):
-    """Both stage-2 datapaths of the chain on the THD leg (see ``test_sdpa_bwd_dsl_sm100.stage2_datapath``): the twin's
+    """Every stage-2 datapath of the chain on the THD leg (see ``test_sdpa_bwd_dsl_sm100.stage2_datapath``): the twin's
     THD arm changes the q-block unit (``q_tile_idx * 4 + cta_id_x`` over 64-row blocks) and the 64-row store box against
     the 128-row blocked workspace, and its four-CTA K / V ring must collapse to zero trips on a dead unit.  The 2x2 arm
     runs under the process watchdog, as in the dense file (no longer ``gpu_exclusive``: 12 x 100 launches beside a 4x1
-    load process, 0 hangs, with the shipped poll form)."""
+    load process, 0 hangs, with the shipped poll form).  ``sm107`` is the cc 10.7 row, whose stage 2 is always its own
+    fork of the 2x2 twin."""
     import contextlib
 
     from frost_test_utils import process_watchdog
 
     from cudnn.sdpa.bwd import api_dsl
 
-    monkeypatch.setattr(api_dsl, "STAGE2_2X2", request.param)
+    rubin = request.param == _SM107_D512
+    twin = bool(request.param)
+    owner = _SM107_ROW if rubin else "sdpa_bwd_sm100_d512_2x2" if twin else "sdpa_bwd_sm100_d512_role_split"
+    monkeypatch.setitem(globals(), "_ENGINE", owner)
+    # The physical-origin suite reuses this fixture with its own graph helper, and the SM107 CI entry collects tests of
+    # both files: patch the module that defines the test, not the collecting one.
+    test_module = sys.modules[request.function.__module__]
+    monkeypatch.setattr(test_module, "_ENGINE", owner)
+    if hasattr(test_module, "_ADAPTER"):
+        from cudnn.sdpa.bwd.kernels.sm100.d512_f16_2x2.host import SdpaBwdDslSm100D512TwoByTwo
+        from cudnn.sdpa.bwd.kernels.sm100.d512_f16_role_split.host import SdpaBwdDslSm100D512RoleSplit
+        from cudnn.sdpa.bwd.kernels.sm107.d512_f16_2x2.host import SdpaBwdDslSm107D512
+
+        adapter = SdpaBwdDslSm107D512 if rubin else SdpaBwdDslSm100D512TwoByTwo if twin else SdpaBwdDslSm100D512RoleSplit
+        monkeypatch.setattr(test_module, "_ADAPTER", adapter)
+    if not rubin:
+        monkeypatch.setattr(api_dsl, "STAGE2_2X2", not twin)
     served = []
     original = api_dsl.load_template
 
     def spy(path, params, tag="template"):
-        if tag == "sdpa_bwd_sm100_stage2":
-            served.append(path.rsplit("/", 1)[-1])
+        if tag == owner + "_stage2" or (rubin and tag.startswith("sdpa_bwd_sm107_stage2")):
+            served.append(path.rsplit("/kernels/", 1)[-1])
         return original(path, params, tag)
 
     monkeypatch.setattr(api_dsl, "load_template", spy)
-    guard = process_watchdog(_TWIN_WATCHDOG_S, f"the 2x2 stage-2 arm of {request.node.nodeid}") if request.param else contextlib.nullcontext()
+    guard = process_watchdog(_TWIN_WATCHDOG_S, f"the 2x2 stage-2 arm of {request.node.nodeid}") if twin else contextlib.nullcontext()
     with guard:
         yield request.param
-    want = api_dsl._SM100_STAGE2_FILE_2X2.rsplit("/", 1)[-1] if request.param else api_dsl._SM100_STAGE2_FILE.rsplit("/", 1)[-1]
-    assert served and all(s == want for s in served), f"stage 2 served by {served}, expected {want} (STAGE2_2X2={request.param})"
+    want = "sm107/d512_f16_2x2/kernel.py" if rubin else api_dsl._SM100_STAGE2_FILE_2X2 if twin else api_dsl._SM100_STAGE2_FILE
+    assert served and all(s == want for s in served), f"stage 2 served by {served}, expected {want} (owner={owner})"
 
 
 @pytest.mark.parametrize("dt", (torch.bfloat16, torch.float16), ids=("bf16", "fp16"))
@@ -817,7 +894,7 @@ def test_graph_thd_causal_nan_capacity_tail():
 # 256 rows and the forced chunk is >= 4 -- a precondition each test asserts
 # rather than assumes.
 
-_CHUNK_LENS = (300, 128, 200) * 3  # 9 sequences; ceil(s/256) = 2 + 1 + 1 per triple = 12 q-units
+_CHUNK_LENS = (300, 128, 200) * 5  # 15 sequences; ceil(s/256) = 2 + 1 + 1 per triple = 20 q-units (> 53 clusters at chunk 4)
 _CHUNK_Q_UNITS = sum(-(-s // 256) for s in _CHUNK_LENS)
 
 
@@ -928,9 +1005,10 @@ def _cuda_kernel_names(fn):
 @pytest.mark.parametrize("h, hkv, chunk, kw", _CHUNK_CELLS)
 def test_graph_thd_launch_count_is_the_promised_chain(h, hkv, chunk, kw, stage2_datapath):
     """Launches per execute, from a CUPTI trace, == exactly the chain the host promises (Rules 1-2: no hidden launches):
-    ``setup + dot [+ zero-fill] + chunks * (clamp + stage 2 + (2 + group) * (patch + GEMM)) [+ dkv_reduce]`` -- for a dense-mask
+    ``setup + dot [+ zero-fill] + chunks * (maps + stage 2 + (2 + group) * (patch + GEMM)) [+ dkv_reduce]`` -- for a dense-mask
     MHA plan ``2 + 8 * chunks``.  The per-chunk THD helpers are counted by name too, so a chunk that silently skipped (or
-    doubled) a launch is attributed."""
+    doubled) a launch is attributed.  A graph binds every THD port with ragged offsets, so stage 2's input maps are the
+    sequence-local ones (``seq_thd_input_descs``), never the packed-total clamp."""
     guard, _ = _force_thd_head_chunk(chunk)
     with guard:
         case, *_ = _run_graph(_CHUNK_LENS, _CHUNK_LENS, h=h, hkv=hkv, check=False, **kw)
@@ -940,7 +1018,8 @@ def test_graph_thd_launch_count_is_the_promised_chain(h, hkv, chunk, kw, stage2_
     want = 2 + int(causal) + chunks * 2 + 2 * gemms + int(group > 1)
     count = lambda sub: sum(sub in n for n in names)  # noqa: E731
     assert len(names) == want, f"{len(names)} launches != {want} (chunks {chunks}, group {group}, causal {causal}); trace:\n" + "\n".join(names)
-    assert count("thd_bwd_setup") == 1 and count("clamp_thd_input_descs") == chunks and count("thd_patch_descs") == gemms, names
+    assert count("thd_bwd_setup") == 1 and count("seq_thd_input_descs") == chunks and count("clamp_thd_input_descs") == 0, names
+    assert count("thd_patch_descs") == gemms, names
     assert count("bprop_matmul") == gemms and count("dot_do_o") == 1 and count("zero_workspace") == int(causal) and count("dkv_reduce") == int(group > 1), names
 
 

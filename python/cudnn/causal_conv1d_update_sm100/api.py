@@ -21,10 +21,12 @@ from cuda.bindings import driver as cuda
 from cutlass.cute.runtime import make_fake_stream
 
 from cudnn._causal_conv1d_arch import (
+    cutedsl_target_requirement_error,
     is_supported_causal_conv1d_update_compute_capability,
     supported_causal_conv1d_update_compute_capabilities_text,
 )
 from cudnn.api_base import APIBase, TensorDesc
+from cudnn.ops._causal_conv1d_update import _is_supported_state_stride
 
 from .kernel import _CausalConv1dUpdateKernel
 
@@ -120,29 +122,46 @@ def _tensors_overlap(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
     return _byte_spans_overlap(_tensor_byte_span(lhs), _tensor_byte_span(rhs))
 
 
+def _validate_null_slot_index(null_slot_index: Optional[int], n_slots: int, has_state_indices: bool) -> int:
+    """Return the device sentinel for the caller's null slot, ``-1`` for none."""
+
+    if null_slot_index is None:
+        return -1
+    if isinstance(null_slot_index, bool) or not isinstance(null_slot_index, int):
+        raise TypeError(f"null_slot_index must be an int or None, got {type(null_slot_index).__name__}")
+    if not has_state_indices:
+        raise ValueError("null_slot_index requires state indices")
+    if not -1 <= null_slot_index < n_slots:
+        raise ValueError(f"null_slot_index must be -1 or in [0, S={n_slots}), got {null_slot_index}")
+    return null_slot_index
+
+
 class _CausalConv1dUpdatePlan(APIBase):
-    """Compile and execute BF16 K=4 causal-convolution decode.
+    """Compile and execute FP16 or BF16 K=4 causal-convolution decode.
 
     Every compute capability admitted by the decode architecture policy uses
     the same functional schedule.
 
     This inference-only API advances ``state`` in place and writes ``output``.
-    It deliberately supports one narrow contract:
+    All floating-point operands use the same dtype.
 
-    * ``x``: BF16 ``[N, D]`` with strides ``(ld, 1)``; compact rows admit any
+    * ``x``: ``[N, D]`` with strides ``(ld, 1)``; compact rows admit any
       ``D``, while padded rows require ``ld > D`` and ``ld % 8 == 0``
-    * ``output``: contiguous ``[N, D]`` BF16
-    * ``weight``: contiguous ``[D, 4]`` BF16
-    * ``state``: BF16 ``[S, D, L]`` with ``L`` in ``{3, 4}``, mutated in
-      place; compact storage is accepted for both lengths and the exact
-      channel-last prefill handoff is accepted for ``L=3``
+    * ``output``: contiguous ``[N, D]``
+    * ``weight``: contiguous ``[D, 4]``
+    * ``state``: ``[S, D, L]`` with ``L`` in ``{3, 4}``, mutated in
+      place; each slot is compact ``[D, L]`` (or, for ``L=3``, the
+      channel-last ``[3, D]`` prefill handoff) and the slot stride ``P`` may
+      exceed ``D * L`` so a slot can sit inside a larger paged cache block
+      (``P % 4 == 0`` for ``L=4``)
     * optional ``state_indices``: contiguous CUDA ``int32[N]``
-    * optional ``bias``: contiguous ``[D]`` BF16
+    * optional ``bias``: contiguous ``[D]``
     * ``activation``: compile-time ``"identity"`` or ``"silu"``
 
-    Indexed slots must be ``-1`` or in ``[0, S)``.  ``-1`` marks a padding row
-    whose output is zero and whose state is untouched.  Non-padding slots must
-    be unique.  The kernel checks these properties on device and executes a
+    Indexed slots must be ``-1`` or in ``[0, S)``.  ``-1``, and the optional
+    ``null_slot_index`` passed to :meth:`execute`, mark a padding row whose
+    output is zero and whose state is untouched.  Non-padding slots must be
+    unique.  The kernel checks these properties on device and executes a
     PTX trap on violation, so invalid mutable routing never silently races.
     The CUDA error is asynchronous and the failed launch is not transactional.
     """
@@ -254,7 +273,7 @@ class _CausalConv1dUpdatePlan(APIBase):
         )
         self._value_error_if(
             x_row_stride > n_channels and x_row_stride % 8 != 0,
-            "Padded X rows must start at 16-byte-aligned BF16 addresses " f"(ld % 8 == 0), got D={n_channels}, ld={x_row_stride}",
+            "Padded X rows must start at 16-byte-aligned addresses " f"(ld % 8 == 0), got D={n_channels}, ld={x_row_stride}",
         )
         self._check_tensor_stride(
             self.weight_desc,
@@ -262,12 +281,11 @@ class _CausalConv1dUpdatePlan(APIBase):
             name="Weight",
             extra_error_msg="Weight must be row-major contiguous",
         )
-        compact_state_stride = (n_channels * state_len, state_len, 1)
-        channel_last_state_stride = (n_channels * state_len, 1, n_channels)
-        state_stride_supported = self.state_desc.stride == compact_state_stride or (state_len == 3 and self.state_desc.stride == channel_last_state_stride)
         self._value_error_if(
-            not state_stride_supported,
-            "State must be compact [S, D, L], or for L=3 a [S, 3, D]-backed " f"transpose; got strides {self.state_desc.stride}",
+            not _is_supported_state_stride(n_slots, n_channels, state_len, self.state_desc.stride),
+            "State slots must be compact [D, L], or for L=3 a [3, D]-backed transpose, with slot stride "
+            "P >= D * L (P % 4 == 0 for L=4); "
+            f"got shape {self.state_desc.shape}, strides {self.state_desc.stride}",
         )
         self._check_tensor_stride(
             self.output_desc,
@@ -290,12 +308,13 @@ class _CausalConv1dUpdatePlan(APIBase):
                 extra_error_msg="State indices must be contiguous",
             )
 
-        self._check_dtype(self.x_desc, dtype=torch.bfloat16, name="X")
-        self._check_dtype(self.weight_desc, dtype=torch.bfloat16, name="Weight")
-        self._check_dtype(self.state_desc, dtype=torch.bfloat16, name="State")
-        self._check_dtype(self.output_desc, dtype=torch.bfloat16, name="Output")
+        self._check_dtype(self.x_desc, dtype=[torch.float16, torch.bfloat16], name="X")
+        dtype = self.x_desc.dtype
+        self._check_dtype(self.weight_desc, dtype=dtype, name="Weight")
+        self._check_dtype(self.state_desc, dtype=dtype, name="State")
+        self._check_dtype(self.output_desc, dtype=dtype, name="Output")
         if self.bias_desc is not None:
-            self._check_dtype(self.bias_desc, dtype=torch.bfloat16, name="Bias")
+            self._check_dtype(self.bias_desc, dtype=dtype, name="Bias")
         if self.state_indices_desc is not None:
             self._check_dtype(self.state_indices_desc, dtype=torch.int32, name="State indices")
 
@@ -331,6 +350,8 @@ class _CausalConv1dUpdatePlan(APIBase):
             f"{supported_causal_conv1d_update_compute_capabilities_text()}, "
             f"found {compute_capability[0]}.{compute_capability[1]}",
         )
+        target_error = cutedsl_target_requirement_error(compute_capability)
+        self._runtime_error_if(target_error is not None, f"causal_conv1d_update: {target_error}")
 
         self.n_rows = n_rows
         self.n_channels = n_channels
@@ -369,6 +390,7 @@ class _CausalConv1dUpdatePlan(APIBase):
                 fake_state_indices,
                 cutlass.Int32(self.n_slots),
                 cutlass.Int32(self.n_channels),
+                cutlass.Int32(-1),
                 fake_stream,
                 options="--enable-tvm-ffi --generate-line-info",
             )
@@ -395,6 +417,7 @@ class _CausalConv1dUpdatePlan(APIBase):
         state_indices_tensor: Optional[torch.Tensor] = None,
         current_stream: Optional[cuda.CUstream] = None,
         bias_tensor: Optional[torch.Tensor] = None,
+        null_slot_index: Optional[int] = None,
     ) -> torch.Tensor:
         self._runtime_error_if(
             self._compiled_kernel is None,
@@ -417,6 +440,7 @@ class _CausalConv1dUpdatePlan(APIBase):
                 self.state_indices_desc,
                 "State indices",
             )
+        null_slot = _validate_null_slot_index(null_slot_index, self.n_slots, state_indices_tensor is not None)
 
         operands = (
             ("X", x_tensor, 16),
@@ -471,6 +495,7 @@ class _CausalConv1dUpdatePlan(APIBase):
             state_indices_tensor,
             cutlass.Int32(self.n_slots),
             cutlass.Int32(self.n_channels),
+            cutlass.Int32(null_slot),
             launch_stream,
         )
         _record_streams(
@@ -498,6 +523,7 @@ def _cache_key(
     return (
         x_tensor.device.type,
         x_tensor.device.index,
+        x_tensor.dtype,
         tuple(x_tensor.shape),
         tuple(x_tensor.stride()),
         tuple(weight_tensor.shape),
@@ -518,6 +544,7 @@ def _causal_conv1d_update(
     *,
     conv_state_indices: Optional[torch.Tensor] = None,
     current_stream: Optional[cuda.CUstream] = None,
+    null_slot_index: Optional[int] = None,
 ) -> torch.Tensor:
     """Private allocating route used by the public custom op and FLA adapter.
 
@@ -570,4 +597,5 @@ def _causal_conv1d_update(
             state_indices_tensor=conv_state_indices,
             current_stream=current_stream,
             bias_tensor=bias,
+            null_slot_index=null_slot_index,
         )

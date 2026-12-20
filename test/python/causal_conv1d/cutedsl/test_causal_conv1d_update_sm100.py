@@ -16,6 +16,9 @@ from cudnn._causal_conv1d_arch import (
 )
 
 
+from causal_conv1d_reference import causal_conv1d_decode_reference as _reference_step
+
+
 def _has_supported_gpu() -> bool:
     return torch.cuda.is_available() and is_supported_causal_conv1d_update_compute_capability(torch.cuda.get_device_capability())
 
@@ -45,37 +48,6 @@ def _load_api():
     except ImportError as error:
         pytest.skip(f"CuTe DSL dependencies unavailable: {error}")
     return causal_conv1d_update
-
-
-def _reference_step(
-    x,
-    weight,
-    state,
-    state_indices=None,
-    bias=None,
-    activation=None,
-):
-    """Explicit FP32 output oracle plus exact BF16 state transition."""
-
-    rows = x.shape[0]
-    slots = torch.arange(rows, device=x.device, dtype=torch.long) if state_indices is None else state_indices.long()
-    valid = slots >= 0
-    output = torch.zeros_like(x)
-    expected_state = state.clone()
-    if valid.any():
-        valid_slots = slots[valid]
-        selected = state.index_select(0, valid_slots)
-        history = torch.cat((selected, x[valid].unsqueeze(-1)), dim=-1)
-        updated = history[..., -state.shape[-1] :]
-        window = history[..., -weight.shape[-1] :]
-        accumulator = (window.float() * weight.float().unsqueeze(0)).sum(dim=-1)
-        if bias is not None:
-            accumulator = accumulator + bias.float()
-        if activation in ("silu", "swish"):
-            accumulator = F.silu(accumulator)
-        output[valid] = accumulator.to(torch.bfloat16)
-        expected_state.index_copy_(0, valid_slots, updated)
-    return output, expected_state
 
 
 def _assert_state_bits_equal(actual, expected):
@@ -213,6 +185,129 @@ def test_padding_state_indices_write_zero_and_do_not_mutate_state(state_len):
 
 @pytest.mark.L0
 @torch.no_grad()
+@pytest.mark.parametrize("state_len", [3, 4], ids=["w-minus-one", "legacy-four"])
+@pytest.mark.parametrize("indices", [[0, -1], [-1, 0]], ids=["live-first", "padding-first"])
+def test_padding_row_next_to_slot_zero_matches_unpadded_call(state_len, indices):
+    # A padding row must not touch slot 0, which a live row of the same launch owns.
+    causal_conv1d_update = _load_api()
+    torch.manual_seed(11 + state_len)
+    slots, channels = 3, 515
+    live = indices.index(0)
+    x = torch.randn(2, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    initial = torch.randn(slots, channels, state_len, device="cuda", dtype=torch.bfloat16)
+
+    unpadded_state = initial.clone()
+    unpadded_output = causal_conv1d_update(
+        x[live : live + 1].clone(), unpadded_state, weight, activation="silu", conv_state_indices=torch.tensor([0], device="cuda", dtype=torch.int32)
+    )
+    padded_state = initial.clone()
+    padded_output = causal_conv1d_update(x, padded_state, weight, activation="silu", conv_state_indices=torch.tensor(indices, device="cuda", dtype=torch.int32))
+
+    _assert_state_bits_equal(padded_state, unpadded_state)
+    _assert_state_bits_equal(padded_output[live : live + 1], unpadded_output)
+    assert torch.equal(padded_output[1 - live], torch.zeros_like(padded_output[1 - live]))
+
+
+def _paged_state(slots, channels, state_len, channel_last, extra):
+    """A per-slot view into a larger cache block, as a paged allocator lays it out."""
+
+    page = channels * state_len + extra
+    cache = torch.randn(slots, page, device="cuda", dtype=torch.bfloat16)
+    if channel_last:
+        state = cache[:, : channels * state_len].view(slots, state_len, channels).transpose(1, 2)
+    else:
+        state = cache[:, : channels * state_len].view(slots, channels, state_len)
+    return cache, state
+
+
+@pytest.mark.L0
+@torch.no_grad()
+@pytest.mark.parametrize("paged", [False, True], ids=["compact", "paged"])
+@pytest.mark.parametrize(
+    "state_len,channel_last",
+    [(3, True), (3, False), (4, False)],
+    ids=["L3-channel-last", "L3-compact", "L4-compact"],
+)
+def test_null_slot_rows_behave_like_padding(state_len, channel_last, paged):
+    # CUDA-graph padding that names a reserved null slot instead of -1.
+    causal_conv1d_update = _load_api()
+    torch.manual_seed(21 + state_len)
+    slots, channels, null_slot = 16, 520, 0
+    if paged:
+        cache, state = _paged_state(slots, channels, state_len, channel_last, extra=64)
+    else:
+        cache = None
+        state = torch.randn(slots, channels, state_len, device="cuda", dtype=torch.bfloat16)
+        if channel_last:
+            state = state.transpose(1, 2).contiguous().transpose(1, 2)
+    indices = torch.tensor([5, 9, 12, null_slot, null_slot, -1, null_slot], device="cuda", dtype=torch.int32)
+    x = torch.randn(indices.numel(), channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    as_padding = torch.where(indices == null_slot, torch.full_like(indices, -1), indices)
+    expected_output, expected_state = _reference_step(x, weight, state.contiguous(), as_padding, activation="silu")
+    cache_before = None if cache is None else cache.clone()
+
+    output = causal_conv1d_update(x, state, weight, activation="silu", conv_state_indices=indices, null_slot_index=null_slot)
+
+    torch.testing.assert_close(output, expected_output, atol=3e-2, rtol=3e-2)
+    assert torch.equal(output[as_padding == -1], torch.zeros_like(output[as_padding == -1]))
+    _assert_state_bits_equal(state, expected_state)
+    if cache is not None:
+        # Bytes between slots belong to the cache owner, never to this op.
+        tail = slice(channels * state_len, None)
+        _assert_state_bits_equal(cache[:, tail], cache_before[:, tail])
+
+
+@pytest.mark.L0
+@torch.no_grad()
+def test_null_slot_and_paged_layout_host_validation():
+    causal_conv1d_update = _load_api()
+    slots, channels = 4, 256
+    x = torch.randn(2, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    state = torch.randn(slots, channels, 4, device="cuda", dtype=torch.bfloat16)
+    indices = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="null_slot_index requires"):
+        causal_conv1d_update(x, state, weight, null_slot_index=0)
+    with pytest.raises(ValueError, match="null_slot_index must be"):
+        causal_conv1d_update(x, state, weight, conv_state_indices=indices, null_slot_index=slots)
+    with pytest.raises(TypeError, match="null_slot_index must be an int"):
+        causal_conv1d_update(x, state, weight, conv_state_indices=indices, null_slot_index=True)
+
+    # The L=4 kernel moves each channel's state as one 8-byte vector.
+    _, misaligned = _paged_state(slots, channels, 4, False, extra=2)
+    with pytest.raises(ValueError, match="slot stride"):
+        causal_conv1d_update(x, misaligned, weight, conv_state_indices=indices)
+    overlapping = torch.randn(slots * channels * 4, device="cuda", dtype=torch.bfloat16).as_strided((slots, channels, 4), (channels * 2, 4, 1))
+    with pytest.raises(ValueError, match="slot stride"):
+        causal_conv1d_update(x, overlapping, weight, conv_state_indices=indices)
+
+
+@pytest.mark.L0
+def test_null_slot_under_torch_compile_matches_eager():
+    causal_conv1d_update = _load_api()
+    torch.manual_seed(31)
+    slots, channels = 6, 264
+    x = torch.randn(4, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    initial = torch.randn(slots, channels, 3, device="cuda", dtype=torch.bfloat16)
+    indices = torch.tensor([3, 0, 5, 0], device="cuda", dtype=torch.int32)
+
+    def step(x, state, weight, indices):
+        return causal_conv1d_update(x, state, weight, activation="silu", conv_state_indices=indices, null_slot_index=0)
+
+    with torch.no_grad():
+        eager_state = initial.clone()
+        eager = step(x, eager_state, weight, indices)
+        compiled_state = initial.clone()
+        compiled = torch.compile(step, fullgraph=True)(x, compiled_state, weight, indices)
+    _assert_state_bits_equal(compiled, eager)
+    _assert_state_bits_equal(compiled_state, eager_state)
+
+
+@pytest.mark.L0
+@torch.no_grad()
 def test_channel_fast_wminus1_state_matches_next_causal_output():
     causal_conv1d_update = _load_api()
     torch.manual_seed(7)
@@ -252,8 +347,9 @@ def test_public_api_returns_an_ordinary_tensor():
 
 @pytest.mark.L0
 @torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("state_len", [3, 4], ids=["w-minus-one", "legacy-four"])
-def test_state_shift_and_append_are_bitwise(state_len):
+def test_state_shift_and_append_are_bitwise(state_len, dtype):
     causal_conv1d_update = _load_api()
     torch.manual_seed(2)
     rows, channels = 2, 257
@@ -271,9 +367,9 @@ def test_state_shift_and_append_are_bitwise(state_len):
         device="cuda",
         dtype=torch.int16,
     )
-    state = state_bits.view(torch.bfloat16)
-    x = x_bits.view(torch.bfloat16)
-    weight = torch.zeros(channels, 4, device="cuda", dtype=torch.bfloat16)
+    state = state_bits.view(dtype)
+    x = x_bits.view(dtype)
+    weight = torch.zeros(channels, 4, device="cuda", dtype=dtype)
     expected_bits = torch.cat((state_bits, x_bits.unsqueeze(-1)), dim=-1)[..., -state_len:]
 
     causal_conv1d_update(x, state, weight)
@@ -283,7 +379,8 @@ def test_state_shift_and_append_are_bitwise(state_len):
 
 @pytest.mark.L0
 @torch.no_grad()
-def test_channel_fast_wminus1_state_shift_and_append_are_bitwise():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_channel_fast_wminus1_state_shift_and_append_are_bitwise(dtype):
     causal_conv1d_update = _load_api()
     torch.manual_seed(3)
     rows, channels = 2, 257
@@ -294,7 +391,7 @@ def test_channel_fast_wminus1_state_shift_and_append_are_bitwise():
         device="cuda",
         dtype=torch.int16,
     )
-    state = backing_bits.view(torch.bfloat16).transpose(1, 2)
+    state = backing_bits.view(dtype).transpose(1, 2)
     initial_bits = state.contiguous().view(torch.int16)
     x_bits = torch.randint(
         -(2**15),
@@ -303,8 +400,8 @@ def test_channel_fast_wminus1_state_shift_and_append_are_bitwise():
         device="cuda",
         dtype=torch.int16,
     )
-    x = x_bits.view(torch.bfloat16)
-    weight = torch.zeros(channels, 4, device="cuda", dtype=torch.bfloat16)
+    x = x_bits.view(dtype)
+    weight = torch.zeros(channels, 4, device="cuda", dtype=dtype)
     expected_bits = torch.cat((initial_bits, x_bits.unsqueeze(-1)), dim=-1)[..., -3:]
 
     causal_conv1d_update(x, state, weight)
@@ -391,13 +488,14 @@ def test_public_torch_compile_fullgraph_observes_state_mutation():
 
 @pytest.mark.L0
 @torch.no_grad()
-def test_public_cuda_graph_capture_and_replay_observe_state_mutation():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_public_cuda_graph_capture_and_replay_observe_state_mutation(dtype):
     causal_conv1d_update = _load_api()
     torch.manual_seed(29)
     rows, channels = 2, 257
-    x = torch.randn(rows, channels, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
-    initial_state = torch.randn(rows, channels, 4, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(rows, channels, device="cuda", dtype=dtype)
+    weight = torch.randn(channels, 4, device="cuda", dtype=dtype)
+    initial_state = torch.randn(rows, channels, 4, device="cuda", dtype=dtype)
     warmup_stream = torch.cuda.Stream()
     with torch.cuda.stream(warmup_stream):
         causal_conv1d_update(x, initial_state.clone(), weight, activation="silu")
@@ -413,14 +511,34 @@ def test_public_cuda_graph_capture_and_replay_observe_state_mutation():
     graph.replay()
     torch.cuda.synchronize()
 
-    torch.testing.assert_close(captured_output, expected_output, atol=3e-2, rtol=3e-2)
+    tolerance = 1e-3 if dtype == torch.float16 else 3e-2
+    torch.testing.assert_close(captured_output, expected_output, atol=tolerance, rtol=tolerance)
     _assert_state_bits_equal(state, expected_state)
 
+    x.neg_()
     expected_output_2, expected_state_2 = _reference_step(x, weight, expected_state, activation="silu")
     graph.replay()
     torch.cuda.synchronize()
-    torch.testing.assert_close(captured_output, expected_output_2, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(captured_output, expected_output_2, atol=tolerance, rtol=tolerance)
     _assert_state_bits_equal(state, expected_state_2)
+
+
+@pytest.mark.L0
+@torch.no_grad()
+def test_decode_dtype_specialization_with_identical_shapes():
+    causal_conv1d_update = _load_api()
+    # Narrow arithmetic rounds 2048 + 1 back to 2048 before cancellation.
+    for dtype in (torch.bfloat16, torch.float16, torch.bfloat16, torch.float16):
+        x = torch.zeros(2, 17, device="cuda", dtype=dtype)
+        weight = torch.ones(17, 4, device="cuda", dtype=dtype)
+        history = torch.tensor([8, 2048, 1, -2048], device="cuda", dtype=dtype)
+        state = history.expand(2, 17, 4).contiguous()
+
+        output = causal_conv1d_update(x, state, weight)
+
+        torch.testing.assert_close(output, torch.ones_like(x), rtol=0, atol=0)
+        expected_state = torch.cat((history[1:], history.new_zeros(1))).expand_as(state)
+        _assert_state_bits_equal(state, expected_state)
 
 
 @pytest.mark.L0
@@ -465,25 +583,33 @@ cudnn.__path__.insert(0, source_cudnn)
 from cudnn.ops import causal_conv1d_update
 
 torch.manual_seed(17)
-rows, channels, slots = 2, 257, 3
+rows, channels, slots = 3, 257, 3
 x = torch.randn(rows, channels, device="cuda", dtype=torch.bfloat16)
 weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
 state = torch.randn(slots, channels, 4, device="cuda", dtype=torch.bfloat16)
-valid_indices = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-causal_conv1d_update(x, state, weight, conv_state_indices=valid_indices)
+null_slot_index = 0 if case == "duplicate_beside_null_slot" else None
+
+# Warm the same shape and sentinel so the invalid call reuses a compiled plan.
+valid_indices = [2, 0, 1] if null_slot_index is not None else [0, 1, 2]
+valid_indices = torch.tensor(valid_indices, device="cuda", dtype=torch.int32)
+causal_conv1d_update(x, state, weight, conv_state_indices=valid_indices, null_slot_index=null_slot_index)
 torch.cuda.synchronize()
 
 invalid_indices = {
-    "below_padding": [-2, 1],
-    "out_of_range": [0, slots],
-    "duplicate": [1, 1],
+    "below_padding": [-2, 1, 2],
+    "out_of_range": [0, slots, 1],
+    "duplicate": [1, 1, 2],
+    "duplicate_beside_null_slot": [2, 0, 2],
 }[case]
 invalid_indices = torch.tensor(invalid_indices, device="cuda", dtype=torch.int32)
 
 try:
-    causal_conv1d_update(x, state, weight, conv_state_indices=invalid_indices)
+    causal_conv1d_update(x, state, weight, conv_state_indices=invalid_indices, null_slot_index=null_slot_index)
     torch.cuda.synchronize()
-except Exception as error:
+except (ValueError, TypeError, NotImplementedError) as error:
+    print(f"UNEXPECTED_HOST_REJECTION:{case}:{type(error).__name__}:{error}", flush=True)
+    os._exit(8)
+except RuntimeError as error:
     print(f"EXPECTED_DEVICE_FAILURE:{case}:{type(error).__name__}:{error}", flush=True)
     os._exit(0)
 
@@ -493,7 +619,7 @@ os._exit(9)
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("case", ["below_padding", "out_of_range", "duplicate"])
+@pytest.mark.parametrize("case", ["below_padding", "out_of_range", "duplicate", "duplicate_beside_null_slot"])
 def test_invalid_state_indices_fail_closed_in_fresh_process(case):
     source_cudnn = Path(__file__).resolve().parents[4] / "python" / "cudnn"
     environment = os.environ.copy()

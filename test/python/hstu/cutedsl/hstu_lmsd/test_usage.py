@@ -28,6 +28,7 @@ pytestmark = [
 _IS_SM10X = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_public_exports_are_function_only():
     assert hstu_lmsd.__all__ == ["hstu_lmsd_forward", "hstu_lmsd_backward"]
@@ -136,6 +137,8 @@ def _metadata_only_apis(
     return fwd, bwd
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_launch_grids_follow_runtime_row_count():
     fwd = HSTULMSDFwdConfig.from_hidden_size(512)
     fwd_wide = HSTULMSDFwdConfig.from_hidden_size(960)

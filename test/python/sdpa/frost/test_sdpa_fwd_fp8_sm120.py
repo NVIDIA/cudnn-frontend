@@ -34,7 +34,7 @@ import torch
 from test_utils import torch_fork_set_rng
 
 from cudnn.sdpa.fwd.engines import engine_name
-from frost_test_utils import make_dense_stats, requires_blackwell_geforce, requires_dsl, select_engine as _select_engine, offers_engine
+from frost_test_utils import make_dense_stats, requires_blackwell_geforce, requires_dsl, select_engine as _select_engine, offers_engine, sm120_owner
 
 pytestmark = [requires_blackwell_geforce, requires_dsl]
 
@@ -141,20 +141,25 @@ def _run(
     qkv=None,
     sched_policy=None,
     split_kv=None,
+    capture=None,
+    quantized_qkv=None,
 ):
     import cudnn
 
     dev = "cuda"
     D_v = D if D_v is None else D_v
-    if qkv is None:
-        Qf = torch.randn(B, H_q, S_q, D, device=dev) * 0.5
-        Kf = torch.randn(B, H_kv, S_kv, D, device=dev) * 0.5
-        Vf = torch.randn(B, H_kv, S_kv, D_v, device=dev) * 0.5
+    if quantized_qkv is None:
+        if qkv is None:
+            Qf = torch.randn(B, H_q, S_q, D, device=dev) * 0.5
+            Kf = torch.randn(B, H_kv, S_kv, D, device=dev) * 0.5
+            Vf = torch.randn(B, H_kv, S_kv, D_v, device=dev) * 0.5
+        else:
+            Qf, Kf, Vf = qkv
+        Q8, dq = _quant(Qf, io_dtype)
+        K8, dk = _quant(Kf, io_dtype)
+        V8, dv = _quant(Vf, io_dtype)
     else:
-        Qf, Kf, Vf = qkv
-    Q8, dq = _quant(Qf, io_dtype)
-    K8, dk = _quant(Kf, io_dtype)
-    V8, dv = _quant(Vf, io_dtype)
+        (Q8, dq), (K8, dk), (V8, dv) = quantized_qkv
     if negative_descale_q:
         # Same dequantized Q, with a negative descale_q * descale_k on the device.
         Q8, dq = (-Q8.float()).to(io_dtype), -dq
@@ -279,7 +284,18 @@ def _run(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    chosen = _select_engine(g, engine_name(arch="sm120", fp8=True), tiles=tiles, pack_gqa=pack_gqa, sched_policy=sched_policy)
+    if quantized_qkv is None:
+        chosen = _select_engine(g, sm120_owner(engine_name(arch="sm120", fp8=True), D, D_v), tiles=tiles, pack_gqa=pack_gqa, sched_policy=sched_policy)
+    else:
+        # Kernel qualification holds the plan fixed independently of ranked offerings.
+        from cudnn.engines.manifest import family_for
+
+        g.create_execution_plan(
+            family_for(g).offered_ids()[sm120_owner(engine_name(arch="sm120", fp8=True), D, D_v)],
+            {cudnn.knob_type.TILE_M: tiles[0], cudnn.knob_type.TILE_N: tiles[1], cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: split_kv},
+        )
+        g.select_plan(len(g.plans) - 1)
+        chosen = g.plans[g._plan_index]
     if split_kv is not None and (chosen.knobs.split_kv or 1) != split_kv:
         # The ranked plans need not carry this split count: re-plan the engine's own knob set with it.
         g.create_execution_plan(chosen.engine_id, replace(chosen.knobs, split_kv=split_kv, sched_policy=0))
@@ -304,6 +320,14 @@ def _run(
         if sync_debug:
             torch.cuda.set_sync_debug_mode(prev_sync_mode)
     torch.cuda.synchronize()
+
+    if capture is not None:
+        assert with_stats and not blk
+        capture.update(
+            run=lambda: g.execute(vp, ws),
+            inputs=dict(q=Qb, k=Kb, v=Vb, dq=dqt, dk=dkt, dv=dvt, ds=dst, ss=sst, so=sot),
+            outputs=dict(o=Ob, stats=lse, amax=amax_o),
+        )
 
     ref_kw = _ref_kwargs(sdpa_kwargs)
     o_ref, lse_ref = _ref(Q8.float() * dq, K8.float() * dk, V8.float() * dv, scale=scale, seq_lens_kv=seq_lens_kv, seq_lens_q=seq_lens_q, sinks=sinks, **ref_kw)
@@ -604,6 +628,20 @@ def test_fp8_sm120_peaked_row_keeps_its_tail(D):
     tail = 1.0 / (1.0 + 2.0 * math.exp(10.0) / (S_kv - 2))
     assert abs(res.reference[..., 1].mean().item() - tail) < 1e-4, "the reference is the analytic tail mass"
     _check(*res, tol_o=2e-2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("D", [128, 512], ids=["d128", "d512"])
+@pytest.mark.parametrize("gain", [2.0, 0.5])
+def test_fp8_sm120_s_scales_scale_o(D, gain):
+    """O and Amax_O scale by scale_s * descale_s, as on the backend engines; a power-of-two product scales O exactly."""
+    kw = dict(scale=1.0 / math.sqrt(D), sdpa_kwargs=dict(use_causal_mask=True), D=D)
+    torch.manual_seed(2024)
+    unit = _run(2, 8, 8, 256, 256, **kw)
+    torch.manual_seed(2024)
+    wild = _run(2, 8, 8, 256, 256, s_descale_gain=gain, **kw)
+    torch.testing.assert_close(wild.output, unit.output * gain, rtol=0, atol=2**-22)
+    assert wild.amax == pytest.approx(unit.amax * gain, rel=1e-6)
 
 
 @pytest.mark.L0
@@ -927,7 +965,7 @@ def _fp8_graph_offers_sm120(io_dtype, o_dtype, D=128, D_v=None, sink=False, layo
         # The op itself may refuse the shape before any engine is consulted;
         # for "this cell must not claim it" that is the same answer.
         return False
-    return offers_engine(g, engine_name(arch="sm120", fp8=True))
+    return offers_engine(g, sm120_owner(engine_name(arch="sm120", fp8=True), D, D_v))
 
 
 @pytest.mark.L0
@@ -1072,7 +1110,7 @@ def _run_template_tail(D, D_v, *, mask, S=256):
     if mask == "padded":
         kw["seq_kv_lens_present"] = True
         seq_kv_lens = [S, S - 73]  # batch 1 ends inside a KV tile at an odd offset
-    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm120/prefill_fp8.py")
+    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm120/fp8_general/kernel.py")
     module = load_template(path, TemplateParams(**kw), tag=f"fp8_tail_d{D}_d{D_v}_{mask}")
     fn = module.compile(compute_capability=torch.cuda.get_device_capability(), b=B, qh=H, kh=H, sq=S, skv=S, d_qk=D, d_v=D_v, has_lse=False)
 
@@ -1119,6 +1157,10 @@ def _run_template_tail(D, D_v, *, mask, S=256):
         one.data_ptr(),
         one.data_ptr(),
         amax_o.data_ptr(),
+        one.data_ptr(),
+        one.data_ptr(),
+        None,
+        None,
         None,
         cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream),
     )
@@ -1257,6 +1299,8 @@ def _run_thd_fp8(
     attn_scale=None,
     interleaved=False,
     o_token_pad=0,
+    virtual_stats=False,
+    page_size=0,
 ):
     """Run a ragged FP8 graph on the SM120 engine vs per-sequence references.
 
@@ -1267,6 +1311,9 @@ def _run_thd_fp8(
     record (declared token stride ``2*H*D``): K and V share one record, Q and O
     each sit in one slot of their own, so the kernel must address the declared
     strides natively and leave the unused slots untouched.
+
+    ``page_size`` stores K/V in (pages, H_kv, page_size, D) pools behind shuffled per-sequence page tables instead
+    of packed THD storage; every pool row no sequence owns holds FP8 NaN, so a stray page or tail read shows in O.
     """
     import cudnn
 
@@ -1300,6 +1347,23 @@ def _run_thd_fp8(
         k_view, k_storage, k_ro = _pack_thd(k_8, s_kv_max, torch.float8_e4m3fn)
         v_view, v_storage, v_ro = _pack_thd(v_8, s_kv_max, torch.float8_e4m3fn)
         o_view, o_storage, o_ro = _pack_thd(o_zero, s_q_max, o_dtype, token_pad=o_token_pad)
+    paged = None
+    if page_size:
+        assert not (interleaved or raw_bind or poison_pad), "paged K/V pools take the declared-rank path"
+        max_pages = -(-s_kv_max // page_size)
+        n_pages = batch * max_pages + 1
+        # K and V take independent page permutations, so a V load through the K table reads the wrong rows.
+        tables = [torch.randperm(n_pages, device=dev)[: batch * max_pages].view(batch, max_pages) for _ in range(2)]
+        pools = []
+        for seqs, table in zip((k_8, v_8), tables):
+            pool = torch.full((n_pages, h_kv, page_size, D), 0x7F, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+            for i, s in enumerate(seqs):
+                for j in range(-(-s.shape[2] // page_size)):
+                    rows = s[0, :, j * page_size : (j + 1) * page_size]
+                    pool[table[i, j], :, : rows.shape[1]] = rows
+            pools.append(pool)
+        k_table, v_table = (t.to(torch.int32).view(batch, 1, max_pages, 1) for t in tables)
+        paged = (pools[0], pools[1], k_table, v_table, max_pages * page_size)
     if poison_pad:
         # Model uninitialized capacity: fp8 NaN bit patterns past the packed
         # KV tokens (real binders hand rounded-up allocations). The kernel
@@ -1326,11 +1390,14 @@ def _run_thd_fp8(
     sinks = torch.randn(1, h_q, 1, 1, dtype=torch.float32, device=dev) if with_sink else None
 
     g = cudnn.pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    if paged:
+        k_view, v_view = paged[0], paged[1]
     tq, tk, tv = g.tensor_like(q_view), g.tensor_like(k_view), g.tensor_like(v_view)
     rq, rk, rv, ro = (g.tensor_like(x) for x in (q_ro, k_ro, v_ro, o_ro))
     tq.set_ragged_offset(rq)
-    tk.set_ragged_offset(rk)
-    tv.set_ragged_offset(rv)
+    if not paged:
+        tk.set_ragged_offset(rk)
+        tv.set_ragged_offset(rv)
     sq_h = g.tensor_like(sq_t)
     skv_h = g.tensor_like(skv_t)
 
@@ -1349,11 +1416,14 @@ def _run_thd_fp8(
         scale_s=ssn,
         scale_o=son,
         attn_scale=scale,
-        generate_stats=check_stats,
+        generate_stats=check_stats or virtual_stats,
         use_padding_mask=True,
         seq_len_q=sq_h,
         seq_len_kv=skv_h,
     )
+    if paged:
+        ktab, vtab = g.tensor_like(paged[2]), g.tensor_like(paged[3])
+        kw.update(paged_attention_k_table=ktab, paged_attention_v_table=vtab, paged_attention_max_seq_len_kv=paged[4])
     if window_size_right is not None:
         # A band graph is NON-causal in cuDNN's vocabulary (right_bound = R).
         kw["right_bound"] = window_size_right
@@ -1410,6 +1480,10 @@ def _run_thd_fp8(
     }
     if sink_t is not None:
         vp[sink_t] = sinks
+    if paged:
+        for t in (rk, rv):
+            del vp[t]
+        vp.update({tk: paged[0], tv: paged[1], ktab: paged[2], vtab: paged[3]})
     cu = [0]
     for n in seq_q_lens:
         cu.append(cu[-1] + n)
@@ -1440,7 +1514,7 @@ def _run_thd_fp8(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch="sm120", fp8=True))
+    _select_engine(g, sm120_owner(engine_name(arch="sm120", fp8=True), D, D))
     g.check_support()
     g.build_plans()
     g.execute(vp, torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8))
@@ -1501,6 +1575,175 @@ def test_fp8_sm120_thd():
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=41)
+def test_fp8_sm120_thd_paged():
+    """THD queries over shuffled FP8 page pools (chunked prefill, GQA, one empty sequence) vs per-sequence references."""
+    _run_thd_fp8(seq_q_lens=[70, 0, 33], seq_kv_lens=[300, 45, 161], h_q=8, h_kv=2, bottom_right=True, is_causal=False, page_size=16)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page_size", [16, 32, 64, 128])
+@pytest.mark.parametrize("mask", ["none", "causal", "bottom_right"])
+@torch_fork_set_rng(seed=43)
+def test_fp8_sm120_thd_paged_sweep(D, page_size, mask):
+    """THD over FP8 page pools across the general tile's head dims, page sizes and masks."""
+    _run_thd_fp8(
+        seq_q_lens=[129, 1, 64],
+        seq_kv_lens=[400, 17, 64],
+        h_q=4,
+        h_kv=2,
+        D=D,
+        is_causal=mask == "causal",
+        bottom_right=mask == "bottom_right",
+        page_size=page_size,
+    )
+
+
+def _paged_thd_fp8_once(seqs, order, *, h_q, h_kv, D, page_size, table_seed):
+    """One E4M3-O paged THD launch over ``order`` (indices into ``seqs`` of fixed E4M3 (q, k, v)) with fixed per-tensor scales;
+    returns each launched sequence's O and Stats rows and Amax_O. Page placement is shuffled by ``table_seed``."""
+    import cudnn
+
+    dev, batch = "cuda", len(order)
+    q_lens = [seqs[i][0].shape[0] for i in order]
+    kv_lens = [seqs[i][1].shape[0] for i in order]
+    total, max_pages = sum(q_lens), max(-(-n // page_size) for n in kv_lens)
+    n_pages = batch * max_pages + 3
+    gen = torch.Generator(device="cpu").manual_seed(table_seed)
+    # Independent K and V page permutations: a V load through the K table reads the wrong rows.
+    tables = [torch.randperm(n_pages, generator=gen)[: batch * max_pages].view(batch, max_pages).to(dev) for _ in range(2)]
+    pools = [torch.full((n_pages, h_kv, page_size, D), 0x7F, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn) for _ in range(2)]
+    q_cap = max(total + 64, batch * max(max(q_lens), 1))  # the declared (B, H, S_max, D) views must fit the storage
+    q_flat = torch.full((q_cap, h_q, D), 0x7F, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    o_flat = torch.full((q_cap, h_q, D), 0x7E, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    stats = torch.full((q_cap, h_q), _THD_SENTINEL, dtype=torch.float32, device=dev)
+    cu = [0]
+    for slot, i in enumerate(order):
+        q, k, v = seqs[i]
+        q_flat[cu[-1] : cu[-1] + q.shape[0]] = q
+        cu.append(cu[-1] + q.shape[0])
+        for pool, table, x in zip(pools, tables, (k, v)):
+            for j in range(-(-x.shape[0] // page_size)):
+                rows = x[j * page_size : (j + 1) * page_size]
+                pool[table[slot, j], :, : rows.shape[0]] = rows.transpose(0, 1)
+    s_q_max = max(max(q_lens), 1)
+    q_view = q_flat.as_strided((batch, h_q, s_q_max, D), (s_q_max * h_q * D, D, h_q * D, 1))
+    o_view = o_flat.as_strided((batch, h_q, s_q_max, D), (s_q_max * h_q * D, D, h_q * D, 1))
+    cu_t = torch.tensor(cu, dtype=torch.int64, device=dev).view(batch + 1, 1, 1, 1)
+    q_ro, stats_ro = cu_t * h_q * D, cu_t * h_q
+    sq_t = torch.tensor(q_lens, dtype=torch.int32, device=dev).view(batch, 1, 1, 1)
+    skv_t = torch.tensor(kv_lens, dtype=torch.int32, device=dev).view(batch, 1, 1, 1)
+    k_table, v_table = (t.to(torch.int32).view(batch, 1, max_pages, 1) for t in tables)
+    amax_o = torch.zeros(1, 1, 1, 1, device=dev, dtype=torch.float32)
+    scales = [torch.full((1, 1, 1, 1), x, dtype=torch.float32, device=dev) for x in (1 / 16, 1 / 16, 1 / 16, 1 / _E4M3_MAX, _E4M3_MAX, 16.0)]
+
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = g.tensor_like(q_view), g.tensor_like(pools[0]), g.tensor_like(pools[1])
+    rq, rs = g.tensor_like(q_ro), g.tensor_like(stats_ro)
+    tq.set_ragged_offset(rq)
+    sq_h, skv_h, ktab, vtab = g.tensor_like(sq_t), g.tensor_like(skv_t), g.tensor_like(k_table), g.tensor_like(v_table)
+    sc = [g.tensor_like(x) for x in scales]
+    o, st, _, amx = g.sdpa_fp8(
+        q=tq,
+        k=tk,
+        v=tv,
+        descale_q=sc[0],
+        descale_k=sc[1],
+        descale_v=sc[2],
+        descale_s=sc[3],
+        scale_s=sc[4],
+        scale_o=sc[5],
+        attn_scale=D**-0.5,
+        generate_stats=True,
+        use_padding_mask=True,
+        seq_len_q=sq_h,
+        seq_len_kv=skv_h,
+        use_causal_mask_bottom_right=True,
+        paged_attention_k_table=ktab,
+        paged_attention_v_table=vtab,
+        paged_attention_max_seq_len_kv=max_pages * page_size,
+    )
+    o.set_output(True).set_dim(list(o_view.shape)).set_stride(list(o_view.stride())).set_data_type(cudnn.data_type.FP8_E4M3)
+    ro = g.tensor_like(q_ro)
+    o.set_ragged_offset(ro)
+    st.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim((batch, h_q, s_q_max, 1)).set_stride((s_q_max * h_q, 1, h_q, 1))
+    st.set_ragged_offset(rs)
+    amx.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    _select_engine(g, sm120_owner(engine_name(arch="sm120", fp8=True), D, D))
+    g.check_support()
+    g.build_plans()
+    vp = {
+        tq: q_view,
+        tk: pools[0],
+        tv: pools[1],
+        rq: q_ro,
+        ro: q_ro,
+        rs: stats_ro,
+        sq_h: sq_t,
+        skv_h: skv_t,
+        ktab: k_table,
+        vtab: v_table,
+        o: o_view,
+        st: stats,
+        amx: amax_o,
+    }
+    vp.update(zip(sc, scales))
+    read_only = [q_flat, *pools, k_table, v_table, q_ro, stats_ro, sq_t, skv_t, *scales]
+    before = [x.clone() for x in read_only]
+    g.execute(vp, torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8))
+    torch.cuda.synchronize()
+    for i, (x, b) in enumerate(zip(read_only, before)):
+        assert torch.equal(x.view(torch.uint8), b.view(torch.uint8)), f"bound input {i} mutated"
+    assert (o_flat[total:].view(torch.uint8) == 0x7E).all() and (stats[total:] == _THD_SENTINEL).all(), "wrote past the packed tokens"
+    rows = [(o_flat[a:b].clone(), stats[a:b].clone()) for a, b in zip(cu, cu[1:])]
+    assert not any(r[0].float().isnan().any() or r[1].isnan().any() for r in rows), "NaN in O or Stats"
+    return rows, amax_o.clone()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("D,page_size", [(64, 16), (128, 64), (256, 32)])
+def test_fp8_sm120_thd_paged_determinism(D, page_size):
+    """Paged THD per-tensor FP8 (E4M3 O, bottom-right causal, GQA): O, Stats and Amax_O bytes replay over fresh pools, and each
+    sequence's O / Stats bytes are unchanged when packed with neighbours, reordered, duplicated, or its pages move."""
+    from determinism_utils import assert_bitwise
+
+    h_q, h_kv = 8, 2
+    gen = torch.Generator(device="cpu").manual_seed(1212 + D)
+
+    def fp8(*shape):
+        return (torch.randn(*shape, generator=gen) * 16).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn).cuda()
+
+    shapes = [(97, 1500), (1, 33), (0, 70), (256, 256), (40, 520), (129, 3000)]
+    seqs = [(fp8(nq, h_q, D), fp8(nk, h_kv, D), fp8(nk, h_kv, D)) for nq, nk in shapes]
+    kw = dict(h_q=h_q, h_kv=h_kv, D=D, page_size=page_size)
+
+    def flat(rows, amax):
+        return {"amax": amax, **{f"{n}{i}": r[j] for i, r in enumerate(rows) for j, n in enumerate("os")}}
+
+    full = list(range(len(seqs)))
+    base = _paged_thd_fp8_once(seqs, full, table_seed=0, **kw)
+    base_rows = base[0]
+    for _ in range(3):
+        assert_bitwise(flat(*_paged_thd_fp8_once(seqs, full, table_seed=0, **kw)), flat(*base), "replay")
+    for order, table_seed in (([0], 0), ([3, 0, 5], 1), ([5, 4, 3, 2, 1, 0], 2), ([0, 0, 2, 0], 3), (full * 4, 4)):
+        rows, _ = _paged_thd_fp8_once(seqs, order, table_seed=table_seed, **kw)
+        for slot, i in enumerate(order):
+            assert_bitwise({"o": rows[slot][0], "s": rows[slot][1]}, {"o": base_rows[i][0], "s": base_rows[i][1]}, f"seq {i} at slot {slot} of {order}")
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=42)
+def test_fp8_sm120_thd_virtual_stats():
+    """FlashInfer requests Stats on FP8 ViT prefill but exposes only O when return_lse=False."""
+    lens = [256] + [0] * 7
+    _run_thd_fp8(seq_q_lens=lens, seq_kv_lens=lens, h_q=16, h_kv=16, D=80, is_causal=False, o_dtype=torch.bfloat16, attn_scale=72**-0.5, virtual_stats=True)
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=61)
 def test_fp8_sm120_thd_multi_unit_per_cta(monkeypatch):
     """THD with more live units than the machine has CTAs (issue #618).
@@ -1517,14 +1760,8 @@ def test_fp8_sm120_thd_multi_unit_per_cta(monkeypatch):
     would hand every CTA exactly one unit on a big enough part and quietly stop
     covering the reuse path. The SM100 sibling pins its cluster count for the
     same reason."""
-    from cudnn.sdpa.fwd import api_dsl
 
     monkeypatch.setenv("FROST_THD_CTAS", "4")
-    # The resolved count is memoised per device, and the env var is only read
-    # on a miss -- so a THD test that ran earlier in this session would leave
-    # the pin above with no effect. Swap in a fresh dict (restored on teardown,
-    # which also keeps the pinned 4 from leaking into later tests).
-    monkeypatch.setattr(api_dsl, "_THD_CTAS_CACHE", {})
     _run_thd_fp8(
         seq_q_lens=[1024, 768, 512, 256],
         seq_kv_lens=[1024, 768, 512, 256],
@@ -2023,3 +2260,37 @@ def test_fp8_sm120_negative_descale_product(scale_sign, D, mask):
     sdpa_kwargs = dict(use_causal_mask=True) if mask == "causal" else {}
     res = _run(1, 2, 1, 17, 65, scale=scale_sign * 0.7 / math.sqrt(D), sdpa_kwargs=sdpa_kwargs, D=D, o_dtype=torch.bfloat16, negative_descale_q=True)
     _check(*res)
+
+
+class TestFp8GeneralPaged:
+    """The FP8 general body over page pools, through the shared paged FP8 harness."""
+
+    from test_sdpa_fwd_paged_sm100 import (
+        test_paged_graph_fp8_matches_reference as _reference,
+        test_paged_graph_fp8_output_dtypes as _outputs,
+        test_paged_graph_fp8_long_kv_heuristic_splits as _long_kv,
+        test_paged_graph_fp8_d64_envelope as _d64,
+        test_paged_graph_fp8_causal_s_q as _causal,
+        test_paged_graph_fp8_sliding_window as _window,
+        test_paged_graph_fp8_sink as _sink,
+        test_paged_graph_fp8_d256_page_boundaries as _d256_pages,
+        test_paged_graph_fp8_d256_persistent_batch_lengths as _d256_persistent,
+    )
+
+    test_reference = staticmethod(_reference)
+    test_output_dtypes = staticmethod(_outputs)
+    test_long_kv_splits = staticmethod(_long_kv)
+    test_d64 = staticmethod(_d64)
+    test_causal = staticmethod(_causal)
+    test_sliding_window = staticmethod(_window)
+    test_sink = staticmethod(_sink)
+    test_d256_page_boundaries = staticmethod(_d256_pages)
+    test_d256_persistent_batch_lengths = staticmethod(_d256_persistent)
+
+    from test_sdpa_fp8_d512_paged_determinism import _PORTABLE_CASES, test_fp8_paged_replay_and_batch_invariance as _determinism
+
+    # The suite's L0 comes from its module mark, which does not travel with the function.
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d,page,split,hnd,in_key,dtype", _PORTABLE_CASES)
+    def test_replay_and_batch_invariance(self, d, page, split, hnd, in_key, dtype):
+        type(self)._determinism(d, page, split, hnd, in_key, dtype)

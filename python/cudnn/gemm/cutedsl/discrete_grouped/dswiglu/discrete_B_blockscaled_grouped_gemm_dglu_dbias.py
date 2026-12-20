@@ -669,7 +669,7 @@ class BlockScaledDiscreteWeightDgluDbiasGroupedGemmKernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    desc_init_kernel_device_ptrs.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    desc_init_kernel_device_ptrs.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -2041,7 +2041,7 @@ class BlockScaledDiscreteWeightDgluDbiasGroupedGemmKernel:
         warp_idx = tidx // 32
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
-        total_tokens = padded_offsets[self.expert_cnt - 1]
+        total_tokens = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         #
         # Prefetch tma desc
@@ -3367,7 +3367,7 @@ class BlockScaledDiscreteWeightDgluDbiasGroupedGemmKernel:
             #
             c_pipeline.producer_tail(c_pipeline_producer_state)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

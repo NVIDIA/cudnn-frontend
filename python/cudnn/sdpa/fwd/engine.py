@@ -19,7 +19,7 @@ only the engine contract around them.
 
 from typing import TYPE_CHECKING, List, Optional
 
-from cudnn import behavior_note
+from cudnn import behavior_note, numerical_note
 from cudnn.engines.base import BaseEngine, CompiledPlan, ExecutionContext, PlanConfig
 from cudnn.sdpa._plan import _FrostSdpaPlan, _check_workspace
 
@@ -63,6 +63,8 @@ class FrostSdpaFwdEngine(BaseEngine):
         self._spec = spec
         self.name = spec.name
         self.engine_id = engine_id
+        if spec.capabilities.batch_invariant:
+            self.numerical_notes = (numerical_note.BATCH_INVARIANT,)
 
     def _decline_reason(self, graph: "pygraph", knobs) -> Optional[str]:
         from .engines import analyze_for
@@ -74,6 +76,20 @@ class FrostSdpaFwdEngine(BaseEngine):
             # at the engine boundary that is a decline, not a user error.
             return str(exc)
         return reason
+
+    def get_behavior_notes(self, graph: "pygraph", plan: PlanConfig) -> tuple:
+        from .engines import analyze_for
+
+        knobs = plan.knobs
+        if isinstance(knobs, dict):
+            knobs = self.knobs_from_public(knobs)
+        try:
+            facts, reason = analyze_for(self._spec, graph, knobs)
+        except ValueError:
+            return self.behavior_notes
+        if reason is None and self._spec.supports_stats_stride_override(facts, knobs):
+            return self.behavior_notes + (behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE,)
+        return self.behavior_notes
 
     def check_support(self, graph: "pygraph") -> None:
         reason = self._decline_reason(graph, None)
@@ -105,7 +121,11 @@ class FrostSdpaFwdEngine(BaseEngine):
         if isinstance(knobs, dict):  # a replayed public record, not yet converted
             knobs = self.knobs_from_public(knobs)
         try:
-            return _FrostSdpaFwdPlan(self.name, build(self._spec, graph, knobs))
+            compiled = build(self._spec, graph, knobs)
+            if behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE in self.get_behavior_notes(graph, plan):
+                if not getattr(compiled.prepared, "supports_stats_stride_override", False):
+                    raise RuntimeError(f"{self.name}: advertised Stats stride override without the matching prepared binder")
+            return _FrostSdpaFwdPlan(self.name, compiled)
         except (NotImplementedError, ValueError, ImportError) as exc:
             # ImportError: the DSL adapter resolves at build time now (support
             # checks must not pay for it), so a missing cutedsl extra surfaces

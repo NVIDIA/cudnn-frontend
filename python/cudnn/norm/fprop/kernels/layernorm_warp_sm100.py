@@ -20,11 +20,14 @@ Selected by ``make_warp_cfg`` for LN/RMS (norm dim C == gamma length).
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+from cudnn.norm.utils import sm_count
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
 from cudnn.norm.utils import cur_stream, fake_rows, fake_stream, ffi, smem_capacity, dsl_compile_lock
@@ -188,7 +191,7 @@ def _warp_fwd_kernel(
         row = row + stride
 
 
-_warp_fwd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_warp_fwd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -427,7 +430,7 @@ def _warp_fwd_pipe_kernel(
             row = row + stride
 
 
-_warp_fwd_pipe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_warp_fwd_pipe_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -499,22 +502,16 @@ _MBPM = 0
 # 8x collapses to 0.77x. For wn==1 (small C, cheap 1-2-ldg rows) latency is hidden by
 # raw occupancy, so fill the machine (mult=8; clamped to full_ctas for huge-N shapes).
 _CTAS_CAP = 0  # test override; 0 = use the formula
-_SM_COUNT = None
 
 
 def _persist_cap(full_ctas, block_threads, wn, ldgs):
-    global _SM_COUNT
     if _CTAS_CAP:
         return min(full_ctas, _CTAS_CAP)
-    if _SM_COUNT is None:
-        import torch
-
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
     if wn > 1:
         mult = max(2, min(16, round(4096 / (block_threads * ldgs))))
     else:
         mult = 8
-    return min(full_ctas, _SM_COUNT * mult)
+    return min(full_ctas, sm_count() * mult)
 
 
 _KCACHE = {}
@@ -557,13 +554,8 @@ def _pipe_stages(C):
 
 
 def _pipe_cap(full_ctas, C):
-    global _SM_COUNT
-    if _SM_COUNT is None:
-        import torch
-
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
     mult = max(2, min(6, round(16384 / C)))  # >6x overshoots at tiny C (qwen-2048)
-    return min(full_ctas, _SM_COUNT * mult)
+    return min(full_ctas, sm_count() * mult)
 
 
 def _pipe_eligible(C, wn, has_beta, eb):
@@ -612,7 +604,7 @@ def forward(spec, x2d, gamma, beta, *, eps, wcfg, params, out_y=None, out_mean=N
     full_warp = int(intra) == 32
 
     ce = (C, V, tpr, wn, intra, ldgs, rpc, block_threads, et, it_ty, nsteps, full_warp, spec.has_mean, has_beta, _MBPM)
-    key = (params.io_dtype,) + ce
+    key = (params.io_dtype,) + ce + (current_device(),)
     fn = _KCACHE.get(key)
     if fn is None:
         with dsl_compile_lock():
@@ -662,7 +654,7 @@ def _forward_pipe(spec, x2d, gamma, beta, *, eps, wcfg, params, has_beta, out_y=
     smem_bytes = _pipe_smem(C, has_beta, wn, STAGES, eb)
 
     ce = (C, V, tpr, wn, ldgs, block_threads, et, it_ty, eb, STAGES, spec.has_mean, has_beta, smem_bytes)
-    key = ("pipe", params.io_dtype) + ce
+    key = ("pipe", params.io_dtype) + ce + (current_device(),)
     fn = _KCACHE.get(key)
     if fn is None:
         with dsl_compile_lock():

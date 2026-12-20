@@ -8,10 +8,11 @@ from dataclasses import replace
 import pytest
 import torch
 
-from frost_test_utils import _SM, assert_no_new_spills, requires_dsl, run_sass_probe, sass_probe_source
+from frost_test_utils import _SM, assert_no_new_spills, requires_dsl, run_sass_probe, forward_sass_probe_source
 from test_utils import torch_fork_set_rng
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_half_fused_correction_config_and_register_pool():
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams, _validate_cfg_d256, make_cfg_d256, make_cfg_d256_mxfp8
@@ -86,7 +87,7 @@ def test_half_fused_correction_rebind_and_capture(b, sq, sk, hq, hkv, pack, sink
 
     def load(*args, **kwargs):
         mod = original(*args, **kwargs)
-        if str(mod.__file__).endswith("/sm100/prefill_d256_f16.py"):
+        if str(mod.__file__).endswith("/sm100/d256_f16_lookahead/kernel.py"):
             loaded.append(mod)
         return mod
 
@@ -120,7 +121,7 @@ def test_half_fused_correction_rebind_and_capture(b, sq, sk, hq, hkv, pack, sink
         sd.set_output(True).set_dim(initial[4].shape).set_stride(initial[4].stride()).set_data_type(cudnn.data_type.FLOAT)
         graph.validate()
         graph.build_operation_graph()
-        engine = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_prefill_sm100"]
+        engine = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_sm100_d256_lookahead"]
         knobs = {
             getattr(cudnn.knob_type, k): v for k, v in dict(TILE_M=128, TILE_N=128, TILE_CGA_M=2, PACK_GQA=int(pack), SCHED_POLICY=sched, SPLIT_KV=1).items()
         }
@@ -170,12 +171,14 @@ def test_half_fused_correction_rebind_and_capture(b, sq, sk, hq, hkv, pack, sink
             cudnn.set_stream(handle, saved_stream)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 @requires_dsl
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
 @pytest.mark.parametrize("sched", [0, 1], ids=["natural", "lpt"])
 def test_half_fused_correction_register_codegen(tmp_path, arch, sched):
-    src = sass_probe_source(
+    src = forward_sass_probe_source(
         """
         params = TemplateParams(dtype_qkv=2, window_right=0, pack_gqa=True, qh_per_kh=16, **params_kw)
         mod = _load_sm100_kernel_module((256, 256), params, fp8=False, pertensor=False, rubin=False)

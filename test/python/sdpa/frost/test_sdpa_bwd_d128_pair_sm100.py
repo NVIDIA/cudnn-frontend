@@ -7,11 +7,13 @@ import torch
 
 from types import SimpleNamespace
 
-from frost_test_utils import cuda_launch_names, requires_dsl, requires_pre_rubin_blackwell, select_engine
-from test_sdpa_bwd_d128_sm100 import _ENGINE, _case, _check_case
+from frost_test_utils import cuda_launch_names, requires_bwd_engine_row, requires_dsl, select_engine
+from test_sdpa_bwd_d128_sm100 import _PAIR_ENGINE as _ENGINE
+from test_sdpa_bwd_d128_sm100 import _case, _check_case
 from test_sdpa_bwd_dsl_sm107 import _bshd_empty, _build_graph, _causal_keep, _reference64
 
 pytestmark = [pytest.mark.L0, requires_dsl]
+requires_pair_row = requires_bwd_engine_row(_ENGINE)
 
 
 def _require_pair():
@@ -20,11 +22,12 @@ def _require_pair():
 
     cc = torch.cuda.get_device_capability()
     if cc not in PAIR_CCS or select_implementation(cc, cutedsl_state()[1], 1, 1, 128, 128, 0.125) != ACCUMULATION:
-        pytest.skip("the deterministic d128 pair requires SM100 / SM103 and public CuTeDSL >= 4.8")
+        pytest.skip(f"the deterministic d128 pair requires cc in {PAIR_CCS} and public CuTeDSL >= 4.8")
 
 
+@pytest.mark.cpu_only_test
 def test_config_geometry():
-    from cudnn.sdpa.bwd.config_sm100_d128_dq import CFG, HEAD_DIMS, make_bar_layout, make_config, validate_config
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_pair.config_dq import CFG, HEAD_DIMS, make_bar_layout, make_config, validate_config
 
     for d in HEAD_DIMS:
         cfg = make_config(d)
@@ -35,6 +38,7 @@ def test_config_geometry():
         make_config(96)
 
 
+@pytest.mark.cpu_only_test
 def test_pair_workspace_layout():
     from cudnn.sdpa.bwd.d128_contract import pair_workspace_layout, workspace_layout
 
@@ -50,6 +54,7 @@ def test_pair_workspace_layout():
             pair_workspace_layout(*args)
 
 
+@pytest.mark.cpu_only_test
 def test_pair_split_heuristic():
     from cudnn.sdpa.bwd.d128_contract import PAIR_SPLITS, pair_split
 
@@ -61,6 +66,7 @@ def test_pair_split_heuristic():
     assert pair_split(1, 1, 128, 128, 1, 148) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("left", [None, 128])
 def test_deterministic_request_selects_the_pair(monkeypatch, d, left):
@@ -89,21 +95,26 @@ def test_deterministic_request_selects_the_pair(monkeypatch, d, left):
     assert plain.check_support() and plain._implementation == ("recompute" if (d == 128 and left is not None) else "accumulation")
 
 
-def test_dkdv_rendering_is_a_template_parameter():
+@pytest.mark.cpu_only_test
+def test_dkdv_body_is_fixed_and_width_ratio_split_remain_local():
     from cudnn.frost.template_loader import load_template
-    from cudnn.sdpa.bwd.kernels.sm100 import bprop_d128_f16 as shipped
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum import kernel as shipped
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_pair import kernel_dkv
 
     pytest.importorskip("cutlass")
     assert shipped.DQ_OUT is True and shipped.HEAD_DIM == 128 and (shipped.RATIO, shipped.SPLIT) == (1, 1)
-    dkdv = load_template(shipped.__file__, (128, False), tag="test_dkdv_only")
+    dkdv = load_template(kernel_dkv.__file__, 128, tag="test_dkdv_only")
     assert dkdv.DQ_OUT is False and dkdv.HEAD_DIM == 128 and dkdv.CFG_ACCUM == shipped.CFG_ACCUM
-    split = load_template(shipped.__file__, (64, False, 4, 2), tag="test_dkdv_split")
+    split = load_template(kernel_dkv.__file__, (64, 4, 2), tag="test_dkdv_split")
     assert (split.DQ_OUT, split.HEAD_DIM, split.RATIO, split.SPLIT) == (False, 64, 4, 2)
     assert load_template(shipped.__file__, 64, tag="test_d64_shipped").DQ_OUT is True
     with pytest.raises(ValueError):
         load_template(shipped.__file__, (128, True, 2), tag="test_dq_out_ratio")
+    with pytest.raises(ValueError, match="d128_f16_pair"):
+        load_template(shipped.__file__, (128, False), tag="test_retired_dkdv")
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_request_off_the_pair_parts_keeps_recompute(monkeypatch):
     from cudnn import _pybind_module
     from cudnn.frost import buffers, device
@@ -112,7 +123,7 @@ def test_deterministic_request_off_the_pair_parts_keeps_recompute(monkeypatch):
     from cudnn.sdpa.bwd.d128_contract import RECOMPUTE
     from test_sdpa_bwd_dsl_sm107 import _adapter
 
-    monkeypatch.setattr(device, "compute_capability", lambda device: (10, 7))
+    monkeypatch.setattr(device, "compute_capability", lambda device: (11, 0))
     monkeypatch.setattr(_pybind_module, "_SdpaBwdBinder", SimpleNamespace(supports_zero_workspace=True))
     monkeypatch.setattr(api_dsl_sm100_d128, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.1")), raising=False)
     monkeypatch.setattr(buffers, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.1")))
@@ -122,7 +133,7 @@ def test_deterministic_request_off_the_pair_parts_keeps_recompute(monkeypatch):
     assert api.check_support() and api._implementation == RECOMPUTE and api.scratch_workspace_bytes() == 0
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
     "d,causal,left,sq,sk",
@@ -227,7 +238,7 @@ def _grouped_case(dt, d, causal, left, b, hq, hkv, sq, sk, seed=729, split=None,
     return case
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
     "d,causal,left,hq,hkv,sq,sk",
@@ -257,7 +268,7 @@ def test_pair_grouped_matches_fp64(dt, d, causal, left, hq, hkv, sq, sk):
     _grouped_case(dt, d, causal, left, 2, hq, hkv, sq, sk)
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
     "d,split,hq,hkv,sq,sk",
@@ -270,7 +281,7 @@ def test_pair_split_matches_fp64(monkeypatch, dt, d, split, hq, hkv, sq, sk):
     _grouped_case(dt, d, False, None, 2, hq, hkv, sq, sk, split=split, monkeypatch=monkeypatch)
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 def test_pair_split_launches_bitwise_and_replay(monkeypatch):
     _require_pair()
     case = _grouped_case(torch.bfloat16, 128, False, None, 1, 8, 2, 1024, 1153, split=2, monkeypatch=monkeypatch)
@@ -281,7 +292,7 @@ def test_pair_split_launches_bitwise_and_replay(monkeypatch):
     _assert_bitwise_replay(case)
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 def test_pair_grouped_bitwise_and_replay():
     _require_pair()
     _assert_bitwise_replay(_grouped_case(torch.bfloat16, 128, True, None, 2, 8, 2, 1024, 1153))
@@ -307,7 +318,7 @@ def _assert_bitwise_replay(case):
             assert torch.equal(case.tensors[name], expected), f"{name} changed across identical deterministic executions"
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 def test_pair_standalone_window_past_the_keys_zeroes_dq():
     """Query tiles whose window lies entirely past the keys own no key tile: their dQ rows must still be written, as zeros.
     The graph refuses a window with S_q > S_kv, so this drives the standalone surface (radius = graph left bound - 1)."""
@@ -328,13 +339,13 @@ def test_pair_standalone_window_past_the_keys_zeroes_dq():
     assert bool((tensors["dq"][:, :, sk + left :].float() == 0).all()), "query rows past every key must hold exact zeros"
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_pair_tail_keys_with_negative_lse(dt):
     """A tail KV tile whose zero-filled key rows meet a very negative LSE: the tail columns are masked before the exponent."""
     _require_pair()
     from frost_test_utils import select_engine
-    from test_sdpa_bwd_d128_sm100 import _ENGINE
+    from test_sdpa_bwd_d128_sm100 import _PAIR_ENGINE as _ENGINE
     from test_sdpa_bwd_dsl_sm107 import _bshd_empty, _build_graph, _check
 
     b, h, sq, sk = 1, 1, 65, 129
@@ -363,7 +374,7 @@ def test_pair_tail_keys_with_negative_lse(dt):
         _check(name, tensors[name], want, dt)
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 @pytest.mark.parametrize("d,causal", [(128, True), (64, False)], ids=["d128-causal", "d64-dense"])
 def test_pair_three_launches_without_allocation_or_sync(d, causal):
     _require_pair()
@@ -385,7 +396,7 @@ def test_pair_three_launches_without_allocation_or_sync(d, causal):
     _check_case(case)
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 @pytest.mark.parametrize(
     "dt,d,causal,left,sq,sk", [(torch.bfloat16, 128, True, None, 1024, 1153), (torch.float16, 64, True, 128, 640, 640)], ids=["d128-causal", "d64-w128"]
 )
@@ -404,7 +415,7 @@ def test_pair_bitwise_across_runs_and_poisoned_workspace(dt, d, causal, left, sq
             assert torch.equal(case.tensors[name], expected), f"{name} changed across identical deterministic executions"
 
 
-@requires_pre_rubin_blackwell
+@requires_pair_row
 def test_pair_rebind_and_replay():
     """Fresh operands through the same plan, then a CUDA Graph capture replayed with changed inputs."""
     _require_pair()

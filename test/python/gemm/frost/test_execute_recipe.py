@@ -58,10 +58,12 @@ def _chain(batch=1, reductions=()):
     return SimpleNamespace(matmul=SimpleNamespace(batch=batch), reductions=list(reductions))
 
 
+@pytest.mark.cpu_only_test
 def test_dense_output_follows_m_and_n():
     assert expected_shape(_output_rule(_spec(), _chain(batch=3)), 128, 256) == (3, 128, 256)
 
 
+@pytest.mark.cpu_only_test
 def test_fp4_dense_output_is_half_as_wide():
     """fp4 packs two elements per stored slot, so the last axis is N/2.
 
@@ -71,12 +73,14 @@ def test_fp4_dense_output_is_half_as_wide():
     assert expected_shape(_output_rule(_spec(dtype="fp4_e2m1"), _chain()), 128, 256) == (1, 128, 128)
 
 
+@pytest.mark.cpu_only_test
 def test_a_reduced_axis_collapses_to_one():
     chain = _chain(batch=2, reductions=[SimpleNamespace(grouped_by_moe=False)])
     rule = _output_rule(_spec(source="reduction_0", is_reduction=True, dim=(1, 128, 1)), chain)
     assert expected_shape(rule, 512, 256) == (1, 512, 1)
 
 
+@pytest.mark.cpu_only_test
 def test_a_quant_scale_output_is_fixed_at_build():
     rule = _output_rule(_spec(source="quant_scale_0", is_quant_scale=True, dim=(1, 128, 4)), _chain())
     assert expected_shape(rule, 999, 999) == (1, 128, 4)
@@ -255,7 +259,9 @@ def test_a_padded_reduction_output_stays_on_the_fast_path():
     torch.cuda.synchronize()
     assert dict(compiled.deferrals) == {}
     a, b = (operands[op.index] for op in compiled.recipe.inputs)
-    torch.testing.assert_close(pad[:, :, 0], torch.einsum("bmk,bnk->bm", a.float(), b.float()), atol=1.0, rtol=2e-2)
+    # the tap reduces Y, the BF16 output, so the reference sums the rounded products
+    y = torch.einsum("bmk,bnk->bmn", a.float(), b.float()).bfloat16().float()
+    torch.testing.assert_close(pad[:, :, 0], y.sum(-1), atol=0.5, rtol=2e-2)
     assert torch.equal(pad[:, :, 1:], torch.full((1, M, 3), -1.0, device="cuda"))
 
 
@@ -977,6 +983,7 @@ def test_split_k_missing_workspace_preserves_reduction_outputs():
         torch.testing.assert_close(output, torch.full_like(output, 17.0), atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_swap_quant_diagnostic_uses_package_import(monkeypatch):
     """Report the quantization error in the graph coordinate frame."""
     from cudnn.gemm.frost.sm120 import compiler

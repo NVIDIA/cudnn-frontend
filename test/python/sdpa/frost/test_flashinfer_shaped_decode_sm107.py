@@ -42,8 +42,8 @@ Q_UID, K_UID, V_UID = 1, 2, 3
 ACTUAL_SEQ_LENS_Q_UID, ACTUAL_SEQ_LENS_KV_UID = 100, 101
 BLOCK_TABLES_K_UID, BLOCK_TABLES_V_UID = 201, 202
 O_UID = 1000
-FROST_PREFIX = "sdpa_fwd_prefill_sm107["
-FROST_ENGINE = "frost:sdpa_fwd_prefill_sm107"
+FROST_PREFIX = "sdpa_fwd_sm107_d256_swap_ab["
+FROST_ENGINE = "frost:sdpa_fwd_sm107_d256_swap_ab"
 DECODE_TILE = "decode_d256_f16"
 D = 256
 
@@ -217,10 +217,10 @@ _CELLS = [
     ("32-2_b16_kv8k_q3", dict(heads="32/2", b=16, kv=8192, q_len=3), "LEAD"),  # two token units
     ("24-2_b32_kv4k_q4", dict(heads="24/2", b=32, kv=4096, q_len=4), "LEAD"),  # two token units
     ("24-2_b32_kv8k_q1_dead_entry", dict(heads="24/2", b=32, kv=8192, dead_entry=5), "LEAD"),  # a padded entry keeps the verdict
-    ("24-2_b4_kv4k_q1", dict(heads="24/2", b=4, kv=4096), "TRAIL"),  # 2**15 tokens in flight: mixed, the backend stays first
+    ("24-2_b4_kv4k_q1", dict(heads="24/2", b=4, kv=4096), "LEAD"),  # 2**15 tokens in flight: inside the band since the regret re-fit
     ("64-2_b4_kv8k_q1", dict(heads="64/2", b=4, kv=8192), "TRAIL"),  # group 32 one step below its band (the parity cell)
     ("24-2_b4_kv8k_q2_p32", dict(heads="24/2", b=4, kv=8192, q_len=2, page=32), "LEAD"),  # the MTP rows at page 32 (the table's study)
-    ("24-2_b4_kv8k_q2_f16", dict(heads="24/2", b=4, kv=8192, q_len=2, dtype=torch.float16), "TRAIL"),  # f16 MTP: no entry, unmeasured
+    ("24-2_b4_kv8k_q2_f16", dict(heads="24/2", b=4, kv=8192, q_len=2, dtype=torch.float16), "LEAD"),  # f16 MTP follows the bf16 entries
 ]
 
 

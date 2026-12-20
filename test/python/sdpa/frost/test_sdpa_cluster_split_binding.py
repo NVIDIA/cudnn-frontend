@@ -15,12 +15,12 @@ from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 from test_sdpa_native_dense_binding import _pack
 from test_sdpa_native_split_binding import _split_fixture
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _fused_fixture(stats):
     spec, facts, frames, combined = _split_fixture(d=256, splits=8, lengths=False, lse=stats)
-    path = Path(prep.__file__).parent / "kernels/sm107/decode_d256_f16.py"
+    path = Path(prep.__file__).parent / "kernels/sm107/d256_f16_swap_ab/kernel.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
     values = dict(zip(spec.order, spec.template))
     spec.order = [arg.arg for arg in host.args.args if "Constexpr" not in ast.unparse(arg.annotation)]
@@ -110,6 +110,7 @@ def test_cluster_compile_selection_preserves_other_plans(monkeypatch, stats, cha
         paged=False,
         use_pdl=change == "pdl",
         stats_log2=change == "log2",
+        key_mask_desc=None,
         gate_desc=object() if change == "gate" else None,
         _device_cc=(10, 0) if change == "cc" else (10, 7),
         s_q_max=2 if change == "sq" else 1,

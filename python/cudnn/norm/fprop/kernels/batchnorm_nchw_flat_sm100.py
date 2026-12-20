@@ -35,13 +35,15 @@ See ``cudnn/norm/fprop/BN_FWD_NOTES.md``.
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
-from cudnn.norm.utils import cur_stream, dyn, fake_stream, smem_budget, dsl_compile_lock
+from cudnn.norm.utils import sm_count, cur_stream, dyn, fake_stream, dsl_compile_lock
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
 
 _CTA_SS = nvvm.SharedSpace.shared_cta
@@ -51,17 +53,6 @@ _BT = 256
 _UN = 4  # images issued per strip in the streamed loop
 _SMEM_CAP_PREF = 200 * 1024  # measured on sm_100; smem_budget clamps it elsewhere
 _TMEM_COLS = 512  # per SM
-
-_SM_COUNT = None
-
-
-def _nsm():
-    global _SM_COUNT
-    if _SM_COUNT is None:
-        import torch
-
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
-    return _SM_COUNT
 
 
 def flat_cfg(C: int, N: int, S: int, elem_bytes: int, occ: int = 1, BT: int = _BT):
@@ -73,7 +64,7 @@ def flat_cfg(C: int, N: int, S: int, elem_bytes: int, occ: int = 1, BT: int = _B
     if VS < 2:
         return None
     PV = P // VS
-    target = max(1, occ * _nsm())
+    target = max(1, occ * sm_count())
     VPT = max(1, -(-PV // (BT * target)))
     pparts = max(1, -(-PV // (BT * VPT)))
     mparts = max(1, min(target // pparts, N))
@@ -394,7 +385,7 @@ def _bn_flat(
             nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tptr[0], cutlass.Float32), max(1, BT // 128) * KTR * VPT * VS, is_exclusive=False)
 
 
-_bn_flat.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bn_flat.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -536,7 +527,7 @@ def forward(spec, x3d, gamma, beta, *, eps, momentum, training, running_mean, ru
     # eps is baked in as a constexpr, so it MUST be part of the key: a caller may
     # change epsilon without rebuilding the graph (it is a pass-by-value operand),
     # and a key without it silently replays the kernel compiled for the old value.
-    key = (params.io_dtype,) + ce
+    key = (params.io_dtype,) + ce + (current_device(),)
 
     pbuf = torch.empty(pparts * mparts * 2 * CPB, dtype=torch.float32, device=x3d.device)
     ret = torch.zeros(2, dtype=torch.int32, device=x3d.device)

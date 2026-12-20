@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense d128 backward: graph eligibility, one launch, zero workspace, replay."""
 
-from contextlib import contextmanager, nullcontext
+import gc
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,20 +15,12 @@ from test_sdpa_bwd_dsl_sm107 import _TOL, _adapter, _bshd_empty, _build_graph, _
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 _ENGINE = "sdpa_bwd_sm100_d128"
+_RECOMPUTE_ENGINE = "sdpa_bwd_sm100_d128_recompute"
+_PAIR_ENGINE = "sdpa_bwd_sm100_d128_pair"
+_ACCUMULATION_ENGINE = "sdpa_bwd_sm100_d128_accumulation"
 # The GPU rows run on every part the row declares (its sm range: the SM100 line and, since the Rubin admission, cc 10.7 -- the bodies are
 # compiled per device, ``--gpu-arch sm_{cc}a``), read from the row; a pre-Rubin gate here would skip the one lane that proves the sm_107a body.
 requires_d128_part = requires_bwd_engine_row(_ENGINE)
-
-
-@contextmanager
-def _recompute_route():
-    """Pin the one-launch recompute kernel: SM100 / SM103 select accumulation for every dense shape, so its
-    coverage below forces the host-side selection the way an older compiler or a negative scale would."""
-    from cudnn.sdpa.bwd import api_dsl_sm100_d128
-    from cudnn.sdpa.bwd.d128_contract import RECOMPUTE
-
-    with mock.patch.object(api_dsl_sm100_d128, "select_implementation", return_value=RECOMPUTE):
-        yield
 
 
 def _spec():
@@ -45,9 +37,13 @@ def _reason(monkeypatch, cc=(10, 0), **kw):
     graph, _, _ = _half_bwd_graph(d=kw.pop("d", 128), **kw)
     facts = ga.analyze(graph)
     assert facts is not None
-    return mismatch(_spec().capabilities, facts)
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS, policy_name
+
+    reasons = [mismatch(spec.capabilities, facts) for spec in ENGINE_SPECS if policy_name(spec) == _ENGINE]
+    return None if None in reasons else reasons[0]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -61,24 +57,26 @@ def _reason(monkeypatch, cc=(10, 0), **kw):
         dict(dt=torch.float16, hq=4, hkv=2, use_deterministic_algorithm=True),
         dict(sq=1, skv=65),
         dict(sq=257, skv=129),
+        dict(sink=True),
+        dict(sink=True, hq=4, hkv=2, use_deterministic_algorithm=True),
+        dict(d=64, hq=4, hkv=2),
     ],
 )
 def test_dense_graph_accepts(monkeypatch, kw):
     assert _reason(monkeypatch, **kw) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,token",
     [
         (dict(d=32), "D"),
         (dict(d_v=64), "D_QK"),
         (dict(use_causal_mask_bottom_right=True), "bottom-right"),
-        (dict(d=64, hq=4, hkv=2), "dense MHA"),
         (dict(thd=True, use_causal_mask=True, diagonal_band_left_bound=64), "dense MHA"),
         (dict(diagonal_band_right_bound=8), "right-band"),
         (dict(padded=True), "padding mask"),
         (dict(bias=True), "bias"),
-        (dict(sink=True), "Sink"),
         (dict(hq=4, hkv=2, use_deterministic_algorithm=True, scale=-0.125), "positive"),
         (dict(thd=True, use_deterministic_algorithm=True), "deterministic"),
     ],
@@ -88,6 +86,7 @@ def test_dense_graph_declines(monkeypatch, kw, token):
     assert reason is not None and token.lower() in reason.lower(), reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("port", ["q", "k", "dq", "dv"])
 def test_padded_bshd_port_is_declined(monkeypatch, port):
     from cudnn.sdpa import graph_analyzer as ga
@@ -106,6 +105,7 @@ def test_padded_bshd_port_is_declined(monkeypatch, port):
     assert reason is not None and "compact BSHD" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_strided_stats_is_declined(monkeypatch):
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import mismatch
@@ -116,6 +116,7 @@ def test_strided_stats_is_declined(monkeypatch):
     assert "stats" in mismatch(_spec().capabilities, ga.analyze(graph)).lower()
 
 
+@pytest.mark.cpu_only_test
 def test_older_extension_declines_before_compilation(monkeypatch):
     from cudnn import _pybind_module
     from cudnn.frost import device
@@ -128,6 +129,7 @@ def test_older_extension_declines_before_compilation(monkeypatch):
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,token",
     [
@@ -166,7 +168,7 @@ def _case(
     d=128,
     left=None,
 ):
-    """``accumulation`` True = the default accumulation route; False = pin the recompute kernel (``_recompute_route``);
+    """``accumulation`` True = the default accumulation route; False = select the explicit recompute engine;
     None = leave the selection alone: a deterministic request takes the kernel pair under the accumulation gates, anything
     else falls back to recompute (e.g. a negative scale).
     ``allow_zero`` = compare an identically-zero oracle gradient by absolute tolerance."""
@@ -184,34 +186,34 @@ def _case(
         dk=_bshd_empty(b, sk, h, d, dt, fill=float("nan")),
         dv=_bshd_empty(b, sk, h, d, dt, fill=float("nan")),
     )
-    # The implementation is chosen while the plans are created, so the pin spans the whole build.
-    with _recompute_route() if accumulation is False else nullcontext():
-        graph, refs, outputs = _build_graph(
-            b=b,
-            hq=h,
-            sq=sq,
-            skv=sk,
-            d=d,
-            dt=dt,
-            use_causal_mask=causal,
-            scale="default" if scale is None else scale,
-            use_deterministic_algorithm=deterministic,
-            **({"diagonal_band_left_bound": left} if left is not None else {}),
-        )
-        select_engine(graph, _ENGINE)
-        before = torch.cuda.memory_allocated()
+    implementation, required = _expected_implementation(accumulation, deterministic, b, h, sq, sk, d, scale, left)
+    graph, refs, outputs = _build_graph(
+        b=b,
+        hq=h,
+        sq=sq,
+        skv=sk,
+        d=d,
+        dt=dt,
+        use_causal_mask=causal,
+        scale="default" if scale is None else scale,
+        use_deterministic_algorithm=deterministic,
+        **({"diagonal_band_left_bound": left} if left is not None else {}),
+    )
+    select_engine(graph, {"recompute": _RECOMPUTE_ENGINE, "pair": _PAIR_ENGINE, "accumulation": _ACCUMULATION_ENGINE}[implementation])
+    if check_build:
+        gc.collect()  # earlier tests' garbage collected during the build would read as a negative allocation
+    before = torch.cuda.memory_allocated()
+    if check_build:
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        graph.check_support()
+        graph.build_plans()
+    finally:
         if check_build:
-            torch.cuda.set_sync_debug_mode("error")
-        try:
-            graph.check_support()
-            graph.build_plans()
-        finally:
-            if check_build:
-                torch.cuda.set_sync_debug_mode("default")
+            torch.cuda.set_sync_debug_mode("default")
     if check_build:
         assert torch.cuda.memory_allocated() == before
     rounded = (sq + 127) // 128 * 128  # the accumulation workspace covers whole dQ tiles
-    implementation, required = _expected_implementation(accumulation, deterministic, b, h, sq, sk, d, scale, left)
     required = {"accumulation": 4 * b * h * rounded * (d + 1) + 240, "pair": 4 * b * h * rounded + 240, "recompute": 0}[implementation]
     assert graph.get_workspace_size() == required
     refs.update(zip(("dq", "dk", "dv"), outputs))

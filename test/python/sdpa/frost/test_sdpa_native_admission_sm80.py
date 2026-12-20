@@ -16,7 +16,7 @@ from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm80
 from cudnn.sdpa.fwd import engines as forward
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 DATA_ROLES = ("q", "k", "v", "o", "do", "dq", "dk", "dv")
 
 
@@ -81,8 +81,17 @@ def _facts(direction, descs, *, thd=False):
 
 
 def _mismatch(direction, facts):
-    module = backward if direction == "bwd" else forward
-    return module.mismatch(module._sm80_spec().capabilities, facts)
+    if direction == "bwd":
+        # The row delegates every body: check the explicit engine its selector names for this graph.
+        selected = backward._sm80_spec().capabilities.select_implementation(facts)
+        owner = selected if isinstance(selected, str) else selected[0]
+        spec = next(s for s in backward.ENGINE_SPECS if s.name == owner)
+        return backward.mismatch(spec.capabilities, facts)
+    from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
+
+    owner = half.implementation_for(facts.d_qk, facts.d_v)
+    spec = next((s for s in forward.ENGINE_SPECS if s.name == owner), None) or forward._sm80_spec()
+    return forward.mismatch(spec.capabilities, facts)
 
 
 @pytest.mark.parametrize("d,dv", [(512, 512), (576, 512), (288, 384), (520, 504)])
@@ -93,7 +102,8 @@ def test_wide_forward_admission_keeps_backward_boundary(d, dv, thd):
     assert api.check_support()
     assert (api.kernel_tile_m, api.kernel_tile_n, api.kernel_num_warps) == (32, 16, 4)
     assert _mismatch("fwd", facts) is None
-    assert _mismatch("bwd", _facts("bwd", descs, thd=thd)) is not None
+    # The backward's wide body takes the same pairs: D_QK up to 576, D_V up to 512, in either order.
+    assert (_mismatch("bwd", _facts("bwd", descs, thd=thd)) is None) == (dv <= 512 and d <= 576)
 
 
 @pytest.mark.parametrize("tile_m,tile_n", [(64, None), (128, None), (None, 32), (None, 64)])

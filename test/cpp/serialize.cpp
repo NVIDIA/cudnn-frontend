@@ -248,6 +248,37 @@ TEST_CASE("Plan metadata validates sibling UID and workspace representations", "
     REQUIRE_THROWS_AS(md::parse(duplicate), std::exception);
 }
 
+TEST_CASE("Plan metadata reads caller-bindable runtime scalars", "[serialize][plan_metadata][host][scalar]") {
+    namespace fe = cudnn_frontend;
+    namespace md = fe::graph::plan_serialization_detail;
+    json base{{"cudnn_backend_data", "opaque"},
+              {"variant_pack_uids", json::array({1, 4, 7})},
+              {"fe_workspace_size", 0},
+              {"variant_pack_replacements", json::array()},
+              {"behavior_notes", json::array({json::array()})}};
+    base["pass_by_values"] = {{"4", fe::graph::Tensor_attributes(0.125F).get_pass_by_value().value()},
+                              {"7", fe::graph::Tensor_attributes(2.0F).get_pass_by_value().value()}};
+    // A payload written before the field existed has unknown ownership, unlike an empty list.
+    auto const legacy = md::parse(base);
+    REQUIRE_FALSE(legacy.runtime_scalars_recorded);
+    REQUIRE(legacy.runtime_scalars.empty());
+    auto none                   = base;
+    none["runtime_scalar_uids"] = json::array();
+    auto const graph_owned      = md::parse(none);
+    REQUIRE(graph_owned.runtime_scalars_recorded);
+    REQUIRE(graph_owned.runtime_scalars.empty());
+    auto declared                   = base;
+    declared["runtime_scalar_uids"] = json::array({7});
+    REQUIRE(md::parse(declared).runtime_scalars_recorded);
+    REQUIRE(md::parse(declared).runtime_scalars == std::unordered_set<int64_t>{7});
+    for (auto value : {json::array({1}), json::array({7, 7}), json::array({1.5}), json(7)}) {
+        auto bad                   = base;
+        bad["runtime_scalar_uids"] = value;
+        INFO(value.dump());
+        REQUIRE_THROWS_AS(md::parse(bad), std::exception);
+    }
+}
+
 TEST_CASE("Plan metadata resolves ragged offset records before validation", "[serialize][plan_metadata][ragged]") {
     namespace fe = cudnn_frontend;
     namespace md = fe::graph::plan_serialization_detail;
@@ -1005,6 +1036,15 @@ TEST_CASE("Context serialization", "[context][serialize]") {
     REQUIRE(status.get_message().find("enforce_precompiled") != std::string::npos);
 
     REQUIRE(graph.validate().is_good());
+
+    // disable_cooperative is written only when set, so other graphs keep their JSON and key().
+    REQUIRE_FALSE(j["context"].contains("disable_cooperative"));
+    graph.set_disable_cooperative(true);
+    json j_disable_cooperative = graph;
+    REQUIRE(j_disable_cooperative["context"]["disable_cooperative"] == true);
+    fe::graph::Graph disable_cooperative_deserialized;
+    REQUIRE(disable_cooperative_deserialized.deserialize(j_disable_cooperative).is_good());
+    REQUIRE(json(disable_cooperative_deserialized) == j_disable_cooperative);
 }
 
 TEST_CASE("Conv fprop attributes", "[conv_fprop][serialize]") {
@@ -2288,4 +2328,25 @@ TEST_CASE("Graph::serialize rejects unbuilt candidate; get_name_at_index rejects
     }
 
     cudnnDestroy(handle);
+}
+
+TEST_CASE("Backend plan JSON normalization changes only GPUProfile.cudaDeviceId", "[serialize][determinism]") {
+    namespace psd = cudnn_frontend::graph::plan_serialization_detail;
+    std::string const before =
+        R"({"a":{"cudaDeviceId":5,"GPUProfile":{"cudaDeviceId":9}},"s":"\"GPUProfile\":{\"cudaDeviceId\":7}",)"
+        R"("GPUProfile" : { "x":[1,{"cudaDeviceId":3}], "cudaDeviceId" : 12 , "y":2.50 },"cudaDeviceId":4,"z":[1e3,null]})";
+    std::string const after =
+        R"({"a":{"cudaDeviceId":5,"GPUProfile":{"cudaDeviceId":9}},"s":"\"GPUProfile\":{\"cudaDeviceId\":7}",)"
+        R"("GPUProfile" : { "x":[1,{"cudaDeviceId":3}], "cudaDeviceId" : 0 , "y":2.50 },"cudaDeviceId":4,"z":[1e3,null]})";
+    CHECK(psd::normalize_backend_plan_json(before) == after);
+    CHECK(psd::normalize_backend_plan_json(after) == after);
+
+    for (std::string const unchanged : {R"({"a":1})",
+                                        R"({"GPUProfile":{"b":1},"cudaDeviceId":4})",
+                                        R"({"GPUProfile":3,"c":{"cudaDeviceId":4}})",
+                                        R"({"GPUProfile":{"cudaDeviceId":"x"}})",
+                                        R"({"GPUProfile":{"cudaDeviceId")",
+                                        ""}) {
+        CHECK(psd::normalize_backend_plan_json(unchanged) == unchanged);
+    }
 }

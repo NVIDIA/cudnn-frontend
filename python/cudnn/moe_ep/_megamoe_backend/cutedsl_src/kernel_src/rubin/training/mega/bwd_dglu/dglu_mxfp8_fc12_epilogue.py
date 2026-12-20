@@ -18,17 +18,16 @@ from cutlass.cutlass_dsl import dsl_user_op, Int32 as _epi_Int32, Int64
 from cutlass.cute.typing import Float32
 
 from ......helpers.iket_compat import iket
+from ......helpers.tmem_transpose import _TmemTranspose16x32Core
 from ......helpers.flag_batch import GpuReleaseFlagBatchTracker
 from ......helpers.ptx_helpers import (
     red_add_relaxed_sys_f32 as _red_add_relaxed_sys_f32,
-    red_add_relaxed_sys_v2_bf16x2 as _red_add_relaxed_sys_v2_bf16x2,
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
 from ..helpers.utils import swiglu_act, dswiglu_act, quant_sfd_row, quant_sfd_col
 from ......quant_def import CombineFormat
 from .....schedulers.fc12_mapping import BlockPhase
-from ..tmem_transpose import _TmemTranspose16x32Core
 from ..fwd_glu.glu_mxfp8_fc12_epilogue import Fc2OutputDest
 
 Fc1GateUpInterleave = 32
@@ -84,19 +83,20 @@ class DgluMxfp8Epilogue:
         epilog_sync_bar_id: int = 1,
         epilogue_warp_ids: Tuple[int, ...] = (0, 1, 2, 3),
         static_expert_shape: Optional[Tuple[int, int, int]] = None,
-        token_back_by_dispatch: bool = False,
+        token_back_mode: Optional[str] = "epi_warps",
         epi_flag_batch: Optional[Tuple[int, int]] = (1, 1),
         dfc2_recompute: bool = False,
         dfc2_col_output: bool = False,
         dfc2_subtile_publish: bool = False,
         dfc2_acc_early_release: bool = False,
         use_scaled_cvt: bool = False,
-        fc2_in_kernel_topk_reduce: bool = False,
         combine_format: Optional[CombineFormat] = None,
         combine_hidden: Optional[int] = None,
         act_func: str = "swiglu",
         gate_up_clamp: Optional[float] = None,
+        gate_up_interleaved: bool = True,
     ) -> None:
+        self._gate_up_interleaved = gate_up_interleaved
         self._act_func = act_func
         self._gate_up_clamp = (
             cutlass.Float32(gate_up_clamp) if gate_up_clamp is not None else None
@@ -140,14 +140,15 @@ class DgluMxfp8Epilogue:
 
         self._num_accumulator_tmem_cols = self._cta_tile_n * self._num_acc_stage
 
-        self._token_back_by_dispatch = token_back_by_dispatch
-        # In-kernel top-k reduce
-        self._reduce_topk_in_epilogue = (
-            fc2_in_kernel_topk_reduce and not token_back_by_dispatch
-        )
+        # epi_warps: peer-write grad_x; standalone / reuse_dispatch: local pool + fc2_done; None: local row pool only
+        if token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps", None):
+            raise ValueError(f"unsupported token_back_mode={token_back_mode!r}.")
+        self._token_back_mode = token_back_mode
+        self._token_back_by_dispatch = token_back_mode in ("standalone_warps", "reuse_dispatch_warps")
         _fc1_batch, _fc2_batch = (1, 1) if epi_flag_batch is None else epi_flag_batch
         self._epi_fc1_batch = max(1, min(32, int(_fc1_batch)))
-        self._epi_fc2_batch = max(1, min(32, int(_fc2_batch)))
+        # fc2 batch None: no fc2_done flags
+        self._epi_fc2_batch = 1 if _fc2_batch is None else max(1, min(32, int(_fc2_batch)))
 
         self._dfc2_recompute = dfc2_recompute
         self._dfc2_col_output = dfc2_col_output
@@ -184,6 +185,13 @@ class DgluMxfp8Epilogue:
         else:
             self._dfc1_sf_block_pad = 0
             self._hidden_dfc1 = 0
+        if self._token_back_mode is None:
+            # every grad_x row to the local row pool, CombinePush.row_layout (data, then the scale block)
+            from ......communication.nvlink_domain.combine_push.kernel import CombinePush
+
+            self._pool_data_bytes, _, self._pool_row_bytes = CombinePush.row_layout(combine_hidden, combine_format)
+            # rows not 32 B aligned: store each 32-element FP8 chunk as two 16 B STGs
+            self._pool_stg_bits = 256 if self._pool_row_bytes % 32 == 0 else 128
         # batching stg.64 SF
         self._dfc1_sf_batch8 = (
             self._combine_mxfp8
@@ -484,10 +492,24 @@ class DgluMxfp8Epilogue:
             _epilog_sync.arrive_and_wait()
 
             # Compute GMEM tile pointers for this subtile.
-            gate_col_idx = (
-                work_tile_info.tile_n_idx * cutlass.Int32(n_col_strips_per_tile)
-                + subtile_idx * cutlass.Int32(2)
-            )
+            store_valid_tokens = valid_tokens
+            if cutlass.const_expr(self._gate_up_interleaved):
+                gate_col_idx = (
+                    work_tile_info.tile_n_idx * cutlass.Int32(n_col_strips_per_tile)
+                    + subtile_idx * cutlass.Int32(2)
+                )
+                up_col_idx = gate_col_idx + cutlass.Int32(1)
+            else:
+                # Strip s of tile t is gate strip t*8+s and the up strip half the width later.
+                half_col_strips = real_fc1_output.shape[1] // cutlass.Int32(2 * EpilogueTileN)
+                gate_col_idx = (
+                    work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n // EpilogueTileN)
+                    + subtile_idx
+                )
+                up_col_idx = gate_col_idx + half_col_strips
+                # A strip past the gate half belongs to no column: it must not land in the up half.
+                if gate_col_idx >= half_col_strips:
+                    store_valid_tokens = cutlass.Int32(0)
             g_gate = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
@@ -496,7 +518,7 @@ class DgluMxfp8Epilogue:
             g_up = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
-                (base_token_tile, gate_col_idx + cutlass.Int32(1), cutlass.Int32(0)),
+                (base_token_tile, up_col_idx, cutlass.Int32(0)),
             )[(None, None, 0)]
             g_col_gate = None
             g_col_up = None
@@ -509,7 +531,7 @@ class DgluMxfp8Epilogue:
                 g_col_up = cute.local_tile(
                     real_fc1_col_output,
                     (self._cta_tile_m, EpilogueTileN, 1),
-                    (base_token_tile, gate_col_idx + cutlass.Int32(1), cutlass.Int32(0)),
+                    (base_token_tile, up_col_idx, cutlass.Int32(0)),
                 )[(None, None, 0)]
             g_recompute = None
             if cutlass.const_expr(self._dfc2_recompute):
@@ -540,7 +562,7 @@ class DgluMxfp8Epilogue:
                     g_col_up,
                     tma_atom_fc1_recompute,
                     g_recompute,
-                    valid_tokens,
+                    store_valid_tokens,
                     d_pipeline,
                     d_slot,
                 )
@@ -692,32 +714,33 @@ class DgluMxfp8Epilogue:
 
         is_valid_row = token_row_in_cta < valid_tokens
 
-        r_gate = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
-        r_up = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
-        for j in cutlass.range_constexpr(EN):
-            r_gate[j] = r_gate_bf[j].to(self.acc_dtype)
-            r_up[j] = r_up_bf[j].to(self.acc_dtype)
-        # Zero invalid rows' inputs (their r_acc/r_gate/r_up are padding garbage) so the
-        # warp-wide column amax is not polluted and no NaN propagates into the reduction.
+        # Zero invalid rows' inputs (their r_acc/r_gate_bf/r_up_bf are padding garbage) so
+        # the warp-wide column amax is not polluted and no NaN propagates into the reduction.
         if token_row_in_cta >= valid_tokens:
             for j in cutlass.range_constexpr(EN):
                 r_acc[j] = self.acc_dtype(0.0)
-                r_gate[j] = self.acc_dtype(0.0)
-                r_up[j] = self.acc_dtype(0.0)
+                r_gate_bf[j] = cutlass.BFloat16(0.0)
+                r_up_bf[j] = cutlass.BFloat16(0.0)
 
         # dswiglu backward: acc(grad_h) x (gate, up) -> (d_gate, d_up) ----
         d_gate = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
         d_up = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
         if cutlass.const_expr(self._act_func == "swiglu"):
             subtile_dprob = dswiglu_act(
-                d_gate, d_up, r_acc, r_gate, r_up, beta, prob, self._gate_up_clamp
+                d_gate, d_up, r_acc, r_gate_bf, r_up_bf, beta, prob, self._gate_up_clamp
             )
 
         # dSwiGLU backward has consumed r_acc. Reuse that fragment for the
-        # independent forward recompute now so r_gate/r_up die before the two
-        # dgrad quantization paths instead of remaining live across them.
+        # independent forward recompute now so the pre-activations die before the two
+        # dgrad quantization paths instead of remaining live across them. The recompute
+        # needs the unscaled f32 values, so widen here (only in this configuration).
         if cutlass.const_expr(self._dfc2_recompute):
             if cutlass.const_expr(self._act_func == "swiglu"):
+                r_gate = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
+                r_up = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
+                for j in cutlass.range_constexpr(EN):
+                    r_gate[j] = r_gate_bf[j].to(self.acc_dtype)
+                    r_up[j] = r_up_bf[j].to(self.acc_dtype)
                 swiglu_act(
                     r_acc,
                     r_up,
@@ -836,15 +859,31 @@ class DgluMxfp8Epilogue:
             region_col = (
                 work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n * 2)
             )
+            # Non-interleaved: the first half of the regions is gate, the second half is up.
+            half_regions = n_regions // 2
+            half_inter = valid_inter // cutlass.Int32(2)
+            if cutlass.const_expr(not self._gate_up_interleaved):
+                region_col = work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
             for r in cutlass.range_constexpr(n_regions):
+                if cutlass.const_expr(not self._gate_up_interleaved and r == half_regions):
+                    region_col = region_col - cutlass.Int32(self._cta_tile_n) + half_inter
                 sf_base = cute.local_tile(
                     real_fc1_output_sf, (1, 1, 1),
                     (token_idx, region_col, cutlass.Int32(0)),
                 )
                 r_sf4_f32 = cute.make_rmem_tensor(cute.make_layout(4).shape, self.acc_dtype)
+                region_limit = valid_inter
                 for idx in cutlass.range_constexpr(4):
-                    r_sf4_f32[idx] = rmem_sf_f32[r * 4 + idx]
-                if region_col < valid_inter:
+                    if cutlass.const_expr(self._gate_up_interleaved):
+                        r_sf4_f32[idx] = rmem_sf_f32[r * 4 + idx]
+                    else:
+                        # rmem_sf holds (gate, up) per subtile; pick this half's four subtiles.
+                        r_sf4_f32[idx] = rmem_sf_f32[
+                            2 * ((r % half_regions) * 4 + idx) + r // half_regions
+                        ]
+                if cutlass.const_expr(not self._gate_up_interleaved):
+                    region_limit = half_inter * cutlass.Int32(1 + r // half_regions)
+                if region_col < region_limit:
                     sf_ptr = cute.make_ptr(
                         self.sf_dtype,
                         sf_base.iterator.toint(),
@@ -948,7 +987,17 @@ class DgluMxfp8Epilogue:
             + subtile_idx * cutlass.Int32(2 * EN)
             + warp_lane_idx
         )
-        if gate_col < valid_inter:
+        gate_limit = valid_inter
+        up_col_offset = cutlass.Int32(EN)
+        if cutlass.const_expr(not self._gate_up_interleaved):
+            gate_limit = valid_inter // cutlass.Int32(2)
+            up_col_offset = gate_limit
+            gate_col = (
+                work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
+                + subtile_idx * cutlass.Int32(EN)
+                + warp_lane_idx
+            )
+        if gate_col < gate_limit:
             self._stg_col_sf_atom_value(
                 real_fc1_col_output_sf,
                 row_block,
@@ -956,7 +1005,10 @@ class DgluMxfp8Epilogue:
                 hidden_atoms,
                 qg_col,
             )
-        up_col = gate_col + cutlass.Int32(EN)
+        up_col = gate_col + up_col_offset
+        if cutlass.const_expr(not self._gate_up_interleaved):
+            if gate_col >= gate_limit:
+                up_col = valid_inter
         if up_col < valid_inter:
             self._stg_col_sf_atom_value(
                 real_fc1_col_output_sf,
@@ -1095,7 +1147,7 @@ class DgluMxfp8Epilogue:
         tidx,
         acc_pipeline,
         acc_consumer_state,
-        peer_dest_row_addr,
+        dest_row_addr,
         token_comm_args=None,
         rmem_sf_dfc1=None,
         *,
@@ -1138,20 +1190,24 @@ class DgluMxfp8Epilogue:
                 use_scaled_cvt=self._use_scaled_cvt,
             )
             r_fp8_flat = cute.make_tensor(r_fp8.iterator, cute.make_layout(32))
+            stg_bits: cutlass.Constexpr[int] = self._pool_stg_bits if self._token_back_mode is None else 256
+            stg_elems: cutlass.Constexpr[int] = stg_bits // 8
             stg_fp8_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), fp8_dtype, num_bits_per_copy=256,
-            )
-            dest_fp8_ptr = cute.make_ptr(
-                fp8_dtype,
-                peer_dest_row_addr + Int64(hidden_col_start),
-                cute.AddressSpace.gmem,
-                assumed_align=32,
+                cute.nvgpu.CopyUniversalOp(), fp8_dtype, num_bits_per_copy=stg_bits,
             )
             if is_valid:
-                cute.copy(
-                    stg_fp8_atom, r_fp8_flat,
-                    cute.make_tensor(dest_fp8_ptr, cute.make_layout(32)),
-                )
+                for part in cutlass.range_constexpr(32 // stg_elems):
+                    dest_fp8_ptr = cute.make_ptr(
+                        fp8_dtype,
+                        dest_row_addr + Int64(hidden_col_start) + Int64(part * stg_elems),
+                        cute.AddressSpace.gmem,
+                        assumed_align=stg_bits // 8,
+                    )
+                    cute.copy(
+                        stg_fp8_atom,
+                        cute.make_tensor(r_fp8_flat.iterator + part * stg_elems, cute.make_layout(stg_elems)),
+                        cute.make_tensor(dest_fp8_ptr, cute.make_layout(stg_elems)),
+                    )
                 self._write_sf_dfc1_buffer(rmem_sf_dfc1, subtile_idx, qpvscale)
         elif cutlass.const_expr(
             self._token_back_by_dispatch and self._combine_mxfp8
@@ -1203,19 +1259,18 @@ class DgluMxfp8Epilogue:
                     + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
                     + token_row_in_cta
                 )
-                metadata_u32 = cute.recast_tensor(
-                    token_comm_args.token_src_metadata, cutlass.Uint32,
-                )
-                fc2_output_dest = Fc2OutputDest(
-                    tensor=token_comm_args.combine_output,
-                    metadata=metadata_u32,
-                    peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
-                    # Collapse topk -> src_topk=0 so every contribution of a
-                    # source token resolves to the SAME combine row (red-added
-                    # below).  No-op when reduce is off.
-                    reduce_topk_in_kernel=self._reduce_topk_in_epilogue,
-                )
-                dest_row = fc2_output_dest.resolve_token_row(pool_token_global)
+                if cutlass.const_expr(self._token_back_mode is None):
+                    dest_row_base = dest_row_addr
+                else:
+                    metadata_u32 = cute.recast_tensor(
+                        token_comm_args.token_src_metadata, cutlass.Uint32,
+                    )
+                    fc2_output_dest = Fc2OutputDest(
+                        tensor=token_comm_args.combine_output,
+                        metadata=metadata_u32,
+                        peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
+                    )
+                    dest_row_base = fc2_output_dest.resolve_token_row(pool_token_global).iterator.toint()
             for stg_half in cutlass.range(EpilogueTileN // 16, unroll_full=True):
                 reg_view = cute.make_tensor(
                     r_bf16.iterator + stg_half * 16,
@@ -1225,37 +1280,19 @@ class DgluMxfp8Epilogue:
                     token_comm_args is not None
                     and not self._token_back_by_dispatch
                 ):
-                    # epi_warps: peer-write grad_x directly to combine_output
+                    # epi_warps: the peer's combine_output row; None: the local pool row
                     hidden_off = hidden_col_start + cutlass.Int32(stg_half * 16)
-                    if cutlass.const_expr(self._reduce_topk_in_epilogue):
-                        if is_valid:
-                            reg_u32 = cute.recast_tensor(reg_view, cutlass.Uint32)
-                            for redg_i in cutlass.range_constexpr(16 // 4):
-                                chunk_ptr = cute.make_ptr(
-                                    cutlass.BFloat16,
-                                    dest_row.iterator.toint()
-                                    + (hidden_off + cutlass.Int32(redg_i * 4))
-                                    * cutlass.Int64(2),
-                                    cute.AddressSpace.gmem,
-                                    assumed_align=8,
-                                )
-                                _red_add_relaxed_sys_v2_bf16x2(
-                                    chunk_ptr,
-                                    cutlass.Uint32(reg_u32[2 * redg_i]),
-                                    cutlass.Uint32(reg_u32[2 * redg_i + 1]),
-                                )
-                    else:
-                        dest_ptr = cute.make_ptr(
-                            cutlass.BFloat16,
-                            dest_row.iterator.toint() + hidden_off * cutlass.Int64(2),
-                            cute.AddressSpace.gmem,
-                            assumed_align=32,
+                    dest_ptr = cute.make_ptr(
+                        cutlass.BFloat16,
+                        dest_row_base + hidden_off * cutlass.Int64(2),
+                        cute.AddressSpace.gmem,
+                        assumed_align=32,
+                    )
+                    if is_valid:
+                        cute.copy(
+                            stg_atom, reg_view,
+                            cute.make_tensor(dest_ptr, cute.make_layout(16)),
                         )
-                        if is_valid:
-                            cute.copy(
-                                stg_atom, reg_view,
-                                cute.make_tensor(dest_ptr, cute.make_layout(16)),
-                            )
                 else:
                     # Lean path (token_comm_args is None) OR dispatch-push
                     # (token_back_by_dispatch)
@@ -1279,6 +1316,14 @@ class DgluMxfp8Epilogue:
                         cute.copy(stg_atom, reg_view, cute.make_tensor(aligned_iter, g_flat.layout))
 
         iket.range_pop()
+
+    @cute.jit
+    def _pool_row_addr(self, token_comm_args, pool_token_global) -> Int64:
+        """Byte address of row ``pool_token_global`` of the local row pool."""
+        return (
+            token_comm_args.combine_row_pool.iterator.toint()
+            + Int64(pool_token_global) * Int64(self._pool_row_bytes)
+        )
 
     @cute.jit
     def _write_sf_dfc1_buffer(self, rmem_sf_dfc1, subtile_idx, qpvscale) -> None:
@@ -1310,11 +1355,19 @@ class DgluMxfp8Epilogue:
             hidden_group_base = (
                 work_tile_info.tile_n_idx * cutlass.Int32(dfc1_subtile_cnt)
             )
-            sf_byte_addr = (
-                token_comm_args.fc2_output_sf.iterator.toint()
-                + Int64(pool_token_global) * Int64(self._dfc1_sf_block_pad)
-                + Int64(hidden_group_base)
-            )
+            if cutlass.const_expr(self._token_back_mode is None):
+                # the scale block follows the row's data
+                sf_byte_addr = (
+                    self._pool_row_addr(token_comm_args, pool_token_global)
+                    + Int64(self._pool_data_bytes)
+                    + Int64(hidden_group_base)
+                )
+            else:
+                sf_byte_addr = (
+                    token_comm_args.fc2_output_sf.iterator.toint()
+                    + Int64(pool_token_global) * Int64(self._dfc1_sf_block_pad)
+                    + Int64(hidden_group_base)
+                )
             if cutlass.const_expr(self._dfc1_sf_batch8):
                 stg_e8m0x8_from_f32(
                     sf_byte_addr,
@@ -1350,12 +1403,13 @@ class DgluMxfp8Epilogue:
             "d", gmem_fc2_output, work_tile_info,
         )
 
-        peer_dest_row_addr = Int64(0)
-        if cutlass.const_expr(
+        # grad_x row: the local pool row (None) or the peer's pre_reduced row (quantized epi_warps)
+        dest_row_addr = Int64(0)
+        if cutlass.const_expr(self._token_back_mode is None or (
             token_comm_args is not None
             and not self._token_back_by_dispatch
             and self._combine_mxfp8
-        ):
+        )):
             thread_in_warp = tidx % WarpThreadCount
             token_row_in_cta = (
                 cutlass.Int32(warp_idx * WarpThreadCount) + thread_in_warp
@@ -1365,19 +1419,22 @@ class DgluMxfp8Epilogue:
                 + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
                 + token_row_in_cta
             )
-            metadata_u32 = cute.recast_tensor(
-                token_comm_args.token_src_metadata, cutlass.Uint32,
-            )
-            fc2_output_dest = Fc2OutputDest(
-                tensor=token_comm_args.combine_output,
-                metadata=metadata_u32,
-                peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
-            )
-            peer_dest_row_addr = (
-                fc2_output_dest.resolve_token_row(
-                    pool_token_global
-                ).iterator.toint()
-            )
+            if cutlass.const_expr(self._token_back_mode is None):
+                dest_row_addr = self._pool_row_addr(token_comm_args, pool_token_global)
+            else:
+                metadata_u32 = cute.recast_tensor(
+                    token_comm_args.token_src_metadata, cutlass.Uint32,
+                )
+                fc2_output_dest = Fc2OutputDest(
+                    tensor=token_comm_args.combine_output,
+                    metadata=metadata_u32,
+                    peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
+                )
+                dest_row_addr = (
+                    fc2_output_dest.resolve_token_row(
+                        pool_token_global
+                    ).iterator.toint()
+                )
 
         acc_pipeline.consumer_wait(acc_consumer_state)
         iket.range_push("mxfp8_dfc1_epi_tile")
@@ -1411,7 +1468,7 @@ class DgluMxfp8Epilogue:
                 tidx=tidx,
                 acc_pipeline=acc_pipeline,
                 acc_consumer_state=acc_consumer_state,
-                peer_dest_row_addr=peer_dest_row_addr,
+                dest_row_addr=dest_row_addr,
                 token_comm_args=token_comm_args,
                 rmem_sf_dfc1=rmem_sf_dfc1,
             )
@@ -1612,9 +1669,11 @@ class DgluMxfp8Epilogue:
                         (gmem_fc1_done_counter.iterator + cur_fc1_counter_slot).toint(),
                     )
             else:
-                if cutlass.const_expr(
+                # fc2_done flags only when token_back warps read this output
+                fc2_flags: cutlass.Constexpr = self._token_back_mode is not None and (
                     self._token_back_by_dispatch or self._combine_mxfp8
-                ):
+                )
+                if cutlass.const_expr(fc2_flags):
                     # Fence before (deferred) counter release: make the fc2
                     # pool-output STG writes device-visible.
                     cute.arch.fence_acq_rel_gpu()
@@ -1623,9 +1682,8 @@ class DgluMxfp8Epilogue:
                     ).toint()
                 else:
                     fc2_flag_addr = Int64(0)
-                no_fire: cutlass.Constexpr = not (
-                    self._token_back_by_dispatch or self._combine_mxfp8
-                )
+                # no fc2_done flag: only flush the fc1 batch
+                no_fire: cutlass.Constexpr = not fc2_flags
                 flag_tracker = flag_tracker.accumulate(
                     work_tile_info.phase,
                     self._epi_fc2_batch,

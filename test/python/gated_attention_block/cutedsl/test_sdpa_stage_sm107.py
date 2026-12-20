@@ -45,7 +45,7 @@ requires_rubin = pytest.mark.skipif(_cc() != _SM107, reason=f"gated_attention_bl
 
 
 # Qwen3.5's full-attention geometry: d_qk == d_v == 256 picks the (256, 256)
-# flavor, which on Rubin is sdpa/fwd/kernels/sm107/prefill_d256_f16.py -- and,
+# flavor, which on Rubin is sdpa/fwd/kernels/sm107/d256_f16_lookahead/kernel.py -- and,
 # under fuse_gate, the SAME kernel's epilogue_gate specialization.
 def _geoms(**over):
     common = dict(d_model=512, h_q=8, h_kv=2, d_head=256, rope_dim=64)
@@ -97,6 +97,7 @@ def test_the_quantized_stage_and_the_gate_are_declined_on_a_cc_10_0_reading(monk
     assert _api._dense_part_decline((10, 0)) is None and "found SM80" in _api._dense_part_decline((8, 0))
 
 
+@pytest.mark.cpu_only_test
 def test_the_bshd_handover_is_zero_copy():
     """The block's BHSD handover binds its original compact BSHD storage."""
     from cudnn.sdpa.fwd.config_sm100 import dense_bind_strides
@@ -181,6 +182,7 @@ def test_padded_kv_gives_exact_zero_and_minus_inf_on_dead_rows():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_gate_declines_a_head_dim_the_rows_do_not_claim():
     """Runs on ANY device: the geometry pin is read off the Rubin engine row
     (``epilogue_gate_d_shapes``) and precedes the cc gate, so a d64 gated stage

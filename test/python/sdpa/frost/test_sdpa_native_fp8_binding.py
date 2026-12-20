@@ -26,7 +26,7 @@ def _fixture(d, dv, split, dtype, output, *, missing=None, has_amax=True, arch="
     if arch == "sm120":
         path = path.parent / "sm120" / "prepared_host.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == ("fp8_host" if arch == "sm120" else "host"))
-    s.order = [a.arg for a in host.args.args if "Constexpr" not in ast.unparse(a.annotation)]
+    s.order = [a.arg for a in host.args.args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
     s.index = {name: i for i, name in enumerate(s.order)}
     s.template = [None] * len(s.order)
     s.elem_bytes = dict(q=2, k=2, v=2, o=4 if s.fp32_partial else 2)
@@ -59,6 +59,7 @@ def _native_pack(facts):
     return pack
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "d,dv,split,dtype,output",
     [
@@ -84,6 +85,25 @@ def test_native_fp8_matches_actual_host_and_python(d, dv, split, dtype, output):
             assert combined.pop() == combine
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "d_qk,d_v,block_output",
+    [
+        (568, 512, None),
+        (576, 504, None),
+        (576, 512, prep.BlockOutputSpec((1, 1, 1, 1), 128, 1, False)),
+    ],
+)
+def test_native_fp8_wide_binding_rejects_unsupported_contracts(d_qk, d_v, block_output):
+    spec, _, _, _ = _fixture(128, 128, 1, "float8_e4m3fn", "bfloat16")
+    spec.d_qk, spec.d_v = d_qk, d_v
+    spec.quant = spec.quant._replace(block_output=block_output)
+    with pytest.raises(ValueError, match="supported quantized attention head dimension pair"):
+        cudnn._pybind_module._SdpaDenseBinder(spec)
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "role,kind", [(r, k) for r in prep._QUANT_ROLES for k in ("dtype", "device", "null", "alignment", "shape", "span", "workspace")] + [("amax_o", "q_alias")]
 )
@@ -149,6 +169,7 @@ def test_native_fp8_graph_rebinds_scales_and_replays(d, dv, split, output, monke
     graph.reset()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("missing", prep._QUANT_ROLES)
 @pytest.mark.parametrize("split", [1, 4])
 def test_native_fp8_omitted_scalars_use_current_workspace(missing, split, monkeypatch):

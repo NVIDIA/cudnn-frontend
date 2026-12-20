@@ -109,8 +109,8 @@ def _same(a, b):
 
 # The kernel names the profiler reports: the decode-grid kernel, and the module's own forms (``_combine_kernel`` -- the lean
 # group and the serial walk -- and its decode form ``_combine_decode_kernel``, a different prefix from the decode-grid kernel's).
-_DECODE_GRID_KERNEL = "cudnn_kernel__combine_decode_grid_kernel"
-_OWN_FORM_KERNELS = ("cudnn_kernel__combine_kernel", "cudnn_kernel__combine_decode_kernel")
+_DECODE_GRID_KERNEL = "cudnn_kernel_cutlass__combine_decode_grid_kernel"
+_OWN_FORM_KERNELS = ("cudnn_kernel_cutlass__combine_kernel", "cudnn_kernel_cutlass__combine_decode_kernel")
 
 
 def _own_form(name):
@@ -120,6 +120,7 @@ def _own_form(name):
 # --- (1) the selection ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_selection_rule_reads_the_lean_grid_against_the_heuristics_constant():
@@ -145,6 +146,7 @@ def test_selection_rule_reads_the_lean_grid_against_the_heuristics_constant():
     assert comb.decode_grid_selected(1, 2, 1, 8) and comb.decode_grid_selected(2, 3, 5, 160)
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_decode_grid_geometry_constants():
@@ -161,6 +163,7 @@ def test_decode_grid_geometry_constants():
     assert len({comb.DECODE_GRID_AUTO, comb.DECODE_GRID_ON, comb.DECODE_GRID_OFF}) == 3
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_compile_ptr_validates_the_decode_grid_keyword():
@@ -170,6 +173,7 @@ def test_compile_ptr_validates_the_decode_grid_keyword():
         comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=7)
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_compile_ptr_names_no_form_by_default_and_declines_pdl_on_a_sink_entry():
@@ -202,7 +206,7 @@ def test_decode_shaped_launch_runs_the_decode_grid_kernel_and_a_prefill_shaped_o
         _launch(fn, op, lp, b, h, sq, d, splits)  # warm (the first launch of a shape may carry module loads)
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             _launch(fn, op, lp, b, h, sq, d, splits)
-        return {e.name for e in prof.events() if e.device_type.name == "CUDA" and e.name.startswith("cudnn_kernel_")}
+        return {e.name for e in prof.events() if e.device_type.name == "CUDA" and e.name.startswith("cudnn_kernel_cutlass_")}
 
     decode = names(1, 24, 1, 256, 16)
     prefill = names(2, 4, 1024, 256, 4)
@@ -488,12 +492,12 @@ def test_decode_graph_pinned_split_ladder_full(cell, monkeypatch):
 
 
 def _combine_kernels_of(fn):
-    """The combine kernel names (``cudnn_kernel__combine*``) the CUDA profiler sees while ``fn`` runs."""
+    """The combine kernel names (``cudnn_kernel_cutlass__combine*``) the CUDA profiler sees while ``fn`` runs."""
     from torch.profiler import ProfilerActivity, profile
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         fn()
-    return {e.name for e in prof.events() if e.device_type.name == "CUDA" and e.name.startswith("cudnn_kernel__combine")}
+    return {e.name for e in prof.events() if e.device_type.name == "CUDA" and e.name.startswith("cudnn_kernel_cutlass__combine")}
 
 
 @L0

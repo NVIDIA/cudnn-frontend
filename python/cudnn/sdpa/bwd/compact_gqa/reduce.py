@@ -68,7 +68,7 @@ class ReduceAndPointers:
                     qo = cute.make_tensor(dq.iterator + (token * 8 + head) * 256 + dim, cute.make_layout(8))
                     cute.autovec_copy(outk, qo)
 
-    run.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    run.set_name_prefix("cudnn")
 
 
 class BandPointers:
@@ -88,7 +88,7 @@ class BandPointers:
                 tables[tile, 1, tx] = ds.iterator.toint() + (cutlass.Int64(tx) * ds.shape[2] + local_start) * ds.shape[3] * 2
                 tables[tile, 2, tx] = dq.iterator.toint() + (cutlass.Int64(query_start + local_start) * 2048 + tx * 256) * 2
 
-    run.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    run.set_name_prefix("cudnn")
 
 
 class PackK:
@@ -118,7 +118,7 @@ class PackK:
             out = cute.make_tensor(dst.iterator + offset, cute.make_layout(8))
             cute.autovec_copy(value, out)
 
-    run.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    run.set_name_prefix("cudnn")
 
 
 class ClearDiagonal:
@@ -144,4 +144,4 @@ class ClearDiagonal:
             store = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128)
             cute.copy(store, zero, out)
 
-    run.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    run.set_name_prefix("cudnn")

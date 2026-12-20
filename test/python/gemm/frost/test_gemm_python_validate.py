@@ -47,6 +47,7 @@ def _matmul_graph(a_dim=(2, 64, 32), b_dim=(2, 32, 48), c_dim=None):
     return g, c
 
 
+@pytest.mark.cpu_only_test
 def test_family_declares_validator():
     """frost_gemm and both SDPA families declare a resolvable native validator."""
     by_name = {f.name: f for f in manifest.MANIFEST}
@@ -57,6 +58,7 @@ def test_family_declares_validator():
         assert by_name[name].validator is None
 
 
+@pytest.mark.cpu_only_test
 def test_valid_matmul_does_not_lower(frost_candidate):
     """With a python candidate, a GEMM graph validates natively (no C++ lowering)."""
     g, _ = _matmul_graph()
@@ -71,6 +73,7 @@ def test_classic_path_without_candidates(no_candidates):
     assert g._lowered_graph is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reshape_graph_uses_python_validation(frost_candidate):
     """Reshape is now covered; validation does not construct backend operations."""
     g, c = _matmul_graph()
@@ -79,6 +82,7 @@ def test_reshape_graph_uses_python_validation(frost_candidate):
     assert g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 def test_uncovered_node_validator_declines():
     """The every-node-covered rule retains the fallback for unknown families."""
     from types import SimpleNamespace
@@ -115,6 +119,7 @@ def test_gemm_fusions_validation(candidate, dequant, epilogue, request):
     assert (g._lowered_graph is None) == (candidate == "frost_candidate")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("op, attribute, message", [("quantize", "block_size", "Block size not set"), ("reduction", "mode", "Reduction mode not set")])
 def test_fusion_required_attributes(frost_candidate, op, attribute, message):
     """Skipping C++ validation still checks required operation attributes."""
@@ -131,6 +136,25 @@ def test_fusion_required_attributes(frost_candidate, op, attribute, message):
     assert g._lowered_graph is None and g._is_validated is False
 
 
+def test_quantize_with_a_global_scale_is_declined():
+    """The GEMM epilogue's block-scale quantize has no global scale: a ``block_scale_quantize`` that binds one is
+    declined, where it would otherwise run without it."""
+    from cudnn.gemm.frost import probe_gemm_plan
+
+    def graph(global_scale):
+        g, c = _matmul_graph(c_dim=(2, 64, 48))
+        gs = g.tensor(name="gs", dim=[1, 1, 1], stride=[1, 1, 1], data_type=cudnn.data_type.FLOAT) if global_scale else None
+        q, sf = g.block_scale_quantize(input=c, block_size=16, global_scale=gs)
+        q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
+        sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
+        return g
+
+    if not probe_gemm_plan(graph(False)):
+        pytest.skip("cudnn.gemm.frost does not take the matmul + NVFP4 quantize graph on this device")
+    assert not probe_gemm_plan(graph(True))
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("candidate", ["frost_candidate", "no_candidates"])
 def test_contraction_mismatch_rejected(candidate, request):
     """The native validator reports K mismatch; classic node validation keeps its error type."""
@@ -157,6 +181,7 @@ def test_batch_broadcast_rules(candidate, request):
     assert g._lowered_graph is None and g._is_validated is False
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("family_result", [True, False, None])
 def test_node_error_survives_family_validation(frost_candidate, monkeypatch, family_result):
     """A family accepting, declining or being unavailable cannot erase a node error."""
@@ -168,6 +193,7 @@ def test_node_error_survives_family_validation(frost_candidate, monkeypatch, fam
     assert g._lowered_graph is None and g._is_validated is False
 
 
+@pytest.mark.cpu_only_test
 def test_declared_output_dims_checked(frost_candidate):
     """A user-declared C must carry the (M, N) the operands imply."""
     g, _ = _matmul_graph(c_dim=(2, 64, 40))
@@ -194,6 +220,7 @@ def _transpose_graph():
     return g, transposed
 
 
+@pytest.mark.cpu_only_test
 def test_frost_transpose_validates_without_backend_descriptor(frost_candidate):
     """A Python candidate does not require the backend's cuDNN 9.22 transpose op."""
     g, output = _transpose_graph()
@@ -209,6 +236,7 @@ def test_frost_transpose_without_candidate_keeps_classic_lowering(no_candidates)
     assert g._lowered_graph is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "permutation,message",
     [(None, "Permutation must be set"), ([0, 1], "size must match"), ([0, 2, 3], "indices must be in range"), ([0, 2, 2], "indices must be unique")],
@@ -223,6 +251,7 @@ def test_frost_transpose_invalid_permutation(frost_candidate, permutation, messa
     assert not g._is_validated and g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("problem", ["dtype", "shape"])
 def test_frost_transpose_invalid_output(frost_candidate, problem):
     g, output = _transpose_graph()

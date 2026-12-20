@@ -489,6 +489,24 @@ def test_sm100_blk64_matches_reference(batch, heads):
     assert (difference.mean() / reference.abs().mean().clamp_min(1e-8)).item() < 0.04
 
 
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2026)
+def test_sm100_blk64_batched_fp8_replay():
+    """The full batch fills the grid. Check forward replay and sampled rows independently of the split order."""
+    from determinism_utils import assert_replays
+
+    ops = import_bsa(families=(10, 11), min_cutedsl=(4, 6, 1), feature="Sage FP8 blk64")
+    q, k, v = (torch.randn(2, 4, s, 128, device="cuda", dtype=torch.bfloat16) * 0.5 for s in (4096, 8192, 8192))
+    # All 128 blocks are live, so each sampled row has a dense reference.
+    ids = torch.arange(128, device="cuda", dtype=torch.int32).expand(2, 4, 64, 128).contiguous()
+    out = assert_replays(lambda: ops.block_sparse_attention_fp8_forward(q, k, v, ids, sparse_block_size=64))["o_tensor"]
+    scores = (q[:, :, ::64].float() @ k.float().transpose(-1, -2)) * 128**-0.5
+    ref = scores.softmax(-1) @ v.float()
+    error = (out[:, :, ::64].float() - ref).abs()
+    assert error.max().item() < 0.2
+    assert (error.mean() / ref.abs().mean().clamp_min(1e-8)).item() < 0.04
+
+
 # ---- SM100/SM103 blk128
 
 
@@ -976,6 +994,7 @@ def _compile_variants():
         cute.compile(kernel, *args, options=f"--gpu-arch {os.environ['CUTE_DSL_ARCH']} --enable-tvm-ffi")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
 def test_sm100_blk128_offline_compile(arch):
@@ -994,6 +1013,7 @@ def test_sm100_blk128_offline_compile(arch):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_blk128_quantizer_offline_compile():
     from cudnn.block_sparse_attention import _interface
@@ -1221,17 +1241,17 @@ def test_sm120_blk128_graph_replay_uses_runtime_metadata(monkeypatch):
         raise AssertionError("warmed native FP8 must reuse its compile cache")
 
     monkeypatch.setattr(interface.cute, "compile", forbid_compile)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        actual = run()
-    graph.replay()
-    first = actual.clone()
-    indices.fill_(1)
-    graph.replay()
-    expected = run()
-    torch.cuda.synchronize()
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert not torch.equal(actual, first)
+    with cuda_graph() as graph:
+        with torch.cuda.graph(graph, stream=stream):
+            actual = run()
+        graph.replay()
+        first = actual.clone()
+        indices.fill_(1)
+        graph.replay()
+        expected = run()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        assert not torch.equal(actual, first)
 
 
 @pytest.mark.L0
@@ -1268,28 +1288,28 @@ def test_sm120_blk128_producer_replay_with_mixed_counts(v_block_size):
             run()
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        actual, lse = run()
+    with cuda_graph() as graph:
+        with torch.cuda.graph(graph, stream=stream):
+            actual, lse = run()
 
-    for iteration in range(4):
-        counts.copy_(counts.flip(-1))
-        for _ in range(5):
-            graph.replay()
-        expected = torch.zeros_like(actual, dtype=torch.float32)
-        expected_lse = torch.full_like(lse, -torch.inf)
-        for head in range(heads):
-            for qb in range(4):
-                count = int(counts[0, head, qb])
-                if count:
-                    blocks = indices[0, head, qb, :count].long()
-                    tokens = (blocks[:, None] * 128 + torch.arange(128, device="cuda")).flatten()
-                    tokens = tokens[tokens < sk]
-                    expected[0, head, qb * 128 : (qb + 1) * 128] = v8[0, head].float()[tokens].mean(dim=0) * vs[head]
-                    expected_lse[0, head, qb * 128 : (qb + 1) * 128] = torch.log(torch.tensor(tokens.numel(), device="cuda", dtype=torch.float32))
-        torch.cuda.synchronize()
-        torch.testing.assert_close(actual.float(), expected, atol=1e-4, rtol=5e-3)
-        torch.testing.assert_close(lse, expected_lse, atol=2e-5, rtol=2e-5)
+        for iteration in range(4):
+            counts.copy_(counts.flip(-1))
+            for _ in range(5):
+                graph.replay()
+            expected = torch.zeros_like(actual, dtype=torch.float32)
+            expected_lse = torch.full_like(lse, -torch.inf)
+            for head in range(heads):
+                for qb in range(4):
+                    count = int(counts[0, head, qb])
+                    if count:
+                        blocks = indices[0, head, qb, :count].long()
+                        tokens = (blocks[:, None] * 128 + torch.arange(128, device="cuda")).flatten()
+                        tokens = tokens[tokens < sk]
+                        expected[0, head, qb * 128 : (qb + 1) * 128] = v8[0, head].float()[tokens].mean(dim=0) * vs[head]
+                        expected_lse[0, head, qb * 128 : (qb + 1) * 128] = torch.log(torch.tensor(tokens.numel(), device="cuda", dtype=torch.float32))
+            torch.cuda.synchronize()
+            torch.testing.assert_close(actual.float(), expected, atol=1e-4, rtol=5e-3)
+            torch.testing.assert_close(lse, expected_lse, atol=2e-5, rtol=2e-5)
 
 
 @pytest.mark.L0

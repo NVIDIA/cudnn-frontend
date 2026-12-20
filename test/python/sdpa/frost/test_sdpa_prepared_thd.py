@@ -13,7 +13,10 @@ from __future__ import annotations
 import sdpa_binding_reference as binding_reference
 
 import math
-from itertools import accumulate
+import os
+from itertools import accumulate, product
+
+from frost_test_utils import half_engine_names, _is_plan_for
 
 import pytest
 import torch
@@ -84,6 +87,20 @@ def test_thd_split_workspace_query_before_compile(b, paged, pack_gqa):
     torch.testing.assert_close(lse, expected, atol=1e-5, rtol=1e-5)
 
 
+def _small_head_paged_owner(g, arch, splits, ranked):
+    """The engine that owns an explicit D64/D128 paged THD record. The ranked candidate is chosen for the default knobs,
+    so it can name a body that declines the requested split: single-Q serves a split, and on SM107 shared single-Q
+    serves only a split, leaving the unsplit record to the native multi-Q body."""
+    from cudnn.engines.manifest import family_for
+
+    ids = family_for(g).offered_ids(g)
+    if splits > 1:
+        return ids["sdpa_fwd_sm107_shared_single_q" if arch == "sm107" else "sdpa_fwd_sm100_d128_single_q"]
+    if arch == "sm107" and ranked == ids["sdpa_fwd_sm107_shared_single_q"]:
+        return ids["sdpa_fwd_sm107_d128_multi_q"]
+    return ranked
+
+
 def _thd_graph(
     b,
     ql,
@@ -104,6 +121,8 @@ def _thd_graph(
     bottom_right=False,
     window_left=None,
     independent_o_offsets=False,
+    explicit_engine=None,
+    max_total_seq_len_q=None,
 ):
     """A THD bf16 graph the way FlashInfer declares it: BHSD dims with ragged offsets, cu_seq_len
     lengths, token-major Stats. ``ragged_batch_stride`` mimics FlashInfer's small declared batch
@@ -145,7 +164,7 @@ def _thd_graph(
         use_padding_mask=True,
         cu_seq_len_q=t_cu_q,
         cu_seq_len_kv=t_cu_kv,
-        max_total_seq_len_q=b * ql,
+        max_total_seq_len_q=b * ql if max_total_seq_len_q is None else max_total_seq_len_q,
         max_total_seq_len_kv=b * kl,
     )
     to.set_output(True).set_dim([b, hq, ql, d]).set_stride([q_bs, d, hq * d, 1]).set_ragged_offset(off_o)
@@ -159,9 +178,15 @@ def _thd_graph(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    want = engine_name(arch=arch)
-    g.select_plan(next(i for i, n in enumerate(names) if n == want or n.startswith(want + "[")))
+    if explicit_engine is not None:
+        from cudnn.engines.manifest import family_for
+
+        g.create_execution_plan(family_for(g).offered_ids()[explicit_engine], {cudnn.knob_type.SPLIT_KV: 1, cudnn.knob_type.PACK_GQA: 0})
+        g.select_plan(g.get_execution_plan_count() - 1)
+    else:
+        names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+        want = half_engine_names(arch)
+        g.select_plan(next(i for i, n in enumerate(names) if _is_plan_for(n, want)))
     g.check_support()
     g.build_plans()
     tensors = dict(q=tq, k=tk, v=tv, o=to, stats=ts, cu_q=t_cu_q, cu_kv=t_cu_kv, off_q=off_q, off_kv=off_kv, off_lse=off_lse)
@@ -380,7 +405,7 @@ def _check_rubin_ragged_pack_rebind(
     g.check_support()
     g.build_plans()
     api = inspect.getclosurevars(_plan(g)._compiled.default_stream).nonlocals["api"]
-    assert api._k_mod.__file__.endswith("sm107/prefill_d128_f16.py")
+    assert api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py")
     assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == head_dim
     if tile_n is not None:
         assert api._k_mod.PARAMS.tile_n == api._k_mod.CFG.TILE_N == tile_n
@@ -602,6 +627,7 @@ def test_empty_operands_never_launch_whatever_their_geometry():
     assert (bufs["lse"] == 7.0).all(), "nothing is written when nothing is addressable"
 
 
+@pytest.mark.cpu_only_test
 def test_padded_stats_accept_the_declared_view_or_contiguous_storage():
     """Padded Stats: the declared per-batch strides apply over the caller's storage. The declared
     (B, H, S) view, the same allocation as contiguous (B, S, H) or flat storage all bind; a strided
@@ -624,6 +650,7 @@ def test_padded_stats_accept_the_declared_view_or_contiguous_storage():
         )  # a gapped (B, H, S) view: neither the declaration nor storage
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 @pytest.mark.parametrize("rubin", [False, True], ids=["sm100", "sm107"])
 @pytest.mark.parametrize("flavor", [(128, 128), (192, 128), (256, 256), (512, 512)], ids=["d128", "d192x128", "d256", "d512"])
@@ -987,11 +1014,11 @@ def _dense_graph(
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    want = engine_name(arch=arch)
+    want = half_engine_names(arch)
     # the FROST row's unsplit plan (the heuristics may rank a split first on long KV)
-    idx = next((i for i, n in enumerate(names) if (n == want or n.startswith(want + "[")) and g.plans[i].knobs.split_kv == 1), None)
+    idx = next((i for i, n in enumerate(names) if (_is_plan_for(n, want)) and g.plans[i].knobs.split_kv == 1), None)
     if idx is None:
-        idx = next(i for i, n in enumerate(names) if n == want or n.startswith(want + "["))
+        idx = next(i for i, n in enumerate(names) if _is_plan_for(n, want))
     if split_kv > 1:
         from dataclasses import replace
 
@@ -1159,6 +1186,58 @@ def test_dense_prepared_runs_a_smaller_batch_and_rejects_out_of_envelope():
 
 @requires_pre_rubin_blackwell
 @requires_dsl
+@pytest.mark.parametrize("native", [True, False], ids=["native", "python"])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_dense_split_runs_a_smaller_batch_bit_identically(s_q, native, monkeypatch):
+    """A split-KV plan runs any batch up to the declared one on the same artifact and workspace: each sequence's O and Stats are
+    the same bytes as in the declared-batch launch, a larger batch is rejected before launch."""
+    b, h, hk, s_kv, d = 8, 8, 2, 1024, 128
+    g, t = _dense_graph(b, h, hk, s_q, s_kv, d, causal=False, split_kv=4, override_enabled=True)
+    spec = _plan(g)._prepared.spec
+    assert spec.split == 4 and spec.combine is not None
+    if not native:
+        monkeypatch.setattr(spec, "native", None)
+    ws = torch.empty(g.get_workspace_size(), dtype=torch.uint8, device=DEV)
+    full = _dense_buffers(b, h, hk, s_q, s_kv, d, seed=23)
+    g.execute(_dense_pack(t, full), ws)
+    torch.cuda.synchronize()
+    o_ref, _ = _dense_reference(full, causal=False)
+    torch.testing.assert_close(full["o"].float(), o_ref, atol=5e-2, rtol=3e-2)
+    uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats")]
+
+    def run(bb):
+        small = {n: full[n][:bb] for n in ("q", "k", "v")}
+        small["o"] = torch.full((bb, s_q, h, d), float("nan"), device=DEV, dtype=torch.bfloat16).transpose(1, 2)
+        small["lse"] = torch.full((bb, h, s_q, 1), float("nan"), device=DEV, dtype=torch.float32)
+        ws.fill_(0xA5)
+        roles = ("q", "k", "v", "o", "lse")
+        g.execute(
+            _dense_pack(t, small),
+            ws,
+            override_uids=uids,
+            override_shapes=[list(small[n].shape) for n in roles],
+            override_strides=[list(small[n].stride()) for n in roles],
+        )
+        torch.cuda.synchronize()
+        return small
+
+    for bb in (1, 3, 7):
+        small = run(bb)
+        assert torch.equal(small["o"].view(torch.int16), full["o"][:bb].view(torch.int16)), bb
+        assert torch.equal(small["lse"].view(torch.int32), full["lse"][:bb].view(torch.int32)), bb
+    with pytest.raises(ValueError, match="batch"):
+        big = _dense_buffers(b + 1, h, hk, s_q, s_kv, d, seed=24)
+        g.execute(
+            _dense_pack(t, big),
+            ws,
+            override_uids=uids,
+            override_shapes=[list(big[n].shape) for n in ("q", "k", "v", "o", "lse")],
+            override_strides=[list(big[n].stride()) for n in ("q", "k", "v", "o", "lse")],
+        )
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
 def test_dense_prepared_keeps_the_compiled_kv_tail_contract():
     """A smaller geometry must still be in the artifact's supported domain, not just inside the
     allocation envelope: an unmasked, unpadded d128 plan (TILE_N 128) visits whole KV tiles only, so
@@ -1235,6 +1314,7 @@ def test_dense_prepared_pins_extents_a_shape_dependent_lowering_read():
     assert not _plan(g2)._prepared.spec.shape_fixed
 
 
+@pytest.mark.cpu_only_test
 def test_dense_layout_rule_covers_every_tma_global_stride_and_the_lse_aliasing():
     """Host-side: the shared dense layout rule holds the batch stride to the 16-byte TMA rule like the seq
     and head strides (the DSL floors a misaligned stride to TMA units, so admission would mis-address);
@@ -1256,6 +1336,7 @@ def test_dense_layout_rule_covers_every_tma_global_stride_and_the_lse_aliasing()
     assert not prep_mod._covering((2, 8, 128), (8 * 128, 64, 1)), "head stride 64 aliases rows 64.. of the previous head"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k_hnd,v_hnd", [(False, False), (True, True), (False, True), (True, False)])
 def test_paged_pools_must_be_the_compiled_in_page_layout_kind(k_hnd, v_hnd):
     """Host-side: each runtime pool must retain its own declared in-page layout,
@@ -1739,10 +1820,13 @@ def test_native_paged_thd_capture_and_rebind(hnd, dtype, d, cga, causal, window,
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    index = next(i for i, name in enumerate(names) if name == engine_name(arch=arch) or name.startswith(engine_name(arch=arch) + "["))
+    index = next(i for i, name in enumerate(names) if _is_plan_for(name, half_engine_names(arch)))
     g.select_plan(index)
     if cga is not None:
         engine, knobs = g.get_engine_and_knobs_at_index(index)
+        if d in (64, 128):
+            # Choose the body for the final record, not the candidate ranked for the default knobs.
+            engine = _small_head_paged_owner(g, arch, splits, engine)
         g.create_execution_plan(engine, {**knobs, cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: packed})
         g.select_plan(g.get_execution_plan_count() - 1)
         _, selected = g.get_engine_and_knobs_at_index(g._plan_index)
@@ -2022,7 +2106,7 @@ def test_packed_thd_grid_capture_changes_lengths(hnd, dtype, page, geometry):
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    index = next(i for i, name in enumerate(names) if name == engine_name() or name.startswith(engine_name() + "["))
+    index = next(i for i, name in enumerate(names) if _is_plan_for(name, half_engine_names()))
     engine, knobs = g.get_engine_and_knobs_at_index(index)
     captures, workspaces = [], []
     for policy in (0, 1):
@@ -2292,7 +2376,7 @@ if _dsl_installed():
             else:
                 write_thd_live_and_ctr(meta, b, cutlass.Int32(3), cutlass.Int32(128), cutlass.Int32(7), cutlass.Int32(tid))
 
-    _prefix_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _prefix_probe.set_name_prefix("cudnn")
 
     from cudnn.frost.tile_dsl.thd import thd_decode_unit, thd_decode_unit_prefix
 
@@ -2315,7 +2399,7 @@ if _dsl_installed():
             out[uid * 6 + 4] = pb
             out[uid * 6 + 5] = ph
 
-    _decode_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _decode_probe.set_name_prefix("cudnn")
 
     @cute.jit
     def _decode_host(m, out, b: cutlass.Int32, n_uid: cutlass.Int32, reverse_rows: cutlass.Constexpr[bool], stream):
@@ -2530,7 +2614,7 @@ def test_thd_lpt_paged_capture_changes_full_and_prefix_lengths(hnd, dtype, page,
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    index = next(i for i, name in enumerate(names) if name == engine_name(arch=arch) or name.startswith(engine_name(arch=arch) + "["))
+    index = next(i for i, name in enumerate(names) if _is_plan_for(name, half_engine_names(arch)))
     engine, knobs = g.get_engine_and_knobs_at_index(index)
     if d == 128:
         knobs = {**knobs, cudnn.knob_type.PACK_GQA: True, cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: 1}
@@ -2586,67 +2670,75 @@ def test_thd_lpt_paged_capture_changes_full_and_prefix_lengths(hnd, dtype, page,
             graph.reset()
 
 
+def _paged_thd_capture_cases():
+    # Pin one PR case per row so edits to the table do not rotate existing coverage.
+    rows = [
+        ("d128_split_mixed", "HN", True, 3, 16, torch.float16, False),
+        ("d128_split_boundary33", "HN", True, 3, 128, torch.float16, True),
+        ("d128_mha_split_boundary65", "NH", False, 4, 128, torch.float16, False),
+        ("d128_split_mixed_gqa", "NH", False, 2, 16, torch.float16, True),
+        ("d256_split_mixed", "HN", True, 3, 128, torch.float16, False),
+        ("sink_d128_split", "NH", False, 4, 16, torch.float16, True),
+        ("sink_d128_split_b1_gqa", "HN", True, 8, 16, torch.bfloat16, False),
+        ("sink_d128_gqa16_split_gqa", "NH", False, 3, 128, torch.bfloat16, True),
+        ("sink_d128_mha_split", "NH", True, 3, 16, torch.float16, False),
+        ("d128_split", "NH", False, 4, 16, torch.float16, False),
+        ("d128_split", "HN", False, 4, 128, torch.float16, False),
+        ("d128_split", "NH", True, 4, 16, torch.bfloat16, False),
+        ("d128_split", "HN", True, 4, 128, torch.bfloat16, False),
+        ("d128_split", "NH", False, 3, 128, torch.bfloat16, True),
+        ("d128_split", "HN", False, 3, 16, torch.bfloat16, True),
+        ("d128_split", "NH", True, 3, 16, torch.float16, True),
+        ("d128_split", "HN", True, 3, 128, torch.float16, True),
+        ("d128_split_gqa", "NH", False, 2, 128, torch.bfloat16, True),
+        ("d128_split_gqa", "HN", True, 3, 128, torch.bfloat16, False),
+        ("d128_prefill_b1_default_cga_gqa", "HN", True, 1, 128, torch.float16, True),
+        ("d128_prefill_default_cga_mixed_gqa", "HN", True, 1, 16, torch.float16, False),
+        ("d128_prefill_default_cga_mixed_gqa8_gqa", "NH", False, 1, 16, torch.float16, True),
+        ("d128_prefill_default_cga_mha", "HN", False, 1, 128, torch.bfloat16, True),
+        ("d128_prefill_b1_gqa16_gqa", "HN", True, 1, 128, torch.bfloat16, False),
+        ("d128_prefill_gqa", "padded", False, 1, 16, torch.bfloat16, False),
+        ("d128_split_b1", "HN", False, 4, 16, torch.bfloat16, True),
+        ("d128_split_b1_gqa", "NH", True, 3, 128, torch.float16, False),
+        ("d128_gqa8_split_gqa", "HN", True, 3, 16, torch.bfloat16, False),
+        ("d128_gqa16_split_gqa", "NH", False, 3, 16, torch.float16, True),
+        ("d128_gqa16_split_gqa", "HN", True, 4, 16, torch.float16, False),
+        ("d128_mha_split", "NH", False, 3, 16, torch.bfloat16, True),
+        ("d64_split", "NH", False, 4, 128, torch.bfloat16, False),
+        ("d64_split", "HN", True, 3, 128, torch.float16, True),
+        ("d64_split_default_cga", "HN", True, 3, 16, torch.bfloat16, True),
+        ("d64_split_default_cga_gqa", "NH", False, 3, 128, torch.float16, False),
+        ("d64_split_b1", "NH", True, 3, 16, torch.float16, False),
+        ("d64_split_b1", "HN", False, 4, 128, torch.bfloat16, True),
+        ("d64_split_gqa", "NH", False, 4, 128, torch.bfloat16, False),
+        ("d64_split_gqa", "HN", True, 3, 128, torch.float16, True),
+        ("d64_split_b1_gqa", "NH", True, 3, 16, torch.bfloat16, False),
+        ("d64_split_b1_gqa", "HN", False, 8, 16, torch.float16, True),
+        ("d256_split", "NH", False, 4, 16, torch.float16, False),
+        ("d256_split", "HN", True, 3, 128, torch.bfloat16, True),
+        ("d256_split_default_cga", "HN", True, 3, 16, torch.bfloat16, True),
+        ("d256_split_b1", "HN", False, 4, 16, torch.float16, True),
+        ("d256_split_b1", "NH", True, 3, 16, torch.bfloat16, False),
+        ("d256_packed_gqa", "NH", False, 1, 128, torch.float16, True),
+        ("d256_gqa8_packed_gqa", "HN", True, 1, 16, torch.bfloat16, True),
+        ("d256_gqa8_packed_b1_gqa", "NH", True, 1, 16, torch.bfloat16, False),
+        ("d256_packed_b1_gqa", "HN", False, 1, 128, torch.float16, False),
+        ("d256_packed_gqa", "padded", False, 1, 128, torch.bfloat16, False),
+    ]
+    full_matrix = os.environ.get("CUDNN_TEST_FULL_PAGED_THD") == "1"
+    for geometry, stats_layout, stats_log2, splits, page, dtype, hnd in rows:
+        variants = [(page, dtype, hnd)]
+        if full_matrix or geometry == "d128_split_mixed":
+            variants = product((16, 128), (torch.float16, torch.bfloat16), (False, True))
+        for page, dtype, hnd in variants:
+            dtype_id = 0 if dtype == torch.float16 else 1
+            case_id = f"{geometry}-{stats_layout}-{stats_log2}-{splits}-{page}-dtype{dtype_id}-{hnd}"
+            yield pytest.param(geometry, stats_layout, stats_log2, splits, page, dtype, hnd, id=case_id)
+
+
 @requires_blackwell
 @requires_dsl
-@pytest.mark.parametrize("hnd", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("page", [16, 128])
-@pytest.mark.parametrize(
-    "geometry,stats_layout,stats_log2,splits",
-    [
-        ("d128_split_mixed", "HN", True, 3),
-        ("d128_split_boundary33", "HN", True, 3),
-        ("d128_mha_split_boundary65", "NH", False, 4),
-        ("d128_split_mixed_gqa", "NH", False, 2),
-        ("d256_split_mixed", "HN", True, 3),
-        ("sink_d128_split", "NH", False, 4),
-        ("sink_d128_split_b1_gqa", "HN", True, 8),
-        ("sink_d128_gqa16_split_gqa", "NH", False, 3),
-        ("sink_d128_mha_split", "NH", True, 3),
-        ("d128_split", "NH", False, 4),
-        ("d128_split", "HN", False, 4),
-        ("d128_split", "NH", True, 4),
-        ("d128_split", "HN", True, 4),
-        ("d128_split", "NH", False, 3),
-        ("d128_split", "HN", False, 3),
-        ("d128_split", "NH", True, 3),
-        ("d128_split", "HN", True, 3),
-        ("d128_split_gqa", "NH", False, 2),
-        ("d128_split_gqa", "HN", True, 3),
-        ("d128_prefill_b1_default_cga_gqa", "HN", True, 1),
-        ("d128_prefill_default_cga_mixed_gqa", "HN", True, 1),
-        ("d128_prefill_default_cga_mixed_gqa8_gqa", "NH", False, 1),
-        ("d128_prefill_default_cga_mha", "HN", False, 1),
-        ("d128_prefill_b1_gqa16_gqa", "HN", True, 1),
-        ("d128_prefill_gqa", "padded", False, 1),
-        ("d128_split_b1", "HN", False, 4),
-        ("d128_split_b1_gqa", "NH", True, 3),
-        ("d128_gqa8_split_gqa", "HN", True, 3),
-        ("d128_gqa16_split_gqa", "NH", False, 3),
-        ("d128_gqa16_split_gqa", "HN", True, 4),
-        ("d128_mha_split", "NH", False, 3),
-        ("d64_split", "NH", False, 4),
-        ("d64_split", "HN", True, 3),
-        ("d64_split_default_cga", "HN", True, 3),
-        ("d64_split_default_cga_gqa", "NH", False, 3),
-        ("d64_split_b1", "NH", True, 3),
-        ("d64_split_b1", "HN", False, 4),
-        ("d64_split_gqa", "NH", False, 4),
-        ("d64_split_gqa", "HN", True, 3),
-        ("d64_split_b1_gqa", "NH", True, 3),
-        ("d64_split_b1_gqa", "HN", False, 8),
-        ("d256_split", "NH", False, 4),
-        ("d256_split", "HN", True, 3),
-        ("d256_split_default_cga", "HN", True, 3),
-        ("d256_split_b1", "HN", False, 4),
-        ("d256_split_b1", "NH", True, 3),
-        ("d256_packed_gqa", "NH", False, 1),
-        ("d256_gqa8_packed_gqa", "HN", True, 1),
-        ("d256_gqa8_packed_b1_gqa", "NH", True, 1),
-        ("d256_packed_b1_gqa", "HN", False, 1),
-        ("d256_packed_gqa", "padded", False, 1),
-    ],
-)
+@pytest.mark.parametrize("geometry,stats_layout,stats_log2,splits,page,dtype,hnd", list(_paged_thd_capture_cases()))
 def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, stats_layout, stats_log2, splits):
     """Explicit paged split/packing preserves O/Stats under changed lengths and retained captures."""
     import inspect
@@ -2756,7 +2848,7 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    index = next(i for i, name in enumerate(names) if name == engine_name(arch=arch) or name.startswith(engine_name(arch=arch) + "["))
+    index = next(i for i, name in enumerate(names) if _is_plan_for(name, half_engine_names(arch)))
     engine, knobs = g.get_engine_and_knobs_at_index(index)
     captures, workspaces = [], []
     policies = (0,) if arch == "sm107" and d == 128 else ((0, 1, 2) if "_boundary" in geometry else (0, 1))
@@ -2770,7 +2862,10 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
         }
         if "_default_cga" in geometry:
             chosen.pop(cudnn.knob_type.TILE_CGA_M)
-        g.create_execution_plan(engine, chosen)
+        # Final split geometry owns the implementation; the unsplit ranked
+        # record can name multi-Q, which does not serve small-head THD split.
+        chosen_engine = _small_head_paged_owner(g, arch, splits, engine) if d in (64, 128) else engine
+        g.create_execution_plan(chosen_engine, chosen)
         g.build_plan_at_index(g.get_execution_plan_count() - 1)
         api = inspect.getclosurevars(_plan(g)._compiled.default_stream).nonlocals["api"]
         if "mha" in geometry.split("_"):
@@ -2941,15 +3036,35 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
 @requires_dsl
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("python_binding", [False, True], ids=["native", "python"])
-def test_hn_stride_override_reuses_plan_and_old_capture(dtype, python_binding):
+@pytest.mark.parametrize(
+    "d,explicit_engine",
+    [
+        (128, None),
+        (256, None),
+        (512, "sdpa_fwd_sm100_d512_role_split"),
+        (512, "sdpa_fwd_sm100_d512_2x2"),
+    ],
+    ids=["legacy", "explicit-lookahead", "d512-role", "d512-2x2"],
+)
+def test_hn_stride_override_reuses_plan_and_old_capture(dtype, python_binding, d, explicit_engine):
     """Vary compact HN stride, then replay older independent captures with no compile or adaptation."""
-    b, qmax, kl, hq, hk, d = 2, 16, 64, 8, 2, 128
     if torch.cuda.get_device_capability() == (10, 7):
         pytest.skip("SM107 overlaunch admission is qualified separately")
-    arch = "sm100"
+    _check_hn_capture(dtype, python_binding, d, explicit_engine, "sm100")
+
+
+def _check_hn_capture(dtype, python_binding, d, explicit_engine, arch):
+    b, qmax, kl, hq, hk = 2, 16, 64, 8, 2
     dt = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
-    g, t = _thd_graph(b, qmax, kl, hq, hk, d, override_enabled=True, dtype=dt, arch=arch, stats_head_stride=b * qmax)
+    g, t = _thd_graph(b, qmax, kl, hq, hk, d, override_enabled=True, dtype=dt, arch=arch, stats_head_stride=b * qmax, explicit_engine=explicit_engine)
+    note = cudnn.behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE
+    assert note in g.get_behavior_notes()
+    assert cudnn.behavior_note.RUNTIME_COMPILATION in g.get_behavior_notes()
+    assert g.get_behavior_notes() == g.get_behavior_notes_for_plan_at_index(g._plan_index)
+    if d == 256:
+        assert g.selected_engine.name == "sdpa_fwd_sm100_d256_lookahead"
     prepared = _plan(g)._prepared
+    assert prepared.supports_stats_stride_override
     assert prepared.spec.native is not None
     if python_binding:
         binding_reference.use_reference(prepared.spec)
@@ -2957,7 +3072,9 @@ def test_hn_stride_override_reuses_plan_and_old_capture(dtype, python_binding):
     retained = []
     for i, ql in enumerate((16, 9, 13, 16)):
         bufs = _buffers(b, ql, kl, hq, hk, d, seed=17 + i, dtype=dtype)
-        bufs["lse"] = torch.full((hq, b * ql), float("nan"), device=DEV)
+        bufs["lse_storage"] = torch.full((hq * b * ql + 8,), -12345.0, device=DEV)
+        bufs["lse"] = bufs["lse_storage"][4:-4].view(hq, b * ql)
+        bufs["lse"].fill_(float("nan"))
         bufs["off_lse"] = bufs["cu_q"]
         kwargs = dict(
             override_uids=[t["stats"].get_uid()],
@@ -2974,7 +3091,15 @@ def test_hn_stride_override_reuses_plan_and_old_capture(dtype, python_binding):
         torch.testing.assert_close(bufs["o"].float(), expected_o, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(bufs["lse"].T, expected_lse, atol=1e-3, rtol=1e-3)
         assert _plan(g)._prepared is prepared
+        torch.testing.assert_close(bufs["lse_storage"][:4], torch.full_like(bufs["lse_storage"][:4], -12345.0))
+        torch.testing.assert_close(bufs["lse_storage"][-4:], torch.full_like(bufs["lse_storage"][-4:], -12345.0))
         retained.append((cg, bufs, ql))
+    # Another graph/config from the same engine cannot change retained plans'
+    # note or binder state. This graph deliberately disables runtime overrides.
+    other, _ = _thd_graph(b, 8, kl, hq, hk, d, override_enabled=False, dtype=dt, arch=arch, stats_head_stride=b * 8, explicit_engine=explicit_engine)
+    assert note not in other.get_behavior_notes()
+    assert not _plan(other)._prepared.supports_stats_stride_override
+    assert note in g.get_behavior_notes()
     try:
         for cg, bufs, ql in reversed(retained):
             bufs["q"].mul_(0.75)
@@ -2986,6 +3111,8 @@ def test_hn_stride_override_reuses_plan_and_old_capture(dtype, python_binding):
             expected_o, expected_lse = _reference(bufs, b, ql, kl, hq, hk, d)
             torch.testing.assert_close(bufs["o"].float(), expected_o, atol=2e-2, rtol=2e-2)
             torch.testing.assert_close(bufs["lse"].T, expected_lse, atol=1e-3, rtol=1e-3)
+            torch.testing.assert_close(bufs["lse_storage"][:4], torch.full_like(bufs["lse_storage"][:4], -12345.0))
+            torch.testing.assert_close(bufs["lse_storage"][-4:], torch.full_like(bufs["lse_storage"][-4:], -12345.0))
     finally:
         for cg, _, _ in retained:
             cg.reset()
@@ -3072,14 +3199,29 @@ def _nonpaged_thd_split_capture(dtype, splits, stats_layout, stats_log2, batch, 
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    index = next(i for i, name in enumerate(names) if name == engine_name(arch=arch) or name.startswith(engine_name(arch=arch) + "["))
+    index = next(i for i, name in enumerate(names) if _is_plan_for(name, half_engine_names(arch)))
     engine, knobs = g.get_engine_and_knobs_at_index(index)
     if splits is None:
         # Exercise the public default without pinning a particular split count.
         g.build_plans()
     else:
+        if d in (128, 192):
+            # The explicit single-CTA split request belongs to single-Q,
+            # even when the ranked unsplit candidate used multi-Q.
+            engine = 20569 if arch == "sm107" else 20532
+        elif arch == "sm107" and d == 256:
+            # Rubin's nonpaged THD split uses the shared two-CTA lookahead,
+            # rather than the native body used by its unsplit candidate.
+            engine = 20570
         g.create_execution_plan(
-            engine, {**knobs, cudnn.knob_type.TILE_CGA_M: 2 if d == 256 else 1, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: int(pack_gqa)}
+            engine,
+            {
+                **knobs,
+                cudnn.knob_type.TILE_M: 128,
+                cudnn.knob_type.TILE_CGA_M: 2 if d == 256 else 1,
+                cudnn.knob_type.SPLIT_KV: splits,
+                cudnn.knob_type.PACK_GQA: int(pack_gqa),
+            },
         )
         g.build_plan_at_index(g.get_execution_plan_count() - 1)
     ws = torch.empty(g.get_workspace_size(), device=DEV, dtype=torch.uint8)

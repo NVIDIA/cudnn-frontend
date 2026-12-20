@@ -3,7 +3,7 @@
 
 """Utilities for grouped GEMM wgrad FE API tests."""
 
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import pytest
 import torch
@@ -256,12 +256,14 @@ def grouped_gemm_wgrad_init(
     }
 
 
-def allocate_grouped_gemm_wgrad_tensors(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def allocate_grouped_gemm_wgrad_tensors(cfg: Dict[str, Any], pad_tokens: int = 0, expert_scales: Optional[list] = None) -> Dict[str, Any]:
+    """Operands and reference for ``cfg``. ``pad_tokens`` adds A/B tokens after the last offset (zero scale columns);
+    ``expert_scales`` gives every scale factor of expert e the value ``expert_scales[e]`` (default: random 1 or 2)."""
     m, n, l = cfg["m"], cfg["n"], cfg["l"]
     major, minor = torch.cuda.get_device_capability()
     compute_capability = major * 10 + minor
     group_k_list = cfg["group_k_list"]
-    tokens_sum = sum(group_k_list)
+    tokens_sum = sum(group_k_list) + pad_tokens
     ab_dtype = cfg["ab_dtype"]
     sf_dtype = cfg["sf_dtype"]
     sf_vec_size = cfg["sf_vec_size"]
@@ -287,19 +289,38 @@ def allocate_grouped_gemm_wgrad_tensors(cfg: Dict[str, Any]) -> Dict[str, Any]:
         has_global_scale = False
 
     offsets_tensor = torch.tensor([sum(group_k_list[: i + 1]) for i in range(l)], dtype=torch.int32, device="cuda")
-    raw_scale_a = [_wgrad_create_scale_tensor((m, ceil_div(k_val, sf_vec_size)), sf_dtype) for k_val in group_k_list]
-    raw_scale_b = [_wgrad_create_scale_tensor((n, ceil_div(k_val, sf_vec_size)), sf_dtype) for k_val in group_k_list]
-    sfa_tensor = _wgrad_assemble_scales_2d2d(raw_scale_a, m)
-    sfb_tensor = _wgrad_assemble_scales_2d2d(raw_scale_b, n)
+
+    def expert_scale(rows: int, expert_idx: int) -> torch.Tensor:
+        shape = (rows, ceil_div(group_k_list[expert_idx], sf_vec_size))
+        if expert_scales is None:
+            return _wgrad_create_scale_tensor(shape, sf_dtype)
+        return torch.full(shape, expert_scales[expert_idx], dtype=torch.float32, device="cuda").to(sf_dtype)
+
+    def assemble_scales(raw_scales: list, rows: int) -> torch.Tensor:
+        # Each expert's scale factors are their own block of whole 128x4 atoms. With every non-empty expert starting on
+        # an atom boundary (4 * sf_vec_size tokens), the blocks plus zero columns for the trailing tokens make up exactly
+        # the (round_up(rows, 128), round_up(ceil(tokens / sf_vec_size), 4)) tensor the API expects.
+        scale_cols = _wgrad_round_up(ceil_div(tokens_sum, sf_vec_size), 4)
+        tail_cols = scale_cols - sum(_wgrad_round_up(scale.shape[1], 4) for scale in raw_scales)
+        tail = [torch.zeros((rows, tail_cols), dtype=sf_dtype, device="cuda")] if tail_cols > 0 else []
+        scales = _wgrad_assemble_scales_2d2d(raw_scales + tail, rows)
+        assert scales.shape[1] == scale_cols, f"groups {group_k_list}: a non-empty expert does not start on a {4 * sf_vec_size}-token scale-factor atom"
+        return scales
+
+    raw_scale_a = [expert_scale(m, expert_idx) for expert_idx in range(len(group_k_list))]
+    raw_scale_b = [expert_scale(n, expert_idx) for expert_idx in range(len(group_k_list))]
+    sfa_tensor = assemble_scales(raw_scale_a, m)
+    sfb_tensor = assemble_scales(raw_scale_b, n)
 
     global_scale_a = torch.randint(1, 3, (l,), dtype=torch.float32, device="cuda") if has_global_scale else None
     global_scale_b = torch.randint(1, 3, (l,), dtype=torch.float32, device="cuda") if has_global_scale else None
 
     ref_result = None
-    if compute_capability == 107:
+    if compute_capability == 107 or pad_tokens or expert_scales is not None:
         # torch.nn.functional.scaled_grouped_mm currently launches an
         # architecture-incompatible TMA/TMEM kernel on Rubin and reports the
-        # failure only at the next CUDA synchronization point.
+        # failure only at the next CUDA synchronization point. Layouts with
+        # trailing tokens or per-expert scales also use this reference.
         ref_result = _wgrad_independent_reference(
             logical_a,
             logical_b,

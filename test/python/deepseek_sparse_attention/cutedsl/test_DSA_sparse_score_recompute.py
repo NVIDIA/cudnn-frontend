@@ -55,7 +55,7 @@ def _local_to_global_topk_indices(topk_indices: torch.Tensor, seqlen_k: int) -> 
 
 @pytest.mark.L1
 @torch_fork_set_rng(seed=1234)
-@pytest.mark.parametrize("num_heads,head_dim,topk", [(32, 128, 128), (64, 512, 512), (128, 512, 1024), (64, 576, 1024), (128, 576, 512)])
+@pytest.mark.parametrize("num_heads,head_dim,topk", [(32, 128, 128), (64, 512, 512), (96, 512, 512), (128, 512, 1024), (64, 576, 1024), (128, 576, 512)])
 @pytest.mark.parametrize("has_topk_length", [False, True])
 @pytest.mark.parametrize("use_global", [False, True])
 def test_sparse_attn_sm100_tiles_match_reference(num_heads, head_dim, topk, has_topk_length, use_global):
@@ -428,6 +428,7 @@ def test_DSA_sparse_score_recompute_disjoint_check_ignores_empty_views():
     _check_sparse_score_disjoint(storage[:4], (("empty", storage[:0]), ("adjacent", storage[4:])))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_score_recompute_disjoint_binding_cache_tracks_metadata_without_retaining_storage():
     """The hot-path cache hits only for the same live binding and owns no caller storage."""
@@ -528,6 +529,7 @@ def test_DSA_sparse_score_recompute_disjoint_binding_cache_tracks_metadata_witho
     assert _ScoreRecomputeBase._sparse_score_disjoint_binding_matches(plan._sparse_score_disjoint_binding, tensors)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_score_recompute_disjoint_binding_cache_is_thread_safe():
     """Concurrent new bindings each validate before one complete cache entry wins under the GIL."""
@@ -685,6 +687,7 @@ def test_DSA_sparse_score_recompute_sm90_symbolic_compile_cache_is_bounded(score
     assert len(_interface_sm90.compile_sparse_score_recompute.compile_cache) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_score_recompute_sm90_topk_capacity_boundaries():
     from cudnn.deepseek_sparse_attention.score_recompute import _interface_sm90

@@ -98,7 +98,10 @@ python/cudnn/_cutlass_helpers/ is adapted from the BSD-licensed CUTLASS example;
 its source header records the upstream commit and local changes. The upstream
 code retains BSD-3-Clause; local modifications are licensed under Apache-2.0.
 CUTLASS is also consumed at runtime as the nvidia-cutlass-dsl PyPI
-package (optional dependency).
+package (optional dependency). The decode-row SwiGLU kernel under
+python/cudnn/gemm/frost/swiglu_decode/ descends from the same block-scaled
+example through TensorRT-LLM and FlashInfer (entry 12); its source header
+records the chain.
 
 License: BSD 3-Clause License
 
@@ -156,6 +159,14 @@ Selected helper routines in the block-sparse attention CuTe DSL utilities
 (python/cudnn/block_sparse_attention/csrc/utils/) are adapted from
 quack-kernels 0.4.1 and maintained locally. Those files retain the
 'QuACK team' copyright notice in their headers.
+
+Selected helper routines of the MoE dispatch, MLP and combine CuTe DSL
+kernels (python/cudnn/moe_ep/_cutemok/cutedsl/_compat/) are adapted
+from quack-kernels 0.5.0 and maintained locally. Those files retain their
+original copyright notices in their headers (Tri Dao; Wentao Guo, Tri Dao;
+Wentao Guo, Ted Zadouri, Tri Dao; Vijay Thakkar, Tri Dao; QuACK team).
+gemm_sm100.py there notes in its header, as QuACK's GEMM module does, that it
+is based on the CUTLASS CuTe DSL examples (entry 3).
 
 License: Apache License 2.0 (same text as this repository's LICENSE.txt)
 
@@ -280,7 +291,7 @@ FlashMLA head64 and small-top-k head128 Prefill kernels, pinned to commit
 b7643bd54521f563b839b98289b5cd048c062ba2:
 
 - python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head64.py
-- python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head128_small_topk.py
+- python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head128.py
 
 The SM90 sparse-prefill CuTe DSL kernel is adapted primarily from FlashMLA's
 Hopper sparse-prefill implementation, pinned to commit
@@ -355,3 +366,175 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+-------------------------------------------------------------------------------
+12. FlashInfer (flashinfer-ai/flashinfer)
+    https://github.com/flashinfer-ai/flashinfer
+
+The batch-invariant GEMMs in python/cudnn/gemm/batch_invariant/ adapt
+Apache-2.0 sources from FlashInfer at commit e2d163fb3d46dfe251feba5b6652a08871f4a0b8.
+The BF16, FP8, groupwise FP8, MXFP8, NVFP4, MXFP4 and mixed MXFP8 x MXFP4
+kernels, K-chunk selection, tile and cluster heuristics, persistent scheduling,
+block-scale layouts and ordered FP32 epilogues
+come from flashinfer/gemm/batch_invariant/. The CuteF32 arithmetic in
+_quantized/arithmetic.py also adapts flashinfer/batch_invariant/fp_interface/cute.py.
+The cuDNN Frontend port binds graph tensors and workspace through its own
+compiler and launch interface.
+
+The MXFP8, MXFP4 and NVFP4 quantizers in python/cudnn/quantize/batch_invariant/ adapt Apache-2.0
+sources from FlashInfer at commit 26075a1331ff91530706567b59389c23cc143648: the MX and NVFP4 quantization
+kernels, schedules, scale-factor layouts and element conversions from
+flashinfer/batch_invariant/quantization/, the canonical reduction engine from
+flashinfer/batch_invariant/canon.py, and the exact, symbolic and CuTe floating-point
+interfaces from flashinfer/batch_invariant/fp_interface/. The Lean model in
+test/python/quantize/batch_invariant/lean/ adapts the quantization modules of
+flashinfer/batch_invariant/lean/ and the modules they import, with the case generator
+quantization/lean_cases.py and its test tests/batch_invariant/test_quant_lean.py. Each adapted file keeps its
+upstream notice. The cuDNN Frontend port compiles and caches the kernels through its own
+compiler interface and replaces FlashInfer's launch and validation layer.
+
+The gather stage in python/cudnn/sdpa/fwd/kernels/_load_stage.py adapts the gather warps of
+flashinfer/attention/batch_invariant/swaps/gather.py at commit 25878c037bdd862e38df60c368873019fe55fd6a
+(flashinfer-ai/flashinfer#9796): K / V rows copied through the page table with 16-byte cp.async,
+cp.async.mbarrier.arrive.noinc arrivals on the staging slot's full barrier, and page ids loaded ahead of the
+copies. The file keeps the upstream notice. The port writes the swap-AB body's TMA-box layout, copies every K
+and V key of a tile (the TMA warp loads only Q) and walks the body's own ring order.
+
+The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_integration.py
+adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
+revision. The fixture selects the device to which the generated inputs are copied.
+
+The BF16, per-tensor FP8 and FP4 routed expert FFNs in python/cudnn/moe/batch_invariant/
+adapt Apache-2.0 sources from FlashInfer at commit b3ebfaa02b87d09064aadbd7327ad9ce665dcf94.
+The routing, permutation, grouped GEMMs, schedules, quantized epilogues and numerical
+specifications come from flashinfer/fused_moe/batch_invariant/ and flashinfer/gemm/batch_invariant/.
+The cuDNN Frontend port uses its own kernel compilation and quantization APIs. The
+models and cases in test/python/moe/cutedsl/lean/ come from flashinfer/batch_invariant/lean/.
+
+The mxfp4_bf16 (W4A16) routed expert FFN in python/cudnn/moe/batch_invariant/
+adapts Apache-2.0 sources from FlashInfer at commit 578472bf43782d7a7fabd153d2af579192456d90.
+The packed weight preparation, grouped GEMM and numerical specification derive from
+flashinfer/fused_moe/batch_invariant/{api_w4a16.py,blocks/swap_w4a16.py,spec_w4a16.py}.
+The W4A16 Lean model and cases in test/python/moe/cutedsl/lean/RoutedMoE/ adapt
+flashinfer/batch_invariant/lean/BIKernels/{MoEW4a16.lean,MoEW4a16Cases.lean}.
+
+The batch-invariant recurrent Kimi Delta Attention (class kda.bf16.c16) in
+python/cudnn/linear_attention/batch_invariant/kda/ adapts sources from FlashInfer at
+commit 2cc98cb7b: the persistent BT=16 engine prefill kernel and MMA reference in
+prefill_bt16.py derive from flashinfer/kda_kernels/kda_chunked_bt16.py (which carries
+NVIDIA's BSD-3-Clause notice, retained in the derived file), while api.py, pool.py,
+spec.py, step_kernel.py, settle_kernel.py, cute_ext.py, and ptx.py adapt Apache-2.0
+sources from flashinfer/batch_invariant/kda/. The Lean 4 model, case generator, and
+tests in test/python/linear_attention/batch_invariant/ adapt
+flashinfer/batch_invariant/lean/BIKernels/Kda.lean, KdaMain.lean,
+flashinfer/batch_invariant/kda/lean_cases.py, and tests/kda/test_batch_invariant_*.py.
+The cuDNN Frontend port compiles and caches all five CuTe-DSL kernels via
+cudnn.frost.compiled_cache, orders entry-owned device buffers via cudnn.frost.init_order,
+binds shared-memory stage-release barriers via cudnn.frost.tile_dsl.consume.consume_then_arrive,
+and routes subset named barriers through named_barrier_sync_unaligned.
+
+The FP8 split-K projection kernel for decode rows in
+python/cudnn/gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py
+is derived from FlashInfer's cluster split-K dense GEMM kernel
+(flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py), pinned to
+flashinfer-python 0.7.2.post1 (commit beabf5004585b03da60e927bbb803acbaa62fe36).
+The derived file retains the upstream notice. The port replaces the BF16/FP16
+operands and the optional bias by FP8 E4M3 operands with a scalar FP32 scale and
+one BF16 cast, binds static shapes, reserves the shared memory the configuration
+uses, allocates the tensor-memory columns the accumulator needs, arms the
+cluster reduction barrier at the top of the epilogue role, offers an opt-in
+form that holds the tensor memory until the registers read from it are
+consumed, and adds the host entry with its typed declines and performance
+picks.
+
+The block-scaled FP4 gate / up kernel with a SwiGLU and block-quantising epilogue in
+python/cudnn/gemm/frost/swiglu_decode/kernel/swiglu_fp4_decode_nvfp4.py is derived from
+FlashInfer's persistent block-scaled dense GEMM kernel
+(flashinfer/gemm/kernels/dense_blockscaled_gemm_sm100.py and
+dense_blockscaled_gemm_sm100_common.py), pinned to flashinfer-python 0.7.2.post1
+(commit beabf5004585b03da60e927bbb803acbaa62fe36). Both files carry NVIDIA's
+BSD-3-Clause notice (the text of entry 3); the first states that it was ported from
+TensorRT-LLM; the derived file retains that notice. The port replaces the store of the
+product by an epilogue that applies SiLU(gate) x up and writes packed FP4 codes with
+E4M3 block scales, stages the first weight tiles before the dependent-launch wait, and
+adds the host entry with its typed declines.
+
+The fused NVFP4 quantize-dequantize kernels in
+python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py adapt vectorized load, FP4
+conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4
+quantizer (https://github.com/flashinfer-ai/flashinfer/pull/3448), together
+with the register-resident QDQ implementation from radixark/miles
+(miles/kernels/quant/nvfp4_qdq.py, https://github.com/radixark/miles/pull/2864
+and https://github.com/radixark/miles/pull/5206, Apache-2.0). The file retains
+its upstream Apache-2.0 notice.
+
+The batch-invariant Gated Delta Net forward operator (class gdn.bf16.c64) in
+python/cudnn/linear_attention/batch_invariant/gdn/ and its Lean model and tests in
+test/python/linear_attention/batch_invariant/gdn/ adapt sources from FlashInfer at
+commit 2cc98cb7b7922e545b55287be5601da4491cea88 (plus flashinfer-ai/flashinfer#10659):
+the Apache-2.0 specification, step/span/stash kernels, inline-PTX and scalar arithmetic
+primitives, Q/K L2 normalization, pool orchestration and train-state export from
+flashinfer/batch_invariant/gdn/ and flashinfer/gdn_kernels/qk_l2norm.py, the Lean 4
+model and conformance runner from flashinfer/batch_invariant/lean/, and the BSD-3-Clause
+chunk-64 GDN prefill kernel and tile scheduler from
+flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py,
+gated_delta_net_chunked_sm107.py and gated_delta_net_tile_scheduler.py (whose BSD-3-Clause
+terms match entry 3). Each derived file retains its upstream copyright and license notice.
+The cuDNN Frontend port compiles and caches all kernels via cudnn.frost.compiled_cache
+with symbolic fake tensors, orders cross-stream pool initialization via
+cudnn.frost.init_order, fixes the divergent TMEM subset barrier and pipeline tail wait,
+and adds Rule 11 consume_then_arrive stage-release ordering.
+
+FlashInfer's NOTICE:
+
+    FlashInfer
+    Copyright 2025-2026 NVIDIA
+    Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+13. vLLM (vllm-project/vllm)
+    https://github.com/vllm-project/vllm
+
+The attention preparation kernel for decode rows in
+python/cudnn/attention_prepare/frost/kernel/prepare_decode_f16.py follows the
+thread shape and the arithmetic of vLLM's fused QK-RMSNorm + partial RoPE +
+gate copy kernel (_fused_qk_rmsnorm_rope_gate_kernel in
+vllm/model_executor/layers/fused_qk_norm_rope.py), pinned to commit
+2a777ce26e8315fa503ac5e88b595235d1c2b928. vLLM distributes the source file
+under Apache License 2.0 (Copyright contributors to the vLLM project); the
+derived file names the source and its licence in its header. The port is
+written on the CuTe DSL (the source is a Triton kernel), makes the geometry,
+the epsilon, the position form, the page size and the integer dtypes
+compile-time constants, serves bf16 only (the source takes its input dtype as
+a constant), fixes the gain at 1 + weight (the source adds a constant
+norm_beta), takes the query rows and the gate rows as two operands with their
+own strides (the source reads one [q | gate] row per head), loads a thread's
+elements once, reads the rotary partner from another thread of the warp,
+writes the keys into a paged pool at a slot and copies the value rows into a
+second pool beside them (the source writes the keys to a dense output and has
+no value operand) with the store predicated by the pool's capacity, and adds
+the host entry with its typed declines and launch arms.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+14. Mixture-of-Kittens (cursor/mixture-of-kittens)
+    https://github.com/cursor/mixture-of-kittens
+
+The MoE dispatch, expert MLP and combine operator under
+python/cudnn/moe_ep/cutemok.py and
+python/cudnn/moe_ep/_cutemok/ is derived from Mixture-of-Kittens at
+commit 22fc95ae (22fc95ae6e331a738c4a58a227a8b03cac586e12). The CuTe DSL
+kernels and hosts under python/cudnn/moe_ep/_cutemok/cutedsl/ are
+ports of its CUDA megakernels and scheduler; the layer interface
+(cutemok.py, functional.py, ops.py) and parts of the tests under
+test/python/moe_ep/cutemok/ derive from its Python package and
+tests. Those files retain the 'Copyright 2026 Cursor Research' notice in their
+headers, followed by NVIDIA's copyright where NVIDIA modified them; files
+added by NVIDIA carry NVIDIA's copyright only.
+The port contains no code from Mixture-of-Kittens' ThunderKittens dependency.
+
+Copyright 2026 Cursor Research
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt)

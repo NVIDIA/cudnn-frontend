@@ -27,19 +27,32 @@ tile; the partials are L2-resident and it needs no second barrier).
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
 from cudnn.norm.fprop.kernels.batchnorm_nhwc_sm100 import nhwc_cfg as _fwd_nhwc_cfg
-from cudnn.norm.utils import ws_bytes, ws_empty, ws_reset, ws_zeros, cur_stream, dyn, fake_stream, smem_budget, coop_launch_too_large, dsl_compile_lock
+from cudnn.norm.utils import (
+    sm_count,
+    ws_bytes,
+    ws_empty,
+    ws_reset,
+    ws_zeros,
+    cur_stream,
+    dyn,
+    fake_stream,
+    smem_budget,
+    coop_launch_too_large,
+    dsl_compile_lock,
+)
 
 _CTA_SS = nvvm.SharedSpace.shared_cta
 _INT_TY = {2: cutlass.Int16, 4: cutlass.Int32}
-_SM_COUNT = None
 
 # Channel tile for the BACKWARD. The forward caps at 256, giving TPP = CPC/V = 32 --
 # so a warp is exactly one pixel group and the tp-reduction is entirely cross-warp
@@ -64,15 +77,6 @@ def nhwc_cfg(C, eb, block_threads=512):
     if tpp > block_threads or block_threads % tpp != 0:
         return None
     return V, cpc, tpp, block_threads // tpp, C // cpc, block_threads
-
-
-def _nsm():
-    global _SM_COUNT
-    if _SM_COUNT is None:
-        import torch
-
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
-    return _SM_COUNT
 
 
 @cute.kernel
@@ -283,7 +287,7 @@ def _bn_bwd_nhwc_kernel(
         row = row + PPL
 
 
-_bn_bwd_nhwc_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bn_bwd_nhwc_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -315,6 +319,7 @@ def _bn_bwd_nhwc_host(
     has_beta: cutlass.Constexpr,
     smem_bytes: cutlass.Constexpr,
     mbpm: cutlass.Constexpr,
+    cooperative: cutlass.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
     mDYi = cute.recast_tensor(mDY, it_ty)
@@ -345,7 +350,7 @@ def _bn_bwd_nhwc_host(
         et,
         Mf,
         has_beta,
-    ).launch(stream=stream, grid=(cblks, mparts, 1), block=(BT, 1, 1), smem=smem_bytes, cooperative=True, min_blocks_per_mp=mbpm)
+    ).launch(stream=stream, grid=(cblks, mparts, 1), block=(BT, 1, 1), smem=smem_bytes, cooperative=cooperative, min_blocks_per_mp=mbpm)
 
 
 _KCACHE = {}
@@ -382,7 +387,7 @@ def scratch_bytes(spec, params, shape, has_beta=False, knobs=None):
     if geo is None:
         return 0
     V, _CPC, TPP, PPL, cblks, _BTg = geo
-    mparts = max(1, min(2 * _nsm() // max(1, cblks), (M + PPL - 1) // PPL))
+    mparts = max(1, min(2 * sm_count() // max(1, cblks), (M + PPL - 1) // PPL))
     return ws_bytes((cblks * mparts * TPP * V * 2, 4), (cblks, 4))
 
 
@@ -406,15 +411,17 @@ def backward(spec, dy2d, x2d, gamma, saved_mean, saved_rstd, *, has_beta, cfg, p
     mbpm, KC, KS = knobs if knobs is not None else _knobs_for(M, C)
     smem_bytes = _smem_bytes(BT, V, CPC, KS, eb)
 
-    ce = (C, V, TPP, PPL, BT, KC, KS, CPC, cblks, it_ty, et, float(M), has_beta, smem_bytes, mbpm)
+    ce_base = (C, V, TPP, PPL, BT, KC, KS, CPC, cblks, it_ty, et, float(M), has_beta, smem_bytes, mbpm)
     # dyn() specializes strides 0 and 1; larger strides are dynamic.
-    key = (params.io_dtype, min(gamma.stride(0), 2), min(saved_mean.stride(0), 2), min(saved_rstd.stride(0), 2)) + ce
-    okey = key + (M,)
+    base_key = (params.io_dtype, min(gamma.stride(0), 2), min(saved_mean.stride(0), 2), min(saved_rstd.stride(0), 2)) + ce_base + (current_device(),)
+    okey = base_key + (M,)
     occ0 = _OCC.get(okey, 2 if mbpm != 1 else 1)
     can2 = smem_bytes * 2 <= smem_budget(224 * 1024)
-    fn = _KCACHE.get(key)
     for occ in ([2, 1] if (occ0 == 2 and can2) else [1]):
-        mparts = max(1, min(occ * _nsm() // max(1, cblks), (M + PPL - 1) // PPL))
+        mparts = max(1, min(occ * sm_count() // max(1, cblks), (M + PPL - 1) // PPL))
+        ce = ce_base + (mparts > 1,)
+        key = base_key + (mparts > 1,)
+        fn = _KCACHE.get(key)
         ws_reset(ws)  # this block is retried at a lower occupancy
         pbuf = ws_empty(ws, cblks * mparts * TPP * V * 2, torch.float32, x2d.device)
         ret = ws_zeros(ws, cblks, torch.int32, x2d.device)

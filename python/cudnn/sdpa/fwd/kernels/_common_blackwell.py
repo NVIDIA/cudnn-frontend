@@ -38,7 +38,7 @@ from cudnn.frost.tile_dsl.tma import ld_shared_v4, st_global_v4, st_shared_v4, t
 # module off the Rubin package (engine-contract S8: a shared module never leans
 # on one arch's package) and is cycle-free -- config_sm100 imports only
 # tile_dsl.constants, never this package.
-from cudnn.sdpa.fwd.config_sm100 import o_swz_bytes as _o_swz_bytes
+from cudnn.sdpa.fwd.config_common import o_swz_bytes as _o_swz_bytes
 
 
 @cute.jit
@@ -259,7 +259,7 @@ def make_d256_bars(CFG, *, N_O_CHUNKS: int, epilogue_gate: bool = False) -> D256
 
 
 class D512X2Bars(NamedTuple):
-    """Barrier bundle of the d512 2x2-datapath forward (sm100/prefill_d512_f16_2x2.py)."""
+    """Barrier bundle of the d512 2x2-datapath forward (sm100/d512_f16_2x2/kernel.py)."""
 
     mb_q_full: object
     mb_q_empty: object
@@ -427,7 +427,7 @@ def make_classic_bars(
     handshakes run over: one stage per Q sub-tile on the classic pipeline
     (``CFG.TILES_Q``, the default), or the number of slots a single-sub-tile
     kernel alternates its S between so BMM1(i+1) can overlap softmax(i)
-    (``sm100/decode_d128_f16.py`` passes 2).  Every other barrier keeps its
+    (``sm100/d128_f16_single_q/kernel.py`` passes 2).  Every other barrier keeps its
     per-sub-tile count.
 
     ``bias_resident``: the two item-level rows of the resident additive-bias
@@ -481,7 +481,7 @@ def make_classic_bars(
 
     return Bars(
         # q_full_arrivers > 1: besides the leader's expect_tx arrive, each peer CTA's TMA-LDG warp arrives once
-        # after filling its own SF_Q tile by hand (the MXFP8 PackGQA gather, sm100/prefill_d128_mxfp8.py).
+        # after filling its own SF_Q tile by hand (the MXFP8 PackGQA gather, sm100/d128_mxfp8_multi_q/kernel.py).
         mb_q_full=MBarrier(_alloc(CFG.TILES_Q), stages=CFG.TILES_Q, init_count=CFG.ONE_LANE + q_full_arrivers - 1, producer=Producer.TMA_LOAD),
         mb_k_full=MBarrier(_alloc(STAGES_K), stages=STAGES_K, init_count=CFG.ONE_LANE, producer=Producer.TMA_LOAD),
         mb_v_full=MBarrier(_alloc(STAGES_V), stages=STAGES_V, init_count=CFG.ONE_LANE, producer=Producer.TMA_LOAD),
@@ -726,6 +726,8 @@ def store_fp32_partial_tile_coalesced(
     chunk: cutlass.Constexpr[int],
     scratch_addr,
     lane,
+    column_offset=0,
+    tile_live=None,
 ) -> None:
     """:func:`store_fp32_partial_tile` with whole-line global stores.
 
@@ -746,6 +748,8 @@ def store_fp32_partial_tile_coalesced(
     bank-conflict free.  Requires the 16-byte-store conditions of the direct
     path (d_v % 4 == 0, chunk % 4 == 0, unit D stride, 16-byte aligned slab);
     the caller falls back to :func:`store_fp32_partial_tile` otherwise.
+    ``column_offset`` locates a column-sliced TMEM owner in the output row;
+    an explicit false ``tile_live`` writes zeros without reading unwritten TMEM.
     """
     op = cutlass.make_array_view(o_partial_f32)
     d_v = cutlass.const_expr(o_partial_f32.shape[3])
@@ -760,8 +764,14 @@ def store_fp32_partial_tile_coalesced(
     rd_seg = lane % cutlass.Int32(SEGS)
     for blk in cutlass.range_constexpr(tile_o // chunk):
         addr = tmem_base + cutlass.Int32(tmem_o_off + blk * chunk)
-        vals = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(addr, cutlass.Float32), num=chunk)
-        nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
+        if cutlass.const_expr(tile_live is None):
+            vals = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(addr, cutlass.Float32), num=chunk)
+            nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
+        else:
+            vals = cutlass.Vector.from_elements(tuple(cutlass.Float32(0.0) for _ in range(chunk)), cutlass.Float32)
+            if tile_live:
+                vals = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(addr, cutlass.Float32), num=chunk)
+                nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
         scaled = vals * inv_sum
         for seg in cutlass.range_constexpr(SEGS):
             values = [cutlass.Float32(arith.select(row_dead.ir_value(), zero.ir_value(), scaled[seg * 4 + j].ir_value())) for j in range(4)]
@@ -775,7 +785,7 @@ def store_fp32_partial_tile_coalesced(
             q_t = nvvm.shfl_sync(0xFFFFFFFF, q_row_global, row, 31, kind=nvvm.Shfl.IDX)
             h_t = nvvm.shfl_sync(0xFFFFFFFF, row_head_idx, row, 31, kind=nvvm.Shfl.IDX)
             ok_t = nvvm.shfl_sync(0xFFFFFFFF, valid_i, row, 31, kind=nvvm.Shfl.IDX)
-            col = cutlass.Int32(blk * chunk) + rd_seg * cutlass.Int32(4)
+            col = column_offset + cutlass.Int32(blk * chunk) + rd_seg * cutlass.Int32(4)
             if (ok_t != cutlass.Int32(0)) & (col < cutlass.Int32(d_v)):
                 row_ptr = op.data_ptr((o_batch, q_t, h_t, 0))
                 st_global_v4(
@@ -867,9 +877,15 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         rest = (linear % per_split) * cga + (raw % cga)
         return rest, split
 
+    # The batch-invariant class splits by ABSOLUTE chunk (Cfg.BI_CHUNK_TILES tiles): split j walks tiles
+    # [CT*j, CT*j + CT) of the masked range, so a chunk's state never depends on the range the mask left.
+    BI_CHUNK_TILES = int(getattr(CFG, "BI_CHUNK_TILES", 0))
+    # A walking split (Cfg.BI_WALK_CHUNKS > 1) gives each CTA that many consecutive absolute chunks.
+    BI_SPAN_TILES = BI_CHUNK_TILES * int(getattr(CFG, "BI_WALK_CHUNKS", 1))
+
     @cute.jit
-    def _split_chunk(left, right, split_idx):
-        """Cut ``[left, right)`` into SPLIT_KV near-equal chunks.
+    def _split_chunk(left, right, split_idx, n_splits=None):
+        """Cut ``[left, right)`` into SPLIT_KV near-equal chunks (``n_splits`` when given: a runtime count).
 
         The FIRST ``rem`` splits get one extra tile, so chunk sizes differ by at
         most 1 however the mask has already narrowed the range — a balanced cut
@@ -878,9 +894,14 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         writes O := 0 / LSE := -inf, exactly the identity of the combine's
         log-sum-exp, so no special case is needed downstream.
         """
+        if cutlass.const_expr(BI_CHUNK_TILES > 0):
+            lo = cute.math.max(left, split_idx * cutlass.Int32(BI_SPAN_TILES))
+            hi = cute.math.min(right, (split_idx + cutlass.Int32(1)) * cutlass.Int32(BI_SPAN_TILES))
+            return lo, cute.math.max(lo, hi)
         n_tiles = right - left
-        per = n_tiles // cutlass.Int32(SPLIT_KV)
-        rem = n_tiles % cutlass.Int32(SPLIT_KV)
+        splits = cutlass.Int32(SPLIT_KV) if cutlass.const_expr(n_splits is None) else n_splits
+        per = n_tiles // splits
+        rem = n_tiles % splits
         lo = left + split_idx * per + cute.math.min(split_idx, rem)
         extra = cutlass.Int32(
             arith.select(
@@ -892,7 +913,7 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         return lo, lo + per + extra
 
     @cute.jit
-    def _decode_initial_split(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None):
+    def _decode_initial_split(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None, n_splits=None):
         """decode_initial + this tile's split index.
 
         NATURAL: the split rides the BATCH axis (see the note above on why not
@@ -911,25 +932,31 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
             raw, split = _lpt_split_of(bidx, n_q_supers, n_qh, n_batch)
             q, h, b = dispatch_decode_initial(raw, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv)
             return q, h, b, split
-        q, h, b = dispatch_decode_initial(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv)
+        if cutlass.const_expr(n_splits is None):
+            q, h, b = dispatch_decode_initial(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv)
+        else:
+            q, h, b = dispatch_decode_initial(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv, n_splits)
         if cutlass.const_expr(SPLIT_KV == 1):
             return q, h, b, cutlass.Int32(0)
         return q, h, b % n_batch, b // n_batch
 
     @cute.jit
-    def _decode_payload_split(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None):
+    def _decode_payload_split(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None, n_splits=None):
         """decode_payload + split index; ``t0`` is the try_cancel cluster-base id."""
         if cutlass.const_expr(SPLIT_KV > 1 and IS_LPT and not getattr(CFG, "THD_VARLEN", 0)):
             raw, split = _lpt_split_of(t0, n_q_supers, n_qh, n_batch)
             q, h, b = dispatch_decode_payload(raw, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv)
             return q, h, b, split
-        q, h, b = dispatch_decode_payload(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv)
+        if cutlass.const_expr(n_splits is None):
+            q, h, b = dispatch_decode_payload(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv)
+        else:
+            q, h, b = dispatch_decode_payload(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv, n_splits)
         if cutlass.const_expr(SPLIT_KV == 1):
             return q, h, b, cutlass.Int32(0)
         return q, h, b % n_batch, b // n_batch
 
     @cute.jit
-    def _bounds_for_tile_split(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, qh_per_kh: int = 1):
+    def _bounds_for_tile_split(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, qh_per_kh: int = 1, n_splits=None):
         """The flavor's (possibly packed) bounds, narrowed to this split's slice
         of the KV range.
 
@@ -944,7 +971,7 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         b = bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, qh_per_kh)
         if cutlass.const_expr(SPLIT_KV == 1):
             return b
-        lo, hi = _split_chunk(b.left, b.right, split_idx)
+        lo, hi = _split_chunk(b.left, b.right, split_idx, n_splits)
         return KvLoopBounds(
             left=lo,
             unmasked_lo=cute.math.min(cute.math.max(b.unmasked_lo, lo), hi),
@@ -953,7 +980,7 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         )
 
     @cute.jit
-    def _nomask_range_split(seqlen_kv, split_idx):
+    def _nomask_range_split(seqlen_kv, split_idx, n_splits=None):
         """MASK_NONE fast-path KV range, split-aware.
 
         MMA / TMA-LDG take this path while softmax / correction go through
@@ -965,7 +992,7 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         if cutlass.const_expr(SPLIT_KV == 1):
             return cutlass.Int32(0), seqlen_kv // cutlass.Int32(CFG.TILE_N)
         n_tiles = (seqlen_kv + cutlass.Int32(CFG.TILE_N - 1)) // cutlass.Int32(CFG.TILE_N)
-        return _split_chunk(cutlass.Int32(0), n_tiles, split_idx)
+        return _split_chunk(cutlass.Int32(0), n_tiles, split_idx, n_splits)
 
     @cute.jit
     def _partial_batch(batch_idx, split_idx, n_batch):
@@ -1027,6 +1054,7 @@ def make_sdpa_helpers(
     lpt_q_tiles: int = 0,
     kv_shared_cluster: bool = False,
     bounded_thd_decode: bool = False,
+    live_first_decode: bool = False,
 ) -> SdpaHelpers:
     """Decode / bounds / THD closures for a flavor.
 
@@ -1035,6 +1063,9 @@ def make_sdpa_helpers(
     admit direct indexing, including unequal lengths in the same tile bucket.
     Callers opt in after qualifying their geometry; other flavors keep the
     original decoder. Neither path reads sequence lengths on the host.
+
+    ``live_first_decode`` checks the first remapped row before the binary search: a class graph declares rows that stay
+    empty, and the length-ranked remap puts a lone live row first, so its units decode with one load.
 
     ``kv_shared_cluster`` (default False = every existing kernel's trace, byte for byte): the
     CLUSTER-UNION geometry of the d512 2x2-datapath kernel, whose CGA_M CTAs each own their
@@ -1066,7 +1097,7 @@ def make_sdpa_helpers(
     # f16).  A Cfg without PACK_G packs the whole group.
     _pack_g = int(getattr(CFG, "PACK_G", 0)) or int(getattr(CFG, "QH_PER_KH", 1))
     _packed_heads_per_kv = max(1, int(getattr(CFG, "QH_PER_KH", 1)) // _pack_g) if CFG.PACK_GQA else 1
-    thd_token_tile_m = cga_tile_m // (_pack_g if CFG.PACK_GQA else 1)
+    thd_token_tile_m = q_tiles_live * (CFG.TILE_M // _pack_g) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m
 
     @cute.jit
     def _lpt_linear(block_id):
@@ -1175,10 +1206,10 @@ def make_sdpa_helpers(
 
     @cute.jit
     def _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh: int = 1):
-        # Token capacity of one CGA super-tile: TILES_Q * TILE_M rows hold
-        # rows / p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
+        # Token capacity of one CGA super-tile: each of the TILES_Q tiles holds
+        # TILE_M // p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
         # caller's packed group p = HEADS_PER_TILE), else one token per row.
-        tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+        tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
         cga_base_super = q_super_idx - cta_in_pair
         q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
         return compute_kv_loop_bounds(
@@ -1188,7 +1219,7 @@ def make_sdpa_helpers(
             CFG.WINDOW_LEFT,
             CFG.MASK_FLAGS,
             CFG.TILE_N,
-            cga_tile_m // qh_per_kh if CFG.PACK_GQA else cga_tile_m,
+            q_tiles_live * (CFG.TILE_M // qh_per_kh) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m,
             bottom_right=bool(CFG.BOTTOM_RIGHT),
             window_right=int(CFG.WINDOW_RIGHT),
         )
@@ -1218,7 +1249,7 @@ def make_sdpa_helpers(
         """
         b = _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh)
         if cutlass.const_expr(int(getattr(CFG, "SEQ_Q_LENS_PRESENT", 0)) == 1):
-            tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+            tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
             cga_base_super = q_super_idx - cta_in_pair
             q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
             arr = cute.make_tensor(cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24))
@@ -1264,10 +1295,11 @@ def make_sdpa_helpers(
     _thd_on = int(getattr(CFG, "THD_VARLEN", 0))
 
     @cute.jit
-    def _thd_decode_prefix(linear_cta, meta_t, n_batch, n_qh, cta_in_pair):
+    def _thd_decode_prefix(linear_cta, meta_t, n_batch, n_qh, cta_in_pair, n_splits=None):
         u = linear_cta // cutlass.Int32(CFG.CGA_M)
-        split = u % cutlass.Int32(CFG.SPLIT_KV)
-        u = u // cutlass.Int32(CFG.SPLIT_KV)
+        splits = cutlass.Int32(CFG.SPLIT_KV) if cutlass.const_expr(n_splits is None) else n_splits
+        split = u % splits
+        u = u // splits
         meta = cutlass.make_array_view(meta_t)
         b, local = n_batch, cutlass.Int32(0)
         if n_batch == cutlass.Int32(1):
@@ -1276,6 +1308,9 @@ def make_sdpa_helpers(
             prefix0 = THD_WORK_PREFIX_OFF(n_batch)
             if u < cutlass.Int32(meta[prefix0 + n_batch]):
                 lo, hi = cutlass.Int32(0), n_batch
+                if cutlass.const_expr(live_first_decode):
+                    if u < cutlass.Int32(meta[prefix0 + 1]):
+                        hi = cutlass.Int32(0)
                 while lo < hi:
                     mid = (lo + hi) >> 1
                     if cutlass.Int32(meta[prefix0 + mid + 1]) <= u:
@@ -1309,7 +1344,7 @@ def make_sdpa_helpers(
         return f_qc * cutlass.Int32(_q_supers_per_cluster) + cta_in_pair, f_head, f_batch + split * n_batch
 
     @cute.jit
-    def _thd_decode(linear_cta, seq_kv_lens_t, n_batch, n_qh, cta_in_pair):
+    def _thd_decode(linear_cta, seq_kv_lens_t, n_batch, n_qh, cta_in_pair, n_splits=None):
         """Unit id -> (q_super, head, batch [+ split * n_batch]) for every THD flavor.
 
         Through the remap-ordered work prefix the setup launch publishes
@@ -1318,17 +1353,18 @@ def make_sdpa_helpers(
         ``batch == n_batch``: in-bounds metadata reads make every downstream
         consumer a no-op (empty KV range, no O/LSE writes).
         """
-        return _thd_decode_prefix(linear_cta, seq_kv_lens_t, n_batch, n_qh, cta_in_pair)
+        return _thd_decode_prefix(linear_cta, seq_kv_lens_t, n_batch, n_qh, cta_in_pair, n_splits)
 
     @cute.jit
-    def _thd_decode_bounded(linear_cta, seq_kv_lens_t, n_batch, n_qh, cta_in_pair):
+    def _thd_decode_bounded(linear_cta, seq_kv_lens_t, n_batch, n_qh, cta_in_pair, n_splits=None):
         u = linear_cta // cutlass.Int32(CFG.CGA_M)
         split = cutlass.Int32(0)
         if cutlass.const_expr(getattr(CFG, "SPLIT_KV", 1) > 1):
             # Split is the low digit of the live ragged work list. Both
             # initial admission and persistent claims use this same mapping.
-            split = u % cutlass.Int32(CFG.SPLIT_KV)
-            u = u // cutlass.Int32(CFG.SPLIT_KV)
+            splits = cutlass.Int32(CFG.SPLIT_KV) if cutlass.const_expr(n_splits is None) else n_splits
+            split = u % splits
+            u = u // splits
         cu = cutlass.make_array_view(seq_kv_lens_t)
         cuq0 = n_batch
         acc = cutlass.Int32(0)
@@ -1402,17 +1438,17 @@ def make_sdpa_helpers(
     _thd_decode_impl = _thd_decode_bounded if bounded_thd_decode else _thd_decode
 
     @cute.jit
-    def _dispatch_decode_initial(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None):
+    def _dispatch_decode_initial(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None, n_splits=None):
         if cutlass.const_expr(_thd_on):
-            return _thd_decode_impl(bidx, seq_kv_lens_t, n_batch, n_qh, cta_in_pair)
+            return _thd_decode_impl(bidx, seq_kv_lens_t, n_batch, n_qh, cta_in_pair, n_splits)
         if cutlass.const_expr(CFG.PACK_GQA):
             qh_per_kh = cutlass.Int32(_packed_heads_per_kv)
         return _decode_initial(bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, qh_per_kh, seqlen_kv)
 
     @cute.jit
-    def _dispatch_decode_payload(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None):
+    def _dispatch_decode_payload(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh=None, seqlen_kv=None, n_splits=None):
         if cutlass.const_expr(_thd_on):
-            return _thd_decode_impl(t0, seq_kv_lens_t, n_batch, n_qh, cta_in_pair)
+            return _thd_decode_impl(t0, seq_kv_lens_t, n_batch, n_qh, cta_in_pair, n_splits)
         if cutlass.const_expr(CFG.PACK_GQA):
             qh_per_kh = cutlass.Int32(_packed_heads_per_kv)
         return _decode_payload(t0, t1, cta_in_pair, n_q_supers, n_qh, n_batch, qh_per_kh, seqlen_kv)
@@ -1459,8 +1495,8 @@ def make_sdpa_helpers(
 
 # ======================================================================# Fused epilogue gate  --  O := O * sigmoid(G)   (Rubin d256 f16 / per-tensor FP8 / MXFP8)
 # =============================================================================
-# Shared between the three SM107 d256 prefill kernels (``sm107/prefill_d256_f16.py``,
-# ``sm107/prefill_d256_fp8.py``, ``sm107/prefill_d256_mxfp8.py``); each kernel splices these under
+# Shared between the three SM107 d256 prefill kernels (``sm107/d256_f16_lookahead/kernel.py``,
+# ``sm107/d256_fp8_single_q/kernel.py``, ``sm107/d256_mxfp8_single_q/kernel.py``); each kernel splices these under
 # ``cutlass.const_expr(CFG.EPILOGUE_GATE)`` at its ``EPILOGUE_FUSION_SEAM``
 # tokens (one per splice; a source test counts them per kernel).  The gate ``SmemTile(`` itself is constructed INLINE in each kernel
 # (multi-line, ``desc_version=DESC_VERSION``) so the per-kernel "every SmemTile
@@ -1600,7 +1636,7 @@ def gate_epilogue_pairs(o_scaled, g_vals: list, half_opaque, o_chunk: int) -> li
     UNGATED value halved -- exactly, see ``gate_inv_sum``) and doubles the
     running max once per tile: Amax_O is a statistic of the sdpa node, which
     precedes the gate, so it must not depend on G
-    (``sm107/prefill_d256_fp8.py`` and ``sm107/prefill_d256_mxfp8.py``,
+    (``sm107/d256_fp8_single_q/kernel.py`` and ``sm107/d256_mxfp8_single_q/kernel.py``,
     corr_chunk / corr_release)."""
     out = []
     for p in range(o_chunk // 2):
@@ -1723,6 +1759,7 @@ def sdpa_operand_tensors(
     thd,
     split_kv,
     tensor_map_qwords,
+    split_extent=None,
     paged=False,
     page_size=0,
     block_table_ptr=None,
@@ -1731,6 +1768,7 @@ def sdpa_operand_tensors(
     n_pages=0,
     o_pack=1,
     table_v_strides=None,
+    stats_planes=1,
 ) -> SdpaOperandTensors:
     """Pointer + stride prologue shared by every SM100 / SM107 prefill host (called while the
     host traces, so the branches below are static).
@@ -1739,11 +1777,14 @@ def sdpa_operand_tensors(
     max_pages*page_size. Strides are the caller's (batch, seq, head) element strides; paged K/V are
     (n_pages, page_size, KH, D) pools with (page, row, head) strides. ``lse_kind``: "dense"
     (B*split_kv, QH, SQ) in ``lse_strides``; "token" (SQ, QH) packed; "head" (1, QH, lse_ext);
-    "padded" (B, QH, lse_ext, 1) in ``lse_strides``. ``lse_ptr`` None compiles the store out."""
+    "padded" (B, QH, lse_ext, 1) in ``lse_strides``. ``lse_ptr`` None compiles the store out. ``stats_planes`` multiplies
+    the dense planes (2: a batch-invariant split's (m, l) slabs)."""
     B, QH, KH, SQ, SKV, _ = problem_size
     q = _bshd(q_ptr, B, SQ, QH, d_qk, q_strides, thd)
     packed_split = thd and split_kv > 1
-    o = _bshd(o_ptr, split_kv if packed_split else B * split_kv, SQ, QH, d_v // o_pack, o_strides, thd and not packed_split)
+    # split_extent: a runtime split count (the partials' extent); split_kv is then only "split on".
+    splits = split_kv if split_extent is None else split_extent
+    o = _bshd(o_ptr, splits if packed_split else B * splits, SQ, QH, d_v // o_pack, o_strides, thd and not packed_split)
     if paged:
         k = _bshd(k_ptr, n_pages, page_size, KH, d_qk, k_strides, False)
         v = _bshd(v_ptr, n_pages, page_size, KH, d_v, v_strides, False)
@@ -1761,7 +1802,7 @@ def sdpa_operand_tensors(
         lse = cute.make_tensor(lse_ptr, cute.make_layout((B, QH, lse_ext, 1), stride=(l0, l1, l2, 1)))
     else:
         l0, l1, l2 = lse_strides
-        lse = cute.make_tensor(lse_ptr, cute.make_layout((split_kv if packed_split else B * split_kv, QH, SQ), stride=(l0, l1, l2)))
+        lse = cute.make_tensor(lse_ptr, cute.make_layout(((splits if packed_split else B * splits) * stats_planes, QH, SQ), stride=(l0, l1, l2)))
     sinks = _vec(sinks_ptr, QH)
     if thd:
         # [seq_kv(B) | cu_q(B+1) | cu_k(B+1) | remap(B) | live | ctr | unit prefix(B+1)] and (B + 3) O/K/V descriptor slots
@@ -1820,6 +1861,17 @@ def sdpa_kv_mask_tensor(kv_mask_ptr, problem_size, kv_mask_batch_stride):
     return cute.make_tensor(kv_mask_ptr, cute.make_layout((B, SKV), stride=(cutlass.Int64(kv_mask_batch_stride), 1)))
 
 
+def sdpa_key_mask_tensor(key_mask_ptr, problem_size, key_mask_strides):
+    """The batch-invariant class's per-row key mask ``[B, S_q, words]``: int32 keep words in the caller's (batch, row)
+    element strides, the word contiguous; row ``(b, s)`` keeps key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set.
+    None folds the key-mask path out (the module's KEY_MASK must agree)."""
+    if key_mask_ptr is None:
+        return None
+    B, _, _, SQ, SKV, _ = problem_size
+    sb, sr = key_mask_strides
+    return cute.make_tensor(key_mask_ptr, cute.make_layout((B, SQ, (SKV + 31) // 32), stride=(cutlass.Int64(sb), cutlass.Int64(sr), 1)))
+
+
 def sdpa_score_tensor(score_ptr, problem_size, score_strides):
     """One score side output (``score_max`` or ``score_sum_exp``): a dense fp32 ``(B, QH, SQ)`` row
     statistic in the caller's declared (batch, head, row) element strides -- the Stats geometry
@@ -1831,3 +1883,41 @@ def sdpa_score_tensor(score_ptr, problem_size, score_strides):
     B, QH, _, SQ, _, _ = problem_size
     s0, s1, s2 = score_strides
     return cute.make_tensor(score_ptr, cute.make_layout((B, QH, SQ), stride=(s0, s1, s2)))
+
+
+@cute.jit
+def runtime_scale_negate_bit(scale_log2):
+    """tcgen05 a_negate (bit 13) for a negative runtime scale: BMM1 negates S and the kernel runs at |scale|, as a plan
+    compiled with negate_scores does. XORed into the BMM1 instruction descriptor, so a positive scale leaves it as compiled."""
+    bit = cutlass.Int32(0)
+    if scale_log2 < cutlass.Float32(0.0):
+        bit = cutlass.Int32(1 << 13)
+    return bit
+
+
+@cute.jit
+def runtime_scale_magnitude(value):
+    """|value| for a signed runtime scale argument (see runtime_scale_negate_bit)."""
+    out = value
+    if value < cutlass.Float32(0.0):
+        out = -value
+    return out
+
+
+@cute.jit
+def runtime_scale_log2_magnitude(scale_log2):
+    """|scale_log2| for a signed runtime scale. A zero scale runs at log2(e) (natural scale 1) over the zero Q tile that
+    runtime_scale_q_col loads: S = 0 exactly, so this is attention at scale 0 with masks, bias and sinks unchanged (#1435)."""
+    out = runtime_scale_magnitude(scale_log2)
+    if scale_log2 == cutlass.Float32(0.0):
+        out = cutlass.Float32(1.4426950408889634)
+    return out
+
+
+@cute.jit
+def runtime_scale_q_col(scale_log2):
+    """The d coordinate of the Q tile loads: 0, or past any head dim for a zero runtime scale so that TMA zero-fills Q."""
+    col = cutlass.Int32(0)
+    if scale_log2 == cutlass.Float32(0.0):
+        col = cutlass.Int32(1 << 20)
+    return col

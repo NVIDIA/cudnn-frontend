@@ -20,11 +20,13 @@ from global (``STAGE_NONE``). The DX store (and, unstaged, the X/DY loads) are
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.utils import (
     ws_bytes,
@@ -35,6 +37,7 @@ from cudnn.norm.utils import (
     is_aligned_contiguous_vector,
     fake_stream,
     ffi,
+    sm_count,
     smem_capacity,
     dsl_compile_lock,
 )
@@ -231,7 +234,7 @@ def _ln_bwd_kernel(
             j = j + bt
 
 
-_ln_bwd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -530,7 +533,7 @@ def _ln_bwd_pipe_kernel(
                         nvvm.store_ext(bseg, mDBp.iterator + (pbase + col0 + h * SEG))
 
 
-_ln_bwd_pipe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_pipe_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -542,7 +545,7 @@ def _ln_bwd_finalize_kernel(
     nparts: cutlass.Int32,
     C: cutlass.Constexpr,
     FB: cutlass.Constexpr,
-    CHUNK: cutlass.Constexpr,
+    CHUNK: cutlass.Int32,
     has_beta: cutlass.Constexpr,
 ) -> None:
     # 2D grid: x = column tile (coalesced, thread-per-column), y = partition chunk.
@@ -571,7 +574,7 @@ def _ln_bwd_finalize_kernel(
             cute.arch.atomic_add(mDB.iterator + c, bsum)
 
 
-_ln_bwd_finalize_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_finalize_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -603,8 +606,8 @@ def _ln_bwd_pipe_host(
     has_beta: cutlass.Constexpr,
     FB: cutlass.Constexpr,
     fgrid: cutlass.Constexpr,
-    nchunk: cutlass.Constexpr,
-    CHUNK: cutlass.Constexpr,
+    nchunk: cutlass.Int32,  # runtime like ctas: both follow the row count, which the compile key leaves out
+    CHUNK: cutlass.Int32,
     smem_bytes: cutlass.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
@@ -761,7 +764,7 @@ def _ln_bwd_tiled_kernel(
                 mDGp[pbase + (col0 + e)] = dgp[it * V + e]
 
 
-_ln_bwd_tiled_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_tiled_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -816,8 +819,6 @@ def _ln_bwd_tiled_host(
 
 
 _PIPE_STAGES = 2
-# Per-block smem limit, queried per architecture rather than fixed at Blackwell's.
-_SM_COUNT = None
 _KPIPE = {}
 
 
@@ -891,12 +892,7 @@ def _pipe_bwd_eligible(C, wn, ldgs, V, R, has_beta, eb):
 
 
 def _pipe_bwd_cap(R, wn, C, cache_xd, eb):
-    global _SM_COUNT
-    if _SM_COUNT is None:
-        import torch
-
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
-    NSM = _SM_COUNT
+    NSM = sm_count()
     if cache_xd:
         # Occupancy-aware cap: the optimum balances three limits (measured by a
         # per-shape cap sweep -- this formula reproduces every mid-C optimum exactly).
@@ -963,17 +959,18 @@ def _backward_pipe(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, params, wcfg
         nchunk = ctas
     CHUNK = (ctas + nchunk - 1) // nchunk
 
-    ce = (C, V, tpr, wn, ldgs, block_threads, et, it_ty, eb, STAGES, cache_xd, spec.has_mean, has_beta, FB, fgrid, nchunk, CHUNK, smem_bytes)
-    key = ("pipe", params.io_dtype) + ce
+    ce = (C, V, tpr, wn, ldgs, block_threads, et, it_ty, eb, STAGES, cache_xd, spec.has_mean, has_beta, FB, fgrid)
+    key = ("pipe", params.io_dtype) + ce + (smem_bytes, current_device())
     fn = _KPIPE.get(key)
     if fn is None:
         with dsl_compile_lock():
             fn = _KPIPE.get(key)
             if fn is None:
                 fakes = _fakes(et, C, ("io", "io", "io", "g", "stat", "stat", "part", "part", "dg", "dg"))
-                fn = cute.compile(_ln_bwd_pipe_host, *fakes, cutlass.Int32(0), cutlass.Int32(0), *ce, fake_stream(), options="--enable-tvm-ffi")
+                i32 = cutlass.Int32(0)
+                fn = cute.compile(_ln_bwd_pipe_host, *fakes, i32, i32, *ce, i32, i32, smem_bytes, fake_stream(), options="--enable-tvm-ffi")
                 _KPIPE[key] = fn
-    fn(ffi(dy2d), ffi(x2d), ffi(dx), ffi(gamma), ffi(mean), ffi(rstd), dgp, dbp, ffi(dgamma), ffi(dbeta), R, ctas, cur_stream())
+    fn(ffi(dy2d), ffi(x2d), ffi(dx), ffi(gamma), ffi(mean), ffi(rstd), dgp, dbp, ffi(dgamma), ffi(dbeta), R, ctas, nchunk, CHUNK, cur_stream())
     return dx, dgamma, (dbeta if has_beta else None)
 
 
@@ -995,7 +992,7 @@ def _backward_tiled(spec, dy2d, x2d, gamma, rstd, *, params, wcfg, out_dx=None, 
             RPT = r
             break
     ntiles = R // RPT
-    ctas = min(ntiles, _sm_count() * 12)
+    ctas = min(ntiles, sm_count() * 12)
 
     dx = torch.empty_like(x2d) if out_dx is None else out_dx
     dgamma = torch.zeros(spec.gamma_len, dtype=torch.float32, device=x2d.device) if out_dgamma is None else out_dgamma.zero_()
@@ -1012,7 +1009,7 @@ def _backward_tiled(spec, dy2d, x2d, gamma, rstd, *, params, wcfg, out_dx=None, 
     smem_bytes = 2 * STAGES * RPT * C * eb + C * eb + (2 * STAGES + 1) * 8 + 64
 
     ce = (C, V, tpr, ldgs, RPT, et, it_ty, eb, STAGES, FB, fgrid, nchunk, CHUNK, smem_bytes)
-    key = ("tiled", params.io_dtype) + ce
+    key = ("tiled", params.io_dtype) + ce + (current_device(),)
     fn = _KTILED.get(key)
     if fn is None:
         with dsl_compile_lock():
@@ -1023,15 +1020,6 @@ def _backward_tiled(spec, dy2d, x2d, gamma, rstd, *, params, wcfg, out_dx=None, 
                 _KTILED[key] = fn
     fn(ffi(dy2d), ffi(x2d), ffi(dx), ffi(gamma), ffi(rstd), dgp, ffi(dgamma), R, ctas, cur_stream())
     return dx, dgamma, None
-
-
-def _sm_count():
-    global _SM_COUNT
-    if _SM_COUNT is None:
-        import torch
-
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
-    return _SM_COUNT
 
 
 _KCACHE = {}
@@ -1101,7 +1089,7 @@ def scratch_bytes(spec, params, shape=None, has_beta=False, knobs=None):
             if R % r == 0 and 2 * 2 * r * C * eb <= smem_capacity():
                 RPT = r
                 break
-        ctas = min(R // RPT, _sm_count() * 12)
+        ctas = min(R // RPT, sm_count() * 12)
         return max(plain, ws_bytes((ctas * C, 4), (2 * spec.gamma_len, 4)))
     if _pipe_bwd_eligible(C, wn, ldgs, V, R, has_beta, eb):
         ctas = _pipe_bwd_cap(R, wn, C, _bwd_cache_xd(ldgs, V, R, C, has_beta, wn, eb), eb)
@@ -1146,7 +1134,7 @@ def backward(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, cfg, params, out_d
         nchunk = min(nslots, max(1, min(32, 256 // fgrid)))
         CHUNK = (nslots + nchunk - 1) // nchunk
         ce = (M, cfg.V, cfg.block_threads, cfg.elem_bytes, cfg.stage_mode, cfg.vec, spec.has_mean, has_beta, nslots, FB, fgrid, nchunk, CHUNK)
-        key = ("slots", params.io_dtype) + ce
+        key = ("slots", params.io_dtype) + ce + (current_device(),)
         fn = _KCACHE.get(key)
         if fn is None:
             with dsl_compile_lock():
@@ -1159,7 +1147,7 @@ def backward(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, cfg, params, out_d
         return dx, dgamma, (dbeta if has_beta else None)
 
     ce = (spec.M, cfg.V, cfg.block_threads, cfg.elem_bytes, cfg.stage_mode, cfg.vec, spec.has_mean, has_beta)
-    key = (params.io_dtype,) + ce
+    key = (params.io_dtype,) + ce + (current_device(),)
     fn = _KCACHE.get(key)
     if fn is None:
         with dsl_compile_lock():

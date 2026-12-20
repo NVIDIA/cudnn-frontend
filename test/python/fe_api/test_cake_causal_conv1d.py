@@ -16,12 +16,14 @@ from cudnn.causal_conv1d_cake.api import CausalConv1dPlan, _geometry
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dims", [(0, 8, 1), (1, 7, 1), (1, 8, 2), (True, 8, 1), (2**31, 8, 1)])
 def test_invalid_geometry(dims):
     with pytest.raises(ValueError):
         _geometry(*dims)
 
 
+@pytest.mark.cpu_only_test
 def test_vendor_hashes():
     root = Path(__file__).resolve().parents[3] / "python/cudnn/_cake/_vendor"
     record = json.loads((root / "VENDORED_CAUSAL_CONV1D.json").read_text())
@@ -149,12 +151,18 @@ from cudnn.causal_conv1d_cake.api import _validator
 arch = loader.device_arch()
 validate = _validator(arch, loader.find_nvcc(), loader.check_toolkit(arch, "test"))
 cu = torch.tensor(PREFIX, dtype=torch.int32, device="cuda")
+with tvm_ffi.use_torch_stream():
+    validate(cu, 4)
 try:
-    with tvm_ffi.use_torch_stream():
-        validate(cu, 4)
     torch.cuda.synchronize()
 except RuntimeError as error:
-    if "illegal instruction" in str(error) or "device-side assert" in str(error):
+    message = str(error).lower()
+    if (
+        "illegal instruction" in message
+        or "device-side assert" in message
+        or "cuda_error_launch_failed" in message
+        or "unspecified launch failure" in message
+    ):
         os._exit(0)
     raise
 os._exit(3)

@@ -9,7 +9,7 @@ import cudnn
 import pytest
 import torch
 
-from frost_test_utils import requires_dsl, select_engine
+from frost_test_utils import SM80_BWD_OWNERS, requires_dsl, select_engine
 from sdpa.frost.test_sdpa_bwd_dsl_sm120 import _ref_bwd
 
 pytestmark = [requires_dsl, pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0), reason="requires SM80")]
@@ -89,6 +89,7 @@ def _case(
     padding=None,
     bias_batch=1,
     scale=None,
+    engine=SM80_BWD_OWNERS,
 ):
     dv = d if dv is None else dv
     scale = d**-0.5 if scale is None else scale
@@ -147,7 +148,7 @@ def _case(
     graph.validate()
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(graph, "sdpa_bwd_sm80")
+    select_engine(graph, engine)
     graph.check_support()
     graph.build_plans()
     workspace = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device="cuda").fill_(0xBD)
@@ -321,7 +322,8 @@ def test_standalone_first_execute_is_prepared(d, hk, causal, features, monkeypat
     case = _case(d, hk=hk, causal=causal, features=features)
     api = _adapter(case)
     assert api._use_d64 == (d == 64)
-    assert api.scratch_workspace_bytes() == case.workspace.numel()
+    # Standalone scratch comes from its own query; the graph's workspace is the graph's (its sink handling may differ).
+    workspace = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
 
     def forbidden(*args, **kwargs):
         raise AssertionError("first standalone execute attempted compilation or a tensor view")
@@ -330,7 +332,7 @@ def test_standalone_first_execute_is_prepared(d, hk, causal, features, monkeypat
         p.setattr(cute, "compile", forbidden)
         for name in ("view", "reshape", "transpose", "as_strided", "contiguous"):
             p.setattr(torch.Tensor, name, forbidden)
-        _execute_adapter(api, case.bufs, case.workspace)
+        _execute_adapter(api, case.bufs, workspace)
     _check(case)
 
 
