@@ -1786,7 +1786,7 @@ def test_frost_shared_projected_auxiliary_matches_declared_residual():
     compiled = engine.build_plan(graph, PlanConfig(0), ExecutionContext())
     plan = compiled._compiled
     assert isinstance(plan, MaterializedGatherPlan) and len(plan.route.gathers) == 1
-    x_value = torch.randn(1, 128, 128, device="cuda", dtype=torch.bfloat16)
+    x_value = torch.empty_strided(x.get_dim(), x.get_stride(), device="cuda", dtype=torch.bfloat16).normal_()
     x_value[0, 0, 1] = 1
     x_value[0, 1, 0] = 0
     ids = torch.arange(128, device="cuda", dtype=torch.int32)
