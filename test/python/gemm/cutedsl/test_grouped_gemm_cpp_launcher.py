@@ -47,8 +47,8 @@ def dglu_bf16(situ_beta1=None, situ_beta2=None):
     kwargs = dict(a_tensor=p["a"].squeeze(-1), c_tensor=p["c"].squeeze(-1), sfa_tensor=None, padded_offsets=p["offsets"], alpha_tensor=p["alpha"])
     kwargs.update(beta_tensor=p["beta"], prob_tensor=p["prob"].view(-1), dprob_tensor=torch.zeros_like(p["dprob"]).view(-1), b_tensor=p["b_reference"])
     if situ_beta1 is not None:
-        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-            pytest.skip("BF16 dsituglu requires SM100/SM103")
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+            pytest.skip("BF16 dsituglu requires SM100/SM103/SM107")
         kwargs.update(act_func="dsituglu", situ_beta1=situ_beta1, situ_beta2=situ_beta2)
     return "dglu_", dict(kwargs, d_dtype=torch.bfloat16)
 
@@ -291,8 +291,8 @@ def test_the_launcher_can_be_turned_off(monkeypatch):
 def test_glu_bf16_runtime_scalars_replay(act_func, first_scalars, second_scalars, glu_layout, monkeypatch):
     """BF16 GLU C++ launcher replays identical scalars and re-records when runtime scalars change."""
     cc = torch.cuda.get_device_capability()
-    if (act_func == "situglu" or glu_layout == "gate_then_up") and cc not in ((10, 0), (10, 3)):
-        pytest.skip("SiTU-GLU and gate_then_up geglu/situglu require SM100/SM103")
+    if (act_func == "situglu" or glu_layout == "gate_then_up") and cc not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("SiTU-GLU and gate_then_up geglu/situglu require SM100/SM103/SM107")
 
     from cudnn import cpp_launcher
     from cudnn.gemm.cutedsl.grouped.glu import api as glu_api

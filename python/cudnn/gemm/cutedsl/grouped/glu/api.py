@@ -1032,8 +1032,6 @@ def _normalize_glu_call(call: GluCall) -> tuple[GluCall, GroupedGemmBackend]:
             raise ValueError(f"situ_beta1 must be finite and positive, got {call.situ_beta1}")
         if not math.isfinite(call.situ_beta2) or call.situ_beta2 <= 0.0:
             raise ValueError(f"situ_beta2 must be finite and positive, got {call.situ_beta2}")
-        if get_device_type() == "rubin":
-            raise NotImplementedError("Rubin grouped GEMM GLU does not support situglu")
 
     is_dense = call.b_tensor is not None
     is_discrete = call.b_ptrs is not None
@@ -1143,8 +1141,8 @@ def _normalize_glu_call(call: GluCall) -> tuple[GluCall, GroupedGemmBackend]:
     compute_capability = major * 10 + minor
     if not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmGluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
-    if call.act_func == "situglu" and compute_capability not in (100, 103):
-        raise NotImplementedError(f"Grouped GEMM GLU does not support situglu on SM{compute_capability} (requires SM100/SM103)")
+    if call.act_func == "situglu" and compute_capability not in (100, 103, 107):
+        raise NotImplementedError(f"Grouped GEMM GLU does not support situglu on SM{compute_capability} (requires SM100/SM103/SM107)")
     return normalized, backend
 
 
@@ -1386,8 +1384,8 @@ def grouped_gemm_glu_wrapper_sm100(
     sf_vec_size=32 and an explicit FP8 d_dtype; unsupported options raise.
     glu_layout selects persistent branch order for B, bias, SFB, and saved C.
     The default interleaved_32 preserves the existing layout. With Torch tensors,
-    gate_then_up accepts contiguous gate and up halves on SM100/103 for swiglu,
-    geglu, and situglu, and on SM107 for swiglu.
+    gate_then_up accepts contiguous gate and up halves on SM100/103/107 for
+    swiglu, geglu and situglu with BF16 and MXFP8. SM107 NVFP4 requires swiglu.
     scheduler_counter_tensor optionally supplies a caller-owned CUDA int32 counter
     for dense dynamic scheduling. Initialize it to zero on the execution stream
     before each call; use distinct counters for overlapping invocations and GEMMs.

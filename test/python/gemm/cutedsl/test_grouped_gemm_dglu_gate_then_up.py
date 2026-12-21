@@ -835,17 +835,17 @@ def test_gate_then_up_bf16_activations(activation, discrete, b_major, dbias, rou
     assert_replays(lambda: {key: value for key, value in invoke(True).items() if key in replay_keys}, repeats=4)
 
 
+WEIGHTED_H_CASES = [
+    pytest.param(dict(act_func="dgeglu", geglu_alpha=1.0, linear_offset=0.0, glu_clamp_max=10.0, glu_clamp_min=-10.0, vector_f32=False), id="clamp-scalar"),
+    pytest.param(dict(act_func="dgeglu", geglu_alpha=1.5, linear_offset=0.5, glu_clamp_max=7.0, glu_clamp_min=-7.0, vector_f32=True), id="geglu-packed"),
+    pytest.param(dict(act_func="dsituglu", situ_beta1=4.0, situ_beta2=25.0), id="situ-packed"),
+    pytest.param(dict(act_func="dsituglu", situ_beta1=3.0, situ_beta2=17.0), id="situ-scalar"),
+]
+
+
 @pytest.mark.L0
 @torch_fork_set_rng(seed=19)
-@pytest.mark.parametrize(
-    "activation",
-    [
-        pytest.param(dict(act_func="dgeglu", geglu_alpha=1.0, linear_offset=0.0, glu_clamp_max=10.0, glu_clamp_min=-10.0, vector_f32=False), id="clamp-scalar"),
-        pytest.param(dict(act_func="dgeglu", geglu_alpha=1.5, linear_offset=0.5, glu_clamp_max=7.0, glu_clamp_min=-7.0, vector_f32=True), id="geglu-packed"),
-        pytest.param(dict(act_func="dsituglu", situ_beta1=4.0, situ_beta2=25.0), id="situ-packed"),
-        pytest.param(dict(act_func="dsituglu", situ_beta1=3.0, situ_beta2=17.0), id="situ-scalar"),
-    ],
-)
+@pytest.mark.parametrize("activation", WEIGHTED_H_CASES)
 def test_weighted_dglu_h(activation):
     """h depends on routing weights but not dA. dP depends on dA but not routing weights."""
     from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import check_ref_dglu_h

@@ -602,8 +602,10 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             f"act_func must be 'swiglu', 'geglu', or 'situglu', got {self.act_func}",
         )
         self._not_implemented_error_if(
-            self._is_rubin_kernel and self.act_func == "situglu",
-            "Rubin grouped GEMM GLU does not support situglu",
+            self._is_rubin_kernel
+            and self.act_func == "situglu"
+            and (self.sfa_desc.dtype != torch.float8_e8m0fnu or self.sf_vec_size != 32 or self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512),
+            "Rubin block-scaled situglu requires MXFP8 with tile N=256 without B reuse",
         )
 
         # ---- Discrete-mode-specific validation ----
@@ -737,8 +739,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
                 "gate_then_up GLU requires MXFP8 E4M3/E8M0 or NVFP4 E2M1/E4M3 on SM100/103/107",
             )
             self._not_implemented_error_if(
-                compute_capability == 107 and self.act_func != "swiglu",
-                "gate_then_up GLU on SM107 currently supports swiglu only",
+                compute_capability == 107 and not is_mxfp8 and self.act_func != "swiglu",
+                "gate_then_up NVFP4 GLU on SM107 supports swiglu only",
             )
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k", "gate_then_up GLU requires K-major weights")
@@ -767,7 +769,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             enable_bias=self._has_bias,
             use_dynamic_sched=self.use_dynamic_sched,
             glu_layout=self.glu_layout,
-            **({"situ_beta1": self.situ_beta1} if not self._is_rubin_kernel else {}),
+            situ_beta1=self.situ_beta1,
             **self.streaming_options,
             **rubin_single_group_offsets_kwarg(self._is_rubin_kernel, self.use_single_group_runtime_offsets),
             # Only the Rubin kernel accepts sf_fp8_dtype_override, and check_support
@@ -1057,16 +1059,11 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             geglu_alpha=cutlass.Float32(_GEGGLU_ALPHA_DEFAULT),
             glu_clamp_max=cutlass.Float32(_GLU_CLAMP_MAX_DEFAULT),
             glu_clamp_min=cutlass.Float32(_GLU_CLAMP_MIN_DEFAULT),
+            situ_beta1=cutlass.Float32(self.situ_beta1),
+            situ_beta2=cutlass.Float32(25.0),
             scheduler_counter=self._make_fake_cute_tensor_from_desc(self.scheduler_counter_desc, assumed_align=4),
             options="--enable-tvm-ffi",
         )
-        if not self._is_rubin_kernel:
-            compile_kwargs.update(
-                {
-                    "situ_beta1": cutlass.Float32(4.0),
-                    "situ_beta2": cutlass.Float32(25.0),
-                }
-            )
         _compiled_kernel = cute.compile(gemm_glu, **compile_kwargs)
 
         # Cache workspace pointer for the tensor_api closure
@@ -1129,17 +1126,11 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
                 geglu_alpha,
                 glu_clamp_max,
                 glu_clamp_min,
+                situ_beta1,
+                situ_beta2,
+                scheduler_counter_tensor,
             )
-            if self._is_rubin_kernel:
-                launch(_compiled_kernel, *kernel_args, scheduler_counter_tensor)
-            else:
-                launch(
-                    _compiled_kernel,
-                    *kernel_args,
-                    situ_beta1,
-                    situ_beta2,
-                    scheduler_counter_tensor,
-                )
+            launch(_compiled_kernel, *kernel_args)
 
         self._compiled_kernel = tensor_api
 
@@ -1282,16 +1273,10 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             cutlass.Float32(_GEGGLU_ALPHA_DEFAULT),
             cutlass.Float32(_GLU_CLAMP_MAX_DEFAULT),
             cutlass.Float32(_GLU_CLAMP_MIN_DEFAULT),
+            cutlass.Float32(self.situ_beta1),
+            cutlass.Float32(25.0),
         )
-        if self._is_rubin_kernel:
-            _compiled_kernel = cute.compile(*discrete_compile_args, options="--enable-tvm-ffi")
-        else:
-            _compiled_kernel = cute.compile(
-                *discrete_compile_args,
-                cutlass.Float32(4.0),
-                cutlass.Float32(25.0),
-                options="--enable-tvm-ffi",
-            )
+        _compiled_kernel = cute.compile(*discrete_compile_args, options="--enable-tvm-ffi")
 
         self._n = n
         self._k = k
@@ -1357,16 +1342,10 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
                 geglu_alpha,
                 glu_clamp_max,
                 glu_clamp_min,
+                situ_beta1,
+                situ_beta2,
             )
-            if self._is_rubin_kernel:
-                launch(_compiled_kernel, *kernel_args)
-            else:
-                launch(
-                    _compiled_kernel,
-                    *kernel_args,
-                    situ_beta1,
-                    situ_beta2,
-                )
+            launch(_compiled_kernel, *kernel_args)
 
         self._compiled_kernel = tensor_api
 

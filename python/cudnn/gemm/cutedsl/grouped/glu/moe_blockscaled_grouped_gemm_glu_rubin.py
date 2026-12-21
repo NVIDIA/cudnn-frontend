@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
-MoE Block-Scaled Grouped GEMM Kernel with GLU (SwiGLU/GeGLU) Fusion.
+MoE Block-Scaled Grouped GEMM Kernel with GLU (SwiGLU/GeGLU/SiTU) Fusion.
 
 Supports:
     - Static / Dynamic persistent tile scheduling (MoEPersistentTileScheduler)
@@ -41,6 +41,7 @@ from ..moe_persistent_scheduler import (
 )
 from ..canonical import kernel_facing_b, kernel_facing_mx, kernel_facing_prob
 from ..glu_layout import interleaved_glu_view, paired_glu_sfb_view, validate_glu_layout
+from ..moe_glu_activations import SiTUForwardMixin
 from ..moe_utils import (
     compute_expert_token_range,
     MoEWeightMode,
@@ -71,7 +72,7 @@ from ..compact_sfa_sf_warp import CompactSfaTmem128Mixin, check_compact_sfa_opti
 from cudnn.frost.tile_dsl.consume import release_zero
 
 
-class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTmem128Mixin):
+class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTmem128Mixin, SiTUForwardMixin):
     """Block-scaled grouped GEMM kernel with MoE tile scheduling and GLU fusion.
 
     Supports both dense and discrete weight layouts, static and dynamic
@@ -141,6 +142,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
     FIX_PAD_SIZE = 256
+    supported_mxfp8_activations = ("swiglu", "geglu", "situglu")
 
     @staticmethod
     def can_implement(
@@ -249,6 +251,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         compact_sfa_sf_warp: bool = False,
         glu_layout: str = "interleaved_32",
         producer_is_pdl_primary: bool = False,
+        situ_beta1: float = 4.0,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -409,8 +412,11 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         self.num_epilog_warps = len(self.epilog_warp_id)
 
         self.act_func = act_func
-        if act_func not in ["swiglu", "geglu"]:
+        self.situ_beta1 = float(situ_beta1)
+        if act_func not in self.supported_mxfp8_activations:
             raise ValueError(f"Invalid activation function: {act_func}")
+        if act_func == "situglu" and (self.enable_breuse or mma_tiler_mn[1] != 256):
+            raise ValueError("Rubin SiTU requires tile N=256 without B reuse")
 
     def _get_mma_permutation_mnk(self, mma_inst_shape_mnk):
         """Return MMA permutation for the Bkeep-Breuse pattern (2CTA only).
@@ -817,6 +823,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         geglu_alpha: cutlass.Float32 = 1.702,
         glu_clamp_max: cutlass.Float32 = 7.0,
         glu_clamp_min: cutlass.Float32 = -7.0,
+        situ_beta1: cutlass.Float32 = 4.0,
+        situ_beta2: cutlass.Float32 = 25.0,
         scheduler_counter: Optional[cute.Tensor] = None,
     ):
         """Execute the GEMM.
@@ -861,6 +869,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             self.sf_dtype: Type[cutlass.Numeric] = self.sf_dtype_override
         else:
             self.sf_dtype: Type[cutlass.Numeric] = sfa.element_type
+        if cutlass.const_expr(self.act_func == "situglu" and self.sf_dtype != cutlass.Float8E8M0FNU):
+            raise ValueError("Rubin SiTU requires MXFP8 inputs")
         self.bias_dtype = bias.element_type if cutlass.const_expr(self.enable_bias) else cutlass.BFloat16
         self.a_major_mode = LayoutEnum.from_tensor(a).mma_major_mode()
         self.c_layout = LayoutEnum.from_tensor(c)
@@ -1252,6 +1262,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             geglu_alpha,
             glu_clamp_max,
             glu_clamp_min,
+            situ_beta1,
+            situ_beta2,
             Int32(0) if self.use_streaming_signal_sched else None,
         ).launch(
             grid=grid,
@@ -1759,6 +1771,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         geglu_alpha: cutlass.Float32 = 1.702,
         glu_clamp_max: cutlass.Float32 = 7.0,
         glu_clamp_min: cutlass.Float32 = -7.0,
+        situ_beta1: cutlass.Float32 = 4.0,
+        situ_beta2: cutlass.Float32 = 25.0,
         release_zero_arg: Optional[Int32] = None,
     ):
         """
@@ -3093,12 +3107,13 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                         acc_vec_gate = tTR_rAcc_gate.load()
                         acc_vec_up = tTR_rAcc_up.load()
 
-                        # SwiGlu or GeGLU
                         tCompute = cute.make_rmem_tensor(acc_vec_gate.shape, self.acc_dtype)
                         if cutlass.const_expr(self.act_func == "geglu"):
                             self.geglu_act(tCompute, acc_vec_up, acc_vec_gate, _mProb_h, linear_offset, geglu_alpha)
                         elif cutlass.const_expr(self.act_func == "swiglu"):
                             self.swiglu_act(tCompute, acc_vec_up, acc_vec_gate, _mProb_h)
+                        elif cutlass.const_expr(self.act_func == "situglu"):
+                            self.situglu_act(tCompute, acc_vec_up, acc_vec_gate, _mProb_h, situ_beta1, situ_beta2)
 
                         #
                         # Generate amax

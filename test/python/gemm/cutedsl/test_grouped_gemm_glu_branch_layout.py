@@ -597,8 +597,8 @@ def check_glu_reference(problem, actual):
     ],
 )
 def test_gate_then_up_parameterized_activations(precision, activation, discrete, generate_c, vector_f32):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("gate_then_up geglu/situglu requires SM100/SM103")
+    if precision == "nvfp4" and torch.cuda.get_device_capability() == (10, 7):
+        pytest.skip("Rubin NVFP4 gate_then_up is limited to swiglu")
     problem = make_problem(f=128, counts=(256, 0, 256), precision=precision)
     options = problem[0]
     options.update(generate_c=generate_c, vector_f32=vector_f32, use_dynamic_sched=True)
