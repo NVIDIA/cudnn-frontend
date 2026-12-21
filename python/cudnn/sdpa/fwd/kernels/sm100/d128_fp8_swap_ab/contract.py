@@ -24,9 +24,9 @@ PACK_GQA_REQUIRES_DIVISIBLE = False
 # Sixteen chunks run as one non-portable cluster.
 CLUSTER_REDUCE_SPLITS = (2, 16)
 # The compute capabilities the form has run on. Another part of the line stays declined until a device run exists for it.
-CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0), (10, 3))
+CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0), (10, 3), (10, 7))
 # The parts whose paged D128 decode takes this tile past eight rows (d128_live_columns, d128_wide).
-PAGED_D128_CCS = ((10, 0), (10, 3))
+PAGED_D128_CCS = ((10, 0), (10, 3), (10, 7))
 # The form's head widths: whole warps of the epilogue (its range guard sits in front of a warp-collective load).
 CLUSTER_REDUCE_WIDTH_STEP = 32
 
@@ -40,7 +40,7 @@ def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False,
     outside it keeps its two-launch and unsplit plans."""
     lo, hi = CLUSTER_REDUCE_SPLITS
     if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
-        return "CLUSTER_K_REDUCE=1 on the FP8 swap-AB tile is verified on compute capability 10.0 and 10.3 only; it is unverified on this device"
+        return "CLUSTER_K_REDUCE=1 on the FP8 swap-AB tile is verified on compute capability 10.0, 10.3 and 10.7 only; it is unverified on this device"
     if tuple(d_shape) != (128, 128):
         return "CLUSTER_K_REDUCE=1 is implemented on the D128 FP8 swap-AB rendering"
     if not lo <= split_kv <= hi:
@@ -211,19 +211,30 @@ def live_columns(facts, knobs) -> int:
     return d128_live_columns(facts.s_q, _group(facts, knobs), facts.device_cc) or 8
 
 
-def geometry(facts, knobs) -> "Geometry":
+def geometry(facts, knobs, kind=None) -> "Geometry":
+    """The tile, live columns and residency of the plan for ``facts`` under ``knobs``, as a ``kind`` (an architecture's
+    Geometry; this contract's by default)."""
     tile = (_unit_columns(facts, knobs) or (16,))[0]
     resident = 0
     if padded_shape(facts) == (128, 128):
         split = (knobs.split_kv if knobs is not None else None) or 1
         units = d128_launch_units(facts.b, facts.h_q, _group(facts, knobs), facts.s_q, tile)
         resident = d128_wide_resident_ctas(tile, units, split, facts.device_sm_count, facts.s_kv)
-    return Geometry(d_flavor=padded_shape(facts)[0], live_columns=live_columns(facts, knobs), query_tile=tile, decode_q_tile=tile, resident_ctas=resident)
+    return (kind or Geometry)(
+        d_flavor=padded_shape(facts)[0], live_columns=live_columns(facts, knobs), query_tile=tile, decode_q_tile=tile, resident_ctas=resident
+    )
 
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
         return "swap-AB requires per-tensor FP8 covered by D64/D128 on SM100/SM103"
+    return unit_mismatch(facts, knobs)
+
+
+def unit_mismatch(facts, knobs):
+    """Why the tile does not serve ``facts`` under ``knobs`` inside an architecture's domain, or None: the graph semantics it
+    carries, the requested tile, the packed rows a unit holds and the in-launch reduction's domain. The SM100 / SM103 contract
+    (:func:`mismatch`) and the SM107 one share it."""
     if facts.thd or not (0 < facts.b <= 65535):
         return "swap-AB requires dense queries and batch in [1, 65535]"
     if facts.o_block_scale or facts.dtype_o not in (data_type.FP8_E4M3, data_type.FP8_E5M2, data_type.HALF, data_type.BFLOAT16):
@@ -243,7 +254,7 @@ def mismatch(facts, knobs):
     if group > 16:
         return "swap-AB packs a whole group into sixteen live softmax columns"
     if facts.has_paged_kv and facts.device_cc not in PAGED_D128_CCS:
-        return "paged swap-AB requires SM100 or SM103"
+        return "paged swap-AB requires SM100, SM103 or SM107"
     if padded_shape(facts) == (64, 64) and facts.has_paged_kv:
         if not (0 < facts.s_q <= 4 * (8 // group)):
             return "D64 swap-AB supports at most four eight-column token units"
@@ -252,7 +263,7 @@ def mismatch(facts, knobs):
         or (facts.has_paged_kv and padded_shape(facts) == (128, 128) and d128_live_columns(facts.s_q, group, facts.device_cc))
         or (facts.has_paged_kv and padded_shape(facts) == (128, 128) and d128_wide(facts.s_q * group, group, facts.device_cc))
     ):
-        return "swap-AB requires every live query row in eight columns (sixteen for paged D128 on SM100)"
+        return "swap-AB requires every live query row in eight columns (paged D128: d128_tile)"
     if knobs is not None and knobs.cluster_reduce:
         return cluster_reduce_decline(
             device_cc=facts.device_cc,

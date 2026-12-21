@@ -65,9 +65,9 @@ both are among the 46. Not covered: stored goldens (the
 tests compare bytes within one device), FP16 rows, a draft that crosses a 64-token block boundary and is dropped
 afterwards (refused), GB200 / GB300.
 
-### SM100 / SM103 paged D128 FP8 swap-AB past sixteen rows (2026-12-21 PT)
+### SM100 / SM103 / SM107 paged D128 FP8 swap-AB past sixteen rows (2026-12-21 PT)
 
-On cc 10.0 and 10.3 the paged D128 per-tensor FP8 swap-AB tile now takes more than sixteen packed query rows (G <= 16), on a tile the
+On cc 10.0, 10.3 and 10.7 the paged D128 per-tensor FP8 swap-AB tile now takes more than sixteen packed query rows (G <= 16), on a tile the
 row count names (`contract.d128_tile`), whatever the batch: the 32-column unit for 17-32 rows, the 64-row body for 33-64 rows
 and 32-column token units past 64. A 32-column launch whose CTAs fit one per SM, each over at most 2048 keys, is built for one
 CTA per SM with eight K/V stages instead of five. `test_wide_d128_swap_ab_replay_batch` (in `TestNativeFp8DecodeDeterminism`)
@@ -83,6 +83,7 @@ token units; each in-launch cell stores the two-launch form's O and Stats bytes.
 |---|---|---|
 | GB200 (cc 10.0, 152 SMs, 1200 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.8.1 | 106 passed, 6 skipped; 82 passed, 10 skipped; 59 passed, 6 skipped; 1182 passed, 3 skipped |
 | GB300 (cc 10.3, 152 SMs, 1400 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.8.1 | 106 passed, 6 skipped; 82 passed, 10 skipped; 59 passed, 6 skipped; 1172 passed, 13 skipped |
+| VR200 (cc 10.7, 212 SMs, 2300 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.8.1 | `test_sdpa_fp8_sm107.py`: 21 passed, 10 skipped (`-k PagedSwapAB`); 19 passed (`-k Fp8ClusterReduce`); 75 passed, 27 skipped (`-k "WholeGroup or D128Fp8 or Decode"`); planning set 1112 passed, 73 skipped |
 
 - **Checked:** fixed-input replay (4 repeats); a sequence alone and in batches of 3 to 513 (insertion, reordering,
   duplication) keeps its bytes; the 32-column orders cross the one- and two-CTA-per-SM builds (8 and 5 stages) with the same
@@ -97,6 +98,8 @@ pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "WholeGroup or Det
 pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_split_kv_heuristic.py \
   sdpa/frost/test_sdpa_fwd_heuristics.py sdpa/frost/test_sdpa_fwd_placement.py \
   sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py sdpa/frost/test_sdpa_fwd_small_fp8_implementation_contract.py
+# cc 10.7
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py -k "PagedSwapAB or Fp8ClusterReduce or WholeGroup or D128Fp8 or Decode"
 ```
 
 ### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)

@@ -514,8 +514,15 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
         override=True,
     )
     mod = loaded[-1]
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import d128_tile
+
+    # cc 10.7 runs a paged D128 group on the swap-AB tile wherever its packed rows fit a unit (contract.d128_tile).
+    rubin_unit = d128_tile(sq * group, group, (10, 7)) if rubin and d == 128 else None
     if swap:
         _assert_decode(mod)
+    elif rubin_unit is not None:
+        assert mod.__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py"), mod.__file__
+        assert mod.N_Q == rubin_unit[0]
     else:
         body = f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
         body = "sm107/d128_fp8_multi_q" if rubin else "sm100/d256_fp8_single_q" if d == 256 else body

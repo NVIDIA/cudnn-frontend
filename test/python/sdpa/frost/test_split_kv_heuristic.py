@@ -1848,11 +1848,12 @@ def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeyp
 
 
 # Recorded split x reduction-form ladders of the paged FP8 D128 swap-AB tile's 16- and 32-column units (GB200 and GB300, 152
-# SMs): every cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch. SM100_FP8_SWAP_AB_CTA_COST
-# was fitted on the GB200 cells. Bounds sit above the model's regret (geomean 1.004 / 1.005, worst 1.10).
+# SMs; Rubin, 212 SMs): every cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch.
+# SM100_FP8_SWAP_AB_SPLIT_COSTS was fitted on the GB200 cells, SM107_FP8_SWAP_AB_SPLIT_COSTS on the Rubin ones. Bounds sit
+# above the models' regret (geomean 1.004 / 1.005 / 1.010, worst 1.25).
 _D128_SWAP_SPLIT_LADDERS = "swap_split_ladders_sm100_fp8_d128.json"
 _D128_SWAP_SPLIT_GEOMEAN_BOUND = 1.02
-_D128_SWAP_SPLIT_CELL_BOUND = 1.12
+_D128_SWAP_SPLIT_CELL_BOUND = {(10, 0): 1.12, (10, 3): 1.12, (10, 7): 1.3}
 
 
 @pytest.mark.cpu_only_test
@@ -1874,12 +1875,13 @@ def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders():
     for c in cells:
         facts = _fp8_paged_decode(dict(c, d=128))
         plan = next(p for p in H.recommend("A", facts, offered) if not is_backend_block(p))
-        assert plan.engine_id == offered["sdpa_fwd_sm100_d128_fp8_swap_ab"], (c, plan)
+        arch = "sm107" if tuple(c["cc"]) == (10, 7) else "sm100"
+        assert plan.engine_id == offered[f"sdpa_fwd_{arch}_d128_fp8_swap_ab"], (c, plan)
         key = f"{plan.knobs.split_kv or 1}{'c' if plan.knobs.cluster_reduce else ''}"
         assert key in c["us"], (c, key)
         regret = c["us"][key] / min(c["us"].values())
         by_cc.setdefault(tuple(c["cc"]), []).append(regret)
-        if regret > _D128_SWAP_SPLIT_CELL_BOUND:
+        if regret > _D128_SWAP_SPLIT_CELL_BOUND[tuple(c["cc"])]:
             over.append((round(regret, 3), key, c))
     assert not over, over
     for cc, regrets in by_cc.items():
@@ -1915,15 +1917,15 @@ def test_sm100_fp8_d128_swap_split_cost_orders_by_its_terms():
     """The swap-AB split model's cost grows with the CTAs an SM runs in turn and with the reduction it adds: an in-launch split
     costs less than the same split over two launches, a deeper split of a launch already past one CTA per SM costs more, and
     an unsplit launch pays no reduction."""
-    from cudnn.sdpa.fwd.heuristics import sm100_fp8_swap_ab_split_cost
+    from cudnn.sdpa.fwd.heuristics import SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS, fp8_swap_ab_split_cost
 
-    for q_tile, live in ((16, 8), (16, 16), (32, 16)):
-        geometry = dict(kv_tiles=128, q_tile=q_tile, live=live, sm_count=152)
+    for (q_tile, live), costs in ((key, c) for c in (SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS) for key in c.cta):
+        geometry = dict(costs=costs, kv_tiles=128, q_tile=q_tile, live=live, sm_count=152)
         for split in (2, 4, 8, 16):
-            fold, combine = (sm100_fp8_swap_ab_split_cost(split, units=4, in_launch=f, **geometry) for f in (True, False))
+            fold, combine = (fp8_swap_ab_split_cost(split, units=4, in_launch=f, **geometry) for f in (True, False))
             assert fold < combine, (q_tile, split)
-        assert sm100_fp8_swap_ab_split_cost(1, units=4, in_launch=True, **geometry) == sm100_fp8_swap_ab_split_cost(1, units=4, in_launch=False, **geometry)
-        full = [sm100_fp8_swap_ab_split_cost(s, units=256, in_launch=False, **geometry) for s in (1, 2, 4, 8)]
+        assert fp8_swap_ab_split_cost(1, units=4, in_launch=True, **geometry) == fp8_swap_ab_split_cost(1, units=4, in_launch=False, **geometry)
+        full = [fp8_swap_ab_split_cost(s, units=256, in_launch=False, **geometry) for s in (1, 2, 4, 8)]
         assert full == sorted(full), (q_tile, full)
 
 

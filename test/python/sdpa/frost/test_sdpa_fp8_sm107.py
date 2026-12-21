@@ -172,6 +172,29 @@ class TestNativeFp8PagedSwapAB:
     test_golden = staticmethod(_determinism.test_golden)
     test_warm_refill = staticmethod(_determinism.test_warm_refill)
     test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
+    test_sixteen_live_swap_ab_replay_batch = staticmethod(_determinism.test_sixteen_live_swap_ab_replay_batch)
+    test_wide_d128_swap_ab_replay_batch = staticmethod(_determinism.test_wide_d128_swap_ab_replay_batch)
+    test_nonpositive_descale_swap_ab = staticmethod(_determinism.test_nonpositive_descale_swap_ab)
+
+
+@requires_rubin
+class TestFp8ClusterReduce:
+    """The shared FP8 swap-AB tile's in-launch reduction (CLUSTER_K_REDUCE) on cc 10.7: one cell of each form, batch invariance
+    and replay."""
+
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
+    test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
+
+
+@requires_rubin
+@pytest.mark.L1
+class TestFp8ClusterReduceSweep:
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_fp8_reduction_matches_reference_and_two_launch_bytes)
+    test_byte_identity_element_budget = staticmethod(_checks.test_fp8_byte_identity_element_budget)
 
 
 @requires_rubin

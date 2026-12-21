@@ -816,6 +816,13 @@ def test_d128_batch_invariance_and_replay(split):
 
 
 FP8_SWAP_AB = "sdpa_fwd_sm100_d128_fp8_swap_ab"
+# The SM107 engine of the same tile.
+FP8_SWAP_AB_SM107 = "sdpa_fwd_sm107_d128_fp8_swap_ab"
+
+
+def _fp8_swap_ab_engine():
+    """The FP8 swap-AB engine of the device's architecture."""
+    return FP8_SWAP_AB_SM107 if torch.cuda.get_device_capability() == (10, 7) else FP8_SWAP_AB
 
 
 class Fp8Runner(Runner):
@@ -889,7 +896,7 @@ def _fp8_graph(runner, order, knobs):
         pack[st] = stats
     g.validate()
     g.build_operation_graph()
-    g.create_execution_plan(next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[FP8_SWAP_AB], knobs)
+    g.create_execution_plan(next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_fp8_swap_ab_engine()], knobs)
     return g, pack, t
 
 
@@ -904,7 +911,7 @@ def _fp8_run(runner, order, split, reduce, tile_m=16):
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     name = g.get_plan_name_at_index(0)
-    assert FP8_SWAP_AB in name and ("CLUSTER_K_REDUCE=1" in name) == bool(reduce), name
+    assert _fp8_swap_ab_engine() in name and ("CLUSTER_K_REDUCE=1" in name) == bool(reduce), name
     return snapshot(runner.check(t, f"FP8 split {split}, in-launch={reduce}"))
 
 
@@ -931,7 +938,7 @@ FP8_CELLS = {
     "q10-h8x1-s2-page16-tile32-token-units": dict(s_q=10, heads=(8, 1), split=2, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
 }
 # The parts the FP8 swap-AB tile's in-launch reduction is verified on.
-FP8_CCS = ((10, 0), (10, 3))
+FP8_CCS = ((10, 0), (10, 3), (10, 7))
 FP8_SMOKE = "q1-h8x1-s4-page16"
 
 

@@ -2066,12 +2066,18 @@ def _run_graph_fp8(
             from cudnn.sdpa.fwd.kernels.sm100.small_fp8_contract import in_domain
             from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
 
+            from cudnn.sdpa.fwd.heuristics import select_sm107_small_fp8_geometry
+            from cudnn.sdpa.fwd.kernels.sm107.small_fp8_contract import in_domain as in_rubin_domain
+
             facts = graph_analyzer.analyze(g)
-            if in_domain(facts):
+            if in_domain(facts) or in_rubin_domain(facts):
                 # Fixture arguments describe a legacy body choice. Resolve them once,
                 # then create/replay the canonical fixed implementation record.
                 knobs = replace(knobs, tile_m=128)
-                geometry = SwapAB(d_flavor=d) if explicit_swap_ab == 1 else select_sm100_small_fp8_geometry(facts, knobs)
+                if in_rubin_domain(facts):
+                    geometry = select_sm107_small_fp8_geometry(facts, knobs)
+                else:
+                    geometry = SwapAB(d_flavor=d) if explicit_swap_ab == 1 else select_sm100_small_fp8_geometry(facts, knobs)
                 knobs = geometry.canonical_knobs(knobs)
                 engine_id = family_for(g).offered_ids()[geometry.implementation]
         g.create_execution_plan(engine_id, knobs.to_public())

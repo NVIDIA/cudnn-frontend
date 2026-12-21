@@ -107,10 +107,12 @@ def test_knob_is_a_public_zero_one_knob_that_an_unset_record_does_not_carry():
 
 
 def test_only_the_split_decode_rows_carry_the_form():
-    """The capability domain: the D256 swap-AB, D128 single-Q, D128 FP8 swap-AB and batch-invariant swap-AB rows have True,
-    and every other row declines a request with the same reason."""
+    """The capability domain: the D256 swap-AB, D128 single-Q, D128 FP8 swap-AB (SM100 and SM107) and batch-invariant swap-AB
+    rows have True, and every other row declines a request with the same reason."""
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import NAME as RUBIN_FP8_SWAP_AB
+
     with_form = {s.name for s in engines.ENGINE_SPECS if True in s.capabilities.cluster_reduces}
-    assert with_form == {SWAP_AB, single_q.NAME, fp8_swap_ab.NAME, "sdpa_fwd_sm100_bi_swap", "sdpa_fwd_sm107_bi_swap"}
+    assert with_form == {SWAP_AB, single_q.NAME, fp8_swap_ab.NAME, RUBIN_FP8_SWAP_AB, "sdpa_fwd_sm100_bi_swap", "sdpa_fwd_sm107_bi_swap"}
     assert all(False in s.capabilities.cluster_reduces for s in engines.ENGINE_SPECS)
     request = SdpaFwdKnobs(split_kv=4, cluster_reduce=True)
     for spec in engines.ENGINE_SPECS:
@@ -847,7 +849,7 @@ def _fp8_request(**knobs):
 @pytest.mark.parametrize(
     "kwargs,reason",
     [
-        (dict(device_cc=(10, 7)), "verified on compute capability 10.0 and 10.3 only"),
+        (dict(device_cc=(10, 9)), "verified on compute capability 10.0, 10.3 and 10.7 only"),
         (dict(d_shape=(64, 64)), "D128 FP8 swap-AB rendering"),
         (dict(split_kv=1), "2 to 16"),
         (dict(split_kv=17), "2 to 16"),
@@ -940,7 +942,7 @@ def test_fp8_rule_follows_the_recorded_rows(monkeypatch):
         sel = [heur.fused_selected(fp8_facts(b=b, device_sm_count=sm), k, fp8_swap_ab.NAME) for b in (1, units, units + 1)]
         assert sel == [True, True, False], (sm, split)
         assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=132), k, fp8_swap_ab.NAME)
-        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 7), device_sm_count=sm), k, fp8_swap_ab.NAME)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 9), device_sm_count=sm), k, fp8_swap_ab.NAME)
         assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=sm, amax_o_t=object()), k, fp8_swap_ab.NAME)
     monkeypatch.setattr(heur, "FUSED_FP8_SWAP_AB_UNIT_BOUND", {})
     for cell in FP8_GRID[::7]:
