@@ -68,6 +68,7 @@ import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
 from cutlass._mlir.dialects import arith
 
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16
 from cudnn.sdpa.bwd.config_sm120 import DEFAULT_TILES, ROW_ROUND, SUPPORTED_HEAD_DIMS, TemplateParams, padded_head_dims, validate_params
 from cudnn.sdpa.bwd.kernels.sm120._common import (
@@ -599,6 +600,11 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         v_mbar = tma_mbar.subview(1)
         q_full = tma_mbar.subview(2)  # Q_STAGES barriers
         do_full = tma_mbar.subview(4)  # DO_STAGES barriers
+        # Barriers 3, 4 and 5 pair the producer warp with the 8 compute warps
+        # at distinct instructions (subset barriers -> unaligned barrier.sync).
+        # Compute warps issue fence.proxy.async.shared::cta before releasing
+        # sQ/sdO back to TMA refill (Rule 11 async-proxy alternative).
+        # Barriers 1, 2 and 6 stay compute-only aligned bar.sync.
 
         # Initialize TMA mbarriers and sync before role-local index/pointer setup
         # so scalar state does not cross barrier_cta_sync(0) and setmaxregister.
@@ -619,8 +625,12 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync(0)
 
-        if warp == self.load_warp_id:
+        # Service warpgroup (warps 8..11) releases registers at one collective
+        # site before branching into loader vs unused warps (SDPA Rule S13).
+        if warp >= self.load_warp_id:
             prims.setmaxregister(24, prims.SetMaxRegisterAction.DECREASE)
+
+        if warp == self.load_warp_id:
             kv_block, q_head, batch = cute.arch.block_idx()
             kv_base = kv_block * KV_TILE
             kv_head = q_head // GROUP
@@ -669,7 +679,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                 while not prims.mbarrier_try_wait_parity(do_full.subview(do_stage), do_phase):
                     pass
                 # Loop-top: stage load_step ready AND load_step-1 consumed.
-                cute.arch.barrier(barrier_id=3, number_of_threads=288)
+                named_barrier_sync_unaligned(3, 288)
                 next_q_block = q_block_max - 2 - load_step
                 if cutlass.const_expr(Q_STAGES == 2):
                     # prefetch the next iteration's Q into the other buffer
@@ -700,14 +710,14 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         )
                 if cutlass.const_expr(DO_STAGES == 1):
                     # Post-GEMM3 (dV += P^T*dO): every consumer is done with sdO.
-                    cute.arch.barrier(barrier_id=4, number_of_threads=288)
+                    named_barrier_sync_unaligned(4, 288)
                     if load_step + 1 < num_q_blocks:
                         if prims.elect_sync():
                             prims.mbarrier_arrive_expect_tx(do_full, Q_TILE * D_V * io_dtype.bytes)
                         self.load_tma_tile(sdO, tma_do_desc, do_full, batch, q_head, next_q_block * Q_TILE, rows=Q_TILE, cols=D_V)
                 if cutlass.const_expr(Q_STAGES == 1):
                     # Post-GEMM5 (dK += dS^T*Q): every consumer is done with sQ.
-                    cute.arch.barrier(barrier_id=5, number_of_threads=288)
+                    named_barrier_sync_unaligned(5, 288)
                     if load_step + 1 < num_q_blocks:
                         if prims.elect_sync():
                             prims.mbarrier_arrive_expect_tx(q_full, Q_TILE * D_QK * io_dtype.bytes)
@@ -860,7 +870,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                     # before this iteration's pack overwrites it.
                     if warp == 0:
                         prims.cp_async_bulk_wait_group(0, read=True)
-                cute.arch.barrier(barrier_id=3, number_of_threads=288)
+                named_barrier_sync_unaligned(3, 288)
                 if cutlass.const_expr(self.seq_q_lens_present):
                     # Q/dO rows past seq_len_q[b] (only in the first, highest
                     # block) are unread data; zero them before dK += dS^T*Q and
@@ -1160,9 +1170,10 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                     )
 
                 if cutlass.const_expr(DO_STAGES == 1):
-                    # GEMM3 is the final dO consumer; this rendezvous lets
-                    # the producer refill the single dO buffer.
-                    cute.arch.barrier(barrier_id=4, number_of_threads=288)
+                    # GEMM3 is the final dO consumer; fence generic-proxy reads
+                    # before releasing the single dO buffer to TMA refill.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    named_barrier_sync_unaligned(4, 288)
 
                 # Deterministic relay turn for this q-tile: the dQ adds of a
                 # (batch, head, q-tile) happen in ascending kv-tile order.
@@ -1198,7 +1209,8 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         io_dtype=io_dtype,
                     )
                     if cutlass.const_expr(Q_STAGES == 1):
-                        cute.arch.barrier(barrier_id=5, number_of_threads=288)
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        named_barrier_sync_unaligned(5, 288)
                     # Reload LSE and delta for the next (lower) m-block behind
                     # the dS workspace stores draining (the loop-top delta
                     # load would expose its gmem latency).
@@ -1242,7 +1254,8 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         DK_COLS=DK_COLS,
                         io_dtype=io_dtype,
                     )
-                    cute.arch.barrier(barrier_id=5, number_of_threads=288)
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    named_barrier_sync_unaligned(5, 288)
                     _bwd_gemm4_dq(
                         acc_dq,
                         sdS,
@@ -1356,6 +1369,10 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         io_dtype=io_dtype,
                     )
 
+                if cutlass.const_expr(Q_STAGES == 2 or DO_STAGES == 2):
+                    # Order generic-proxy sQ/sdO reads before the next loop-top
+                    # barrier 3 releases double-buffered stages to TMA prefetch.
+                    cute.arch.fence_proxy("async.shared", space="cta")
                 math_step += 1
 
             if cutlass.const_expr(self.det_2k):
@@ -1461,8 +1478,6 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                                 tile_ptr(sdV, row, col, chunk_elems=CHUNK_ELEMS, rows=KV_TILE),
                                 dv_ws_ptr + base_v + wide_index(row, dv_ws) * dv_seq_stride + col,
                             )
-        else:
-            prims.setmaxregister(24, prims.SetMaxRegisterAction.DECREASE)
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 

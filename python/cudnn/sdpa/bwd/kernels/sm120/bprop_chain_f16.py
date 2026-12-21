@@ -22,6 +22,7 @@ import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
 
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cudnn.sdpa.bwd.config_sm120 import ROW_ROUND
 from cudnn.sdpa.bwd.kernels.sm120._common import (
     wide_index,
@@ -213,7 +214,9 @@ class SM120DetDqGemmKernel:
             ready = cutlass.Int32(1)
             done = cutlass.Int32(0)
             while done < num_kv_blocks:
-                cute.arch.barrier(barrier_id=2, number_of_threads=self.threads_pipeline)
+                # Producer and compute warps hit barrier 2 at distinct sites
+                # (subset barrier -> unaligned barrier.sync).
+                named_barrier_sync_unaligned(2, self.threads_pipeline)
                 if ready < num_kv_blocks:
                     if ready >= STAGES:
                         self.load_stage(sK, sDS, tma_mbar, tma_k_desc, tma_ds_desc, batch, kv_head, q_head, ready % STAGES, ready * KV_TILE, q_base)
@@ -242,7 +245,7 @@ class SM120DetDqGemmKernel:
                 stage = kv_block % STAGES
                 sK_stage = sK.subview(stage * self.k_tile_elems)
                 sDS_stage = sDS.subview(stage * self.ds_tile_elems)
-                cute.arch.barrier(barrier_id=2, number_of_threads=self.threads_pipeline)
+                named_barrier_sync_unaligned(2, self.threads_pipeline)
                 if kv_block < num_kv_blocks_warp:
                     for k_chunk in cutlass.range_constexpr(KV_CHUNKS):
                         a_frag = load_a_frag(sDS_stage, k_chunk, row0, lane, rows=Q_TILE, chunk_elems=DS_CHUNK_ELEMS)
@@ -259,6 +262,9 @@ class SM120DetDqGemmKernel:
                             lane=lane,
                             ab_dtype=io_dtype,
                         )
+                # Order generic-proxy sK/sDS reads before barrier 2 releases
+                # the stage to TMA refill on the next iteration (Rule 11).
+                cute.arch.fence_proxy("async.shared", space="cta")
                 kv_block += 1
 
             if cutlass.const_expr(self.use_pdl):
