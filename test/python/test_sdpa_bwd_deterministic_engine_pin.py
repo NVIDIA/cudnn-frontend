@@ -120,6 +120,8 @@ class BackwardGraph:
             stats=self.stats,
             attn_scale=1.0 / math.sqrt(d),
             use_deterministic_algorithm=True,
+            # The pin belongs to the composite backward; AUTO may hand these graphs to the unified engine.
+            implementation=cudnn.attention_implementation.COMPOSITE,
             **_mask_kwargs(case),
         )
         for t in (self.dQ, self.dK, self.dV):
