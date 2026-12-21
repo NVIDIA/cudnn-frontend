@@ -181,9 +181,9 @@ arbitrary user callbacks.
 | `dense_indexer_kl_forward`, `use_kf=False` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unverified | SM100: Replay only; SM103: Replay only | Unverified |
 | `dense_indexer_kl_forward`, `use_kf=True` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
 | `qsa_select_forward` with `deterministic=True` | fprop only | BF16, FP16, E4M3 | Not guaranteed for slot order. Selected (block ID, score) pairs matched bitwise on the tested WGMMA chunks. | BF16 and E4M3 unverified, FP16 unsupported | BF16 and E4M3 unverified, FP16 unsupported |
-| `qsa_forward` | fprop | BF16, FP16 | Replay only | Replay only | Replay only |
-| `qsa_backward`, `qsa_indexed_backward` | bprop | BF16, FP16 | Replay only | Replay only | Replay only |
-| `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | fprop, bprop | BF16, FP16 | Replay only | Replay only | Unsupported |
+| `qsa_forward`, `qsa_indexed_forward` | fprop | BF16, FP16 | Replay only | SM100: Replay only, SM103: Unverified | Unverified |
+| `qsa_backward`, `qsa_indexed_backward` | bprop | BF16, FP16 | Replay only | SM100: Replay only, SM103: Unverified | Unverified |
+| `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | fprop, bprop | BF16, FP16 | Replay only | SM100: Replay only, SM103: Unverified | Unsupported |
 | `deco_attention_forward` (experimental) | fprop | NVFP4 Q'/K' (E4M3 scale per 16), E4M3 V, BF16 O; `deco_attention_prepare_forward` not covered | Unsupported | Supported on SM100 and SM103 for the tested configurations ([DeCo attention forward](../../test/python/determinism_goldens/README.md#deco-attention-forward-2026-12-09-pt)) | Unsupported |
 | `CSA.csa_compressor_forward_wrapper` | fprop | BF16 output; FP32 APE | Unverified | Replay only | Unverified |
 | `CSA.csa_compressor_backward_wrapper` (`deterministic=True`) | bprop | BF16 dKV/dScore; FP32 dAPE | Unverified | Supported | Unverified |
@@ -1213,7 +1213,7 @@ for replay, batch-invariance, and stress-test results.
   SM100-family D512 and D576 plans can also write FP32 dKV.
   The output dtype preserves the selected accumulation order.
 - QSA backward (`qsa_backward`, `qsa_indexed_backward`): set
-  `deterministic=True`. `dq`, `dk` and `dv` then repeat for fixed inputs and a
+  `deterministic=True` and reuse the forward `out` and `lse`. `dq`, `dk` and `dv` then repeat for fixed inputs and a
   fixed packed layout: every FP32 accumulation adds in an order the layout
   fixes. The bytes change with the packed layout (key tiles, query groups,
   query ranges and KV passes are positions in the packed buffer), with
