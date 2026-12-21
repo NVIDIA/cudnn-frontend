@@ -573,12 +573,24 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
             model.block(x, cu, *model.weights, **{**good, name: wrong})
     with pytest.raises(NotImplementedError, match="forward only"):
         model.block(x.clone().requires_grad_(True), cu, *model.weights, **good)
-    wide = torch.randn(2, 6, V, K, device=device)[::2]
-    held, cu1 = wide.clone(), torch.tensor([0, 330], dtype=torch.int32, device=device)
-    one_row = span_carry(model, 1)
-    with pytest.raises(ValueError, match="state"):
-        model.block(x, cu1, *model.weights, state=wide, conv_state=one_row[1], positions=positions[:1], open_piece=one_row[2])
-    assert bits_equal(wide, held), "a one-row state with a row stride of two rows is refused unwritten"
+    cu1 = torch.tensor([0, 330], dtype=torch.int32, device=device)
+    for name, index in (("state", 0), ("conv_state", 1), ("open_piece", 2), ("positions", 3)):
+        for with_saved in (False, True):
+            one_row = [*span_carry(model, 1), positions[:1].clone()]
+            one_row[2].fill_(4.0)
+            wide = torch.cat([one_row[index], one_row[index]])[::2]
+            rows = dict(zip(("state", "conv_state", "open_piece", "positions"), one_row)) | {name: wide}
+            held = [t.clone() for t in rows.values()]
+            out = torch.full((330, 6 * V), 9, dtype=torch.bfloat16, device=device)
+            saved = saved_record(6, 330, device, fill=7) if with_saved else None
+            with pytest.raises(ValueError, match=f"{name} of a span call must be a contiguous"):
+                model.block(x, cu1, *model.weights, **rows, out=out, **({"saved": saved} if with_saved else {}))
+            assert all(
+                torch.equal(t, h) for t, h in zip(rows.values(), held)
+            ), f"a one-row {name} with a row stride of two rows is refused, the carry unwritten"
+            assert bool((out == 9).all()), name
+            if with_saved:
+                assert all(bool((getattr(saved, field.name) == 7).all()) for field in entry.dataclasses.fields(saved)), name
     shared = torch.zeros(piece.numel() + state.numel(), device=device)
     with pytest.raises(ValueError):
         model.block(
