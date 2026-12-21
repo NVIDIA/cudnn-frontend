@@ -3227,13 +3227,24 @@ slot; and any element beyond the cap. One wrong output byte of one head at every
 prints the state's rms ratio (the rms of the difference over the rms of the reference state, at the worst call) as a second
 view of the same comparison; it is printed, not gated.
 
-The reference rounds each value of the step to bf16 once from its fp64 value -- the SiLU of the conv, the gate logits, the
-rows in front of the gated norm, the gated norm (`model_samples/providers/torch_ref.py`: `round_bf16`). A cast of an fp64
-tensor to bf16 goes through fp32: a value within half an fp32 unit of the midpoint of two bf16 values becomes that midpoint
-there and then takes the even neighbour, whichever side it stood on. A difference of that kind would be the reference's
-own rounding, not the kernel's, so the step's reference does not make it. The twin of a prompt pass on its entries
-rounds the SiLU of its conv and its gated norm the same way (`gdn_conv_rows`, `GdnPromptEntries.normed_of`): a pass is
-held against decode steps, so both sides round a value alike.
+The reference rounds three values of the step to bf16 once from their fp64 value -- the gate logits, the rows in front of
+the gated norm, the gated norm (`model_samples/providers/torch_ref.py`: `round_bf16`). A cast of an fp64 tensor to bf16
+goes through fp32: a value within half an fp32 unit of the midpoint of two bf16 values becomes that midpoint there and
+then takes the even neighbour, whichever side it stood on. A difference of that kind would be the reference's own
+rounding, not the kernel's, so the step's reference does not make it at those three.
+
+The SiLU of the conv is the exception: it takes two roundings, because the kernel's value goes through fp32 on its way
+to bf16. The kernel sums the four rounded products in fp32, holds the SiLU as an fp32 value and rounds that value to
+bf16. The reference evaluates the SiLU in its accumulation precision, as it evaluates every value, rounds that value to
+fp32 and the fp32 value to bf16 (`silu_rounded_to_fp32`, in `gdn_conv`): the same two roundings in the same order. At
+this value the difference between one rounding and two is not a rare accident. A sum of four bf16 values is often
+exactly the midpoint of two bf16 values, and from a sum of 17 on the SiLU lies less than half an fp32 unit under its
+argument: the fp32 value is that midpoint and takes the even neighbour, where a single rounding of the fp64 value takes
+the lower one -- at every such sum of every step. A bf16 step at such a value is 0.125 or more, and an element of a key
+or a value that differs by it moves whole rows of the state through the delta rule, by far more than the 1e-4 the band
+counts its share at. A reference with a single rounding there would hold the kernel to a value fp32 cannot hold. The
+twin of a prompt pass on its entries rounds the SiLU of its conv the same way (`gdn_conv_rows`) and its gated norm once
+(`GdnPromptEntries.normed_of`): a pass is held against decode steps, so both sides round a value alike.
 
 The gate + quantise entry is not compared with the reference chain of its block but with its twin, the same gate
 written at the kernel's rounding points (`model_samples/providers/torch_ref.py`: `GateQuantizeQuotient`). The reference
