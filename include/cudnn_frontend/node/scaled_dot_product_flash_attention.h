@@ -2445,22 +2445,19 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
                 has_input(input_names::CU_SEQ_LEN_Q) ? attributes.inputs[input_names::CU_SEQ_LEN_Q] : nullptr;
 
             // As a compile-time constant the backend sees the -inf mask fill when it builds the plan and can apply the
-            // masks after the softmax stats subtraction (cuDNN 9.29: earlier backends read a by-value fill only from
-            // the variant pack, which has no entry for a compile-time constant).
-            bool const backend_binds_constant_fill = detail::get_backend_version() >= 92900;
-            subgraph_output =
-                attn::score_modifiers::sliding_window_mask(subgraph,
-                                                           subgraph_output,
-                                                           attributes.diagonal_alignment,
-                                                           attributes.left_bound,
-                                                           attributes.right_bound,
-                                                           s_q,
-                                                           s_kv,
-                                                           s_q_ptr,
-                                                           s_kv_ptr,
-                                                           cu_s_q_ptr,
-                                                           cu_s_kv_ptr,
-                                                           /*compile_time_fill=*/backend_binds_constant_fill);
+            // masks after the softmax stats subtraction.
+            subgraph_output = attn::score_modifiers::sliding_window_mask(subgraph,
+                                                                         subgraph_output,
+                                                                         attributes.diagonal_alignment,
+                                                                         attributes.left_bound,
+                                                                         attributes.right_bound,
+                                                                         s_q,
+                                                                         s_kv,
+                                                                         s_q_ptr,
+                                                                         s_kv_ptr,
+                                                                         cu_s_q_ptr,
+                                                                         cu_s_kv_ptr,
+                                                                         /*compile_time_fill=*/true);
         }
 
         if (subgraph) {
@@ -2481,10 +2478,10 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
         CUDNN_FRONTEND_UNUSED(operations);
         CUDNN_FE_LOG_LABEL("INFO: Building UnifiedSDPABackwardNode operations " << attributes.name << " ");
         auto cudnn_ver_error =
-            error_t{error_code_t::GRAPH_NOT_SUPPORTED, "Unified SDPA backward node requires cuDNN 9.17.0"};
+            error_t{error_code_t::GRAPH_NOT_SUPPORTED, "Unified SDPA backward node requires cuDNN 9.30.0"};
 
-#if (CUDNN_VERSION >= 91700)
-        NV_CUDNN_FE_DYNAMIC_CHECK_CUDNN_BACKEND_VERSION(91700, cudnn_ver_error);
+#if (CUDNN_VERSION >= 93000)
+        NV_CUDNN_FE_DYNAMIC_CHECK_CUDNN_BACKEND_VERSION(93000, cudnn_ver_error);
         auto unified_sdpa_bwd_operation =
             make_shared_backend_pointer((cudnnBackendDescriptorType_t)CUDNN_BACKEND_OPERATION_SDPA_BWD_DESCRIPTOR);
 
@@ -2531,28 +2528,14 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
         CHECK_CUDNN_FRONTEND_ERROR(
             set_tensor_desc(attributes.inputs, input_names::SEQ_LEN_KV, CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_KVDESC));
 
-        // Cumulative sequence lengths (cu_seqlens, b + 1 entries per side); the unified backward needs cuDNN 9.29.0.
-        if (has_input(input_names::CU_SEQ_LEN_Q) || has_input(input_names::CU_SEQ_LEN_KV)) {
-            auto v929_error =
-                error_t{error_code_t::GRAPH_NOT_SUPPORTED,
-                        "Cumulative sequence lengths in the unified SDPA backward node require cuDNN 9.29.0"};
-#if (CUDNN_VERSION >= 92900)
-            NV_CUDNN_FE_DYNAMIC_CHECK_CUDNN_BACKEND_VERSION(92900, v929_error);
-            CHECK_CUDNN_FRONTEND_ERROR(set_tensor_desc(
-                attributes.inputs, input_names::CU_SEQ_LEN_Q, CUDNN_ATTR_OPERATION_SDPA_BWD_CU_SEQ_LEN_QDESC));
-            CHECK_CUDNN_FRONTEND_ERROR(set_tensor_desc(
-                attributes.inputs, input_names::CU_SEQ_LEN_KV, CUDNN_ATTR_OPERATION_SDPA_BWD_CU_SEQ_LEN_KVDESC));
-#else
-            return v929_error;
-#endif
-        }
+        // Cumulative sequence lengths (cu_seqlens, b + 1 entries per side).
+        CHECK_CUDNN_FRONTEND_ERROR(set_tensor_desc(
+            attributes.inputs, input_names::CU_SEQ_LEN_Q, CUDNN_ATTR_OPERATION_SDPA_BWD_CU_SEQ_LEN_QDESC));
+        CHECK_CUDNN_FRONTEND_ERROR(set_tensor_desc(
+            attributes.inputs, input_names::CU_SEQ_LEN_KV, CUDNN_ATTR_OPERATION_SDPA_BWD_CU_SEQ_LEN_KVDESC));
 
         // Dropout: the backward regenerates the forward's Philox mask from the same seed / offset.
         if (attributes.dropout_probability.has_value() && attributes.dropout_probability.value() != 0.0f) {
-            auto v929_error = error_t{error_code_t::GRAPH_NOT_SUPPORTED,
-                                      "Dropout in the unified SDPA backward node requires cuDNN 9.29.0"};
-#if (CUDNN_VERSION >= 92900)
-            NV_CUDNN_FE_DYNAMIC_CHECK_CUDNN_BACKEND_VERSION(92900, v929_error);
             float dropout_prob = attributes.dropout_probability.value();
             _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(unified_sdpa_bwd_operation->get_backend_descriptor(),
                                                            CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_PROBABILITY,
@@ -2563,35 +2546,17 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
                 set_tensor_desc(attributes.inputs, input_names::Seed, CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC));
             CHECK_CUDNN_FRONTEND_ERROR(set_tensor_desc(
                 attributes.inputs, input_names::Offset, CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_OFFSET_DESC));
-#else
-            return v929_error;
-#endif
         }
 
         // dBias: gradient of the additive bias in the score-modifier subgraph.
-        if (has_output(output_names::dBias)) {
-            auto v929_error = error_t{error_code_t::GRAPH_NOT_SUPPORTED,
-                                      "dBias in the unified SDPA backward node requires cuDNN 9.29.0"};
-#if (CUDNN_VERSION >= 92900)
-            NV_CUDNN_FE_DYNAMIC_CHECK_CUDNN_BACKEND_VERSION(92900, v929_error);
-            CHECK_CUDNN_FRONTEND_ERROR(
-                set_tensor_desc(attributes.outputs, output_names::dBias, CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC));
-#else
-            return v929_error;
-#endif
-        }
+        CHECK_CUDNN_FRONTEND_ERROR(
+            set_tensor_desc(attributes.outputs, output_names::dBias, CUDNN_ATTR_OPERATION_SDPA_BWD_DBIAS_DESC));
 
-        // Sink token, packed token totals and the score-modifier subgraph need cuDNN 9.21.0.
+        // Sink token, packed token totals and the score-modifier subgraph.
         bool const has_sink = has_input(input_names::SINK_TOKEN) || has_output(output_names::DSINK_TOKEN);
         bool const has_max_total =
             attributes.max_total_seq_len_q.has_value() || attributes.max_total_seq_len_kv.has_value();
         if (has_sink || has_max_total || subgraph) {
-            auto v921_error = error_t{error_code_t::GRAPH_NOT_SUPPORTED,
-                                      "Sink token, max_total_seq_len or a score-modifier subgraph in the unified SDPA "
-                                      "backward node require cuDNN 9.21.0"};
-#if (CUDNN_VERSION >= 92100)
-            NV_CUDNN_FE_DYNAMIC_CHECK_CUDNN_BACKEND_VERSION(92100, v921_error);
-
             CHECK_CUDNN_FRONTEND_ERROR(
                 set_tensor_desc(attributes.inputs, input_names::SINK_TOKEN, CUDNN_ATTR_OPERATION_SDPA_BWD_SINK_DESC));
             CHECK_CUDNN_FRONTEND_ERROR(set_tensor_desc(
@@ -2642,9 +2607,6 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
                 uids_involved_in_operations.insert(subgraph_cudnn->variant_pack_uids.begin(),
                                                    subgraph_cudnn->variant_pack_uids.end());
             }
-#else
-            return v921_error;
-#endif
         }
 
         _CUDNN_CHECK_CUDNN_ERROR(detail::finalize(unified_sdpa_bwd_operation->get_backend_descriptor()));
@@ -2659,7 +2621,7 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
         CUDNN_FRONTEND_UNUSED(raw_operations);
         CUDNN_FRONTEND_UNUSED(tensors);
         return cudnn_ver_error;
-#endif  // CUDNN_VERSION >= 91700
+#endif  // CUDNN_VERSION >= 93000
     }
 
    protected:
