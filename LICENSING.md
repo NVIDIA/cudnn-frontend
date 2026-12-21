@@ -22,6 +22,11 @@ generator in `test/python/gemm/batch_invariant/test_flashinfer_integration.py`
 retain the upstream Apache-2.0 license and attribution. Entry 12 in
 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
 
+The FlashInfer activation, MX arithmetic and wire format helpers in
+`python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/helpers/bi_arithmetic/`
+retain their Apache-2.0 license and attribution. Entry 12 in
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) lists the files.
+
 The MXFP8, MXFP4 and NVFP4 quantizers in `python/cudnn/quantize/batch_invariant/` adapt FlashInfer's
 batch-invariant quantizers, the reduction engine and the floating-point interface they share. The Lean model of the
 quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well, and so does

@@ -12,7 +12,7 @@ import cutlass.pipeline as pipeline
 import cutlass.utils
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.typing import AddressSpace
-from cutlass.cutlass_dsl import Int32, Int64
+from cutlass.cutlass_dsl import Boolean, Int32, Int64
 from cutlass.utils.blockscaled_layout import tile_atom_to_shape_SF
 
 from ...api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
@@ -38,7 +38,7 @@ from ...quant_def import CombineFormat, QuantKind
 from ..token_protocol import TokenSrcMetadata
 from .symmetric_buffer import SymmetricBufferDevice
 from .cta_split import CtaSplitMixin
-from .token_comm import TokenBackMode, TokenBackScheduleMode, TokenCommArgs, _worker_coordinates
+from .token_comm import TokenBackMode, TokenBackScheduleMode, TokenCommArgs, _load_router_registers, _worker_coordinates
 
 
 _quant_spec = {
@@ -1290,66 +1290,12 @@ class _MetadataPushRouter(KernelComponent):
             cute.arch.atomic_add(sizes_ready, Int32(1), sem="relaxed", scope="gpu")
 
     @cute.jit
-    def _load_router_vectors(self, src, registers, actual_elements, elements_per_vector):
-        """Load whole route vectors, scalarizing the last partially populated vector."""
-        grid_threads = self.router_data_cta_count * self.router_warps_per_cta * 32
-        tile_span = grid_threads * elements_per_vector
-        max_elements = self.max_tokens_per_rank * self.topk
-        flat = cute.make_tensor(src.iterator, cute.make_layout((max_elements,)))
-        vectors = cute.logical_divide(cute.zipped_divide(flat, (tile_span,)), (elements_per_vector, None))
-        reg_vectors = cute.zipped_divide(registers, (elements_per_vector,))
-        vector_bits = elements_per_vector * src.dtype.width
-        atom = _copy_atom(src.dtype, vector_bits)
-        # The BI ABI accepts a contiguous score view with just FP32 alignment.
-        # All vector starts have the same alignment as its base pointer.
-        vector_aligned = True
-        if cutlass.const_expr(self.batch_invariant and src.element_type is cutlass.Float32):
-            vector_aligned = (src.iterator.toint() & Int64(vector_bits // 8 - 1)) == Int64(0)
-        for load_round in cutlass.range_constexpr(ceil_div(max_elements, tile_span)):
-            start = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-            if (start + Int32(elements_per_vector) <= actual_elements) & vector_aligned:
-                cute.copy(
-                    atom,
-                    _mark_alignment(vectors[(None, self._router_grid_thread_idx), load_round], vector_bits // 8),
-                    reg_vectors[None, load_round],
-                )
-            elif cutlass.const_expr(self.batch_invariant or max_elements % elements_per_vector != 0):
-                for i in cutlass.range_constexpr(elements_per_vector):
-                    if start + Int32(i) < actual_elements:
-                        registers[load_round * elements_per_vector + i] = flat[start + Int32(i)]
-
-    @cute.jit
     def _load_router_inputs(
         self, topk_indices: cute.Tensor, topk_scores: Optional[cute.Tensor]
     ) -> Tuple[cute.Tensor, Optional[cute.Tensor]]:
-        elements_per_vector = 128 // topk_indices.dtype.width
-        grid_thread_count = self.router_data_cta_count * self.router_warps_per_cta * 32
-        tile_span = elements_per_vector * grid_thread_count
-        maximum_elements = self.max_tokens_per_rank * self.topk
-        actual_token_count = Int32(self.max_tokens_per_rank)
-        if cutlass.const_expr(self.batch_invariant):
-            actual_token_count = cutlass.min(actual_token_count, Int32(topk_indices.shape[0]))
-        actual_elements = actual_token_count * Int32(self.topk)
-        load_round_count = ceil_div(maximum_elements, tile_span)
-        elements_per_thread = load_round_count * elements_per_vector
-
-        expert_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Int32)
-        raw_indices = expert_registers
-        if cutlass.const_expr(topk_indices.dtype.width == 64):
-            raw_indices = cute.make_rmem_tensor((elements_per_thread,), topk_indices.dtype)
-        self._load_router_vectors(topk_indices, raw_indices, actual_elements, elements_per_vector)
-
-        score_registers = None
-        if cutlass.const_expr(self.apply_topk_at_fc1):
-            score_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Float32)
-            self._load_router_vectors(topk_scores, score_registers, actual_elements, elements_per_vector)
-
+        expert_registers, score_registers, actual_token_count = _load_router_registers(self, topk_indices, topk_scores)
         expert_registers_u32 = cute.recast_tensor(expert_registers, cutlass.Uint32)
-        if cutlass.const_expr(topk_indices.dtype.width == 64):
-            raw_indices_i32 = cute.recast_tensor(raw_indices, cutlass.Int32)
-        for register_idx in cutlass.range_constexpr(elements_per_thread):
-            if cutlass.const_expr(topk_indices.dtype.width == 64):
-                expert_registers[register_idx] = raw_indices_i32[2 * register_idx]
+        for register_idx in cutlass.range_constexpr(cute.size(expert_registers)):
             token_idx, _ = self._router_value_coordinate(register_idx, topk_indices.dtype)
             is_invalid = (expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count)) | (
                 token_idx >= actual_token_count
@@ -1854,6 +1800,16 @@ class TokenCommDeterministic(CtaSplitMixin, KernelComponent):
         return self._router.effective_token_capacity
 
     @property
+    def fc1_pool_token_count(self) -> int:
+        """Rows of the dispatch pool: the worst case (subclasses may hold fewer)."""
+        return self.worst_case_token_count
+
+    @property
+    def fc1_pool_sf_token_count(self) -> int:
+        """Scale rows of the dispatch pool: the worst case (subclasses may hold fewer)."""
+        return self.worst_case_sf_token_count
+
+    @property
     def worst_case_sf_token_count(self) -> int:
         # The SF pool has to be at least as tall as the data pool: once
         # token_padding_block may exceed sf_padding_block, an expert's data
@@ -2014,7 +1970,7 @@ class TokenCommDeterministic(CtaSplitMixin, KernelComponent):
             reset="tail_reset",
         )
         if not self.external_dispatch_pool:
-            activation_element_count = self.worst_case_token_count * self.hidden_size
+            activation_element_count = self.fc1_pool_token_count * self.hidden_size
             workspace.register(
                 self.fc1_activation_region,
                 self.activation_dtype,
@@ -2023,7 +1979,7 @@ class TokenCommDeterministic(CtaSplitMixin, KernelComponent):
                 byte_alignment=128,
             )
         if self.activation_is_quantized:
-            activation_sf_element_count = self.worst_case_sf_token_count * self.activation_sf_hidden_padded
+            activation_sf_element_count = self.fc1_pool_sf_token_count * self.activation_sf_hidden_padded
             workspace.register(
                 self.fc1_activation_sf_region,
                 self.activation_sf_dtype,
@@ -2158,7 +2114,7 @@ class TokenCommDeterministic(CtaSplitMixin, KernelComponent):
     @property
     def dispatch_pool_shape(self) -> Tuple[int, int]:
         """Row-major ``(pool_capacity, hidden)`` geometry of the dispatch pool, workspace-owned or external."""
-        return (self.worst_case_token_count, self.hidden_size)
+        return (self.fc1_pool_token_count, self.hidden_size)
 
     @cute.jit
     def fc1_activation_tensor(self, device_workspace: DeviceWorkspace) -> cute.Tensor:
@@ -2174,7 +2130,7 @@ class TokenCommDeterministic(CtaSplitMixin, KernelComponent):
         if cutlass.const_expr(not self.activation_is_quantized):
             return None
         layout = tile_atom_to_shape_SF(
-            (self.worst_case_sf_token_count, self.hidden_size, 1), self.activation_sf_vector_size
+            (self.fc1_pool_sf_token_count, self.hidden_size, 1), self.activation_sf_vector_size
         )
         return cute.make_tensor(device_workspace.ptr(self.fc1_activation_sf_region), cute.select(layout, mode=[0, 1]))
 
@@ -3299,6 +3255,12 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
             "comm_warps": OptionalRequirement(tuple),
             "comm_stage_depths": OptionalRequirement(tuple),
             "token_back_chunk_bytes": OptionalRequirement(int),
+            # Ring workspace: token blocks requested for the dispatch pool (None or 0: off). Token block b lives
+            # in slot b % ring_token_blocks and keeps the slot until block b is retired by its per-block fc2_done
+            # count; token_in pulls a row of block b >= ring_token_blocks only once block b - ring_token_blocks is
+            # retired. The component decides whether the request is in effect (fewer rows than the worst case and
+            # no more scale rows) and keeps the active slot count in self.ring_token_blocks.
+            "ring_token_blocks": OptionalRequirement(Optional[int]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -3338,6 +3300,9 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
         self._token_in_stage_chunk_count = 1
         self.drop_on_overflow = impl_desc["drop_on_overflow"]
         self.fc2_done_per_token_tile = bool(impl_desc.get("fc2_done_per_token_tile", False))
+        # Requested ring size (None when absent); ring_token_blocks holds the active count once Router exists.
+        self._requested_ring_token_blocks = impl_desc.get("ring_token_blocks")
+        self.ring_token_blocks = 0
         self.tail_async = bool(impl_desc.get("tail_async") or False)
         # Per-transfer-warp token_in pipeline depth (comm_stage_depths[0] overrides); 1 = serial pull loop.
         self.token_in_stages = int(impl_desc.get("token_in_stages", 1))
@@ -3395,6 +3360,14 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
             if "router_max_cta_capacity" in impl_desc:
                 raise ValueError("router_max_cta_capacity needs push_split_router=True.")
             self._router = self.router_class(problem_desc, impl_desc)
+        # The requested ring is in effect only when it shrinks data rows and does not grow scale rows.
+        requested = self._requested_ring_token_blocks
+        if (
+            requested
+            and requested * self.tokens_per_fc1_ready_slot < self.worst_case_token_count
+            and requested * self.ring_sf_rows_per_block <= self.worst_case_sf_token_count
+        ):
+            self.ring_token_blocks = requested
         # Inherited code reads these; the router rejects input dedup, so they keep their defaults.
         self.interleave_source_ranks = self._router.interleave_source_ranks
         self.input_dedup_mode = self._router.input_dedup_mode
@@ -3426,6 +3399,29 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
 
     def _validate_configuration(self) -> None:
         super()._validate_configuration()
+        # A requested ring is validated as a ring whatever the problem size (before Router resolves in-effect).
+        requested = self._requested_ring_token_blocks
+        if requested is not None and (type(requested) is not int or requested < 0):
+            raise ValueError(f"ring_token_blocks must be a non-negative int or None, got {requested!r}.")
+        if requested:
+            if self.dispatch_stage_depth != 1 or self.combine_stage_depth != 1:
+                raise NotImplementedError(
+                    f"The ring workspace requires comm_stage_depths=(1, 1), got {self.comm_stage_depths}."
+                )
+            if not self.token_back_enabled:
+                raise ValueError(
+                    "The ring workspace requires fc2_done (token_back_enabled): epi_warps with a non-quantized "
+                    "combine format has no FC2 completion count to retire a block."
+                )
+            if not self.fc2_done_per_token_tile or self.skip_fc2_done_wait:
+                raise ValueError(
+                    "The ring workspace requires fc2_done_per_token_tile=True and skip_fc2_done_wait=False."
+                )
+            if self.tokens_per_fc1_ready_slot % 128 != 0:
+                raise ValueError(
+                    "The ring workspace requires tokens_per_fc1_ready_slot to be a multiple of 128, "
+                    f"got {self.tokens_per_fc1_ready_slot}."
+                )
         if self.token_back_enabled and self.combine_stage_depth > 1:
             if self.token_back_schedule_mode != "static":
                 raise ValueError("Multi-stage token-back requires static scheduling.")
@@ -3560,6 +3556,30 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
     def fc2_done_slot_count(self) -> int:
         """One fc2_done counter per cluster token tile with fc2_done_per_token_tile, else per expert."""
         return self.max_fc1_ready_slot_count if self.fc2_done_per_token_tile else self.experts_per_rank
+
+    @property
+    def ring_enabled(self) -> bool:
+        """True when the ring workspace is in effect (ring_token_blocks > 0)."""
+        return self.ring_token_blocks > 0
+
+    @property
+    def ring_sf_rows_per_block(self) -> int:
+        """Scale rows of one ring slot: the token block rounded up to whole 128-row scale atoms."""
+        return round_up(self.tokens_per_fc1_ready_slot, 128)
+
+    @property
+    def fc1_pool_token_count(self) -> int:
+        """Rows of the dispatch pool: the worst case, or ring_token_blocks token blocks with a ring workspace."""
+        if self.ring_enabled:
+            return self.ring_token_blocks * self.tokens_per_fc1_ready_slot
+        return self.worst_case_token_count
+
+    @property
+    def fc1_pool_sf_token_count(self) -> int:
+        """Scale rows of the dispatch pool; with a ring workspace every slot owns whole 128-row scale atoms."""
+        if self.ring_enabled:
+            return self.ring_token_blocks * self.ring_sf_rows_per_block
+        return self.worst_case_sf_token_count
 
     def register_smem_regions(self, workspace: SmemWorkspace) -> None:
         stages = self.token_in_stages
@@ -3949,6 +3969,30 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
         iket.range_pop()
 
     @cute.jit
+    def _ring_row(self, ready_slot_idx: Int32, token_in_expert: Int32) -> Int32:
+        """Row of a token inside its ring slot: block % ring_token_blocks, keeping its row inside the block."""
+        slot = ready_slot_idx % Int32(self.ring_token_blocks)
+        return slot * Int32(self.tokens_per_fc1_ready_slot) + token_in_expert % Int32(
+            self.tokens_per_fc1_ready_slot
+        )
+
+    @cute.jit
+    def _previous_occupant_retired(self, block: Int32) -> Boolean:
+        """Has FC2 finished for the block that held this block's ring slot before it? One whole-warp look."""
+        arrived = cute.arch.load(
+            self._device_workspace.element_ptr(self.fc2_done_region, block - Int32(self.ring_token_blocks)),
+            Int32,
+            sem="acquire",
+            scope="gpu",
+        )
+        return (
+            cute.arch.warp_redux_sync(
+                Int32(arrived >= Int32(self.fc2_done_signals_per_token_tile)), "min"
+            )
+            != Int32(0)
+        )
+
+    @cute.jit
     def token_in(
         self,
         smem_workspace: SmemWorkspace,
@@ -4108,6 +4152,30 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
                     token_in_expert = dense_token_idx - expert_valid_begin
                     pool_token_idx = pool_expert_base + token_in_expert
                     ready_slot_idx = expert_ready_slot_begin + token_in_expert // Int32(self.tokens_per_fc1_ready_slot)
+                    pool_row_idx = pool_token_idx
+                    if cutlass.const_expr(self.ring_enabled):
+                        # Keep loop-carried variable order (prefetched_metadata, pull_phase, flag_tracker,
+                        # next_dense_token) identical when ring_enabled is False so the off-path binary is unchanged.
+                        prefetched_metadata = prefetched_metadata
+                        pull_phase = pull_phase
+                        pool_row_idx = self._ring_row(ready_slot_idx, token_in_expert)
+                        if ready_slot_idx >= Int32(self.ring_token_blocks):
+                            retired = self._previous_occupant_retired(ready_slot_idx)
+                            if not retired:
+                                if cutlass.const_expr(self.token_in_flag_batch > 1):
+                                    # Publish held ready flags before sleeping: the block we wait for may need them.
+                                    cute.arch.cp_async_bulk_wait_group(0)
+                                    cute.arch.sync_warp()
+                                    flag_tracker.fire()
+                                    flag_tracker = flag_tracker.drained()
+                                iket.range_push("token_in.ring_wait")
+                                while not retired:
+                                    nanosleep(500)
+                                    retired = self._previous_occupant_retired(ready_slot_idx)
+                                iket.range_pop()
+                            # Order the row's async bulk stores into the reused slot behind the acquire of fc2_done.
+                            cute.arch.fence_proxy("async.global")
+                            cute.arch.sync_warp()
 
                     if cutlass.const_expr(self.token_in_prefetch_metadata):
                         metadata = TokenSrcMetadata.unpack(prefetched_metadata)
@@ -4164,7 +4232,7 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
 
                     destination_activation = cute.make_ptr(
                         self.activation_dtype,
-                        fc1_activation_pointer.toint() + Int64(pool_token_idx) * Int64(self.bytes_per_token),
+                        fc1_activation_pointer.toint() + Int64(pool_row_idx) * Int64(self.bytes_per_token),
                         AddressSpace.gmem,
                         assumed_align=16,
                     )
@@ -4174,7 +4242,10 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
                     cute.arch.cp_async_bulk_commit_group()
 
                     if cutlass.const_expr(self.activation_is_quantized):
-                        sf_token_idx = expert_sf_begin + token_in_expert
+                        if cutlass.const_expr(self.ring_enabled):
+                            sf_token_idx = pool_row_idx
+                        else:
+                            sf_token_idx = expert_sf_begin + token_in_expert
                         destination_sf_row = fc1_activation_sf[Int64(sf_token_idx), ((None, None), None)]
                         destination_sf_values = cute.slice_(destination_sf_row, (0, None, None))
                         destination_sf_values = cute.group_modes(destination_sf_values, 0, 2)
@@ -4188,6 +4259,7 @@ class CtaSpTokenCommDeterministic(TokenCommDeterministic):
                                     source_sf_vectors[None, sf_vector_idx],
                                     destination_sf_vectors[None, sf_vector_idx],
                                 )
+
 
                     # A row whose accumulate() publishes waits for its stores to complete (.read only frees the stage).
                     if flag_tracker.publishes_on_accumulate(Int32(0), self.token_in_flag_batch):

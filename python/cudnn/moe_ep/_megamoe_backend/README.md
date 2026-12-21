@@ -160,6 +160,13 @@ root, ranks coordinate peer mapping and bindings before publishing the
 prepared state. A recoverable rank-local mapping failure releases the root
 in the same order across the group and permits the same instance to retry.
 
+Standalone and fused WGrad share the GEMM problem builder. Both read
+MN-major dW1 A. The standalone dW1 uses `tensor_ragged` while the fused
+entry requires `tensor2d` for both GEMMs. The entry validates the pair
+before planning preferred and fallback clusters, reports storage sizes
+and constructs the AOT signature. Preparation checks the producer layout
+and regions before ranks compare their training ABI.
+
 `training_backward_with_wgrad()` launches producer-only dGLU on the caller's
 stream. The fused kernel reads its local row pool, shared route metadata,
 and counts. It binds dW1 A through an MN-major view and uses the saved dW1

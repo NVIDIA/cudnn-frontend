@@ -6,7 +6,7 @@
     dW2 = fc1_recompute^T @ grad_y2       -> (E, I, H)
 
 The GEMMs have different operand majors, so each is a full ``BlockScaledMoeWgradKernel`` configuration (``dw1`` /
-``dw2``, built by ``wgrad_descriptors``); the warps call the ``tma_tile`` / ``mma_tile`` / ``store_tile`` of the GEMM
+``dw2``, built from the two supplied problems); the warps call the ``tma_tile`` / ``mma_tile`` / ``store_tile`` of the GEMM
 a tile belongs to. ``check_shared_config`` checks on the host that both share the SMEM layout, pipelines and TMEM. Tiles are
 claimed from a GMEM ticket counter over [dW1][dW2] (``DualWgradScheduler``) by the cluster leaders: a 2x2 cluster runs a
 ticket's four CTA tiles at once; a 2x1 (fallback) cluster runs its two N halves one after the other, so any mix of
@@ -33,38 +33,75 @@ from .....schedulers.wgrad_scheduler import BlackwellMoeWgradScheduler
 from .....schedulers.work_id_claim import AtomicCounterWorkIdState, WorkIdExhaustedSentinel, claim_work_id
 from ...traditional.wgrad.block_scaled_moe_wgrad_kernel import BlockScaledMoeWgradKernel
 
-def wgrad_descriptors(*, experts: int, hidden: int, intermediate: int, quant_kind: str, pool_padding: int,
-                      cluster_shape_mn=None, dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K):
-    """``((pd1, id1), (pd2, id2))``: the dW1 / dW2 ``BlockScaledMoeWgradKernel`` descriptors at the role's fixed
-    recipe on fixed ``cluster_shape_mn`` clusters (default the 2x2 recipe), from the per-rank problem:
+def positive_int(field, value):
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{field} must be a static positive integer, got {value!r}")
 
-        dW1 = col_quant(x)^T @ fc1_col_output -> (E, hidden, 2 x intermediate): A selectable, B n-major
-        dW2 = fc1_recompute^T @ grad_y2       -> (E, intermediate, hidden):     A m-major, B k-major
 
-    Both read the producer pools (padding ``pool_padding`` for data and scales); bf16 output, fp32 accumulation."""
+def default_wgrad_problems(*, experts, hidden, intermediate, quant_kind, pool_padding):
+    """Original structured caller contract, with K-major col_quant(x)."""
     kind = QuantKind(quant_kind)
-    if kind.weight_dtype is not kind.activation_dtype:
-        raise NotImplementedError(f"wgrad role: mixed operand formats ({kind.value}) are not supported")
-    # fixed clusters: a mixed-CGA configuration binds its TMA atoms and multicast masks at run time on every load,
-    # which made the overlap stage 25 us slower on V3 MXFP8 (TS4B c01, 2026-11-27); the 2x1 clusters get their own
-    # fixed configuration instead
-    impl = ImplDesc({"mma_tiler_mnk": DualWgradRole.mma_tiler_mnk,
-                     "cluster_shape_mn": tuple(cluster_shape_mn or DualWgradRole.cluster_shape_mn),
-                     "use_2cta_instrs": True})
 
     def problem(m: int, n: int, a_major: OperandMajorMode, b_major: OperandMajorMode) -> ProblemDesc:
         return ProblemDesc({
-            "expert_count": int(experts), "intermediate": int(n), "hidden": int(m),
+            "expert_count": experts, "intermediate": n, "hidden": m,
             "a_dtype": kind.activation_dtype, "b_dtype": kind.activation_dtype, "sf_dtype": kind.sf_dtype,
             "output_dtype": cutlass.BFloat16, "acc_dtype": cutlass.Float32, "ab_quant_kind": kind.value,
             "a_major_mode": a_major, "b_major_mode": b_major, "output_layout": utils.LayoutEnum.ROW_MAJOR,
             "input_order": "tensor2d", "output_storage_mode": "dense", "global_scale_mode": "none",
-            "accumulate_on_output": False, "fix_pad_size": int(pool_padding),
+            "accumulate_on_output": False, "fix_pad_size": pool_padding,
         })
 
-    k_major, mn_major = OperandMajorMode.K, OperandMajorMode.MN
-    return ((problem(hidden, 2 * intermediate, dw1_a_major_mode, mn_major), impl),
-            (problem(intermediate, hidden, mn_major, k_major), impl))
+    k, mn = OperandMajorMode.K, OperandMajorMode.MN
+    return problem(hidden, 2 * intermediate, k, mn), problem(intermediate, hidden, mn, k)
+
+
+def wgrad_descriptors(*, experts, hidden, intermediate, quant_kind, pool_padding, cluster_shape_mn=None):
+    """Compatibility factory for callers requesting the original fixed K-major recipe."""
+    dw1, dw2 = default_wgrad_problems(experts=experts, hidden=hidden, intermediate=intermediate,
+                                      quant_kind=quant_kind, pool_padding=pool_padding)
+    validate_wgrad_problems(dw1, dw2, DualWgradRole.mma_tiler_mnk[2])
+    impl = DualWgradRole.make_wgrad_impl_desc(cluster_shape_mn or DualWgradRole.cluster_shape_mn)
+    return (dw1, impl), (dw2, impl)
+
+
+def validate_wgrad_problems(dw1, dw2, k_tile):
+    """Check both pools before allocating scheduler tickets for either GEMM."""
+    requirements = BlockScaledMoeWgradKernel.problem_desc_require()
+    for name, desc in (("dw1_problem", dw1), ("dw2_problem", dw2)):
+        if not isinstance(desc, ProblemDesc):
+            raise TypeError(f"{name} must be a ProblemDesc")
+        desc.validate(requirements, component_name=name)
+        for key in desc:
+            if key not in requirements:
+                raise ValueError(f"Unknown field {name}.{key}")
+        for key in ("expert_count", "hidden", "intermediate", "fix_pad_size"):
+            positive_int(f"{name}.{key}", desc.get(key))
+        if desc["fix_pad_size"] % k_tile:
+            raise ValueError(f"{name}.fix_pad_size must be a multiple of {k_tile}")
+
+    for key, expected in (("expert_count", dw1["expert_count"]), ("fix_pad_size", dw1["fix_pad_size"]),
+                          ("intermediate", dw1["hidden"]), ("ab_quant_kind", dw1["ab_quant_kind"])):
+        if dw2[key] != expected:
+            raise ValueError(f"dw2_problem.{key} must be {expected!r}, got {dw2[key]!r}")
+    if dw1["intermediate"] != 2 * dw2["hidden"]:
+        raise ValueError(f"dw1_problem.intermediate must be {2 * dw2['hidden']}, got {dw1['intermediate']}")
+
+    kind = QuantKind(dw1["ab_quant_kind"])
+    if kind.weight_dtype is not kind.activation_dtype:
+        raise NotImplementedError(f"Mixed WGrad operand formats ({kind.value}) are not supported")
+    k, mn = OperandMajorMode.K, OperandMajorMode.MN
+    for name, desc, a_modes, b_mode in (("dw1_problem", dw1, (k, mn), mn), ("dw2_problem", dw2, (mn,), k)):
+        if desc["a_major_mode"] not in a_modes:
+            raise NotImplementedError(f"{name}.a_major_mode must be one of {a_modes}")
+        for key, expected in (
+            ("b_major_mode", b_mode), ("a_dtype", kind.activation_dtype), ("b_dtype", kind.weight_dtype),
+            ("sf_dtype", kind.sf_dtype), ("output_dtype", cutlass.BFloat16), ("acc_dtype", cutlass.Float32),
+            ("output_layout", utils.LayoutEnum.ROW_MAJOR), ("input_order", "tensor2d"),
+            ("output_storage_mode", "dense"), ("global_scale_mode", "none"), ("accumulate_on_output", False),
+        ):
+            if desc[key] != expected:
+                raise NotImplementedError(f"{name}.{key} must be {expected!r}, got {desc[key]!r}")
 
 
 class DualWgradScheduler(BlackwellMoeWgradScheduler):
@@ -281,27 +318,28 @@ class WgradOperands(NamedTuple):
 
 
 class DualWgradRole:
-    """``DualWgradRole(experts=, hidden=, intermediate=, quant_kind=, pool_padding=, slots=)``: holds the dW1 / dW2
-    ``BlockScaledMoeWgradKernel`` configurations (``dw1`` / ``dw2``, ``wgrad_descriptors``), their ticket scheduler
-    and the device workspace with its ticket counter. Not launched on its own: a host kernel calls ``prologue`` +
-    ``run_wgrad``."""
+    """Run the same two WGrad problems on preferred and fallback clusters."""
 
     # the fixed recipe: tile M 512 (2-CTA, B reuse) on 2x2 clusters; the 2x1 fallback clusters run the same tiles
     mma_tiler_mnk = (512, 256, 128)
     cluster_shape_mn = (2, 2)
     fallback_cluster_shape_mn = (2, 1)
 
-    def __init__(self, *, experts: int, hidden: int, intermediate: int, quant_kind: str, pool_padding: int,
-                 slots: int, dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K) -> None:
-        problem = dict(experts=experts, hidden=hidden, intermediate=intermediate, quant_kind=quant_kind,
-                       pool_padding=pool_padding, dw1_a_major_mode=dw1_a_major_mode)
-        (pd1, id1), (pd2, id2) = wgrad_descriptors(**problem)
-        self.dw1 = BlockScaledMoeWgradKernel(pd1, id1)
-        self.dw2 = BlockScaledMoeWgradKernel(pd2, id2)
-        # the same GEMMs on 2x1 clusters, for the push CTAs once their push is done
-        (pf1, if1), (pf2, if2) = wgrad_descriptors(**problem, cluster_shape_mn=self.fallback_cluster_shape_mn)
-        self.dw1f = BlockScaledMoeWgradKernel(pf1, if1)
-        self.dw2f = BlockScaledMoeWgradKernel(pf2, if2)
+    @classmethod
+    def make_wgrad_impl_desc(cls, cluster_shape_mn):
+        # Fixed configurations keep TMA atoms and multicast masks static for each cluster shape.
+        return ImplDesc({"mma_tiler_mnk": cls.mma_tiler_mnk, "cluster_shape_mn": cluster_shape_mn,
+                         "use_2cta_instrs": True})
+
+    def __init__(self, *, dw1_problem: ProblemDesc, dw2_problem: ProblemDesc, slots: int) -> None:
+        positive_int("slots", slots)
+        validate_wgrad_problems(dw1_problem, dw2_problem, self.mma_tiler_mnk[2])
+        impl = self.make_wgrad_impl_desc(self.cluster_shape_mn)
+        fallback = self.make_wgrad_impl_desc(self.fallback_cluster_shape_mn)
+        self.dw1 = BlockScaledMoeWgradKernel(dw1_problem, impl)
+        self.dw2 = BlockScaledMoeWgradKernel(dw2_problem, impl)
+        self.dw1f = BlockScaledMoeWgradKernel(dw1_problem, fallback)
+        self.dw2f = BlockScaledMoeWgradKernel(dw2_problem, fallback)
         self.check_shared_config()
         # what the two configurations share
         a = self.dw1
@@ -379,7 +417,7 @@ class DualWgradRole:
         """The warp-specialized dW1 + dW2 body (scheduler / TMA / MMA / epilogue warps) on the allocated arena: on a
         2x2 cluster with ``dw1`` / ``dw2`` (``gemm_views`` ``v1`` / ``v2``), on a 2x1 cluster (``is_fallback_cluster``)
         with ``dw1f`` / ``dw2f`` (``v1f`` / ``v2f``). Two fixed-cluster bodies, not one mixed-CGA body (see
-        ``wgrad_descriptors``). Returns with the epilogue warps at 208 and the aux warps at 80 registers."""
+        ``make_wgrad_impl_desc``). Returns with the epilogue warps at 208 and the aux warps at 80 registers."""
         if is_fallback_cluster:
             self._run_body(v1f, offs1, v2f, offs2, smem_base, thread_idx, warp_idx, True)
         else:

@@ -37,8 +37,9 @@ def _query_locality_domain_count() -> int:
     if cu.cuInit(0) != 0:
         return 1
     device = ctypes.c_int()
-    # Use the calling thread's context. Without one we cannot infer the target GPU.
-    if cu.cuCtxGetDevice(ctypes.byref(device)) != 0:
+    # Honor the calling thread's current context. Offline compilation may
+    # have no context, in which case use the first visible device.
+    if cu.cuCtxGetDevice(ctypes.byref(device)) != 0 and cu.cuDeviceGet(ctypes.byref(device), 0) != 0:
         return 1
     value = ctypes.c_int(0)
     if cu.cuDeviceGetAttribute(ctypes.byref(value), 149, device) != 0:  # CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT

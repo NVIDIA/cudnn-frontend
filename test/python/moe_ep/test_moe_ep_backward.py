@@ -1114,6 +1114,15 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
     assert forward.kernel.token_back_mode == forward_tuning.get("token_back_mode", "epi_warps")
     assert forward.kernel.batch_invariant is batch_invariant
     assert forward.kernel.token_comm._router.batch_invariant is batch_invariant
+    # FE supplies no live-token pointer and expects a complete token-major WGrad pool.
+    assert forward.kernel.apply_topk_at_fc1 is True
+    assert forward.kernel.topk_reduce_persistent is False
+    assert forward.kernel.col_quant.dst_k_major is False
+    if architecture == (10, 7):
+        assert forward.kernel.fuse_routed_col_quant is False
+        assert not forward.kernel.requested_ring_token_blocks
+    else:
+        assert forward.kernel.skip_topk_reduce is False
     assert forward.kernel.quant_kind == backward.kernel.quant_kind == ("mxfp8_e5m2" if batch_invariant else "mxfp8_e4m3")
     assert backward.kernel.token_back_mode == "epi_warps"
     for prepared in (forward, backward):

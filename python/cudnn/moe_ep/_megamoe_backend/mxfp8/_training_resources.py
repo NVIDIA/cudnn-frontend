@@ -256,18 +256,18 @@ def build_training_workspace_requirements(
             )
         )
     if combine is not None:
-        fused = combine.entry.fused
+        resources = combine.resources
         experts = backward_config.num_experts
         symmetric_regions.extend(
             (
                 BufferRegion("combine.landing", combine.landing_bytes, 128),
-                BufferRegion("combine.counter", fused.counter_words * torch.int64.itemsize, 128),
+                BufferRegion("combine.counter", resources.counter_words * torch.int64.itemsize, 128),
             )
         )
         local_regions.extend(
             (
-                BufferRegion("combine.aux", fused.aux_words * torch.int32.itemsize, 128),
-                BufferRegion("combine.workspace", fused.get_workspace_size(), 128),
+                BufferRegion("combine.aux", resources.aux_words * torch.int32.itemsize, 128),
+                BufferRegion("combine.workspace", resources.workspace_bytes, 128),
                 BufferRegion("combine.ends2", experts * torch.int32.itemsize, 16),
             )
         )

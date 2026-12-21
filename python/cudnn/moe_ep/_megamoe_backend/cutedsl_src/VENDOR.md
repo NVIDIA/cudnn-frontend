@@ -10,12 +10,12 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `de7e459dfb34fd865473942e13f6508f8d27a3bd`.
+  `f2403f61ed2ebaa7edb154408f4298d7a2ccb6e7`.
   This is the official upstream `main` baseline. Select a commit on the
   first-parent history of upstream `main` for each synchronization.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-17.
+- **Last synced**: 2026-12-20.
 - **Vendored subset**: the export closure after the pre-export changes below for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
   `RubinTrainingWgrad`, `RubinTrainingCombineWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
@@ -23,17 +23,17 @@ documented in the parent backend `README.md`.
   `kernel_src/rubin/custom_mix_cga_helpers.py` (from
   `kernel_src/blackwell/custom_mix_cga_helpers.py`). Adding the Blackwell
   kernels to the export leaves the Rubin and shared source bodies unchanged.
-- **Raw exported source files**: 77 (plus 23 generated package markers).
-- **Expected vendored Python files**: 100 after the local overlay.
+- **Raw exported source files**: 87 (plus 24 generated package markers).
+- **Expected vendored Python files**: 111 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `26d3fac3e5da24fb0e181fe3f5519728883c80dbf1d2665976dcac4e5346adfc`.
+  `a44469da3610e601f7d39014f2cc12576b1d5ca769ad60df04092d6b95065bde`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
 ## Changes required before export
 
-The unmodified baseline lacks the named Combine–WGrad entry. Exporting
-the remaining five entries also fails the standalone dependency check.
+The unmodified baseline exports five training kernels. It lacks the named
+Combine–WGrad entry.
 The [pre-export patch](../../../../../scripts/moe_ep/pre_export.patch)
 contains the following changes relative to the baseline. It includes
 `tests/test_training_export.py` for the host checks. These changes are
@@ -44,18 +44,22 @@ Post-export differences are listed separately below.
   `export_src.py`. Under `sources/kernel_src/rubin/training/mega/combine_wgrad/`,
   add `entry.py` for the TVM FFI signature, runtime token count, rank and
   eight peer offsets. Use the shared `combine_reduce.CombineBuffers`.
-  Pass the dW1 A layout through `kernel.py` and `wgrad_role.py` to both
-  dW1 descriptors. Default to K and accept MN for FE row-major inputs.
-  FE launch code alone cannot register a missing entry or override a
-  fixed descriptor. Retire these changes once the main export supplies
-  equivalent semantics. Check both layouts and the fused EP1–8 paths.
-- **SM dispatch device query.** In
-  `sources/communication/nvlink_domain/sm_dispatch/plan.py`, replace the
-  torch import with `cuCtxGetDevice`. Query the calling thread's device
-  and use one locality domain if the context is unavailable. The exporter
-  follows this dependency even for warp dispatch, before FE can select
-  its execution mode. Retire this change when upstream exports without
-  torch and handles a nonzero device and a missing context correctly.
+  The entry builds the AOT signature and reports resource requirements.
+  In `kernel.py` and `wgrad_role.py`, validate two external WGrad problem
+  descriptors before constructing the scheduler. Reuse the pair across
+  preferred and fallback clusters. The structured constructor retains
+  K-major dW1 A. FE supplies MN-major dW1 A for token-major activations.
+  FE cannot register the missing export or change the fixed internal
+  operand layout at launch. Retire these changes when the main export
+  provides equivalent behavior. Check descriptor rejection, both layouts,
+  resource sizes, the runtime ABI and fused EP1–8 paths.
+
+The former SM dispatch patch was removed. Upstream now uses the CUDA driver
+without importing torch. It queries the calling thread's current device,
+tries the first visible device if the context query fails, and returns one
+locality domain if the device or attribute is unavailable. The previous
+patch returned one immediately without a context. MoeEP uses warp dispatch
+and does not select its launch geometry from this SM-specific query.
 
 ### Reproduce the raw export
 
@@ -71,10 +75,11 @@ python scripts/moe_ep/export_kernels.py /path/to/cutedsl_megamoe /path/to/raw --
 The [helper](../../../../../scripts/moe_ep/export_kernels.py) verifies
 first-parent membership, applies the patch in a temporary clone and
 checks the resulting Git tree
-`7a10febd660621a9da1bcffedb28aad2d5fb5829`. This tree ID is a check
+`87d5818f5e166899d738d7e4238484bdf7c48cf3`. This tree ID is a check
 on the patched files. Only the main baseline needs to be available.
 The optional `--test` runs the host regression for the six exported names,
-K and MN layouts, and both device-query cases. The helper then runs
+K and MN layouts, and device queries with a current context, a visible
+device only, or no device. The helper then runs
 the following command in the patched checkout:
 
 ```bash
@@ -104,7 +109,14 @@ All four MegaMoE entry points use upstream physical receive capacity.
 MoeEP passes only `data_token_capacity`. The router checks the actual
 padded rows against the usable pool and retains the full raw route bound.
 
-The forward closure also includes `helpers/training_fwd_batch_invariant.py`.
+The forward closure includes `helpers/training_fwd_batch_invariant.py`,
+`helpers/bi_arithmetic/`, `helpers/route_reset.py` and the Rubin fused
+column requantizer. MoeEP keeps routing weights at FC1 and the standard
+final reduction. Persistent reduction and deferred output remain disabled.
+The Rubin training path uses the full routed pool and separate column
+requantization. Its fused alternative and ring workspace are not enabled.
+The polled top-k reducer now masks scores in dropped slots before multiplication.
+
 MoeEP passes `MoeEpConfig.batch_invariant` to both forward kernels for
 rollout and training. The default is `False`. The frontend configures the
 auxiliary outputs separately for each role. The routing-capacity checks
@@ -152,8 +164,11 @@ Blackwell backward retains the waits already present in its upstream caller.
 - The three PR #3277 correctness fixes below are carried locally until
   equivalent upstream fixes are synchronized.
 
-The synchronized Python sources use BSD-3-Clause SPDX identifiers.
-`LICENSE.Apache-2.0` is retained as historical snapshot metadata.
+Keep the upstream copyright and license notices. Seven FlashInfer arithmetic
+modules under `helpers/bi_arithmetic/` carry Apache-2.0 notices. The NVIDIA
+quantized combine helper in the same directory carries BSD-3-Clause.
+See [LICENSE.Apache-2.0](LICENSE.Apache-2.0) and entry 12 in
+[THIRD_PARTY_LICENSES.txt](../../../../../THIRD_PARTY_LICENSES.txt).
 
 ## Local differences from upstream
 
@@ -164,13 +179,15 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
   a plain package marker.
 - The Rubin and Blackwell forward MegaMoE column-requantization outputs keep
   MoeEP's established row-major WGrad operand ABI with fake stride `(1, 0)`,
-  `dst_k_major=False`, and row-major fixed-matrix validation. This preserves `fc1_a` as
-  `(pool_rows, hidden)` with stride `(hidden, 1)`, which both the vendored
-  WGrad kernel and the FE grouped WGrad consume. Upstream's K-major output
-  serves its own consumers, and converting it on the FE side would add a
-  layout-copy kernel, so this stays local. Removal: when MoeEP's WGrad
-  operands move to the upstream layout, or upstream offers a row-major
-  option.
+  `dst_k_major=False`, and row-major fixed-matrix validation. Both the
+  vendored and grouped WGrad paths consume `fc1_a` with shape
+  `(pool_rows, hidden)` and stride `(hidden, 1)`. Each token occupies one
+  contiguous row, so callers can stash and restore consecutive token rows
+  as a single contiguous range per page. Writing this layout directly
+  avoids a separate layout conversion from the upstream K-major output.
+  Remove this overlay when upstream provides equivalent row-major output
+  or after validating a layout migration with WGrad consumers and paged
+  activation storage and restoration.
 - The Blackwell forward MegaMoE kernel does not pass
   `previous_expert_token_sizes` to the column requantizer. The clearing path
   supports only K-major output, and MoeEP leaves the row-major capacity tail

@@ -21,7 +21,13 @@ from ......communication.nvlink_domain.token_comm_deterministic import (
     CtaSpTokenCommDeterministic,
     resolve_receive_limit,
 )
-from ......helpers.training_fwd_batch_invariant import validate_training_fwd_batch_invariant
+from ......helpers.training_fwd_batch_invariant import (
+    StaticTrainingFwd,
+    activation_suffix,
+    training_fwd_activation,
+    validate_training_fwd_batch_invariant,
+)
+from .....schedulers.fc12_scheduler import minimum_phase_interleave_ring_token_blocks
 from .....schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig
 from ......helpers.discrete_weight import (
     WeightStorageMode,
@@ -29,6 +35,7 @@ from ......helpers.discrete_weight import (
     discrete_weight_descriptor_workspace_size,
 )
 from .glu_mxfp8_fc12_kernel import Sm107Mxfp8GluFc12Kernel
+from .glu_mxfp8_fused_col_quant import FusedColQuant
 from ..helpers.constants import SupportedMmaTileM
 
 
@@ -49,6 +56,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
     comm_clusters = 0
 
+    topk_reduce_counter_region = "rubin.glu_mxfp8.mega.topk_reduce_counters"
     fc1_output_region = "rubin.glu_mxfp8.mega.fc1_output"
     fc1_output_sf_region = "rubin.glu_mxfp8.mega.fc1_output_sf"
     fc1_done_counter_region = "rubin.glu_mxfp8.mega.fc1_done_counter"
@@ -78,6 +86,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "data_token_capacity": OptionalRequirement(Optional[int]),
             "gate_up_clamp": Optional[float],
             "batch_invariant": OptionalRequirement(bool),
+            "apply_topk_at_fc1": OptionalRequirement(bool),
+            "swiglu_alpha": OptionalRequirement(Optional[float]),
+            "swiglu_beta": OptionalRequirement(Optional[float]),
+            "situ_beta": OptionalRequirement(Optional[float]),
+            "situ_linear_beta": OptionalRequirement(Optional[float]),
         }
 
     @classmethod
@@ -107,6 +120,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "fallback_cluster_count": OptionalRequirement(Optional[int]),
             "drop_on_overflow": bool,
             "fc2_in_kernel_topk_reduce": bool,
+            "topk_reduce_persistent": OptionalRequirement(bool),
             "token_back_mode": str,
             "epi_flag_batch": tuple,
             "flag_batch": int,
@@ -118,11 +132,14 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "fc2_ublk_bytes": OptionalRequirement(int),
             "epi_defer_bulk_drain": OptionalRequirement(bool),
             "enable_col_quant": OptionalRequirement(bool),
+            "fuse_routed_col_quant": OptionalRequirement(bool),
             "weight_storage_mode": OptionalRequirement(str),
             "gate_up_interleaved": OptionalRequirement(bool),
             "dispatch_prologue_experts": OptionalRequirement(int),
             "dispatch_streaming_clusters": OptionalRequirement(int),
             "epi_async_flags": OptionalRequirement(bool),
+            # Ring workspace: token blocks requested for the dispatch pool and FC1 output (None or 0: off).
+            "ring_token_blocks": OptionalRequirement(Optional[int]),
         }
 
     def name(self) -> str:
@@ -139,10 +156,12 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             f"drop{int(self.drop_on_overflow)}_lc{self.launch_cluster_count}_"
             f"fallback{self.fallback_cluster_shape_mn}_prefc{self.preferred_cluster_count}_"
             f"fallbackc{self.fallback_cluster_count}_"
-            f"genc{int(self.generate_c)}_stgfc1{int(self.use_stg_fc1)}_topkfc11_"
+            f"genc{int(self.generate_c)}_stgfc1{int(self.use_stg_fc1)}_topkfc1{int(self.apply_topk_in_fc1)}_"
             f"fc2bulk{int(self.fc2_use_bulk)}x{self.fc2_tma_stages}_"
             f"redtopk{int(self.reduce_topk_in_kernel)}_"
             f"weight{self.weight_storage_mode}"
+            + activation_suffix(self.activation_variant)
+            + ("_persistent" if self.topk_reduce_persistent else "")
             + ("" if self.gate_up_interleaved else "_gusplit")
             + (
                 f"_dpro{self._dispatch_prologue_experts}x{self._dispatch_streaming_clusters}"
@@ -157,8 +176,10 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             + ("_epiasync" if self.epi_async_flags else "")
             + (f"_ublk{self.fc2_ublk_bytes}" if self.fc2_ublk_bytes != 128 else "")
             + ("_epidefer" if self.epi_defer_bulk_drain else "")
-            + (f"_bi_v1_colq{int(self.enable_col_quant)}" if self.batch_invariant else "")
+            + (f"_bi_v1_mxq2_colq{int(self.enable_col_quant)}" if self.batch_invariant else "")
             + (f"_pool{self.pool_token_capacity}" if self.token_comm.physical_capacity_mode else "")
+            + ("_fusercq" if self.fuse_routed_col_quant else "")
+            + (f"_rtb{self.ring_token_blocks}" if self.ring_token_blocks else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -280,7 +301,10 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             fake_arguments["col_quant_data"] = None
             fake_arguments["col_quant_sf"] = None
 
-        compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
+        if self.topk_reduce_persistent:
+            fake_arguments["num_valid_tokens"] = fake_tensor(cutlass.Int32, (1,), (0,), set(), 4)
+        entry = self if self.topk_reduce_persistent else StaticTrainingFwd(self)
+        compiled = cute.compile[cute.EnableTVMFFI(True)](entry, **fake_arguments)
         if out_path is None:
             return compiled
         compiled.export_to_c(out_path, function_name=_aot_symbol_prefix, export_only_tvm_ffi_symbols=True)
@@ -325,6 +349,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         fallback_cluster_count: Optional[int] = None,
         drop_on_overflow: bool,
         fc2_in_kernel_topk_reduce: bool = False,
+        topk_reduce_persistent: bool = False,
         token_back_mode: Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] = "epi_warps",
         epi_flag_batch: Optional[Tuple[int, int]] = (4, 2),
         flag_batch: int = 1,
@@ -352,6 +377,13 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         epi_defer_bulk_drain: bool = False,
         batch_invariant: bool = False,
         is_inference: bool = False,
+        fuse_routed_col_quant: bool = False,
+        ring_token_blocks: Optional[int] = None,
+        apply_topk_at_fc1: bool = True,
+        swiglu_alpha: Optional[float] = None,
+        swiglu_beta: Optional[float] = None,
+        situ_beta: Optional[float] = None,
+        situ_linear_beta: Optional[float] = None,
     ) -> "Sm107MegaMoEMxfp8GluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature.
 
@@ -389,6 +421,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
                 "batch_invariant": batch_invariant,
+                "apply_topk_at_fc1": apply_topk_at_fc1,
+                "swiglu_alpha": swiglu_alpha,
+                "swiglu_beta": swiglu_beta,
+                "situ_beta": situ_beta,
+                "situ_linear_beta": situ_linear_beta,
             }
         )
         impl_desc = ImplDesc(
@@ -418,6 +455,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 ),
                 "drop_on_overflow": drop_on_overflow,
                 "fc2_in_kernel_topk_reduce": fc2_in_kernel_topk_reduce,
+                "topk_reduce_persistent": topk_reduce_persistent,
                 "token_back_mode": token_back_mode,
                 "epi_flag_batch": tuple(epi_flag_batch) if epi_flag_batch is not None else (1, 1),
                 "flag_batch": flag_batch,
@@ -451,6 +489,9 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 **({"epi_defer_bulk_drain": True} if epi_defer_bulk_drain else {}),
                 # Col-quant keys present only when enabled
                 **({"enable_col_quant": True} if enable_col_quant else {}),
+                **({"fuse_routed_col_quant": True} if fuse_routed_col_quant else {}),
+                # Present only when given (absent == None: no ring requested).
+                **({"ring_token_blocks": ring_token_blocks} if ring_token_blocks is not None else {}),
                 # Present only for the non-interleaved fc1 weight layout (absent == interleaved).
                 **({"gate_up_interleaved": False} if not gate_up_interleaved else {}),
             }
@@ -462,6 +503,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         self.batch_invariant = problem_desc.get("batch_invariant", False)
         if self.batch_invariant:
             validate_training_fwd_batch_invariant(problem_desc, impl_desc)
+        self.activation_variant = training_fwd_activation(problem_desc, "next107")
+        self.apply_topk_at_fc1 = problem_desc.get("apply_topk_at_fc1", True)
+        self.topk_reduce_persistent = impl_desc.get("topk_reduce_persistent", False)
+        if self.topk_reduce_persistent and (not self.batch_invariant or impl_desc.get("skip_topk_reduce", False)):
+            raise ValueError("Persistent MXFP8 reduction requires batch_invariant=True and finalized output.")
 
         # -- Extract descriptors into locals matching the legacy param names so the body below
         #    is unchanged; derive the base-class flat inputs (static_expert_shape, ab_dtype). --
@@ -542,6 +588,9 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         if (self._dispatch_prologue_experts is None) != (self._dispatch_streaming_clusters is None):
             raise ValueError("dispatch_prologue_experts and dispatch_streaming_clusters go together.")
         self.enable_col_quant = bool(impl_desc.get("enable_col_quant") or False)
+        self.fuse_routed_col_quant = bool(impl_desc.get("fuse_routed_col_quant") or False)
+        # Requested ring size (None or 0: off); resolved active size is self.ring_token_blocks.
+        self.requested_ring_token_blocks = impl_desc.get("ring_token_blocks")
 
         if static_expert_shape is None:
             raise NotImplementedError("Sm107MegaMoEMxfp8GluKernel requires a static_expert_shape.")
@@ -612,7 +661,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             token_back_by_dispatch=token_back_by_dispatch,
             epi_flag_batch=epi_flag_batch,
             gate_up_clamp=gate_up_clamp,
-            apply_topk_in_fc1=True,
+            apply_topk_in_fc1=self.apply_topk_at_fc1,
             generate_c=generate_c,
             use_stg_fc1=use_stg_fc1,
             act_func=act_func,
@@ -682,7 +731,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "hidden_size": hidden,
                 "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
-                "apply_topk_at_fc1": True,
+                "apply_topk_at_fc1": self.apply_topk_at_fc1,
                 "batch_invariant": self.batch_invariant,
             }
         )
@@ -726,7 +775,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
         # --- Post-kernel top-k reduction (skipped under in-kernel REDG reduce). ---
         self._topk_reduce = TopkReduce(
-            hidden, num_topk, combine_format, num_experts=self.num_total_experts if self.batch_invariant else None
+            hidden, num_topk, combine_format,
+            num_experts=self.num_total_experts if self.batch_invariant else None,
+            batch_invariant=self.batch_invariant,
+            persistent=self.topk_reduce_persistent,
+            num_sms=promised_launchable_sm_count,
         )
         if self._topk_reduce is not None and self._tail_pdl:
             self._topk_reduce.pdl = True
@@ -778,6 +831,115 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 dst_k_major=False,
             )
             self.col_quant.pdl = self._tail_pdl
+        self._check_fused_col_quant()
+        self._validate_ring_workspace()
+        if self.ring_token_blocks:
+            # Publish FC1 and FC2 completions tile by tile so a held count never deadlocks a slot lease.
+            # The caller's group_hint was already validated against the caller's FC1 batch in _build_scheduler.
+            self.epi_flag_batch = (1, 1)
+
+    @property
+    def ring_token_blocks(self) -> int:
+        """Active ring workspace size in token blocks; 0 when off or not in effect."""
+        return self.token_comm.ring_token_blocks
+
+    def _ring_schedule(self) -> dict:
+        """Phase-interleave schedule parameters used to bound the smallest legal ring."""
+        _, intermediate_gateup, hidden_dim = self.static_expert_shape
+        mapping_cluster_tile_n = self.mma_tiler[1] * self.cluster_shape_mn[1]
+        return dict(
+            blocks_fc1=ceil_div(intermediate_gateup, mapping_cluster_tile_n),
+            blocks_fc2=ceil_div(hidden_dim, mapping_cluster_tile_n),
+            launch_cluster_cnt_merge_as_preferred=self.launch_cluster_count,
+            hint=self.group_hint,
+        )
+
+    def minimum_ring_token_blocks(self) -> int:
+        """Smallest ring_token_blocks accepted for this phase-interleave schedule."""
+        if self.schedule_mode != "phase_interleave":
+            raise ValueError("The ring workspace requires schedule_mode='phase_interleave'.")
+        return minimum_phase_interleave_ring_token_blocks(**self._ring_schedule())
+
+    def _validate_ring_workspace(self) -> None:
+        """Validate a requested ring whatever the problem size (in effect or not)."""
+        requested = self.requested_ring_token_blocks
+        if not requested:
+            return
+        if self.schedule_mode != "phase_interleave":
+            raise ValueError("The ring workspace requires schedule_mode='phase_interleave'.")
+        if self.enable_col_quant and not self.fuse_routed_col_quant:
+            raise ValueError(
+                "The ring workspace cannot run with the post-kernel col-quant launch: "
+                "pass --fuse_routed_col_quant or disable enable_col_quant."
+            )
+        if self.is_mixed_cga:
+            raise NotImplementedError(
+                "The ring workspace on the routed-only kernel does not support mixed-CGA fallback clusters."
+            )
+        mma_cta_count = 2 if self.use_2cta_instrs else 1
+        if self.cluster_shape_mn[1] != 1 or self.cluster_shape_mn[0] % mma_cta_count != 0:
+            raise ValueError(
+                "The ring workspace requires cluster_shape_mn == (k * mma CTA count, 1); "
+                f"got {tuple(self.cluster_shape_mn)}."
+            )
+        if self.token_back_mode == "standalone_warps":
+            raise NotImplementedError(
+                "The ring workspace on the routed-only kernel does not support token_back_mode='standalone_warps'."
+            )
+        if not self.use_stg_fc1:
+            raise NotImplementedError("The ring workspace on the routed-only kernel requires use_stg_fc1=True.")
+        if self._dispatch_prologue_experts is not None:
+            raise NotImplementedError(
+                "The ring workspace on the routed-only kernel does not support "
+                "dispatch_prologue_experts / dispatch_streaming_clusters."
+            )
+        minimum = self.minimum_ring_token_blocks()
+        if requested < minimum:
+            raise ValueError(
+                f"ring_token_blocks {requested} cannot hold the FC1 lead of this schedule "
+                f"(hint {self.group_hint}, {self.launch_cluster_count} clusters); the minimum is {minimum}."
+            )
+
+    def _fc1_ring_geometry(self) -> Optional[dict]:
+        if not self.ring_token_blocks:
+            return None
+        block_rows = self.token_comm.tokens_per_fc1_ready_slot
+        slots = self.ring_token_blocks
+        return {
+            "slots": slots,
+            "block_rows": block_rows,
+            "rows": slots * block_rows,
+            "fc2_read_target": 0,
+            "dispatch_pool_in_ring": True,
+        }
+
+    def _fc1_ring_stage_geometry(self) -> Optional[dict]:
+        return self._fc1_ring_geometry()
+
+    def _check_fused_col_quant(self) -> None:
+        """Refuse the configurations in which the FC2 epilogue cannot requantise the routed pool."""
+        if not self.fuse_routed_col_quant:
+            return
+        if not self.enable_col_quant:
+            raise ValueError("fuse_routed_col_quant requires enable_col_quant.")
+        if self.enable_breuse:
+            raise ValueError("Fused routed col-quant is not supported on the B-reuse epilogue.")
+        # A CTA tile is one rectangle's rows only when the experts are padded to it; with a larger padding the
+        # launch also writes tiles and scale atoms without a token, and with unequal paddings it clears scale
+        # atoms. The epilogue does neither.
+        tile_rows = FusedColQuant.TileRows
+        if self.token_padding_block != tile_rows or self.sf_padding_block != tile_rows:
+            raise ValueError(
+                f"Fused routed col-quant needs {tile_rows} token/SF padding, got "
+                f"token_padding_block={self.token_padding_block} and sf_padding_block={self.sf_padding_block}."
+            )
+        fc2_tile_cols = FusedColQuant.Slots * FusedColQuant.TileCols
+        if self.mma_tiler_mnk[1] != fc2_tile_cols or self.hidden % fc2_tile_cols != 0:
+            raise ValueError(
+                "Fused routed col-quant needs FC2 tiles that cover two whole "
+                f"{FusedColQuant.TileCols}-column scale atoms: mma_tiler N {fc2_tile_cols} and hidden a multiple of "
+                f"it, got N={self.mma_tiler_mnk[1]} and hidden={self.hidden}."
+            )
 
     def get_aux_output_shapes(self) -> dict:
         """Return receiver-domain auxiliary output shapes."""
@@ -830,6 +992,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
     def _token_comm_impl_extra(self) -> dict:
         """Extra TokenComm ``ImplDesc`` fields."""
+        if self.requested_ring_token_blocks is not None:
+            return {"ring_token_blocks": self.requested_ring_token_blocks}
         return {}
 
     def _build_token_comm_smem(self) -> None:
@@ -857,18 +1021,19 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
         device_workspace = DeviceWorkspace()
         if ring is not None:
-            # FC1-output ring: the output and its scales hold only `slots` cluster token blocks;
-            # fc2_read_done counts finished FC2 tiles per token block (slot reuse gate).
+            # Ring workspace: the FC1 output and its scales hold only `slots` cluster token blocks.
+            # fc2_read_done is registered only when the GEMM side enforces its own FC1-output ring wait.
             fc1_output_rows = ring["rows"]
             max_sf_rows = ring["rows"]
-            device_workspace.register(
-                self.fc2_read_done_region,
-                cutlass.Int32,
-                (counter_slot_count,),
-                buffer_space="local",
-                byte_alignment=16,
-                reset="tail_reset",
-            )
+            if ring["fc2_read_target"] > 0:
+                device_workspace.register(
+                    self.fc2_read_done_region,
+                    cutlass.Int32,
+                    (counter_slot_count,),
+                    buffer_space="local",
+                    byte_alignment=16,
+                    reset="tail_reset",
+                )
         device_workspace.register(
             self.fc1_output_region,
             self.ab_dtype,
@@ -924,6 +1089,12 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 byte_alignment=discrete_weight_descriptor_workspace_alignment(),
             )
         self._register_extra_device_regions(device_workspace)
+        if self.topk_reduce_persistent:
+            # The main kernel resets the cursor before each reduction, including graph replays.
+            device_workspace.register(
+                self.topk_reduce_counter_region, cutlass.Int32, (1,),
+                buffer_space="local", byte_alignment=16, reset="tail_reset",
+            )
         self.token_comm.register_device_workspace(device_workspace)
         device_workspace.finalize()
         return device_workspace
@@ -1108,6 +1279,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         shared_workspace: cute.Pointer,  # symmetric (NVLink) heap base
         peer_rank_ptr_mapper_host,
         stream: cuda.CUstream,
+        num_valid_tokens: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the Router, then the fused main kernel, then (optionally) the top-k reduce."""
         from cutlass.cutlass_dsl import Int64
@@ -1151,11 +1323,14 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         activation_sf_pool = cute.make_tensor(
             _sf_pool_atom.iterator,
             cute.make_layout(
-                (self.token_comm.worst_case_sf_token_count, self.hidden // self.sf_vec_size),
+                (self.token_comm.fc1_pool_sf_token_count, self.hidden // self.sf_vec_size),
                 stride=(self.token_comm.activation_sf_hidden_padded, 1),
             ),
         )
         fc1_output = dw.tensor(self.fc1_output_region)
+        counters = (
+            dw.tensor(self.topk_reduce_counter_region) if cutlass.const_expr(self.topk_reduce_persistent) else None
+        )
         fc1_output_sf = dw.tensor(self.fc1_output_sf_region)
         fc1_done_counter = dw.tensor(self.fc1_done_counter_region)
         pool_topk_scores = self.token_comm.fc1_topk_scores_tensor(dw)
@@ -1191,6 +1366,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         if cutlass.const_expr(self.weight_storage_mode == "discrete"):
             weight_descriptor_workspace = dw.ptr(self.weight_descriptor_region)
 
+        # The fused routed col-quant stores the two col-quant outputs from the main kernel's FC2 epilogue.
+        fused_col_quant_outputs = {}
+        if cutlass.const_expr(self.fuse_routed_col_quant):
+            fused_col_quant_outputs = dict(col_quant_data=col_quant_data, col_quant_sf=col_quant_sf)
+
         super().__call__(
             activation_pool,
             fc1_weight,
@@ -1217,16 +1397,23 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             mega_pre_reduced_activation=pre_reduced,
             mega_pre_reduced_activation_sf=pre_reduced_sf,
             weight_descriptor_workspace=weight_descriptor_workspace,
+            **fused_col_quant_outputs,
         )
 
-        # Top-k weights were already applied before FC1 quantization, so the
-        # post-kernel reduction is a plain dequantized sum.
+        # Late routing folds the scores into the post-kernel reduction.
         if cutlass.const_expr(not self.reduce_topk_in_kernel):
             # A masked slot has no FC2 writer. Its staging row may still contain a previous call's value.
             indices = topk_indices if cutlass.const_expr(self.batch_invariant) else None
-            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream, topk_indices=indices)
+            scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
+            if cutlass.const_expr(self.topk_reduce_persistent != (num_valid_tokens is not None)):
+                raise ValueError("num_valid_tokens is required exactly when topk_reduce_persistent=True.")
+            self._topk_reduce(
+                pre_reduced, pre_reduced_sf, output_activation, scores, stream,
+                counters=counters, num_tokens_dev=num_valid_tokens, topk_indices=indices,
+            )
 
         # Post-kernel token-axis MXFP8 requantization of the preserved dispatch-local
         # FC1 activation pool, stored by the tail snapshot of per-expert token counts.
-        if cutlass.const_expr(self.enable_col_quant):
+        # Not launched when the main kernel's FC2 epilogue requantised the pool.
+        if cutlass.const_expr(self.enable_col_quant and not self.fuse_routed_col_quant):
             self._launch_col_quant(local_workspace, col_quant_data, col_quant_sf, stream)

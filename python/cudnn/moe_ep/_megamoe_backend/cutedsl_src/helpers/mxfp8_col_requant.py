@@ -4,6 +4,13 @@
 
 Data uses the padded row-major dispatch pool. Destination SF is concatenated
 per expert in ``[hidden_atom][token_atom]`` order.
+
+The tile body ``Mxfp8ColRequant._sp_tile_body`` leaves its results in a staging,
+shared memory that a bulk store reads afterwards: the kernel's own staging, or,
+in place, the tile and the scale atom the input was read from.
+``Mxfp8ColRequant.fused_col_quant_block`` runs the body in place on one tile
+held in shared memory; its caller is ``FusedColQuant``, the fused routed
+col-quant in the FC2 epilogue of the Rubin training forward.
 """
 
 from typing import Literal
@@ -320,6 +327,9 @@ class Mxfp8ColRequant:
     SfAtomBytes: int = 512
     SfAtomNonK: int = 128
     SfAtomKBanks: int = 4
+    # Byte alignment of a K-major tile written by _store_kmajor_token_16: its swizzle repeats every 8
+    # lines of 128 bytes.
+    KMajorTileAlignment: int = 1024
 
     TokenPaddingBlocks: tuple = (128, 256)
 
@@ -339,6 +349,7 @@ class Mxfp8ColRequant:
 
     # Sub-tile width of the consumer, in hidden columns.  See _sp_tile_body.
     # Must divide ColsPerLane and divide 32.
+    # fused_col_quant_block requantises in place with one sub-tile per lane: sp_lw must stay SfAtomNonK // 32.
     SP_LW: int = 4
 
     # Declared upper bound on the block size.  ptxas budgets
@@ -625,6 +636,16 @@ class Mxfp8ColRequant:
             utils.LayoutEnum.ROW_MAJOR,
             (self.TILE_HID, self.TILE_TOK),
             1,
+        )
+        return cute.select(staged, mode=[0, 1])
+
+    def fused_col_quant_tile_smem_layout(self):
+        """The layout in which ``fused_col_quant_block`` leaves a tile's data: ``SfAtomNonK`` hidden columns
+        by ``TILE_TOK`` tokens; element (column c, row t) is the byte at ``swz(128 c + t)`` from the tile's
+        first byte, ``swz`` the swizzle of ``_store_kmajor_token_16``."""
+        # _k_major_tma_smem_layout for a tile that is one scale atom of hidden columns wide.
+        staged = sm100_utils.make_smem_layout_epi(
+            self.quant_dtype, utils.LayoutEnum.ROW_MAJOR, (self.SfAtomNonK, self.TILE_TOK), 1
         )
         return cute.select(staged, mode=[0, 1])
 
@@ -1460,6 +1481,63 @@ class Mxfp8ColRequant:
             work_idx = work_idx + grid_dim_x
             running = work_idx < total_work
 
+    # ------------------------------- one block of a caller's tile, in place
+    @cute.jit
+    def fused_col_quant_block(
+        self, tile, sf_atom, *, valid_rows, block_in_tile, lane, tile_barrier
+    ) -> None:
+        """Requantise this thread's share of one block (this warp's 32 rows) of one 128 x 128 tile held in
+        shared memory, in place.
+
+        ``tile``           Int32: shared-memory address of a 128 x 128 FP8 tile, aligned to
+                           ``KMajorTileAlignment``. On entry byte (row r, column c) is at ``128 r + c``.
+        ``sf_atom``        Int32: shared-memory address of the tile's 512-byte scale atom, 16-aligned. On
+                           entry the row scales of the tile.
+        ``valid_rows``     Int32: 0..128; rows at and behind it are requantised as zero.
+        ``block_in_tile``  Int32: 0..3, this warp's 32 rows.
+        ``lane``           Int32: 0..31.
+        ``tile_barrier``   a named barrier (``pipeline.NamedBarrier``) whose threads are exactly the 128
+                           threads that make this call for the tile.
+
+        The caller has loaded the tile and the atom and this thread has waited for the loads; the instance
+        is K-major. The tile's 128 threads call this once each, with ``block_in_tile`` their warp among the
+        four and the same other arguments; they reach the call without waiting for one another, and none of
+        them is waiting on ``tile_barrier`` when they do. No other thread reads or writes the tile or the
+        atom from this thread's wait for the loads until every one of the 128 has returned.
+
+        Shared memory is touched only inside the tile's 16,384 bytes and the atom's 512 bytes, through the
+        generic proxy. The thread first writes the masks of its rows at and behind ``valid_rows`` (its own
+        data words, and scale bytes that only lanes of its warp read and that each of them writes with the
+        same value in front of its read) and reads its 4 bytes of each of its 32 rows and each row's scale
+        byte. It then takes ``tile_barrier`` once and writes its 4 scale bytes and 8 x 16 data bytes, also
+        for a block without a valid row: no thread writes a result over a byte that another thread has yet
+        to read. Its last statement is the proxy fence behind those writes.
+
+        When all 128 threads have returned, the tile holds the requantised tile in the layout of
+        ``fused_col_quant_tile_smem_layout`` and the atom its column scales, the byte of column c and
+        32-row block tb at ``(c % 32) * 16 + (c // 32) * 4 + tb``; every byte of both was written exactly
+        once behind the barrier. There is no other barrier, no bulk operation and no access to global
+        memory. The bytes are those ``consume_scaled`` stages for the same tile.
+        """
+        W = cutlass.const_expr(self.SfAtomNonK)  # 128: the tile is one scale atom wide
+        C = cutlass.const_expr(self.SfAtomNonK // 32)  # 4 columns per lane
+        LW = cutlass.const_expr(self.sp_lw)  # 4: the lane's columns are one sub-tile
+        ldsw = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Int32, num_bits_per_copy=LW * 8)
+        # The lane's offsets, as consume_scaled forms them for a tile of its own width.
+        stage_data = tile + block_in_tile * Int32(self.TokensPerBlock * W) + lane * Int32(LW)
+        hb0 = (lane * Int32(LW)) // Int32(32)
+        stage_sf = sf_atom + block_in_tile * Int32(4)
+        # In place: the staging of the results is the atom and the tile themselves. Segment 0, and the
+        # caller's tile: its row stride and columns per lane.
+        self._sp_tile_body(
+            stage_data, stage_sf, sf_atom, tile, ldsw, hb0, Int32(0), block_in_tile, lane, valid_rows,
+            tile_barrier, W, C,
+        )
+        # The results are generic writes into the tile and the atom; the bulk stores that read them, and
+        # the next loads into them, are asynchronous.
+        cute.arch.fence_proxy("async.shared", space="cta")
+
+    # ------------- the tile body of consume_scaled and fused_col_quant_block
     @cute.jit
     def _sp_tile_body(
         self,
@@ -1473,12 +1551,19 @@ class Mxfp8ColRequant:
         tb,
         lane_idx,
         valid_rows,
+        tile_barrier=None,  # named barrier of the tile's threads when the staging is the input tile itself
+        tile_hid: cutlass.Constexpr = None,  # row stride of the input tile; None = the instance's own
+        cols_per_lane: cutlass.Constexpr = None,  # columns per lane of the input tile; None = the instance's own
     ):
         """The single-pass arithmetic for one lane's share of one tile."""
         TOK = cutlass.const_expr(self.TILE_TOK)
         W = cutlass.const_expr(self.TILE_HID)
         NB = cutlass.const_expr(self.TokensPerBlock)
         C = cutlass.const_expr(self.ColsPerLane)
+        if cutlass.const_expr(tile_hid is not None):
+            # A caller's own tile: its row stride and its columns per lane.
+            W = cutlass.const_expr(tile_hid)
+            C = cutlass.const_expr(cols_per_lane)
         LW = cutlass.const_expr(self.sp_lw)
         NWc = cutlass.const_expr(LW // 4)   # 4-byte words per sub-tile row
         NPc = cutlass.const_expr(LW // 2)   # BF16x2 registers per sub-tile row
@@ -1572,6 +1657,13 @@ class Mxfp8ColRequant:
                     )
                     for j in range(LW)
                 ]
+
+            if cutlass.const_expr(tile_barrier is not None):
+                # In place: the results go where the tile's other threads read their input (the transposed
+                # bytes of the tile and of the atom), so every thread of the tile finishes its scan first.
+                # The in-place tile is one sub-tile per lane wide (fused_col_quant_block), so this is the
+                # lane's one scan: a second sub-tile would be scanned behind the first one's writes.
+                tile_barrier.arrive_and_wait()
 
             col0 = seg * Int32(SEGW) + Int32(ch * 32 * LW) + lane_idx * Int32(LW)
             for j in cutlass.range_constexpr(0, LW, 1):

@@ -1,8 +1,8 @@
 diff --git a/export_src.py b/export_src.py
-index 7bcd7d969d07c26da12ab0e04f033c3d59d1ec2e..0c62bdc45d7f7e06f62f6d79273eea1801d6cd7f 100644
+index 532dca2d83753af78ef37f24f1eb8420b959184b..99cf887a73ba80e3db12421687f5d348c3ee3f9c 100644
 --- a/export_src.py
 +++ b/export_src.py
-@@ -56,6 +56,9 @@ kernel_name_map = {
+@@ -67,6 +67,9 @@ kernel_name_map = {
      "RubinTrainingBwdDgluMegaMoE": (
          "sources.kernel_src.rubin.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel.Sm107MegaMoEMxfp8DgluKernel"
      ),
@@ -12,66 +12,38 @@ index 7bcd7d969d07c26da12ab0e04f033c3d59d1ec2e..0c62bdc45d7f7e06f62f6d79273eea18
      "RubinTrainingFwdGluMegaMoE": (
          "sources.kernel_src.rubin.training.mega.fwd_glu.glu_mxfp8_mega_moe_kernel.Sm107MegaMoEMxfp8GluKernel"
      ),
-diff --git a/sources/communication/nvlink_domain/sm_dispatch/plan.py b/sources/communication/nvlink_domain/sm_dispatch/plan.py
-index 25ae61e7ca854c6b1b91539e11c28b1724c23d6b..511b9d39f3ae2ee1b7e95592bffef04ac294f4c9 100644
---- a/sources/communication/nvlink_domain/sm_dispatch/plan.py
-+++ b/sources/communication/nvlink_domain/sm_dispatch/plan.py
-@@ -27,7 +27,7 @@ from dataclasses import dataclass
- from typing import Optional, Tuple
-
-
--def _query_locality_domain_count(ordinal: int) -> int:
-+def _query_locality_domain_count() -> int:
-     import ctypes
-
-     try:
-@@ -37,7 +37,8 @@ def _query_locality_domain_count(ordinal: int) -> int:
-     if cu.cuInit(0) != 0:
-         return 1
-     device = ctypes.c_int()
--    if cu.cuDeviceGet(ctypes.byref(device), ordinal) != 0:
-+    # Use the calling thread's context. Without one we cannot infer the target GPU.
-+    if cu.cuCtxGetDevice(ctypes.byref(device)) != 0:
-         return 1
-     value = ctypes.c_int(0)
-     if cu.cuDeviceGetAttribute(ctypes.byref(value), 149, device) != 0:  # CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT
-@@ -79,15 +80,7 @@ class SmDispatchRolePlan:
-     @staticmethod
-     def locality_domain_count() -> int:
-         """Locality domains of the current CUDA device (driver attribute; 1 when unavailable). Host."""
--        ordinal = 0
--        try:
--            import torch
--
--            if torch.cuda.is_available():
--                ordinal = torch.cuda.current_device()
--        except ImportError:
--            pass
--        return _query_locality_domain_count(ordinal)
-+        return _query_locality_domain_count()
-
-     @staticmethod
-     def _spread(members: list, count: int) -> list:
 diff --git a/sources/kernel_src/rubin/training/mega/combine_wgrad/entry.py b/sources/kernel_src/rubin/training/mega/combine_wgrad/entry.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..91b634719925c7e1ed686e452042f4f25569b25d
+index 0000000000000000000000000000000000000000..f2ee255cbedee74df143048395d9079f2109bcd7
 --- /dev/null
 +++ b/sources/kernel_src/rubin/training/mega/combine_wgrad/entry.py
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,152 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: BSD-3-Clause
 +"""Exported TVM FFI entry for the single-domain Combine–WGrad kernel."""
 +
++from typing import NamedTuple
++
 +import cuda.bindings.driver as cuda
++import cutlass
 +import cutlass.cute as cute
 +from cutlass.cute.nvgpu import OperandMajorMode
 +from cutlass.cutlass_dsl import Int32, Int64
 +
-+from ......api import KernelClass
++from ......api import ImplDesc, KernelClass, ProblemDesc
 +from ......communication.nvlink_domain.combine_reduce import CombineBuffers
 +from ......communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
++from .....schedulers.work_id_claim import WorkIdExhaustedSentinel
 +from .kernel import CombineWgradKernel
-+from .wgrad_role import WgradOperands
++from .wgrad_role import WgradOperands, positive_int
++
++
++class CombineWgradResources(NamedTuple):
++    row_bytes: int
++    counter_words: int
++    aux_words: int
++    workspace_bytes: int
++    mapper_offset_count: int
 +
 +
 +class RubinTrainingCombineWgrad(KernelClass):
@@ -81,30 +53,103 @@ index 0000000000000000000000000000000000000000..91b634719925c7e1ed686e452042f4f2
 +
 +    @classmethod
 +    def problem_desc_require(cls):
-+        return {}
++        return {"num_topk": int, "world": int, "combine_format": str}
 +
 +    @classmethod
 +    def impl_desc_require(cls):
-+        return {}
++        return {"slots": int}
 +
-+    def __init__(self, *, experts: int, hidden: int, intermediate: int, num_topk: int, world: int,
-+                 quant_kind: str, combine_format: str, pool_padding: int, slots: int,
-+                 dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K):
-+        if not 1 <= world <= self.mapper_offset_count:
++    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *,
++                 dw1_problem: ProblemDesc, dw2_problem: ProblemDesc):
++        if not isinstance(problem_desc, ProblemDesc) or not isinstance(impl_desc, ImplDesc):
++            raise TypeError("Expected ProblemDesc and ImplDesc")
++        self._validate_desc_inputs(problem_desc, impl_desc)
++        for desc, requirements in ((problem_desc, self.problem_desc_require()), (impl_desc, self.impl_desc_require())):
++            for field in desc:
++                if field not in requirements:
++                    raise ValueError(f"Unknown Combine–WGrad field {field!r}")
++        self.world = problem_desc["world"]
++        self.num_topk = problem_desc["num_topk"]
++        self.combine_format = problem_desc["combine_format"]
++        self.slots = impl_desc["slots"]
++        if self.world > self.mapper_offset_count:
 +            raise ValueError("Combine–WGrad export requires 1 to 8 EP ranks")
-+        self.world = world
-+        self.hidden = hidden
-+        self.fused = CombineWgradKernel(
-+            experts=experts, hidden=hidden, intermediate=intermediate, num_topk=num_topk, world=world,
-+            quant_kind=quant_kind, combine_format=combine_format, pool_padding=pool_padding, slots=slots,
-+            dw1_a_major_mode=dw1_a_major_mode,
++        self.fused = CombineWgradKernel.from_problems(
++            dw1_problem=dw1_problem, dw2_problem=dw2_problem, num_topk=self.num_topk,
++            world=self.world, combine_format=self.combine_format, slots=self.slots,
 +        )
++        first, second = self.fused.wgrad.dw1, self.fused.wgrad.dw2
++        self.hidden, self.intermediate = first.hidden, second.hidden
++        self.experts, self.pool_padding = first.expert_count, first.fix_pad_size
++        self.dw1_a_major = first.a_major_mode
++        self.quant_kind = first.ab_quant_kind.value
++        if self.num_topk > self.world * self.experts:
++            raise ValueError("num_topk exceeds the global expert count")
 +
 +    def name(self):
 +        return self.fused.name()
 +
-+    def aot_compile(self, *signature):
-+        return cute.compile[cute.EnableTVMFFI(True)](self, *signature)
++    def get_resource_requirements(self):
++        return CombineWgradResources(self.fused.push.row_bytes, self.fused.counter_words, self.fused.aux_words,
++                                     self.fused.get_workspace_size(), self.mapper_offset_count)
++
++    def validate_launch_geometry(self, *, pool_token_capacity, max_tokens_per_rank):
++        positive_int("pool_token_capacity", pool_token_capacity)
++        positive_int("max_tokens_per_rank", max_tokens_per_rank)
++        if pool_token_capacity % self.pool_padding:
++            raise ValueError("pool_token_capacity must be a multiple of fix_pad_size")
++        # Reserve terminal work claims by every CTA and push chain.
++        push = self.fused.push
++        ctas = 4 * self.slots
++        terminal = ctas * push.warps * push.plan.chains_per_warp * push.plan.CHUNK_ROWS
++        if (max_tokens_per_rank * self.hidden >= 1 << 31 or pool_token_capacity + terminal >= 1 << 31
++                or self.fused.wgrad.scheduler.ticket_count + ctas >= WorkIdExhaustedSentinel):
++            raise ValueError("Combine–WGrad geometry exceeds the device work counter range")
++
++    def aot_compile(self, *, pool_token_capacity, max_tokens_per_rank, out_path=None):
++        """Compile both GEMMs and the scalar peer mapper for a fixed capacity."""
++        from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
++        from cutlass.cute.typing import AddressSpace
++
++        self.validate_launch_geometry(pool_token_capacity=pool_token_capacity, max_tokens_per_rank=max_tokens_per_rank)
++        pool, tmax = pool_token_capacity, max_tokens_per_rank
++        req = self.get_resource_requirements()
++        u8 = cutlass.Uint8
++
++        def tensor(dtype, shape, order=None, alignment=16):
++            return make_fake_compact_tensor(dtype, shape, stride_order=order, assumed_align=alignment)
++
++        def operands(gemm):
++            m, n = gemm.hidden, gemm.intermediate
++            columns = pool // gemm.ab_sf_vec_size
++            a_order = (1, 0) if gemm.a_major_mode == OperandMajorMode.K else (0, 1)
++            b_order = (0, 1) if gemm.b_major_mode == OperandMajorMode.K else (1, 0)
++            return (
++                tensor(gemm.a_dtype, (m, pool), a_order),
++                tensor(gemm.b_dtype, (pool, n), b_order),
++                tensor(gemm.sf_dtype, ((m + 127) // 128 * 128, columns), (1, 0)),
++                tensor(gemm.sf_dtype, ((n + 127) // 128 * 128, columns), (1, 0)),
++                tensor(gemm.output_dtype, (self.experts, m, n), (2, 1, 0)),
++                tensor(Int32, (self.experts,), alignment=4),
++            )
++
++        compiled = cute.compile[cute.EnableTVMFFI(True)](
++            self, *operands(self.fused.wgrad.dw1), *operands(self.fused.wgrad.dw2),
++            tensor(u8, (pool, req.row_bytes), (1, 0)),
++            tensor(Int64, (pool,), alignment=8),
++            tensor(Int32, (self.experts,), alignment=4),
++            tensor(u8, (tmax, self.num_topk, req.row_bytes), (2, 1, 0)),
++            tensor(Int64, (req.counter_words,), alignment=8),
++            tensor(Int32, (req.aux_words,), alignment=4),
++            tensor(cutlass.BFloat16, (tmax, self.hidden), (1, 0)),
++            make_ptr(u8, 128, AddressSpace.gmem, assumed_align=128),
++            Int32(0), *(Int64(0) for _ in range(1 + req.mapper_offset_count)), Int32(0),
++            make_fake_stream(use_tvm_ffi_env_stream=False),
++        )
++        if out_path is None:
++            return compiled
++        compiled.export_to_c(out_path, function_name="combine_wgrad", export_only_tvm_ffi_symbols=True)
++        return out_path
 +
 +    @cute.jit
 +    def __call__(
@@ -126,83 +171,227 @@ index 0000000000000000000000000000000000000000..91b634719925c7e1ed686e452042f4f2
 +            local, stream,
 +        )
 diff --git a/sources/kernel_src/rubin/training/mega/combine_wgrad/kernel.py b/sources/kernel_src/rubin/training/mega/combine_wgrad/kernel.py
-index 63d6b7c49efbb86b57d1c74a101012c16bc19c9b..12c96c14b0053fe3095a0e135d3613f66c61570e 100644
+index 63d6b7c49efbb86b57d1c74a101012c16bc19c9b..d673d1b0b6876d4d45deeb178dc8f4797aa949e9 100644
 --- a/sources/kernel_src/rubin/training/mega/combine_wgrad/kernel.py
 +++ b/sources/kernel_src/rubin/training/mega/combine_wgrad/kernel.py
-@@ -21,6 +21,7 @@ import cuda.bindings.driver as cuda
- import cutlass
- import cutlass.cute as cute
- from cutlass.cutlass_dsl import Int32
-+from cutlass.cute.nvgpu import OperandMajorMode
-
- from ......communication.nvlink_domain.combine_push import CombinePushRole
+@@ -26,7 +26,9 @@ from ......communication.nvlink_domain.combine_push import CombinePushRole
  from ......communication.nvlink_domain.combine_reduce import CombineBuffers, TopkReduceRole
-@@ -44,12 +45,12 @@ class CombineWgradKernel:
-     push_cluster_mn = (2, 1)
+ from ......communication.nvlink_domain.combine_smem_plan import mbarrier_free_span
+ from ......helpers.ptx_helpers import mbarrier_inval
+-from .wgrad_role import DualWgradRole, DualWgradScheduler, WgradOperands, gemm_views
++from .wgrad_role import (
++    DualWgradRole, DualWgradScheduler, WgradOperands, default_wgrad_problems, gemm_views, positive_int,
++)
+
+
+ class CombineWgradKernel:
+@@ -45,14 +47,22 @@ class CombineWgradKernel:
 
      def __init__(self, *, experts: int, hidden: int, intermediate: int, num_topk: int, world: int, quant_kind: str,
--                 combine_format: str, pool_padding: int, slots: int) -> None:
-+                 combine_format: str, pool_padding: int, slots: int, dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K) -> None:
-         slots = int(slots)
-         if slots <= 0:
-             raise ValueError("slots must be positive")
-         self.wgrad = DualWgradRole(experts=experts, hidden=hidden, intermediate=intermediate, quant_kind=quant_kind,
+                  combine_format: str, pool_padding: int, slots: int) -> None:
+-        slots = int(slots)
+-        if slots <= 0:
+-            raise ValueError("slots must be positive")
+-        self.wgrad = DualWgradRole(experts=experts, hidden=hidden, intermediate=intermediate, quant_kind=quant_kind,
 -                                   pool_padding=pool_padding, slots=slots)
-+                                   pool_padding=pool_padding, slots=slots, dw1_a_major_mode=dw1_a_major_mode)
-         k_tile = self.wgrad.mma_tiler_mnk[2]
-         if int(pool_padding) <= 0 or int(pool_padding) % k_tile:
-             raise ValueError(f"pool_padding {pool_padding} must be a positive multiple of the wgrad K tile {k_tile}")
+-        k_tile = self.wgrad.mma_tiler_mnk[2]
+-        if int(pool_padding) <= 0 or int(pool_padding) % k_tile:
+-            raise ValueError(f"pool_padding {pool_padding} must be a positive multiple of the wgrad K tile {k_tile}")
++        dw1, dw2 = default_wgrad_problems(experts=experts, hidden=hidden, intermediate=intermediate,
++                                          quant_kind=quant_kind, pool_padding=pool_padding)
++        self._initialize(dw1, dw2, num_topk, world, combine_format, slots)
++
++    @classmethod
++    def from_problems(cls, *, dw1_problem, dw2_problem, num_topk, world, combine_format, slots):
++        kernel = cls.__new__(cls)
++        kernel._initialize(dw1_problem, dw2_problem, num_topk, world, combine_format, slots)
++        return kernel
++
++    def _initialize(self, dw1, dw2, num_topk, world, combine_format, slots):
++        positive_int("world", world)
++        positive_int("num_topk", num_topk)
++        self.wgrad = DualWgradRole(dw1_problem=dw1, dw2_problem=dw2, slots=slots)
++        hidden = self.wgrad.dw1.hidden
++        pool_padding = self.wgrad.dw1.fix_pad_size
+         self.slots = slots
+         self.threads_per_cta = self.wgrad.threads_per_cta
+         lo, hi = mbarrier_free_span(self.wgrad.smem_workspace)
 diff --git a/sources/kernel_src/rubin/training/mega/combine_wgrad/wgrad_role.py b/sources/kernel_src/rubin/training/mega/combine_wgrad/wgrad_role.py
-index e6cb1d47bbbe577c67b5df47162b8bcb79050462..8dffbb69560762d589fa61e4b354527cdb8032de 100644
+index e6cb1d47bbbe577c67b5df47162b8bcb79050462..0757ad026c77cb7cefaebb9c69cf597b8d8db797 100644
 --- a/sources/kernel_src/rubin/training/mega/combine_wgrad/wgrad_role.py
 +++ b/sources/kernel_src/rubin/training/mega/combine_wgrad/wgrad_role.py
-@@ -34,11 +34,11 @@ from .....schedulers.work_id_claim import AtomicCounterWorkIdState, WorkIdExhaus
+@@ -6,7 +6,7 @@
+     dW2 = fc1_recompute^T @ grad_y2       -> (E, I, H)
+
+ The GEMMs have different operand majors, so each is a full ``BlockScaledMoeWgradKernel`` configuration (``dw1`` /
+-``dw2``, built by ``wgrad_descriptors``); the warps call the ``tma_tile`` / ``mma_tile`` / ``store_tile`` of the GEMM
++``dw2``, built from the two supplied problems); the warps call the ``tma_tile`` / ``mma_tile`` / ``store_tile`` of the GEMM
+ a tile belongs to. ``check_shared_config`` checks on the host that both share the SMEM layout, pipelines and TMEM. Tiles are
+ claimed from a GMEM ticket counter over [dW1][dW2] (``DualWgradScheduler``) by the cluster leaders: a 2x2 cluster runs a
+ ticket's four CTA tiles at once; a 2x1 (fallback) cluster runs its two N halves one after the other, so any mix of
+@@ -33,38 +33,75 @@ from .....schedulers.wgrad_scheduler import BlackwellMoeWgradScheduler
+ from .....schedulers.work_id_claim import AtomicCounterWorkIdState, WorkIdExhaustedSentinel, claim_work_id
  from ...traditional.wgrad.block_scaled_moe_wgrad_kernel import BlockScaledMoeWgradKernel
 
- def wgrad_descriptors(*, experts: int, hidden: int, intermediate: int, quant_kind: str, pool_padding: int,
+-def wgrad_descriptors(*, experts: int, hidden: int, intermediate: int, quant_kind: str, pool_padding: int,
 -                      cluster_shape_mn=None):
-+                      cluster_shape_mn=None, dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K):
-     """``((pd1, id1), (pd2, id2))``: the dW1 / dW2 ``BlockScaledMoeWgradKernel`` descriptors at the role's fixed
-     recipe on fixed ``cluster_shape_mn`` clusters (default the 2x2 recipe), from the per-rank problem:
+-    """``((pd1, id1), (pd2, id2))``: the dW1 / dW2 ``BlockScaledMoeWgradKernel`` descriptors at the role's fixed
+-    recipe on fixed ``cluster_shape_mn`` clusters (default the 2x2 recipe), from the per-rank problem:
++def positive_int(field, value):
++    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
++        raise ValueError(f"{field} must be a static positive integer, got {value!r}")
 
 -        dW1 = col_quant(x)^T @ fc1_col_output -> (E, hidden, 2 x intermediate): A k-major, B n-major
-+        dW1 = col_quant(x)^T @ fc1_col_output -> (E, hidden, 2 x intermediate): A selectable, B n-major
-         dW2 = fc1_recompute^T @ grad_y2       -> (E, intermediate, hidden):     A m-major, B k-major
+-        dW2 = fc1_recompute^T @ grad_y2       -> (E, intermediate, hidden):     A m-major, B k-major
 
-     Both read the producer pools (padding ``pool_padding`` for data and scales); bf16 output, fp32 accumulation."""
-@@ -63,7 +63,7 @@ def wgrad_descriptors(*, experts: int, hidden: int, intermediate: int, quant_kin
+-    Both read the producer pools (padding ``pool_padding`` for data and scales); bf16 output, fp32 accumulation."""
++def default_wgrad_problems(*, experts, hidden, intermediate, quant_kind, pool_padding):
++    """Original structured caller contract, with K-major col_quant(x)."""
+     kind = QuantKind(quant_kind)
+-    if kind.weight_dtype is not kind.activation_dtype:
+-        raise NotImplementedError(f"wgrad role: mixed operand formats ({kind.value}) are not supported")
+-    # fixed clusters: a mixed-CGA configuration binds its TMA atoms and multicast masks at run time on every load,
+-    # which made the overlap stage 25 us slower on V3 MXFP8 (TS4B c01, 2026-11-27); the 2x1 clusters get their own
+-    # fixed configuration instead
+-    impl = ImplDesc({"mma_tiler_mnk": DualWgradRole.mma_tiler_mnk,
+-                     "cluster_shape_mn": tuple(cluster_shape_mn or DualWgradRole.cluster_shape_mn),
+-                     "use_2cta_instrs": True})
+
+     def problem(m: int, n: int, a_major: OperandMajorMode, b_major: OperandMajorMode) -> ProblemDesc:
+         return ProblemDesc({
+-            "expert_count": int(experts), "intermediate": int(n), "hidden": int(m),
++            "expert_count": experts, "intermediate": n, "hidden": m,
+             "a_dtype": kind.activation_dtype, "b_dtype": kind.activation_dtype, "sf_dtype": kind.sf_dtype,
+             "output_dtype": cutlass.BFloat16, "acc_dtype": cutlass.Float32, "ab_quant_kind": kind.value,
+             "a_major_mode": a_major, "b_major_mode": b_major, "output_layout": utils.LayoutEnum.ROW_MAJOR,
+             "input_order": "tensor2d", "output_storage_mode": "dense", "global_scale_mode": "none",
+-            "accumulate_on_output": False, "fix_pad_size": int(pool_padding),
++            "accumulate_on_output": False, "fix_pad_size": pool_padding,
          })
 
-     k_major, mn_major = OperandMajorMode.K, OperandMajorMode.MN
+-    k_major, mn_major = OperandMajorMode.K, OperandMajorMode.MN
 -    return ((problem(hidden, 2 * intermediate, k_major, mn_major), impl),
-+    return ((problem(hidden, 2 * intermediate, dw1_a_major_mode, mn_major), impl),
-             (problem(intermediate, hidden, mn_major, k_major), impl))
+-            (problem(intermediate, hidden, mn_major, k_major), impl))
++    k, mn = OperandMajorMode.K, OperandMajorMode.MN
++    return problem(hidden, 2 * intermediate, k, mn), problem(intermediate, hidden, mn, k)
++
++
++def wgrad_descriptors(*, experts, hidden, intermediate, quant_kind, pool_padding, cluster_shape_mn=None):
++    """Compatibility factory for callers requesting the original fixed K-major recipe."""
++    dw1, dw2 = default_wgrad_problems(experts=experts, hidden=hidden, intermediate=intermediate,
++                                      quant_kind=quant_kind, pool_padding=pool_padding)
++    validate_wgrad_problems(dw1, dw2, DualWgradRole.mma_tiler_mnk[2])
++    impl = DualWgradRole.make_wgrad_impl_desc(cluster_shape_mn or DualWgradRole.cluster_shape_mn)
++    return (dw1, impl), (dw2, impl)
++
++
++def validate_wgrad_problems(dw1, dw2, k_tile):
++    """Check both pools before allocating scheduler tickets for either GEMM."""
++    requirements = BlockScaledMoeWgradKernel.problem_desc_require()
++    for name, desc in (("dw1_problem", dw1), ("dw2_problem", dw2)):
++        if not isinstance(desc, ProblemDesc):
++            raise TypeError(f"{name} must be a ProblemDesc")
++        desc.validate(requirements, component_name=name)
++        for key in desc:
++            if key not in requirements:
++                raise ValueError(f"Unknown field {name}.{key}")
++        for key in ("expert_count", "hidden", "intermediate", "fix_pad_size"):
++            positive_int(f"{name}.{key}", desc.get(key))
++        if desc["fix_pad_size"] % k_tile:
++            raise ValueError(f"{name}.fix_pad_size must be a multiple of {k_tile}")
++
++    for key, expected in (("expert_count", dw1["expert_count"]), ("fix_pad_size", dw1["fix_pad_size"]),
++                          ("intermediate", dw1["hidden"]), ("ab_quant_kind", dw1["ab_quant_kind"])):
++        if dw2[key] != expected:
++            raise ValueError(f"dw2_problem.{key} must be {expected!r}, got {dw2[key]!r}")
++    if dw1["intermediate"] != 2 * dw2["hidden"]:
++        raise ValueError(f"dw1_problem.intermediate must be {2 * dw2['hidden']}, got {dw1['intermediate']}")
++
++    kind = QuantKind(dw1["ab_quant_kind"])
++    if kind.weight_dtype is not kind.activation_dtype:
++        raise NotImplementedError(f"Mixed WGrad operand formats ({kind.value}) are not supported")
++    k, mn = OperandMajorMode.K, OperandMajorMode.MN
++    for name, desc, a_modes, b_mode in (("dw1_problem", dw1, (k, mn), mn), ("dw2_problem", dw2, (mn,), k)):
++        if desc["a_major_mode"] not in a_modes:
++            raise NotImplementedError(f"{name}.a_major_mode must be one of {a_modes}")
++        for key, expected in (
++            ("b_major_mode", b_mode), ("a_dtype", kind.activation_dtype), ("b_dtype", kind.weight_dtype),
++            ("sf_dtype", kind.sf_dtype), ("output_dtype", cutlass.BFloat16), ("acc_dtype", cutlass.Float32),
++            ("output_layout", utils.LayoutEnum.ROW_MAJOR), ("input_order", "tensor2d"),
++            ("output_storage_mode", "dense"), ("global_scale_mode", "none"), ("accumulate_on_output", False),
++        ):
++            if desc[key] != expected:
++                raise NotImplementedError(f"{name}.{key} must be {expected!r}, got {desc[key]!r}")
 
 
-@@ -292,9 +292,9 @@ class DualWgradRole:
+ class DualWgradScheduler(BlackwellMoeWgradScheduler):
+@@ -281,27 +318,28 @@ class WgradOperands(NamedTuple):
+
+
+ class DualWgradRole:
+-    """``DualWgradRole(experts=, hidden=, intermediate=, quant_kind=, pool_padding=, slots=)``: holds the dW1 / dW2
+-    ``BlockScaledMoeWgradKernel`` configurations (``dw1`` / ``dw2``, ``wgrad_descriptors``), their ticket scheduler
+-    and the device workspace with its ticket counter. Not launched on its own: a host kernel calls ``prologue`` +
+-    ``run_wgrad``."""
++    """Run the same two WGrad problems on preferred and fallback clusters."""
+
+     # the fixed recipe: tile M 512 (2-CTA, B reuse) on 2x2 clusters; the 2x1 fallback clusters run the same tiles
+     mma_tiler_mnk = (512, 256, 128)
+     cluster_shape_mn = (2, 2)
      fallback_cluster_shape_mn = (2, 1)
 
-     def __init__(self, *, experts: int, hidden: int, intermediate: int, quant_kind: str, pool_padding: int,
+-    def __init__(self, *, experts: int, hidden: int, intermediate: int, quant_kind: str, pool_padding: int,
 -                 slots: int) -> None:
-+                 slots: int, dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K) -> None:
-         problem = dict(experts=experts, hidden=hidden, intermediate=intermediate, quant_kind=quant_kind,
+-        problem = dict(experts=experts, hidden=hidden, intermediate=intermediate, quant_kind=quant_kind,
 -                       pool_padding=pool_padding)
-+                       pool_padding=pool_padding, dw1_a_major_mode=dw1_a_major_mode)
-         (pd1, id1), (pd2, id2) = wgrad_descriptors(**problem)
-         self.dw1 = BlockScaledMoeWgradKernel(pd1, id1)
-         self.dw2 = BlockScaledMoeWgradKernel(pd2, id2)
+-        (pd1, id1), (pd2, id2) = wgrad_descriptors(**problem)
+-        self.dw1 = BlockScaledMoeWgradKernel(pd1, id1)
+-        self.dw2 = BlockScaledMoeWgradKernel(pd2, id2)
+-        # the same GEMMs on 2x1 clusters, for the push CTAs once their push is done
+-        (pf1, if1), (pf2, if2) = wgrad_descriptors(**problem, cluster_shape_mn=self.fallback_cluster_shape_mn)
+-        self.dw1f = BlockScaledMoeWgradKernel(pf1, if1)
+-        self.dw2f = BlockScaledMoeWgradKernel(pf2, if2)
++    @classmethod
++    def make_wgrad_impl_desc(cls, cluster_shape_mn):
++        # Fixed configurations keep TMA atoms and multicast masks static for each cluster shape.
++        return ImplDesc({"mma_tiler_mnk": cls.mma_tiler_mnk, "cluster_shape_mn": cluster_shape_mn,
++                         "use_2cta_instrs": True})
++
++    def __init__(self, *, dw1_problem: ProblemDesc, dw2_problem: ProblemDesc, slots: int) -> None:
++        positive_int("slots", slots)
++        validate_wgrad_problems(dw1_problem, dw2_problem, self.mma_tiler_mnk[2])
++        impl = self.make_wgrad_impl_desc(self.cluster_shape_mn)
++        fallback = self.make_wgrad_impl_desc(self.fallback_cluster_shape_mn)
++        self.dw1 = BlockScaledMoeWgradKernel(dw1_problem, impl)
++        self.dw2 = BlockScaledMoeWgradKernel(dw2_problem, impl)
++        self.dw1f = BlockScaledMoeWgradKernel(dw1_problem, fallback)
++        self.dw2f = BlockScaledMoeWgradKernel(dw2_problem, fallback)
+         self.check_shared_config()
+         # what the two configurations share
+         a = self.dw1
+@@ -379,7 +417,7 @@ class DualWgradRole:
+         """The warp-specialized dW1 + dW2 body (scheduler / TMA / MMA / epilogue warps) on the allocated arena: on a
+         2x2 cluster with ``dw1`` / ``dw2`` (``gemm_views`` ``v1`` / ``v2``), on a 2x1 cluster (``is_fallback_cluster``)
+         with ``dw1f`` / ``dw2f`` (``v1f`` / ``v2f``). Two fixed-cluster bodies, not one mixed-CGA body (see
+-        ``wgrad_descriptors``). Returns with the epilogue warps at 208 and the aux warps at 80 registers."""
++        ``make_wgrad_impl_desc``). Returns with the epilogue warps at 208 and the aux warps at 80 registers."""
+         if is_fallback_cluster:
+             self._run_body(v1f, offs1, v2f, offs2, smem_base, thread_idx, warp_idx, True)
+         else:
 diff --git a/tests/test_training_export.py b/tests/test_training_export.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d4c889f4362c5249758b1f2e47c70eb3a9b841d
+index 0000000000000000000000000000000000000000..557721f32648e1f8e4d908afefc9f8656de00c53
 --- /dev/null
 +++ b/tests/test_training_export.py
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,107 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: BSD-3-Clause
 +"""Host checks for the standalone training export."""
 +
 +import importlib
 +from unittest.mock import Mock
++
++import pytest
 +
 +from export_src import run_export
 +
@@ -218,11 +407,56 @@ index 0000000000000000000000000000000000000000..1d4c889f4362c5249758b1f2e47c70eb
 +
 +    from cutlass.cute.nvgpu import OperandMajorMode
 +
-+    for options, layout in [({}, OperandMajorMode.K), ({"dw1_a_major_mode": OperandMajorMode.MN}, OperandMajorMode.MN)]:
-+        entry = exported.RubinTrainingCombineWgrad(
-+            experts=8, hidden=7168, intermediate=2048, num_topk=8, world=8,
-+            quant_kind="mxfp8_e4m3", combine_format="bf16", pool_padding=128, slots=4, **options)
++    api = importlib.import_module("training_export.api")
++    role = importlib.import_module("training_export.kernel_src.rubin.training.mega.combine_wgrad.wgrad_role")
++    defaults = dict(experts=8, hidden=7168, intermediate=2048, quant_kind="mxfp8_e4m3", pool_padding=128)
++    (first, _), (second, _) = role.wgrad_descriptors(**defaults)
++    problem = api.ProblemDesc(dict(world=8, num_topk=8, combine_format="bf16"))
++    impl = api.ImplDesc(dict(slots=4))
++
++    def build(dw1=first, dw2=second, pd=problem, config=impl):
++        return exported.RubinTrainingCombineWgrad(pd, config, dw1_problem=dw1, dw2_problem=dw2)
++
++    legacy = importlib.import_module("training_export.kernel_src.rubin.training.mega.combine_wgrad.kernel")
++    kernel = legacy.CombineWgradKernel(**defaults, **problem, **impl)
++    assert kernel.name() == build().name()
++    for layout in (OperandMajorMode.K, OperandMajorMode.MN):
++        entry = build(api.ProblemDesc({**first, "a_major_mode": layout}))
 +        assert entry.fused.wgrad.dw1.a_major_mode == entry.fused.wgrad.dw1f.a_major_mode == layout
++        assert entry.fused.wgrad.dw2.cluster_shape_mn == (2, 2)
++        assert entry.fused.wgrad.dw2f.cluster_shape_mn == (2, 1)
++        assert entry.get_resource_requirements().workspace_bytes == kernel.get_workspace_size()
++        entry.validate_launch_geometry(pool_token_capacity=8192, max_tokens_per_rank=1024)
++        for capacity in (0, True, 129, 1 << 31):
++            with pytest.raises(ValueError):
++                entry.validate_launch_geometry(pool_token_capacity=capacity, max_tokens_per_rank=1024)
++
++    with monkeypatch.context() as guard:
++        guard.setattr(role, "DualWgradScheduler", Mock(side_effect=AssertionError("scheduled invalid pair")))
++        for index, field, value, error in (
++            (2, "expert_count", 7, ValueError), (2, "fix_pad_size", 256, ValueError),
++            (1, "intermediate", 5120, ValueError), (2, "intermediate", 4096, ValueError),
++            (1, "hidden", True, ValueError), (1, "typo", 3, ValueError),
++            (1, "input_order", "tensor_ragged", NotImplementedError),
++            (1, "accumulate_on_output", True, NotImplementedError),
++            (2, "a_major_mode", OperandMajorMode.K, NotImplementedError),
++            (2, "ab_quant_kind", "mxfp8_e5m2", ValueError),
++            (1, "sf_dtype", first["a_dtype"], NotImplementedError),
++        ):
++            pair = [first, second]
++            pair[index - 1] = api.ProblemDesc({**pair[index - 1], field: value})
++            with pytest.raises(error, match=rf"dw{index}_problem[.]{field}"):
++                build(*pair)
++        with pytest.raises(ValueError, match="fix_pad_size"):
++            build(api.ProblemDesc({k: v for k, v in first.items() if k != "fix_pad_size"}))
++        with pytest.raises(TypeError, match="dw2_problem"):
++            exported.RubinTrainingCombineWgrad(problem, impl, dw1_problem=first)
++        for slots in (0, True):
++            with pytest.raises(ValueError, match="slots"):
++                build(config=api.ImplDesc(dict(slots=slots)))
++        for change in (dict(world=9), dict(world=False), dict(num_topk=0), dict(slots=4), dict(batch_invariant=True)):
++            with pytest.raises(ValueError):
++                build(pd=api.ProblemDesc({**problem, **change}))
 +
 +    plan = importlib.import_module("training_export.communication.nvlink_domain.sm_dispatch.plan")
 +    driver = Mock()
@@ -233,15 +467,27 @@ index 0000000000000000000000000000000000000000..1d4c889f4362c5249758b1f2e47c70eb
 +        return 0
 +
 +    def get_attribute(result, attribute, device):
-+        assert device.value == 3
++        assert device.value in (3, 0)
 +        assert attribute == 149
-+        result._obj.value = 2
++        result._obj.value = 2 if device.value == 3 else 4
 +        return 0
 +
 +    driver.cuCtxGetDevice.side_effect = current_device
 +    driver.cuDeviceGetAttribute.side_effect = get_attribute
 +    monkeypatch.setattr("ctypes.CDLL", lambda name: driver)
 +    assert plan.SmDispatchRolePlan.locality_domain_count() == 2
++    driver.cuDeviceGet.assert_not_called()
++
++    def first_visible_device(device, ordinal):
++        assert ordinal == 0
++        device._obj.value = ordinal
++        return 0
++
++    driver.cuDeviceGet.side_effect = first_visible_device
 +    driver.cuCtxGetDevice.side_effect = None
 +    driver.cuCtxGetDevice.return_value = 201  # CUDA_ERROR_INVALID_CONTEXT
++    assert plan.SmDispatchRolePlan.locality_domain_count() == 4
++    driver.cuDeviceGet.assert_called_once()
++    driver.cuDeviceGet.side_effect = None
++    driver.cuDeviceGet.return_value = 100  # CUDA_ERROR_NO_DEVICE
 +    assert plan.SmDispatchRolePlan.locality_domain_count() == 1

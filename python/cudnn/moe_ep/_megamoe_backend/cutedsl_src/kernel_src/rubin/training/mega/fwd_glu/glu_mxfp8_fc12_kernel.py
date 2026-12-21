@@ -48,6 +48,7 @@ from .....schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig, NonClcMixedC
 from .glu_mxfp8_fc12_epilogue import EpiWarpCount, Fc1CTMAStages, GluMxfp8Epilogue
 from .glu_mxfp8_fc12_epilogue_breuse import GluMxfp8BreuseEpilogue
 from .glu_mxfp8_fc12_extension import GluMxFp8Fc12SchedExtension, OneShotSchedConsumer, make_mixed_cga_tma_umma_pipeline
+from .glu_mxfp8_fused_col_quant import FusedColQuant
 from ......helpers.discrete_weight import (
     WeightStorageMode,
     discrete_weight_descriptor_workspace_alignment,
@@ -135,6 +136,9 @@ class Sm107Mxfp8GluFc12Kernel:
 
     cta_sp_transfer_pre_arrive: bool = False
     cta_sp_transfer_skip_arrive: bool = False
+    # True when the FC2 epilogue of this kernel requantises the routed pool column-wise (the fused
+    # routed col-quant) and no launch behind the kernel does.
+    fuse_routed_col_quant: bool = False
 
     @property
     def sched_sizes_from_router(self) -> bool:
@@ -262,7 +266,7 @@ class Sm107Mxfp8GluFc12Kernel:
         # Supported (M,N) / 2-CTA geometries; the (128,64) tile relies on the SFB N round-up path.
         m, n, _k = mma_tiler_mnk
         _geom = ((m, n), bool(use_2cta_instrs))
-        if _geom not in (
+        if not getattr(self, "batch_invariant", False) and _geom not in (
             ((256, 256), True), ((512, 256), True),
             ((128, 128), False), ((128, 64), False),
         ):
@@ -834,6 +838,8 @@ class Sm107Mxfp8GluFc12Kernel:
             token_back_by_dispatch=self.token_back_by_dispatch,
             epi_flag_batch=self.epi_flag_batch,
             glu_clamp=self.gate_up_clamp,
+            activation_variant=getattr(self, "activation_variant", None),
+            batch_invariant=getattr(self, "batch_invariant", False),
             apply_topk_in_fc1=self.apply_topk_in_fc1,
             generate_c=self.generate_c,
             use_stg_fc1=self.use_stg_fc1,
@@ -849,8 +855,10 @@ class Sm107Mxfp8GluFc12Kernel:
             epi_defer_bulk_drain=self.epi_defer_bulk_drain,
         )
         # The tiler picks the epilogue class (B-reuse tile -> two-warpgroup epilogue).
-        _epi_cls = GluMxfp8BreuseEpilogue if self.enable_breuse else GluMxfp8Epilogue
-        self.epilogue = _epi_cls(**_epi_common)
+        if self.enable_breuse:
+            self.epilogue = GluMxfp8BreuseEpilogue(**_epi_common)
+        else:
+            self.epilogue = GluMxfp8Epilogue(**_epi_common, fuses_col_quant=self.fuse_routed_col_quant)
         self.epilogue.fc2_done_per_token_tile = getattr(self, "fc2_done_per_token_tile", False)
 
         if self.num_sched_stages is None:
@@ -1283,6 +1291,10 @@ class Sm107Mxfp8GluFc12Kernel:
         # ── Per-rank FC12 overflow output ────────────────────────────────
         overflow_flag: cute.Tensor = None,
         fc2_output_sf: Optional[cute.Tensor] = None,
+        # Outputs of the fused routed col-quant (fuse_routed_col_quant): the K-major data, whose
+        # TMA store atom is built here, and the flat scale bytes.
+        col_quant_data: Optional[cute.Tensor] = None,
+        col_quant_sf: Optional[cute.Tensor] = None,
         mega_peer_rank_ptr_mapper=None,
         mega_local_rank: Optional[cutlass.Int32] = None,
         mega_local_workspace: Optional[cute.Pointer] = None,
@@ -1713,7 +1725,7 @@ class Sm107Mxfp8GluFc12Kernel:
             c_gemm = cute.make_tensor(
                 fc1_c.iterator,
                 cute.make_layout(
-                    (tokens_sum, intermediate_gateup, 1),
+                    (fc1_c.shape[0], intermediate_gateup, 1),
                     stride=(fc1_c.stride[0], fc1_c.stride[1], 0),
                 ),
             )
@@ -2006,6 +2018,17 @@ class Sm107Mxfp8GluFc12Kernel:
             tma_atom_fc2_output = None
             fc2_tma_output = None
 
+        # Fused routed col-quant (host-side): the load atom of the pool rectangle, the store atom of
+        # col_quant_data and the scale output follow the kernel arguments; nothing follows them
+        # without the option.
+        fused_col_quant_args = ()
+        if cutlass.const_expr(self.fuse_routed_col_quant):
+            fused_col_quant_args = (
+                *FusedColQuant.make_tma_atom(activation),
+                *FusedColQuant.make_tma_atom_st(self.col_quant, col_quant_data),
+                col_quant_sf,
+            )
+
         kernel_args = (
             tiled_mma,
             tiled_mma_sfb,
@@ -2080,6 +2103,7 @@ class Sm107Mxfp8GluFc12Kernel:
             tma_atom_fc2_weight_fallback,
             tma_atom_fc2_weight_sf_fallback,
             weight_descriptor_workspace,
+            *fused_col_quant_args,
         )
         self._launch_main_kernel(kernel_args, grid, stream)
 
@@ -2231,6 +2255,14 @@ class Sm107Mxfp8GluFc12Kernel:
         tma_atom_fc2_weight_fallback: Optional[cute.CopyAtom] = None,
         tma_atom_fc2_weight_sf_fallback: Optional[cute.CopyAtom] = None,
         weight_descriptor_workspace: Optional[cute.Pointer] = None,
+        # Fused routed col-quant (fuse_routed_col_quant; the call passes none of the five otherwise):
+        # TMA load atom of the pool rectangle and TMA store atom of col_quant_data, each with its
+        # coordinate tensor, and the flat scale output.
+        tma_atom_col_quant: Optional[cute.CopyAtom] = None,
+        tma_tensor_col_quant: Optional[cute.Tensor] = None,
+        tma_atom_col_quant_data: Optional[cute.CopyAtom] = None,
+        tma_tensor_col_quant_data: Optional[cute.Tensor] = None,
+        col_quant_sf: Optional[cute.Tensor] = None,
     ):
         """Device kernel for fused fc1+fc2 swap-AB GLU MXFP8 grouped GEMM."""
         stage_args = dict(
@@ -2302,7 +2334,18 @@ class Sm107Mxfp8GluFc12Kernel:
         )
         smem = utils.SmemAllocator()
         storage = smem.allocate(self._single_stage_storage_class())
-        self._run_stage(stage_args, smem=smem, storage=storage)
+        if cutlass.const_expr(self.fuse_routed_col_quant):
+            # The five values travel beside stage_args, to the body only.
+            self._run_stage(
+                stage_args, smem=smem, storage=storage,
+                fused_col_quant_args=(
+                    tma_atom_col_quant, tma_tensor_col_quant,
+                    tma_atom_col_quant_data, tma_tensor_col_quant_data,
+                    col_quant_sf,
+                ),
+            )
+        else:
+            self._run_stage(stage_args, smem=smem, storage=storage)
 
     def _single_stage_storage_class(self):
         """SMEM struct of a single-stage launch: mbarriers, TMEM bookkeeping, epilogue scratch."""
@@ -2323,7 +2366,7 @@ class Sm107Mxfp8GluFc12Kernel:
                 cute.struct.MemRange[
                     cutlass.Int8, self.epilogue.scratch_bytes
                 ],
-                128,
+                self.epilogue.scratch_alignment,
             ]
 
         _mbar_field_offsets = SharedStorage._offsets
@@ -2443,8 +2486,13 @@ class Sm107Mxfp8GluFc12Kernel:
                 ext,
                 fc1_ring_slots=ring["slots"],
                 fc1_ring_block_rows=ring["block_rows"],
-                fc2_read_done_pointer=self._mega_device_workspace.ptr(self.fc2_read_done_region),
+                fc2_read_done_pointer=(
+                    self._mega_device_workspace.ptr(self.fc2_read_done_region)
+                    if ring["fc2_read_target"] > 0
+                    else None
+                ),
                 fc2_read_target=ring["fc2_read_target"],
+                dispatch_pool_in_ring=ring.get("dispatch_pool_in_ring", False),
             )
 
         warp_idx = cute.arch.warp_idx()
@@ -2813,12 +2861,18 @@ class Sm107Mxfp8GluFc12Kernel:
         preallocated_a_mbar_ptr: Optional[cute.Pointer] = None,
         preallocated_b_mbar_ptr: Optional[cute.Pointer] = None,
         preallocated_acc_mbar_ptr: Optional[cute.Pointer] = None,
+        fused_col_quant_args=None,
     ) -> None:
         """Run every FC12 warp role over SMEM/TMEM from ``kernel()`` or from a caller.
 
         The ``preallocated_*`` arguments let a multi-stage kernel reuse one allocation
         across consecutive calls; ``allocate_tmem`` / ``free_tmem`` select which call
         allocates and which releases the accumulator TMEM.
+
+        ``fused_col_quant_args`` (fuse_routed_col_quant only): the TMA load atom of the pool
+        rectangle and the TMA store atom of col_quant_data, each with its coordinate tensor, and
+        the scale output, as a tuple; the epilogue warps then run the fused routed col-quant in
+        their FC2 tiles.
         """
 
         # next scheduler SMEM: a self-contained workspace carved from the same
@@ -2839,6 +2893,11 @@ class Sm107Mxfp8GluFc12Kernel:
                 token_comm_storage = smem.allocate(TokenCommStorageCls)
             else:
                 token_comm_storage = None
+
+        load_barriers = None
+        if cutlass.const_expr(fused_col_quant_args is not None):
+            # One mbarrier per col-quant slot: the loads of that rectangle complete on it.
+            load_barriers = smem.allocate(FusedColQuant.load_barrier_storage_class()).barriers.data_ptr()
 
         # ── Pipelines: separate producer/consumer groups for A and B. ──
 
@@ -2939,6 +2998,15 @@ class Sm107Mxfp8GluFc12Kernel:
                             _mbar_flat + (_mbar_offset + _mbar_lane), _segment_arrive_count
                         )
                     _mbar_offset += _segment_stage_count
+
+        if cutlass.const_expr(fused_col_quant_args is not None):
+            # The load barriers, one lane per barrier, each with arrival count 1: the lane that arms a
+            # tile's two loads is the one arrival, and the phase completes when both loads have landed.
+            # The init fence and cluster sync below cover them like the others.
+            if warp_idx == 0:
+                _load_barrier_lane = cute.arch.lane_idx()
+                if _load_barrier_lane < FusedColQuant.Slots:
+                    cute.arch.mbarrier_init(load_barriers + _load_barrier_lane, 1)
 
         # TMEM allocator
         if cutlass.const_expr(preallocated_tmem is not None):
@@ -4168,6 +4236,26 @@ class Sm107Mxfp8GluFc12Kernel:
                 _run_extra["gmem_fc2_tma_output"] = fc2_tma_output
             if cutlass.const_expr(self.epilogue.fc2_reduce_coalesce):
                 _run_extra["smem_fc2_reduce_buffer"] = sRED
+            if cutlass.const_expr(fused_col_quant_args is not None):
+                # Fused routed col-quant: the FC2 tiles requantise the dispatch pool in the scratch
+                # slab and store the two outputs from it.
+                (
+                    tma_atom_col_quant, tma_tensor_col_quant,
+                    tma_atom_col_quant_data, tma_tensor_col_quant_data,
+                    col_quant_sf,
+                ) = fused_col_quant_args
+                _run_extra["fused_col_quant"] = FusedColQuant(
+                    col_quant=self.col_quant,
+                    tma_atom=tma_atom_col_quant,
+                    tma_tensor=tma_tensor_col_quant,
+                    src_sf=self.token_comm.fc1_activation_sf_tensor(self._mega_device_workspace).iterator.toint(),
+                    expert_sizes=_sched_expert_sizes,
+                    tma_atom_st=tma_atom_col_quant_data,
+                    tma_tensor_st=tma_tensor_col_quant_data,
+                    dst_sf=col_quant_sf.iterator.toint(),
+                    scratch=epi_scratch_ptr,
+                    load_barriers=load_barriers,
+                )
             if cutlass.const_expr(self.fc2_epilogue_to_token_pool):
                 # MegaMoE (push model): bridge next's TokenComm accessors + peer mapper into
                 # the epilogue's Fc2OutputDest peer-store expectations.

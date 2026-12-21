@@ -31,6 +31,8 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, T
 from cutlass._mlir.dialects import llvm
 
 from ..quant_def import CombineFormat
+from .bi_arithmetic.activation import PackedF32
+from .bi_arithmetic.quantized_combine_device import ordered_quantized_slot_fold
 from .constants import Nvfp4E2M1RcpLimit
 from .dsl_helpers import mark_alignment
 from .ptx_helpers import nanosleep
@@ -343,6 +345,7 @@ class TopkReduce:
         *,
         sm_arch: Optional[str] = None,
         num_experts: Optional[int] = None,
+        batch_invariant: bool = False,
         ll_encoded: bool = False,
         vector_bytes: Optional[int] = None,
         min_blocks_per_mp: Optional[int] = None,
@@ -370,6 +373,7 @@ class TopkReduce:
         self.hidden = int(hidden)
         self.num_topk = int(num_topk)
         self.num_experts = None if num_experts is None else int(num_experts)
+        self.batch_invariant = batch_invariant
         self.combine_format = combine_format
         # ``sm_arch=None`` means "Blackwell or newer", the greenfield default.
         # SM90 has no packed f32x2 math, so the Hopper MegaMoE kernel passes its
@@ -1026,7 +1030,13 @@ class TopkReduce:
                     k = b + j
                     if cutlass.const_expr(topk_score is not None and not prefetch):
                         score_reg[k] = topk_score[token_idx, Int32(k)]
-                    score_pair = (Float32(score_reg[k]), Float32(score_reg[k]))
+                    score = Float32(score_reg[k])
+                    if cutlass.const_expr(topk_score is not None):
+                        # A dropped slot's words decode to zero, but its score is whatever the caller left there.
+                        # Zero times an infinite or NaN score is NaN, so a dropped slot gets a zero score.
+                        if (valid_slots >> Int32(k)) & Int32(1) == Int32(0):
+                            score = Float32(0.0)
+                    score_pair = (score, score)
                     for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
                         value_pair = (
                             Float32(values[j * hidden_per_thread + i]),
@@ -1256,6 +1266,7 @@ class TopkReduce:
         rms_weight: Optional[cute.Tensor] = None,
         rms_eps: Optional[Float32] = None,
         warp_sums: Optional[cute.Tensor] = None,
+        prefetched_scores: Optional[cute.Tensor] = None,
     ):
         """One ``(token, hidden_tile)`` cell, format-dispatched at compile time.
 
@@ -1278,7 +1289,10 @@ class TopkReduce:
         hidden_tile_idx = worker_idx % hidden_tiles
 
         score_dtype = topk_score.dtype if cutlass.const_expr(topk_score is not None) else cutlass.Float32
-        score_reg = cute.make_rmem_tensor((num_topk,), score_dtype)
+        # Fused callers can load local scores before waiting on remote combine writes.
+        score_reg = prefetched_scores
+        if cutlass.const_expr(prefetched_scores is None):
+            score_reg = cute.make_rmem_tensor((num_topk,), score_dtype)
 
         # Static path: the tail CTA may run past the token count. Persistent
         # path: the last work unit is ragged because num_tokens * hidden_tiles
@@ -1290,7 +1304,7 @@ class TopkReduce:
             dst = cute.zipped_divide(reduced_output[token_idx, None], (hidden_per_thread,))[(None,), (hidden_tile_idx,)]
 
             if cutlass.const_expr(topk_score is not None):
-                if cutlass.const_expr(prefetch):
+                if cutlass.const_expr(prefetch and prefetched_scores is None):
                     cute.autovec_copy(topk_score[token_idx, None], score_reg)
             else:
                 for k in cutlass.range_constexpr(num_topk):
@@ -1312,7 +1326,7 @@ class TopkReduce:
                 # takes the same add and a -0.0 first term yields +0.0, exactly
                 # like fma(v, score, +0.0) on the other paths (main's +0 seed).
                 mixed_add = topk_score is None and not self.use_scalar_math and self._bf16_mixed_add
-                if cutlass.const_expr(mixed_add):
+                if cutlass.const_expr(mixed_add or self.batch_invariant):
                     for i in cutlass.range_constexpr(hidden_per_thread):
                         acc[i] = Float32(0.0)
                 # Note on load scheduling: ptxas sinks the last one or two of the
@@ -1346,7 +1360,15 @@ class TopkReduce:
                             score_reg[k] = score_dtype(0)
                     score = Float32(score_reg[k])
 
-                    if cutlass.const_expr(self.use_scalar_math):
+                    if cutlass.const_expr(self.batch_invariant):
+                        for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
+                            value_pair = (Float32(term[i]), Float32(term[i + 1]))
+                            previous = (acc[i], acc[i + 1])
+                            if cutlass.const_expr(topk_score is None):
+                                acc[i], acc[i + 1] = PackedF32.add(previous, value_pair)
+                            else:
+                                acc[i], acc[i + 1] = PackedF32.fma(value_pair, (score, score), previous)
+                    elif cutlass.const_expr(self.use_scalar_math):
                         for i in cutlass.range_constexpr(hidden_per_thread):
                             value = Float32(term[i])
                             if cutlass.const_expr(k != 0):
@@ -1364,6 +1386,18 @@ class TopkReduce:
                             else:
                                 # +0 seed: a -0.0 first term yields +0.0 (main's semantics).
                                 acc[i], acc[i + 1] = self._fma(value_pair, score, (Float32(0.0), Float32(0.0)))
+            elif cutlass.const_expr(self.batch_invariant):
+                sf = cute.zipped_divide(combine_sf[token_idx, None, None], (num_topk, hidden_per_thread))[
+                    (None, None), (0, hidden_tile_idx)
+                ]
+                acc = ordered_quantized_slot_fold(
+                    codes, sf, topk_score, topk_indices, token_idx,
+                    num_experts=self.num_experts,
+                    hidden_per_thread=hidden_per_thread,
+                    num_topk=num_topk,
+                    act_dtype=fmt.act_dtype,
+                    decode_fp4=cvt_e2m1_to_fp32_cvt_ptx,
+                )
             else:
                 sf = cute.zipped_divide(combine_sf[token_idx, None, None], (num_topk, hidden_per_thread))[
                     (None, None), (0, hidden_tile_idx)

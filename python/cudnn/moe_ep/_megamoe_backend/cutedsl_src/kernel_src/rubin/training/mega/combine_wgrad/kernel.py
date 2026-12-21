@@ -21,13 +21,19 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32
-from cutlass.cute.nvgpu import OperandMajorMode
 
 from ......communication.nvlink_domain.combine_push.role import CombinePushRole
 from ......communication.nvlink_domain.combine_reduce import CombineBuffers, TopkReduceRole
 from ......communication.nvlink_domain.combine_smem_plan import mbarrier_free_span
 from ......helpers.ptx_helpers import mbarrier_inval
-from .wgrad_role import DualWgradRole, DualWgradScheduler, WgradOperands, gemm_views
+from .wgrad_role import (
+    DualWgradRole,
+    DualWgradScheduler,
+    WgradOperands,
+    default_wgrad_problems,
+    gemm_views,
+    positive_int,
+)
 
 
 class CombineWgradKernel:
@@ -45,15 +51,23 @@ class CombineWgradKernel:
     push_cluster_mn = (2, 1)
 
     def __init__(self, *, experts: int, hidden: int, intermediate: int, num_topk: int, world: int, quant_kind: str,
-                 combine_format: str, pool_padding: int, slots: int, dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K) -> None:
-        slots = int(slots)
-        if slots <= 0:
-            raise ValueError("slots must be positive")
-        self.wgrad = DualWgradRole(experts=experts, hidden=hidden, intermediate=intermediate, quant_kind=quant_kind,
-                                   pool_padding=pool_padding, slots=slots, dw1_a_major_mode=dw1_a_major_mode)
-        k_tile = self.wgrad.mma_tiler_mnk[2]
-        if int(pool_padding) <= 0 or int(pool_padding) % k_tile:
-            raise ValueError(f"pool_padding {pool_padding} must be a positive multiple of the wgrad K tile {k_tile}")
+                 combine_format: str, pool_padding: int, slots: int) -> None:
+        dw1, dw2 = default_wgrad_problems(experts=experts, hidden=hidden, intermediate=intermediate,
+                                          quant_kind=quant_kind, pool_padding=pool_padding)
+        self._initialize(dw1, dw2, num_topk, world, combine_format, slots)
+
+    @classmethod
+    def from_problems(cls, *, dw1_problem, dw2_problem, num_topk, world, combine_format, slots):
+        kernel = cls.__new__(cls)
+        kernel._initialize(dw1_problem, dw2_problem, num_topk, world, combine_format, slots)
+        return kernel
+
+    def _initialize(self, dw1, dw2, num_topk, world, combine_format, slots):
+        positive_int("world", world)
+        positive_int("num_topk", num_topk)
+        self.wgrad = DualWgradRole(dw1_problem=dw1, dw2_problem=dw2, slots=slots)
+        hidden = self.wgrad.dw1.hidden
+        pool_padding = self.wgrad.dw1.fix_pad_size
         self.slots = slots
         self.threads_per_cta = self.wgrad.threads_per_cta
         lo, hi = mbarrier_free_span(self.wgrad.smem_workspace)

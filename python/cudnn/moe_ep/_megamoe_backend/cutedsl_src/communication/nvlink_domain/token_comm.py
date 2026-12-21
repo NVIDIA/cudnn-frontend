@@ -114,6 +114,82 @@ def _copy_atom(dtype, num_bits_per_copy: int):
     return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=num_bits_per_copy)
 
 
+def check_bi_token_rows(capacity, *operands):
+    """Check the common BI prefix before either routing or reducing can touch it."""
+    rows = tuple(tensor.shape[0] for tensor in operands if tensor is not None)
+    static = {n for n in rows if isinstance(n, int)}
+    if len(static) > 1 or any(n < 1 or n > capacity for n in static):
+        raise ValueError(f"BI token operands must have the same row count in [1, {capacity}], got {rows}.")
+    if all(isinstance(n, int) for n in rows):
+        return
+
+    # A shared SymInt checks equality in TVM-FFI. Direct JIT calls can have
+    # independent dynamic extents, and both paths need the workspace bound.
+    # Use the same host-side error return as a failed CuTe CUDA launch.
+    from cutlass._mlir.dialects import cuda as cuda_dialect
+
+    tokens = Int64(rows[0])
+    invalid = (tokens < 1) | (tokens > capacity)
+    for n in rows[1:]:
+        invalid = invalid | (Int64(n) != tokens)
+    status = Int32(invalid) * int(cuda.CUresult.CUDA_ERROR_INVALID_VALUE)
+    cuda_dialect.return_if_error([status.ir_value()])
+
+
+@cute.jit
+def _load_router_vectors(router, src, registers, actual_elements, elements_per_vector):
+    """Load complete, aligned vectors and scalarize the remaining valid routes."""
+    grid_threads = router.router_data_cta_count * router.router_warps_per_cta * 32
+    tile_span = grid_threads * elements_per_vector
+    max_elements = router.max_tokens_per_rank * router.topk
+    flat = cute.make_tensor(src.iterator, cute.make_layout((max_elements,)))
+    reg_vectors = cute.zipped_divide(registers, (elements_per_vector,))
+    vector_bits = elements_per_vector * src.dtype.width
+    atom = _copy_atom(src.dtype, vector_bits)
+    # BI scores may start at any FP32 boundary. Every vector has the same alignment.
+    vector_aligned = True
+    if cutlass.const_expr(router.batch_invariant and src.element_type is cutlass.Float32):
+        vector_aligned = (src.iterator.toint() & Int64(vector_bits // 8 - 1)) == Int64(0)
+    for load_round in cutlass.range_constexpr(ceil_div(max_elements, tile_span)):
+        start = Int32(load_round * tile_span) + router._router_grid_thread_idx * Int32(elements_per_vector)
+        if (start + Int32(elements_per_vector) <= actual_elements) & vector_aligned:
+            # Dividing a singleton input layout would give the vector a zero stride.
+            vector = cute.make_tensor(src.iterator + start, cute.make_layout((elements_per_vector,)))
+            cute.copy(atom, mark_alignment(vector, vector_bits // 8), reg_vectors[None, load_round])
+        elif cutlass.const_expr(router.batch_invariant or max_elements % elements_per_vector != 0):
+            for i in cutlass.range_constexpr(elements_per_vector):
+                if start + Int32(i) < actual_elements:
+                    registers[load_round * elements_per_vector + i] = flat[start + Int32(i)]
+
+
+@cute.jit
+def _load_router_registers(router, topk_indices: cute.Tensor, topk_scores: Optional[cute.Tensor]):
+    """Keep the two metadata routers' register order and live prefix identical."""
+    elements_per_vector = 128 // topk_indices.dtype.width
+    grid_threads = router.router_data_cta_count * router.router_warps_per_cta * 32
+    tile_span = elements_per_vector * grid_threads
+    elements_per_thread = ceil_div(router.max_tokens_per_rank * router.topk, tile_span) * elements_per_vector
+    actual_token_count = Int32(router.max_tokens_per_rank)
+    if cutlass.const_expr(router.batch_invariant):
+        actual_token_count = cutlass.min(actual_token_count, Int32(topk_indices.shape[0]))
+    actual_elements = actual_token_count * Int32(router.topk)
+
+    raw_indices = cute.make_rmem_tensor((elements_per_thread,), topk_indices.dtype)
+    _load_router_vectors(router, topk_indices, raw_indices, actual_elements, elements_per_vector)
+    score_registers = None
+    if cutlass.const_expr(router.apply_topk_at_fc1):
+        score_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Float32)
+        _load_router_vectors(router, topk_scores, score_registers, actual_elements, elements_per_vector)
+
+    expert_registers = raw_indices
+    if cutlass.const_expr(topk_indices.dtype.width == 64):
+        expert_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Int32)
+        raw_indices_i32 = cute.recast_tensor(raw_indices, cutlass.Int32)
+        for register_idx in cutlass.range_constexpr(elements_per_thread):
+            expert_registers[register_idx] = raw_indices_i32[2 * register_idx]
+    return expert_registers, score_registers, actual_token_count
+
+
 DEFAULT_POOL_SOURCE_INTERLEAVE: int = 128
 
 
@@ -166,6 +242,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             "topk": int,
             "max_tokens_per_rank": int,
             "apply_topk_at_fc1": bool,
+            "batch_invariant": OptionalRequirement(bool),
             # The FC1 activation was quantized from x / s_t; the router carries s_t to the pool.
             "fc1_activation_per_token_scale": OptionalRequirement(bool),
         }
@@ -213,6 +290,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             raise NotImplementedError("The adaptive route is implemented for one NVLink domain only.")
         self.max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
+        self.batch_invariant = problem_desc.get("batch_invariant", False)
         self.fc1_activation_per_token_scale = bool(problem_desc.get("fc1_activation_per_token_scale", False))
 
         self.token_padding_block = impl_desc["token_padding_block"]
@@ -1231,65 +1309,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     def _load_router_inputs(
         self, topk_indices: cute.Tensor, topk_scores: Optional[cute.Tensor]
     ) -> Tuple[cute.Tensor, Optional[cute.Tensor]]:
-        elements_per_vector = 128 // topk_indices.dtype.width
-        grid_thread_count = self.router_data_cta_count * self.router_warps_per_cta * 32
-        tile_span = elements_per_vector * grid_thread_count
-        maximum_elements = self.max_tokens_per_rank * self.topk
-        actual_token_count = Int32(self.max_tokens_per_rank)
-        actual_elements = Int32(maximum_elements)
-        load_round_count = ceil_div(maximum_elements, tile_span)
-        elements_per_thread = load_round_count * elements_per_vector
-
-        topk_flat = cute.make_tensor(topk_indices.iterator, cute.make_layout((maximum_elements,)))
-        topk_vectors = cute.logical_divide(cute.zipped_divide(topk_flat, (tile_span,)), (elements_per_vector, None))
-        load_atom = _copy_atom(topk_indices.dtype, 128)
-        expert_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Int32)
-        if cutlass.const_expr(topk_indices.dtype.width == 64):
-            raw_indices = cute.make_rmem_tensor((elements_per_thread,), topk_indices.dtype)
-            raw_vectors = cute.zipped_divide(raw_indices, (elements_per_vector,))
-            for load_round in cutlass.range_constexpr(load_round_count):
-                tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        load_atom,
-                        mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        raw_vectors[None, load_round],
-                    )
-        else:
-            expert_vectors = cute.zipped_divide(expert_registers, (elements_per_vector,))
-            for load_round in cutlass.range_constexpr(load_round_count):
-                tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        load_atom,
-                        mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        expert_vectors[None, load_round],
-                    )
-
-        score_registers = None
-        if cutlass.const_expr(self.apply_topk_at_fc1):
-            score_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Float32)
-            scores_flat = cute.make_tensor(topk_scores.iterator, cute.make_layout((maximum_elements,)))
-            score_vectors = cute.logical_divide(
-                cute.zipped_divide(scores_flat, (tile_span,)), (elements_per_vector, None)
-            )
-            score_atom = _copy_atom(cutlass.Float32, elements_per_vector * 32)
-            score_register_vectors = cute.zipped_divide(score_registers, (elements_per_vector,))
-            for load_round in cutlass.range_constexpr(load_round_count):
-                tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        score_atom,
-                        mark_alignment(score_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        score_register_vectors[None, load_round],
-                    )
-
+        expert_registers, score_registers, actual_token_count = _load_router_registers(self, topk_indices, topk_scores)
         expert_registers_u32 = cute.recast_tensor(expert_registers, cutlass.Uint32)
-        if cutlass.const_expr(topk_indices.dtype.width == 64):
-            raw_indices_i32 = cute.recast_tensor(raw_indices, cutlass.Int32)
-        for register_idx in cutlass.range_constexpr(elements_per_thread):
-            if cutlass.const_expr(topk_indices.dtype.width == 64):
-                expert_registers[register_idx] = raw_indices_i32[2 * register_idx]
+        for register_idx in cutlass.range_constexpr(cute.size(expert_registers)):
             token_idx, topk_slot = self._router_value_coordinate(register_idx, topk_indices.dtype)
             if cutlass.const_expr(self.adaptive_route_experts > 0):
                 # Expert ids: count the live rows' picks and route each through the layer's tables; any other

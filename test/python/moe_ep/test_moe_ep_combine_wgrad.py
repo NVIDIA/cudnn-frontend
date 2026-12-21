@@ -152,6 +152,19 @@ def test_combine_wgrad_prepare_transaction(torchrun_world, monkeypatch):
             op.prepare_training(device=world.device, enable_combine_wgrad=world.rank == 0)
         with pytest.raises((TypeError, RuntimeError), match="enable_combine_wgrad must be a bool"):
             op.prepare_training(device=world.device, enable_combine_wgrad=1 if world.rank == 0 else True)
+        original_abi = _combine_wgrad_compile.PreparedCombineWgrad.abi
+
+        def mismatched_abi(prepared):
+            facts = original_abi(prepared)
+            if world.rank == 0:
+                facts["dw1_a_major"] = "K"
+            return facts
+
+        with monkeypatch.context() as local:
+            local.setattr(_combine_wgrad_compile.PreparedCombineWgrad, "abi", mismatched_abi)
+            with pytest.raises(RuntimeError, match="training ABI differs"):
+                op.prepare_training(device=world.device, enable_combine_wgrad=True)
+        assert op._training_state is None and backend._training_state is None
         for owner, name, has_root in faults:
             original = getattr(owner, name)
             message = f"injected preparation fault in {name}"
@@ -276,3 +289,54 @@ def test_combine_wgrad_rejects_cu12_before_kernel_import(monkeypatch):
     monkeypatch.setattr(fuse, "require_rubin_wgrad_cutedsl", lambda: None)
     with pytest.raises(RuntimeError, match=r"CUDA compiler >=13\.4; loaded 12\.9"):
         fuse.validate_combine_wgrad(config, (10, 7))
+
+
+@pytest.mark.L0
+def test_combine_wgrad_problem_contract(monkeypatch):
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _combine_wgrad_compile as fused
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _wgrad_compile as ordinary
+    from cudnn.moe_ep._megamoe_backend.mxfp8._backward_compile import Mxfp8KernelConfig, prepare_backward_kernel
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import require_megamoe_cutedsl
+
+    try:
+        require_megamoe_cutedsl()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    from cutlass.base_dsl import Arch
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    monkeypatch.setattr(CuTeDSL._get_dsl(), "get_arch_enum", lambda: Arch.from_string("sm_107a"))
+    monkeypatch.setattr(fused, "_prepare_environment", lambda *args, **kwargs: ((10, 7), 4))
+    resolved = _training_config(hidden_size=1024, intermediate_size=512, physical_recv_pool_rows=None, drop_on_overflow=False)
+    config = replace(Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=16), token_back_mode=None)
+    producer = prepare_backward_kernel(resolved, config, torch.device("cuda", 0), architecture=(10, 7))
+    standalone = ordinary.wgrad_problems(config.hidden, config.intermediate, fused=False)
+    assert standalone[0].input_order == "tensor_ragged"
+    assert (replace(standalone[0], input_order="tensor2d"), standalone[1]) == ordinary.wgrad_problems(config.hidden, config.intermediate, fused=True)
+    monkeypatch.setattr(ordinary, "select_wgrad_tile", lambda *args: pytest.fail("unexpected standalone tile selection"))
+    prepared = fused.prepare_combine_wgrad(producer)
+    assert prepared.abi()["dw1_a_major"] == "MN"
+    assert prepared.resources.row_bytes == producer.kernel.combine_row_bytes
+    assert prepared.landing_bytes == config.max_tokens_per_rank * config.top_k * producer.kernel.combine_row_bytes
+
+    calls = []
+
+    def compile_entry(**kwargs):
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(fused, "_COMPILE_CACHE", {})
+    monkeypatch.setattr(prepared.entry, "aot_compile", compile_entry)
+    compiled = fused.compile_combine_wgrad_or_get(prepared)
+    assert fused.compile_combine_wgrad_or_get(prepared) is compiled
+    assert calls == [dict(pool_token_capacity=producer.pool_token_capacity, max_tokens_per_rank=config.max_tokens_per_rank)]
+    other = replace(prepared, producer=replace(producer, pool_token_capacity=producer.pool_token_capacity + 128))
+    assert fused.compile_combine_wgrad_or_get(other) is not compiled
+
+    def wrong_padding(problem, **kwargs):
+        kwargs["token_padding"] *= 2
+        return ordinary.build_wgrad_problem_desc(problem, **kwargs)
+
+    monkeypatch.setattr(fused, "build_wgrad_problem_desc", wrong_padding)
+    with pytest.raises(ValueError, match="backward producer"):
+        fused.prepare_combine_wgrad(producer)

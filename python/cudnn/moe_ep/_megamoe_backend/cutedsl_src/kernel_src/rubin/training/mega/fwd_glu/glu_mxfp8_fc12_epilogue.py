@@ -28,6 +28,9 @@ from cutlass.cutlass_dsl import dsl_user_op, Int32 as _epi_Int32, Int64
 from cutlass.cute.typing import Float32
 
 from ......helpers.iket_compat import iket
+from .glu_mxfp8_fused_col_quant import FusedColQuant
+from ......helpers.bi_arithmetic.activation import ActivationVariant, PackedF32, activation_accumulator
+from ......helpers.training_fwd_batch_invariant import quantize_fc1, store_quantized_combine
 from ......helpers.tmem_transpose import _TmemTranspose16x32Core
 from ......helpers.flag_batch import GpuAsyncReleaseFlagBatchTracker, GpuReleaseFlagBatchTracker
 from ......helpers.ptx_helpers import (
@@ -475,6 +478,8 @@ class GluMxfp8Epilogue:
         use_stg_fc1: bool = False,
         combine_format: Optional[Any] = None,
         act_func: str = "swiglu",
+        activation_variant: Optional[ActivationVariant] = None,
+        batch_invariant: bool = False,
         fc2_use_bulk: bool = False,
         fc2_tma_stages: Optional[int] = None,
         fc2_ublk_bytes: int = 128,
@@ -483,11 +488,15 @@ class GluMxfp8Epilogue:
         gate_up_interleaved: bool = True,
         epi_async_flags: bool = False,
         epi_defer_bulk_drain: bool = False,
+        fuses_col_quant: bool = False,
     ) -> None:
         """``one_task_per_cta``: one work tile per CTA, so a single accumulator stage suffices."""
         # False: the fc1 tile holds gate in its first N/2 columns and up in its last N/2.
         self._gate_up_interleaved = gate_up_interleaved
         self._act_func = act_func
+        self.activation_variant = activation_variant
+        self.batch_invariant = batch_invariant
+        self._legacy_quant = activation_variant is not None and activation_variant.family == "mxfp8_legacy"
         self.fc1_output_dtype = fc1_output_dtype
         self.fc1_output_layout = fc1_output_layout
         self.acc_dtype = acc_dtype
@@ -549,7 +558,10 @@ class GluMxfp8Epilogue:
         if combine_format is None:
             combine_format = CombineFormat.parse("bf16")
         self._combine_format = combine_format
-        self._combine_mxfp8 = combine_format.is_quantized
+        self._bi_wire = None
+        if batch_invariant and combine_format.is_quantized:
+            self._bi_wire = "nvfp4" if combine_format.scale_block == 16 else "mxfp8"
+        self._combine_mxfp8 = combine_format.is_quantized and self._bi_wire is None
         if self._combine_mxfp8 and (
             combine_format.act_dtype is not cutlass.Float8E4M3FN
             or combine_format.scale_dtype is not cutlass.Float8E8M0FNU
@@ -594,7 +606,9 @@ class GluMxfp8Epilogue:
 
         # When FC1 and FC2 work tiles are separated by a bulk-group drain and a
         # 128-thread rendezvous, so their scratch can share one physical slab.
-        d_staged_layout = self.staged_smem_layout(self._subtile_cnt)
+        # sD is indexed by warp, not by N subtile. An N=128 tile still
+        # needs all four warp slices before the raw-C buffer can begin.
+        d_staged_layout = self.staged_smem_layout(EpiWarpCount)
         self._fc1_d_scratch_bytes = (
             0
             if self._use_stg_fc1
@@ -752,6 +766,22 @@ class GluMxfp8Epilogue:
             self._fc1_scratch_bytes,
             self._fc2_scratch_bytes,
         )
+        self._scratch_alignment = 128
+        if fuses_col_quant:
+            if not self._use_stg_fc1:
+                raise ValueError("Fused routed col-quant requires use_stg_fc1=True.")
+            if self._fc2_use_tma or self._fc2_in_kernel_topk_reduce:
+                raise ValueError(
+                    "Fused routed col-quant does not support dispatch TMA FC2 or in-kernel TopK reduce."
+                )
+            if self._fc2_use_ublk and self._fc2_tma_stages != 1:
+                raise ValueError(
+                    "Fused routed col-quant with the FC2 peer UBLK needs fc2_tma_stages=1: "
+                    "only then has every peer UBLK copy read the scratch slab before the col-quant loads write it."
+                )
+            self._scratch_bytes = max(self._scratch_bytes, FusedColQuant.ScratchBytes)
+            self._scratch_alignment = FusedColQuant.ScratchAlignment
+            self._epi_exit_bulk_drain = True
 
     # -- Codegen-time queries  --
 
@@ -863,6 +893,11 @@ class GluMxfp8Epilogue:
     def scratch_bytes(self) -> int:
         """Physical bytes for the FC1/FC2 lifetime-overlaid scratch slab."""
         return self._scratch_bytes
+
+    @property
+    def scratch_alignment(self) -> int:
+        """Byte alignment of the scratch slab."""
+        return self._scratch_alignment
 
     @property
     def fc2_tma_tile(self) -> Tuple[int, int]:
@@ -1154,7 +1189,8 @@ class GluMxfp8Epilogue:
 
         if cutlass.const_expr(self.fc1_output_dtype.width == 8):
             layout_sf = cute.make_layout(4)
-            rmem_sf = cute.make_rmem_tensor(layout_sf.shape, self.acc_dtype)
+            scale_dtype = self.sf_dtype if cutlass.const_expr(self.batch_invariant) else self.acc_dtype
+            rmem_sf = cute.make_rmem_tensor(layout_sf.shape, scale_dtype)
         else:
             rmem_sf = None
 
@@ -1289,7 +1325,18 @@ class GluMxfp8Epilogue:
         prob: Optional[Float32] = None,
     ) -> None:
         """SwiGLU hook consumed by ``_run_fc1_subtile`` """
-        swiglu_act(t_swiglu, t_up, t_gate, prob)
+        if cutlass.const_expr(self.activation_variant is None):
+            swiglu_act(t_swiglu, t_up, t_gate, prob)
+        else:
+            weight = (prob, prob) if cutlass.const_expr(prob is not None) else None
+            for i in cutlass.range_constexpr(0, cute.size(t_swiglu), 2):
+                t_swiglu[i], t_swiglu[i + 1] = activation_accumulator(
+                    PackedF32,
+                    (t_gate[i], t_gate[i + 1]),
+                    (t_up[i], t_up[i + 1]),
+                    variant=self.activation_variant,
+                    weight=weight,
+                )
 
     @cute.jit
     def _fc1_subtile_load(
@@ -1406,7 +1453,7 @@ class GluMxfp8Epilogue:
                 c_pipeline=c_pipeline,
             )
 
-        if cutlass.const_expr(self.glu_clamp is not None):
+        if cutlass.const_expr(self.glu_clamp is not None and self.activation_variant is None):
             for i in cutlass.range_constexpr(cute.size(r_up)):
                 r_gate[i] = cute.arch.fmin(r_gate[i], self.glu_clamp)
                 r_up[i] = cute.arch.fmin(r_up[i], self.glu_clamp)
@@ -1428,7 +1475,10 @@ class GluMxfp8Epilogue:
         c = cute.make_rmem_tensor(r_layout.shape, self.fc1_output_dtype)
         if cutlass.const_expr(self.fc1_output_dtype.width == 8):
             # Quantized hand-off: fp8 data + E8M0 block scale.
-            qpvscale = quant_sfd_row(swiglu, c, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype)
+            if cutlass.const_expr(self.batch_invariant):
+                qpvscale = quantize_fc1(swiglu, c, legacy=self._legacy_quant)
+            else:
+                qpvscale = quant_sfd_row(swiglu, c, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype)
             if subtile_idx == 0:
                 rmem_sf[0] = qpvscale
             elif subtile_idx == 1:
@@ -1634,7 +1684,14 @@ class GluMxfp8Epilogue:
         token_row_in_cta = cutlass.Int32(warp_idx * WarpThreadCount) + thread_in_warp
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
         if token_row_in_cta < valid_tokens and hidden_col_start < valid_hidden:
-            if cutlass.const_expr(
+            if cutlass.const_expr(self._bi_wire is not None):
+                pool_row = (
+                    work_tile_info.cumulative_data_physical_row
+                    + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
+                    + token_row_in_cta
+                )
+                store_quantized_combine(r_acc, token_comm_args, pool_row, hidden_col_start, wire=self._bi_wire)
+            elif cutlass.const_expr(
                 token_comm_args is not None
                 and not self._token_back_by_dispatch
                 and self._combine_mxfp8
@@ -2370,11 +2427,14 @@ class GluMxfp8Epilogue:
         smem_fc2_reduce_buffer=None,
         acc_wait: bool = True,
         acc_release: bool = True,
+        fused_col_quant=None,
+        load_barrier_phase=None,
     ) -> None:
         """fc2 task-tile body for one 128-row tile (here: LDTM + quantize + store per subtile).
 
         Overrides must open with ``_begin_fc2_task_tile``, release the accumulator exactly once
-        after the last TMEM read, and close with ``_finish_fc2_task_tile``."""
+        after the last TMEM read and then call ``_finish_fc2_task_tile``; work of the tile that
+        needs no accumulator may follow it."""
         real_fc2_output = self._begin_fc2_task_tile(
             work_tile_info=work_tile_info,
             acc_pipeline=acc_pipeline,
@@ -2384,6 +2444,8 @@ class GluMxfp8Epilogue:
             warp_idx=warp_idx,
             acc_wait=acc_wait,
         )
+        if cutlass.const_expr(fused_col_quant is not None and not self._fc2_needs_staging):
+            fused_col_quant.load_tile(work_tile_info, sched_ext, warp_idx)
 
         fc2_output_router = self._make_fc2_output_router(
             work_tile_info=work_tile_info,
@@ -2455,6 +2517,15 @@ class GluMxfp8Epilogue:
             tmem_t = self._advance_fc2_tmem_tensor(tmem_t, tmem_forward_cols)
 
         self._acc_pipeline_consumer_release(acc_pipeline, acc_consumer_state, acc_release)
+        if cutlass.const_expr(fused_col_quant is not None and self._fc2_needs_staging):
+            # Every thread fences any generic SMEM writes into the staging tile and waits for all
+            # four warps' peer UBLK read waits before warp 0 loads the col-quant slots into the slab.
+            cute.arch.fence_proxy("async.shared", space="cta")
+            pipeline.NamedBarrier(
+                barrier_id=self._c_store_bar_id(work_tile_info),
+                num_threads=EpiWarpCount * WarpThreadCount,
+            ).arrive_and_wait()
+            fused_col_quant.load_tile(work_tile_info, sched_ext, warp_idx)
 
         self._finish_fc2_task_tile(
             rmem_sf_fc2=rmem_sf_fc2,
@@ -2467,6 +2538,23 @@ class GluMxfp8Epilogue:
             gmem_fc2_output_sf=gmem_fc2_output_sf,
             gmem_fc2_output_sf_blocked=gmem_fc2_output_sf_blocked,
         )
+        if cutlass.const_expr(fused_col_quant is not None):
+            group_barrier = pipeline.NamedBarrier(
+                barrier_id=self._c_store_bar_id(work_tile_info),
+                num_threads=EpiWarpCount * WarpThreadCount,
+            )
+            for slot_idx in cutlass.range_constexpr(FusedColQuant.Slots):
+                fused_col_quant.requant_tile(
+                    work_tile_info,
+                    cutlass.Int32(slot_idx),
+                    warp_idx,
+                    tidx % WarpThreadCount,
+                    load_barrier_phase,
+                    group_barrier,
+                )
+                fused_col_quant.store_tile(
+                    work_tile_info, cutlass.Int32(slot_idx), warp_idx, group_barrier
+                )
 
     @cute.jit
     def _begin_fc2_task_tile(
@@ -2618,9 +2706,14 @@ class GluMxfp8Epilogue:
         tma_atom_fc2_output: cute.CopyAtom = None,
         gmem_fc2_tma_output: cute.Tensor = None,
         smem_fc2_reduce_buffer: Optional[cute.Tensor] = None,
+        fused_col_quant=None,
     ) -> None:
         """
         Run the full fc1+fc2-fused epilogue task-tile loop.
+
+        ``fused_col_quant``: the ``FusedColQuant`` of this CTA when the FC2 tiles also run the fused
+        routed col-quant, None otherwise. Only ``GluMxfp8Epilogue`` (whose ``_run_fc2_task_tile`` takes
+        it) can be given one.
         """
         assert self._use_stg_fc1 or smem_fc1_output_buffer is not None, (
             "smem_fc1_output_buffer=None requires use_stg_fc1=True (the TMA "
@@ -2640,6 +2733,13 @@ class GluMxfp8Epilogue:
             )
         else:
             _c_pipeline = None
+
+        # The load barrier phase of the next FC2 tile that loads. Every thread of a warpgroup sees the
+        # same tiles in the same order, so the phase is the same number in all of them.
+        if cutlass.const_expr(fused_col_quant is not None):
+            load_barrier_phase = cutlass.Int32(0)
+        else:
+            load_barrier_phase = None
 
         task_tile_boundary_bar = pipeline.NamedBarrier(
             barrier_id=self._epilog_sync_bar_id,
@@ -2698,6 +2798,9 @@ class GluMxfp8Epilogue:
                     acc_wait=_acc_wait,
                     acc_release=_acc_release,
                 )
+                if cutlass.const_expr(fused_col_quant is not None):
+                    _fc2_kwargs["fused_col_quant"] = fused_col_quant
+                    _fc2_kwargs["load_barrier_phase"] = load_barrier_phase
                 if work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1):
                     if cutlass.const_expr(self._generate_c):
                         _smem_c_buf = smem_c_buffer
@@ -2757,6 +2860,11 @@ class GluMxfp8Epilogue:
                 cur_fc2_expert_idx = work_tile_info.cumulative_token_block_count + work_tile_info.tile_m_idx // cutlass.Int32(
                     self._cluster_m
                 )
+            if cutlass.const_expr(fused_col_quant is not None):
+                # An FC2 tile that loaded completed its load barriers once: the next loading tile waits with
+                # the other phase. work_tile_info is still the tile that just ran.
+                if not cur_was_linear1:
+                    load_barrier_phase = fused_col_quant.next_load_phase(load_barrier_phase, work_tile_info)
 
             work_tile_info = sched_consumer.consume_work()
 
@@ -2788,7 +2896,7 @@ class GluMxfp8Epilogue:
                 )
             else:
                 _fire_fc2_counter: cutlass.Constexpr = (
-                    (self._token_back_by_dispatch or self._combine_mxfp8)
+                    (self._token_back_by_dispatch or self._combine_format.is_quantized)
                     and token_comm_args is not None
                 )
                 if cutlass.const_expr(_fire_fc2_counter):
