@@ -5327,6 +5327,36 @@ def test_gdp_open_chunk_row_size_sets_the_token_range(backend):
     assert torch.isnan(mixed.float()).all(), "rows of the long size's layout read as rows of the default size"
 
 
+def test_gdp_open_chunk_row_pitch_range():
+    """Rows of ``open_chunk`` lie 16-byte aligned, not overlapping, and less than 2^33 bytes apart: the long region is
+    addressed in fp32 words of 31 bits, so a pitch of 2^33 bytes would wrap and one of 2^34 would alias two rows."""
+    from cudnn.linear_attention.frost.common.gdp_slot import MAX_ROW_PITCH, row_pitch_served
+
+    size = la_ops.gated_delta_product_open_chunk_size(6, long_sequences=True)
+    assert MAX_ROW_PITCH == 1 << 33
+    served = {size: True, size + 16: True, size - 16: False, size + 8: False, (1 << 33) - 16: True, 1 << 33: False, 1 << 34: False}
+    assert {pitch: row_pitch_served(pitch, size) for pitch in served} == served
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_refuses_a_row_pitch_out_of_range(backend, monkeypatch):
+    """The op, and the engine for a graph executed without the op's checks, refuse ``open_chunk`` rows 2^33 bytes or
+    more apart before a kernel runs (a one-row view states such a stride without the storage for it)."""
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[100], H=2)
+    state = random_state(case)
+    pool, chunk = new_slots(case, 1, long=True)
+    slot_run(case, state, [[100]], slots=(pool, chunk))
+    rows = chunk.clone()
+    for pitch in (1 << 33, 1 << 34):
+        apart = chunk.as_strided(tuple(chunk.shape), (pitch, 1))
+        with pytest.raises(ValueError, match="bytes apart"):
+            slot_run(case, state, [[100]], slots=(pool, apart))
+        with pytest.raises(ValueError, match="open_chunk rows must start 16-byte aligned"):
+            execute_recorded(held, [(chunk, apart)])
+    assert torch.equal(chunk, rows)
+
+
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_across_the_schedule_switch(backend):
     """Token 32768, where the anchored schedule's boundaries go from 2048 to 8192 tokens apart, over a slot: a call that
@@ -5446,6 +5476,12 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
         wide = torch.empty(o.shape[0], 2 * o.shape[1], o.shape[2], dtype=o.dtype, device="cuda")
         with pytest.raises(ValueError, match="shape override"):
             execute_recorded(held, [(o, wide)], override_uids=[uid], override_shapes=[list(o.shape)], override_strides=[list(wide.stride())])
+        same = dict(override_uids=[uid], override_shapes=[list(o.shape)], override_strides=[list(o.stride())])
+        for rows in (o.shape[0] - 1, o.shape[0] + 8):  # one row less, in its own allocation and as a view with rows behind it
+            short = torch.ones(rows, *o.shape[1:], dtype=o.dtype, device="cuda")
+            with pytest.raises(ValueError, match="O holds"):  # the override names the plan's shape
+                execute_recorded(held, [(o, short[: o.shape[0] - 1])], **same)
+            assert bool((short == 1).all())
     finally:
         gdp.fprop_cache.pop(next(key for key, (graph, _) in gdp.fprop_cache.items() if graph is held["graph"]))
 
