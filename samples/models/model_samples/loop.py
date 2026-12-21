@@ -902,7 +902,9 @@ class Session:
         row in both, and a key whose rows do not serve one of the two kinds of step declines there by that row's
         sentence.  The decode plan is told the tokens per sequence of the state its steps run on (``state_tokens``).  A
         session with a drafter on route ``prompt-pass`` resolves, with the pass of a full chunk, the plan of the
-        drafter's call behind that pass (``write_plans``), which no override selects a row of."""
+        drafter's call behind that pass (``write_plans``), which no override selects a row of; that plan is kept
+        once the route holds (``_route_held``), so a session whose route is refused holds no plan of the call and
+        every later lookup of one is that refusal again."""
         if self.plan is None:
             self.plan = self._resolve(self.tokens)
         if self.draft_tokens is not None and self.prefill_plan is None:
@@ -916,13 +918,16 @@ class Session:
                 self._one_table(self.draft_plan, self.draft_first_plan)
         if self.pass_model is not None and self.pass_chunk not in self.pass_plans:  # the full chunk's: printed, and a decline of it comes here
             self.pass_plans[self.pass_chunk] = self._resolve(self.pass_chunk, self.pass_model, self._overrides(of_pass=True))
-        if self.write_model is not None and self.pass_chunk - 1 not in self.write_plans:  # ... and the drafter's call behind it, at its rows but the last
-            self.write_plans[self.pass_chunk - 1] = self._resolve(self.pass_chunk - 1, self.write_model, {})
+        written = None  # ... and the drafter's call behind it, at its rows but the last: kept behind the route's checks, never in front
+        if self.write_model is not None and self.pass_chunk - 1 not in self.write_plans:
+            written = self._resolve(self.pass_chunk - 1, self.write_model, {})
         if self.pass_model is not None and self.drafter is not None:
-            self._route_held()
+            self._route_held(written)
+        if written is not None:
+            self.write_plans[self.pass_chunk - 1] = written
         return self.plan
 
-    def _route_held(self) -> None:
+    def _route_held(self, written: Optional[blocks.Plan] = None) -> None:
         """What route ``prompt-pass`` serves of a session with a drafter, read from the plans its prompt runs -- the pass of a
         full chunk, the decode step of a part of one token, the drafter's passes, the drafter's call behind a pass
         -- and refused by name where it does not hold (``RouteRefused``).  Every block of those plans is the reference chain itself: no row whose band
@@ -932,12 +937,14 @@ class Session:
         decode step or of a pass of the drafter does not leave, and no band is declared for it.  The layout of the
         drafter's cache is not asked: the call behind a pass writes a pool of pages through its accessors, at the
         rows of a part, as it writes one buffer per sequence.  The plans of a part of another size are asked where
-        they are resolved (``pass_plan``, ``write_plan``)."""
+        they are resolved (``pass_plan``, ``write_plan``).  ``written``: the plan of the drafter's call behind a full
+        chunk where ``resolve`` has just resolved it and does not hold it yet -- asked with the plans of the call the
+        session holds, and kept by ``resolve`` only where nothing here refused."""
         self._on_chains(self.pass_plans[self.pass_chunk], f"a prompt pass of {self.pass_chunk:,} tokens per sequence")
         self._on_chains(self.prefill_plan, "the decode step of a part of one token")
         for plan in (self.draft_plan, *([self.draft_first_plan] if self.draft_first_plan is not None else [])):
             self._on_chains(plan, "the drafter's passes")
-        for rows, plan in self.write_plans.items():
+        for rows, plan in (*([(self.pass_chunk - 1, written)] if written is not None else []), *self.write_plans.items()):
             self._on_chains(plan, self._write_name(rows))
 
     @staticmethod
@@ -1064,7 +1071,9 @@ class Session:
         launch of the ``prefill`` call that meets it, where its blocks make their first use.  No override selects a
         row of it: an override that names a block of the drafter selects its row in the drafter's passes.  A row
         that is not a reference chain is refused as in every plan the prompt of such a session runs
-        (``_route_held``).  A session that makes no such call -- one without a drafter, or on route ``decode-step`` --
+        (``_route_held``).  A plan is kept once it was asked and has made its first use: one that the route refused,
+        or whose first use raised, is not held, and the next lookup of its size resolves it again and raises again.
+        A session that makes no such call -- one without a drafter, or on route ``decode-step`` --
         has no plan of it: a ``ValueError`` that names what the session lacks, and nothing is resolved or kept."""
         if self.write_model is None:
             raise ValueError(
@@ -1077,8 +1086,8 @@ class Session:
         if plan is None:
             plan = self._resolve(rows, self.write_model, {})
             self._on_chains(plan, self._write_name(rows))
-            self.write_plans[rows] = plan
             plan.first_use()
+            self.write_plans[rows] = plan
         return plan
 
     def _write_kinds(self) -> list:
