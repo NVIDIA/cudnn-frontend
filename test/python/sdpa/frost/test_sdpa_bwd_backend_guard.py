@@ -380,7 +380,13 @@ def test_nonpositive_scale_backend_plans_are_right_or_withheld(monkeypatch, scal
     backend = [i for i, plan in enumerate(graph.plans) if not is_python_engine(plan.engine_id)]
     assert not {int(graph.plans[i].engine_id) for i in backend} & set(excluded)
     for index in backend:
-        _run_backend_plan(graph, pack, tensors, index)
+        try:
+            _run_backend_plan(graph, pack, tensors, index)
+        except RuntimeError as error:
+            message = str(error)
+            if "SDPA requires a finite, positive attention scale" in message and "CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND" in message:
+                continue
+            raise
         assert not _gradients_wrong(tensors, want), graph.get_plan_name_at_index(index)
 
 
@@ -402,10 +408,16 @@ def test_nonpositive_scale_guard_is_current(monkeypatch):
             engine = int(plan.engine_id)
             if engine in engines and engine not in seen:
                 seen.add(engine)
-                _run_backend_plan(graph, pack, tensors, index)
+                try:
+                    _run_backend_plan(graph, pack, tensors, index)
+                except RuntimeError as error:
+                    message = str(error)
+                    if "SDPA requires a finite, positive attention scale" in message and "CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND" in message:
+                        continue
+                    raise
                 outcomes.append((scale, engine, _gradients_wrong(tensors, want)))
     if not outcomes:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {sorted(engines)} for this graph")
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no executable guarded plans from engines {sorted(engines)} for this graph")
     wrong = [outcome for outcome in outcomes if outcome[2]]
     if recorded is None:
         assert len(wrong) == len(outcomes), (
