@@ -1119,14 +1119,14 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
             }
             break;
         case AttentionImplementation_t::UNIFIED: {
-            // The unified SDPA backward is supported from cuDNN 9.29, the release with its full feature set
+            // The unified SDPA backward is supported from cuDNN 9.30, the release with its full feature set
             // (masks, bias / dBias, score modifiers, dropout, sink, padded and ragged layouts, the deterministic
-            // algorithm). Earlier releases have parts of it but are not targeted. The backend, not this surface,
-            // decides per-architecture availability beyond the layout rule below.
+            // algorithm, FP8 / MXFP8). Earlier releases have parts of it but are not targeted. The backend, not this
+            // surface, decides per-architecture availability beyond the layout rule below.
             auto effective_cudnn_ver = std::min(detail::get_backend_version(), detail::get_compiled_version());
-            RETURN_CUDNN_FRONTEND_ERROR_IF(effective_cudnn_ver < 92900,
+            RETURN_CUDNN_FRONTEND_ERROR_IF(effective_cudnn_ver < 93000,
                                            error_code_t::GRAPH_NOT_SUPPORTED,
-                                           "Unified SDPA backward node requires cuDNN 9.29.0");
+                                           "Unified SDPA backward node requires cuDNN 9.30.0");
 
             RETURN_CUDNN_FRONTEND_ERROR_IF(
                 context.get_dynamic_shape_enabled(),
