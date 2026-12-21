@@ -1408,6 +1408,16 @@ def _refuses_nonpositive_runtime_scale(cfg, error):
     return bool(getattr(cfg, "runtime_attn_scale", False)) and _nonpositive_scale(cfg) and text.startswith("runtime attn_scale =") and "needs a positive attn_scale" in text
 
 
+BACKEND_SCALE_DECLINE = "declined: the backend refuses this attn_scale"
+
+
+def _backend_refused_scale(error):
+    """The frontend refusal raised for a backend execute that refused the runtime attn_scale itself."""
+    from cudnn.sdpa.graph_analyzer import BACKEND_SCALE_REFUSAL_PREFIX
+
+    return str(error.__cause__).startswith(BACKEND_SCALE_REFUSAL_PREFIX)
+
+
 def _run_recipe(cfg, request, cudnn_handle, recipe, name):
     """Build and run one plan that passed check_support; return a failure description or None. At build_plans only
     NotImplementedError declines (a python plan whose check_support passed and that then raises
@@ -1441,7 +1451,7 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
         except ValueError as e:
             # A positive-only plan cannot see a runtime scale's sign at plan time; its execute refusal is the contract's decline.
             if _refuses_nonpositive_runtime_scale(cfg, e):
-                return "declined"
+                return BACKEND_SCALE_DECLINE if _backend_refused_scale(e) else "declined"
             raise
         compute_and_compare_reference(cfg, allocs, tensors, request.config.getoption("--diffs"))
         return None
@@ -1456,12 +1466,16 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
 class KnownIssue(NamedTuple):
     """A tracked defect, matched on the plan name and the failure text. `applies(cfg, cc)` predicts exactly the cases
     the defect breaks on this arch, so the table is strict both ways: a failure it does not predict fails the case,
-    and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS)."""
+    and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS).
+    `or_backend_refusal` also accepts, instead of the failure, a matching plan whose backend refuses the runtime
+    attn_scale at execute. `or_fixed` also accepts a case where no matching plan fails."""
 
     ref: str
     plan: str
     failure: str
     applies: Callable
+    or_backend_refusal: bool = False
+    or_fixed: bool = False
 
 
 def _nonpositive_scale(cfg):
@@ -1470,6 +1484,8 @@ def _nonpositive_scale(cfg):
 
 _SM10X = ((10, 0), (10, 3))
 
+# TEMPORARY: the backend engines that return NaN or wrong values for attn_scale <= 0 on backends without the refusal.
+SCALE_FOLDING_ENGINES = (5, 7, 9, 10, 17, 18)
 
 def _paged_window_nan(cfg, cc):
     """A served case of test_sdpa_paged_window_recycled_pages_*: the batch-invariant class is served on SM90, and on
@@ -1479,9 +1495,25 @@ def _paged_window_nan(cfg, cc):
     return not cfg.batch_invariant or cc == (9, 0) or (cc in _SM10X and cfg.d_qk != 256)
 
 
+def _paged_tail_rows(cfg, cc):
+    """A served case of test_sdpa_paged_window_recycled_pages_* with NaN in the unwritten rows past seq_len_kv inside
+    the last live page, outside the batch-invariant class."""
+    return _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant
+
+
+def _sm100_line(cc):
+    return cc in _SM10X or cc == (10, 7)
+
+
 KNOWN_ISSUES = [
-    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V.
-    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
+    # The backend engines that load a page whole read the last live page's unwritten rows into P.V. One of them serves
+    # every such case on the SM100 line; on the other archs a case without one passes.
+    KnownIssue("#3194", r"^eng(10|11|18)_", r"mismatches", lambda cfg, cc: _sm100_line(cc) and _paged_tail_rows(cfg, cc)),
+    KnownIssue("#3194", r"^eng(9|11)_", r"mismatches", lambda cfg, cc: not _sm100_line(cc) and _paged_tail_rows(cfg, cc), or_fixed=True),
+    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V. Fixed backends
+    # do not read those pages, and no version tells them apart: TEMPORARY, accept either outcome until every tested
+    # backend carries the fix, then drop this entry.
+    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant, or_fixed=True),
     # The unwritten rows past seq_len_kv inside the last live page are promised by the batch-invariant class only;
     # these SM100-line rows still read them into P.V.
     KnownIssue(
@@ -1490,20 +1522,30 @@ KNOWN_ISSUES = [
         r"mismatches",
         lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),
-    # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
-    # engine serves the d512 backward these graphs use, so that cell never reaches it.
-    KnownIssue("NVBug 7197634", r"^eng9_", r"mismatches", lambda cfg, cc: cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged),
+    # cuDNN backend: runtime-compiled engines return NaN or wrong values for attn_scale <= 0 (eng8 is correct). No backend
+    # engine serves the d512 backward these graphs use, so that cell never reaches it. Fixed backends refuse the scale
+    # at execute instead, and no version tells them apart (9.30.0 and 9.31 builds exist both ways): TEMPORARY, accept
+    # either outcome until every tested backend carries the refusal, then drop these entries.
+    KnownIssue(
+        "NVBug 7197634",
+        r"^eng9_",
+        r"mismatches",
+        lambda cfg, cc: cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged,
+        or_backend_refusal=True,
+    ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(5|7|10)_",
         r"mismatches",
         lambda cfg, cc: cc in _SM10X and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+        or_backend_refusal=True,
     ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(10|17|18)_",
         r"mismatches",
         lambda cfg, cc: cc == (10, 7) and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+        or_backend_refusal=True,
     ),
     # This forward leg ignores the bound THD offsets at head_dim 64.
     KnownIssue(
@@ -1525,13 +1567,16 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
     validate_config(cfg)
     candidates, declined, wrong = _probe_plans(cfg, cudnn_handle)
     wrong = [(str(recipe), why) for recipe, why in wrong]
-    served = []
+    served, refused_by_backend = [], []
     for recipe, name in candidates:
         outcome = _run_recipe(cfg, request, cudnn_handle, recipe, name)
         if outcome is None:
             served.append(name)
         elif outcome == "declined":
             declined.append(name)
+        elif outcome == BACKEND_SCALE_DECLINE:
+            declined.append(name)
+            refused_by_backend.append(name)
         else:
             wrong.append((name, outcome))
     print(f"@@@@ every plan: served={served} declined={len(declined)} wrong={wrong}")
@@ -1541,7 +1586,8 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
     unknown = [(name, why) for name, why in wrong if known[name] is None]
     if unknown:
         pytest.fail(f"plans that mis-serve the graph: {unknown}", pytrace=False)
-    fixed = sorted({k.ref for k in expected if k not in known.values()})
+    refused = [k for k in expected if k.or_backend_refusal and any(re.search(k.plan, name) for name in refused_by_backend)]
+    fixed = sorted({k.ref for k in expected if k not in known.values() and k not in refused and not k.or_fixed})
     if fixed:
         pytest.fail(f"known issues no longer reproduce here, update their KNOWN_ISSUES entries: {fixed}", pytrace=False)
     if wrong:

@@ -56,6 +56,7 @@ def _offered(graph):
     return {spec.name for spec in engines.ENGINE_SPECS if engines.mismatch(spec.capabilities, facts) is None}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("forms", [(False, False), (True, False), (False, True), (True, True)], ids=["ordinary", "cu-q", "cu-kv", "cu-both"])
 def test_dense_length_forms_keep_existing_owners(architecture, dtype, forms):
@@ -68,18 +69,24 @@ def test_dense_length_forms_keep_existing_owners(architecture, dtype, forms):
         assert not candidate, "unimplemented dense CU readers must still decline"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("forms", [(True, False), (False, True), (True, True)], ids=["cu-q", "cu-kv", "cu-both"])
 def test_dense_length_forms_still_decline_ambiguous_side(architecture, forms):
     assert not _offered(_graph(cudnn.data_type.HALF, forms, ambiguous=True))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("forms", [(None, True), (True, None), (True, True)], ids=["cu-kv", "cu-q", "cu-both"])
 def test_dense_cumulative_requires_padding_mask(architecture, forms):
     assert not _offered(_graph(cudnn.data_type.HALF, forms, padding=False))
 
 
-@pytest.mark.skipif(torch.cuda.get_device_capability() not in SM80_ROW_PARTS, reason="requires an SM80-row part")
 class TestSm80DenseCumulativeLengths:
+    @pytest.fixture(autouse=True)
+    def _require_sm80(self):
+        if torch.cuda.get_device_capability() not in SM80_ROW_PARTS:
+            pytest.skip("requires an SM80-row part")
+
     @pytest.mark.parametrize("dims,splits,pack_gqa", [((64, 64), 1, False), ((256, 256), 1, False), ((576, 512), 1, False), ((128, 128), 3, True)])
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
     @pytest.mark.parametrize("forms", [(True, False), (False, True), (True, True)], ids=["cu-q", "cu-kv", "cu-both"])

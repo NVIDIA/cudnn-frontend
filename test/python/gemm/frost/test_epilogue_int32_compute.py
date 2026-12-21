@@ -285,6 +285,7 @@ def test_sm120_int32_gen_index_scatters_moe_rows(swap_ab):
     torch.testing.assert_close(vp[out], expected, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("axis", (1, 2))
 def test_int32_gen_index_is_emitted_from_int32_coordinates(axis):
     """Host-side pin of both gen_index forms (the column form cannot reach 2**24 on

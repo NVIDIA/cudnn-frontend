@@ -154,6 +154,8 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         launch_pdl_dependents_at_entry: bool = False,
         situ_beta1: float = 4.0,
         producer_is_pdl_primary: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -232,14 +234,24 @@ class MoEGroupedGemmGluBiasBf16Kernel:
 
         self.streaming_signal_capacity = streaming_signal_capacity
         self.use_streaming_signal_sched = streaming_signal_capacity is not None
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         if self.use_streaming_signal_sched and not use_dynamic_sched:
             raise ValueError("streaming_signal_capacity requires use_dynamic_sched=True")
+        if self.use_streaming_signal_sched and weight_mode != MoEWeightMode.DENSE and not (descriptors_prebuilt or descriptors_only):
+            raise ValueError("streaming_signal_capacity requires dense weights (or prebuilt discrete descriptors)")
         if device_layout and not self.use_streaming_signal_sched:
             raise ValueError("device_layout requires streaming_signal_capacity")
         if self.use_streaming_signal_sched:
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
         self.device_layout = device_layout
-        if use_pdl and (weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and not self.use_streaming_signal_sched)):
+        if use_pdl and ((weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt) or (use_dynamic_sched and not self.use_streaming_signal_sched)):
             raise ValueError(
                 "use_pdl=True: the host launch puts helper_kernel (discrete B descriptors, dynamic claim counter reset) "
                 "right before this kernel, so the helper would be its programmatic primary, which it waits for only at exit. "
@@ -490,7 +502,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             # Discrete mode stores one B TMA descriptor per expert in the
             # descriptor workspace. The main kernel later reuses those
             # descriptors through the scheduler extension.
@@ -500,8 +512,9 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 cute.make_ptr(cutlass.Int64, ptrs_b.toint(), AddressSpace.gmem, assumed_align=8), cute.make_layout((self.expert_cnt,))
             )
 
-            c1 = cutlass.Int32(1)
-            c0 = cutlass.Int64(0)
+            _static_l = cutlass.const_expr(self.descriptors_only and self.glu_layout == "gate_then_up")
+            c1 = 1 if cutlass.const_expr(_static_l) else cutlass.Int32(1)
+            c0 = 0 if cutlass.const_expr(_static_l) else cutlass.Int64(0)
             c1_64 = 1
             if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
                 stride_n = b_stride_size
@@ -531,7 +544,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             store_tma_desc(tma_atom_b, workspace.get_ptr("b", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -539,7 +552,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -622,11 +635,19 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             c1 = cutlass.Int32(1)
             c0 = cutlass.Int64(0)
             c1_64 = 1
-            if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
-                b_template_stride = (b_stride_size, c1_64, c0)
+            _dn = cute.size(d.shape, mode=[1]) * 2
+            _dk = cute.size(a.shape, mode=[1])
+            _use_static_tmpl = cutlass.const_expr(
+                self.descriptors_prebuilt and self.glu_layout == "gate_then_up" and isinstance(_dn, int) and isinstance(_dk, int)
+            )
+            if cutlass.const_expr(_use_static_tmpl):
+                _bn, _bk, _bl = _dn, _dk, 1
+                _bs = _bk if b_major_mode == OperandMajorMode.K else _bn
+                b_template_stride = (_bs, c1_64, 0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, _bs, 0)
             else:
-                b_template_stride = (c1_64, b_stride_size, c0)
-            b_template_layout = cute.make_layout((n, k, c1), stride=b_template_stride)
+                _bn, _bk, _bl = n, k, c1
+                b_template_stride = (b_stride_size, c1_64, c0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, b_stride_size, c0)
+            b_template_layout = cute.make_layout((_bn, _bk, _bl), stride=b_template_stride)
             b_ptr_typed = cute.make_ptr(self.b_dtype, b.toint(), AddressSpace.gmem, assumed_align=16)
             b = cute.make_tensor(b_ptr_typed, b_template_layout)
 
@@ -693,15 +714,16 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             self.epi_tile,
         )
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _need_helper = cutlass.const_expr(_need_desc_helper or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 b_smem_layout,
@@ -713,13 +735,21 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # ---- Grid computation via MoE scheduler ----
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
             b_n, b_k, b_l = cute.shape(b)
             sched_expert_shape = (self.expert_cnt, cute.size(b_n), cute.size(b_k))
         else:
-            sched_expert_shape = (self.expert_cnt, n, k)
+            sched_n = cute.size(d.shape, mode=[1]) * 2
+            sched_k = cute.size(a.shape, mode=[1])
+            sched_expert_shape = (
+                self.expert_cnt,
+                sched_n if isinstance(sched_n, int) else n,
+                sched_k if isinstance(sched_k, int) else k,
+            )
 
         if cutlass.const_expr(self.use_streaming_signal_sched):
             sched_params = MoEInputBlockSignalSchedulerParams(
@@ -2000,7 +2030,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

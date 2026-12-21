@@ -9,6 +9,7 @@ from frost_test_utils import arch_known_to_the_dsl, requires_dsl
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 def test_flat_grid_limit_is_checked_before_launch():
     from cudnn.sdpa.bwd.kernels.bprop_chain_common import _dot_launch_grid
 

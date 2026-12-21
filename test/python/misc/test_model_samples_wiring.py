@@ -7,9 +7,10 @@ the block calls of every pass, in order, and the same order as data.
 The functions of the file run here on recording stand-ins for the blocks.  A stand-in computes nothing: it hands back
 fresh tensors, as many as the block has results, and keeps the call with its operands.
 
-* The calls -- block, layer or pass, call site, order -- against the lists of the file (``step_calls``, ``STEP_LAYER``,
-  ``DRAFT_BODY``, ``DRAFT_HEAD``) and against what the model and the drafter hand a plan and the kernel check
-  (``wiring()``, ``sites()``, ``calls()``), for layer orders from one layer of either kind to the published 64.
+* The calls -- block, layer or pass, call site, order -- against the lists of the file (``step_calls``, ``pass_calls``,
+  ``STEP_LAYER``, ``PROMPT_LAYER``, ``DRAFT_BODY``, ``DRAFT_HEAD``, ``DRAFT_WRITE``) and against what the model, its
+  prompt pass and the drafter hand a plan and the kernel check (``wiring()``, ``sites()``, ``calls()``), for layer
+  orders from one layer of either kind to the published 64.
 * The operand flow, written here from the architecture: which result feeds which call, by identity, and where a function
   takes a view, that it is a view of the result it is taken from.
 * What a function of the file does with a tensor.  Every tensor of a run is of a class that notes each torch function
@@ -18,9 +19,9 @@ fresh tensors, as many as the block has results, and keeps the call with its ope
   comparison) raise.  A view is held to stand in the memory of the tensor it is taken from: an index that is a list of
   host integers gathers a copy, and raises.  A layer's state is an object whose every attribute raises: it is handed on,
   not looked into.
-* What stays in the classes: ``QwenDense.step`` and the drafter's ``body``, ``propose`` and ``draft`` make the calls of
-  the wiring functions on the views of the state they name, refuse in front of the first call, and keep the state's
-  books behind the last one.
+* What stays in the classes: ``QwenDense.step``, ``QwenDense.prompt_pass`` and the drafter's ``body``, ``propose``,
+  ``draft`` and ``write`` make the calls of the wiring functions on the views of the state they name, refuse in front
+  of the first call, and keep the state's books behind the last one.
 
 No GPU, no weights, no checkpoint."""
 
@@ -34,7 +35,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 LA, FA = "linear_attention", "full_attention"
@@ -142,7 +143,7 @@ class Handed:
 class Blocks:
     """Recording stand-ins for the blocks of a pass.  A call hands back fresh ``Rows`` -- one tensor, or a tuple of as many
     as the block has results (``RESULTS``) -- and is kept in ``calls`` with its operands and what it handed back.  A
-    result has the rows of the ids the pass embedded (of the rows a draft head was handed) and four columns, or what
+    result has the rows of the ids the pass embedded (of the rows a head was handed) and four columns, or what
     ``columns`` says for a (block, layer); element ``e`` of the result of call ``n`` holds ``1000 n + e``, so a view is
     read by its values.  A token choice hands back one id per row, or ``ids`` of them."""
 
@@ -157,7 +158,7 @@ class Blocks:
 
     def __call__(self, block, layer, *operands):
         with _watch(False):  # a block is not the wiring: it reads what it likes
-            if block in ("embedding", "draft.embedding", "draft.head.quantize"):
+            if block in ("embedding", "draft.embedding", "draft.head.quantize", "output_head.quantize"):
                 self.rows = operands[0].shape[0]
             if block in ("token_choice", "draft.token_choice"):
                 results = self._fresh(self.rows if self.ids is None else self.ids, dtype=torch.int32)
@@ -318,6 +319,78 @@ def _hold_step(calls, weights, states, slots, position, ids):
     return choice.results, logits.results, last.results[1]
 
 
+def _pass(kinds, sequences=3, tokens=4):
+    """One ``wiring.prompt_pass`` over layers of ``kinds`` on stand-in blocks, ``tokens`` tokens of ``sequences`` sequences:
+    what it was handed, what it made and returned."""
+    from model_samples.qwen_dense import wiring
+
+    weights, columns = _weights(kinds)
+    blocks = Blocks(columns)
+    states = [Handed(f"the state of layer {i}") for i in range(len(kinds))]
+    slots, ids, position = _ids(sequences), _ids(sequences * tokens), 7
+    returned, applied = _run(wiring.prompt_pass, blocks, weights, states, slots, position, ids, tokens)
+    return SimpleNamespace(
+        blocks=blocks, weights=weights, states=states, slots=slots, ids=ids, position=position, tokens=tokens, returned=returned, applied=applied
+    )
+
+
+def _hold_prompt(calls, weights, states, slots, position, ids, tokens):
+    """The calls of one prompt pass, in order: what each is handed, from the architecture.  -> what the pass's last three
+    blocks made and its final-norm rows: the chosen ids, the logits, the rows of every token."""
+    calls = iter(calls)
+
+    def made(block, layer):
+        call = next(calls)
+        assert (call.block, call.layer) == (block, layer)
+        return call
+
+    embedding = made("embedding", -1)
+    _same(embedding.operands, (ids, weights.embedding), "the embedding")
+    branch, residual = embedding.results, None  # the first norm has no residual stream to add to
+    for i, w in enumerate(weights.layers):
+        at = f"layer {i} ({w.kind})"
+        norm = made("add_norm_quantize", i)
+        _same(norm.operands, (branch, residual, w.input_norm, w.in_quant, w.kind + (".first" if i == 0 else "")), f"{at}, the input norm")
+        if w.kind == LA:  # the two projections around one block for the tokens of the pass, on the slots of the sequences
+            row = made("projection.fp8.in", i)
+            _same(row.operands, (norm.results[0], w.in_proj, "linear_attention.qkvz"), f"{at}, the in-projection")
+            mixer = made("linear_attention.prompt", i)
+            x, z = mixer.operands[:2]
+            _same(mixer.operands[2:], (norm.results[1], slots, w.gdn, states[i], tokens), f"{at}, the linear-attention block of a pass")
+            split, heads, width = w.gdn.qkv_channels, w.gdn.value_heads, w.gdn.head_dim
+            assert _is_view(x, row.results) and _is_view(z, row.results), f"{at}: two views of the row, nothing copied"
+            assert torch.equal(x, row.results[:, :split]) and torch.equal(z, row.results[:, split:].reshape(-1, heads, width)), at
+            out = made("projection.fp8.out", i)
+            _same(out.operands, (mixer.results, w.out_proj, "linear_attention.out"), f"{at}, the out-projection")
+            mixed = out.results
+        else:  # one block from the layer's 8-bit operand to its branch, on its cache from the pass's position on
+            block = made("attention.prompt", i)
+            _same(block.operands, (norm.results[0], w.in_proj, w.attn, w.out_quant, w.out_proj, states[i], position, tokens), f"{at}, the attention block")
+            mixed = block.results
+        post = made("add_norm_quantize", i)
+        _same(post.operands, (mixed, norm.results[2], w.post_norm, w.mlp_quant, "mlp"), f"{at}, the norm in front of the MLP")
+        gate_up = made("mlp.gate_up", i)
+        _same(gate_up.operands, (post.results[0], w.gate_up, w.down_quant), f"{at}, the MLP's gate and up")
+        down = made("mlp.down", i)
+        _same(down.operands, (gate_up.results, w.down), f"{at}, the MLP's down")
+        branch, residual = down.results, post.results[2]
+    last = made("add_norm_quantize", len(weights.layers))
+    _same(last.operands, (branch, residual, weights.final_norm, None, "output_head"), "the last norm: no quantisation")
+    # the head: on the last row of every sequence alone, a view of the final-norm rows
+    codes = made("output_head.quantize", -1)
+    rows, normed = codes.operands[0], last.results[1]
+    sequences = normed.shape[0] // tokens
+    assert _is_view(rows, normed) and tuple(rows.shape) == (sequences, normed.shape[1]), "the row select copies nothing"
+    assert torch.equal(rows, normed.reshape(sequences, tokens, -1)[:, -1]), "of the final-norm rows, the last of every sequence"
+    _same(codes.operands[1:], (weights.head_quant,), "the head's quantisation")
+    logits = made("output_head", -1)
+    _same(logits.operands, (codes.results, weights.head), "the output head")
+    choice = made("token_choice", -1)
+    _same(choice.operands, (logits.results,), "the token choice")
+    assert next(calls, None) is None, "no call behind the token choice"
+    return choice.results, logits.results, normed
+
+
 def _drafter_weights():
     """Stand-in weights of a drafter: every tensor a ``Rows`` of its own, and the copies a pass multiplies on by name."""
     from model_samples.providers import Quant
@@ -377,6 +450,34 @@ def _hold_pass(calls, weights, cache, params, hidden, ids, position, index):
     last = made("draft.final_norm")
     _same(last.operands, (down.results, second.results[2], weights.final_norm, None), f"{at}, the last norm: no quantisation")
     return last.results[1]
+
+
+def _hold_write(calls, weights, cache, params, hidden, ids, position):
+    """The six calls of the drafter's cache write behind a prompt pass, read off ``calls``: what each is handed, under pass
+    0, to the preparation that writes the cache -- and no call behind it."""
+    from model_samples.providers import ROW_QUANT
+
+    def made(block):
+        call = next(calls)
+        assert (call.block, call.layer) == (block, 0)
+        return call
+
+    copies = weights.copies
+    embedding = made("draft.embedding")
+    _same(embedding.operands, (ids, weights.embedding), "the embedding of the tokens that follow the rows")
+    joint = made("draft.pre_fc_norm")
+    _same(joint.operands, (embedding.results, hidden, weights.pre_fc_norm_embedding, weights.pre_fc_norm_hidden, ROW_QUANT), "the two norms")
+    stream = made("draft.projection")
+    _same(stream.operands, (joint.results, copies["fc"], "fc"), "the first multiply")
+    first = made("draft.norm_quantize")
+    _same(first.operands, (stream.results, None, weights.input_norm, ROW_QUANT, "input"), "the first multiply's rows are the stream, no add")
+    qkv = made("draft.projection")
+    _same(qkv.operands, (first.results[0], copies["qkv"], "qkv"), "the in-projection")
+    prepare = made("draft.attention.prepare")
+    view = prepare.operands[1]
+    _same(prepare.operands, (qkv.results, view, position, params), "the preparation, which writes the cache")
+    assert view is not cache and view.k is cache.k and view.v is cache.v and view.tokens == hidden.shape[0] // cache.k.shape[0]
+    assert next(calls, None) is None, "no call behind the write of the cache: a prompt position has no proposal"
 
 
 def _hold_head(calls, weights, index):
@@ -474,6 +575,54 @@ def test_a_layer_kind_outside_the_two_is_listed_as_an_attention_layer():
     assert tuple(block for block, layer in listed if layer == 1) == wiring.STEP_LAYER[FA]
 
 
+# ---------------------------------------------------------------------- a prompt pass
+@pytest.mark.parametrize("order", ORDERS, ids=_order_id)
+def test_the_calls_of_a_prompt_pass_are_the_lists_of_the_file(order):
+    """``wiring.prompt_pass`` on stand-in blocks, for the same layer orders: the calls it makes -- block and layer, in order
+    -- are ``pass_calls`` of the order (the layers of a pass, ``PROMPT_LAYER``) and the ``wiring()`` of the model's
+    prompt pass; a linear-attention layer is seven calls, an attention layer five; the call sites are a step's names;
+    and every block is called as often as the pass's table of calls says.  The step's own list is what it was."""
+    from model_samples.qwen_dense import Geometry, QwenDense, wiring
+
+    kinds = _kinds(order)
+    model = QwenDense(Geometry(layer_kinds=kinds))
+    passes = model.pass_model()
+    run = _pass(kinds)
+    made = [(call.block, call.layer) for call in run.blocks.calls]
+    assert made == list(wiring.pass_calls(kinds)) == list(passes.wiring())
+    assert wiring.step_calls(kinds) == model.wiring() != passes.wiring(), "the step's own list"
+    for i, kind in enumerate(kinds):
+        assert tuple(block for block, layer in made if layer == i) == wiring.PROMPT_LAYER[kind], f"layer {i} ({kind})"
+    assert set(wiring.PROMPT_LAYER) == {LA, FA} and (len(wiring.PROMPT_LAYER[LA]), len(wiring.PROMPT_LAYER[FA])) == (7, 5)
+    outside = [("embedding", -1), ("add_norm_quantize", len(kinds)), ("output_head.quantize", -1), ("output_head", -1), ("token_choice", -1)]
+    assert [(block, layer) for block, layer in made if not 0 <= layer < len(kinds)] == outside
+    assert tuple(call.operands[-1] if call.block in SITED else "" for call in run.blocks.calls) == passes.sites()
+    counted = collections.Counter(block for block, _ in made)
+    assert counted == {block: sum(counts) for block, counts in passes.calls().items() if sum(counts)} and len(made) == passes.calls_per_pass()
+    assert passes.rows(3, 4) == tuple(3 if block.startswith(("output_head", "token_choice")) else 12 for block, _ in made)
+    if order == "published":  # three linear-attention layers and one attention layer, sixteen times: 7 and 5 calls a layer
+        assert len(made) == 1 + 48 * 7 + 16 * 5 + 4 == 421
+
+
+@pytest.mark.parametrize("order", ORDERS, ids=_order_id)
+def test_every_call_of_a_prompt_pass_is_handed_what_the_calls_before_it_made(order):
+    """The operand flow of ``wiring.prompt_pass``, for the same layer orders and for passes of one and of several sequences:
+    the embedded rows of all tokens are the first branch; a linear-attention layer multiplies its normed rows, hands
+    two views of that row, the normed rows, the slots of the SEQUENCES, its state and the tokens of the pass to one
+    block, and multiplies what that made; an attention layer hands its 8-bit rows, both of its weights, its state, the
+    pass's position and its tokens to one block, whose result is the layer's branch; the MLP follows as in a step.
+    The head is handed the last row of every sequence -- a view of the final-norm rows -- and the pass returns the
+    chosen ids, the logits and the final-norm rows of every token.  Nothing is read back and nothing is branched
+    on."""
+    kinds = _kinds(order)
+    for sequences, tokens in ((3, 4), (1, 2), (2, 1)) if order != "published" else ((3, 4),):
+        run = _pass(kinds, sequences, tokens)
+        made = _hold_prompt(run.blocks.calls, run.weights, run.states, run.slots, run.position, run.ids, tokens)
+        assert len(run.returned) == 3 and all(got is want for got, want in zip(run.returned, made)), "the ids, the logits, the final-norm rows"
+        assert tuple(run.returned[0].shape) == (sequences,) and tuple(run.returned[2].shape) == (sequences * tokens, 4)
+        assert {"__getitem__", "unflatten"} <= set(run.applied) <= set(VIEWS), "a pass reads row counts and takes views: it stacks nothing"
+
+
 # ---------------------------------------------------------------------- the drafter
 def test_the_calls_of_a_draft_pass_are_the_lists_of_the_file():
     """``wiring.draft_pass`` and ``wiring.draft_head`` on stand-in blocks: their calls -- block, call site, order -- are
@@ -521,6 +670,36 @@ def test_every_pass_of_a_draft_step_is_handed_the_pass_before_it():
             _hold_draft(blocks.calls, weights, cache, params, hidden, ids, position, kept, passes, drafts)
             assert set(applied) == set(ALLOWED) and applied.count("stack") == 1, "row counts, the row select of pass 0 and the one stack of the proposals"
             assert not cache.k.any() and cache.tokens == 1, "the cache handed in keeps its own count"
+
+
+def test_the_calls_of_a_draft_write_are_the_calls_of_a_draft_pass_up_to_its_cache_write():
+    """``wiring.draft_write`` on stand-in blocks, for one and two sequences and one to five rows per sequence: its calls --
+    block, call site, order -- are ``DRAFT_WRITE``, which is ``DRAFT_BODY`` from its first call to the one that writes
+    the cache, six calls and the drafter's ``write_calls()``; each is handed what ``wiring.draft_pass`` hands the same
+    call of pass 0 -- the tokens' embedding, the rows it is handed, the two multiplies and the norm between them, the
+    cache as a view of the call's own rows per sequence at the call's position; and it hands nothing back.  A row
+    count is all it reads of a tensor."""
+    from model_samples.qwen_dense import QwenDenseDrafter, wiring
+
+    def sited(calls):
+        return tuple((call.block, call.operands[-1] if call.block in SITED else "") for call in calls)
+
+    written = wiring.DRAFT_BODY.index(("draft.attention.prepare", ""))
+    assert wiring.DRAFT_WRITE == wiring.DRAFT_BODY[: written + 1] and len(wiring.DRAFT_WRITE) == 6
+    assert wiring.DRAFT_BODY.count(("draft.attention.prepare", "")) == 1, "one call of a pass writes the cache"
+    assert QwenDenseDrafter.seeded(_tiny_model(), seed=5).write_calls() == 6
+    weights, params = _drafter_weights(), Handed("the operands of the drafter's attention layer")
+    for sequences, tokens in ((1, 1), (1, 5), (2, 3)):
+        cache, blocks = _cache(sequences), Blocks()
+        hidden, ids = _tensor(sequences * tokens, 4, dtype=torch.bfloat16), _ids(sequences * tokens)
+        returned, applied = _run(wiring.draft_write, blocks, weights, cache, params, hidden, ids, 5)
+        assert returned is None and set(applied) == {"shape.__get__"}
+        assert sited(blocks.calls) == wiring.DRAFT_WRITE
+        _hold_write(iter(blocks.calls), weights, cache, params, hidden, ids, 5)
+        whole = Blocks()
+        wiring.draft_pass(whole, weights, cache, params, hidden, ids, 5)
+        assert sited(whole.calls)[: written + 1] == sited(blocks.calls), "the calls a pass makes up to its cache write"
+        assert not cache.k.any() and cache.tokens == 1, "the cache handed in keeps its own count"
 
 
 # ---------------------------------------------------------------------- what the stand-ins catch
@@ -617,6 +796,123 @@ def test_the_models_step_hands_the_wiring_the_views_of_its_state():
     for position in (0, 1):
         hold(step(plain, 2), plain, plain.layers, plain.slot_ids, position)
         assert (plain.position, plain.verify_steps) == (position + 1, 0)
+
+
+def test_the_models_prompt_pass_hands_the_wiring_the_layers_of_token_0_and_moves_the_state():
+    """``QwenDense.prompt_pass`` on stand-in blocks and a state on the CPU: its calls are the calls of ``wiring.prompt_pass``,
+    with the same flow, on the state's layers, the slot ids of the sequences and the position the state stands at.
+    Behind the last call it keeps the state's books: the position moved on by the tokens of the pass; the chosen ids
+    by reference; and the final-norm row of the last token of every sequence in a buffer of the state's own, written
+    by one copy -- the same buffer for every pass.  A state of several tokens per sequence is handed the token-0
+    views of its layers, in front of its first verify step.  (The wiring's own functions are held under the watch in
+    the tests above; the class reads the shape of the ids and makes that one copy.)"""
+    from model_samples.state import DecodeState
+
+    model = _tiny_model()
+    kinds = model.geometry.layer_kinds
+    weights, columns = _weights(kinds)
+
+    def run(state, tokens):
+        blocks, ids = Blocks(columns), _ids(state.sequences * tokens)
+        next_ids, logits = model.prompt_pass(blocks, weights, state, ids, tokens)
+        return blocks.calls, ids, next_ids, logits
+
+    def hold(made, state, layers, position, tokens):
+        calls, ids, next_ids, logits = made
+        assert [(call.block, call.layer) for call in calls] == list(model.pass_model().wiring())
+        chosen, logit_rows, normed = _hold_prompt(calls, weights, layers, state.slot_ids, position, ids, tokens)
+        assert next_ids is chosen and logits is logit_rows and state.greedy is chosen
+        last = normed.reshape(state.sequences, tokens, -1)[:, -1]
+        assert state.hidden is state.pass_hidden and torch.equal(state.hidden, last) and not _is_view(state.hidden, normed), "one copy, one row per sequence"
+        assert (state.position, state.verify_steps) == (position + tokens, 0)
+
+    plain = DecodeState(kinds, 2, 16, model.state_shapes(), "cpu")
+    assert plain.pass_hidden is None
+    hold(run(plain, 5), plain, plain.layers, 0, 5)
+    buffer = plain.pass_hidden
+    hold(run(plain, 3), plain, plain.layers, 5, 3)
+    assert plain.pass_hidden is buffer and tuple(buffer.shape) == (2, 4), "every pass writes the state's one buffer"
+    several = DecodeState(kinds, 2, 16, model.state_shapes(), "cpu", tokens=3)
+    hold(run(several, 4), several, several.decode_layers, 0, 4)
+    assert all(first is not whole for first, whole in zip(several.decode_layers, several.layers))
+
+
+def test_the_models_prompt_pass_hands_back_the_final_norm_rows_of_every_row_where_asked():
+    """``QwenDense.prompt_pass(every_row=True)`` on stand-in blocks: a third result, the final-norm rows of every row of the
+    pass as ``wiring.prompt_pass`` made them -- the tensor itself, no copy and no buffer of the state --, beside the
+    two results and the books of a pass that was not asked.  The state's one row per sequence is a copy of the last
+    row of every sequence of it, so the rows of a pass stay what they were while the next pass writes the state."""
+    from model_samples.state import DecodeState
+
+    model = _tiny_model()
+    kinds = model.geometry.layer_kinds
+    weights, columns = _weights(kinds)
+    state = DecodeState(kinds, 2, 16, model.state_shapes(), "cpu")
+    kept = []
+    for position, tokens in ((0, 5), (5, 2), (7, 3)):
+        blocks, ids = Blocks(columns), _ids(2 * tokens)
+        returned = model.prompt_pass(blocks, weights, state, ids, tokens, every_row=True)
+        assert len(returned) == 3
+        chosen, logit_rows, normed = _hold_prompt(blocks.calls, weights, state.layers, state.slot_ids, position, ids, tokens)
+        assert returned[0] is chosen and returned[1] is logit_rows and returned[2] is normed, "the wiring's own three results"
+        assert tuple(normed.shape) == (2 * tokens, 4) and state.hidden is state.pass_hidden and not _is_view(state.hidden, normed)
+        assert torch.equal(state.hidden, normed.reshape(2, tokens, -1)[:, -1]) and state.position == position + tokens
+        kept.append((normed, normed.clone()))
+    assert all(torch.equal(rows, copy) for rows, copy in kept), "a later pass wrote the state's buffer, not the rows of an earlier one"
+    blocks = Blocks(columns)
+    assert len(model.prompt_pass(blocks, weights, state, _ids(4), 2)) == 2, "two results where the rows are not asked for"
+
+
+def test_the_drafters_write_refuses_in_front_of_the_first_call_and_calls_the_wiring():
+    """``QwenDenseDrafter.write`` on stand-in blocks: its calls are the six of ``wiring.draft_write``, with the same flow and
+    the attention operands of the drafter's widths and the load's two norm weights; it hands nothing back.  What it
+    cannot take is refused in front of the first call, in the sentences of ``body``: rows that are not a whole number
+    per sequence, ids that are not one per row, a call that would write past the cache, a load without its copies --
+    and, by the cache, a pool of pages that is handed a row count it has no tables for."""
+    from model_samples.qwen_dense import QwenDenseDrafter
+    from model_samples.state import PagedKvCache
+
+    drafter = QwenDenseDrafter.seeded(_tiny_model(), seed=5)
+    g = drafter.geometry
+    weights, cache = _drafter_weights(), _cache(2, capacity=16)
+    hidden, ids = _tensor(6, 4, dtype=torch.bfloat16), _ids(6)
+    blocks = Blocks()
+    returned, _ = _run(drafter.write, blocks, weights, cache, hidden, ids, 4)
+    assert returned is None and len(blocks.calls) == drafter.write_calls() == 6
+    params = blocks.calls[-1].operands[3]
+    assert (params.heads, params.kv_heads, params.head_dim, params.rotary_dim, params.rope_theta) == (
+        g.attn_heads,
+        g.attn_kv_heads,
+        g.attn_head_dim,
+        g.rotary_dim,
+        g.rope_theta,
+    )
+    assert params.q_norm is weights.q_norm and params.k_norm is weights.k_norm
+    _hold_write(iter(blocks.calls), weights, cache, params, hidden, ids, 4)
+
+    refused = Blocks()
+    writes = {
+        "rows": ((hidden[:5], ids[:5], 4), "rows per sequence"),
+        "ids": ((hidden, ids[:5], 4), "one id per row"),
+        "a position in front of the cache": ((hidden, ids, -1), "this pass writes"),
+        "a position behind the cache": ((hidden, ids, 14), "this pass writes"),
+    }
+    for what, (arguments, sentence) in writes.items():
+        with pytest.raises(ValueError, match=sentence):
+            drafter.write(refused, weights, cache, *arguments)
+        assert refused.calls == [], what
+    without = SimpleNamespace(**{**vars(weights), "copies": None})
+    with pytest.raises(ValueError, match="copies=True") as error:
+        drafter.write(refused, without, cache, hidden, ids, 4)
+    with pytest.raises(ValueError, match="copies=True") as of_body:
+        drafter.body(refused, without, cache, hidden, ids, 4)
+    assert str(error.value) == str(of_body.value) and refused.calls == [], "a load without its copies: the body's sentence, and no block ran"
+    # a pool of pages has the tables of a step's two row counts: the rows of a part are refused by the cache, in front of the first call
+    pool = drafter.state(2, 16, "cpu", tokens=4, page=8)
+    assert isinstance(pool, PagedKvCache)
+    with pytest.raises(ValueError, match="of passes of 4 tokens per sequence and of 1; a pass of 3 was handed it"):
+        drafter.write(refused, weights, pool, hidden, ids, 4)
+    assert refused.calls == []
 
 
 def test_the_drafters_passes_refuse_in_front_of_the_first_call_and_call_the_wiring():

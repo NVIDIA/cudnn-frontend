@@ -157,6 +157,7 @@ def test_frost_operand_index_maps_and_binding(monkeypatch, side, mode, swapped, 
     assert before == repr([(dict(n.params), [(t.get_dim(), t.get_stride()) for t in n.outputs.values()]) for n in g.nodes])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("side", ("a", "b"))
 def test_frost_operand_indices_share_map_and_fragment_coordinates(monkeypatch, side):
@@ -375,6 +376,7 @@ def test_frost_operand_index_scheduler_source(cta_group, split, swapped):
     assert "no operand load cast" in template._extra_reject(bad, config)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("problem", ["other_carrier", "observable", "stride_gap"])
 def test_frost_operand_index_rejects_unsupported_graphs(problem):
@@ -393,6 +395,7 @@ def test_frost_operand_index_rejects_unsupported_graphs(problem):
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("axis", [0, 1, 2])
 def test_frost_operand_index_unit_axes_and_batch_broadcast(axis):

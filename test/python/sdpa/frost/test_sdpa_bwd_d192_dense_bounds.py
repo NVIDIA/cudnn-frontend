@@ -13,7 +13,7 @@ from cudnn.sdpa.bwd import engines
 from cudnn.sdpa.bwd.heuristics import recommend
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _DTYPES = {torch.float16: cudnn.data_type.HALF, torch.bfloat16: cudnn.data_type.BFLOAT16, torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3}
 _ROUTES = [pytest.param(cc, dtype, dtype, id=f"sm{cc[0]}{cc[1]}-{dtype}") for cc in ((10, 0), (10, 3)) for dtype in (torch.float16, torch.bfloat16)] + [

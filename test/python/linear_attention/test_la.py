@@ -647,12 +647,22 @@ def test_cutile_declines_without_tileiras(variant, monkeypatch):
 
     monkeypatch.setattr(compile_module, "_find_compiler_bin", tileiras_missing)
     cutile = Backend("cutile").plan(variant)
+    ops_module = {"gdn": gdn, "kda": kda}[variant]
+    pinned_graphs = []  # a refused pin is not cached, so the graph is taken where the pin is tried
+    real_select_plan = ops_module.select_plan
+
+    def spy_select_plan(graph, plan_name):
+        pinned_graphs.append(graph)
+        return real_select_plan(graph, plan_name)
+
+    monkeypatch.setattr(ops_module, "select_plan", spy_select_plan)
     clear_caches()
     try:
         case = make_case(variant, torch.bfloat16, T=4 * CHUNK[variant])
         with pytest.raises(cudnn.cudnnGraphNotSupportedError):
             pinned_op(Backend("cutile"), variant)(*op_args(case))
-        ((graph, _),) = {"gdn": gdn, "kda": kda}[variant].fprop_cache.values()
+        (graph,) = pinned_graphs
+        assert not ops_module.fprop_cache, "a refused pin left its graph in the cache"
         offered = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
         assert not any(name.startswith(cutile) for name in offered), offered
 
@@ -4682,11 +4692,11 @@ def live_rows(case, rows, positions, step=None):
     return out
 
 
-def slot_run(case, state, schedule, *, indices=None, slots=None, keep_empty=True, positions=None, start=None, on_device=False, **kw):
+def slot_run(case, state, schedule, *, indices=None, slots=None, keep_empty=True, positions=None, start=None, on_device=False, spaced=False, **kw):
     """Feed the packed case through ``open_chunk`` slots: call ``c`` brings sequence ``i`` to ``schedule[c][i]`` tokens
     (a sequence a call brings nothing is passed empty, or left out without ``keep_empty``) from ``start[i]`` tokens (0).
     ``positions`` replaces the token counts a call passes (``{call: counts}``); ``on_device`` passes them as a CUDA
-    tensor.  Returns ``O`` in the case's packed order, the sequences' pool rows, the live bytes of their ``open_chunk``
+    tensor; ``spaced`` passes k and v as views of wider rows, so their rows do not lie back to back.  Returns ``O`` in the case's packed order, the sequences' pool rows, the live bytes of their ``open_chunk``
     rows (``live_rows``) and the pool and buffer themselves."""
     q, k, v, g, beta = thd_tensors(case)
     n, bounds = case.n, case.cu.tolist()
@@ -4702,8 +4712,14 @@ def slot_run(case, state, schedule, *, indices=None, slots=None, keep_empty=True
         counts = (positions or {}).get(call, [done[i] for i in live])
         if on_device:
             counts = torch.tensor(counts, dtype=torch.int64, device="cuda")
+        operands = [torch.cat([t[a * rows : b * rows] for a, b in spans]) for t, rows in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+        if spaced:
+            for i in (1, 2):
+                wide = torch.zeros(*operands[i].shape[:-1], operands[i].shape[-1] + 16, dtype=operands[i].dtype, device="cuda")
+                wide[..., : operands[i].shape[-1]] = operands[i]
+                operands[i] = wide[..., : operands[i].shape[-1]]
         o, _ = op("gdp")(
-            *(torch.cat([t[a * rows : b * rows] for a, b in spans]) for t, rows in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))),
+            *operands,
             cu,
             n,
             initial_state=pool,
@@ -5133,6 +5149,53 @@ def test_gdp_open_chunk_slot_named_twice_is_refused(backend, tokens, count):
     assert torch.isnan(again[1].float()).all(), "the slot named twice stays invalid"
     assert_bitwise("the slot the call did not name", again[2], want[2])
     assert_slot_bitwise("restarted slots", slot_run(case, state, [[length] * count], slots=slots), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 24])
+def test_gdp_open_chunk_tokens_behind_the_open_block_are_one_sequence(backend, H):
+    """The tokens of a call behind a sequence's open block run as one sequence of the forward, which stores the state at
+    its last 64-token boundary on the way: tails of one to three 64-row chunks, sequences without a whole block or without
+    a tail, from position 0 and from inside a block.  The bytes are those of the same sequences cut at that boundary
+    first, where each call's forward ends on a boundary or has no whole block."""
+    lengths = [65, 150, 107, 63, 192, 5, 256, 86]
+    case = step_case(seq_lens=lengths, H=H)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    assert not torch.isnan(whole[0].float()).any()
+    at_boundary = [length // 64 * 64 for length in lengths]
+    assert_slot_bitwise("cut at the last boundary first", slot_run(case, state, [at_boundary, lengths], on_device=True), whole)
+    inside = [min(30, length) for length in lengths]
+    assert_slot_bitwise("from inside a block", slot_run(case, state, [inside, lengths], on_device=True), whole)
+    assert_slot_bitwise(
+        "from inside a block, then to the boundary",
+        slot_run(case, state, [inside, [max(a, b) for a, b in zip(inside, at_boundary)], lengths], on_device=True),
+        whole,
+    )
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [6, 24])
+def test_gdp_open_chunk_open_block_and_later_tokens_are_one_forward(backend, H):
+    """A sequence with open tokens whose call reaches past its block runs as one sequence of one forward: the block
+    from the slot's rows, the later tokens from the call's.  One sequence per call, so every load box that leaves the
+    sequence is the call's last (a last 64-row chunk of two or three rows included), and a packed call that mixes
+    sequences with and without open tokens.  With k and v rows that do not lie back to back the call runs the two
+    forwards instead and returns the same bytes."""
+    for opened, total in ((63, 129), (10, 150), (33, 129), (63, 193), (1, 300), (62, 127)):
+        case = step_case(seq_lens=[total], H=H)
+        state = random_state(case)
+        whole = slot_run(case, state, [[total]])
+        assert not torch.isnan(whole[0].float()).any()
+        assert_slot_bitwise(f"{opened} open tokens, then to {total}", slot_run(case, state, [[opened], [total]], on_device=True), whole)
+    lengths = [150, 129, 40, 64, 200, 193, 7]
+    case = step_case(seq_lens=lengths, H=H)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    first = [10, 63, 0, 64, 33, 0, 7]
+    assert_slot_bitwise("packed, some sequences with open tokens", slot_run(case, state, [first, lengths], on_device=True), whole)
+    assert_slot_bitwise("rows not back to back", slot_run(case, state, [first, lengths], on_device=True, spaced=True), whole)
+    assert_slot_bitwise("rows not back to back, one call", slot_run(case, state, [lengths], spaced=True), whole)
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

@@ -1,0 +1,642 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-only tests of the row of a prompt pass of the model sample (``samples/models``) that runs three parts of a
+linear-attention layer on entries of cuDNN Frontend, each ONE call a layer for the whole pass: the causal conv
+(``cudnn.ops.causal_conv1d``), the recurrence (``cudnn.linear_attention.gated_delta_net``) and the gated RMSNorm with
+the static 8-bit quantisation (``cudnn.GatedNormQuantPrefill``); the beta / alpha projection has no entry and stays
+the reference chain's (provider key ``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``).
+
+Stand-ins for the three entries run here, each the reference's arithmetic at its entry's rounding points on the operands
+the adapter hands it: the conv with one rounding, the recurrence token by token, the gated norm in the accumulation
+precision with the codes of the static rule.  So these tests hold everything of the row but the entries' own
+arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judge in the band of the row:
+
+* the row: below the row of the recurrence alone, reached by an override of the block; its band, key, factory, kernels;
+* the calls: one call of each entry a layer and pass, the operands in each entry's layout, the history written back;
+* the band of the row (``tie_out``: ``gdn_prompt_entries``): every part against the chain on the operands its entry
+  was handed, with one defect for each thing it gates;
+* the checks of a pass with the row: the held pass and its seven byte lines, the block's line;
+* what the adapter declines, and how a decline of an entry is named by that entry;
+* the kernel check of a traced pass on written-out launch records: the kernels of the three entries by name.
+
+No GPU, no weights on disk, no profiler."""
+
+import contextlib
+import dataclasses
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+cudnn = pytest.importorskip("cudnn")
+
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
+
+MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
+LA, FA = "linear_attention", "full_attention"
+BLOCK = "linear_attention.prompt"
+KEY = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"
+RECURRENCE = "fe.gated_delta_net+torch_ref.gdn_chains"
+CHAIN = "torch_ref.gdn_prompt"
+BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
+CONV, OPERATION, NORM = "cudnn.ops.causal_conv1d", "cudnn.linear_attention.gated_delta_net", "cudnn.GatedNormQuantPrefill"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def helper_layer():
+    """``samples/models`` on ``sys.path`` for this module only: the path and every ``model_samples`` module leave with it."""
+    sys.path.insert(0, str(MODELS))
+    yield
+    sys.path.remove(str(MODELS))
+    for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+        del sys.modules[name]
+
+
+def _tiny_model(kinds=(LA, FA, LA)):
+    from model_samples.qwen_dense import Geometry, QwenDense
+
+    geometry = Geometry(
+        layer_kinds=kinds,
+        hidden=64,
+        vocab=272,
+        mlp=96,
+        la_key_heads=1,
+        la_value_heads=2,
+        la_head_dim=8,
+        attn_heads=4,
+        attn_kv_heads=2,
+        attn_head_dim=8,
+        rotary_dim=4,
+    )
+    return QwenDense(geometry, reductions=("tiny geometry",))
+
+
+def _conv(calls=None, spoil=None, acc=torch.float64):
+    """A stand-in for ``cudnn.ops.causal_conv1d``: the conv with one rounding (``torch_ref.gdn_conv_rows``) on the operands
+    it is handed -- ``x`` ``[sequences, channels, tokens]``, the history ``[sequences, channels, taps]`` -- and the
+    history behind the call.  ``spoil(out, history)`` changes what the call returns."""
+
+    def operation(x, weight, bias, activation, *, initial_states, return_final_states):
+        from model_samples.providers import torch_ref
+
+        if calls is not None:
+            calls.append(dict(x=x, weight=weight, bias=bias, activation=activation, initial_states=initial_states, return_final_states=return_final_states))
+        sequences, _, tokens = x.shape
+        rows = torch_ref.gdn_conv_rows(x.transpose(1, 2).flatten(0, 1), initial_states, SimpleNamespace(conv_weight=weight), tokens, acc)
+        out = rows.unflatten(0, (sequences, tokens)).transpose(1, 2).contiguous()
+        history = torch.cat((initial_states, x), dim=2)[:, :, -initial_states.shape[2] :].contiguous()
+        return (out, history) if spoil is None else spoil(out, history)
+
+    return operation
+
+
+def _recurrence(calls=None, spoil=None, acc=torch.float64):
+    """A stand-in for the public gated delta-rule operation: the reference recurrence token by token on the operands it is
+    handed, in place on the pool at ``state_indices``.  ``spoil(rows, pool, slot_ids)`` changes what the call returns
+    or leaves."""
+
+    def operation(q, k, v, g, beta, cu_seqlens, **named):
+        from model_samples.providers import torch_ref
+
+        if calls is not None:
+            calls.append(dict(named, q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens))
+        pool, slot_ids = named["initial_state"], named["state_indices"]
+        lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        sequences, tokens = len(lengths), lengths[0]
+        p = SimpleNamespace(key_heads=q.shape[1], value_heads=v.shape[1], head_dim=q.shape[2], a_log=named["a_log"], dt_bias=named["dt_bias"])
+        c = torch.cat([q.flatten(1), k.flatten(1), v.flatten(1)], dim=1).to(acc).unflatten(0, (sequences, tokens))
+        ba = torch.cat([beta, g], dim=1).to(acc).unflatten(0, (sequences, tokens))
+        rows = [torch_ref.gdn_recurrence(c[:, t], ba[:, t], slot_ids, p, SimpleNamespace(state=pool), acc) for t in range(tokens)]
+        rows = torch.stack(rows, dim=1).flatten(0, 1)
+        return (rows if spoil is None else spoil(rows, pool, slot_ids)), pool
+
+    return operation
+
+
+def _norm(calls=None, spoil=None, acc=torch.float64):
+    """A stand-in for ``cudnn.GatedNormQuantPrefill``, as a factory by ``eps``: the chain's gated norm in ``acc`` rounded
+    to bf16 into ``out``, and the codes of the static rule on those rows (``weights.quantize_fp8``) into ``codes``.
+    ``spoil(out, codes)`` changes what the call wrote, in place: ``codes`` there is the uint8 view."""
+
+    def entry_for(eps):
+        def entry(o, z, weight, scale, codes, out):
+            from model_samples.weights import quantize_fp8
+
+            if calls is not None:
+                calls.append(dict(o=o, z=z, weight=weight, scale=scale, codes=codes, out=out))
+            a = o.to(acc)
+            gate = z.to(acc).reshape(a.shape)
+            inv = torch.rsqrt(a.square().mean(-1, keepdim=True) + eps)
+            out.copy_((((a * inv) * weight.to(acc)) * (gate / (1 + torch.exp(-gate)))).to(torch.bfloat16).flatten(1))
+            codes.view(torch.uint8).copy_(quantize_fp8(out, float(scale)).codes)
+            if spoil is not None:
+                spoil(out, codes.view(torch.uint8))
+            return out, codes
+
+        return entry
+
+    return entry_for
+
+
+@contextlib.contextmanager
+def _the_entries_are(conv=None, operation=None, norm=None):
+    """Inside: the row of the three entries serves every GPU class and the tiny model's head counts; its adapter calls the
+    stand-ins in place of the installed entries and asks nothing of the installation; a plan on the CPU makes its
+    first use.  A session selects the row by its key (``overrides``)."""
+    from model_samples import providers
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import configs
+
+    rows, registry = configs.PROMPT_PROVIDERS[BLOCK], providers.factories
+    at = next(index for index, row in enumerate(rows) if row.key == KEY)
+    declared = rows[at]
+    conv, operation, norm = conv or _conv(), operation or _recurrence(), norm or _norm()
+
+    class OnStandIns(fe.GdnPromptEntriesBlock):
+        first_use_devices = ("cpu",)
+
+        def _causal_conv(self):
+            return conv
+
+        def _operation(self):
+            return operation
+
+        def _norm(self, device, heads):
+            return norm(self.eps)
+
+        def _installed(self):
+            return None
+
+        def _unmet(self):
+            return False
+
+    rows[at] = dataclasses.replace(declared, classes=("any",), widths=())
+    providers.factories = lambda: dict(registry(), **{KEY: OnStandIns})
+    try:
+        yield OnStandIns
+    finally:
+        rows[at] = declared
+        providers.factories = registry
+
+
+def _pair(sequences, capacity, key=KEY):
+    """Two sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
+    stack, the other in prompt passes whose linear-attention layers run on the row ``key``.  -> ``(decode, passes)``,
+    loaded; to be used inside ``_the_entries_are``."""
+    from model_samples import Session, TextIO
+
+    model = _tiny_model()
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
+    decode = Session(model, text, **common)
+    passes = Session(model, text, share=decode, prefill="prompt-pass", overrides={BLOCK: key}, **common)
+    decode.plan_table([passes])
+    decode.load()
+    passes.load()
+    return decode, passes
+
+
+def _prompts(sequences, tokens, seed=1, vocab=272):
+    generator = torch.Generator().manual_seed(seed)
+    return [torch.randint(0, vocab, (tokens,), generator=generator) for _ in range(sequences)]
+
+
+def _same(a, b) -> bool:
+    return a.shape == b.shape and a.dtype == b.dtype and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def _verdicts(checks):
+    """Line name -> the verdict the line ends in, for every line of a comparison behind its first."""
+    return {line[2:20].strip(): line.rsplit("    ", 1)[-1] for line in checks.lines[1:] if line.startswith("  ") and not line.startswith("    ")}
+
+
+def _judged(checks):
+    return next(line for line in checks.lines if line.startswith(f"    {BLOCK} "))
+
+
+# ---------------------------------------------------------------------- the row
+def test_the_row_of_the_entries_and_where_it_serves():
+    """The row stands below the row of the recurrence alone and above the chain: a plan takes the first row that serves,
+    so a pass is on it by an override of the block alone.  It claims what the row above it claims -- compute capability
+    10.0, the three provider stacks, two tokens per sequence or more at up to ``PASS_ROWS`` rows, the published head
+    counts -- and the conv's four taps; its band is ``gdn_prompt_entries``.  Its key is in the closed list with its
+    factory and its entry text, which names the part that has no entry; it is no row of a step."""
+    from model_samples import blocks, providers, tie_out
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe, torch_ref
+    from model_samples.qwen_dense import QwenDense, configs
+
+    rows = configs.PROMPT_PROVIDERS[BLOCK]
+    assert [row.key for row in rows] == [RECURRENCE, KEY, CHAIN], "below the row of the recurrence alone, above the chain"
+    above, row, _ = rows
+    assert (row.classes, row.stacks, row.sequences, row.tokens, row.rows) == (above.classes, above.stacks, above.sequences, above.tokens, above.rows)
+    assert row.rows == (2, configs.PASS_ROWS), "the row's ceiling is the configuration's, never a number of the row"
+    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, by an override of the block"
+    assert row.widths == (*above.widths, ("la_conv_width", 4)) and row.form == () and row.sites == () and row.batch_invariant == ()
+    assert row.band == "gdn_prompt_entries" and row.band in tie_out.BANDS and row.fallback == "" and row.measured == ()
+    assert KEY in providers.KEYS and providers.factories()[KEY] is fe.GdnPromptEntriesBlock
+    assert providers.ENTRY_NAMES[KEY] == (
+        "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
+        "torch_ref.gdn_gates in front of the recurrence"
+    )
+    assert not any(r.key == KEY for step_rows in configs.PROVIDERS.values() for r in step_rows), "no row of a step"
+    block = fe.GdnPromptEntriesBlock
+    assert issubclass(block, fe.GatedDeltaNetPromptBlock) and block.state_args == (5,) and block.per_row == (0, 1, 2)
+    assert [(k.id, k.origin, k.relation, k.launches) for k in block.kernels][:3] == [
+        ("causal_conv1d", "cuDNN FE", "engine", None),
+        ("gdn_forward", "cuDNN FE", "engine", None),
+        ("gated_norm_quant_prefill", "cuDNN FE", "exact", 1),
+    ]
+    assert block.kernels[3:] == torch_ref.GdnPrompt.kernels, "around the entries: the chain's families (the beta / alpha projection, the adapter's copies)"
+    # the bands of the three parts are their entries' own, named with where they come from
+    assert (tie_out.CONV_OP_ATOL, tie_out.CONV_OP_RTOL, tie_out.GDN_OP_BAND) == (3e-2, 3e-2, 2e-2)
+    for said in ("0.03 + 0.03 x |reference|", "under 0.02", "within one bf16 unit, row by row", "bitwise those of the static rule"):
+        assert said in tie_out.BANDS["gdn_prompt_entries"], said
+
+    published, tiny = QwenDense().pass_model(), _tiny_model().pass_model()
+
+    def selected(cc, sequences, tokens, stack, key=None, model=published):
+        return blocks.select_row(BLOCK, rows, DeviceFacts(cc), sequences, tokens, stack, key, model).key
+
+    for stack in configs.PROVIDER_STACKS:
+        assert selected((10, 0), 1, published.chunk(1), stack) == RECURRENCE, "the default of a pass is the row above"
+        assert selected((10, 0), 1, published.chunk(1), stack, key=KEY) == KEY and selected((10, 0), 4, 2, stack, key=KEY) == KEY
+        with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0; this device is 10\.7"):
+            selected((10, 7), 4, 256, stack, key=KEY)
+    with pytest.raises(NotImplementedError, match="serves la_key_heads 16, la_value_heads 48, la_head_dim 128, la_conv_width 4; this model has"):
+        selected((10, 0), 4, 256, "native", key=KEY, model=tiny)
+    # the README's table of a pass is the default's: the row above
+    of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64)
+    assert f"| 48 | `{RECURRENCE}` |" in configs.readme_table(published.calls_text(), "native", (10, 0), **of_pass)
+
+
+# ---------------------------------------------------------------------- the calls
+def test_a_pass_is_one_call_of_each_entry_a_layer():
+    """A prompt of 70 tokens for two sequences through one pass of the tiny model (linear attention, attention, linear
+    attention): each linear-attention layer calls each of the three entries once, with every token of both sequences.
+    The conv is handed ``[sequences, channels, tokens]`` over a contiguous ``[sequences, tokens, channels]`` block of
+    its own, the layer's weight, no bias, ``"silu"`` and the history of the sequences' slots, and is asked for the
+    history behind the call, which the adapter writes back: the slots then hold what the chain leaves, byte for byte.
+    The norm is handed the rows the recurrence returned, the gate rows, the norm weight as stored, the scale as one
+    fp32 element and buffers of the call for the codes (the 8-bit float type) and the bf16 rows."""
+    from model_samples.qwen_dense import configs
+
+    convs, operations, norms = [], [], []
+    with _the_entries_are(_conv(convs), _recurrence(operations), _norm(norms)):
+        decode, passes = _pair(2, 80)
+        prompts = _prompts(2, 70)
+        passes.prefill(prompts)
+        assert passes.pass_plan(70).rows[BLOCK].key == KEY and passes.pass_plan(70).rows[BLOCK].band == "gdn_prompt_entries"
+    with _the_entries_are():  # the chain's own pass, for the history it leaves
+        _, chain = _pair(2, 80, key=CHAIN)
+        chain.prefill(prompts)
+    assert (len(convs), len(operations), len(norms)) == (2, 2, 2), "one call of each entry a linear-attention layer"
+    g = passes.model.geometry
+    channels, width = (2 * g.la_key_heads + g.la_value_heads) * g.la_head_dim, g.la_value_heads * g.la_head_dim
+    for call in convs:
+        x, history = call["x"], call["initial_states"]
+        assert x.shape == (2, channels, 70) and x.dtype == torch.bfloat16 and x.transpose(1, 2).is_contiguous()
+        assert call["weight"].shape == (channels, g.la_conv_width) and call["weight"].is_contiguous()
+        assert call["bias"] is None and call["activation"] == "silu" and call["return_final_states"] is True
+        assert history.shape == (2, channels, g.la_conv_width - 1) and history.is_contiguous() and history.dtype == torch.bfloat16
+    for call, fed in zip(norms, operations):
+        assert call["o"].shape == (140, g.la_value_heads, g.la_head_dim) and call["o"].dtype == torch.bfloat16 and call["o"].is_contiguous()
+        assert call["z"].shape[0] == 140 and call["z"].dtype == torch.bfloat16
+        assert call["weight"].shape == (g.la_head_dim,) and call["scale"].shape == (1,) and call["scale"].dtype == torch.float32
+        assert call["codes"].shape == call["out"].shape == (140, width)
+        assert call["codes"].dtype == torch.float8_e4m3fn and call["out"].dtype == torch.bfloat16
+        assert fed["q"].shape == (140, g.la_key_heads, g.la_head_dim) and fed["output_final_state"] is True
+    layers = [i for i, kind in enumerate(g.layer_kinds) if kind == LA]
+    # the history behind the pass: the last columns of what the conv was handed, per sequence in its slot -- and so, at the first layer, whose
+    # rows are the chain's, the history the chain leaves, byte for byte
+    for i, call in zip(layers, convs):
+        fed = torch.cat((call["initial_states"], call["x"]), dim=2)[:, :, 1 - g.la_conv_width :].transpose(1, 2)
+        assert _same(passes.state.layers[i].conv_storage[1:], fed), f"layer {i}"
+    assert _same(passes.state.layers[layers[0]].conv_storage, chain.state.layers[layers[0]].conv_storage)
+    assert configs.PROMPT_PROVIDERS[BLOCK][1].key == KEY, "the table is as it was"
+
+
+# ---------------------------------------------------------------------- the band and the checks of a pass
+def test_the_checks_of_a_pass_with_the_row():
+    """``tie_out.prompt_checks`` on a session whose passes run the row.  The seven lines are of a held pass -- the chain's
+    result goes on behind every call, so they hold byte for byte although the conv's bytes are not the chain's --, and
+    the block's line judges every part in its own entry's band, on the operands that entry was handed: the conv with
+    one rounding is not the chain's conv in every byte, and the recurrence behind it is still at a ratio of zero,
+    because it is held to the chain's recurrence on the block's own conv rows.  What the parts add up to against the
+    chain's own rows is printed beside it and gates nothing."""
+    from model_samples import tie_out
+
+    with _the_entries_are():
+        decode, passes = _pair(2, 80)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+    verdicts = _verdicts(checks)
+    assert [verdicts[name] for name in ("parts", "position", *BYTE_LINES)] == ["PASS"] * 7 and checks.judged == 7, checks.text()
+    assert verdicts["blocks of a pass"] == "PASS", checks.text()
+    judged = _judged(checks)
+    assert judged.endswith("[band: gdn_prompt_entries]  PASS"), judged
+    assert int(judged.split()[1]) == 2, "one judged call a linear-attention layer"
+    for said in (
+        "conv: 0 of ",
+        "; conv history equal; rows in front of the gated norm: rms ratio 0.00e+00 at the worst call; state in the slots of the sequences: rms ratio 0.00e+00 ",
+        "(both against the chain's recurrence on the block's own conv rows); every other slot untouched; gated norm: 0 of ",
+        "; the codes the static rule's of the entry's own rows, byte for byte; ",
+        "; against the chain's own rows: rms ratio ",
+    ):
+        assert said in judged, (said, judged)
+    stats = next(iter(checks.passes[0].stats.values())) if hasattr(checks, "passes") else None
+    assert stats is None or stats.conv_elements > 0
+
+
+def _off(tensor, at, by):
+    tensor.view(-1)[at] = tensor.view(-1)[at] + by
+    return tensor
+
+
+DEFECTS = {
+    "a conv element outside the conv's band": (
+        dict(conv=lambda out, history: (_off(out, 5, 1.0), history)),
+        "conv: 2 of 8,960 elements outside the conv's band",
+    ),
+    "a history that is not the chain's": (dict(conv=lambda out, history: (out, _off(history, 2, 1.0))), "conv history DIFFERS"),
+    "rows of the recurrence a tenth off": (dict(operation=lambda rows, pool, slots: rows * 1.1), "rows in front of the gated norm: rms ratio 1.0"),
+    "the state of one sequence a tenth off": (dict(operation=lambda rows, pool, slots: (pool[2].mul_(1.1), rows)[1]), "every other slot untouched"),
+    "a write to the null slot": (dict(operation=lambda rows, pool, slots: (pool[0].add_(1.0), rows)[1]), "every other slot WRITTEN"),
+    "a normed element three units off": (dict(norm=lambda out, codes: out.view(-1)[7:8].mul_(1.03)), "gated norm: 2 of 4,480 elements beyond one bf16 unit"),
+    "a code that is not the rule's": (
+        dict(norm=lambda out, codes: codes.view(-1)[3:4].bitwise_xor_(1)),
+        "NOT THE STATIC RULE'S OF THE ENTRY'S OWN ROWS in 2 bytes",
+    ),
+    "a normed row that is not finite": (dict(norm=lambda out, codes: out[3].fill_(float("nan"))), "NON-FINITE VALUES"),
+}
+
+
+@pytest.mark.parametrize("defect", sorted(DEFECTS))
+def test_a_defect_of_an_entry_fails_the_band_of_the_row(defect):
+    """``gdn_prompt_entries``: a stand-in with one defect fails the block's line -- and with it ``blocks of a pass`` -- by
+    what it did, while the seven lines of the held pass above it still pass byte for byte: the chain's result goes on
+    behind every call.  One defect for each thing the band gates: a conv element, the history, the rows and the state
+    of the recurrence, a slot of no sequence, a normed element, a code, a value that is not finite."""
+    from model_samples import tie_out
+
+    spoils, said = DEFECTS[defect]
+    made = dict(conv=_conv, operation=_recurrence, norm=_norm)
+    with _the_entries_are(**{part: made[part](spoil=spoil) for part, spoil in spoils.items()}):
+        decode, passes = _pair(2, 80)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+    verdicts = _verdicts(checks)
+    assert not checks.ok and verdicts["blocks of a pass"] == "FAIL" and checks.judged == 7, checks.text()
+    assert [verdicts[name] for name in ("parts", "position", *BYTE_LINES)] == ["PASS"] * 7, "the held pass is a pass of chains"
+    judged = _judged(checks)
+    assert judged.endswith("[band: gdn_prompt_entries]  FAIL") and said in judged, judged
+
+
+def test_the_band_judges_every_part_on_the_operands_its_entry_was_handed():
+    """The judge of the band on written-out tensors.  A conv inside its band but not the reference's bytes passes, and
+    the recurrence is held to the rows the twin made of the BLOCK'S conv rows (``forced_rows``), not to the chain's
+    own rows -- those give the printed ratio.  The codes are held to the static rule on the bf16 rows the entry
+    wrote, not to the chain's codes.  A twin that keeps no part at its entry's rounding points cannot judge the band."""
+    from model_samples import tie_out
+    from model_samples.weights import quantize_fp8
+
+    stats = tie_out.BlockStats("gdn_prompt_entries")
+    with pytest.raises(ValueError, match="the block's twin keeps none"):
+        tie_out.BlockTap._judge(stats, (), (), [()], [()], 0, SimpleNamespace(slot_ids=None))
+    rows = torch.ones(4, 2, 8, dtype=torch.bfloat16)
+    conv_rows = torch.full((4, 32), 2.0, dtype=torch.bfloat16)
+    normed = torch.full((4, 16), 0.5, dtype=torch.bfloat16)
+    codes = quantize_fp8(normed, 0.25).codes
+    pool, history = torch.ones(3, 2, 8, 8), torch.zeros(3, 3, 32, dtype=torch.bfloat16)
+
+    def twin(**changed):
+        kept = dict(
+            slot_ids=torch.tensor([1, 2], dtype=torch.int32),
+            conv_rows=conv_rows,
+            chain_conv=conv_rows,
+            forced_rows=rows,
+            forced_state=pool[1:],
+            params=SimpleNamespace(out_scale_value=0.25),
+            normed_of=lambda r: normed,
+            codes_of=lambda r: codes,
+        )
+        return SimpleNamespace(**dict(kept, **changed))
+
+    def judge(out, ref=(rows, codes), state=(pool, history), ref_state=(pool, history), **changed):
+        stats = tie_out.BlockStats("gdn_prompt_entries")
+        tie_out.BlockTap._judge(stats, out, ref, [state], [ref_state], 3, twin(**changed))
+        return stats
+
+    exact = judge((rows, codes, conv_rows, normed))
+    assert exact.ok and exact.conv_elements == 128 and exact.conv_outside == 0 and exact.outside == 0 and exact.not_of_out == 0
+    # the conv: inside its band, another byte than the reference's -- and the chain's own conv is a printed share
+    near = judge((rows, codes, conv_rows * 1.02, normed), chain_conv=conv_rows * 1.5)
+    assert near.ok and near.conv_twin_equal == 0 and near.conv_chain_equal == 0 and 1.0 < near.conv_units < 8.0, near.line()
+    far = judge((rows, codes, conv_rows * 1.05, normed))  # 0.1 from 2.0, where the band is 0.03 + 0.03 x 2.0
+    assert not far.ok and far.conv_outside == 128 and "conv: 128 of 128 elements outside the conv's band" in far.line()
+    # the recurrence: against the forced rows, whatever the chain's own rows are
+    held = judge((rows, codes, conv_rows, normed), ref=(rows * 3.0, codes))
+    assert held.ok and held.rows_rms == 0.0 and abs(held.chain_rows_rms - 2.0 / 3.0) < 1e-6
+    assert "; against the chain's own rows: rms ratio 6.67e-01, state 0.00e+00 (printed, not gated); " in held.line()
+    off = judge((rows * 1.5, codes, conv_rows, normed), normed_of=lambda r: normed)
+    assert not off.ok and abs(off.rows_rms - 0.5) < 1e-6
+    state_off = judge((rows, codes, conv_rows, normed), forced_state=pool[1:] * 2.0)
+    assert not state_off.ok and abs(state_off.state_rms - 0.5) < 1e-6
+    # the gated norm: one bf16 unit from the chain's of the block's own rows
+    one_unit = normed.clone()
+    one_unit[0, 0] = 0.5 + 2.0**-8  # the next bf16 value above 0.5
+    assert judge((rows, quantize_fp8(one_unit, 0.25).codes, conv_rows, one_unit)).ok
+    three = normed.clone()
+    three[0, 0] = 0.5 + 3 * 2.0**-8
+    beyond = judge((rows, quantize_fp8(three, 0.25).codes, conv_rows, three))
+    assert not beyond.ok and beyond.outside == 1 and beyond.other_value == 1 and abs(beyond.worst_units - 3.0) < 1e-6
+    # the codes: the static rule's of the entry's own rows -- the chain's codes of the same rows are a printed share
+    other = codes.clone()
+    other[1, 1] ^= 1
+    wrong = judge((rows, other, conv_rows, normed))
+    assert not wrong.ok and wrong.not_of_out == 1 and "NOT THE STATIC RULE'S OF THE ENTRY'S OWN ROWS in 1 bytes" in wrong.line()
+    apart = judge((rows, codes, conv_rows, normed), codes_of=lambda r: other, ref=(rows, other))
+    assert apart.ok and apart.own_equal_bytes == apart.equal_bytes == codes.numel() - 1
+    # the pool and the history
+    assert not judge((rows, codes, conv_rows, normed), ref_state=(pool, history + 1)).ok
+    written = pool.clone()
+    written[0] += 1.0
+    assert not judge((rows, codes, conv_rows, normed), state=(written, history)).null_equal
+    # the figures of the worst call stay, and what is not a number is outside
+    nan = judge((rows, codes, conv_rows * float("nan"), normed))
+    assert not nan.ok and not nan.finite and nan.conv_outside == 128
+    assert exact.line().endswith("(printed, not gated)") and "layer 3" in exact.line()
+
+
+def test_the_twin_keeps_every_part_and_leaves_the_chains_bytes():
+    """``torch_ref.GdnPromptEntries``: its call returns the reference chain's codes and leaves the chain's state and
+    history -- a held pass goes on as a pass of chains --, and it keeps the conv with one rounding, the chain's own
+    conv, and the chain's recurrence on handed conv rows from the state the call started from, on a pool of its own.
+    The conv with one rounding is the chain's conv wherever no product of a tap needed a rounding."""
+    from model_samples.providers import torch_ref
+
+    with _the_entries_are():
+        decode, passes = _pair(2, 80)
+        plan = passes.pass_plan(8)
+        reference = passes.reference_pass_plan(8)[BLOCK]
+        block = plan[BLOCK]
+        twin, chain = block.twin(reference), reference
+    assert type(twin) is torch_ref.GdnPromptEntries and twin.block is block and isinstance(chain, torch_ref.GdnPrompt)
+    operands = block._scratch(2, 8)
+    x, z, hidden, slot_ids, params, slots, tokens = operands
+    generator = torch.Generator().manual_seed(3)
+    for tensor in (x, z, hidden, params.conv_weight, params.ba_weight, slots.state[1:], slots.conv_storage[1:]):
+        tensor.copy_(torch.randn(tensor.shape, generator=generator).to(tensor.dtype))
+    before = [t.clone() for t in slots.tensors()]
+    expected = chain(*operands)
+    after = [t.clone() for t in slots.tensors()]
+    for t, b in zip(slots.tensors(), before):
+        t.copy_(b)
+    block.conv = None  # no conv of the block's own: the twin's recurrence is fed its own conv rows
+    out = twin(*operands)
+    assert _same(out.codes, expected.codes) and all(_same(t, a) for t, a in zip(slots.tensors(), after)), "the chain's bytes"
+    rows = 2 * 8
+    assert twin.conv_rows.shape == twin.chain_conv.shape == (rows, x.shape[1]) and twin.forced_rows.shape == twin.rows.shape
+    assert twin.forced_state.shape == slots.state[1:].shape and twin.conv_rows.dtype == torch.bfloat16
+    # the chain's own conv, vectorised over the pass, is the conv the chain made token by token: its recurrence on it gives the chain's rows
+    for t, b in zip(slots.tensors(), before):
+        t.copy_(b)
+    block.conv = twin.chain_conv
+    twin(*operands)
+    assert _same(twin.forced_rows, twin.rows) and _same(twin.forced_state, slots.state[1:]), "the chain's recurrence on the chain's conv rows"
+    assert twin.normed_of(twin.rows).shape == (rows, z[0].numel()) and twin.normed_of(twin.rows).dtype == torch.bfloat16
+    # one rounding against a rounding of every product: equal where the products are exact in bf16, and close everywhere
+    assert float((twin.conv_rows.float() - twin.chain_conv.float()).abs().max()) < 0.25
+    # two channels with the same taps, three tokens: token t reads its three history columns and its own row, weight column 3 on its own row
+    small = SimpleNamespace(conv_weight=torch.tensor([[1.0, 2.0, 0.5, 4.0]] * 2, dtype=torch.bfloat16))
+    token_rows = torch.tensor([[1.0, 1.0], [2.0, 2.0], [-3.0, -3.0]], dtype=torch.bfloat16)
+    history = torch.tensor([[[0.5, -1.0, 2.0]] * 2], dtype=torch.bfloat16)
+    one, each = (torch_ref.gdn_conv_rows(token_rows, history, small, 3, torch.float64, tap_rounding=flag) for flag in (False, True))
+    sums = torch.tensor([0.5 - 2.0 + 1.0 + 4.0, -1.0 + 4.0 + 0.5 + 8.0, 2.0 + 2.0 + 1.0 - 12.0], dtype=torch.float64)
+    assert _same(one, each) and _same(one, torch.nn.functional.silu(sums).to(torch.bfloat16).view(3, 1).repeat(1, 2))
+
+
+# ---------------------------------------------------------------------- declines
+def test_what_the_adapter_declines_and_how_an_entrys_decline_is_named():
+    """Before the load the adapter declines a part of one token (a decode step) and an installation without one of the
+    entries, each a ``NotImplementedError`` -- a SKIP -- that names what is missing.  In a pass, a typed decline of an
+    entry is raised as the answer of THAT entry: the conv's, the operation's or the norm's."""
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import configs
+
+    row = next(row for row in configs.PROMPT_PROVIDERS[BLOCK] if row.key == KEY)
+    model = _tiny_model()
+    block = fe.GdnPromptEntriesBlock(row, model, DeviceFacts((10, 0)), {"device": "cpu"})
+    with pytest.raises(NotImplementedError, match="serves a prompt pass of two tokens per sequence or more"):
+        block.check_support(1, 1)
+
+    class Without(fe.GdnPromptEntriesBlock):
+        missing = "conv"
+
+        def _operation(self):
+            return _recurrence()
+
+        def _causal_conv(self):
+            return None if self.missing == "conv" else _conv()
+
+        def _norm_entry(self):
+            return None if self.missing == "norm" else object
+
+    lacking = Without(row, model, DeviceFacts((10, 0)), {"device": "cpu"})
+    with pytest.raises(NotImplementedError, match=r"needs nvidia-cudnn-frontend with cudnn\.ops\.causal_conv1d with a history \(initial_states\); this is "):
+        lacking._installed()
+    lacking.missing = "norm"
+    with pytest.raises(NotImplementedError, match=r"needs nvidia-cudnn-frontend with cudnn\.GatedNormQuantPrefill; this is "):
+        lacking._installed()
+
+    def declining(*args, **kwargs):
+        raise NotImplementedError("no route for these operands")
+
+    for part, name in (("conv", CONV), ("operation", OPERATION), ("norm", NORM)):
+        stand_in = (lambda eps: declining) if part == "norm" else declining
+        with _the_entries_are(**{part: stand_in}) as cls:
+            served = cls(row, model, DeviceFacts((10, 0)), {"device": "cpu"})
+            with pytest.raises(RuntimeError, match=rf"^{name} declined the operands of this pass: no route for these operands$".replace(".", r"\.")) as raised:
+                served(*served._scratch(2, 4))
+            assert isinstance(raised.value.__cause__, NotImplementedError) and served._declining() == name
+
+
+# ---------------------------------------------------------------------- the kernel check of a pass
+CONV_KERNEL = "kernel_cutlass__causal_conv1d_bulk_vec8_fwd_kernel_x"
+CONV_KERNEL_SCALAR = "kernel_cutlass__causal_conv1d_bulk_fwd_kernel_x"
+ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"
+NORM_KERNEL = "cudnn_kernel_cutlass_frost_gated_norm_quant_prefill_h48x128_bf16_e4m3_static_x"
+CHAIN_KERNEL = "void at::native::(anonymous namespace)::elementwise_kernel<at::native::mul>(int)"
+GATHER = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int>(int)"
+
+
+def _records(census, sites, change=None):
+    """Launch records of one traced pass over ``sites``, written out: every call launches kernels of its block and is ended by
+    the host read of the check; ``change(index, site, records, launch)`` alters the records of one call."""
+    records, clock = [], [0.0]
+
+    def launch(name, kind="kernel", size=None):
+        clock[0] += 1.0
+        return census.Launch(name, kind, clock[0], clock[0] + 0.5, bytes=size)
+
+    for index, site in enumerate(sites):
+        if site.block == "embedding":
+            call = [launch(GATHER)]
+        elif site.block == BLOCK:
+            call = [launch(CONV_KERNEL), launch(CHAIN_KERNEL), launch(ENGINE), launch(ENGINE), launch(NORM_KERNEL)]
+        else:
+            call = [launch(CHAIN_KERNEL), launch(CHAIN_KERNEL)]
+        if change is not None:
+            call = change(index, site, call, launch)
+        records += [*call, launch(f"{census.HOST_READ} (Device -> Pageable)", census.COPY, census.CALL_MARK_BYTES)]
+    return records
+
+
+def test_the_kernel_check_of_a_traced_pass_names_the_kernels_of_the_three_entries():
+    """``census.TracedPass`` on a pass whose linear-attention calls run the row: the conv's and the recurrence's kernels are
+    their operations' own choice -- at least one of each a call, named and counted on lines of their own, never gated
+    --, and the norm's entry is one launch a call, held to that count.  A call fails by its name: without a kernel of
+    the conv, with two launches of the norm or none, or with a kernel of the conv in a call of a chain."""
+    from model_samples import census
+
+    with _the_entries_are():
+        _, passes = _pair(2, 80)
+        plan = passes.pass_plans[passes.pass_chunk]
+        sites = census.expected(plan, passes.pass_model)
+        table = census.table(plan)
+    assert [site.block for site in sites].count(BLOCK) == 2
+    names = {CONV_KERNEL: "causal_conv1d", CONV_KERNEL_SCALAR: "causal_conv1d", ENGINE: "gdn_forward", NORM_KERNEL: "gated_norm_quant_prefill"}
+    for name, kernel_id in names.items():
+        assert census.canonical(census.Launch(name, "kernel", 0.0, 1.0)) == kernel_id, name
+    assert census.ENGINE_IDS == ("gdn_forward", "cudnn_fe"), "the conv's kernels are accepted in the calls of a row that declares them, and nowhere else"
+    traced = census.TracedPass.of(sites, _records(census, sites))
+    assert traced.judge() == (census.PASS, []), traced.judge()
+    assert traced.summary().endswith("; 2 of 2 calls of an operation with an engine of its own launched its kernels")
+    assert traced.details() == [
+        f"{BLOCK} (layers 0, 2): its 2 operations with an engine of their own launched 3 kernels of cuDNN Frontend a call (printed, not gated)",
+        f"  2 x {ENGINE!r}",
+        f"  1 x {CONV_KERNEL!r}",
+    ]
+    first = next(index for index, site in enumerate(sites) if site.block == BLOCK)
+    chain = next(index for index, site in enumerate(sites) if site.block == "add_norm_quantize")
+
+    def judged(change):
+        return census.TracedPass.of(sites, _records(census, sites, change=change)).judge()
+
+    status, sentences = judged(lambda index, site, call, launch: [r for r in call if r.name != CONV_KERNEL] if index == first else call)
+    assert status == census.FAIL and len(sentences) == 1 and "(causal_conv1d: none among 4 launches)" in sentences[0], sentences
+    status, sentences = judged(lambda index, site, call, launch: [*call, launch(NORM_KERNEL)] if index == first else call)
+    assert status == census.FAIL and sentences == [f"{sites[first].name}: 2 launches of gated_norm_quant_prefill where a call makes 1"]
+    status, sentences = judged(lambda index, site, call, launch: [r for r in call if r.name != NORM_KERNEL] if index == first else call)
+    assert status == census.FAIL and sentences == [f"{sites[first].name}: 0 launches of gated_norm_quant_prefill where a call makes 1"]
+    status, sentences = judged(lambda index, site, call, launch: [*call, launch(CONV_KERNEL)] if index == chain else call)
+    assert status == census.FAIL and sentences == [
+        f"{sites[chain].name}: launched causal_conv1d ({CONV_KERNEL!r}), which the row of its block does not declare"
+    ]
+    status, sentences = judged(lambda index, site, call, launch: [launch(CONV_KERNEL_SCALAR) if r.name == CONV_KERNEL else r for r in call])
+    assert status == census.PASS, "which of its two forward kernels the conv launches is its own choice"
+    # the table of a plan says how the row's kernels are checked
+    assert "name; its operations by name, at least one a call: their own plans, printed" in table
+    assert "causal_conv1d, gdn_forward, gated_norm_quant_prefill, " in table

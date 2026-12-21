@@ -616,7 +616,10 @@ def _bind_thd_python(spec: ThdLaunchSpec, facts: Dict[str, Optional[BufferFacts]
     # device lengths may change during replay within this captured bound.
     # Keep a persistent kernel's smaller resident-cluster limit as well.
     wave_geometry = getattr(spec, "wave_geometry", None)
-    unit_rows, unit_heads = (spec.cga_tile_m, spec.qh) if wave_geometry is None else wave_geometry[:2]
+    unit_geometry = getattr(spec, "unit_geometry", None)
+    unit_rows, unit_heads = (spec.cga_tile_m, spec.qh) if unit_geometry is None else unit_geometry
+    if wave_geometry is not None:
+        unit_rows, unit_heads = wave_geometry[:2]
     units = ((t_q - 1) // unit_rows + geo.b) * unit_heads
     if split is not None:
         units *= split.splits

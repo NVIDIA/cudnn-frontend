@@ -113,6 +113,7 @@ def _build_dual_bs_graph(
 
 
 # Analyzer: shared-dequant dedup
+@pytest.mark.cpu_only_test
 def test_shared_dequant_dedup():
     chain = analyze(_build_dual_bs_graph(256, 128, 512))
     assert chain.is_multi_gemm and chain.num_gemms == 2
@@ -153,6 +154,7 @@ def _build_split_dequant_graph(*, sfa1=None, sfb1=None, a_block=16, a1_block=16,
     return g
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,operand",
     [
@@ -171,6 +173,7 @@ def test_one_packed_tensor_carries_one_dequant(kw, operand):
         analyze(_build_split_dequant_graph(**kw))
 
 
+@pytest.mark.cpu_only_test
 def test_agreeing_dequants_still_dedup():
     """The rejection keys on the dequantize's PARAMETERS, not on how many nodes
     there are: two dequantizes that describe the same thing still collapse to one
@@ -182,6 +185,7 @@ def test_agreeing_dequants_still_dedup():
     assert (distinct.num_a_operands, distinct.num_b_operands) == (2, 2)
 
 
+@pytest.mark.cpu_only_test
 def test_shared_dequant_reduction_detected():
     chain = analyze(
         _build_dual_bs_graph(
@@ -198,6 +202,7 @@ def test_shared_dequant_reduction_detected():
     assert chain.outputs[1].source == "reduction_0"
 
 
+@pytest.mark.cpu_only_test
 def test_shared_dequant_quant_epilogue_detected():
     chain = analyze(_build_dual_bs_graph(256, 128, 512, quant_block=32))
     assert chain.is_multi_gemm and chain.has_block_scale
@@ -505,6 +510,7 @@ def test_dual_block_scale_matmul_reduction_strided_output(mode, red_dims, red_st
     )
 
 
+@pytest.mark.cpu_only_test
 def test_dual_block_scale_matmul_reduction_rejects_int32():
     g = _build_dual_bs_graph(
         256,

@@ -42,7 +42,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 MODEL, DRAFTER = "model.language_model.", "mtp."  # the two prefixes of the generated checkpoint, as a published one has them
@@ -1271,11 +1271,13 @@ def test_the_drafters_token_choice_takes_the_first_of_equal_columns_and_returns_
         4,
     ], "the column itself is not the token: the id of the column is"
     assert torch_ref.listed_argmax(logits.flip(1), ids).tolist() == [11, 11, 33, 22, 11], "the first of equal columns of the flipped rows"
-    # the block of the drafter's table: the same function, a reference chain, not the sample's host path
+    # the block of the drafter's table behind the entry's row: the same function -- PyTorch's own two launches on the device with
+    # nothing formed on the host, so the row names no fallback and a recorded step holds the block
     drafter = QwenDenseDrafter.seeded(_tiny_model(), seed=5)
-    row = configs.DRAFTER_PROVIDERS["draft.token_choice"][0]
+    row = configs.DRAFTER_PROVIDERS["draft.token_choice"][-1]
     block = providers.factories()[row.key](row, drafter, DeviceFacts((10, 0)), {})
-    assert (row.key, row.fallback, block.entry) == ("torch.argmax+lookup", "reference chain", "torch.argmax + the token id of the chosen row")
+    assert (row.key, row.fallback, block.entry) == ("torch.argmax+lookup", "", "torch.argmax + the token id of the chosen row")
+    assert (block.provider, block.captures, row.stacks, row.serves) == ("PyTorch", True, configs.EVERY, "any")
     assert block(logits, ids).tolist() == [22, 11, 11, 22, 55] and [kernel.relation for kernel in block.kernels] == ["fallback"]
 
 
@@ -1890,33 +1892,67 @@ def test_a_session_loads_the_drafter_of_the_checkpoint_its_weights_were_read_fro
 
 
 def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
-    """The draft pass from the code: the calls of a pass and its call sites, every block with a reference chain for every
-    stack but the lookup and four of them with a kernel of the package in front of it, the drafter knows no session, the
-    constants of the row quantiser, and what a load and its cache hold at the published widths."""
+    """The draft pass from the code: the calls of a pass and its call sites; the last row of every block serves every stack
+    -- a reference chain, or PyTorch's own launches for the lookup, SiLU x up and the token choice --; nine blocks have an
+    entry of the package in front of it and two a library call of ``native``, each of those the row of the model's
+    block; the drafter knows no session; the constants of the row quantiser; and what a load and its cache hold at the
+    published widths, with the head's layout where a provider multiplies on it."""
     from model_samples import providers, weights
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
     from model_samples.qwen_dense.drafter import BODY, HEAD
 
     assert all(callable(getattr(QwenDenseDrafter, name)) for name in ("body", "propose", "draft", "state", "memory_bytes", "sites"))
-    # from the table: the last row of every block is a reference chain, and its chain rows serve every stack between them --
-    # but the lookup's, which is the gather
+    # from the table: the last row of every block serves every stack at any row count -- a reference chain, or for three blocks
+    # PyTorch's own launches with nothing formed on the host (the lookup, SiLU x up, the token choice), which name no fallback
     rows = {block: rows[-1] for block, rows in configs.DRAFTER_PROVIDERS.items()}
-    chains = {block: [row for row in rows if row.fallback] for block, rows in configs.DRAFTER_PROVIDERS.items() if block != "draft.embedding"}
-    assert all(row.fallback.startswith("reference chain") and row.serves == "any" for chain in chains.values() for row in chain)
-    assert all(rows[block] is chain[-1] and sorted(stack for row in chain for stack in row.stacks) == sorted(configs.EVERY) for block, chain in chains.items())
-    # every chain is one row: the attention core's too, which reads the drafter's cache through its accessors in either layout
-    assert all(len(chain) == 1 for chain in chains.values())
-    # ... and four blocks have one row in front of it: an entry of the package, on the checked stacks and its GPU classes, at the published width
-    entries = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if block in chains and not rows[0].fallback}
+    own = {"draft.embedding": "torch.index_select", "draft.silu_mul": "torch_ref.silu_mul", "draft.token_choice": "torch.argmax+lookup"}
+    assert {block: row.key for block, row in rows.items() if not row.fallback} == own
+    assert all(row.serves == "any" and sorted(row.stacks) == sorted(configs.EVERY) for row in rows.values())
+    assert all(row.fallback.startswith("reference chain") for block, row in rows.items() if block not in own)
+    # a block has at most one row in front of that one: a kernel
+    assert all(len(rows) <= 2 for rows in configs.DRAFTER_PROVIDERS.values())
+    front = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if len(rows) == 2}
+    assert not any(row.fallback for row in front.values())
+    # nine blocks an entry of the package, on the checked stacks and its GPU classes, at the published width
+    entries = {block: row for block, row in front.items() if row.key.startswith("fe.")}
     attention = (("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64), ("rotary_section", (11, 11, 10)))
+    scaled = (("hidden", 5120), ("mlp", 17408), ("attn_heads", 24), ("attn_head_dim", 256), ("attn_kv_heads", 4))  # the widths of the row-scaled entries' rows
     assert {block: (row.key, row.band, row.widths) for block, row in entries.items()} == {
+        "draft.pre_fc_norm": ("fe.norm_pair_quant_decode", "norm_row_fp8", scaled),
+        "draft.projection": ("fe.fp8_projection_decode", "bf16_rounding_row", scaled),
+        "draft.norm_quantize": ("fe.add_norm_quant_decode", "norm_row_fp8", scaled),
+        "draft.gate_quantize": ("fe.attention_gate_row_quant_decode", "gate_row_fp8", scaled),
         "draft.attention.prepare": ("fe.attention_prepare_decode", "attention_prepare", attention),
         "draft.activation_quantize": ("fe.row_quantize_fp8_decode", "bitwise", (("mlp", 17408),)),
         "draft.final_norm": ("fe.add_norm_quant_decode", "add_norm_quant", (("hidden", 5120),)),
         "draft.head.quantize": ("fe.row_quantize_fp4_decode", "row_quantize_fp4", (("hidden", 5120),)),
+        "draft.token_choice": ("fe.row_argmax_decode", "bitwise", (("listed_ids", 65536),)),
     }
-    assert all(len(rows) <= 2 for rows in configs.DRAFTER_PROVIDERS.values())
-    assert all((row.stacks, row.classes, row.rows, row.fallback) == (configs.CHECKED_STACKS, ("cc10.x",), (1, 1024), "") for row in entries.values())
+    assert all(row.stacks == configs.CHECKED_STACKS and not row.fallback for row in entries.values())
+    # the four entries that take or form one scale per row: one list of classes for the four, each class by its name, and the rows each serves
+    # (which classes the list names is held by the plan's module, against a list of its own)
+    scaled_rows = {"draft.pre_fc_norm": (1, 1024), "draft.projection": (1, 32), "draft.norm_quantize": (1, 1024), "draft.gate_quantize": (1, 160)}
+    assert all((entries[block].classes, entries[block].rows) == (configs.DRAFT_ROW_SCALED_CLASSES, rows) for block, rows in scaled_rows.items())
+    assert configs.DRAFT_ROW_SCALED_CLASSES and all(re.fullmatch(r"cc10\.[0-9]", name) for name in configs.DRAFT_ROW_SCALED_CLASSES)
+    assert all((row.classes, row.rows) == (("cc10.x",), (1, 1024)) for block, row in entries.items() if block not in scaled_rows)
+    # ... and two a library call on ``native``, each the row of the model's block: its key, its form, its band, its widths
+    library = {block: row for block, row in front.items() if row.key.startswith("flashinfer.")}
+    assert set(front) == set(entries) | set(library) and set(library) == {"draft.attention.core", "draft.head"}
+    # (the head's row names one width more, the drafter's own: a list whose count of ids is a multiple of 8, the rows the multiply takes)
+    of_the_list = ((("listed_ids_modulo_8", 0),), ", a draft vocabulary of a multiple of 8 ids")
+    for block, of_model, rows_served, own in (
+        ("draft.attention.core", "attention.core", (1, 1024), ((), "")),
+        ("draft.head", "output_head", (1, None), of_the_list),
+    ):
+        row = library[block]
+        model_row = next(each for each in configs.PROVIDERS[of_model] if each.key == row.key and each.tokens[0] <= 1)  # the model's row of the decode step
+        assert (row.key, row.form, row.band) == (model_row.key, model_row.form, model_row.band)
+        assert (row.widths, row.serves) == (model_row.widths + own[0], model_row.serves + own[1]), block
+        assert (tuple(row.stacks), row.classes, row.rows, row.ci) == (("native",), ("cc10.x",), rows_served, False), block
+    assert library["draft.attention.core"].band == "attention_bf16_weights" and library["draft.head"].band == "bf16_rounding"
+    # the token choice's entry row: the entry's whole config is its width, the ids a drafter's head is cut to -- the drafter's own width
+    assert entries["draft.token_choice"].form == configs.DRAFT_TOKEN_CHOICE_FORM == (("WIDTH", 65536),) and configs.DRAFT_LISTED_IDS == 65536
+    assert QwenDenseDrafter.seeded(QwenDense(), rows=65536).listed_ids == 65536 and not hasattr(QwenDense().geometry, "listed_ids")
     # the final norm is called in the form of the model's own, field for field: one kernel serves both
     model_norm = configs.PROVIDERS["add_norm_quantize"][0]
     assert entries["draft.final_norm"].form == model_norm.site_form("output_head") == configs.DRAFT_FINAL_NORM_FORM
@@ -1939,5 +1975,11 @@ def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     assert f"{sum(drafter.copy_bytes().values()) / 2.0**30:.2f}" == "1.42"
     assert f"{drafter.memory_bytes(1, 2051) / 2.0**30:.2f}" == "2.00"
     assert drafter.memory_bytes(1, 194) == 2135219200
-    for key in ("torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize", "torch.argmax+lookup"):
+    # ... and beside the listed head rows where a provider multiplies on them in its own layout: their block scales a second time
+    assert drafter.laid_out == {"head": "draft.head"} and drafter.layout_bytes("head") == 65536 * (5120 // 16)
+    assert drafter.memory_bytes(1, 194, layouts=("head",)) == 2135219200 + 65536 * 320
+    with pytest.raises(ValueError, match="no provider multiplies on the drafter's weight 'fc' in a layout of its own"):
+        drafter.layout_bytes("fc")
+    keys = ("torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize", "torch.argmax+lookup")
+    for key in (*keys, "fe.row_argmax_decode"):
         assert key in providers.KEYS, key

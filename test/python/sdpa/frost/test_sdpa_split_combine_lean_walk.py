@@ -72,6 +72,7 @@ def _forms(comb, **kw):
 # --- (1) the constants ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 def test_selector_and_group_constants_are_appended():
     from cudnn.sdpa.fwd import heuristics as heur
@@ -90,6 +91,7 @@ def test_selector_and_group_constants_are_appended():
 # --- (2) the rule ----------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("device_cc", [None, (10, 7), *_OTHER_LINES], ids=lambda cc: "default" if cc is None else f"cc{cc[0]}_{cc[1]}")
 def test_lean_walk_rule_is_the_overflow_launches_on_the_cc_10_7_line_only(device_cc):
     """``decode_combine_lean_walk_selected``: True exactly where the lean grid is past the decode-grid kernel's bound AND the
@@ -118,6 +120,7 @@ def test_lean_walk_rule_is_the_overflow_launches_on_the_cc_10_7_line_only(device
         assert not any(walk(*grid, s) for s in (2, 4, 8, 16, 32, 64, 128)), grid
 
 
+@pytest.mark.cpu_only_test
 def test_lean_walk_rule_partitions_the_grid_axis_with_the_decode_grid_rule():
     """At no (B, H_q, S_q, split) are both rules True; past the bound the decode-grid rule is False and the walk rule True up to
     the walk's split bound (cc 10.7) and False past it; inside the bound the walk rule is False.  So the plan-time pin has one
@@ -140,6 +143,7 @@ def test_lean_walk_rule_partitions_the_grid_axis_with_the_decode_grid_rule():
 # --- (3) the plan-time pin -------------------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     ("adapter", "rule_line"),
     [
@@ -176,6 +180,7 @@ def test_prepared_form_pin_names_the_walk_for_the_measured_cells_on_cc_10_7_only
 # --- (4) compile_ptr: the value, the entries that carry it, the entries that drop it --------------------------------
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 def test_compile_ptr_accepts_the_walk_value_and_refuses_the_next():
     from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
@@ -186,6 +191,7 @@ def test_compile_ptr_accepts_the_walk_value_and_refuses_the_next():
         comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=-1)
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 @pytest.mark.parametrize(
     ("kw", "carries"),
