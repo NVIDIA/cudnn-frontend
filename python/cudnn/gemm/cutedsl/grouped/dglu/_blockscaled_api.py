@@ -1605,18 +1605,23 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if (h_tensor is None) != (self.h_desc is None) or (sfh_col_tensor is None) != (self.sfh_col_desc is None):
             raise ValueError("h_tensor / sfh_col_tensor presence must match sample_h / sample_sfh_col at construction")
-        if h_tensor is not None:
-            self._check_h_buffers(a_tensor, c_tensor, h_tensor, sfh_col_tensor)
         if (d_col_tensor is None) != (self.d_col_desc is None):
             raise ValueError("d_col_tensor presence must match sample_d_col at construction")
-        if self.glu_layout == "gate_then_up":
-            n_weight = (
-                b_nkl(b_tensor, self.b_major)[0]
-                if b_tensor is not None
-                else self.b_shape[0] if self.weight_mode == MoEWeightMode.DISCRETE else self.b_desc.shape[0]
-            )
+        if h_tensor is not None or self.glu_layout == "gate_then_up":
+            if self.weight_mode == MoEWeightMode.DISCRETE:
+                n_weight = self.b_shape[0]
+            else:
+                if b_tensor is None:
+                    raise ValueError("b_tensor is required for dense weights")
+                n_weight = b_nkl(b_tensor, self.b_major)[0]
+            # Dynamic plans can change N. The h column scales use complete 128-column groups in both layouts.
             if n_weight % 128 or c_tensor.shape[1] % 256:
-                raise ValueError("gate_then_up dGLU requires each gate/up half to be divisible by 128; padding is not implicit")
+                feature = "h" if h_tensor is not None else "gate_then_up dGLU"
+                raise ValueError(f"{feature} requires each gate/up half to be divisible by 128; padding is not implicit")
+            if h_tensor is not None:
+                if c_tensor.shape[1] != 2 * n_weight:
+                    raise ValueError(f"h requires C width to be twice the weight N, got {c_tensor.shape[1]} and N={n_weight}")
+                self._check_h_buffers(a_tensor, c_tensor, h_tensor, sfh_col_tensor)
         current_stream = self._get_default_stream(current_stream)
 
         if a_tensor.shape[0] == 0:

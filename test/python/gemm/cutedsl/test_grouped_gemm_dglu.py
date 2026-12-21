@@ -2987,6 +2987,38 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=42)
+@pytest.mark.parametrize("act_func", ["dswiglu", "dgeglu", "dsituglu"])
+def test_grouped_gemm_dglu_h_cached_width(request, monkeypatch, act_func):
+    """A dynamic interleaved plan must reject N=192 even after a valid N=256 call."""
+    _skip_unless_h_supported()
+    if torch.cuda.get_device_capability() == (10, 7) and act_func != "dswiglu":
+        pytest.skip("SM107 h requires dswiglu")
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+
+    launches = []
+
+    def record_compile(api):
+        api._implementation._compiled_kernel = lambda **kwargs: launches.append(kwargs)
+
+    monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1")
+    monkeypatch.setattr(dglu_api, "_cache_of_GroupedGemmDgluSm100Objects", {})
+    monkeypatch.setattr(dglu_api, "_dglu_wrapper_memo", {})
+    monkeypatch.setattr(dglu_api.GroupedGemmDgluSm100, "compile", record_compile)
+
+    def run(n):
+        case = _build_dglu_case(request, *_DGLU_FP8_ARGS, overrides={"n": n, "k": 256, "group_m_list": [256]})
+        _run_dglu_case(case, act_func=act_func, generate_h=True)
+
+    run(256)
+    with pytest.raises(ValueError, match="divisible by 128"):
+        run(192)
+    run(128)
+    assert [call["b_tensor"].shape[0] for call in launches] == [256, 128]
+    assert len(dglu_api._cache_of_GroupedGemmDgluSm100Objects) == 1
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=43)
 def test_grouped_gemm_dglu_h_rejections(request):
     """Invalid h requests raise ValueError: at check_support, at execute when the h tensors do not match the plan, and
@@ -3079,6 +3111,13 @@ def test_grouped_gemm_dglu_h_rejections(request):
     ]:
         with pytest.raises(ValueError, match=match):
             api.execute(**{**tensors, **overrides}, workspace=ws(api))
+    # Both widths are aligned, but C must have exactly twice the current weight N.
+    for layout in ("interleaved_32", "gate_then_up"):
+        api = make_api(glu_layout=layout)
+        assert api.check_support()
+        api._implementation._compiled_kernel = lambda **kwargs: launches.append(kwargs)
+        with pytest.raises(ValueError, match="C width"):
+            api.execute(**{**tensors, "b_tensor": tensors["b_tensor"][: n - 128]}, workspace=ws(api))
     assert len(launches) == 1, "a malformed h buffer reached the launch"
 
     if torch.cuda.get_device_capability() == (10, 7):
