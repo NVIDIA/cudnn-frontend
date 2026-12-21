@@ -77,6 +77,7 @@ from ..helpers.gather import (
 from .nvfp4_kv_load import load_nvfp4_kv_stage, publish_nvfp4_v
 from ..helpers.sparse_indices import cache_sparse_source_lengths
 from ..helpers.nvfp4_kv import prefetch_nvfp4_kv_row, store_shared_u32x4
+from ..helpers.schedule import TREE_WALKING_TASK
 from .config import (
     OUTPUT_TMA_STAGE_BYTES,
     V_SMEM_K_BLOCK_TOKENS,
@@ -466,6 +467,10 @@ class MlaWorkQueue(WorkQueue):
 
     @cute.jit
     def initial_work_tile_info(self):
+        if cutlass.const_expr(TREE_WALKING_TASK and not self.use_clc_dynamic):
+            if cutlass.const_expr(self.tile_sched_params.is_persistent):
+                return self._work_tile_from_linear_idx(cute.arch.block_idx()[0])
+            return self._work_tile_from_block_idx(cute.arch.block_idx())
         work_tile = self.tile_scheduler.initial_work_tile_info()
         if cutlass.const_expr(self.use_clc_dynamic):
             return self._work_tile_from_clc_tile(work_tile)
@@ -636,7 +641,13 @@ class MlaWorkQueue(WorkQueue):
     @consumer_work(returns=work_tile)
     @cute.jit
     def advance_tile(self, stage_info: StageInfo):
-        """Advance CLC through its response pipeline; static is task-owned."""
+        """The tree walker carries the returned tile through its work loop."""
+        if cutlass.const_expr(self.use_clc_dynamic or TREE_WALKING_TASK):
+            return self._get_and_advance_work_tile_impl(stage_info)
+        return stage_info.work_tile
+
+    @cute.jit
+    def _get_and_advance_work_tile_impl(self, stage_info: StageInfo):
         if cutlass.const_expr(self.use_clc_dynamic):
             # Decode through the public scheduler/config surfaces so the
             # task-local value keeps its MLA type and cached runtime K-domain
@@ -650,7 +661,13 @@ class MlaWorkQueue(WorkQueue):
                 stage_response_ptr = stage_response_ptr + stage_info.stage_idx
             work_tile = self.tile_scheduler.work_tile_info_from_clc_response(stage_response_ptr)
             return self._work_tile_from_clc_tile(work_tile)
-        return stage_info.work_tile
+        params = self.tile_sched_params
+        if cutlass.const_expr(params.is_persistent):
+            # Invert _work_tile_from_linear_idx before taking the grid stride.
+            cluster, s, b, split = stage_info.work_tile.tile_idx
+            linear = ((split * params.problem_shape_b + b) * params.problem_shape_s + s) * params.cluster_shape_mnk[0] + cluster
+            return self._work_tile_from_linear_idx(linear + cute.size(cute.arch.grid_dim()))
+        return MlaTsWorkTileInfo(stage_info.work_tile.tile_idx, Boolean(False))
 
 
 # =====================================================================
@@ -864,7 +881,8 @@ class PageOffsetWindowResource(HighThroughputMlaResource):
         cfg = self.cfg
         work_tile = stage_info.work_tile
         blk_coord = work_tile.tile_idx
-        local_k_index = Int32(stage_info.loop_offset)
+        # The first K tile is loaded before the domain loop, where DSL 4.9 has no loop offset.
+        local_k_index = Int32(0) if cutlass.const_expr(init_v_cache) else Int32(stage_info.loop_offset)
         global_k_index = work_tile.k_index_base + local_k_index
         if cutlass.const_expr(cfg.page_size == 1):
             cta = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
@@ -3362,7 +3380,7 @@ class TmemOResource(HighThroughputMlaResource):
             scale_d_pv = Boolean(True)
             if cutlass.const_expr(pv_i == 0):
                 if cutlass.const_expr(is_tail):
-                    scale_d_pv = Boolean(stage_info.loop_end > Int32(stage_info.loop_start))
+                    scale_d_pv = Boolean(stage_info.work_tile.k_tile_count > Int32(1))
                 else:
                     scale_d_pv = Boolean(stage_info.loop_offset != Int32(stage_info.loop_start))
             if is_leader_cta:
@@ -3421,7 +3439,7 @@ class TmemOResource(HighThroughputMlaResource):
         scale_d_pv = Boolean(True)
         if cutlass.const_expr(pv_i == 0):
             if cutlass.const_expr(is_tail):
-                scale_d_pv = Boolean(stage_info.loop_end > Int32(stage_info.loop_start))
+                scale_d_pv = Boolean(stage_info.work_tile.k_tile_count > Int32(1))
             else:
                 scale_d_pv = Boolean(stage_info.loop_offset != Int32(stage_info.loop_start))
 

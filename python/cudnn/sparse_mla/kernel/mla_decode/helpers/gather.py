@@ -25,8 +25,7 @@ from cutlass import Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 from cutlass.experimental import cuda
-
-from ...tensor_map import create_tensor_map_tiled_from_view
+from cutlass.experimental.cuda.tensor_map import create_tensor_map_tiled_from_view
 
 from .constants import TMA_GATHER_ROWS
 from .sparse_indices import SparseKVIndices, SparseSourceTile

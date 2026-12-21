@@ -36,7 +36,7 @@ from .mla_decode.helpers.constants import LOG2_E
 def finalize_log2_sum_exp(frame: Float32, exp_sum: Float32) -> Float32:
     """Return ``frame + log2(exp_sum)`` or the neutral ``-inf`` LSE."""
 
-    has_mass = exp_sum == exp_sum and exp_sum != Float32(0.0)
+    has_mass = exp_sum > Float32(0.0)
     return frame + cute.math.log2(exp_sum, fastmath=True) if has_mass else Float32(-Float32.inf)
 
 

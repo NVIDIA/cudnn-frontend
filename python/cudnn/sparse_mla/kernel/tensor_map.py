@@ -45,7 +45,6 @@ from cutlass.experimental.cuda.tensor_map import (
     TensorMapL2Promotion,
     TensorMapSwizzle,
     create_tensor_map_tiled,
-    create_tensor_map_tiled_from_view,  # noqa: F401 - public re-export
     get_dsl_type_to_tensormap_type,
     get_tensormap_type_to_dsl_type,
 )

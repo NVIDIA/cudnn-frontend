@@ -210,7 +210,7 @@ def run_reduction_kernel(
             if Int32(i * cfg.threads_per_warp) < local_split_kv:
                 sum_lse += cute.math.exp2(local_lse[i] - lse_max, fastmath=True)
         sum_lse = warp_reduce_sum_f32(sum_lse)
-        has_finite_mass = sum_lse == sum_lse and sum_lse != kernel.lse_dtype(0.0)
+        has_finite_mass = sum_lse > kernel.lse_dtype(0.0)
         global_lse = lse_max + cute.math.log2(sum_lse, fastmath=True) if has_finite_mass else -kernel.lse_dtype.inf
         if lane_idx == 0 and query_is_valid:
             if cutlass.const_expr(lse is not None):

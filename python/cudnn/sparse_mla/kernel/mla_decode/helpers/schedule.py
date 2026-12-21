@@ -14,7 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Captured-schedule helper functions for MLA decode TS examples."""
+"""Captured schedules for the two-CTA MLA decode tasks."""
+
+from cutlass.experimental.task_scheduling.task import Task
+
+# DSL 4.9 walks the schedule tree and drives static launches through WorkQueue.
+TREE_WALKING_TASK = hasattr(Task, "_run_selected_body")
 
 
 def captured_loop_bounds(task_kwargs, default_start: int, default_step: int = 1):

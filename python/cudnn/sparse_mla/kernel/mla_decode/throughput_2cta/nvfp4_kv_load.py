@@ -168,7 +168,6 @@ def convert_k_and_exchange_v(
     for i in cutlass.range(8, unroll=2 if fp8 else 8):
         row = warp * Int32(8) + Int32(i)
         offset = (lane >> Int32(3)) * Int32(8192) + swizzle_byte_offset(row * Int32(128) + (lane & Int32(7)) * Int32(16), 128)
-        a, b, c, d = Int32(0), Int32(0), Int32(0), Int32(0)
         if cutlass.const_expr(fp8):
             k8 = load_shared_words(kdst.toint(Int32) + offset, 4)
             a, b, c, d = k8[0], k8[1], k8[2], k8[3]
@@ -346,7 +345,6 @@ def tile_is_fp8(k, stage_info, offset):
         return cutlass.Boolean(False)
     extra = cutlass.Boolean(False)
     if cutlass.const_expr(k.page_offsets.has_extra):
-        primary_tiles = Int32(0)
         if cutlass.const_expr(k.page_offsets.is_bound):
             primary_tiles = (Int32(k.page_offsets.primary_length) + Int32(127)) // Int32(128)
         else:

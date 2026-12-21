@@ -30,8 +30,8 @@ from cutlass import Int32, Int64
 from cudnn._cutlass_compat import Arch
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.experimental import cuda, primitives as prims
+from cutlass.experimental.cuda.tensor_map import create_tensor_map_tiled_from_view
 
-from ...tensor_map import create_tensor_map_tiled_from_view
 from .gather import _address
 from ...fmha_decode.fmha_decode_resources.tmem_transformed_kv import (
     _has_packed_e4m3_e2m1_mul,

@@ -10,6 +10,7 @@ from numbers import Real
 
 import torch
 
+from cudnn._api import cudnn_api
 from cudnn._tupledict import TupleDict
 from cudnn.frost import buffers
 from ._engine import LATENT_DIM, launch
@@ -73,6 +74,7 @@ def _check_overlap(output, lse, *inputs):
                 raise ValueError("output and lse must not overlap inputs or each other")
 
 
+@cudnn_api(stability="experimental")
 def sparse_mla_forward(
     query: torch.Tensor,
     kv_cache: torch.Tensor,

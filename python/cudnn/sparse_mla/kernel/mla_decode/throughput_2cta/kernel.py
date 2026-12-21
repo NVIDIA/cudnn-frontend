@@ -38,6 +38,7 @@ from cutlass import Float32, Int32, Int64
 from cutlass.cute.testing import assert_ as runtime_assert
 from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.experimental import primitives as prims
+from cutlass.experimental.cuda.tensor_map import create_tensor_map_tiled_from_view
 
 from cutlass.experimental.task_scheduling.resources import (
     MemoryResource,
@@ -46,10 +47,8 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 from cutlass.experimental.task_scheduling.enums import SignalingThreads
 from ..helpers.diagnostics import MlaTaskManager as TaskManager
-from ...tensor_map import (
-    create_tensor_map_ragged_from_tensor,
-    create_tensor_map_tiled_from_view,
-)
+from ..helpers.schedule import TREE_WALKING_TASK
+from ...tensor_map import create_tensor_map_ragged_from_tensor
 
 from .config import (
     OUTPUT_TMA_STAGES,
@@ -114,7 +113,7 @@ from ..helpers.tile_scheduler import (
     divmod_constexpr_power_of_two_or_fdd,
 )
 from .tasks import (
-    MlaClcTask,
+    MlaQueueTask,
     MlaInterleavedTask,
     MlaTask,
     create_load_k_task,
@@ -130,7 +129,7 @@ from .tasks import (
     create_padding_task,
     create_output_tma_task,
     create_scheduler_task,
-    MlaStagedOutputTask,
+    MlaOutputTmaTask,
 )
 
 
@@ -226,8 +225,9 @@ def build_mla_decode_task_manager(
     Agent = pipeline.Agent
     use_clc_dynamic = bool(work_queue is not None and work_queue.use_clc_dynamic)
     use_work_throttle = use_clc_dynamic and not cfg.use_fp8_split_mma_schedule
-    non_interleaved_task_class = MlaClcTask if use_clc_dynamic else MlaTask
-    task_domain = MlaClcTask.get_domain if use_clc_dynamic and not isinstance(domain, int) else domain
+    use_queue_loop = use_clc_dynamic or (TREE_WALKING_TASK and work_queue is not None)
+    non_interleaved_task_class = MlaQueueTask if use_queue_loop else MlaTask
+    task_domain = MlaQueueTask.get_domain if use_queue_loop and not isinstance(domain, int) else domain
 
     # Cooperative groups
     tma_producer_group = pipeline.CooperativeGroup(Agent.Thread)
@@ -538,7 +538,8 @@ def build_mla_decode_task_manager(
                 smem_v,
                 page_offset_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
             load_v_task = None
@@ -549,7 +550,8 @@ def build_mla_decode_task_manager(
                 page_offsets=page_offset_window if sparse_offsets_enabled else None,
                 page_window=dense_page_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
             load_v_task = create_load_v_task(
@@ -557,7 +559,8 @@ def build_mla_decode_task_manager(
                 page_offsets=page_offset_window if sparse_offsets_enabled else None,
                 page_window=dense_page_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
         mma_task = None
@@ -567,7 +570,8 @@ def build_mla_decode_task_manager(
             tmem_s,
             iterations_qk=cfg.iterations_qk,
             work_queue=work_queue,
-            domain=domain,
+            task_class=non_interleaved_task_class,
+            domain=task_domain,
             num_registers=wg2_reg_count,
         )
         mma_pv_task = create_mma_pv_direct_task(
@@ -579,7 +583,8 @@ def build_mla_decode_task_manager(
             iterations_pv_n=cfg.iterations_pv_n,
             per_n_o_pipeline=cfg.use_fp8_split_mma_schedule,
             work_queue=work_queue,
-            domain=domain,
+            task_class=non_interleaved_task_class,
+            domain=task_domain,
             num_registers=wg2_reg_count,
         )
         load_tma_task = None
@@ -656,7 +661,7 @@ def build_mla_decode_task_manager(
         iterations_pv_n=cfg.iterations_pv_n,
         per_n_o_pipeline=cfg.use_fp8_split_mma_schedule,
         work_queue=work_queue,
-        task_class=(MlaStagedOutputTask if cfg.stage_bf16_output else non_interleaved_task_class),
+        task_class=(MlaOutputTmaTask if cfg.stage_bf16_output else non_interleaved_task_class),
         domain=task_domain,
         num_registers=cfg.correction_reg_num,
     )
@@ -680,7 +685,8 @@ def build_mla_decode_task_manager(
             create_sparse_offsets_task(
                 page_offset_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
         )
@@ -696,7 +702,8 @@ def build_mla_decode_task_manager(
         task_list.append(
             create_padding_task(
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
                 warp_idx=10 if sparse_offsets_enabled else 9,
                 num_warps=1 if sparse_offsets_enabled else 2,
@@ -725,7 +732,8 @@ def build_mla_decode_task_manager(
         # four-warp group with the low-register producer budget.
         padding_task = create_padding_task(
             work_queue=work_queue,
-            domain=domain,
+            task_class=non_interleaved_task_class,
+            domain=task_domain,
             num_registers=wg2_reg_count,
             warp_idx=9 if cfg.load_num_warps > 1 else 10,
             num_warps=3 if cfg.load_num_warps > 1 else 2,

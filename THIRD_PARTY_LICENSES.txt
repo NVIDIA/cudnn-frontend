@@ -490,8 +490,11 @@ tests and Lean model in test/python/sparse_mla/ adapt Apache-2.0 sources
 from FlashInfer at commit f7ed40bf77396f5078a8f4c43695a5afb4698c74.
 These include the two-CTA kernel, compiler interface and reference digests
 from flashinfer/batch_invariant/mla/ and the sparse MLA proofs and cases
-from flashinfer/batch_invariant/lean/. The frontend adds its own Torch
-entry point and compiler gates, binds a scalar sink and read-only aliases
+from flashinfer/batch_invariant/lean/. The CuTe DSL 4.9 schedule adapts
+the work queue and tasks from the same revision of
+flashinfer/attention/prims_ts/variants/mla_decode/kernel/throughput_2cta/.
+The frontend adds its own Torch entry point and compiler gates,
+binds a scalar sink and read-only aliases
 for the unused cache source, and adapts the scheduler to the CuTe DSL
 divisor interface. The Lean build and axiom checker follow the GDN port.
 

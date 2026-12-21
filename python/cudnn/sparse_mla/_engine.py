@@ -8,6 +8,8 @@ import threading
 
 import torch
 
+from cudnn._api import kernel_range
+
 LATENT_DIM = 512
 _plans = {}
 _lock = threading.Lock()
@@ -162,22 +164,23 @@ def launch(query, kv_cache, indices, lengths, output, lse, softmax_scale, output
     # aliases to its ABI slots, so no per-batch scratch or initialization is needed.
     q = query.view(rows, 1, heads, dim).permute(2, 3, 1, 0)
     c = kv_cache.view(-1, 1, dim).permute(1, 2, 0)
-    compiled(
-        q[:, :LATENT_DIM],
-        q[:, LATENT_DIM:] if dim > LATENT_DIM else q,
-        c[:, :LATENT_DIM],
-        c,
-        indices.transpose(0, 1),
-        output.view(rows, 1, heads, LATENT_DIM).permute(2, 3, 1, 0),
-        lse.view(rows, 1, heads).permute(2, 1, 0),
-        None,
-        1,
-        lengths,
-        None,
-        (indices, indices, lengths, lengths, -float("inf"), 1.0),
-        softmax_scale,
-        output_scale,
-        None,
-        1,
-        None,
-    )
+    with kernel_range("sparse_mla_fwd"):
+        compiled(
+            q[:, :LATENT_DIM],
+            q[:, LATENT_DIM:] if dim > LATENT_DIM else q,
+            c[:, :LATENT_DIM],
+            c,
+            indices.transpose(0, 1),
+            output.view(rows, 1, heads, LATENT_DIM).permute(2, 3, 1, 0),
+            lse.view(rows, 1, heads).permute(2, 1, 0),
+            None,
+            1,
+            lengths,
+            None,
+            (indices, indices, lengths, lengths, -float("inf"), 1.0),
+            softmax_scale,
+            output_scale,
+            None,
+            1,
+            None,
+        )

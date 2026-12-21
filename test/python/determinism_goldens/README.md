@@ -279,9 +279,10 @@ The independent FP64 reference checks selected rows including the long tail,
 with relative output norm error below 0.01 for BF16 and 0.05 for E4M3,
 and LSE absolute error at most 0.001.
 
-The initial [goldens](../sparse_mla/cutedsl/goldens/) cover four new forward
-paths. The input and output byte hashes agreed across both compiler flavors
-and both DSL versions. The 78 one-row digests from FlashInfer
+The [goldens](../sparse_mla/cutedsl/goldens/) cover four forward paths.
+CuTe DSL 4.9 drives persistent tiles through the work queue. Its new
+runtime records match the 4.8.0 and 4.8.1 input, output and LSE hashes
+with both compilers. The 78 one-row digests from FlashInfer
 `f7ed40bf77396f5078a8f4c43695a5afb4698c74` independently check compatibility
 with the original implementation.
 
@@ -301,15 +302,20 @@ python -m pytest -n0 -m cpu_only_test sparse_mla/test_mla_lean.py -q -rs
 
 | CuTe DSL | Compiler and native library | L0 | L1 GPU |
 | --- | --- | --- | --- |
-| 4.8.0 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 4 passed |
-| 4.8.0 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 4 passed |
-| 4.8.1 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 4 passed |
-| 4.8.1 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 4 passed |
+| 4.8.0 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 5 passed |
+| 4.8.0 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 5 passed |
+| 4.8.1 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 5 passed |
+| 4.8.1 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 5 passed |
+| 4.9.0 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 5 passed |
+| 4.9.0 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 5 passed |
 
 No failures or skips. Each dtype had zero mismatches in 3,000 warm and
 3,000 poisoned launches per run. The two-CTA control reproduced. The FP8
 persistent grid has one block per SM, below the control's three blocks per SM.
-L1 covers 1 and 128 heads and mixed host/device scales. The separate Lean
+L1 covers 1 and 128 heads, mixed host/device scales and staged BF16 stores
+for 128-head E4M3 D512. After comparing both 4.9 recordings, a strict
+`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"` run of the L0 command
+with `-k golden` on 4.9.0/cu13 passed all four cases. The separate Lean
 4.15.0 test passed, including the axiom check and 17 list lengths. The model
 assumes a deterministic row function and proves placement properties.
 Physical SM103 and SM107 execution remains unverified.

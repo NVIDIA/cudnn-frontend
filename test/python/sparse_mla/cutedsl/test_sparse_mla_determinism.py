@@ -234,10 +234,13 @@ def test_contract(device, monkeypatch):
 
 @pytest.mark.L1
 @pytest.mark.parametrize(
-    "dtype,heads", [(BF16, 1), (BF16, 128), (FP8, 1), (FP8, 128)], ids=["fprop-bf16-h1", "fprop-bf16-h128", "fprop-fp8-h1", "fprop-fp8-h128"]
+    "dtype,heads,dim",
+    # Only the full FP8 D512 tile stages BF16 output through shared memory.
+    [(BF16, 1, 576), (BF16, 128, 576), (FP8, 1, 576), (FP8, 128, 576), (FP8, 128, 512)],
+    ids=["fprop-bf16-h1", "fprop-bf16-h128", "fprop-fp8-h1", "fprop-fp8-h128", "fprop-fp8-h128-d512"],
 )
-def test_head_limits_and_mixed_scales(device, dtype, heads):
-    inputs = _inputs(device, dtype, 576, heads, rows=6, width=257)
+def test_head_limits_and_mixed_scales(device, dtype, heads, dim):
+    inputs = _inputs(device, dtype, dim, heads, rows=6, width=257)
     scale = torch.tensor([0.0625], device=device)
     multiplier = torch.tensor(0.5, device=device)
     expected = _call(*inputs, softmax_scale=scale, output_scale=0.5)
