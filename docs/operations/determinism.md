@@ -2164,3 +2164,44 @@ forward/backward calls on SM90 and SM100. This case has no bias. General batch
 invariance, dBias determinism, FP16 byte determinism, concurrency, golden hashes,
 and other GPUs (including SM103) remain unverified.
 This does not establish determinism for frontend kernel plans.
+
+### UINT8 workspace split-K epilogue qualification
+
+The fixed FROST `pygraph.matmul` + add path uses the same typed tap binding for
+ordinary and workspace split-K stores in the SM100 and SM120 compiler families.
+The qualification below is limited to the byte-200 regression, not arbitrary
+fusion graphs or the `BATCH_INVARIANT` API contract.
+
+| Path | Direction | Datatype | SM100/103 | SM107 | SM120 |
+| --- | --- | --- | --- | --- | --- |
+| Fixed STG epilogue, ordinary and workspace split-K with two slices and cluster reduction disabled | fprop | BF16 operands, FP32 accumulation and auxiliary, UINT8 output | Unverified | Independent exact-byte reference and four fresh-output replays with concurrent work for the tested configurations | Pointer/store source generation checked; GPU execution unverified |
+
+Backward, general row/batch invariance, strict golden hashes, CUDA 12 and the
+DSL minimum version remain unverified by this regression. The backward scale
+guard detector samples an engine only after a configuration executes; normal
+ranking explicitly skips an all-refused graph rather than counting it as a
+gradient comparison. This does not fix the backend's refusal or establish
+SDPA numerical determinism. See the
+[test report](../../test/python/determinism_goldens/README.md) for the measured
+runtime and RED/GREEN evidence.
+
+### Signed-byte compatibility regressions (#3819–#3821)
+
+These qualifications are limited to the fixed paths below; they do not expand
+the full-API support claims in the table above. See the
+[regression report](../../test/python/determinism_goldens/README.md#signed-byte-compatibility-regressions-38193821--2026-12-21)
+for the measured runtime, commands and baseline comparison.
+
+| API / path | Direction | Datatype | SM90 | SM100/103 | SM107 |
+| --- | --- | --- | --- | --- | --- |
+| FROST `pygraph.matmul` + add, fixed STG epilogue | fprop | BF16 operands, FP32 auxiliary, UINT8 output | Unverified | Unverified | Exact-byte replay and row/batch split, reorder, insertion and neighbor-isolation checks for the tested configuration |
+| Dense / THD MXFP8 scale-factor padding helpers | bprop preprocessing | E8M0 raw bytes through UINT8 / INT8 views | Unverified | Unverified | Exact-byte replay against independent padding masks; all four source/destination view combinations, rowwise and columnwise |
+| Nonpositive-scale backend guard test harness | fprop / bprop | BF16 numerical checks; exact runtime refusal | Unverified on GPU | Unverified on GPU | Narrow refusal handling checked; this is not a numerical determinism qualification |
+
+The UINT8 epilogue has no backward qualification. Padding replay does not
+establish full SDPA forward/backward or packed batch invariance, nor the
+determinism of dQ/dK/dV or saved Stats. The nonpositive-scale change accepts the
+backend's specific runtime refusal without treating an unexecuted plan as a
+numerical pass; it does not fix the backend's unsupported scale domain.
+These tests do not qualify SM120, the supported DSL floor, CUDA 12, arbitrary
+GEMM configurations, or strict golden hashes.
