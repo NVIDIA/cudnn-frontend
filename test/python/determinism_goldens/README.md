@@ -2201,6 +2201,32 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -rs gemm/batch_invariant/tes
     gemm/batch_invariant/test_dispatch.py gemm/batch_invariant/test_matmul_pdl.py
 ```
 
+### BF16 batch-invariant matmul, SM103 decode (2026-12-21)
+
+The [BF16 forward checks](../gemm/batch_invariant/test_matmul_determinism.py) compare
+reordered and duplicate rows at M = 64, 65 and 128 with their FP32 results at M = 129.
+On B300, N = 10280 exercises the 96-column tile and N = 4616 the two-block tile.
+Both use K = 264, a padded input stride and column bias. The full batch passed an FP64
+reference check. All eight executions per smaller batch matched its rows byte for byte.
+The backward compatibility case checks native cuDNN gradients against FP64 references.
+The batch-invariant note applies to forward only.
+
+Both runs used the changes based on `e2a2accb5`, PyTorch 2.15.0+cu132, cuDNN 9.26.0,
+CuTe DSL 4.8.1 and TVM FFI 0.1.15.post2. The two BF16 goldens were missing for each
+runtime. Recorded on unmodified `e2a2accb5`, they passed the independent FP64 checks
+and matched the input and output hashes of all three previous runtime records.
+
+| GPU | Runtime key | L0 dispatch and determinism |
+| --- | --- | --- |
+| B300 (SM103, 148 SMs) | `550a7243bc9cc1eb` | 52 passed |
+| DRIVE P2021 (SM100, 68 SMs) | `230d54c985db5154` | 44 passed, 8 SM103-only cases skipped |
+
+```sh
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+    python -m pytest gemm/batch_invariant/test_matmul_determinism.py gemm/batch_invariant/test_dispatch.py -m L0 -q -rs -p no:cacheprovider
+```
+
 ### BF16 batch-invariant matmul, chain-length chunk rule (2026-12-08 PT)
 
 BF16 weights of at most 256 columns now keep halving their K chunks while a chunk
