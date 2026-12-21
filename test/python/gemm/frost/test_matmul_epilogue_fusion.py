@@ -743,14 +743,15 @@ def _build_epilogue_dtype_graph(
     K: int,
     aux_dtype: str,
     out_dtype: str,
+    batch: int = 1,
 ) -> cudnn.pygraph:
     g = cudnn.pygraph(
         io_data_type=_CUDNN_DTYPE[_DEFAULT_IN_DT],
         intermediate_data_type=cudnn.data_type.FLOAT,
         compute_data_type=cudnn.data_type.FLOAT,
     )
-    A = g.tensor(name="A", dim=[1, M, K], stride=[M * K, K, 1])
-    B = g.tensor(name="B", dim=[1, K, N], stride=[K * N, 1, K])
+    A = g.tensor(name="A", dim=[batch, M, K], stride=[M * K, K, 1])
+    B = g.tensor(name="B", dim=[batch, K, N], stride=[K * N, 1, K])
     aux = g.tensor(
         name="aux0",
         dim=[1, 1, N],
@@ -1326,6 +1327,51 @@ def test_epilogue_uint8_output_preserves_values_above_int8_positive_range(split_
     actual = assert_replays(run, repeats=4)
     ref = torch.full((1, M, N), 200, dtype=torch.uint8, device="cuda")
     assert_bitwise(actual, {"output": ref}, "UINT8 byte-200 reference")
+
+
+def test_epilogue_uint8_replay_and_row_batch_invariance() -> None:
+    """Uint8 taps preserve exact bytes on replay and changes to batch size, order, and neighbors."""
+    from determinism_utils import assert_bitwise, assert_replays
+
+    batches, rows, columns, reduction = 3, 129, 128, 128
+    config = _resolve(_DEFAULT_CONFIG)
+    plans = {}
+    left = torch.zeros((batches, rows, reduction), device="cuda", dtype=_TORCH_DTYPE[_DEFAULT_IN_DT])
+    left[:, :, 0] = (torch.arange(batches * rows, device="cuda") % 16).view(batches, rows)
+    right = torch.zeros((batches, columns, reduction), device="cuda", dtype=left.dtype)
+    right[:, :, 0] = 1
+    auxiliary = (128 + torch.arange(columns, device="cuda") % 96).float().view(1, 1, columns)
+    reference = (left[:, :, :1].float() + auxiliary).to(torch.uint8)
+    original = {"left": left.clone(), "right": right.clone(), "auxiliary": auxiliary.clone()}
+
+    def run(operand=left, weights=right):
+        batch = operand.shape[0]
+        count = operand.shape[1]
+        key = batch, count
+        if key not in plans:
+            graph = _build_epilogue_dtype_graph(count, columns, reduction, "fp32", "uint8", batch=batch)
+            plans[key] = _plan(graph, config=config, force_stg_epi=True)
+        output = torch.full((batch, count, columns), 255, device="cuda", dtype=torch.uint8)
+        torch.cuda.current_stream().synchronize()
+        plans[key](_vp(plans[key], operand, weights, output, auxiliary))
+        torch.cuda.synchronize()
+        return {"output": output}
+
+    replayed = assert_replays(run, repeats=4)
+    assert_bitwise(replayed, {"output": reference}, "independent integer reference")
+    pieces = [run(left[:, :64].contiguous())["output"], run(left[:, 64:].contiguous())["output"]]
+    assert_bitwise({"output": torch.cat(pieces, dim=1)}, replayed, "split rows")
+    separated = [run(left[:1], right[:1])["output"], run(left[1:], right[1:])["output"]]
+    assert_bitwise({"output": torch.cat(separated)}, replayed, "split batches")
+    order = torch.arange(batches - 1, -1, -1, device="cuda")
+    reordered = run(left[order], right[order])["output"]
+    assert_bitwise({"output": reordered[order]}, replayed, "reordered batches")
+    inserted = run(torch.cat((left[:1], left)), torch.cat((right[:1], right)))["output"]
+    assert_bitwise({"output": inserted[1:]}, replayed, "inserted neighbor")
+    changed = left.clone()
+    changed[0].zero_()
+    assert_bitwise({"output": run(changed)["output"][1:]}, {"output": replayed["output"][1:]}, "changed neighbor")
+    assert_bitwise({"left": left, "right": right, "auxiliary": auxiliary}, original, "inputs preserved")
 
 
 def test_epilogue_int32_compute_type() -> None:

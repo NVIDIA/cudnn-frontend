@@ -2184,3 +2184,24 @@ gradient comparison. This does not fix the backend's refusal or establish
 SDPA numerical determinism. See the
 [test report](../../test/python/determinism_goldens/README.md) for the measured
 runtime and RED/GREEN evidence.
+
+### Signed-byte compatibility regressions (#3819–#3821)
+
+These qualifications are limited to the fixed paths below; they do not expand
+the full-API support claims in the table above. See the
+[regression report](../../test/python/determinism_goldens/README.md#signed-byte-compatibility-regressions-38193821--2026-12-21)
+for the measured runtime, commands and baseline comparison.
+
+| API / path | Direction | Datatype | SM90 | SM100/103 | SM107 |
+| --- | --- | --- | --- | --- | --- |
+| FROST `pygraph.matmul` + add, fixed STG epilogue | fprop | BF16 operands, FP32 auxiliary, UINT8 output | Unverified | Unverified | Exact-byte replay and row/batch split, reorder, insertion and neighbor-isolation checks for the tested configuration |
+| Dense / THD MXFP8 scale-factor padding helpers | bprop preprocessing | E8M0 raw bytes through UINT8 / INT8 views | Unverified | Unverified | Exact-byte replay against independent padding masks; all four source/destination view combinations, rowwise and columnwise |
+| Nonpositive-scale backend guard test harness | fprop / bprop | BF16 numerical checks; exact runtime refusal | Unverified on GPU | Unverified on GPU | Narrow refusal handling checked; this is not a numerical determinism qualification |
+
+The UINT8 epilogue has no backward qualification. Padding replay does not
+establish full SDPA forward/backward or packed batch invariance, nor the
+determinism of dQ/dK/dV or saved Stats. The nonpositive-scale change accepts the
+backend's specific runtime refusal without treating an unexecuted plan as a
+numerical pass; it does not fix the backend's unsupported scale domain.
+These tests do not qualify SM120, the supported DSL floor, CUDA 12, arbitrary
+GEMM configurations, or strict golden hashes.
