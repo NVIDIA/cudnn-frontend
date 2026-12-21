@@ -75,12 +75,13 @@ are: the same kernels, the same tokens, a host round trip per block.
 
 ``--prompt-route prompt-pass`` feeds a prompt in prompt passes instead of one decode step per prompt token; the default,
 ``decode-step``, is the run as it always was.  The parts, the limits and the memory of the route are the family's
-(``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain but two, each where a row
-of the family's table serves it: the recurrence of a linear-attention layer, which cuDNN Frontend's operation serves
-on compute capability 10.0 in the provider stacks, and the attention layer, which is one call of
-``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``.  The table a
-run prints says which; the route states no speed, and on a provider stack the tokens of a run on it can differ from
-the default route's.  The checks
+(``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain but where a row of the
+family's table serves it: the recurrence of a linear-attention layer, which cuDNN Frontend's operation serves on
+compute capability 10.0 in the provider stacks, the attention layer, which is one call of
+``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``, and blocks of
+the MLP and of the head, which run on the decode step's kernel rows on compute capability 10.0 in the stacks
+``native`` and ``fe-entries``.  The table a run prints says which; the route states no speed, and on a provider stack
+the tokens of a run on it can differ from the default route's.  The checks
 of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
 (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
 on the whole prompt of the seeded run and on the first 64 prompt tokens of a checkpoint (``--pass-check-tokens N``

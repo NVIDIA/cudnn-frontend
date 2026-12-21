@@ -1112,6 +1112,7 @@ class GdnPromptRecurrence(_Reference):
     gate rows and the parameters the chain behind the recurrence read (``codes_of``)."""
 
     entry = "torch_ref.gdn_prompt with its rows in front of the gated norm"
+    returns_chain = True  # what a call returns and leaves in the state is the chain's, byte for byte: a held pass goes on with it
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     per_row = (0, 1, 2)
     state_args = (5,)
@@ -1212,6 +1213,7 @@ class AttentionPromptStages(_Reference):
     judged with beside the branch and the rows of the cache (``tie_out``: ``attention_block_extend``)."""
 
     entry = "torch_ref.attention_prompt with its stages"
+    returns_chain = True  # the branch a call returns and the cache rows it leaves are the chain's, byte for byte: a held pass goes on with them
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     state_args = (5,)
     terms = None
