@@ -30,7 +30,7 @@ IDS = [
 ]
 
 
-def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap_ab", cga=1):
+def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap_ab", cga=1, n_q=None, descale_k=1.25, poison_q_tail=False):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
@@ -41,8 +41,8 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
     if arch == "sm107" and body == "multi_q" and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
 
-    if arch == "sm100" and body == "swap_ab" and torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
-        pytest.skip("paged swap-AB above D64 is SM100-only")
+    if arch == "sm100" and body == "swap_ab" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)) and max(d, dv) > 64:
+        pytest.skip("paged swap-AB above D64 serves cc 10.0 and 10.3")
 
     rng = torch.Generator().manual_seed(83519)
     page, blocks, pool = 16, 33, 47
@@ -55,7 +55,9 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
     vt = torch.stack([torch.randperm(pool, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     ql = torch.tensor([sq, max(sq - 1, 0), 0, sq, 1], device="cuda", dtype=torch.int32)
     kl = torch.tensor([513, 129, 0, 1, 257], device="cuda", dtype=torch.int32)
-    scales = {name: torch.tensor([value], device="cuda") for name, value in [("descale_q", 0.75), ("descale_k", 1.25), ("descale_v", 0.5), ("scale_o", 1.5)]}
+    scales = {
+        name: torch.tensor([value], device="cuda") for name, value in [("descale_q", 0.75), ("descale_k", descale_k), ("descale_v", 0.5), ("scale_o", 1.5)]
+    }
     inputs = dict(q=q, k=k, v=v, kt=kt, vt=vt, ql=ql, kl=kl, **scales)
     before = snapshot(inputs)
     plans = {}
@@ -65,6 +67,10 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
         b = len(order)
         qb = torch.empty(b, sq, h, d + 16, device="cuda", dtype=dtype)[..., :d].transpose(1, 2)
         qb.copy_(q.index_select(0, index))
+        if poison_q_tail:
+            # Query tokens past a sequence's length hold NaN: their rows must still store zero O and -inf Stats.
+            for row, length in enumerate(ql.index_select(0, index).tolist()):
+                qb[row, :, length:] = float("nan")
         ob = torch.full((b, sq, h, dv + 16), -120, device="cuda", dtype=out_dtype)
         lseb = torch.full((b, sq, h + 4), -123.0, device="cuda")
         return dict(
@@ -161,9 +167,12 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
             assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
                 # Nine or more packed rows fill sixteen live columns on cc 10.0 (D64: a group dividing 8, two groups past 16 rows).
-                wide = arch == "sm100" and torch.cuda.get_device_capability() == (10, 0) and sq * h > 8 and (max(d, dv) == 128 or 16 % h == 0)
-                n_q = 32 if wide and max(d, dv) <= 64 and sq * h > 16 else 16
-                assert (api._k_mod.STAGES, api._k_mod.COLS, api._k_mod.N_Q) == (5, 16 if wide else 8, n_q)
+                cc = torch.cuda.get_device_capability()
+                wide = arch == "sm100" and sq * h > 8 and cc in ((10, 0), (10, 3)) and (max(d, dv) == 128 or 16 % h == 0)
+                # Past sixteen D128 rows the tile follows the launch, so those cases name it (n_q) and the stage count varies.
+                tile = n_q or (32 if wide and max(d, dv) <= 64 and sq * h > 16 else 16)
+                assert (api._k_mod.COLS, api._k_mod.N_Q) == (16 if wide else 8, tile)
+                assert n_q is not None or api._k_mod.STAGES == 5
             assert api._amax_folded_out == (not amax)
             plans[b] = api
         api = plans[b]
@@ -283,8 +292,8 @@ def test_whole_group_swap_ab_replay_batch(h):
 )
 def test_sixteen_live_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
     """Nine to sixteen packed rows fill all sixteen live columns of the cc 10.0 paged D128 swap-AB body."""
-    if torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("sixteen live D128 swap-AB columns are cc 10.0 only")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("sixteen live D128 swap-AB columns serve cc 10.0 and 10.3")
     run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, 128, 128, split, True, True, False)
     target = assert_replays(lambda: run([0]), repeats=4)
     names = [name for name in target if name != "amax"]
@@ -308,8 +317,8 @@ def test_sixteen_live_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
 def test_wide_d64_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
     """Nine to thirty-two packed D64 rows on the cc 10.0 paged swap-AB body: sixteen live columns per group, two groups past
     sixteen rows."""
-    if torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("wide D64 swap-AB columns are cc 10.0 only")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("wide D64 swap-AB columns serve cc 10.0 and 10.3")
     run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, 64, 64, split, True, True, False)
     target = assert_replays(lambda: run([0]), repeats=4)
     names = [name for name in target if name != "amax"]
@@ -319,6 +328,61 @@ def test_wide_d64_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
             if sequence == 0:
                 assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
     run([0, 1, 2, 3, 4], capture=True)
+
+
+_SMALL_ORDERS = ([0], [1, 0, 2], [0, 1, 0, 2, 3], [4, 0, 3])
+# 1 to 513 sequences: a sequence alone and in small batches, then 21, 21, 17 and 513 (17 x 4 chunks fit a 68-SM part one CTA
+# per SM, 513 do not fit).
+_WIDE_ORDERS = _SMALL_ORDERS + ([1] * 10 + [0] + [2] * 10, [0] + [3] * 20, [4] * 7 + [0, 1, 1, 0] + [3] * 6, [1] * 256 + [0] + [2] * 256)
+
+
+@pytest.mark.parametrize(
+    "dtype,out_dtype,sq,h,dv,split,n_q",
+    [
+        (torch.float8_e5m2, torch.float8_e4m3fn, 3, 8, 128, 4, 32),
+        (torch.float8_e4m3fn, torch.float16, 5, 8, 96, 4, 64),
+        (torch.float8_e5m2, torch.bfloat16, 10, 8, 128, 1, 32),
+    ],
+    ids=["r24-unit32-split4", "r40-body64-v96-split4", "r80-token-units32"],
+)
+def test_wide_d128_swap_ab_replay_batch(dtype, out_dtype, sq, h, dv, split, n_q):
+    """Past sixteen packed rows the cc 10.0 paged D128 swap-AB tile follows the row count alone (contract.d128_tile): 17-32
+    rows the 32-column unit, 33-64 the 64-row body, past 64 rows 32-column token units. A sequence keeps its O and Stats bytes
+    alone and in batches of 3 to 513, across the 32-column unit's one- and two-CTA-per-SM builds."""
+    orders = _WIDE_ORDERS
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("paged D128 swap-AB past sixteen rows serves cc 10.0 and 10.3")
+    run, _, buffers, prepare, _ = _runner(dtype, out_dtype, sq, h, 128, dv, split, True, True, False, n_q=n_q, poison_q_tail=True)
+    first = orders[0]
+    target = assert_replays(lambda: run(first), repeats=4)
+    names = [name for name in target if name != "amax"]
+    at = first.index(0)
+    expected = {name: target[name][at : at + 1] for name in names}
+    for order in orders[1:]:
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in names}, expected, f"batch row {row} of {len(order)}")
+    if n_q == 32:
+        # One CTA per SM (eight K/V stages) while the launch's CTAs (sequences x token units x chunks) fit the SMs, else two
+        # (five stages); the orders cross that bound on 68-, 148- and 152-SM parts.
+        sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        token_units = -(-sq // (n_q // h))
+        want = [8 if len(order) * token_units * split <= sms else 5 for order in orders]
+        assert [prepare(buffers(order))[0].kernel_module.STAGES for order in orders] == want
+        assert set(want) == {5, 8}
+    run(first, capture=True)
+
+
+@pytest.mark.parametrize("descale_k", [0.0, -1.25], ids=["zero", "negative"])
+@pytest.mark.parametrize("sq,n_q,order", [(1, None, [0, 1, 2]), (3, 32, [0, 1, 2]), (5, 64, [0, 1, 2])], ids=["q1", "r24-unit32", "r40-body64"])
+def test_nonpositive_descale_swap_ab(sq, n_q, order, descale_k):
+    """A zero K descale makes every live score zero (O is the mean of the live V rows, Stats the log of their count) and a
+    negative one flips the scores, on every mask path (lengths, causal diagonal, window) of each D128 swap-AB tile."""
+    if n_q is not None and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("paged D128 swap-AB past sixteen rows serves cc 10.0 and 10.3")
+    run, _, _, _, _ = _runner(torch.float8_e4m3fn, torch.bfloat16, sq, 8, 128, 128, 4, True, True, False, n_q=n_q, descale_k=descale_k)
+    run(order)
 
 
 @pytest.mark.parametrize("dtype,out_dtype,sq,h,d,dv,split,amax,stats,log2", CASES, ids=IDS)

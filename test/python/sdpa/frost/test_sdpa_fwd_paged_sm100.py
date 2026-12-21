@@ -2050,7 +2050,8 @@ def _run_graph_fp8(
         selected = g.plans[g._plan_index]
         knobs = replace(selected.knobs, sched_policy=0)
         if explicit_split is not None:
-            knobs = replace(knobs, split_kv=explicit_split)
+            fused = knobs.cluster_reduce if explicit_split == (knobs.split_kv or 1) else None
+            knobs = replace(knobs, split_kv=explicit_split, cluster_reduce=fused)
         if explicit_pack is not None:
             knobs = replace(knobs, pack_gqa=explicit_pack)
         if explicit_cga is not None:

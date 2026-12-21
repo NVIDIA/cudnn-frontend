@@ -2591,7 +2591,7 @@ class TestMidwidthPhysicalOrigins:
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 and SM103")
 class TestNativeFp8Decode:
     """Paged D64/D128 swap-AB through the architecture-selected CI entry."""
 
@@ -2604,6 +2604,8 @@ class TestNativeFp8Decode:
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
     test_d128_sixteen_live_choice = staticmethod(_decode.test_d128_sixteen_live_swap_ab_choice)
+    test_d128_wide_rows = staticmethod(_decode.test_d128_wide_rows_take_swap_ab)
+    test_d128_body64_sink = staticmethod(_decode.test_d128_body64_folds_a_sink)
 
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
@@ -2611,7 +2613,7 @@ class TestNativeFp8Decode:
 
 
 @pytest.mark.L1
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 and SM103")
 class TestNativeFp8DecodePageChunks:
     """Paged D128 swap-AB across page sizes: the block-table chunks the TMA warp reads ahead."""
 
@@ -2655,6 +2657,8 @@ class TestNativeFp8DecodeDeterminism:
     test_warm_refill = staticmethod(_decode.test_warm_refill)
     test_sixteen_live_swap_ab_replay_batch = staticmethod(_decode.test_sixteen_live_swap_ab_replay_batch)
     test_wide_d64_swap_ab_replay_batch = staticmethod(_decode.test_wide_d64_swap_ab_replay_batch)
+    test_wide_d128_swap_ab_replay_batch = staticmethod(_decode.test_wide_d128_swap_ab_replay_batch)
+    test_nonpositive_descale_swap_ab = staticmethod(_decode.test_nonpositive_descale_swap_ab)
 
 
 @pytest.mark.L0

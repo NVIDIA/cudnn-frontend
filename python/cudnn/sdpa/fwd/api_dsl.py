@@ -3375,8 +3375,22 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             _width = self._standalone_cga(int(s_qo))
             from .kernels.sm100.d128_fp8_swap_ab.contract import PACK_GQA_REQUIRES_DIVISIBLE as _SWAP_AB_DIVISIBLE
 
+            from .kernels.sm100.d128_fp8_swap_ab.contract import d128_tile as _fp8_d128_tile
+
             # An explicit per-tensor FP8 swap-AB request packs by that body's rule; a request it cannot serve declines at SWAP_AB below.
-            _default_divisible = _SWAP_AB_DIVISIBLE if (self.swap_ab == 1 and self._fp8 and self._pertensor) else True
+            # So does the paged D128 unit the decode route sends to that body (template_params: every packed row in its live columns).
+            _fp8_paged_d128_swap = (
+                self._fp8
+                and self._pertensor
+                and self.paged
+                and not self.thd
+                and self.flavor == (128, 128)
+                and _width == 1
+                and self._device_cc in ((10, 0), (10, 3))
+                and _fp8_d128_tile(int(s_qo) * (int(h_qo) // int(h_kv)), int(h_qo) // int(h_kv), self._device_cc) is not None
+            )
+            _fp8_swap = self.swap_ab == 1 and self._fp8 and self._pertensor
+            _default_divisible = _SWAP_AB_DIVISIBLE if (_fp8_swap or _fp8_paged_d128_swap) else True
             from .kernels.sm100.d128_f16_multi_q.contract import NAME as _MULTI_Q, packs_whole_group as _multi_q_packs_whole
 
             # The SM100 / SM103 half D128 multi-Q body packs a group with no factor in common with its tile whole on nonpaged THD.
@@ -4424,15 +4438,13 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 device_cc=self._device_cc,
                 d_shape=self.flavor,
                 split_kv=self.split_kv,
-                q_rows=int(self.s_q_max) * ((int(self.h_q) // int(self.h_kv)) if self.pack_gqa else 1),
-                live_columns=int(selected.live_columns),
                 d_v=int(self.head_dim_v),
                 thd=self.thd,
                 has_sink=self.has_sink,
                 stats_log2=self.stats_log2,
                 half_o=self._o_dtype() in (torch.float16, torch.bfloat16),
                 has_amax=self.has_amax_o,
-                use_pdl=self.use_pdl,
+                q_tile=selected.decode_q_tile,
             )
             if reason is None and not getattr(_pybind_module._SdpaDenseBinder, "supports_fused_split_fp8", False):
                 return "CLUSTER_K_REDUCE=1 on an FP8 plan needs the native binder that binds its scalar scales into the reduced launch; rebuild the extension"
@@ -5021,7 +5033,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # independently addressable KV head in that body.
         decode_pack = int(params.qh_per_kh) if self.pack_gqa else 1
         decode_rows = self.s_q_max * decode_pack
-        from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+        from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns as half_d128_live_columns
+        from .kernels.sm100.d128_fp8_swap_ab.contract import d128_live_columns as fp8_d128_live_columns
+
+        d128_live_columns = fp8_d128_live_columns if self._fp8 else half_d128_live_columns
+        from .kernels.sm100.d128_fp8_swap_ab.contract import d128_wide as _d128_wide
 
         # D64 uses the same 128-element physical envelope: TMA zero-fills
         # the extra columns, with no staging copy. Short MTP queries run
@@ -5038,15 +5054,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.paged
             and not self.thd
             and not self._low_bit_kv
-            and (0 < decode_rows <= 8 or fp8_d64_decode or d128_live_columns(self.s_q_max, decode_pack, self._device_cc))
+            and (
+                0 < decode_rows <= 8
+                or fp8_d64_decode
+                or d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+                or (self._fp8 and self.flavor == (128, 128) and _d128_wide(decode_rows, decode_pack, self._device_cc))
+            )
+            # SWAP_AB=0 asks for the 128-row FP8 bodies, as on the graph route.
+            and not (self._fp8 and self.swap_ab == 0)
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
                     self._fp8
-                    # SM103's existing producer schedule is faster on the
-                    # measured D128 FP8 decode cells; keep its current lowering
-                    # there. Explicit D64 swap-AB serves SM103 too.
-                    and (self._device_cc == (10, 0) or fp8_d64_decode)
                     # This decode body always puts batch in gridDim.y.
                     and self.batch_size <= 65535
                     and self._pertensor
@@ -5064,12 +5083,23 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_sum_exp_desc is None
         ):
             q_tile, live = 16, d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
+            resident = 0
+            if self._fp8 and self.flavor == (128, 128) and decode_rows > 16 and _d128_wide(decode_rows, decode_pack, self._device_cc):
+                from .kernels.sm100.d128_fp8_swap_ab.contract import d128_launch_units, d128_tile, d128_wide_resident_ctas
+
+                q_tile, live = d128_tile(decode_rows, decode_pack, self._device_cc)
+                units = d128_launch_units(self.batch_size, self.h_q, decode_pack, self.s_q_max, q_tile)
+                resident = d128_wide_resident_ctas(q_tile, units, params.split_kv or 1, _device_sm_count(self.q_desc.device), self.s_k_max)
+
             if fp8_d64_decode:
                 from .kernels.sm100.d128_fp8_swap_ab.contract import d64_columns
 
                 q_tile, live = d64_columns(decode_rows, decode_pack, self._device_cc, self.tile_m)
             params = Sm100DecodeTemplateParams(
-                **vars(replace(params, decode_q_tile=q_tile, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live
+                **vars(replace(params, decode_q_tile=q_tile, dual_kv_stream=False)),
+                decode_head_dim=128,
+                decode_live_columns=live,
+                decode_resident_ctas=resident,
             )
         return params
 

@@ -1115,12 +1115,12 @@ SM100_FP8_D192_PAGED_SINK_PACKED_MIN_UNITS = 24  # windowed paged d192 x 128 + s
 SM100_FP8_D192_PAGED_SINK_UNPACKED_MIN_TOKENS = 6464  # the same, unpacked (cc 10.0): b * h_kv * keys per row
 SM103_FP8_D128_WIN_UNPACKED_MIN_UNITS = 12  # cc 10.3 windowed paged d128, unpacked: b * h_kv (study sm103_fp8_d128_win_unpacked_20261122)
 # _sm100_fp8_paged_d128_decode_leads (study sm100_fp8_paged_d128_q1_refit_20261207), per (cc, O dtype; an FP16 O takes BF16's):
-# (most KV units b * h_kv led, (fewest KV units led, below this KV) or None, (partial-wave floor ctas / SMs, below this KV) or None)
+# (most KV units b * h_kv led or None, (fewest KV units led, below this KV) or None, (partial-wave floor ctas / SMs, below this KV) or None)
 SM100_FP8_PAGED_D128_Q1 = {
     ((10, 0), "FP8_E4M3"): (108, None, None),
-    ((10, 0), "BFLOAT16"): (76, None, None),
-    ((10, 3), "FP8_E4M3"): (72, None, (0.7, 4096)),
-    ((10, 3), "BFLOAT16"): (66, (32, 16384), (0.7, 4096)),
+    ((10, 0), "BFLOAT16"): (None, None, None),
+    ((10, 3), "FP8_E4M3"): (108, None, None),
+    ((10, 3), "BFLOAT16"): (None, None, None),
 }
 SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
@@ -1889,23 +1889,23 @@ def _sm100_fp8_paged_d128_decode_leads(caps: Capabilities, facts, knobs=None) ->
         return False
     if not _fp8_decode_dtypes(facts) or facts.is_mxfp8:
         return False
-    if facts.window_left is not None or facts.has_sink:
+    if facts.has_sink:
         return False
     if facts.has_bias or facts.has_dropout or facts.page_size not in SM100_FP8_PAGED_D128_PAGES or facts.s_kv < SM100_FP8_DECODE_MIN_KV:
         return False
     group = facts.h_q // facts.h_kv
+    if facts.window_left is not None and group > 8:
+        return False  # a window rides the swap-AB route only up to eight rows
     if not 1 < group <= SM100_FP8_GAP_MAX_GROUP:
         return False
-    from .heuristics import SM100_FP8_SWAP_AB_LIVE16_MAX_KV, _pack_gqa_eligible, _pack_gqa_group
+    from .heuristics import _pack_gqa_eligible, _pack_gqa_group
 
     if _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) != group:
         return False
     o = "FP8_E4M3" if facts.dtype_o == cudnn.data_type.FP8_E4M3 else "BFLOAT16"
     max_units, floor, wave = SM100_FP8_PAGED_D128_Q1[(facts.device_cc, o)]
     units = facts.b * facts.h_kv
-    # a cc 10.0 half-O group of 16 rides the sixteen-live-column swap-AB body (or the one-wave dual-KV one) at any unit count
-    g16 = facts.device_cc == (10, 0) and o == "BFLOAT16" and group == 16 and facts.s_kv <= SM100_FP8_SWAP_AB_LIVE16_MAX_KV
-    if units > max_units and not g16:
+    if max_units is not None and units > max_units:
         return False
     if floor is not None and units < floor[0] and facts.s_kv < floor[1]:
         return False
