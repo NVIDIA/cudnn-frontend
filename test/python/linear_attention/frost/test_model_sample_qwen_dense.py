@@ -5875,6 +5875,46 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     assert not any(_pass_has_the_block([line]) for line in quoting), quoting
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_count_of_kernel_rows_of_a_pass_counts_the_gate_up_entry_once_from_the_table_of_that_pass():
+    """``_pass_judged_rows`` fed from the table of the pass itself.  The cells feed it from the table of a full pass, which a
+    run prints and which names the chain of the MLP's gate / up: the helper then counts the entry by the rows of the
+    pass.  The table of a pass of up to 64 rows names the entry in the row of the block, so the block is among
+    ``behind``; the helper counts it there and not a second time by the rows.  Without a GPU, on the plans of a stated
+    device of compute capability 10.0, at the stacks and the sequence counts of the cells and at rows on either side
+    of 32 and of 64: fed from the pass's own table the count is the plan's -- its rows with a band of their own.  The
+    passes whose table names the entry are those of up to 64 rows on the two stacks of the entry, and no other."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples import blocks
+        from model_samples.qwen_dense import QwenDense, configs
+
+        view = QwenDense.reduced().pass_model()
+        facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
+        passes = {}  # (stack, sequences, tokens per sequence) -> the table of that pass, the kernel rows of its plan
+        for stack in ("native", "fe-entries", "fe-cublas", "reference"):
+            for sequences in (1, 4, 16):
+                for tokens in (2, 4, 5, 8, 9, 16, 17, SEEDED_PROMPT, 32, 33, 64, 65):
+                    served = blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, sequences, tokens, stack, model=view)
+                    passes[stack, sequences, tokens] = (served.table().splitlines(), sum(row.band != "same" for row in served.rows.values()))
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    named = []  # the passes whose own table names the gate / up entry
+    for (stack, sequences, tokens), (own, count) in passes.items():
+        behind = _pass_rows_behind(own)
+        rows = _pass_judged_rows(_pass_kernel_rows(own), _pass_has_the_library_row(own), stack, sequences * tokens, _pass_has_the_block(own), behind)
+        assert rows == count, (stack, sequences, tokens, rows, count, behind)
+        if "mlp.gate_up" in behind:
+            named.append((stack, sequences, tokens))
+    short = [(stack, sequences, tokens) for stack, sequences, tokens in passes if stack in ("native", "fe-entries") and sequences * tokens <= 64]
+    assert named == short and ("native", 1, SEEDED_PROMPT) in named and ("fe-entries", 16, 4) in named, named
+    assert len(named) < len([key for key in passes if key[0] in ("native", "fe-entries")]), "passes beyond 64 rows are among those counted too"
+
+
 @pytest.mark.L0
 def test_a_run_on_route_prompt_pass_holds_its_passes_against_decode_steps_in_its_own_verdict(capsys):
     """``--prompt-route prompt-pass`` on the sample's stack, in a fresh interpreter, at 1 and at 4 sequences: the seeded prompt
