@@ -2999,6 +2999,7 @@ class SDPA_backward_attributes : public Attributes<SDPA_backward_attributes> {
 class SDPA_fp8_backward_attributes : public Attributes<SDPA_fp8_backward_attributes> {
     friend class Attributes<SDPA_fp8_backward_attributes>;
     friend class SDPAFP8BackwardNode;
+    friend class UnifiedSDPAFP8BackwardNode;
     friend class Graph;
 
     bool padding_mask               = false;
@@ -3012,6 +3013,8 @@ class SDPA_fp8_backward_attributes : public Attributes<SDPA_fp8_backward_attribu
 
     std::optional<int64_t> max_total_seq_len_q;
     std::optional<int64_t> max_total_seq_len_kv;
+    // AUTO lowers through the composite node, as before UNIFIED existed; UNIFIED is opt-in for FP8 / MXFP8 backward.
+    AttentionImplementation_t implementation = AttentionImplementation_t::AUTO;
 
     bool
     has_bias() const {
@@ -3075,7 +3078,8 @@ class SDPA_fp8_backward_attributes : public Attributes<SDPA_fp8_backward_attribu
                                    max_total_seq_len_q,
                                    max_total_seq_len_kv,
                                    attn_scale_value,
-                                   is_deterministic_algorithm)
+                                   is_deterministic_algorithm,
+                                   implementation)
 
     SDPA_fp8_backward_attributes&
     set_attn_scale(std::shared_ptr<Tensor_attributes> value) {
@@ -3199,6 +3203,12 @@ class SDPA_fp8_backward_attributes : public Attributes<SDPA_fp8_backward_attribu
     SDPA_fp8_backward_attributes&
     set_deterministic_algorithm(bool const value) {
         is_deterministic_algorithm = value;
+        return *this;
+    }
+
+    SDPA_fp8_backward_attributes&
+    set_implementation(AttentionImplementation_t value) {
+        implementation = value;
         return *this;
     }
 

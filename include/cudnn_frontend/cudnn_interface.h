@@ -150,12 +150,14 @@ namespace graph {
 class UnifiedSDPANode;
 class CustomReductionNode;
 class UnifiedSDPABackwardNode;
+class UnifiedSDPAFP8BackwardNode;
 }  // namespace graph
 
 class ICudnn {
     friend class graph::UnifiedSDPANode;
     friend class graph::CustomReductionNode;
     friend class graph::UnifiedSDPABackwardNode;
+    friend class graph::UnifiedSDPAFP8BackwardNode;
 
    protected:
     using uid_t = int64_t;
