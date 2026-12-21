@@ -22,6 +22,7 @@ No GPU, no weights on disk, no profiler."""
 import contextlib
 import dataclasses
 import gc
+import math
 import sys
 import weakref
 from pathlib import Path
@@ -604,14 +605,10 @@ def test_the_bars_of_a_row_wise_block_of_a_pass():
     assert not judged(nan).ok and judged(nan).row_cosine != judged(nan).row_cosine
     kept = judged(nan)
     tie_out._judge_rows(kept, (ref.clone(),), (ref,))
-    assert (
-        not kept.ok and kept.row_cosine != kept.row_cosine and kept.row_outputs == 2
-    ), "a later call that holds does not print over a cosine that was not a number"
+    assert not kept.ok and math.isnan(kept.row_cosine) and kept.row_outputs == 2, "a later call that holds does not print over a cosine that was not a number"
     both = tie_out.BlockStats(BAND)
     tie_out._judge_rows(both, (nan, ref.clone()), (ref, ref))
-    assert (
-        not both.ok and both.row_cosine != both.row_cosine
-    ), "two bf16 outputs of one call: the second, which holds, does not pass the first, which is not a number"
+    assert not both.ok and math.isnan(both.row_cosine), "two bf16 outputs of one call: the second, which holds, does not pass the first, which is not a number"
     zero = ref.clone()
     zero[2, 5] = 1.0  # against a row of zeros there is no angle: not a number, and the bar fails
     assert not judged(zero).ok
