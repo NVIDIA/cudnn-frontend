@@ -2164,3 +2164,23 @@ forward/backward calls on SM90 and SM100. This case has no bias. General batch
 invariance, dBias determinism, FP16 byte determinism, concurrency, golden hashes,
 and other GPUs (including SM103) remain unverified.
 This does not establish determinism for frontend kernel plans.
+
+### UINT8 workspace split-K epilogue qualification
+
+The fixed FROST `pygraph.matmul` + add path uses the same typed tap binding for
+ordinary and workspace split-K stores in the SM100 and SM120 compiler families.
+The qualification below is limited to the byte-200 regression, not arbitrary
+fusion graphs or the `BATCH_INVARIANT` API contract.
+
+| Path | Direction | Datatype | SM100/103 | SM107 | SM120 |
+| --- | --- | --- | --- | --- | --- |
+| Fixed STG epilogue, ordinary and workspace split-K with two slices and cluster reduction disabled | fprop | BF16 operands, FP32 accumulation and auxiliary, UINT8 output | Unverified | Independent exact-byte reference and four fresh-output replays with concurrent work for the tested configurations | Pointer/store source generation checked; GPU execution unverified |
+
+Backward, general row/batch invariance, strict golden hashes, CUDA 12 and the
+DSL minimum version remain unverified by this regression. The backward scale
+guard detector samples an engine only after a configuration executes; normal
+ranking explicitly skips an all-refused graph rather than counting it as a
+gradient comparison. This does not fix the backend's refusal or establish
+SDPA numerical determinism. See the
+[test report](../../test/python/determinism_goldens/README.md) for the measured
+runtime and RED/GREEN evidence.

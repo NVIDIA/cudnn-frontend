@@ -33,7 +33,7 @@ from ..epilogue_codegen import (
     _emit_splitk_partial_store,
 )
 
-from ..dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS, _aux_align_reqs, _compute_output_vec_bytes, _output_align_reqs
+from ..dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS, _aux_align_reqs, _compute_output_vec_bytes, _output_align_reqs, _tap_ptr_binding
 from ..fusion_ir import (
     BlockQuantizeSpec,
     Dtype,
@@ -756,10 +756,7 @@ def generate(
     tap_compile_pass = [f"fake_c_tap_{i}" for i in range(len(taps))]
     tap_ptr_binds: list[str] = []
     for i in range(len(taps)):
-        tap_pointer = f"mC_tap_{i}.iterator"
-        if taps[i].dtype == "uint8":
-            tap_pointer = f"cute.recast_ptr({tap_pointer}, dtype=cutlass.Int8)"
-        tap_ptr_binds.append(f"gC_tap_{i}_ptr = {tap_pointer}.raw_ptr()")
+        tap_ptr_binds.append(_tap_ptr_binding(i, f"mC_tap_{i}.iterator", taps[i].dtype))
         tap_ptr_binds.append(f"VEC_BYTES_TAP_{i} = vec_bytes_tap_{i}")
     tap_constants = []
     for i, tap in enumerate(taps):

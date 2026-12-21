@@ -16091,3 +16091,93 @@ and the December 17 nightly of 4.10.0a0 (CUDA 13.5) on the same GB300 runtime.
 Before the fix, six of the eight MXFP8 cases failed on that nightly.
 With the fix, the EP4 command above with `-k mxfp8` also passed all eight
 on each rank with the nightly, including the reference and bitwise replay checks.
+
+## UINT8 split-K and backward detector review regressions — 2026-12-21
+
+The two review findings on `fix-issue3819-3820-3821` are covered by the shared
+typed tap binding, the byte-200 test's forced workspace split-K case, and
+backward detector/ranking regression cases. This checkout starts at
+`349a046c0`; the earlier 49-case test commit `92f02b1da` is on the separate
+`fix-issue3819-3820-3821-test` branch, not part of this checkout.
+
+Tester `10.176.194.48`: NVIDIA Graphics Device, SM107, driver 620.65;
+cuDNN 9.30.0.33 debug (backend 93000), CUDA compiler 13.5, Torch
+`2.15.0a0+fd23299d96.nv26.11`. All five DSL packages were pinned to
+`4.10.0a0+20261218230000.84ab674`. The candidate imported
+`/work/candidate/python/cudnn/__init__.py`; the control imported
+`/work/baseline_review/python/cudnn/__init__.py`. Both used the native
+extension built from the candidate; native sources are unchanged.
+
+| L0 regression | Cases | Contract |
+| --- | --- | --- |
+| Typed ordinary / reducer tap bindings | 6 CPU | Explicit SM100 and SM120 emitters, UINT8/INT8/FP32, mixed outputs with UINT8 in the second slot; UINT8 stores and pointers both use Int8, other dtypes keep their raw pointers |
+| Backward detector sampling | 2 CPU | Same engine: first config refused, second executes, third not needed; repeat at zero and negative scale; wrong gradients remain a detector result and correct gradients report the numerical fix rather than an all-refused skip |
+| Ranked backward plans | 2 CPU | All refused explicitly skips; a refused prefix with executable plans still checks gradients |
+| UINT8 byte-200 epilogue | 2 GPU | Ordinary K=128 and forced workspace K=4096, two split-K slices, cluster reduction off, FP32 accumulation; nonzero workspace and reducer source asserted; four fresh, poisoned-output replays with concurrent work and independent byte reference |
+
+Final candidate: **12 passed, 474 deselected**, zero failures/skips (1.47 s).
+Control: **6 failed, 6 passed, 474 deselected**, zero skips (1.33 s). The control
+uses the same added regression cases but the pre-review product code and
+pre-review guard handlers from `349a046c0`. The guard implementation lives in
+its test file, so that file retains the added cases while only the two handler
+changes are reverted for this comparison. Two UINT8 source checks, the
+workspace GPU compile, both refused-prefix detector cases and the all-refused
+ranking case fail before the fixes; the other dtype/ranking controls pass.
+
+From each tree's `test/python` directory, with the matching `PYTHONPATH`:
+
+```bash
+export CUDNN_PATH=/work/backend/cudnn
+export LD_LIBRARY_PATH="$CUDNN_PATH/lib:$CUDNN_PATH/lib64:${LD_LIBRARY_PATH:-}"
+export CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+export PYTHONPATH=/work/candidate/python
+export XDG_CACHE_HOME=/work/cache_final_candidate
+unset CUDNN_DETERMINISM_RECORD
+selection='samples_after_refused_config or ranked_plans_require_executable_comparison or ordinary_and_splitk_taps_share_store_pointer_type or uint8_output_preserves_values_above_int8_positive_range'
+python -m pytest sdpa/frost/test_sdpa_bwd_backend_guard.py \
+  gemm/frost/test_frost_tap_pointer_bindings.py \
+  gemm/frost/test_matmul_epilogue_fusion.py \
+  -k "$selection" -m L0 -n 0 -q -rs --tb=short
+```
+
+Additional checks on the same final candidate:
+
+| Check | Pytest summary | Interpretation |
+| --- | --- | --- |
+| New CPU cases with `CUDA_VISIBLE_DEVICES=''` | 10 passed, 181 deselected (0.22 s) | No GPU needed |
+| Existing real forward/backward nonpositive-scale guard subset | 2 passed, 6 skipped, 433 deselected (4.41 s) | Four ranked backward cases have no executable plans; the two disabled detectors also have none. These are refusal skips, not gradient passes |
+| Existing GEMM UINT8 selection | 8 passed, 287 deselected (3.46 s) | Includes ordinary and forced workspace byte-200 cases |
+| Both byte-200 cases under Memcheck | 2 passed, 293 deselected (2.42 s) | `ERROR SUMMARY: 0 errors`, exit zero |
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m pytest \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py \
+  gemm/frost/test_frost_tap_pointer_bindings.py \
+  -k 'samples_after_refused_config or ranked_plans_require_executable_comparison or ordinary_and_splitk_taps_share_store_pointer_type' \
+  -m 'L0 and cpu_only_test' -n 0 -q -rs --tb=short
+python -m pytest sdpa/frost/test_sdpa_backend_guard.py \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py \
+  -k 'nonpositive_scale_graph_never_offers or nonpositive_scale_engine_guard_is_current or nonpositive_scale_backend_plans_are_right_or_withheld or nonpositive_scale_guard_is_current' \
+  -m L0 -n 0 -q -rs --tb=short
+python -m pytest gemm/frost/test_matmul_epilogue_fusion.py \
+  -k uint8 -m L0 -n 0 -q -rs --tb=short
+compute-sanitizer --tool memcheck --target-processes all \
+  --report-api-errors no --error-exitcode 99 python -m pytest \
+  gemm/frost/test_matmul_epilogue_fusion.py \
+  -k uint8_output_preserves_values_above_int8_positive_range \
+  -m L0 -n 0 -q -rs --tb=short
+```
+
+No golden hashes were recorded or changed. The source tests do not qualify
+SM120 GPU execution. SM100/SM103, CUDA 12, the DSL support floor, backward
+GEMM and general batch invariance remain unverified by these cases. Memcheck
+does not establish Racecheck/Synccheck qualification. Existing dependency/DSL
+deprecation warnings remain. Raw evidence is saved in the FE-CI workspace at
+`docs/triage_result/92761994/review_regression_sm107/`.
+
+When integrating the separate `-test` branch, its earlier mocked
+`backward-plans/all-refused` case must expect the new explicit skip, rather
+than a successful return. A compatibility patch is saved beside the evidence
+as `test_branch_skip_compatibility.patch`; the patched fixture passed all
+24 CPU cases (0.08 s) against the reviewed candidate with no GPU visible.
+That branch has not been modified by this review fix.

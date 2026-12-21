@@ -17,7 +17,7 @@ import inspect
 import pathlib
 import sys
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import pytest
@@ -1287,9 +1287,13 @@ def test_epilogue_output_dtypes(out_dtype: str) -> None:
     _run_epilogue_dtype_case("bf16", out_dtype)
 
 
-def test_epilogue_uint8_output_preserves_values_above_int8_positive_range() -> None:
-    M, N, K = 128, 128, 128
-    cfg = _resolve(_DEFAULT_CONFIG)
+@pytest.mark.parametrize("split_k_slices", [1, 2], ids=["ordinary", "workspace-splitk-2"])
+def test_epilogue_uint8_output_preserves_values_above_int8_positive_range(split_k_slices: int) -> None:
+    from cudnn.frost.workspace import Workspace
+    from determinism_utils import assert_bitwise, assert_replays
+
+    M, N, K = 128, 128, 4096 if split_k_slices > 1 else 128
+    cfg = replace(_resolve(_DEFAULT_CONFIG), split_k_slices=split_k_slices, cluster_k_reduce=False)
     g = _build_epilogue_dtype_graph(M, N, K, "fp32", "uint8")
     try:
         compiled = _plan(g, config=cfg, force_stg_epi=True)
@@ -1299,14 +1303,29 @@ def test_epilogue_uint8_output_preserves_values_above_int8_positive_range() -> N
 
     a = torch.zeros(1, M, K, dtype=_TORCH_DTYPE[_DEFAULT_IN_DT], device="cuda")
     b = torch.zeros(1, N, K, dtype=_TORCH_DTYPE[_DEFAULT_IN_DT], device="cuda")
-    c = torch.empty(1, M, N, dtype=torch.uint8, device="cuda")
     aux = torch.full((1, 1, N), 200.0, dtype=torch.float32, device="cuda")
+    assert compiled.chain.matmul.accum_dtype == "fp32"
+    if split_k_slices > 1:
+        assert compiled._compiled.config.workspace_split_k
+        assert compiled._compiled.config.split_k_slices == 2
+        assert compiled.workspace_bytes > 0
+        source = compiled.generated_path.read_text()
+        assert "_splitk_reduce_kernel(" in source
+        assert "cute.recast_ptr(taps[0].iterator, dtype=cutlass.Int8).raw_ptr()" in source
 
-    compiled(_vp(compiled, a, b, c, aux))
-    torch.cuda.synchronize()
+    def run():
+        output = torch.full((1, M, N), 255, dtype=torch.uint8, device="cuda")
+        workspace = None
+        if compiled.workspace_bytes:
+            scratch = torch.empty(compiled.workspace_bytes, dtype=torch.uint8, device="cuda")
+            workspace = Workspace(scratch, compiled.workspace_bytes, "UINT8 epilogue replay")
+        compiled(_vp(compiled, a, b, output, aux), workspace=workspace)
+        torch.cuda.synchronize()
+        return {"output": output}
 
+    actual = assert_replays(run, repeats=4)
     ref = torch.full((1, M, N), 200, dtype=torch.uint8, device="cuda")
-    torch.testing.assert_close(c, ref, atol=0, rtol=0)
+    assert_bitwise(actual, {"output": ref}, "UINT8 byte-200 reference")
 
 
 def test_epilogue_int32_compute_type() -> None:
