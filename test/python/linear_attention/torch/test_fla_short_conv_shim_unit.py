@@ -18,7 +18,7 @@ import torch
 
 short_conv = importlib.import_module("cudnn.fla.short_conv")
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _SUPPORTED_COMPUTE_CAPABILITIES = (
     (8, 0),

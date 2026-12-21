@@ -60,8 +60,8 @@ def qsa_forward(
     block_last: Tensor,
     scale: float,
     block_size: int = 4,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Return ``(out, out_fp32, lse)`` for packed THD QSA.
+) -> tuple[Tensor, Tensor]:
+    """Return ``(out, lse)`` for packed THD QSA.
 
     Selection and inclusive token bounds follow Miles. Block spans and bases must
     describe the same packed sequences. See ``docs/operations/sparse_attention/qsa.md``.
@@ -71,10 +71,10 @@ def qsa_forward(
         impl, arch = _implementation(q, "fprop")
         cuda, TupleDict, raw_stream, _forward = _forward_runtime()
         stream = cuda.CUstream(raw_stream(torch)(q.device.index))
-        out, out_fp32 = torch.empty_like(q), torch.empty_like(q, dtype=torch.float32)
+        out = torch.empty_like(q)
         lse = torch.empty((hq, total), dtype=torch.float32, device=q.device)
-        _forward.launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, out_fp32, lse, float(scale), stream)
-        return TupleDict(out=out, out_fp32=out_fp32, lse=lse)
+        _forward.launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, lse, float(scale), stream)
+        return TupleDict(out=out, lse=lse)
 
 
 def qsa_backward(
@@ -82,7 +82,7 @@ def qsa_backward(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    out_fp32: Tensor,
+    out: Tensor,
     lse: Tensor,
     sel_blocks: Tensor,
     lo: Tensor,
@@ -95,7 +95,7 @@ def qsa_backward(
     block_size: int = 4,
     deterministic: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Return ``(dq, dk, dv)`` using forward's FP32 output and natural-log LSE.
+    """Return ``(dq, dk, dv)`` using forward's output and natural-log LSE.
 
     ``deterministic=True`` adds the gradients of the dense prefix in a fixed order, at a lower speed, so the same inputs
     and packed layout return the same bytes on every run.
@@ -104,7 +104,7 @@ def qsa_backward(
         raise ValueError("deterministic must be a bool")
     total, hq, hkv, _ = check_inputs(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size)
     check_tensor("grad_out", grad_out, q.shape, q.dtype, q.device, 16)
-    check_tensor("out_fp32", out_fp32, q.shape, torch.float32, q.device, 16)
+    check_tensor("out", out, q.shape, q.dtype, q.device, 16)
     check_tensor("lse", lse, (hq, total), torch.float32, q.device)
     with torch.cuda.device(q.device):
         impl, arch = _implementation(q, "bprop")
@@ -113,7 +113,7 @@ def qsa_backward(
             q,
             k,
             v,
-            out_fp32,
+            out,
             lse,
             sel_blocks,
             lo,

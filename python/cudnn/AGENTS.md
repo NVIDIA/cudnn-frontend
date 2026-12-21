@@ -290,6 +290,7 @@ Performance claims:
 - `gemm/frost/sm100/` and `sm120/` each own a `compiler.py`, `epilogue_codegen.py` and `kernel_templates/`. `cudnn.gemm.frost.compiler` / `.epilogue_codegen` are facades that become the active family's module on first import (`arch_family.active_family()`: once per process from the current GPU; pin with `CUDNN_FRONTEND_GEMM_ARCH_FAMILY=sm100|sm120`). Import the facade path; `monkeypatch.setattr(compiler, ...)` reaches the real module.
 - Each tree renders only its own pipelines: `_check_own_family` declines the other family's template after the semantic gates (`is served by the sm<N> arch tree, but this process runs the sm<M> tree`; the frost test conftest reports it as a skip). The sm120 pipeline on an SM 10.x GPU needs `CUDNN_FRONTEND_GEMM_ARCH_FAMILY=sm120`.
 - A fix that applies to both trees lands in both copies. A test of one tree's renderer imports that tree by name (`cudnn.gemm.frost.sm120.compiler`).
+- Tap pointer types match the emitted store casts in ordinary and workspace split-K epilogues. UINT8 stores bitcast to Int8 and use the shared typed binding in both families; test a forced workspace split-K configuration as well as the ordinary path (`test_epilogue_uint8_output_preserves_values_above_int8_positive_range`).
 - Locate a template with `kernel_registry.template_path(file)` / `KernelTemplate.path`, never `Path(compiler.__file__)`. Code both trees import stays in `gemm/frost/kernel_templates/` ([frost/README.md](frost/README.md), owner-names-the-directory rule).
 
 ## FROST GEMM planning invariants

@@ -11,7 +11,7 @@ import pytest
 
 from cudnn.sdpa.fwd import prepared as prep
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _fixture(*, padded_stats=False):

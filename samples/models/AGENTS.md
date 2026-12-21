@@ -76,7 +76,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
 7. **Provider selection is data.** A family's `configs.py` holds ordered `ProviderRow`s per block; the first row whose GPU
    classes, sequence range, tokens-per-sequence range and stack contain the run serves the block. An entry that serves
    some layer widths only names them in its row (`widths`); a model with another width falls to the next row, never
-   `ERROR`.
+   `ERROR`. An entry that multiplies on a merged weight with one scale names the call site in its row (`one_scale`); a
+   load whose merge rule keeps one scale per weight row falls to the next row as well, and the table says why in the
+   row that serves.
    - To add a provider: add its key to `providers.KEYS` with its factory; place its row above the rows it should win
      against and below any row of the same key that an existing `--provider` command selects; name its tie-out band;
      regenerate the family README tables (`configs.readme_table`). A host test keeps them in agreement.
@@ -95,6 +97,12 @@ does not hold is printed as not known and ignored, so a new name for one of them
      that bound -- derived from a stated model of the kernel's arithmetic, declared with that model before any run of
      the row, held by control arms that must fail, and never taken from a measured distance; an element outside it is a
      finding, and the family README says beside the row that the row is not within one bf16 unit of the chain.
+     A second exception is an entry that serves a whole layer in one call and whose own suite holds its element bar
+     against a twin the sample does not have: its twin here is the layer's reference chain kept stage by stage. Its
+     band gates the cosine bar of the entry's page -- on its outputs and, row by row, on the cache rows it wrote
+     against the chain's -- and, bitwise, what the entry wrote against what it read; it prints
+     the element bar and gates nothing with it; no number of it comes from a run; and the family README says beside
+     the row that the element bar is not held against this chain (`attention_block_extend`).
    - A band names the outputs it applies to; an unnamed output is judged by its dtype, and updated state byte for byte.
    - Every band asks for finite values and is judged element by element (`(distance <= limit).all()`; a running `max`
      passes NaN). A share over a run is also held per unit of failure of the kernel (fused step: one value head of one
@@ -107,6 +115,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - Declare a band before the run, never from the run's own measurement; the family declares its logits band
      (`logits_band_units` in `configs.py`). Where no band passes two correct stacks and fails a wrong one, declare `None`:
      the line prints `REPORTED`, gated on finite values only. A line that cannot fail on a finite value never prints `PASS`.
+   - A logits band is a gate as deep as the family validated it: the layer count stands beside the band, with what was
+     measured (`logits_band_layers`). For a deeper model the line prints the distance beside the band as `REPORTED` and
+     keeps its gate on the greedy tokens. A band is not widened for depth, and none that scales with the depth is added.
    - A byte-for-byte line asks for finite values too, in front of its `PASS`: the same NaN on both sides is equal bytes. A
      tensor one side does not hold fails the line that compares it; it does not stop the comparison.
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's
@@ -117,6 +128,11 @@ does not hold is printed as not known and ignored, so a new name for one of them
      second stored tensor, never a layout made inside a call) and a bf16 copy only where some plan of the run reads one,
      decided from the plans of every sequence count before the first load. A block whose form is missing is an error
      naming it.
+   - Row order: a block of a whole layer names the stored weights it is handed, by call site, each with its layout
+     (`stored_operands`). The other blocks of that weight then multiply on the row order the load kept, which a block
+     whose kernel names no weight row can (`any_row_order`); the rows it writes carry the order to their reader
+     (`weights.BandOrderRows`, `providers.attention_rows`). Two blocks that need two row orders of one weight are a
+     wrong table, named before the load.
    - Reference copies: where the load kept none, the checks make one per call (`weights.OnDemand`) from the stored form
      into the checkpoint's row order; the memory sentence states it and the checks print the cost. Only the reference
      session of the checks may make copies per call; any other session is refused the maker. The loader checksums every
@@ -271,6 +287,14 @@ does not hold is printed as not known and ignored, so a new name for one of them
       counted and the count is a check: a writer that writes every time repairs a wrong tail and hides it.
     - The step launched from Python reads none of those buffers and runs none of those launches. It is the reference:
       a tail run by both arms is wrong in both and passes.
+    - The drafter's passes of a step are recorded as sequences of their own beside the verify step, where the
+      drafter's plans say so too: one for a step behind a verify step, one for the first step behind a prompt. They
+      read the tensors of the recorded verify step and write its window, so they hold that step, are replayed beside
+      it alone (a host test in front of the launch) and are released with it. The row a pass goes on from is a
+      gather by the rows the verify step wrote; the passes stand on cursors of the drafter's cache, which the same
+      one writer hands over, counted. Forced tokens are copied over the window the passes wrote: one request of
+      every gate verifies the drafter's own proposals. A check reads the rows of a replayed pass from the tensors
+      the recorded pass returned; a tap of the drafter's blocks launches the passes from Python.
     - A replayed step returns the ids buffer its next lookup reads, and the session copies into that buffer any
       other tensor it is handed. What a caller hands back is then fed by construction, however it was changed.
       Never skip that copy on the word that a tensor is unchanged -- that it is the one a step returned, or that
@@ -286,6 +310,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
     - In the performance mode the requests of a run that records its step are replays; its traced request stays
       launched from Python (the kernel check and the per-kernel table need the call log) and a second traced request
       replays the first steps, whose GPU busy the `step` line prints. No launch overhead is formed for a replayed step.
+      With draft tokens the mode states what the steps of its timed requests launched from Python by a count the
+      session keeps, and calls its launch path captured only where that count is 0.
     - A recorded step that does not compute what the steps launched from Python compute is a failed check, never a
       fall-back. A count of what a recorded sequence holds is printed as observed only where the installation
       states the sequence, and is then held against the plan; a report sets no GPU-busy figure against a period and
@@ -332,14 +358,30 @@ does not hold is printed as not known and ignored, so a new name for one of them
       resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
       pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
       comes with its band, its twin and its line in the checks, never as a silent replacement.
-    - A kernel row of a pass stands above the block's chain, which stays the block's last row. Claim the GPU classes
-      and head counts the row has run on, no more. Call a public entry of cuDNN Frontend in its default form and
-      import no engine, planner or kernel module; a row names a field of the entry only for another form (`PLAN` ->
-      the operation's `plan_name`). An override that names a block only a pass has selects its row in the passes.
+    - A kernel row of a pass stands above the block's chain, which stays the block's last row. Claim what its calls
+      have been held at -- the stacks, the GPU classes, the head counts, the sequence counts and the tokens per
+      sequence -- no more: a shape or a class it has not run on stays on the chain. Call a public entry of cuDNN
+      Frontend in its default form and import no engine, planner or kernel module; a row names a field of the entry
+      only for another form (`PLAN` -> the operation's `plan_name`). An override that names a block only a pass has
+      selects its row in the passes.
     - Check a pass with a kernel row twice (`tie_out.PassTap`): held, the chain's result going on behind every call
       of the row, for the byte lines and the row's band; and as the run feeds it (`hand-over`). Trace one pass call
-      by call (`pass_kernel_check`). The band is the one the entry's own tests hold it to, by name (rule 8), never a
-      distance this sample measured; what the block makes of the entry's result is held byte for byte.
+      by call (`pass_kernel_check`): a row lists every family its adapter launches, and the exact kernels of a call
+      stand in the row's order with nothing between them. The band is the one the entry's own tests hold it to, by
+      name (rule 8), never a distance this sample measured; what the block makes of the entry's result is held byte
+      for byte.
+    - A row whose band is one of `tie_out.EXACT_IDS_BANDS` (the gated attention block) also holds the ids of the
+      pass as the run feeds it to the other side's, byte for byte (`next token`), and its held feed holds, on the
+      line `attention cache`, the cache rows a judged call wrote as the pass went on with them and every row behind
+      the prompt as the zeros of the reset state. The checks of a run hold the same rows with the block's own
+      results going on, in the passes they feed again (`cache rows`: kept at the call, read behind the prompt); the
+      feed of `hand-over` has no hook and reads no row at its call. A GPU cell of such a row therefore makes both
+      -- the comparison, then a run of the route and its checks -- and asserts the line `cache rows` by name: a
+      run without the line fails the cell. Hold what no band holds -- the operands the adapter hands the entry,
+      layer by layer -- byte for byte on an entry that records its calls. Detector:
+      `test/python/misc/test_model_samples_prompt_block.py`; `_block_cache_rows` of the GPU module, with a host
+      case on a stand-in of the block; the GPU cells skip, by a gate read from the table, where no row of the
+      block serves the device.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 8,192 rows
       a pass (`configs.PASS_ROWS`, the one number; fewer for a session built with `pass_rows`), a part of one token a
       decode step. What the rule does not serve is refused by name where the session is built, never fed by another
@@ -367,7 +409,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
       forms (`tie_out.PassTap`, the chain's result going on): the row is judged in its band on a line of its own
       at every call, the byte lines stay gated, and the pass as the run makes it is held on the line `hand-over`
       -- the row behind the prompt by the rule of a run's token line, the cache rows behind the prompt byte for
-      byte. A block of a pass on a kernel whose row claims the chain's bytes turns the byte lines of the
+      byte -- and, with a row of the gated attention block, by its ids on the line `next token`, gated apart from
+      their logits. A block of a pass on a kernel whose row claims the chain's bytes turns the byte lines of the
       comparison of two sizes to `REPORTED` -- never a wider tolerance.
     - The route of a run is its flag's (`--prompt-route`, default `decode-step`): a run never picks one by the
       length of its prompt or by what is installed, and the default changes only with a timed comparison of
@@ -375,9 +418,28 @@ does not hold is printed as not known and ignored, so a new name for one of them
       mode (which also counts the passes that fed the prompt), in its report file -- is read from the plan of the
       pass (`Session.pass_blocks`,
       `loop.pass_blocks_text`), never written as a constant: a kernel row of a pass changes those sentences with
-      the table. While a block of a pass is on a fallback row -- a reference chain, a library call over a copy --
-      a time on the route is no figure of record, and the run says so (`perf.PASS_FALLBACK_ROWS`): the first
-      kernel row of a pass does not end that, the last fallback row does.
+      the table. Before the load that plan is the full chunk's, as the printed table of a pass is; what a run says
+      of a prompt it fed and timed is read from the plan of every part (`Session.fed_blocks`), never from the full
+      chunk's: a block with a row for a range of row counts is named on the row its pass ran, and where the passes
+      of one prompt differ, with the passes it is said of. While a block of a pass is on a fallback row -- a
+      reference chain, a library call over a copy -- a time on the route is no figure of record, and the run says
+      so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
+    - A session with a drafter feeds its prompt on the route part by part: in front of every part the drafter's
+      pass over the position in front of it (`Session._fill`) -- in front of the prompt pass, which writes its own
+      last row into the buffer that row stands in --, behind a pass ONE call of the drafter over the positions of
+      the part but the last (`QwenDenseDrafter.write`: the calls of a draft pass up to its cache write,
+      `wiring.draft_write`, `DRAFT_WRITE`) on the final-norm rows the pass hands back
+      (`prompt_pass(every_row=True)`), and a part of one token as the decode step of the prompt on the prompt's
+      decode plan. It is served where every plan the prompt runs is reference chains alone -- read from the plans --
+      and the drafter's cache is one buffer per sequence, and is `RouteRefused` by name elsewhere. Its check is
+      `tie_out.drafted_prompt_checks`, whose other side feeds through decode steps: there every prompt position is
+      written by `wiring.draft_pass`, on the route the positions of a part but the last by `wiring.draft_write`,
+      which is written out beside `draft_pass` and not factored out of it (a shared prefix would be wrong alike on
+      both routes); the pass in front of a part and the passes of a step are `draft_pass` on both. A pass with a
+      drafter above 1,024 rows is held to passes of that size by the same check with a second session on the route
+      on its other side (`Session(pass_rows=)`): on the host beside the one direct cell, on a GPU at one sequence.
+      The program refuses the flag beside draft tokens until a run holds that comparison in its own verdict.
+      Detector: `test/python/misc/test_model_samples_prompt_drafts.py`.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
@@ -388,13 +450,19 @@ does not hold is printed as not known and ignored, so a new name for one of them
       route. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest pass -- against its decode
       steps, against eight passes of 1,024 rows, a defect above a size per line, and every refusal beyond 8,192
       rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on the device.
-      The kernel row: `test/python/misc/test_model_samples_prompt_op.py` runs
+      The kernel rows: `test/python/misc/test_model_samples_prompt_op.py` runs
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
       The row that also runs the conv and the gated norm on their entries: `test_model_samples_prompt_layer.py`
       (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
       GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
+      `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of the attention layer: its rows,
+      its twin, one planted defect per gated item of its band and per rule of the kernel check; the
+      attention-block cells of the GPU test hold the block itself, on the device.
+      The rows of the two projections: `test/python/misc/test_model_samples_prompt_projections.py` holds the rows
+      against the step's, their ranges by rows, the cosine bar of a row-wise block and a distance on either side of
+      the band; `test/python/linear_attention/frost/test_model_sample_prompt_projections.py` runs the kernels.
 
 ## Checks, tests and kernels: lessons
 
@@ -444,6 +512,10 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   test assumes one name sequence per step for a plan with chains.
 - Read the profiler's exported trace event by event (it grows with launches). A copy inside a launch graph captured
   before the first profiler pass may appear as a kernel record: count a copy by either spelling.
+- Ask the id of a kernel name once (`census.canonical` keeps one answer per name): a traced pass repeats a few dozen
+  names over hundreds of thousands of launch records, and its check asks the id of a record up to four times. Hold
+  the cost of a check by a count of its work, never by a time. Detector:
+  `test_the_kernel_check_of_a_traced_pass_searches_the_patterns_once_a_kernel_name` (`test_model_samples_prompt_op.py`).
 - Write the call log after the call, from the object called. Fail an entry row that names no form field.
 - A new adapter adds its kernel's pattern in front of the generic cuDNN Frontend pattern; a host test holds every exactly
   judged kernel id to a pattern of its own. A pattern names every kernel its operator launches over the row counts a stack
@@ -699,8 +771,8 @@ host tests of `test/python/misc/test_model_samples_drafter_kernels.py` unless an
 
 ## What the drafter's row-scaled kernel rows taught
 
-Four more blocks of a draft pass are entries of the package on compute capability 10.0, the ones that take or form one
-scale per row: the norm pair, the five multiplies in front of the head, the norm + quantise, the gate (the keys `fe.norm_pair_quant_decode`,
+Four more blocks of a draft pass are entries of the package on the GPU classes their rows name
+(`configs.DRAFT_ROW_SCALED_CLASSES`), the ones that take or form one scale per row: the norm pair, the five multiplies in front of the head, the norm + quantise, the gate (the keys `fe.norm_pair_quant_decode`,
 `fe.fp8_projection_decode` in its form `per_channel_row`, `fe.add_norm_quant_decode` in its form `e4m3_row`,
 `fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8`, `gate_row_fp8` and
 `bf16_rounding_row`).
@@ -953,6 +1025,18 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   above. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
+- A kernel under a pass ends the byte gate at the state. Judge the call itself against its twin, and gate the ids
+  the run goes on with.
+- A kernel under one block of a pass turned every byte line to `REPORTED`, and with them the hand-over of the layers
+  no kernel had reached: a pass that handed over no state passed. Keep the byte gate on what stands in front of the
+  first kernel of a pass, and say what stays printed behind it.
+- Hold a block that writes the cache it reads to what its own attention read, bitwise, and the rest of the pool to
+  untouched; print the distance to the chain's rows.
+- A kernel check that finds exact launches by family holds a pass only where no chain launches that family. Say
+  what stays uncovered (a pass of several sequences).
+- Declare a block of a fixed call shape with the plan, in the layout of the session's state (its capacity, the
+  run's maximum length), and launch it there only where the chunk fits that state; any other chunk size compiles
+  at its first pass.
 - The checks of a run fed both of their sides by the route, so a pass that handed over nothing passed every line of
   them. The flag for the route came only behind a check whose other side feeds decode steps, counted into the run's
   own last line and seen failing on a planted defect per line -- on the reference stack as well, where a plain run

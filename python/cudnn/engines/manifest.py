@@ -413,6 +413,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_bi_lookahead": EngineSlot(84, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi_swap": EngineSlot(85, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi_quad": EngineSlot(86, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            # The SM80 half bodies compiled for a later part; it lists after the rows written for that part.
+            "sdpa_fwd_prefill_sm80_later_parts": EngineSlot(81),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),
@@ -465,6 +467,10 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm89": EngineSlot(35),
             "sdpa_bwd_sm89_f16_d64": EngineSlot(36),
             "sdpa_bwd_sm100_d128_mxfp8": EngineSlot(37, opt_in=True),
+            "sdpa_bwd_sm107_d256_envelope": EngineSlot(38),
+            "sdpa_bwd_sm90_f16_two_subgroup": EngineSlot(39),
+            "sdpa_bwd_sm100_f16_two_subgroup": EngineSlot(40),
+            "sdpa_bwd_sm100_d256_fp8": EngineSlot(41),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         # One entry per eligible row, WITH the tiles the lowering would pick
@@ -478,7 +484,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "frost_conv_fprop",
         "cudnn.conv.frost.fprop_engine",
         "FrostConvFpropEngines",
-        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True)},
+        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True), "conv_small_dense": EngineSlot(2, opt_in=True)},
         analyzer=("cudnn.conv.frost.fprop_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.fprop_heuristics", "propose"),
         skip_hooks_when_disabled=True,

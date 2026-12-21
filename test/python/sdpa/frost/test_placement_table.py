@@ -15,6 +15,8 @@ import cudnn
 from cudnn.sdpa import placement_table as pt
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
+pytestmark = pytest.mark.cpu_only_test
+
 ROW = "sdpa_fwd_prefill_sm100"
 
 

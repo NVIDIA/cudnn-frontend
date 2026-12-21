@@ -12,7 +12,7 @@ import pytest
 import cudnn.gemm.frost
 from cudnn.gemm.frost.kernel_registry import template_path
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def test_mainloop_scheduled_tile_decoder_matches_cluster_raster():
