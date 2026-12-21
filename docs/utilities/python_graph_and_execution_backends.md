@@ -241,19 +241,7 @@ it saves.
 
 An engine owns its internals, and this section does not change that. It exists
 because the default outcome is expensive: an engine that re-derives its per-call
-facts lands around **40 µs of host time per execute**, and for a single-kernel
-op that is most of what the caller pays. The same kernel with those facts read
-once is **20**. Both numbers are `frost_gemm` at 256×256×128 bf16, host
-enqueue, min over 25 reps of a 64-call burst from a drained queue.
-
-The budget it has to fit in, all measured on SM100:
-
-| | µs |
-|---|---|
-| `cuLaunchKernelEx`, untraced | 1.85 |
-| one CuTe-DSL entry | ~3.6 |
-| `graph.execute()` entry + `_normalize` | ~8 |
-| **everything else is the engine's** | |
+facts pays many multiples of the host time of one that reads them once.
 
 Do not read a per-call cost out of an nsys trace: CUPTI adds ~2.2 µs per traced
 API call, which is more than the call.
@@ -262,12 +250,11 @@ API call, which is more than the call.
 factors, alignment requirements, output shape rules, which outputs need a seed —
 all fixed when the kernel compiled. M/N/K, strides and pointers arrive per call.
 Read the first set into a table at build (`gemm/frost/recipe.py` is the worked
-example) and let the call read the table. That alone is 44 → 35.
+example) and let the call read the table.
 
 **Then lower the table into one closure per plan**, with its constants captured
 and the operand structure flattened into the loop headers, so the call does no
-attribute lookup and takes no branch the build already settled. That is 35 → 20.
-Two rules make it safe:
+attribute lookup and takes no branch the build already settled. Two rules make it safe:
 
 - **The lowered path never raises, and it is the only path that runs.** What it
   refuses it hands to a checker that reads the same table, names the rule and
@@ -283,14 +270,14 @@ Two rules make it safe:
   where two encodings coincide.
 
 **A loop over a flat table gets almost all of it, so do not hand-unroll per
-flavor.** Measured three ways on the same plan and buffers: interpreting the
-table 35.8, looping over it flattened 19.7, a hand-written straight line with the
-structure unrolled 17.5. The loop is worth 45%; unrolling adds 12% and costs one
-closure body per operand shape — six flavors, six bodies to keep in agreement.
-One loop over `arg_plan` (the launch argument order as data) serves aux, extra
-outputs, multi-GEMM and block scale at 22 µs each, down from 39–50. Source
-codegen off the same table is how to buy the last 12% back later, for every
-flavor at once rather than for the one that was worth hand-writing.
+flavor.** Interpreting the table per call, looping over it flattened, and
+hand-unrolling per flavor were measured against each other: the flat loop captures
+most of the win and unrolling adds little while costing one closure body per
+operand shape — six flavors, six bodies to keep in agreement. One loop over
+`arg_plan` (the launch argument order as data) serves aux, extra outputs,
+multi-GEMM and block scale. Source codegen off the same table is how to buy the
+last stretch back later, for every flavor at once rather than for the one that
+was worth hand-writing.
 
 This is a pattern to copy, not a framework to import. Sharing the code across
 engines would couple their kernels' ABIs, which is the thing engine autonomy
@@ -815,10 +802,9 @@ process's exactly** (the same identity as the cache directory, so a stale
 object is never loaded), then replays `create_execution_plan`, pins it and
 builds it: `compile_cached` hits the seeded entries and still checks each
 record's key. A refused or missing kernel compiles as usual;
-`enforce_precompiled=True` raises instead. Measured on B200 (bf16 SDPA prefill
-b2 h8 s1024 d128): build 3.1 s; deserialize into another process with an
-empty cache 33 ms, with imports already done (a backend plan takes 23-30 ms).
-3 kernels seeded, zero compiles, O bitwise equal.
+`enforce_precompiled=True` raises instead. Deserialization into another
+process with an empty cache seeds the entries and compiles nothing; the output
+is bitwise equal.
 
 A retired graph/configuration is a recipe cache miss, not a request to substitute
 another implementation silently. Deserialization raises and restores the empty

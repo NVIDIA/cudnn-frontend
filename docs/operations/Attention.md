@@ -187,46 +187,6 @@ FROST serves `sdpa` / `sdpa_backward` through python engines (`sdpa_fwd_prefill_
       - A `dropout scale` tensor to adjust remaining weights, typically $1 / (1 - \text{dropout probability})$.
 6. Stats from fprop is supported (Max, Sum). In addition QKClip required for KimiK2, Qwen are also supported optionally.
 
-## Benchmarks
-
-To run the sdpa benchmarks, refer to [benchmarks/sdpa](https://github.com/NVIDIA/cudnn-frontend/blob/main/benchmark/attention_training/README.md) folder. Current results:
-
-### GB200 - Llama 3.1 Causal (top_left)
-![Llama 3.1 Causal on GB200](../../benchmark/attention_training/results/llama3.1/gb200/llama3.1_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB200 - Llama 3.1 Non-Causal (no_mask)
-![Llama 3.1 Non-Causal on GB200](../../benchmark/attention_training/results/llama3.1/gb200/llama3.1_no_mask.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=False`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB200 - DeepSeek V3 Causal (top_left)
-![DeepSeek V3 Causal on GB200](../../benchmark/attention_training/results/dsv3/gb200/dsv3_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=128; num_kv_heads=128; head_dim_qk=192; head_dim_vo=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB300 - Llama 3.1 Causal (top_left)
-![Llama 3.1 Causal on GB300](../../benchmark/attention_training/results/llama3.1/gb300/llama3.1_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
-### GB300 - Llama 3.1 Non-Causal (no_mask)
-![Llama 3.1 Non-Causal on GB300](../../benchmark/attention_training/results/llama3.1/gb300/llama3.1_no_mask.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=False`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
-### GB300 - DeepSeek V3 Causal (top_left)
-![DeepSeek V3 Causal on GB300](../../benchmark/attention_training/results/dsv3/gb300/dsv3_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=128; num_kv_heads=128; head_dim_qk=192; head_dim_vo=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
 ## API
 ### SDPA FP16/BF16 Forward 
 
@@ -1607,7 +1567,7 @@ g.execute({Q: q, K: k, V: v, O: o}, workspace, **overrides)
 
 ### Boundaries
 
-Measured on an L20 (SM89), cuDNN 9.26, FP16, `B=1 H=4 D=64`, plan
+On an SM89 part with cuDNN 9.26, FP16, `B=1 H=4 D=64`, plan
 `eng8_k24=1_k27=0_k38=0_k40=3_k41=1` for prefill and
 `eng8_k24=1_k27=0_k38=0_k40=2_k41=1` for decode. Buffers cover the declared
 extent, or the larger override for the explicitly oversized probe:
@@ -1701,76 +1661,3 @@ FROST plans: fprop is bitwise repeatable on every architecture; `use_determinist
 ### cuDNN Flex Attention API
 
 SDPA forward operations accept `set_score_mod`, and SDPA backward operations accept both `set_score_mod` and `set_score_mod_bprop`, which allow modification of the attention score matrix and its backward propagation. These functions can be used to program a sub-graph of pointwise operations that can subsequently be used to program the score modifier. Note that this function usage is mutually exclusive to the usage of ready made options. Also, note that the graph argument in the score_mod function is not the same as the sdpa graph. So, any tensor to be passed as input to the score-mod sub-graph must first be registered with main graph and subsequently passed as argument to the score_mod function. The SDPA operation also now accepts the function `set_block_mask`, which applies a block mask to the score matrix. The implementation assumes a 128 x 128 block size.
-
-## cuDNN Version History for SDPA
-
-This section documents features and fixes introduced in each cuDNN version for SDPA operations.
-
-### Version 9.21.0
-- `set_unfuse_fma` / `unfuse_fma` support for Unified SDPA forward on SM100
-
-### Version 9.19.0
-- FP8 deterministic algorithm support on Blackwell
-- d_qk=192 with d_v=128 support for FP8
-
-### Version 9.18.0
-- THD/Ragged support on Ampere and Ada (SM80/SM89)
-- Deterministic algorithm on Blackwell for FP16/BF16
-
-### Version 9.15.0
-- Padding mask support for Unified SDPA
-- Paged attention inputs for Unified SDPA
-
-### Version 9.14.0
-- Block mask support for Unified SDPA
-- **Known Issue**: Non-causal + s_kv > 1024 + sliding window may have issues
-
-### Version 9.13.0
-- Unified SDPA implementation (requires 9.13.1)
-- FP8 output in FP16/BF16 format on Blackwell
-- Sink token support
-
-### Version 9.11.0
-- DeepSeek configuration (d_qk=192, d_v=128) backward on Hopper
-- Blackwell backward support with d_qk=192
-
-### Version 9.10.2
-- Paged attention with packed page tables
-
-### Version 9.10.0/9.10.1
-- **Known Issues**: General stability issues - recommend using 9.10.2+
-
-### Version 9.9.0
-- Various head dimension expansions for decode mode
-
-### Version 9.7.0
-- Bottom-right causal masking for FP8 (SM100+)
-- Paged + ragged combination support
-
-### Version 9.6.0
-- GQA with ragged offset support
-- Bottom-right causal mask seqlen flexibility
-
-### Version 9.5.0
-- Paged attention support
-- dBias with variable sequence lengths
-
-### Version 9.3.0
-- Bottom-right causal masking for FP16/BF16
-- **Minimum recommended version for new deployments**
-
-### Version 9.2.0
-- Sliding window attention
-
-### Version 9.1.0
-- FP8 SDPA support (Hopper+)
-
-### Version 9.0.0
-- Sequence length flexibility (s_q, s_kv not required to be multiples of 64)
-
-### Version 8.9.6
-- Padding mask, ALiBi mask support
-- Bias mask support
-
-### Version 8.9.3
-- Initial SDPA support (SM80+)
