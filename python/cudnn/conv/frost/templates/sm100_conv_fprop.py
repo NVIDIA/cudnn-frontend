@@ -116,6 +116,7 @@ def _kernel(
     warp_idx = cute.arch.make_warp_uniform(warp_idx)
     tidx, _, _ = cute.arch.thread_idx()
     cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+    is_elected = prims.elect_sync()
 
     if cutlass.const_expr(first_filter_t == 2):
         # Cache all 96 exception bits once per warp, before the persistent loop.
@@ -227,7 +228,7 @@ def _kernel(
     _subtile_cnt = (mma_tiler[1] // _epi.warp_n_count) // _epi.subtile_n
     num_acc_empty_arrives = len(epilogue_warp_ids) * cute.arch.WARP_SIZE * _subtile_cnt * _atom_thr
     if warp_idx == 0:
-        if prims.elect_sync():
+        if is_elected:
             prims.mbarrier_init(tmem_dealloc_mbar_ptr, cute.arch.WARP_SIZE)
             for i in cutlass.range_constexpr(num_acc_stage):
                 prims.mbarrier_init(acc_empty_mbar_ptr.subview(i), num_acc_empty_arrives)
@@ -369,7 +370,7 @@ def _kernel(
                 sA_stage = sA.subview(ab_stage_idx * a_bytes_per_stage)
                 sB_stage = sB.subview(ab_stage_idx * b_bytes_per_stage)
 
-                if prims.elect_sync():
+                if is_elected:
                     # Group leader sets the byte expectation. In 2cta the
                     # per-group leader (even rank) counts both pair members'
                     # loads (num_tma_copy_bytes doubled, bit-24 routing folds
@@ -524,15 +525,15 @@ def _kernel(
                     while not prims.mbarrier_try_wait_parity(ab_full_mbar_ptr_stage, ab_full_phase_bit, time_limit=10000000):
                         pass
 
-                    for output_tile in cutlass.range_constexpr(m_tiles_per_work):
-                        tmem_ptr_output = cutlass.Array(tmem_ptr_for_mma + output_tile * mma_tiler[1], dtype=cutlass.Int32, addrspace=6)
-                        # Reuse B across the independent output accumulators.
-                        # Each output visits K blocks in the original order.
-                        desc_a_cur_ = desc_a_cur + output_tile * ((a_bytes_per_stage // m_tiles_per_work) >> 4)
-                        desc_b_cur_ = desc_b_cur
-                        for kb_idx in cutlass.range_constexpr(num_k_blocks):
-                            scale_d_now = (k_idx > 0) | (kb_idx > 0)
-                            if prims.elect_sync():
+                    if is_elected:
+                        for output_tile in cutlass.range_constexpr(m_tiles_per_work):
+                            tmem_ptr_output = cutlass.Array(tmem_ptr_for_mma + output_tile * mma_tiler[1], dtype=cutlass.Int32, addrspace=6)
+                            # Reuse B across the independent output accumulators.
+                            # Each output visits K blocks in the original order.
+                            desc_a_cur_ = desc_a_cur + output_tile * ((a_bytes_per_stage // m_tiles_per_work) >> 4)
+                            desc_b_cur_ = desc_b_cur
+                            for kb_idx in cutlass.range_constexpr(num_k_blocks):
+                                scale_d_now = (k_idx > 0) | (kb_idx > 0)
                                 prims.tcgen05_mma(
                                     mma_kind,
                                     _cta_group,
@@ -542,8 +543,16 @@ def _kernel(
                                     idesc,
                                     scale_d_now,
                                 )
-                            desc_a_cur_ = desc_a_cur_ + increment
-                            desc_b_cur_ = desc_b_cur_ + increment
+                                desc_a_cur_ = desc_a_cur_ + increment
+                                desc_b_cur_ = desc_b_cur_ + increment
+                        # Release this AB stage to the TMA producer. In 2cta
+                        # _commit_mask = 3 << rank broadcasts to the issuing
+                        # group's pair; in 1cta it is None (arrive on own mbar).
+                        prims.tcgen05_commit(
+                            ab_empty_mbar_ptr_stage,
+                            multicast_mask=_commit_mask,
+                            group=_cta_group,
+                        )
 
                     # Advance AB stage state.
                     ab_stage_idx += 1
@@ -555,17 +564,7 @@ def _kernel(
                         desc_b_cur = desc_b_base
                         ab_full_phase_bit = ab_full_phase_bit ^ 1
 
-                    if prims.elect_sync():
-                        # Release this AB stage to the TMA producer. In 2cta
-                        # _commit_mask = 3 << rank broadcasts to the issuing
-                        # group's pair; in 1cta it is None (arrive on own mbar).
-                        prims.tcgen05_commit(
-                            ab_empty_mbar_ptr_stage,
-                            multicast_mask=_commit_mask,
-                            group=_cta_group,
-                        )
-
-                if prims.elect_sync():
+                if is_elected:
                     # K-tile loop done — signal accumulator full to epilogue
                     # warps (both CTAs of the group in 2cta; own CTA in 1cta).
                     for output_tile in cutlass.range_constexpr(m_tiles_per_work):
@@ -589,7 +588,7 @@ def _kernel(
                 if tail_stage == num_acc_stage:
                     tail_stage = 0
                     tail_phase = tail_phase ^ 1
-            if prims.elect_sync():
+            if is_elected:
                 while not prims.mbarrier_try_wait_parity(
                     acc_empty_mbar_ptr.subview(tail_stage),
                     tail_phase,
@@ -806,7 +805,7 @@ def _kernel(
                     if warp_m_idx == 0:
                         k_off = k_off_base + warp_n_idx * (mma_tiler[1] // warp_n_count) + subtile_idx * subtile_n
                         band_smem_base = smem_tile_base.subview(warp_n_idx * mma_tiler_per_cta_m * subtile_n)
-                        if prims.elect_sync():
+                        if is_elected:
                             prims.cp_async_bulk_tensor_global_shared_cta(
                                 tma_c_desc.get_ptr(),
                                 band_smem_base,
