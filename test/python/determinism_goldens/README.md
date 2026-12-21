@@ -263,6 +263,57 @@ mask (top-left causal, bottom-right causal + window, padding, causal + bias) is
 
 Not covered: SM121, goldens, batch isolation at a positive scale, BF16 in the replay cases, and concurrent-load replay.
 
+### Batch-invariant sparse MLA forward (2026-12-21)
+
+The [sparse MLA suite](../sparse_mla/cutedsl/test_sparse_mla_determinism.py)
+checks BF16 output and FP32 natural-log LSE for BF16 and E4M3 inputs at
+D512 and D576. This is a forward-only inference API. There is no backward pass.
+
+The 257-row batch crosses the SM100 persistent grid. Tests keep each ordered
+list fixed while changing neighbors, moving the cache, splitting, duplicating
+and reordering queries. They include empty rows, 127/129-key tails, a repeated
+key, a 2,051-key list and wider index strides. A separate changed-input CUDA
+graph replay checks live lengths, device scales and caller-owned destinations.
+Exact comparisons use bytes, including the negative-infinite empty LSE.
+The independent FP64 reference checks selected rows including the long tail,
+with relative output norm error below 0.01 for BF16 and 0.05 for E4M3,
+and LSE absolute error at most 0.001.
+
+The initial [goldens](../sparse_mla/cutedsl/goldens/) cover four new forward
+paths. The input and output byte hashes agreed across both compiler flavors
+and both DSL versions. The 78 one-row digests from FlashInfer
+`f7ed40bf77396f5078a8f4c43695a5afb4698c74` independently check compatibility
+with the original implementation.
+
+Runs used this port on frontend base `b7ef1b863`, SM100 (148 SMs), driver
+610.11, PyTorch 2.15.0+cu132, cuDNN 9.26.0, NVRTC 13.2 and TVM FFI 0.1.16.
+Each row used a fresh process and empty cache. The cu12 runs vary the DSL
+compiler under the same CUDA 13 framework. Compiler versions below come
+from `cutlass.base_dsl.version_info.CUDA_VERSION` and the loaded MLIR library.
+
+```bash
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+python -m pytest -n0 -m L0 sparse_mla/cutedsl -q -rs --tb=short
+python -m pytest -n0 -m L1 sparse_mla/cutedsl -q -rs --tb=short
+python -m pytest -n0 -m cpu_only_test sparse_mla/test_mla_lean.py -q -rs
+```
+
+| CuTe DSL | Compiler and native library | L0 | L1 GPU |
+| --- | --- | --- | --- |
+| 4.8.0 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 4 passed |
+| 4.8.0 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 4 passed |
+| 4.8.1 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 4 passed |
+| 4.8.1 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 4 passed |
+
+No failures or skips. Each dtype had zero mismatches in 3,000 warm and
+3,000 poisoned launches per run. The two-CTA control reproduced. The FP8
+persistent grid has one block per SM, below the control's three blocks per SM.
+L1 covers 1 and 128 heads and mixed host/device scales. The separate Lean
+4.15.0 test passed, including the axiom check and 17 list lengths. The model
+assumes a deterministic row function and proves placement properties.
+Physical SM103 and SM107 execution remains unverified.
+
 ### Batch-invariant Gated Delta Net forward (`gdn.bf16.c64`, 2026-12-14)
 
 The [GDN batch-invariant determinism suite](../linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_determinism.py), [contract suite](../linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_contract.py), and [Lean 4 conformance model](../linear_attention/batch_invariant/gdn/test_gdn_lean.py) cover `cudnn.ops.gated_delta_net_forward(..., batch_invariant=True)` across full-sequence prefill, multi-piece prefill, continued open chunks (`prefix_lens`), multi-token spans (`T < 64` single launch and `T >= 64`), single-token decode, and stateless training-forward execution (`initial_state=None`, optional 64-token `train_states` for `gated_delta_net` backward). Class `gdn.bf16.c64` is forward-only by contract; backward gradients are not exposed on this entry.
@@ -4362,6 +4413,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestDSAIndexerFP8` | `indexer_forward_wrapper` | FP32 scores; SM90 FP32 LSE | — (no backward API for FP8/MXFP8/NVFP4 inputs) |
 | `moe/cutedsl/test_batch_invariant_moe.py` | `ops.moe_forward` with `batch_invariant=True` and prepared expert weights | BF16 token output across seven numerical recipes, top-3 slot order under cancellation, plus BF16 and W4A16 shard rows, slot weights and slot map | Forward only |
 | `linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py` | `ops.kimi_delta_attention_forward`, `ops.kimi_delta_attention_extend_forward` and `ops.kimi_delta_attention_verify_forward` with `batch_invariant=True`, `ops.kimi_delta_attention_accept_tokens`, `ops.kimi_delta_attention_reset_state` | BF16 output rows `[B, T, H, 128]`, FP32 16-token boundary state pool `[slots, H, 128, 128]`, open-chunk side-cache and speculative verify rollback state, stateless BF16/FP32 16-token `state_checkpoints` | Forward only (no backward API; stateless checkpoints support external backward) |
+| `sparse_mla/cutedsl/test_sparse_mla_determinism.py` | `ops.sparse_mla_forward` with `batch_invariant=True` | BF16 output and FP32 natural-log LSE for BF16 and E4M3 queries and KV | Unsupported (forward only) |
 | `linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_determinism.py` | `ops.gated_delta_net_forward` with `batch_invariant=True` | BF16 output rows `[T, HV, 128]`, FP32 64-token boundary state pool `[slots, HV, 128, 128]`, open-chunk side-cache state, stateless FP32 64-token `train_states` | Forward only (no backward API; stateless `train_states` support `gated_delta_net` backward) |
 | `moe/frost/test_shared_expert_decode_determinism.py` | `SharedExpertDecode` (the shared-expert decode kernel pair, `Geometry(HIDDEN, INTERMEDIATE)`) | BF16 output `y`, the inter-launch BF16 `act` and FP32 `gate_part` scratch rows | — (inference-only step kernels; no backward) |
 | `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 8192) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |

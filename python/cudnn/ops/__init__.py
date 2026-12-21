@@ -26,6 +26,7 @@ _LAZY_EXPORTS = {
     "sdpa_forward_jax": ("cudnn.sdpa.jax_api", "sdpa_forward_jax"),
     "sdpa_backward_jax": ("cudnn.sdpa.jax_api", "sdpa_backward_jax"),
     "dense_indexer_kl_forward": ("cudnn.simplified_sparse_attention.api", "dense_indexer_kl_forward"),
+    "sparse_mla_forward": ("cudnn.sparse_mla.api", "sparse_mla_forward"),
     "simplified_sparse_attention_forward": ("cudnn.simplified_sparse_attention.api", "simplified_sparse_attention_forward"),
     "simplified_sparse_attention_forward_jax": ("cudnn.simplified_sparse_attention.jax_api", "simplified_sparse_attention_forward_jax"),
     "SimplifiedSparseAttentionMetadata": ("cudnn.simplified_sparse_attention.api", "SimplifiedSparseAttentionMetadata"),
