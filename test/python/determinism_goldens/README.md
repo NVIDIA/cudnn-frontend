@@ -300,14 +300,14 @@ python -m pytest -n0 -m L1 sparse_mla/cutedsl -q -rs --tb=short
 python -m pytest -n0 -m cpu_only_test sparse_mla/test_mla_lean.py -q -rs
 ```
 
-| CuTe DSL | Compiler and native library | L0 | L1 GPU |
+| CuTe DSL | CUDA compiler | L0 | L1 GPU |
 | --- | --- | --- | --- |
-| 4.8.0 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 5 passed |
-| 4.8.0 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 5 passed |
-| 4.8.1 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 5 passed |
-| 4.8.1 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 5 passed |
-| 4.9.0 | CUDA 12.9, `_cutlass_ir.cu12` | 19 passed | 5 passed |
-| 4.9.0 | CUDA 13.4, `_cutlass_ir.cu13` | 19 passed | 5 passed |
+| 4.8.0 | 12.9 | 19 passed | 5 passed |
+| 4.8.0 | 13.4 | 19 passed | 5 passed |
+| 4.8.1 | 12.9 | 19 passed | 5 passed |
+| 4.8.1 | 13.4 | 19 passed | 5 passed |
+| 4.9.0 | 12.9 | 19 passed | 5 passed |
+| 4.9.0 | 13.4 | 19 passed | 5 passed |
 
 No failures or skips. Each dtype had zero mismatches in 3,000 warm and
 3,000 poisoned launches per run. The two-CTA control reproduced. The FP8

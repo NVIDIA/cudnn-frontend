@@ -39,11 +39,9 @@ def ceil_div(a, b):
 def max_softmax_rescale_threshold_log2(qkv_dtype: str) -> float:
     """Return the largest legal ``softmax_rescale_threshold_log2`` per P dtype.
 
-    P reaches ``2**T``. ``"e4m3"`` caps at 8 binades: P is quantized at
-    ``448 * 2**-T``, and a larger T would push more of the row into E4M3
-    subnormals. ``"bf16"`` caps at 32 binades (P <= ``2**32``). Both bounds
-    match the trtllm-gen FMHA ``skipCorrThreshold`` checks for E4M3 and BF16
-    BMM2.
+    P can reach ``2**T`` before the next rescale. E4M3 caps T at 8 binades
+    because quantization at ``448 * 2**-T`` pushes more entries into the
+    subnormal range as T grows. BF16 caps T at 32 binades (P <= ``2**32``).
     """
 
     if qkv_dtype == "e4m3":
