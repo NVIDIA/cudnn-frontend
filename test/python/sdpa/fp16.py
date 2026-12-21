@@ -1468,13 +1468,14 @@ class KnownIssue(NamedTuple):
     the defect breaks on this arch, so the table is strict both ways: a failure it does not predict fails the case,
     and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS).
     `or_backend_refusal` also accepts, instead of the failure, a matching plan whose backend refuses the runtime
-    attn_scale at execute."""
+    attn_scale at execute. `or_fixed` also accepts a case where no matching plan fails."""
 
     ref: str
     plan: str
     failure: str
     applies: Callable
     or_backend_refusal: bool = False
+    or_fixed: bool = False
 
 
 def _nonpositive_scale(cfg):
@@ -1494,9 +1495,25 @@ def _paged_window_nan(cfg, cc):
     return not cfg.batch_invariant or cc == (9, 0) or (cc in _SM10X and cfg.d_qk != 256)
 
 
+def _paged_tail_rows(cfg, cc):
+    """A served case of test_sdpa_paged_window_recycled_pages_* with NaN in the unwritten rows past seq_len_kv inside
+    the last live page, outside the batch-invariant class."""
+    return _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant
+
+
+def _sm100_line(cc):
+    return cc in _SM10X or cc == (10, 7)
+
+
 KNOWN_ISSUES = [
-    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V.
-    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
+    # The backend engines that load a page whole read the last live page's unwritten rows into P.V. One of them serves
+    # every such case on the SM100 line; on the other archs a case without one passes.
+    KnownIssue("#3194", r"^eng(10|11|18)_", r"mismatches", lambda cfg, cc: _sm100_line(cc) and _paged_tail_rows(cfg, cc)),
+    KnownIssue("#3194", r"^eng(9|11)_", r"mismatches", lambda cfg, cc: not _sm100_line(cc) and _paged_tail_rows(cfg, cc), or_fixed=True),
+    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V. Fixed backends
+    # do not read those pages, and no version tells them apart: TEMPORARY, accept either outcome until every tested
+    # backend carries the fix, then drop this entry.
+    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant, or_fixed=True),
     # The unwritten rows past seq_len_kv inside the last live page are promised by the batch-invariant class only;
     # these SM100-line rows still read them into P.V.
     KnownIssue(
@@ -1570,7 +1587,7 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
     if unknown:
         pytest.fail(f"plans that mis-serve the graph: {unknown}", pytrace=False)
     refused = [k for k in expected if k.or_backend_refusal and any(re.search(k.plan, name) for name in refused_by_backend)]
-    fixed = sorted({k.ref for k in expected if k not in known.values() and k not in refused})
+    fixed = sorted({k.ref for k in expected if k not in known.values() and k not in refused and not k.or_fixed})
     if fixed:
         pytest.fail(f"known issues no longer reproduce here, update their KNOWN_ISSUES entries: {fixed}", pytrace=False)
     if wrong:

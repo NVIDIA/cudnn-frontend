@@ -5180,12 +5180,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 paged_hnd=ps is not None and ps[1] < ps[2],
                 **(
                     {"paged_v_hnd": self.paged and self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
-                    if self.flavor == SM100_NATIVE_D576_SHAPE
-                    else (
-                        {"v_paged_hnd": self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
-                        if (self.paged and "v_paged_hnd" in accepted_thd_split)
-                        else {}
-                    )
+                    if "paged_v_hnd" in accepted_thd_split
+                    else {}
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
                 **({"thd_origin_specs": self._thd_origin_specs} if getattr(self, "_thd_origin_specs", None) is not None else {}),
@@ -7064,10 +7060,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return self.params.runtime_scale
 
     def runtime_scale_arg(self, scale: float) -> float:
-        """The Hopper host takes signed attn_scale in natural units."""
-        if not self.runtime_scale_sign:
-            raise ValueError("this plan takes a static attn_scale only")
-        return float(scale)
+        """The Hopper host takes attn_scale in natural units; a plan without the signed body needs it positive."""
+        return self.checked_runtime_scale(scale)
 
     def _persistent_ctas(self, device) -> int:
         """The persistent D128 grid cap: the SMs the plan may use (_device_sm_count: the build's green-context
@@ -8596,6 +8590,9 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
     declarations and RoPE decline before compilation.
     """
 
+    _parts = None  # the SM80 row parts; a subclass names its own
+    _packed_gpu_arch = "sm_80"  # the packed hosts' compile target; None = the device's own
+
     def __init__(
         self,
         *args,
@@ -8881,7 +8878,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._device_cc = (major, minor)
         from cudnn.sdpa.native_sm80 import part_mismatch, smem_budget_bytes
 
-        part_reason = part_mismatch(self._device_cc, "SdpaFwdDslSm80")
+        part_reason = part_mismatch(self._device_cc, type(self).__name__, *(() if self._parts is None else (self._parts,)))
         self._value_error_if(part_reason is not None, f"{part_reason} on {device}")
 
         self.flavor = _sm80_pick_flavor(d_qk, d_v)
@@ -9036,6 +9033,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._k_mod = _sm80_load_kernel_module(self.flavor, self._params, getattr(selected_kernel, "kernel_file", None))
         self.kernel_template = getattr(self._k_mod, "TEMPLATE_NAME", os.path.splitext(os.path.basename(self._k_mod.__file__))[0])
         if self.thd:
+            from cudnn.frost.compiled_cache import memo_device
             from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_thd_host
 
             self._sm80_extended_origins = self.paged or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
@@ -9047,6 +9045,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 int(self.swa_window_runtime),
                 lse_stride=self._lse_stride,
                 initialize_outputs=False,
+                gpu_arch=self._packed_gpu_arch,
+                device_key=memo_device(),
                 o_stride=(int(self.o_desc.stride[2]), int(self.o_desc.stride[1])),
                 dimensions=(self.head_dim_qk, self.head_dim_v),
                 paged_geometry=(
@@ -9086,7 +9086,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             cutlass.Int32(0),
             cutlass.Int32(0),
             make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi --gpu-arch=sm_80",
+            options="--enable-tvm-ffi" + (f" --gpu-arch={self._packed_gpu_arch}" if self._packed_gpu_arch else ""),
         )
 
     def scratch_workspace_bytes(self) -> int:
@@ -9406,6 +9406,14 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             return
 
         raise RuntimeError("SM80 forward is missing its prepared launch plan")
+
+
+class SdpaFwdDslSm80LaterParts(SdpaFwdDslSm80):
+    """The SM80 half bodies compiled for a later part's own target (cc 9.0, 10.0, 10.3, 10.7, 12.0, 12.1)."""
+
+    from cudnn.sdpa.native_sm80 import SM80_FORWARD_LATER_PARTS as _parts
+
+    _packed_gpu_arch = None
 
 
 def _sm80_thd_forward(q, k, v, *, cu_q, cu_k, max_s_q, scale_softmax, is_causal, window_size, causal_bottom_right, bias_tensor, sinks, current_stream=None):

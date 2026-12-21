@@ -49,6 +49,7 @@ MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 LA, FA = "linear_attention", "full_attention"
 ROUTE = "prompt-pass"
 IN, OUT, RECURRENCE = "projection.fp8.in", "projection.fp8.out", "linear_attention.prompt"
+ATTENTION = "attention.prompt"  # the attention layer of a pass: on the gated attention block where a row of that block serves (one sequence and four)
 ENTRY_KEY, LIBRARY_KEY, CHAIN_KEY = "fe.fp8_projection_decode", "flashinfer.bmm_fp8", "torch_ref.linear"
 BAND = "bf16_rounding"
 BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
@@ -233,7 +234,8 @@ def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
 
     passes = QwenDense().pass_model()
     table = configs.PROMPT_PROVIDERS
-    on_chain = {RECURRENCE: "torch_ref.gdn_prompt"}  # the linear-attention block on its chain: its row is not this module's
+    # the linear-attention block and the attention layer on their chains: their rows are not this module's
+    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", ATTENTION: "torch_ref.attention_prompt"}
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
         return blocks.plan(table, passes.regimes, facts, sequences, tokens, stack, on_chain, model=passes, options=options or None, source=passes.table_source)
@@ -584,20 +586,22 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
 
     native = loaded("native")
     nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
-    assert native.pass_chunk == 8192 and nominal["kernels"] == [RECURRENCE, OUT] and IN in nominal["chains"] and not nominal["copies"]
+    # (the attention layer is on the gated attention block in a pass of this stack at one sequence and at four: named behind the others, as the table orders them)
+    assert native.pass_chunk == 8192 and nominal["kernels"] == [RECURRENCE, OUT, ATTENTION] and IN in nominal["chains"] and not nominal["copies"]
     chains = [label for label in nominal["chains"] if label != IN]
+    assert ATTENTION not in chains, "the attention layer of this pass is no chain"
     # a short prompt: its one pass ran the entry, and the list names it -- the full chunk's names the chain of a pass that did not run
     parts, short = fed(native, 26)
-    assert parts == "26 tokens" and short == {"kernels": [IN, RECURRENCE, OUT], "copies": [], "chains": chains} and short != nominal
+    assert parts == "26 tokens" and short == {"kernels": [IN, RECURRENCE, OUT, ATTENTION], "copies": [], "chains": chains} and short != nominal
     assert native.pass_plans[26].rows[IN].key == ENTRY_KEY and short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
-    assert loop.pass_blocks_text(short) == f"of a pass a kernel serves {IN}, {RECURRENCE}, {OUT}; a reference chain serves {', '.join(chains)}"
+    assert loop.pass_blocks_text(short) == f"of a pass a kernel serves {IN}, {RECURRENCE}, {OUT}, {ATTENTION}; a reference chain serves {', '.join(chains)}"
     assert loop.pass_fallbacks(short) == chains, "blocks on a fallback row remain: the time of that prompt is no figure of record"
     # a full chunk and a short remainder: the block is on its chain in one pass and on its entry in the other, and each list says of which
     parts, both = fed(native, 8192 + 26)
-    assert parts == "8,192 + 26 tokens" and both["kernels"] == [f"{IN} (passes of 26 tokens)", RECURRENCE, OUT] and both["copies"] == []
+    assert parts == "8,192 + 26 tokens" and both["kernels"] == [f"{IN} (passes of 26 tokens)", RECURRENCE, OUT, ATTENTION] and both["copies"] == []
     assert both["chains"] == [f"{IN} (passes of 8,192 tokens)" if label == IN else label for label in nominal["chains"]]
     said = loop.pass_blocks_text(both)
-    assert said.startswith(f"of a pass a kernel serves {IN} (passes of 26 tokens), {RECURRENCE}, {OUT}; a reference chain serves ")
+    assert said.startswith(f"of a pass a kernel serves {IN} (passes of 26 tokens), {RECURRENCE}, {OUT}, {ATTENTION}; a reference chain serves ")
     assert f", {IN} (passes of 8,192 tokens), " in said and IN in " ".join(loop.pass_fallbacks(both))
     assert fed(native, 3 * 8192 + 2)[1]["kernels"][0] == f"{IN} (passes of 2 tokens)", "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
     # passes that are all served as the full chunk is: its lists, word for word
@@ -608,12 +612,14 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
     # rows, not tokens: at four sequences a pass of 8 tokens is 32 rows and one of 26 tokens 104
     four = loaded("native", sequences=4)
     assert fed(four, 8)[1] == short and fed(four, 26)[1] == four.pass_blocks() == nominal and four.pass_chunk == 2048
-    # the stack of the entries alone: the in-projection beside the recurrence, the out-projection on its chain; a stack without the rows: no change
+    # the stack of the entries alone: the in-projection beside the recurrence (and the attention layer behind them), the out-projection on its
+    # chain; a stack without the rows: no change, and the attention layer on its chain there
     entries = loaded("fe-entries")
-    assert fed(entries, 26)[1]["kernels"] == [IN, RECURRENCE] and OUT in fed(entries, 26)[1]["chains"] and IN in entries.pass_blocks()["chains"]
+    assert fed(entries, 26)[1]["kernels"] == [IN, RECURRENCE, ATTENTION] and OUT in fed(entries, 26)[1]["chains"] and IN in entries.pass_blocks()["chains"]
     for stack in ("fe-cublas", "reference"):
         other = loaded(stack)
         assert fed(other, 26)[1] == fed(other, 8192 + 26)[1] == other.pass_blocks(), stack
+        assert ATTENTION in other.pass_blocks()["chains"], stack
     # behind a step's override the part runs on the row of the full chunk's plan, the chain: named as it ran
     moved = loaded("native", overrides={IN: CHAIN_KEY})
     assert fed(moved, 26)[1] == moved.pass_blocks() and moved.pass_plans[26].rows[IN].key == CHAIN_KEY

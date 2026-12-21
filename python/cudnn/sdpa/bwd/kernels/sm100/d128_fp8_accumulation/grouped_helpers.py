@@ -11,6 +11,7 @@ from cutlass.base_dsl.typing import Pointer
 from cutlass.experimental import primitives as nvvm
 
 from cudnn.frost.tile_dsl.pointwise import abs_max_tree, fmax_f32, fp32_to_fp16, fp32_to_fp8x2, opaque_f32_zero, pack_fp8x2_pairs
+from cudnn.sdpa.bwd.kernels.bprop_chain_common import _span_exceeds_int32
 
 THREADS = 256
 VEC = 8
@@ -92,6 +93,9 @@ def fold_dkv_fp8_kernel(
     h_kv = dk.shape[2]
     out_vecs = dk.shape[0] * dk.shape[1] * h_kv * d // VEC
     gidx = bidx * THREADS + tidx
+    if cutlass.const_expr(_span_exceeds_int32(dk, dv)):
+        # Rule S7: _fold_vector multiplies gidx by VEC before dividing, so a span past 2^31 elements needs Int64 from here.
+        gidx = cutlass.Int64(bidx) * THREADS + cutlass.Int64(tidx)
     fp8_out = cutlass.const_expr(grad_dtype == FP8)
     k_factor = cutlass.Float32(1.0)
     v_factor = cutlass.Float32(1.0)

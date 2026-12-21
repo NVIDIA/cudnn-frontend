@@ -36,7 +36,7 @@ import cudnn
 
 from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 from cudnn.sdpa.native_sm80 import SM80_ROW_PARTS
-from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
+from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_state, cutedsl_too_old
 from cudnn.sdpa import band
 from .kernels.sm90.d64_f16_one_wg import contract as _sm90_d64_owner
 from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
@@ -233,6 +233,9 @@ from cudnn.sdpa.fwd.config_sm120 import (
 _SM100 = "SdpaFwdDslSm100"
 _SM120 = "SdpaFwdDslSm120"
 _SM80 = "SdpaFwdDslSm80"
+_SM80_LATER_PARTS = "SdpaFwdDslSm80LaterParts"
+# The rows that lower straight onto the SM80 adapter: the SM80 row and the rows of the later parts that run its bodies.
+SM80_KERNEL_ROWS = frozenset({"sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm80_later_parts"})
 _SM90 = "SdpaFwdDslSm90"
 
 
@@ -1700,6 +1703,9 @@ def launch_grid_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
     GQA launches fewer head rows; ``h_q`` bounds them from above because the
     packing factor is per kernel flavor.
     """
+    if capabilities.implementation == _sm100_bi_lookahead_owner.NAME:
+        # Its walk launches fewer CTA pairs per row than split_kv partials.
+        return _sm100_bi_lookahead_owner.launch_grid_mismatch(facts, knobs)
     batch, heads = facts.b * (knobs.split_kv or 1), facts.h_q
     if capabilities.implementation in (_sm100_bi_swap_owner.NAME, _sm107_bi_swap_owner.NAME):
         # Direct grid (units, B, chunks) (one chunk per CTA); the persistent walk launches flat. The ordered fixup: (S_q, H, B).
@@ -2244,6 +2250,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             _sm100_bi_owner,
             _sm100_bi_quad_owner,
             _sm100_bi_swap_owner,
+            _sm100_bi_lookahead_owner,
             _sm107_bi_owner,
             _sm107_bi_quad_owner,
             _sm107_bi_swap_owner,
@@ -2999,7 +3006,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     target_error = dsl_target_error()
     if target_error is not None:
         return target_error
-    arch_error = cutedsl_arch_requirement_error(cc)
+    arch_error = cutedsl_arch_requirement_error(cc) or cutedsl_compiler_requirement_error(cc)
     if arch_error is not None:
         return arch_error
     if capabilities.d_pad_multiple and (facts.d_qk, facts.d_v) not in capabilities.d_shapes:
@@ -3074,6 +3081,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         for name, tensor in (("Q", facts.q_t), ("K", facts.k_t), ("V", facts.v_t), ("O", facts.o_t)):
             if facts.has_paged_kv and name in ("K", "V"):
                 continue  # Native pool layout/alignment is checked by declaration_check.
+            if tensor is None:  # a facts record built without port tensors (a placement probe, a standalone caller)
+                return f"SM80 THD forward needs the {name} tensor to check its layout"
             reason = forward_thd_layout_mismatch(name, tensor.get_dim(), tensor.get_stride())
             if reason is not None:
                 return reason
@@ -4179,13 +4188,13 @@ def _sm100_d256_specs():
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
         kv_descales=frozenset({"tensor"}),
     )
-    # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
-    # _sm100_bi_lookahead_owner.mismatch holds the rest.
+    # The class's D256 placement on the lookahead pair over dense, THD or paged layouts: fused, or under dense queries one
+    # absolute chunk per CTA pair (KV_CHUNK_SPLIT); _sm100_bi_lookahead_owner.mismatch holds the rest.
     bi_lookahead = replace(
         lookahead,
         implementation=_sm100_bi_lookahead_owner.NAME,
-        split_kv_supported=False,
-        split_d_shapes=frozenset(),
+        split_kv_supported=True,
+        split_d_shapes=frozenset({(256, 256)}),
         zero_scale=False,  # the class needs a positive scale
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
@@ -5697,6 +5706,27 @@ def _sm80_spec() -> EngineSpec:
     )
 
 
+def _sm80_later_parts_spec() -> EngineSpec:
+    """The SM80 half bodies compiled for a later part: the SM80 row's contract and kernel rules (``sm_lo`` stays 80) on
+    cc 9.0, 10.0, 10.3, 10.7, 12.0 and 12.1, one row for the three bodies. It lists after every row written for the part."""
+    from cudnn.sdpa.native_sm80 import SM80_FORWARD_LATER_PARTS, graph_mismatch
+
+    def part_and_graph_mismatch(facts, version=None):
+        if facts.device_cc is None or tuple(facts.device_cc) not in SM80_FORWARD_LATER_PARTS:
+            return "sdpa_fwd_prefill_sm80_later_parts requires cc 9.0, 10.0, 10.3, 10.7, 12.0 or 12.1"
+        return graph_mismatch(facts, version)
+
+    capabilities = replace(
+        _sm80_spec().capabilities,
+        sm_extra=frozenset(major * 10 + minor for major, minor in SM80_FORWARD_LATER_PARTS),
+        delegated_exact=frozenset(),
+        declaration_check=part_and_graph_mismatch,
+        dynamic_scale=False,  # a runtime attn_scale stays with the rows written for the part
+        dense_cu_seq_len=False,  # the dense cumulative-length read mode has run on the SM80 row's parts only
+    )
+    return EngineSpec(name="sdpa_fwd_prefill_sm80_later_parts", capabilities=capabilities, lower=partial(lower_dsl_prefill, api_type=_SM80_LATER_PARTS))
+
+
 def _sm80_explicit_spec(implementation: str, host_lower) -> EngineSpec:
     """An SM80 half body on the eight-aligned head dims its flavor envelopes cover; shared graph binding and launch."""
     legacy = _sm80_spec()
@@ -6242,7 +6272,7 @@ def lower_dsl_prefill(
     api._selected_kernel = selected_kernel
     # Per-key K / V scales are bound by the graph's side-scale binding; the SM90 stand-alone execute() has no operand for them.
     api._graph_binds_kv_scale_th = bool(facts.kv_descale_token_head)
-    if facts.thd and lowering_row_name == "sdpa_fwd_prefill_sm80":
+    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
         # Graph carriers expose raw storage; the declaration owns the sink's
         # head pitch, independently of the carrier's observed dimensions.
         api._thd_sink_stride = int(facts.sink_t.get_stride()[1]) if facts.has_sink else None
@@ -6252,7 +6282,7 @@ def lower_dsl_prefill(
             for i, t in enumerate((facts.q_t, facts.k_t, facts.v_t, facts.o_t, facts.stats_t))
         )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
-    if facts.thd and lowering_row_name == "sdpa_fwd_prefill_sm80":
+    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
         # Variant-pack buffers may be flat or capacity-shaped; the graph's
         # Stats descriptor, rather than the carrier's shape, owns the packing.
         api._thd_lse_raw_storage = True
@@ -6262,6 +6292,7 @@ def lower_dsl_prefill(
     if (
         (
             facts.thd
+            and lowering_row_name not in SM80_KERNEL_ROWS  # the SM80 bodies sample the offsets themselves, on every part
             and not getattr(api, "thd_decode_leg", False)
             and facts.epilogue_gate_t is None
             and (facts.device_cc in _THD_ORIGIN_CCS or (facts.device_cc == (10, 7) and facts.d_qk == 128 and not (facts.is_fp8 or facts.is_mxfp8)))
@@ -7050,8 +7081,6 @@ def _sm90_spec() -> EngineSpec:
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
             zero_scale=True,
-            # Only the multi-Q owner enables a runtime attn_scale for nonpaged THD.
-            dynamic_scale=False,
             sm_lo=90,
             sm_hi=90,
             phase="prefill",
@@ -7178,7 +7207,6 @@ def _sm90_specs():
                 split_d_shapes=shapes if owner is _sm90_d192_128_owner else capabilities.split_d_shapes,
                 # The multi-Q owner checks dense and pinned THD shapes separately.
                 thd=owner is _sm90_d128_owner,
-                dynamic_scale=owner is _sm90_d128_owner,
                 cu_seq_len=owner is _sm90_d128_owner,
                 right_band_widening=False,
                 swa=False,
@@ -7244,7 +7272,6 @@ def _sm90_specs():
         implementation=_sm90_d128_fp8_owner.NAME,
         band=None,
         thd_band=None,
-        dynamic_scale=False,
         right_band_widening=False,
         swa=False,
         sink=False,
@@ -7312,6 +7339,7 @@ ENGINE_SPECS = (
     _sm80_d256_kv_prefetch_spec(),
     _sm80_wide_cooperative_spec(),
     *_sm90_specs(),
+    _sm80_later_parts_spec(),
 )
 
 __all__ = ["Capabilities", "EngineSpec", "ENGINE_SPECS", "SdpaFwdKnobs", "analyze_for", "build", "engine_name", "mismatch"]

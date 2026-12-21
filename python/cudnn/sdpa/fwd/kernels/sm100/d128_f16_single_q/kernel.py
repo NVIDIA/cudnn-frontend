@@ -304,7 +304,7 @@ from cudnn.sdpa.fwd.kernels.thd_origins import (
     origin_map_ptr,
     build_thd_origins,
 )
-from cudnn.sdpa.fwd.kernels._thd_split_host import host as _host_thd_split, compile_host as _compile_thd_split_host
+from cudnn.sdpa.fwd.kernels._thd_split_host import host_independent_kv as _host_thd_split, compile_host as _compile_thd_split_host
 
 _TENSOR_MAP_QWORDS = TENSOR_MAP_QWORDS
 
@@ -3164,11 +3164,7 @@ def _softmax_kv_body_bi_quad(
 
 
 _SKIP_DEAD_Q_WARPS = (
-    CFG.PAGED_KV
-    and CFG.PACK_GQA
-    and CFG.TILE_K == 128
-    and CFG.TILE_O == 128
-    and (not CFG.THD_VARLEN or (bool(CFG.BOTTOM_RIGHT) and 32 % HEADS_PER_TILE == 0))
+    CFG.PAGED_KV and CFG.PACK_GQA and CFG.TILE_K == 128 and CFG.TILE_O == 128 and (not CFG.THD_VARLEN or (bool(CFG.BOTTOM_RIGHT) and 32 % HEADS_PER_TILE == 0))
 )
 _softmax_step = (
     _softmax_kv_body_bi_quad if BI_QUAD else _softmax_kv_body_quad if QUAD_MERGE else (_softmax_kv_body if _SKIP_DEAD_Q_WARPS else _softmax_kv_body_full)
@@ -4456,9 +4452,9 @@ def _launch(
         _kernel(*_k_pos, **_k_kw).launch(
             grid=grid_shape,
             block=[CFG.THREADS_PER_CTA, 1, 1],
-            cluster=(splits_val, cutlass.Int32(1), cutlass.Int32(1))
-            if cutlass.const_expr(CFG.THD_VARLEN)
-            else (cutlass.Int32(1), cutlass.Int32(1), splits_val),
+            cluster=(
+                (splits_val, cutlass.Int32(1), cutlass.Int32(1)) if cutlass.const_expr(CFG.THD_VARLEN) else (cutlass.Int32(1), cutlass.Int32(1), splits_val)
+            ),
             stream=stream,
             use_pdl=use_pdl,
         )
@@ -4507,6 +4503,8 @@ def _host_chain(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4527,7 +4525,6 @@ def _host_chain(
     split_pitch=None,
     split_count_ptr=None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    v_paged_hnd: cutlass.Constexpr = None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
 
@@ -4585,6 +4582,7 @@ def _host_chain(
         block_table_ptr=block_table_ptr,
         block_table_v_ptr=block_table_v_ptr,
         table_strides=table_strides,
+        table_v_strides=table_v_strides,
         n_pages=n_pages,
         stats_planes=2 if BI and SPLIT_KV > 1 else 1,
     )
@@ -4656,7 +4654,7 @@ def _host_chain(
             cute.make_tensor(split_count_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(DEVICE_SPLIT and split_count_ptr is not None) else None
         ),
         use_pdl=use_pdl,
-        v_paged_hnd=paged_hnd if cutlass.const_expr(v_paged_hnd is None) else v_paged_hnd,
+        v_paged_hnd=paged_hnd if cutlass.const_expr(paged_v_hnd is None) else paged_v_hnd,
     )
 
 
@@ -4695,6 +4693,8 @@ def _host(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4708,7 +4708,6 @@ def _host(
     final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    v_paged_hnd: cutlass.Constexpr = None,
 ) -> None:
     """The plain host entry: :func:`_host_chain` without a key mask."""
     _host_chain(
@@ -4758,7 +4757,8 @@ def _host(
         final_lse_strides=final_lse_strides,
         stream=stream,
         use_pdl=use_pdl,
-        v_paged_hnd=v_paged_hnd,
+        paged_v_hnd=paged_v_hnd,
+        table_v_strides=table_v_strides,
     )
 
 
@@ -4797,6 +4797,8 @@ def _host_dsm_rt(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4807,7 +4809,6 @@ def _host_dsm_rt(
     n_splits: cutlass.Int32 = 2,
     stream: _cuda_driver.CUstream = None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    v_paged_hnd: cutlass.Constexpr = None,
 ) -> None:
     """DSM Cluster host entry with runtime cluster width ``n_splits`` (shared across all cluster sizes 2..16)."""
     _host_chain(
@@ -4854,7 +4855,8 @@ def _host_dsm_rt(
         n_splits=n_splits,
         stream=stream,
         use_pdl=use_pdl,
-        v_paged_hnd=v_paged_hnd,
+        paged_v_hnd=paged_v_hnd,
+        table_v_strides=table_v_strides,
     )
 
 
@@ -4895,12 +4897,13 @@ def _host_key_mask(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
     stream: _cuda_driver.CUstream = None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    v_paged_hnd: cutlass.Constexpr = None,
 ) -> None:
     """The KEY_MASK host entry: the key_mask pointer (uint32 words) and its (batch, row) element strides follow the
     ragged-Q slots."""
@@ -4945,7 +4948,8 @@ def _host_key_mask(
         key_mask_ptr=key_mask_ptr,
         key_mask_strides=key_mask_strides,
         use_pdl=use_pdl,
-        v_paged_hnd=v_paged_hnd,
+        paged_v_hnd=paged_v_hnd,
+        table_v_strides=table_v_strides,
     )
 
 
@@ -4984,6 +4988,8 @@ def _host_split(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4993,7 +4999,6 @@ def _host_split(
     split_sm_count: cutlass.Int32 = None,
     split_pitch: cutlass.Int32 = None,
     split_count_ptr: Optional[cute.Pointer] = None,
-    v_paged_hnd: cutlass.Constexpr = None,
 ) -> None:
     """The packed-split host entry with the runtime KV split count (``PARAMS.runtime_split``); no key mask or K/V scale
     pointers (``_validate_params`` refuses those with ``runtime_split``)."""
@@ -5031,8 +5036,8 @@ def _host_split(
         lse_kind,
         paged_hnd,
         ragged_q_i64,
-        thd_origin_ptrs,
-        thd_origin_specs,
+        thd_origin_ptrs=thd_origin_ptrs,
+        thd_origin_specs=thd_origin_specs,
         o_scale=o_scale,
         stream=stream,
         n_splits=n_splits,
@@ -5040,7 +5045,8 @@ def _host_split(
         split_sm_count=split_sm_count,
         split_pitch=split_pitch,
         split_count_ptr=split_count_ptr,
-        v_paged_hnd=v_paged_hnd,
+        paged_v_hnd=paged_v_hnd,
+        table_v_strides=table_v_strides,
     )
 
 
@@ -5060,7 +5066,7 @@ def compile_thd_split(
     has_lse: bool = True,
     lse_kind: str = "head",
     paged_hnd: bool = False,
-    v_paged_hnd: Optional[bool] = None,
+    paged_v_hnd: Optional[bool] = None,
     has_sink: bool = False,
     thd_origin_specs=None,
     use_pdl: bool = False,
@@ -5076,8 +5082,8 @@ def compile_thd_split(
         raise ValueError("packed split requires D64, D128, or unpacked nonpaged D192 THD")
     if thd_origin_specs is not None and not (CFG.TILE_O in (64, 128) and thd_origin_specs[0] is not None):
         raise ValueError("physical split origins require D64/D128 or nonpaged D192 with Q offsets")
-    if v_paged_hnd is not None and bool(v_paged_hnd) == bool(paged_hnd):
-        v_paged_hnd = None
+    if paged_v_hnd is None:
+        paged_v_hnd = paged_hnd
     cache_key = _template_key(globals(), locals(), "compile_thd_split")
     if has_sink and not (CFG.TILE_K == CFG.TILE_O == 128 and PAGED_KV and not CFG.HAS_SINK):
         raise ValueError("packed split sinks require sink-free D128 paged partials")
@@ -5089,7 +5095,7 @@ def compile_thd_split(
         has_lse=has_lse,
         lse_kind=lse_kind,
         paged_hnd=paged_hnd,
-        v_paged_hnd=v_paged_hnd,
+        paged_v_hnd=paged_v_hnd,
         ragged_q_slots=True,
         has_sink=has_sink,
         thd_origin_specs=thd_origin_specs,
@@ -5274,7 +5280,8 @@ def compile(  # noqa: A001
         thd_origin_specs=thd_origin_specs,
         o_scale=cutlass.Float32(1.0) if O_SCALE else None,
         use_pdl=bool(use_pdl),
-        v_paged_hnd=paged_v_hnd,
+        table_v_strides=(cutlass.Int64(0),) * 2 if PAGED_KV else None,
+        paged_v_hnd=paged_v_hnd,
         **(
             {}
             if has_key_mask

@@ -65,6 +65,12 @@ def mismatch(facts, knobs):
         v_hnd = facts.v_t.get_stride()[2] < facts.v_t.get_stride()[1]
         if k_hnd != v_hnd:
             return "half multi-Q requires matching K and V paged pool layouts (NHD or HND)"
+    if facts.has_paged_kv and facts.paged_k_table_t is not None and facts.paged_v_table_t is not None:
+        # The multi-Q host binds a single (batch, page) stride pair for both page tables.
+        k_stride = tuple(facts.paged_k_table_t.get_stride())[::2]
+        v_stride = tuple(facts.paged_v_table_t.get_stride())[::2]
+        if k_stride != v_stride:
+            return f"half multi-Q requires matching K and V page table strides, got {k_stride} and {v_stride}"
     if facts.thd and knobs is not None and (knobs.split_kv or 1) > 1:
         return "THD split-KV requires the single-Q implementation"
     if knobs is not None and (knobs.cga not in (None, 1, 2) or knobs.tile_m not in (None, 128)):
