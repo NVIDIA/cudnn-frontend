@@ -1213,7 +1213,7 @@ class AttentionPromptStages(_Reference):
     judged with beside the branch and the rows of the cache (``tie_out``: ``attention_block_extend``)."""
 
     entry = "torch_ref.attention_prompt with its stages"
-    returns_chain = True  # the branch and the cache rows a call leaves are the chain's, byte for byte: a held pass goes on with them
+    returns_chain = True  # the branch a call returns and the cache rows it leaves are the chain's, byte for byte: a held pass goes on with them
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     state_args = (5,)
     terms = None

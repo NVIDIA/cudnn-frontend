@@ -2158,9 +2158,12 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
 
     model = QwenDense()
     passes = model.pass_model()
+    # the rows this test is written on: by itself a pass of 65 rows runs the MLP's down multiply and the head on the decode step's kernel rows too,
+    # and the entry of the head's quantise states its launches from a device; they are selected on their chains by name (their own tests hold them)
+    on_chains = {"mlp.down": "torch_ref.linear", "output_head.quantize": "torch_ref.quantize", "output_head": "torch_ref.linear"}
     # the norm of a pass on its chain for this test: its row is not this module's, and the launch facts of its row are read from the built entry
-    on_chain = {"add_norm_quantize": "torch_ref.add_norm_quantize"}
-    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", on_chain, model=passes, source=passes.table_source)
+    on_chains["add_norm_quantize"] = "torch_ref.add_norm_quantize"
+    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", on_chains, model=passes, source=passes.table_source)
     sites = census.expected(resolved, passes, 65)
     on_block = [site for site in sites if site.block == "attention.prompt"]
     on_op = [site for site in sites if site.block == "linear_attention.prompt"]

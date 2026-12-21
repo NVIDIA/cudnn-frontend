@@ -232,20 +232,24 @@ def _passes(sequences, cases, layers=LAYERS, which=""):
     stack ``fe-entries`` and through decode steps of the reference stack, on one load, in a fresh interpreter (the
     program of the recurrence's cells, which names no block of its own): the run's lines."""
     key = f"model sample qwen_dense prompt pass, the norms on the decode entry, {sequences} sequence{'s' if sequences > 1 else ''}{which}, stack fe-entries"
+    # the program counts the kernel rows of the plans of its passes by the rule of that module (``op.KERNEL_ROWS``), as its cells have it
     fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=op.LONGEST, row_or_skip=_row_or_skip("[op]"))
-    return area._program(op.PASS_PROGRAM, "[op]", key, "run of prompt passes with the norms on the decode entry", **fields)
+    return area._program(op.PASS_PROGRAM, "[op]", key, "run of prompt passes with the norms on the decode entry", kernel_rows=op.KERNEL_ROWS, **fields)
 
 
 def _judged_rows(out, rows, linear=True):
     """The count of kernel rows a pass of ``rows`` rows of a run is judged in, as the cells of the prompt route take it
     (``area._pass_judged_rows``), read from the run's own table of a pass: the norm's row, the recurrence's, the gated
-    attention block where the table names it for the attention layer, and the in-projection's in a pass of up to 32
-    rows.  ``linear``: the model has a linear-attention layer.  One without it calls neither the recurrence nor its
-    projections: the table still names their rows, and no call is judged in them."""
+    attention block where the table names it for the attention layer, the blocks of the MLP and of the head the table
+    names on a kernel row (``area._pass_rows_behind``), and the two rows that end below a full pass: the in-projection's
+    in a pass of up to 32 rows and the MLP's gate / up's in one of up to 64.  ``linear``: the model has a linear-attention
+    layer.  One without it calls neither the recurrence nor its projections: the table still names their rows, and no
+    call is judged in them."""
     lines = out.splitlines()
     on_rows = tuple(block for block in area._pass_kernel_rows(lines) if linear or block != area.PASS_KERNEL_BLOCK)
     assert BLOCK in on_rows, f"the run's table of a pass names the row of the norm's entry; its kernel rows: {on_rows}"
-    return area._pass_judged_rows(on_rows, area._pass_has_the_library_row(lines), "fe-entries", rows, area._pass_has_the_block(lines))
+    behind = area._pass_rows_behind(lines)
+    return area._pass_judged_rows(on_rows, area._pass_has_the_library_row(lines), "fe-entries", rows, area._pass_has_the_block(lines), behind)
 
 
 def _a_pass_holds(out, sequences, calls, layers, linear=True):
@@ -289,9 +293,10 @@ def _a_pass_holds(out, sequences, calls, layers, linear=True):
 @pytest.mark.L0
 def test_a_prompt_pass_of_one_sequence_runs_its_norms_on_the_decode_entry():
     """One sequence, a prompt of 2 tokens -- the smallest pass -- and one of 1,024: each one pass of four layers, nine calls of
-    the entry at five of its six sites, beside the recurrence on its operation and the attention layer on the gated
-    attention block -- and, in the pass of 2 rows, beside the in-projection on the decode step's row, which a pass of up
-    to 32 rows has.  The count of kernel rows is the plan's of each pass, read from the run's own table (``_judged_rows``)."""
+    the entry at five of its six sites, beside the recurrence on its operation, the attention layer on the gated
+    attention block and the head's quantise on its entry -- and, in the pass of 2 rows, beside the in-projection and the
+    MLP's gate / up on the decode step's rows, which a pass of up to 32 rows and one of up to 64 have.  The count of
+    kernel rows is the plan's of each pass, read from the run's own table (``_judged_rows``)."""
     cases = [[2], [1024]]
     out = _passes(1, cases)
     assert f"the row of {BLOCK}: {KEY}, band {BAND}, form (('PDL', True), ('PDL_RELEASE', True))" in out, "the step's row, in the step's launch form"
@@ -316,8 +321,9 @@ def test_a_prompt_pass_of_four_sequences_runs_its_norms_on_the_decode_entry():
 def test_the_first_norm_of_a_model_that_starts_with_an_attention_layer_is_the_sixth_form():
     """A model of one layer, an attention layer: its first norm starts the residual stream at the site of an attention layer
     -- the form no pass of the published order calls.  Three calls of the entry a pass; the model calls neither the
-    recurrence nor its projections, so the only other kernel row judged is the gated attention block, where the run's
-    table names it for that layer."""
+    recurrence nor its projections, so the other kernel rows judged are the gated attention block, where the run's
+    table names it for that layer, the head's quantise entry and, in these passes of up to 64 rows, the MLP's gate / up
+    entry."""
     cases = [[2], [64]]
     out = _passes(1, cases, layers=1, which=", one attention layer")
     frost_routing.measured(
@@ -334,7 +340,7 @@ def test_the_longest_prompt_pass_with_its_norms_on_the_decode_entry_is_held_to_p
     are gated byte for byte, and the entry is judged inside the band of its row and the cosine bar at every norm of
     the one pass and of the eight -- nine calls and seventy-two."""
     key = "model sample qwen_dense prompt pass, the norms on the decode entry, the longest pass against smaller passes, 1 sequence, stack fe-entries"
-    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"))
+    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"), kernel_rows=op.KERNEL_ROWS)
     out = area._program(op.SIZES_PROGRAM, "[op]", key, "run of the longest prompt pass against smaller passes, the norms on the decode entry", **fields)
     lines = out.splitlines()
     found = re.search(r"^\[op\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE)

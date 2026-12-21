@@ -54,6 +54,9 @@ ENTRY_KEY, LIBRARY_KEY, CHAIN_KEY = "fe.fp8_projection_decode", "flashinfer.bmm_
 BAND = "bf16_rounding"
 BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
 LAST_ROWS = 32  # the last row count of the in-projection's row
+#: the blocks of the MLP and of the head, which have kernel rows of a pass of their own (``test_model_samples_prompt_mlp_head.py``):
+#: where a test of this module states the whole list of what serves a pass, they are held to their chains
+BEHIND = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -165,6 +168,7 @@ def _judged(checks, block):
 
 
 # ---------------------------------------------------------------------- the rows
+@pytest.mark.cpu_only_test
 def test_the_rows_of_the_projections_and_where_they_serve():
     """The first row of each projection of a pass is the decode step's own row -- key, band, form, call sites, widths,
     stacks -- on compute capability 10.0 alone, the class it has run on at the rows of a pass, from two rows up to the
@@ -219,6 +223,7 @@ def test_the_rows_of_the_projections_and_where_they_serve():
     assert selected(IN, (10, 0), 1, 2, "native", model=tiny) == selected(OUT, (10, 0), 1, 2, "native", model=tiny) == CHAIN_KEY
 
 
+@pytest.mark.cpu_only_test
 def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
     """A dry plan of a pass of the published model on compute capability 10.0.  On the stack ``native`` a pass of 32 rows
     has both projections on their adapters and a pass of 8,192 rows the out-projection alone; what a run says of its
@@ -234,8 +239,8 @@ def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
 
     passes = QwenDense().pass_model()
     table = configs.PROMPT_PROVIDERS
-    # the linear-attention block and the attention layer on their chains: their rows are not this module's
-    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", ATTENTION: "torch_ref.attention_prompt"}
+    # the linear-attention block, the attention layer, the MLP and the head on their chains: their rows are not this module's
+    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", ATTENTION: "torch_ref.attention_prompt", **{block: table[block][-1].key for block in BEHIND}}
     on_chain["add_norm_quantize"] = "torch_ref.add_norm_quantize"  # nor is the row of the norm of a pass: on its chain too
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
@@ -287,6 +292,7 @@ def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
 
 
 # ---------------------------------------------------------------------- the checks of a pass
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_pass_with_the_rows():
     """``tie_out.prompt_checks`` on a session whose passes run the rows.  The seven lines are of a held pass: each row is
     called at every linear-attention layer and judged against its twin -- the chain -- on the same operands, the
@@ -348,6 +354,7 @@ def _a_row_half_larger(key, out):
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block, key", [(IN, ENTRY_KEY), (OUT, LIBRARY_KEY)], ids=["in-projection", "out-projection"])
 def test_a_distance_inside_the_band_passes_and_one_beyond_it_fails_the_line_of_the_row(block, key):
     """A row whose results are one bf16 value off the twin's in one element of every row is inside its band: its line
@@ -376,6 +383,7 @@ def test_a_distance_inside_the_band_passes_and_one_beyond_it_fails_the_line_of_t
     assert _judged(beyond, block)[0].endswith(f"[band: {BAND}]  FAIL") and _judged(beyond, other)[0].endswith(f"[band: {BAND}]  PASS")
 
 
+@pytest.mark.cpu_only_test
 def test_the_bars_of_a_row_wise_block_of_a_pass():
     """The bars on their own (``tie_out._judge_rows``): every row of every bf16 output of a call against the same row of
     the twin's, in fp64.  The smallest cosine of a row is gated above 0.999: where it holds it leaves the verdict of
@@ -452,6 +460,7 @@ def test_the_bars_of_a_row_wise_block_of_a_pass():
 
 
 # ---------------------------------------------------------------------- a part behind a step's override
+@pytest.mark.cpu_only_test
 def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_the_full_chunk(monkeypatch):
     """A step's override of the in-projection (``--provider projection.fp8.in=torch_ref.linear``) selects no row of a
     pass, and it takes the block's 8-bit codes out of what the load keeps: no plan the load is planned with multiplies
@@ -505,6 +514,7 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
     assert keys(other.pass_plan(26)) == (ENTRY_KEY, LIBRARY_KEY), "an override of the step's out-projection moves no row of a part"
 
 
+@pytest.mark.cpu_only_test
 def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds_no_codes_for_is_asked(monkeypatch):
     """The merge rule ``own_scale`` keeps one scale per weight row, which ``cudnn.Fp8ProjectionDecode`` does not take: a
     session with it names another row for the step's in-projection (``projection.fp8.in=cublas.bf16_dequantized``).
@@ -553,6 +563,7 @@ def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds
 
 
 # ---------------------------------------------------------------------- what served the passes of a prompt
+@pytest.mark.cpu_only_test
 def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
     """The in-projection has a row for 2 to 32 rows of a pass and its chain above them.  The full chunk's plan -- the table
     of a pass a run prints before the load, ``Session.pass_blocks`` -- therefore names the chain, and a prompt of 26
@@ -566,8 +577,7 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
     import types
 
     from model_samples import Session, TextIO, blocks, loop
-    from model_samples.qwen_dense import QwenDense
-    from model_samples.qwen_dense import configs
+    from model_samples.qwen_dense import QwenDense, configs
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
@@ -576,6 +586,8 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
     monkeypatch.setitem(configs.PROMPT_PROVIDERS, "add_norm_quantize", configs.PROMPT_PROVIDERS["add_norm_quantize"][-1:])
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
+    for block in BEHIND:  # the MLP and the head on their chains: their rows are not this module's, and its lists are whole
+        monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, configs.PROMPT_PROVIDERS[block][-1:])
 
     def loaded(stack, sequences=1, **more):
         session = Session(full, text, sequences=sequences, stack=stack, device="cuda:0", capacity=600, **{"prefill": ROUTE, **more})
@@ -633,6 +645,7 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
 
 
 # ---------------------------------------------------------------------- the lines of the rows as the table renders them
+@pytest.mark.cpu_only_test
 def test_the_table_renders_the_row_of_that_pass_for_each_projection():
     """The lines of the two rows as the table renders them for a README (``configs.readme_table``): a pass of 32 rows on
     the stack ``native`` and compute capability 10.0 shows both, a pass of 64 rows the out-projection's alone -- a

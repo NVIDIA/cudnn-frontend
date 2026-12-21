@@ -491,9 +491,11 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     ), "the plan of a pass names the block on the classes of this module's list"
     on_rows, with_library = area._pass_kernel_rows(lines), area._pass_has_the_library_row(lines)  # the norm's and the recurrence's rows, the library's
     assert with_row == (area.PASS_KERNEL_BLOCK in on_rows), "one table of a pass, read twice"
-    # the count of the plan of a pass, as the cells of the route take it (``_pass_judged_rows``): the same at both sizes, neither has the in-projection's row
-    rows = area._pass_judged_rows(on_rows, with_library, "native", 8192, on_the_block)
-    assert rows == area._pass_judged_rows(on_rows, with_library, "native", 1024, on_the_block), "the plans of the two sizes have the same kernel rows"
+    behind = area._pass_rows_behind(lines)  # ... and the MLP's and the head's blocks on the decode step's kernel rows, at both sizes
+    # the count of the plan of a pass, as the cells of the route take it (``_pass_judged_rows``): the same at both sizes, neither has the
+    # in-projection's row or the gate / up's
+    rows = area._pass_judged_rows(on_rows, with_library, "native", 8192, on_the_block, behind)
+    assert rows == area._pass_judged_rows(on_rows, with_library, "native", 1024, on_the_block, behind), "the plans of the two sizes have the same kernel rows"
     of_sides = [line for line in lines if line.startswith("  blocks of a pass  ")]
     handed = [line for line in lines if line.startswith("  hand-over  ")]
     if rows:

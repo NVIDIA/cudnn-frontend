@@ -206,6 +206,7 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     from model_samples.blocks import DeviceFacts
     from model_samples.providers import fe
     from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.qwen_dense.model import PASS_HEAD
 
     rows = configs.PROMPT_PROVIDERS[BLOCK]
     step = [row for row in configs.PROVIDERS[BLOCK] if not row.fallback]
@@ -220,13 +221,18 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     assert row.serves == f"rows 2-{configs.PASS_ROWS:,}" and row.fallback == "" and row.measured == () and row.batch_invariant == ()
     assert step.rows[1] < configs.PASS_ROWS, "the step's row ends below a full pass: the ceiling of the pass row is its own"
     assert providers.factories()[KEY] is fe.AddNormQuantDecodeBlock
-    # every kernel row of a pass that is a row of the step keeps the step row's own range from two rows on; the norm alone is lifted
+    # every kernel row of a pass that is a row of the step keeps the step row's own range from two rows on -- of a block with one row
+    # per token tile, the step's row of the same form --; the norm alone is lifted.  The blocks of the head are called with one row
+    # per sequence, never with the rows of the pass: their rows start at the step's one row and end at or below the step's end
     for block, pass_rows in configs.PROMPT_PROVIDERS.items():
-        of_step = {r.key: r for r in configs.PROVIDERS.get(block, []) if not r.fallback}
+        of_step = {(r.key, r.form): r for r in configs.PROVIDERS.get(block, []) if not r.fallback}
         for r in pass_rows:
-            if r.key in of_step and r.band != "same" and block != BLOCK:
-                low, high = of_step[r.key].rows
-                assert r.rows == (max(2, low), min(high or configs.PASS_ROWS, configs.PASS_ROWS)), (block, r.key)
+            if (r.key, r.form) in of_step and r.band != "same" and block != BLOCK:
+                low, high = of_step[r.key, r.form].rows
+                if block in PASS_HEAD:
+                    assert r.rows[0] == low == 1 and r.rows[1] <= (high or configs.PASS_ROWS), (block, r.key)
+                else:
+                    assert r.rows == (max(2, low), min(high or configs.PASS_ROWS, configs.PASS_ROWS)), (block, r.key)
 
     published, tiny = QwenDense().pass_model(), _tiny_model().pass_model()
 
