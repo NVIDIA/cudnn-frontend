@@ -1485,7 +1485,8 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     request = SimpleNamespace(
         token_count=1,
         activation=quantize_mxfp8(torch.zeros((1, hidden))),
-        topk_idx=torch.zeros((1, top_k), dtype=torch.int32),
+        topk_idx=torch.arange(top_k, dtype=torch.int64).view(1, top_k),
+        expert_ids_checked=False,
         topk_weights=torch.ones((1, top_k), dtype=torch.float32),
     )
     resources = SimpleNamespace(
@@ -1496,6 +1497,8 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
 
     adapter = Mxfp8InputAdapter(MoeEpFc1WeightLayout.GATE_THEN_UP)
     monkeypatch.setattr(adapter, "_prepare_weights", lambda *_: weights)
+    # Staging a trusted Int64 route must not read device values back to the host.
+    monkeypatch.setattr(torch.Tensor, "item", lambda self: pytest.fail("unexpected scalar read"))
 
     launch = adapter.stage(
         request,
@@ -1511,6 +1514,7 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
         col_quant_sf_elements=0,
     )
 
+    assert torch.equal(launch.topk_indices[:1], request.topk_idx.int())
     assert launch.activation_sf.shape == (capacity, 16)
     assert launch.activation_sf.data_ptr() == symmetric["activation_scale"].data_ptr()
     assert launch.overflow_ok is not None

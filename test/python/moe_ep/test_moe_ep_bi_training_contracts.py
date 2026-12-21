@@ -80,6 +80,90 @@ def test_bi_failed_prepare_keeps_workspace_for_close_retry(monkeypatch):
     runtime.close.assert_called_once()
 
 
+def test_bi_inference_retries_request_preflight_after_pack_failure(monkeypatch):
+    from cudnn.moe_ep import _validation
+    from cudnn.moe_ep._megamoe_backend import _bi_forward as bi
+
+    dist = torch.distributed
+    group = Mock(spec=dist.ProcessGroup, bound_device_id=None)
+    config = _config(MoeFormat.BF16)
+    config = replace(config, parallel=replace(config.parallel, ep_group=group))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, index: index)
+    messages = []
+
+    def gather(output, value, *, group):
+        messages.append(value)
+        output[:] = [value, None]  # Only rank 0 fails. The peer reports success.
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(_validation, "_tensor_device", lambda tensor: torch.device("cuda", 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: Mock(cuda_stream=0))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+
+    # Use CPU storage for real weight packing and input staging.
+    launch = Mock()
+
+    def prepare_plan(plan):
+        plan.kernel = Mock(get_workspace_sizes=lambda: (4, 4))
+        plan.quantize = plan.peer = None
+        plan.run = launch
+        plan._event = Mock()
+        requirements = plan._requirements()
+        plan.local = {r.name: torch.zeros(r.nbytes, dtype=torch.uint8) for r in requirements.local_regions}
+        plan.symmetric = {r.name: torch.zeros(r.nbytes, dtype=torch.uint8) for r in requirements.symmetric_regions}
+        plan.output = plan.symmetric["output"].view(torch.bfloat16).view(plan.capacity, plan.hidden)
+
+    monkeypatch.setattr(bi._ForwardPlan, "prepare", prepare_plan)
+    x = torch.zeros(1, 512, dtype=torch.bfloat16)
+    w1 = torch.zeros(1, 512, 1024, dtype=torch.bfloat16)
+    w2 = torch.zeros(1, 512, 512, dtype=torch.bfloat16)
+    routes = (torch.tensor([[0, 1]]), torch.ones(1, 2))
+
+    with MoeEp(config) as op:
+        with monkeypatch.context() as fault, pytest.raises(ValueError, match="first pack failed"):
+            fault.setattr(bi.BiWeights, "prepare", Mock(side_effect=ValueError("first pack failed")))
+            op(x, w1, w2, *routes)
+        assert messages[-1].message == "first pack failed"
+
+        messages.clear()
+        with pytest.raises(ValueError, match="fc1_weight"):
+            op(x, w1[:0], w2, *routes)
+        assert messages and "fc1_weight" in messages[-1].message
+        launch.assert_not_called()
+
+        prepare = bi.BiWeights.prepare
+        monkeypatch.setattr(bi.BiWeights, "prepare", lambda self, request: prepare(self, replace(request, device=x.device)))
+        messages.clear()
+        op(x, w1, w2, *routes)
+        assert messages
+        launch.assert_called_once()
+
+        messages.clear()
+        op(x, w1, w2, *routes)
+        assert launch.call_count == 2
+        assert not messages
+
+        # The tensor object and version can survive a storage replacement.
+        torch.utils.swap_tensors(routes[0], torch.tensor([[-1, 1]]))
+        with pytest.raises(ValueError, match="topk_idx"):
+            op(x, w1, w2, *routes)
+
+        # Capture skips device-value reads. The next eager call must still
+        # validate a routing tensor first seen during capture.
+        bad_ids = -torch.ones_like(routes[0])
+        with monkeypatch.context() as capture:
+            capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            op(x, w1, w2, bad_ids, routes[1])
+        with pytest.raises(ValueError, match="topk_idx"):
+            op(x, w1, w2, bad_ids, routes[1])
+
+
 def test_bf16_training_rejects_discrete_weights_and_combined_wgrad():
     config = _config(MoeFormat.BF16)
     with MoeEp(config) as op, pytest.raises(NotImplementedError, match="enable_combine_wgrad"):

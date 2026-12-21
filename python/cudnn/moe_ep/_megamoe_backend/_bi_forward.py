@@ -40,7 +40,7 @@ class _ForwardPlan:
         self._runtime = None
         self._workspace = None
         self._event = None
-        self._ep_launch_ready = config.topology.ep_size == 1
+        self.ep_launch_ready = config.topology.ep_size == 1
         public = config.public_config
         self.capacity = public.parallel.max_tokens_per_rank
         self.hidden = public.model.hidden_size
@@ -129,7 +129,8 @@ class _ForwardPlan:
         if any(other != signature for other in signatures):
             raise RuntimeError("MoeEp forward configuration and workspace must match on every expert-parallel rank")
         self._runtime = get_runtime_manager().acquire(self.config, self.device)
-        self._workspace = WorkspaceOwner(requirements, self._runtime)
+        with preflight("MegaMoE workspace layout"):
+            self._workspace = WorkspaceOwner(requirements, self._runtime)
         self._workspace.allocate_collectively(preflight)
         with preflight("MegaMoE workspace setup"):
             views = self._workspace.views(self.capacity)
@@ -197,7 +198,7 @@ class _ForwardPlan:
 
         current = torch.cuda.current_stream(self.device)
         capturing = torch.cuda.is_current_stream_capturing()
-        if capturing and not self._ep_launch_ready:
+        if capturing and not self.ep_launch_ready:
             raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
         if not capturing:
             current.wait_event(self._event)
@@ -206,13 +207,13 @@ class _ForwardPlan:
             rows = self.capacity if self.a16 else max(request.token_count, 1)
             # The first pack can fail on one rank. No peer may launch until
             # all ranks have staged their inputs and initialized receive buffers.
-            ready = nullcontext() if self._ep_launch_ready else training_preflight(self.config, device=self.device, stage="MegaMoE first launch")
+            ready = nullcontext() if self.ep_launch_ready else training_preflight(self.config, device=self.device, stage="MegaMoE first launch")
             with ready:
                 weights = self.weights.prepare(request)
                 x, ids, scores, scales = self._stage(request, rows, stream)
-                if not self._ep_launch_ready:
+                if not self.ep_launch_ready:
                     current.synchronize()
-            self._ep_launch_ready = True
+            self.ep_launch_ready = True
             if capturing:
                 # Graphs keep raw pointers. A later eager call may evict this pack.
                 self._captured_weights[id(weights)] = weights
@@ -284,6 +285,10 @@ class BatchInvariantForwardBackend:
             self._pending = None
             raise
         return plan
+
+    @property
+    def inference_launch_ready(self) -> bool:
+        return self._inference is not None and self._inference.ep_launch_ready
 
     def forward(self, request):
         with torch.cuda.device(self.device):

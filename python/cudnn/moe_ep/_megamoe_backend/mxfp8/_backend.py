@@ -10,10 +10,9 @@ import threading
 from dataclasses import replace
 
 import torch
-import torch.distributed as dist
 
 from ..._config import ResolvedMoeEpConfig
-from ..._contracts import BackendUnavailableError, _ForwardCall, training_preflight
+from ..._contracts import BackendUnavailableError, _ForwardCall, gather_training_preflight, training_preflight
 from ..._types import MoeFormat
 from .._plan import _InferenceRuntimeWorkspaceOwner
 from ._adapter import Mxfp8InputAdapter, Mxfp8Weights
@@ -58,8 +57,7 @@ class Mxfp8Backend:
         self._completion_event: torch.cuda.Event | None = None
         self._completion_recorded = False
         self._device_work_may_be_pending = False
-        self._ep_config_agreed = config.topology.ep_size == 1
-        self._ep_launch_ready = config.topology.ep_size == 1
+        self.inference_launch_ready = config.topology.ep_size == 1
         self._training_state = None
         self._lock = threading.RLock()
 
@@ -136,21 +134,11 @@ class Mxfp8Backend:
                 ) from exc
         return self._prepared_kernel
 
-    def _ensure_ep_config_agreed(
-        self,
-        prepared: PreparedMxfp8Kernel,
-        stream,
-    ) -> None:
-        if self._ep_config_agreed:
-            return
-        stream.synchronize()
-        group = self.resolved_config.public_config.parallel.ep_group
-        if group is None:
-            raise RuntimeError("distributed MXFP8 launch requires a " "torch.distributed process group")
+    def _inference_signature(self, prepared: PreparedMxfp8Kernel) -> tuple:
         public = self.resolved_config.public_config
         topology = self.resolved_config.topology
         capacity = self.resolved_config.receive_capacity
-        signature = (
+        return (
             prepared.config.tuning_signature(),
             prepared.architecture,
             public.batch_invariant,
@@ -169,12 +157,20 @@ class Mxfp8Backend:
             public.model.top_k,
             public.parallel.max_tokens_per_rank,
         )
-        rank_signatures = [None] * self.resolved_config.topology.ep_size
-        dist.all_gather_object(
-            rank_signatures,
-            signature,
-            group=group,
-        )
+
+    def _prepare_inference(self, stream) -> None:
+        # Exchange local errors in the same collective as the configuration.
+        # Other formats also use this exchange, even if preparation fails.
+        resources = signature = error = None
+        try:
+            prepared = self._ensure_prepared_kernel()
+            resources = _InferenceRuntimeWorkspaceOwner(self.resolved_config, self.device, prepared.workspace_requirements)
+            if self.resolved_config.topology.ep_size > 1:
+                stream.synchronize()
+                signature = self._inference_signature(prepared)
+        except Exception as exc:
+            error = exc
+        rank_signatures = gather_training_preflight(self.resolved_config, signature, device=self.device, stage="MXFP8 forward configuration", error=error)
         if any(item != rank_signatures[0] for item in rank_signatures[1:]):
             raise RuntimeError(
                 "MoeEp inference configuration, capacity, policy, and tuning "
@@ -182,20 +178,8 @@ class Mxfp8Backend:
                 "signatures by rank: "
                 f"{rank_signatures}"
             )
-        self._ep_config_agreed = True
-
-    def _ensure_ep_launch_ready(self, resources, stream) -> None:
-        if self._ep_launch_ready:
-            return
-        # First subgroup launch only: peer metadata writes begin before the
-        # kernel's first cross-rank device barrier. Ensure every rank's
-        # root-zero and staging work has completed before any rank can issue
-        # those writes.
-        stream.synchronize()
-        if resources.runtime.group is None:
-            raise RuntimeError("distributed MXFP8 launch requires a " "torch.distributed process group")
-        dist.barrier(group=resources.runtime.group)
-        self._ep_launch_ready = True
+        assert resources is not None
+        self._inference_resources = resources
 
     def forward(self, request: _ForwardCall):
         with self._lock:
@@ -224,14 +208,10 @@ class Mxfp8Backend:
                 elif self._completion_recorded and not capturing:
                     stream.wait_event(self._completion_event)
 
-                prepared = self._ensure_prepared_kernel()
-                self._ensure_ep_config_agreed(prepared, stream)
                 if self._inference_resources is None:
-                    self._inference_resources = _InferenceRuntimeWorkspaceOwner(
-                        self.resolved_config,
-                        self.device,
-                        prepared.workspace_requirements,
-                    )
+                    self._prepare_inference(stream)
+                prepared = self._prepared_kernel
+                assert prepared is not None and self._inference_resources is not None
                 device_work_attempted = False
                 try:
                     # Allocation zeroing, input staging, weight transforms,
@@ -240,26 +220,36 @@ class Mxfp8Backend:
                     # a retry on another stream cannot race those writes.
                     device_work_attempted = True
                     resources = self._inference_resources.prepare(request)
-                    inputs = self._adapter.stage(
-                        request,
-                        resources,
-                        prepared.config,
-                        local_workspace_zero_bytes=(prepared.local_workspace_zero_bytes),
-                        shared_workspace_zero_bytes=(prepared.shared_workspace_zero_bytes),
-                        pre_reduced_activation_offset=(prepared.pre_reduced_activation_offset),
-                        pre_reduced_activation_bytes_per_token=(prepared.pre_reduced_activation_bytes_per_token),
-                        pre_reduced_activation_sf_offset=(prepared.pre_reduced_activation_sf_offset),
-                        pre_reduced_activation_sf_bytes_per_token=(prepared.pre_reduced_activation_sf_bytes_per_token),
-                        col_quant_data_rows=prepared.col_quant_data_rows,
-                        col_quant_sf_elements=prepared.col_quant_sf_elements,
-                        fc1_c=None,
+                    # A barrier alone strands peers if the first pack fails.
+                    # Exchange local failures after staging, before any peer writes.
+                    ready = (
+                        contextlib.nullcontext()
+                        if self.inference_launch_ready
+                        else training_preflight(self.resolved_config, device=self.device, stage="MXFP8 first launch")
                     )
-                    self._compiled = compile_or_get(
-                        prepared,
-                        inputs,
-                        resources,
-                    )
-                    self._ensure_ep_launch_ready(resources, stream)
+                    with ready:
+                        inputs = self._adapter.stage(
+                            request,
+                            resources,
+                            prepared.config,
+                            local_workspace_zero_bytes=(prepared.local_workspace_zero_bytes),
+                            shared_workspace_zero_bytes=(prepared.shared_workspace_zero_bytes),
+                            pre_reduced_activation_offset=(prepared.pre_reduced_activation_offset),
+                            pre_reduced_activation_bytes_per_token=(prepared.pre_reduced_activation_bytes_per_token),
+                            pre_reduced_activation_sf_offset=(prepared.pre_reduced_activation_sf_offset),
+                            pre_reduced_activation_sf_bytes_per_token=(prepared.pre_reduced_activation_sf_bytes_per_token),
+                            col_quant_data_rows=prepared.col_quant_data_rows,
+                            col_quant_sf_elements=prepared.col_quant_sf_elements,
+                            fc1_c=None,
+                        )
+                        self._compiled = compile_or_get(
+                            prepared,
+                            inputs,
+                            resources,
+                        )
+                        if not self.inference_launch_ready:
+                            stream.synchronize()
+                    self.inference_launch_ready = True
                     if capturing:
                         # The adapter's current pack may change before graph replay.
                         self._captured_weights[id(inputs.weights)] = inputs.weights
@@ -410,7 +400,7 @@ class Mxfp8Backend:
                 self._completion_event = None
                 self._completion_recorded = False
                 self._device_work_may_be_pending = False
-                self._ep_launch_ready = self.resolved_config.topology.ep_size == 1
+                self.inference_launch_ready = self.resolved_config.topology.ep_size == 1
                 self._closed = True
 
 

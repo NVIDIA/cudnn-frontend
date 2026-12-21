@@ -3,6 +3,7 @@
 
 """EP1 and EP2 batch invariance with logical gate-then-up weights at the public MoeEp boundary."""
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
@@ -34,6 +35,35 @@ def _operand(values, scales, width, fmt):
     return BlockScaledTensor(data=data, scale=scale, logical_shape=logical_shape, axis=1, format=fmt)
 
 
+@contextmanager
+def _reject_before_launch():
+    """Keep staging and the rank exchanges real, but never run a kernel on a lone peer."""
+    from cudnn.moe_ep._megamoe_backend._bi_forward import _ForwardPlan
+
+    forward = _ForwardPlan.forward
+
+    def guarded(plan, *args, **kwargs):
+        with patch.object(plan, "run", side_effect=AssertionError("unexpected MegaMoE launch")):
+            return forward(plan, *args, **kwargs)
+
+    with patch.object(_ForwardPlan, "forward", guarded):
+        yield
+
+
+def _check_bf16_retries(op, x, fc1, fc2, ids, scores, rank):
+    from cudnn.moe_ep._megamoe_backend._bi_weights import BiWeights
+
+    with _reject_before_launch():
+        # Reject a bad shard both before initialization and after a failed first pack.
+        for _ in range(2):
+            with pytest.raises(ValueError if rank == 0 else RuntimeError, match="fc1_weight"):
+                op(x, fc1[:1] if rank == 0 else fc1, fc2, ids, scores)
+            failure = patch.object(BiWeights, "prepare", side_effect=ValueError("injected pack failure")) if rank == 0 else nullcontext()
+            with failure, pytest.raises(ValueError if rank == 0 else RuntimeError, match="injected pack failure"):
+                op(x, fc1, fc2, ids, scores)
+    # The next call in the format test retries with valid inputs and checks the reference.
+
+
 def _check_bf16_training(train, x, ids, scores, fc1, fc2, expected):
     from cudnn import MoeEpForwardWeights, MoeEpTrainingForwardOutputs
 
@@ -45,6 +75,16 @@ def _check_bf16_training(train, x, ids, scores, fc1, fc2, expected):
 
     out = MoeEpTrainingForwardOutputs(output=train.training_symmetric_buffers()["output"], fc1_preact=allocate("fc1_preact"), fc1_a=allocate("fc1_a"))
     weights = MoeEpForwardWeights(fc1, fc2)
+    if train.ep_size == 2:
+        # Inference has warmed up, but this training plan still needs all ranks.
+        local = dist.get_rank() == 0
+        with _reject_before_launch():
+            with pytest.raises(TypeError if local else RuntimeError, match="out.fc1_a"):
+                train.training_forward(x, ids, scores, weights=weights, out=replace(out, fc1_a=None) if local else out)
+            with pytest.raises(ValueError if local else RuntimeError, match="topk_idx"):
+                train.training_forward(x, -torch.ones_like(ids) if local else ids, scores, weights=weights, out=out)
+            with pytest.raises(TypeError if local else RuntimeError, match="MoeEpForwardWeights"):
+                train.training_forward(x, ids, scores, weights=fc1 if local else weights, out=out)
     for rows in (torch.arange(len(x), device=x.device), torch.tensor([len(x) - 1, 4, 4, 2], device=x.device)):
         for _ in range(2):
             y = train.training_forward(x[rows], ids[rows], scores[rows], weights=weights, out=out)
@@ -70,19 +110,22 @@ def _check_bf16_training(train, x, ids, scores, fc1, fc2, expected):
                 )
                 offset += (len(routed) + 127) // 128 * 128
 
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y = train.training_forward(x, ids, scores, weights=weights, out=out)
+    graph.replay()
+    assert_bitwise({"output": y}, {"output": expected}, "BF16 training graph replay")
     if train.ep_size == 1:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            y = train.training_forward(x, ids, scores, weights=weights, out=out)
-        graph.replay()
-        assert_bitwise({"output": y}, {"output": expected}, "BF16 training graph replay")
         other = MoeEpForwardWeights(torch.zeros_like(fc1), fc2)
         assert not train.training_forward(x, ids, scores, weights=other, out=out).count_nonzero()
         graph.replay()
         assert_bitwise({"output": y}, {"output": expected}, "BF16 training replay after changing eager weights")
 
-    # Switching roles must leave the original inference plan usable.
-    rollout = train(x, fc1, fc2, ids, scores)
+    # Switching roles must leave both plans warm.
+    with patch.object(dist, "all_gather_object", side_effect=AssertionError("unexpected steady-state preflight")):
+        rollout = train(x, fc1, fc2, ids, scores)
+        y = train.training_forward(x, ids, scores, weights=weights, out=out)
+    assert_bitwise({"output": y}, {"output": expected}, "training after rollout")
     assert_bitwise({"output": rollout}, {"output": expected}, "rollout after training")
 
 
@@ -153,12 +196,7 @@ def _check_bi_format(kind, group=None):
     reference = (terms[:, :, None] * (down * factors)[ids]).sum(1).bfloat16()
     with cudnn.MoeEp(config) as op:
         if group is not None and kind == "bf16":
-            from cudnn.moe_ep._megamoe_backend._bi_forward import BatchInvariantForwardBackend
-
-            # A single invalid shard must fail on all ranks before entering the backend.
-            with patch.object(BatchInvariantForwardBackend, "forward", side_effect=AssertionError("peer entered forward")):
-                with pytest.raises(ValueError if rank == 0 else RuntimeError, match="fc1_weight"):
-                    op(x, fc1[:1] if rank == 0 else fc1, fc2, ids, scores)
+            _check_bf16_retries(op, x, fc1, fc2, ids, scores, rank)
         full = assert_replays(lambda: {"output": op(x, fc1, fc2, ids, scores)})
         torch.testing.assert_close(full["output"], reference, rtol=0, atol=0)
         for activation in activations:

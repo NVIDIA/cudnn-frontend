@@ -331,7 +331,10 @@ with MoeEp(w4a16) as op:
 ```
 
 All rows use BF16 combine and output. The size columns give the required
-multiples of `hidden_size` and `intermediate_size`.
+multiples of `hidden_size` and `intermediate_size`. Unless indicated, these
+formats run on SM100, SM103 and SM107. Use equal contiguous expert shards,
+`1 <= top_k <= min(32, num_experts)` and `1 <= max_tokens_per_rank <= 65536`.
+The routing metadata supports at most 256 ranks.
 
 | `operand_format` | `activation_format` | Hidden | Intermediate | Supported calls |
 | --- | --- | --- | --- | --- |
@@ -345,8 +348,10 @@ multiples of `hidden_size` and `intermediate_size`.
 
 For BF16, FP4 and mixed formats, use `GATE_THEN_UP`, default tuning and
 padding, and `physical_recv_pool_rows=None`. W4A16 and W8A16 support up to
-32 ranks and require a CuTe DSL CUDA compiler of at least 13.2 and 13.0,
-respectively. MXFP8 and W8A16 require `apply_topk_in_fc1=True`.
+32 ranks in one NVLink domain and require a CuTe DSL CUDA compiler of at
+least 13.2 and 13.0, respectively. Their route table requires
+`4 * max_tokens_per_rank * top_k * num_experts <= 2**31`.
+Matching MXFP8 and W8A16 require `apply_topk_in_fc1=True`.
 
 Use plain BF16 tensors for BF16 operands. Supply quantized weights and
 already quantized activations as `BlockScaledTensor` with `axis=1` and
@@ -358,6 +363,8 @@ NVFP4 block scales must include the full dequantization factor. The
 kernel uses unit global multipliers.
 
 Rollout and BF16 training forward cache packed weights separately.
+[MXFP8 training](#mxfp8-training-ownership-and-lifetime) borrows native
+weights from the caller for each call.
 Eager calls repack weights when their PyTorch versions change. Update
 the original tensors with `copy_()`. Writes through a byte view in
 `torch.inference_mode()` can leave the original version unchanged.
@@ -477,7 +484,22 @@ warmup. `"trusted"` skips that device-value check and relies on the caller.
 Structural shape, dtype, device, capacity, aliasing, and output checks stay
 enabled in both modes. CUDA Graph capture and replay perform no semantic
 routing validation, so routing contents updated at captured addresses must
-continue to satisfy the same dense contract.
+continue to satisfy the same dense contract. A tensor first seen during
+capture still needs its first strict eager check.
+
+### First distributed forward
+
+For EP groups larger than one, warm up rollout and BF16 training forward
+separately. For each role, ranks exchange request validation errors before
+preparing the first launch. They also exchange packing and staging errors
+before the kernel can write to peers. If the group rejects a request or
+weight pack during this preparation, correct the inputs and retry the
+same role on every rank. The retry checks the request across ranks again.
+
+After that role is ready, calls skip these host exchanges. Keep inputs
+valid on every rank and launch in the same order. The retry guarantee
+does not cover failed collectives, cleanup failures or failures after
+distributed execution starts.
 
 ### Inference
 
@@ -1001,15 +1023,17 @@ consumed.
 
 ### CUDA Graph capture
 
-1. Collectively call `prepare_training`.
-2. Allocate every capture binding from the returned requirements.
-3. Materialize or provide native weights at stable addresses.
-4. Run ordinary forward/backward warmups for every captured specialization,
-   and one eager `training_wgrad` per captured WGrad output combination.
-5. Capture calls using every caller-owned destination returned by
-   `prepare_training()`, including primary outputs, saved forward state, and
-   forward/backward WGrad tensors, plus the `training_wgrad` destinations.
-6. Keep all captured input, output, saved-state, staging, and native-pack
+1. Collectively call `prepare_training()`. Bind `output` and, where
+   applicable, `grad_activation` and `dprob` to the corresponding views in
+   `training_symmetric_buffers()`. Allocate caller-owned destinations
+   according to the returned requirements.
+2. For [BF16 forward](#bf16-rollout-and-training-forward), provide versioned
+   logical weights and allocate `fc1_preact` and `fc1_a`. Keep the weights
+   unchanged through replay. For MXFP8, provide native weights.
+3. Warm up each captured specialization eagerly. For MXFP8, include each
+   captured backward and WGrad output combination.
+4. Capture calls with the prepared bindings on the training stream.
+5. Keep all captured input, output, saved-state, staging, and native-pack
    addresses stable until every referencing graph executable is destroyed.
 
 If one instance is used to capture multiple training graphs, capture them

@@ -30,6 +30,10 @@ class MoeEpBackend(Protocol):
     def device(self) -> torch.device:
         """Return the concrete CUDA device owned by this backend."""
 
+    @property
+    def inference_launch_ready(self) -> bool:
+        """Whether the first distributed inference launch has passed preparation."""
+
     def forward(self, request: _ForwardCall) -> MoeTensor:
         """Execute one already-validated forward request."""
 

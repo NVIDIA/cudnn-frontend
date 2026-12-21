@@ -259,9 +259,7 @@ class MoeEp:
             resolved_config=resolved,
             backend=None,
         )
-        self._inference_preflight_done = resolved.topology.ep_size == 1
-        self._validated_topk_idx = None
-        self._validated_topk_version = None
+        self._validated_topk = None
         self._training_state = None
         self._training_requirements: (
             Mapping[
@@ -391,6 +389,14 @@ class MoeEp:
             return tensor._version
         except RuntimeError:
             return None
+
+    @staticmethod
+    def _routing_key(ids: torch.Tensor) -> tuple | None:
+        version = MoeEp._tensor_version(ids)
+        if version is None or ids.layout != torch.strided:
+            return None
+        # Storage and view changes can preserve both object identity and version.
+        return version, ids.data_ptr(), ids.shape, ids.stride(), ids.dtype, ids.device, ids.is_neg()
 
     @staticmethod
     def _discrete_pointer_tables(
@@ -538,18 +544,20 @@ class MoeEp:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
                 raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
-            strict_validation = self.validation_mode == "strict"
-            topk_version = self._tensor_version(topk_idx) if strict_validation else None
-            validate_expert_ids = strict_validation and not (
-                self._validated_topk_idx is topk_idx and topk_version is not None and topk_version == self._validated_topk_version
-            )
             resolved = self._execution_state.resolved_config
             preflight = contextlib.nullcontext()
-            if not self._inference_preflight_done:
+            # Request validation must participate again if a later local pack
+            # failed. Only the backend knows when every rank passed staging.
+            backend = self._execution_state.backend
+            if resolved.topology.ep_size > 1 and (backend is None or not backend.inference_launch_ready):
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
                 preflight = training_preflight(resolved, device=getattr(activation, "device", None), stage="first inference request")
             with preflight:
+                strict = self.validation_mode == "strict"
+                key = self._routing_key(topk_idx) if strict else None
+                cached = self._validated_topk
+                validate_expert_ids = strict and not (cached is not None and cached[0] is topk_idx and cached[1] == key)
                 request = validate_forward(
                     resolved,
                     activation,
@@ -562,15 +570,12 @@ class MoeEp:
                 backend = self._get_backend(request)
             if self._execution_state.backend is None:
                 self._execution_state = replace(self._execution_state, backend=backend)
-            self._inference_preflight_done = True
-            version_after_validation = self._tensor_version(topk_idx)
-            if strict_validation and topk_version is not None and topk_version == version_after_validation:
-                self._validated_topk_idx = topk_idx
-                self._validated_topk_version = topk_version
-            else:
-                self._validated_topk_idx = None
-                self._validated_topk_version = None
-            return backend.forward(request)
+            result = backend.forward(request)
+            # Capture can validate metadata without checking routing values.
+            if validate_expert_ids:
+                stable = request.expert_ids_checked and key is not None and key == self._routing_key(topk_idx)
+                self._validated_topk = (topk_idx, key) if stable else None
+            return result
 
     def autotune_inference(
         self,
@@ -760,8 +765,7 @@ class MoeEp:
                 resolved_config=winner_config,
                 backend=winner_backend,
             )
-            self._validated_topk_idx = None
-            self._validated_topk_version = None
+            self._validated_topk = None
             return MoeEpAutotuneResult(
                 mode="inference",
                 winner=winner.tuning,
@@ -1091,8 +1095,7 @@ class MoeEp:
                 resolved_config=winner_config,
                 backend=None,
             )
-            self._validated_topk_idx = None
-            self._validated_topk_version = None
+            self._validated_topk = None
             return MoeEpAutotuneResult(
                 mode=phase_name,
                 winner=winner.tuning,
@@ -1392,39 +1395,46 @@ class MoeEp:
             assert execution_state.backend is not None
             device = execution_state.backend.device
             if self.config.data_path.operand_format is MoeFormat.BF16:
-                if not isinstance(weights, MoeEpForwardWeights):
-                    raise TypeError("BF16 training weights must be a MoeEpForwardWeights")
-                request = validate_forward(
-                    execution_state.resolved_config,
-                    activation,
-                    weights.fc1,
-                    weights.fc2,
-                    topk_idx,
-                    topk_weights,
-                    validate_expert_ids=self.validation_mode == "strict",
-                )
-                self._get_backend(request)
-                validate_training_forward_outputs(out, self._training_requirements, device=device)
-                for name in ("fc1_sfa", "valid_route_counts", "expert_offsets"):
-                    if getattr(out, name) is not None:
-                        raise ValueError(f"BF16 training requires out.{name} to be None")
-                for name in self._training_requirements:
-                    if getattr(out, name).is_neg():
-                        raise ValueError(f"out.{name} must not be a negative view")
-                if out.output.data_ptr() != self._training_state.public_symmetric_buffers()["output"].data_ptr():
-                    raise ValueError("out.output must be the instance's symmetric output buffer from training_symmetric_buffers()")
-                validate_training_non_aliasing(
-                    {
-                        "activation": activation,
-                        "topk_idx": topk_idx,
-                        "topk_weights": topk_weights,
-                        "weights.fc1": weights.fc1,
-                        "weights.fc2": weights.fc2,
-                        "out.output": out.output,
-                        "out.fc1_preact": out.fc1_preact,
-                        "out.fc1_a": out.fc1_a,
-                    }
-                )
+                preflight = contextlib.nullcontext()
+                if not self._training_state.ep_launch_ready:
+                    with torch.cuda.device(device):
+                        if torch.cuda.is_current_stream_capturing():
+                            raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
+                    preflight = training_preflight(execution_state.resolved_config, device=device, stage="first BF16 training request")
+                with preflight:
+                    if not isinstance(weights, MoeEpForwardWeights):
+                        raise TypeError("BF16 training weights must be a MoeEpForwardWeights")
+                    request = validate_forward(
+                        execution_state.resolved_config,
+                        activation,
+                        weights.fc1,
+                        weights.fc2,
+                        topk_idx,
+                        topk_weights,
+                        validate_expert_ids=self.validation_mode == "strict",
+                    )
+                    self._get_backend(request)
+                    validate_training_forward_outputs(out, self._training_requirements, device=device)
+                    for name in ("fc1_sfa", "valid_route_counts", "expert_offsets"):
+                        if getattr(out, name) is not None:
+                            raise ValueError(f"BF16 training requires out.{name} to be None")
+                    for name in self._training_requirements:
+                        if getattr(out, name).is_neg():
+                            raise ValueError(f"out.{name} must not be a negative view")
+                    if out.output.data_ptr() != self._training_state.public_symmetric_buffers()["output"].data_ptr():
+                        raise ValueError("out.output must be the instance's symmetric output buffer from training_symmetric_buffers()")
+                    validate_training_non_aliasing(
+                        {
+                            "activation": activation,
+                            "topk_idx": topk_idx,
+                            "topk_weights": topk_weights,
+                            "weights.fc1": weights.fc1,
+                            "weights.fc2": weights.fc2,
+                            "out.output": out.output,
+                            "out.fc1_preact": out.fc1_preact,
+                            "out.fc1_a": out.fc1_a,
+                        }
+                    )
                 with torch.cuda.device(device):
                     return self._training_state.training_forward(request, out)
 
@@ -1800,8 +1810,7 @@ class MoeEp:
                 if close_backend is not None:
                     close_backend()
                 self._execution_state = replace(state, backend=None)
-            self._validated_topk_idx = None
-            self._validated_topk_version = None
+            self._validated_topk = None
             self._validated_discrete_pointer_tables.clear()
             self._training_state = None
             self._training_requirements = None

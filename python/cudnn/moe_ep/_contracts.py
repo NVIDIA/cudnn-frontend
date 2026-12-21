@@ -26,6 +26,7 @@ class _ForwardCall:
     topk_weights: torch.Tensor
     token_count: int
     device: torch.device
+    expert_ids_checked: bool = False
 
 
 class BackendUnavailableError(RuntimeError):

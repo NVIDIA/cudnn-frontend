@@ -243,7 +243,8 @@ def validate_forward(
             capturing = torch.cuda.is_current_stream_capturing()
     else:
         capturing = False
-    if validate_expert_ids and not capturing:
+    expert_ids_checked = validate_expert_ids and not capturing
+    if expert_ids_checked:
         _validate_expert_ids(config, topk_idx)
     return _ForwardCall(
         activation=activation,
@@ -253,6 +254,7 @@ def validate_forward(
         topk_weights=topk_weights,
         token_count=token_count,
         device=device,
+        expert_ids_checked=expert_ids_checked,
     )
 
 
