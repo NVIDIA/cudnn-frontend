@@ -1557,6 +1557,95 @@ def test_a_pass_over_several_rows_is_that_many_passes_of_one_row():
     assert tuple(fits.shape) == (2, 4) and bool(fresh.k[:, :, 6:].any(dim=-1).all()) and not fresh.k[:, :, :6].any()
 
 
+#: the rows of the drafter's call behind a prompt pass the two cache layouts are held to one another at -- a count the
+#: tables of a pool have no rows for, four around a page of 64 positions, and the calls behind the largest pass of 8,192
+#: rows and behind a part of one row less -- each with the positions the call starts at: 0, and behind a prefix that
+#: passes of one row wrote.  Both readings of a size are here: the rows of the call (2, 63, 64, 65, 8,191) and the
+#: tokens of its part, whose call has one row less (62, 63, 64 and 8,190 beside the call of one row of a part of two)
+WRITE_ROWS = {2: (0, 63), 62: (0, 1), 63: (0, 1), 64: (0, 3), 65: (0, 63), 8190: (0, 1), 8191: (0, 1)}
+
+
+@pytest.mark.parametrize("rows", list(WRITE_ROWS))
+def test_the_drafters_call_behind_a_prompt_pass_writes_a_pool_of_pages_as_it_writes_the_plain_cache(rows):
+    """``QwenDenseDrafter.write`` at the rows of a part of a prompt, on the plain cache and on a pool of pages of 64
+    positions whose tables hold the rows of passes of 4 tokens per sequence and of 1.  The pool takes the call at any
+    row count (``PagedKvCache.for_write``): behind the call the two layouts hold the same bytes, read through their
+    accessors -- the positions passes of one row wrote in front, the positions of the call, and the zeros behind
+    them.  The call makes the six block calls of a pass up to its cache write on both, and leaves in the pool what
+    one call per position leaves there.  At two sequences every sequence has its rows in its own pages."""
+    from model_samples.qwen_dense import wiring
+    from model_samples.state import KvCache, PagedKvCache
+
+    drafter, weights, call, log = _drafter_on_the_cpu()
+    bf16, page = torch.bfloat16, 64
+    for sequences in (1, 2) if rows <= 65 else (1,):
+        for prefix in WRITE_ROWS[rows]:
+            capacity = prefix + rows + 5
+            plain, pool = drafter.state(sequences, capacity, "cpu"), drafter.state(sequences, capacity, "cpu", tokens=4, page=page)
+            singly = drafter.state(sequences, capacity, "cpu", tokens=4, page=page)
+            assert isinstance(plain, KvCache) and isinstance(pool, PagedKvCache) and (pool.page, pool.tokens, pool.table.tokens) == (page, 4, 4)
+            for position in range(prefix):  # what stands in front: passes of one row, as a session makes them in front of a part
+                hidden, ids = _step_rows(drafter, sequences, 1, seed=100 + position)
+                for cache in (plain, pool, singly):
+                    drafter.body(call, weights, cache, hidden, ids, position)
+            hidden, ids = _step_rows(drafter, sequences, rows, seed=7)
+            for cache in (plain, pool):
+                log.clear()
+                assert drafter.write(call, weights, cache, hidden, ids, prefix) is None
+                assert log == [(block, 0) for block, _ in wiring.DRAFT_WRITE] and len(log) == 6
+            where = (rows, sequences, prefix)
+            for count in (prefix, prefix + 1, prefix + rows, capacity):  # in front of the call, its first position, its positions, everything
+                if count:
+                    assert _bytes(pool.keys(count, bf16)) == _bytes(plain.keys(count, bf16)), where
+                    assert _bytes(pool.values(count, bf16)) == _bytes(plain.values(count, bf16)), where
+            written = slice(prefix, prefix + rows)
+            assert bool(plain.k[:, :, written].any(dim=-1).all()) and bool(plain.v[:, :, written].any(dim=-1).all()), "every position of the call was written"
+            assert not plain.k[:, :, prefix + rows :].any() and not pool.keys(capacity, bf16)[:, :, prefix + rows :].any(), "and none behind it"
+            if rows <= 65:  # ... and what one call per position leaves in a pool: the token-0 form, with its rows of the tables
+                by_token = hidden.unflatten(0, (sequences, rows)), ids.unflatten(0, (sequences, rows))
+                for token in range(rows):
+                    drafter.write(call, weights, singly, by_token[0][:, token], by_token[1][:, token], prefix + token)
+                assert _bytes(pool.pool) == _bytes(singly.pool), where
+
+    # how the pool is taken: at the two counts of its tables as a pass takes it, at any other without rows of the tables
+    view = pool.for_write(rows)
+    assert pool.for_write(4) is pool and pool.for_write(1).table is pool.table.first_token() and pool.for_write(1).tabled
+    assert (view.tokens, view.tabled, view.pool is pool.pool, view.table is pool.table) == (rows, False, True, True)
+    assert (view.sequences, view.capacity, view.page, view.pages) == (pool.sequences, pool.capacity, pool.page, pool.pages)
+    assert (view.rows(0, rows).tabled, view.rows(0, rows).sequences, view.first_token().tabled) == (False, 1, True)
+    assert view.for_pass(4).tabled and view.for_pass(4).tokens == 4 and view.for_write(rows).tabled is False
+    no_rows = (
+        f"^this attention cache is taken at {rows} positions per sequence by a call that writes it through its accessors; its tables hold the position "
+        "and slot rows of passes of 4 tokens per sequence and of 1, and none of this count$"
+    )
+    for asks in (view.at, view.attended):  # what a kernel that reads a position or a slot row would be handed: refused by name
+        with pytest.raises(ValueError, match=no_rows):
+            asks(0)
+    with pytest.raises(
+        ValueError, match=f"^this attention cache has the position and slot tables of passes of 4 tokens per sequence and of 1; a pass of {rows}"
+    ):
+        pool.for_pass(rows)  # a pass of the drafter still takes the pool at the two counts of its tables alone
+    # the token-0 form of the pool has the table of ONE count: both refusals name that count once, not as two counts that are the same
+    one = pool.first_token()
+    assert (one.tokens, one.table.tokens, one.tabled) == (1, 1, True) and one.for_write(1) is one and one.for_write(rows).tabled is False
+    no_rows_of_one = (
+        f"^this attention cache is taken at {rows} positions per sequence by a call that writes it through its accessors; its tables hold the position "
+        "and slot rows of passes of 1 token per sequence, and none of this count$"
+    )
+    for asks in (one.for_write(rows).at, one.for_write(rows).attended):
+        with pytest.raises(ValueError, match=no_rows_of_one):
+            asks(0)
+    with pytest.raises(
+        ValueError, match=f"^this attention cache has the position and slot tables of passes of 1 token per sequence; a pass of {rows} was handed it$"
+    ):
+        one.for_pass(rows)
+    for count in (0, -1, True, 2.0):
+        with pytest.raises(ValueError, match="^a call inserts a whole number of positions per sequence, from 1; got "):
+            pool.for_write(count)
+    taken = plain.for_write(rows)
+    assert taken.k is plain.k and taken.v is plain.v and taken.tokens == rows
+
+
 def test_the_passes_of_a_step_read_what_the_step_says():
     """``QwenDenseDrafter.draft`` through a recording stand-in for the blocks, for every kept count 0 .. k at one sequence
     and at two: pass 0 is the body on what the step hands over, and of its output the row ``kept`` of every sequence goes

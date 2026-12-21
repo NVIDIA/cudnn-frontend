@@ -15,7 +15,8 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
 * the comparison (``tie_out.drafted_prompt_checks``) over prompts in one pass, in two and three parts, with a part of
   one token at the end, at the start and in the middle, in several ``prefill`` calls, at a drafter call of exactly the
   rows of a verify step, with the steps scheduled to keep every count and on the drafter's own proposals; the same
-  with the model's attention cache in pages on the routed side;
+  with the model's attention cache in pages on the routed side, and with the drafter's own cache a pool of pages
+  there -- at calls of the drafter of 1, 2, 63, 64, 65 and 8,191 rows, held to the plain cache of the other side;
 * ONE pass of 8,192 rows with ONE call of the drafter of 8,191 rows against 8,192 decode steps and 8,191 passes of the
   drafter at one row, and the same prompt in passes of 1,024 rows;
 * the same comparison with a second session on the route on its other side, one that feeds SMALLER passes: the form the
@@ -29,12 +30,17 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
 * a wrong loop for each thing the drafter is handed: it fails the line of the drafter's cache, and the model's lines
   stay as they were;
 * what the route refuses of a session with draft tokens, by name: no drafter, a block of a plan of the prompt that is
-  not a reference chain, a drafter's cache in pages -- and what it refused before and still does;
+  not a reference chain -- and what it refused before and still does; a drafter's cache in pages is served;
+* the drafter's call behind a pass on a plan of its own: one per part size, the full chunk's resolved with the session's,
+  printed under the drafter's table and first launched with the load; the call served by that plan at the two row
+  counts of a pass of the drafter, read from the call log; the rows a pass hands over to that call in the memory
+  sentence, as arithmetic and against the tensor that is handed over;
 * what the comparison refuses, where its lines are reported and not gated, and the two checks of a run that feed a
   prompt through decode steps and say so by name.
 
 No GPU, no weights on disk, no profiler."""
 
+import contextlib
 import re
 from types import SimpleNamespace
 
@@ -79,8 +85,17 @@ CASES = {
     "64 + 7: the second drafter call of the rows of a verify step": ((LA, FA, LA), (71,), 5, 64, [(0, 64), (64, 7)]),
     "a first call of one token": ((LA, FA, LA), (1, 69), 3, None, [(0, 1), (1, 63), (64, 6)]),
     "a call of one token in the middle": ((LA, FA, LA), (64, 1, 5), 3, None, [(0, 64), (64, 1), (65, 5)]),
+    # the rows of the drafter's call a pool of pages is held to the plain cache at: 2, a count the tables of a pool have no rows
+    # for; 63, 64 and 65, around a page of 64 positions; and one row, behind a part of two tokens
+    "3 tokens: a drafter call of 2 rows": ((LA, FA, LA), (3,), 3, None, [(0, 3)]),
+    "64 tokens: a drafter call of 63 rows": ((LA, FA, LA), (64,), 3, None, [(0, 64)]),
+    "65 tokens: a drafter call of 64 rows": ((LA, FA, LA), (65,), 3, None, [(0, 65)]),
+    "66 tokens: a drafter call of 65 rows": ((LA, FA, LA), (66,), 3, None, [(0, 66)]),
+    "64 + 2: a second drafter call of one row": ((LA, FA, LA), (66,), 3, 64, [(0, 64), (64, 2)]),
 }
 FIRST_SIX = list(CASES)[:6]
+#: the cases whose routed side is run a second time on a pool of pages of the drafter's own
+POOL_CASES = [name for name in CASES if name in FIRST_SIX or "drafter call" in name]
 
 
 def _model(kinds=(LA, FA, LA)):
@@ -103,12 +118,28 @@ def _model(kinds=(LA, FA, LA)):
 
 
 def _paged_model_cache(session):
-    """Every plan of ``session`` -- not yet planned -- but its drafter's is resolved with a block that asks for an attention
-    cache in pages: the model's cache is a pool of pages with its tables, the drafter's stays one buffer per sequence."""
+    """Every plan of ``session`` -- not yet planned -- but its drafter's, of the passes and of the call behind a prompt pass,
+    is resolved with a block that asks for an attention cache in pages: the model's cache is a pool of pages with its
+    tables, the drafter's stays one buffer per sequence."""
     resolve = session._resolve
 
     def paged(tokens, model=None, *rest, **more):
-        if model is not None and model is session.drafter:
+        if model is not None and (model is session.drafter or model is session.write_model):
+            return resolve(tokens, model, *rest, **more)
+        with _a_block_asks_for_a_page():
+            return resolve(tokens, model, *rest, **more)
+
+    session._resolve = paged
+
+
+def _paged_drafter_cache(session):
+    """Every plan of the drafter of ``session`` -- not yet planned -- is resolved with a block that asks for an attention
+    cache in pages and reads its page table and lengths: the drafter's cache is a pool of pages with its tables, and
+    the model's state stays as its own plans ask."""
+    resolve = session._resolve
+
+    def paged(tokens, model=None, *rest, **more):
+        if model is None or "draft.attention.prepare" not in model.provider_table:
             return resolve(tokens, model, *rest, **more)
         with _a_block_asks_for_a_page():
             return resolve(tokens, model, *rest, **more)
@@ -226,6 +257,29 @@ def test_draft_tokens_behind_prompt_passes_on_a_paged_cache_of_the_model(name):
     _all_pass(tie_out.drafted_prompt_checks(built.routed, built.decode, built.calls, NEW, built.stream))
 
 
+@pytest.mark.parametrize("name", POOL_CASES)
+def test_draft_tokens_behind_prompt_passes_on_a_pool_of_pages_of_the_drafter(name):
+    """The same comparison with the DRAFTER's cache of the routed session a pool of pages -- the layout a kernel that
+    writes the drafter's cache keeps it in, with the position and slot rows of a verify step's tokens and of one --
+    and one buffer per sequence on the other side.  The call behind a pass has the rows of the part but one: 1, 2,
+    63, 64, 65 and more, the row counts of the tables among them, and the pool takes each through its accessors
+    (``PagedKvCache.for_write``).  Read through the accessors, the pool holds behind the prompt and behind the last
+    step what the plain cache of the decode steps holds, and every proposal is the same; the model's state stays in
+    the layout its own plans ask for."""
+    from model_samples import tie_out
+    from model_samples.state import KvCache, PagedKvCache
+
+    built = _case(name, prepare=lambda decode, routed: _paged_drafter_cache(routed))
+    routed, decode = built.routed, built.decode
+    assert isinstance(routed.state.draft, PagedKvCache) and isinstance(decode.state.draft, KvCache)
+    assert (routed.cache_page(drafter=True), routed.cache_page(), decode.cache_page(drafter=True)) == (PAGE, None, None)
+    assert (routed.state.draft.tokens, routed.state.draft.table.tokens, routed.state.draft.page) == (built.drafted + 1, built.drafted + 1, PAGE)
+    assert all(isinstance(layer, KvCache) for layer, kind in zip(routed.state.layers, routed.model.geometry.layer_kinds) if kind == FA)
+    written = _calls_of_the_drafter(routed)
+    _all_pass(tie_out.drafted_prompt_checks(routed, decode, built.calls, NEW, built.stream))
+    assert written == [(position, tokens - 1) for position, tokens in built.parts if tokens > 1], "one call behind every pass, of its rows but one"
+
+
 @pytest.mark.parametrize("pass_rows, fed", [(None, "8,192 tokens"), (1024, "8 x 1,024 tokens")], ids=["one pass of 8,192 rows", "eight passes of 1,024 rows"])
 def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_8192_decode_steps_leave(pass_rows, fed):
     """A prompt of 8,192 tokens of one sequence.  As ONE pass of 8,192 rows with ONE call of the drafter of 8,191 rows behind
@@ -331,17 +385,22 @@ def test_draft_tokens_behind_prompt_passes_are_those_behind_smaller_prompt_passe
     _all_pass(tie_out.drafted_prompt_checks(smaller, built.decode, built.calls, NEW, built.stream))
 
 
-def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_eight_passes_of_1024_rows_leave():
+@pytest.mark.parametrize("pool", [False, True], ids=["one buffer per sequence", "a pool of pages"])
+def test_the_largest_pass_and_its_one_call_of_the_drafter_leave_what_eight_passes_of_1024_rows_leave(pool):
     """The call the GPU cell of the largest pass with a drafter makes (``test_model_sample_qwen_dense_prompt_rows.py``), here
     on the CPU at the tiny widths: a prompt of 8,192 tokens of one sequence as ONE pass of 8,192 rows with ONE call of
     the drafter of 8,191 rows behind it, against the same prompt in eight passes of 1,024 rows of a second session on
     the load, each behind the drafter's pass over the position in front of it and in front of its call of 1,023 rows.
     Every line is exact; no decode step of the prompt runs on either side, which is what lets the cell run where the
-    8,192 decode steps of the test above cost too much."""
+    8,192 decode steps of the test above cost too much.  ``pool``: the drafter's cache of the session that feeds the
+    one pass is a pool of pages, the other's stays one buffer per sequence -- the call of 8,191 rows writes 128 pages
+    of the pool but one position, and the steps behind it write the last page."""
     from model_samples import tie_out
+    from model_samples.state import KvCache, PagedKvCache
 
-    built = _sessions((LA, FA, LA), (8192,), 3, new=12, plain_route=ROUTE)
+    built = _sessions((LA, FA, LA), (8192,), 3, new=12, plain_route=ROUTE, prepare=(lambda decode, routed: _paged_drafter_cache(routed)) if pool else None)
     smaller = _beside(built, 1024)
+    assert (type(built.routed.state.draft), type(smaller.state.draft)) == (PagedKvCache if pool else KvCache, KvCache)
     written, written_smaller = _calls_of_the_drafter(built.routed), _calls_of_the_drafter(smaller)
     checks = tie_out.drafted_prompt_checks(built.routed, smaller, built.calls, 12, built.stream)
     _all_pass(checks)
@@ -436,22 +495,229 @@ def test_the_calls_of_a_prompt_in_passes_of_a_session_with_a_drafter(name, monke
 
 def test_the_table_of_a_session_with_a_drafter_on_the_route_says_what_its_prompt_runs():
     """The table of a session with a drafter that feeds its prompt in passes: under its verify step's rows, the line of a
-    part of one token above the rows of the prompt's decode step; the drafter's line, which names the call behind a
-    pass and its six block calls, above the drafter's rows; then the table of a pass.  The session on route
-    ``decode-step`` prints the two lines it printed."""
+    part of one token above the rows of the prompt's decode step; the drafter's line above the drafter's rows; under
+    them the line of the drafter's call behind a pass -- its six block calls, its rows behind a full chunk -- above
+    the table of that call, as its plan prints it; then the table of a pass.  The session on route ``decode-step``
+    prints the two lines it printed, and no table of such a call."""
     from model_samples import loop
 
     built = _case("64 + 6")
     routed, decode = built.routed._tables(), built.decode._tables()
-    line = loop.DRAFTER_PASS_ROWS.format(calls=18, write=6)
-    assert "behind a prompt pass the first 6 calls of a pass run once, at the rows of the part but the last of every sequence" in line
-    assert line.endswith("every row of this table is a reference chain")
-    for said in (loop.PART_ROWS, line, "the prompt of this session goes through prompt passes of up to 64 tokens per sequence"):
+    line = loop.DRAFTER_PASS_ROWS.format(calls=18)
+    assert line.endswith("the pass in front of every part of the prompt at S rows; every row of this table is a reference chain")
+    call = loop.DRAFTER_WRITE_ROWS.format(calls=6, rows=63)
+    assert call == (
+        "behind a prompt pass the drafter is called once, 6 block calls -- those of a pass up to its cache write --, at the rows of the part but the "
+        "last of every sequence: up to 63 a sequence, behind a pass of a full chunk.  That call runs on these rows:"
+    )
+    passes = "the prompt of this session goes through prompt passes of up to 64 tokens per sequence"
+    for said in (loop.PART_ROWS, line, call, passes):
         assert routed.count(said) == 1 and said not in decode
-    assert routed.index(loop.PART_ROWS) < routed.index(line) < routed.index("the prompt of this session goes through prompt passes")
+    assert routed.index(loop.PART_ROWS) < routed.index(line) < routed.index(call) < routed.index(passes)
     for said in (loop.PROMPT_ROWS, loop.DRAFTER_ROWS.format(calls=18)):
         assert decode.count(said) == 1 and said not in routed
     assert built.routed.drafter.write_calls() == 6 and built.routed.drafter.calls_per_pass() == 18
+    # the drafter's table, the line of the call, the table of the call behind a full chunk, the line of a pass: in this order, nothing between
+    lines, session = routed.splitlines(), built.routed
+    of_drafter, of_call = session.draft_plan.table().splitlines(), session.write_plans[63].table().splitlines()
+    at = lines.index(call)
+    assert lines[at - len(of_drafter) : at] == of_drafter and lines[at + 1 : at + 1 + len(of_call)] == of_call
+    assert lines[at + 1 + len(of_call)].startswith(passes)
+    assert (
+        of_call[0]
+        == "served by (decided before the load from model_samples/qwen_dense/configs.py; stack reference, 1 sequence x 63 tokens per sequence, cc 0.0)"
+    )
+    served = {row.split()[0]: row.split()[1:] for row in of_call[2:7]}
+    assert list(served) == ["draft.embedding", "draft.pre_fc_norm", "draft.projection", "draft.norm_quantize", "draft.attention.prepare"]
+    assert served["draft.embedding"] == ["1", "PyTorch", "torch.index_select", "up", "to", "8,191", "rows", "none"]
+    assert served["draft.projection"] == ["2", "PyTorch", "torch_ref.linear", "up", "to", "8,191", "rows", "fallback:", "reference", "chain"]
+    assert all(row[-3:] == ["fallback:", "reference", "chain"] for block, row in served.items() if block != "draft.embedding")
+    assert of_call[7] == "  by provider: fallbacks 4 (PyTorch chains 4) | PyTorch 1" and len(of_call) == 9
+    assert decode.count("served by (") == 3 and routed.count("served by (") == 5, "the step, the prompt's step, the drafter -- and the call, and a pass"
+
+    # the figure of that line is the call's behind a pass of a full chunk, whose table stands under it, and the line says so: a
+    # session built for fewer positions than a full chunk makes no call of that size, and its line does not say that it does
+    short = _routed(capacity=40)
+    said = short._tables().splitlines()
+    of_short = loop.DRAFTER_WRITE_ROWS.format(calls=6, rows=8191)
+    assert (short.pass_chunk, short.capacity) == (8192, 40) and said.count(of_short) == 1
+    assert of_short.endswith("up to 8,191 a sequence, behind a pass of a full chunk.  That call runs on these rows:")
+    assert not any("in this session" in text for text in said if text.startswith("behind a prompt pass the drafter is called once"))
+    assert said[said.index(of_short) + 1].endswith("stack reference, 1 sequence x 8191 tokens per sequence, cc 0.0)")
+
+
+# ---------------------------------------------------------------------- the drafter's call behind a pass: a plan of its own
+@contextlib.contextmanager
+def _a_block_compiles(seen, key="torch_ref.linear"):
+    """Inside: a plan that is resolved serves the block of ``key`` with a stand-in that runs the reference chain under another
+    type and says that it compiles -- what an adapter to an entry says.  ``seen`` gets every first use and every compile
+    it is asked for, with the sequences and the tokens per sequence it is told."""
+    from model_samples import providers
+
+    registry = providers.factories
+    served = registry()[key]
+
+    class Compiles(served):
+        compiles = True
+
+        def first_use(self, sequences, tokens):
+            seen.append(("first use", sequences, tokens))
+
+        def compile(self, sequences, tokens):
+            seen.append(("compile", sequences, tokens))
+
+    providers.factories = lambda: dict(registry(), **{key: Compiles})
+    try:
+        yield Compiles
+    finally:
+        providers.factories = registry
+
+
+def test_the_drafters_call_behind_a_pass_has_a_plan_per_part_size_and_its_first_launches_with_the_load():
+    """The drafter's call behind a prompt pass runs on plans of its own table, one per size of the call -- the tokens of a
+    part but the last -- as a pass has one per chunk size.  The plan of the call behind a full chunk is resolved with
+    the session's plans, with no override, and builds nothing there; it is one of the plans that make their first
+    use for the session, and ``load`` compiles its blocks at those rows, a stage named with them.  The plan of a
+    part of another size is resolved in front of the first launch of the ``prefill`` call that meets it and makes its
+    first use there.  Here the multiply of the call is a stand-in that says it compiles, in the plans of the call
+    alone.  A session on route ``decode-step`` has no such plan, and the plans of its drafter are those it had."""
+    from model_samples.qwen_dense import DraftWrite, configs
+
+    session = _routed(pass_rows=64, overrides={"draft.projection": "torch_ref.linear"})
+    assert isinstance(session.write_model, DraftWrite) and session.write_model.drafter is session.drafter and session.write_plans == {}
+    seen, asked, resolve = [], [], session._resolve
+
+    def the_multiply_compiles(tokens, model=None, overrides=None, *rest, **more):
+        if model is not session.write_model:
+            return resolve(tokens, model, overrides, *rest, **more)
+        asked.append((tokens, overrides))
+        with _a_block_compiles(seen):
+            return resolve(tokens, model, overrides, *rest, **more)
+
+    session._resolve = the_multiply_compiles
+    session.resolve()
+    full = session.write_plans[63]
+    assert list(session.write_plans) == [63] and asked == [(63, {})] and seen == [], "resolved with the session's plans: nothing is built"
+    assert (full.sequences, full.tokens, full.stack, full.overridden) == (1, 63, "reference", ()) and list(full) == list(configs.DRAFT_WRITE_PROVIDERS)
+    assert session.draft_plan.overridden == ("draft.projection",), "an override of a block of the drafter selects its row in the drafter's passes"
+    assert session._draft_kinds() == [(session.draft_first_plan, 4), (session.draft_plan, 1)] and session._write_kinds() == [(full, 63)]
+    assert session._first_used()[-3:] == [session.draft_first_plan, session.draft_plan, full]
+    assert all(full[name] is not plan[name] for plan in (session.draft_plan, session.draft_first_plan) for name in full), "blocks of its own"
+    session.load()
+    assert seen == [("first use", 1, 63), ("compile", 1, 63)], "the first launches of the call behind a full chunk: with the load, at its rows"
+    assert [name for name in session.stages.seconds if name.startswith("compile")] == ["compile and first launch draft.projection (63 rows)"]
+
+    # 64 + 6: the call behind the full chunk on the plan the load made, the call behind the part of 6 tokens on one resolved here
+    prompt = torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))
+    written, served = _calls_of_the_drafter(session), []
+    call = session._draft_call
+
+    def which_plan(name, index, *operands):
+        served.append((int(operands[0].shape[0]), session._written))
+        return call(name, index, *operands)
+
+    session._draft_call = which_plan
+    session.prefill([prompt])
+    part = session.write_plans[5]
+    assert written == [(0, 63), (64, 5)] and list(session.write_plans) == [63, 5] and asked == [(63, {}), (5, {})]
+    assert seen[2:] == [("first use", 1, 5)] and (part.tokens, part.first_used) == (5, True), "a part of another size: its first use where it is fed"
+    assert session.write_plan(5) is part and session.write_plan(63) is full and session._write_kinds() == [(full, 63), (part, 5)]
+    # the six calls behind each pass are on the plan of that call; the pass of the drafter in front of the second part is on the drafter's
+    assert served == [(63, full)] * 6 + [(1, None)] * 15 + [(5, part)] * 6 and session._written is None
+    assert session.state.position == 70 and session.prompt_record.parts == [(0, 64), (64, 6)]
+
+    on_steps = _routed(prefill="decode-step")
+    on_steps.load()
+    assert on_steps.write_model is None and on_steps.write_plans == {} and on_steps._write_kinds() == []
+    assert on_steps._first_used()[-2:] == [on_steps.draft_first_plan, on_steps.draft_plan]
+
+
+def test_a_session_that_does_not_make_the_drafters_call_behind_a_pass_refuses_to_plan_it():
+    """``Session.write_plan`` is the plan of a call that a session with a drafter on route ``prompt-pass`` makes.  A session
+    without a drafter, on either route, and a session with a drafter on route ``decode-step`` make no such call:
+    asked for its plan they refuse by name -- a ``ValueError`` that says which of the two the session lacks -- and
+    keep nothing of the call, no plan of it and none among the plans that make their first use.  Unrefused, the
+    plan handed back would be one of the session's own model at those rows, held as a plan of the call."""
+    from model_samples import Session, TextIO
+
+    model = _model()
+    common = dict(sequences=1, stack="reference", device="cpu", capacity=100)
+    no_drafter, on_steps = "this session has no drafter$", "this session feeds its prompt on route decode-step$"
+    sessions = [
+        (Session(model, TextIO.synthetic(model.geometry.vocab), **common), no_drafter),
+        (Session(model, TextIO.synthetic(model.geometry.vocab), prefill=ROUTE, **common), no_drafter),
+        (_routed(model, prefill="decode-step"), on_steps),
+    ]
+    for session, lacks in sessions:
+        first_used = list(session._first_used())
+        for rows in (1, 5, 63):
+            with pytest.raises(ValueError, match="^the drafter's call behind a prompt pass is made by a session with a drafter on route prompt-pass: " + lacks):
+                session.write_plan(rows)
+        assert session.write_model is None and session.write_plans == {} and session._write_kinds() == []
+        held = session._first_used()
+        assert len(held) == len(first_used) and all(plan is before for plan, before in zip(held, first_used)), "no plan more makes a first use"
+    assert [session.prefill_route for session, _ in sessions] == ["decode-step", ROUTE, "decode-step"]
+    assert [session.drafter is None for session, _ in sessions] == [True, True, False]
+
+    makes_it = _routed(model, pass_rows=64)  # ... and the session that makes the call plans it at any of its sizes
+    assert makes_it.write_plan(5).tokens == 5 and list(makes_it.write_plans) == [63, 5]
+
+
+def test_the_drafters_call_behind_a_pass_is_served_by_its_own_plan_at_the_row_counts_of_a_pass():
+    """The rows of the drafter's call behind a pass do not say which plan serves it.  Behind a part of the tokens of a verify
+    step and one the call has the rows of that step, at which the first pass behind a verify step is served by the
+    drafter's plan of those rows; behind a part of two tokens it has one row, at which every other pass is served by
+    the drafter's plan of one row.  The call names its plan where it is made, and the call log says so: every block
+    here states the plan it is of as what served it.  64 + 7 at 5 draft tokens -- a call of 63 rows, the pass of the
+    drafter in front of the second part, a call of 6 rows -- and 64 + 2: a call of 63 rows, that pass, a call of one
+    row.  No block of the drafter's own plans is counted as called by the call behind a pass."""
+    from model_samples.qwen_dense import wiring
+
+    write, body = [block for block, _ in wiring.DRAFT_WRITE], [block for block, _ in wiring.DRAFT_BODY]
+
+    def named(plan, name):
+        for block in plan.values():
+            block.serving = lambda name=name: (name, ())
+
+    def logged(tokens):
+        session = _routed(draft_tokens=5, pass_rows=64)
+        resolve = session._resolve
+
+        def by_name(rows, model=None, *rest, **more):
+            plan = resolve(rows, model, *rest, **more)
+            if model is session.write_model:
+                named(plan, f"the call behind a pass, {rows} rows")
+            return plan
+
+        session._resolve = by_name
+        session.load()
+        named(session.draft_plan, "a pass at one row")
+        named(session.draft_first_plan, "the first pass behind a verify step")
+        assert session.tokens == 6 and session.draft_first_plan is not session.draft_plan
+        session._call_log = []
+        session.prefill([torch.randint(0, 272, (tokens,), generator=torch.Generator().manual_seed(7))])
+        log, session._call_log = session._call_log, None
+        assert all(call.layer == 0 and call.form == () for call in log)
+        return session, [(call.block, call.rows, call.instance) for call in log]
+
+    session, log = logged(64 + 7)
+    assert log == (
+        [(block, 63, "the call behind a pass, 63 rows") for block in write]
+        + [(block, 1, "a pass at one row") for block in body]
+        + [(block, 6, "the call behind a pass, 6 rows") for block in write]
+    ), "a call of the rows of a verify step: on the plan of the call, not on the plan of the first pass behind a verify step"
+    assert list(session.write_plans) == [63, 6] and session.draft_called == set(body), "the pass in front of the second part, and no call behind a pass"
+    session, log = logged(64 + 2)
+    assert log == (
+        [(block, 63, "the call behind a pass, 63 rows") for block in write]
+        + [(block, 1, "a pass at one row") for block in body]
+        + [(block, 1, "the call behind a pass, 1 rows") for block in write]
+    ), "a call of one row: on the plan of the call, not on the drafter's plan of one row"
+    assert list(session.write_plans) == [63, 1]
+    session, log = logged(7)
+    assert (
+        log == [(block, 6, "the call behind a pass, 6 rows") for block in write] and session.draft_called == set()
+    ), "one pass, one call, no pass of the drafter"
 
 
 # ---------------------------------------------------------------------- a session without a drafter
@@ -838,30 +1104,144 @@ def test_the_route_refuses_a_part_whose_pass_would_run_a_kernel_row_in_front_of_
     assert session.state.position == 64 and record.parts == [(0, 64)]
 
 
-def test_the_route_refuses_a_session_whose_drafters_cache_is_in_pages():
-    """A drafter's cache in pages has the position and slot tables of the two row counts of a step and none for the rows of
-    a part: where a block of the drafter's passes asks for one, the route is refused by name where the plans are
-    resolved.  The same session on route ``decode-step`` is built with that cache; and a paged cache of the MODEL is
-    no refusal -- a pass takes its token-0 form."""
+def test_the_memory_sentence_of_a_session_with_a_drafter_on_the_route_counts_the_rows_a_pass_hands_over(monkeypatch):
+    """A pass of a session with a drafter hands over the final-norm rows of all its rows, and the session holds them to the
+    end of the drafter's call behind the pass.  The memory sentence counts them for the largest pass the session can
+    feed -- a full chunk, or as many tokens as it has positions --: the family's arithmetic, two bytes a row and
+    column, 83,886,080 bytes (80 MiB) for the pass of 8,192 rows at the published width.  Through the sentence, on
+    stated facts of a GPU and at the published widths: a session with a drafter on the route needs, beyond the same
+    session on decode steps, the record of its parts, the working memory of one pass and those rows; a session
+    without a drafter on the route counts none.  And the tensor a pass hands over is that many bytes at the tiny
+    widths, read by the drafter's call without a copy."""
+    import model_samples
+    from model_samples import blocks, loop
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+    full = QwenDense()
+    g = full.geometry
+    assert full.pass_rows_bytes(1, 8192) == 2 * 8192 * 5120 == 83_886_080 == 80 << 20, "the largest pass at the published width: 80 MiB"
+    assert full.pass_rows_bytes(4, 256) == full.pass_rows_bytes(1, 1024) == 2 * 1024 * g.hidden and full.pass_rows_bytes(1, 2) == 4 * g.hidden
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    text = model_samples.TextIO.synthetic(g.vocab)
+    needs, sessions = {}, {}
+    for capacity in (8192 + 64, 600):
+        for route in loop.PREFILL_ROUTES:
+            for drafted in (True, False):
+                asked = []
+                monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more, asked=asked: asked.append(need) or "sentence")
+                more = dict(draft_tokens=5, drafter=QwenDenseDrafter.seeded(full, rows=65536)) if drafted else {}
+                session = model_samples.Session(full, text, sequences=1, stack="reference", device="cuda:0", capacity=capacity, prefill=route, **more)
+                assert session.plan_table().splitlines()[-1].strip() == "sentence"
+                needs[capacity, route, drafted], sessions[capacity, route, drafted] = asked[0], session
+    for capacity, tokens in ((8192 + 64, 8192), (600, 600)):  # the largest pass the session can feed: a full chunk, or its positions
+        routed, plain = sessions[capacity, ROUTE, True], sessions[capacity, ROUTE, False]
+        rows = 2 * tokens * 5120
+        assert (routed.pass_chunk, routed._pass_rows_bytes(), plain._pass_rows_bytes()) == (8192, rows, 0)
+        assert sessions[capacity, "decode-step", True]._pass_rows_bytes() == 0 == sessions[capacity, "decode-step", True]._pass_bytes()
+        record = full.prompt_record_bytes(1, routed.prompt_record_rows())
+        assert needs[capacity, ROUTE, True] - needs[capacity, "decode-step", True] == routed._pass_bytes() == record + full.pass_bytes(1, tokens) + rows
+        assert needs[capacity, ROUTE, False] - needs[capacity, "decode-step", False] == plain._pass_bytes() == record + full.pass_bytes(1, tokens)
+    assert sessions[8192 + 64, ROUTE, True]._pass_rows_bytes() == 83_886_080
+
+    # the tensor that is handed over, at the tiny widths: the final-norm rows of every row of the pass, bf16, which the call reads in place
+    session = _routed(pass_rows=64)
+    session.load()
+    handed, write, of_drafter = [], session._write, session.drafter.write
+
+    def a_write(normed, ids, position, tokens):
+        handed.append((normed, tokens))
+        return write(normed, ids, position, tokens)
+
+    def the_call(call, weights, cache, hidden, ids, position):
+        handed.append(hidden)
+        return of_drafter(call, weights, cache, hidden, ids, position)
+
+    session._write, session.drafter.write = a_write, the_call
+    session.prefill([torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))])
+    assert [entry[1] for entry in handed[::2]] == [64, 6]
+    for (normed, tokens), hidden in zip(handed[::2], handed[1::2]):
+        assert normed.dtype == torch.bfloat16 and tuple(normed.shape) == (tokens, 64) and tuple(hidden.shape) == (tokens - 1, 64)
+        assert normed.numel() * normed.element_size() == session.model.pass_rows_bytes(1, tokens) == 2 * tokens * 64
+        assert hidden.data_ptr() == normed.data_ptr(), "the rows of the call are a view of the rows the pass handed over: no second buffer"
+    assert session._pass_rows_bytes() == session.model.pass_rows_bytes(1, 64) == 2 * 64 * 64
+
+
+def test_the_route_refuses_a_drafters_call_behind_a_pass_whose_plan_has_a_row_off_its_chain():
+    """The plan of the drafter's call behind a pass is one of the plans the prompt of such a session runs: a row of it whose
+    band against the reference is not ``same`` is a ``RouteRefused`` that names the block, the call by the tokens of
+    its pass, and the row -- where the plans are resolved for the call behind a full chunk, and in front of the first
+    block call of ``prefill`` for a part of another size, where nothing ran and the session kept nothing of the
+    call.  The table of the call has no such row: here one stands in it under the chain's own key."""
+    from dataclasses import replace
+
     from model_samples import loop
+
+    session = _routed(pass_rows=64)
+    table = dict(session.write_model.provider_table)
+    (chain,) = table["draft.projection"]
+    session.write_model.provider_table = {**table, "draft.projection": [replace(chain, band="bf16_rounding_row", fallback="")]}
+    with pytest.raises(loop.RouteRefused) as error:
+        session.resolve()
+    assert str(error.value) == (
+        "route prompt-pass feeds the prompt of a session with a drafter where every block of the prompt is a reference chain: draft.projection of the "
+        "drafter's call behind a prompt pass of 64 tokens per sequence is served by torch_ref.linear; such a session feeds its prompt on route decode-step"
+    )
+
+    # a row for calls of up to 8 rows: the session resolves and loads, and the part of 6 tokens is refused where it is fed
+    session = _routed(pass_rows=64)
+    few = replace(chain, band="bf16_rounding_row", fallback="", rows=(1, 8), serves="rows 1-8")
+    session.write_model.provider_table = {**table, "draft.projection": [few, chain]}
+    session.load()
+    prompt = torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))
+    calls = session._calls
+    with pytest.raises(
+        loop.RouteRefused, match="draft.projection of the drafter's call behind a prompt pass of 6 tokens per sequence is served by torch_ref.linear"
+    ):
+        session.prefill([prompt])
+    record = session.prompt_record
+    assert session._calls == calls and session.state.position == 0 and not session.state.draft.k.any()
+    assert record.prompt is None and record.calls == [] and record.parts == [] and list(session.write_plans) == [63]
+    assert session.read(session.prefill([prompt[:64]])), "a prompt of whole chunks is fed: the plan of its call is reference chains"
+    assert session.state.position == 64 and record.parts == [(0, 64)]
+    assert type(session.write_model).provider_table == table and table["draft.projection"] == [chain], "the family's table is as it was"
+
+
+def test_the_route_serves_a_session_whose_drafters_cache_is_a_pool_of_pages():
+    """Where a block of the drafter's passes asks for a cache in pages, the session on the route is built with that pool,
+    as the same session on route ``decode-step`` is: the layout is not asked where the plans are resolved.  The
+    pool has the position and slot rows of the two row counts of a step; the call behind a pass has the rows of a
+    part and writes through the accessors of the cache, so the positions of the prompt but the last are written and
+    none behind them.  A paged cache of the MODEL is its own plans' matter on either route, and both may be paged."""
     from model_samples.state import KvCache, PagedKvCache
 
     session = _routed()
-    with _a_block_asks_for_a_page():
-        with pytest.raises(loop.RouteRefused) as error:
-            session.resolve()
-    said = str(error.value)
-    assert "feeds the prompt of a session with a drafter whose cache is one buffer per sequence: draft.attention.prepare of the drafter's passes" in said
-    assert f"asks for a cache in pages of {PAGE} positions" in said and said.endswith("such a session feeds its prompt on route decode-step")
+    _paged_drafter_cache(session)
+    session.load()
+    cache = session.state.draft
+    assert isinstance(cache, PagedKvCache) and (cache.page, cache.tokens, cache.table.tokens, cache.table.first_token().tokens) == (PAGE, 4, 4, 1)
+    assert session._paged(drafter=True) == {"page": PAGE, "max_model_len": 100} and cache.table.blocks is not None
+    assert isinstance(session.state.layers[1], KvCache) and session.cache_page() is None, "the model's state is its own plans'"
+    prompt = torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))
+    written = _calls_of_the_drafter(session)
+    session.prefill([prompt])
+    assert written == [(0, 69)] and session.state.position == 70
+    keys = cache.keys(100, torch.bfloat16)
+    assert bool(keys[:, :, :69].float().abs().sum(-1).ne(0).all()) and not keys[:, :, 69:].any(), "the prompt's positions but the last, across a page border"
     on_steps = _routed(prefill="decode-step")
-    with _a_block_asks_for_a_page():
-        on_steps.resolve()
+    _paged_drafter_cache(on_steps)
     on_steps.load()
     assert isinstance(on_steps.state.draft, PagedKvCache)
     paged = _routed()
     _paged_model_cache(paged)
     paged.load()
     assert isinstance(paged.state.layers[1], PagedKvCache) and isinstance(paged.state.draft, KvCache)
+    both = _routed()
+    with _a_block_asks_for_a_page():
+        both.resolve()
+    both.load()
+    assert isinstance(both.state.layers[1], PagedKvCache) and isinstance(both.state.draft, PagedKvCache)
+    assert both.state.draft.pool is not both.state.layers[1].pool and both.state.draft.table is not both.state.table
 
 
 # ---------------------------------------------------------------------- the comparison: what it refuses, what it reports
