@@ -57,6 +57,7 @@ is offered.
 | B200 (SM100, 1000 W) | cuDNN 9.30.0.26 and 9.24.0.43, same | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_d256_sm100.py sdpa/frost/test_sdpa_bwd_d128_sm100.py sdpa/frost/test_sdpa_bwd_explicit_engines.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py` | 613 passed, 262 skipped, 12 xfailed (9.30); 611 passed, 270 skipped, 6 xfailed (9.24); dSink cells pass dense and THD. One failure on each, the stale `test_dense_graph_declines[Sink]`, fixed in this PR and passing on H100 |
 | B300 (SM103, 1100 W) | same | same | same counts as B200 |
 | GR100 (SM107, 212 SMs) | cuDNN 9.27.0, FlashInfer Rubin image | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py sdpa/frost/test_sdpa_bwd_d128_sm100.py` | dense dSink cells and the FROST pairing sink cells (D64 / D128) pass; THD skipped (no deterministic FROST THD row at D128 / D256); 8 xfailed (backend engines 17 / 7 dSink) |
+| cc 10.7 (208 SMs), 2026-12-18 | cuDNN 9.29, CuTe DSL 4.8.1, torch 2.15.0 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py` | 51 passed, 13 skipped (12: the frontend declines the backend's deterministic dSink below cuDNN 9.30; 1: a padded dQ on the SM107 rows). Engine 20638 serves sinks through the pass: the FROST pairing sink cells at D64 / D128, dense and packed THD, list it and pass on it |
 
 Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 rows (they decline sinks), SM107 D192/V128
 (20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
@@ -468,6 +469,85 @@ split 3 and BF16 D64 packed M128/N64 at split 2. A fixed split count fixes the r
 Not covered: SM121, and equality across split counts (the heuristic's split count follows the launch size, so a batch
 that changes the unit count may change the split and the bits; the fixed-split cases above pin it).
 
+### cc 8.6 half backward on the SM89 rows (2026-12-10)
+
+cc 8.6 backward moves from the SM80 row to `sdpa_bwd_sm89` and
+`sdpa_bwd_sm89_f16_d64`, and the wide body admits cc 8.6. No kernel changes;
+the suites of those rows run on cc 8.6 as they do on cc 8.9.
+
+- `sdpa/frost/test_sdpa_bwd_sm89.py`: the deterministic cells of
+  `test_graph_dense` (FP16 and BF16; head pairs 256/256, 192/128, 160/160,
+  200/136, 128/128 and 64/64; unmasked, causal, left window and bottom-right
+  window; with and without padding) execute three times and compare
+  dQ / dK / dV bytes after the FP64 reference;
+  `test_deterministic_replay_and_capture` (D256 GQA packed THD, bottom-right
+  causal with a left window) replays three times and then replays a CUDA Graph
+  on changed inputs. The deterministic cells of
+  `test_graph_thd_with_physical_origins` execute twice against the FP64
+  reference; they do not compare bytes between the two launches.
+- `sdpa/frost/test_sdpa_bwd_wide_sm80.py`:
+  `test_wide_deterministic_replay_batch_and_capture` and
+  `test_d576_deterministic_replay_batch_and_capture` run the replay, batch and
+  capture check at D512 and D576/V512 on `sdpa_bwd_sm89`, with
+  `test_wide_packed_graph_head_major_stats` and
+  `test_wide_dense_padding_windows_and_deterministic_request`.
+- `sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py` and
+  `test_sdpa_dense_cu_lengths.py` (forward, unchanged) ran on cc 8.6 for the
+  first time.
+
+| Device | Suite | Result |
+|---|---|---|
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_sm89.py -m "L0 or L1" -k "det1 or deterministic"` | 122 passed |
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_wide_sm80.py -k deterministic` | 9 passed, 6 skipped (the cc 9.0 / 10.x cases) |
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_dense_cu_lengths_determinism.py test_sdpa_dense_cu_lengths.py` | 146 passed |
+| cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_sm89.py test_sdpa_bwd_wide_sm80.py -m "L0 or L1"`, every gradient against FP64 | 420 passed, 26 skipped (the cc 9.0 / 10.x cases) |
+| cc 8.0 (A100, 108 SMs) | the targeted set (last command below), L0 | 3817 passed, 1279 skipped; none failed |
+| cc 8.6 (RTX A6000, 84 SMs) | the targeted set (last command below), L0 | 3564 passed, 1532 skipped; none failed |
+| cc 9.0 (H100, 132 SMs) | the targeted set (last command below), L0 | 3747 passed, 1349 skipped; none failed |
+| cc 10.3 (B300, 148 SMs) | the targeted set (last command below), L0 | 4074 passed, 1032 skipped; none failed |
+| cc 10.7 | the targeted set (last command below), L0 | 3728 passed, 1378 skipped; none failed |
+| cc 12.0 (RTX 5090, 170 SMs) | the targeted set (last command below), L0 | 3929 passed, 1177 skipped; none failed |
+
+Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL
+4.8.1 (compiles with CUDA 13.4), TVM FFI 0.1.16. The cc 8.6 device ran driver
+620.70.10.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+python -m pytest -m "L0 or L1" -q -rs sdpa/frost/test_sdpa_bwd_sm89.py -k "det1 or deterministic"
+python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_bwd_wide_sm80.py -k deterministic
+python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py sdpa/frost/test_sdpa_dense_cu_lengths.py
+python -m pytest -m L0 -q -rs sdpa/frost/test_band_capabilities.py sdpa/frost/test_sdpa_backend_guard.py \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py sdpa/frost/test_sdpa_bwd_d128_accum_explicit_engines.py \
+  sdpa/frost/test_sdpa_bwd_d192_sm100.py sdpa/frost/test_sdpa_bwd_d256_envelope_sm107.py \
+  sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py sdpa/frost/test_sdpa_bwd_d256_sm100.py \
+  sdpa/frost/test_sdpa_bwd_d512_explicit_engines.py sdpa/frost/test_sdpa_bwd_d512_sm107.py \
+  sdpa/frost/test_sdpa_bwd_dsl_sm100.py sdpa/frost/test_sdpa_bwd_dsl_sm120.py sdpa/frost/test_sdpa_bwd_heuristics.py \
+  sdpa/frost/test_sdpa_bwd_sm107_d256_contract.py sdpa/frost/test_sdpa_bwd_sm120_wide.py \
+  sdpa/frost/test_sdpa_bwd_sm89.py sdpa/frost/test_sdpa_bwd_thd_capacity.py sdpa/frost/test_sdpa_bwd_thd_sm120.py \
+  sdpa/frost/test_sdpa_bwd_thd_sm120_eligibility.py sdpa/frost/test_sdpa_bwd_wide_sm80.py \
+  sdpa/frost/test_sdpa_dense_cu_lengths.py sdpa/frost/test_sdpa_frontend_integration.py \
+  sdpa/frost/test_sdpa_fwd_d256_implementation_contract.py sdpa/frost/test_sdpa_fwd_heuristics.py \
+  sdpa/frost/test_sdpa_fwd_sm90_wide_implementation.py sdpa/frost/test_sdpa_fwd_thd_sm80.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_sdpa_native_admission_sm80.py \
+  sdpa/frost/test_sdpa_sm8x_sm110_parts.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_bwd_sm90.py \
+  sdpa/frost/test_sdpa_bwd_explicit_engines.py sdpa/frost/test_placement_table.py \
+  sdpa/frost/test_sdpa_bwd_prepared_sm80.py sdpa/frost/test_sdpa_bwd_thd_sm80.py \
+  sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py sdpa/frost/test_sdpa_bwd_thd_sm120_gqa.py \
+  sdpa/frost/test_sdpa_fwd_sm80_half_engines.py sdpa/frost/test_sdpa_fwd_placement.py \
+  sdpa/cutedsl/test_sdpa_bwd_sm80.py sdpa/torch
+```
+
+The targeted set is the SDPA test files this change touches, the suites of its rows, the shared contract suites
+and `sdpa/torch`. Every file gates its cases by compute capability; the skipped tests are the cases of the other
+parts. The cc 8.0, 8.6 and 9.0 runs are on the change as first committed; the cc 10.3, 10.7 and 12.0 runs include
+the later changes to the cc 12.x fused backward, the torch provider and the compile gates.
+
+Not covered here: batch reordering and duplication of the `sdpa_bwd_sm89`
+graphs up to D256 on either part (the wide checks cover them above D256);
+cross-runtime byte identity. These suites take no golden.
+
 ### SM120 THD-Q paged-KV half forward, packed GQA (2026-12-09 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_packed_determinism` runs the same harness with the
@@ -855,6 +935,104 @@ a single visible key stores every E2M1 code under every positive finite E4M3 sca
 | H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -rs -k nvfp4 sdpa/frost/test_sdpa_fwd_bi.py` | 21 passed, 3 skipped (SM100 / SM103-only cells) |
 
 Not covered: H100 SXM / H200, pages under 8 keys and the 128 x 128 placement with NVFP4 K/V (declined).
+
+### Half backward head pairs below the native geometries, and the wide body on cc 8.0 / 8.9 / 9.0 (2026-12-07)
+
+Three backward rows serve head pairs they did not serve before and cc 9.0 gains
+a two-subgroup row; each joins the existing parametrized suite of its body.
+
+- `sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py` gains 8 L0
+  cases on engine 20638 (`sdpa_bwd_sm107_d256_envelope`, cc 10.7), FP16 and
+  BF16: head pairs 96/96 (GQA) and 64/128 (MHA) without a bias, 128/128 (GQA)
+  with one bias value per cell in the input dtype, 160/160 (MHA) with one FP32
+  bias value per key row. It gains 2 L0 cases on engine 20607 at 64/128 (MHA),
+  a value head wider than the query head. Shape and checks are those of the
+  existing fixed-record cases: causal S 257, 8 replays, batches `[0, 1, 2]`,
+  `[2, 0, 1]` and `[0, 0, 2]`, a changed neighbor gradient, the input-mutation
+  comparison, an FP64 reference and the golden.
+- `sdpa/frost/test_sdpa_bwd_wide_sm80.py::test_wide_deterministic_replay_batch_and_capture`
+  runs the SM120 wide suite's replay, batch and capture check
+  (`check_deterministic_replay_batch_and_capture`) on the cc 8.0 and cc 8.9
+  rows and on `sdpa_bwd_sm90_f16_two_subgroup` (cc 9.0), FP16 and BF16: D512 GQA, bottom-right causal with a left window, packed
+  THD with a deterministic request; batches of 1, 3 and 129 sequences, three
+  replays each, and a changed-neighbor CUDA Graph replay. It takes no golden.
+  `test_d576_deterministic_replay_batch_and_capture` runs the same check at
+  D576/V512, the body's second geometry, on those rows, on
+  `sdpa_bwd_sm100_f16_two_subgroup` (cc 10.0, 10.3, 10.7) and on
+  `sdpa_bwd_sm120_f16_two_subgroup` (cc 12.0, 12.1).
+  `test_two_subgroup_deterministic_replay_batch_and_capture` runs it at D64 and
+  D256, the body's flavor tiles, on `sdpa_bwd_sm90_f16_two_subgroup` and
+  `sdpa_bwd_sm100_f16_two_subgroup`, which serve every pair up to D256 on
+  cc 9.0, 10.0, 10.3 and 10.7.
+- Packed graphs up to D256 on `sdpa_bwd_sm120_f16_two_subgroup` serve
+  `D_V > D_QK`, sliding windows and `attn_scale <= 0`.
+  `sdpa_bwd_sm120_f16_fused` serves `attn_scale <= 0` on its mask-after-exp2
+  variant; its negative-scale replay is in the SM120 fused backward section at
+  the top of this report. The zero-scale arm takes no golden:
+  `test_sdpa_bwd_dsl_sm120_deterministic_bitwise_zero_scale` replays a causal
+  D64 graph three times under a deterministic request, compares dQ / dK / dV
+  bytes and checks the first run against the reference gradients;
+  `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks the default route's values
+  at a zero scale, and at a negative one on a partial last key tile and at D256.
+- Packed graphs up to D256 on `sdpa_bwd_sm120_f16_two_subgroup` take a
+  deterministic request (they declined it before): the ordered dQ route of the
+  shared SM80 body, as on the cc 8.6 / 8.9 rows.
+  `sdpa/frost/test_sdpa_bwd_sm120_wide.py::test_packed_up_to_d256_deterministic_replay_batch_and_capture`
+  runs the wide suite's replay, batch and capture check at D64 and D256, FP16
+  and BF16; it takes no golden.
+- The wide body serves a value head wider than the query head (`D_V > D_QK`
+  with `D_V` above 256, up to 512) on every part that runs it; it declined such
+  a pair before, and the kernel is unchanged.
+  `sdpa/frost/test_sdpa_bwd_wide_sm80.py::test_wide_value_head_wider_than_query_head_deterministic_replay_batch_and_capture`
+  runs the wide suite's replay, batch and capture check at D256/V512, FP16 and
+  BF16, on each part's row; it takes no golden.
+- `sdpa/frost/test_sdpa_fwd_thd_sm80.py` runs on cc 9.0, 10.0, 10.3, 10.7 and
+  12.x through `sdpa_fwd_prefill_sm80_later_parts`, the SM80 forward bodies
+  compiled for the part. Its replay cases
+  (`test_graph_thd_nonpositive_scale_and_replay`,
+  `test_graph_thd_independent_pitches_rebind_replay`) compare repeated
+  executions bytewise; it takes no golden.
+- `sdpa_bwd_sm120_f16_fused` serves `D_V > D_QK` on the equal geometry of the
+  value width (`test_sdpa_bwd_dsl_sm120_value_head_wider_than_query_head`,
+  gradients against the suite's FP32 reference); the fused kernel is unchanged.
+
+| Device | Suite | Result |
+|---|---|---|
+| cc 10.7 (208 SMs) | D256 implementation suite | 28 passed, 18 skipped (the cc 10.0 cases) |
+| cc 10.0 (148 SMs) | D256 implementation suite | 26 passed, 20 skipped (the cc 10.7 cases) |
+| cc 8.0 (A100, 108 SMs) | `test_sdpa_bwd_wide_sm80.py -k wide_deterministic_replay` | 2 passed |
+| cc 8.9 (L40S, 142 SMs) | `test_sdpa_bwd_wide_sm80.py -k wide_deterministic_replay` | 2 passed |
+| cc 9.0 (H100 NVL, 132 SMs) | `test_sdpa_bwd_wide_sm80.py -k wide_deterministic_replay` | 2 passed |
+| cc 8.0, 8.9, 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k d576_deterministic` | 2 passed on each |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_wide_sm80.py -k d576_deterministic` | 2 passed |
+| cc 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k two_subgroup_deterministic` | 4 passed on each |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k test_deterministic_replay` | 2 skipped at the golden comparison, after the replay, batch and capture byte checks (no golden of this runtime) |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k packed_up_to_d256_deterministic` | 4 passed |
+| cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k value_head_wider_than_query_head_deterministic` | 2 passed on each |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_wide_sm80.py -k value_head_wider_than_query_head_deterministic` | 2 passed |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_dsl_sm120.py`, `test_sdpa_bwd_sm120_wide.py`, `test_sdpa_bwd_thd_sm120.py`, `test_frost_sdpa_bias_sm120_determinism.py` | all passed or skipped at a golden comparison; none failed |
+
+Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL
+4.8.1 (compiles with CUDA 13.4), TVM FFI 0.1.16.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py
+python -m pytest -m L0 -q sdpa/frost/test_sdpa_bwd_wide_sm80.py -k deterministic_replay
+```
+
+The D256 suite was run recording into a scratch directory so that a case
+reports its byte checks as passed; no golden of this runtime is committed, and
+a normal run of the new cases skips at the golden comparison after the byte
+checks.
+
+The cc 10.3 device is a B300 (148 SMs) with the same software.
+
+Not covered here: SM121 execution of the changed code; an SM120 golden of the
+RTX 5090 runtime; SM103 execution of the D256-geometry cases; packed THD pairs of the 20607 and
+20638 envelopes; general batch invariance of the D256-geometry rows;
+cross-runtime byte identity.
 
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
@@ -4172,9 +4350,9 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestGDN` | `gated_delta_net` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `TestGDN2` | `gated_delta_net_v2` | output, final state | dQ, dK, dV, dG, dBeta, dW, dInitialState |
 | `linear_attention/hopper/test_gdn_sm90_cuda_determinism.py` | `gated_delta_net` on SM90, `plan_name="gdn_hopper_cuda"` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
-| `TestQSA` | `qsa_forward`, `qsa_backward` | BF16 output, FP32 output, LSE | dQ, dK, dV |
+| `TestQSA` | `qsa_forward`, `qsa_backward` | BF16 or FP16 output, LSE | dQ, dK, dV |
 | `TestQSABackwardEngine` | `qsa_backward`, `qsa_indexed_backward` | — | dQ, dK, dV |
-| `TestQSAIndexedQueriesBehindKeys` | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | output, FP32 output, LSE | dQ, dK, dV |
+| `TestQSAIndexedQueriesBehindKeys` | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | output, LSE | dQ, dK, dV |
 | CSA compressor focused cases | `CSA.csa_compressor_forward_wrapper`, `CSA.csa_compressor_backward_wrapper` | BF16 pooled output, including exact-zero capacity rows | BF16 dKV/dScore, FP32 dAPE |
 | `TestDSA` | `sparse_attention_forward_wrapper`, `sparse_attention_backward_wrapper` | output, max logits, LSE, optional indexer LSE | dQ, dKV, dSink |
 | `TestSM90FP32DKV` | `sparse_attention_backward_wrapper` with FP32 dKV (row-wise `records` and tiled `shards` on SM90) | output, max logits, LSE | dQ, FP32 dKV, dSink |
@@ -9145,8 +9323,7 @@ core/test_import_boundaries.py -m L0 -q -ra` on that host under 4.8.0 with CUDA 
 
 ### QSA: 48 cases
 
-QSA uses BF16 Q/K/V with head dimension 256 unless a row names FP16. The saved
-FP32 output and LSE must match even when the BF16 output rounds to the same value.
+QSA uses BF16 Q/K/V with head dimension 256 unless a row names FP16.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -15904,3 +16081,212 @@ export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
 python3 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
 python3 -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest moe_ep/cutemok/test_cutemok.py -m L0 -q -rs --tb=short
 ```
+
+## CuTe MoK MXFP8 transposed quantization on SM103 — 2026-12-18
+
+On `f56a12702` with the BF16 packing fix, the EP1 command above passed 32 cases
+and skipped the multi-rank barrier with CuTe DSL 4.8.0 and 4.9.0 (CUDA 13.4)
+and the December 17 nightly of 4.10.0a0 (CUDA 13.5) on the same GB300 runtime.
+Before the fix, six of the eight MXFP8 cases failed on that nightly.
+With the fix, the EP4 command above with `-k mxfp8` also passed all eight
+on each rank with the nightly, including the reference and bitwise replay checks.
+
+## UINT8 split-K and backward detector review regressions — 2026-12-21
+
+The two review findings on `fix-issue3819-3820-3821` are covered by the shared
+typed tap binding, the byte-200 test's forced workspace split-K case, and
+backward detector/ranking regression cases. At the time of this review run,
+the checkout started at `349a046c0`; the earlier 49-case test commit `92f02b1da`
+was on the separate `fix-issue3819-3820-3821-test` branch and was not included
+in the 12-case qualification. Those tests are now integrated by cherry-pick.
+
+Tester: NVIDIA Graphics Device, SM107, driver 620.65;
+cuDNN 9.30.0.33 debug (backend 93000), CUDA compiler 13.5, Torch
+`2.15.0a0+fd23299d96.nv26.11`. All five DSL packages were pinned to
+`4.10.0a0+20261218230000.84ab674`. The candidate imported
+`/work/candidate/python/cudnn/__init__.py`; the control imported
+`/work/baseline_review/python/cudnn/__init__.py`. Both used the native
+extension built from the candidate; native sources are unchanged.
+
+| L0 regression | Cases | Contract |
+| --- | --- | --- |
+| Typed ordinary / reducer tap bindings | 6 CPU | Explicit SM100 and SM120 emitters, UINT8/INT8/FP32, mixed outputs with UINT8 in the second slot; UINT8 stores and pointers both use Int8, other dtypes keep their raw pointers |
+| Backward detector sampling | 2 CPU | Same engine: first config refused, second executes, third not needed; repeat at zero and negative scale; wrong gradients remain a detector result and correct gradients report the numerical fix rather than an all-refused skip |
+| Ranked backward plans | 2 CPU | All refused explicitly skips; a refused prefix with executable plans still checks gradients |
+| UINT8 byte-200 epilogue | 2 GPU | Ordinary K=128 and forced workspace K=4096, two split-K slices, cluster reduction off, FP32 accumulation; nonzero workspace and reducer source asserted; four fresh, poisoned-output replays with concurrent work and independent byte reference |
+
+Final candidate: **12 passed, 474 deselected**, zero failures/skips (1.47 s).
+Control: **6 failed, 6 passed, 474 deselected**, zero skips (1.33 s). The control
+uses the same added regression cases but the pre-review product code and
+pre-review guard handlers from `349a046c0`. The guard implementation lives in
+its test file, so that file retains the added cases while only the two handler
+changes are reverted for this comparison. Two UINT8 source checks, the
+workspace GPU compile, both refused-prefix detector cases and the all-refused
+ranking case fail before the fixes; the other dtype/ranking controls pass.
+
+From each tree's `test/python` directory, with the matching `PYTHONPATH`:
+
+```bash
+export CUDNN_PATH=/work/backend/cudnn
+export LD_LIBRARY_PATH="$CUDNN_PATH/lib:$CUDNN_PATH/lib64:${LD_LIBRARY_PATH:-}"
+export CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+export PYTHONPATH=/work/candidate/python
+export XDG_CACHE_HOME=/work/cache_final_candidate
+unset CUDNN_DETERMINISM_RECORD
+selection='samples_after_refused_config or ranked_plans_require_executable_comparison or ordinary_and_splitk_taps_share_store_pointer_type or uint8_output_preserves_values_above_int8_positive_range'
+python -m pytest sdpa/frost/test_sdpa_bwd_backend_guard.py \
+  gemm/frost/test_frost_tap_pointer_bindings.py \
+  gemm/frost/test_matmul_epilogue_fusion.py \
+  -k "$selection" -m L0 -n 0 -q -rs --tb=short
+```
+
+Additional checks on the same final candidate:
+
+| Check | Pytest summary | Interpretation |
+| --- | --- | --- |
+| New CPU cases with `CUDA_VISIBLE_DEVICES=''` | 10 passed, 181 deselected (0.22 s) | No GPU needed |
+| Existing real forward/backward nonpositive-scale guard subset | 2 passed, 6 skipped, 433 deselected (4.41 s) | Four ranked backward cases have no executable plans; the two disabled detectors also have none. These are refusal skips, not gradient passes |
+| Existing GEMM UINT8 selection | 8 passed, 287 deselected (3.46 s) | Includes ordinary and forced workspace byte-200 cases |
+| Both byte-200 cases under Memcheck | 2 passed, 293 deselected (2.42 s) | `ERROR SUMMARY: 0 errors`, exit zero |
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m pytest \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py \
+  gemm/frost/test_frost_tap_pointer_bindings.py \
+  -k 'samples_after_refused_config or ranked_plans_require_executable_comparison or ordinary_and_splitk_taps_share_store_pointer_type' \
+  -m 'L0 and cpu_only_test' -n 0 -q -rs --tb=short
+python -m pytest sdpa/frost/test_sdpa_backend_guard.py \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py \
+  -k 'nonpositive_scale_graph_never_offers or nonpositive_scale_engine_guard_is_current or nonpositive_scale_backend_plans_are_right_or_withheld or nonpositive_scale_guard_is_current' \
+  -m L0 -n 0 -q -rs --tb=short
+python -m pytest gemm/frost/test_matmul_epilogue_fusion.py \
+  -k uint8 -m L0 -n 0 -q -rs --tb=short
+compute-sanitizer --tool memcheck --target-processes all \
+  --report-api-errors no --error-exitcode 99 python -m pytest \
+  gemm/frost/test_matmul_epilogue_fusion.py \
+  -k uint8_output_preserves_values_above_int8_positive_range \
+  -m L0 -n 0 -q -rs --tb=short
+```
+
+No golden hashes were recorded or changed. The source tests do not qualify
+SM120 GPU execution. SM100/SM103, CUDA 12, the DSL support floor, backward
+GEMM and general batch invariance remain unverified by these cases. Memcheck
+does not establish Racecheck/Synccheck qualification. Existing dependency/DSL
+deprecation warnings remain. Raw evidence is saved in the FE-CI workspace at
+`docs/triage_result/92761994/review_regression_sm107/`.
+
+The cherry-picked mocked `backward-plans/all-refused` case now expects the
+explicit skip rather than a successful return. The compatibility patch saved
+beside the evidence as `test_branch_skip_compatibility.patch` was applied
+during integration; that patched fixture previously passed all 24 CPU cases
+(0.08 s) against the reviewed candidate with no GPU visible. The separate
+`-test` branch remains unchanged.
+
+## Signed-byte compatibility regressions (#3819–#3821) — 2026-12-21
+
+This section records validation before the review fixes in `3ce4d4249`.
+Its original scale-guard counts are historical; the review section above
+records the explicit all-refused skips. The two reports do not constitute a
+new combined GPU run of the cherry-picked tree.
+
+Branch `fix-issue3819-3820-3821`, source `349a046c0` plus the test changes,
+was compared with pre-fix source `e4ba3bebd` plus the identical tests. Both used
+the frontend native extension built from the branch (native sources are
+unchanged by these fixes), their own Python source directories and separate
+compiler caches. Imports resolved to `/work/candidate/python/cudnn/__init__.py`
+and `/work/baseline_clean/python/cudnn/__init__.py`, respectively.
+
+Tester: NVIDIA Graphics Device, SM107, driver 620.65;
+cuDNN 9.30.0.33 debug (`backend_version()` 93000), CUDA compiler 13.5,
+Torch `2.15.0a0+fd23299d96.nv26.11`. All five CuTe DSL packages were pinned to
+`4.10.0a0+20261218230000.84ab674`. This tests the failing alpha family rather
+than relying on the pipeline's DSL 4.9.0 lanes.
+
+| Added L0 coverage | Cases | Contract |
+| --- | --- | --- |
+| Nonpositive-scale refusal | 24 CPU | Forward detector, backward detector and backward plan validation; exact refusal, all-refused / executable mixtures, partial messages, wrong exception type, unrelated failures and retained numerical assertions |
+| UINT8 GEMM epilogue | 1 GPU | B=3, M=129, N=K=128; independent integer-exact reference above 127; four fresh-output replays with concurrent work; row/batch splits, reverse order, inserted/changed neighbor and input preservation |
+| Dense MXFP8 padding | 8 GPU | Row/column layouts, all four UINT8/INT8 source/destination pairs, 65-row tail, independent byte mask and all 256 retained byte values |
+| THD MXFP8 padding | 16 GPU | Query/KV and row/column layouts, all four byte-view pairs, two heads, ragged lengths Q=(65,0), KV=(33,129), unused capacity, independent byte mask and all 256 retained byte values |
+
+Padding checks use four fresh, poisoned destinations under concurrent work
+and verify the input bytes remain unchanged. These are 49 collected cases,
+not 49 replay executions. On the final tests the candidate passed
+**49/49, zero failures and zero skips** (3.74 seconds); the baseline reported
+**25 failed, 24 passed** (5.41 seconds). Baseline failures cover the six known
+refusal scenarios, the UINT8 GEMM case and 18 padding cases involving UINT8
+views; the six INT8-to-INT8 padding controls remain green.
+
+From each tree's `test/python` directory:
+
+```bash
+export CUDNN_PATH=/work/backend/cudnn
+export LD_LIBRARY_PATH="$CUDNN_PATH/lib:$CUDNN_PATH/lib64:${LD_LIBRARY_PATH:-}"
+export CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export PYTHONPATH=/work/candidate/python
+export XDG_CACHE_HOME=/work/cache_final_candidate
+unset CUDNN_DETERMINISM_RECORD
+selection='nonpositive_scale_runtime_refusal_is_narrow or nonpositive_scale_executable_plans_keep_numerical_checks or epilogue_uint8_replay_and_row_batch_invariance or sf_padding_signed_byte_views_replay'
+python -m pytest \
+  sdpa/frost/test_frost_nonpositive_scale_runtime_refusal.py \
+  sdpa/frost/test_sdpa_bwd_mxfp8_sm107.py \
+  sdpa/frost/test_sdpa_bwd_thd_mxfp8_sm107.py \
+  gemm/frost/test_matmul_epilogue_fusion.py \
+  -k "$selection" -m L0 -n 0 -q -rs --tb=short
+```
+
+For the baseline, change both paths to `baseline_clean` and use that tree's
+test directory. The new tests are under the existing FROST directories and
+carry L0 markers. An architecture-specific CI file selector still needs to
+include these files; L0 alone does not prove pipeline collection.
+
+No goldens were recorded or changed. The UINT8 forward epilogue has no backward
+qualification. Padding is backward preprocessing, not full SDPA numerical or
+packed batch-invariance coverage; full outputs, saved Stats and gradients have
+not been qualified by these helper tests. SM100/SM103/SM90/SM120, CUDA 12,
+the DSL support floor and broader kernel configurations remain unverified by
+this run. Backend runtime refusal is not a numerical pass or a backend fix.
+
+Additional checks on the same candidate and runtime:
+
+| Check | Pytest summary | Interpretation |
+| --- | --- | --- |
+| Guard tests with `CUDA_VISIBLE_DEVICES=''` | 24 passed, zero skips (0.07 s) | The mocked refusal checks need no GPU |
+| Existing forward/backward scale guard GPU subset | 6 passed, 2 skipped, 429 deselected (3.66 s) | Both detector skips explicitly report no executable guarded plans; neither is a numerical pass |
+| Existing UINT8 GEMM selection, including the new case | 8 passed, 287 deselected (4.22 s) | Existing dtype cases remain green |
+| Existing SM107 runtime-scale and THD MXFP8 fresh-process artifact tests | 7 passed, 591 deselected (24.89 s) | Real forward/backward launches and prepared backward artifact replay remain green; not a general full-API determinism qualification |
+| New GPU cases under Compute Sanitizer Memcheck | 25 passed, 645 deselected (9.60 s) | `ERROR SUMMARY: 0 errors`, process exit zero |
+
+Commands, using the candidate environment above, from `test/python`:
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m pytest \
+  sdpa/frost/test_frost_nonpositive_scale_runtime_refusal.py \
+  -m 'L0 and cpu_only_test' -n 0 -q -rs --tb=short
+python -m pytest \
+  sdpa/frost/test_sdpa_backend_guard.py \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py \
+  -k 'nonpositive_scale_graph_never_offers or nonpositive_scale_engine_guard_is_current or nonpositive_scale_backend_plans_are_right_or_withheld or nonpositive_scale_guard_is_current' \
+  -m L0 -n 0 -q -rs --tb=short
+python -m pytest gemm/frost/test_matmul_epilogue_fusion.py \
+  -k uint8 -m L0 -n 0 -q -rs --tb=short
+python -m pytest \
+  sdpa/frost/test_sdpa_bwd_dsl_sm107.py \
+  sdpa/frost/test_sdpa_bwd_thd_mxfp8_sm107.py \
+  -k 'runtime_attn_scale_on_the_sm107_lane or prepared_thd_mxfp8_artifact_reloads_in_fresh_process' \
+  -m L0 -n 0 -q -rs --tb=short
+compute-sanitizer --tool memcheck --target-processes all \
+  --report-api-errors no --error-exitcode 99 python -m pytest \
+  sdpa/frost/test_sdpa_bwd_mxfp8_sm107.py \
+  sdpa/frost/test_sdpa_bwd_thd_mxfp8_sm107.py \
+  gemm/frost/test_matmul_epilogue_fusion.py \
+  -k 'epilogue_uint8_replay_and_row_batch_invariance or sf_padding_signed_byte_views_replay' \
+  -m L0 -n 0 -q -rs --tb=short
+```
+
+The runs emitted existing DSL / dependency deprecation warnings. Memcheck is
+not Racecheck or Synccheck qualification. Evidence logs and scripts are saved
+locally under the FE-CI workspace's
+`docs/triage_result/92761994/regression_sm107/`; they are not frontend source
+files or strict golden artifacts.

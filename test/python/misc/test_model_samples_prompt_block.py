@@ -2137,9 +2137,7 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     with a launch or a copy between two of its eight, with its kernels in another order, with the multiply launched
     once, a kernel no pattern names, one of its eight under a symbol of the package that no family of the block
     holds, or a kernel of another library, fails by its own sentence -- and so does a kernel of either row in a
-    call of the other.  Without kernel activity records the check is NOT OBSERVED, never a pass.
-    The three rows are selected by name (``three_rows``): by itself a pass of 65 rows runs the recurrence on the row
-    of the three entries and the down multiply and the head on kernel rows, which the tests of those rows hold."""
+    call of the other.  Without kernel activity records the check is NOT OBSERVED, never a pass."""
     from model_samples import Session, census, tie_out
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
@@ -2159,13 +2157,12 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
 
     model = QwenDense()
     passes = model.pass_model()
-    three_rows = {  # the rows this test is written on, where a plan by itself selects others: the recurrence on the operation alone, three chains
-        "linear_attention.prompt": "fe.gated_delta_net+torch_ref.gdn_chains",
-        "mlp.down": "torch_ref.linear",
-        "output_head.quantize": "torch_ref.quantize",
-        "output_head": "torch_ref.linear",
-    }
-    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", three_rows, model=passes, source=passes.table_source)
+    # the rows this test is written on: by itself a pass of 65 rows runs the MLP's down multiply and the head on the decode step's kernel rows too,
+    # and the entry of the head's quantise states its launches from a device; they are selected on their chains by name (their own tests hold them)
+    on_chains = {"mlp.down": "torch_ref.linear", "output_head.quantize": "torch_ref.quantize", "output_head": "torch_ref.linear"}
+    # ... and the recurrence on the row of the operation alone: by itself a pass takes the row of the three entries (the tests of that row hold it)
+    written_on = {"linear_attention.prompt": "fe.gated_delta_net+torch_ref.gdn_chains", **on_chains}
+    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", written_on, model=passes, source=passes.table_source)
     sites = census.expected(resolved, passes, 65)
     on_block = [site for site in sites if site.block == "attention.prompt"]
     on_op = [site for site in sites if site.block == "linear_attention.prompt"]

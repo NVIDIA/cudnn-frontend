@@ -463,9 +463,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "linear_attention.prompt": [entries_key, op_key],
         "projection.fp8.in": [in_key],
         "projection.fp8.out": [out_key],
+        "attention.prompt": [block_key, block_key],
         "mlp.gate_up": ["fe.swiglu_fp4_decode"] * len(configs.GATE_UP_TILES),
         "mlp.down": ["flashinfer.mm_fp4"],
-        "attention.prompt": [block_key, block_key],
         "output_head.quantize": ["fe.row_quantize_fp4_decode"],
         "output_head": ["flashinfer.mm_fp4_head"],
     }
@@ -524,7 +524,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
                 served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
                 # the attention layer's block rows serve one sequence and four, in the two checked stacks; no row of it serves three or eight
                 on_block = sequences in (1, 4) and stack in configs.CHECKED_STACKS
-                # ... beside the rows of the linear-attention block, the two projections, the MLP and the head, which follow the stack and the rows of the pass
+                # ... beside the rows of the recurrence, of the two projections, of the MLP and of the head, which follow the stack and the rows of the pass
                 on_rows = {**kernel_rows(stack, sequences, tokens), **({"attention.prompt": block_key} if on_block else {})}
                 assert {block: row.key for block, row in served.rows.items()} == {**keys, **on_rows}, (stack, cc, sequences)
                 assert all(block.provider == "PyTorch" for name, block in served.items() if name not in on_rows)
@@ -577,17 +577,22 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
-    # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row of the stack
-    # that serves a pass of 64 rows: the linear-attention block's in all three, the MLP's and the head's, on the stack of the
-    # library the out-projection's, and the attention layer's in the two checked stacks (the in-projection's row ends at 32
-    # rows: a pass of 64 shows its chain)
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row of the stack that
+    # serves a pass of 64 rows: the recurrence's in all three; the out-projection's, the MLP's down multiply's and the head's on the stack
+    # of the library; the MLP's gate / up's, the attention layer's and the head's quantise's in the two checked stacks (the in-projection's
+    # row ends at 32 rows: a pass of 64 shows its chain)
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
         on_rows = {**kernel_rows(stack, 1, 64), **({"attention.prompt": block_key} if stack in configs.CHECKED_STACKS else {})}
-        assert len(served) == 2 + 11 and len(differs) == len(on_rows) and f"| 48 | `{entries_key}` | " in served[differs[0]], stack
+        kernel_lines = (
+            [f"| 48 | `{entries_key}` | "]
+            + ([f"| 48 | `{out_key}` | "] if stack == "native" else [])
+            + ([f"| 16 | `{block_key}` | "] if stack in configs.CHECKED_STACKS else [])
+        )
+        assert len(served) == 2 + 11 and len(differs) == len(on_rows) and kernel_lines[0] in served[differs[0]], stack
+        assert all(any(line in served[index] for index in differs) for line in kernel_lines), stack
         assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in on_rows.values()), stack
-        assert (f"| 16 | `{block_key}` | " in "\n".join(served[index] for index in differs)) == (stack in configs.CHECKED_STACKS), stack
         behind = [key for block, key in ((block, on_rows.get(block)) for block in table) if key and block != "linear_attention.prompt"]
         assert [served[index].split("`")[1] for index in differs[1:]] == behind, stack
 

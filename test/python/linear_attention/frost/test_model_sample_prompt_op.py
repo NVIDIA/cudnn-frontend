@@ -38,8 +38,7 @@ The attention layer of these passes is on a kernel row too where a row of the ga
 GPU class, this stack, one sequence and four: every case of these cells there.  A pass then carries both kernel rows,
 and what counts the rows of a pass counts both (``_kernel_rows``, read from the run's own table of a pass): the line
 ``blocks of a pass`` holds the block's row beside the operation's (and beside the in-projection's, in a pass of at most 32
-rows, and the MLP's and the head's where they serve: counted from the plans of the case's passes), each judged in its
-band at every call; the
+rows: counted from the plans of the case's passes), each judged in its band at every call; the
 ids of the pass as the run makes it are held to the other side's on the line ``next token``, one more gated line;
 and the traced pass holds the block's kernels of a call in the order of its row with nothing between them.  One pass of
 these cells is not on the block there: the hand-over's pass on the state of a session of verify steps.  The block
@@ -341,21 +340,17 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
-    # the operation at every layer and part, against the chain from the chain's own state -- and whatever other kernel rows a pass of
-    # this stack has at these rows (the in-projection's entry where a part is a pass of at most 32 rows, the MLP's and the head's entries,
-    # the gated attention block where it serves the attention layer), each inside the band of its own row: as many as the plans of the
-    # case's passes have, as the run read them before it fed the prompt, no fewer -- and no other count
-    before = _planned_rows(out, f"case {sequences} x {' + '.join(str(tokens) for tokens in calls)} tokens")
-    of_rows = re.match(
-        r"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes inside their bands against the fp64-accumulated reference chain, ",
-        named["blocks of a pass"],
-    )
-    assert of_rows and int(of_rows.group(1)) == int(of_rows.group(2)) == len(before), (named["blocks of a pass"], before)
-    # ... and the rows the run printed behind the case, from the same plans: the gated attention block among them where the table names it
+    # the operation at every layer and part, against the chain from the chain's own state -- and beside its row whatever other kernel rows a
+    # pass of this stack has at these rows (that of the in-projection, where a part is a pass of at most 32 rows on compute capability 10.0,
+    # the MLP's and the head's entries, and that of the gated attention block, where it serves the attention layer): every kernel row of the
+    # plans of the case's passes, as the run counted them from those plans, inside its band -- and no other count
     planned = re.search(r"^\[op\] case rows: the plans of its passes have (\d+) kernel rows \((.*)\)$", "\n".join(body), re.MULTILINE)
     assert planned and BLOCK in planned.group(2).split(", "), "the run prints the kernel rows of the plans of the case's passes, the operation's among them"
     planned_rows = planned.group(2).split(", ")
     assert int(planned.group(1)) == len(planned_rows) and (OTHER in planned_rows) == (OTHER in rows), planned.group(0)
+    # ... as many as the run read from the plans of the case's passes before it fed the prompt, no fewer
+    before = _planned_rows(out, f"case {sequences} x {' + '.join(str(tokens) for tokens in calls)} tokens")
+    assert len(before) == len(planned_rows), (before, planned.group(0))
     assert named["blocks of a pass"].startswith(
         f"  blocks of a pass  {_rows_text(planned_rows)} inside their bands against the fp64-accumulated reference chain, "
     ), f"every kernel row of the plans of the case's passes, and no other: {named['blocks of a pass']}"
@@ -483,16 +478,14 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
-    sides = [
-        re.match(r"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes of up to ([\d,]+) tokens per sequence inside their bands ", line)
-        for line in of_sides
-    ]
-    # the row of the operation and whatever other kernel rows the plans of each side's passes have -- the gated attention block's on
-    # both sides where the run's table names it, on neither where it does not: every one inside its band
+    # the row of the operation and whatever other kernel rows the plans of each side's passes have -- the gated attention block's where it
+    # serves the attention layer --: every one inside its band, as many as the plans of that side have
     planned = [_planned_rows(out, f"passes of up to {size:,} tokens per sequence") for size in (full, SMALLER)]
     assert all((OTHER in names) == (OTHER in rows) for names in planned), (planned, rows)
-    counted = [(int(side.group(1)), int(side.group(2)), side.group(3)) for side in sides if side]
-    assert counted == [(len(planned[0]), len(planned[0]), f"{full:,}"), (len(planned[1]), len(planned[1]), f"{SMALLER:,}")], (of_sides, planned)
+    assert [line.split(" inside their bands ")[0] for line in of_sides] == [
+        f"  blocks of a pass  {_rows_text(planned[0])} of up to {full:,} tokens per sequence",
+        f"  blocks of a pass  {_rows_text(planned[1])} of up to {SMALLER:,} tokens per sequence",
+    ], of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     assert len(judged) == 2 and all(line.endswith("[band: gdn_prompt_op]  PASS") for line in judged), judged
@@ -690,12 +683,11 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     # every kernel row of the plans of the prompt's passes judged in the passes fed again: the count is the plans' own
     planned = _planned_rows(out, f"{sequences} x {tokens} tokens", "[hand-over]")
     rows = _kernel_rows(out)
-    assert (OTHER in planned) == (OTHER in rows), (planned, rows)  # the gated attention block: a planned row where the run's table names it
     blocks = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]
-    inside = re.search(
-        r": (\d+) of (\d+) provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS$", "\n".join(blocks)
-    )
-    assert len(blocks) == 1 and inside and int(inside.group(1)) == int(inside.group(2)) == len(planned), (blocks, planned)
+    assert (OTHER in planned) == (OTHER in rows), (planned, rows)
+    assert len(blocks) == 1 and blocks[0].endswith(
+        f"{len(planned)} of {len(planned)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    ), blocks
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
     assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], judged[0]
