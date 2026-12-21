@@ -842,6 +842,7 @@ def _kernel(
                     peer_mbar,
                     count=1,
                     scope=prims.MemScope.CLUSTER,
+                    relaxed=True,
                 )
 
                 # Wait until peer also signalled, then physically free the TMEM.
