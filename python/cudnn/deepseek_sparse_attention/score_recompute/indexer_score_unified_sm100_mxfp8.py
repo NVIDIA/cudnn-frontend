@@ -831,7 +831,7 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
             clc_consumer_state.advance()
         # There is no next accumulator reuse to wait for the last readers.
         # Join all four warps before their leader lets MMA free the allocation.
-        named_barrier_sync(barrier_id=2 + wg, number_of_threads=self.WARPGROUP_SIZE)
+        named_barrier_sync(barrier_id=self.MATH_WG_BARRIER_BASE + wg, number_of_threads=self.WARPGROUP_SIZE)
         if tidx_wg == 0:
             cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr)
 
@@ -995,7 +995,7 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
         if const_expr(self.compute_lse):
             # Reduce each owned token's online (max, sum) across the warpgroup's 128 key rows.
             warp = tidx_wg // self.WARP_SIZE
-            bar_id = 2 + wg  # named barriers: 0 = CTA sync, 1 = MMA/SF warps
+            bar_id = self.MATH_WG_BARRIER_BASE + wg
             inv_log2_e = Float32(1.0 / math.log2(math.e))
             for u in cutlass.range_constexpr(tpw):
                 wmax = cute.arch.warp_redux_sync(lmax[u], "fmax")
