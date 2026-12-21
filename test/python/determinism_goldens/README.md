@@ -16097,6 +16097,16 @@ inference tests passed. These results add no native SM107/SM103, mixed-device,
 NCHW TMEM-sharing or performance qualification. The existing determinism support
 rows remain unchanged.
 
+### MXFP8 dGeGLU and dSiTU column activation output (2026-12-16)
+
+On GB200 SM100, PyTorch 2.14.0a0+4fdf77b940.nv26.08, CUDA 13.4, cuDNN 9.25 and CuTe DSL 4.8.0,
+`python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py -m L0 -k weighted_dglu_h`
+passed all four scalar and packed variants (two invocations split by activation). The test compares
+the column scales to an independent reference and checks replay and layout equivalence on
+a 384-column problem with a zero-row expert and mixed probabilities. It also checks h under
+zero upstream gradient and dprob under changed routing weights. SM103 and general batch
+invariance remain unverified.
+
 ## CuTe MoK BF16 routed FC1 on SM103 — 2026-12-17
 
 `test_forward_backward[bf16]` checks width 3 (four columns, one partial group)
