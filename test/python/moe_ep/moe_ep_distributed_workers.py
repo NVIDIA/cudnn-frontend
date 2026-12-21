@@ -469,11 +469,14 @@ def _distributed_inference_policy_mismatch_worker(
     )
     try:
         from cudnn import MoeEp, MoeEpTuningConfig
+        from cudnn.moe_ep._megamoe_backend._runtime import RuntimeManager
 
         if mismatch == "drop_on_overflow":
             overrides = {"drop_on_overflow": bool(rank % 2)}
         elif mismatch == "forward_tuning":
             overrides = {"inference_tuning": MoeEpTuningConfig(scheduling="atomic" if rank % 2 else "static")}
+        elif mismatch == "combine_format":
+            overrides = {"combine_format": "mxfp8" if rank else "bf16"}
         elif mismatch == "bi_format":
             overrides = {"batch_invariant": True, "operand_format": "bf16" if rank else "mxfp8"}
         else:
@@ -491,15 +494,9 @@ def _distributed_inference_policy_mismatch_worker(
                 )
             )
         )
-        try:
-            try:
+        with op, patch.object(RuntimeManager, "acquire", side_effect=AssertionError("rank mismatch reached runtime acquisition")):
+            with pytest.raises(RuntimeError, match="must match on every expert-parallel rank"):
                 op(*args)
-            except RuntimeError as exc:
-                assert "must match on every expert-parallel rank" in str(exc)
-            else:
-                raise AssertionError(f"rank-mismatched {mismatch} reached the kernel")
-        finally:
-            op.close()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

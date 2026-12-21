@@ -1378,18 +1378,19 @@ def test_inference_ep_asymmetric_overflow_policy(
 
 @pytest.mark.L1
 @pytest.mark.gpu_exclusive
-@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning", "bi_format"])
+@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning", "combine_format", "bi_format"])
 def test_inference_ep2_rejects_overflow_policy_mismatch(tmp_path, mismatch):
     world_size = 2
     _require_distributed_sm107(world_size)
     os.environ.setdefault("NVIDIA_IMEX_CHANNELS", "0")
     init_file = tmp_path / "overflow_policy_mismatch.init"
-    mp.spawn(
+    workers = mp.spawn(
         _distributed_inference_policy_mismatch_worker,
         args=(world_size, str(init_file), mismatch),
         nprocs=world_size,
-        join=True,
+        join=False,
     )
+    _join_spawned_with_deadline(workers, timeout_seconds=180, what=f"EP2 inference {mismatch} mismatch")
 
 
 @pytest.mark.L1

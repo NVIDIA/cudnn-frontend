@@ -143,6 +143,7 @@ class Mxfp8Backend:
             prepared.architecture,
             public.batch_invariant,
             public.data_path.operand_format.value,
+            prepared.config.combine_format,
             capacity.physical_recv_pool_rows,
             capacity.inference_logical_route_capacity,
             capacity.inference_sf_pool_rows,
