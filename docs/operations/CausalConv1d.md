@@ -157,6 +157,8 @@ import cudnn
 y_gated = cudnn.ops.b2b_causal_conv1d(x, weights_proj, weights_mixer, skip_bias)
 ```
 
+Pass `backend="se"` to run the fused CuTe DSL SE kernel in place of the cuDNN library kernel. It takes the same tensors and filter widths, requires CuTe DSL 4.8.0 or newer and 16-byte aligned tensors, and is qualified on SM80, SM86, SM89, SM90, SM100, SM103, and SM120; other GPUs decline. There, `y_gated` and the input gradient have the same bits as the library kernel with NVRTC 13.4 through 13.6. Parameter gradients are reduced with atomics, so backward rejects strict `torch.use_deterministic_algorithms(True)`. Each distinct shape compiles its own kernel on first use.
+
 **Minimum cuDNN version:** 9.24.0.
 
 **Supported kernel sizes:**
