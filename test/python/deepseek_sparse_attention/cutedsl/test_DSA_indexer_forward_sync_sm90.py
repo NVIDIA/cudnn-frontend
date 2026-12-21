@@ -162,8 +162,8 @@ def test_sm90_fp8_qh64_score_and_lse(seq_q, seq_k, offset, monkeypatch, tmp_path
     torch.testing.assert_close(result["scores"], expected, atol=0, rtol=0)
     torch.testing.assert_close(result["lse"], torch.logsumexp(expected, dim=-1), atol=5e-5, rtol=5e-5)
 
-    # Both LSE groups run apart from the producers. Only a counted, unaligned
-    # barrier is valid here, even when the ID is passed through a register.
+    # Check the unaligned 128-thread barrier used by each LSE group.
+    # The compiler can pass the barrier ID as an immediate or a register.
     (kernel,) = cache.values()
     ptx = kernel.__ptx__.split(".visible .entry", 1)[1]
     args = r"\s+(?:1[01]|%r\d+),\s*128\s*;"
