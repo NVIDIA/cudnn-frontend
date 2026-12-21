@@ -853,7 +853,9 @@ class AddNormQuantizeBracket(_Reference):
     site -> the fields of the adapter's row there) from the NEAREST bf16 value, and keeps of the last call what the band
     of the entry is judged with (``tie_out``: ``add_norm_quant``): the names of the outputs it compares (``outputs``),
     ``bracket`` = the nearest bf16 value, the other one around the normalised value and that value's distance from their
-    midpoint, and the quantisation of the call (``quant``)."""
+    midpoint, and the quantisation of the call (``quant``).  The bracket is three tensors with the rows of the call, and
+    this twin lives as long as the adapter that made it: the hook of a check drops the bracket once it has judged the
+    call (``release``), so no checked step or pass leaves one allocated."""
 
     entry = "torch_ref.add_norm_quantize at the kernel's rounding points"
     per_row = (0, 1)
@@ -861,6 +863,10 @@ class AddNormQuantizeBracket(_Reference):
     bracket = None
     outputs: tuple = ()
     quant = None
+
+    def release(self) -> None:
+        """Drop the bracket of the last call: a judge of the band without a call in front of it then finds none."""
+        self.bracket = None
 
     def __call__(self, branch, residual, weight, quant, site=""):
         form = self.forms[site]

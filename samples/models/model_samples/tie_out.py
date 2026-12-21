@@ -794,6 +794,15 @@ def _smallest(counts: torch.Tensor, total: int, layer: int) -> Tuple[float, str]
     return float(counts.flatten()[at]) / max(total, 1), f"layer {layer}, sequence {sequence}, value head {head}"
 
 
+def _release(twin) -> None:
+    """Behind a judged call: a twin that keeps tensors of the call for its band and says how to drop them (``release``)
+    drops them.  A twin is kept by its block and the block by the plan of its step or of its pass size, so what it
+    kept would stay allocated as long as the session has that plan -- once per pass size a prompt was fed in."""
+    release = getattr(twin, "release", None)
+    if release is not None:
+        release()
+
+
 class BlockTap:
     """The hook of a checked pass: runs the provider block, then the reference block and -- with more than one sequence -- the
     provider block on one sequence alone (sequence ``step`` modulo the count), each from the same state, and restores the
@@ -866,8 +875,11 @@ class BlockTap:
             self._load(holders, before)
             if hasattr(ref, "anchor"):  # a reference block that follows a kernel through a step of several tokens: handed what the kernel left
                 ref.anchor = after
-            ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
-            self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            try:
+                ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
+                self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            finally:  # also where the comparison raises
+                _release(ref)
         if alone:
             s = self.step % self.plan.sequences
             first, last = s * self.plan.tokens, (s + 1) * self.plan.tokens  # the rows of sequence s in a step: one per token it is fed
@@ -1311,13 +1323,16 @@ class PassTap:
         after = BlockTap._save(holders)
         BlockTap._load(holders, before)
         handed = operands if self.on_demand is None else self.on_demand.operands(operands)
-        ref_out = ref(*handed)
-        ref_compared = _tensors(ref.compared(ref_out))
-        BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
-        if row.band in ROW_WISE_BANDS:
-            _judge_rows(stats, compared, ref_compared)
-        if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
-            _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        try:
+            ref_out = ref(*handed)
+            ref_compared = _tensors(ref.compared(ref_out))
+            BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
+            if row.band in ROW_WISE_BANDS:
+                _judge_rows(stats, compared, ref_compared)
+            if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
+                _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        finally:  # every bar of the call is judged, or the comparison raised: what the twin kept for it has the rows of the pass
+            _release(ref)
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
             BlockTap._load(holders, after)
         elif not (ref is chain or getattr(ref, "returns_chain", False)):  # a twin at the kernel's rounding points: the chain itself, from the same state

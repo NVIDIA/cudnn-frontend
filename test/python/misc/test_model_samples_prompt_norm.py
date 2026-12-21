@@ -21,7 +21,9 @@ No GPU, no weights on disk, no profiler."""
 
 import contextlib
 import dataclasses
+import gc
 import sys
+import weakref
 from pathlib import Path
 
 import pytest
@@ -420,6 +422,113 @@ def test_a_held_pass_goes_on_with_the_chain_where_the_twin_returns_other_bytes()
                         assert out[1] is None and torch.equal(out[0].codes, kernel[0].codes) and torch.equal(mine, own), site
                 stats = tap.stats[BLOCK]
                 assert stats.calls == 2 and stats.ok and stats.row_outputs == 2, stats.line()
+        finally:
+            passes._running = None
+
+
+@contextlib.contextmanager
+def _brackets_watched(monkeypatch):
+    """Inside: Python's collection of reference cycles is off, so a tensor that a cycle keeps stays alive and is counted.
+    -> ``(made, alive)``: ``made`` gets, per bracket the twin of the entry forms, weak references to its three
+    tensors; ``alive()`` is how many of them still exist."""
+    from model_samples.providers import torch_ref
+
+    formed, made = torch_ref.norm_bracket, []
+
+    def watched(*operands):
+        result = formed(*operands)
+        made.append(tuple(weakref.ref(tensor) for tensor in result[1:]))
+        return result
+
+    monkeypatch.setattr(torch_ref, "norm_bracket", watched)
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        yield made, lambda: sum(tensor() is not None for bracket in made for tensor in bracket)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _one_call(passes, tokens):
+    """``(plan, block, twin, operands)`` of one call of the norm at the input of the attention layer, with the rows of a
+    pass of ``tokens`` tokens per sequence: what a hook is handed."""
+    plan = passes.pass_plan(tokens)
+    block = plan[BLOCK]
+    generator = torch.Generator().manual_seed(3)
+    branch, stream = (torch.randn((plan.sequences * tokens, 64), generator=generator).to(torch.bfloat16) for _ in range(2))
+    layer = passes.weights.layers[1]
+    return plan, block, block.twin(passes.reference_pass_plan(tokens)[BLOCK]), (branch, stream, layer.input_norm, layer.in_quant, FA)
+
+
+@pytest.mark.parametrize("forced", ["provider", "reference"])
+def test_a_judged_call_leaves_no_bracket_of_the_norm_allocated(forced, monkeypatch):
+    """The twin of the entry keeps, of a call, the bracket its band is judged with: three tensors with the rows of the
+    call, two in bf16 and one in fp64.  The twin is kept by the adapter, the adapter by the plan of its pass size and
+    the plan by the session, so a bracket that outlived its comparison would stay allocated for the session's life,
+    once for every pass size a prompt was fed in.  A prompt fed under the hook of a pass in two calls, 64 tokens per
+    sequence and 6 more: behind either pass no tensor of a bracket its calls formed is alive, while the session, the
+    plans of both sizes, their adapters and their twins are -- in a pass that goes on with the provider's results, as
+    the checks of a run feed it, and in one held on the chain's.  The hook of a step drops the bracket of its call the
+    same way.  The twin stays the one its adapter keeps.  Held by weak references to the tensors the twin formed."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    with _brackets_watched(monkeypatch) as (made, alive), _the_entry_is():
+        _, passes = _pair(2, 80)
+        prompts = _prompts(2, 70)
+        tap = tie_out.PassTap(passes, passes.reference_pass_plan, forced)
+        passes.pass_tap = tap
+        try:
+            passes.prefill([prompt[:64] for prompt in prompts])
+            assert len(made) == len(TINY_SITES) and all(len(bracket) == 3 for bracket in made), "one bracket a norm of the pass"
+            assert alive() == 0, f"behind a pass of 64 tokens per sequence {alive()} of {3 * len(made)} tensors of its brackets are alive"
+            passes.prefill([prompt[64:] for prompt in prompts])
+            assert len(made) == 2 * len(TINY_SITES)
+            assert alive() == 0, f"behind the pass of the second size {alive()} of {3 * len(made)} tensors of the brackets of both are alive"
+        finally:
+            passes.pass_tap = None
+        assert list(passes.prompt_record.parts) == [(0, 64), (64, 6)] and {64, 6} <= set(passes.pass_plans), "two pass sizes, a plan each"
+        stats = tap.stats[BLOCK]
+        assert stats.calls == 2 * len(TINY_SITES) and stats.ok and stats.row_outputs > 0, stats.line()
+        plans = [passes.pass_plans[tokens] for tokens in (64, 6)]
+        twins = [plan[BLOCK].twin(passes.reference_pass_plan(plan.tokens)[BLOCK]) for plan in plans]
+        assert plans[0][BLOCK] is not plans[1][BLOCK] and twins[0] is not twins[1], "an adapter and a twin per pass size"
+        assert all(type(twin) is torch_ref.AddNormQuantizeBracket and twin.bracket is None for twin in twins)
+        assert all(twin.outputs and twin.forms for twin in twins), "the twins that were called: each still the one its adapter keeps"
+        # the hook of a step, called as a step calls it, with the adapter and the twin of the first size
+        plan, block, twin, operands = _one_call(passes, 64)
+        assert twin is twins[0]
+        step = tie_out.BlockTap(plan, passes.reference_pass_plan(plan.tokens))
+        step(BLOCK, 1, block, operands)
+        judged = step.stats[BLOCK]
+        assert (judged.calls, judged.batch_calls) == (1, 1) and judged.ok, judged.line()
+        assert len(made) == 2 * len(TINY_SITES) + 1 and twin.bracket is None
+        assert alive() == 0, f"behind a judged call of a step {alive()} tensors of its bracket are alive"
+
+
+def test_a_comparison_that_raises_leaves_no_bracket_of_the_norm_allocated(monkeypatch):
+    """A comparison that ends in an exception keeps no bracket either: the hook of a pass and the hook of a step drop
+    what the twin kept of the call on their way out.  The judge is replaced by one that raises, behind the twin's
+    call; once the exception is gone, the twin holds no bracket and no tensor of the one it formed is alive."""
+    from model_samples import tie_out
+
+    def refused(*operands):
+        raise RuntimeError("a judge that raises")
+
+    monkeypatch.setattr(tie_out.BlockTap, "_judge", staticmethod(refused))
+    with _brackets_watched(monkeypatch) as (made, alive), _the_entry_is():
+        _, passes = _pair(2, 80)
+        plan, block, twin, operands = _one_call(passes, 64)
+        hooks = {"a pass": tie_out.PassTap(passes, passes.reference_pass_plan, "provider"), "a step": tie_out.BlockTap(plan, passes.reference_pass_plan(64))}
+        passes._running = plan
+        try:
+            for count, (of, hook) in enumerate(hooks.items(), 1):
+                with pytest.raises(RuntimeError, match="a judge that raises"):
+                    hook(BLOCK, 1, block, operands)
+                assert len(made) == count, f"the hook of {of}: the twin was called in front of the judge"
+                assert twin.bracket is None, f"the hook of {of}: the twin holds the bracket of a comparison that raised"
+                assert alive() == 0, f"the hook of {of}: {alive()} tensors of the bracket are alive behind a comparison that raised"
         finally:
             passes._running = None
 
