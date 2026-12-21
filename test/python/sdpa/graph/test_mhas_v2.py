@@ -2461,6 +2461,8 @@ def test_sdpa_fp8_bwd_L0(env_info, test_no, request, cudnn_handle):
     ) as randomization_ctx:
         test.cfg = randomization_ctx(rng, data_seed, geom_seed)
 
+    # The backward graph follows --implementation (AUTO by default); the forward stays on AUTO.
+    test.cfg.bwd_implementation = getattr(cudnn.attention_implementation, request.config.getoption("--implementation") or "AUTO")
     test.cfg.is_infer = False
     test.showConfig(test_no, request)
 
@@ -2862,6 +2864,8 @@ def test_sdpa_fp8_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
     ) as randomization_ctx:
         test.cfg = randomization_ctx(rng, data_seed, geom_seed)
 
+    # The backward graph follows --implementation (AUTO by default); the forward stays on AUTO.
+    test.cfg.bwd_implementation = getattr(cudnn.attention_implementation, request.config.getoption("--implementation") or "AUTO")
     test.cfg.is_infer = False
     test.showConfig(test_no, request)
 
@@ -3173,6 +3177,8 @@ def test_sdpa_mxfp8_bwd_L0(env_info, test_no, request, cudnn_handle):
         test.cfg.use_causal_mask = test.cfg.left_bound is None and test.cfg.right_bound == 0
 
     test.cfg.is_mxfp8 = True
+    # The backward graph follows --implementation (AUTO by default); the forward stays on AUTO.
+    test.cfg.bwd_implementation = getattr(cudnn.attention_implementation, request.config.getoption("--implementation") or "AUTO")
     test.cfg.is_infer = False
 
     test.cfg.rescale_threshold = 0.0

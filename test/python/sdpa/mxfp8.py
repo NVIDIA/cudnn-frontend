@@ -376,7 +376,8 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
                        cudnn_itype=cudnn.data_type.FP8_E4M3,
                        cudnn_otype=cudnn.data_type.HALF,
                        left_bound=None, right_bound=None, diag_align=None,
-                       with_sink_token=False, with_dropout_mask=False):
+                       with_sink_token=False, with_dropout_mask=False,
+                       implementation=cudnn.attention_implementation.AUTO):
     # Compute padded dimensions for F8_128x4 scale factors
     s_qo_padded = ceil_div(s_qo, 128) * 128
     s_kv_padded = ceil_div(s_kv, 128) * 128
@@ -561,6 +562,7 @@ def generate_graph_bwd(b, h_q, h_k, h_v,
         sink_token=sink_token,
         dSink_token=dSink_token,
         dropout=dropout,
+        implementation=implementation,
     )
 
     # Set output tensor properties
@@ -1144,6 +1146,7 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
                 cudnn_itype, cudnn_otype,
                 left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
                 with_sink_token=with_sink_token,
+                implementation=getattr(cfg, "bwd_implementation", cudnn.attention_implementation.AUTO),
             )
             graph_bwd.validate()
             graph_bwd.build_operation_graph()
