@@ -803,8 +803,9 @@ object is never loaded), then replays `create_execution_plan`, pins it and
 builds it: `compile_cached` hits the seeded entries and still checks each
 record's key. A refused or missing kernel compiles as usual;
 `enforce_precompiled=True` raises instead. Deserialization into another
-process with an empty cache seeds the entries and compiles nothing; the output
-is bitwise equal.
+process with an empty cache seeds the entries whose manifests match this
+process exactly and lets the rest compile as usual; when every entry seeds,
+nothing compiles and the replay is bitwise equal.
 
 A retired graph/configuration is a recipe cache miss, not a request to substitute
 another implementation silently. Deserialization raises and restores the empty
