@@ -51,13 +51,28 @@ def test_batch_invariant_decode_rows_match_the_batch(gemm_device):
         assert_bitwise(build_matmul(x[80 - m :], w.T)(), {"out": out[80 - m :]}, f"tokens {m}")
 
 
-@pytest.mark.parametrize("n", [10280, 4616], ids=["bf16-fwd-n10280", "bf16-fwd-n4616"])
-def test_batch_invariant_bf16_decode_boundaries(gemm_device, n):
+@pytest.mark.parametrize("blocks,tile_n,decode_ms", [(1, 96, (64,)), (2, 64, (65, 128))], ids=["bf16-fwd-64x96", "bf16-fwd-128x64"])
+def test_batch_invariant_bf16_decode_boundaries(gemm_device, blocks, tile_n, decode_ms):
     """Keep the FP32 result across both SM103 tile changes, with eight elements in each N and K tail."""
-    if torch.cuda.get_device_capability(gemm_device) != (10, 3):
+    from cudnn.gemm.batch_invariant._schedule import _hardware, select_schedule
+
+    part, _, _, capacity = _hardware(gemm_device.index)
+    if part.family != "sm_103":
         pytest.skip("the BF16 decode placements require SM103")
-    rng = torch.Generator(device=gemm_device).manual_seed(77)
+    # Fill one wave, leaving eight live columns in the final tile.
+    clusters = capacity[blocks]
+    n = (clusters - 1) * tile_n + 8
+    if n <= (tile_n - 32) * clusters:
+        pytest.skip("too few resident clusters for an eight-column tail in this decode window")
     k = 264
+    for m in decode_ms:
+        plan = select_schedule(m, n, k, "k", gemm_device.index)
+        assert plan.knobs.mma_tiler_mn == (64 * blocks, tile_n)
+        assert plan.knobs.cluster_shape_mn == (blocks, 1)
+        assert plan.knobs.use_2cta_instrs == (blocks == 2)
+        assert plan.total_clusters == plan.resident_clusters == clusters
+
+    rng = torch.Generator(device=gemm_device).manual_seed(77)
     x = torch.randn((129, k + 8), device=gemm_device, dtype=torch.bfloat16, generator=rng)
     x[:, k:] = torch.nan
     w = torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5

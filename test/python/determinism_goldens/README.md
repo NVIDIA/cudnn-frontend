@@ -2205,7 +2205,10 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -rs gemm/batch_invariant/tes
 
 The [BF16 forward checks](../gemm/batch_invariant/test_matmul_determinism.py) compare
 reordered and duplicate rows at M = 64, 65 and 128 with their FP32 results at M = 129.
-On B300, N = 10280 exercises the 96-column tile and N = 4616 the two-block tile.
+The initial B300 run used N = 10280 and 4616. The replay cases now choose N from the
+device's resident cluster capacity, leaving eight columns in the last tile of one wave.
+They check the 64 × 96 tile at M = 64 and the two-block 128 × 64 tile at M = 65 and 128
+before comparing bytes. On the 148-SM B300, these widths are N = 14120 and 4680.
 Both use K = 264, a padded input stride and column bias. The full batch passed an FP64
 reference check. All eight executions per smaller batch matched its rows byte for byte.
 The backward compatibility case checks native cuDNN gradients against FP64 references.
