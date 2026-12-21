@@ -35,9 +35,10 @@ def my_op(x, *, alpha):
   shape, strides and device and by the other arguments' values and types; stream arguments are
   bound per call, not keyed. A `CUstream` or an object with `__cuda_stream__` is
   recognized anywhere; a parameter that may carry a plain integer handle must be
-  named: `@cpp_launched(stream="current_stream")`. The kernel itself must receive the
-  stream as a `CUstream` (or `__cuda_stream__` object): an `int` kernel argument is
-  recorded as a constant, since an integer cannot be told apart from a stream by value.
+  named with `@cpp_launched(stream="current_stream")`. Pass an explicit kernel stream as a
+  `CUstream` or a `__cuda_stream__` object. An integer kernel argument is recorded as a constant.
+  When a kernel takes torch tensors and reads its stream from the TVM-FFI environment,
+  replay sets the stream for that call and restores the previous one on return or error.
 - `launch(fn, *args)` is `fn(*args)` for a compiled kernel (a `tvm_ffi.Function`, or a
   CuTeDSL function compiled with `--enable-tvm-ffi`). Outside a recording it adds one
   thread-local check.
