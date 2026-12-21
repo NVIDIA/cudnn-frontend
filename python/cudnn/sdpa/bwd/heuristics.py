@@ -35,8 +35,9 @@ def _sm120_default_tiles(facts) -> Optional[Tuple[int, int]]:
     """The SM120 f16 kernel's default (q_tile, kv_tile) for these head dims
     (``config_sm120.DEFAULT_TILES``, keyed by the padded d_qk the kernel runs at)."""
     from .config_sm120 import DEFAULT_TILES, padded_head_dims
+    from .sm120_wide_contract import is_wide
 
-    if facts.d_qk > 256:
+    if is_wide(facts.d_qk, facts.d_v):
         return (16, 16)
     if facts.thd:
         from .sm120_thd_contract import native_tiles
@@ -138,8 +139,11 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_bwd_sm107_fp8",
         "sdpa_bwd_sm107_mxfp8",
         "sdpa_bwd_sm107_d192",
+        "sdpa_bwd_sm107_d256_envelope",
         "sdpa_bwd_sm90",
         "sdpa_bwd_sm100_d256_fp8",
+        "sdpa_bwd_sm90_f16_two_subgroup",
+        "sdpa_bwd_sm100_f16_two_subgroup",
         "sdpa_bwd_d512_fp8",
         "sdpa_bwd_d512_mxfp8",
         "sdpa_bwd_sm120_fp8",
@@ -301,13 +305,17 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return lead + [BACKEND] + trail if trail else lead
 
 
-def _lists_last(spec: EngineSpec, facts) -> bool:
+def _lists_last(spec: EngineSpec, facts) -> int:
     """Rows listed after the other eligible rows: the d192 half row on a dense graph, where the d256 row's native
     192/128 geometry serves the same declaration, and the d256 row on a head pair below its native geometries, which
-    the rows native to that pair serve first."""
+    the rows native to that pair serve first. The SM80 body compiled for a later part lists after all of them."""
     name = policy_name(spec)
+    if name in ("sdpa_bwd_sm90_f16_two_subgroup", "sdpa_bwd_sm100_f16_two_subgroup"):
+        return 2
     if name == "sdpa_bwd_sm100_d256":
         return (facts.d_qk, facts.d_v) not in ((256, 256), (192, 128))
+    if name == "sdpa_bwd_sm107_d256_envelope":
+        return True  # every pair it serves is below the native geometries
     return name == "sdpa_bwd_sm100_d192" and not facts.thd
 
 

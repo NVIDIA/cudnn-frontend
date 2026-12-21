@@ -1357,21 +1357,18 @@ class PassTap:
             _judge_rows(stats, compared, ref_compared)
         if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
             _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
-        going = out  # what the pass goes on with: the block's own result, or the chain's
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
             BlockTap._load(holders, after)
-        elif ref is chain or getattr(ref, "returns_chain", False):
-            going = ref_out
-        else:
-            BlockTap._load(holders, before)  # a twin at the kernel's rounding points: the chain itself, from the same state
-            going = chain(*handed)
+        elif not (ref is chain or getattr(ref, "returns_chain", False)):  # a twin at the kernel's rounding points: the chain itself, from the same state
+            BlockTap._load(holders, before)
+            ref_out = chain(*handed)
         terms = getattr(ref, "terms", None)  # of the twin of a whole attention layer: the position, the tokens per sequence, the sequences of the call
         for holder in holders if self.keeps and getattr(terms, "sequences", None) is not None else ():
             for number, pool in enumerate(_tensors(holder)):
                 if hasattr(holder, "keys") and pool.dim() == 4:  # the attention cache of the layer, a pool of pages: a position is written once
                     index = _pool_rows(pool, terms)
                     self.wrote.append((layer, holder, number, index, pool[index[:, 0], :, index[:, 1]].clone()))
-        return going
+        return ref_out if self.forced == "reference" else out
 
 
 def _wrote_line(wrote: Sequence[tuple]) -> Tuple[bool, str]:

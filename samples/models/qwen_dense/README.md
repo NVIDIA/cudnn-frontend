@@ -2452,11 +2452,11 @@ python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt-route prom
 ```
 
 The default does not change by itself: a run never picks a route by the length of its prompt or by what is installed.
-Blocks of a pass have kernel rows on compute capability 10.0 -- the recurrence of a linear-attention layer on
+Eight blocks of a pass have a kernel row on compute capability 10.0 -- the recurrence of a linear-attention layer on
 cuDNN Frontend's operation, the two projections around it on the decode step's rows, the attention layer on the
-gated attention block, the MLP and the head, all below -- and every other block of a pass is a reference chain
-today, so the route is there to be checked, not to be fast: it states no speed, and a run on it keeps a bf16 copy
-of every weight a chain of a pass multiplies on ("What the route costs" below).
+gated attention block, and the MLP and the head on the decode step's rows, all below -- and every other block of a
+pass is a reference chain today, so the route is there to be checked, not to be fast: it states no speed, and a run
+on it keeps a bf16 copy of every weight a chain of a pass multiplies on ("What the route costs" below).
 
 On a provider stack the two routes need not write the same text. A pass of reference chains leaves behind the prompt
 the bytes of decode steps of the reference stack, and one with a kernel row what that row's kernels round, inside
@@ -2496,7 +2496,7 @@ table of the step with the line `the prompt of this session goes through prompt 
 Its row-wise blocks are the step's blocks at the rows of the pass; a linear-attention layer is one block for its `C`
 steps and an attention layer one block from its 8-bit operand to its branch; the head runs on the last row of every
 sequence alone. The published 64 layers are 421 block calls a pass where a decode step is 485. **Every block of a pass
-has a reference chain in every stack**, and its row says so; four blocks have a kernel row above it on compute
+has a reference chain in every stack**, and its row says so; eight blocks have a kernel row above it on compute
 capability 10.0 (below). This is the table of a pass on the stack `reference`, and of every stack on a GPU class
 without a kernel row of a pass:
 
@@ -2520,7 +2520,8 @@ for byte, what its tokens leave as decode steps. On a provider stack the decode 
 kernels, as they did: a pass and those steps differ by what the kernels round otherwise. No check holds that
 distance to a band: the comparison below reports its largest value on every line it cannot gate.
 
-**A linear-attention layer of a pass on cuDNN Frontend's entries.** Eight blocks of a pass have a kernel row above
+
+**A linear-attention layer of a pass on cuDNN Frontend's entries.** Four blocks of a pass have a kernel row above
 their chain; the block of a linear-attention layer is the first, and it has two, of which a plan takes the first
 that serves. On compute capability 10.0, in the stacks `fe-cublas`, `native` and
 `fe-entries`, at the published head counts (16 key heads, 48 value heads of width 128) and the conv's four taps, the
@@ -2772,10 +2773,11 @@ attention layer over the whole chunk, from the 8-bit operand of the in-projectio
 such a pass names the block in the layer's row
 (`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd  1 sequence x 2-8,192 tokens, ... pages of 64`) and
 counts it under `cuDNN FE`, with the graph of the two projections and beside the recurrence's row
-(at four sequences `by provider: cuDNN FE 2 | cuDNN FE + PyTorch 1 | fallbacks 5 (PyTorch chains 5) | PyTorch 2` on the stack
-`fe-entries`, and on `native`, where the library's rows stand behind the two, `by provider: cuDNN FE 2 | cuDNN FE + PyTorch 1 |
-FlashInfer 2 | fallbacks 3 (PyTorch chains 3) | PyTorch 2 | unverified in CI: 2`; at one sequence the entry of
-the quantise of the head's operand is counted with them, `cuDNN FE 3`, and the chains are one fewer); the table `kernels, planned` prints the row's form behind the entry
+(`by provider: cuDNN FE 2 | cuDNN FE + PyTorch 1 | fallbacks 5 (PyTorch chains 5) | PyTorch 2` on the stack `fe-entries` at four
+sequences; at one sequence the entry of the quantise of the head's operand is counted with them, `by provider: cuDNN FE 3 |
+cuDNN FE + PyTorch 1 | fallbacks 4 (PyTorch chains 4) | PyTorch 2`; on `native` the library's rows of the MLP's down multiply
+and the head stand behind the two, at one sequence `by provider: cuDNN FE 3 | cuDNN FE + PyTorch 1 | FlashInfer 2 | fallbacks 2
+(PyTorch chains 2) | PyTorch 2 | unverified in CI: 2`); the table `kernels, planned` prints the row's form behind the entry
 (`cudnn.GatedAttentionBlockFwd [thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention]`).
 The rows' upper ends are read from `PASS_ROWS`, not written beside it: whoever changes the
 rows of a pass changes what these rows claim, and runs the block's cells -- which take their longest prompt from the
@@ -2986,12 +2988,15 @@ prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26
 
 Where a kernel row serves a block of the run's passes -- on compute capability 10.0 the recurrence of a
 linear-attention layer in the provider stacks, the two projections around it on their rows and, in the stacks
-`native` and `fe-entries` at one sequence and at four, the attention layer on the gated attention block -- the table
-of the pass names it and the line under it counts it: on the stack `fe-entries` at four sequences, `by provider:
-cuDNN FE 2 | cuDNN FE + PyTorch 1 | fallbacks 5 (PyTorch chains 5) | PyTorch 2`, where the block serves beside the
-graph of the two projections and the recurrence, and on the stack `fe-cublas` `by provider: cuDNN FE + PyTorch 1 |
-fallbacks 7 (PyTorch chains 7) | PyTorch 2`, with the recurrence's row alone; on `native` the line has `FlashInfer 2`
-behind the recurrence's row, for the MLP's down multiply and the head, and ends in `unverified in CI: 2`. The pass
+`native` and `fe-entries` at one sequence and at four, the attention layer on the gated attention block, and in those
+two stacks blocks of the MLP and of the head -- the table
+of the pass names it and the line under it counts it: on the stack `fe-entries`, `by provider: cuDNN FE 3 | cuDNN FE
++ PyTorch 1 | fallbacks 4 (PyTorch chains 4) | PyTorch 2` at one sequence, where the block and the entry of the head's
+quantise serve beside the graph of the two projections and the recurrence, `by provider: cuDNN FE 2 | cuDNN FE +
+PyTorch 1 | fallbacks 5 (PyTorch chains 5) | PyTorch 2` at four, where the block does, and on the stack `fe-cublas`
+`by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2`, with the recurrence's row alone; on
+`native` each of the first two lines has `FlashInfer 2` behind the recurrence's row, for the MLP's down multiply and
+the head, and two chains fewer, and ends in `unverified in CI: 2`. The pass
 check prints the lines of "A pass with a kernel row" below: the seven lines of a held pass, then `blocks of a pass`,
 `hand-over` and, with the block, `next token`. A line of them that fails is the run's `FAIL` too: a pass of such a
 run that hands over no recurrent state ends it in `[00] FAIL` on the line `recurrent state`, as on reference chains.
@@ -3265,21 +3270,21 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 record`: kernel rows beside chains do not make that time a figure of record.
 
 **What is not here.** A kernel under every block of a pass, and so a time to first token of record. The kernel rows
-of a pass are those of a linear-attention layer -- its conv, its recurrence and its gated norm on their entries,
-the row a pass takes by default, or its recurrence alone by an override of the block; its two projections on the
-rows of "The two projections of a linear-attention layer" above --, the gated attention block of an attention
-layer, at one sequence and at four on the stacks `native` and `fe-entries`, and those of the MLP and the head: the
-MLP's gate / up in a pass of up to 64 rows, its down multiply on the stack `native`, the quantise of the head's
-operand at one sequence, the head's multiply on the stack `native`. The add + RMSNorm + quantise, the gate values
-of a linear-attention layer, the attention layer at any other sequence count or on the stack `fe-cublas`, the MLP's
-gate / up in a pass of more than 64 rows and the quantise of the head's operand at two sequences or more are
-reference chains. Those rows on another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run of
-each row there, and a class the block has not run on is uncovered, not passing. A prompt longer than one pass in
-one call of the operation. Any time of a kernel row in a pass: the rows were run for what they compute. The working
-memory of the block in the memory sentence, and a load that drops the bf16 copies of the two projections the block
-multiplies on. A pass in a recorded sequence. The route with draft tokens in the program, on a provider stack or
-with a drafter's cache in pages, and any time of it; draft tokens of the caller behind passes. A default that
-follows the prompt's length.
+of a pass are those of a linear-attention layer -- its conv, its recurrence and its gated norm on their entries, the
+row a pass takes by default, or its recurrence alone by an override of the block; its two projections on the rows of
+"The two projections of a linear-attention layer" above --,
+the gated attention block of an attention layer, at one sequence and at four on the stacks `native` and
+`fe-entries`, and those of the MLP and the head: the MLP's gate / up in a pass of up to 64 rows, its down multiply on
+the stack `native`, the quantise of the head's operand at one sequence, the head's multiply on the stack `native`. The
+add + RMSNorm + quantise, the gate values of a linear-attention layer, the MLP's gate / up in a pass of more than 64
+rows, the quantise of the head's operand at two sequences or more
+and the attention layer at any other sequence count or on the stack `fe-cublas` are reference chains. Those rows on
+another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run of each row there, and a class the
+block has not run on is uncovered, not passing. A prompt longer than one pass in one call of the operation. Any time
+of a kernel row in a pass: the rows were run for what they compute. The working memory of the block in the memory
+sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded
+sequence. The route with draft tokens in the program, on a provider stack or with a drafter's cache in pages, and
+any time of it; draft tokens of the caller behind passes. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 

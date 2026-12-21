@@ -492,10 +492,7 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     # ... and the projections of a linear-attention layer, at both sizes: both on the graph the sample builds where the run's table of a pass
     # names it for them, the out-projection alone on the library's row where the table names that
     rows = with_row + (2 if area._pass_has_the_graph_rows(lines) else area._pass_has_the_library_row(lines)) + on_the_block
-    # ... and the blocks of the MLP and of the head on the decode step's kernel rows at the rows of either size, read from the family's table
-    steps = [area._step_rows("native", 1, size) for size in (8192, 1024)]
-    assert steps[0] == steps[1], "the comparison counts the same kernel rows at both sizes"
-    rows += len(steps[0])
+    rows += len(area._pass_rows_behind(lines))  # ... and the MLP's and the head's blocks on the decode step's kernel rows, at both sizes
     of_sides = [line for line in lines if line.startswith("  blocks of a pass  ")]
     handed = [line for line in lines if line.startswith("  hand-over  ")]
     if rows:

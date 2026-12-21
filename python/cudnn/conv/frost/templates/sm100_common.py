@@ -3,8 +3,8 @@
 
 """Shared SM100 convolution MMA, swizzle, operand layout, and epilogue datapath helpers."""
 
-from dataclasses import dataclass, replace
-from typing import Literal, Type
+from dataclasses import dataclass
+from typing import Type
 
 import cutlass
 import cutlass.experimental.cuda as cuda
@@ -28,7 +28,8 @@ _TENSOR_ALIGN_BITS = _TENSOR_ALIGN_BYTES * _BITS_PER_BYTE
 _TMEM_COLS = 512
 _MIN_AB_STAGES = 2
 _MAX_AB_STAGES = 6
-_NUM_C_STAGES = 2
+_MIN_C_STAGES = 2
+_MAX_C_STAGES = 4
 
 # Pipeline stage counts, warp roles, and synchronization constants
 _NUM_ACC_STAGES = 2
@@ -47,15 +48,8 @@ _NON_EPI_REG_COUNT = 64
 _EPI_REG_COUNT = 232
 
 # Epilogue staging constants
-_STMATRIX_ROW_LANES = 16
-_STMATRIX_CHANNEL_HALVES = 2
-_STMATRIX_WORDS = 4
-_STMATRIX_ALIGN_BYTES = 32
-_SWIZZLE_32B_MASK = 128
-_SWIZZLE_32B_SHIFT = 3
-_LDTM_CONTIGUOUS_CHANNELS = 32
-_STORE_SWIZZLED_ALIGN_BYTES = 64
-_WIDE_SUBTILE_N = 64
+_HALF_ROW_LANES = 16
+_CHANNEL_HALVES = 2
 
 
 def _mma_kind_for_dtype(ab_dtype: Type[Numeric]) -> "prims.Tcgen05MMAKind":
@@ -120,83 +114,65 @@ def _to_tensor_map_swizzle(swizzle: "cutlass.Swizzle") -> "cuda.TensorMapSwizzle
 class _EpiDatapath:
     """Single source of truth for the epilogue (TMEM->RMEM->SMEM) datapath.
 
-    One place resolves the ``(m_per_cta, use_2cta, c_dtype.width)`` config into
-    the concrete LDTM shape, store kind, subtile width, and epilogue-warp split.
-    The four decision sites (device SMEM sizing, device epilogue, host attribute
-    setup, host C-descriptor) all read this descriptor instead of recomputing the
-    same predicate chain, so a stale copy can no longer silently transpose or
-    drop the C store.
+    Resolves ``(m_per_cta, use_2cta_instrs)`` into the concrete LDTM shape,
+    32-column subtile width, and epilogue-warp split; every path writes SMEM
+    via ``store_swizzled``. The four decision sites (device SMEM sizing, device
+    epilogue, host attribute setup, host C-descriptor) all read this descriptor
+    instead of recomputing the same predicate chain, so a stale copy can no
+    longer silently transpose or drop the C store.
 
-    store_kind selects the SMEM store path:
-      - "stmatrix"  : M==64, 1cta, width>=16  -> stmatrix (16x256b/16x128b LDTM)
-      - "fp8_simt"  : M==64, 1cta, width==8   -> SIMT store_swizzled (16x32bx2)
-      - "swizzled"  : everything else (cfgA M==128, cfgC M==64+2cta) -> 32x32b
+      - cfgB (M==64, 1cta)       : 16x32bx2 (half-row split), warp (4, 1)
+      - cfgC (M==64, 2cta)       : 32x32b, warp (2, 2)
+      - cfgA (M==128, 1cta/2cta) : 32x32b, warp (4, 1)
     """
 
-    store_kind: Literal["stmatrix", "fp8_simt", "swizzled"]
     subtile_n: int
     c_tile_rows: int
     ldtm_shape: str
     ldtm_repx: int
-    ldtm_offset: int
+    ldtm_offset: int | None
     warp_m_count: int
     warp_n_count: int
 
     @property
-    def use_stmatrix(self) -> bool:
-        return self.store_kind == "stmatrix"
-
-    @property
-    def use_fp8_simt(self) -> bool:
-        return self.store_kind == "fp8_simt"
+    def use_half_row_split(self) -> bool:
+        return self.ldtm_offset is not None
 
 
 def _select_epi_datapath(
     m_per_cta: int,
     use_2cta_instrs: bool,
-    c_dtype: Type[Numeric],
     *,
     num_epi_warps: int = 4,
 ) -> _EpiDatapath:
-    """Resolve the epilogue datapath descriptor from the tile/dtype config.
+    """Resolve the epilogue datapath descriptor from the tile config.
 
     Every field is a Python constant resolved here, so each caller just reads the
     field it needs. ``num_epi_warps`` is the structural epilogue-warp count (the
     kernel uses warps 0-3).
     """
-    is_cfgB = m_per_cta == 64 and not use_2cta_instrs
-    if is_cfgB and c_dtype.width >= 16:
+    subtile_n = 32
+    is_cfgC = m_per_cta == 64 and use_2cta_instrs
+    warp_m_count = 2 if is_cfgC else num_epi_warps
+    warp_n_count = num_epi_warps // warp_m_count
+    if m_per_cta == 64 and not use_2cta_instrs:
         return _EpiDatapath(
-            store_kind="stmatrix",
-            subtile_n=(128 // c_dtype.width) * 2,
-            c_tile_rows=m_per_cta,
-            ldtm_shape="16x256b" if c_dtype.width == 16 else "16x128b",
-            ldtm_repx=2,
-            ldtm_offset=0,
-            warp_m_count=num_epi_warps,
-            warp_n_count=1,
-        )
-    if is_cfgB and c_dtype.width == 8:
-        return _EpiDatapath(
-            store_kind="fp8_simt",
-            subtile_n=64,
+            subtile_n=subtile_n,
             c_tile_rows=m_per_cta,
             ldtm_shape="16x32bx2",
-            ldtm_repx=32,
-            ldtm_offset=32,
-            warp_m_count=num_epi_warps,
-            warp_n_count=1,
+            ldtm_repx=subtile_n // 2,
+            ldtm_offset=subtile_n // 2,
+            warp_m_count=warp_m_count,
+            warp_n_count=warp_n_count,
         )
-    is_cfgC = m_per_cta == 64 and use_2cta_instrs
     return _EpiDatapath(
-        store_kind="swizzled",
-        subtile_n=32,
+        subtile_n=subtile_n,
         c_tile_rows=32 * num_epi_warps,
         ldtm_shape="32x32b",
-        ldtm_repx=32,
-        ldtm_offset=0,
-        warp_m_count=2 if is_cfgC else num_epi_warps,
-        warp_n_count=2 if is_cfgC else 1,
+        ldtm_repx=subtile_n,
+        ldtm_offset=None,
+        warp_m_count=warp_m_count,
+        warp_n_count=warp_n_count,
     )
 
 
@@ -284,17 +260,8 @@ class MNMajorOperandLayout:
         return (_MMA_INST_K_BYTES * _BITS_PER_BYTE // self.bits) * self.tma_box_bytes
 
 
-def _select_wide_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
-    """Upgrade the swizzled epilogue to 64-column subtiles when dtype and TILE_N allow."""
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
-    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
-        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
-    return epi_datapath
-
-
 def _check_tile_config(
     config: ConvTileConfig,
-    output_dtype: Type[Numeric],
     *,
     valid_k_bytes: tuple[int, ...],
     op_name: str,
@@ -306,7 +273,7 @@ def _check_tile_config(
         else:
             allowed = ", ".join(f"{v}-" for v in valid_k_bytes[:-1]) + f", or {valid_k_bytes[-1]}-byte"
         raise ValueError(f"{op_name} requires {allowed} reduction stages")
-    epi_datapath = _select_wide_epi_datapath(config, output_dtype)
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
     n_band_width = epi_datapath.warp_n_count * epi_datapath.subtile_n
     if config.cta_tile_n % n_band_width:
         raise ValueError(f"{op_name}: TILE_N must be divisible by {n_band_width} for this epilogue datapath")
@@ -322,14 +289,15 @@ def _smem_bytes(
     epi_datapath: _EpiDatapath,
     c_dtype: Type[Numeric],
     num_ab_stages: int,
+    num_c_stages: int = _MIN_C_STAGES,
 ) -> int:
     a_stage_bytes = a_layout if isinstance(a_layout, int) else a_layout.stage_bytes
     b_stage_bytes = b_layout if isinstance(b_layout, int) else b_layout.stage_bytes
-    c_bytes = _NUM_C_STAGES * epi_datapath.c_tile_rows * epi_datapath.subtile_n * c_dtype.width // _BITS_PER_BYTE
+    c_bytes = num_c_stages * epi_datapath.c_tile_rows * epi_datapath.subtile_n * c_dtype.width // _BITS_PER_BYTE
     return _SMEM_ALIGNMENT + _align_up(num_ab_stages * a_stage_bytes) + _align_up(num_ab_stages * b_stage_bytes) + _align_up(c_bytes)
 
 
-def _select_ab_stages(
+def _select_pipeline_stages(
     a_layout: MNMajorOperandLayout | int,
     b_layout: MNMajorOperandLayout | int,
     epi_datapath: _EpiDatapath,
@@ -338,11 +306,22 @@ def _select_ab_stages(
     stages: int | None = None,
     *,
     op_name: str = "frost_conv_wgrad",
-) -> int:
+) -> tuple[int, int]:
+    """Select maximal AB stages, then widen C staging to 4 if leftover SMEM allows.
+
+    AB pipelining always takes priority (with ``_MIN_C_STAGES`` reserved). Any
+    remaining shared memory upgrades C staging to ``_MAX_C_STAGES`` (power-of-two
+    so the epilogue ring index stays a bitmask) without sacrificing an AB stage.
+    """
     if stages is not None and (type(stages) is not int or stages not in range(_MIN_AB_STAGES, _MAX_AB_STAGES + 1)):
         raise ValueError(f"{op_name}: stages must be in [{_MIN_AB_STAGES}, {_MAX_AB_STAGES}], got {stages}")
     cap = _MAX_AB_STAGES if stages is None else stages
+    ab_stages = None
     for candidate in range(cap, _MIN_AB_STAGES - 1, -1):
-        if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, candidate) <= smem_capacity_bytes:
-            return candidate
-    raise ValueError(f"{op_name}: operand stages do not fit in shared memory")
+        if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, candidate, _MIN_C_STAGES) <= smem_capacity_bytes:
+            ab_stages = candidate
+            break
+    if ab_stages is None:
+        raise ValueError(f"{op_name}: operand stages do not fit in shared memory")
+    c_stages = _MAX_C_STAGES if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, ab_stages, _MAX_C_STAGES) <= smem_capacity_bytes else _MIN_C_STAGES
+    return ab_stages, c_stages

@@ -11,9 +11,7 @@ Every cell is a small program in a fresh interpreter (the helper of ``test_model
 
 * **accept, one sequence and four** -- prompts around the last row of the gate / up entry.  Each goes through
   ``tie_out.prompt_checks`` against decode steps of the reference stack on the same load: the seven lines of the held
-  pass byte for byte (the pass goes on with the chain's own result behind every kernel row) -- and, where the gated
-  attention block serves the attention layer of the pass (the run's own table of a pass names it), the ids of the
-  pass as the run makes it on an eighth gated line, ``next token`` --, every kernel row of the
+  pass byte for byte (the pass goes on with the chain's own result behind every kernel row), every kernel row of the
   pass inside the band of its row at every call, with the cosine of every row beside it -- of a bf16 output, or of
   the rows the codes of a 4-bit output stand for -- (``blocks of a pass``), the pass as the run makes it against
   the decode steps (``hand-over``) and one traced pass
@@ -301,9 +299,7 @@ def _the_rows_hold(out, sequences, tokens, body, calls=1):
 def _a_pass_holds(out, sequences, tokens):
     """What one case of ``PASS_PROGRAM`` shows; -> what the routing record keeps of it."""
     lines = out.splitlines()
-    # the seven lines of the held pass; and, where the run's table of a pass names the gated attention block for the attention layer, the ids of
-    # the pass as the run makes it (``next token``): one more gated line
-    gated = 7 + area._pass_has_the_block(lines)
+    gated = 7 + area._pass_has_the_block(lines)  # with the gated attention block, the ids of the pass as the run makes it are a gated line too
     start = lines.index(f"[mlp] case {sequences} x {tokens} tokens: {gated} lines gated by their bytes or integers")
     end = next(i for i in range(start, len(lines)) if lines[i].startswith("[mlp] case end "))
     body = lines[start + 1 : end]
@@ -395,7 +391,7 @@ def test_the_longest_prompt_pass_on_the_mlp_and_head_rows_is_held_to_passes_of_1
     lines = out.splitlines()
     full = int(re.search(r"^\[mlp\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE).group(1))
     count = full // SMALLER
-    gated = 7 + area._pass_has_the_block(lines)  # ... and the ids of the one pass as the run makes it, where the gated attention block serves
+    gated = 7 + area._pass_has_the_block(lines)  # with the gated attention block, the ids of the one pass as the run makes it are a gated line too
     assert f"[mlp] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers" in lines, "both sides held: every line gated"
     start = lines.index(f"[mlp] sizes 1 x {full} tokens: {gated} lines gated by their bytes or integers")
     end = next(i for i in range(start, len(lines)) if lines[i].startswith("[mlp] sizes end "))
