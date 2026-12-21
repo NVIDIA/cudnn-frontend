@@ -128,6 +128,24 @@ def test_sm103_paged_thd_nhd_hnd_and_mixed_pool_routing(k_layout, v_layout, mult
     assert (mq_reason is None) is multi_q_admitted
 
 
+@pytest.mark.parametrize("batch_stride,page_stride", [(8192, 1), (16384, 1), (16384, 2)])
+def test_sm103_paged_thd_distinct_tables(batch_stride, page_stride):
+    v_table = SimpleNamespace(
+        get_dim=lambda: (1, 1, 8192, 1),
+        get_stride=lambda: (batch_stride, 1, page_stride, 1),
+        get_data_type=lambda: cudnn.data_type.INT32,
+    )
+    facts = _sm103_paged_thd_facts(paged_v_table_t=v_table)
+    lead = heuristics.propose("A", facts, OFFERED)[0]
+    assert NAME_OF[lead.engine_id] == single_q.NAME
+    assert single_q.mismatch(facts, lead.knobs) is None
+    reason = multi_q.mismatch(facts, engines.SdpaFwdKnobs(cga=2, tile_m=128, tile_n=128, pack_gqa=True, split_kv=1))
+    if (batch_stride, page_stride) == (8192, 1):
+        assert reason is None
+    else:
+        assert "page table strides" in reason
+
+
 def test_sm103_paged_thd_q1_preserves_decode_split_count():
     facts = _sm103_paged_thd_facts(k_layout="nhd", v_layout="nhd", s_q=1, s_kv=131072)
     single_q_spec = SPECS[single_q.NAME]

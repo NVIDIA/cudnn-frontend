@@ -3952,10 +3952,7 @@ def sm100_paged_tail_split_domain(caps: Capabilities, facts) -> bool:
         and facts.s_kv >= 2 * facts.s_q
         and bool(facts.device_sm_count)
         and facts.k_t is not None
-        and (
-            facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
-            or (facts.device_cc == (10, 3) and (facts.d_qk, facts.d_v) == (128, 128))
-        )
+        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
     )
 
 
@@ -5236,6 +5233,12 @@ def _recommend_batch_invariant(kind, facts, offered):
             reachable = _sm100_bi_swap.reachable_chunks(facts)
             persist_leads = not splits[0] and units <= BI_PERSIST_LEAD_UNITS_PER_SM * sms and reachable >= BI_PERSIST_LEAD_MIN_CHUNKS
             modes = [2] + modes if persist_leads else [m for mode in modes for m in ((1, 2) if mode == 1 else (mode,))]
+        # The lookahead pair's walk (2) exists only where the one-chunk split overfills a wave of pairs; it fits the same
+        # partials into one wave. It leads the one-chunk split only where the leading pack takes it: an unpacked walk
+        # stays behind a packed split that already fits one wave.
+        if 1 in modes and spec.name == _sm100_bi_lookahead.NAME and any(_sm100_bi_lookahead.walk_domain(facts, p) for p in packs):
+            walk_first = _sm100_bi_lookahead.walk_domain(facts, packs[0])
+            modes = [m for mode in modes for m in (((2, 1) if walk_first else (1, 2)) if mode == 1 else (mode,))]
         # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
         # query head) still fits the SMs: packing then only removes CTAs.
         if owner in single_q and packs == [True, False] and facts.s_q < tile_m and facts.d_qk == facts.d_v == 128:
@@ -5442,8 +5445,30 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     """
     plans = _recommend(kind, facts, offered)
     if kind == "A" and not plans and facts.has_bias:
-        return _recommend("FALLBACK", facts, offered)
-    return plans
+        plans = _recommend("FALLBACK", facts, offered)
+    later = _sm80_later_part_plan(facts, offered)
+    return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
+
+
+def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The SM80 bodies compiled for a later part: one fallback entry, after every row written for the part."""
+    for spec in ENGINE_SPECS:
+        engine_id = offered.get(spec.name)
+        if engine_id is None or spec.name != "sdpa_fwd_prefill_sm80_later_parts":
+            continue
+        if mismatch(spec.capabilities, facts, None) is not None:
+            continue
+        knobs = _fallback_knobs(spec, facts)
+        if knobs.cga not in (None, 1):
+            # These bodies run one CTA on every part; a part's own cluster rule does not apply to them.
+            knobs = replace(knobs, cga=1)
+        if mismatch(spec.capabilities, facts, knobs) is not None:
+            knobs = next(
+                (lpt for lpt in (replace(knobs, sched_policy=p) for p in (SCHED_LPT, SCHED_LPT_L2)) if mismatch(spec.capabilities, facts, lpt) is None), None
+            )
+        if knobs is not None:
+            return [PlanConfig(engine_id, knobs)]
+    return []
 
 
 def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:

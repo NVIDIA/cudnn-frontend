@@ -110,7 +110,6 @@ def host_independent_kv(
     thd_origin_specs: cutlass.Constexpr = None,
     paged_v_hnd: cutlass.Constexpr = None,
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
-    v_paged_hnd: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
     n_splits: cutlass.Int32 = None,
     split_rows: cutlass.Int32 = None,
@@ -172,14 +171,12 @@ def host_independent_kv(
         # the split path (the fp32 partials bypass the gated epilogue) -- the no-gate pair, as the prepared binders fill it.
         args += (None, (cutlass.Int64(0),) * 3)
     if cutlass.const_expr(paged_v_hnd is not None):
-        # Native D576 accepts independently laid-out K and V pools/tables.
+        # Single-Q and native D576 accept independently laid-out K and V pools and tables.
         args += (paged_v_hnd, table_v_strides)
     # `stream` BY KEYWORD: the kernel host's `stream` is its last, defaulted slot; the keyword keeps it there whatever a host appends
     # ahead of it.
     # FP8 K/V's descale_v scales every split's partial O; the combine weighs the partials linearly.
     scale_kw = {"o_scale": o_scale} if cutlass.const_expr(o_scale is not None) else {}
-    if cutlass.const_expr(v_paged_hnd is not None):
-        scale_kw["v_paged_hnd"] = v_paged_hnd
     if cutlass.const_expr(sf_k_ptr is not None):
         # K/V side scales (NVFP4 block scales, per-key FP32 scales): every split reads its keys' scales.
         scale_kw.update(sf_k_ptr=sf_k_ptr, sf_v_ptr=sf_v_ptr, sf_k_strides=sf_k_strides, sf_v_strides=sf_v_strides)
@@ -261,7 +258,6 @@ def host(
     gate_slots: cutlass.Constexpr[bool] = False,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
-    v_paged_hnd: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
     n_splits: cutlass.Int32 = None,
     split_rows: cutlass.Int32 = None,
@@ -308,7 +304,6 @@ def host(
         gate_slots,
         thd_origin_ptrs,
         thd_origin_specs,
-        v_paged_hnd=v_paged_hnd,
         o_scale=o_scale,
         n_splits=n_splits,
         split_rows=split_rows,
@@ -335,7 +330,6 @@ def compile_host(
     gate_slots=False,
     thd_origin_specs=None,
     paged_v_hnd=None,
-    v_paged_hnd=None,
     kv_dtype=None,
     o_scale=False,
     runtime_split=False,
@@ -393,7 +387,6 @@ def compile_host(
         ),
         thd_origin_specs=thd_origin_specs,
         **({"paged_v_hnd": paged_v_hnd, "table_v_strides": (cutlass.Int64(0), cutlass.Int64(0)) if cfg.PAGED_KV else None} if paged_v_hnd is not None else {}),
-        **({"v_paged_hnd": v_paged_hnd} if v_paged_hnd is not None else {}),
         o_scale=cutlass.Float32(1.0) if o_scale else None,
         n_splits=cutlass.Int32(0),
         split_rows=cutlass.Int32(0),

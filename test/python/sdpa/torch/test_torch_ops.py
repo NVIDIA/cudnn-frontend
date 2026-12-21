@@ -661,13 +661,14 @@ class TestSdpaVarlen:
             cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx,
         )  # fmt: skip
 
+        from sdpa.torch._provider_test_utils import error_beyond_tolerance
+
         ref, _, rdq, rdk, rdv = self._ref(q, k, v, cu, is_causal=True, grad=grad)
         group = Hq // Hkv
-        assert (o.float() - ref).abs().max().item() < TOL
-        assert (dq.float() - rdq).abs().max().item() < TOL
         # dk/dv accumulate GQA groups in bf16 — error grows ~sqrt(group)
-        assert (dk.float() - rdk).abs().max().item() < TOL * group**0.5
-        assert (dv.float() - rdv).abs().max().item() < TOL * group**0.5
+        for name, got, want, tol in (("o", o, ref, TOL), ("dq", dq, rdq, TOL), ("dk", dk, rdk, TOL * group**0.5), ("dv", dv, rdv, TOL * group**0.5)):
+            excess, worst = error_beyond_tolerance(got, want, tol)
+            assert excess < 0, f"{name}: err {worst:.4f} tol {tol:.4f}"
 
     @pytest.mark.L0
     @pytest.mark.parametrize("layout", ["packed_th1", "packed_th", "packed_head_major_view", "padded"])
@@ -714,6 +715,44 @@ class TestSdpaVarlen:
                 torch.randn_like(o), q, k, v, o, lse[:-1], 0.125,
                 cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx,
             )  # fmt: skip
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize(
+        "capability, frost_first, expected",
+        [((10, 0), False, (True,)), ((9, 0), True, (True,)), ((8, 0), False, (False, True)), ((8, 9), True, (True, False)), ((12, 1), False, (False, True))],
+    )
+    def test_thd_backward_stats_declarations(self, monkeypatch, capability, frost_first, expected):
+        """Where the backend reads padded Stats only, a packed lse is tried under both declarations: the padded one first,
+        the ragged one first when the python engines are asked to lead."""
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+        if frost_first:
+            monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+        else:
+            monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+        assert torch_op._thd_bwd_stats_declarations(torch.device("cuda")) == expected
+
+    @pytest.mark.L0
+    def test_thd_backward_head_dim_256_with_a_packed_lse(self, monkeypatch):
+        """A packed lse at a head dim the padded-Stats declaration has no plan for is served under the ragged one."""
+        monkeypatch.setattr(torch_op, "_graph_cache", {})
+        monkeypatch.setattr(torch_op, "_unsupported", {})
+        torch.manual_seed(0)
+        lens, H, D = [200, 313, 96], 4, 256
+        q, k, v, cu, T, mx = self._make(lens, H, H, D)
+        scale = D**-0.5
+        o, lse = torch.ops.cudnn.sdpa_fwd(
+            q, k, v, scale, is_causal=True,
+            cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx, return_lse=True,
+        )  # fmt: skip
+        grad = torch.randn_like(o)
+        dq, dk, dv = torch.ops.cudnn.sdpa_bwd(
+            grad, q, k, v, o, lse, scale, is_causal=True,
+            cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx,
+        )  # fmt: skip
+        _, _, rdq, rdk, rdv = self._ref(q, k, v, cu, is_causal=True, grad=grad)
+        assert (dq.float() - rdq).abs().max().item() < TOL
+        assert (dk.float() - rdk).abs().max().item() < TOL
+        assert (dv.float() - rdv).abs().max().item() < TOL
 
     @pytest.mark.L0
     def test_thd_autograd(self):
