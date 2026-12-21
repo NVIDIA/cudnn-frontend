@@ -164,19 +164,33 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
 
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "tf32"])
-def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight_dtype):
-    """tf32: the converter warps read each landed BF16 stage before the TMA refills it."""
+@pytest.mark.parametrize(
+    "weight_dtype,widen,mnk",
+    [
+        (torch.bfloat16, None, (2048, 2048, 2048)),
+        (torch.float32, "kernel", (2048, 2048, 2048)),
+        (torch.float32, "tmem", (2048, 2048, 2048)),
+        (torch.float32, "tmem", (4096, 64, 4096)),
+    ],
+    ids=["bf16", "tf32", "tf32-tmem", "tf32-tmem-pair"],
+)
+def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight_dtype, widen, mnk):
+    """tf32: the converter warps read each landed BF16 stage before the TMA refills it (widened into shared memory, or into
+    tensor memory one stage per pass or, on a 64-wide tile, two)."""
     from cudnn.gemm.batch_invariant import _schedule
+    from cudnn.gemm.batch_invariant._quantized.widen import TMEM_WIDEN_PAIR_MAX_TN
     from cudnn.gemm.batch_invariant._schedule import select_schedule
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
-    m, n, k = 2048, 2048, 2048
+    m, n, k = mnk
     widened = weight_dtype == torch.float32
     if widened:
         monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
-        monkeypatch.setattr(_schedule, "widen_in_kernel", lambda *shape: True)
+        monkeypatch.setattr(_schedule, "_place_widen", lambda *shape: widen)
     schedule = select_schedule(m, n, k, "k" if widened else "n", gemm_device.index, in_fmt="tf32" if widened else "bf16", widen_a=widened)
+    pair = widen == "tmem" and n <= TMEM_WIDEN_PAIR_MAX_TN
+    if pair:
+        assert schedule.widen == "tmem" and schedule.knobs.tile_n <= TMEM_WIDEN_PAIR_MAX_TN, schedule
     rng = torch.Generator().manual_seed(83)
     a = torch.randint(-4, 5, (m, k), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)
     # tf32 takes a K-major (N, K) weight
@@ -188,11 +202,13 @@ def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight
     out = torch.empty((m, n), dtype=out_dtype, device=gemm_device)
     expected = (a.double() @ b.double()).to(out_dtype)
     cluster_size = schedule.knobs.cluster_m * schedule.knobs.cluster_n
-    # Even if A alone occupied all opt-in shared memory, the pipeline would wrap (the widened A stage holds 4-byte elements).
-    resident_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // ((4 if widened else 2) * schedule.knobs.cta_tile_mn[0])
+    # Even if A alone occupied all opt-in shared memory, the pipeline would wrap (the smem-widened A stage holds 4-byte
+    # elements; the tensor-memory widen keeps only the 2-byte landing stage in shared memory).
+    a_bytes = 4 if widen == "kernel" else 2
+    resident_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // (a_bytes * schedule.knobs.cta_tile_mn[0])
     assert_warm_stress(
         StressCase(
-            f"batch_invariant_{'tf32' if widened else 'bf16'}_pipeline",
+            f"batch_invariant_{'tf32' if widened else 'bf16'}{'_tmem' if widen == 'tmem' else ''}{'_pair' if pair else ''}_pipeline",
             lambda: run(out),
             {"out": out},
             thread_blocks=schedule.resident_clusters * cluster_size,
@@ -266,14 +282,19 @@ def test_batch_invariant_tf32_rows_and_replays(gemm_device, n, k, a_dtype):
     assert_bitwise(build_matmul(x[rows], b, out_dtype=torch.float32)(), {"out": out[rows]}, "reorder and duplicate")
 
 
-@pytest.mark.parametrize("n,k,ms", [(2048, 1024, (32, 33)), (256, 2048, (1023, 1024))], ids=["decode-edge", "prefill-edge"])
-def test_batch_invariant_tf32_rows_across_the_widen_choice(gemm_device, n, k, ms):
-    """The BF16 activation is widened either in the GEMM or by a separate pass, chosen by M; the token counts on each side
-    of that choice give the same row bytes as the full batch."""
+@pytest.mark.parametrize("edge", ["decode", "tmem"])
+def test_batch_invariant_tf32_rows_across_the_widen_choice(gemm_device, edge):
+    """The BF16 activation is widened in shared memory, in tensor memory or by a separate pass, chosen by M and K; the token
+    counts on each side of a choice give the same row bytes as the full batch."""
+    from cudnn.gemm.batch_invariant import _schedule as S
     from cudnn.gemm.batch_invariant._schedule import select_schedule
 
-    placed = {select_schedule(m, n, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True).widen for m in ms}
-    assert placed == {"kernel", "prepass"}, f"token counts {ms} must straddle the widen choice, got {placed}"
+    n, k = 2048, 2048
+    tmem_m = max(S.TF32_WIDEN_TMEM_MIN_M, -(-S.TF32_WIDEN_TMEM_WIDE_MIN_MK // k))  # n >= TF32_WIDEN_TMEM_WIDE_N
+    first = S.TF32_WIDEN_KERNEL_DECODE_M if edge == "decode" else tmem_m - 1
+    ms = (first, first + 1)
+    placed = [select_schedule(m, n, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True).widen for m in ms]
+    assert placed[0] != placed[1], f"token counts {ms} must straddle a widen choice, got {placed}"
     rng = torch.Generator(device=gemm_device).manual_seed(5150)
     x = torch.randn((1100, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
     b = (torch.randn((n, k), device=gemm_device, dtype=torch.float32, generator=rng) * k**-0.5).T
@@ -282,6 +303,33 @@ def test_batch_invariant_tf32_rows_across_the_widen_choice(gemm_device, n, k, ms
     for m in ms:
         assert_bitwise(build_matmul(x[:m], b, out_dtype=torch.float32)(), {"out": out[:m]}, f"first {m} tokens")
         assert_bitwise(build_matmul(x[1100 - m :], b, out_dtype=torch.float32)(), {"out": out[1100 - m :]}, f"last {m} tokens")
+
+
+@pytest.mark.parametrize("n,k", [(512, 2048), (2048, 1024)], ids=["two-chunks", "one-chunk"])
+def test_batch_invariant_tf32_every_widen_gives_the_batch_rows(gemm_device, n, k):
+    """A_WIDEN is a performance knob: each place to widen a BF16 activation (cast pass, shared memory, tensor memory) gives
+    the default plan's row bytes, and those are the FP32 activation's, for ragged token counts and partial tiles."""
+    rng = torch.Generator(device=gemm_device).manual_seed(6262)
+    x = torch.randn((1100, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    b = (torch.randn((n, k), device=gemm_device, dtype=torch.float32, generator=rng) * k**-0.5).T
+    out = assert_replays(build_matmul(x, b, out_dtype=torch.float32))["out"]
+    torch.testing.assert_close(out.double(), x.double() @ _tf32(b).double(), atol=1e-4, rtol=1e-4)
+    assert_bitwise(build_matmul(x.float(), b, out_dtype=torch.float32)(), {"out": out}, "the FP32 activation")
+    for widen in (0, 1, 2):
+        knobs = {cudnn.knob_type.A_WIDEN: widen}
+        assert_bitwise(assert_replays(build_matmul(x, b, out_dtype=torch.float32, knobs=knobs)), {"out": out}, f"A_WIDEN={widen}")
+        for lo, hi in ((0, 1), (37, 300), (513, 1100)):
+            run = build_matmul(x[lo:hi], b, out_dtype=torch.float32, knobs=knobs)
+            assert_bitwise(run(), {"out": out[lo:hi]}, f"A_WIDEN={widen}, tokens {lo}:{hi}")
+
+
+def test_batch_invariant_a_widen_declines_without_a_widened_activation(gemm_device):
+    """A_WIDEN applies to a BF16 activation of an FP32 weight; elsewhere the pinned record is declined, never rewritten."""
+    x = torch.randn((64, 1024), device=gemm_device, dtype=torch.bfloat16)
+    for b in (torch.randn((1024, 256), device=gemm_device, dtype=torch.bfloat16), torch.randn((256, 1024), device=gemm_device).T):
+        a = x if b.dtype == torch.bfloat16 else x.float()
+        with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="A_WIDEN"):
+            build_matmul(a, b, out_dtype=torch.float32, knobs={cudnn.knob_type.A_WIDEN: 2})
 
 
 def _router_profile(device):
@@ -314,7 +362,8 @@ def test_batch_invariant_tf32_router_decode(gemm_device, k, chunks):
     for m in (1, edge, edge + 1, 128, 256, 384, 512, 513):
         cfg = select_schedule(m, 512, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True)
         assert cfg.chunks == chunks
-        assert cfg.widen == ("resident" if m <= edge else "tmem" if m <= 512 else "prepass")
+        # past 512 tokens the prefill placement (``_place_widen``) takes over, also widening in tensor memory
+        assert cfg.widen == ("resident" if m <= edge else "tmem")
         if cfg.widen == "resident":
             assert cfg.total_clusters == cfg.resident_clusters == 128
         got = build_matmul(x[-m:], w.T, out_dtype=torch.float32)

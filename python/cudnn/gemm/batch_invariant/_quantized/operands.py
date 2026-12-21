@@ -130,6 +130,7 @@ class StaticPlan:
         self.cluster_shape_mn = knobs.cluster_shape_mn
         cta_group = tcgen05.CtaGroup.TWO if knobs.use_2cta_instrs else tcgen05.CtaGroup.ONE
         # a_in_tmem: the MMA reads A from a TMEM ring next to the accumulator (K-major); A then takes no smem stage
+        self.a_in_tmem = a_in_tmem
         self.resident_a = resident_a
         a_src = tcgen05.OperandSource.TMEM if a_in_tmem else tcgen05.OperandSource.SMEM
         # the instruction variant (A2 surface): kind::f16 K=16 or kind::f8f6f4 K=32, cta_group 1/2, tile MxN
@@ -154,9 +155,9 @@ class StaticPlan:
         self.num_mcast_ctas_b = cute.size(self.cluster_layout_vmnk.shape[1])
         self.is_a_mcast = self.num_mcast_ctas_a > 1
         self.is_b_mcast = self.num_mcast_ctas_b > 1
-        if a_in_tmem and knobs.tile_n >= 128:
-            # Smaller stores leave more room for staging the wide router tiles.
-            # With narrow tiles the extra stores cost more at small M.
+        if a_in_tmem and knobs.tile_n >= 128 and not cta_chunks:
+            # Smaller stores leave more room for staging the wide router tiles of a workspace split.
+            # With narrow tiles, or the in-CTA chunk fold, the extra stores cost more than that room gains.
             self.epi_tile = (cute.make_layout(128), cute.make_layout(16))
         else:
             self.epi_tile = utils.sm100.compute_epilogue_tile_shape(self.cta_tile_shape_mnk, knobs.use_2cta_instrs, c_layout, c_dtype)
@@ -212,11 +213,15 @@ class StaticPlan:
         ab_bytes = cute.size_in_bytes(self.a_dtype, a_one) + cute.size_in_bytes(self.b_dtype, b_one) + self.stage_extra_bytes
         c_bytes_per_stage = cute.size_in_bytes(self.c_dtype, c_one)
         num_acc = self.acc_stages or NUM_ACC_STAGE
+        if self.a_in_tmem and not self.cta_chunks and num_acc * self.knobs.tile_n + 2 * self.mma_tiler[2] > 512:
+            num_acc = 1  # the TMEM A ring needs at least two stages of columns
         if self.cta_chunks:
             # accumulator stages + the running sum: 3 x tile N columns when they fit the 512-column allocation, else one stage; the
             # 64-row CTA tiles (the 16 x 4 thread layout of their accumulator) take one stage too: the DSL's TMEM fragment of three
             # such stages does not compile (a layout-recast limit of DSL 4.8.1, not a budget), two do
             num_acc = 2 if (3 * self.knobs.tile_n <= 512 and self.knobs.cta_tile_mn[0] != 64) else 1
+            if self.a_in_tmem and (num_acc + 1) * self.knobs.tile_n + 2 * self.mma_tiler[2] > 512:
+                num_acc = 1
         cap = self.smem_capacity - OCCUPANCY * self.reserve_smem_bytes
         if not self.c_in_smem:
             num_ab = (cap // OCCUPANCY - MBAR_RESERVE_BYTES - self.extra_smem_bytes) // ab_bytes  # the caller's tables

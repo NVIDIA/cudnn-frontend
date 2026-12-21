@@ -114,6 +114,12 @@ K-major (the `(N, K)` layout of a linear layer) and the graph takes no bias. Wei
 most 2048 columns split K into chunks of at most 1024 elements; the split depends only on
 the weight shape.
 
+Where the activation is widened is a performance knob, `cudnn.knob_type.A_WIDEN`: `0` the
+cast pass, `1` shared memory, `2` tensor memory. An autotuner may pin any value with
+`g.create_execution_plan(engine_id, {cudnn.knob_type.A_WIDEN: v})`; the bits do not
+change. A value the shape cannot run, or `A_WIDEN` on a graph whose activation is not
+widened, is declined.
+
 ### Batch-invariant FP8 and FP4 forward
 
 Select `cudnn.numerical_note.BATCH_INVARIANT` on the training graph and pass
