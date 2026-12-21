@@ -160,7 +160,11 @@ recurrence of every token of every sequence of the pass in ONE call a layer, on 
 is the recurrence alone, so the block is that call between the reference chain's own functions: the causal conv with
 its history and the beta / alpha projection in front of it, token by token at the decode step's shapes
 (``torch_ref.gdn_conv``, ``torch_ref.gdn_gates``), and the gated RMSNorm with the 8-bit quantisation behind it
-(``torch_ref.gdn_norm_quantize``).  The adapter decides nothing about the operation's launches: it imports nothing
+(``torch_ref.gdn_norm_quantize``).  The last rounding to bf16 of those two functions alone is not made token by token:
+it is elementwise, so a pass collects the values of its tokens in front of it, in the accumulation precision, and
+rounds them in one call for every ``ROUNDING_GROUP_ROWS`` rows of the pass (``_RoundedByGroup``) -- the bytes of the
+rounding token by token, at one call of it a group in place of one a token.  The adapter decides nothing about the
+operation's launches: it imports nothing
 below the public function, passes no plan and no batch-invariance switch, and hands over the whole call -- the conv's
 rows as contiguous queries, keys and values, the alpha and beta logits, one ``cu_seqlens`` row of the pass's tokens
 per sequence, the session's pool in the decode slot layout (slot 0 the null slot, sequence ``i`` at slot ``i + 1``)
@@ -186,7 +190,8 @@ slice of the in-projection's rows -- with the history of every sequence as the i
 rows and the history the pass leaves, which the adapter writes into the slots.  The norm reads the operation's rows and
 the gate rows where they stand (the rows of the wider in-projection row bind as they are), the layer's norm weight and
 static scale on the device, and writes the bf16 rows and the codes into buffers of the call's own.  The beta / alpha
-projection has no entry and stays the chain's function, token by token (``torch_ref.gdn_gates``).  The conv sums its
+projection has no entry and stays the chain's function, token by token (``torch_ref.gdn_gates``), with its rounding
+once a group of tokens as in the block above.  The conv sums its
 four products in fp32 without a rounding in between, where the chain rounds every product to bf16, and the norm
 normalises in fp32 and rounds once: the adapter names its twin, the chain of a pass that also keeps each part at the
 entry's rounding points (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
@@ -744,6 +749,48 @@ class GdnDecodeFusedBlock(EntryBlock):
         return ScaledTensor(qout.view(torch.uint8).view(x.shape[0], -1), params.out_scale_value)
 
 
+#: the rows of a pass (sequences x tokens) one call of the chain's last rounding takes at most, where a pass rounds the
+#: values of its tokens together (``_RoundedByGroup``): what a pass holds in the accumulation precision in front of that
+#: rounding is bounded by it, however long the prompt
+ROUNDING_GROUP_ROWS = 1024
+
+
+class _RoundedByGroup:
+    """The values of one function of the reference chain for the tokens of a pass, rounded to bf16 where the function
+    rounds them last -- by the function's own rounding (``torch_ref.round_bf16``), in one call for a group of tokens in
+    place of one call a token.  The rounding is elementwise, and so are the two casts behind it -- to the accumulation
+    precision, in which the function returns its rounded values, and to bf16, in which a pass hands them on: an element
+    of a group goes through what it went through token by token, and has those bytes.  ``take`` is handed the values of
+    the next token as the function leaves them in front of that rounding, ``[sequences, width]`` in the accumulation
+    precision (``rounded=False``); a group is the tokens whose rows are ``ROUNDING_GROUP_ROWS`` at most, and one token
+    at least.  ``rows`` -> ``[rows, width]`` bf16, sequence by sequence."""
+
+    def __init__(self, sequences: int):
+        self.tokens = max(1, ROUNDING_GROUP_ROWS // sequences)  # of a group
+        self.group, self.rounded = [], []
+
+    def take(self, values) -> None:
+        self.group.append(values)
+        if len(self.group) == self.tokens:
+            self._round()
+
+    def _round(self) -> None:
+        import torch
+
+        from .torch_ref import round_bf16
+
+        values = torch.stack(self.group, dim=1)  # [sequences, tokens of the group, width]
+        self.group = []  # the tokens' own tensors go before the rounding makes its temporaries
+        self.rounded.append(round_bf16(values).to(values.dtype).to(torch.bfloat16))  # the function's cast of its rounded values, then the pass's
+
+    def rows(self):
+        import torch
+
+        if self.group:  # the last group of a pass, where it is a part of one
+            self._round()
+        return torch.cat(self.rounded, dim=1).flatten(0, 1)
+
+
 class GatedDeltaNetPromptBlock(BlockBase):
     """The linear-attention layer of a prompt pass with its recurrence on ``cudnn.linear_attention.gated_delta_net``, the
     public operation in its default form: one call a layer for every token of every sequence of the pass, in place on
@@ -948,12 +995,12 @@ class GatedDeltaNetPromptBlock(BlockBase):
         p, sequences = params, int(slot_ids.shape[0])
         K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
         xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
-        conv, gates = [], []
+        conv, gates = _RoundedByGroup(sequences), _RoundedByGroup(sequences)
         for t in range(tokens):  # the chains in front of the operation, at the decode step's shapes: the history moves on with every token
-            conv.append(gdn_conv(xs[:, t], slot_ids, p, slots, self.acc).to(torch.bfloat16))
-            gates.append(gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16))
-        c = torch.stack(conv, dim=1).flatten(0, 1)  # [rows, channels], sequence by sequence: every value the chain's bf16 value
-        ba = torch.stack(gates, dim=1).flatten(0, 1)  # [rows, 2 V]: the beta logits first, then the alpha logits
+            conv.take(gdn_conv(xs[:, t], slot_ids, p, slots, self.acc, rounded=False))
+            gates.take(gdn_gates(hs[:, t], p, self.acc, rounded=False))
+        c = conv.rows()  # [rows, channels], sequence by sequence: every value the chain's bf16 value, rounded once a group of tokens
+        ba = gates.rows()  # [rows, 2 V]: the beta logits first, then the alpha logits
         q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
         k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
         v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
@@ -1076,9 +1123,10 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         try:
             self._asked = "cudnn.ops.causal_conv1d"
             self.conv = c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
-            hs = hidden.unflatten(0, (sequences, tokens))
-            # the beta / alpha projection has no entry: the chain's function, at the decode step's shapes
-            ba = torch.stack([gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16) for t in range(tokens)], dim=1).flatten(0, 1)
+            hs, gates = hidden.unflatten(0, (sequences, tokens)), _RoundedByGroup(sequences)
+            for t in range(tokens):  # the beta / alpha projection has no entry: the chain's function, at the decode step's shapes
+                gates.take(gdn_gates(hs[:, t], p, self.acc, rounded=False))
+            ba = gates.rows()  # every value the chain's bf16 value, rounded once a group of tokens
             q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
@@ -2064,6 +2112,10 @@ class _RowScaledBlock(EntryBlock):
         if self.facts.total_bytes and "device" in self.options:  # the first use follows the memory sentence
             self._check_claim(self._build(self.options["device"]), sequences * tokens)
 
+    def _unmet(self) -> bool:
+        """Beyond the part's target: what the entries' pages ask of the compiler on compute capability 10.7."""
+        return super()._unmet() or self._unmet_compiler_on_cc107()
+
     def _build(self, device, site: str = ""):  # one form per row: the call site is not read
         import torch
 
@@ -2826,15 +2878,22 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
                 self._check_claim(self._build(self.options["device"], site), sequences * tokens)
 
     def _unmet(self) -> bool:
-        """Beyond the part's target: the entry's page asks for a CuTe DSL that has the layer its kernel is written on."""
+        """Beyond the part's target: the entry's page asks for a CuTe DSL that has the layer its kernel is written on and,
+        on compute capability 10.7, one whose compiler is CUDA 13.4 or later.  A CuTe DSL that does not say which compiler
+        it bound is not unmet by that: the entry declines nothing on a value it could not read, and neither does this."""
         if super()._unmet():
             return True
         import importlib.util
 
         try:
-            return importlib.util.find_spec("cutlass.cute.experimental") is None
+            if importlib.util.find_spec("cutlass.cute.experimental") is None:
+                return True
         except (ImportError, ValueError):
             return True
+        try:
+            return self._unmet_compiler_on_cc107()
+        except Exception:  # noqa: BLE001 -- whatever keeps the value from being read: no statement about the compiler
+            return False
 
     def _build(self, device, site: str = ""):
         import torch

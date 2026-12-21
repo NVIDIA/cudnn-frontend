@@ -363,6 +363,8 @@ BI_ZERO_V_TAIL = BI and CFG.MASK_FLAGS != MASK_NONE and bool(PAGED_KV or CFG.SEQ
 # 8-row swizzle periods of both the K (64-row) and V (128-row) subtiles. Without the direct FP8 -> BF16 conversion (CUDA
 # below 13.2) it widens through FP16, which is exact for every FP8 value.
 CVT_CHUNKS = 8
+# NVFP4 groups are whole 16-value scale blocks: half as many per lane keep the live registers of the FP8 form.
+NVFP4_CVT_CHUNKS = 4
 CVT_VIA_F16 = (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2)
 # One raw slab: this CTA's half of a K or a V tile, in bytes.
 RAW_SLAB_ELEMS = max(kBufferElems, vBufferElems) // KV_PACK
@@ -1110,7 +1112,9 @@ def _mixed_fp8_finish(
     # paced by shared-memory latency group by group.
     if cutlass.const_expr(NVFP4_KV):
         # ``sf``: the slab's scale rows, offset to this CTA's first column block.
-        convert_nvfp4_smem_tile(src, dst, sf, SF_ROW, dst_swizzle, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CVT_WARPS, sf_swizzled=sf_swizzled)
+        convert_nvfp4_smem_tile(
+            src, dst, sf, SF_ROW, dst_swizzle, STORAGE_DTYPE, chunks=NVFP4_CVT_CHUNKS, part=part, parts=CVT_WARPS, sf_swizzled=sf_swizzled, vals=16
+        )
     else:
         convert_fp8_smem_tile(src, dst, dst_swizzle, STORAGE_DTYPE, chunks=CVT_CHUNKS, via_f16=CVT_VIA_F16, part=part, parts=CVT_WARPS)
     if cutlass.const_expr(tail_row_lo is not None):
@@ -1950,7 +1954,7 @@ def _mma_warp_group(
 
             bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase)
             desc_K = sK[kv_state_K.idx].desc()
-            mma_ss(bmm1_desc, desc_Q, desc_K, (tmem_raw.subview(tmem_S_acc_lo_addr)))
+            mma_ss(bmm1_desc, desc_Q, desc_K, (tmem_raw.subview(tmem_S_acc_lo_addr)), elect_once=True)
             elect_p = nvvm.elect_sync()
             bars.mb_bmm1_done[lo_parity_runtime].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
             bars.mb_k_empty[kv_state_K.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
@@ -1982,7 +1986,7 @@ def _mma_warp_group(
 
                 bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase)
                 desc_K = sK[kv_state_K.idx].desc()
-                mma_ss(bmm1_desc, desc_Q, desc_K, (tmem_raw.subview(tmem_S_acc_next_addr)))
+                mma_ss(bmm1_desc, desc_Q, desc_K, (tmem_raw.subview(tmem_S_acc_next_addr)), elect_once=True)
                 elect_p = nvvm.elect_sync()
                 bars.mb_bmm1_done[parity_next_rt].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
                 bars.mb_k_empty[kv_state_K.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)

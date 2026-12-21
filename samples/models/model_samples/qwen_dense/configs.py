@@ -43,8 +43,8 @@ row.  On the two checked stacks an entry of the package -- on compute capability
 (``cudnn.AttentionPrepareDecode``, in the form of the model's row), the activation quantise
 (``cudnn.RowQuantizeFp8Decode``), the final norm (``cudnn.AddNormQuantDecode``, in the form of the model's final norm),
 the head's quantise (``cudnn.RowQuantizeFp4Decode``) and the token choice over a list of 65,536 ids
-(``cudnn.RowArgmaxDecode``); on compute capability 10.0 also the entries that take or form
-one scale per row: the norm pair (``cudnn.NormPairQuantDecode``), the five multiplies (``cudnn.Fp8ProjectionDecode``),
+(``cudnn.RowArgmaxDecode``); on the classes of ``DRAFT_ROW_SCALED_CLASSES`` also the entries that take or
+form one scale per row: the norm pair (``cudnn.NormPairQuantDecode``), the five multiplies (``cudnn.Fp8ProjectionDecode``),
 the two norm + quantise calls (``cudnn.AddNormQuantDecode``) and the gate (``cudnn.AttentionGateRowQuantDecode``).  On
 ``native`` a library call as well, each in the form of the model's row: the attention core (the paged decode attention,
 on the drafter's own pool of pages) and the head (the 4-bit multiply, on the listed head rows).  Three blocks are
@@ -633,14 +633,18 @@ DRAFT_TOKEN_CHOICE_FORM = (("WIDTH", DRAFT_LISTED_IDS),)
 #: serves a drafter whose count of ids is such a multiple (``QwenDenseDrafter.listed_ids_modulo_8``: 0), and a list of
 #: any other count keeps the block on its reference multiply
 DRAFT_HEAD_IDS_MULTIPLE = 8
+#: the GPU classes the drafter's kernel rows of the entries that take or form one scale per row name -- the norm pair, the
+#: five multiplies, the two norm + quantise calls and the gate.  Each class stands here by its name, never as ``cc10.x``
+#: for the classes in between: a kernel row names a class it has been run on, not one its entry would accept
+DRAFT_ROW_SCALED_CLASSES = ("cc10.0", "cc10.3", "cc10.7")
 
 #: the blocks of one pass of the checkpoint's drafter.  The first pass of a step behind a verify step runs at sequences x
 #: tokens rows and every other pass at one row per sequence, and one row of this table serves a block at both row counts: a
 #: session resolves the table once at each and holds the two answers to one another, and a block whose kernel row does not
 #: serve the rows of the first pass is on the chain below it in every pass.  A block whose kernel is in the package has the
-#: row of that entry in front, for the classes, stacks and widths the entry was run with here -- compute capability 10.0 for
-#: the rows of the entries that take or form one scale per row (the two norms in front of the first multiply, the five
-#: multiplies, the two norm + quantise calls and the gate), kept as it is until a row is run on another class --, and a
+#: row of that entry in front, for the classes, stacks and widths the entry was run with here -- the classes of
+#: ``DRAFT_ROW_SCALED_CLASSES`` for the rows of the entries that take or form one scale per row (the two norms in front of
+#: the first multiply, the five multiplies, the two norm + quantise calls and the gate) --, and a
 #: block that a library call serves on ``native`` the row of that call; the row behind it serves every stack, every GPU
 #: class and any row count: the reference chain, or -- for the three blocks that are launches of PyTorch's own with
 #: nothing formed on the host (the lookup, SiLU x up, the token choice) -- those launches, which name no fallback
@@ -651,7 +655,7 @@ DRAFTER_PROVIDERS = {
     "draft.embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "draft.pre_fc_norm": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 1024),
             (1, None),
             "fe.norm_pair_quant_decode",
@@ -666,7 +670,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.projection": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 32),
             (1, None),
             "fe.fp8_projection_decode",
@@ -685,7 +689,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.norm_quantize": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 1024),
             (1, None),
             "fe.add_norm_quant_decode",
@@ -742,7 +746,7 @@ DRAFTER_PROVIDERS = {
     ],
     "draft.gate_quantize": [
         ProviderRow(
-            ("cc10.0",),
+            DRAFT_ROW_SCALED_CLASSES,
             (1, 160),
             (1, None),
             "fe.attention_gate_row_quant_decode",
@@ -1120,6 +1124,21 @@ FIRST_LAUNCH_RESERVE = {"cc12.x": 3 * GIB}
 #: logit.  It is declared for the reduced seeded model (measured by this sample: 1.0 unit with two layers, 1.2 with four, 1.4
 #: with eight); a real checkpoint declares its own
 LOGITS_BAND_UNITS = 4.0
+#: the deepest reduced seeded model for which that band is a gate: the layer count it is validated at.  The distance of two
+#: correct stacks grows with the depth -- every layer's quantisers carry the rounding of the layers in front on -- and the
+#: band is held only as deep as correct stacks were measured inside it.  Measured by this sample on compute capability 10.0
+#: (the GB200 class), functional runs, one sequence, against the fp64-accumulated reference.  With 8 layers the largest
+#: reading is 2.57 units: behind a prompt pass on its kernel rows 2.57 with a prompt of 16 tokens and 2.41 with one of 1,024;
+#: the same tokens through decode steps, at the largest step, 1.30 and 1.50 for a provider stack and 1.05 and 1.38 for the
+#: reference stack with IEEE fp32 accumulation (4 layers: 0.89 behind the pass, 1.05 and 1.00 over the 16 steps).  With 16
+#: layers the short runs were inside the band as well, 3.50 units at most (a provider stack's 16 decode steps), but a run of 1,024 decode steps of the provider
+#: stack read 4.28 units against the band of 4, every greedy token equal, and the fp32-accumulated reference 4.00: the band
+#: would fail a correct run of that length, so 16 layers are reported, not gated.  With 32 layers the provider stack's
+#: decode steps were 4.40 units away over 16 steps, and with 48 and 64 layers all three readings of the 16-token prompt
+#: were outside the band (5.03 to 6.11 units), every greedy token equal.  Above this depth the number stays what it is and
+#: is not held: a line of the token check prints the distance as REPORTED beside the band, and keeps its gate on the greedy
+#: tokens (``tie_out.logits_band``, ``tie_out.token_check``)
+LOGITS_BAND_VALIDATED_LAYERS = 8
 #: the logits band for a checkpoint read from local disk (the published depth, trained weights): none.  The token line of
 #: such a run is REPORTED and gated on finite logits only (``tie_out.token_check`` with ``band_units=None``).
 #: The model quantises its MLP inputs to 4 bits per element and its projection inputs to 8, so a difference of one bf16

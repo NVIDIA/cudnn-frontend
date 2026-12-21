@@ -22,6 +22,11 @@ pytestmark = [pytest.mark.L0]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 GIB = 1024**3
+#: the GPU classes the drafter's four kernel rows of the entries that take or form one scale per row name: a list of this
+#: module's own, on purpose not read from the table, which the cases below hold to it class by class
+DRAFT_ROW_SCALED_CLASSES = ((10, 0), (10, 3), (10, 7))
+#: the classes those cases resolve the drafter's table on, named by the rows or not: the list above decides what each expects
+DRAFT_PROBED_CLASSES = ((10, 0), (10, 1), (10, 3), (10, 7), (12, 0))
 
 
 #: the stack the host runs of this module are planned on where a run names none: a functional-validation stack, as the
@@ -71,7 +76,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     GPU class and any row count; every block with a last row for every stack -- a reference chain, or PyTorch's own
     launches for the lookup, SiLU x up and the token choice --, the blocks of ``entries`` and of ``on_kernels`` below
     with an entry of the package in front of it on the checked stacks (the token choice's for a list of 65,536 ids
-    alone; those of ``on_kernels``, nine of the 18 calls of a pass, on compute capability 10.0) and the blocks of
+    alone; those of ``on_kernels``, nine of the 18 calls of a pass, on the classes of ``DRAFT_ROW_SCALED_CLASSES``) and the blocks of
     ``library`` with a library call on ``native``; no row gates batch invariance, which no run of one sequence judges;
     the provider keys its pass added to the closed list; its call sites; and the two tables rendered from the data."""
     from model_samples import providers
@@ -138,8 +143,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
     entries.update({"draft.final_norm": "fe.add_norm_quant_decode", "draft.head.quantize": "fe.row_quantize_fp4_decode"})
     choice = {"draft.token_choice": "fe.row_argmax_decode"}  # the entry of one list size: 65,536 ids
     library = {core: "flashinfer.decode_attention", "draft.head": "flashinfer.mm_fp4_head"}  # the library's calls, on native alone
-    # four more blocks -- nine of the 18 calls -- have ONE kernel row above the chain, for the two checked stacks on compute
-    # capability 10.0 at the published widths and the rows its entry serves, with its form stated whole
+    # four more blocks -- nine of the 18 calls -- have ONE kernel row above the chain, for the two checked stacks on the classes
+    # of ``DRAFT_ROW_SCALED_CLASSES`` at the published widths and the rows its entry serves, with its form stated whole
     on_kernels = {
         "draft.pre_fc_norm": ("fe.norm_pair_quant_decode", (1, 1024), "norm_row_fp8"),
         "draft.projection": ("fe.fp8_projection_decode", (1, 32), "bf16_rounding_row"),
@@ -161,9 +166,12 @@ def test_the_drafters_plan_its_table_and_its_keys():
             continue
         key, served, band = on_kernels[block]
         kernel = rows[0]
-        assert (kernel.key, kernel.rows, kernel.band, kernel.stacks, kernel.classes) == (key, served, band, configs.CHECKED_STACKS, ("cc10.0",)), block
+        named = tuple(f"cc{major}.{minor}" for major, minor in DRAFT_ROW_SCALED_CLASSES)
+        assert (kernel.key, kernel.rows, kernel.band, kernel.stacks, kernel.classes) == (key, served, band, configs.CHECKED_STACKS, named), block
         assert kernel.fallback == "" and kernel.widths == configs.DRAFT_WIDTHS and kernel.serves_model(drafter) and not kernel.serves_model(None)
-        assert [kernel.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))] == [False, True, False, False], "the class the row was run on"
+        assert all(
+            kernel.serves_class(cc) == (cc in DRAFT_ROW_SCALED_CLASSES) for cc in ((8, 0), (12, 1), *DRAFT_PROBED_CLASSES)
+        ), "the classes the row names, each by its name, and no other"
         assert kernel.serves_run(1, 1) and kernel.serves_run(1, served[1]) and not kernel.serves_run(1, served[1] + 1), "the rows its entry serves"
         assert dict(kernel.form)["PDL"] is False and dict(kernel.form)["PDL_RELEASE"] is False, "an ordinary launch"
     # the row in front of it, for the four blocks of ``entries`` and the token choice: an entry of the package on the two checked stacks, on its GPU classes, at
@@ -268,8 +276,9 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert [name for name, captures in held.items() if captures] == list(own)
 
     # a dry plan in every stack: the last rows everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
-    # of ``entries`` are the entries' -- at one row per sequence and at the rows of a verify step alike --, on compute capability 10.0
-    # the four of ``on_kernels`` too, while the rows of the run are rows the entry serves, and on native the two blocks of the library's
+    # of ``entries`` are the entries' -- at one row per sequence and at the rows of a verify step alike --, on the classes of
+    # ``DRAFT_ROW_SCALED_CLASSES`` the four of ``on_kernels`` too, while the rows of the run are rows the entry serves, and on native the
+    # two blocks of the library's
     # calls; a drafter of 65,536 ids has the token choice on its entry there as well
     kernels = {
         "draft.attention.prepare": [("attention_prepare", "exact", "entry")],
@@ -283,7 +292,9 @@ def test_the_drafters_plan_its_table_and_its_keys():
     tables = {}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
         for model in (drafter, wide):
-            for cc, sequences, tokens in (((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1), ((10, 0), 1, 33), ((10, 3), 1, 1)):
+            runs = [((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1), ((10, 0), 1, 33), ((10, 3), 1, 1)]
+            runs += [(cc, 1, tokens) for cc in ((10, 1), (10, 3), (10, 7)) for tokens in (6, 33)]  # every probed class of 10.x, named or not
+            for cc, sequences, tokens in runs:
                 resolved = plan(table, model.regimes, DeviceFacts(cc), sequences, tokens, stack, model=model, source=model.table_source)
                 on_class = stack in configs.CHECKED_STACKS and cc[0] == 10
                 on_package = {**entries, **(choice if model is wide else {})} if on_class else {}
@@ -291,7 +302,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
                 on_scaled = {
                     block: key
                     for block, (key, rows, _) in on_kernels.items()
-                    if stack in configs.CHECKED_STACKS and cc == (10, 0) and sequences * tokens <= rows[1]
+                    if stack in configs.CHECKED_STACKS and cc in DRAFT_ROW_SCALED_CLASSES and sequences * tokens <= rows[1]
                 }
                 served = {block: {**on_package, **on_scaled}[block] for block in table if block in on_package or block in on_scaled}  # in table order
                 assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
@@ -323,8 +334,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
                 )
                 assert resolved.recordable() == cannot, (stack, cc, sequences, tokens)
                 assert bool(chained) == (
-                    stack != "native" or cc != (10, 0) or sequences * tokens > 32
-                ), "native on compute capability 10.0, at the rows its rows serve"
+                    stack != "native" or cc not in DRAFT_ROW_SCALED_CLASSES or sequences * tokens > 32
+                ), "native on a class the four rows name, at the rows its rows serve"
         text = plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, stack, model=drafter, source=drafter.table_source).table().splitlines()
         assert text[0] == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 1 sequence, cc 10.0)"
         by_provider = {
@@ -380,10 +391,13 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 13
     assert all(
         (rendered == configs.readme_table(drafter.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "pass"))
-        == (cc == (10, 0) and stack == "native")
+        == (cc in DRAFT_ROW_SCALED_CLASSES and stack == "native")
         for stack in configs.EVERY
-        for cc in ((10, 0), (12, 0))
+        for cc in DRAFT_PROBED_CLASSES
     ), "the table of native on the rows' classes: the entries' rows and the library's two calls"
+    # the family's page lists the classes of those four rows, one line a class, and has no other line of that form
+    listed = [line for line in (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8").splitlines() if line.startswith("- compute capability ")]
+    assert listed == [f"- compute capability {major}.{minor}" for major, minor in DRAFT_ROW_SCALED_CLASSES], listed
     entries_alone = configs.readme_table(drafter.calls_text(), "fe-entries", (10, 0), table, configs.DRAFTER_BLOCK_TITLES, "pass")
     assert "flashinfer" in rendered and "flashinfer" not in entries_alone and "cudnn.AttentionPrepareDecode" in entries_alone
     assert "fe.row_quantize_fp8_decode" in rendered and "cudnn.RowQuantizeFp8Decode [WIDTH 17408, PDL False, PDL_RELEASE False]" in rendered
@@ -394,6 +408,69 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert configs.readme_table(QwenDense().calls_text()) == configs.readme_table(
         QwenDense().calls_text(), table=configs.PROVIDERS, titles=configs.BLOCK_TITLES
     )
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", DRAFT_PROBED_CLASSES, ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_the_drafters_row_scaled_rows_serve_a_class_they_name_and_no_other(cc):
+    """The four kernel rows of the drafter's entries that take or form one scale per row, on the stated facts of one GPU
+    class at a time (``DRAFT_PROBED_CLASSES``).  What a class expects follows from this module's own list of the classes
+    the rows name (``DRAFT_ROW_SCALED_CLASSES``), not from the table.
+
+    On a class the rows name, on the two checked stacks: each of the four blocks is on its kernel row from one row to the
+    last row count its row serves, and one row further it is on its chain.  On ``native`` both plans of a step's passes
+    -- one row per sequence, and the rows of a verify step at 1, 3 and 5 draft tokens -- say that a recorded launch
+    sequence can hold them; on ``fe-entries`` the attention core's chain is why it cannot.  Refused on such a class too:
+    the stacks that are not checked, a block the caller put on its chain (that block alone, and the pass is then not
+    recorded, by its name), a drafter of other widths, and -- for the recording alone -- a draft vocabulary whose count
+    of ids is no multiple of 8, which keeps the head on its reference multiply.
+
+    On a class the rows do not name -- another class of compute capability 10.x, or 12.x -- none of the four is on its
+    kernel row at any row count on any stack, and the pass is not recorded: the first of the four says so by name."""
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+
+    named = cc in DRAFT_ROW_SCALED_CLASSES
+    last = {"draft.pre_fc_norm": 1024, "draft.projection": 32, "draft.norm_quantize": 1024, "draft.gate_quantize": 160}
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced())
+    assert drafter.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE == 0, "a list the library's row of the head serves"
+
+    def resolved(stack, rows, model=drafter, overrides=None):
+        return plan(configs.DRAFTER_PROVIDERS, model.regimes, DeviceFacts(cc), 1, rows, stack, overrides, model=model, source=model.table_source)
+
+    def on_kernels(found):
+        served = {block for block in last if found[block].provider == "cuDNN FE"}
+        assert all(found.rows[block].fallback == ("" if block in served else "reference chain") for block in last)
+        return served
+
+    def chained(block, fallback="reference chain"):
+        return f"{block} is on a fallback row of this stack ({fallback}), which a recorded launch sequence cannot hold"
+
+    first = chained("draft.pre_fc_norm")  # the first block of a pass that has a chain
+    # accept and reject by rows: the first and the last row count each row serves, and one row past each
+    for stack in configs.CHECKED_STACKS:
+        for rows in (1, 2, 4, 6, 32, 33, 160, 161, 1024, 1025):
+            assert on_kernels(resolved(stack, rows)) == ({block for block, most in last.items() if rows <= most} if named else set()), (stack, rows)
+    # the passes of a step at 1, 3 and 5 draft tokens: one row per sequence, and the rows of the verify step in front of the first pass
+    for rows in (1, 2, 4, 6):
+        assert resolved("native", rows).recordable() == ("" if named else first), rows
+        core = chained("draft.attention.core", "reference chain over the drafter's own attention cache")
+        assert resolved("fe-entries", rows).recordable() == (core if named else first), rows
+    assert resolved("native", 33).recordable() == (chained("draft.projection") if named else first), "past the multiply's rows"
+    # reject: a stack that is not checked
+    for stack in ("fe-cublas", "reference"):
+        assert on_kernels(resolved(stack, 1)) == set() and resolved(stack, 1).recordable() == first, stack
+    # reject: a block the caller put on its chain -- that block alone
+    selected = resolved("native", 1, overrides={"draft.gate_quantize": "torch_ref.gate_row_quantize"})
+    assert on_kernels(selected) == (set(last) - {"draft.gate_quantize"} if named else set())
+    assert selected.recordable() == (chained("draft.gate_quantize") if named else first)
+    # reject: a drafter of other widths than the published ones
+    narrow = QwenDenseDrafter.seeded(_tiny_model())
+    assert all(on_kernels(resolved(stack, 1, model=narrow)) == set() for stack in configs.CHECKED_STACKS)
+    # reject, for the recording alone: a list whose count of ids is no multiple of 8 -- the four rows serve it, the head's does not
+    off = QwenDenseDrafter.seeded(QwenDense.reduced(), rows=drafter.listed_ids - 2)
+    assert off.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE == 6 and on_kernels(resolved("native", 1, model=off)) == (set(last) if named else set())
+    assert resolved("native", 1, model=off).recordable() == (chained("draft.head") if named else first)
 
 
 @pytest.mark.cpu_only_test
@@ -766,11 +843,12 @@ print("TABLE", "cudnn.GdnDecodeFused" in table)
     assert "ADDED []" in done.stdout and "TABLE True" in done.stdout, done.stdout + done.stderr
 
 
-def _tiny_model():
+def _tiny_model(layers=None):
+    """The tiny geometry: one layer of each kind; ``layers``: that many layers, the last ones of the published order."""
     from model_samples.qwen_dense import Geometry, QwenDense
 
     geometry = Geometry(
-        layer_kinds=("linear_attention", "full_attention"),
+        layer_kinds=("linear_attention", "full_attention") if layers is None else Geometry().layer_kinds[-layers:],
         hidden=64,
         vocab=272,
         mlp=96,
@@ -1017,6 +1095,166 @@ def test_a_model_without_a_declared_band_reports_its_token_line_and_fails_only_o
 
 
 @pytest.mark.cpu_only_test
+def test_the_logits_band_is_a_gate_as_deep_as_it_is_validated():
+    """The seeded model's band of 4 bf16 units is validated up to ``configs.LOGITS_BAND_VALIDATED_LAYERS`` layers.
+    ``tie_out.logits_band`` hands a line of the token check the band and, for a deeper model, the clause that says the
+    distance is reported.  The number is the same at every depth; a model that declares no band has none at any depth,
+    and a family that names no depth holds its band at every depth."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense, configs
+
+    assert (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS) == (4.0, 8), "the band is not widened; the depth it is validated at"
+    assert (QwenDense.logits_band_units, QwenDense.logits_band_layers) == (configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS)
+    for layers in (1, 2, 4, 8):
+        assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, ""), f"{layers} layers: a gate"
+    for layers in (9, 16, 17, 32, 48, 64):
+        clause = f"a gate up to 8 layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
+        assert tie_out.logits_band(QwenDense.reduced(layers)) == (4.0, clause), f"{layers} layers: the same number, reported"
+    assert tie_out.logits_band(QwenDense())[1].startswith("a gate up to 8 layers: at 64 layers "), "the published geometry"
+    for layers in (2, 8, 9, 16, 17, 64):  # what ``QwenDense.describe`` makes of a checkpoint: no band, at any depth
+        model = QwenDense.reduced(layers)
+        model.logits_band_units = configs.CHECKPOINT_LOGITS_BAND_UNITS
+        assert tie_out.logits_band(model) == (None, ""), f"{layers} layers: the reported line of a model without a band, as it was"
+    no_depth = SimpleNamespace(logits_band_units=2, geometry=SimpleNamespace(layer_kinds=("linear_attention",) * 99))
+    assert tie_out.logits_band(no_depth) == (2.0, ""), "a family that names no validated depth holds its band at every depth"
+    # the family README names that depth where it describes the flag and the two lines that hold the band
+    page = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    for sentence in (
+        f"The logits band of the seeded model (4 bf16 units of the largest reference logit) is a gate up to {depth} layers, the depth it is validated at.",
+        f"is a gate here up to {depth} layers (`configs.py`: `LOGITS_BAND_VALIDATED_LAYERS`), the depth it is validated at",
+        f"With more than {depth} seeded layers (`--layers`) the line therefore prints the distance beside the band, held to nothing, and ends in `REPORTED`",
+        f"The band is a gate up to {depth} seeded layers, the depth it is validated at (`configs.py`: `LOGITS_BAND_VALIDATED_LAYERS`)",
+    ):
+        assert sentence in page, sentence
+
+
+@pytest.mark.cpu_only_test
+def test_a_token_check_of_a_deeper_model_reports_the_distance_and_fails_on_a_wrong_token():
+    """Above the validated depth ``token_check`` is handed the reason (``logits_band``).  The distance is then printed beside
+    the band and judged against nothing; the tokens stay gated by the band's margin rule, and so do finite logits.
+    Without the reason the same logits fail the band."""
+    from model_samples import tie_out
+    from model_samples.sampling import greedy
+
+    reason = "a gate up to 8 layers: at 9 layers the distance is reported and the greedy tokens stay gated"
+    logits = torch.tensor([[[64.0, 1.0, 0.0, -3.0]], [[2.0, 70.0, 69.5, 0.0]]], dtype=torch.bfloat16)  # 2 steps of 1 sequence
+    ids = torch.stack([greedy(step) for step in logits])
+
+    def moved(by, step=0, at=1):
+        out = logits.clone()
+        out[step, 0, at] += by
+        return out
+
+    # the largest logit is 70: one bf16 unit there is 0.5, the band is 1; three units are outside it
+    held, text = tie_out.token_check(moved(1.5), logits, ids, ids, 2.0)
+    assert not held and text.endswith("largest logit distance 1.5 = 3.00 bf16 units of the largest logit  [band: 2 units = 1, declared]"), text
+    held, text = tie_out.token_check(moved(1.5), logits, ids, ids, 2.0, reason)
+    assert held and "1 of 1 decidable greedy tokens equal to the reference; 1 near-ties" in text, text
+    assert text.endswith(f"largest logit distance 1.5 = 3.00 bf16 units of the largest logit  [band: 2 units = 1, declared; {reason}]"), text
+    assert tie_out.token_check(moved(40.0), logits, ids, ids, 2.0, reason)[0], "a distance of any finite size: reported, with every decidable token equal"
+    other = ids.clone()
+    other[1, 0] = 2
+    assert tie_out.token_check(logits, logits, other, ids, 2.0, reason)[0], "another token at a near-tie is counted, not failed"
+    other[0, 0] = 3
+    held, text = tie_out.token_check(logits, logits, other, ids, 2.0, reason)
+    assert not held and "0 of 1 decidable greedy tokens equal to the reference" in text and "largest logit distance 0 = 0.00 bf16 units" in text, text
+    for unusable in (moved(float("nan"), step=1, at=3), moved(float("inf"))):
+        held, text = tie_out.token_check(unusable, logits, ids, ids, 2.0, reason)
+        assert not held and "NON-FINITE LOGITS" in text, text
+    held, text = tie_out.token_check(logits, moved(float("nan")), ids, ids, 2.0, reason)
+    assert not held and "NON-FINITE LOGITS" in text, "a reference that is not finite fails the line too"
+    # a model without a band is given no reason: its reported line is what it was
+    held, text = tie_out.token_check(moved(40.0), logits, ids, ids, None)
+    assert held and text.endswith("[no band is declared for this model: reported, gated on finite logits]") and "decidable" not in text, text
+
+
+@pytest.mark.cpu_only_test
+def test_the_margin_rule_of_a_deeper_model_is_the_rule_of_the_validated_depth():
+    """Above the validated depth the greedy tokens stay gated by the margin rule the band has up to it: a step decides its
+    token where the reference's margin exceeds ``LOGITS_FACTOR`` times the band, and no wider multiple.  With the band and
+    the reason of a seeded model one layer deeper than the band is validated at (``tie_out.logits_band``), another token
+    at a step whose margin is three times the band, or just above twice the band, fails the check as it does at that
+    depth; at twice the band and below, the step is a near-tie at both depths, counted and not failed."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.sampling import greedy
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    assert tie_out.LOGITS_FACTOR == 2.0, "the multiple of the band above which a margin decides a token"
+    for layers in (depth, depth + 1):
+        band_units, reported = tie_out.logits_band(QwenDense.reduced(layers))
+        assert band_units == configs.LOGITS_BAND_UNITS and bool(reported) == (layers > depth), (layers, band_units, reported)
+        # the largest logit is 70: one bf16 unit there is 0.5, the band of 4 units is 2, and a margin above 4 decides the token
+        for gap, decided in ((6.0, True), (4.5, True), (4.0, False), (3.0, False)):
+            logits = torch.tensor([[[70.0, 70.0 - gap, 0.0, -3.0]]], dtype=torch.bfloat16)  # 1 step of 1 sequence
+            ids = torch.stack([greedy(step) for step in logits])
+            held, text = tie_out.token_check(logits, logits, (ids + 1) % 4, ids, band_units, reported)  # the runner-up in place of the greedy token
+            counted = f"0 of {int(decided)} decidable greedy tokens equal to the reference; {int(not decided)} near-ties"
+            assert held == (not decided) and counted in text, f"{layers} layers, a margin of {gap}: {text}"
+            assert "largest logit distance 0 = 0.00 bf16 units of the largest logit  [band: 4 units = 2, declared" in text, text
+
+
+@pytest.mark.cpu_only_test
+def test_the_token_line_of_a_run_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above():
+    """A run of the tiny widths whose down projection returns, in every layer, every element one bf16 value further from zero:
+    inside the band of its block, so the block lines pass, and many units from the reference at the logits, every greedy
+    token equal.  With as many layers as the band is validated at, the ``tokens`` line fails and so does the run; with
+    one layer more the line prints the distance beside the band as REPORTED -- never PASS -- and the run holds.  A wrong
+    token fails the line and the run above that depth too, and a model without a band is reported as it was."""
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated"
+
+    def one_value_off(product, weight):
+        if weight.data.shape == (64, 96):  # the down projection: the bf16 bit pattern one further, of either sign
+            product = (product.clone().view(torch.int16) + 1).view(torch.bfloat16)
+        return product
+
+    def another_token(product, weight):
+        if weight.data.shape == (272, 64):  # the output head: every logit one id further
+            product = product.roll(1, dims=-1)
+        return product
+
+    def failing(checks):
+        return [line.split()[0] for line in checks.lines if line.endswith("FAIL")]
+
+    def units(line):
+        return float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
+
+    for layers in (depth, depth + 1):
+        clean = _checked_run(1, layers=layers)
+        assert clean.ok and "largest logit distance 0 = 0.00 bf16 units" in _line(clean, "tokens"), clean.text()
+        assert _line(clean, "tokens").endswith("declared]    PASS" if layers == depth else f"declared; {reason}]    REPORTED"), clean.text()
+
+    at = _checked_run(1, multiply_defect=one_value_off, layers=depth)
+    line = _line(at, "tokens")
+    assert not at.ok and failing(at) == ["tokens"], at.text()
+    assert "7 of 7 decidable greedy tokens equal to the reference; 0 near-ties" in line and units(line) > 2 * configs.LOGITS_BAND_UNITS, line
+    assert line.endswith("  [band: 4 units = 0.125, declared]    FAIL"), line
+
+    above = _checked_run(1, multiply_defect=one_value_off, layers=depth + 1)
+    line = _line(above, "tokens")
+    assert above.ok and failing(above) == [], above.text()
+    assert "7 of 7 decidable greedy tokens equal to the reference; 0 near-ties" in line and units(line) > 2 * configs.LOGITS_BAND_UNITS, line
+    assert line.endswith(f"  [band: 4 units = 0.125, declared; {reason}]    REPORTED") and "PASS" not in line, line
+
+    wrong = _checked_run(1, multiply_defect=another_token, layers=depth + 1)
+    line = _line(wrong, "tokens")
+    assert not wrong.ok and "tokens" in failing(wrong) and line.endswith(f"declared; {reason}]    FAIL"), wrong.text()
+    equal, decidable = (int(count) for count in line.split("stack's; ", 1)[1].split(" decidable", 1)[0].split(" of "))
+    assert equal < decidable, f"a token that is not the reference's where its margin decides it: {line}"
+
+    unbanded = _checked_run(1, multiply_defect=one_value_off, band=None, layers=depth + 1)
+    line = _line(unbanded, "tokens")
+    assert unbanded.ok and line.endswith("[no band is declared for this model: reported, gated on finite logits]    REPORTED"), unbanded.text()
+    assert "decidable" not in line and "a gate up to" not in line, line
+
+
+@pytest.mark.cpu_only_test
 def test_the_traced_pass_tells_a_failure_of_the_profiler_from_a_failure_of_a_step(monkeypatch):
     """Where the profiler cannot start or stop, the report says why and the run goes on.  An error raised by a step under
     the profiler is the step's: it leaves the traced pass as it is, and is never printed as a missing trace."""
@@ -1065,11 +1303,12 @@ def test_the_traced_pass_tells_a_failure_of_the_profiler_from_a_failure_of_a_ste
     assert timing.trace_steps(out_of_memory, 1) == (None, "this PyTorch build records no kernel activity")
 
 
-def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declared"):
+def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declared", layers=None):
     """One decode of the tiny geometry on the CPU through the ``fe-cublas`` rows and the sample's checks of it.  Every provider
     of that stack is replaced by a stand-in that runs the reference's own arithmetic under another type -- the tie-out then
     judges it with the row's band, and a clean run is exact on any host -- plus a deliberate defect.  ``band`` replaces the
-    model's declared logits band (``None``: a model that declares none)."""
+    model's declared logits band (``None``: a model that declares none).  ``layers``: the tiny widths with that many
+    layers (``_tiny_model``)."""
     import model_samples
     from model_samples import blocks, tie_out
     from model_samples.providers import factories, torch_ref
@@ -1090,7 +1329,7 @@ def _checked_run(sequences, step_defect=None, multiply_defect=None, band="declar
         pass
 
     stand_ins = {"fe.gdn_decode_fused": Step, "cublas.bf16_dequantized": Multiply, "cublas.bf16_dequantized+torch_ref.silu_mul_quantize": GateUp}
-    model = _tiny_model()
+    model = _tiny_model(layers)
     if band != "declared":
         model.logits_band_units = band
     text = model_samples.TextIO.synthetic(model.geometry.vocab)
@@ -4029,6 +4268,45 @@ def test_a_closed_session_holds_nothing_of_the_passes_its_last_step_replayed(mon
         session.close()
         assert all(graph.released for graph in graphs.built) and session.recorded is None and session.recorded_draft is None
         assert session.draft_passes is None, "what the last step replayed goes with the sequences, before any reset"
+
+
+@pytest.mark.cpu_only_test
+def test_a_traced_pass_puts_back_the_passes_the_last_step_of_the_run_replayed(monkeypatch):
+    """The traced pass runs its steps launched from Python on a state of its own, and a step launched from Python has
+    replayed no pass.  Behind the pass the run's own state and record are the session's again, and so is what the
+    last step of the run replayed for its drafter's passes: ``draft_passes`` answers with the tensors it answered
+    with in front of the pass, their bytes unchanged, and ``read_tail`` judges the two cursors of the drafter's
+    cache beside the verify step's parts, as it did in front of the pass.  (A stand-in for the profiler runs the
+    steps: the CPU has no kernel activity records.)"""
+    from model_samples import loop, sampling
+
+    def stand_in(step, count, device=None, records=None):
+        for index in range(count):
+            step(index)
+        return None, "a stand-in ran the steps"
+
+    monkeypatch.setattr(loop, "trace_steps", stand_in)
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True, passes=True) as (session, graphs):
+        session.read(session.prefill([_prompts_of(4)]))
+        for _ in range(3):
+            ((window, greedy),) = session.read(session.speculate())
+            session.accept(sampling.accepted(window, greedy))
+        rows, logits = session.draft_passes
+        bytes_of = [t.clone() for t in (*rows, *logits)]
+        tail, parts = session.read_tail(), dict(session.tail_parts)
+        assert session.drafted and tail == (True, True, session.state.position) and all(parts.values())
+        assert {loop.DRAFT_ROWS, loop.DRAFT_ROW} <= set(parts) and len(parts) == 7, "the two cursors of the drafter's cache are judged"
+        state, replays, python = session.state, [graph.replays for graph in graphs.built], session.python_calls
+        session.trace(2)
+        assert session.python_calls > python and [graph.replays for graph in graphs.built] == replays, "the traced steps: launched from Python, no replay"
+        assert session.state is state and session.drafted, "the run's own state is the session's again, and its report says its passes were a replay"
+        assert session.draft_passes is not None, "what the last step of the run replayed is the session's again behind the traced pass"
+        again = (*session.draft_passes[0], *session.draft_passes[1])
+        assert len(again) == 4 and all(a is b for a, b in zip(again, (*rows, *logits))), "the tensors the recorded pass returned, pass by pass"
+        assert all(_same(a, b) for a, b in zip(again, bytes_of)), "no traced step wrote them"
+        assert session.read_tail() == tail and session.tail_parts == parts, "the tail is judged in every part it was judged in"
+        session.close()
+        assert session.draft_passes is None, "and it still goes with the sequences"
 
 
 @pytest.mark.cpu_only_test

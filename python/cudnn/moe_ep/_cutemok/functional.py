@@ -385,8 +385,8 @@ def validate_workspace_args(
         raise RuntimeError("process group must have a nonempty group_name")
     ep_rank = dist.get_rank(group=group)
     ep_size = dist.get_world_size(group=group)
-    if ep_size not in (1, 4, 8, 16, 32, 64):
-        raise ValueError("CuteMoK EP size must be one of 1, 4, 8, 16, 32, 64")
+    if ep_size not in (1, 2, 4, 8, 16, 32, 64):
+        raise ValueError("CuteMoK EP size must be one of 1, 2, 4, 8, 16, 32, 64")
     if not 0 <= ep_rank < ep_size:
         raise RuntimeError("current process is not a member of the EP process group")
 

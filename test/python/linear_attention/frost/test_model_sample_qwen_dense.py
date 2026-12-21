@@ -78,7 +78,7 @@ streams held; it launches two forms no other L0 cell launches -- the fused verif
 took.  The L1 cell is the same run on the stack ``fe-entries`` in a fresh interpreter: its kernel check holds whole steps,
 the lookups of the drafter's passes and the verify plan's rows.  On a checked stack, on a device of the classes of their
 rows, four blocks of a draft pass are entries of the package -- the attention preparation, which writes a pool of pages of
-the drafter's own, the activation quantise, the final norm, the head's quantise -- and on compute capability 10.0 four
+the drafter's own, the activation quantise, the final norm, the head's quantise -- and on the classes their rows name four
 more, which take or form one scale per row -- the norm pair in front of the first multiply, the five multiplies, the
 norm + quantise, the gate --, and every such run holds them: the drafter's table names them, the checks judge them on a
 line of their own against the drafter's plan on the reference stack, the kernel check holds their launches at the rows
@@ -91,7 +91,8 @@ the drafter's plans of ``fe-entries`` on drawn operands, at 1 row and at the row
 those four blocks in the band of its row.
 An L1 cell runs the performance mode with draft tokens (``--draft-tokens 5 --perf``) on the sample's stack in a fresh
 interpreter: the mode's report in its reduced-model form with its three checks, and its file.  It is L1 because the
-mode with draft tokens has been run on compute capability 10.0 alone: a default-level cell runs on every GPU class.
+mode with draft tokens has been run on compute capability 10.0, 10.3 and 10.7 alone: a default-level cell runs on
+every GPU class.
 
 The attention preparation's cell runs 80 plain steps of the stack ``fe-entries`` at two sequences, across the first page
 boundary of the attention cache, and holds the pool its entry wrote against a plain cache that the entry's twin fills
@@ -204,16 +205,28 @@ def _in_projection_class() -> bool:
     return tuple(torch.cuda.get_device_capability()) in IN_PROJECTION_CLASSES
 
 
+#: the classes the drafter's four kernel rows of the entries that take or form one scale per row name: on them no block of a
+#: draft pass is on a reference chain on ``native``, so a run with draft tokens records its drafter's passes.  A list of this
+#: module's own, as the one above: on a class the rows name and this list does not, the cells of the runs with draft tokens
+#: fail at what they hold of the drafter until they have run there and the class is added here
+DRAFT_ROW_SCALED_CLASSES = ((10, 0), (10, 3), (10, 7))
+
+
+def _row_scaled_class() -> bool:
+    """Whether this device is of a class the drafter's four row-scaled kernel rows name (``DRAFT_ROW_SCALED_CLASSES``)."""
+    return tuple(torch.cuda.get_device_capability()) in DRAFT_ROW_SCALED_CLASSES
+
+
 def _drafter_passes_recorded(lines) -> bool:
     """Whether a run with draft tokens recorded its drafter's passes beside its verify step, by its own line behind the
-    load -- held to the class: on compute capability 10.0 every block of a draft pass is on a kernel row or is PyTorch's
+    load -- held to the class: on a class of ``DRAFT_ROW_SCALED_CLASSES`` every block of a draft pass is on a kernel row or is PyTorch's
     own, so a run that recorded its verify step recorded the passes too; on a class where blocks of the drafter run on
     reference chains the same line ends with why it did not.  ``False`` for a run that recorded no step."""
     told = [line for line in lines if line.startswith("[02] verify step recorded: ")]
     if not told:
         return False
     recorded = "; drafter's passes recorded (" in told[0] and "; drafter's passes of a first step recorded (" in told[0]
-    assert recorded == (tuple(torch.cuda.get_device_capability()) == (10, 0)), told[0]
+    assert recorded == _row_scaled_class(), told[0]
     assert recorded or "; the drafter's passes are not recorded: " in told[0], told[0]
     return recorded
 
@@ -3526,7 +3539,7 @@ raise SystemExit(1 if failed else 0)
 """
 
 
-#: the blocks of a draft pass whose kernel rows take or form one scale per row (compute capability 10.0), each with the band
+#: the blocks of a draft pass whose kernel rows take or form one scale per row (the classes of ``DRAFT_ROW_SCALED_CLASSES``), each with the band
 #: its calls are judged in
 DRAFTER_KERNEL_BLOCKS = {
     "draft.pre_fc_norm": "norm_row_fp8",
@@ -3563,8 +3576,8 @@ def test_a_draft_pass_on_drawn_operands_is_inside_the_bands_of_its_kernel_rows(r
     cell is the kernels."""
     if not torch.cuda.is_available():  # decided here, before a child is started
         pytest.skip("needs a CUDA GPU")
-    if tuple(torch.cuda.get_device_capability()) != (10, 0):
-        pytest.skip("the drafter's kernel rows claim compute capability 10.0")
+    if not _row_scaled_class():
+        pytest.skip("the drafter's row-scaled kernel rows do not name the class of this GPU")
     out = _program(
         DRAFT_PASS_PROGRAM,
         "[draft pass]",
@@ -3584,8 +3597,8 @@ def test_a_draft_pass_on_drawn_operands_is_inside_the_bands_of_its_kernel_rows(r
 
 def _drafter_on_kernels(stack) -> bool:
     """Whether the kernel rows of the drafter's four row-scaled blocks serve a run on ``stack`` on this GPU: the checked
-    stacks, on the class those rows name (compute capability 10.0)."""
-    return stack in ("native", "fe-entries") and tuple(torch.cuda.get_device_capability()) == (10, 0)
+    stacks, on a class those rows name (``DRAFT_ROW_SCALED_CLASSES``)."""
+    return stack in ("native", "fe-entries") and _row_scaled_class()
 
 
 def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
@@ -3617,7 +3630,7 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert " FAIL" not in out and "distribution" in versions and "source hash" in versions
     # before the load: the reductions, the configuration key by key, the seeded list, what a prompt and a step are
     # the drafter: on a checked stack its table decides, and on a device of the entries' classes four of its blocks are an entry's,
-    # on compute capability 10.0 the four that take or form one scale per row too; on native the attention core and the head are
+    # on the classes of ``DRAFT_ROW_SCALED_CLASSES`` the four that take or form one scale per row too; on native the attention core and the head are
     # the library's on top of them
     checked = stack in ("native", "fe-entries")
     header = _header(lines, "[02] ")
@@ -3650,7 +3663,8 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     library = ("draft.attention.core", "draft.head")
     table = {line.split()[0]: line for line in lines[:load] if line.split()[:1] and line.split()[0].startswith("draft.")}
     served = [block for block, entry in entries.items() if entry in table[block]]
-    on_class, row_scaled = checked and "(cc 10." in device, checked and "(cc 10.0," in device
+    on_class = checked and "(cc 10." in device
+    row_scaled = checked and any(f"(cc {major}.{minor}," in device for major, minor in DRAFT_ROW_SCALED_CLASSES)
     wanted = [block for block in entries if on_class and (row_scaled or block not in DRAFTER_KERNEL_BLOCKS)]
     wanted = [block for block in wanted if stack == "native" or block not in library]
     assert served == wanted, (stack, device, [table[block] for block in entries])
@@ -3895,6 +3909,34 @@ def test_the_cell_of_the_native_draft_run_asks_a_recorded_step_of_the_classes_wh
         test_the_speculative_default_run_is_the_native_stack_with_its_verify_step_recorded(capsys)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_cells_of_the_draft_runs_ask_recorded_passes_of_the_classes_whose_rows_record(sample):
+    """Which classes the cells of the runs with draft tokens ask recorded passes of the drafter of, without a GPU: on
+    stated device facts.  A run records its drafter's passes beside its verify step where no block of the drafter's two
+    plans -- the rows of a verify step for the first pass, one row per sequence for every other -- is on a reference
+    chain.  By the drafter's own table on the stack ``native`` those are the classes its four row-scaled kernel rows
+    name: ``DRAFT_ROW_SCALED_CLASSES``, which is what the cells read.  On another class of 10.x the first of those four
+    blocks is on its chain, which the plan names; on the stack ``fe-entries`` no class records the passes, the attention
+    core being a chain there; and every class of the list is a class on which the verify step itself is recorded."""
+    from model_samples import blocks  # on the path while the fixture holds the program
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced())
+
+    def reason(cc, stack="native"):  # why the passes of a step are launched from Python: the plan of the first pass's rows, then that of one row
+        plans = [blocks.plan(drafter.provider_table, drafter.regimes, blocks.DeviceFacts(cc), 1, rows, stack, model=drafter) for rows in (6, 1)]
+        return plans[0].recordable() or plans[1].recordable()
+
+    classes = ((10, 0), (10, 1), (10, 3), (10, 7))
+    recording = [cc for cc in classes if not reason(cc)]
+    assert recording == list(DRAFT_ROW_SCALED_CLASSES), "the classes this module names are the classes whose passes can be recorded"
+    chain = "draft.pre_fc_norm is on a fallback row of this stack (reference chain), which a recorded launch sequence cannot hold"
+    assert all(reason(cc) == chain for cc in classes if cc not in DRAFT_ROW_SCALED_CLASSES)
+    assert all(reason(cc, "fe-entries") for cc in classes), "the stack of the entries alone records the passes on no class"
+    assert set(DRAFT_ROW_SCALED_CLASSES) <= set(IN_PROJECTION_CLASSES), "a recorded pass stands beside a recorded verify step"
+
+
 @pytest.mark.L0
 def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(capsys):
     """A run with draft tokens (``--draft-tokens 5``) on the stack ``fe-entries``, in a fresh interpreter, both streams
@@ -3903,7 +3945,7 @@ def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(cap
     cell that launches the drafter's entry rows wherever the default level runs on a GPU class of those rows.  The traced pass holds whole steps behind the replayed prompt, and the kernel
     check holds them: the lookups and the entries of the passes and the verify plan's rows one by one -- an entry of the
     first pass at the rows of its call --, the chains of the passes by family; under it the run says that the prompt's decode steps were not observed.  The
-    kernel table of the verify plan ends in its count of a step.  On compute capability 10.0 the nine calls of a pass
+    kernel table of the verify plan ends in its count of a step.  On a class of ``DRAFT_ROW_SCALED_CLASSES`` the nine calls of a pass
     on the kernels that take or form one scale per row are exact rows too: five launches a step at each of their sites,
     each held to what its entry states at the rows of the call -- six in the first pass of a step, one in every other."""
     if not torch.cuda.is_available():  # decided here, before a child is started
@@ -5418,6 +5460,23 @@ def _block_counts(stack, counts):
             del sys.modules[name]
 
 
+def _attention_layers(layers):
+    """The attention layers of the reduced seeded model of ``layers`` layers, read from the family's model as a run of
+    ``--layers`` builds it (``QwenDense.reduced``).  The gated attention block is called once per attention layer of
+    a pass, so this is the count the line of its kernel row prints.  The helper layer is on the path for the read
+    alone and leaves with it."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples.qwen_dense import QwenDense
+
+        return QwenDense.reduced(layers).geometry.layer_kinds.count("full_attention")
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+
+
 def _projection_rows(stack, sequences, tokens, cc=None):
     """The projections of a linear-attention layer that are on a kernel row in a pass of ``sequences`` x ``tokens`` rows of
     ``stack``, in the order of a pass, read from the family's table as a plan reads it -- the class, the stack, the rows
@@ -5453,14 +5512,15 @@ PASS_ROW_LINE = re.compile(
 )  # the line of one kernel row under a ``blocks`` line: name, calls, band, verdict
 
 
-def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), with_norm=False):
+def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), attention_layers=1, with_norm=False):
     """The lines of one pass check by name, from the line ``start`` that names the comparison, held to what the plan of the
     pass says.  On every plan the seven lines, every one gated and ``PASS``, the byte lines byte-identical: a pass
     with a kernel row is a held pass -- the chain's results go on behind every judged call -- so none of its byte
     lines is reported.  Every block on a reference chain: no line of a kernel row follows.  The recurrence of a
     linear-attention layer on its operation (``with_row``), the attention layer on the gated attention block
     (``on_the_block``): ``blocks of a pass`` counts the kernel rows of the plan, each with a line of its own inside
-    its band -- the block's one call with its four cosines --, and ``hand-over`` holds the pass as the run makes it;
+    its band -- the block's calls with their four cosines, as many as the run's model has attention layers
+    (``attention_layers``, as ``_attention_layers`` reads them) --, and ``hand-over`` holds the pass as the run makes it;
     where the block serves, ``next token`` holds the ids of that feed to those of the decode steps.  The projections
     of a linear-attention layer on a kernel row at the rows of this pass (``projections``, as ``_projection_rows`` reads
     them) are kernel rows of the plan too, each with a line of its own inside the band of the decode step's row.
@@ -5497,9 +5557,9 @@ def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), with
     )
     bands = [band for name, band in of_bands if name in served]
     assert sorted((name, band, verdict) for name, _, band, verdict in judged) == sorted((name, band, "PASS") for name, band in zip(served, bands)), judged
-    if on_the_block:  # the kernel row of the attention layer: one call per attention layer of these models, the ids of the feed that goes on with it
+    if on_the_block:  # the kernel row of the attention layers: one call per attention layer of the run's model, the ids of the feed that goes on with it
         block = next(line for line in under if line.startswith("    attention.prompt "))
-        assert PASS_ROW_LINE.match(block).group(2) == "1", block
+        assert PASS_ROW_LINE.match(block).group(2) == str(attention_layers), block
         cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", block)]  # the branch, the gated output, the key rows, the value rows
         assert len(cosines) == 4 and min(cosines) > 0.999, block
         chosen = "  next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS"
@@ -5583,7 +5643,7 @@ def _routed_asserts(lines, counts, stack, layers=2):
         assert lines[start - 1] == f"pass check (the whole prompt of {tokens} tokens; the passes of stack {stack} against decode steps of the reference stack)"
         projections = _projection_rows(stack, sequences, tokens)  # the projections of a linear-attention layer on a kernel row at the rows of this pass
         assert (PASS_OUT_BLOCK in projections) == with_library, "the library's row serves every row count: the run's table of a pass names it"
-        checked = _pass_check_lines(lines, start, with_row, sequences in on_the_block, projections, with_norm)
+        checked = _pass_check_lines(lines, start, with_row, sequences in on_the_block, projections, _attention_layers(layers), with_norm)
         if with_row:  # the line counts what the helper counts for this pass, as the lines of the passes fed again do
             n = in_pass[sequences]  # the kernel rows of the plan of this pass: the table's, and the in-projection's in a pass of up to 32 rows
             judged = f"  blocks of a pass  {n} of {n} kernel row{'s' if n != 1 else ''} of the passes inside their bands "
@@ -5834,6 +5894,48 @@ def test_runs_on_route_prompt_pass_at_other_counts_and_on_the_other_stacks(stack
     _routed_asserts(lines, tuple(int(count) for count in sequences.split(",")), stack, layers)
 
 
+def _logits_band_gate():
+    """``(units, layers)``: the seeded model's logits band in bf16 units and the layer count that band is validated at, read
+    from the model's configuration.  The helper layer is on the path for the read alone and leaves with it."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples.qwen_dense import configs
+
+        return configs.LOGITS_BAND_UNITS, configs.LOGITS_BAND_VALIDATED_LAYERS
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+
+
+@pytest.mark.L1
+def test_a_run_at_the_validated_depth_holds_the_logits_band_behind_a_prompt_pass():
+    """The seeded model with as many layers as its logits band is validated at (``configs.LOGITS_BAND_VALIDATED_LAYERS``), on
+    the cuDNN Frontend rows alone, in a fresh interpreter: the prompt in one prompt pass, then decode steps.  At that
+    depth the band is a gate.  The run's ``tokens`` line and, where the pass has its kernel row, the ``hand-over``
+    line of the pass check print a distance inside the declared band and end in ``PASS`` -- neither is reported --,
+    and the run ends in ``PASS`` (or, without the profiler's records, in its ``RAN`` line) with exit code 0."""
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    units, depth = _logits_band_gate()
+    stack = "fe-entries"
+    arguments = ["--stack", stack, "--layers", str(depth), *ROUTED, "--sequences", "1"]
+    code, lines, verdict = _routed_run(arguments, stack)
+    assert code == 0 and verdict.startswith(("[00] PASS", f"[00] RAN {stack} stack (kernels not observed: ")), "\n".join(lines[-60:])
+    assert not any(line.endswith("    FAIL") for line in lines), "\n".join(lines[-60:])
+    _routed_asserts(lines, (1,), stack, depth)
+    gated = {name: [line for line in lines if line.startswith(f"  {name}  ")] for name in ("tokens", "hand-over")}
+    assert (len(gated["tokens"]), len(gated["hand-over"])) == (1, int(_pass_has_the_kernel_row(lines))), gated
+    read = []
+    for name, (line,) in ((name, found) for name, found in gated.items() if found):
+        distance = float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
+        assert distance <= units and line.endswith("    PASS"), f"inside the band, which is a gate at {depth} layers: {line}"
+        assert f"[band: {units:g} units = " in line and ", declared]" in line and "a gate up to" not in line, f"gated, not reported: {line}"
+        read.append(f"{name} {distance:.2f} bf16 units")
+    frost_routing.measured(_job_key(arguments) + ": the logits band", "; ".join(read) + f"; band {units:g} units, a gate up to {depth} layers")
+
+
 @pytest.mark.L1
 def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_token_line(tmp_path):
     """``--perf --prompt-route prompt-pass`` on the reduced seeded model, the sample's stack, in a fresh interpreter: every
@@ -5860,7 +5962,7 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     projections = _projection_rows("native", 1, tokens)  # ... and the projections of a linear-attention layer on a kernel row at its 26 rows
     with_norm = PASS_NORM_BLOCK in _pass_kernel_rows(lines)  # ... and the norm on its row: read from the run's own table of a pass, as the recurrence's is
     start = lines.index(f"prompt passes against decode steps (1 sequence, a prompt of {tokens} tokens fed as {tokens} tokens; 2 layers)")
-    _pass_check_lines(lines, start, with_row, on_the_block, projections, with_norm)
+    _pass_check_lines(lines, start, with_row, on_the_block, projections, with_norm=with_norm)
     screen = lines[lines.index("cuDNN Frontend model sample: decode performance report") :]
     at = next(index for index, line in enumerate(screen) if line.startswith("time to first token   "))
     under = next(index for index in range(at + 1, len(screen) + 1) if index == len(screen) or not screen[index].startswith(" " * 22))
