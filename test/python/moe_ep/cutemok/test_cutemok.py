@@ -49,7 +49,7 @@ SWIGLU_LIMIT = 4.0
 # (max absolute error, relative L1 error) over all ranks, against the BF16 reference (also for MXFP8 routed weights).
 BF16_TOLERANCE = (0.5, 0.01)
 MXFP8_TOLERANCE = (1.0, 0.1)
-EP_SIZES = (1, 4, 8, 16, 32, 64)
+EP_SIZES = (1, 2, 4, 8, 16, 32, 64)
 
 
 @pytest.fixture(scope="module")
@@ -177,14 +177,14 @@ def _check(name, reference, actual, tolerance):
     )
 
 
-def _assert_all_ranks(ok, message, device):
+def _assert_all_ranks(ok: bool, message: str, device: torch.device, *, check: str = "check") -> None:
     """``assert ok, message`` on every rank together: the failures are counted over the ranks first (an all-reduce),
     so a check that fails on some ranks fails it on all of them instead of leaving the others in the next collective
     (the next call's kernels, or the next test's prepare)."""
     failed = torch.tensor(0 if ok else 1, dtype=torch.int32, device=device)
     dist.all_reduce(failed)
     failed = int(failed.item())
-    assert failed == 0, f"{message if not ok else 'passed on this rank'} (failed on {failed} of {dist.get_world_size()} ranks)"
+    assert failed == 0, f"{message if not ok else 'passed on this rank'} ({check} failed on {failed} of {dist.get_world_size()} ranks)"
 
 
 def _config():
@@ -220,7 +220,8 @@ def test_forward_backward(group, case):
     rank, world_size, device = group
     config = _config()
     plan = _prepare(config, device, **CASES[case])
-    x, top_experts, router_weights, shared, routed, d_output = _inputs(rank, world_size, device, 40)
+    layer = _inputs(rank, world_size, device, 40)
+    x, top_experts, router_weights, shared, routed, d_output = layer
     limit = SWIGLU_LIMIT if case == "clamped_swiglu" else None
     tolerance = MXFP8_TOLERANCE if case == "mxfp8" else BF16_TOLERANCE
     call_shared, forward_routed, backward_routed = shared, routed, routed
@@ -231,6 +232,15 @@ def test_forward_backward(group, case):
         quantized = cutemok_quantize_weights(*routed)
         assert isinstance(quantized, TupleDict) and list(quantized.keys()) == ["forward_weights", "backward_weights"]
         forward_routed, backward_routed = quantized
+        # The columnwise pass must match rowwise quantization of the explicit transpose, including the scale bytes.
+        rowwise, _ = cutemok_quantize_weights(*(w.transpose(1, 2).contiguous() for w in routed))  # Gate/Up [E,H,I], Down [E,I,H]
+        mismatches = []
+        for name, actual, expected in zip(("gate", "up", "down"), backward_routed, rowwise, strict=True):
+            try:
+                assert_bitwise(dict(payload=actual[-2], scale=actual[-1]), dict(payload=expected[0], scale=expected[1]), name)
+            except AssertionError as error:
+                mismatches.append(str(error))
+        _assert_all_ranks(not mismatches, "; ".join(mismatches), device, check="MXFP8 transpose")
     elif case == "split_weights":
         # One allocation per expert: a combined FC1 [2I, H] (gate rows first) and FC2 [H, I], each with an FP32
         # main_grad of its own; the shared expert's main_grads are three FP32 buffers.
@@ -281,6 +291,14 @@ def test_forward_backward(group, case):
             assert actual is None, name
         else:
             _check(f"{case}: {name}", expected, actual, tolerance)
+
+    if case == "bf16":
+        # Four FC1 columns split into a full group of three and a reversed one-column tail.
+        grouped = dataclasses.replace(config, fwd_fc1_supergroup_size=3)
+        grouped_plan = _prepare(grouped, device)
+        names = ("output", *GRADIENT_NAMES)
+        actual = assert_replays(lambda: dict(zip(names, _call(grouped_plan, grouped, layer), strict=True)))
+        assert_bitwise(actual, dict(zip(names, (output, *grads), strict=True)), "FC1 supergroup vs default")
 
 
 def _gate_weight(rank, device, seed):
@@ -389,6 +407,40 @@ def test_cuda_graph(group, precision, gated):
         assert_bitwise(
             dict(zip(names, captured, strict=True)), dict(zip(names, eager, strict=True)), f"{precision}{' gated' if gated else ''}: seed {seed} vs eager"
         )
+    if world_size == 2 and not gated:
+        # Keep both sources active while the two destinations take turns receiving no expert rows.
+        local = torch.arange(TOPK, device=device, dtype=torch.int32).expand(TOKENS, TOPK)
+        masked = top_experts.clone()
+        if rank == 1:
+            masked.fill_(-1)
+        routes = {
+            "local": local + rank * LOCAL_EXPERTS,
+            "remote": local + (1 - rank) * LOCAL_EXPERTS,
+            "to0": local,
+            "to1": local + LOCAL_EXPERTS,
+            "masked": masked,
+        }
+        tolerance = MXFP8_TOLERANCE if precision == "mxfp8" else BF16_TOLERANCE
+        expected = {}
+        for name, route in routes.items():
+            top_experts.copy_(route)
+            ref, grads = _reference(x, top_experts, router_weights, shared, routed, d_output, None)
+            actual = step()
+            for key, want, value in zip(names, (ref, *grads), actual, strict=True):
+                _check(f"{name} {key}", want, value, tolerance)
+            expected[name] = dict(zip(names, (t.clone() for t in actual), strict=True))
+        # No intervening eager call may refresh a stale workspace between replays.
+        for name in ("local", "remote", "to0", "to1", "to0", "masked", "remote", "to1"):
+            top_experts.copy_(routes[name])
+            graph.replay()
+            assert_bitwise(dict(zip(names, captured, strict=True)), expected[name], f"{precision} EP2 {name}")
+            if name in ("to0", "to1"):
+                idle = name != f"to{rank}"
+                clean = not idle or all(torch.count_nonzero(g).item() == 0 for g in captured[3:6])
+                _assert_all_ranks(clean, f"{precision}: nonzero gradient for idle experts in {name}", device)
+            if name == "masked":
+                clean = rank == 0 or torch.count_nonzero(captured[2]).item() == 0
+                _assert_all_ranks(clean, f"{precision}: nonzero router gradient for unused slots", device)
     del graph
     dist.barrier()
 
@@ -692,6 +744,7 @@ def _host_plan(precision, shared_output_gate=False):
     return CuteMoKPlan(**fields | {"routed_precision": precision, "shared_output_gate": shared_output_gate, "_views": {}, "_shapes": {}})
 
 
+@pytest.mark.cpu_only_test
 def test_declines():
     """Inputs the plan cannot serve raise before anything is launched (no GPU needed)."""
     x = torch.zeros(512, 256, dtype=torch.bfloat16)
@@ -740,6 +793,7 @@ def test_declines():
             cutemok_quantize_weights(*arguments)
 
 
+@pytest.mark.cpu_only_test
 def test_public_exports():
     """The seven names are the public module's whole ``__all__`` and the same objects in ``cudnn.ops``; importing
     ``cudnn.ops`` imports neither the public module nor the implementation package."""
@@ -778,6 +832,7 @@ def toolchain_snapshot(monkeypatch, tmp_path):
     return backward, specs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("extra_roots", [0, 1, 2])
 def test_toolchain_allows_namespace_extensions(toolchain_snapshot, tmp_path, extra_roots):
     backward, specs = toolchain_snapshot
@@ -785,6 +840,7 @@ def test_toolchain_allows_namespace_extensions(toolchain_snapshot, tmp_path, ext
     backward._runtime_toolchain_snapshot(torch.device("cuda:0"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("module", ["cutlass.cute", "cutlass.base_dsl"])
 def test_toolchain_rejects_mixed_dsl_modules(toolchain_snapshot, tmp_path, module):
     backward, specs = toolchain_snapshot
@@ -793,6 +849,7 @@ def test_toolchain_rejects_mixed_dsl_modules(toolchain_snapshot, tmp_path, modul
         backward._runtime_toolchain_snapshot(torch.device("cuda:0"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("module", ["cutlass", "cutlass.cute", "cutlass.base_dsl"])
 def test_toolchain_requires_concrete_dsl_origins(toolchain_snapshot, module):
     backward, specs = toolchain_snapshot

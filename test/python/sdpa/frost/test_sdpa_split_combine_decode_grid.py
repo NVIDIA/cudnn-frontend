@@ -120,6 +120,7 @@ def _own_form(name):
 # --- (1) the selection ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_selection_rule_reads_the_lean_grid_against_the_heuristics_constant():
@@ -145,6 +146,7 @@ def test_selection_rule_reads_the_lean_grid_against_the_heuristics_constant():
     assert comb.decode_grid_selected(1, 2, 1, 8) and comb.decode_grid_selected(2, 3, 5, 160)
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_decode_grid_geometry_constants():
@@ -161,6 +163,7 @@ def test_decode_grid_geometry_constants():
     assert len({comb.DECODE_GRID_AUTO, comb.DECODE_GRID_ON, comb.DECODE_GRID_OFF}) == 3
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_compile_ptr_validates_the_decode_grid_keyword():
@@ -170,6 +173,7 @@ def test_compile_ptr_validates_the_decode_grid_keyword():
         comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=7)
 
 
+@pytest.mark.cpu_only_test
 @L0
 @requires_dsl
 def test_compile_ptr_names_no_form_by_default_and_declines_pdl_on_a_sink_entry():

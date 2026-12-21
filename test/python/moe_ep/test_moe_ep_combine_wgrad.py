@@ -237,6 +237,7 @@ def test_combine_wgrad_empty_group_and_noncontiguous_subgroup(torchrun_world):
     dist.barrier()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_combine_wgrad_prepare_config_contracts():
     from cudnn import MoeEp, MoeEpFc1WeightLayout, MoeEpNativeWeightStorageMode, MoeEpTuningConfig
@@ -277,6 +278,7 @@ def test_combine_wgrad_prepare_config_contracts():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_combine_wgrad_rejects_cu12_before_kernel_import(monkeypatch):
     from types import SimpleNamespace

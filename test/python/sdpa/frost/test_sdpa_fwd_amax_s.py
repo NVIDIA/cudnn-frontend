@@ -12,7 +12,7 @@ import cudnn
 from cudnn.sdpa.fwd import engines
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 AMAX_S_REASON = "graph requests the Amax_S output, which the FROST engines do not produce"
 

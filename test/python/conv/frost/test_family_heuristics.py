@@ -16,6 +16,7 @@ from shared_engine_utils import make_graph
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_legacy_default_stays_ahead_of_cudnn_even_when_2d_declines():
     from cudnn.conv.frost.fprop_heuristics import propose
 
@@ -125,12 +126,14 @@ def test_optin_off_planning_does_no_family_reader_or_assembly_work(monkeypatch):
     assert manifest.resolve_heuristics(family) is None
 
 
+@pytest.mark.cpu_only_test
 def test_unrecognized_graph_keeps_backend_fallback():
     from cudnn.conv.frost.fprop_heuristics import propose
 
     assert propose("A", None, {}) == []
 
 
+@pytest.mark.cpu_only_test
 def test_manifest_keeps_slot_zero_and_the_live_optin_gate(monkeypatch):
     from cudnn.engines import manifest
     from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
@@ -165,6 +168,7 @@ def test_depthwise_offered_configs_are_transported_without_a_winner_pin(monkeypa
     assert heuristics.propose("A", facts, {engine.name: engine.engine_id}) == [BACKEND, *(PlanConfig(engine.engine_id, c) for c in candidates)]
 
 
+@pytest.mark.cpu_only_test
 def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch):
     from cudnn.engines.heuristics import rank
 

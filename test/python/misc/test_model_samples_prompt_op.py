@@ -19,8 +19,8 @@ the operation's own arithmetic -- which the GPU cells of ``test/python/linear_at
 * the checks of a pass with the row: the held pass and its seven byte lines, the block line, the hand-over line; the
   run's own checks; one defect per line;
 * the kernel check of a traced pass on written-out launch records: every call's kernels by name, the engine's kernels
-  in the calls of the operation and nowhere else; and the last line of a run of the program whose traced pass was
-  not observed;
+  in the calls of the operation and nowhere else; how often it searches the patterns for a kernel name, counted; and
+  the last line of a run of the program whose traced pass was not observed;
 * an override that names a block only a pass has; the decode step's chain as four functions.
 
 No GPU, no weights on disk, no profiler."""
@@ -29,6 +29,8 @@ import contextlib
 import dataclasses
 import math
 import sys
+import uuid
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,7 +39,7 @@ import pytest
 torch = pytest.importorskip("torch")
 cudnn = pytest.importorskip("cudnn")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 LA, FA = "linear_attention", "full_attention"
@@ -170,17 +172,19 @@ def _on_provider_rows(session):
     )
 
 
-def _pair(sequences, capacity, stack="fe-cublas", kernels=False, **more):
+def _pair(sequences, capacity, stack="fe-cublas", kernels=False, layers=None, **more):
     """Two sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
     stack, the other in prompt passes whose linear-attention layers run on the row of the operation.  A session of the
     reference stack stands in for one of a provider stack: the name of its stack is changed behind the load
     (``stack``) -- the name alone, which no check reads: the hook of a checked pass and the byte gate are given by
     the plans, and the plan of its decode step stays the reference chains'.  ``kernels``: the decode step of the second session is put on provider rows
-    (``_on_provider_rows``), which is what the byte gate of a comparison reads.  -> ``(decode, passes)``, loaded; to
-    be used inside ``_the_operation_is``, whose stand-in the row calls."""
+    (``_on_provider_rows``), which is what the byte gate of a comparison reads.  ``layers``: the tiny widths with that
+    many layers, the last ones of the published order.  -> ``(decode, passes)``, loaded; to be used inside
+    ``_the_operation_is``, whose stand-in the row calls."""
     from model_samples import Session, TextIO
+    from model_samples.qwen_dense import Geometry
 
-    model = _tiny_model()
+    model = _tiny_model() if layers is None else _tiny_model(Geometry().layer_kinds[-layers:])
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
     decode = Session(model, text, **common)
@@ -248,8 +252,8 @@ def test_the_row_of_the_operation_and_where_it_serves():
     from model_samples.qwen_dense import QwenDense, configs
 
     rows = configs.PROMPT_PROVIDERS[BLOCK]
-    row, chain = rows
-    assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY
+    row, chain = rows[0], rows[-1]  # between them: the row that also runs the conv and the gated norm on entries, reached by an override alone
+    assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY and len(rows) == 3
     assert row.classes == ("cc10.0",) and row.stacks == configs.PROVIDER_STACKS and "reference" not in row.stacks
     # the row's ceiling is the configuration's, never a number of the row
     assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), (2, configs.PASS_ROWS))
@@ -881,6 +885,165 @@ def test_a_row_written_behind_the_prompt_when_the_run_feeds_it_fails_the_hand_ov
         assert _line(clean, "hand-over").endswith("; attention caches: every row behind the prompt byte-identical to the decode steps'    PASS"), clean.text()
 
 
+def _handed_over(layers, spoil=None, prompt_pass=None):
+    """The checks of one prompt of 24 tokens in one pass, one sequence, on the tiny widths with ``layers`` layers.  ``spoil``
+    changes what the stand-in of the operation returns; ``prompt_pass(passes)`` gives what replaces the family's pass
+    while the checks run.  -> ``(the checks, the hand-over line, the names of the lines that fail)``."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    own = QwenDense.prompt_pass
+    with _the_operation_is(_recurrence(spoil=spoil)):
+        decode, passes = _pair(1, 32, layers=layers)
+        if prompt_pass is not None:
+            QwenDense.prompt_pass = prompt_pass(passes)
+        try:
+            checks = tie_out.prompt_checks(passes, decode, _prompts(1, 24))
+        finally:
+            QwenDense.prompt_pass = own
+    return checks, _line(checks, "hand-over"), [name for name, verdict in _verdicts(checks).items() if verdict == "FAIL"]
+
+
+def _units(line):
+    """The logits distance a line of the token check prints, in bf16 units."""
+    return float(line.split("largest logit distance ", 1)[1].split(" = ", 1)[1].split(" bf16 units", 1)[0])
+
+
+@pytest.mark.parametrize("layers", [4, 8, 9])
+def test_the_hand_over_line_holds_the_band_up_to_the_validated_depth_and_reports_the_distance_above(layers):
+    """The band of the logits behind the prompt is a gate as deep as it is validated (``configs.LOGITS_BAND_VALIDATED_LAYERS``).
+    A stand-in that is exact in the held pass -- one call a linear-attention layer -- and returns the last row negated
+    and scaled when the run feeds the prompt puts those logits many units from the decode steps' and leaves the greedy
+    token what it was.  Up to the validated depth ``hand-over`` fails on that distance, alone, and so do the checks;
+    with one layer more the line prints the distance beside the band as REPORTED -- never PASS -- and the checks hold.
+    A pass that returns another token than the decode steps' fails the line and the checks at every depth, with
+    logits that are the decode steps' bytes."""
+    from model_samples.qwen_dense import Geometry, QwenDense, configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    gated = layers <= depth
+    reason = "" if gated else f"; a gate up to {depth} layers: at {layers} layers the distance is reported and the greedy tokens stay gated"
+    held_calls = Geometry().layer_kinds[-layers:].count(LA)
+
+    def as_the_run_feeds_it():
+        seen = []
+
+        def spoil(rows, pool, slots):
+            seen.append(len(seen))
+            if len(seen) > held_calls:  # the feed of the hand-over line
+                rows = rows.clone()
+                rows[-1] = -4.0 * rows[-1]
+            return rows
+
+        return spoil
+
+    def another_token(passes):
+        prompt_pass = QwenDense.prompt_pass
+
+        def wrong(self, call, weights, state, ids, tokens):
+            next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+            if passes.pass_tap is None:  # the feed of the hand-over line: the prompt as the run feeds it
+                next_ids = (next_ids + 1) % 272
+            return next_ids, logits
+
+        return wrong
+
+    equal = "the ids behind 1 of 1 parts equal; 1 of 1 decidable greedy tokens equal to the reference; 0 near-ties"
+    clean, line, failing = _handed_over(layers)
+    assert clean.ok and not failing and equal in line and "largest logit distance 0 = 0.00 bf16 units" in line, clean.text()
+    assert f"declared{reason}]; recurrent states: " in line and line.endswith("    PASS" if gated else "    REPORTED"), line
+
+    far, line, failing = _handed_over(layers, spoil=as_the_run_feeds_it())
+    assert equal in line and _units(line) > 2 * configs.LOGITS_BAND_UNITS, f"far outside the band of 4 units, the token the decode steps': {line}"
+    assert f"declared{reason}]; recurrent states: " in line, line
+    if gated:
+        assert not far.ok and failing == ["hand-over"], far.text()
+    else:
+        assert far.ok and not failing and line.endswith("    REPORTED") and "PASS" not in line, far.text()
+
+    wrong, line, failing = _handed_over(layers, prompt_pass=another_token)
+    assert not wrong.ok and failing == ["hand-over"], wrong.text()
+    assert "the ids behind 0 of 1 parts equal; 0 of 1 decidable greedy tokens equal to the reference; 0 near-ties" in line, line
+    assert "largest logit distance 0 = 0.00 bf16 units" in line and f"declared{reason}]; recurrent states: " in line, line
+
+
+def test_what_the_hand_over_line_gates_above_the_validated_depth():
+    """Above the validated depth the distance of the logits is the one thing ``hand-over`` no longer holds.  A logit that is
+    not finite and a cache row written behind the prompt fail the line and the checks there as they do below it."""
+    from model_samples.qwen_dense import Geometry, QwenDense, configs
+
+    layers = configs.LOGITS_BAND_VALIDATED_LAYERS + 1
+    attention = Geometry().layer_kinds[-layers:].index(FA)
+
+    def changed(change):
+        def of(passes):
+            prompt_pass = QwenDense.prompt_pass
+
+            def wrong(self, call, weights, state, ids, tokens):
+                next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+                return (next_ids, change(passes, logits)) if passes.pass_tap is None else (next_ids, logits)
+
+            return wrong
+
+        return of
+
+    def not_finite(passes, logits):
+        logits = logits.clone()
+        logits[-1, 3] = float("nan")
+        return logits
+
+    def written(passes, logits):
+        row = torch.full((1, 2, 8), 0.5, dtype=torch.bfloat16)  # one key row and one value row behind the prompt
+        passes.state.layers[attention].write(24, row, row)
+        return logits
+
+    checks, line, failing = _handed_over(layers, prompt_pass=changed(not_finite))
+    assert not checks.ok and failing == ["hand-over"] and "; NON-FINITE LOGITS; recurrent states: " in line, checks.text()
+    checks, line, failing = _handed_over(layers, prompt_pass=changed(written))
+    assert not checks.ok and failing == ["hand-over"], checks.text()
+    assert f"; attention caches: WRITTEN behind the prompt at layer {attention} (a row behind the prompt)" in line, line
+    assert "1 of 1 decidable greedy tokens equal to the reference" in line and "largest logit distance 0 = 0.00 bf16 units" in line, line
+
+
+def test_a_recurrent_state_that_is_not_finite_fails_the_hand_over_line_above_the_validated_depth():
+    """Finite recurrent states are a gate of ``hand-over`` that stands on no band.  A pass that leaves one value that is not
+    finite in the state of a linear-attention layer when the run feeds the prompt fails the line and the checks with one
+    layer more than the logits band is validated at (``configs.LOGITS_BAND_VALIDATED_LAYERS``), as it does at that
+    depth -- where the id and the logits behind the prompt are the decode steps' and no cache row is written.  The
+    value is planted in the first linear-attention layer and in the last one, each alone: the gate reads the state of
+    every such layer."""
+    from model_samples.qwen_dense import Geometry, QwenDense, configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+
+    def not_finite(layer):
+        def of(passes):
+            prompt_pass = QwenDense.prompt_pass
+
+            def wrong(self, call, weights, state, ids, tokens):
+                out = prompt_pass(self, call, weights, state, ids, tokens)
+                if passes.pass_tap is None:  # the feed of the hand-over line: the prompt as the run feeds it
+                    slots = state.slot_ids.long()
+                    rows = state.layers[layer].state[slots]
+                    rows.flatten(1)[0, 0] = float("nan")  # one value of the sequence's state
+                    state.layers[layer].state[slots] = rows
+                return out
+
+            return wrong
+
+        return of
+
+    for layers in (depth, depth + 1):
+        recurrent = [index for index, kind in enumerate(Geometry().layer_kinds[-layers:]) if kind == LA]
+        assert len(recurrent) > 1, f"{layers} layers: the first and the last linear-attention layer are one layer"
+        for layer in (recurrent[0], recurrent[-1]):
+            checks, line, failing = _handed_over(layers, prompt_pass=not_finite(layer))
+            assert not checks.ok and failing == ["hand-over"] and line.endswith("    FAIL"), f"{layers} layers, the state of layer {layer}:\n{checks.text()}"
+            assert "; NON-FINITE STATE; attention caches: every row behind the prompt byte-identical to the decode steps'" in line, line
+            assert "the ids behind 1 of 1 parts equal; 1 of 1 decidable greedy tokens equal to the reference; 0 near-ties" in line, line
+            assert "largest logit distance 0 = 0.00 bf16 units" in line, line
+
+
 def test_the_checks_of_a_run_judge_the_row_in_the_passes_they_feed_again():
     """``tie_out.run_checks`` on a run whose passes run the row: the passes it feeds again run under the hook with the
     row's own result going on, and the row is judged at every call, on ``blocks`` lines of the passes behind those
@@ -1055,6 +1218,142 @@ def test_the_kernel_check_of_a_traced_pass_on_written_out_records():
     assert census.TracedPass.of(sites, []).missing == "the profiler recorded no kernel activity on this GPU"
     # the table of a plan says how the row's kernels are checked
     assert "by name, at least one a call: the operation's own plan, printed" in census.table(plan)
+
+
+class _Counted:
+    """A stand-in for one pattern of ``census.FAMILIES``: it searches as the pattern does and keeps every name it is asked."""
+
+    def __init__(self, pattern, asked):
+        self.pattern, self.asked = pattern, asked
+
+    def search(self, name):
+        self.asked.append(name)
+        return self.pattern.search(name)
+
+
+def test_the_kernel_check_of_a_traced_pass_searches_the_patterns_once_a_kernel_name(monkeypatch):
+    """``census.canonical`` under ``census.TracedPass``: the id of a kernel is a function of its name, and a traced pass
+    repeats a few names over all its launches -- its chains launch token by token.  So the check of a pass searches the
+    patterns of ``census.FAMILIES`` once for every distinct kernel name, up to the first pattern that names it, however
+    many records carry the name and however often the verdict, the first line and the detail lines ask for its id; no
+    pattern is asked about a copy.  Counted on stand-ins for the patterns, never timed.  The names are this call's
+    own, so that no answer kept for an earlier call stands for them; the verdict and the lines of the check are held
+    beside the count."""
+    from model_samples import census
+
+    with _the_operation_is(_recurrence()):
+        _, passes = _pair(2, 80)
+        sites = census.expected(passes.pass_plans[passes.pass_chunk], passes.pass_model)
+    own = uuid.uuid4().hex  # behind what a pattern reads of a name
+    names = {name: f"{name}_{own}" for name in (ENGINE, AROUND, CHAIN_KERNEL, GATHER)}
+    tokens = 256
+
+    def token_by_token(index, site, call, launch):  # the lookup is one launch a pass: an exact kernel of its row
+        return [launch(names[record.name]) for _ in range(1 if site.block == "embedding" else tokens) for record in call]
+
+    records = _records(census, sites, change=token_by_token)
+    patterns, asked = census.FAMILIES, []
+    once = {name: next(place for place, (_, pattern) in enumerate(patterns, 1) if pattern.search(name)) for name in names.values()}
+    assert len(once) == 4 and max(once.values()) > 1, "four names, not all of them named by the first pattern"
+    monkeypatch.setattr(census, "FAMILIES", tuple((kernel_id, _Counted(pattern, asked)) for kernel_id, pattern in patterns))
+    traced = census.TracedPass.of(sites, records)
+    status, sentences = traced.judge()
+    summary, details = traced.summary(), traced.details()
+    launches = sum(1 if site.block == "embedding" else tokens * (5 if site.block == BLOCK else 2) for site in sites)
+    assert len(records) == launches + len(sites), "every launch a record, and the host read behind every call"
+    assert Counter(asked) == once, (
+        f"{len(asked):,} pattern searches for the {launches:,} launches of a pass that repeats {len(once)} kernel names; "
+        f"{sum(once.values())} search every name once, up to the first pattern that names it"
+    )
+    assert (status, sentences) == (census.PASS, []), sentences
+    assert summary == (
+        f"of a prompt pass: {len(sites)} block calls with {launches} launches, each call's held to the row of its block by name; 2 of 2 calls of an "
+        "operation with an engine of its own launched its kernels"
+    )
+    assert details == [
+        f"{BLOCK} (layers 0, 2): cudnn.linear_attention.gated_delta_net launched {3 * tokens} kernels of cuDNN Frontend a call (printed, not gated)",
+        f"  {2 * tokens} x {names[ENGINE]!r}",
+        f"  {tokens} x {names[AROUND]!r}",
+    ]
+    # a second check of the same records asks no pattern again, and says the same
+    again = census.TracedPass.of(sites, records)
+    assert (again.judge(), again.summary(), again.details()) == ((status, sentences), summary, details) and Counter(asked) == once
+
+
+def test_the_id_of_a_record_is_the_first_patterns_whatever_was_asked_before_it():
+    """``census.canonical`` keeps one answer per kernel name, and that answer is the definition's, read out for the record
+    alone: a copy by its kind or by the name of a replayed copy node, else the id of the first pattern of
+    ``census.FAMILIES`` that names the kernel, else none.  Held on records asked one behind the other in three
+    orders: names that agree in their head and differ in their id, a name and its cut, a long name and a twin that
+    differs behind its 250th character, a name in another case, a name with a blank in front of it and one with a blank
+    behind it, and every name as a kernel record and as a copy record -- a kept answer of one must never stand for the
+    other."""
+    from model_samples import census
+
+    def read_out(record):
+        if record.kind == census.COPY or census.COPY_NODE.match(record.name):
+            return census.COPY
+        return next((kernel_id for kernel_id, pattern in census.FAMILIES if pattern.search(record.name)), "")
+
+    late = "void some_library::strided_kernel<" + "unsigned long, " * 16 + "cublasGemvParamsEx<int> >(int)"
+    names = [
+        ENGINE,
+        ENGINE[:-1],
+        ENGINE.upper(),
+        f" {ENGINE}",
+        f"{ENGINE} ",
+        AROUND,
+        "cudnn_kernel_cutlass_frost_gdn_decode_fused_x",
+        "cudnn_kernel_cutlass_frost_gdn_decode_fuse",
+        "cudnn_kernel_cutlass_frost_gdn_verify_fused_x",
+        CHAIN_KERNEL,
+        CHAIN_KERNEL.replace("at::native::", "at::natives::"),
+        GATHER,
+        GATHER.replace("LargeIndex", "HugeIndex"),
+        late,
+        late.replace("cublasGemv", "cubicGemv"),
+        "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_TNT",
+        "NVJET_SM100_TST_64X8_64X16_2X1_V_BZ_TNT",
+        "nvjet_sm100_qqtst_64x8_128x16_4x1_v_bz_TNT",
+        "memcpy32_post",
+        "memcpy32_posted",
+        f"{census.HOST_READ} (Device -> Pageable)",
+        "a_kernel_of_no_family",
+        "",
+    ]
+    assert len(late) > 250 and len(set(names)) == len(names)
+    kinds = ("kernel", census.COPY)
+    asked = [census.Launch(name, kind, 0.0, 1.0) for name in names for kind in kinds]
+    asked += [census.Launch(name, kind, 0.0, 1.0) for name in reversed(names) for kind in reversed(kinds)]
+    for order in (asked, asked[::-1], asked):
+        assert [census.canonical(record) for record in order] == [read_out(record) for record in order]
+    of_kernels = {name: read_out(census.Launch(name, "kernel", 0.0, 1.0)) for name in names}
+    assert [of_kernels[name] for name in names] == [
+        "gdn_forward",
+        "gdn_forward",
+        "",
+        "",
+        "gdn_forward",
+        "cudnn_fe",
+        "gdn_decode_fused",
+        "gdn_forward",
+        "gdn_verify_fused",
+        "pytorch",
+        "",
+        "embedding_gather",
+        "pytorch",
+        "cublas",
+        "",
+        "cublas",
+        "cublas",
+        "cublaslt_fp8_gemm",
+        census.COPY,
+        "",
+        "",
+        "",
+        "",
+    ], "what the definition reads out of these names as kernel records: the comparison above is not one of empty answers"
+    assert {read_out(census.Launch(name, census.COPY, 0.0, 1.0)) for name in names} == {census.COPY}
 
 
 def test_the_kernel_check_traces_one_pass_with_a_host_read_behind_every_call(monkeypatch):

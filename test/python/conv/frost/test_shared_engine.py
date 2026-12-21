@@ -203,6 +203,48 @@ def test_workspace_byte_ranges_reject_operand_overlap(monkeypatch, alias):
         torch.testing.assert_close(y, (x.float() * w.float()).to(y.dtype), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("alias", ["bias", "residual", "disjoint"])
+def test_epilogue_bindings_and_caller_scratch_reach_the_compiler_contract(monkeypatch, alias):
+    from cudnn.conv.frost.selector import FamilySelector
+    from cudnn.engines import manifest
+
+    engine = fixture_engine()
+    engine.selector = FamilySelector(engine.selector.schema, engine.selector.choose, lambda f, c: True)
+    launches = []
+
+    def compile_recording(facts, config, layout):
+        offset = layout.add(256)
+
+        def record(operands, workspace, stream):
+            launches.append(([operand.data_ptr() for operand in operands], workspace.view(offset, "float32", (64,)).data_ptr()))
+
+        return record
+
+    # A launch recorder isolates the shared binding contract from device math.
+    monkeypatch.setattr(engine, "compile", compile_recording)
+    monkeypatch.setattr(manifest, "engines_for", lambda g: [engine])
+    graph = make_graph(suffix=("bias", "residual", "relu"))
+    graph.create_execution_plan(engine.engine_id, {cudnn.knob_type.KERNEL_CFG: 0, cudnn.knob_type.BLOCK_SIZE: 64})
+    graph.select_plan(0)
+    graph.check_support()
+    graph.build_plans()
+    plan = graph._compiled_plans[0]
+    assert graph.get_workspace_size() == 256
+    storage = torch.full((32768,), 17, device="cuda", dtype=torch.uint8)
+    pack = {graph.tensors[t.name]: torch.as_strided(storage.view(torch.float16), t.dim, t.stride, i * 2048) for i, t in enumerate(plan.facts.bindings)}
+    offset = {"bias": 8192, "residual": 12288, "disjoint": 24576}[alias]
+    workspace = storage[offset : offset + graph.get_workspace_size()]
+    before = storage.clone()
+    if alias == "disjoint":
+        graph.execute(pack, workspace)
+        assert launches == [([value.data_ptr() for value in pack.values()], workspace.data_ptr())]
+    else:
+        with pytest.raises(ValueError, match=f"workspace overlaps {alias}"):
+            graph.execute(pack, workspace)
+        assert not launches
+    torch.testing.assert_close(storage, before, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("prepare_bog", [False, True])
 @pytest.mark.parametrize("binding_layout", ["declared", "contiguous_singletons"])
 def test_explicit_replay_infers_layout_through_same_public_calls(monkeypatch, caller_handle, prepare_bog, binding_layout):
@@ -483,6 +525,7 @@ def test_new_plan_reloads_artifact_without_process_memo(monkeypatch, tmp_path):
     torch.testing.assert_close(list(pack.values())[-1], expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least two CUDA devices")
 def test_compile_context_is_per_plan_device_and_foreign_launch_declines(monkeypatch):
     from types import SimpleNamespace
     from cudnn.conv.frost import engine_base
@@ -492,6 +535,7 @@ def test_compile_context_is_per_plan_device_and_foreign_launch_declines(monkeypa
     from cudnn.frost import device as device_utils
 
     calls = []
+    monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
     monkeypatch.setattr(device_utils, "ambient_device", lambda: 0)
     monkeypatch.setattr(engine_base, "compute_capability", lambda d: (10, 0))
     monkeypatch.setattr("cudnn.frost.device.compute_capability", lambda d: (10, 0))

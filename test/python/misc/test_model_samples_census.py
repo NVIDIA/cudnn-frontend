@@ -1,21 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only tests of the kernel census of the model samples (``samples/models/model_samples/census.py``) and of the kernel check a
-sample makes with ``--check-kernels``: the canonical ids of the kernel families a sample launches, the reader of an exported
-profiler trace, the wiring order of a decode step and its call log, the form check on the objects, and the comparison of launch
-records with the plan on constructed records -- every constructed defect must FAIL with its own sentence (an extra launch, a
-missing one, a swapped pair, a kernel of a fallback family where none is declared, the expected name with another grid,
-another block or another shared memory, another symbol, a kernel nobody declares, an undeclared copy).  Then the same check
-through a real ``Session`` on the CPU and the sample's own checks, with stand-in providers whose launches a stand-in profiler
-records: the clean stand-ins pass, and an adapter that DECLARES one kernel and launches another fails.  With the profiler out,
-the run is ``RAN ... (kernels not observed: <reason>)`` and never ``PASS``: held on the last line of the sample's own
-``main()``, run to its end on the CPU.
+"""Check model-sample kernel IDs, launch records and profiler traces against the plan.
 
-And the stacks ``native`` and ``fe-entries``: the adapter of every entry and of every library call over a stand-in, each
-row through a real session with the controls that must fail it, the adapter of the attention gate + quantise entry over a
-stand-in entry, its twin and its band on stated tensors, and ``main()`` with ``--stack native`` to its last line.  No GPU,
-no weights, no profiler."""
+CPU cases use stand-in providers and synthetic traces. Entry setup can query the CUDA device.
+"""
 
 import dataclasses
 import hashlib
@@ -247,6 +236,7 @@ def _log(sites, steps=1):
     return [[Call(site.block, site.layer, 1, "", tuple(site.form)) for site in sites] for _ in range(steps)]
 
 
+@pytest.mark.cpu_only_test
 def test_canonical_ids_of_the_kernel_families_a_sample_launches():
     """A name maps to the id of the first pattern that names it: an entry's symbol before any other cuDNN Frontend kernel, the
     gather before PyTorch's family, cuBLAS before PyTorch.  A copy is a copy in both spellings the profiler has for one."""
@@ -315,6 +305,7 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
     assert judged == {
         "gdn_decode_fused",
         "gdn_verify_fused",
+        "gated_norm_quant_prefill",
         "gate_quant",
         "gate_row_quant",
         "add_norm_quant",
@@ -329,6 +320,14 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "fi_mm_fp4",
         "cublaslt_fp8_gemm",
         "fi_decode_attention",
+        # the stages of one call of the gated attention block (a prompt pass's attention layer)
+        "attention_block_fp8_matmul",
+        "attention_block_qk_norm_rope",
+        "attention_block_cache_write",
+        "attention_block_attention_setup",
+        "attention_block_attention",
+        "attention_block_gate",
+        "attention_block_quantize_fp8",
     } and judged <= set(named), "a pattern of its own each"
     # the library's kernels: both classes of its 4-bit multiply under one id; for its 8-bit multiply the cuBLASLt kernel of
     # 8-bit operands and the library's own CUTLASS multiply (a mangled name), each in front of the family it would fall to
@@ -376,6 +375,7 @@ def _copy_event(name, ts, size=4, cat="gpu_memcpy"):
     }
 
 
+@pytest.mark.cpu_only_test
 def test_the_exported_trace_is_read_record_by_record(tmp_path):
     """Kernel and copy records are kept with their launch arguments, in start order; the runtime's calls, the flow arrows and
     the metadata are passed over.  The file is read in chunks: a chunk boundary inside an event, or inside the key that opens
@@ -417,6 +417,7 @@ def test_the_exported_trace_is_read_record_by_record(tmp_path):
         census.read_trace(str(path))
 
 
+@pytest.mark.cpu_only_test
 def test_the_step_facts_count_a_copy_in_either_spelling():
     from model_samples.timing import step_facts
 
@@ -424,6 +425,7 @@ def test_the_step_facts_count_a_copy_in_either_spelling():
     assert step_facts(records) == [(4.0, 0.0, 1, 3)], "one kernel and three copies: the copy node of a replayed graph is a copy"
 
 
+@pytest.mark.cpu_only_test
 def test_the_wiring_order_of_a_decode_step():
     """``wiring()`` is the order ``step`` calls its blocks in, stated without running it: its counts are the model's call
     counts, and a step of the tiny geometry on the CPU makes exactly these calls."""
@@ -476,6 +478,7 @@ def test_the_wiring_order_of_a_decode_step():
     session._call_log = None
 
 
+@pytest.mark.cpu_only_test
 def test_a_clean_step_passes_and_says_what_it_attributed():
     from model_samples import census
 
@@ -502,6 +505,7 @@ def test_a_clean_step_passes_and_says_what_it_attributed():
     assert status == census.FAIL and lines[0].startswith("step 0: embedding did not launch embedding_gather: the step has 0 launch(es) of embedding_gather")
 
 
+@pytest.mark.cpu_only_test
 def test_every_constructed_defect_fails_with_its_own_sentence():
     """One defect per case, on the records of an otherwise clean step.  Each must fail, and with the sentence that names it."""
     at = _Clock()
@@ -583,6 +587,7 @@ def test_every_constructed_defect_fails_with_its_own_sentence():
     assert _compare([step, _step()]).ok, "the control: the clean step passes"
 
 
+@pytest.mark.cpu_only_test
 def test_nothing_sits_between_two_launches_of_one_exact_row():
     """A block whose call launches its kernel twice: the two launches follow each other.  A launch between them fails, also
     where the same row declares a family for a chain of its own -- that chain runs before or after the pair, not inside it."""
@@ -607,6 +612,7 @@ def test_nothing_sits_between_two_launches_of_one_exact_row():
     ]
 
 
+@pytest.mark.cpu_only_test
 def test_a_second_host_read_and_a_call_log_that_is_not_the_wiring_fail():
     from model_samples import census
     from model_samples.census import Call
@@ -633,6 +639,7 @@ def test_a_second_host_read_and_a_call_log_that_is_not_the_wiring_fail():
     ]
 
 
+@pytest.mark.cpu_only_test
 def test_a_traced_step_without_its_call_log_fails_the_check():
     """A traced pass keeps one call log per traced step: what the adapters wrote down after each call.  The form check reads
     from it which entry instance served a call, and the comparison whether the step made the calls of the wiring.  A step
@@ -664,6 +671,7 @@ def test_a_traced_step_without_its_call_log_fails_the_check():
     ]
 
 
+@pytest.mark.cpu_only_test
 def test_the_form_is_checked_on_the_objects():
     """Item 0: every field a row names equals the entry's own form, and every logged call was served by an entry instance that
     states the row's form.  A launch record cannot show either; a row whose entry declines to state its launch is a wrong
@@ -713,6 +721,7 @@ def test_the_form_is_checked_on_the_objects():
         ]
 
 
+@pytest.mark.cpu_only_test
 def test_kernels_that_were_not_observed_are_neither_a_pass_nor_a_failure():
     from model_samples import census
 
@@ -732,6 +741,7 @@ def test_kernels_that_were_not_observed_are_neither_a_pass_nor_a_failure():
     assert missing.judge()[0] == census.FAIL
 
 
+@pytest.mark.cpu_only_test
 def test_provider_rows_state_a_form_and_a_rows_range():
     """``form`` is what the adapter passes to its entry; ``rows`` is a third selection range, sequences x tokens."""
     from model_samples.blocks import DeviceFacts, ProviderRow, select_row
@@ -754,6 +764,7 @@ def test_provider_rows_state_a_form_and_a_rows_range():
     assert step.form == (("PDL", False), ("PDL_RELEASE", False)), "the fe-cublas row says what the entry does when nothing is passed"
 
 
+@pytest.mark.cpu_only_test
 def test_a_row_serves_the_layer_widths_it_names():
     """An entry that serves some layer widths only has them in its row (``widths``: fields of the model's geometry).  A
     model of the family with another width is not that row's: the next row of the block is asked, and where there is none
@@ -887,6 +898,7 @@ def _plan(sequences=1, layers=2, table=None, **kwargs):
     return plan(table or model.provider_table, model.regimes, facts, sequences, model=model, **kwargs), model
 
 
+@pytest.mark.cpu_only_test
 def test_every_row_of_an_entry_that_states_its_launch_names_a_form():
     """The family's provider table: a row whose adapter declares a kernel that is judged against the entry's own launch facts
     names at least one field of the entry's form.  With none the adapter passes nothing, the entry is called on its own pick
@@ -911,6 +923,7 @@ def test_every_row_of_an_entry_that_states_its_launch_names_a_form():
     assert census.check_forms(sites) == ["linear_attention.step: the row names no form; cudnn.GdnDecodeFused would be called on its own pick"]
 
 
+@pytest.mark.cpu_only_test
 def test_an_entry_that_states_no_launch_for_the_run_is_a_wrong_table(monkeypatch):
     """A block declares a kernel that is judged against its entry's launch facts, and the adapter has none for the run -- it
     answers nothing, or the entry declines the row count the row claims: the site carries the reason and the check fails."""
@@ -931,6 +944,7 @@ def test_an_entry_that_states_no_launch_for_the_run_is_a_wrong_table(monkeypatch
     assert "cudnn.GdnDecodeFused: states no launch for this run (cudnn.GdnDecodeFused serves at most 8 rows; got rows=9)" in census.stated(plan, rows=9)
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernel_table_of_the_default_plan():
     """The first part of the kernel table, from the plan alone: per block its census entries and how they will be judged."""
     from model_samples import census
@@ -965,6 +979,7 @@ def test_the_kernel_table_of_the_default_plan():
     assert census.table(four).splitlines()[-1].startswith("  per step: 4 launches on 2 exact rows"), "three linear-attention layers and the gather"
 
 
+@pytest.mark.cpu_only_test
 def test_a_row_whose_form_the_adapter_cannot_pass_is_a_wrong_table():
     from dataclasses import replace
 
@@ -981,6 +996,7 @@ def test_a_row_whose_form_the_adapter_cannot_pass_is_a_wrong_table():
         plan(table, model.regimes, DeviceFacts((10, 0), "stated device", 148, 0, 0), 1, model=model)
 
 
+@pytest.mark.cpu_only_test
 def test_the_adapter_builds_its_entry_from_the_rows_form_and_states_the_entrys_facts(monkeypatch):
     """The cuDNN Frontend adapter over a stand-in entry: the row's form reaches the constructor as the entry's own arguments,
     one entry instance per form, and ``launch_facts`` hands over the entry's three answers unchanged.  ``serving`` is an
@@ -2405,6 +2421,7 @@ def _line(checks, start):
     return next(line for line in checks.lines if line.strip().startswith(start))
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernel_check_of_a_run_holds_on_clean_stand_ins(monkeypatch):
     """The fifth check through a real session and the sample's checks: the traced pass keeps the call log and the launch
     records, and every launch is attributed.  A run that was not asked to check its kernels prints no such line."""
@@ -2452,6 +2469,7 @@ def test_the_kernel_check_of_a_run_holds_on_clean_stand_ins(monkeypatch):
     assert unasked.ok and unasked.kernels == census.NOT_OBSERVED and unasked.unobserved == "the traced pass kept no launch records"
 
 
+@pytest.mark.cpu_only_test
 def test_an_adapter_that_declares_one_kernel_and_launches_another_fails(monkeypatch):
     """The negative control.  A stand-in that declares the fused kernel and launches a chain of PyTorch kernels instead; one that
     launches the fused kernel in another shape than its entry states; and one that declares a reference chain and launches the
@@ -2486,6 +2504,7 @@ def test_an_adapter_that_declares_one_kernel_and_launches_another_fails(monkeypa
     ], hidden
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_served_by_another_entry_instance_fails_the_run(monkeypatch):
     """The call log through a real session.  The stand-in of the fused step launches the kernel its entry names, in the shape
     its entry states -- the launch records are clean -- but says that another entry instance served its calls, one that
@@ -2525,6 +2544,7 @@ def _sample_script(monkeypatch):
     return sample
 
 
+@pytest.mark.cpu_only_test
 def test_without_a_profiler_the_run_is_reported_and_never_a_pass(monkeypatch, capsys):
     """Where the profiler cannot run, the kernel check observed nothing: its line says so, the other checks stand, and the
     sample's last line is ``RAN <stack> stack (kernels not observed: <reason>)`` -- unless a check failed."""
@@ -2565,6 +2585,7 @@ def test_without_a_profiler_the_run_is_reported_and_never_a_pass(monkeypatch, ca
     assert ok and not missing and "  kernels  " not in capsys.readouterr().err, "without the flag the run prints no kernel line and hands back no reason"
 
 
+@pytest.mark.cpu_only_test
 def test_the_traced_pass_hands_over_its_launch_records(monkeypatch, tmp_path):
     """``trace_steps`` with a list: the profiler's trace is exported and its kernel and copy records are appended, the step
     facts come from them; the records are handed over also where they cannot be cut into the steps that ran.  A trace that
@@ -2641,6 +2662,7 @@ def test_the_traced_pass_hands_over_its_launch_records(monkeypatch, tmp_path):
         assert os.sep not in reason and os.path.basename(folder) not in reason, "the reason names no path"
 
 
+@pytest.mark.cpu_only_test
 def test_the_samples_flags_for_the_kernel_check(monkeypatch, capsys):
     sample = _sample_script(monkeypatch)
     assert not sample._arguments([]).check_kernels and sample._arguments([]).dump_census is None
@@ -2691,6 +2713,7 @@ def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, stacked
         sys.path[:] = paths
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernel_table_is_printed_before_the_load_and_a_decline_is_a_skip(monkeypatch, capsys, tmp_path):
     """With ``--check-kernels`` the planned kernel table follows the served-by table, before anything is loaded; without the
     flag it is not printed.  What the check needs of the installed package is part of the plan: a package whose entry states
@@ -2778,6 +2801,7 @@ def _kernel_lines(lines):
     return [line.strip() for line in lines if line.startswith("  kernels  ")]
 
 
+@pytest.mark.cpu_only_test
 def test_the_last_line_of_a_run_that_checks_its_kernels(monkeypatch, capsys, tmp_path):
     """The sample's ``main()`` with ``--check-kernels``, run to its last line.  Stand-in launch records that hold: ``[00] PASS``.
     A stand-in that launches another shape than its entry states: ``[00] FAIL``, exit code 1.  The profiler out: the kernels
@@ -2824,6 +2848,7 @@ def test_the_last_line_of_a_run_that_checks_its_kernels(monkeypatch, capsys, tmp
     assert code == 0 and lines[-1] == "[00] PASS" and _kernel_lines(lines) == [] and not any(line.startswith("kernels, planned") for line in lines)
 
 
+@pytest.mark.cpu_only_test
 def test_the_census_file_of_a_run(monkeypatch, capsys, tmp_path):
     """``--dump-census FILE`` through ``main()``: the launch records of the traced pass are written and the run says so by
     the file's own name; with nothing observed there is nothing to write, which is an ``ERROR`` that names the file and
@@ -2888,6 +2913,7 @@ def _stack_plan(layers=2, stack="native", cc=(10, 0), sms=148, sequences=1, over
     return plan(model.provider_table, model.regimes, facts, sequences, 1, stack, overrides, model=model, options=options), model
 
 
+@pytest.mark.cpu_only_test
 def test_the_gate_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     """``fe.attention_gate_quant_decode`` over a stand-in entry: the row's form reaches the constructor as the entry's own
     arguments (``THREADS`` in its config, ``PDL_RELEASE`` as its launch knob), the width is the attention output's, every call
@@ -3021,6 +3047,7 @@ def test_the_gate_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         fe.AttentionGateQuantDecodeBlock(row, model, stated, options).check_support(1, 1)
 
 
+@pytest.mark.cpu_only_test
 def test_an_entry_that_declines_the_row_count_its_row_claims_is_an_error_of_the_table(monkeypatch):
     """The fused step's adapter on a real device: the row claims the run, so the entry must state a launch for its row
     count.  One that declines is ``the provider table is wrong`` -- a ``ValueError``, never a SKIP; on stated device facts
@@ -3061,6 +3088,7 @@ def test_an_entry_that_declines_the_row_count_its_row_claims_is_an_error_of_the_
     assert plan(model.provider_table, model.regimes, stated, 4, model=model, options={"device": "cpu"}).sequences == 4, "on stated facts nothing is asked"
 
 
+@pytest.mark.cpu_only_test
 def test_the_gates_twin_and_its_band_on_stated_tensors():
     """The gate at the kernel's rounding points, and the band its entry is judged with.  The kernel's chain in fp32 -- the gated
     value as the quotient ``attn / (1 + exp(-gate))``, rounded once to bf16, then the 8-bit code -- is inside the band
@@ -3223,6 +3251,7 @@ def test_the_gates_twin_and_its_band_on_stated_tensors():
         tie_out.BlockTap._judge(tie_out.BlockStats("gate_fp8"), (codes,), tie_out._tensors(chain(attn, gate, quant)), [], [], 0, chain)
 
 
+@pytest.mark.cpu_only_test
 def test_the_gates_bracket_holds_both_bf16_values_around_the_quotient():
     """The bracket of the gate's twin is the two bf16 values around the quotient ``attn / (1 + exp(-gate))`` in every branch of
     its rounding: the nearest one first, the one on the other side of the quotient second -- also where the quotient is the
@@ -3282,6 +3311,404 @@ def test_the_gates_bracket_holds_both_bf16_values_around_the_quotient():
     assert int((nearest != twice).sum()) > 0 and torch.equal(other[nearest != twice], twice[nearest != twice]), "the farther value stays in the bracket"
 
 
+def _bf16_of_fp64_by_integers(t):
+    """The bf16 value nearest an fp64 value, a tie to the even one, from the bit pattern of the fp64 value in integer
+    arithmetic alone -- no cast of a floating-point value: this module's own rounding, written from the two formats.  Not
+    asked for a NaN."""
+    bits = t.contiguous().view(torch.int64)
+    sign, field = (bits >> 63) & 1, (bits >> 52) & 0x7FF
+    # 53 significant bits; an fp64 subnormal is far below half the smallest bf16 value and rounds to zero
+    significand = torch.where(field > 0, (bits & ((1 << 52) - 1)) | (1 << 52), torch.zeros_like(bits))
+    exponent = field - 1023 + 127  # the exponent field of a normal bf16 result
+    low = exponent.clamp(min=1)  # a subnormal result keeps the field of the smallest normal value and gives up significant bits
+    shift = (45 + low - exponent).clamp(max=63)  # 53 significant bits down to 8, or to fewer
+    kept = significand >> shift
+    rest, half = significand - (kept << shift), torch.ones_like(bits) << (shift - 1)
+    kept = kept + ((rest > half) | ((rest == half) & ((kept & 1) == 1))).to(torch.int64)  # to nearest; a tie to the even pattern
+    pattern = ((low << 7) + kept - 128).clamp(max=0x7F80)  # a carry moves the exponent on; beyond the largest value: infinity
+    pattern = torch.where(field == 0x7FF, torch.full_like(bits, 0x7F80), pattern)
+    return (pattern | (sign << 15)).to(torch.int16).view(torch.bfloat16)
+
+
+@pytest.mark.cpu_only_test
+def test_the_reference_rounds_an_fp64_value_to_bf16_once():
+    """``torch_ref.round_bf16`` takes an fp64 value to the nearest bf16 value, a tie to the even one, in ONE rounding.  The
+    control rounds twice on purpose -- to fp32, then to bf16, each cast written out, so that it is two roundings on every
+    build of PyTorch, whatever a direct cast of an fp64 tensor to bf16 does there.  A value within half an fp32 unit of
+    the midpoint of two bf16 values is that midpoint in fp32: the second rounding then takes the even neighbour, also
+    where the value stood on the side of the odd one.  Held on constructed values on both sides of a midpoint, for both
+    parities, both signs, normal and subnormal; on values where one rounding and two agree; and against a rounding in
+    integer arithmetic over seeded values around every kind of bf16 value, at the smallest values and at the overflow
+    threshold."""
+    from model_samples.providers import torch_ref
+
+    once = torch_ref.round_bf16
+    twice = lambda t: t.float().to(torch.bfloat16)  # noqa: E731  the control: two roundings, to fp32 and then to bf16
+    f64 = lambda *values: torch.tensor(values, dtype=torch.float64)  # noqa: E731
+    # (1) the constructed tie.  ``even`` and ``odd`` are neighbouring bf16 values, named by the last bit of their pattern;
+    # ``unit`` is one fp32 unit there.  A value less than half an fp32 unit from their midpoint on the ODD value's side is
+    # nearer the odd value; in fp32 it is the midpoint, and the second rounding takes the even one
+    for even, odd, unit in (
+        (1.0, 1.0078125, 2.0**-23),  # the odd value above
+        (1.015625, 1.0078125, 2.0**-23),  # the odd value below
+        (1.0 * 2.0**-100, 1.0078125 * 2.0**-100, 2.0**-123),
+        (448.0, 450.0, 2.0**-15),
+        (4 * 2.0**-133, 5 * 2.0**-133, 2.0**-149),  # subnormal bf16 values
+        (4 * 2.0**-133, 3 * 2.0**-133, 2.0**-149),
+    ):
+        midpoint, toward = (even + odd) / 2, 1.0 if odd > even else -1.0
+        for part in (0.478, 0.25, 2.0**-20):  # of an fp32 unit beyond the midpoint
+            for sign in (1.0, -1.0):
+                value = f64(sign * (midpoint + toward * part * unit))
+                assert abs(value.item()) != midpoint and abs(value.float().item()) == midpoint, "past the midpoint in fp64, the midpoint in fp32"
+                assert twice(value).item() == sign * even, "two roundings: the even neighbour, the farther one"
+                assert once(value).item() == sign * odd, (even, odd, part, sign)
+                assert once(f64(sign * (midpoint - toward * part * unit))).item() == sign * even, "on the even value's side both agree"
+        # where one rounding and two agree: beyond half an fp32 unit, on the midpoint itself (to the even value), on a bf16 value
+        for sign in (1.0, -1.0):
+            for value, want in ((midpoint + toward * 0.6 * unit, odd), (midpoint, even), (even, even), (odd, odd)):
+                assert once(f64(sign * value)).item() == twice(f64(sign * value)).item() == sign * want, (even, odd, value, sign)
+    # (2) against the rounding in integer arithmetic: around the midpoint above every finite bf16 pattern but the largest,
+    # at distances of an fp32 unit and its parts on both sides, and on the pattern's own value
+    patterns = torch.arange(0, 0x7F7F, dtype=torch.int32)
+    below, above = (torch_ref._bf16_from_bits(patterns + more).double() for more in (0, 1))
+    unit = (above - below) * 2.0**-16  # one fp32 unit between two neighbouring bf16 values
+    parts = f64(0.0, 2.0**-20, 0.01, 0.25, 0.478, 0.5, 0.6, 1.0, 3.0, 2.0**15)
+    around = torch.cat([(below + above) / 2 + side * parts[:, None] * unit for side in (1.0, -1.0)] + [below[None]]).flatten()
+    seeded = torch.randn((1 << 20,), dtype=torch.float64, generator=torch.Generator().manual_seed(23))
+    edges = f64(0.0, 5e-324, 1e-310, 2.0**-135, 2.0**-134, 2.0**-134 * (1 + 2.0**-52), 3 * 2.0**-134, 2.0**-133, 2.0**-126 * (1 - 2.0**-9))
+    edges = torch.cat(
+        (edges, f64((2 - 2.0**-7) * 2.0**127, (2 - 2.0**-8) * 2.0**127 * (1 - 2.0**-53), (2 - 2.0**-8) * 2.0**127, 2.0**128, 1e300, float("inf")))
+    )
+    cases = 0
+    for values in (around, seeded, seeded * 2.0**-130, seeded * 2.0**120, edges):
+        for signed in (values, -values):
+            got, want = once(signed), _bf16_of_fp64_by_integers(signed)
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "bit for bit, the sign of a zero included"
+            cases += int((twice(signed).view(torch.int16) != want.view(torch.int16)).sum())
+    assert (
+        cases > 2 * 4 * 0x7F00
+    ), "two roundings take the other neighbour at the four distances inside half an fp32 unit, on the odd value's side of every midpoint"
+    assert (
+        once(f64((2 - 2.0**-8) * 2.0**127)).item() == float("inf") and once(f64((2 - 2.0**-8) * 2.0**127 * (1 - 2.0**-53))).item() == (2 - 2.0**-7) * 2.0**127
+    )
+    assert (
+        once(f64(2.0**-134)).item() == 0.0 and once(f64(2.0**-134 * (1 + 2.0**-52))).item() == 2.0**-133
+    ), "half the smallest value: the tie, and just above it"
+    assert bool(torch.isnan(once(f64(float("nan")))).all()) and bool(torch.signbit(once(f64(-0.0))).all())
+    # the nearest value of the bracket a kernel's contract is judged with is the same value
+    normal = around[(around.abs() >= 2.0**-126) & (around.abs() < 2.0**127)]
+    assert torch.equal(once(normal), torch_ref.bf16_bracket(normal)[0])
+    # (3) any other dtype is cast as it is: an fp32 value takes one rounding to bf16 already
+    single = seeded.float()
+    assert once(single).dtype == torch.bfloat16 and torch.equal(once(single), single.to(torch.bfloat16)) and torch.equal(once(single), once(single.double()))
+
+
+@pytest.mark.cpu_only_test
+def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_once(monkeypatch):
+    """The four bf16 roundings of the reference's linear-attention step -- the SiLU of the conv, the gate logits, the rows in
+    front of the gated norm, the gated norm -- each go from the accumulation precision to bf16 in one rounding
+    (``torch_ref.round_bf16``).  On made-up rows wide enough to hold values within half an fp32 unit of a midpoint the conv
+    has the bytes of the rounding in integer arithmetic where two roundings -- to fp32, then to bf16, written out -- have
+    others; a step hands that one function its four values in the accumulation precision, and its codes and state are
+    those of the integer rounding at all four."""
+    import torch.nn.functional as F
+    from model_samples.providers import GdnParams, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    generator = torch.Generator().manual_seed(5)
+    draw = lambda *shape, dtype=torch.bfloat16: torch.randn(*shape, generator=generator).to(dtype)  # noqa: E731
+    one_slot = torch.ones(1, dtype=torch.int32)
+    # (1) the conv, one row of 2**20 channels
+    channels, taps = 1 << 20, 3
+    wide = GdnParams(1, 1, 1, draw(channels, taps + 1), None, None, None, None, None)
+    slots = RecurrentSlots(torch.zeros(2, 1, 1, 1), draw(2, taps, channels))
+    x, history = draw(1, channels), slots.conv_storage[1].clone()
+    conv = torch_ref.gdn_conv(x, one_slot, wide, slots, torch.float64)
+    products = torch.cat((history.T.float() * wide.conv_weight[:, :taps].float(), (x[0].float() * wide.conv_weight[:, -1].float())[:, None]), dim=1)
+    rounded = products.to(torch.bfloat16).double()  # every tap's product rounded to bf16, then summed in fp64: the history first, then the row
+    silu = F.silu(rounded[:, :taps].sum(-1) + rounded[:, -1])
+    want = _bf16_of_fp64_by_integers(silu)
+    assert conv.dtype == torch.float64 and torch.equal(conv[0], want.double()), "the conv's values: the fp64 SiLU rounded once"
+    control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+    assert torch.equal(slots.conv_storage[1], torch.cat((history[1:], x))), "and the history moved on by the row"
+    # (2) a step of a small layer: its four roundings, and nothing else, go through the one function
+    keys, heads, width, hidden, rows = 2, 4, 16, 48, 3
+    layer = GdnParams(
+        keys,
+        heads,
+        width,
+        draw((2 * keys + heads) * width, taps + 1) * 0.3,
+        draw(heads, dtype=torch.float32) * 0.5,
+        draw(heads) * 0.5,
+        1 + 0.2 * draw(width),
+        draw(2 * heads, hidden) * hidden**-0.5,
+        torch.tensor([0.05]),
+        0.05,
+    )
+    operands = (draw(rows, layer.qkv_channels), draw(rows, heads, width), draw(rows, hidden), torch.arange(1, rows + 1, dtype=torch.int32))
+    start = (0.1 * draw(rows + 1, heads, width, width, dtype=torch.float32), draw(rows + 1, taps, layer.qkv_channels))
+
+    def step(acc):
+        pool = RecurrentSlots(start[0].clone(), start[1].clone())
+        return torch_ref.gdn_decode_step(*operands, layer, pool, 1e-6, acc).codes, pool.state, pool.conv_storage
+
+    plain, real, seen = step(torch.float64), torch_ref.round_bf16, []
+    monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (seen.append((t.dtype, tuple(t.shape))), real(t))[1])
+    assert all(torch.equal(a, b) for a, b in zip(step(torch.float64), plain))
+    shapes = [(rows, layer.qkv_channels), (rows, 2 * heads), (rows, heads, width), (rows, heads, width)]
+    assert seen == [(torch.float64, shape) for shape in shapes], "the conv's SiLU, the logits, the rows in front of the gated norm, the gated norm"
+    seen.clear()
+    step(torch.float32)
+    assert seen == [(torch.float32, shape) for shape in shapes], "an fp32 reference hands it fp32 values: one rounding as they are"
+    monkeypatch.setattr(torch_ref, "round_bf16", lambda t: _bf16_of_fp64_by_integers(t) if t.dtype == torch.float64 else t.to(torch.bfloat16))
+    assert all(torch.equal(a, b) for a, b in zip(step(torch.float64), plain)), "the step's codes and state: those of the integer rounding at its four points"
+
+
+@pytest.mark.cpu_only_test
+def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_norm_once(monkeypatch):
+    """The twin of a prompt pass on its entries forms two of the step's values for a whole pass: the SiLU of the conv
+    (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each goes
+    from the accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``), as the step's own functions round
+    them.  On made-up rows wide enough to hold values within half an fp32 unit of a midpoint both have the bytes of the
+    rounding in integer arithmetic where two roundings -- to fp32, then to bf16, written out -- have others; the conv of a
+    pass with every product rounded is the step's conv token by token, and the gated norm of handed rows is the value the
+    step's gated norm codes."""
+    from types import SimpleNamespace
+
+    import torch.nn.functional as F
+    from model_samples.providers import GdnParams, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    generator = torch.Generator().manual_seed(11)
+    draw = lambda *shape: torch.randn(*shape, generator=generator).to(torch.bfloat16)  # noqa: E731
+    # (1) the conv of a pass: one sequence of two tokens, 2**20 channels; token t reads the columns t .. t + taps of the line
+    channels, taps, tokens = 1 << 20, 3, 2
+    wide = GdnParams(1, 1, 1, draw(channels, taps + 1), None, None, None, None, None)
+    slots, one_slot = RecurrentSlots(torch.zeros(2, 1, 1, 1), draw(2, taps, channels)), torch.ones(1, dtype=torch.int32)
+    x, history = draw(tokens, channels), slots.conv[one_slot.long()]  # the history in front of the pass, [1, channels, taps]: a copy
+    line, weight = torch.cat((history[0], x.T), dim=1).double(), wide.conv_weight.double()
+    for tap_rounding in (False, True):  # the entry's rounding points, then the chain's: every product rounded to bf16 first
+        total = None
+        for tap in range(taps + 1):  # a product of two bf16 values is exact in fp64
+            product = line[:, tap : tap + tokens].T * weight[:, tap]
+            product = product.to(torch.bfloat16).double() if tap_rounding else product
+            total = product if total is None else total + product
+        silu = F.silu(total)
+        want = _bf16_of_fp64_by_integers(silu)
+        rows = torch_ref.gdn_conv_rows(x, history, wide, tokens, torch.float64, tap_rounding=tap_rounding)
+        assert rows.dtype == torch.bfloat16 and torch.equal(rows.view(torch.int16), want.view(torch.int16)), "the conv of a pass: the fp64 SiLU rounded once"
+        control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+        assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+    step = torch.cat([torch_ref.gdn_conv(x[token : token + 1], one_slot, wide, slots, torch.float64) for token in range(tokens)])
+    assert torch.equal(rows.double(), step), "with every product rounded: the step's conv, token by token"
+    # (2) the gated norm of handed rows: 64 rows of 32 value heads, 1,024 wide
+    count, heads, width, eps = 64, 32, 1024, 1e-6
+    layer = GdnParams(1, heads, width, None, None, None, 1 + 0.2 * draw(width), None, torch.tensor([0.05]), 0.05)
+    o, z = draw(count, heads, width), draw(count, heads, width)
+    twin = SimpleNamespace(params=layer, gate=z, eps=eps, acc=torch.float64)  # what the method reads of its twin: the last call's gate rows and parameters
+    normed = torch_ref.GdnPromptEntries.normed_of(twin, o)
+    wide_o, gate = o.double(), z.double()
+    value = ((wide_o * torch.rsqrt(wide_o.square().mean(-1, keepdim=True) + eps)) * layer.norm_weight.double()) * (gate / (1 + torch.exp(-gate)))
+    want = _bf16_of_fp64_by_integers(value).flatten(1)
+    assert normed.dtype == torch.bfloat16 and torch.equal(normed.view(torch.int16), want.view(torch.int16)), "the gated norm: the fp64 value rounded once"
+    control = value.float().to(torch.bfloat16).flatten(1)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
+    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+    real, coded = torch_ref.round_bf16, []
+    monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (coded.append(real(t)), coded[-1])[1])
+    torch_ref.gdn_norm_quantize(o, z, layer, eps, torch.float64)
+    assert len(coded) == 1 and torch.equal(coded[0].flatten(1).view(torch.int16), normed.view(torch.int16)), "the value the step's gated norm codes"
+
+
+def _prompt_layer(sequences, tokens, heads, seed=7):
+    """Made-up operands of a linear-attention layer for a prompt pass of ``sequences`` x ``tokens`` rows: one key head,
+    ``heads`` value heads two wide, a hidden width of 8, a history of three columns.  At ``1 << 15`` heads a row is
+    65,540 conv channels and 65,536 gate logits: wide enough to hold values within half an fp32 unit of a midpoint of
+    two bf16 values at both roundings the chain makes in front of the recurrence.  The rows ``x`` and the gate rows
+    ``z`` are views of one wider slab, as a layer's in-projection hands them.  -> ``(x, z, hidden, slot_ids, params,
+    slots)``, as a block of a pass takes them in front of its token count."""
+    from model_samples.providers import GdnParams, split_qkvz
+    from model_samples.state import RecurrentSlots
+
+    generator = torch.Generator().manual_seed(seed)
+    draw = lambda *shape, dtype=torch.bfloat16: torch.randn(*shape, generator=generator).to(dtype)  # noqa: E731
+    keys, width, hidden, taps, rows = 1, 2, 8, 3, sequences * tokens
+    channels = (2 * keys + heads) * width
+    params = GdnParams(
+        keys,
+        heads,
+        width,
+        draw(channels, taps + 1),
+        draw(heads, dtype=torch.float32) * 0.5,
+        draw(heads) * 0.5,
+        1 + 0.2 * draw(width),
+        draw(2 * heads, hidden) * hidden**-0.5,
+        torch.tensor([0.05]),
+        0.05,
+    )
+    x, z = split_qkvz(draw(rows, channels + heads * width), channels, heads, width)
+    slots = RecurrentSlots(torch.zeros(sequences + 1, heads, width, width), draw(sequences + 1, taps, channels))
+    return x, z, draw(rows, hidden), torch.arange(1, sequences + 1, dtype=torch.int32), params, slots
+
+
+def _chain_in_front_of_the_recurrence(x, hidden, slot_ids, p, history, tokens, acc):
+    """The reference chain in front of the recurrence for every token of a pass in turn, written out a second time: the
+    conv with its SiLU over the history, which moves on with the token, and the beta / alpha projection, each at the
+    decode step's shapes and each rounded to bf16 ONCE -- an fp64 value by this module's rounding in integer arithmetic,
+    an fp32 value by its cast.  ``history`` ``[slots, taps, channels]`` is read and not written.  -> ``(c [rows,
+    channels], ba [rows, 2 V], the history behind the pass, twice)``: the first two bf16, sequence by sequence;
+    ``twice`` counts, for the conv and for the logits, the values two roundings -- to fp32, then to bf16 -- take to
+    another bf16 value."""
+    import torch.nn.functional as F
+
+    bf16 = torch.bfloat16
+    once = _bf16_of_fp64_by_integers if acc == torch.float64 else (lambda t: t.to(bf16))
+    idx, history, weight = slot_ids.long(), history.clone(), p.conv_weight.float()
+    xs, hs = x.unflatten(0, (-1, tokens)), hidden.unflatten(0, (-1, tokens))
+    c, ba, twice = [], [], [0, 0]
+    for t in range(tokens):
+        taps = history.transpose(1, 2)[idx].float()
+        conv = (taps * weight[:, : taps.shape[-1]]).to(bf16).to(acc).sum(-1) + (xs[:, t].float() * weight[:, -1]).to(bf16).to(acc)
+        for at, (rounded, value) in enumerate(((c, F.silu(conv)), (ba, hs[:, t].to(acc) @ p.ba_weight.to(acc).T))):
+            rounded.append(once(value))
+            twice[at] += int((value.float().to(bf16) != rounded[-1]).sum())
+        history[idx] = torch.cat((history[idx][:, 1:], xs[:, t][:, None]), dim=1)
+    return torch.stack(c, dim=1).flatten(0, 1), torch.stack(ba, dim=1).flatten(0, 1), history, twice
+
+
+def _block_of_a_pass(entries, precision, handed, conv=None):
+    """A block of a prompt pass on stand-ins that compute nothing: the row of the operation alone, or -- ``entries`` --
+    the row that also runs the conv and the gated norm on entries.  ``handed`` is handed what the block passes the
+    operation, as the two tensors the chain forms in front of it: ``(c [rows, channels], ba [rows, 2 V])``.  ``conv``:
+    the rows the stand-in of the conv's entry returns."""
+    from types import SimpleNamespace
+
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import configs
+
+    def recurrence(self, q, k, v, g, beta, cu_seqlens, pool, slot_ids, a_log, dt_bias):
+        handed.append((torch.cat([q.flatten(1), k.flatten(1), v.flatten(1)], dim=1), torch.cat([beta, g], dim=1)))
+        return torch.zeros((q.shape[0], v.shape[1], v.shape[2]), dtype=torch.bfloat16)
+
+    class OperationAlone(fe.GatedDeltaNetPromptBlock):
+        _recurrence = recurrence
+
+    class OnEntries(fe.GdnPromptEntriesBlock):
+        _recurrence = recurrence
+
+        def _conv_rows(self, x, slot_ids, p, slots, sequences, tokens):
+            return conv
+
+        def _gated_norm(self, o, z, p):
+            width = p.value_heads * p.head_dim
+            return torch.zeros((o.shape[0], width), dtype=torch.bfloat16), torch.zeros((o.shape[0], width), dtype=torch.uint8)
+
+    cls = OnEntries if entries else OperationAlone
+    key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates" if entries else "fe.gated_delta_net+torch_ref.gdn_chains"
+    row = next(row for row in configs.PROMPT_PROVIDERS["linear_attention.prompt"] if row.key == key)
+    return cls(row, SimpleNamespace(norm_eps=1e-6), DeviceFacts((10, 0)), {"device": "cpu", "reference_precision": precision})
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+@pytest.mark.parametrize("group_rows, tokens", [(None, 11), (12, 12), (12, 11), (2, 11)])
+@pytest.mark.parametrize("entries", [False, True], ids=["operation", "entries"])
+def test_a_block_of_a_prompt_pass_hands_its_operation_the_chains_bytes_whatever_the_rounding_groups(monkeypatch, entries, group_rows, tokens, precision):
+    """A block of a prompt pass forms the chain's values in front of the operation token by token at the decode step's
+    shapes and leaves their last rounding to one call for a group of tokens (``fe.ROUNDING_GROUP_ROWS`` rows of the pass
+    at most).  What it hands the operation -- the conv's rows as queries, keys and values, and the beta / alpha logits
+    -- has the bytes of the chain token by token: of the chain written out here, with one rounding in integer
+    arithmetic, and of the chain's own functions as the decode step calls them.  Held for three sequences on made-up
+    rows wide enough that two roundings take another bf16 value at both sites, in both accumulation precisions, for
+    both blocks of a pass, with the pass inside one group, in whole groups, in groups and a part of one, and in groups
+    of one token where the sequences alone are more rows than a group.  The history of the conv behind the pass is the
+    chain's as well: the last columns of the history in front of it and the rows of the pass."""
+    from model_samples.providers import fe, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    sequences, acc, bf16 = 3, torch.float64 if precision == "fp64" else torch.float32, torch.bfloat16
+    if group_rows is not None:
+        monkeypatch.setattr(fe, "ROUNDING_GROUP_ROWS", group_rows)
+    assert max(1, fe.ROUNDING_GROUP_ROWS // sequences) == {None: 341, 12: 4, 2: 1}[group_rows], "the tokens of a group"
+
+    def same(a, b) -> bool:  # bf16 tensors of one shape, bit for bit
+        return a.dtype == b.dtype == bf16 and a.shape == b.shape and torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16))
+
+    x, z, hidden, slot_ids, params, slots = _prompt_layer(sequences, tokens, 1 << 15)
+    assert not x.is_contiguous() and x.shape == (sequences * tokens, params.qkv_channels), "the rows of the pass: a view of a wider slab"
+    before = slots.conv_storage.clone()
+    c, ba, history, twice = _chain_in_front_of_the_recurrence(x, hidden, slot_ids, params, before, tokens, acc)
+    if acc == torch.float64:
+        assert min(twice) > 0, "the control: among these rows two roundings take another neighbour, of the conv's values and of the logits"
+    else:
+        assert twice == [0, 0], "an fp32 value takes one rounding to bf16 either way"
+    # the chain's own functions, token by token as the decode step calls them, on a pool of their own
+    pool = RecurrentSlots(slots.state.clone(), before.clone())
+    xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
+    step_c = torch.stack([torch_ref.gdn_conv(xs[:, t], slot_ids, params, pool, acc).to(bf16) for t in range(tokens)], dim=1).flatten(0, 1)
+    step_ba = torch.stack([torch_ref.gdn_gates(hs[:, t], params, acc).to(bf16) for t in range(tokens)], dim=1).flatten(0, 1)
+    assert same(step_c, c) and same(step_ba, ba) and same(pool.conv_storage, history), "the chain's functions are the chain written out"
+    handed, conv = [], torch.randn(c.shape, generator=torch.Generator().manual_seed(3)).to(bf16)
+    out = _block_of_a_pass(entries, precision, handed, conv)(x, z, hidden, slot_ids, params, slots, tokens)
+    assert len(handed) == 1 and out.codes.shape == (sequences * tokens, params.value_heads * params.head_dim), "one call of the operation for the pass"
+    got_c, got_ba = handed[0]
+    assert same(got_ba, ba), "the beta / alpha logits: the chain's bytes, token by token"
+    if entries:  # the conv is its entry's: the rows it returned go on as they are, and the chain's conv never ran
+        assert same(got_c, conv) and same(slots.conv_storage, before)
+    else:
+        assert same(got_c, c), "the conv's rows: the chain's bytes, token by token"
+        assert same(slots.conv_storage, history), "the history behind the pass: the chain's"
+        taps = before.shape[1]
+        assert same(slots.conv_storage[1:], torch.cat((before[1:], xs), dim=1)[:, -taps:]) and same(slots.conv_storage[0], before[0])
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+@pytest.mark.parametrize("entries", [False, True], ids=["operation", "entries"])
+def test_the_roundings_of_a_prompt_pass_are_one_call_a_group_and_do_not_grow_with_its_tokens(monkeypatch, entries, precision):
+    """The chain's roundings of a block of a prompt pass, counted through a wrapper of the one function that makes them
+    (``torch_ref.round_bf16``).  A pass whose rows are one group hands it the values of all its tokens in one call a
+    site -- the conv's SiLU and the logits; on the row of the entries the logits alone -- whatever its token count: 2,
+    64 and 512 tokens of two sequences are the same number of calls.  A longer pass is one call a group and site, a
+    group ``fe.ROUNDING_GROUP_ROWS`` rows of the pass at most, so the largest pass is eight calls a site and no call
+    holds more than a group in the accumulation precision.  The gated norm behind the operation, where the block
+    makes it with the chain, is its one call for the pass, as before."""
+    from model_samples.providers import fe, torch_ref
+    from model_samples.qwen_dense import configs
+
+    sequences, heads, acc = 2, 4, torch.float64 if precision == "fp64" else torch.float32
+    assert fe.ROUNDING_GROUP_ROWS == 1024 and -(-configs.PASS_ROWS // fe.ROUNDING_GROUP_ROWS) == 8, "the group, and the groups of the largest pass"
+    real, seen = torch_ref.round_bf16, []
+    monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (seen.append((t.dtype, tuple(t.shape))), real(t))[1])
+
+    def roundings(tokens):
+        x, z, hidden, slot_ids, params, slots = _prompt_layer(sequences, tokens, heads)
+        seen.clear()
+        _block_of_a_pass(entries, precision, [], torch.zeros_like(x))(x, z, hidden, slot_ids, params, slots, tokens)
+        return list(seen), params
+
+    def expected(tokens, params):
+        per_group = fe.ROUNDING_GROUP_ROWS // sequences
+        groups = [min(per_group, tokens - first) for first in range(0, tokens, per_group)]
+        logits = [(acc, (sequences, group, 2 * heads)) for group in groups]
+        if entries:
+            return logits
+        silu = [(acc, (sequences, group, params.qkv_channels)) for group in groups]
+        return [call for pair in zip(silu, logits) for call in pair] + [(acc, (sequences * tokens, heads, params.head_dim))]
+
+    sites = 1 if entries else 3  # the logits; on the row of the operation alone the conv's SiLU in front of them and the gated norm behind
+    for tokens in (2, 64, 512):
+        calls, params = roundings(tokens)
+        assert len(calls) == sites and calls == expected(tokens, params), tokens
+    calls, params = roundings(1300)  # 2,600 rows: two groups and a part of one
+    assert calls == expected(1300, params) and len(calls) == (3 if entries else 7), "one call a group and site, never one a token"
+    in_front = calls if entries else calls[:-1]
+    assert all(shape[0] * shape[1] <= fe.ROUNDING_GROUP_ROWS for _, shape in in_front), "no call holds more than a group"
+
+
+@pytest.mark.cpu_only_test
 def test_a_run_of_the_native_stack_through_its_last_line(monkeypatch, capsys, tmp_path):
     """The sample's ``main()`` with ``--stack native``, on stand-in providers, to its last line.  The kernel check runs without
     a flag; the planned table ends in its count of a step; the gate entry is judged against its twin inside its band,
@@ -3508,6 +3935,7 @@ def test_a_run_of_the_native_stack_through_its_last_line(monkeypatch, capsys, tm
     assert code == 0 and lines[-1] == "[00] PASS" and _kernel_lines(lines) == [] and not any(line.startswith("kernels, ") for line in lines)
 
 
+@pytest.mark.cpu_only_test
 def test_the_recorded_step_line_against_the_traced_step():
     """``census.recorded_step``: the launch records of a replayed step against those of the same step launched from Python.
     The sequence's own records are those that carry its graph id; they are the step's kernels and copies in its order,
@@ -3640,6 +4068,7 @@ def _both_forms(sites):
     return step, replayed, place
 
 
+@pytest.mark.cpu_only_test
 def test_the_fused_steps_adapter_states_the_fill_of_its_reader_tickets():
     """``GdnDecodeFusedBlock.recording_only``: what a recording holds for the fused step beside its launch per call, read from
     the entry the adapter built -- the entry keeps its reader tickets per recording (``reader_tickets``), ``rows`` x its
@@ -3676,6 +4105,7 @@ def test_the_fused_steps_adapter_states_the_fill_of_its_reader_tickets():
     assert BlockBase.recording_only(None, 1) == () and plan.at("token_choice", "")[1].recording_only(4) == ()
 
 
+@pytest.mark.cpu_only_test
 def test_the_fused_verify_steps_adapter_states_the_fill_of_its_reader_tickets():
     """``GdnVerifyFusedBlock.recording_only``: what a recording of a verify step holds for the fused step beside its launch
     per call, read from the entry the adapter built.  The entry sizes its reader tickets by its requests -- the
@@ -3707,6 +4137,7 @@ def test_the_fused_verify_steps_adapter_states_the_fill_of_its_reader_tickets():
     assert type(block).recording_only(older, 4) == ()
 
 
+@pytest.mark.cpu_only_test
 def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check():
     """``census.recorded_step`` with the sites of the step.  A launch that a row states only a recording holds -- the fill of
     the fused step's reader tickets -- is part of the sequence a replayed step is held to: a kernel of the stated name,
@@ -3812,6 +4243,7 @@ def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check
     )
 
 
+@pytest.mark.cpu_only_test
 def test_native_and_fe_entries_always_check_their_kernels(monkeypatch, capsys):
     from model_samples import Session, TextIO, loop
 
@@ -3843,6 +4275,7 @@ def test_native_and_fe_entries_always_check_their_kernels(monkeypatch, capsys):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_a_dry_plan_of_the_native_stack_imports_nothing_new():
     """In a fresh interpreter: planning the ``native`` stack on stated device facts and printing its kernel table add only
     ``model_samples`` and standard-library modules: the rows a library serves are planned and their package is not imported."""
@@ -3873,6 +4306,7 @@ print("NOTE", planned.announcements())
     assert "LIBRARY True []" in done.stdout and "NOTE []" in done.stdout, done.stdout + done.stderr
 
 
+@pytest.mark.cpu_only_test
 def test_the_checks_of_native_look_at_its_kernels_unasked(monkeypatch):
     """Whether a run checks its kernels is the session's decision, read in one place.  A caller that follows the helper API
     -- ``Session(stack="native")``, ``trace``, ``run_checks`` -- without naming the kernel check gets it: the kernels line
@@ -3900,6 +4334,7 @@ def test_the_checks_of_native_look_at_its_kernels_unasked(monkeypatch):
         tie_out.run_checks(run(), prompt_tokens=3, kernels=False)
 
 
+@pytest.mark.cpu_only_test
 def test_the_first_use_of_an_entry_is_part_of_the_plan(monkeypatch):
     """An entry gates the installed toolchain where it builds its kernel.  On a device where a kernel can be built the
     adapter makes that first use while the run is planned, on scratch operands of the run's row count: a decline is then a
@@ -4548,6 +4983,7 @@ def test_a_run_that_does_not_fit_is_declined_before_an_entry_builds_anything(mon
 
 
 # ----------------------------------------------------------------------------------------------- an entry that a step calls in several forms
+@pytest.mark.cpu_only_test
 def test_the_call_sites_of_a_decode_step_and_the_forms_a_row_names_for_them(monkeypatch):
     """The norm block is called at several sites of a step, and a kernel that serves it is called in another form at each.
     ``sites()`` names the site of every call of the wiring -- what the normed rows feed, and whether a residual stream
@@ -4686,6 +5122,7 @@ def test_the_call_sites_of_a_decode_step_and_the_forms_a_row_names_for_them(monk
     assert all(r.tokens == (2, None) for r in out_rows if r.key == "fe.fp8_projection_decode"), "the entry's rows of this block are a verify step's"
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_served_in_the_form_of_another_call_site_fails_the_form_check():
     """Item 0 per call site, on the plan of the 64-layer model with the real adapter on stated device facts.  Every call of
     the norm block carries the form of ITS site and the facts of the entry instance of that form; the forms cannot be told
@@ -4754,6 +5191,7 @@ def test_a_call_served_in_the_form_of_another_call_site_fails_the_form_check():
     assert census.check_forms(missing)[0].startswith("add_norm_quantize at output_head: cudnn.AddNormQuantDecode states no launch for this run (provider row")
 
 
+@pytest.mark.cpu_only_test
 def test_the_norm_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     """``fe.add_norm_quant_decode`` over a stand-in entry.  One adapter, one entry instance per form: the form of a call's
     site reaches the constructor as the entry's own arguments, a call is served by the instance of its site and by no
@@ -4963,6 +5401,7 @@ def test_the_norm_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         fe.AddNormQuantDecodeBlock(row, model, stated, options).check_support(1, 1)
 
 
+@pytest.mark.cpu_only_test
 def test_the_norms_twin_and_its_band_on_stated_tensors():
     """The norm at the kernel's rounding points, and the band its entry is judged with: the entry's documented contract, per
     output.  The kernel's chain in fp32 -- the sum, the normalised value rounded once to bf16, the codes of that bf16 value
@@ -5215,6 +5654,7 @@ def test_the_norms_twin_and_its_band_on_stated_tensors():
     assert bool((distance > 0).all()) and float(distance.min()) < 1e6, "the margins of these rows are finite: no element is a bf16 value by construction"
 
 
+@pytest.mark.cpu_only_test
 def test_the_norm_row_through_a_session_and_what_fails_it(monkeypatch):
     """The norm row of the ``native`` stack through a real session on the CPU, on the stand-in of its entry.  Clean, the run
     holds: five calls of a step on four forms, each served by the instance of its site, the residual stream in place, the
@@ -5425,6 +5865,7 @@ def test_the_norm_row_through_a_session_and_what_fails_it(monkeypatch):
 
 
 # ----------------------------------------------------------------------------------------------- the row of the FP8 projection entry
+@pytest.mark.cpu_only_test
 def test_the_projection_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     """The adapter of ``cudnn.Fp8ProjectionDecode`` hands the entry what its row says and nothing else: per call site one
     instance, built with the split, the performance form as a whole, the launch knobs and the weight's shape of that site;
@@ -5571,6 +6012,7 @@ KEPT = ("projection.fp8.in", "mlp.gate_up")
 OTHER_PLAN = "the weights of this session were loaded for another plan (plan every session of a run before the first load: Session.plan_table)"
 
 
+@pytest.mark.cpu_only_test
 def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
     """The loader keeps a multiplied weight in the forms it is asked for, block by block: the merged stored tensor for a
     block a provider multiplies on the stored format -- 8-bit codes with their one scale for the two projections, packed
@@ -5733,6 +6175,7 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
     ), "the checks' one copy: the output head"
 
 
+@pytest.mark.cpu_only_test
 def test_a_run_keeps_no_copy_of_a_weight_that_every_plan_multiplies_on_its_stored_format(monkeypatch):
     """Which forms a load keeps is decided from the plans of the run, before the first load: the stored format of a weight
     for a block that multiplies on it in SOME plan (this session's or a follower's), and no bf16 copy of it where EVERY plan
@@ -5866,6 +6309,7 @@ def test_a_run_keeps_no_copy_of_a_weight_that_every_plan_multiplies_on_its_store
     assert first._kept() == {}, "a run whose every multiply reads a copy asks its family's loader for nothing"
 
 
+@pytest.mark.cpu_only_test
 def test_a_form_of_a_weight_the_load_did_not_keep_fails_by_name_before_the_first_step(monkeypatch):
     """A session that runs on another session's weights without having been planned with it may read a form that load did
     not keep.  Its own ``load()`` says so before anything is compiled or stepped: a block that multiplies on a stored
@@ -5956,6 +6400,7 @@ def test_a_form_of_a_weight_the_load_did_not_keep_fails_by_name_before_the_first
     assert later.read(later.prefill([text.encode("ab0")]))
 
 
+@pytest.mark.cpu_only_test
 def test_the_reference_of_the_checks_makes_its_copy_of_a_weight_for_one_call(monkeypatch):
     """The reference blocks of the checks multiply bf16 copies.  Where the run keeps a weight on its stored format alone,
     the checks make the copy themselves, for one call at a time (``weights.OnDemand``): bit for bit the copy a load would
@@ -6041,6 +6486,7 @@ def test_the_reference_of_the_checks_makes_its_copy_of_a_weight_for_one_call(mon
     assert not checks.ok and line.endswith("[band: bf16_rounding]  FAIL") and checks.on_demand.copies > 0, line
 
 
+@pytest.mark.cpu_only_test
 def test_the_checks_hold_a_weight_kept_on_its_stored_format_alone_to_the_bytes_of_its_load(monkeypatch):
     """The reference's copy of a weight a run keeps on its stored format alone is made from the bytes the weight's own
     block multiplies on.  A block that writes into them moves its reference with it, and its block line passes: the block
@@ -6221,6 +6667,7 @@ def census_pass():
     return census.PASS
 
 
+@pytest.mark.cpu_only_test
 def test_a_copy_made_on_demand_is_gone_when_its_call_returns(monkeypatch):
     """One copy at a time: the bf16 copy the checks make of a weight for a reference call is the caller's for that call and
     is gone when the call returns -- through the twin's call of the teacher-forced pass, and through the passes of the
@@ -6271,6 +6718,7 @@ def test_a_copy_made_on_demand_is_gone_when_its_call_returns(monkeypatch):
     assert len(made) == cost.copies == calls + 3 * calls and all(reference() is None for reference in made) and alive_at_the_next == [0] * len(made)
 
 
+@pytest.mark.cpu_only_test
 def test_only_the_reference_session_of_a_runs_checks_makes_copies_per_call(monkeypatch):
     """A copy made per call is a cast and two synchronisations in front of a block.  The reference session of a run's
     checks may carry them; a session whose own steps are timed, traced or checked may not, so ``on_demand`` is refused
@@ -6321,6 +6769,7 @@ def test_only_the_reference_session_of_a_runs_checks_makes_copies_per_call(monke
     assert plain.on_demand is None
 
 
+@pytest.mark.cpu_only_test
 def test_every_multiply_on_its_stored_format_through_a_session(monkeypatch):
     """Two provider rows of the family multiply on a stored weight (the in-projection's 8-bit codes, the gate / up weight's
     4-bit codes in the fused kernel's layout); for the other three multiplies a test's own stand-ins do, on the rows of
@@ -6399,6 +6848,7 @@ def test_every_multiply_on_its_stored_format_through_a_session(monkeypatch):
         plan.memory(100 * GIB, checks_bytes=2 * 248320 * 5120)
 
 
+@pytest.mark.cpu_only_test
 def test_the_projection_row_on_other_classes_and_row_counts():
     """The row of the FP8 projection entry serves the classes its form has run on -- compute capability 10.0, 10.3 and
     10.7 -- and up to 32 rows.  On every other class, and above 32 rows, the block stays on its multiply over a copy and the plan
@@ -6463,6 +6913,7 @@ def test_the_projection_row_on_other_classes_and_row_counts():
     assert census.check_forms(sites) == [] and sites[2].facts.form["STAGES"] == 7, "the row and its entry agree: the form is the row's"
 
 
+@pytest.mark.cpu_only_test
 def test_a_session_hands_its_merge_rule_to_the_plan(monkeypatch):
     """A weight merged at one scale per row is not the FP8 projection entry's operand, and the family README says the plan
     declines the row by name.  The adapter can only decline what its session tells it: the session's merge rule is an
@@ -6509,6 +6960,7 @@ def test_a_session_hands_its_merge_rule_to_the_plan(monkeypatch):
     ), "a stack without the row takes either rule"
 
 
+@pytest.mark.cpu_only_test
 def test_the_projection_row_through_a_session_and_what_fails_it(monkeypatch):
     """The row of the FP8 projection entry in the ``native`` stack through a real session on the CPU, on the stand-in of its
     entry (which multiplies on the stored codes the loader kept).  Clean, the run holds: two calls of a step, each served by
@@ -6628,6 +7080,7 @@ def test_the_projection_row_through_a_session_and_what_fails_it(monkeypatch):
 
 
 # ----------------------------------------------------------------------------------------------- the rows of the fused gate / up entry
+@pytest.mark.cpu_only_test
 def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     """The adapter of ``cudnn.SwigluFp4Decode`` hands the entry what its row says and nothing else: one instance per row, built
     with the row's form as ONE config (token tile, weight stages ahead of the wait, L2 policy, cluster cap) and the launch
@@ -6834,6 +7287,7 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         fe.SwigluFp4DecodeBlock(odd, model, facts, {"device": "cpu"})._build("cpu")
 
 
+@pytest.mark.cpu_only_test
 def test_the_gate_ups_twin_and_its_band_on_stated_tensors():
     """The fused gate / up step evaluated in fp64 with its error bound, and the band its entry is judged with: the entry's
     documented contract, an interval.  The terms of the bound are those of the entry's own suite.  The kernel's chain in
@@ -7012,6 +7466,7 @@ def test_the_gate_ups_twin_and_its_band_on_stated_tensors():
     assert stats.line().endswith("; 1 outside their bounds")
 
 
+@pytest.mark.cpu_only_test
 def test_the_gate_up_row_through_a_session_and_what_fails_it(monkeypatch):
     """The rows of the fused gate / up entry in the ``native`` stack through a real session on the CPU, on the stand-in of the
     entry (which multiplies on the weight the loader kept in the kernel's layout).  Clean, the run holds: one launch per
@@ -7136,6 +7591,7 @@ def test_the_gate_up_row_through_a_session_and_what_fails_it(monkeypatch):
         assert not line.split("; ")[-1].startswith("0 outside") and "9 of 10 provider blocks inside their bands" in _line(checks, "blocks"), defect
 
 
+@pytest.mark.cpu_only_test
 def test_the_gate_up_rows_on_other_classes_row_counts_and_widths():
     """The fused gate / up entry serves compute capability 10.x and 1 to 64 rows at the published widths, and its rows say so:
     one row per token tile, selected by the row count; from 65 rows, on compute capability 12.x and for a checkpoint of
@@ -7210,6 +7666,7 @@ def test_the_gate_up_rows_on_other_classes_row_counts_and_widths():
     assert tuple(fused.facts.shape) == ((1, 1, 152), (192, 1, 1), 231424), "the cap is the grid: this field of the form does show in a launch record"
 
 
+@pytest.mark.cpu_only_test
 def test_the_loader_keeps_a_weight_in_the_layout_its_provider_multiplies_on(monkeypatch):
     """A provider that multiplies on its own layout of a stored weight hands the loader that layout (``layouts``): the load
     then keeps the weight in it and in no other stored form -- beside the bf16 copy where a block of the run reads one,
@@ -7270,6 +7727,7 @@ OUT_FORM = "[SPLIT_K 2, MMA_M 64, STAGES 11, TOKEN_TILE 8, TMEM_COLS 32, PREWAIT
 OUT_SYMBOL = "cudnn_kernel_cutlass_frost_fp8_projection_decode_n5120k6144s2r6_m64g11t8c32_w1h1p1q1_0"
 
 
+@pytest.mark.cpu_only_test
 def test_the_out_projection_row_of_a_verify_step_through_a_session_and_what_fails_it(monkeypatch):
     """The row of the FP8 projection entry for the out-projection of a verify step, through real sessions on the CPU: a
     decode session and a verify session of one sequence x six tokens on one load, on the stand-ins of the entries (the
@@ -7417,6 +7875,7 @@ def test_the_out_projection_row_of_a_verify_step_through_a_session_and_what_fail
         assert judged(checks, FA_OUT).endswith("PASS"), "the other call site is another row, judged on its own"
 
 
+@pytest.mark.cpu_only_test
 def test_the_loader_keeps_the_out_projection_weights_by_call_site(monkeypatch):
     """In a verify plan the out-projection of a linear-attention layer multiplies on the stored 8-bit codes and the
     out-projection of an attention layer on a bf16 copy: two rows of one block, by call site, so a load keeps the forms
@@ -7611,6 +8070,7 @@ def _draft_run(monkeypatch, drafted=5, steps=3, stack="fe-entries", verify=True,
     return session
 
 
+@pytest.mark.cpu_only_test
 def test_a_traced_pass_of_speculative_steps_replays_the_prompt_untraced(monkeypatch):
     """The traced pass of a session that prefills and verifies behind its prompt: the prompt is replayed from a zero state
     in front of the profiler and ended by its host read, the traced window holds the verify steps alone -- one call log
@@ -7756,6 +8216,7 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     return code, captured.err.splitlines(), captured.out
 
 
+@pytest.mark.cpu_only_test
 def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, capsys, tmp_path):
     """``main()`` with ``--perf`` and draft tokens on ``native``, on the stand-in providers and the stand-in profiler, to
     its last line: ``[02] PASS``.  The mode says what it will run before the load; the checked request is the ordinary
@@ -7842,6 +8303,7 @@ def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, ca
     assert not (tmp_path / "short.json").exists() and not any(line.startswith(("[02] stage ", "served by ")) for line in lines)
 
 
+@pytest.mark.cpu_only_test
 def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
     """``main()`` of a run with draft tokens with ``--stack native``, on stand-in providers and the stand-in profiler,
     to its last line.  The kernel check runs without a flag, on whole steps -- the lookups of the drafter's passes and
@@ -7937,6 +8399,7 @@ def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
 
 
 # ----------------------------------------------------------------------------------------------- the rows a library serves
+@pytest.mark.cpu_only_test
 def test_the_library_rows_through_a_session_and_what_fails_them(monkeypatch):
     """The three rows of FlashInfer in the ``native`` stack through a real session on the CPU: the real adapters over a
     stand-in of the library (its multiplies decode the operands the adapters hand it, in the layout they hand them in).
@@ -8077,6 +8540,7 @@ def test_the_library_rows_through_a_session_and_what_fails_them(monkeypatch):
     assert "the library launched" not in entry_line and launched(checks, "mlp.down") == [f"{FI_SPLIT_K} x 6 over the traced steps"]
 
 
+@pytest.mark.cpu_only_test
 def test_the_library_rows_under_the_passes_of_a_speculative_step(monkeypatch):
     """The rows of FlashInfer in a step of speculative decoding on ``native``: a session with a drafter on the CPU, the real
     adapters over the stand-in of the library.  The library's rows serve the prompt's decode steps and the verify step as
@@ -8164,6 +8628,7 @@ def test_the_library_rows_under_the_passes_of_a_speculative_step(monkeypatch):
     assert checks.ok and launched(checks, "projection.fp8.out at full_attention.out") == [f"{NVJET_FP8} x 3 over the traced steps"], checks.text()
 
 
+@pytest.mark.cpu_only_test
 def test_the_first_use_of_a_library_row_and_the_weight_it_multiplies_on(monkeypatch):
     """A library row's adapter on its own: what it plans, when it calls the library, what it keeps of a weight.  A plan on
     stated device facts asks nothing of the installation and makes no call.  On a device, the first use is the call of the
@@ -8306,6 +8771,7 @@ def test_the_first_use_of_a_library_row_and_the_weight_it_multiplies_on(monkeypa
         ), (wrong.__name__, adapter)
 
 
+@pytest.mark.cpu_only_test
 def test_the_librarys_package_and_its_requirement_files(monkeypatch, tmp_path):
     """FlashInfer is an optional package of the stack ``native`` alone, at validated versions.  The version check reads the
     distribution's metadata and names the version, the command and the stack that runs without the package.  The
@@ -8408,6 +8874,7 @@ def test_the_librarys_package_and_its_requirement_files(monkeypatch, tmp_path):
     }
 
 
+@pytest.mark.cpu_only_test
 def test_the_level_of_the_librarys_own_lines_through_a_run_and_a_text_that_names_no_level(monkeypatch, capsys, tmp_path):
     """The level of the library's own lines through ``main()`` on the stack ``native``: the stand-in adapters reach a
     package of the library's name through the adapters' one import, and that package does at its import what the
@@ -8546,6 +9013,7 @@ def _ignored_by_dependabot(text: str, ecosystem: str, directory: str) -> list:
     return items
 
 
+@pytest.mark.cpu_only_test
 def test_the_dependabot_entry_ignores_exactly_the_packages_the_native_constraints_pin():
     """The exact pins of ``constraints-native.txt`` are the versions the stack ``native`` was run and checked with, so an update of
     one fails this module by design, and the ``pip`` entry for ``/samples/models`` of ``.github/dependabot.yml`` must not
@@ -8620,6 +9088,7 @@ def _prepare_block(monkeypatch, calls, sequences=1, tokens=1, capacity=130, mode
     return block, state.layers[g.layer_kinds.index("full_attention")], qkv, params, state, model
 
 
+@pytest.mark.cpu_only_test
 def test_the_attention_preparation_row_and_what_falls_to_the_chain(tmp_path):
     """The row of ``cudnn.AttentionPrepareDecode``: ``native`` and ``fe-entries``, compute capability 10.x, 1 to 1,024 rows of a
     step of one token per sequence or of several, in the row's form, at the published attention widths and the published
@@ -8714,6 +9183,7 @@ def test_the_attention_preparation_row_and_what_falls_to_the_chain(tmp_path):
     assert "| attention preparation | 16 | `torch_ref.attention_prepare` | torch_ref.attention_prepare, fallback: reference chain |" in default
 
 
+@pytest.mark.cpu_only_test
 def test_the_attention_preparation_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     """``fe.attention_prepare_decode`` as it is, over a stand-in entry that records what it is handed.  The seven fields of
     the row's form reach the constructor as the entry's own arguments, one instance per (device, geometry, epsilon,
@@ -8940,6 +9410,7 @@ def test_the_attention_preparation_entrys_adapter_over_a_stand_in_entry(monkeypa
     )
 
 
+@pytest.mark.cpu_only_test
 def test_a_decline_of_the_attention_preparations_entry_at_load_is_an_error_that_says_whose_it_is(monkeypatch):
     """After the plan nothing skips.  At load the adapter of ``cudnn.AttentionPrepareDecode`` asks its entry for its
     kernel once more and launches it once, on scratch operands of the run's row count.  A typed decline there -- of the
@@ -9020,6 +9491,7 @@ def test_a_decline_of_the_attention_preparations_entry_at_load_is_an_error_that_
                 made.compile(2, 1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sequences, tokens, position", [(1, 1, 0), (1, 1, 63), (3, 1, 64), (2, 3, 62), (16, 5, 125), (1, 6, 0)])
 def test_the_adapters_operands_pass_the_entrys_own_host_check(monkeypatch, sequences, tokens, position):
     """What the adapter hands its entry, through the entry's REAL binding check (``check_binding``: types, dtypes, shapes,
@@ -9065,6 +9537,7 @@ def _suite_twin():
     return module
 
 
+@pytest.mark.cpu_only_test
 def test_the_attention_preparations_twin_and_its_band_on_stated_tensors(monkeypatch):
     """The attention preparation at the kernel's rounding points, and the band its entry is judged with.  The twin is the
     twin of the entry's own suite, line by line: equal to it bit for bit, and its band's terms are that file's.  It is
@@ -9335,6 +9808,7 @@ def test_the_attention_preparations_twin_and_its_band_on_stated_tensors(monkeypa
     assert "attention_prepare" in tie_out.BANDS and "one bf16 unit" in tie_out.BANDS["attention_prepare"] and "bitwise" in tie_out.BANDS["attention_prepare"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "where, value",
     [("gate", float("nan")), ("value", float("inf")), ("value", float("nan")), ("unwritten", float("inf"))],
@@ -9425,6 +9899,7 @@ def _attention_layers(count=16, form=None, symbol=None):
     return sites, symbol
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernel_check_of_the_attention_preparation_on_constructed_records():
     """The 16 launches of the attention preparation's entry in a step of 16 attention layers: in the wiring order, under the
     entry's symbol and in its launch shape, with nothing between an in-projection and the entry, the check holds, and
@@ -9517,6 +9992,7 @@ def _shifted_tables(monkeypatch, which):
     monkeypatch.setattr(state.PageTable, "build", classmethod(late))
 
 
+@pytest.mark.cpu_only_test
 def test_a_wrong_table_a_wrong_twin_and_a_wrong_accessor_each_fail_the_run(monkeypatch, capsys):
     """Control arms through the sample's ``main()`` on the stack ``fe-entries``, on the stand-in entry of the attention
     preparation: the clean run passes with the block judged in its band and its launch held; a slot table that is one
@@ -9602,6 +10078,7 @@ def test_a_wrong_table_a_wrong_twin_and_a_wrong_accessor_each_fail_the_run(monke
     assert code == 1 and lines[-1] == "[00] FAIL" and tokens.endswith("FAIL") and block.endswith("[band: attention_prepare]  PASS"), (tokens, block)
 
 
+@pytest.mark.cpu_only_test
 def test_the_source_hash_covers_what_the_hashed_files_import():
     """The list of hashed files is closed under its rule, to the fixed point: every module under ``frost/``,
     ``_torch_stream.py`` and ``_cutlass_*`` that a file of the list imports at module level is in the list, and so is
@@ -9662,7 +10139,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 58 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 73 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):
@@ -9711,6 +10188,7 @@ def _attention_terms(query, keys, values, scale=None):
     return torch.stack(chain).flatten(), torch.stack(spread).flatten()
 
 
+@pytest.mark.cpu_only_test
 def test_the_twin_of_a_library_attention_kernel_is_the_reference_chain_and_keeps_the_terms_of_its_bound():
     """The twin of an attention kernel that documents no numerics contract is the reference chain itself: its bytes are the
     chain's on a plain and on a paged cache, at one token per sequence and at several, in both precisions a run can ask of
@@ -9866,6 +10344,7 @@ def _model_extreme(share):
     return torch.full((1, 512), (0.5 * (1 + error) * 1.0 + 0.5 * (1 - error) * -1.0) / (1 - error), dtype=torch.float64).bfloat16()
 
 
+@pytest.mark.cpu_only_test
 def test_the_band_of_a_library_attention_kernel_is_the_bound_of_a_stated_model_and_its_judge_holds_it():
     """The band ``attention_bf16_weights``: three constants and a text that a run prints, declared before any row names them,
     and a docstring that states the model the band is the bound of -- and does not say that the band cannot be left.  The
@@ -10027,6 +10506,7 @@ def test_the_band_of_a_library_attention_kernel_is_the_bound_of_a_stated_model_a
             _judged_attention(ref, other, ref)
 
 
+@pytest.mark.cpu_only_test
 def test_a_cache_a_library_attention_kernel_wrote_in_one_call_is_not_taken_back_by_a_later_clean_call():
     """The band ``attention_bf16_weights`` holds the cache a call reads byte for byte in EVERY call of a run: a block whose
     cache was written in one call stays failed, with ``the cache WRITTEN`` in its line, whatever a later clean call finds --
@@ -10047,6 +10527,7 @@ def test_a_cache_a_library_attention_kernel_wrote_in_one_call_is_not_taken_back_
     ), "a later clean call does not take it back"
 
 
+@pytest.mark.cpu_only_test
 def test_the_line_of_the_library_attention_band_is_pinned_whole_on_figures_that_are_not_round():
     """The line a block in the band ``attention_bf16_weights`` prints, whole, on the built operands of weights rounded to
     bf16 (scaled scores 1 and 0, the values 0.375 and -1): the share at three decimals, the chain and the spread of that
@@ -10059,6 +10540,7 @@ def test_the_line_of_the_library_attention_band_is_pinned_whole_on_figures_that_
     )
 
 
+@pytest.mark.cpu_only_test
 def test_the_line_of_the_library_attention_band_prints_its_counts_with_the_thousands_separator():
     """The three counts of the band's line above 999, each with its separator: twelve rows of the built operands and an
     output of ones, every element of which is another byte than the chain's and outside its bound."""
@@ -10070,6 +10552,7 @@ def test_the_line_of_the_library_attention_band_prints_its_counts_with_the_thous
     assert line.startswith("6,144 elements, 6,144 of them not the reference chain's byte; 6,144 outside their bound; "), line
 
 
+@pytest.mark.cpu_only_test
 def test_terms_of_another_shape_than_the_output_are_not_compared_in_the_library_attention_band():
     """Terms of another shape than the output are not compared in the band ``attention_bf16_weights``, also where they would
     broadcast against it: one column of the terms against the 512 elements of the chain's own bytes is one thing outside
@@ -10084,6 +10567,7 @@ def test_terms_of_another_shape_than_the_output_are_not_compared_in_the_library_
     assert whole.ok and (whole.outside, whole.elements) == (0, 512), "its own terms: every element compared"
 
 
+@pytest.mark.cpu_only_test
 def test_the_line_of_the_library_attention_band_names_an_element_where_every_element_is_on_its_chain():
     """Where every element of a step is exactly on its chain, no element has used any of its bound: a step with ONE
     attended row, whose chain is that row's value and whose output is the chain's bytes.  The line of the band
@@ -10155,6 +10639,7 @@ def test_the_line_of_the_library_attention_band_names_an_element_where_every_ele
     assert stats.ok and (stats.other_value, stats.worst_share) == (1, 0.0), "an output of -0 at a chain of +0: inside, and another byte than the chain's"
 
 
+@pytest.mark.cpu_only_test
 def test_every_control_arm_of_the_library_attention_band_fails_and_what_the_band_cannot_see_is_pinned(monkeypatch):
     """The control arms of the band ``attention_bf16_weights`` through the judge; each must FAIL.  Two say that the band is
     not slack, and are derived on built operands: at a coefficient of 0.5 the model's own extreme at 0.9 of its largest
@@ -10270,6 +10755,7 @@ def test_every_control_arm_of_the_library_attention_band_fails_and_what_the_band
         assert weight < tie_out.ATTENTION_WEIGHT_TERM / 4, f"{name}: the softmax weight of that row is below the band's term in every head"
 
 
+@pytest.mark.cpu_only_test
 def test_the_default_twin_is_the_reference_block():
     from model_samples import providers, tie_out
 
@@ -10312,6 +10798,7 @@ def _attention_step(sequences=1, tokens=1, live=100, max_model_len=DEFAULT_LENGT
     return torch.randn(sequences * tokens, heads, width, generator=generator).bfloat16(), cache, live - tokens
 
 
+@pytest.mark.cpu_only_test
 def test_the_attention_adapter_hands_the_library_the_state_as_it_is(monkeypatch):
     """What the library's paged decode attention is handed for a step of two sequences of six tokens: the query as the
     block got it; the two halves of the pool and the rows of the state's page table and lengths, each the state's own
@@ -10372,6 +10859,7 @@ def test_the_attention_adapter_hands_the_library_the_state_as_it_is(monkeypatch)
         assert rows["attention.core"].key == "torch_ref.attention", f"{field}: the chain's row"
 
 
+@pytest.mark.cpu_only_test
 def test_the_attention_adapter_declines_what_the_library_would_misread(monkeypatch):
     """The library checks neither the dtype, the layout nor the place of the tables it reads, so the adapter does, and each
     is a ``ValueError`` that names the operand: lengths or a page table of 64-bit words, a strided view of either, a
@@ -10433,6 +10921,7 @@ def test_the_attention_adapter_declines_what_the_library_would_misread(monkeypat
     assert torch.equal(planned(1, 1)(one, small, start).view(torch.int16), right.view(torch.int16)), "one sequence of one page: the defect, and the right bytes"
 
 
+@pytest.mark.cpu_only_test
 def test_the_first_use_of_the_librarys_attention_and_the_kernel_binaries_it_never_fetches(monkeypatch, tmp_path, capsys):
     """The first use of the paged decode attention: one scratch call per form the run calls -- its sequences and one
     sequence alone, at each plan's tokens per sequence -- at the run's maximum length.  In front of the first call the
@@ -10638,6 +11127,7 @@ def test_the_first_use_of_the_librarys_attention_and_the_kernel_binaries_it_neve
         faulty.first_use(1, 1)
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernel_check_holds_the_librarys_attention_kernel_and_every_control_arm_of_a_run_fails(monkeypatch, capsys):
     """The attention core's kernel through a session on constructed launch records.  Which variant of its kernel the library
     launches, and in which grid, is the library's: another variant and another grid pass, at either maximum length and on
@@ -10729,6 +11219,7 @@ def test_the_kernel_check_holds_the_librarys_attention_kernel_and_every_control_
 # --------------------------------------------------------------------------- the output head's quantise on its entry
 
 
+@pytest.mark.cpu_only_test
 def test_the_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     """``fe.row_quantize_fp4_decode`` over a stand-in entry.  The row's form is the entry's whole config: the constructor is
     handed the device, the row width and the two launch knobs, each knob by name, and a row that leaves one out, names
@@ -10886,6 +11377,7 @@ def _row_quantise_judged(codes, scales, twin, expected):
     return stats
 
 
+@pytest.mark.cpu_only_test
 def test_the_twin_and_the_band_of_the_row_quantise_entry():
     """The twin of the head's quantise writes the block-scale bytes of the kernel's rule -- two fp32 multiplications in the
     stated association, the constant by its bits, one nearest-even rounding to E4M3 -- and keeps per element the two
@@ -11056,6 +11548,7 @@ def test_the_twin_and_the_band_of_the_row_quantise_entry():
         )
 
 
+@pytest.mark.cpu_only_test
 def test_the_head_quantise_row_through_a_session_and_what_fails_its_kernel_check(monkeypatch):
     """The head's quantise on its entry through a session, on ``native`` and on ``fe-entries``: the final norm, the quantise
     and the head are three calls in wiring order, the quantise is served by its one entry instance in the row's form, and
@@ -11152,6 +11645,7 @@ def test_the_head_quantise_row_through_a_session_and_what_fails_its_kernel_check
         assert "; 0 outside" not in block_line(checks), defect
 
 
+@pytest.mark.cpu_only_test
 def test_the_head_reads_what_the_quantise_wrote_on_native_and_fe_entries(monkeypatch):
     """What the head's multiply is handed behind the entry.  On ``native`` the library is handed the two tensors of the entry
     as they are -- the same memory, nothing gathered, nothing copied.  On ``fe-entries`` the multiply over a copy reads the
@@ -11195,6 +11689,7 @@ def test_the_head_reads_what_the_quantise_wrote_on_native_and_fe_entries(monkeyp
     assert not session.plan["output_head.quantize"].stored_weights and not other.plan["output_head.quantize"].stored_weights
 
 
+@pytest.mark.cpu_only_test
 def test_the_reference_stack_writes_the_bytes_of_the_wiring_that_quantised_inside_the_norm():
     """The quantise of the head's operand as a block of its own moves no byte of the reference stack: the chain quantises the
     same bf16 rows with the same function, one call later.  Held against the wiring written out as it was -- the final

@@ -1400,6 +1400,7 @@ _DEVELOP_POSITIONAL_PARAMS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_indexer_backward_keyword_only_signatures():
     """The newer options are keyword-only. In ``indexer_backward_wrapper`` they
