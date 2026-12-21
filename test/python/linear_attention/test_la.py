@@ -4324,6 +4324,62 @@ def test_bwd_householder_ragged_l2norm(backend, variant):
     assert_bwd_parity(backend, make_case(variant, torch.bfloat16, seq_lens=[68, 100], V=64), l2norm=True)
 
 
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize(
+    "n,seq_len,V",
+    [
+        (2, 64, 64),
+        (3, 256, 64),
+        (3, 64, 64),
+        (3, 80, 64),
+        (4, 80, 64),
+        (3, 170, 128),
+    ],
+    ids=["nh2-even", "nh3-even", "nh3-odd-tail", "nh3-straddle-tail", "nh4-odd-tail", "nh3-even-v128"],
+)
+def test_gdp_cg0_pair_gate_cumsum_release(backend, n, seq_len, V):
+    """Exercise persistent-CTA reuse of sCumsumToken / sGatePrefix on the GDP cg0_pair path under Compute Sanitizer
+    Racecheck across same-block pairs, odd chunk tails and straddling block endings."""
+    heads = 16
+    num_seqs = max(10, sm_count() // heads + 2)
+    set_seed(SEED)
+    q = torch.randn(num_seqs, seq_len, heads, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(num_seqs, seq_len * n, heads, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(num_seqs, seq_len * n, heads, V, device="cuda", dtype=torch.bfloat16)
+    g = torch.empty(num_seqs, seq_len, heads, device="cuda", dtype=torch.float32).uniform_(0.5, 1.0).log()
+    beta = torch.empty(num_seqs, seq_len * n, heads, device="cuda", dtype=torch.float32).uniform_(0.05, 0.5)
+    cu = torch.arange(0, num_seqs + 1, dtype=torch.int32, device="cuda") * seq_len
+
+    with waive_unsupported(backend, "gdp"):
+        o, fs = pinned_op(backend, "gdp")(
+            to_thd(q),
+            to_thd(k),
+            to_thd(v),
+            to_thd(g),
+            to_thd(beta),
+            cu,
+            n,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+
+    assert torch.isfinite(o).all(), "non-finite values in o"
+    assert torch.isfinite(fs).all(), "non-finite values in final_state"
+    # Check wave-0 (first) and reused-CTA wave-1 (last) sequences on CPU so Racecheck instruments only the kernel.
+    sel = [0, num_seqs - 1]
+    o_ref, fs_ref = gdp_reference(
+        l2norm_ref(q[sel].float().cpu()),
+        l2norm_ref(k[sel].float().cpu()),
+        v[sel].cpu(),
+        g[sel].cpu(),
+        beta[sel].cpu(),
+        num_householder=n,
+    )
+    o_view = o.reshape(num_seqs, seq_len, heads, V)
+    assert_rms_close("o", o_view[sel].cpu(), o_ref, FWD_TOL[torch.bfloat16])
+    assert_rms_close("final_state", fs[sel].cpu(), fs_ref, STATE_TOL[torch.bfloat16])
+
+
 @pytest.mark.parametrize("l2norm", [False, True], ids=["plain", "l2norm"])
 @pytest.mark.parametrize("K", [128, 64])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

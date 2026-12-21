@@ -381,7 +381,7 @@ def make_bars(cfg) -> GdnPrefillBars:
             alloc(cfg.smem_gate_stages),
             try_wait=True,
             stages=cfg.smem_gate_stages,
-            init_count=(CG0_THREADS if cfg.tinv_source == "gmem" else CG0_THREADS // 2) + CG1_THREADS,
+            init_count=CG0_PLUS_CG1,
             producer=Producer.THREAD,
         ),
         mb_state_acc_ready=MBarrier(
@@ -1791,7 +1791,8 @@ def compute0_warp_group_gmem(
                         prefix_start = sGatePrefix[prefix_index, block_slot] if block_chunk >= 1 else cutlass.Float32(0.0)
                         slot_shift = cutlass.Int32(cfg.expand_num - 1) - cutlass.Int32(cfg.b_t) * block_chunk
                         token_slot = [cutlass.Int32(cfg.expand_num) * row_lo + slot_shift, cutlass.Int32(cfg.expand_num) * row_hi + slot_shift]
-                        token_cumsum = [sCumsumToken[row_lo, block_slot] - prefix_start, sCumsumToken[row_hi, block_slot] - prefix_start]
+                        raw_token_cumsum = [sCumsumToken[row_lo, block_slot], sCumsumToken[row_hi, block_slot]]
+                        token_cumsum = [raw_token_cumsum[0] - prefix_start, raw_token_cumsum[1] - prefix_start]
                         for k in cutlass.range_constexpr(num_vals):
                             hi_row = ((k // 2) % 2) == 1
                             row_idx = 1 if hi_row else 0
@@ -1801,7 +1802,7 @@ def compute0_warp_group_gmem(
                                 cute.math.exp2(token_cumsum[row_idx] - a_cumsumlog_cols[col], fastmath=True) if chunk_col <= token_slot[row_idx] else mask_zero
                             )
                         if block_chunk == cutlass.Int32(cfg.expand_num - 1) or a_chunk_idx == write_end - 1:
-                            bars.mb_gate_cumsum_done[block_slot].arrive()
+                            consume_then_arrive(bars.mb_gate_cumsum_done[block_slot], (*raw_token_cumsum, prefix_start), rz)
 
                     # ---- A epilogue: A[i,j] = W qk[i,j] * T[i,j] * scale -------------
                     acc_idx = cg0_acc_ready.idx
@@ -2102,54 +2103,89 @@ def cg0_pair(
         scale_inverse_columns(cfg, bars, sBeta, beta1_idx, tinv1_base, tinv1_idx, lane_idx, store_row, store_col)
 
     # ---- A-member decay tile ---------------------------------------------------------
-    a_cumsumlog_rows = []
-    for r in (row_u0_lo, row_u0_hi, row_u1_lo, row_u1_hi):
-        a_cumsumlog_rows.append(sCumsumlog[r, 0, a_gate_idx])
     a_cumsumlog_cols = []
     for g in cutlass.range_constexpr(8):
         for b in cutlass.range_constexpr(2):
             chunk_col = (lane_idx % 4) * 2 + g * 8 + b
             a_cumsumlog_cols.append(sCumsumlog[chunk_col, 0, a_gate_idx])
-    decay_t_a = []
-    for u in cutlass.range_constexpr(2):
-        for k in cutlass.range_constexpr(num_vals):
-            hi_row = ((k // 2) % 2) == 1
-            chunk_row_u0 = row_u0_hi if cutlass.const_expr(hi_row) else row_u0_lo
-            chunk_row_u1 = row_u1_hi if cutlass.const_expr(hi_row) else row_u1_lo
-            chunk_row = chunk_row_u1 if cutlass.const_expr(u == 1) else chunk_row_u0
-            chunk_col = (lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2)
-            is_lower = chunk_row >= chunk_col
-            a_row_cumsumlog = a_cumsumlog_rows[u * 2 + (1 if hi_row else 0)]
-            col = (k // 4) * 2 + (k % 2)
-            decay_t_a.append(cute.math.exp2(a_row_cumsumlog - a_cumsumlog_cols[col], fastmath=True) if is_lower else mask_zero)
-    if cutlass.const_expr(cfg.expand_num > 1):
-        a_chunk_idx = compute_start + pair_i * 2 + (cutlass.Int32(0) if pair_half == 1 else cutlass.Int32(1))
-        block_chunk = a_chunk_idx % cutlass.Int32(cfg.expand_num)
-        block_slot = (a_chunk_idx // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)
-        prefix_index = block_chunk - cutlass.Int32(1) if block_chunk >= 1 else cutlass.Int32(0)
-        prefix_start = sGatePrefix[prefix_index, block_slot] if block_chunk >= 1 else cutlass.Float32(0.0)
-        slot_shift = cutlass.Int32(cfg.expand_num - 1) - cutlass.Int32(cfg.b_t) * block_chunk
-        token_cumsum = []
-        token_slot = []
-        for token_row in (row_u0_lo, row_u0_hi, row_u1_lo, row_u1_hi):
-            token_slot.append(cutlass.Int32(cfg.expand_num) * token_row + slot_shift)
-            token_cumsum.append(sCumsumToken[token_row, block_slot] - prefix_start)
+    if cutlass.const_expr(cfg.expand_num == 1):
+        a_cumsumlog_rows = []
+        for r in (row_u0_lo, row_u0_hi, row_u1_lo, row_u1_hi):
+            a_cumsumlog_rows.append(sCumsumlog[r, 0, a_gate_idx])
+        decay_t_a = []
         for u in cutlass.range_constexpr(2):
             for k in cutlass.range_constexpr(num_vals):
                 hi_row = ((k // 2) % 2) == 1
-                row_idx = u * 2 + (1 if hi_row else 0)
+                chunk_row_u0 = row_u0_hi if cutlass.const_expr(hi_row) else row_u0_lo
+                chunk_row_u1 = row_u1_hi if cutlass.const_expr(hi_row) else row_u1_lo
+                chunk_row = chunk_row_u1 if cutlass.const_expr(u == 1) else chunk_row_u0
                 chunk_col = (lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2)
+                is_lower = chunk_row >= chunk_col
+                a_row_cumsumlog = a_cumsumlog_rows[u * 2 + (1 if hi_row else 0)]
                 col = (k // 4) * 2 + (k % 2)
-                decay_t_a[u * num_vals + k] = (
-                    cute.math.exp2(token_cumsum[row_idx] - a_cumsumlog_cols[col], fastmath=True) if chunk_col <= token_slot[row_idx] else mask_zero
-                )
-        if do_a and (block_chunk == cutlass.Int32(cfg.expand_num - 1) or a_chunk_idx == write_end - 1):
-            bars.mb_gate_cumsum_done[block_slot].arrive()
-    if cutlass.const_expr(cfg.output_first):
-        # The gate warp refills the stages behind these arrives, and the A member's decay tile may be placed behind them:
-        # the first release takes the words that tile reads.  The KK member's tile was stored in front of every release.
-        consume_then_arrive(bars.mb_gate_done[gate0_idx], (a_cumsumlog_rows, a_cumsumlog_cols), rz)
+                decay_t_a.append(cute.math.exp2(a_row_cumsumlog - a_cumsumlog_cols[col], fastmath=True) if is_lower else mask_zero)
+        if cutlass.const_expr(cfg.output_first):
+            # The gate warp refills the stages behind these arrives, and the A member's decay tile may be placed behind them:
+            # the first release takes the words that tile reads.  The KK member's tile was stored in front of every release.
+            consume_then_arrive(bars.mb_gate_done[gate0_idx], (a_cumsumlog_rows, a_cumsumlog_cols), rz)
+        else:
+            bars.mb_gate_done[gate0_idx].arrive()
     else:
+        # Both halves of CG0 must arrive on every released block slot so gate_warp cannot overwrite
+        # sCumsumToken / sGatePrefix while the opposite half is still reading the same slot.
+        # Each half that reads a released slot releases through consume_then_arrive; the odd tail
+        # skips the inactive half's shared reads to stay in bounds.
+        m0_chunk = compute_start + pair_i * 2
+        m0_block_chunk = m0_chunk % cutlass.Int32(cfg.expand_num)
+        m0_block_slot = (m0_chunk // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)
+        if cutlass.const_expr(have_m1):
+            m0_ends_block = m0_block_chunk == cutlass.Int32(cfg.expand_num - 1)
+            m1_chunk = m0_chunk + cutlass.Int32(1)
+            m1_block_chunk = cutlass.Int32(0) if m0_ends_block else m0_block_chunk + cutlass.Int32(1)
+            next_slot = m0_block_slot + cutlass.Int32(1)
+            next_slot = cutlass.Int32(0) if next_slot == cutlass.Int32(cfg.smem_gate_stages) else next_slot
+            m1_block_slot = next_slot if m0_ends_block else m0_block_slot
+            m1_ends_block = m1_block_chunk == cutlass.Int32(cfg.expand_num - 1) or m1_chunk == write_end - 1
+        else:
+            m0_ends_block = cutlass.Boolean(True)
+            m1_block_chunk = m0_block_chunk
+            m1_block_slot = m0_block_slot
+            m1_ends_block = cutlass.Boolean(False)
+
+        decay_t_a = [mask_zero] * (2 * num_vals)
+        if do_a:
+            block_chunk = m0_block_chunk if pair_half == 1 else m1_block_chunk
+            block_slot = m0_block_slot if pair_half == 1 else m1_block_slot
+            prefix_index = block_chunk - cutlass.Int32(1) if block_chunk >= 1 else cutlass.Int32(0)
+            prefix_start = sGatePrefix[prefix_index, block_slot] if block_chunk >= 1 else cutlass.Float32(0.0)
+            slot_shift = cutlass.Int32(cfg.expand_num - 1) - cutlass.Int32(cfg.b_t) * block_chunk
+            raw_token_cumsum = []
+            token_cumsum = []
+            token_slot = []
+            for token_row in (row_u0_lo, row_u0_hi, row_u1_lo, row_u1_hi):
+                raw_val = sCumsumToken[token_row, block_slot]
+                raw_token_cumsum.append(raw_val)
+                token_slot.append(cutlass.Int32(cfg.expand_num) * token_row + slot_shift)
+                token_cumsum.append(raw_val - prefix_start)
+            decay_t_a = []
+            for u in cutlass.range_constexpr(2):
+                for k in cutlass.range_constexpr(num_vals):
+                    hi_row = ((k // 2) % 2) == 1
+                    row_idx = u * 2 + (1 if hi_row else 0)
+                    chunk_col = (lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2)
+                    col = (k // 4) * 2 + (k % 2)
+                    decay_t_a.append(
+                        cute.math.exp2(token_cumsum[row_idx] - a_cumsumlog_cols[col], fastmath=True) if chunk_col <= token_slot[row_idx] else mask_zero
+                    )
+            my_slot_ends = (m0_ends_block or m1_ends_block) if pair_half == 1 else m1_ends_block
+            if my_slot_ends:
+                consume_then_arrive(bars.mb_gate_cumsum_done[block_slot], (*raw_token_cumsum, prefix_start), rz)
+
+        if m0_ends_block and pair_half == 0:
+            bars.mb_gate_cumsum_done[m0_block_slot].arrive()
+        if cutlass.const_expr(have_m1):
+            if m0_ends_block and m1_ends_block and pair_half == 1:
+                bars.mb_gate_cumsum_done[m1_block_slot].arrive()
         bars.mb_gate_done[gate0_idx].arrive()
     if have_m1:
         bars.mb_gate_done[gate1_idx].arrive()
