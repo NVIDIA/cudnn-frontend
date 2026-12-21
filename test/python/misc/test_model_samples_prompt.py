@@ -309,6 +309,7 @@ def test_the_chunks_of_a_prompt():
 
 
 # ---------------------------------------------------------------------- the step's kernel rows as rows of a pass
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     """How a kernel row of a pass is written from the decode step's table (``configs._step_rows``): the step's row in
@@ -457,12 +458,29 @@ def test_the_prompt_plan_its_table_and_its_keys():
     op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
     entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... and the row an override reaches
     in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
+    # ... and the decode step's kernel rows of the MLP and the head, above theirs (``test_model_samples_prompt_mlp_head.py``)
     above = {
         "linear_attention.prompt": [op_key, entries_key],
         "projection.fp8.in": [in_key],
         "projection.fp8.out": [out_key],
         "attention.prompt": [block_key, block_key],
+        "mlp.gate_up": ["fe.swiglu_fp4_decode"] * len(configs.GATE_UP_TILES),
+        "mlp.down": ["flashinfer.mm_fp4"],
+        "output_head.quantize": ["fe.row_quantize_fp4_decode"],
+        "output_head": ["flashinfer.mm_fp4_head"],
     }
+
+    def kernel_rows(stack, sequences, tokens):
+        """The blocks of a pass on a kernel row on compute capability 10.0, by the stack and by the rows of the pass."""
+        served = {"linear_attention.prompt": op_key}
+        if stack in ("native", "fe-entries"):
+            served.update({"projection.fp8.in": in_key} if sequences * tokens <= 32 else {})
+            served.update({"mlp.gate_up": "fe.swiglu_fp4_decode"} if sequences * tokens <= configs.GATE_UP_TILES[-1][1] else {})
+            served.update({"output_head.quantize": "fe.row_quantize_fp4_decode"} if sequences == 1 else {})
+        if stack == "native":
+            served.update({"projection.fp8.out": out_key, "mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
+        return served
+
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
     for block, rows in table.items():
         row = rows[-1]  # the chain: the last row of its block
@@ -484,24 +502,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert torch_ref.GdnPrompt.state_args == torch_ref.AttentionPrompt.state_args == (5,), "the operand of each that is the layer's state"
 
     # a dry plan in every stack: the same rows and, but for the stack's name, the same table -- on compute capability 10.0
-    # the provider stacks apart, where the kernel rows serve their blocks; the overrides of those blocks give the chains' plan there
+    # the provider stacks apart, where kernel rows serve their blocks; the overrides of those blocks give the chains' plan there
     tables = {}
-    chains = {
-        "linear_attention.prompt": "torch_ref.gdn_prompt",
-        "projection.fp8.in": "torch_ref.linear",
-        "projection.fp8.out": "torch_ref.linear",
-        "attention.prompt": "torch_ref.attention_prompt",
-    }
-
-    def kernel_rows(stack, rows):
-        """Block -> the key of its kernel row, where one serves a pass of ``rows`` rows on ``stack`` and compute capability 10.0."""
-        served = {"linear_attention.prompt": op_key}
-        if stack in ("native", "fe-entries") and rows <= 32:
-            served["projection.fp8.in"] = in_key
-        if stack == "native":
-            served["projection.fp8.out"] = out_key
-        return served
-
+    chains = {block: keys[block] for block in above}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
         for cc, sequences, tokens in (
             ((10, 0), 1, 1024),
@@ -521,8 +524,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
                 served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
                 # the attention layer's block rows serve one sequence and four, in the two checked stacks; no row of it serves three or eight
                 on_block = sequences in (1, 4) and stack in configs.CHECKED_STACKS
-                # ... beside the rows of the recurrence and of the two projections, which follow the stack and the rows of the pass
-                on_rows = {**kernel_rows(stack, sequences * tokens), **({"attention.prompt": block_key} if on_block else {})}
+                # ... beside the rows of the recurrence, of the two projections, of the MLP and of the head, which follow the stack and the rows of the pass
+                on_rows = {**kernel_rows(stack, sequences, tokens), **({"attention.prompt": block_key} if on_block else {})}
                 assert {block: row.key for block, row in served.rows.items()} == {**keys, **on_rows}, (stack, cc, sequences)
                 assert all(block.provider == "PyTorch" for name, block in served.items() if name not in on_rows)
                 assert all(
@@ -553,27 +556,32 @@ def test_the_prompt_plan_its_table_and_its_keys():
     # the README's table of a pass is rendered from this data: the chains' table, the same in every stack and class where no
     # kernel row serves a full pass (a pass of 64 tokens per sequence: every row of the table holds it)
     def rendered_for(stack, cc):
-        return configs.readme_table(passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=64)
+        return configs.readme_table(
+            passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=64, tokens_of=passes.tokens_of
+        )
 
     rendered = rendered_for("reference", (10, 0))
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
-    # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row that
-    # serves a pass of 64 rows: the recurrence's in all three, the out-projection's on the stack of the library, the
-    # attention layer's in the two checked stacks (the in-projection's row ends at 32 rows: a pass of 64 shows its chain)
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row of the stack that
+    # serves a pass of 64 rows: the recurrence's in all three; the out-projection's, the MLP's down multiply's and the head's on the stack
+    # of the library; the MLP's gate / up's, the attention layer's and the head's quantise's in the two checked stacks (the in-projection's
+    # row ends at 32 rows: a pass of 64 shows its chain)
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
+        on_rows = {**kernel_rows(stack, 1, 64), **({"attention.prompt": block_key} if stack in configs.CHECKED_STACKS else {})}
         kernel_lines = (
             [f"| 48 | `{op_key}` | "]
             + ([f"| 48 | `{out_key}` | "] if stack == "native" else [])
             + ([f"| 16 | `{block_key}` | "] if stack in configs.CHECKED_STACKS else [])
         )
-        assert len(served) == 2 + 11 and len(differs) == len(kernel_lines), stack
-        assert all(line in served[index] for line, index in zip(kernel_lines, differs)), stack
-        on_keys = ([out_key] if stack == "native" else []) + ([block_key] if stack in configs.CHECKED_STACKS else [])
-        assert [served[index].split("`")[1] for index in differs[1:]] == on_keys, stack
+        assert len(served) == 2 + 11 and len(differs) == len(on_rows) and kernel_lines[0] in served[differs[0]], stack
+        assert all(any(line in served[index] for index in differs) for line in kernel_lines), stack
+        assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in on_rows.values()), stack
+        behind = [key for block, key in ((block, on_rows.get(block)) for block in table) if key and block != "linear_attention.prompt"]
+        assert [served[index].split("`")[1] for index in differs[1:]] == behind, stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
@@ -1504,12 +1512,13 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
     routed, plain = sessions["native", ROUTE], sessions["native", "decode-step"]
     assert routed._pass_bytes(1) == 3 * full.prompt_record_bytes(4, 4) + full.pass_bytes(4, 256)
     assert routed._pass_bytes(2) - routed._pass_bytes(1) == full.prompt_record_bytes(4, 4), "a second reference stack: one record more"
-    assert (
-        plain.uncopied_weights() and not routed.uncopied_weights()
-    ), "the load of a session with a pass keeps a bf16 copy of every weight a pass multiplies on"
+    # ... but the two the library multiplies on in the step AND in every pass: the down multiply's and the head's stay on their stored format
+    assert set(routed.uncopied_weights()) == {"mlp.down", "output_head"} < set(plain.uncopied_weights()), "a bf16 copy of every weight a chain of a pass reads"
     copies = full.memory_bytes(4, 600, **routed._kept(), **routed._paged()) - full.memory_bytes(4, 600, **plain._kept(), **plain._paged())
     assert needs["native", ROUTE] - needs["native", "decode-step"] == routed._pass_bytes(1) + copies
-    assert 51 < copies / (1 << 30) < 52, "the published model: the copies of 64 layers and the head, until a pass multiplies on the stored formats"
+    assert (
+        38 < copies / (1 << 30) < 40
+    ), "the published model: the copies the chains of a pass still read (51 to 52 GiB with the down multiply's and the head's)"
 
 
 @pytest.mark.cpu_only_test

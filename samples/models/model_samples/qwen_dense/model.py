@@ -254,6 +254,10 @@ class PromptPass:
     table_source = "model_samples/qwen_dense/configs.py"
     max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
     page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
+    #: the blocks whose bf16 copies a chain of ANOTHER block of a pass multiplies on: the chain of an attention layer
+    #: (``attention.prompt``) holds both of its projections.  The load of a run with a pass keeps these copies whatever
+    #: serves the projections' own calls (``Session.uncopied_weights``)
+    chain_copies = ("projection.fp8.in", "projection.fp8.out")
 
     def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
         """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page
@@ -320,10 +324,17 @@ class PromptPass:
         """The call site of every call of ``wiring()``, by the names a step's calls have (``QwenDense.sites``)."""
         return _call_sites(self.geometry.layer_kinds, self.wiring())
 
+    def tokens_of(self, block: str, tokens: int) -> int:
+        """The tokens per sequence ``block`` is called with in a pass of ``tokens`` tokens per sequence: ``tokens``, and one
+        for the blocks of the head, which run on the last row of every sequence alone.  A plan of a pass selects the row
+        of a block, asks its entry whether it serves, makes its first use and compiles it at that count
+        (``blocks.plan``): the head of a pass of 8,192 rows is one row per sequence, never 8,192."""
+        return 1 if block in PASS_HEAD else tokens
+
     def rows(self, sequences: int, tokens: int) -> Tuple[int, ...]:
         """The rows of every call of ``wiring()`` in a pass of ``tokens`` tokens per sequence: ``sequences x tokens``, and
         ``sequences`` for the calls of the head."""
-        return tuple(sequences if block in PASS_HEAD else sequences * tokens for block, _ in self.wiring())
+        return tuple(sequences * self.tokens_of(block, tokens) for block, _ in self.wiring())
 
 
 @dataclass
