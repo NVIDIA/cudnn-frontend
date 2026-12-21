@@ -462,7 +462,7 @@ def test_the_drafters_call_behind_a_prompt_pass_its_table_and_its_plans():
         "draft.norm_quantize": "torch_ref.add_norm_quantize",
         "draft.attention.prepare": "torch_ref.attention_prepare",
     }
-    assert set(keys.values()) <= {rows[-1].key for rows in drafter.provider_table.values()} and len(providers.KEYS) == 36, "no key is new to the closed list"
+    assert set(keys.values()) <= {rows[-1].key for rows in drafter.provider_table.values()} and len(providers.KEYS) == 37, "no key is new to the closed list"
 
     # a plan of the call: the same rows whatever the stack, the class, the widths and the rows of the call
     built = {
