@@ -331,6 +331,7 @@ keeps the chain's calls and the line says so.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -4272,7 +4273,10 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         f"behind {asked:,} prompt tokens the state of {mine_fed} stands at {mine.position:,} on token {mine.kept} of its state, {theirs_fed}' at "
         f"{theirs.position:,} on token {theirs.kept}    {_verdict(position_ok)}",
     )
-    pairs = [(a, b, f"layer {i}") for i, (own, other) in enumerate(zip(mine.standing, theirs.standing)) for a, b in zip(own, other)]
+    pairs = []  # every layer of the model and every tensor either side stands on: one that a side does not hand over is ``None`` and fails the line
+    for i in range(max(layers, len(mine.standing), len(theirs.standing))):
+        own, other = (side.standing[i] if i < len(side.standing) else () for side in (mine, theirs))
+        pairs += [(a, b, f"layer {i}") for a, b in itertools.zip_longest(own, other)] or [(None, None, f"layer {i}")]
     state_ok, text = _alike(
         pairs, f"what the {layers} layers stand on behind the prompt (states, history taps, cached keys and values up to the position)", on_kernels
     )
