@@ -27,6 +27,7 @@ pytestmark = [pytest.mark.L0]
 # --------------------------------------------------------------------------- the shared module: one field block, one map, two budgets
 
 
+@pytest.mark.cpu_only_test
 def test_the_two_arch_budgets_are_the_three_numbers_that_differ():
     assert c0.SM100_ARCH == fam.D128FamilyArch(
         name="SM100", smem_usable_bytes=227 * 1024, smem_fixed_overhead=2 * 1024, tmem_total_cols=512, tmem_exclusive_alloc=False
@@ -38,6 +39,7 @@ def test_the_two_arch_budgets_are_the_three_numbers_that_differ():
     assert c0.SM100_ARCH.smem_usable_bytes == c0._SM100_MAX_DYN_SMEM
 
 
+@pytest.mark.cpu_only_test
 def test_both_cfg_lineages_inherit_the_one_small_tile_field_block_at_its_off_defaults():
     names = [f.name for f in dataclasses.fields(fam.D128FamilySmallTileFields)]
     assert names == [
@@ -65,6 +67,7 @@ def test_both_cfg_lineages_inherit_the_one_small_tile_field_block_at_its_off_def
             assert getattr(inst, n) == getattr(off, n), (cls, n)
 
 
+@pytest.mark.cpu_only_test
 def test_the_rubin_tmem_map_is_the_shared_formula_at_576_and_the_sm100_one_at_512():
     cfg7 = c7.make_cfg_d32(TP(d_flavor=32, cta_mma=1, dtype_qkv=2))[0]
     lay7 = c7.d128_family_tmem_layout(cfg7)
@@ -103,6 +106,7 @@ _SM100_BUDGET_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("geom, want", _SM100_BUDGET_ROWS, ids=[f"d{d}_t{tn}_{'pair' if p else 'obe'}_cga{c}" for (d, tn, p, c), _ in _SM100_BUDGET_ROWS])
 def test_sm100_resident_and_ring_budgets_are_the_audit_table(geom, want):
     d, tile_n, pair, cga = geom
@@ -116,6 +120,7 @@ def test_sm100_resident_and_ring_budgets_are_the_audit_table(geom, want):
     assert rubin >= tiles
 
 
+@pytest.mark.cpu_only_test
 def test_the_sm100_budget_is_not_the_rubin_budget():
     """The one row the whole SM100 port turns on: D 64 @128 cga1 holds 128 / 384 bias columns on Rubin and NOTHING on SM100."""
     assert c7.sm107_bias_resident_s_kv_max(64, 1) == 128 and c7.sm107_bias_resident_s_kv_max(64, 1, pair=True) == 384
@@ -136,6 +141,7 @@ def _cfg(**kw):
     return c0.MAKE_CFG[kw["d_flavor"]](TP(**kw))[0]
 
 
+@pytest.mark.cpu_only_test
 def test_the_small_tile_forms_build_with_the_sm100_geometry():
     cfg = _cfg(d_flavor=32, cta_mma=1, dtype_qkv=2, bias_mode=1, n_chunk=4, kv_mask_form=1)
     assert isinstance(cfg, c0.CfgD32) and (cfg.TILE_K, cfg.TILE_O, cfg.TILE_N, cfg.STAGES_KV, cfg.QO_ALIAS) == (32, 32, 128, 4, 0)
@@ -170,6 +176,7 @@ def test_the_small_tile_forms_build_with_the_sm100_geometry():
     assert fam.d128_family_tmem_layout(wg3, total_cols=512).O_OFF == (192, 256, 320)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw, match",
     [
@@ -224,6 +231,7 @@ def test_rubin_only_and_off_domain_geometries_decline_typed_on_sm100(kw, match):
         _cfg(**kw)
 
 
+@pytest.mark.cpu_only_test
 def test_a_576_column_or_exclusive_or_oversized_geometry_is_a_message_naming_the_sm100_figure():
     """The acceptance line: the Rubin geometries the SM100 port must refuse raise with the SM100 number in the message."""
     cfg = _cfg(d_flavor=32, cta_mma=1, dtype_qkv=2, tile_n=64, s_slots=2)
@@ -246,6 +254,7 @@ def test_a_576_column_or_exclusive_or_oversized_geometry_is_a_message_naming_the
 # --------------------------------------------------------------------------- the plain records and the Rubin configs are untouched
 
 
+@pytest.mark.cpu_only_test
 def test_the_plain_d64_record_keeps_its_own_path_and_geometry():
     """No small-tile field set = make_cfg_d64's own path: the aliased cga1 build, 4 stages, the CfgD128 register defaults -- the renderings
     the committed sm_100a records pin.  A small-tile field routes to the factory, whose record is NOT the plain one (no alias)."""
@@ -261,6 +270,7 @@ def test_the_plain_d64_record_keeps_its_own_path_and_geometry():
     assert 32 in c0.MAKE_CFG and c0.MAKE_CFG[32] is c0.make_cfg_d32
 
 
+@pytest.mark.cpu_only_test
 def test_the_rubin_wrappers_are_the_shared_arithmetic_at_the_rubin_budget():
     for d, cga, pair in ((32, 1, False), (32, 1, True), (64, 1, False), (64, 2, False), (64, 1, True), (128, 2, False)):
         want = fam.bias_resident_tiles(c7.SM107_ARCH, d, cga, stages_kv=c7._stages_kv_d128(2, cga, mxfp8=False, tile_k=d), tile_m=128, pair=pair)
@@ -301,6 +311,7 @@ def _sm100_facts(d, *, s=256, b=2, h=4, **kw):
     return SdpaGraphFacts(**base)
 
 
+@pytest.mark.cpu_only_test
 def test_the_sm100_row_serves_the_32_wide_tile_on_the_dense_leg_and_walks_past_it_otherwise():
     """The row's claim (Rule S2: the tracker's SM100 d32 column): D <= 32 on the dense leg selects (32, 32) at cga1; THD / paged / the score
     outputs / split-KV / PackGQA / a cga2 request walk past it onto the native d64 flavor -- the route a d <= 32 graph took before the tile."""

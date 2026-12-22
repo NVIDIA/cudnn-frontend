@@ -16,7 +16,7 @@ from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm80
 from cudnn.sdpa.fwd import engines as forward
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 DATA_ROLES = ("q", "k", "v", "o", "do", "dq", "dk", "dv")
 
 
@@ -102,7 +102,8 @@ def test_wide_forward_admission_keeps_backward_boundary(d, dv, thd):
     assert api.check_support()
     assert (api.kernel_tile_m, api.kernel_tile_n, api.kernel_num_warps) == (32, 16, 4)
     assert _mismatch("fwd", facts) is None
-    assert _mismatch("bwd", _facts("bwd", descs, thd=thd)) is not None
+    # The backward's wide body takes the same pairs: D_QK up to 576, D_V up to 512, in either order.
+    assert (_mismatch("bwd", _facts("bwd", descs, thd=thd)) is None) == (dv <= 512 and d <= 576)
 
 
 @pytest.mark.parametrize("tile_m,tile_n", [(64, None), (128, None), (None, 32), (None, 64)])

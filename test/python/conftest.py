@@ -82,6 +82,7 @@ def _cudart_call(fn, *args):
 
 _TEST_TIMEOUT_S = float(os.environ.get("CUDNN_TEST_TIMEOUT", "1500"))
 _xdist_controller = False
+_host_only = False
 _stderr_fd = None  # dup of the real stderr, taken while pytest's capture is suspended
 
 # Per-worker journal of started/finished tests, off unless CUDNN_TEST_TRACE_DIR
@@ -237,7 +238,7 @@ def pytest_runtest_logfinish(nodeid, location):
         return  # only replays worker reports; ran no CUDA work of its own
     # The probe blocks on any kernel the test left running, so it runs with the
     # watchdog still armed; disarm only once it has returned.
-    error = _dead_cuda_context()
+    error = None if _host_only else _dead_cuda_context()
     faulthandler.cancel_dump_traceback_later()
     if error is None:
         _trace("ok    ", nodeid)
@@ -499,8 +500,10 @@ def pytest_collection_modifyitems(config, items):
     # called last-registered-first and that impl carries no tryfirst; tryfirst makes the order explicit on every pytest
     # (pinned by test_tiers.py).  The JAX skip markers are order-independent.
     _require_level_markers(items)
-    _apply_tier_markers(config, items)
     require_host_only_markers(items)
+    if _host_only:
+        return
+    _apply_tier_markers(config, items)
     _select_host_only_tests(config, items)
     _skip_jax_tests_when_xla_cannot_compile(items)
 
@@ -583,6 +586,9 @@ def _is_cuda_oom(exc):
 
 @pytest.fixture(autouse=True)
 def _gpu_memory_gate(request):
+    if _host_only:
+        yield
+        return
     if _under_xdist():
         _wait_for_free_gpu_memory(request.node.name)
     yield
@@ -607,7 +613,7 @@ def _compiled_cache_dir_unchanged():
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
     outcome = yield
-    if not _under_xdist() or outcome.excinfo is None or not _is_cuda_oom(outcome.excinfo[1]):
+    if _host_only or not _under_xdist() or outcome.excinfo is None or not _is_cuda_oom(outcome.excinfo[1]):
         return
     # OOM under xdist is usually transient sibling-worker pressure, not a
     # property of this test: release our cache, wait for the device, retry once.
@@ -624,6 +630,9 @@ def pytest_runtest_call(item):
 # =================== Fixtures =====================
 @pytest.fixture(scope="session", autouse=True)
 def cudnn_handle():
+    if _host_only:
+        yield None
+        return
     try:
         _ = cudnn.backend_version()
     except Exception:
@@ -642,13 +651,23 @@ def cudnn_handle():
 
 # =================== PyTest Hooks =====================
 
+def pytest_ignore_collect(collection_path, config):
+    # GPU modules can allocate tensors at import, before pytest applies -m.
+    if _host_only and collection_path.match("test_*.py") and b"pytest.mark.cpu_only_test" not in collection_path.read_bytes():
+        return True
+
+
 def pytest_configure(config):
-    global _xdist_controller, _stderr_fd, _FROST_RUN_ID, _FROST_ROUTING_DIR
+    global _host_only, _xdist_controller, _stderr_fd, _FROST_RUN_ID, _FROST_ROUTING_DIR
     _drop_inherited_worker_identity(config)  # idempotent: pytest_cmdline_main is firstresult, a plugin answering it first skips the call there
     _xdist_controller = not _is_xdist_worker() and bool(getattr(config.option, "tx", None))
     _stderr_fd = os.dup(sys.__stderr__.fileno())
     _FROST_RUN_ID = _frost_routing_run_id()
     _FROST_ROUTING_DIR = _frost_routing_dir(_FROST_RUN_ID)
+    _host_only = config.option.markexpr in ("cpu_only_test", "L0 and cpu_only_test")
+    if _host_only:
+        print(f"Test run id: {_FROST_RUN_ID}")
+        return
     if _shared_gpu() and not _xdist_controller:
         _log_to_real_stderr("[mem-gate] armed by CUDNN_TEST_SHARED_GPU=1: other pytest processes share this GPU")
 

@@ -10,9 +10,10 @@ from types import SimpleNamespace
 def build_launch(module, device_index, h, h_kv, n_seq, swa_window, prefix_dtypes, sink_dtype, dimensions=None):
     """Cache only the artifact and immutable host contract, never caller storage."""
     from cudnn import _pybind_module
+    from cudnn.frost.compiled_cache import memo_device
     from .kernels.sm80.prepared_host import compile_thd_host
 
-    artifact, fn = compile_thd_host(module, h, h_kv, n_seq, swa_window, prefix_dtypes, sink_dtype, dimensions=dimensions)
+    artifact, fn = compile_thd_host(module, h, h_kv, n_seq, swa_window, prefix_dtypes, sink_dtype, dimensions=dimensions, device_key=memo_device())
     params = module.PARAMS
     spec = SimpleNamespace(
         artifact=artifact,

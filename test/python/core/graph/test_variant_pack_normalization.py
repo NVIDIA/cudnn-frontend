@@ -394,6 +394,81 @@ def test_a_buffer_of_the_declared_width_is_read_as_the_declared_dtype():
 
 
 @pytest.mark.L0
+def test_a_producer_whose_elements_are_not_whole_bytes_is_counted_packed_and_never_re_described():
+    """The native reader counts the whole bytes a producer's packed bits fill, and a producer whose element is not a
+    whole number of bytes is never read as the declaration, however many elements it has; a count that does not fit
+    holds nothing.  Metadata only: nothing is launched."""
+    from cudnn import _pybind_module as native_mod
+
+    shape, strides = [2, 2, 64, 128], [16384, 8192, 128, 1]
+    need = 4 * 2 * 2 * 64 * 128
+    layout = native_mod.DeclaredLayout(1)
+    layout.set(0, shape, strides, 4, 2, 32, 1)  # float32
+    ptr = torch.zeros(shape, device="cuda").data_ptr()
+
+    def read(count, code, bits, steps=()):
+        pack = native_mod.VariantPackNative(1)
+        assert pack.read_from({1: native_mod.make_operand_buffer(ptr, [count], code, bits, 0, list(steps))}, [1]) == []
+        return pack
+
+    for code, bits, count, held in (
+        (17, 4, need, need // 2),  # the declaration's bytes as elements: half the bytes
+        (17, 4, 2 * need, need),
+        (17, 4, need + 1, need // 2),
+        (2, 12, need // 2, 3 * need // 4),
+        (2, 12, need, 3 * need // 2),
+        (6, 1, need, need // 8),
+        (2, 6, need, 3 * need // 4),
+        (2, 0, need, 0),
+        (0, 31, need // 4, 31 * need // 32),  # as many elements as the declaration, a bit short each
+        (0, 25, need // 4, 25 * need // 32),
+    ):
+        for steps in ((), (1,)):
+            pack = read(count, code, bits, steps)
+            assert pack.observed_bytes(0) == held, (code, bits, count)
+            assert pack.describe_from(layout, []) == [] and list(pack.shape(0)) == [count] and pack.dtype(0) == (code, bits)
+            pack.override_operand(0, shape, strides, 2, 32, 1)
+            assert pack.dtype(0) == (code, bits)  # the override's extents, never its dtype
+    for code, bits, count in ((1, 8, need), (2, 32, need // 4), (1, 16, need // 2)):  # whole bytes, enough of them
+        pack = read(count, code, bits)
+        assert pack.observed_bytes(0) == need and pack.describe_from(layout, []) == [0]
+        assert list(pack.shape(0)) == shape and pack.dtype(0) == (2, 32)
+    for code, bits, count in ((1, 8, need - 1), (2, 32, need // 4 - 1)):
+        pack = read(count, code, bits)
+        assert pack.observed_bytes(0) < need and pack.describe_from(layout, []) == []
+    for bits in (25, 31):  # the declared extents at almost the declared width: never the declared dtype
+        pack = native_mod.VariantPackNative(1)
+        pack.read_from({1: native_mod.make_operand_buffer(ptr, shape, 0, bits, 0)}, [1])
+        assert pack.observed_bytes(0) == bits * need // 32 and pack.describe_from(layout, []) == [] and pack.dtype(0) == (0, bits)
+        pack.override_operand(0, shape, strides, 2, 32, 1)
+        assert pack.dtype(0) == (0, bits)
+    for extents, steps, held in (
+        ([2, need], [2 * need - 1, 0], 8 * need),  # two elements a long way apart, each expanded: not the bytes between
+        ([2, 2], [-1, 3], 16),
+        ([-1, need // 4], [need // 4, 1], 0),  # a negative extent holds nothing
+    ):
+        pack = native_mod.VariantPackNative(1)
+        pack.read_from({1: native_mod.make_operand_buffer(ptr, extents, 2, 32, 0, steps)}, [1])
+        assert pack.observed_bytes(0) == held and pack.describe_from(layout, []) == [] and list(pack.shape(0)) == extents
+    short = torch.zeros(need // 8, device="cuda")  # half the bytes
+    pack = native_mod.VariantPackNative(1)
+    pack.read_from({1: short}, [1])
+    pack.override_operand(0, shape, strides, 2, 32, 1)  # described as the declaration by an override
+    again = native_mod.VariantPackNative(1)
+    again.read_from({1: pack.operand(0, 0)}, [1])  # the pack's own view of it, bound again
+    assert list(again.shape(0)) == shape and again.observed_bytes(0) == need // 2
+    empty = native_mod.DeclaredLayout(1)
+    empty.set(0, [0, 64], [64, 1], 4, 2, 32, 1)
+    pack = native_mod.VariantPackNative(1)
+    pack.read_from({1: torch.zeros(0, device="cuda")}, [1])
+    assert pack.describe_from(empty, []) == [0] and list(pack.shape(0)) == [0, 64]  # an empty buffer for an empty declaration
+    pack = read(2**62, 2, 32)  # 2**64 bytes
+    assert pack.observed_bytes(0) == 0 and pack.describe_from(layout, []) == [] and pack.dtype(0) == (2, 32)
+    assert native_mod.read_buffer_extent(native_mod.make_operand_buffer(ptr, [need], 17, 4, 0)) == (ptr, need // 2)
+    assert native_mod.read_buffer_extent(native_mod.make_operand_buffer(ptr, [2**62], 2, 32, 0)) == (ptr, 0)
+
+
+@pytest.mark.L0
 def test_storage_geometry_packs_fp4_two_per_slot():
     from cudnn.graph_types import storage_geometry as _storage_geometry
 
@@ -416,8 +491,8 @@ def test_a_bare_address_for_an_fp4_tensor_is_lent_the_storage_geometry():
     g = cudnn.pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     a = g.tensor(name="a", dim=[1, 256, 256], stride=[65536, 256, 1], data_type=cudnn.data_type.FP4_E2M1)
     b = g.tensor(name="b", dim=[1, 256, 512], stride=[131072, 1, 256], data_type=cudnn.data_type.FP4_E2M1)
-    _, ta = g._describe(0x1000, a.get_uid())
-    _, tb = g._describe(0x2000, b.get_uid())
+    _, ta, _ = g._describe(0x1000, a.get_uid())
+    _, tb, _ = g._describe(0x2000, b.get_uid())
     assert (tuple(ta.dim), tuple(ta.stride)) == ((1, 256, 128), (32768, 128, 1))
     assert (tuple(tb.dim), tuple(tb.stride)) == ((1, 128, 512), (65536, 1, 128))
 

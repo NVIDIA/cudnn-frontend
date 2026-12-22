@@ -45,6 +45,11 @@ _CUTEDSL_REQUIREMENT = cutedsl_requirement_error("qsa_select_forward")  # None a
 needs_dsl_floor = pytest.mark.skipif(_CUTEDSL_REQUIREMENT is not None, reason=str(_CUTEDSL_REQUIREMENT))
 
 
+def _e4m3_tol():
+    # Hopper native FP8 WGMMA uses reduced internal accumulation precision (higher than fp16, lower than fp32).
+    return 5e-3 if _cc() == (9, 0) else 1e-4
+
+
 def _cu(lengths, device):
     return torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
 
@@ -493,6 +498,8 @@ def test_qsa_select_thd_tails_and_chunked_prefill():
     lengths, pos0 = [5, 2051, 133], [0, 0, 1024]
     n_blocks = [(p + n) // QSA_BLOCK_SIZE for p, n in zip(pos0, lengths)]
     qi, kbar, cu = _inputs(lengths, max(n_blocks), device, seed=7)
+    for s, n_done in enumerate(n_blocks):
+        kbar[s, n_done:] = float("nan")
     q_pos0 = torch.tensor(pos0, dtype=torch.int32, device=device)
 
     result = qsa_select_forward(qi, kbar, cu, q_pos0=q_pos0, n_blocks_per_seq=n_blocks, max_seqlen_q=max(lengths))
@@ -567,32 +574,76 @@ def test_qsa_select_constant_weight_matches_explicit_w_and_reads_a_strided_slab(
 
 
 @needs_dsl_floor
-@pytest.mark.skipif(_cc() != (9, 0), reason="the SM90 scorer reads kbar without TMA, so any element alignment is admitted")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, _E4M3])
-@pytest.mark.parametrize("shift", ["one_element", "four_bytes"])
-def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_is_bitwise_the_aligned_selection(dtype, shift):
-    """A contiguous kbar that does not start on a 16-byte boundary selects bitwise what the aligned copy selects."""
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 scorer dispatch between WGMMA and warp-MMA fallback")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, _E4M3])
+def test_qsa_select_sm90_scorer_dispatch_matches_reference(dtype):
+    """SM90 unaligned kbar fallback and the max_seqlen_q 15/16 dispatch boundary match the fp64 reference."""
     device = torch.device("cuda")
+    # max_seqlen_q = 15 (aligned warp-MMA fallback) vs 16 (WGMMA) on the same leading sequence
+    qi_b, kbar_b, cu_b = _inputs([15, 16], 4, device, seed=19)
+    qi_b, kbar_b = qi_b.to(dtype), kbar_b.to(dtype)
+    short_out = qsa_select_forward(qi_b[:15], kbar_b[:1], cu_b[:2], top_k=1)
+    batched_out = qsa_select_forward(qi_b, kbar_b, cu_b, top_k=1)
+    torch.cuda.synchronize()
+    ref_short = _qsa_reference(qi_b[:15], kbar_b[:1], cu_b[:2], None, QSA_BLOCK_SIZE, _D**-0.5)
+    ref_batched = _qsa_reference(qi_b, kbar_b, cu_b, None, QSA_BLOCK_SIZE, _D**-0.5)
+    _assert_selection(short_out["block_ids"], short_out["scores"], ref_short, 1, tie_tol=1e-4)
+    _assert_selection(batched_out["block_ids"], batched_out["scores"], ref_batched, 1, tie_tol=_e4m3_tol() if dtype == _E4M3 else 1e-4)
+
+    # unaligned kbar falls back to warp-MMA even when max_seqlen_q >= 16
+    if dtype == torch.float16:
+        return
     lengths, n_blocks = [900, 333], 240
     qi, kbar, cu = _inputs(lengths, n_blocks, device, seed=17)
     qi, kbar = qi.to(dtype), kbar.to(dtype)
-    pad = 1 if shift == "one_element" else 4 // kbar.element_size()
-    storage = torch.empty(kbar.numel() + pad, dtype=dtype, device=device)
-    shifted = storage[pad:].view(kbar.shape)
-    shifted.copy_(kbar)
-    assert shifted.is_contiguous() and shifted.data_ptr() % 16 != 0
-
     aligned = qsa_select_forward(qi, kbar, cu, top_k=64)
-    unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
-    torch.cuda.synchronize()
-    # Slot order is unspecified: pair each score with its block id before comparing bytes.
-    for out in (aligned, unaligned):
-        out["block_ids"], order = torch.sort(out["block_ids"], dim=-1)
-        out["scores"] = torch.gather(out["scores"], -1, order)
-    assert torch.equal(aligned["block_ids"], unaligned["block_ids"])
-    assert torch.equal(aligned["scores"].view(torch.int32), unaligned["scores"].view(torch.int32))
     ref = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=1e-3)
+    for shift in ("one_element", "four_bytes"):
+        pad = 1 if shift == "one_element" else 4 // kbar.element_size()
+        storage = torch.empty(kbar.numel() + pad, dtype=dtype, device=device)
+        shifted = storage[pad:].view(kbar.shape)
+        shifted.copy_(kbar)
+        assert shifted.is_contiguous() and shifted.data_ptr() % 16 != 0
+        unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
+        torch.cuda.synchronize()
+        _assert_selection(unaligned["block_ids"], unaligned["scores"], ref, 64, tie_tol=1e-4)
+    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=_e4m3_tol() if dtype == _E4M3 else 1e-4)
+
+
+@needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 WGMMA scorer")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, _E4M3])
+@pytest.mark.parametrize("prefix,n", [(65536, 128), (32643, 129)], ids=["64k_prefix", "one_key_tail"])
+def test_qsa_select_sm90_chunk_is_bitwise_stable_across_key_splits(dtype, prefix, n):
+    """A longer neighbor changes the number of CTAs scoring the first sequence."""
+    from cudnn import DSA
+    from determinism_utils import assert_bitwise, assert_replays
+
+    device = torch.device("cuda")
+    # In the second case only the last query sees the lone key in the final tile.
+    blocks = (prefix + n) // QSA_BLOCK_SIZE
+    qi, kbar, cu = _inputs([n, 517], blocks, device, seed=31)
+    qi, kbar = qi.to(dtype), kbar.to(dtype)
+    pos = torch.tensor([prefix, 0], dtype=torch.int32, device=device)
+    cu_k = torch.arange(3, dtype=torch.int32, device=device) * blocks
+    offsets, size = DSA.compress_topk_cand_buffer_size_thd(cu, cu_k, QSA_BLOCK_SIZE, pos)
+    first_size = int(offsets[1])
+
+    def run(batch):
+        cand = torch.full((first_size if batch == 1 else size,), torch.nan, device=device, dtype=torch.float32)
+        ids, scores = qsa_select_forward(
+            qi[:n] if batch == 1 else qi, kbar[:batch], cu[: batch + 1], q_pos0=pos[:batch], cand_buffer=cand, cand_batch_offsets=offsets[: batch + 1]
+        )
+        # Slot order is unspecified. Compare every candidate and keep each selected score paired with its id.
+        ids, order = ids[:n].sort(dim=-1)
+        return {"candidates": cand[:first_size], "ids": ids, "scores": scores[:n].gather(-1, order)}
+
+    single = assert_replays(lambda: run(1))
+    assert_bitwise(run(2), single, "packed chunk")
+    ref = _qsa_reference(qi[:n], kbar[:1], cu[:2], pos[:1], QSA_BLOCK_SIZE, _D**-0.5)
+    tol = _e4m3_tol() if dtype == _E4M3 else 1e-4
+    torch.testing.assert_close(single["candidates"].double(), ref[ref.isfinite()], atol=tol, rtol=tol)
+    _assert_selection(single["ids"], single["scores"], ref, QSA_TOP_K, tie_tol=tol)
 
 
 @needs_dsl_floor
@@ -816,7 +867,7 @@ def test_qsa_select_e4m3_cache_takes_a_precomputed_scale_prefix():
     assert torch.equal(torch.sort(given["block_ids"], dim=-1).values, torch.sort(per_call["block_ids"], dim=-1).values)
     assert torch.equal(torch.sort(given["scores"], dim=-1).values, torch.sort(per_call["scores"], dim=-1).values)
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(given["block_ids"], given["scores"], ref, QSA_TOP_K)
+    _assert_selection(given["block_ids"], given["scores"], ref, QSA_TOP_K, tie_tol=_e4m3_tol())
 
 
 @needs_dsl_floor
@@ -841,11 +892,11 @@ def test_qsa_select_e4m3_cache_matches_the_fp64_reference_on_the_e4m3_values(n_b
     torch.cuda.synchronize()
 
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(fp8["block_ids"], fp8["scores"], ref, QSA_TOP_K)
+    tol = _e4m3_tol()
+    _assert_selection(fp8["block_ids"], fp8["scores"], ref, QSA_TOP_K, tie_tol=tol)
     _assert_selection(upcast["block_ids"], upcast["scores"], ref, QSA_TOP_K)
     visible = torch.isfinite(ref).sum(dim=-1)
     assert torch.equal((fp8["block_ids"] >= 0).sum(dim=-1), visible.clamp(max=QSA_TOP_K))
-    # the two kernels agree up to ties: an id in exactly one of the two sets lies within 1e-4 of the row's k-th reference score
     m8, m16 = _membership(fp8["block_ids"], n_blocks), _membership(upcast["block_ids"], n_blocks)
     differs = m8 ^ m16
     if bool(differs.any()):
@@ -853,7 +904,7 @@ def test_qsa_select_e4m3_cache_matches_the_fp64_reference_on_the_e4m3_values(n_b
         topk = torch.topk(ref, k_eff, dim=-1).values
         kth = torch.where(torch.isfinite(topk), topk, torch.full_like(topk, float("inf"))).min(dim=-1).values
         assert bool(
-            ((ref - kth[:, None]).abs()[differs] <= 1e-4).all()
+            ((ref - kth[:, None]).abs()[differs] <= tol).all()
         ), f"{int(differs.sum())} ids differ between the e4m3 and the upcast-bf16 kernels beyond a tie"
 
 
@@ -869,13 +920,15 @@ def test_qsa_select_e4m3_cache_thd_tails_and_chunked_prefill():
     n_blocks = [(p + n) // QSA_BLOCK_SIZE for p, n in zip(pos0, lengths)]
     qi, kbar, cu = _inputs(lengths, max(n_blocks), device, seed=23)
     q8, k8 = qi.to(_E4M3), kbar.to(_E4M3)
+    for s, n_done in enumerate(n_blocks):
+        k8[s, n_done:] = float("nan")
     q_pos0 = torch.tensor(pos0, dtype=torch.int32, device=device)
 
     result = qsa_select_forward(q8, k8, cu, q_pos0=q_pos0, n_blocks_per_seq=n_blocks, max_seqlen_q=max(lengths))
     torch.cuda.synchronize()
 
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(result["block_ids"], result["scores"], ref, QSA_TOP_K)
+    _assert_selection(result["block_ids"], result["scores"], ref, QSA_TOP_K, tie_tol=_e4m3_tol())
     ids = result["block_ids"]
     assert bool((ids[:3] == -1).all())
     assert torch.equal(ids[3:5, 0], torch.zeros(2, dtype=torch.int32, device=device)) and bool((ids[3:5, 1:] == -1).all())
@@ -914,7 +967,7 @@ def test_qsa_select_e4m3_cache_flips_only_at_the_rank_boundary_against_the_bf16_
     ref16 = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
     ref8 = _qsa_reference(q8, k8, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
     _assert_selection(bf16["block_ids"], bf16["scores"], ref16, QSA_TOP_K)
-    _assert_selection(fp8["block_ids"], fp8["scores"], ref8, QSA_TOP_K)
+    _assert_selection(fp8["block_ids"], fp8["scores"], ref8, QSA_TOP_K, tie_tol=_e4m3_tol())
     sparse = torch.isfinite(ref16).sum(dim=-1) > QSA_TOP_K
     assert int(sparse.sum()) == s_q - (QSA_BLOCK_SIZE * QSA_TOP_K + QSA_BLOCK_SIZE - 1)
     m16, m8 = _membership(bf16["block_ids"], n_blocks)[sparse], _membership(fp8["block_ids"], n_blocks)[sparse]

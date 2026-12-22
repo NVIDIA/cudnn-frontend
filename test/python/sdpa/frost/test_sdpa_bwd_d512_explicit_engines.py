@@ -17,6 +17,7 @@ from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 4), (10, 7)])
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
 @pytest.mark.parametrize("d", [256, 264, 384, 504, 512, 520])
@@ -50,6 +51,7 @@ def test_d512_owners_preserve_admission_and_default_order(cc, dtype, d, profile)
         assert not plans
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name,slot", [(contract.ROLE_SPLIT, 26), (contract.TWO_BY_TWO, 27)])
 def test_d512_explicit_identity_and_no_tile_knobs(name, slot):
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
@@ -61,6 +63,7 @@ def test_d512_explicit_identity_and_no_tile_knobs(name, slot):
     assert not spec.capabilities.delegated
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("enabled", [False, True])
 def test_d512_discovery_keeps_additional_body_opt_in(monkeypatch, enabled):
     if enabled:
@@ -72,7 +75,9 @@ def test_d512_discovery_keeps_additional_body_opt_in(monkeypatch, enabled):
     assert contract.ROLE_SPLIT in offered
     assert (contract.TWO_BY_TWO in offered) == enabled
     facts = SdpaGraphFacts(is_backward=True, b=2, h_q=4, h_kv=4, s_q=256, s_kv=256, d_qk=512, d_v=512, dtype=cudnn.data_type.BFLOAT16, device_cc=(10, 0))
-    assert [p.engine_id for p in heuristics.recommend("A", facts, offered)] == ([20626, 20627] if enabled else [20626])
+    from test_sdpa_bwd_heuristics import _own
+
+    assert [p.engine_id for p in _own(heuristics.recommend("A", facts, offered), (10, 0))] == ([20626, 20627] if enabled else [20626])
 
 
 @requires_dsl

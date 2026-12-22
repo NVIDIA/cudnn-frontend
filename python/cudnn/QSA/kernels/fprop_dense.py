@@ -78,7 +78,6 @@ def frost_qsa_fprop_dense(
     k_desc: cutlass.GridConstant[tmap.TensorMap],
     v_desc: cutlass.GridConstant[tmap.TensorMap],
     o_desc: cutlass.GridConstant[tmap.TensorMap],
-    o32_desc: cutlass.GridConstant[tmap.TensorMap],
     mBitsF: cute.Tensor,  # flat (>= T*nw,) int32, 16-byte aligned with nw % 4 == 0 and nw >= max_chunks * WPC
     mRanges: cute.Tensor,  # (n_tiles, 2) int32
     mMode: cute.Tensor,  # (n_tiles,) int32
@@ -116,7 +115,7 @@ def frost_qsa_fprop_dense(
         n_tiles = n_chunks * TPC
         tile0 = k_begin // TILE_N
 
-        # Contiguous 128 KiB at 1024 B alignment so the epilogue reuses it for 96 KiB SW128B TMA staging.
+        # Contiguous 128 KiB at 1024 B alignment so the epilogue reuses it for 32 KiB SW128B TMA staging.
         qk_smem = cutlass.Array(mma_dtype, (TILE_M + KV_STAGES * TILE_N) * HEAD_DIM, alignment=1024, space=cutlass.AddressSpace.smem)
         v_smem = cutlass.Array(mma_dtype, KV_STAGES * TILE_N * HEAD_DIM, alignment=1024, space=cutlass.AddressSpace.smem)
         tmem_smem = cutlass.Array(Int32, 1, alignment=16, space=cutlass.AddressSpace.smem)
@@ -333,7 +332,7 @@ def frost_qsa_fprop_dense(
             denom = cute.math.max(row_sum, Float32(1e-20))
             rcp = cute.arch.rcp_approx(denom)
 
-            # All QK MMAs complete before o_full arrives, so qk_smem is dead and holds the 96 KiB TMA store buffers.
+            # All QK MMAs complete before o_full arrives, so qk_smem is dead and holds the 32 KiB TMA store buffers.
             wg_warp = wg_tidx // WARP
             lane = wg_tidx % WARP
             warp_row0 = t0 + wg_warp * WARP
@@ -343,24 +342,14 @@ def frost_qsa_fprop_dense(
                 o_raw = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(tmem_base + TMEM_O_OFF + c * TILE_N, Float32), num=TILE_N)
                 nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
                 if warp_row0 < t_total:
-                    o_f32 = vec_scale_pair(o_raw, rcp, TILE_N)
-                    o_f16 = o_f32.to(mma_dtype)
+                    o_f16 = vec_scale_pair(o_raw, rcp, TILE_N).to(mma_dtype)
                     stage = c & 1
                     if c >= 2:
                         nvvm.cp_async_bulk_wait_group(1, read=True)
                         nvvm.bar_warp_sync(cute.arch.FULL_MASK)
-                    s32_half_off = (stage * 4 + wg_warp) * (WARP * TILE_N * 2)
-                    s16_half_off = 2 * WG * TILE_N * 2 + (stage * 4 + wg_warp) * (WARP * TILE_N)
-                    s32_smem = qk_smem.subview(s32_half_off)
+                    s16_half_off = (stage * 4 + wg_warp) * (WARP * TILE_N)
                     s16_smem = qk_smem.subview(s16_half_off)
-                    s32_ptr = Pointer(s32_smem.data_ptr(), dtype=Float32)
                     s16_ptr = Pointer(s16_smem.data_ptr(), dtype=mma_dtype)
-                    for box in cutlass.range_constexpr(2):
-                        box_ptr = s32_ptr + box * (WARP * 32)
-                        for v in cutlass.range_constexpr(8):
-                            base_i = box * 32 + v * 4
-                            vec4 = cutlass.Vector.from_elements((o_f32[base_i], o_f32[base_i + 1], o_f32[base_i + 2], o_f32[base_i + 3]), Float32)
-                            (box_ptr + lane * 32 + (v ^ sw) * 4).store(vec4, alignment=16)
                     for v in cutlass.range_constexpr(8):
                         base_i = v * 8
                         vec8 = cutlass.Vector.from_elements(
@@ -380,10 +369,6 @@ def frost_qsa_fprop_dense(
                     nvvm.fence_proxy("async.shared", space="cta")
                     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
                     if nvvm.elect_sync():
-                        nvvm.cp_async_bulk_tensor_global_shared_cta(o32_desc.get_ptr(), s32_smem, [head * HEAD_DIM + c * TILE_N, warp_row0])
-                        nvvm.cp_async_bulk_tensor_global_shared_cta(
-                            o32_desc.get_ptr(), qk_smem.subview(s32_half_off + WARP * 64), [head * HEAD_DIM + c * TILE_N + 32, warp_row0]
-                        )
                         nvvm.cp_async_bulk_tensor_global_shared_cta(o_desc.get_ptr(), s16_smem, [head * HEAD_DIM + c * TILE_N, warp_row0])
                         nvvm.cp_async_bulk_commit_group()
             if warp_row0 < t_total:
@@ -396,7 +381,7 @@ def frost_qsa_fprop_dense(
                 mLSEF[Int64(head) * Int64(t_total) + row] = lse
 
 
-frost_qsa_fprop_dense.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_dense.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -409,7 +394,6 @@ def _attn_launch(
     mMode,
     mOrder,
     mOF,
-    mO32F,
     mLSEF,
     scale: Float32,
     nw: Int32,
@@ -458,21 +442,11 @@ def _attn_launch(
         swizzle=tmap.TensorMapSwizzle.s128b,
         l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
     )
-    o32_desc = tmap.create_tensor_map_tiled(
-        global_address=mO32F.iterator.toint(),
-        dtype=Float32,
-        global_dims=(n_heads * HEAD_DIM, t_total),
-        global_strides=(row_elems * 4 // 16,),
-        box_dims=(32, WARP),
-        swizzle=tmap.TensorMapSwizzle.s128b,
-        l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
-    )
     frost_qsa_fprop_dense(
         q_desc,
         k_desc,
         v_desc,
         o_desc,
-        o32_desc,
         mBitsF,
         mRanges,
         mMode,
@@ -514,7 +488,6 @@ def compile_kernel(hq, hkv, arch):
         flat(Int32, tiles),
         flat(Int32, tiles),
         flat(cutlass.BFloat16, total * hq * 256),
-        flat(Float32, total * hq * 256),
         flat(Float32, total * hq),
         Float32(1),
         Int32(1),

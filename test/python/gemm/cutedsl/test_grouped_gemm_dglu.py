@@ -89,6 +89,7 @@ def _apply_grouped_gemm_cfg_overrides(cfg, cfg_overrides=None):
     return cfg
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_dglu_blockscaled_discrete_records_pointer_streams(monkeypatch):
     from cudnn.gemm.cutedsl.grouped.dglu._blockscaled_api import GroupedGemmDgluBlockScaledAPI
@@ -142,6 +143,7 @@ def test_grouped_gemm_dglu_blockscaled_discrete_records_pointer_streams(monkeypa
     assert recorded == [(b_ptrs, stream), (sfb_ptrs, stream)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_cudnn_all_excludes_module_implementation_helpers():
     unexpected_names = {
@@ -2985,6 +2987,38 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=42)
+@pytest.mark.parametrize("act_func", ["dswiglu", "dgeglu", "dsituglu"])
+def test_grouped_gemm_dglu_h_cached_width(request, monkeypatch, act_func):
+    """A dynamic interleaved plan must reject N=192 even after a valid N=256 call."""
+    _skip_unless_h_supported()
+    if torch.cuda.get_device_capability() == (10, 7) and act_func != "dswiglu":
+        pytest.skip("SM107 h requires dswiglu")
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+
+    launches = []
+
+    def record_compile(api):
+        api._implementation._compiled_kernel = lambda **kwargs: launches.append(kwargs)
+
+    monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1")
+    monkeypatch.setattr(dglu_api, "_cache_of_GroupedGemmDgluSm100Objects", {})
+    monkeypatch.setattr(dglu_api, "_dglu_wrapper_memo", {})
+    monkeypatch.setattr(dglu_api.GroupedGemmDgluSm100, "compile", record_compile)
+
+    def run(n):
+        case = _build_dglu_case(request, *_DGLU_FP8_ARGS, overrides={"n": n, "k": 256, "group_m_list": [256]})
+        _run_dglu_case(case, act_func=act_func, generate_h=True)
+
+    run(256)
+    with pytest.raises(ValueError, match="divisible by 128"):
+        run(192)
+    run(128)
+    assert [call["b_tensor"].shape[0] for call in launches] == [256, 128]
+    assert len(dglu_api._cache_of_GroupedGemmDgluSm100Objects) == 1
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=43)
 def test_grouped_gemm_dglu_h_rejections(request):
     """Invalid h requests raise ValueError: at check_support, at execute when the h tensors do not match the plan, and
@@ -3036,7 +3070,8 @@ def test_grouped_gemm_dglu_h_rejections(request):
 
     rejected("together", sample_sfh_col=None)
     rejected("together", sample_h=None)
-    rejected("dswiglu", act_func="dgeglu")
+    if torch.cuda.get_device_capability() == (10, 7):
+        rejected("dswiglu", act_func="dgeglu")
     rejected("h dtype", sample_h=tensors["h_tensor"].view(torch.float8_e5m2))
     rejected("h", sample_h=tensors["h_tensor"][:, : n // 2])
     rejected("SFH_col", sample_sfh_col=tensors["sfh_col_tensor"][: rows * n // 64])
@@ -3076,11 +3111,18 @@ def test_grouped_gemm_dglu_h_rejections(request):
     ]:
         with pytest.raises(ValueError, match=match):
             api.execute(**{**tensors, **overrides}, workspace=ws(api))
+    # Both widths are aligned, but C must have exactly twice the current weight N.
+    for layout in ("interleaved_32", "gate_then_up"):
+        api = make_api(glu_layout=layout)
+        assert api.check_support()
+        api._implementation._compiled_kernel = lambda **kwargs: launches.append(kwargs)
+        with pytest.raises(ValueError, match="C width"):
+            api.execute(**{**tensors, "b_tensor": tensors["b_tensor"][: n - 128]}, workspace=ws(api))
     assert len(launches) == 1, "a malformed h buffer reached the launch"
 
-    # The wrapper: an h request the kernel cannot serve.
-    with pytest.raises(ValueError, match="dswiglu"):
-        _run_dglu_case(case, act_func="dgeglu", generate_h=True)
+    if torch.cuda.get_device_capability() == (10, 7):
+        with pytest.raises(ValueError, match="dswiglu"):
+            _run_dglu_case(case, act_func="dgeglu", generate_h=True)
 
     # The BF16 backend has no h output, in the class API or the wrapper.
     problem = make_grouped_gemm_dglu_bf16_problem(discrete=False, b_major="k")

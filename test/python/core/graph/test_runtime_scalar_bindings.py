@@ -157,6 +157,7 @@ def test_payload_without_scalar_ownership_rejects_a_scalar_binding(mode):
         cudnn.destroy_handle(handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "code,bits,payload",
     [
@@ -232,6 +233,7 @@ def test_node_internal_scalar_ignores_a_stray_caller_key(mode, serialized):
         cudnn.destroy_handle(handle)
 
 
+@pytest.mark.cpu_only_test
 def test_unread_scalar_override_is_not_replaced_with_default():
     native = cudnn._pybind_module
     schema = native._OrderedBindingSchema([31], native.DeclaredLayout(1), True, {31: (2, 32, struct.pack("=f", 2))})

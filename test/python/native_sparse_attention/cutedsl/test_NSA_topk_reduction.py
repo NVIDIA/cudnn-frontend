@@ -24,6 +24,7 @@ def _requires_tcgen05():
         pytest.skip(f"requires an SM100-family (tcgen05) device, found SM{major}{minor}")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1)])
 def test_topk_reduction_tcgen05_gate(monkeypatch, capability):

@@ -34,6 +34,7 @@ def facts(**overrides):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 def test_exact_d256_transfers_ownership_but_keeps_both_implementations_legal(cc):
     f = facts(device_cc=cc)
@@ -47,6 +48,7 @@ def test_exact_d256_transfers_ownership_but_keeps_both_implementations_legal(cc)
             assert (engines.mismatch(SPECS[name].capabilities, other) is None) == admitted
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, tile, cga", [(LOOKAHEAD, 128, 2), (SWAP_AB, 16, 1), (SWAP_AB, 32, 1)])
 def test_explicit_public_config_does_not_apply_a_shape_crossover(name, tile, cga):
     knobs = engines.SdpaFwdKnobs(tile_m=tile, tile_n=128, cga=cga, sched_policy=0, split_kv=1, pack_gqa=False)
@@ -59,6 +61,7 @@ def test_explicit_public_config_does_not_apply_a_shape_crossover(name, tile, cga
         assert (chosen.implementation, chosen.query_tile, chosen.cga) == (name, tile, cga)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "knobs",
     [
@@ -72,12 +75,14 @@ def test_swap_ab_declines_unimplemented_config_instead_of_ignoring_it(knobs):
     assert engines.mismatch(SPECS[SWAP_AB].capabilities, facts(h_q=32, h_kv=1), knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_thd_remains_lookahead_only():
     f = facts(thd=True, padded=True)
     assert engines.mismatch(SPECS[LOOKAHEAD].capabilities, f) is None
     assert "dense queries" in engines.mismatch(SPECS[SWAP_AB].capabilities, f)
 
 
+@pytest.mark.cpu_only_test
 def test_explicit_swap_ab_preserves_the_existing_packing_domain():
     packed = engines.SdpaFwdKnobs(tile_m=16, cga=1, pack_gqa=True)
     assert engines.mismatch(SPECS[SWAP_AB].capabilities, facts(h_q=12, h_kv=1), packed) is None
@@ -85,6 +90,7 @@ def test_explicit_swap_ab_preserves_the_existing_packing_domain():
     assert "wrong operation" in engines.mismatch(SPECS[SWAP_AB].capabilities, facts(), {})
 
 
+@pytest.mark.cpu_only_test
 def test_default_candidates_use_resolved_geometry_without_the_old_twin(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("migrated candidate consulted the old adapter-route predictor")
@@ -98,6 +104,7 @@ def test_default_candidates_use_resolved_geometry_without_the_old_twin(monkeypat
     assert all(p.knobs.tile_m == 16 and p.knobs.cga == 1 and p.knobs.sched_policy == 0 for p in plans)
 
 
+@pytest.mark.cpu_only_test
 def test_new_names_and_explicit_alternatives_do_not_inherit_generic_lead():
     f = facts()
     assert placement.place(SPECS[LOOKAHEAD], f) == placement.TRAIL
@@ -106,6 +113,7 @@ def test_new_names_and_explicit_alternatives_do_not_inherit_generic_lead():
     assert placement.place(SPECS[LOOKAHEAD], f, lookahead) == placement.TRAIL
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name,tile,cga", [(LOOKAHEAD, 128, 2), (SWAP_AB, 16, 1), (SWAP_AB, 32, 1)])
 @pytest.mark.parametrize("direction,expected", [("always", placement.LEAD), ("never", placement.TRAIL)])
 def test_explicit_implementation_study_precedes_legacy_mapping(monkeypatch, name, tile, cga, direction, expected):
@@ -120,14 +128,18 @@ def test_explicit_implementation_study_precedes_legacy_mapping(monkeypatch, name
     assert placement.place(SPECS[name], f, knobs) == expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("sq", [1, 16, 128, 129, 512])
 def test_pilot_shortcut_covers_every_eligible_row(cc, sq):
-    offered = {s.name: i for i, s in enumerate(engines.ENGINE_SPECS)}
+    from frost_test_utils import SM80_BODY_TRAIL_ROWS
+
+    offered = {s.name: i for i, s in enumerate(engines.ENGINE_SPECS) if s.name not in SM80_BODY_TRAIL_ROWS}
     eligible = {s.name for _, s in heuristics._eligible(facts(device_cc=cc, s_q=sq), offered)}
     assert eligible and eligible <= {LOOKAHEAD, SWAP_AB}
 
 
+@pytest.mark.cpu_only_test
 def test_dynamic_kernel_fixture_paths_exist():
     from cudnn.sdpa.fwd import api_dsl
     from service_register_release_checks import release_cases
@@ -140,6 +152,7 @@ def test_dynamic_kernel_fixture_paths_exist():
         assert (kernels / path).is_file(), path
 
 
+@pytest.mark.cpu_only_test
 def test_delegated_paged_split_retains_parent_study_and_placement():
     from types import SimpleNamespace
     from cudnn.sdpa import placement_table as pt
@@ -201,6 +214,7 @@ def test_retired_recipe_is_an_explicit_cache_miss_and_can_be_rebuilt(dq, dv, own
     assert 20511 not in ids and ids.intersection(owners)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "module",
     [

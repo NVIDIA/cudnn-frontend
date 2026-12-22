@@ -7,19 +7,29 @@ import numbers
 
 import torch
 
+from cudnn._device import device_info
 from cudnn._torch_stream import record_streams, stream_context
 from cudnn._tupledict import TupleDict
 
 _SCORE_CTAS_PER_SM = 32
+_WGMMA_MIN_Q = 16
 
 
 def _score_grid_y(device, max_q, heads, batch):
-    """Key-tile CTAs per token tile: just enough to fill the GPU, so each CTA keeps its queries in registers across many key tiles."""
-    from cudnn._device import device_info
-
+    """Key-tile CTAs per token tile for the warp-MMA fallback."""
     token_tiles = -(-max_q // max(1, 16 // heads)) * min(batch, 65535)
     target = device_info(device.index if device.index is not None else torch.cuda.current_device()).sm_count * _SCORE_CTAS_PER_SM
     return max(1, -(-target // max(1, token_tiles)))
+
+
+def _use_wgmma_score(max_q, batch, k):
+    # WGMMA TMA requires 16-byte-aligned kbar, grid_y covers batch <= 65535, and short decode (max_q < 16) uses warp-MMA.
+    return batch <= 65535 and max_q >= _WGMMA_MIN_Q and k.data_ptr() % 16 == 0
+
+
+def _q_is_16b_aligned(q):
+    eb = q.element_size()
+    return (q.data_ptr() % 16 == 0) and ((q.stride(0) * eb) % 16 == 0) and ((q.stride(1) * eb) % 16 == 0)
 
 
 def select(
@@ -46,7 +56,7 @@ def select(
     from cudnn.deepseek_sparse_attention.indexer_forward._compressed_top_k_sm100 import (
         compress_topk_cand_buffer_size_thd,
     )
-    from .kernels.select_sm90 import compile_score, compile_topk
+    from .kernels.select_sm90 import compile_score, compile_score_wgmma, compile_topk
     from .selection import _padded_cu_seqlens_k
 
     total, heads, _ = q.shape
@@ -99,22 +109,38 @@ def select(
             dtype = {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16, torch.float8_e4m3fn: cutlass.Float8E4M3FN}[q.dtype]
             wdtype = None if weights is None else (cutlass.BFloat16 if weights.dtype == torch.bfloat16 else cutlass.Float32)
             launch_stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
-            compile_score(heads, dtype, wdtype, pos is not None, k.data_ptr() % 16 == 0)(
-                q,
-                k,
-                weights,
-                cu,
-                pos,
-                offsets,
-                cand,
-                float(scale),
-                ratio,
-                max_q,
-                _score_grid_y(q.device, max_q, heads, batch),
-                launch_stream,
-            )
+            if _use_wgmma_score(max_q, batch, k):
+                compile_score_wgmma(heads, dtype, wdtype, pos is not None, _q_is_16b_aligned(q))(
+                    q,
+                    k,
+                    weights,
+                    cu,
+                    pos,
+                    offsets,
+                    cand,
+                    float(scale),
+                    ratio,
+                    max_q,
+                    device_info(q.device.index).sm_count,
+                    launch_stream,
+                )
+            else:
+                compile_score(heads, dtype, wdtype, pos is not None, k.data_ptr() % 16 == 0)(
+                    q,
+                    k,
+                    weights,
+                    cu,
+                    pos,
+                    offsets,
+                    cand,
+                    float(scale),
+                    ratio,
+                    max_q,
+                    _score_grid_y(q.device, max_q, heads, batch),
+                    launch_stream,
+                )
             if scores_only:
-                record_streams((q, k, weights, cu, pos, offsets, cand, ids, scores), stream, q.device)
+                record_streams((q, k, weights, cu, cu_k, pos, offsets, cand, ids, scores), stream, q.device)
                 return TupleDict(block_ids=ids, scores=scores)
             compile_topk(topk, ratio, pos is not None, deterministic)(
                 cand,

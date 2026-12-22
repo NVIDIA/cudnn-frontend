@@ -289,7 +289,9 @@ class SdpaBwdDslSm100Mxfp8(SdpaBwdDsl):
         return (self.head_dim_qk, self.head_dim_v) in self._PAIR_ROUTE
 
     def _window(self) -> int:
-        return 0 if self.window_size_left is None else int(self.window_size_left) + 1
+        from .kernels.sm100.quantized_contract import kernel_window
+
+        return kernel_window(self.window_size_left, self.s_q_max, self.s_k_max)
 
     def scratch_workspace_bytes(self) -> int:
         """Kernel scratch (rowsum(O*dO) + scaled LSE + the dQ fp32 slot the

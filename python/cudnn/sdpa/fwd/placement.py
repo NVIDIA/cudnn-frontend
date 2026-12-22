@@ -125,11 +125,14 @@ Dense (padded, non-THD) half queries over paged K/V on the SM120 prefill body (p
 ``_sm120_paged_dense_q_lead`` (study sm120_paged_dense_q_20261213, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN
 9.24.0.43 / 9.30.0.22, eng8 / eng11 leading): half K/V matching Q, bottom-right causal, equal D64 / D128 heads, pages of
 16 / 32 / 64 tokens, caches of 1k-64k, and b * h_q 64-row query tiles within one wave of SMs; D128 also needs 256 query rows (shorter ran up to 1.65x).
-Past one wave FROST still won most cells, but by the tile and packing the plan picks, which placement cannot see: the same
-launch-size rule read on the first proposed plan led a group-5 cell that ran unpacked on the 64-row tile at 1.15 / 1.24x.
+Past one wave FROST still won most cells, by the tile and packing the plan picks: on 188-SM parts, D64 graphs past 16 query rows
+and D128 from 256 on the 128-key tile key on the first FROST plan's query tile and packing (``placement_table._sm120_dense_q_plan``)
+and the entries of studies sm120_dense_q_plan_20261215 / _v2_20261217 answer the classes they timed (f16 those of v2); this rule
+decides the rest (other SM counts, off-tile caches, D128 plans other than the unpacked 128-row GQA tile, D64 f16 plans on the 64-row
+tile).
 168-cell lattice (b 1 / 8, heads 32/8, 64/8, 32/32, 8/1, s_q 16-4096, KV 1k-32k): 36 led at geomean 0.58, worst 0.67 / 0.71;
 56-cell seeded holdout (bf16 / f16, groups 1-16, b 1-16, pages 16-64, ragged caches, KV 2k-64k): 10 led at geomean 0.56, worst
-0.71 / 0.82 (9.24 / 9.30). Generated table entries still answer first for the classes they measured.
+0.71 / 0.82 (9.24 / 9.30).
 THD queries over paged K/V (D <= 256) are placed by ``_sm120_paged_thd_lead`` (study
 sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22, both
 leading eng8 here). The unpacked 128-row tile reads the cache once per query head, so it wins only when the backend leaves SMs
@@ -412,7 +415,7 @@ Rubin row has its own arm ("SM107 per-tensor FP8 row" below).
   per-request KV lengths (no padding mask: every band cell carried one) were not measured -> TRAIL.
 
 SM107 MXFP8 row (``sdpa_fwd_prefill_sm107_mxfp8``, offered by default since 2026-10): LEAD on exact
-cc 10.7 for every graph the row admits -- dense BSHD, exact d128 / d192x128 / d256 / d512, E4M3 / E5M2
+cc 10.7 for every graph the row admits (D64 trails without Amax_O, below) -- dense BSHD, exact d64 / d128 / d192x128 / d256 / d512, E4M3 / E5M2
 in, half / FP8 / block-scaled O, every mask, sink, Stats on or off, ``s_q >= 1`` on the prefill bodies.
 A qualification verdict, not a per-shard timing one: the backend's cc 10.7 MXFP8 engines are not a
 qualified alternative. (1) Their Amax_O is wrong on dense MXFP8 graphs (``BACKEND_AMAX_O_ISSUE`` in
@@ -588,7 +591,7 @@ since been measured to lead (2026-11-17, below). FlashInfer's exact declarations
 transferred to cc 10.3 with the full squares below.
 
 SM100 paged bf16 d128 GQA prefixes (2026-11-12, ``_sm100_paged_d128_prefix``): on cc 10.0 / 10.3, FlashInfer's exact paged declaration
-(no total-Q capacity) with S_q < S_kv LEADs at b 1-64, 16 <= S_q <= 2048, S_kv to 131072, page 16 / 64, GQA 4 / 8 / 16, causal
+(no total-Q capacity) with S_q < S_kv LEADs at b 1-64, 1 <= S_q <= 2048 (1-15 below), S_kv to 131072, page 16 / 64, GQA 4 / 8 / 16, causal
 bottom-right, head-major in-page K. Study sm100_paged_d128_prefill_20261112 (B200 1000 W, FlashInfer's paged wrapper, recorded
 facts) timed 250 frozen cells at cuDNN 9.30.0.4 and 9.24.0.43: FROST's first plan (packed, unsplit cga2) ran 0.04-1.08 of the
 backend's first plan on prefixes, while tiny squares (Q = KV = 16-128) trail 1.3-2.0x and keep their rules. The 150 prefix
@@ -603,6 +606,16 @@ cuDNN legs at cuDNN 9.24.0.43, where the backend's engine 8 ran 3.6-5.1x FROST's
 "lead when S_q <= T" on 200 frozen B200 cells chose the whole range (121 changed cells at 0.616 of the measured default, worst
 1.009). A 64-cell holdout at fresh heads, scored once, came to 0.619 over its 36 changed cells (worst 1.017; each group 4 /
 8 / 16 exercised), and a B300 transfer over all 264 cells to 0.580 over 157 (worst 1.057).
+Declared S_q 1-15 (study sm100_paged_short_declared_q_20261211): an exact paged THD declaration below 16 matched no lead
+(this prefix rule and the paged split choosers started at 8 / 16), so it fell to TRAIL and the backend's engine 8 / 10 ran
+it (e.g. B200 32/8 d128 b4 KV 64K S_q 8: 1354 us vs 176 us for FROST at a declared 16). The four floors now start at 1 on
+cc 10.0 / 10.3 (Rubin keeps 16), for THD Q only and, in the prefix rule, S_kv >= 2048 (dense Q, e.g. Q = 1 decode, keeps its
+own placement). FlashInfer's paged wrapper, recorded facts, bf16 causal HND page 16, cuDNN 9.30 nightly,
+B200 / B300 1000 W / 1100 W: 288 lattice cells (d64 / d128 / d256, groups 1 / 3 / 4 / 5 / 8 / 16, S_q 1 / 3 / 8 / 15,
+b 1-16, S_kv 4096-65552) and a 72-cell seeded holdout off the lattice (groups 2 / 6 / 8 / 16 at fresh head counts, S_q 2-14, b 2-12,
+S_kv 3000-100000). The 208 train cells whose default changed (backend -> FROST) came to 0.102 / 0.098 of the backend
+(geomean B200 / B300, worst 0.762 / 0.786); the holdout's 59 changed cells, scored once, to 0.127 / 0.122 (worst 0.678 /
+0.586). Graphs no prefix or split lead covers keep the backend: groups 3 / 5 / 6, d128 group 16, d128 MHA at S_q 1.
 
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
@@ -735,6 +748,7 @@ longer cache (equal Q and KV extents and, with packed totals declared, equal tot
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Optional
 
@@ -1090,7 +1104,8 @@ SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
 SM100_PAGED_GQA16_MAX_B = 4  # SM100 paged bf16 GQA prefill: measured batch range (module docstring)
 SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: measured bounds (module docstring)
-SM100_PAGED_D128_PREFIX_Q = (16, 2048)
+SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
+SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
 SM100_PAGED_D128_PREFIX_PAGES = (16, 64)
 SM100_PAGED_D128_PREFILL_CCS = ((10, 0), (10, 3))  # the paged bf16 d128 GQA prefill / full-square leads: measured on both parts
@@ -1208,6 +1223,7 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_fwd_sm80_f16_k_prefetch",
         "sdpa_fwd_sm80_d256_kv_prefetch",
         "sdpa_fwd_sm80_wide_cooperative",
+        "sdpa_fwd_prefill_sm80_later_parts",
         "sdpa_fwd_sm100_d256_mxfp8_single_q",
         "sdpa_fwd_sm100_d128_mxfp8_multi_q",
         "sdpa_fwd_sm100_d192_mxfp8_multi_q",
@@ -1384,7 +1400,9 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120 import half_exact_contract as sm120_half
 
+    sm120_plan = None
     if spec.capabilities.implementation in sm120_half.IMPLEMENTATIONS:
+        sm120_plan = spec
         spec = sm100_legacy_policy_spec(sm120_half.LEGACY_ROW)
 
     from .kernels.sm90.d64_f16_one_wg import contract as sm90_d64
@@ -1420,49 +1438,54 @@ def place(spec, facts, knobs=None) -> str:
         # a shallow copy, as dataclasses.replace re-runs every field's init.
         facts = copy.copy(facts)
         object.__setattr__(facts, "bottom_right", True)
-    if _sm107_divisor_lead(spec, facts):
-        return LEAD
-    if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
-        return LEAD
-    if _sm100_paged_d192x128_behind_fast_backend(facts):
-        return TRAIL
-    measured = placement_table.lookup(spec.name, facts)
-    if measured is not None:
-        return LEAD if measured else TRAIL
-    if spec.name == "sdpa_fwd_prefill_sm107":
-        return _place_sm107_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm107_mxfp8":
-        return _place_sm107_mxfp8(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm100":
-        from .kernels.sm100.d256_f16_contract import in_pilot_domain
-        from .kernels.sm100.d512_f16_contract import in_domain as in_wide_half_domain
-        from .kernels.sm100.d192_half_contract import in_domain as in_d192_half_domain
+    from .heuristics import holding_plan
 
-        if in_pilot_domain(facts) or in_wide_half_domain(facts) or in_d192_half_domain(facts) or in_small_half_domain(facts):
-            # Historical study queries can still use the old row name. Its
-            # class and hand-rule fallback must use the same policy domain.
-            spec = sm100_legacy_policy_spec()
-        return _place_sm100_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm120":
-        return _place_sm120_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm90":
-        return _place_sm90_f16(spec.capabilities, facts)
-    if spec.name == "sdpa_fwd_prefill_sm100_fp8":
-        return _place_sm100_fp8(spec.capabilities, facts, knobs)
-    if spec.name == "sdpa_fwd_prefill_sm107_fp8":
-        return _place_sm107_fp8(spec.capabilities, facts, knobs)
-    if spec.name == "sdpa_fwd_prefill_sm120_fp8":
-        return _place_sm120_fp8(facts)
-    if spec.name == "sdpa_fwd_sm90_d128_fp8":
-        # The backend serves SM90 FP8 with FP8 O only, and runs it faster; a half O has no backend plan.
-        return TRAIL if facts.dtype_o in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2) else LEAD
-    if spec.name == "sdpa_fwd_prefill_sm120_mxfp8":
-        return LEAD  # the backend declines MXFP8 SDPA on cc 12.x ("only supported on Blackwell Data Center")
-    if spec.name == MXFP8_LEGACY_ROW and _sm100_quant_window_square_leads(spec.capabilities, facts, mxfp8=True):
+    # propose's own first plan: the class key reads this launch instead of re-running recommend.
+    held = holding_plan(facts, sm120_plan, knobs) if sm120_plan is not None and knobs is not None else nullcontext()
+    with held:
+        if _sm107_divisor_lead(spec, facts):
+            return LEAD
+        if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
+            return LEAD
+        if _sm100_paged_d192x128_behind_fast_backend(facts):
+            return TRAIL
+        measured = placement_table.lookup(spec.name, facts)
+        if measured is not None:
+            return LEAD if measured else TRAIL
+        if spec.name == "sdpa_fwd_prefill_sm107":
+            return _place_sm107_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm107_mxfp8":
+            return _place_sm107_mxfp8(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm100":
+            from .kernels.sm100.d256_f16_contract import in_pilot_domain
+            from .kernels.sm100.d512_f16_contract import in_domain as in_wide_half_domain
+            from .kernels.sm100.d192_half_contract import in_domain as in_d192_half_domain
+
+            if in_pilot_domain(facts) or in_wide_half_domain(facts) or in_d192_half_domain(facts) or in_small_half_domain(facts):
+                # Historical study queries can still use the old row name. Its
+                # class and hand-rule fallback must use the same policy domain.
+                spec = sm100_legacy_policy_spec()
+            return _place_sm100_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm120":
+            return _place_sm120_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm90":
+            return _place_sm90_f16(spec.capabilities, facts)
+        if spec.name == "sdpa_fwd_prefill_sm100_fp8":
+            return _place_sm100_fp8(spec.capabilities, facts, knobs)
+        if spec.name == "sdpa_fwd_prefill_sm107_fp8":
+            return _place_sm107_fp8(spec.capabilities, facts, knobs)
+        if spec.name == "sdpa_fwd_prefill_sm120_fp8":
+            return _place_sm120_fp8(facts)
+        if spec.name == "sdpa_fwd_sm90_d128_fp8":
+            # The backend serves SM90 FP8 with FP8 O only, and runs it faster; a half O has no backend plan.
+            return TRAIL if facts.dtype_o in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2) else LEAD
+        if spec.name == "sdpa_fwd_prefill_sm120_mxfp8":
+            return LEAD  # the backend declines MXFP8 SDPA on cc 12.x ("only supported on Blackwell Data Center")
+        if spec.name == MXFP8_LEGACY_ROW and _sm100_quant_window_square_leads(spec.capabilities, facts, mxfp8=True):
+            return LEAD
+        if spec.name in TRAIL_ONLY_ROWS or spec.name == MXFP8_LEGACY_ROW:
+            return TRAIL
         return LEAD
-    if spec.name in TRAIL_ONLY_ROWS or spec.name == MXFP8_LEGACY_ROW:
-        return TRAIL
-    return LEAD
 
 
 def _d128_one_decode_tile_wave(caps: Capabilities, facts) -> bool:
@@ -1709,8 +1732,15 @@ def _place_sm107_mxfp8(caps: Capabilities, facts) -> str:
     backend's cc 10.7 MXFP8 engines are not a qualified alternative.  Eligibility stays with
     ``engines.mismatch`` (dense BSHD, exact native head dims; THD / paged / split / PackGQA decline
     there) -- nothing is admitted here.  The row's arch range reaches cc 11.9 (``sm_hi``); any part other
-    than the one it was qualified on trails, as the half row does."""
-    return LEAD if facts.device_cc == (10, 7) else TRAIL
+    than the one it was qualified on trails, as the half row does.
+
+    D64 trails the backend unless the graph asks for Amax_O: backend engine 18 runs the dense D64 prefill ahead of
+    the D128 body's D64 flavor, and its single-query crash is excluded by ``backend_guard``, not by this rule."""
+    if facts.device_cc != (10, 7):
+        return TRAIL
+    if (facts.d_qk, facts.d_v) == (64, 64) and facts.amax_o_t is None:
+        return TRAIL
+    return LEAD
 
 
 def _planned_split(row: str, facts, knobs=None) -> int:
@@ -2431,6 +2461,7 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and group in (4, 8, 16)
         and 1 <= facts.b <= SM100_PAGED_D128_PREFIX_MAX_B
         and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1]
+        and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))
         and facts.s_q < facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV
         and facts.page_size in SM100_PAGED_D128_PREFIX_PAGES
         and facts.causal

@@ -894,24 +894,32 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
     out_b = torch.empty(1, HV, D, dtype=torch.bfloat16, device=gdn_device)
     torch.cuda.synchronize(gdn_device)
 
-    with torch.cuda.stream(stream_a):
-        transient_pool = torch.zeros(2, HV, D, D, device=gdn_device)
-        transient_pool[0].copy_(s0)
-        r_pre = cudnn.ops.gated_delta_net_forward(*tok_pre, batch_invariant=True, initial_state=transient_pool, state_indices=slot0, prefix_lens=pre_zero)[
-            "output"
-        ]
-    stream_a.synchronize()
-    assert torch.equal(r_pre, ref[:5])
+    # The host work below must finish while stream_b still sleeps; that window depends on the SM clock and on how long
+    # gc.collect() takes, so a delay that ran out first is retried with a longer one.
+    for delay in (sched.DELAY, 4 * sched.DELAY, 16 * sched.DELAY):
+        with torch.cuda.stream(stream_a):
+            out_b.fill_(float("nan"))  # a retry must not pass on the previous attempt's store
+            transient_pool = torch.zeros(2, HV, D, D, device=gdn_device)
+            transient_pool[0].copy_(s0)
+            r_pre = cudnn.ops.gated_delta_net_forward(*tok_pre, batch_invariant=True, initial_state=transient_pool, state_indices=slot0, prefix_lens=pre_zero)[
+                "output"
+            ]
+        stream_a.synchronize()
+        assert torch.equal(r_pre, ref[:5])
 
-    done_b = torch.cuda.Event()
-    with torch.cuda.stream(stream_b):
-        torch.cuda._sleep(sched.DELAY)
-        cudnn.ops.gated_delta_net_forward(*tok_dec, batch_invariant=True, initial_state=transient_pool, state_indices=slot0, output=out_b)
-        done_b.record(stream_b)
-    transient_pool.record_stream(stream_b)
-    del transient_pool
-    gc.collect()
-    assert not done_b.query(), "sleep on stream_b was too short to test pending cross-stream lifetime"
+        done_b = torch.cuda.Event()
+        with torch.cuda.stream(stream_b):
+            torch.cuda._sleep(delay)
+            cudnn.ops.gated_delta_net_forward(*tok_dec, batch_invariant=True, initial_state=transient_pool, state_indices=slot0, output=out_b)
+            done_b.record(stream_b)
+        transient_pool.record_stream(stream_b)
+        del transient_pool
+        gc.collect()
+        if not done_b.query():
+            break
+        stream_b.synchronize()
+    else:
+        pytest.fail("every delay on stream_b ran out before the host finished; cannot test pending cross-stream lifetime")
 
     # Allocate and fill matching-size buffers on stream_a while stream_b is still pending: without record_stream on
     # GdnPool's private tensors, the caching allocator would recycle their blocks on stream_a and corrupt stream_b!
@@ -928,6 +936,7 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
     assert torch.equal(out_b, ref[5:6])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_no_deprecation_warnings_and_ptx_pins():
