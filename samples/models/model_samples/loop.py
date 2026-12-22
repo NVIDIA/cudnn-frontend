@@ -1053,10 +1053,12 @@ class Session:
         refused, or whose first use raised, is not held, and the next lookup of its size resolves it again and raises
         again.  The full chunk's is kept by ``resolve`` -- of a session with a drafter, once the route holds -- in
         front of its first use, which the session's table or, without one, its load makes (``_first_used``): a lookup
-        of it does not wait for that first use."""
+        of it does not wait for that first use and makes none -- on a session that was not planned yet it hands
+        back the plan ``resolve`` has just kept, and builds no second one."""
+        if tokens not in self.pass_plans:
+            self.resolve()  # the full chunk's, where the session was not planned yet
         plan = self.pass_plans.get(tokens)
         if plan is None:
-            self.resolve()
             own = self._overrides(of_pass=True)
             chunk = self.pass_plans[self.pass_chunk]
             moved = {name: chunk.rows[name].key for name in self._unkept_rows(tokens, own)}
