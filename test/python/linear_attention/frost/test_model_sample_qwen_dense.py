@@ -125,6 +125,18 @@ device -- the prompt ends in a pass, so the final-norm rows and the first new to
 measured peak of a pass against the allowance of the memory sentence; and on the sample's stack the decode steps
 behind such a prompt -- replays of the recorded step -- under the run's own checks.
 
+The cells of a run with draft tokens on that route are at the end, each in a fresh interpreter.  One holds what a prompt
+pass leaves on token 0 of a state of several tokens per sequence -- a session built with 1, 3 and 5 draft tokens --
+against the same pass on a state of one token per sequence, for a prompt in one pass and in four: the rows of the plans,
+then the bytes (the ids, the final-norm rows, what every layer stands on), expected equal because the blocks of a pass
+are handed the same operands on either state, then the pass check of every state with each kernel row of a pass inside
+its band.  The others run the program (``--prompt-route prompt-pass --draft-tokens 5``): on the reference stack, where
+every line of the run's checks, of its pass check and of its draft check is gated byte for byte; on the sample's stack
+with the verify step recorded and with every step launched from Python, where the draft check gates its integer lines
+and reports the others; a run whose drafter is not called behind a pass, which must end in ``FAIL`` on the drafter's
+lines with the pass check passing; a prompt in one pass that is longer than a page of the drafter's cache; and the
+performance mode on the route.
+
 A cell that runs the program in this process shares the process with every later cell of its worker.  The sessions
 of a run sit in reference cycles, so their weights and states stay allocated behind ``main()`` until the collector
 next runs; and a run that raises -- out of memory beside another worker's cell, say -- stays alive in the frames of
@@ -6111,3 +6123,627 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     )
     assert min(judged["position"] for judged in data["checks"]["judged_positions"]) == tokens, "no position of the prompt is a decode step of a request"
     assert data["statistics"]["time_to_first_token"]["value"] > 0 and data["protocol"]["first_timed_position"] == tokens
+
+
+# ---------------------------------------------------------------------- draft tokens behind a prompt fed in prompt passes
+#: the lines of the comparison of a run with draft tokens against decode steps of the same tokens, in the order it prints them, and
+#: those of the draft check of a run on route ``prompt-pass``: its draft tokens against draft tokens behind decode steps of its own stack
+SPECULATIVE_LINES = ("tokens", "kept state", "position", "prompt", "recorded", "bytes", "rejected rows", "drafter cache", "draft proposals", "acceptance")
+DRAFT_CHECK_LINES = (
+    "parts",
+    "position",
+    "model state",
+    "last rows",
+    "first new token",
+    "drafter cache, prompt",
+    "windows",
+    "greedy ids",
+    "kept counts",
+    "draft proposals",
+    "drafter cache, end",
+    "acceptance",
+)
+#: what a run with draft tokens on the route says the drafter does with a prompt fed in passes
+DRAFTER_BEHIND_PASSES = "the drafter called once behind every pass and for one pass in front of every part but the first"
+
+
+def _routed_draft_run(arguments, stack, key=None):
+    """The program with draft tokens on route ``prompt-pass`` (``ROUTED`` and ``DRAFT`` in front of ``arguments``) in a fresh
+    interpreter: ``(exit code, the run's lines, its last tagged line)``.  Skips by the run's own ``SKIP`` line; a
+    seeded run writes nothing to standard output."""
+    arguments = [*ROUTED, *DRAFT, *arguments]
+    start = time.perf_counter()
+    code, out, written = _fresh_interpreter(arguments, "[02]")
+    lines = out.splitlines()
+    tagged = [line for line in lines if line.startswith("[02] ")]
+    verdict = tagged[-1] if tagged else "no output"
+    device = next((line[5:].split(" | ")[0] for line in tagged if " SMs)" in line), "no device line")
+    frost_routing.measured(key or _job_key(arguments), f"{verdict}; stack {stack}; {device}; {time.perf_counter() - start:.0f} s")
+    assert written == "", f"a seeded run writes nothing to standard output; it holds\n{written[-3000:]}"
+    if verdict.startswith("[02] SKIP"):
+        assert " FAIL" not in out and "[02] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
+        pytest.skip(verdict)
+    return code, lines, verdict
+
+
+def _routed_draft_asserts(lines, stack, on_kernels):
+    """What a seeded run with five draft tokens on route ``prompt-pass`` prints, whatever its stack: before the load how the
+    prompt is fed and what the drafter does with it, the lines in front of the four tables the route adds, the route on
+    the first-token line; then its three comparisons, each found by its first line and read by name.
+
+    * The run against decode steps of the same tokens behind the same prompt passes: every line ``PASS`` -- ``prompt``,
+      ``recorded``, ``drafter cache`` and ``draft proposals`` among them, which are gated on every stack: both sides
+      ran the same passes on the same rows, and the drafter's passes are written out a second time at the launch
+      shapes of the route.  ``on_kernels`` (a provider stack): ``bytes`` is reported, as on the default route, and
+      ``kept state`` is gated in the layers both runs fed the same rows.
+    * The pass check, the passes of the run against decode steps of the reference stack: its seven lines gated, and
+      the lines of its kernel rows where the plan of the pass has them (``_pass_check_lines``), the row of a
+      linear-attention layer in the band of the row the run's table of a pass names (``_pass_kernel_band``).
+    * The draft check, the draft tokens behind the passes against draft tokens behind decode steps of the run's own
+      stack: the two integer lines gated on every stack; every other line gated byte for byte on reference chains
+      and REPORTED where a block of either side runs on a kernel (``on_kernels``) -- the proposals and the kept
+      counts among them, for which no band is declared.
+
+    Returns the lines of the three by name."""
+    tokens = SEEDED_PROMPT
+    load = next(index for index, line in enumerate(lines) if line.startswith("[02] stage "))
+    (fed,) = [line for line in lines[:load] if line.startswith(f"[02] prompt of {tokens} tokens ")]
+    assert fed.startswith(
+        f"[02] prompt of {tokens} tokens in prompt passes (--prompt-route prompt-pass) as {tokens} tokens, {DRAFTER_BEHIND_PASSES}, before the first token; "
+    ), fed
+    assert fed.endswith("; then every step is 5 draft passes and one verify step of 6 tokens, and keeps 1 to 6 of them"), fed
+    assert on_kernels or "; every block of a pass is a reference chain: no prefill kernel; " in fed, fed
+    before = (
+        "a part of one token of the prompt of this session goes through a decode step, on these rows:",
+        "the drafter: 18 block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass and the pass in "
+        "front of every part of the prompt at S rows; every row of this table serves both row counts of this run",
+        "behind a prompt pass the drafter is called once, 6 block calls -- those of a pass up to its cache write --, at the rows of the part but "
+        "the last of every sequence: up to 8,191 a sequence, behind a pass of a full chunk.  That call runs on these rows:",
+    )
+    assert all(lines[:load].count(line) == 1 for line in before), [line for line in before if lines[:load].count(line) != 1]
+    assert any(
+        line.startswith("served by (") and f"stack {stack}, 1 sequence x 8191 tokens per sequence" in line for line in lines[:load]
+    ), "the table of the call"
+    assert sum(line.startswith("the prompt of this session goes through prompt passes of up to 8,192 tokens per sequence, ") for line in lines[:load]) == 2
+    (decoding,) = [line for line in lines if line.startswith("[02] decoding: ")]
+    assert decoding.startswith(
+        f"[02] decoding: {tokens} prompt tokens in prompt passes ({tokens} tokens), {DRAFTER_BEHIND_PASSES}, then 32 new tokens in steps of 5 draft passes "
+        "and one verify step, and a traced pass; "
+    ), decoding
+    (first,) = [line for line in lines if line.startswith("first token ")]
+    assert f"prefill route: prompt pass, {tokens} tokens as {tokens} tokens, {DRAFTER_BEHIND_PASSES}; not a time to first token of record" in first, first
+    (announced,) = [line for line in lines if line.startswith("[02] checks on every step: ")]
+    assert announced.startswith("[02] checks on every step: the run against decode steps of the same tokens behind the same prompt passes (tokens, "), announced
+
+    # the run against decode steps of the same tokens, both fed by the route
+    against = lines.index(
+        f"speculative against decode (1 sequence x 6 tokens per sequence, 10 speculative steps behind a prompt of {tokens} tokens fed as {tokens} tokens; "
+        "tokens kept behind the first: 0, 1, 2, 3, 4, 5, 0, 1, 2, 3; 2 layers)"
+    )
+    speculative = {line[2:20].strip(): line for line in lines[against + 1 : against + 11]}
+    assert tuple(speculative) == SPECULATIVE_LINES, list(speculative)
+    for name, line in speculative.items():
+        if name == "bytes" and on_kernels:
+            assert line.endswith("    REPORTED") and f"(reported: on stack {stack} the two kinds of step may launch other kernels for a block)" in line, line
+        elif name == "kept state" and on_kernels:
+            assert line.endswith(("    PASS", "    REPORTED")), line
+        else:
+            assert line.endswith("    PASS"), line
+    assert (
+        f"1 of the parts of its prompt, 10 verify steps) are this replay's bytes; this replay fed the parts the run recorded ({tokens} tokens)"
+        in speculative["recorded"]
+    )
+    assert f"{tokens} prompt tokens + the kept ones = 57; the session's own run ended there" in speculative["position"]
+    assert " 10 of 10 steps" in speculative["drafter cache"] and " 10 of 10 steps" in speculative["draft proposals"]
+    (ids,) = [line for line in lines if line.startswith("  ids  ")]
+    hashes = ids.split("ids hash ")[1].split("    ")[0].split(", plain ")
+    assert ids.endswith("    PASS") and hashes[0] == hashes[1] and f"[02] seeded weights: the output is not language; ids hash {hashes[0]}" in lines
+    (checks,) = [line for line in lines if line.startswith("checks (1 sequence x 6 tokens per sequence, ")]
+    assert checks.endswith(f"; behind a prompt of {tokens} tokens fed as {tokens} tokens)"), checks
+    assert sum(line.startswith("    the prompt's passes: fed again by the route ") for line in lines) == 1, "the checks of the steps say what they do not hold"
+
+    # the pass check and the draft check: announced in one line, then each under the line that says what it held
+    assert [line for line in lines if line.startswith("[02] pass check: ")] == [
+        f"[02] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of {tokens} "
+        "tokens); then the draft check: the draft tokens behind the passes against draft tokens behind decode steps of this stack, a decode step and a "
+        "pass of the drafter per held prompt token"
+    ]
+    start = lines.index(f"prompt passes against decode steps (1 sequence, a prompt of {tokens} tokens fed as {tokens} tokens; 2 layers)")
+    assert lines[start - 1] == f"pass check (the whole prompt of {tokens} tokens; the passes of stack {stack} against decode steps of the reference stack)"
+    with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
+    assert on_kernels or not with_row, "the reference stack has no kernel row"
+    on_the_block = on_kernels and bool(_block_counts(stack, (1,)))  # the family's table for this device: read on a provider stack alone
+    projections = _projection_rows(stack, 1, tokens) if on_kernels else ()
+    behind = _projection_rows(stack, 1, tokens, of=PASS_BEHIND_BLOCKS) if on_kernels else ()
+    passes = _pass_check_lines(lines, start, with_row, on_the_block, projections, behind, _pass_kernel_band(lines))
+    at = lines.index(
+        f"draft check (the whole prompt of {tokens} tokens, then 32 new tokens; draft tokens behind the passes of stack {stack} against draft tokens behind "
+        "its decode steps)"
+    )
+    assert start < at and lines[at + 1] == (
+        f"draft tokens behind prompt passes against draft tokens behind decode steps (1 sequence, a prompt of {tokens} tokens fed as {tokens} tokens; 5 draft "
+        "tokens a step, 32 new tokens in 10 steps scheduled to keep 0, 1, .. in turn; 2 layers)"
+    ), lines[at + 1]
+    drafts = {line[2:26].strip(): line for line in lines[at + 2 : at + 15]}
+    assert list(drafts) == [*DRAFT_CHECK_LINES, "block calls"], list(drafts)
+    assert drafts["parts"].endswith("    PASS") and drafts["position"].endswith("    PASS") and drafts["block calls"].endswith("    REPORTED"), drafts
+    for name in DRAFT_CHECK_LINES[2:]:
+        # on a provider stack the decode steps of the other side run on kernels: no band is declared between them and the passes
+        assert drafts[name].endswith("    REPORTED" if on_kernels else "    PASS"), drafts[name]
+    if not on_kernels:
+        for name in ("model state", "last rows", "first new token", "drafter cache, prompt", "drafter cache, end"):
+            assert "byte-identical" in drafts[name], drafts[name]
+        assert f"every position from {tokens - 1} on holds the zeros of a reset cache" in drafts["drafter cache, prompt"]
+    return {"speculative": speculative, "passes": passes, "drafts": drafts}
+
+
+def _reported(held):
+    """The verdicts of the lines ``_routed_draft_asserts`` returns, for the routing record: name and last word, comparison by comparison."""
+    return "; ".join(f"{which}: " + ", ".join(f"{name} {line.rsplit('    ', 1)[-1]}" for name, line in lines.items()) for which, lines in held.items())
+
+
+STATE_PROGRAM = """
+import faulthandler, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import tie_out
+from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+STACK, DEVICE, COUNTS, PROMPTS, PASS_ROWS = {stack!r}, {device!r}, {counts!r}, {prompts!r}, {pass_rows}
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+NOT_HELD = []  # the lines that did not hold, named again in front of the verdict: a failure shows the END of this output
+
+
+def hold(name, held, text):
+    say(f"[state] {{name}}: {{text}}    {{'PASS' if held else 'FAIL'}}")
+    if not held:
+        NOT_HELD.append(f"{{name}}: {{text}}")
+    return bool(held)
+
+
+def rows_of(plan):
+    return [(label, row.key, row.band) for label, _, _, row, _ in plan.parts()]
+
+
+def handed_on(session, prompt):
+    # what the passes of one prompt hand on, from a fresh state: per layer what the next step starts from, the final-norm row behind the last
+    # token with the ids the head chose, and of every part the ids behind it with their logits -- copies, which the next feed leaves
+    session.reset(fresh=True)
+    ids = session.prefill([prompt])
+    state, record = session.state, session.prompt_record
+    standing = [tuple(t.clone() for t in layer) for layer in state.standing()]
+    kept = min(len(record.parts), int(record.inputs.shape[0]))
+    rows = [(record.outputs[index].clone(), record.logits[index].clone()) for index in range(kept)]
+    return dict(parts=list(record.parts), position=state.position, standing=standing, last=(state.hidden.clone(), ids.clone()), rows=rows)
+
+
+def compared(mine, of_one, tokens):
+    # two feeds of one prompt, as ``handed_on`` returns them: whether everything ``mine`` holds is the bytes of ``of_one``, and the sentence
+    layers = sum(tie_out.bytes_equal(a, b) for a, b in zip(mine["standing"], of_one["standing"]))
+    rows = sum(tie_out.bytes_equal(a, b) for a, b in zip(mine["rows"], of_one["rows"]))
+    last = tie_out.bytes_equal(mine["last"], of_one["last"])
+    alike = layers == len(of_one["standing"]) and rows == len(of_one["rows"]) == len(mine["rows"]) and last
+    text_ = (
+        f"{{layers}} of {{len(of_one['standing'])}} layers stand on the bytes the passes leave on a state of one token per sequence; the ids and "
+        f"the logits behind {{rows}} of {{len(of_one['rows'])}} parts are those bytes; the last final-norm row and the ids behind it "
+        f"{{'are' if last else 'ARE NOT'}}; "
+        f"position {{mine['position']}} and {{of_one['position']}}"
+    )
+    return alike and mine["position"] == of_one["position"] == tokens, text_
+
+
+model = QwenDense.reduced()
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+generator = torch.Generator().manual_seed(0)
+prompts = [torch.randint(0, model.geometry.vocab, (tokens,), generator=generator, dtype=torch.int32) for tokens in PROMPTS]
+common = dict(sequences=1, stack=STACK, device=DEVICE, capacity=max(PROMPTS) + max(COUNTS) + 2, prefill="prompt-pass", pass_rows=PASS_ROWS)
+# a session of one token per sequence and, on its load, one with a seeded drafter for every count of draft tokens: a state of that
+# count and one tokens per sequence, whose prompt passes run on token 0
+plain = model_samples.Session(model, text, **common)
+several = {{
+    count: model_samples.Session(model, text, share=plain, draft_tokens=count, drafter=QwenDenseDrafter.seeded(model), **common) for count in COUNTS
+}}
+# the control arm: a second session of one token per sequence on the same load.  It is to ``plain`` what every session of ``several`` is
+# -- another session, on a state of its own -- but for the tokens per sequence of that state and the drafter such a state comes with
+control = model_samples.Session(model, text, share=plain, **common)
+try:
+    say(plain.plan_table([control, *several.values()]))
+except NotImplementedError as error:
+    say(f"[state] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[state] {{model_samples.check_environment().header()}}")
+plain.load()
+control.load()
+for session in several.values():
+    session.load()
+passed = True
+for prompt in prompts:
+    tokens = int(prompt.numel())
+    of_one = handed_on(plain, prompt)
+    sizes = sorted(set(size for _, size in of_one["parts"] if size > 1))
+    kernels = sorted(set(label for size in sizes for label, _, band in rows_of(plain.pass_plan(size)) if band != "same"))
+    held = tie_out.pass_checks(plain, [prompt])
+    say(held.text())
+    of_sizes = " and ".join(str(size) for size in sizes)
+    text_ = f"{{held.judged}} lines gated; passes of {{of_sizes}} tokens; kernel rows of their plans: {{', '.join(kernels) or 'none'}}"
+    passed = hold(f"pass check, a state of 1 token per sequence, {{tokens}} prompt tokens", held.ok, text_) and passed
+    # the control arm: the same prompt on the second session of one token per sequence, and a second time on the first.  No kernel row of
+    # a pass is known not to repeat its bytes, so both are held on everything the lines ``bytes`` below compare
+    repeats = True
+    for name, session in (("a second session", control), ("a second feed of the first session", plain)):
+        equal, text_ = compared(handed_on(session, prompt), of_one, tokens)
+        repeats = hold(f"control, {{name}} of 1 token per sequence, {{tokens}} prompt tokens", equal, text_) and repeats
+    passed = passed and repeats
+    control_ = f"the control, two more feeds of a state of one token per sequence, {{'repeats' if repeats else 'DOES NOT repeat'}} these bytes"
+    for count, session in several.items():
+        what = f"a state of {{count + 1}} tokens per sequence, {{tokens}} prompt tokens"
+        of_several = handed_on(session, prompt)
+        same_rows = all(rows_of(session.pass_plan(size)) == rows_of(plain.pass_plan(size)) for size in sizes)
+        text_ = f"the passes of {{of_sizes}} tokens run on the rows they run on for a state of one token per sequence"
+        passed = hold(f"plans, {{what}}", same_rows and of_several["parts"] == of_one["parts"], text_) and passed
+        equal, text_ = compared(of_several, of_one, tokens)
+        passed = hold(f"bytes, {{what}}", equal, f"{{text_}}; {{control_}}") and passed
+        held = tie_out.pass_checks(session, [prompt])
+        say(held.text())
+        passed = hold(f"pass check, {{what}}", held.ok, f"{{held.judged}} lines gated") and passed
+for line in NOT_HELD:
+    say(f"[state] did not hold: {{line}}")
+say("[state] PASS" if passed else "[state] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+STATE_COUNTS, STATE_PROMPTS = (1, 3, 5), (26, 200)  # the draft tokens of the three states; the seeded prompt's length, and three full passes of 64 and one of 8
+
+
+@pytest.mark.L0
+def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_of_a_state_of_one():
+    """The prompt passes of the sample's stack on a state of several tokens per sequence, in a fresh interpreter: a session of one
+    token per sequence and, on its load, a session with a seeded drafter at 1, at 3 and at 5 draft tokens -- states of
+    2, 4 and 6 tokens per sequence, whose passes run on token 0.  Each feeds the same two prompts from a fresh state:
+    26 tokens in one pass, and 200 tokens in passes of 64, 64, 64 and 8.
+
+    Every block of a pass is handed the same operands in both states -- the same shapes, strides, dtypes and values;
+    what differs is the size of the pool behind the view of the recurrent state and the stride of the history view,
+    which no entry is handed as one block (``test/python/misc/test_model_samples_prompt_draft_checks.py`` holds this on
+    stand-ins).  So equal bytes are expected by construction -- the same kernel on the same rows with the same launch
+    shape -- and that is what this cell holds on the device: the plans of the passes are the same rows; what every
+    layer stands on behind the prompt, the ids and the logits behind every part and the last final-norm row are the
+    bytes the passes leave on the state of one token per sequence; and the pass check of every state holds its
+    passes against decode steps of the reference stack, every kernel row of a pass in its band at every call.  On
+    compute capability 10.0 the plans name the recurrence of a linear-attention layer and the gated attention block
+    among the kernel rows.
+
+    The control arm feeds the state of one token per sequence twice more: each prompt on a second session of one token
+    per sequence on the same load, and a second time on the first session.  Both must leave the bytes of the first
+    feed -- every tensor the comparison of the states reads; no kernel row of a pass is known not to repeat its
+    bytes, so none is left out.  Every line ``bytes`` says what the control found: one that fails beside a control
+    that holds is an effect of the state of several tokens or of the drafter such a state comes with; beside a
+    control that fails, the passes do not repeat their bytes -- from session to session, or from feed to feed --
+    and the line says nothing about the state."""
+    _needs_the_library()
+    key = "model sample qwen_dense prompt passes on a state of several tokens per sequence, stack native"
+    fields = dict(stack="native", device="cuda:0", counts=STATE_COUNTS, prompts=STATE_PROMPTS, pass_rows=64)
+    out = _program(
+        STATE_PROGRAM, "[state]", key, "run of prompt passes on states of several tokens per sequence", "RAN native stack (kernels not observed: ", **fields
+    )
+    print(out)  # the run's lines, in the test's captured output
+    lines = out.splitlines()
+    held = []
+    for tokens, sizes in zip(STATE_PROMPTS, ("26", "8 and 64")):
+        (of_one,) = [line for line in lines if line.startswith(f"[state] pass check, a state of 1 token per sequence, {tokens} prompt tokens: ")]
+        assert of_one.endswith("    PASS") and f"; passes of {sizes} tokens; kernel rows of their plans: " in of_one, of_one
+        kernels = of_one.split("kernel rows of their plans: ", 1)[1].rsplit("    ", 1)[0]
+        if tuple(torch.cuda.get_device_capability()) == (10, 0):  # the class the kernel rows of a pass serve: what this cell is for
+            assert PASS_KERNEL_BLOCK in kernels.split(", ") and "attention.prompt" in kernels.split(", "), of_one
+        for name in ("a second session", "a second feed of the first session"):  # the control arm: two more feeds of the state of one token per sequence
+            (line,) = [line for line in lines if line.startswith(f"[state] control, {name} of 1 token per sequence, {tokens} prompt tokens: ")]
+            assert line.endswith("    PASS"), line
+            held.append(f"control, {name} of 1 token per sequence, {tokens} prompt tokens: PASS")
+        for count in STATE_COUNTS:
+            what = f"a state of {count + 1} tokens per sequence, {tokens} prompt tokens"
+            for name in ("plans", "bytes", "pass check"):
+                (line,) = [line for line in lines if line.startswith(f"[state] {name}, {what}: ")]
+                assert line.endswith("    PASS"), line
+                assert name != "bytes" or "; the control, two more feeds of a state of one token per sequence, repeats these bytes" in line, line
+                held.append(f"{name}, {what}: PASS")
+        held.append(f"kernel rows of the passes of {tokens} prompt tokens: {kernels}")
+    judged = [line for line in lines if line.startswith("  blocks of a pass  ")]
+    checks = len(STATE_PROMPTS) * (1 + len(STATE_COUNTS))
+    assert all(line.endswith("    PASS") for line in judged) and len(judged) in (
+        0,
+        checks,
+    ), "every pass check judges the kernel rows of its passes, or none has one"
+    assert len(judged) == checks or tuple(torch.cuda.get_device_capability()) != (10, 0), judged
+    frost_routing.measured(key + ": the three states against the state of one token", "; ".join(held))
+
+
+@pytest.mark.L0
+def test_a_run_with_draft_tokens_on_route_prompt_pass_on_the_reference_stack_leaves_the_bytes_of_decode_steps():
+    """``--prompt-route prompt-pass --draft-tokens 5 --stack reference`` on the device, in a fresh interpreter: the seeded prompt in
+    one prompt pass with ONE call of the drafter behind it, then steps of speculative decoding.  Every block is a
+    reference chain, so every comparison of the run is exact: against decode steps of the same tokens behind the
+    same passes; the pass check, the passes against decode steps; and the draft check -- what the pass and the
+    drafter's call behind it leave is, byte for byte and id for id, what decode steps each behind one pass of the
+    drafter leave: the model's state, the last rows, the first new token, the drafter's cache behind the prompt with
+    the zeros from the last prompt position on, the windows, the greedy ids, the kept counts and the drafter's
+    proposals of every step, and the drafter's cache at the end.  The run ends in ``RAN reference stack``: it
+    checks no provider, and those comparisons are what its last line stands on."""
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    code, lines, verdict = _routed_draft_run(["--stack", "reference"], "reference")
+    assert code == 0 and verdict == "[02] RAN reference stack (no provider checked)", "\n".join(lines[-60:])
+    assert not any(line.endswith("    FAIL") for line in lines), "\n".join(lines[-60:])
+    held = _routed_draft_asserts(lines, "reference", on_kernels=False)
+    frost_routing.measured("model sample qwen_dense run --prompt-route prompt-pass --draft-tokens 5 --stack reference: the three comparisons", _reported(held))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("capture", [True, False], ids=["the verify step recorded where the class records it", "every step launched from Python"])
+def test_a_run_with_draft_tokens_on_route_prompt_pass_holds_its_passes_and_its_drafter_call_in_its_own_verdict(capture):
+    """``--prompt-route prompt-pass --draft-tokens 5`` on the sample's stack, in a fresh interpreter, where the library the stack
+    calls is installed: the seeded prompt in one prompt pass -- on reference chains but for the kernel rows this GPU
+    has -- with ONE call of the drafter behind it, on reference chains, then steps of speculative decoding on the
+    kernels of the stack.  The run holds itself in its own last line: against decode steps of the same tokens behind
+    the same passes -- the prompt, the record, the drafter's cache and the drafter's proposals gated --; by the checks
+    of every run behind the prompt; by the pass check, every kernel row of the pass in its band; and by the draft
+    check, whose integer lines are gated and whose other lines -- the proposals and the kept counts among them --
+    are reported and never gated on this stack.  It ends in ``[02] PASS`` or, without the profiler's records, in its
+    ``RAN`` line.  The same run with ``--no-capture`` launches every step from Python: a failure of the first form
+    alone is then one of the recorded step, not of the route."""
+    _needs_the_library()
+    arguments = [] if capture else ["--no-capture"]
+    code, lines, verdict = _routed_draft_run(arguments, "native")
+    assert code == 0 and (verdict == "[02] PASS" or verdict.startswith("[02] RAN native stack (kernels not observed: ")), "\n".join(lines[-60:])
+    assert not any(line.endswith("    FAIL") for line in lines), "\n".join(lines[-60:])
+    held = _routed_draft_asserts(lines, "native", on_kernels=True)
+    recorded = [line for line in lines if line.startswith("[02] verify step recorded: ")]
+    assert capture or not recorded, "a run with --no-capture records no step"
+    frost_routing.measured(_job_key([*ROUTED, *DRAFT, *arguments]) + ": the three comparisons", f"verify step recorded: {bool(recorded)}; {_reported(held)}")
+
+
+DRAFT_DEFECT_PROGRAM = """
+import faulthandler, runpy, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+sys.path.insert(0, {models!r})
+from model_samples import Session
+
+
+def not_called(self, normed, ids, position, tokens):
+    # the session makes no call of its drafter behind a prompt pass: the prompt's positions but the last are not written to its cache
+    return None
+
+
+Session._write = not_called
+sys.argv = [{script!r}, *{arguments!r}]
+runpy.run_path({script!r}, run_name="__main__")
+"""
+
+
+@pytest.mark.L0
+def test_a_run_whose_drafter_is_not_called_behind_a_pass_fails_its_verdict_on_the_native_stack():
+    """A wrong loop under the program, on the device: the session makes no call of its drafter behind a prompt pass, so the
+    drafter's cache holds none of the prompt's positions but the last.  The run's last line is ``[02] FAIL`` with exit
+    code 1, and what fails is named: the drafter's cache and the drafter's proposals in the comparison with decode
+    steps of the same tokens -- which writes the drafter's passes out a second time at the launch shapes of the route,
+    and is gated on every stack.  The lines of the draft check that hold the same cache and the same proposals
+    against decode steps are gated on reference chains alone: on this stack they are reported, and fail nothing.
+    The model's side holds: the pass check passes every line."""
+    import cudnn
+
+    _needs_the_library()
+    arguments = [*ROUTED, *DRAFT]
+    program = DRAFT_DEFECT_PROGRAM.format(
+        deadline=CHILD_SECONDS - 60,
+        package_root=str(Path(cudnn.__file__).resolve().parent.parent),
+        cudnn_file=cudnn.__file__,
+        models=str(MODELS),
+        script=str(SCRIPT),
+        arguments=arguments,
+    )
+    start = time.perf_counter()
+    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS)
+    lines = done.stderr.splitlines()
+    tagged = [line for line in lines if line.startswith("[02] ")]
+    verdict = tagged[-1] if tagged else f"no verdict (exit code {done.returncode})"
+    key = "model sample qwen_dense run --prompt-route prompt-pass --draft-tokens 5, no call of the drafter behind a pass"
+    frost_routing.measured(key, f"{verdict}; {time.perf_counter() - start:.0f} s")
+    if verdict.startswith("[02] SKIP"):
+        assert " FAIL" not in done.stderr and "[02] ERROR" not in done.stderr, done.stderr[-6000:]  # a skip never covers a failed check
+        pytest.skip(verdict)
+    assert done.returncode == 1 and verdict == "[02] FAIL" and done.stdout == "", done.stderr[-8000:]
+    failed = [line for line in lines if line.endswith("    FAIL")]
+    names = [line[2:26].strip() if line.startswith("  drafter cache, ") else line[2:20].strip() for line in failed]
+    assert names[:2] == ["drafter cache", "draft proposals"], failed  # the comparison behind the same passes: gated on every stack
+    assert set(names[2:]) <= {"drafter cache, prompt", "draft proposals", "drafter cache, end"}, failed  # the draft check: gated on reference chains
+    start = lines.index(f"prompt passes against decode steps (1 sequence, a prompt of {SEEDED_PROMPT} tokens fed as {SEEDED_PROMPT} tokens; 2 layers)")
+    assert all(line.endswith("    PASS") for line in lines[start + 1 : start + 8]), "the model's side holds"
+
+
+PAGED_DRAFT_PROGRAM = """
+import faulthandler, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import sampling, tie_out
+from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+STACK, DEVICE, TOKENS, DRAFTED, NEW = {stack!r}, {device!r}, {tokens}, {drafted}, {new}
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def hold(name, held, text):
+    say(f"[paged] {{name}}: {{text}}    {{'PASS' if held else 'FAIL'}}")
+    return bool(held)
+
+
+model = QwenDense.reduced()
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+vocab = model.geometry.vocab
+prompt = torch.randint(0, vocab, (TOKENS,), generator=torch.Generator().manual_seed(0), dtype=torch.int32)
+common = dict(sequences=1, stack=STACK, device=DEVICE, capacity=TOKENS + NEW + 2 * DRAFTED + 2, prefill="prompt-pass")
+# a plain session, whose tokens behind the prompt the drafted tokens of a step are scheduled from and which the run is compared with, and on
+# its load the session with a seeded drafter: both feed the prompt as ONE pass
+plain = model_samples.Session(model, text, **common)
+session = model_samples.Session(model, text, share=plain, draft_tokens=DRAFTED, drafter=QwenDenseDrafter.seeded(model), **common)
+try:
+    say(plain.plan_table([session]))
+except NotImplementedError as error:
+    say(f"[paged] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[paged] {{model_samples.check_environment().header()}}")
+plain.load()
+session.load()
+# the tokens a plain run produces behind the prompt, the first new token first
+ids = plain.prefill([prompt])
+stream = plain.read(ids)
+for _ in range(NEW + 2 * DRAFTED):
+    ids = plain.step(ids)
+    stream += plain.read(ids)
+# the loop of a run with draft tokens: the prompt in one pass with the drafter's one call behind it, then steps scheduled to keep 0, 1, ..
+produced, scheduled = session.read(session.prefill([prompt])), []
+while len(produced) < NEW:
+    scheduled.append(len(scheduled) % (DRAFTED + 1))
+    force = torch.tensor([tie_out.forced_drafts(stream[len(produced) :], scheduled[-1], DRAFTED, vocab)], dtype=torch.int32, device=session.device)
+    ((window, greedy),) = session.read(session.speculate(force))
+    kept = sampling.accepted(window, greedy)
+    session.accept(kept)
+    produced += greedy[: kept + 1]
+session.read_tail()
+cache, end = session.state.draft, session.state.position
+page = getattr(cache, "page", None)
+layout = f"a pool of pages of {{page}} positions" if page else "one buffer per sequence"
+text_ = (
+    f"{{layout}} ({{type(cache).__name__}}); the call behind the pass wrote positions 0 to {{TOKENS - 2}}, "
+    f"and the run ended at position {{end}} behind {{len(scheduled)}} steps"
+)
+passed = hold("the drafter's cache", not page or (TOKENS - 1 > page and end > 2 * page), text_)
+fed = session.prompt_record.parts
+passed = hold("the parts", fed == [(0, TOKENS)], f"the prompt of {{TOKENS}} tokens was fed as {{fed}}") and passed
+session.trace(16)
+against = tie_out.speculative_checks(session, plain, scheduled)
+say(against.text())
+own = tie_out.run_checks(session, prompt_tokens=TOKENS)
+say(own.text())
+passes = tie_out.pass_checks(session, [prompt])
+say(passes.text())
+drafts = tie_out.draft_pass_checks(session, [prompt], len(produced), stream=stream)
+say(drafts.text())
+passed = passed and against.ok and own.ok and passes.ok and drafts.ok
+if STACK != "reference" and passed and own.unobserved:
+    say(f"[paged] RAN {{STACK}} stack (kernels not observed: {{own.unobserved}})")
+else:
+    say("[paged] PASS" if passed else "[paged] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+@pytest.mark.L1
+def test_draft_tokens_behind_a_prompt_pass_longer_than_a_page_move_the_drafters_cache_past_its_first_page():
+    """The sample's stack, in a fresh interpreter, where the library is installed: a prompt of 100 tokens in ONE prompt pass, so
+    the drafter's one call behind it writes 99 positions -- across the first border of the drafter's own pool of pages
+    of 64 positions, through the accessors of that cache -- and then 80 new tokens at five draft tokens a step, which
+    end at position 184, on the third page.  The library's attention of every pass behind the prompt reads what that
+    call wrote.  The run is held as the program holds one: against decode steps of the same tokens behind the same
+    pass, the drafter's cache and the drafter's proposals of all 24 steps gated against the passes written out a
+    second time at the launch shapes of the route; by the checks of every run; by the pass check; and by the draft
+    check, its integer lines gated and its other lines reported on this stack."""
+    _needs_the_library()
+    key = "model sample qwen_dense draft tokens behind a prompt pass of 100 tokens and 80 new tokens, stack native"
+    fields = dict(stack="native", device="cuda:0", tokens=100, drafted=5, new=80)
+    out = _program(
+        PAGED_DRAFT_PROGRAM,
+        "[paged]",
+        key,
+        "run with draft tokens behind a prompt pass longer than a page",
+        "RAN native stack (kernels not observed: ",
+        **fields,
+    )
+    print(out)  # the run's lines, in the test's captured output
+    lines = out.splitlines()
+    (cache,) = [line for line in lines if line.startswith("[paged] the drafter's cache: ")]
+    assert cache.endswith("    PASS") and "the call behind the pass wrote positions 0 to 98, and the run ended at position 184 behind 24 steps" in cache, cache
+    assert "a pool of pages of 64 positions (PagedKvCache)" in cache, "the drafter's cache of the sample's stack on compute capability 10.x"
+    assert "[paged] the parts: the prompt of 100 tokens was fed as [(0, 100)]    PASS" in lines
+    against = next(index for index, line in enumerate(lines) if line.startswith("speculative against decode ("))
+    assert " 24 speculative steps behind a prompt of 100 tokens fed as 100 tokens; " in lines[against], lines[against]
+    speculative = {line[2:20].strip(): line for line in lines[against + 1 : against + 11]}
+    assert tuple(speculative) == SPECULATIVE_LINES, list(speculative)
+    assert "100 prompt tokens + the kept ones = 184; the session's own run ended there    PASS" in speculative["position"]
+    for name in ("prompt", "recorded", "drafter cache", "draft proposals", "acceptance"):
+        assert speculative[name].endswith("    PASS"), speculative[name]
+    assert " 24 of 24 steps" in speculative["drafter cache"] and " 24 of 24 steps" in speculative["draft proposals"]
+    at = next(index for index, line in enumerate(lines) if line.startswith("draft check ("))
+    drafts = {line[2:26].strip(): line for line in lines[at + 2 : at + 15]}
+    assert list(drafts) == [*DRAFT_CHECK_LINES, "block calls"], list(drafts)
+    assert drafts["parts"].endswith("    PASS") and drafts["position"].endswith("    PASS")
+    assert all(drafts[name].endswith("    REPORTED") for name in DRAFT_CHECK_LINES[2:]), [drafts[name] for name in DRAFT_CHECK_LINES[2:]]
+    frost_routing.measured(key + ": the comparisons", _reported({"speculative": speculative, "drafts": drafts}))
+
+
+@pytest.mark.L1
+def test_the_performance_mode_with_draft_tokens_on_route_prompt_pass_names_the_route_and_what_fed_the_prompt(tmp_path):
+    """``--prompt-route prompt-pass --draft-tokens 5 --perf`` on the reduced seeded model, the sample's stack, in a fresh
+    interpreter: every request feeds its prompt in one prompt pass with ONE call of the drafter behind it.  The line
+    before the load names the route, the parts and what the drafter does; the screen says that the checked request
+    was held with its pass check and its draft check; the line of the time to first token names the route, the parts,
+    what serves the blocks of a pass and of the drafter's call, and says that it is no time to first token of record;
+    the file holds the same -- the route, the parts, the counts of passes, of decode steps, of passes and of calls of
+    the drafter in front of the first token, the blocks of the drafter's call on fallback rows -- and the run's class
+    is ``orientation`` with the reason of that call.  No time of it is held against anything."""
+    import json
+
+    _needs_the_library()
+    report = tmp_path / "report.json"
+    arguments = [*PERF_DRAFT[len(DRAFT) :], "--perf-report", str(report)]
+    key = _job_key([*ROUTED, *PERF_DRAFT])
+    code, lines, verdict = _routed_draft_run(arguments, "native", key=key)
+    assert code == 0 and (verdict == "[02] PASS" or verdict.startswith("[02] RAN native stack (kernels not observed: ")), "\n".join(lines[-60:])
+    assert not any(line.endswith("    FAIL") for line in lines), "\n".join(lines[-60:])
+    tokens = SEEDED_PROMPT
+    (banner,) = [line for line in lines if line.startswith("[02] performance mode with 5 draft tokens: one checked request and its checks, ")]
+    assert f"; a prompt of {tokens} tokens is fed as {tokens} tokens in front of each (route prompt-pass), {DRAFTER_BEHIND_PASSES}; " in banner, banner
+    screen = lines[lines.index("cuDNN Frontend model sample: decode performance report with 5 draft tokens") :]
+    screen = screen[: next(index for index, line in enumerate(screen) if line.startswith("[02] "))]
+    assert max(len(line) for line in screen) <= 110, max(screen, key=len)
+    told = " ".join(" ".join(screen).split())
+    assert (
+        "the checked request, against decode steps of the same tokens behind the same prompt passes, with its pass check and its draft check, and "
+        "against the reference: PASS"
+    ) in told
+    at = next(index for index, line in enumerate(screen) if line.startswith("time to first token   "))
+    under = next(index for index in range(at + 1, len(screen) + 1) if index == len(screen) or not screen[index].startswith(" " * 22))
+    said = " ".join(line.strip() for line in screen[at:under])  # the line and what is wrapped under it
+    assert f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens, the drafter called once behind every pass; " in said, said
+    assert said.endswith("; a reference chain serves 4 blocks of the drafter's call; not a time to first token of record)"), said
+    data = json.loads(report.read_text(encoding="utf-8"))
+    prompt = data["protocol"]["prompt"]
+    assert (prompt["tokens"], prompt["route"], prompt["parts"], prompt["passes"], prompt["decode_steps"]) == (tokens, "prompt-pass", f"{tokens} tokens", 1, 0)
+    assert (prompt["drafter_passes"], prompt["drafter_calls"]) == (0, 1), "one part: no pass of the drafter in front of it, one call behind its pass"
+    assert prompt["drafter_call_fallbacks"] == ["draft.pre_fc_norm", "draft.projection", "draft.norm_quantize", "draft.attention.prepare"]
+    assert not set(prompt["pass_blocks"]["kernels"]) & set(prompt["pass_blocks"]["chains"]), prompt["pass_blocks"]
+    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["record"]["performance_claim_eligible"] is False
+    assert "blocks of the drafter's call behind a prompt pass on fallback rows" in data["record"]["reasons"], data["record"]["reasons"]
+    first = data["statistics"]["time_to_first_token"]
+    assert first["value"] > 0 and "a prompt pass and one call of the drafter behind it" in first["definition"], first
+    frost_routing.measured(key + ": the route in the report", f"{said.split(' ms for ', 1)[1]}; record class {data['record']['class']}")

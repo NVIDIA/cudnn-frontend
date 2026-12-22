@@ -669,6 +669,76 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
 
 
 @pytest.mark.cpu_only_test
+def test_an_output_of_the_twin_that_no_row_is_held_to_fails_the_bar():
+    """The bar of a row-wise block of a pass holds every bf16 output of the twin, row by row, to the block's output in its
+    place.  Where the block hands none there, or a tensor of another shape or dtype, no row of that output is held to
+    anything: the cosine stays at 1 and the line prints no figure of a pass.  Such an output is counted and fails the
+    bar; the line names the count beside the figures of the outputs that were held, and a later call that holds does
+    not pass the block.  Through the hook of a checked pass: a block that hands one row where its twin hands four
+    equal rows is inside the band, element against element, and fails by the bar.  An output of the twin that is no
+    bf16 tensor is not this bar's, as before."""
+    from model_samples import tie_out
+
+    generator = torch.Generator().manual_seed(5)
+    rows = torch.randn(4, 32, generator=generator).to(torch.bfloat16)
+    unheld = "OF THE TWIN HELD TO NO ROW OF THE BLOCK"
+    for out, what in (((rows[:1].clone(),), "another shape"), ((), "none handed"), ((rows.float(),), "another dtype")):
+        stats = tie_out.BlockStats("bf16_rounding")
+        tie_out._judge_rows(stats, out, (rows,))
+        assert not stats.ok, (what, stats.line())
+        assert (stats.row_outputs, stats.row_unheld, stats.row_cosine) == (0, 1, 1.0) and stats.line().endswith(f"; of a pass: 1 OUTPUT {unheld}"), what
+        tie_out._judge_rows(stats, (rows.clone(),), (rows,))
+        assert not stats.ok and (stats.row_outputs, stats.row_unheld) == (1, 1), "a later call that holds does not pass the block"
+        assert "the cosine of a row of a bf16 output >= 1.000000000 (gated above 0.999)" in stats.line() and stats.line().endswith(
+            f"; of a pass: 1 OUTPUT {unheld}"
+        )
+    two = tie_out.BlockStats("bf16_rounding")
+    tie_out._judge_rows(two, (rows.clone(),), (rows, rows.clone()))
+    tie_out._judge_rows(two, (rows.clone(), rows[:0].clone()), (rows, rows.clone()))
+    assert not two.ok and (two.row_outputs, two.row_unheld) == (2, 2) and two.line().endswith(f"; of a pass: 2 OUTPUTS {unheld}")
+    codes = tie_out.BlockStats("row_quantize_fp4")
+    tie_out._judge_rows(codes, (), (rows,))  # what the codes of a call stand for, where they are no pair of codes and block scales
+    assert not codes.ok and codes.row_unheld == 1 and codes.line().endswith(f"; of a pass: 1 OUTPUT {unheld}")
+    other = tie_out.BlockStats("bf16_rounding")
+    tie_out._judge_rows(other, (), (torch.ones(2, 8, dtype=torch.uint8), torch.ones(2, 8)))
+    tie_out._judge_rows(other, (rows.clone(), rows.clone()), (rows,))
+    assert other.ok and (other.row_outputs, other.row_unheld) == (1, 0) and unheld not in other.line(), "no bf16 output of the twin went unheld"
+
+    # through the hook: the twin hands four equal rows, the block one of them -- element against element every row is the twin's
+    equal = rows[:1].repeat(4, 1)
+
+    class Twin:
+        def __call__(self, x):
+            return x.clone()
+
+        def compared(self, out):
+            return out
+
+    class Entry(Twin):
+        """A stand-in for a block of a pass: the first ``handed`` rows of what its twin writes."""
+
+        state_args = ()
+
+        def __init__(self, handed):
+            self.handed = handed
+
+        def __call__(self, x):
+            return x[: self.handed].clone()
+
+        def twin(self, reference):
+            return Twin()
+
+    session = SimpleNamespace(_running=SimpleNamespace(rows={"a block": SimpleNamespace(band="bf16_rounding")}, tokens=4))
+    for handed in (4, 1):
+        tap = tie_out.PassTap(session, lambda tokens: {"a block": None})
+        tap("a block", 0, Entry(handed), (equal,))
+        stats = tap.stats["a block"]
+        assert (stats.worst_units, stats.elements) == (0.0, 128), "inside the band, element against element"
+        assert stats.ok == (handed == 4), (handed, stats.line())
+        assert (stats.row_outputs, stats.row_unheld) == ((1, 0) if handed == 4 else (0, 1)), (handed, stats.line())
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block", ["mlp.gate_up", "output_head.quantize"])
 def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
     """The gate / up entry and the head's quantise entry write 4-bit codes with their block scales and no bf16 output.  Beside
