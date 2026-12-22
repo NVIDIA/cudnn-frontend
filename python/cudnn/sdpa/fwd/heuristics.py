@@ -1432,7 +1432,10 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
         and rows <= 128
         and group <= 32
         and 32 in caps.tile_ms
-        and (q_tiles <= _SM120_DENSE_VERIFY_MAX_Q_TILES or (facts.s_kv <= _SM120_DENSE_VERIFY_SHORT_KV and q_tiles * facts.b * facts.h_kv <= (facts.device_sm_count or 0)))
+        and (
+            q_tiles <= _SM120_DENSE_VERIFY_MAX_Q_TILES
+            or (facts.s_kv <= _SM120_DENSE_VERIFY_SHORT_KV and q_tiles * facts.b * facts.h_kv <= (facts.device_sm_count or 0))
+        )
     )
     return tile_m or (32 if multi_q or dense_verify else 0)
 
