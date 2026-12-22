@@ -37,6 +37,7 @@ from ..canonical import (
 )
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
+from ..moe_glu_activations import resolve_hadamard_geglu
 from .hadamard_utils import HADAMARD_SIZE, hadamard_matrix
 from .moe_blockscaled_grouped_gemm_glu_hadamard import BlockScaledMoEGroupedGemmGluHadamardKernel
 
@@ -112,6 +113,10 @@ class GroupedGemmGluHadamardSm100(APIBase):
         tanh_clamp_scale: Optional[float] = None,
         rht_sign_mask: int = 0,
         glu_layout: str = "interleaved_32",
+        geglu_alpha: float = 1.702,
+        linear_offset: Optional[float] = None,
+        glu_clamp_min: Optional[float] = None,
+        glu_clamp_max: Optional[float] = None,
     ):
         if sample_a is not None:
             _require_torch_inputs(sample_a, "GroupedGemmGluHadamardSm100")
@@ -209,6 +214,11 @@ class GroupedGemmGluHadamardSm100(APIBase):
         self.vector_f32 = vector_f32
         self.m_aligned = m_aligned
         self.act_func = act_func
+        self.geglu_alpha, self.linear_offset, self.glu_clamp_min, self.glu_clamp_max = resolve_hadamard_geglu(
+            act_func, geglu_alpha, linear_offset, glu_clamp_min, glu_clamp_max
+        )
+        if act_func == "geglu" and self.glu_clamp_max is None:
+            self.glu_clamp_min, self.glu_clamp_max = -7.0, 7.0
         self.situ_beta1 = float(situ_beta1)
         self.situ_beta2 = float(situ_beta2)
         # Soft-clamp scale for act_func='srelu': (s * tanh(relu(x) / s))^2 instead of
@@ -431,6 +441,9 @@ class GroupedGemmGluHadamardSm100(APIBase):
             weight_mode=self.weight_mode,
             use_dynamic_sched=self.use_dynamic_sched,
             act_func=self.act_func,
+            geglu_alpha=self.geglu_alpha,
+            glu_clamp_min=self.glu_clamp_min,
+            glu_clamp_max=self.glu_clamp_max,
             situ_beta1=self.situ_beta1,
             enable_bias=self.bias_desc is not None,
             use_tmem_post_rht_amax=self.use_tmem_post_rht_amax,
@@ -528,7 +541,7 @@ class GroupedGemmGluHadamardSm100(APIBase):
         post_rht_amax_cute_fake = self._make_fake_cute_tensor_from_desc(self.post_rht_amax_desc, assumed_align=16)
         bias_cute_fake = self._make_fake_cute_tensor_from_desc(self.bias_desc, assumed_align=16)
         hadamard_cute_fake = self._make_fake_cute_tensor_like(self.hadamard_tensor, assumed_align=16, name="sample_hadamard")
-        cached_linear_offset = cutlass.Float32(1.0 if self.act_func == "geglu" else 0.0)
+        cached_linear_offset = cutlass.Float32(self.linear_offset)
 
         compiled_kernel = cute.compile(
             kernel,
@@ -803,6 +816,10 @@ def grouped_gemm_glu_hadamard_wrapper_sm100(
     tanh_clamp_scale: Optional[float] = None,
     rht_sign_mask: int = 0,
     glu_layout: str = "interleaved_32",
+    geglu_alpha: float = 1.702,
+    linear_offset: Optional[float] = None,
+    glu_clamp_min: Optional[float] = None,
+    glu_clamp_max: Optional[float] = None,
 ) -> TupleDict:
     """High-level wrapper for grouped GEMM GLU + Hadamard forward fusion."""
     from cudnn.gemm.cutedsl.discrete_grouped.discrete_kernel_utils import _require_pointer_tensor
@@ -812,6 +829,8 @@ def grouped_gemm_glu_hadamard_wrapper_sm100(
     if glu_layout == "gate_then_up" and detect_framework(a_tensor) != "torch":
         raise NotImplementedError("gate_then_up Hadamard requires torch tensors")
     if b_tensor is not None and detect_framework(a_tensor) == "jax":
+        if geglu_alpha != 1.702 or linear_offset is not None or glu_clamp_min is not None or glu_clamp_max is not None:
+            raise NotImplementedError("Custom Hadamard GLU activation parameters require Torch tensors")
         from ..canonical_jax import check_jax_wrapper_options
         from .jax_api import grouped_gemm_glu_hadamard_jax_forward
 
@@ -945,6 +964,10 @@ def grouped_gemm_glu_hadamard_wrapper_sm100(
         glu_layout,
         weight_mode,
         act_func,
+        geglu_alpha,
+        linear_offset,
+        glu_clamp_min,
+        glu_clamp_max,
         situ_beta1_cache_signature,
         float(tanh_clamp_scale) if tanh_clamp_scale is not None else None,
         int(rht_sign_mask),
@@ -1004,6 +1027,10 @@ def grouped_gemm_glu_hadamard_wrapper_sm100(
                 vector_f32=vector_f32,
                 m_aligned=m_aligned,
                 act_func=act_func,
+                geglu_alpha=geglu_alpha,
+                linear_offset=linear_offset,
+                glu_clamp_min=glu_clamp_min,
+                glu_clamp_max=glu_clamp_max,
                 situ_beta1=situ_beta1,
                 situ_beta2=situ_beta2,
                 use_dynamic_sched=use_dynamic_sched,

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import math
 from typing import Any, Literal, Optional, Tuple
 
 from cuda.bindings import driver as cuda
@@ -48,6 +49,7 @@ from ..canonical import (
 )
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
+from ..moe_glu_activations import resolve_hadamard_geglu
 from .rht_utils import HADAMARD_SIZE
 from .moe_blockscaled_grouped_gemm_glu_hadamard_quant import BlockScaledMoEGroupedGemmGluHadamardQuantKernel
 
@@ -91,6 +93,7 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
     supports_canonical_layouts = True
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("nvfp4",)
+    supports_gate_then_up_activations = ("swiglu", "geglu", "situglu")
     # Ordered (tile, cluster) pairs; the first entry is preferred on each architecture.
     supports_gate_then_up_launch_configs_by_arch = {
         (10, 0): (((256, 256), (2, 1)), ((128, 256), (1, 1))),
@@ -136,6 +139,12 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
         glu_alpha: Optional[float] = None,
         glu_limit: Optional[float] = None,
         glu_layout: str = "interleaved_32",
+        geglu_alpha: float = 1.702,
+        linear_offset: Optional[float] = None,
+        glu_clamp_min: Optional[float] = None,
+        glu_clamp_max: Optional[float] = None,
+        situ_beta1: float = 4.0,
+        situ_beta2: float = 25.0,
     ):
         if sample_a is not None:
             _require_torch_inputs(sample_a, "GroupedGemmGluHadamardQuantSm100")
@@ -231,6 +240,16 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
         self.vector_f32 = vector_f32
         self.m_aligned = m_aligned
         self.act_func = act_func
+        self.geglu_alpha, self.linear_offset, self.glu_clamp_min, self.glu_clamp_max = resolve_hadamard_geglu(
+            act_func, geglu_alpha, linear_offset, glu_clamp_min, glu_clamp_max, glu_limit=glu_limit
+        )
+        self.situ_beta1 = float(situ_beta1)
+        self.situ_beta2 = float(situ_beta2)
+        if act_func == "situglu":
+            if glu_limit is not None:
+                raise ValueError("situglu does not use glu_limit")
+            if not all(math.isfinite(beta) and beta > 0 for beta in (self.situ_beta1, self.situ_beta2)):
+                raise ValueError("situ_beta1 and situ_beta2 must be positive and finite")
         self.use_dynamic_sched = use_dynamic_sched
         self.glu_alpha = glu_alpha
         self.glu_limit = glu_limit
@@ -385,18 +404,18 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
                 f"sf_fp8_dtype_override='e5m3' requires Rubin (SM107), got device type {self._device_type!r}",
             )
         self._value_error_if(
-            self.act_func not in ["swiglu", "geglu", "srelu"],
-            f"act_func must be 'swiglu', 'geglu', or 'srelu', got {self.act_func}",
+            self.act_func not in ["swiglu", "geglu", "situglu", "srelu"],
+            f"act_func must be 'swiglu', 'geglu', 'situglu', or 'srelu', got {self.act_func}",
         )
         if self.glu_layout == "gate_then_up":
             self._value_error_if(
                 n % 256 != 0
-                or self.act_func != "swiglu"
+                or self.act_func not in self.supports_gate_then_up_activations
                 or self.b_major != "k"
                 or self.ab_dtype != torch.float4_e2m1fn_x2
                 or self.sf_dtype != torch.float8_e4m3fn
                 or self.c_dtype != torch.bfloat16,
-                "gate_then_up RHT quant requires SwiGLU, NVFP4, BF16 saved C, K-major B and F divisible by 128",
+                "gate_then_up RHT quant requires a gated activation, NVFP4, BF16 saved C, K-major B and F divisible by 128",
             )
         else:
             self._value_error_if(
@@ -484,6 +503,11 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
             weight_mode=self.weight_mode,
             use_dynamic_sched=self.use_dynamic_sched,
             act_func=self.act_func,
+            geglu_alpha=self.geglu_alpha,
+            glu_clamp_min=self.glu_clamp_min,
+            glu_clamp_max=self.glu_clamp_max,
+            situ_beta1=self.situ_beta1,
+            situ_beta2=self.situ_beta2,
             enable_bias=self.bias_desc is not None,
             rht_rowwise=self.rht_rowwise if self.generate_rht else False,
             rht_per_expert=self.rht_per_expert if self.generate_rht else False,
@@ -620,7 +644,7 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
         alpha_cute_fake = self._make_fake_cute_tensor_from_desc(self.alpha_desc, assumed_align=16)
         padded_offsets_cute_fake = self._make_fake_cute_tensor_from_desc(self.padded_offsets_desc, assumed_align=16)
         bias_cute_fake = self._make_fake_cute_tensor_from_desc(self.bias_desc, assumed_align=16)
-        cached_linear_offset = cutlass.Float32(1.0 if self.act_func == "geglu" else 0.0)
+        cached_linear_offset = cutlass.Float32(self.linear_offset)
 
         compiled_kernel = cute.compile(
             kernel,
@@ -924,6 +948,12 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
     use_dynamic_sched: bool = False,
     current_stream: Optional[cuda.CUstream] = None,
     glu_layout: str = "interleaved_32",
+    geglu_alpha: float = 1.702,
+    linear_offset: Optional[float] = None,
+    glu_clamp_min: Optional[float] = None,
+    glu_clamp_max: Optional[float] = None,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
 ) -> TupleDict:
     """High-level wrapper for grouped GEMM GLU forward fusion with fused RHT output.
 
@@ -937,6 +967,10 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
     SFA/SFB storage as UE5M3 input scale factors on Rubin.
     ``norm_const``/``rht_norm_const`` are the NVFP4 global encode scales
     (2688/global_amax, or 1.0).
+    For Torch GeGLU, glu_clamp_max caps only the positive gate and bounds the
+    up branch from above. Its lower bound defaults to -glu_clamp_max. In contrast,
+    legacy glu_limit clips both branches symmetrically. glu_alpha scales the
+    output, not the sigmoid argument (geglu_alpha).
     """
     from cudnn.gemm.cutedsl.discrete_grouped.discrete_kernel_utils import _require_pointer_tensor
     from cudnn.tensor_adapter import detect_framework
@@ -945,6 +979,8 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
     if glu_layout == "gate_then_up" and detect_framework(a_tensor) == "jax":
         raise ValueError("gate_then_up is not supported for JAX")
     if b_tensor is not None and detect_framework(a_tensor) == "jax":
+        if act_func == "situglu" or geglu_alpha != 1.702 or linear_offset is not None or glu_clamp_min is not None or glu_clamp_max is not None:
+            raise NotImplementedError("Custom Hadamard GLU activation parameters require Torch tensors")
         from ..canonical_jax import check_jax_wrapper_options
         from .jax_api import grouped_gemm_glu_hadamard_quant_jax_forward
 
@@ -1120,6 +1156,12 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
         a_tensor.device.index,
         weight_mode,
         act_func,
+        geglu_alpha,
+        linear_offset,
+        glu_clamp_min,
+        glu_clamp_max,
+        situ_beta1,
+        situ_beta2,
         a_tensor.shape[1:],
         b_shape,
         c_tensor.shape[1:],
@@ -1182,6 +1224,12 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
             vector_f32=vector_f32,
             m_aligned=m_aligned,
             act_func=act_func,
+            geglu_alpha=geglu_alpha,
+            linear_offset=linear_offset,
+            glu_clamp_min=glu_clamp_min,
+            glu_clamp_max=glu_clamp_max,
+            situ_beta1=situ_beta1,
+            situ_beta2=situ_beta2,
             use_dynamic_sched=use_dynamic_sched,
             glu_alpha=glu_alpha,
             glu_limit=glu_limit,
@@ -1265,6 +1313,7 @@ grouped_gemm_glu_hadamard_quant_wrapper_sm100.preferred_gate_then_up_mma_tiler_b
     GroupedGemmGluHadamardQuantSm100.preferred_gate_then_up_mma_tiler_by_arch
 )
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_precisions = ("nvfp4",)
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_activations = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_activations
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_archs
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_launch_configs_by_arch = (
     GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_launch_configs_by_arch

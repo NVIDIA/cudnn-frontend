@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Register-only activation math shared by the SM100 and SM107 block-scaled epilogues."""
 
+import math
 from functools import partial
 from typing import Optional
 
@@ -10,6 +11,28 @@ import cutlass.cute as cute
 from cutlass.cute.typing import Float32
 
 from .moe_kernel_helpers import fmax, fmax_bf16x2, fmin, fmin_bf16x2, sigmoid_f32
+
+
+def resolve_hadamard_geglu(act_func, geglu_alpha, linear_offset, glu_clamp_min, glu_clamp_max, *, glu_limit=None):
+    """Resolve Torch GeGLU options without changing the legacy symmetric glu_limit."""
+    if act_func != "geglu" and (geglu_alpha != 1.702 or linear_offset is not None or glu_clamp_min is not None or glu_clamp_max is not None):
+        raise ValueError("geglu_alpha, linear_offset and glu_clamp_min/max require act_func='geglu'")
+    if not math.isfinite(geglu_alpha) or geglu_alpha <= 0:
+        raise ValueError("geglu_alpha must be positive and finite")
+    if linear_offset is None:
+        linear_offset = 1.0 if act_func == "geglu" else 0.0
+    if not math.isfinite(linear_offset):
+        raise ValueError("linear_offset must be finite")
+    if glu_clamp_max is not None or glu_clamp_min is not None:
+        if glu_limit is not None:
+            raise ValueError("glu_limit cannot be combined with glu_clamp_min/max")
+        if glu_clamp_max is None or not math.isfinite(glu_clamp_max) or glu_clamp_max <= 0:
+            raise ValueError("glu_clamp_max must be positive and finite")
+        if glu_clamp_min is None:
+            glu_clamp_min = -glu_clamp_max
+        if not math.isfinite(glu_clamp_min) or glu_clamp_min >= glu_clamp_max:
+            raise ValueError("glu_clamp_min must be finite and below glu_clamp_max")
+    return float(geglu_alpha), float(linear_offset), glu_clamp_min, glu_clamp_max
 
 
 class SiTUForwardMixin:
