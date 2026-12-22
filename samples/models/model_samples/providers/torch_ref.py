@@ -14,8 +14,8 @@ an fp64 tensor rounds twice, and takes the even bf16 neighbour of a value near a
 stands on.  The SiLU behind the step's conv is the exception, and the one value the reference does not evaluate in
 that precision: the kernel computes it in fp32 with an approximate exponential and an approximate division, so a
 rounding of the exact value is often not the kernel's value near a midpoint.  The reference computes it in fp32 as well
--- the same arithmetic on every device -- and rounds that fp32 value to bf16 once (:func:`conv_silu_fp32`), in the step
-and in the twin of a pass alike.
+-- by one operation sequence on every device -- and rounds that fp32 value to bf16 once (:func:`conv_silu_fp32`), in
+the step and in the twin of a pass alike.
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -560,17 +560,19 @@ def conv_silu_fp32(total: torch.Tensor) -> torch.Tensor:
     bf16 once, so what it rounds is not the correctly rounded SiLU.  Near the midpoint of two bf16 values a rounding of
     the exact value, be it one rounding from fp64 or two through fp32, then returns another bf16 value than the kernel
     far more often than this chain does, and one such element of a query or a key moves whole rows of the recurrent
-    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: its bf16 value is still another
-    than the kernel's at a few elements in a million, and those are left to the step's band.  The multiplication by
-    the reciprocal is the rule, never the division ``x / d``: the two differ in the last bit of the fp32 value at many
-    sums, and then in the bf16 value wherever that bit decides.
+    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: on the data it was compared on
+    its bf16 value is still another than the kernel's at about ten elements in a million, and those are left to the
+    step's band.  The multiplication by the reciprocal is the rule, never the division ``x / d``: the two differ in
+    the last bit of the fp32 value at many sums, and then in the bf16 value wherever that bit decides.
 
-    Every operation of it is the same on every device: an fp64 exponential rounded to fp32 is the nearest fp32 value
-    whichever library evaluates it (the library's own last bit decides at about one value in 10**8), and the other
-    three are IEEE operations.  So a reference on a CPU and one on a GPU return the same values, and nothing of it is
-    compiled at its first use.  (``torch.exp2`` is not used: on a GPU PyTorch compiles that function at its first use,
-    which it cannot do for every architecture, and it evaluates it with the device's own function, so the values
-    would differ by device.)
+    It is ONE operation sequence on every device, and nothing of it is compiled at its first use: the exponential is
+    evaluated in fp64 by the device's own library and rounded to fp32, and the other three are IEEE operations.  The
+    rounded exponential is the fp32 value nearest to ``exp(-x)`` wherever the library's own last bit does not decide
+    that rounding (it does at about one value in 10**8), so equal values on every device are not guaranteed.  They
+    are what was observed where the chain was compared: on the same data a GPU of compute capability 10.0, an
+    aarch64 CPU and an x86 CPU returned the same fp32 value at every element.  (``torch.exp2`` is not used: on a GPU
+    PyTorch compiles that function at its first use, which it cannot do for every architecture, and it evaluates it
+    with the device's own function, so the values would differ by device.)
 
     From a sum of about 16.64 on, ``1 + e`` is 1 in fp32 and the value is the sum itself: a sum that is the midpoint
     of two bf16 values -- a sum of four bf16 values often is -- then takes the even neighbour."""

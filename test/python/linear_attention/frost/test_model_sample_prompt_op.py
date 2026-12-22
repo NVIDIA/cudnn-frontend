@@ -181,6 +181,10 @@ for calls in CASES:
         position += tokens
     rows = sorted({{name for size in sizes for name, row in session.pass_plan(size).rows.items() if row.band != "same"}})
     say(f"[op] case rows: the plans of its passes have {{len(rows)}} kernel rows ({{', '.join(rows)}})")
+    # ... and the blocks of its first pass -- the one the case traces -- that are operations with an engine of their own: what the kernel line counts
+    first = next(iter(loop.prompt_chunks(0, calls[0], session.pass_chunk, session.pass_model.page)))[1]
+    engines = sorted(name for name, block in session.pass_plan(first).items() if any(kernel.relation == "engine" for kernel in block.kernels)) if first > 1 else []
+    say(f"[op] case engines: the plan of its first pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
     say(f"[op] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
@@ -227,6 +231,11 @@ try:  # the override of a row is held where the session is made
     say(session.plan_table([smaller]))
     of_pass = session.pass_plan(session.pass_chunk)
     say(census.table(of_pass))
+    # the kernel rows of the plans of both sizes, and the blocks of the one pass with an engine of their own: what the lines below are held to
+    for plan, size in ((of_pass, full), (smaller.pass_plan(smaller.pass_chunk), smaller.pass_chunk)):
+        say(f"[op] the plan of a pass of {{SEQUENCES}} x {{size}} tokens has {{sum(row.band != 'same' for row in plan.rows.values())}} kernel rows")
+    engines = sorted(name for name, block in of_pass.items() if any(kernel.relation == "engine" for kernel in block.kernels))
+    say(f"[op] the plan of a pass of {{SEQUENCES}} x {{full}} tokens has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
 except NotImplementedError as error:
     say(f"[op] SKIP {{error}}")
     raise SystemExit(0)
@@ -388,7 +397,15 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        _the_traced_pass_holds(kernels[0], rows, recurrent)
+        # the calls the line counts: one a linear-attention layer for the operation and for every other block of the traced pass with an
+        # engine of its own -- a projection on the graph the sample builds --, as the run read them from the plan of that pass
+        engines = re.search(
+            r"^\[op\] case engines: the plan of its first pass has (\d+) blocks with an engine of their own \((.*)\)$", "\n".join(body), re.MULTILINE
+        )
+        assert engines and BLOCK in engines.group(2).split(
+            ", "
+        ), "the run prints the blocks of the traced pass with an engine of their own, the operation among them"
+        _the_traced_pass_holds(kernels[0], rows, recurrent * int(engines.group(1)))
         launched = [line for line in body if line.startswith(f"    {BLOCK} (layer") and f": {ENTRY} launched " in line]
         assert launched and all(line.endswith(" of cuDNN Frontend a call (printed, not gated)") for line in launched), launched
     return (
@@ -486,6 +503,14 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
         f"  blocks of a pass  {_rows_text(planned[0])} of up to {full:,} tokens per sequence",
         f"  blocks of a pass  {_rows_text(planned[1])} of up to {SMALLER:,} tokens per sequence",
     ], of_sides
+    # ... and the count the run printed of the kernel rows of the plan of a pass of either size -- the operation's and, beside it, the rows of
+    # the two projections and of the gated attention block where the plan has them --: the same lines by that count
+    of_plan = {size: re.search(rf"^\[op\] the plan of a pass of 1 x {size} tokens has (\d+) kernel rows$", out, re.MULTILINE) for size in (full, SMALLER)}
+    assert all(of_plan.values()), "the run prints the count of kernel rows of the plans of both sizes"
+    assert [line.split(" inside their bands ")[0] for line in of_sides] == [
+        f"  blocks of a pass  {int(found.group(1))} of {int(found.group(1))} kernel row{'s' if int(found.group(1)) != 1 else ''} of the passes of up to {size:,} tokens per sequence"
+        for size, found in of_plan.items()
+    ], of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     assert len(judged) == 2 and all(line.endswith("[band: gdn_prompt_op]  PASS") for line in judged), judged
@@ -507,7 +532,11 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        _the_traced_pass_holds(kernels[0], rows)
+        engines = re.search(rf"^\[op\] the plan of a pass of 1 x {full} tokens has (\d+) blocks with an engine of their own \((.*)\)$", out, re.MULTILINE)
+        assert engines and BLOCK in engines.group(2).split(
+            ", "
+        ), "the run prints the blocks of the one pass with an engine of their own, the operation among them"
+        _the_traced_pass_holds(kernels[0], rows, RECURRENT * int(engines.group(1)))
         assert kernels[0].endswith(f" launched its kernels (1 x {full} tokens)    PASS"), kernels[0]
     frost_routing.measured(
         "model sample qwen_dense prompt pass on the operation, 1 sequence: the longest pass against smaller passes",
@@ -567,6 +596,10 @@ try:  # the override of a row is held where the session is made
     say(session.plan_table([verify, plain]))
     of_pass = session.pass_plan(PASS)
     say(census.table(of_pass))
+    # the kernel rows of the plan of the pass, and its blocks with an engine of their own: what the lines of the run's checks are held to
+    say(f"[hand-over] the plan of the pass has {{sum(row.band != 'same' for row in of_pass.rows.values())}} kernel rows")
+    engines = sorted(name for name, block in of_pass.items() if any(kernel.relation == "engine" for kernel in block.kernels))
+    say(f"[hand-over] the plan of the pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
 except NotImplementedError as error:
     say(f"[hand-over] SKIP {{error}}")
     raise SystemExit(0)
@@ -688,6 +721,13 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert len(blocks) == 1 and blocks[0].endswith(
         f"{len(planned)} of {len(planned)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
     ), blocks
+    # ... and the count the run printed of the kernel rows of the plan of the pass -- the operation's and, at these rows, the rows of the
+    # two projections --: the same line by that count
+    of_plan = re.search(r"^\[hand-over\] the plan of the pass has (\d+) kernel rows$", out, re.MULTILINE)
+    assert of_plan and int(of_plan.group(1)) >= 1, "the run prints the count of kernel rows of the plan of the pass"
+    assert blocks[0].endswith(
+        f"{of_plan.group(1)} of {of_plan.group(1)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    ), blocks
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
     assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], judged[0]
@@ -697,7 +737,9 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        _the_traced_pass_holds(kernels[0], rows)
+        engines = re.search(r"^\[hand-over\] the plan of the pass has (\d+) blocks with an engine of their own \((.*)\)$", out, re.MULTILINE)
+        assert engines and BLOCK in engines.group(2).split(", "), "the run prints the blocks of the pass with an engine of their own, the operation among them"
+        _the_traced_pass_holds(kernels[0], rows, RECURRENT * int(engines.group(1)))
     # the hand-over: the fused decode step and the fused verify step on what the operation wrote.  Its pass has the attention layer on
     # the reference chain where the block serves that layer in the run: said once, for the pass on the operation, and nowhere else
     moved = [line for line in lines if line.startswith("[hand-over] on the state of the verify session ")]

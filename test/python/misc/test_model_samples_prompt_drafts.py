@@ -29,6 +29,7 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
   route's loop and the first block call of the pass, where the kernel check of a traced pass would count a launch;
 * a wrong loop for each thing the drafter is handed: it fails the line of the drafter's cache, and the model's lines
   stay as they were;
+* a layer, or a tensor of a layer, that one side does not hand the comparison: it fails the line of the model's state;
 * what the route refuses of a session with draft tokens, by name: no drafter, a block of the drafter's call behind a
   pass that is not a reference chain -- and what it refused before and still does; what it serves on the rows of the
   tables: a kernel row of a pass, provider rows of the decode step of a part of one token and of the drafter's
@@ -972,6 +973,50 @@ def test_a_row_written_behind_the_prompt_fails_the_line_of_the_drafters_cache_wh
     route = "prompt-pass" if side == "routed" else "decode-step"
     assert not checks.ok and "drafter cache, prompt" in _failing(checks) and not set(_failing(checks)) & set(MODEL_LINES)
     assert f"the drafter's cache was WRITTEN behind the prompt, at position {position} on route {route}    FAIL" in _line(checks, "drafter cache, prompt")
+
+
+#: name -> (what a state hands the comparison in place of what its layers stand on, the first layer that leaves something out of,
+#: whether the line also fails where BOTH sides hand that)
+STATES_NOT_HANDED_OVER = {
+    "no layer": (lambda layers: [], 0, True),
+    "layers of no tensor": (lambda layers: [() for _ in layers], 0, True),
+    "the last layer left out": (lambda layers: layers[:-1], 2, True),
+    # handed alike by both sides this is a layer of one tensor, and the comparison holds what it is handed
+    "one tensor of the two of a layer": (lambda layers: [layers[0], layers[1][:1], *layers[2:]], 1, False),
+}
+
+
+@pytest.mark.parametrize("left_out", list(STATES_NOT_HANDED_OVER))
+def test_a_state_one_side_does_not_hand_over_fails_the_line_of_the_model_state(three_cases, monkeypatch, left_out):
+    """The line ``model state`` holds what every layer stands on behind the prompt, tensor against tensor.  A layer, or a
+    tensor of a layer, that one side does not hand the comparison is held to nothing: the line fails by the name of
+    the first such layer, on either side -- and so does a layer of the model of which neither side hands a tensor.
+    The plant is in what the comparison is handed, not in what the sessions ran: every other line holds."""
+    from model_samples import tie_out
+
+    built = three_cases[ONE_PASS]
+    handed, first, on_both = STATES_NOT_HANDED_OVER[left_out]
+
+    def plant(session, planted):
+        fresh = session._fresh_state
+
+        def state_of_the_run():
+            state = fresh()
+            standing = state.standing
+            state.standing = lambda: handed(standing())
+            return state
+
+        planted.setattr(session, "_fresh_state", state_of_the_run)
+
+    for sessions in [(built.routed,), (built.decode,), *([(built.routed, built.decode)] if on_both else [])]:
+        with monkeypatch.context() as planted:
+            for session in sessions:
+                plant(session, planted)
+            checks = tie_out.drafted_prompt_checks(built.routed, built.decode, built.calls, NEW, built.stream)
+        for session in sessions:
+            session.reset()  # a state of the session's own again
+        assert not checks.ok and _failing(checks) == ["model state"], (left_out, len(sessions), checks.lines)
+        assert f"are not of one shape at layer {first}    FAIL" in _line(checks, "model state"), (left_out, len(sessions), checks.lines)
 
 
 # ---------------------------------------------------------------------- what the route refuses, and what it serves
