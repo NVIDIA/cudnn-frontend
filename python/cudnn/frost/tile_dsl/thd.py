@@ -367,29 +367,42 @@ def write_thd_batch_remap(meta, n_batch: cutlass.Int32, tid: cutlass.Int32, nthr
     counts how many sequences outrank it, which is O(B^2) comparisons but fully
     parallel, branch-free and trivially deterministic.  Ties break on the
     original index, so the permutation is stable and reproducible run to run.
+    Each lane loads one candidate per 32 and the warp compares by shuffle, so
+    the inner loop does not wait on a global load per comparison.
 
-    WHOLE-BLOCK (not elected).  Must be called AFTER :func:`write_thd_meta`
-    (it reads the Q prefixes or KV lengths it wrote) with a barrier in between.
+    WHOLE-BLOCK (not elected), with ``nthreads`` a multiple of 32: every lane
+    takes part in the shuffles, including lanes past the batch.  Must be called
+    AFTER :func:`write_thd_meta` (it reads the Q prefixes or KV lengths it
+    wrote) with a barrier in between.
     """
     cuq0 = n_batch
     remap0 = cutlass.Int32(3) * n_batch + cutlass.Int32(2)
-    i = tid
-    while i < n_batch:
-        if cutlass.const_expr(rank_by_kv):
-            len_i = cutlass.Int32(meta[i])
-        else:
-            len_i = cutlass.Int32(meta[cuq0 + i + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + i])
-        rank = cutlass.Int32(0)
-        for j in cutlass.range(0, n_batch, 1, unroll=1):
+    lane = tid % cutlass.Int32(32)
+    for i0 in cutlass.range(0, n_batch, nthreads, unroll=1):
+        i = i0 + tid
+        len_i = cutlass.Int32(0)
+        if i < n_batch:
             if cutlass.const_expr(rank_by_kv):
-                len_j = cutlass.Int32(meta[j])
+                len_i = cutlass.Int32(meta[i])
             else:
-                len_j = cutlass.Int32(meta[cuq0 + j + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + j])
-            # Descending by length; ties resolved by the lower original index.
-            outranks = (len_j > len_i) | ((len_j == len_i) & (j < i))
-            rank = rank + cutlass.Int32(arith.select(outranks.ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
-        meta[remap0 + rank] = i
-        i = i + nthreads
+                len_i = cutlass.Int32(meta[cuq0 + i + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + i])
+        rank = cutlass.Int32(0)
+        for j0 in cutlass.range(0, n_batch, 32, unroll=1):
+            jl = j0 + lane
+            len_l = cutlass.Int32(0)
+            if jl < n_batch:
+                if cutlass.const_expr(rank_by_kv):
+                    len_l = cutlass.Int32(meta[jl])
+                else:
+                    len_l = cutlass.Int32(meta[cuq0 + jl + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + jl])
+            for k in cutlass.range_constexpr(32):
+                j = j0 + cutlass.Int32(k)
+                len_j = cute.arch.shuffle_sync(len_l, k)
+                # Descending by length; ties resolved by the lower original index.
+                outranks = (j < n_batch) & ((len_j > len_i) | ((len_j == len_i) & (j < i)))
+                rank = rank + cutlass.Int32(arith.select(outranks.ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
+        if i < n_batch:
+            meta[remap0 + rank] = i
 
 
 @cute.jit
