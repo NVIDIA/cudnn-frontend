@@ -148,13 +148,20 @@ blocks back to the driver; a host case holds it.
 Every line of a run is read from standard error, which is not the sample's alone: a library may print there first, and
 behind the run's last line.  A cell that reads the header of a run finds it by the run's tag (``_header``), and
 one that reads the line in front of the verdict counts from the verdict (``_in_front_of_the_verdict``); host cases
-hold both, and the cells of a run with draft tokens read every run between two lines that are not the sample's."""
+hold both, and the cells of a run with draft tokens read every run between two lines that are not the sample's.
+
+A program of a cell takes its turn on the GPU where the card cannot hold a program of every pytest process that shares
+it (``model_sample_gpu_turn``): the fresh interpreters through ``_gpu_program``, the runs in this process through
+``_in_this_process``.  The workers of a parallel run start their programs at the same moment; on a small card the one
+that allocates last runs out of memory, which its cell reads as a failed run and which no retry of a test sees.  Where
+one process runs, or the card holds a program of each, nothing is taken.  Host cases hold both, between two processes."""
 
 import gc
 import importlib.util
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -168,6 +175,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
 import frost_routing  # noqa: E402
+from linear_attention.frost import model_sample_gpu_turn as gpu_turn  # noqa: E402
 
 MODELS = Path(__file__).resolve().parents[4] / "samples" / "models"
 SCRIPT = MODELS / "run.py"  # the sample's program: a plain run, or -- behind DRAFT -- a run with draft tokens
@@ -367,6 +375,18 @@ def test_a_block_whose_row_gates_nothing_on_a_class_may_differ_among_four_there(
 CHILD_SECONDS = 3600  # the fresh interpreter's deadline: imports, the compiles of both sequence counts and the run, far above what they take
 
 
+def _gpu_program(program, environment=None):
+    """``program`` in a fresh interpreter, the one way the cells of the sample's test modules start one: what
+    ``subprocess.run`` returns, both streams read as text, or its ``subprocess.TimeoutExpired`` at ``CHILD_SECONDS``.
+    ``environment``: the interpreter's variables, this process's where it is None.
+
+    The interpreter starts inside this process's turn on the GPU (``model_sample_gpu_turn``): on a card that cannot hold
+    a program of every pytest process that shares it, it starts when the program of another process has ended.  The
+    turn is taken in front of the start, so the deadline counts from the start and never over a wait."""
+    with gpu_turn.turn(record=frost_routing.measured):
+        return subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS, env=environment)
+
+
 def _fresh_interpreter(arguments, tag="[00]", environment=None):
     """The sample's program as a user runs it: in a fresh interpreter, which imports the ``cudnn`` package this process imported.
     Returns ``(exit code, the run's lines, what the run wrote to standard output)``: a sample writes every line of a run
@@ -387,7 +407,7 @@ def _fresh_interpreter(arguments, tag="[00]", environment=None):
     )
     try:
         env = None if environment is None else {**os.environ, **environment}
-        done = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=CHILD_SECONDS, env=env)
+        done = _gpu_program(child, env)
     except subprocess.TimeoutExpired as late:
         shown = [part.decode(errors="replace") if isinstance(part, bytes) else (part or "") for part in (late.stdout, late.stderr)]
         pytest.fail(f"the sample did not end within {CHILD_SECONDS} s in a fresh interpreter\n--- stdout\n{shown[0][-6000:]}\n--- stderr\n{shown[1][-6000:]}")
@@ -416,24 +436,28 @@ def _in_this_process(sample, capsys, arguments):
     and behind it as ``sys.last_traceback`` until the next test that runs.  Either way the memory would stay allocated
     in this worker while later cells are planned against what is free.  So the frames of a failure and of every failure
     it was raised from are cleared where it is raised, the cycles are collected on both ways out, and PyTorch's cached
-    blocks go back to the driver; a failure is raised as it was, with its lines."""
-    try:
-        code = sample.main(arguments)
-    except BaseException as failure:
-        chain, seen = failure, set()
-        while chain is not None and id(chain) not in seen:
-            seen.add(id(chain))
-            traceback.clear_frames(chain.__traceback__)
-            chain = chain.__cause__ or chain.__context__
-        raise
-    finally:
-        gc.collect()  # the sessions of the run, and what the cleared frames held
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
-            try:  # a context a failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
-                torch.cuda.synchronize()  # before the cache is released (test/AGENTS.md, "Memory and parallel workers")
-                torch.cuda.empty_cache()
-            except RuntimeError:
-                pass
+    blocks go back to the driver; a failure is raised as it was, with its lines.
+
+    The run holds what a program in a fresh interpreter holds, so it takes this process's turn on the GPU as one does
+    (``_gpu_program``), and gives it back when its memory is back with the driver."""
+    with gpu_turn.turn(record=frost_routing.measured):
+        try:
+            code = sample.main(arguments)
+        except BaseException as failure:
+            chain, seen = failure, set()
+            while chain is not None and id(chain) not in seen:
+                seen.add(id(chain))
+                traceback.clear_frames(chain.__traceback__)
+                chain = chain.__cause__ or chain.__context__
+            raise
+        finally:
+            gc.collect()  # the sessions of the run, and what the cleared frames held
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                try:  # a context a failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
+                    torch.cuda.synchronize()  # before the cache is released (test/AGENTS.md, "Memory and parallel workers")
+                    torch.cuda.empty_cache()
+                except RuntimeError:
+                    pass
     captured = capsys.readouterr()
     return code, captured.err, captured.out  # the run's lines; and standard output, which is for generated text
 
@@ -2847,7 +2871,7 @@ def _program(program, tag, key, what, unobserved="RAN fe-entries stack (kernels 
     )
     start = time.perf_counter()
     try:
-        done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS)
+        done = _gpu_program(program)
     except subprocess.TimeoutExpired as late:
         shown = [part.decode(errors="replace") if isinstance(part, bytes) else (part or "") for part in (late.stdout, late.stderr)]
         pytest.fail(f"the {what} did not end within {CHILD_SECONDS} s in a fresh interpreter\n--- stdout\n{shown[0][-6000:]}\n--- stderr\n{shown[1][-6000:]}")
@@ -3095,6 +3119,276 @@ def test_a_run_in_this_process_leaves_nothing_of_itself_behind(capsys):
     finally:
         if collecting:
             gc.enable()
+
+
+NO_FILE_LOCK = "this platform has no advisory file lock: a program takes no turn on it"
+#: The lock file of the card the host cases of a turn state, as ``model_sample_gpu_turn`` names it.
+TURN_LOCK = "cudnn-frontend-tests-gpu-a-made-up-card.lock"
+
+#: A stand-in for a GPU program in the host cases of a turn: no GPU, no model.  It writes its start and its end to a file.
+#: The first one ends when the second process's program has started beside it, or when the file ``waits`` is there: the
+#: second process writes it when it waits for its turn.  ``waits`` empty: the first one ends behind the second one's start.
+TURN_PROGRAM = """
+import os, time
+
+
+def note(word):
+    with open({log!r}, "a") as lines:
+        lines.write({name!r} + " " + word + "\\n")
+
+
+note("start")
+if {name!r} == "first":
+    deadline = time.monotonic() + 120
+    while not ("second start" in open({log!r}).read() or os.path.exists({waits!r})) and time.monotonic() < deadline:
+        time.sleep(0.05)
+note("end")
+"""
+
+#: The other pytest process of those cases, without pytest: it loads the helper by its path, states the card and the
+#: directory of the case and runs the first program inside its turn -- to the program's end, or, where it ``dies``, until
+#: the second process waits for its turn: then it is killed with the turn held and its program running.
+TURN_OTHER_PROCESS = """
+import importlib.util, os, signal, subprocess, sys, time
+
+spec = importlib.util.spec_from_file_location("model_sample_gpu_turn", {helper!r})
+turn = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(turn)
+turn.card, turn.directory = (lambda: {card!r}), (lambda: {directory!r})
+with turn.turn() as held:
+    assert held, "the first process holds the turn"
+    if {dies!r}:
+        subprocess.Popen([sys.executable, "-c", {first!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 120
+        while not (os.path.exists({waits!r}) or os.path.exists({log!r}) and "second start" in open({log!r}).read()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGKILL)
+    code = subprocess.run([sys.executable, "-c", {first!r}]).returncode
+raise SystemExit(code)
+"""
+
+
+def _turns_among(monkeypatch, tmp_path, workers, shared, card, wait):
+    """The configuration a host case of a turn states: ``workers`` of a pytest-xdist run, a GPU declared ``shared`` (None:
+    the variable is not set) and no per-test deadline -- variables, which a process that this one starts has as well --
+    and, in this process, the ``card`` it sees, the lock file in ``tmp_path`` and ``wait`` seconds as the longest that a
+    test waits.  The count of this process's turns starts at nothing, and so does what the test has waited.  Returns
+    the list the record of the job log is written to."""
+    for name, value in (("PYTEST_XDIST_WORKER_COUNT", workers), ("CUDNN_TEST_SHARED_GPU", shared), ("CUDNN_TEST_TIMEOUT", None)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    record = []
+    monkeypatch.setattr(gpu_turn, "card", lambda: card)
+    monkeypatch.setattr(gpu_turn, "directory", lambda: str(tmp_path))
+    monkeypatch.setattr(gpu_turn, "WAIT_SECONDS", wait)
+    monkeypatch.setattr(gpu_turn, "_count", {name: type(value)() for name, value in gpu_turn._count.items()})
+    monkeypatch.setattr(gpu_turn, "_spent", {"test": "", "seconds": 0.0})
+    monkeypatch.setattr(frost_routing, "measured", lambda key, text: record.append((key, text)))  # the made-up programs stay out of the routing record
+    return record
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+@pytest.mark.parametrize("dies", [False, True], ids=["ends", "dies"])
+def test_a_gpu_program_starts_when_the_program_of_another_process_has_ended_or_that_process_has_died(dies, monkeypatch, tmp_path, capfd, request):
+    """The turn between two processes, without a GPU: four workers are stated on a made-up card that holds three programs,
+    and the programs are stand-ins that write their start and their end to one file.  Another process takes its turn
+    through the helper and starts the first program; this process then starts the second one the way every cell does
+    (``_gpu_program``).  The first program ends when the second process waits for its turn, or when the second program
+    has started beside it: without a turn that start comes first, and the file holds it in front of the first one's end.
+    With the turn the file holds the first program from its start to its end, then the second; the wait is said on
+    standard error by the test that waits, with its bound, and is counted in the record of the job log.
+    Where the other process is killed with its turn held and its program still running, the turn is not left behind:
+    the second process, which waited for it, has it, and its program starts beside the first, which ends behind that
+    start."""
+    log, waits = tmp_path / "log", tmp_path / "waits"
+    card = ("a-made-up-card", 4 * gpu_turn.PROGRAM_BYTES - 1)
+    record = _turns_among(monkeypatch, tmp_path, "4", None, card, wait=120)  # a host budget for a case that fails; none is waited out
+    say = gpu_turn.say
+
+    def say_and_tell(line):
+        say(line)
+        if ": waits for its turn on the GPU" in line:
+            waits.write_text(line)
+
+    monkeypatch.setattr(gpu_turn, "say", say_and_tell)
+    first = TURN_PROGRAM.format(log=str(log), name="first", waits="" if dies else str(waits))
+    other = TURN_OTHER_PROCESS.format(helper=gpu_turn.__file__, card=card, directory=str(tmp_path), dies=dies, first=first, waits=str(waits), log=str(log))
+    process = subprocess.Popen([sys.executable, "-c", other], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 120  # a host budget: two interpreters start
+        while not (log.exists() and log.read_text()) and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        started = log.exists() and log.read_text() == "first start\n"
+        if started:
+            done = _gpu_program(TURN_PROGRAM.format(log=str(log), name="second", waits=""))
+            process.wait(timeout=120)
+            deadline = time.monotonic() + 120
+            while "first end" not in log.read_text() and time.monotonic() < deadline:  # the first program, where it outlives its process
+                time.sleep(0.05)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        printed = process.communicate()[0]
+    assert started, f"the other process did not start its program inside its turn\n{printed}"
+    assert done.returncode == 0 and done.stdout == "" and done.stderr == "", done.stderr
+    lines, said = log.read_text().splitlines(), capfd.readouterr().err
+    if dies:
+        beside = lines[:2] == ["first start", "second start"] and sorted(lines[2:]) == ["first end", "second end"]
+        assert beside, f"the second program starts when the process that held the turn has died\n{lines}"
+        assert process.returncode == -signal.SIGKILL, printed
+    else:
+        assert lines == ["first start", "first end", "second start", "second end"], f"the second program starts when the first has ended\n{lines}"
+        assert process.returncode == 0, printed
+    who = re.escape(f"{request.node.nodeid} ({gpu_turn._process()})")
+    waits_and_waited = (
+        rf"\[gpu-turn\] {who}: waits for its turn on the GPU, at most 120 s \(.+{re.escape(TURN_LOCK)}\)\n",
+        rf"\[gpu-turn\] {who}: waited \d+ s for its turn on the GPU\n",
+    )
+    assert re.fullmatch("".join(waits_and_waited), said), f"the test that waits says that it waits, and how long it waited; it said\n{said}"
+    counted = rf"1 asked; 1 waited, \d+ s in all, the longest \d+ s: {re.escape(request.node.nodeid)}; 0 ran without a turn"
+    assert len(record) == 1 and record[0][0] == f"model sample: its GPU programs in turns, {gpu_turn._process()}", record
+    assert re.fullmatch(counted, record[0][1]), record
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+@pytest.mark.parametrize(
+    "workers, shared, programs, short, takes",
+    [
+        (None, None, 1, 1, False),
+        ("1", None, 1, 1, False),
+        ("4", None, 4, 0, False),
+        ("4", None, 4, 1, True),
+        ("2", None, 2, 1, True),
+        (None, "1", gpu_turn.SHARED_GPU_PROCESSES, 0, False),
+        (None, "1", gpu_turn.SHARED_GPU_PROCESSES, 1, True),
+        ("8", "1", 8, 0, False),
+        ("8", "1", 8, 1, True),
+        ("4", None, None, 0, False),
+    ],
+    ids=[
+        "one-process",
+        "one-worker",
+        "four-workers-on-a-card-of-four-programs",
+        "four-workers-on-a-card-one-byte-short-of-four-programs",
+        "two-workers-on-a-card-one-byte-short-of-two-programs",
+        "shared-on-a-card-of-the-programs-counted",
+        "shared-on-a-card-one-byte-short-of-them",
+        "shared-eight-workers-on-a-card-of-eight-programs",
+        "shared-eight-workers-on-a-card-one-byte-short-of-eight-programs",
+        "four-workers-and-no-gpu-that-states-an-id",
+    ],
+)
+def test_a_gpu_program_takes_a_turn_only_among_several_processes_on_a_card_that_cannot_hold_a_program_of_each(
+    workers, shared, programs, short, takes, monkeypatch, tmp_path, capfd
+):
+    """The rule of a turn, without a GPU, on stated configurations: the workers of a pytest-xdist run, a GPU declared
+    shared, and a made-up card whose total memory is that of ``programs`` programs, less ``short`` bytes.  One process
+    takes no turn on any card; several take none on a card that holds a program of each, and one where a byte is
+    missing; a GPU declared shared counts the processes of ``SHARED_GPU_PROCESSES``, or the workers where they are more.
+    Both ways a cell runs a program are held: the fresh interpreter (a stand-in for it) and the run in this process.
+    Where no turn is needed, none is asked for: the lock of the card is held here by another descriptor for the length
+    of the case, and each program runs at once all the same, says nothing and counts nothing.  Where one is needed,
+    the lock is held while the program runs -- another descriptor does not get it -- and is free behind it."""
+    fcntl = gpu_turn.fcntl
+    card = None if programs is None else ("a-made-up-card", programs * gpu_turn.PROGRAM_BYTES - short)
+    record = _turns_among(monkeypatch, tmp_path, workers, shared, card, wait=1)  # a turn wrongly asked for ends the case in a second, said
+    lock = tmp_path / TURN_LOCK
+
+    def free():
+        """Whether another descriptor gets the lock of the card at this moment."""
+        descriptor = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(descriptor)
+        return True
+
+    during = []
+
+    class Program:
+        @staticmethod
+        def main(arguments):
+            during.append(free())
+            return 0
+
+    monkeypatch.setattr(subprocess, "run", lambda *_, **__: during.append(free()) or subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    assert gpu_turn.needed() == takes, "the rule"
+    another = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o644)
+    try:
+        if not takes:
+            fcntl.flock(another, fcntl.LOCK_EX)
+        assert _gpu_program("").returncode == 0
+        code, said, _ = _in_this_process(Program, capfd, [])
+    finally:
+        os.close(another)
+    assert code == 0 and "[gpu-turn]" not in said + capfd.readouterr().err, "no program waited"
+    assert during == [False, False], "both programs ran with the lock of the card held: by their turns, or by the other descriptor"
+    assert free(), "no turn is left behind"
+    counts = ["1 asked; 0 waited, 0 s in all; 0 ran without a turn", "2 asked; 0 waited, 0 s in all; 0 ran without a turn"]
+    assert [text for _, text in record] == (counts if takes else []), record
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+def test_a_wait_for_a_turn_ends_at_its_bound_and_the_program_runs_without_one(monkeypatch, tmp_path, capfd, request):
+    """What bounds a wait, without a GPU: four workers stated on a made-up card that holds three programs, the lock of the
+    card held by another descriptor that never gives it back, and one second as the longest that a test waits.  The
+    program -- a stand-in for the fresh interpreter -- waits that second and then runs without a turn; the test that
+    waits says both on standard error, and the record of the job log counts a program that ran without one.  The next
+    program of the same test does not wait a second time: the bound is that of the test's waits together.  It is the
+    smaller of ``WAIT_SECONDS`` and ``WAIT_SHARE`` of a per-test deadline that is set.  A turn asked for inside a turn
+    waits for nothing: this process holds it.  A lock file that cannot be opened, and a platform without the lock, leave
+    the program to run as it did before there were turns -- the first says so."""
+    fcntl = gpu_turn.fcntl
+    card = ("a-made-up-card", 4 * gpu_turn.PROGRAM_BYTES - 1)
+    record = _turns_among(monkeypatch, tmp_path, "4", None, card, wait=1)
+    lock, who = tmp_path / TURN_LOCK, f"{request.node.nodeid} ({gpu_turn._process()})"
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *_, **__: ran.append(len(ran)) or subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    for deadline, bound in (("0", 1), ("2", 2 * gpu_turn.WAIT_SHARE), ("1500", 1)):
+        monkeypatch.setenv("CUDNN_TEST_TIMEOUT", deadline)
+        assert gpu_turn.wait_seconds() == pytest.approx(bound), deadline
+    monkeypatch.delenv("CUDNN_TEST_TIMEOUT")
+    assert gpu_turn.wait_seconds() == 1
+
+    with gpu_turn.turn() as outer:
+        with gpu_turn.turn() as inner:
+            pass
+    assert (outer, inner) == (True, False) and capfd.readouterr().err == "", "a turn inside a turn"
+
+    another = os.open(lock, os.O_RDONLY)
+    try:
+        fcntl.flock(another, fcntl.LOCK_EX)
+        assert _gpu_program("").returncode == 0 and ran == [0]
+        first = capfd.readouterr().err
+        assert _gpu_program("").returncode == 0 and ran == [0, 1]
+        second = capfd.readouterr().err
+    finally:
+        os.close(another)
+    without = "runs without a turn, none came within the {} s its test may still wait"
+    assert first == f"[gpu-turn] {who}: waits for its turn on the GPU, at most 1 s ({lock})\n[gpu-turn] {who}: {without.format(1)}\n"
+    assert second == f"[gpu-turn] {who}: {without.format(0)}\n", "the test has waited its second: its next program asks once and runs"
+    counted = rf"3 asked; 1 waited, \d+ s in all, the longest \d+ s: {re.escape(request.node.nodeid)}; 2 ran without a turn"
+    assert len(record) == 2 and re.fullmatch(counted, record[1][1]), record
+
+    monkeypatch.setattr(gpu_turn, "directory", lambda: str(tmp_path / "no such directory"))
+    assert _gpu_program("").returncode == 0 and ran == [0, 1, 2]
+    said = capfd.readouterr().err
+    assert said.startswith(f"[gpu-turn] {who}: runs without a turn, the lock file ") and said.count("\n") == 1, said
+    assert len(record) == 3 and record[2][1].endswith("; 3 ran without a turn"), record
+
+    monkeypatch.setattr(gpu_turn, "fcntl", None)
+    assert not gpu_turn.needed()
+    assert _gpu_program("").returncode == 0 and ran == [0, 1, 2, 3] and capfd.readouterr().err == "" and len(record) == 3
 
 
 PAGED_PROGRAM = """
@@ -6030,7 +6324,7 @@ def test_a_pass_that_hands_over_no_recurrent_state_fails_the_verdict_of_a_run_on
         arguments=arguments,
     )
     start = time.perf_counter()
-    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS)
+    done = _gpu_program(program)
     lines = done.stderr.splitlines()
     tagged = [line for line in lines if line.startswith("[00] ")]
     verdict = tagged[-1] if tagged else f"no verdict (exit code {done.returncode})"
@@ -6659,7 +6953,7 @@ def test_a_run_whose_drafter_is_not_called_behind_a_pass_fails_its_verdict_on_th
         arguments=arguments,
     )
     start = time.perf_counter()
-    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS)
+    done = _gpu_program(program)
     lines = done.stderr.splitlines()
     tagged = [line for line in lines if line.startswith("[02] ")]
     verdict = tagged[-1] if tagged else f"no verdict (exit code {done.returncode})"
