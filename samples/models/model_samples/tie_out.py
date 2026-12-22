@@ -2154,7 +2154,10 @@ def run_checks(
     serves a block of the passes, the passes fed again run under :class:`PassTap`: every call of that block is
     judged in the band of its row against its twin, from the state the pass left, on ``blocks`` lines of their own
     (``the prompt's passes:``); a kernel row of the plan of a pass that was fed again, of a block the pass calls, and of
-    which no call was judged fails the run on such a line, by the block's name (``_unjudged``).  Where such a call
+    which no call was judged fails the run on such a line, by the block's name (``_unjudged``).  That count is of
+    block names over all the passes fed again: one judged call of a block pays for its name, whatever the layer and
+    the size of its pass, and a row of band ``same`` and a part of one token owe nothing (``_unjudged`` states the
+    reach); it is asked of a session of the route that kept a prompt, and of no other.  Where such a call
     writes a pool of pages -- an attention layer in one call, on the
     gated attention block -- the rows of its positions are kept once, as the call left them, and read again behind
     the prompt, in front of the first step: the line **cache rows** holds them byte for byte in these passes, which
@@ -2616,7 +2619,18 @@ def _unjudged(session: Session, parts: Sequence[tuple], held: PassTap) -> str:
     where it owed nothing more.  A block that a prompt pass calls (the wiring of the pass) and that the plan of a pass
     among ``parts`` serves with a kernel row -- the hook's own rule, a row with a band of its own; a part of two tokens
     or more is one pass -- is owed a judged call of the hook (``held.stats``).  The two are read apart, from the plans
-    and from the hook: a pass whose calls did not reach the hook is held to nothing, and prints no line of a block."""
+    and from the hook: a pass whose calls did not reach the hook is held to nothing, and prints no line of a block.
+
+    **The reach of the count.**  It counts block NAMES over one feed, the parts ``parts`` under the hook ``held``: the
+    kernel rows of the plans the session keeps for the sizes of those parts, each name once, and ONE call of a block
+    that the hook judged, in any pass of the feed, pays for its name.  It ends there, and does not count how many
+    calls of a block were judged, at which layers, in which passes or at which size of pass: a block whose calls were
+    judged in the passes of one size and in no pass of another is not named, nor is one judged at one layer of
+    several -- the count of calls on the block's line is lower then, and no line of these checks holds it to a
+    number.  Owed nothing: a row of band ``same``, whatever serves it (the hook calls that block as it is); a row
+    the plan keeps for a block that no pass of the model calls; a part of one token, a decode step, which reads no
+    plan of a pass; a plan of a size this feed did not feed, and a size of which the session keeps no plan.  Whether
+    a judged call is inside its band is the verdict of the block's own line, not of this count."""
     called = {block for block, _ in session.pass_model.wiring()}
     plans = [session.pass_plans[tokens] for tokens in dict.fromkeys(tokens for _, tokens in parts if tokens > 1) if tokens in session.pass_plans]
     owed = dict.fromkeys(name for plan in plans for name, row in plan.rows.items() if name in called and row.band != "same")
@@ -2819,7 +2833,9 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       line per block and the band's text, as a run prints them.  Under the line of an attention layer on the gated
       attention block: the smallest cosine of one row of a call against the chain's row, with its place
       (``BlockStats.rows_line``; printed, never gated).  A kernel row of the plan of a pass, of a block the pass calls,
-      of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``).
+      of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``):
+      counted by block name over all the passes of the held feed, so one judged call of a block pays for its name
+      at every layer and every size of pass (``_unjudged`` states the reach).
     * **gate values** -- only where a row makes the gate values of a linear-attention layer in ONE call of the chain's
       function for the rows of a pass: those values against the chain's, token by token, element for element, with
       the count compared (``_gate_value_lines``).  A line of bytes: zero values may differ.
@@ -3894,7 +3910,10 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines compare are passes of reference chains: the byte lines keep their gate.  Behind them:
 
     * **blocks of a pass** -- one line per side that called a kernel row, with the line of every block, and the band's
-      text once; and a line that fails per side whose plans have a kernel row of which no call was judged.
+      text once; and a line that fails per side whose plans have a kernel row of which no call was judged.  That line
+      starts with the size of the side's passes (``the passes of up to N tokens per sequence:``), and its count is
+      the side's own: by block name over all the passes of that side, whatever their sizes (``_unjudged`` states
+      the reach).
     * **gate values** -- one line per side whose row makes the gate values of a layer in one call of the chain's
       function: byte for byte against the chain's token by token, as in ``prompt_checks``.
     * **hand-over** -- the same prompt once more in the larger passes as the run feeds it (the kernel rows' own results

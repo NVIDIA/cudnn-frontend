@@ -2298,7 +2298,10 @@ checks held, and of which they judged no call, fails the run
 by a line of its own (`blocks  the drafter's passes: no call of ... was judged`); so does a block that a prompt pass
 calls on a kernel row and of which a check that fed the passes again judged no call
 (`blocks  the prompt's passes: no call of ... was judged` in the checks of a run,
-`blocks of a pass  no call of ... was judged` in a check of the passes, per side where it holds two sizes). "Ran" is read from the calls the
+`blocks of a pass  no call of ... was judged` in a check of the passes; in the comparison of the passes at two sizes
+there is a line per side, which starts with the size of that side's passes,
+`blocks of a pass  the passes of up to 1,024 tokens per sequence: no call of ... was judged`; what that count holds and
+where it ends is under "A kernel row without a judged call" in "The prompt pass"). "Ran" is read from the calls the
 run's passes made, not from the plan either. A request that ends at its first new token runs the head of no pass: its
 checks ask for no judged call of the head's blocks, and
 the line then ends "; no pass of this run called the other 3 blocks of its plan (draft.head.quantize, draft.head,
@@ -2913,6 +2916,34 @@ fails the line by its layer, and the run. A run without such a call prints no su
   cache rows        the prompt's passes: every row a judged call wrote into the cache of its layer is, behind the prompt, byte for byte what the call left there (<rows> pool rows of <n> attention layers)    PASS
 ```
 
+**A kernel row without a judged call.** What the plans of the passes serve on a kernel row and what the hook judged
+are read apart, so that a feed whose calls never reach the hook cannot pass on lines it does not print. A block that
+a pass calls and that the plan of a pass serves on a kernel row -- a row with a band of its own -- is owed a judged
+call; without one the check that fed the passes fails on a line that names the block. The checks of a run print it
+for the passes they feed again, the pass check and `tie_out.prompt_checks` for the passes they hold, and the
+comparison at two sizes ("A pass of more than 1,024 rows" below) once per side, behind the size of that side's
+passes. As the host tests print the three, on the row of the recurrence (the third for a side whose passes hold up
+to 64 tokens):
+
+```
+  blocks            the prompt's passes: no call of linear_attention.prompt was judged against its twin, and the plan of a pass serves it on a kernel row    FAIL
+  blocks of a pass  no call of linear_attention.prompt was judged against its twin, and the plan of a pass serves it on a kernel row    FAIL
+  blocks of a pass  the passes of up to 64 tokens per sequence: no call of linear_attention.prompt was judged against its twin, and the plan of a pass serves it on a kernel row    FAIL
+```
+
+The count is of block names over the passes of one feed -- the passes a run's checks feed again, the passes a pass
+check holds, the passes of one side: the kernel rows of the plans of every size of pass that feed fed, each name
+once, and one judged call of a block pays for its name. That is where it ends. It does not count how many calls of a
+block were judged, at which layers, in which passes or at which size of pass: a block whose calls were judged in the
+passes of one size and in no pass of another is not named by it, and neither is one that was judged at one layer of
+several. The count of calls on the block's line is lower then, and no line of these checks holds it to a number. In a
+held pass a call that did not reach the hook goes on with the row's own result, so the byte lines of that check can
+fail where that result is not the chain's bytes. Nothing is
+owed for a block on a row without a band of its own (a reference chain, PyTorch's own call, a kernel whose row claims
+the chain's bytes: the hook calls it as it is), for a row the plan keeps for a block that no pass of the model
+calls, or for a part of one token, which is a decode step; and the checks of a run ask the count only of a session
+that fed a prompt by the route. Whether a judged call is inside its band is the verdict of the block's own line.
+
 **The pass check of a run.** A run of the program on the route therefore makes one check more, behind its other checks
 and on every stack -- `--stack reference`, whose plain run checks nothing else, included: `tie_out.pass_checks(session,
 prompts, max_tokens)` builds a session of the stack `reference` on route `decode-step` on the run's load, feeds both the
@@ -3044,6 +3075,9 @@ of their own:
       projection.fp8.out        <calls> calls  largest distance ... bf16 units; ...% of elements differ by one unit; of a pass: the cosine of a row of a bf16 output >= ... (gated above 0.999), the largest distance of an element ..., ... beyond 0.02 (printed, not gated)  [band: bf16_rounding]  PASS
       band bf16_rounding: finite and within one bf16 rounding
   ```
+  A block that a held pass calls on a kernel row of its plan, and of which the hook judged no call, fails the
+  comparison on a line of this name, by its own name ("A kernel row without a judged call" above has the line and
+  the reach of its count).
 * `gate values`: on the row a pass takes by default, the beta / alpha logits the row fed its recurrence, made in one
   call for the rows of the pass, against the chain's function token by token, byte for byte, with the count compared
   ("The gate values" above). The row of the recurrence alone prints no such line: its gate values are the chain's calls.
@@ -3148,7 +3182,10 @@ has a line per side on the row a pass takes by default, and
 `hand-over` feeds the larger pass once more as the run feeds it, against the smaller passes as they are held: the row
 of every part end both sides share by the rule of a run's `tokens` line (the row behind the prompt is one of them),
 finite recurrent states, and the rows behind the prompt of every attention cache byte for byte; the distance of the
-recurrent states is printed and never gated.
+recurrent states is printed and never gated. Where the hook of a side judged no call of a block that the side's
+passes call on a kernel row, that side has a failing line of its own, which starts with the size of its passes
+(`blocks of a pass  the passes of up to 1,024 tokens per sequence: no call of ... was judged`); its count is that
+side's, over all the passes of the side ("A kernel row without a judged call" above).
 
 ```
   blocks of a pass  1 of 1 kernel row of the passes of up to 8,192 tokens per sequence inside their bands against the fp64-accumulated reference chain, every call from the chain's own state (the lines above are of those held passes)    PASS
