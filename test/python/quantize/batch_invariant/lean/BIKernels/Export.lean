@@ -19,6 +19,7 @@ def GTerm.sexpr : GTerm → String
   | .mma64mx8 acc a t b => s!"(mma64mx8 {acc.sexpr} (absf (a {a.id} {t}) (sfa {a.id} {t}) (b {t} {b.id}) (sfb {t} {b.id})))"
   | .mma64bs acc a t b => s!"(mma64bs {acc.sexpr} (absf (a {a.id} {t}) (sfa {a.id} {t}) (b {t} {b.id}) (sfb {t} {b.id})))"
   | .mma128bs acc a t b => s!"(mma128bs {acc.sexpr} (absf (a {a.id} {t}) (sfa {a.id} {t}) (b {t} {b.id}) (sfb {t} {b.id})))"
+  | .mma64bs_sm120 acc a t b => s!"(mma64bs_sm120 {acc.sexpr} (absf (a {a.id} {t}) (sfa {a.id} {t}) (b {t} {b.id}) (sfb {t} {b.id})))"
   | .mma64mx acc a t b => s!"(mma64mx {acc.sexpr} (absf (a {a.id} {t}) (sfa {a.id} {t}) (b {t} {b.id}) (sfb {t} {b.id})))"
   | .mma128mx4 acc a t b => s!"(mma128mx4 {acc.sexpr} (absf (a {a.id} {t}) (sfa {a.id} {t}) (b {t} {b.id}) (sfb {t} {b.id})))"
   | .mma32mxw48 acc a t b => s!"(mma32mxw48 {acc.sexpr} (absf (a {a.id} {t}) (sfa {a.id} {t}) (b {t} {b.id}) (sfb {t} {b.id})))"

@@ -24,6 +24,14 @@ NS = (64, 256, 2048, 8192)
 KS = (96, 384, 4096, 32768)
 MS = (1, 64, 4096)
 BLOCK = 120  # entries per decided theorem
+SM120_ANCHORS = (
+    (128, 8192),
+    (512, 1024),
+    (128, 4096),
+    (4096, 4096),
+    (64, 16640),
+    (128, 96),
+)
 
 
 def _modules():
@@ -65,6 +73,7 @@ def plans():
         for r in records:
             kt = r.k_block or 1024 // _formats.ELEM_BITS_OF[g.fmt]
             out.add((n, k, (in_fmt, family, g.fmt, g.chunks, r.cta_chunks, r.cluster_k, kt)))
+    out.update(sm120_plan_rows())
     return sorted(out)
 
 
@@ -80,6 +89,33 @@ def partially_declined():
 def tables():
     _formats, _, _ = _modules()
     return [(f, _formats.MMA_K_OF[f], _formats.ELEM_BITS_OF[f], _formats.chunk_unit(f)) for f in _formats.MMA_K_OF]
+
+
+def sm120_format_table():
+    from cudnn.gemm.batch_invariant._sm120.schedule import STEP_K
+
+    _formats, _, _ = _modules()
+    return [("nvfp4_sm120", STEP_K, _formats.ELEM_BITS_OF["nvfp4"], _formats.chunk_unit("nvfp4"))]
+
+
+def sm120_plans():
+    """``(N, K, chunks, steps)`` for the SM120 NVFP4 class on ``NS × KS`` plus ``SM120_ANCHORS``, via ``sm120_class``."""
+    from cudnn.gemm.batch_invariant._sm120.schedule import sm120_class
+
+    shapes = {(n, k) for n in NS for k in KS}
+    shapes.update(SM120_ANCHORS)
+    out = set()
+    for n, k in shapes:
+        chunks, steps = sm120_class(n, k)
+        out.add((n, k, chunks, steps))
+    return sorted(out)
+
+
+def sm120_plan_rows():
+    """Full generic plans for SM120's direct or workspace-split register fold."""
+    from cudnn.gemm.batch_invariant._sm120.schedule import STEP_K
+
+    return [(n, k, ("nvfp4", "sm_120", "nvfp4_sm120", chunks, False, 1, STEP_K)) for n, k, chunks, _ in sm120_plans()]
 
 
 def _plan(p):
@@ -102,7 +138,9 @@ def render() -> str:
         "kernel, and the per-format tables. -/",
         "namespace BIGemm",
         "",
-        "theorem format_tables : ([" + ", ".join(f"(Fmt.{f}, {k}, {e}, {u})" for f, k, e, u in tables()) + "] : List (Fmt × Nat × Nat × Nat)).all",
+        "theorem format_tables : (["
+        + ", ".join(f"(Fmt.{f}, {k}, {e}, {u})" for f, k, e, u in tables() + sm120_format_table())
+        + "] : List (Fmt × Nat × Nat × Nat)).all",
         "    (fun (f, k, e, u) => mmaK f == k && elemBits f == e && chunkUnit f == u) = true := by decide",
     ]
     for i in range(0, len(cases), BLOCK):
@@ -115,6 +153,14 @@ def render() -> str:
             "",
             f"theorem plans{i // BLOCK}_ok : plans{i // BLOCK}.all (fun (N, K, p) => PlanOK N K p) = true := by decide",
         ]
+    lines += [
+        "",
+        "def sm120Plans : List (Nat × Nat × Nat × Nat) := [",
+        ",\n".join(f"  ({n}, {k}, {c}, {s})" for n, k, c, s in sm120_plans()),
+        "]",
+        "",
+        "theorem sm120Plans_ok : sm120Plans.all (fun (N, K, C, s) => sm120PlanOK N K C s) = true := by decide",
+    ]
     lines += ["", "end BIGemm", ""]
     return "\n".join(lines)
 

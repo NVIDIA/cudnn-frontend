@@ -16985,3 +16985,32 @@ PyTorch 2.14.0+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0. From `test/python`:
 ```bash
 python3 -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py -k fp32_bias -q
 ```
+
+### SM120 NVFP4 batch-invariant matmul (2026-12-22)
+
+`pygraph.matmul` (NVFP4 scaled graph) with `numerical_note.BATCH_INVARIANT` runs `batch_invariant_gemm` on SM120 (cc 12.0) using a warp-scoped `mma.sync` (`m16n8k64`) body, a 5-warp TMA ring (93,184 B SMEM, 9 pipeline stages), the shared weight-dependent chunk rule (`chunks_for`), a K-major weight, optional FP32 `alpha`, `BF16` or `HALF` output, and a workspace-split ordered fixup when `chunks > 1` (with optional PDL linkage).
+
+Measured on `NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (cc 12.0, 188 SMs, CUDA driver `13050`), cuDNN Frontend `1.36.0` (base `d6d434e18` + this change), cuDNN backend `9.24.0` (`92400`), PyTorch `2.14.1+cu130` (CUDA `13.0`), CuTe DSL `4.9.0` (CUDA `13.4` compiler), TVM-FFI `0.1.16`, and Lean `4.15.0` (cold `CUDNN_FRONTEND_COMPILED_CACHE` and `CUTE_DSL_CACHE_DIR`):
+
+| Suite | Command (from `test/python` unless noted) | Result |
+| --- | --- | --- |
+| CPU-only L0 + import boundaries | `CUTE_DSL_ARCH=sm_120a python -m pytest -n0 -m "L0 and cpu_only_test" -q -rs gemm/batch_invariant/ core/test_import_boundaries.py` | 152 passed, 57 deselected (62.33s) |
+| SM120 compile, PTX & SASS invariants | `CUTE_DSL_ARCH=sm_120a python -m pytest -n0 -m "L0 and cpu_only_test" -q -rs gemm/batch_invariant/test_sm120_compile_invariants.py` | 13 passed (31.55s) |
+| SM120 dispatch & schedule guards | `CUTE_DSL_ARCH=sm_120a python -m pytest -n0 -m "L0 and cpu_only_test" -q -rs gemm/batch_invariant/test_quantized_dispatch.py -k sm120` | 15 passed, 10 deselected (0.36s) |
+| SM120 bit-exactness CPU oracle/helpers | `CUTE_DSL_ARCH=sm_120a python -m pytest -n0 -m "L0 and cpu_only_test" -q -rs gemm/batch_invariant/test_sm120_bit_exactness.py` | 7 passed, 44 deselected (0.04s) |
+| Lean `BIKernels` (from `test/python/quantize/batch_invariant/lean`) | `lake build && lake exe axioms` | 1744 declarations, 24 named `native_decide` theorems, 0 `sorry`, 0 violations |
+| Lean `BIGemm` (from `test/python/gemm/batch_invariant/lean`) | `lake build && lake exe axioms` | 323 declarations, 0 violations |
+| Standalone SM120 bit-exactness GPU suite | `SM120_BIT_EXACTNESS_STRICT=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m "L0 and not cpu_only_test" -q -rs gemm/batch_invariant/test_sm120_bit_exactness.py` | 44 passed, 0 failed, 0 skipped (12.31s) |
+| Forward NVFP4 functional GPU tests | `CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m "L0 and not cpu_only_test" -q -rs gemm/batch_invariant/test_quantized_matmul.py -k 'nvfp4 and not golden and not pipeline_refill and not flashinfer'` | 24 passed, 0 failed, 0 skipped (10.90s) |
+| NVFP4 golden record (fresh dir, then reviewed) | `CUDNN_DETERMINISM_RECORD="$GOLD_RECORD" CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m "L0 and not cpu_only_test" -q -rs gemm/batch_invariant/test_quantized_matmul.py -k 'golden and nvfp4'` | 2 passed (6.94s) |
+| NVFP4 golden strict replay | `CUDNN_DETERMINISM_GOLDENS="$PWD/gemm/batch_invariant/goldens" CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m "L0 and not cpu_only_test" -q -rs gemm/batch_invariant/test_quantized_matmul.py -k 'golden and nvfp4'` | 2 passed, 0 failed, 0 skipped (2.59s) |
+| Full-directory non-golden GPU regression | `CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m "L0 and not cpu_only_test" -q -rs gemm/batch_invariant/ -k 'not golden and not pipeline_refill'` | 73 passed, 91 skipped, 0 failed (9.21s) |
+
+- **Skip breakdown in the full-directory GPU regression (91 skipped)**: 90 architecture/format skips for non-SM120 paths (BF16, TF32, per-tensor FP8, groupwise FP8, MXFP8, MXFP4, MXFP8×MXFP4, and SM10x-only PDL/dispatch tests) and 1 `test_flashinfer_integration.py` skip (FlashInfer not installed). Zero SM120 NVFP4 cases were skipped.
+- **Standalone bit-exactness GPU breakdown (44 passed)**: 16 restricted integer end-to-end bitwise cases (unsplit and split, BF16 and FP16), 12 split-workspace post-MMA exact rational oracle cases, 3 general random NVFP4 cases checked against an independently decoded FP64 reference, 2 batch-size/row-position/repeat cases, 2 side-stream and CUDA Graph replay cases, 2 strided `lda` cases, 1 PDL opt-out parity case, 4 zero-extended partial-K tail cases (`K % 64 == 32` with finite scale padding), 1 signed-zero control/tail determinism case, and 1 fresh-process digest comparison.
+- **Approved golden baselines** (runtime hash `7d3a88e45c58883c`, committed under `test/python/gemm/batch_invariant/goldens/7d3a88e45c58883c/` after replay and independent FP64 reference checks passed):
+  - Shared inputs: `a` `[7, 128]` uint8 `200e0353f858b7d570774dc25cdff74ec667116945a9f3bcb46abe5d42335bc9`, `b` `[128, 136]` uint8 `259d51c30197281f98b5424a636ecb96ab46c9bf14777a570b02fe330ba870ed`, `sa` `[2048]` uint8 `fd5676cf21268c6d597b4389163a32b8a7923e8babf79b926cc3d7e12d0e9d5e`, `sb` `[4096]` uint8 `ba36eb72d8752129cb97cb7335924052aba285295ae3e4f99f7e26c02145c2cd`, `alpha` `[1]` float32 `9a8208635e00348ab64aac2b759e76391fd47089e9a749bbcec770d9eb5c6421`.
+  - `batch_invariant_nvfp4_bf16.json` (`out` `[7, 136]` bfloat16): `25fe2384e8789fe198e879114c1a29efce6ed454314ee32e1b1eb4bdbff08fe8`.
+  - `batch_invariant_nvfp4_fp16.json` (`out` `[7, 136]` float16): `d1ab25e5b02de1d399e8eb403b50cabb6f6fecfd44d98a2b7886437e455301d5`.
+- **Rule 11 PTX/SASS and warm-stress coverage gap**: `test_sm120_compile_invariants.py` compiles the SM120 NVFP4 kernel to PTX and SASS and verifies zero atomics and `consume_then_arrive` dependence before every TMA stage release across all `ldsm`/`lds` consumers (13/13 passed). Runtime warm stress (`test_quantized_pipeline_refill[nvfp4]`) was not run and remains an explicit unverified gap because the 93,184 B SMEM production schedule occupies 1 CTA per SM and cannot satisfy the `> 2` blocks/SM warm-stress geometry.
+- **Not covered / unverified**: SM121 (GB10, unsupported pending native hardware qualification), backward batch invariance (forward-only path), the `cu12` CuTe DSL compiler flavor and `nvidia-cutlass-dsl==4.8.0` floor wheel (this host ran `4.9.0` with the CUDA 13.4 compiler), and FlashInfer rollout integration. See [the standalone evidence guide](../gemm/batch_invariant/SM120_BIT_EXACTNESS.md).
