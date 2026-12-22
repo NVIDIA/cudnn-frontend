@@ -1119,6 +1119,67 @@ def test_a_value_that_is_not_finite_fails_its_block():
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("band", ["bf16_rounding", "bf16_rounding_row", "bf16_unit", "bitwise"])
+def test_a_tensor_one_side_alone_hands_over_fails_its_block(band):
+    """A call whose block hands the comparison another count of tensors than its twin leaves tensors that nothing was
+    compared with -- every tensor of the twin, where the block hands none.  Each band without a judge of its own fails
+    the block for it, and the block's line counts the elements that stood on one side alone: a distance or a share
+    over no element is not a pass.  The same count on both sides is judged as it was, and a later call that holds
+    does not pass the block."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+
+    ref = torch.arange(1, 9, dtype=torch.float32).view(2, 4).to(torch.bfloat16)
+
+    def judged(*calls):
+        stats = tie_out.BlockStats(band)
+        for out, twin_out in calls:
+            stats.calls += 1
+            tie_out.BlockTap._judge(stats, out, twin_out, [], [])
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=len(calls), stats={"a block": stats}), "fp64")
+        return stats, held, lines
+
+    alone = "ELEMENTS OF TENSORS THAT ONE SIDE ALONE HANDED OVER"
+    stats, held, lines = judged(((ref.clone(),), (ref,)))
+    assert stats.ok and held and alone not in lines[1] and lines[1].endswith(f"[band: {band}]  PASS"), lines
+    for out, twin_out, unpaired in (((), (ref,), 8), ((ref.clone(),), (ref, ref[:1]), 4), ((ref.clone(), ref[:1].clone()), (ref,), 4)):
+        stats, held, lines = judged((out, twin_out))
+        assert not stats.ok and not held, (band, lines)
+        assert lines[0].endswith("0 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    FAIL"), lines
+        assert stats.unpaired == unpaired and lines[1].endswith(f"; {unpaired} {alone}  [band: {band}]  FAIL"), lines
+    stats, held, lines = judged(((), (ref,)), ((ref.clone(),), (ref,)))
+    assert not stats.ok and not held and lines[1].endswith(f"; 8 {alone}  [band: {band}]  FAIL"), lines
+
+
+@pytest.mark.cpu_only_test
+def test_the_line_of_a_block_names_one_element_and_a_tensor_of_none_that_one_side_alone_hands_over():
+    """The line of a block that failed because one side alone handed a tensor over says so by the count of its elements: in
+    the singular for one element, and with a count of 0 for a tensor of no element -- nothing was compared with that
+    tensor either, the block fails for it, and never without words.  In every band without a judge of its own, from
+    either side."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+
+    ref = torch.arange(1, 9, dtype=torch.float32).view(2, 4).to(torch.bfloat16)
+    one, none = ref[:1, :1], ref[:0]
+    for band in ("bf16_rounding", "bf16_rounding_row", "bf16_unit", "bitwise"):
+        for surplus, said in ((one, "1 ELEMENT"), (none, "0 ELEMENTS")):
+            for out, twin_out in (((ref.clone(),), (ref, surplus)), ((ref.clone(), surplus.clone()), (ref,))):
+                stats = tie_out.BlockStats(band, calls=1)
+                tie_out.BlockTap._judge(stats, out, twin_out, [], [])
+                held, _, lines = tie_out._block_lines(SimpleNamespace(calls=1, stats={"a block": stats}), "fp64")
+                assert not stats.ok and not held, (band, lines)
+                assert lines[1].endswith(f"; {said} OF TENSORS THAT ONE SIDE ALONE HANDED OVER  [band: {band}]  FAIL"), (band, lines)
+                assert (stats.unpaired_tensors, stats.unpaired) == (1, surplus.numel()), (band, lines)
+        stats = tie_out.BlockStats(band, calls=1)
+        tie_out.BlockTap._judge(stats, (ref.clone(),), (ref, one, none), [], [])  # two such tensors in one call: each is counted
+        assert not stats.ok and (stats.unpaired_tensors, stats.unpaired) == (2, 1), (band, stats.line())
+        assert stats.line().endswith("; 1 ELEMENT OF TENSORS THAT ONE SIDE ALONE HANDED OVER"), (band, stats.line())
+
+
+@pytest.mark.cpu_only_test
 def test_the_token_check_has_a_declared_band_and_can_fail():
     """The logits band is declared in bf16 units of the run's largest reference logit, not taken from the run's own distance:
     a band that follows the distance forces the tokens to be equal at every decidable step and can never fail."""

@@ -333,6 +333,7 @@ alone would read an empty tensor as nothing to judge.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -593,6 +594,10 @@ class BlockStats:
     conv_equal: bool = True
     null_equal: bool = True
     state_equal: bool = True  # of a band without a rule for state: what the call updated, byte for byte
+    #: of a band without a judge of its own: the elements of the tensors one side of a call handed the comparison beyond the other side's
+    #: count.  Nothing was compared with them, and they fail the block
+    unpaired: int = 0
+    unpaired_tensors: int = 0  # ... and those tensors: one of no element adds nothing to ``unpaired`` and fails the block all the same
     #: gate_fp8, add_norm_quant: bytes (elements) that are the code of neither bf16 value around the judged value; row_quantize_fp4: block
     #: scales that are not the twin's byte and codes outside their bracket
     outside: int = 0
@@ -673,6 +678,9 @@ class BlockStats:
     row_cosine: float = 1.0
     row_distance: float = 0.0
     row_beyond: int = 0
+    #: ... and the bf16 outputs of the twin that no row of the block was held to: the call handed none in their place, or a tensor of
+    #: another shape or dtype.  They fail the bar
+    row_unheld: int = 0
 
     def worst_cell(self, of: Dict[int, Tuple[float, str]]) -> Tuple[float, str]:
         return min(of.values(), default=(1.0, "no cell"))
@@ -688,13 +696,16 @@ class BlockStats:
 
     def line(self) -> str:
         """The line of the band, and behind it the bars of a row-wise block of a prompt pass where a call was held in them."""
+        unheld = ""
+        if self.row_unheld:
+            unheld = f"; of a pass: {self.row_unheld:,} OUTPUT{'S' if self.row_unheld != 1 else ''} OF THE TWIN HELD TO NO ROW OF THE BLOCK"
         if not self.row_outputs:
-            return self._band_line()
+            return self._band_line() + unheld
         if self.band in CODE_ROW_BANDS:  # 4-bit codes with their block scales: the bar is held on the rows they stand for
-            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g})"
+            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}){unheld}"
         return (
             f"{self._band_line()}; of a pass: the cosine of a row of a bf16 output >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}), the largest "
-            f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated)"
+            f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated){unheld}"
         )
 
     def _band_line(self) -> str:
@@ -807,6 +818,8 @@ class BlockStats:
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
+        if self.unpaired_tensors:  # also where they hold no element: the block failed for them, and its line says so
+            state += f"; {self.unpaired:,} ELEMENT{'S' if self.unpaired != 1 else ''} OF TENSORS THAT ONE SIDE ALONE HANDED OVER"
         if self.band == "bitwise":  # a band of bytes: how many of the compared outputs' bytes are not the reference's
             return f"{self.total_bytes:,} bytes, {self.total_bytes - self.equal_bytes:,} of them not the reference's{state}{loud}"
         return f"largest distance {self.worst_units:.2f} bf16 units; {share:.1%} of elements differ by one unit{state}{loud}"
@@ -920,6 +933,11 @@ class BlockTap:
                 )
             codes, nearest = out[0], ref[0]
             other, margin = twin.bracket
+            if codes.shape != nearest.shape:  # codes of other rows than the twin's are held to none of its bytes: no row against one is no byte at all
+                stats.total_bytes += nearest.numel()  # the twin's bytes, each counted as the code of neither value
+                stats.outside += nearest.numel()
+                stats.ok = False
+                return
             same = codes == nearest
             stats.equal_bytes += int(same.sum())
             stats.total_bytes += codes.numel()
@@ -1014,8 +1032,10 @@ class BlockTap:
                 and stats.null_equal
             )
             return
-        if stats.band == "bitwise" and len(out) != len(ref):  # one side handed the comparison fewer tensors: none may go unjudged
+        if len(out) != len(ref):  # one side handed the comparison fewer tensors: none may go unjudged, whatever the band
             stats.ok = False
+            stats.unpaired_tensors += abs(len(out) - len(ref))
+            stats.unpaired += sum(t.numel() for t in (*out[len(ref) :], *ref[len(out) :]))
         for o, r in zip(out, ref):
             if o.is_floating_point():
                 stats.finite = stats.finite and bool(torch.isfinite(o).all())
@@ -1417,9 +1437,15 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
     one row against the same row of the twin, in fp64 -- gated above ``BLOCK_COSINE`` -- and the largest distance of an
     element with the count of those beyond ``BLOCK_ABSOLUTE``, which are printed and gate nothing.  A row that is the
     twin's byte for byte is at 1: a row of zeros has no angle.  A cosine that is not a number fails the bar and stays
-    the block's figure: no later output or call that holds replaces it."""
-    for o, r in zip(out, ref):
-        if o.dtype != torch.bfloat16 or r.dtype != torch.bfloat16 or o.shape != r.shape:
+    the block's figure: no later output or call that holds replaces it.  A bf16 output of the twin with nothing of the
+    call in its place, or with a tensor of another shape or dtype there, is held to no row: it is counted and fails
+    the bar too."""
+    for index, r in enumerate(ref):
+        if r.dtype != torch.bfloat16:
+            continue
+        o = out[index] if index < len(out) else None
+        if o is None or o.dtype != torch.bfloat16 or o.shape != r.shape:  # no row of this output of the twin is held to anything
+            stats.row_unheld += 1
             continue
         a, b = o.double().flatten(1), r.double().flatten(1)
         cosine = (a * b).sum(-1) / (a.square().sum(-1).sqrt() * b.square().sum(-1).sqrt())
@@ -1430,7 +1456,7 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
         stats.row_cosine = float("nan") if math.isnan(smallest) or math.isnan(stats.row_cosine) else min(stats.row_cosine, smallest)
         stats.row_distance = _largest(stats.row_distance, float(distance.amax()))
         stats.row_beyond += int((distance > BLOCK_ABSOLUTE).sum())
-    stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE  # False for a NaN
+    stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE and not stats.row_unheld  # False for a NaN
 
 
 def _code_rows(out) -> tuple:
@@ -1543,6 +1569,11 @@ def _judge_norm(stats: BlockStats, out, ref, twin) -> None:
     nearest, other, margin = twin.bracket
     loose = margin <= NORM_MARGIN_ULP32  # where the kernel's fp32 value may lie on the other side of the midpoint
     stats.state_equal = stats.state_equal and bytes_equal(got["residual"], dict(zip(names, ref))["residual"])
+    unheld = sum(r.numel() for name, o, r in zip(names, out, ref) if name != "residual" and o.shape != r.shape)
+    if unheld:  # an output of other rows than the twin's is held to none of its elements: no row against one is no element at all
+        stats.outside += unheld  # the elements of the twin's outputs the call was not held to
+        stats.ok = False
+        return
     if "normed" in got:
         y = got["normed"]
         bits, at_nearest, at_other = torch_ref._bf16_bits(y), torch_ref._bf16_bits(nearest), torch_ref._bf16_bits(other)
@@ -1604,11 +1635,12 @@ def _judge_row_scaled(stats: BlockStats, out, ref, twin) -> None:
     if getattr(twin, "bracket", None) is None:  # a table that names this band for a block whose twin is another chain
         raise ValueError(f"the band {stats.band} is judged against the block at the kernel's rounding points: the block's twin keeps no bracket")
     names = tuple(twin.outputs)
-    if len(out) != len(names) or len(ref) != len(names) or out[0].shape != ref[0].shape:
-        stats.outside += 1  # the call wrote other outputs than its twin names: nothing can be compared
+    got, want = dict(zip(names, out)), dict(zip(names, ref))
+    # other outputs than the twin names, or codes or scales of other rows than the twin's (a scale per row, in either shape): nothing can be compared
+    if len(out) != len(names) or len(ref) != len(names) or out[0].shape != ref[0].shape or got["scales"].numel() != want["scales"].numel():
+        stats.outside += 1
         stats.ok = False
         return
-    got, want = dict(zip(names, out)), dict(zip(names, ref))
     nearest, other, margin = twin.bracket
     limit = getattr(twin, "limit", None)
     loose = margin <= (NORM_MARGIN_ULP32 if limit is None else limit)  # where the kernel's fp32 value may lie on the other side of the midpoint
@@ -2120,7 +2152,9 @@ def run_checks(
     -- and a line under ``tokens`` says so; :func:`prompt_checks` is the comparison that does.  Where a kernel row
     serves a block of the passes, the passes fed again run under :class:`PassTap`: every call of that block is
     judged in the band of its row against its twin, from the state the pass left, on ``blocks`` lines of their own
-    (``the prompt's passes:``).  Where such a call writes a pool of pages -- an attention layer in one call, on the
+    (``the prompt's passes:``); a kernel row of the plan of a pass that was fed again, of a block the pass calls, and of
+    which no call was judged fails the run on such a line, by the block's name (``_unjudged``).  Where such a call
+    writes a pool of pages -- an attention layer in one call, on the
     gated attention block -- the rows of its positions are kept once, as the call left them, and read again behind
     the prompt, in front of the first step: the line **cache rows** holds them byte for byte in these passes, which
     go on with the block's own results as the run's do, names the layer of a row that is no longer as its call left
@@ -2349,6 +2383,10 @@ def run_checks(
     for what, each in taps + ([("the prompt's passes: ", pass_tap)] if in_passes else []):
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
+    unheld = _unjudged(session, parts, pass_tap) if routed and fed else ""  # of the passes fed again: a kernel row of their plans without a judged call
+    if unheld:
+        lines.append(f"  blocks            the prompt's passes: {unheld}    {_verdict(False)}")
+        blocks_ok = False
     if wrote_line is not None:  # the passes fed again went on with rows a kernel row wrote into a pool of pages: held from each call to the end of the prompt
         lines.append(wrote_line)
     # what the drafter's plan serves on a provider, against what a call of was judged: the two are read apart, from the plan
@@ -2572,6 +2610,20 @@ def _ids_line(pairs, what: str, theirs: str) -> Tuple[bool, str]:
     return not differing, f"  next token        {what} {said}    {_verdict(not differing)}"
 
 
+def _unjudged(session: Session, parts: Sequence[tuple], held: PassTap) -> str:
+    """What a checked feed of ``session`` owed a judged call and judged no call of, as the text of a line that fails; ``""``
+    where it owed nothing more.  A block that a prompt pass calls (the wiring of the pass) and that the plan of a pass
+    among ``parts`` serves with a kernel row -- the hook's own rule, a row with a band of its own; a part of two tokens
+    or more is one pass -- is owed a judged call of the hook (``held.stats``).  The two are read apart, from the plans
+    and from the hook: a pass whose calls did not reach the hook is held to nothing, and prints no line of a block."""
+    called = {block for block, _ in session.pass_model.wiring()}
+    plans = [session.pass_plans[tokens] for tokens in dict.fromkeys(tokens for _, tokens in parts if tokens > 1) if tokens in session.pass_plans]
+    owed = dict.fromkeys(name for plan in plans for name, row in plan.rows.items() if name in called and row.band != "same")
+    unjudged = [name for name in owed if name not in held.stats]
+    them = "it" if len(unjudged) == 1 else "them"
+    return f"no call of {', '.join(unjudged)} was judged against its twin, and the plan of a pass serves {them} on a kernel row" if unjudged else ""
+
+
 def _pass_block_lines(session: Session, held: PassTap, of: str = "", above: str = "the lines above are of that held pass") -> Tuple[bool, List[str]]:
     """The line **blocks of a pass** of a held feed of ``session`` (:class:`PassTap` with the reference's results going on) and
     under it the line of every kernel row the feed called, as a run prints them, with what its band prints of single
@@ -2765,7 +2817,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     * **blocks of a pass** -- every kernel row of the passes inside the band of its row against its twin, with one
       line per block and the band's text, as a run prints them.  Under the line of an attention layer on the gated
       attention block: the smallest cosine of one row of a call against the chain's row, with its place
-      (``BlockStats.rows_line``; printed, never gated).
+      (``BlockStats.rows_line``; printed, never gated).  A kernel row of the plan of a pass, of a block the pass calls,
+      of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``).
     * **gate values** -- only where a row makes the gate values of a linear-attention layer in ONE call of the chain's
       function for the rows of a pass: those values against the chain's, token by token, element for element, with
       the count compared (``_gate_value_lines``).  A line of bytes: zero values may differ.
@@ -2867,6 +2920,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     ok = parts_ok and position_ok and left_ok and token_ok
     status, unobserved = "", ""
+    unheld = _unjudged(session, parts, held)  # a kernel row of the plans of the passes without a judged call: its calls did not reach the hook
+    if unheld:
+        lines.append(f"  blocks of a pass  {unheld}    {_verdict(False)}")
+        ok = False
     if held.stats:  # a kernel row served a block of the passes: its band, the pass as the run makes it, its kernels
         blocks_ok, block_lines = _pass_block_lines(session, held)
         lines += block_lines
@@ -3836,7 +3893,7 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines compare are passes of reference chains: the byte lines keep their gate.  Behind them:
 
     * **blocks of a pass** -- one line per side that called a kernel row, with the line of every block, and the band's
-      text once.
+      text once; and a line that fails per side whose plans have a kernel row of which no call was judged.
     * **gate values** -- one line per side whose row makes the gate values of a layer in one call of the chain's
       function: byte for byte against the chain's token by token, as in ``prompt_checks``.
     * **hand-over** -- the same prompt once more in the larger passes as the run feeds it (the kernel rows' own results
@@ -3939,6 +3996,11 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines.append(f"  first new token   {text}")
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     ok = parts_ok and position_ok and left_ok and token_ok
+    for side, tap, fed, size in ((session, held, parts, session.pass_chunk), (smaller, other_held, other_parts, smaller.pass_chunk)):
+        unheld = _unjudged(side, fed, tap)  # a kernel row of the plans of that side's passes without a judged call
+        if unheld:
+            lines.append(f"  blocks of a pass  the passes of up to {size:,} tokens per sequence: {unheld}    {_verdict(False)}")
+            ok = False
     # a kernel row served a block of the passes of either side: its band at both sizes, the larger passes as the run makes them
     if held.stats or other_held.stats:
         above = "the lines above are of those held passes"
@@ -4253,7 +4315,10 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         f"behind {asked:,} prompt tokens the state of {mine_fed} stands at {mine.position:,} on token {mine.kept} of its state, {theirs_fed}' at "
         f"{theirs.position:,} on token {theirs.kept}    {_verdict(position_ok)}",
     )
-    pairs = [(a, b, f"layer {i}") for i, (own, other) in enumerate(zip(mine.standing, theirs.standing)) for a, b in zip(own, other)]
+    pairs = []  # every layer of the model and every tensor either side stands on: one that a side does not hand over is ``None`` and fails the line
+    for i in range(max(layers, len(mine.standing), len(theirs.standing))):
+        own, other = (side.standing[i] if i < len(side.standing) else () for side in (mine, theirs))
+        pairs += [(a, b, f"layer {i}") for a, b in itertools.zip_longest(own, other)] or [(None, None, f"layer {i}")]
     state_ok, text = _alike(
         pairs, f"what the {layers} layers stand on behind the prompt (states, history taps, cached keys and values up to the position)", on_kernels
     )
