@@ -408,8 +408,8 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         SCHEDULER_REGS=CfgD128.SCHEDULER_REGS if fp8 else 56,
         OTHER_REGS=CfgD128.OTHER_REGS if fp8 else 56,
         **_bi_fields(params),
-        **_convert_fields(params),
     )
+    cfg = replace(cfg, **_convert_fields(params))
     if cfg.RAW_STAGES and _d128_smem_bytes(cfg) > _SM100_MAX_DYN_SMEM - _RAW_SMEM_HEADROOM:
         cfg = replace(cfg, RAW_STAGES=1)
     _validate_cfg_d128(cfg)
