@@ -211,13 +211,13 @@ DRAFT_ROWS, DRAFT_INPUTS = "drafter rows of a verify step", "pass-0 inputs"
 
 class RouteRefused(ValueError):
     """What route ``prompt-pass`` does not serve.  Refused where a session is built and before anything is planned: a family
-    without a prompt pass, draft tokens without a drafter, a session of several tokens per sequence, a count of
-    sequences whose page no longer fits the rows of a pass.  Refused where the plans of a session with a drafter are
-    resolved, before anything is loaded: a block of the drafter's call behind a prompt pass that is not a reference
-    chain (``Session.resolve``; the call behind a part of another size than the full chunk where its plan is resolved,
-    in front of the first launch of its ``prefill`` call).  A ``ValueError`` of its own type: a caller that names the
-    route in front of the sentence
-    catches this, and no other refusal of the constructor."""
+    without a prompt pass, draft tokens without a drafter (the reference session of a run's checks, ``on_demand=``, is
+    served), a session of several tokens per sequence, a count of sequences whose page no longer fits the rows of a
+    pass.  Refused where the plans of a session with a drafter are resolved, before anything is loaded: a block of the
+    drafter's call behind a prompt pass that is not a reference chain (``Session.resolve``; the call behind a part of
+    another size than the full chunk where its plan is resolved, in front of the first launch of its ``prefill``
+    call).  A ``ValueError`` of its own type: a caller that names the route in front of the sentence catches this, and
+    no other refusal of the constructor."""
 
 
 def prompt_chunks(position: int, tokens: int, chunk: int, page: int) -> List[tuple]:
