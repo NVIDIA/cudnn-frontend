@@ -76,6 +76,10 @@ class CfgD256DecodeBI(CfgD256Decode):
     BI_CHUNK_TILES: int = 0
     BI_THRESHOLD: float = 0.0
     KEY_MASK: int = 0
+    # KEY_MASK == 2 (key_ranges): the band ORed with each row's range (causal, bottom-right anchor, left bound or -1).
+    KEY_RANGES_CAUSAL: int = 0
+    KEY_RANGES_BOTTOM_RIGHT: int = 0
+    KEY_RANGES_WINDOW_LEFT: int = -1
     # Pages of 1 / 2 / 4 keys: warps behind the TMA warp that gather K / V rows through the page table (gather.py). 0 = none.
     GATHER_WARPS: int = 0
     # Absolute chunks per split CTA of the direct grid.
@@ -177,8 +181,6 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     fp8 = params.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
     if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2) or (params.o_scale and not fp8) or getattr(params, "kv_scale_th", 0):
         raise ValueError("swap-AB decode: K/V are half or per-tensor FP8 (E4M3 / E5M2); o_scale is FP8 K/V's descale_v")
-    if params.key_mask == 2:
-        raise ValueError("swap-AB decode: key_ranges are served by the batch-invariant single-Q body")
     if not params.batch_invariant:
         if params.key_mask:
             raise ValueError("swap-AB decode: key_mask is served by the batch-invariant class only")
@@ -212,6 +214,9 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
         BI_CHUNK_TILES=chunk_tiles(head_dim),
         BI_THRESHOLD=rescale_threshold(params.dtype_qkv),
         KEY_MASK=int(params.key_mask),
+        KEY_RANGES_CAUSAL=int(params.key_ranges_causal),
+        KEY_RANGES_BOTTOM_RIGHT=int(params.key_ranges_bottom_right),
+        KEY_RANGES_WINDOW_LEFT=int(params.key_ranges_window_left),
         GATHER_WARPS=gather,
         BI_CPC=1,
         BI_PERSIST=int(persist),

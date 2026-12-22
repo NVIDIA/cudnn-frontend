@@ -2817,9 +2817,15 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._check_dtype(self.key_mask_desc, [torch.int32], name="key_mask")
             _md, _ms = tuple(int(x) for x in self.key_mask_desc.shape), tuple(int(x) for x in self.key_mask_desc.stride)
             if self.key_ranges_band is not None:
+                from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_quad
+                from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_swap
+                from cudnn.sdpa.fwd.kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_quad
+                from cudnn.sdpa.fwd.kernels.sm107.shared_f16_swap_ab import batch_invariant as _sm107_swap
+
+                ranged_rows = (_sm100_bi.NAME, _sm107_bi.NAME, _sm100_quad.NAME, _sm107_quad.NAME, _sm100_swap.NAME, _sm107_swap.NAME)
                 self._not_implemented_error_if(
-                    selected.implementation not in (_sm100_bi.NAME, _sm107_bi.NAME),
-                    "key_ranges are served by the SM100 / SM103 / SM107 batch-invariant single-Q body",
+                    selected.implementation not in ranged_rows,
+                    "key_ranges are served by the SM100 / SM103 / SM107 batch-invariant single-Q body and its decode placements",
                 )
                 self._value_error_if(
                     len(_md) != 4 or _md != (int(b), 1, int(s_qo), 2) or _ms[3] != 1,

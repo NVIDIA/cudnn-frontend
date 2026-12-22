@@ -400,7 +400,7 @@ class TemplateParams:
     # The batch-invariant class's per-row key mask (APPENDED; the graph input ``key_mask``): 1 = every walked tile ANDs the
     # row's keep words into its mask. Served by the SM100 half single-Q (D64 / D128) and swap-AB bodies over dense or padded
     # queries. 2 = the slot holds the graph's ``key_ranges`` (one [lo, hi) per row) and the words are built in registers:
-    # range OR the key_ranges_* band (the single-Q body only).
+    # range OR the key_ranges_* band (the batch-invariant single-Q, quadrant and swap-AB bodies).
     key_mask: int = 0
     # NVFP4 K/V's V block scales in the 4-token in-page swizzle (APPENDED; the graph's block_descale_v_layout=
     # "token_swizzle_4"): 1 = the load warp undoes the swizzle while staging the scales. Paged NVFP4 only; 0 renders every

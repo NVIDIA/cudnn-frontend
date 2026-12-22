@@ -3082,6 +3082,27 @@ def test_key_ranges_replay_reads_the_ranges_at_launch(layout):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_ranges are served by the SM100 / SM103 / SM107 class")
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_key_ranges_decode_placements_store_the_key_mask_spelling(d):
+    """Decode and verify steps over paged K/V reach the decode placements (the D64 quadrant, swap-AB at D64 / D128 / D256):
+    under every plan, span ranges ORed into the causal band store the bits of their key_mask spelling."""
+    if d == 256 and _SM == 107:
+        pytest.skip("D256 key_mask is the SM100 / SM103 swap-AB placement")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, _lengths_for(d))
+    n0, n1 = reqs[0][0].shape[0], reqs[1][0].shape[0]
+    decode = [(0, p, p + 1) for p in (0, 199, 511, 512, n0 - 1)] + [(1, n1 - 1, n1), (2, 37, 38), (3, 0, 1)]
+    verify = [(0, 300, 304), (0, 760, 768), (1, n1 - 4, n1), (2, 50, 53)]
+    spelling = _key_ranges_spelling(_span_key_ranges)
+    for label, segments in (("decode", decode), ("verify", verify)):
+        reference = _dense(reqs, segments, d, dtype, page=64, causal=False, key_mask=spelling).launch()
+        run = _dense(reqs, segments, d, dtype, page=64, key_ranges=_span_key_ranges)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("case", ["no_note", "with_key_mask", "prefill_optimized", "d256", "widened_band"])
 def test_key_ranges_declines(case):

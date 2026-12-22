@@ -3969,7 +3969,7 @@ def _sm100_d192_half_specs():
         thd_padded_stats=False,
         thd_pack_gqa_d_shapes=frozenset(),
         key_mask_thd=False,
-        key_ranges=False,
+        key_ranges=True,
         bi_classes=frozenset({"decode_optimized"}),
     )
     bi_quad_spec = EngineSpec(
@@ -4188,6 +4188,7 @@ def _sm100_d256_specs():
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
         key_mask=True,
+        key_ranges=True,
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
         # FP8 K/V at D256 widened exactly by the converter warps, with per-tensor descales (descale_v multiplies O before its

@@ -418,8 +418,8 @@ if KEY_MASK and not BI:
 # range OR the graph's band (KEY_RANGES_*). The template's own mask is the non-causal walk, so a ranged row stores the bits
 # of the non-causal graph whose key_mask holds those words.
 KEY_RANGES = int(getattr(CFG, "KEY_MASK", 0)) == 2
-if KEY_RANGES and (CFG.MASK_FLAGS & ~MASK_PADDED or QUAD):
-    raise ValueError("key ranges walk the non-causal graph on the 128-row single-Q placement")
+if KEY_RANGES and (CFG.MASK_FLAGS & ~MASK_PADDED or (QUAD and not BI_QUAD)):
+    raise ValueError("key ranges walk the non-causal graph on the batch-invariant single-Q placements")
 
 
 def _e2e_pairs(chunk: int) -> frozenset:

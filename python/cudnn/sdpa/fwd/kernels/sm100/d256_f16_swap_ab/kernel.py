@@ -295,6 +295,11 @@ BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))
 KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))
 if KEY_MASK and not BI:
     raise ValueError("key_mask is served by the batch-invariant class only")
+# KEY_MASK == 2: the slot holds the graph's key_ranges, one [lo, hi) per row; a key is kept iff the range or the band
+# (KEY_RANGES_*, the single-Q body's word builder's edges) keeps it, so a ranged column stores its key_mask spelling's bits.
+KEY_RANGES = int(getattr(CFG, "KEY_MASK", 0)) == 2
+if KEY_RANGES and CFG.MASK_FLAGS & ~MASK_PADDED:
+    raise ValueError("key ranges walk the non-causal graph")
 # Per-tensor FP8 K/V (the class at D256, module docstring): the TMA warp fills RAW_STAGES raw slots of half a tile (64 keys,
 # one byte per element) in its load order, and CONVERT_WARPS converter warps from CONVERT_WARP0 follow them until a command
 # word of RAW_STOP. They widen K into one of two TMEM buffers of TILE_K / 2 columns from K_TMEM_OFF (the S MMA reads A from
@@ -1830,6 +1835,26 @@ def _bi_store_chunk(tmem_base, o_tensor, lse_tensor, m_vec, l_vec, lane, col0, G
         lse_arr[o_batch + n_batch * cutlass.Int32(SPLIT_KV), head_idx * G + (jg % G), tok0 + jg // G] = my_l
 
 
+def _key_range_masked(ranges, b, row, q_abs, key_abs, eff_seqlen_kv, eff_seqlen_q):
+    """Trace-time: whether ``key_abs`` is outside both the row's ``[lo, hi)`` and the KEY_RANGES_* band. Raw bounds compare
+    as their clip to [0, S_kv] does for every key below S_kv; the padding bound masks the rest."""
+    lo = cutlass.Int32(ranges[b, row, 0])
+    hi = cutlass.Int32(ranges[b, row, 1])
+    out = (key_abs < lo) | (key_abs >= hi)
+    anchor = q_abs
+    if cutlass.const_expr(CFG.KEY_RANGES_BOTTOM_RIGHT):
+        anchor = q_abs + (eff_seqlen_kv - eff_seqlen_q)
+    out_band = None
+    if cutlass.const_expr(CFG.KEY_RANGES_CAUSAL):
+        out_band = key_abs > anchor
+    if cutlass.const_expr(CFG.KEY_RANGES_WINDOW_LEFT >= 0):
+        below = key_abs < anchor - cutlass.Int32(CFG.KEY_RANGES_WINDOW_LEFT)
+        out_band = below if out_band is None else (out_band | below)
+    if cutlass.const_expr(out_band is None):
+        return key_abs < cutlass.Int32(0)  # a band of every key keeps every key
+    return out & out_band
+
+
 @cute.jit
 def _softmax_warp_group(
     tmem_ptr_i32,
@@ -1934,7 +1959,12 @@ def _softmax_warp_group(
                 if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
                     term = key_abs < (q_abs + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT))
                     masked = term if masked is None else (masked | term)
-                if cutlass.const_expr(KEY_MASK):
+                if cutlass.const_expr(KEY_RANGES):
+                    term = _key_range_masked(
+                        key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)), q_abs, key_abs, eff_seqlen_kv, eff_seqlen_q
+                    )
+                    masked = term if masked is None else (masked | term)
+                elif cutlass.const_expr(KEY_MASK):
                     # Columns past S_q read the last row's word (never stored).
                     word = cutlass.Uint32(key_mask[batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)), key_abs // cutlass.Int32(32)])
                     term = ((word >> cutlass.Uint32(key_abs % cutlass.Int32(32))) & cutlass.Uint32(1)) == cutlass.Uint32(0)
@@ -2335,7 +2365,12 @@ def _bi_softmax_segment(
                 if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
                     term = key_abs < (q_abs + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT))
                     masked = term if masked is None else (masked | term)
-                if cutlass.const_expr(KEY_MASK):
+                if cutlass.const_expr(KEY_RANGES):
+                    term = _key_range_masked(
+                        key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)), q_abs, key_abs, eff_seqlen_kv, eff_seqlen_q
+                    )
+                    masked = term if masked is None else (masked | term)
+                elif cutlass.const_expr(KEY_MASK):
                     # Columns past S_q read the last row's word (never stored).
                     word = cutlass.Uint32(key_mask[batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)), key_abs // cutlass.Int32(32)])
                     term = ((word >> cutlass.Uint32(key_abs % cutlass.Int32(32))) & cutlass.Uint32(1)) == cutlass.Uint32(0)

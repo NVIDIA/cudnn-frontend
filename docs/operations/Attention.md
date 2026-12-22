@@ -582,17 +582,21 @@ query length, and rows past a request's length are never read.
 
 A graph with `key_ranges` stores the bits of its `key_mask` spelling: the same graph without a band (non-causal), whose
 `key_mask` keeps the band's keys and the range's. The kernel builds those words in registers from the range and the band,
-on the walk of the non-causal graph, so the two spellings are the same computation. Two identities follow, and both are
+so the two spellings are the same computation. Each CTA walks only the key tiles that hold a key of its live rows' bands
+or ranges, and runs the tiles the band keeps whole for every row without a mask; a tile it skips or runs unmasked would
+contribute nothing different, so neither changes a bit. Two identities follow, and both are
 tested: a row with an empty range stores the band graph's (causal) bits, and a row whose range covers the request stores
 the non-causal graph's bits. The ranges are read on the device at every launch, so a captured CUDA graph replays with
 whatever ranges the buffer holds.
 
 The band must be causal (`diagonal_band_right_bound = 0`, top-left or bottom-right) or absent, with an optional left
-bound; a widened right bound is refused. `key_ranges` and `key_mask` are not bound together. A ranged row walks every key
-from 0, so keys before the left bound are read and masked: their V rows must be finite.
+bound; a widened right bound is refused. `key_ranges` and `key_mask` are not bound together. Masked keys inside a walked
+tile are read with a zero weight, so their V rows must be finite.
 
-The cuDNN backend has no field for `key_ranges`. The SM100 / SM103 batch-invariant class (numerical note
-`BATCH_INVARIANT`) serves it on engine 20572 at D64 / D128 over dense, padded or THD queries with FP16 / BF16 K/V (dense,
+The cuDNN backend has no field for `key_ranges`. The SM100 / SM103 / SM107 batch-invariant class (numerical note
+`BATCH_INVARIANT`) serves it on engines 20572 (SM100 / SM103) and 20577 (SM107) at D64 / D128 over dense, padded or THD
+queries, and on their decode placements over dense queries and paged K/V (quadrant 20578 / 20586 at D64, swap-AB
+20573 / 20585 at D64 / D128, and 20573 at D256), with FP16 / BF16 K/V (dense,
 ragged or paged); any other graph that binds it is unsupported, never silently unmasked.
 
 FlashInfer's `BatchPrefillWithCausalBidirectionalRangesWrapper` maps onto it directly: bottom-right causal; the causal

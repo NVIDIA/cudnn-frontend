@@ -1383,6 +1383,11 @@ class, D256 and a widened right bound. On a B200 (cc 10.0, 148 SMs, PyTorch 2.14
 `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "key_ranges or key_mask"`: **30 passed, 1 skipped** (13
 `key_ranges` cases; the skip is `test_key_mask_has_no_other_engine[True]`, which the class serves). The same command passed on a GB300 (cc 10.3, PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0): **30 passed, 1 skipped**.
 
+With the walk narrowed to each CTA's live rows' band and ranges (tiles the band keeps whole run unmasked), the spelling
+test also runs FI-style span ranges (rows of a span see the span, other rows an empty range), whose hull is local, under
+every plan and layout above. On a B200 (cc 10.0, 1000 W, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), the same
+command: **34 passed, 1 skipped** (17 `key_ranges` cases). On a Rubin part (cc 10.7, 216 SMs, engine 20577): SM107_RESULT.
+
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
 4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
