@@ -2952,8 +2952,9 @@ quantise serve beside the recurrence, `by provider: cuDNN FE + PyTorch 1 | cuDNN
 PyTorch 2` with the recurrence's row alone; on `native` each line has `FlashInfer 3` behind the recurrence's row, for
 the out-projection, the MLP's down multiply and the head, and two chains fewer, and ends in `unverified in CI: 3`. The pass
 check prints the lines of "A pass with a kernel row" below: the seven lines of a held pass, then `blocks of a pass`,
-`hand-over` and, with the block, `next token`. A line of them that fails is the run's `FAIL` too: a pass of such a
-run that hands over no recurrent state ends it in `[00] FAIL` on the line `recurrent state`, as on reference chains.
+on the row a pass takes by default `gate values`, `hand-over` and, with the block, `next token`. A line of them that
+fails is the run's `FAIL` too: a pass of such a run that hands over no recurrent state ends it in `[00] FAIL` on the
+line `recurrent state`, as on reference chains.
 
 `tie_out.prompt_checks(session, decode, prompts)` is the comparison itself: it holds a session of the route against
 a session that feeds decode steps, on one load, one line per item of the table above:
