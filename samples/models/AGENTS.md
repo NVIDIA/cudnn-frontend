@@ -1072,8 +1072,10 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   formed from the plan, so that the first kernel row of a pass changes it without an edit.
 - Keep a plan behind its checks, never in front of them. A session that recorded the plan of the drafter's call, or
   of a pass, and then asked the route handed the refused plan back at the next lookup: a hit on the record skips the
-  check and the first use alike. Record a plan once the route holds and it has made its first use (`Session.resolve`,
-  `Session.write_plan`, `Session.pass_plan`). Detector, in `test/python/misc/test_model_samples_prompt_drafts.py`:
+  check and the first use alike. Record the plans of a full chunk once the route holds (`Session.resolve`; their
+  first use comes with the table or the load) and the plan of a part once the route holds and it has made its
+  first use (`Session.write_plan`, `Session.pass_plan`). Detector, in
+  `test/python/misc/test_model_samples_prompt_drafts.py`:
   `test_a_session_whose_route_is_refused_holds_no_plan_of_the_drafters_call_behind_a_pass`,
   `test_a_plan_of_the_drafters_call_behind_a_pass_is_kept_once_it_made_its_first_use`,
   `test_a_session_whose_route_is_refused_holds_no_plan_of_a_prompt_pass` and

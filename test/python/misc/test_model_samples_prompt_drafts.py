@@ -34,8 +34,9 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
 * the drafter's call behind a pass on a plan of its own: one per part size, the full chunk's resolved with the session's,
   printed under the drafter's table and first launched with the load; the call served by that plan at the two row
   counts of a pass of the drafter, read from the call log; a plan of the call, and of a pass, kept once the route
-  holds and it has made its first use, so a lookup behind a refusal or a decline raises it again; the rows a pass
-  hands over to that call in the memory sentence, as arithmetic and against the tensor that is handed over;
+  holds -- a part's once it has also made its first use --, so a lookup behind a refusal, or behind the decline of
+  a part's first use, raises it again; the rows a pass hands over to that call in the memory sentence, as
+  arithmetic and against the tensor that is handed over;
 * what the comparison refuses, where its lines are reported and not gated, and the two checks of a run that feed a
   prompt through decode steps and say so by name.
 

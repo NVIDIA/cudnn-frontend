@@ -1049,8 +1049,11 @@ class Session:
         first (``_unkept_rows``), so no adapter is built for a call the part never makes: one that is built is asked
         for its support, and would answer for the form of a weight the load does not hold.
 
-        A plan is kept once it was asked and has made its first use: one that the route refused, or whose first use
-        raised, is not held, and the next lookup of its size resolves it again and raises again."""
+        A plan of another size than the full chunk's is kept once it has made its first use: one that the route
+        refused, or whose first use raised, is not held, and the next lookup of its size resolves it again and raises
+        again.  The full chunk's is kept by ``resolve`` -- of a session with a drafter, once the route holds -- in
+        front of its first use, which the session's table or, without one, its load makes (``_first_used``): a lookup
+        of it does not wait for that first use."""
         plan = self.pass_plans.get(tokens)
         if plan is None:
             self.resolve()
@@ -1078,8 +1081,11 @@ class Session:
         launch of the ``prefill`` call that meets it, where its blocks make their first use.  No override selects a
         row of it: an override that names a block of the drafter selects its row in the drafter's passes.  A row
         that is not a reference chain is refused as in every plan the prompt of such a session runs
-        (``_route_held``).  A plan is kept once it was asked and has made its first use: one that the route refused,
-        or whose first use raised, is not held, and the next lookup of its size resolves it again and raises again.
+        (``_route_held``).  A plan of another size than the full chunk's is kept once it has made its first use: one
+        that the route refused, or whose first use raised, is not held, and the next lookup of its size resolves it
+        again and raises again.  The full chunk's is kept by ``resolve`` once the route holds, in front of its first
+        use, which the session's table or, without one, its load makes (``_first_used``): a lookup of it does not
+        wait for that first use.
         A session that makes no such call -- one without a drafter, or on route ``decode-step`` --
         has no plan of it: a ``ValueError`` that names what the session lacks, and nothing is resolved or kept."""
         if self.write_model is None:
