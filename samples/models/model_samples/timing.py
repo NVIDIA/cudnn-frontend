@@ -344,6 +344,7 @@ class Report:
         elif self.prefill_parts:  # a prompt fed in prompt passes: the route and the parts, each of two tokens or more one pass
             lines.append(
                 f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens as {self.prefill_parts}"
+                + (", the drafter called once behind every pass and for one pass in front of every part but the first" if self.drafter else "")
                 + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
             )
         else:

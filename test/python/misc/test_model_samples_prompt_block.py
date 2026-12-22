@@ -2163,7 +2163,9 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     on_chains = {"mlp.down": "torch_ref.linear", "output_head.quantize": "torch_ref.quantize", "output_head": "torch_ref.linear"}
     # the norm of a pass on its chain for this test: its row is not this module's, and the launch facts of its row are read from the built entry
     on_chains["add_norm_quantize"] = "torch_ref.add_norm_quantize"
-    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", on_chains, model=passes, source=passes.table_source)
+    # ... and the recurrence on the row of the operation alone: by itself a pass takes the row of the three entries (the tests of that row hold it)
+    written_on = {"linear_attention.prompt": "fe.gated_delta_net+torch_ref.gdn_chains", **on_chains}
+    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", written_on, model=passes, source=passes.table_source)
     sites = census.expected(resolved, passes, 65)
     on_block = [site for site in sites if site.block == "attention.prompt"]
     on_op = [site for site in sites if site.block == "linear_attention.prompt"]

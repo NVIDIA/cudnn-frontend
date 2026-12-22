@@ -1591,7 +1591,8 @@ def test_the_drafters_call_behind_a_prompt_pass_writes_a_pool_of_pages_as_it_wri
             hidden, ids = _step_rows(drafter, sequences, rows, seed=7)
             for cache in (plain, pool):
                 log.clear()
-                assert drafter.write(call, weights, cache, hidden, ids, prefix) is None
+                result = drafter.write(call, weights, cache, hidden, ids, prefix)
+                assert result is None
                 assert log == [(block, 0) for block, _ in wiring.DRAFT_WRITE] and len(log) == 6
             where = (rows, sequences, prefix)
             for count in (prefix, prefix + 1, prefix + rows, capacity):  # in front of the call, its first position, its positions, everything

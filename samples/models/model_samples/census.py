@@ -489,10 +489,17 @@ class TracedPass:
         return Counter(record.name for record in self.calls[index] if record.kind != COPY and (canonical(record) in ENGINE_IDS or canonical(record) in own))
 
     def engine_launches(self, index: int) -> int:
-        """Of call ``index``: its launches of the kernels of its block's ``engine`` entries -- what the verdict asks at least
-        one of (:meth:`judge`), so the first line counts a call by them and not by any kernel of cuDNN Frontend."""
+        """Of call ``index``: its launches of the kernels of its block's ``engine`` entries, all of them together -- not
+        of any other kernel of cuDNN Frontend.  A count: a block with two such entries can reach it with the kernels
+        of one alone, so it does not say that the call holds (:meth:`engines_launched`)."""
         engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
         return sum(record.kind != COPY and canonical(record) in engine for record in self.calls[index])
+
+    def engines_launched(self, index: int) -> bool:
+        """Whether call ``index`` launched a kernel of EVERY ``engine`` entry of its block: what the verdict asks of the
+        call (:meth:`judge`), and what the first line counts a call by."""
+        engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
+        return engine <= {canonical(record) for record in self.calls[index]}
 
     def judge(self) -> Tuple[str, List[str]]:
         """``(PASS | FAIL | NOT OBSERVED, sentences)``: one sentence per call that does not hold, by its name."""
@@ -558,7 +565,7 @@ class TracedPass:
         if several:  # a call of several exact kernels: their order, and that nothing stands between them
             text += f"; the exact kernels of {several} call{'s' if several != 1 else ''} of several held in the order of their row, with nothing between them"
         if engines:
-            served = sum(bool(self.engine_launches(index)) for index in engines)
+            served = sum(self.engines_launched(index) for index in engines)
             text += f"; {served} of {len(engines)} calls of an operation with an engine of its own launched its kernels"
         behind = sum(record.kind != COPY and not COPY_NODE.match(record.name) for record in self.tail)
         if behind:

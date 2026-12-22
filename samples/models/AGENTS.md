@@ -364,6 +364,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       Frontend in its default form and import no engine, planner or kernel module; a row names a field of the entry
       only for another form (`PLAN` -> the operation's `plan_name`). An override that names a block only a pass has
       selects its row in the passes.
+      A plan takes the first row that serves: a kernel row moves above another -- and so becomes the default of a
+      pass -- in a commit of its own, once the GPU cells of the route, the seeded pass at the largest and at a
+      smaller size and a checkpoint have passed through it; the cells of the row it moves above then select their
+      row by an override, or they skip and cover nothing.
     - Check a pass with a kernel row twice (`tie_out.PassTap`): held, the chain's result going on behind every call
       of the row, for the byte lines and the row's band; and as the run feeds it (`hand-over`). Trace one pass call
       by call (`pass_kernel_check`): a row lists every family its adapter launches, and the exact kernels of a call
@@ -430,8 +434,13 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the part but the last (`QwenDenseDrafter.write`: the calls of a draft pass up to its cache write,
       `wiring.draft_write`, `DRAFT_WRITE`) on the final-norm rows the pass hands back
       (`prompt_pass(every_row=True)`), and a part of one token as the decode step of the prompt on the prompt's
-      decode plan. It is served where every plan the prompt runs is reference chains alone -- read from the plans --
-      and is `RouteRefused` by name elsewhere. The drafter's cache is taken in either layout: the call asks the
+      decode plan. Its passes, that decode step and the drafter's passes run on the rows of their own tables -- a
+      pass on token 0 of a state of several tokens per sequence (`DecodeState.prompt_layers`), whose blocks are
+      handed what a pass of a session of decode steps is handed; the drafter's rows at the two row counts of a step
+      and at no other. The call behind a pass alone is held to reference chains, read from its plan: no band is
+      declared for the cache it writes, so a row off its chain there is `RouteRefused` by name, in words that say
+      what lifts it. That one refusal is `Session._route_held`; a kernel row of the call arrives with a band for
+      the cache, never by loosening the function. The drafter's cache is taken in either layout: the call asks the
       cache how a call takes it that writes through the accessors (`cache.for_write`), and a pool of pages, whose
       tables hold the rows of the two row counts of a step, takes the rows of a part without them -- held to one
       buffer per sequence at calls of 1, 2, 62, 63, 64, 65, 8,190 and 8,191 rows (a size around a page and the
@@ -451,8 +460,21 @@ does not hold is printed as not known and ignored, so a new name for one of them
       both routes); the pass in front of a part and the passes of a step are `draft_pass` on both. A pass with a
       drafter above 1,024 rows is held to passes of that size by the same check with a second session on the route
       on its other side (`Session(pass_rows=)`): on the host beside the one direct cell, on a GPU at one sequence.
-      The program refuses the flag beside draft tokens until a run holds that comparison in its own verdict.
-      Detector: `test/python/misc/test_model_samples_prompt_drafts.py`; for the plan that serves the call,
+      The program takes the flag beside draft tokens because a run holds that comparison in its own verdict: the
+      draft check (`tie_out.draft_pass_checks`, beside the pass check) feeds the same prompt to a session with the
+      same drafter on route `decode-step` of the run's own stack. Its integer lines -- the parts, the position --
+      are gated on every stack; every other line is gated where both sides ran reference chains alone and
+      `REPORTED` where a block of either side ran a kernel, read from the plans, with no band set for the
+      drafter's cache; a row written behind the prompt fails on every stack. The checks of a run feed the prompt by
+      the run's route on both of their sides (`speculative_checks`, `run_checks`): a replay that fed it through
+      decode steps would hold a route the run did not take, and fails by name (the line `recorded` of the first,
+      `replay` of the second). A new route of a
+      session with a drafter gets its check in the verdict first, then its flag. What no host test holds: a pass
+      on kernel rows fed by such a session on a GPU -- the cells of the routed run with draft tokens do, the bytes
+      a pass leaves on a state of several tokens per sequence against a state of one among them.
+      Detector: `test/python/misc/test_model_samples_prompt_drafts.py` for the session;
+      `test/python/misc/test_model_samples_prompt_draft_checks.py` for the checks, the program and what a block of
+      a pass is handed; for the plan that serves the call,
       `test_the_drafters_call_behind_a_pass_is_served_by_its_own_plan_at_the_row_counts_of_a_pass`, which reads
       the call log.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
@@ -465,13 +487,17 @@ does not hold is printed as not known and ignored, so a new name for one of them
       route. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest pass -- against its decode
       steps, against eight passes of 1,024 rows, a defect above a size per line, and every refusal beyond 8,192
       rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on the device.
-      The kernel rows: `test/python/misc/test_model_samples_prompt_op.py` runs
+      The kernel rows. That of the recurrence alone (the second row of its block; its cells select it by an
+      override of the block): `test/python/misc/test_model_samples_prompt_op.py` runs
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
-      The row that also runs the conv and the gated norm on their entries: `test_model_samples_prompt_layer.py`
+      The row that also runs the conv and the gated norm on their entries (the first row of the block: the default
+      of a pass where it serves): `test_model_samples_prompt_layer.py`
       (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
       GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
+      A reference function that such a row calls at another row count than the chain does is held to the chain's
+      values byte for byte in every checked pass, on a line of its own that one planted value fails (`gate values`).
       `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of the attention layer: its rows,
       its twin, one planted defect per gated item of its band and per rule of the kernel check; the
       attention-block cells of the GPU test hold the block itself, on the device.
@@ -501,6 +527,9 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   against the format definition in its own test (loader output against shard bytes read by header offsets, not through the
   reader under test). Say what does verify a checkpoint read (the text, dumped ids); the verdict line implies no more.
 - A check with nothing to judge cannot fail: count what was judged; a zero count prints `REPORTED` and the run `RAN`.
+- A count of what one side handed reads an empty tensor as nothing to judge. Where the other side holds values, count
+  those as well and fail the line by them: a line skipped at a zero count passed a call that handed none. Detector:
+  `test_gate_values_of_another_count_than_the_chains_fail_their_line` (`test_model_samples_prompt_layer.py`).
 - A kernel breaks exact rounding ties its own way (its reciprocal); the twin of such a kernel keeps a bracket. An fp32 sum
   over thousands of products has no bracket: its contract is an interval (fp64 chain with a propagated error bound, terms
   taken from the entry's own suite and held to it by a host test).
@@ -1079,6 +1108,22 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   a cost bound gets a flag that lifts it (`--pass-check-tokens`), so that a run of record can be held whole.
 - "This sample has no prefill kernel" was a constant in three files. A sentence about what the code does not have is
   formed from the plan, so that the first kernel row of a pass changes it without an edit.
+- Keep a plan behind its checks, never in front of them. A session that recorded the plan of the drafter's call, or
+  of a pass, and then asked the route handed the refused plan back at the next lookup: a hit on the record skips the
+  check and the first use alike. Record the plans of a full chunk once the route holds (`Session.resolve`; their
+  first use comes with the table or the load) and the plan of a part once the route holds and it has made its
+  first use (`Session.write_plan`, `Session.pass_plan`). Detector, in
+  `test/python/misc/test_model_samples_prompt_drafts.py`:
+  `test_a_session_whose_route_is_refused_holds_no_plan_of_the_drafters_call_behind_a_pass`,
+  `test_a_plan_of_the_drafters_call_behind_a_pass_is_kept_once_it_made_its_first_use`,
+  `test_a_session_whose_route_is_refused_holds_no_plan_of_a_prompt_pass` and
+  `test_a_plan_of_a_prompt_pass_is_kept_once_it_made_its_first_use`.
+- In a lookup that has the plans resolved on a miss, read the record again behind `Session.resolve`. A lookup of
+  the full chunk's plan of a pass on a session not yet planned built a second plan of that size and made its first
+  use there, in front of the memory sentence; where that first use raised, the next lookup handed back the plan
+  `resolve` had kept, which had made none. Detector, in the same module:
+  `test_a_lookup_of_the_full_chunks_plan_on_a_session_not_yet_planned_hands_back_the_plan_the_session_kept` and
+  `test_a_declined_first_use_of_the_full_chunks_plan_is_raised_by_the_table_or_the_load_and_by_no_lookup`.
 
 ## What the operation's row of a prompt pass taught
 
