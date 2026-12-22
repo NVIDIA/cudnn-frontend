@@ -3137,7 +3137,7 @@ serves, eight here:
 rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built with `pass_rows=1024`);
 a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
 a session with draft tokens and no drafter; a session with a drafter whose prompt would run a block that is not a
-reference chain, or whose drafter's cache is in pages (below); a session of
+reference chain (below); a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a
 prompt behind the first step; a token stream of such a run (`tie_out.Stream.of`: its record starts behind the
 prompt); a pass check of a session on route `decode-step`. The program prints the session's refusal as `[00] ERROR
@@ -3327,12 +3327,15 @@ bf16. The reference evaluates the SiLU in its accumulation precision, as it eval
 fp32 and the fp32 value to bf16 (`silu_rounded_to_fp32`, in `gdn_conv`): the same two roundings in the same order. At
 this value the difference between one rounding and two is not a rare accident. A sum of four bf16 values is often
 exactly the midpoint of two bf16 values, and from a sum of 17 on the SiLU lies less than half an fp32 unit under its
-argument: the fp32 value is that midpoint and takes the even neighbour, where a single rounding of the fp64 value takes
-the lower one -- at every such sum of every step. A bf16 step at such a value is 0.125 or more, and an element of a key
-or a value that differs by it moves whole rows of the state through the delta rule, by far more than the 1e-4 the band
-counts its share at. A reference with a single rounding there would hold the kernel to a value fp32 cannot hold. The
-twin of a prompt pass on its entries rounds the SiLU of its conv the same way (`gdn_conv_rows`) and its gated norm once
-(`GdnPromptEntries.normed_of`): a pass is held against decode steps, so both sides round a value alike.
+argument: the fp32 value is that midpoint and takes the even neighbour. A single rounding of the fp64 value takes the
+lower neighbour for as long as that value still lies under the midpoint, so the two differ wherever the upper neighbour
+is the even one: at every second such midpoint up to 36.375, at every step. From a sum of about 36.7 on, `1 + exp(-x)`
+rounds to 1 in fp64, the fp64 value of the SiLU is the sum itself, and one rounding takes the even neighbour as two do.
+A bf16 step where the two differ is 0.125 or 0.25, and an element of a key or a value that differs by it moves whole
+rows of the state through the delta rule, by far more than the 1e-4 the band counts its share at. A reference with a
+single rounding there would hold the kernel to a value fp32 cannot hold. The twin of a prompt pass on its entries rounds
+the SiLU of its conv the same way (`gdn_conv_rows`) and its gated norm once (`GdnPromptEntries.normed_of`): a pass is
+held against decode steps, so both sides round a value alike.
 
 The gate + quantise entry is not compared with the reference chain of its block but with its twin, the same gate
 written at the kernel's rounding points (`model_samples/providers/torch_ref.py`: `GateQuantizeQuotient`). The reference
