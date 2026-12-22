@@ -2561,10 +2561,12 @@ def _tree_key_mask(n, r):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_key_mask_of_the_causal_pattern_keeps_the_causal_bits(d):
     """A key_mask equal to the causal pattern stores the unmasked causal graph's bits under every plan: the mask only ANDs
     into the band, and the walk stays the causal / padding bound."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     n = reqs[0][0].shape[0]
@@ -2579,11 +2581,13 @@ def test_key_mask_of_the_causal_pattern_keeps_the_causal_bits(d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_key_mask_rows_keep_their_bits(d):
     """Tree-shaped key masks (speculative verify): a row's bits depend only on its own key set, across phases, batch
     composition, page size, every plan and CUDA graph replay, within the usual tolerance of FP64; a row with no visible
     key stores O = +0 and Stats = -inf."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     kw = dict(key_mask=_tree_key_mask)
@@ -2614,7 +2618,7 @@ def test_key_mask_rows_keep_their_bits(d):
         for plan in run.plans:
             names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert {BI, SWAP} | ({QUAD} if d == 64 else set()) <= names, names
+    assert {LOOKAHEAD if d == 256 else BI, SWAP} | ({QUAD} if d == 64 else set()) <= names, names
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         base.launch()
@@ -2663,6 +2667,10 @@ def test_key_mask_with_a_sink_over_padded_queries(d):
         assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
 
 
+# The SM107 class serves D256 key_mask on its swap-AB decode placement only: its lookahead pair declines it.
+_SM107_D256_KEY_MASK = "D256 key_mask prefill is the SM100 / SM103 lookahead placement"
+
+
 def _all_keys_mask(n, r):
     return torch.ones(n, n, dtype=torch.bool, device="cuda")
 
@@ -2673,10 +2681,9 @@ def _all_keys_mask(n, r):
 def test_key_mask_with_a_sliding_window(d):
     """key_mask ANDed with a left band bound: an all-keys mask stores the window-only graph's bits, and a tree mask with
     a window and a sink stores, under every plan and phase (decode and verify rows of mixed lengths, pages wholly before
-    the window filled with NaN), the dense prefill's rows, within the usual tolerance of FP64 over mask AND window. D256
-    serves key_mask on the swap-AB placement only (decode and verify rows)."""
+    the window filled with NaN), the dense prefill's rows, within the usual tolerance of FP64 over mask AND window."""
     if d == 256 and _SM == 107:
-        pytest.skip("D256 key_mask is the SM100 / SM103 swap-AB placement")
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype, window = torch.bfloat16, 200
     lengths = _lengths_for(d)
     reqs = _problem(dtype, d, lengths)
@@ -2684,16 +2691,12 @@ def test_key_mask_with_a_sliding_window(d):
     sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
     decode = [(0, p, p + 1) for p in (0, 199, 511, 512, n0 - 1)] + [(1, n1 - 1, n1), (2, 37, 38), (3, 0, 1)]
     verify = [(0, n0 - 5, n0), (1, n1 - 2, n1), (2, 34, 40)]  # mixed draft lengths (tree verify)
-    if d == 256:
-        # the class's D256 mask placement is swap-AB: the reference is its own decode over pages of 64
-        reference = _dense(reqs, decode + verify, d, dtype, sink=sink, window=window, page=64, key_mask=_tree_key_mask).launch()
-    else:
-        unmasked = _dense(reqs, _full(reqs), d, dtype, window=window).launch()
-        for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", decode, 16), ("paged verify", verify, 16)):
-            run = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=page is not None, key_mask=_all_keys_mask)
-            for plan in run.plans:
-                _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask + window, {label}, plan {run.g.get_plan_name_at_index(plan)}")
-        reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_mask=_tree_key_mask).launch()
+    unmasked = _dense(reqs, _full(reqs), d, dtype, window=window).launch()
+    for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", decode, 16), ("paged verify", verify, 16)):
+        run = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=page is not None, key_mask=_all_keys_mask)
+        for plan in run.plans:
+            _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask + window, {label}, plan {run.g.get_plan_name_at_index(plan)}")
+    reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_mask=_tree_key_mask).launch()
     exact = _reference(reqs, d, sink=sink, window=window, key_mask=_tree_key_mask)
     assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
     assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
@@ -2703,10 +2706,9 @@ def test_key_mask_with_a_sliding_window(d):
         "paged decode, NaN before the window": (decode, 16),
         "paged decode, reversed": (decode[::-1], 64),
         "paged verify, NaN before the window": (verify, 16),
+        "prefill over paged K/V, NaN before the window": (_full(reqs), 16),
+        "chunked prefill": ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None),
     }
-    if d != 256:
-        phases["prefill over paged K/V, NaN before the window"] = (_full(reqs), 16)
-        phases["chunked prefill"] = ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None)
     for label, (segments, page) in phases.items():
         run = _dense(reqs, segments, d, dtype, sink=sink, window=window, page=page, nan_before_window=page is not None, key_mask=_tree_key_mask)
         for plan in run.plans:
@@ -2742,8 +2744,7 @@ def test_key_set_with_a_window_under_a_wide_band(d, mask):
     wholly before the window filled with NaN, requests reversed), the reference rows' bits, which are within the usual
     tolerance of FP64 over mask AND window, a sink included. A row's set under the image span reaches keys after it, so its
     phases keep every request's full key range; the causal tree's sets do not depend on the keys after a row, so it also
-    runs chunked prefill and decode at earlier positions. D256 serves key_mask on the swap-AB placement only (decode and
-    verify rows over pages)."""
+    runs chunked prefill and decode at earlier positions. D256 checks decode and verify rows over pages."""
     dtype, window = torch.bfloat16, 200
     key_mask = {"causal_tree": _causal_tree_key_mask, "image_span": _image_span_key_mask}[mask]
     lengths = _lengths_for(d)
@@ -2805,12 +2806,14 @@ def test_band_bound_past_the_mask_arithmetic_is_declined():
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_key_mask_thd_rows_keep_the_dense_rows(d):
     """Tree-shaped key masks over THD (ragged) queries, the mask in its padded (B, 1, S_q, W) form: each row stores the
     dense padded rows' bytes across mixed query lengths (tree verify), prefill, chunked prefill, multi-token decode and
     decode with an empty request, paged and ragged K/V, independent noncompact origins, batch order, every plan, CUDA
-    graph replay and a mask rewritten in place; only the single-Q placement serves it."""
+    graph replay and a mask rewritten in place; the single-Q placement serves it at D64 / D128, the lookahead pair at D256."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     kw = dict(key_mask=_tree_key_mask)
@@ -2832,7 +2835,7 @@ def test_key_mask_thd_rows_keep_the_dense_rows(d):
         for plan in run.plans:
             names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert names == {BI}, names
+    assert names == {BI + "_lookahead" if d == 256 else BI}, names
     base = _thd(reqs, verify, d, dtype, page=16, **kw)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
@@ -2854,15 +2857,18 @@ def test_key_mask_thd_rows_keep_the_dense_rows(d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-def test_key_mask_thd_dead_units_store_nothing(monkeypatch):
+@pytest.mark.parametrize("d", [128, 256])
+def test_key_mask_thd_dead_units_store_nothing(monkeypatch, d):
     """Rule S11 over the THD key mask (also run under compute-sanitizer memcheck / initcheck): an over-launched grid and an
     empty final request keep the live rows' bytes and write no gap row, and a CUDA graph replay with every length zero
     stores nothing."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     envelope = SdpaFwdDslSm100._thd_unit_envelope
     monkeypatch.setattr(SdpaFwdDslSm100, "_thd_unit_envelope", lambda self: envelope(self) + 7)
-    dtype, d = torch.bfloat16, 128
+    dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     reference = _dense(reqs, _full(reqs), d, dtype, key_mask=_tree_key_mask).launch()
     n = reqs[0][0].shape[0]
@@ -2889,10 +2895,40 @@ def test_key_mask_thd_dead_units_store_nothing(monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_key_mask_thd_non_causal_partial_tiles(dtype):
+    """Non-causal THD at D256 (also run under compute-sanitizer memcheck): two 65-token requests leave partial query
+    tiles, whose lanes past a request's length read inside the exact (B, 1, S_q, W) mask; the rows store the dense
+    padded rows' bytes."""
+    d = 256
+    reqs = _problem(dtype, d, (65, 65))
+    kw = dict(causal=False, key_mask=_tree_key_mask)
+    reference = _dense(reqs, _full(reqs), d, dtype, **kw).launch()
+    run = _thd(reqs, _full(reqs), d, dtype, **kw)
+    assert run.out["key_mask"].is_contiguous() and run.out["key_mask"].shape[2] == 65
+    for plan in run.plans:
+        assert run.g.get_plan_name_at_index(plan).startswith(LOOKAHEAD + "[")
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 256])
+def test_key_mask_declines_fp8_kv(d):
+    """key_mask serves half K/V only: an FP8 K/V graph that binds one gets no plan from the note, dense or THD."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, (300, 64), kv_dtype=torch.float8_e4m3fn)
+    for build in (_dense, _thd):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+            build(reqs, _full(reqs), d, dtype, page=16, key_mask=_tree_key_mask)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 107, reason="the SM100 / SM103 class serves D256 THD key_mask on the lookahead pair")
 def test_key_mask_declines_d256_thd_queries():
-    """key_mask over THD queries is served at D64 / D128 (the single-Q placement): a D256 THD graph that binds one gets
-    no plan from the note."""
+    """The SM107 class serves key_mask over THD queries at D64 / D128 (the single-Q placement): a D256 THD graph that
+    binds one gets no plan from the note."""
     dtype, d = torch.bfloat16, 256
     reqs = _problem(dtype, d, (300, 64))
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
