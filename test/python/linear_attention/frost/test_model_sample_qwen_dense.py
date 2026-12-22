@@ -156,12 +156,14 @@ it (``model_sample_gpu_turn``): the fresh interpreters through ``_gpu_program``,
 that allocates last runs out of memory, which its cell reads as a failed run and which no retry of a test sees.  Where
 one process runs, or the card holds a program of each, nothing is taken.  Host cases hold both, between two processes."""
 
+import errno
 import gc
 import importlib.util
 import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -453,10 +455,11 @@ def _in_this_process(sample, capsys, arguments):
         finally:
             gc.collect()  # the sessions of the run, and what the cleared frames held
             if torch.cuda.is_available() and torch.cuda.is_initialized():
-                try:  # a context a failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
+                try:
                     torch.cuda.synchronize()  # before the cache is released (test/AGENTS.md, "Memory and parallel workers")
                     torch.cuda.empty_cache()
                 except RuntimeError:
+                    # a context a failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
                     pass
     captured = capsys.readouterr()
     return code, captured.err, captured.out  # the run's lines; and standard output, which is for generated text
@@ -3302,7 +3305,7 @@ def test_a_gpu_program_takes_a_turn_only_among_several_processes_on_a_card_that_
 
     def free():
         """Whether another descriptor gets the lock of the card at this moment."""
-        descriptor = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o644)
+        descriptor = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o600)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -3321,7 +3324,7 @@ def test_a_gpu_program_takes_a_turn_only_among_several_processes_on_a_card_that_
 
     monkeypatch.setattr(subprocess, "run", lambda *_, **__: during.append(free()) or subprocess.CompletedProcess([], 0, stdout="", stderr=""))
     assert gpu_turn.needed() == takes, "the rule"
-    another = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o644)
+    another = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o600)
     try:
         if not takes:
             fcntl.flock(another, fcntl.LOCK_EX)
@@ -3389,6 +3392,62 @@ def test_a_wait_for_a_turn_ends_at_its_bound_and_the_program_runs_without_one(mo
     monkeypatch.setattr(gpu_turn, "fcntl", None)
     assert not gpu_turn.needed()
     assert _gpu_program("").returncode == 0 and ran == [0, 1, 2, 3] and capfd.readouterr().err == "" and len(record) == 3
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+def test_the_lock_file_of_a_turn_is_its_owners_alone_and_a_program_whose_process_cannot_open_it_runs_without_a_turn(monkeypatch, tmp_path, capfd, request):
+    """The lock file a turn makes, without a GPU: four workers stated on a made-up card that holds three programs.  The
+    file is its owner's alone: it has no bit of the group and none of the world, made under a process mask that keeps
+    every bit a creation asks for.  So a process of another account cannot open it.  That process is stood in for
+    twice: by an ``os.open`` that refuses the lock file with the error the operating system has for a file of another
+    account, and -- where this process is not the superuser, whom no mode refuses -- by a lock file without a
+    permission bit, which the operating system itself refuses.  Each time the program runs all the same, without a
+    turn; the test says so on standard error, with the file and the reason, and the record of the job log counts a
+    program that ran without one.  The helper changes no mode: the file is opened as it is found."""
+    card = ("a-made-up-card", 4 * gpu_turn.PROGRAM_BYTES - 1)
+    record = _turns_among(monkeypatch, tmp_path, "4", None, card, wait=1)
+    lock, who = tmp_path / TURN_LOCK, f"{request.node.nodeid} ({gpu_turn._process()})"
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *_, **__: ran.append(len(ran)) or subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    mask = os.umask(0)  # every bit a creation asks for is kept: the mode of the file is the one the helper asks for
+    try:
+        assert not lock.exists() and _gpu_program("").returncode == 0 and ran == [0] and capfd.readouterr().err == ""
+    finally:
+        os.umask(mask)
+    mode = stat.S_IMODE(lock.stat().st_mode)
+    assert mode & stat.S_IRUSR and not mode & (stat.S_IRWXG | stat.S_IRWXO), f"the lock file a turn made has the mode {mode:03o}"
+    assert [text for _, text in record] == ["1 asked; 0 waited, 0 s in all; 0 ran without a turn"], record
+
+    refused = f"[gpu-turn] {who}: runs without a turn, the lock file {lock} cannot be opened ({os.strerror(errno.EACCES)})\n"
+    opened = os.open
+
+    def of_another_account(path, *arguments, **named):
+        if os.fspath(path) == str(lock):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(lock))
+        return opened(path, *arguments, **named)
+
+    monkeypatch.setattr(os, "open", of_another_account)
+    try:
+        assert _gpu_program("").returncode == 0 and ran == [0, 1]
+    finally:
+        monkeypatch.setattr(os, "open", opened)
+    assert capfd.readouterr().err == refused, "the program ran, and its test says that it took no turn and why"
+    assert len(record) == 2 and record[1][1] == "2 asked; 0 waited, 0 s in all; 1 ran without a turn", record
+    asked = 2
+    if os.geteuid() != 0:
+        lock.chmod(0)
+        try:
+            assert _gpu_program("").returncode == 0 and ran == [0, 1, 2]
+        finally:
+            lock.chmod(mode)
+        assert capfd.readouterr().err == refused, "the operating system's own refusal reads the same"
+        asked = 3
+        assert len(record) == 3 and record[2][1] == "3 asked; 0 waited, 0 s in all; 2 ran without a turn", record
+    assert stat.S_IMODE(lock.stat().st_mode) == mode, "no mode was changed by a turn"
+    assert _gpu_program("").returncode == 0 and len(ran) == asked + 1 and capfd.readouterr().err == "", "... and the next program of its owner takes its turn"
+    assert record[-1][1] == f"{asked + 1} asked; 0 waited, 0 s in all; {asked - 1} ran without a turn", record
 
 
 PAGED_PROGRAM = """

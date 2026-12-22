@@ -26,10 +26,12 @@ does where a turn cannot be had at all -- a platform without ``fcntl``, a GPU th
 be opened or locked.  A wait and a program without a turn are said on standard error (``say``), and the turns of a
 process are counted for the job log (``record``).
 
-Not held: processes whose temporary directories differ do not see each other's lock; runs that count their processes
-differently may decide differently on one card; a run that spreads its workers over several GPUs counts all of them on
-each, and so may take turns on a card that holds a program of each worker it has there; and what the tests of other
-modules hold beside a program is not counted."""
+Not held: processes whose temporary directories differ do not see each other's lock; processes of different accounts
+take no turns with each other -- the lock file is its owner's alone (``LOCK_MODE``), a process of another account cannot
+open it, and its programs run without a turn and say so --; runs that count their processes differently may decide
+differently on one card; a run that spreads its workers over several GPUs counts all of them on each, and so may take
+turns on a card that holds a program of each worker it has there; and what the tests of other modules hold beside a
+program is not counted."""
 
 import contextlib
 import os
@@ -54,8 +56,10 @@ WAIT_SECONDS = 600
 #: default, 1,500 s, and ``WAIT_SECONDS`` is this share of it.
 WAIT_SHARE = 0.4
 POLL_SECONDS = 0.2  # between two looks at a lock that another process holds
+#: The mode of a lock file that a turn makes: its owner reads and writes it, and no other account opens it.
+LOCK_MODE = 0o600
 
-_held = False  # this process holds the turn: a program it starts inside takes none of its own
+_own = {"held": False}  # this process holds the turn: a program it starts inside takes none of its own
 _count = {"asked": 0, "waited": 0, "without": 0, "seconds": 0.0, "longest": 0.0, "longest of": ""}
 _spent = {"test": "", "seconds": 0.0}  # what the programs of the test that runs have waited so far
 
@@ -126,17 +130,19 @@ def _process() -> str:
 
 
 def _open(path: str) -> int:
-    """The descriptor of the lock file, opened to read: an advisory lock asks for no write access, so a file that another
-    account left serves as one's own.  The file is never written and never removed."""
+    """The descriptor of the lock file, opened to read: an advisory lock asks for no write access.  A file made here is
+    its owner's alone (``LOCK_MODE``): a process of another account cannot open it, the error is raised, and its program
+    runs without a turn (``_take``).  The file is never written and never removed, and no mode is changed: a file that
+    is there is opened as it is."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         return os.open(path, flags)
     except FileNotFoundError:
         pass
     try:
-        return os.open(path, flags | os.O_CREAT, 0o644)
-    except PermissionError:  # made in between by another account: a sticky directory refuses to create over it
-        return os.open(path, flags)
+        return os.open(path, flags | os.O_CREAT, LOCK_MODE)
+    except PermissionError:  # made in between by another account: a sticky directory refuses to create over it ...
+        return os.open(path, flags)  # ... and this open raises the refusal of a file that is that account's alone
 
 
 def _left() -> float:
@@ -203,18 +209,17 @@ def turn(record=None):
     end>``.  Yields whether a turn is held -- False where none is needed, where this process holds one already, and where
     none could be had.  ``record(key, text)``: where the count of this process's turns goes each time one is asked for
     (``frost_routing.measured``)."""
-    global _held
-    if _held or not needed():
+    if _own["held"] or not needed():
         yield False
         return
     descriptor, waited = _take(os.path.join(directory(), f"cudnn-frontend-tests-gpu-{card()[0]}.lock"), f"{_test()} ({_process()})")
     try:
         _counted(record, waited, descriptor is not None)
-        _held = descriptor is not None
-        yield _held
+        _own["held"] = descriptor is not None
+        yield _own["held"]
     finally:
         if descriptor is not None:
-            _held = False
+            _own["held"] = False
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
