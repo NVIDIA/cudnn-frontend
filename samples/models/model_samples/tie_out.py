@@ -1627,11 +1627,12 @@ def _judge_row_scaled(stats: BlockStats, out, ref, twin) -> None:
     if getattr(twin, "bracket", None) is None:  # a table that names this band for a block whose twin is another chain
         raise ValueError(f"the band {stats.band} is judged against the block at the kernel's rounding points: the block's twin keeps no bracket")
     names = tuple(twin.outputs)
-    if len(out) != len(names) or len(ref) != len(names) or out[0].shape != ref[0].shape:
-        stats.outside += 1  # the call wrote other outputs than its twin names: nothing can be compared
+    got, want = dict(zip(names, out)), dict(zip(names, ref))
+    # other outputs than the twin names, or codes or scales of other rows than the twin's (a scale per row, in either shape): nothing can be compared
+    if len(out) != len(names) or len(ref) != len(names) or out[0].shape != ref[0].shape or got["scales"].numel() != want["scales"].numel():
+        stats.outside += 1
         stats.ok = False
         return
-    got, want = dict(zip(names, out)), dict(zip(names, ref))
     nearest, other, margin = twin.bracket
     limit = getattr(twin, "limit", None)
     loose = margin <= (NORM_MARGIN_ULP32 if limit is None else limit)  # where the kernel's fp32 value may lie on the other side of the midpoint

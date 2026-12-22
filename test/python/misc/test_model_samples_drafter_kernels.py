@@ -1374,6 +1374,40 @@ def test_the_judge_of_a_row_scaled_entry_and_every_way_a_call_fails_it():
         tie_out.BlockTap._judge(tie_out.BlockStats("gate_row_fp8"), (of_nearest, one), (of_nearest, one), [], [], 0, SimpleNamespace())
 
 
+@pytest.mark.parametrize("band", ["norm_row_fp8", "gate_row_fp8"])
+def test_row_scales_of_other_rows_than_the_twins_fail_their_block(band):
+    """The judge of a row-scaled entry holds a call to one scale per row of its twin.  A call of ONE row that hands scales of
+    no row is compared with nothing -- no scale, and under no scale no code --, and one that hands the scales of two
+    rows is held to codes its twin never made: each fails its block, read from the block line of a run.  The same
+    call with its one scale holds, whichever shape the scale has."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    nearest = torch.tensor([[448.0, 1.0546875, 0.5]], dtype=BF16)  # ONE row, at scale 1
+    other = torch.tensor([[448.0, 1.0703125, 0.5]], dtype=BF16)
+    margin = torch.tensor([[float("inf"), 50.0, float("inf")]], dtype=torch.float64)
+    limit = {"limit": torch.tensor([[0.0, 60.0, 0.0]], dtype=torch.float64)} if band == "gate_row_fp8" else {}
+    twin = SimpleNamespace(bracket=(nearest, other, margin), outputs=("codes", "scales"), **limit)
+    one = torch.ones(1, dtype=torch.float32)
+    codes = torch_ref.fp8_row_codes(nearest, one)
+
+    def judged(scales):
+        stats = tie_out.BlockStats(band)
+        stats.calls = 1
+        tie_out.BlockTap._judge(stats, (codes, scales), (codes, one), [], [], 0, twin)
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=1, stats={"a block": stats}), "fp64")
+        return stats, held, lines[1]
+
+    for what, scales in (("of no row", one[:0]), ("of two rows", torch.ones(2))):
+        stats, held, line = judged(scales)
+        assert not stats.ok and not held and line.endswith(f"[band: {band}]  FAIL"), (what, line)
+        assert (stats.outside, stats.blocks, stats.total_bytes) == (1, 0, 0), (what, line)
+    for what, scales in (("the twin's", one), ("the twin's, as a column", one.reshape(1, 1))):
+        stats, held, line = judged(scales)
+        assert stats.ok and held and line.endswith(f"[band: {band}]  PASS"), (what, line)
+        assert (stats.outside, stats.blocks, stats.blocks_equal, stats.total_bytes, stats.equal_bytes) == (0, 1, 1, 3, 3), (what, line)
+
+
 # ------------------------------------------------------------------------------------------------- the adapters
 def test_the_band_of_the_drafters_multiply_judges_every_row_as_a_call_of_its_own():
     """The drafter's multiply reads a scale per row of the step, so each of its rows is judged at its own size
