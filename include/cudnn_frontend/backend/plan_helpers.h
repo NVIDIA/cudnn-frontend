@@ -102,16 +102,16 @@ create_engine(backend_descriptor& engine,
 #endif
 
     if (disable_cooperative) {
-#if (CUDNN_VERSION >= 93000)
-        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93000,
+#if (CUDNN_VERSION >= 93100)
+        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93100,
                                        error_code_t::GRAPH_NOT_SUPPORTED,
-                                       "CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE requires cuDNN 9.30.0 or later.");
+                                       "CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE requires cuDNN 9.31.0 or later.");
         bool const disable = true;
         _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(
             engine.get_ptr(), CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE, CUDNN_TYPE_BOOLEAN, 1, &disable));
 #else
         return {error_code_t::GRAPH_NOT_SUPPORTED,
-                "CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE requires cuDNN 9.30.0 or later headers."};
+                "CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE requires cuDNN 9.31.0 or later headers."};
 #endif
     }
 

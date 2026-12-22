@@ -72,11 +72,11 @@ device_cc_major() {
     return major;
 }
 
-// Whether both the headers this test was built with and the loaded backend are cuDNN 9.30.0 or later.
+// Whether both the headers this test was built with and the loaded backend are cuDNN 9.31.0 or later.
 bool
 disable_cooperative_supported() {
-#if (CUDNN_VERSION >= 93000)
-    return fe::detail::get_backend_version() >= 93000;
+#if (CUDNN_VERSION >= 93100)
+    return fe::detail::get_backend_version() >= 93100;
 #else
     return false;
 #endif
@@ -153,7 +153,7 @@ TEST_CASE("disable_cooperative reaches the heuristics and the engine-id path", "
 
 TEST_CASE("disable_cooperative declines a restored plan saved without it", "[graph][disable_cooperative]") {
     if (!disable_cooperative_supported()) {
-        SKIP("set_disable_cooperative requires cuDNN 9.30.0 headers and backend");
+        SKIP("set_disable_cooperative requires cuDNN 9.31.0 headers and backend");
     }
     if (device_cc_major() != 10) {
         SKIP("The MXFP8 persistent norm engines run on compute capability 10.x");
@@ -200,7 +200,7 @@ TEST_CASE("disable_cooperative declines a restored plan saved without it", "[gra
 
 TEST_CASE("disable_cooperative keeps the open-source RmsNorm+SiLU engine out", "[graph][disable_cooperative]") {
     if (!disable_cooperative_supported()) {
-        SKIP("set_disable_cooperative requires cuDNN 9.30.0 headers and backend");
+        SKIP("set_disable_cooperative requires cuDNN 9.31.0 headers and backend");
     }
     if (device_cc_major() < 8) {
         SKIP("The open-source RmsNorm+SiLU engine runs on compute capability 8.0 and later");
@@ -267,7 +267,7 @@ TEST_CASE("disable_cooperative keeps the open-source RmsNorm+SiLU engine out", "
 
 TEST_CASE("disable_cooperative set after the plans were created is declined", "[graph][disable_cooperative]") {
     if (!disable_cooperative_supported()) {
-        SKIP("set_disable_cooperative requires cuDNN 9.30.0 headers and backend");
+        SKIP("set_disable_cooperative requires cuDNN 9.31.0 headers and backend");
     }
     if (device_cc_major() != 10) {
         SKIP("The MXFP8 persistent norm engines run on compute capability 10.x");
