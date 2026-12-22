@@ -172,7 +172,9 @@ class CompiledGdn:
     plans and in ``call_invariant`` plans.  A ``call_invariant`` plan runs uncut items while its call holds at most
     ``ANCHOR_HI`` tokens and otherwise the chain over the anchored piece table (``piece_chain.anchor_slots``: fixed token
     positions of a sequence, so the bytes do not depend on the batch).  With fp32 states that plan is split: a sequence's
-    first slot runs as the uncut item, and the chain behind it starts from the state that item stored.  With states of
+    first slot runs as the uncut item, and the chain behind it starts from the state that item stored.  A ``train_states``
+    plan stays uncut at any size (its rows are placed per sequence), and ``kernel/gdp_train_refuse_f16.py`` refuses a
+    sequence past ``TRAIN_MAX_TOKENS``, where the uncut bytes leave the anchored ones.  With states of
     another type, and for one sequence past ``ANCHOR_SWITCH`` tokens that does not fill the device, chain H of a
     sequence's first slot continues its initial state.  A ``call_invariant`` GDP node with the
     ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
@@ -191,6 +193,7 @@ class CompiledGdn:
             ANCHOR_HI,
             ANCHOR_SWITCH,
             DV_SPLIT_TILES,
+            TRAIN_MAX_TOKENS,
             anchor_capacity,
             anchor_inner_capacity,
             anchor_slots,
@@ -304,8 +307,7 @@ class CompiledGdn:
         if self.pieces and chain_by_cost and not chain_group and not chain_pays(pieces=self.pieces, num_seqs=B, total_tokens=self.q_rows, split=dv_split):
             self.pieces = 0
         self.open_chunk = "open_chunk" in node.inputs
-        # call_invariant: one uncut item per sequence and head while no sequence can pass the anchored schedule's first boundary
-        # a train_states call keeps the uncut plan: its rows are placed per sequence
+        # call_invariant: uncut while no sequence can pass the anchored schedule's first boundary, and for train_states (rows per sequence)
         self.anchored = self.call_invariant and not self.open_chunk and "train_states" not in node.inputs and self.q_rows > ANCHOR_HI
         if self.call_invariant:
             self.pieces = anchor_slots(0, self.q_rows) if self.anchored else 0
@@ -433,6 +435,9 @@ class CompiledGdn:
                     f"{self.plan_name}: train_states must be [rows, {HO}, {V}, {K}] with rows >= {need}, the block starts of "
                     f"{self.q_rows} tokens in {B} sequences; got {self.train_shape}"
                 )
+        # from the second boundary on the uncut bytes are not the anchored plan's: the device refuses such a sequence
+        self.train_refuse = self.train_states and self.q_rows > TRAIN_MAX_TOKENS
+        self.refuse_launch = None
         self.heads_k, self.heads_v = HK, int(v.dim[-2])
         # tokens a forward of an open_chunk plan may hold: each sequence's open block and the call's own tokens
         factor_tokens = self.q_rows + 64 * B if self.open_chunk else self.q_rows
@@ -950,6 +955,8 @@ class CompiledGdn:
             raise ValueError(f"{self.plan_name}: a plan on open_chunk slots or past 8192 tokens takes no shape override; it runs the shapes it was built for")
         views = variant_pack.operands(slots)
         for name, index, shape, kind in self.shaped_ports:
+            if name == "train_states":  # its own byte count above; a producer without one is taken as given
+                continue
             view = views[index]
             dense = tuple(math.prod(shape[axis + 1 :]) for axis in range(len(shape)))
             if tuple(view.shape) != shape or (slots[index] in overridden and tuple(view.stride()) != dense):
@@ -1129,6 +1136,14 @@ class CompiledGdn:
             else:
                 self.uncut_launch = launch
         self.run_warmup_forward(*launch, **buffers, checkpoint_every_n_tokens=self.checkpoint, scale=self.scale, stream=stream)
+        if self.train_refuse:
+            from .common.piece_chain import TRAIN_MAX_TOKENS
+            from .kernel import gdp_train_refuse_f16 as refuse_kernels
+
+            refused = dict(cu_seqlens=cu, o=o, final_state=final_state, train_states=buffers["train_states"], train_base=region["train_base"])
+            if self.refuse_launch is None:
+                self.refuse_launch = refuse_kernels.build_train_refuse(refused, device=self.device, stream=stream)
+            refuse_kernels.run_train_refuse(self.refuse_launch, refused, limit=TRAIN_MAX_TOKENS, num_ctas=min(self.num_seqs, self.num_sm), stream=stream)
 
     def run_open_chunk(self, q, k, v, g, beta, cu, pool, o, final_state, a_log, dt_bias, state_indices, open_chunk, positions, region, stream) -> None:
         """The slot form of the ``call_invariant`` forward.  A call of one token per sequence by its shape is the step of

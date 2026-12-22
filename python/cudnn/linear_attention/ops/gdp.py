@@ -1989,7 +1989,9 @@ def gated_delta_product(
             64-token block of each sequence starts from: per sequence in call order, the zero state, then the state
             after each 64 tokens short of its end (:func:`gated_delta_product_train_state_rows`).  ``O`` keeps the bytes
             of the call without it, and a sequence's rows do not depend on the other sequences of the call; they are
-            the state-pool rows an ``open_chunk`` slot holds at the same positions.  The layout is the one the
+            the state-pool rows an ``open_chunk`` slot holds at the same positions.  A sequence of more than 10239
+            tokens is refused on the device: NaN in its rows of ``O``, its ``final_state`` row and its rows of the
+            buffer (the call stays uncut at any size, and past that length the cut schedule's bytes differ).  The layout is the one the
             ``cudnn::gated_delta_product_bwd`` op takes as ``state_checkpoints`` at
             ``checkpoint_every_n_tokens=192`` with ``call_invariant=False``.  Forward only: an operand that requires
             grad while grad is enabled is refused (``NotImplementedError``); a wrong dtype is a ``TypeError``, a wrong

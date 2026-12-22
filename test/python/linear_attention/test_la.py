@@ -5842,21 +5842,28 @@ def test_gdp_train_states_are_the_forward_states(backend, H):
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize(
-    ("lengths", "checked"),
-    [([4166, 4096, 130], [(0, 1), (0, 65), (1, 63), (2, 2)]), ([10500, 130], [(0, 1), (0, 128), (0, 129), (0, 164), (1, 2)])],
-    ids=["short-sequences", "a-sequence-past-the-boundary"],
+    ("lengths", "H", "checked"),
+    [
+        ([4166, 4096, 130], 2, [(0, 1), (0, 65), (1, 63), (2, 2)]),
+        ([8192, 8193, 130], 2, [(0, 127), (1, 128), (2, 2)]),
+        ([10239, 130], 2, [(0, 1), (0, 128), (0, 129), (0, 159), (1, 2)]),
+        ([10239], 6, [(0, 129), (0, 159)]),
+    ],
+    ids=["short-sequences", "sequences-at-the-first-boundary", "a-sequence-at-the-limit", "one-sequence-at-the-limit"],
 )
-def test_gdp_train_states_in_a_call_past_the_first_boundary(backend, lengths, checked, monkeypatch):
+def test_gdp_train_states_in_a_call_past_the_first_boundary(backend, lengths, H, checked, monkeypatch):
     """A call of more than 8192 tokens runs the anchored plan without the buffer and the uncut plan with it, and keeps
-    its bytes: ``O`` and the final state are those of the call without the buffer, a sequence past 8192 tokens
-    included, and the rows are the states of each sequence alone."""
+    its bytes while no sequence has more than 10239 tokens (gates that decay slowly, so a boundary's state counts):
+    ``O`` and the final state are those of the call without the buffer and the rows are the states of each sequence
+    alone."""
     plans = recorded_plans(monkeypatch)
-    case = step_case(seq_lens=lengths, H=2)
+    case = soften(step_case(seq_lens=lengths, H=H, lo=0.9995))
     plain = step_fwd(case, call_invariant=True)
     assert plans[-1][0], "the call without the buffer did not run the anchored plan"
     states = train_buffer(case)
     o, final_state = train_fwd(case, states)
     assert not plans[-1][0], "the call with the buffer did not run the uncut plan"
+    assert not torch.isnan(o.float()).any(), "a sequence inside the limit was refused"
     assert_bitwise("o with train_states", o, plain[0])
     assert_bitwise("final_state with train_states", final_state, plain[1])
     rows = la_ops.gated_delta_product_train_state_rows(lengths)
@@ -5865,6 +5872,126 @@ def test_gdp_train_states_in_a_call_past_the_first_boundary(backend, lengths, ch
     for i, j in checked:
         carried = step_fwd(window(sequence_window(case, i, i + 1), 0, 64 * j), call_invariant=True)[1]
         assert_bitwise(f"sequence {i} row {j} vs the final state of its first {64 * j} tokens", states[rows[i][j] : rows[i][j] + 1], carried)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 6])
+def test_gdp_train_states_refuses_a_sequence_past_10239_tokens(backend, H, monkeypatch):
+    """A sequence of more than 10239 tokens in a ``train_states`` call is refused on the device: NaN in its rows of
+    ``O``, its final state and its rows of the buffer, on the first call as on a replayed one and without a final
+    state.  The other sequences keep the bytes of the call without the buffer and their rows, and nothing is written
+    around the output or behind the last sequence's rows."""
+    from cudnn import cpp_launcher
+
+    lengths = [130, 10240, 700]
+    case = soften(step_case(seq_lens=lengths, H=H, lo=0.9995))
+    plain = step_fwd(case, call_invariant=True)
+    bounds = case.cu.tolist()
+    rows = la_ops.gated_delta_product_train_state_rows(lengths)
+    used = sum(len(r) for r in rows)
+    alone = []
+    for i in (0, 2):
+        own = train_buffer(sequence_window(case, i, i + 1), spare=0)
+        train_fwd(sequence_window(case, i, i + 1), own)
+        alone.append(own[: len(rows[i])].clone())
+    for call in range(2 * cpp_launcher.HOT_CALLS + 3):
+        states = train_buffer(case)
+        o, final_state = train_fwd(case, states)
+        what = f"call {call}"
+        assert torch.isnan(o[bounds[1] : bounds[2]].float()).all(), f"{what}: o of the refused sequence"
+        assert torch.isnan(final_state[1]).all(), f"{what}: the final state of the refused sequence"
+        assert torch.isnan(states[rows[1]]).all(), f"{what}: the rows of the refused sequence"
+        for i, own in zip((0, 2), alone):
+            assert_bitwise(f"{what}: sequence {i} o", o[bounds[i] : bounds[i + 1]], plain[0][bounds[i] : bounds[i + 1]])
+            assert_bitwise(f"{what}: sequence {i} final state", final_state[i : i + 1], plain[1][i : i + 1])
+            assert_bitwise(f"{what}: sequence {i} rows", states[rows[i]], own)
+        assert (states[used:] == TRAIN_FILL).all(), f"{what}: rows behind the last sequence's were written"
+    states = train_buffer(case)
+    o = train_fwd(case, states, output_final_state=False)[0]
+    assert torch.isnan(o[bounds[1] : bounds[2]].float()).all(), "without a final state: o of the refused sequence"
+    assert_bitwise("without a final state: sequence 2 o", o[bounds[2] :], plain[0][bounds[2] :])
+    held = recorded_graph(monkeypatch)
+    states = train_buffer(case)
+    o = train_fwd(case, states)[0]
+    guarded = torch.ones(bounds[-1] + 16, *o.shape[1:], dtype=o.dtype, device="cuda")
+    execute_recorded(held, [(o, guarded[8 : 8 + bounds[-1]])])
+    assert bool((guarded[:8] == 1).all()) and bool((guarded[8 + bounds[-1] :] == 1).all()), "rows around the output were written"
+    assert_bitwise("a bound output", guarded[8 : 8 + bounds[-1]], o)
+    again = step_fwd(case, call_invariant=True)
+    assert_bitwise("the call without the buffer, afterwards", again[0], plain[0])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_train_states_refusal_follows_the_offsets_on_the_device(backend, monkeypatch):
+    """The refusal reads ``cu_seqlens`` on the device: calls of one shape whose offsets move the long sequence, or hold
+    none, past the launcher's recording point, inside a CUDA graph and on its replays (no host read) return the bytes
+    of their first call.  With offsets that fall or name the whole call twice, and with int64 offsets beyond 32 bits
+    (the forward reads their low 32 bits, and so does the refusal), nothing is written around the output or the buffer."""
+    from cudnn import cpp_launcher
+
+    layouts = ([130, 10240, 700], [10240, 130, 700], [5000, 5370, 700])
+    cases = [soften(step_case(seq_lens=lengths, H=2, lo=0.9995, seed=SEED + i)) for i, lengths in enumerate(layouts)]
+    want = []
+    for case, lengths in zip(cases, layouts):
+        states = train_buffer(case)
+        o = train_fwd(case, states)[0]
+        bounds = case.cu.tolist()
+        for i, length in enumerate(lengths):
+            assert bool(torch.isnan(o[bounds[i] : bounds[i + 1]].float()).all()) == (length > 10239), f"{lengths}: o of sequence {i}"
+        want.append((o, states))
+    held = op_args(cases[0])
+    held[5] = held[5].clone()
+    states = train_buffer(cases[0])
+
+    def launch():
+        return op("gdp")(*held, batch_invariant=True, call_invariant=True, train_states=states)[0]
+
+    def load(case):
+        for dst, src in zip(held[:6], thd_tensors(case) + [case.cu]):
+            dst.copy_(src)
+
+    with torch.no_grad():
+        for call in range(2 * cpp_launcher.HOT_CALLS + 3):
+            load(cases[call % 3])
+            states.fill_(TRAIN_FILL)
+            assert_bitwise(f"call {call} o", launch(), want[call % 3][0])
+            assert_bitwise(f"call {call} rows", states, want[call % 3][1])
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            debug = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                captured = launch()
+            finally:
+                torch.cuda.set_sync_debug_mode(debug)
+        for call in range(4):
+            load(cases[call % 3])
+            states.fill_(TRAIN_FILL)
+            graph.replay()
+            assert_bitwise(f"replay {call} o", captured, want[call % 3][0])
+            assert_bitwise(f"replay {call} rows", states, want[call % 3][1])
+    recorded = recorded_graph(monkeypatch)
+    case, total = cases[0], 11070
+    q, k, v, g, beta = thd_tensors(case)
+    rows = la_ops.gated_delta_product_train_state_slots(total, 3)
+    for bad in ([0, 11070, 0, 11070], [0, 10370, 130, 11070], [0, 130, 2**32 + 10370, 2**32 + 11070], [0, 2**32 + 11070, 0, 11070]):
+        cu = torch.tensor(bad, dtype=torch.int64 if max(bad) > 2**31 else torch.int32, device="cuda")
+        wide = torch.full((rows + 4, case.HO, case.V, case.K), TRAIN_FILL, device="cuda")
+        with torch.no_grad():
+            o = op("gdp")(q, k, v, g, beta, cu, case.n, batch_invariant=True, call_invariant=True, train_states=wide[2 : 2 + rows])[0]
+        assert bool((wide[:2] == TRAIN_FILL).all()) and bool((wide[2 + rows :] == TRAIN_FILL).all()), f"cu_seqlens {bad}: rows around the buffer"
+        low = [offset % 2**32 for offset in bad]
+        for first, end in zip(low, low[1:]):
+            if end - first > 10239:
+                assert torch.isnan(o[first:end].float()).all(), f"cu_seqlens {bad}: rows {first}..{end} are not refused"
+        guarded = torch.ones(total + 16, *o.shape[1:], dtype=o.dtype, device="cuda")
+        execute_recorded(recorded, [(o, guarded[8 : 8 + total])])
+        assert bool((guarded[:8] == 1).all()) and bool((guarded[8 + total :] == 1).all()), f"cu_seqlens {bad}: rows around the output"
+        assert bool((wide[:2] == TRAIN_FILL).all()) and bool((wide[2 + rows :] == TRAIN_FILL).all()), f"cu_seqlens {bad}: rows around the buffer, executed directly"
+    states = train_buffer(cases[0])
+    assert_bitwise("the next call's o", train_fwd(cases[0], states)[0], want[0][0])
+    assert_bitwise("the next call's rows", states, want[0][1])
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -6308,6 +6435,10 @@ def test_gdp_train_states_graph_refuses_a_short_producer_under_overrides(backend
     execute(whole[0])
     assert not bool((whole[0] == TRAIN_FILL).all()), "the full buffer was not written under overrides"
     assert bool((whole[1] == TRAIN_FILL).all()), "the full buffer's execute wrote behind it"
+    whole.fill_(TRAIN_FILL)
+    execute(whole[0].data_ptr())  # a bare address states no byte count and is taken as given
+    assert not bool((whole[0] == TRAIN_FILL).all()), "the buffer bound as a bare address was not written under overrides"
+    assert bool((whole[1] == TRAIN_FILL).all()), "the bare address's execute wrote behind the buffer"
     whole.fill_(TRAIN_FILL)
     dlpack_only = lambda t: SimpleNamespace(__dlpack__=t.__dlpack__, __dlpack_device__=t.__dlpack_device__)  # noqa: E731
     cai_only = lambda t: SimpleNamespace(__cuda_array_interface__=t.__cuda_array_interface__)  # noqa: E731
