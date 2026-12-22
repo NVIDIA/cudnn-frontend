@@ -8,8 +8,31 @@ from ......helpers.smem_workspace import SmemWorkspace
 from .....schedulers.fc12_scheduler import (
     BlackwellFusedFc12Scheduler,
     PhaseInterleavedFc12Scheduler,
+    SmRolePhaseInterleavedFc12Scheduler,
     minimum_phase_interleave_hint,
 )
+
+# dFC2 N granule of the phase-interleaved schedule.  A dFC2 N extent that is a
+# multiple of this but not of the 256-wide tile ends in a partial last N tile,
+# whose K chunk for dFC1 (2 * partial columns) is still whole K128 tiles.
+DFC2_PARTIAL_N_GRANULE = 128
+# Ready bits live in a positive Int32 per token block.
+DFC2_READY_MASK_MAX_BITS = 30
+
+
+def phase_interleave_fits(intermediate, mma_tiler_mnk, use_2cta_instrs: bool) -> bool:
+    """Whether the dFC2 N extent ``intermediate`` fits the rolling ready mask of the warp-specialized dispatch.
+
+    N256 tiles; ``intermediate`` a positive multiple of 128 (the last N tile may be
+    partial); ceil(intermediate / 256) chunks, one ready bit per MMA CTA each. The
+    SM-specialized dispatch (``dispatch_mode`` "sm_specialized") counts the dFC2 tasks
+    instead (``dfc2_ready_count``), so every N runs the rolling schedule there.
+    """
+    tile_n = mma_tiler_mnk[1]
+    if tile_n != 256 or intermediate <= 0 or intermediate % DFC2_PARTIAL_N_GRANULE:
+        return False
+    bits = 2 if use_2cta_instrs else 1
+    return (intermediate + tile_n - 1) // tile_n * bits <= DFC2_READY_MASK_MAX_BITS
 
 
 def build_dgrad_scheduler(
@@ -66,7 +89,17 @@ def build_dgrad_scheduler(
             fuse_ready_probe_and_linear1_claim=kernel.phase_interleave_fuse_ready_probe_and_producer_claim,
         )
         scheduler_type = PhaseInterleavedFc12Scheduler
+        # SM-specialized dispatch: dFC2-role / dFC1-role persistent clusters.
+        dfc2_role_clusters = getattr(kernel, "sm_dfc2_role_clusters", None)
+        if dfc2_role_clusters is not None:
+            impl["dfc2_role_clusters"] = dfc2_role_clusters
+            impl["dfc2_role_mask"] = getattr(kernel, "sm_dfc2_role_mask", None)
+            scheduler_type = SmRolePhaseInterleavedFc12Scheduler
     kernel.scheduler = scheduler_type(problem_desc, ImplDesc(impl))
+    if scheduler_type is SmRolePhaseInterleavedFc12Scheduler:
+        # dFC1 B-reuse pairs with the unit ring (decided by the kernel's SMEM plan; the scheduler is rebuilt for the
+        # launch after that plan).
+        kernel.scheduler.dfc1_pairs = getattr(kernel, "dfc1_unit_ring", False)
 
     smem = SmemWorkspace()
     kernel.scheduler.register_smem_regions(smem)

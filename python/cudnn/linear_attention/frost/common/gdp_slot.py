@@ -83,6 +83,12 @@ LONG_FROM = 8192  # the anchored schedule's first boundary (piece_chain.ANCHOR_H
 MAX_TOKENS = (1 << 31) - 8192  # tokens a sequence over a slot holds: positions are int32 in the piece table
 
 
+def block_start_rows(total_tokens: int, num_sequences: int) -> int:
+    """Block starts a call of ``total_tokens`` tokens in ``num_sequences`` sequences can hold, however the tokens are
+    split (a sequence of ``L`` tokens has ``ceil(L / 64)``): the rows of a ``train_states`` buffer."""
+    return max(1, min(total_tokens, (total_tokens + (BLOCK_TOKENS - 1) * num_sequences) // BLOCK_TOKENS))
+
+
 class SlotTables(NamedTuple):
     """Byte offsets of the tables in a row, and the row's size."""
 

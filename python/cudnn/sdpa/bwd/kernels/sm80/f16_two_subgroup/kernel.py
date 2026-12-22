@@ -122,6 +122,7 @@ from cudnn.sdpa.bwd.config_sm80 import LLAMA_CFG as _LLAMA_CFG  # noqa: E402
 _LOG2E = 1.4426950408889634
 _ELEM_BYTES = 2
 _COPY_ELEMS = 8  # 16-byte cp.async chunk (8 fp16)
+_PERSIST_KV_MAX_CHUNKS = 16  # 16 chunks (d <= 256); wider heads stream sK/sV instead of persisting a_persist
 
 # Scheduler policy (compile-time).  The bprop parallel axis is the KV-tile; under
 # causal the lowest kv-tile is the heaviest (most q-iters after the causal
@@ -628,44 +629,38 @@ def _bprop_kernel(
         nvvm.barrier_cta_sync()
 
     # ---- persistent BMM1 A-fragment (sg0: K[kv,d]; sg1: V[kv,d]) ----------
-    # Built once; reused every Q-iter.  Stored in a LOCAL array so it stays
-    # visible across the runtime Q-loop and the sg branches.
-    # Sized for the larger sub-group K-reduce (sg0: DQK_CHUNKS over d_qk; sg1:
-    # DV_CHUNKS over d_v).  At d_qk != d_v the two differ; size to the max.
+    # Built once and reused every Q-iter when it fits the register budget.
+    # For wide head dims (A_CHUNKS > _PERSIST_KV_MAX_CHUNKS), sK/sV remain intact
+    # in SMEM across the Q-loop and BMM1 streams A on demand instead of holding
+    # 128+ registers live.
     A_CHUNKS = DQK_CHUNKS if cutlass.const_expr(DQK_CHUNKS >= DV_CHUNKS) else DV_CHUNKS
-    a_persist = cutlass.Array(cutlass.Int32, A_CHUNKS * 4, alignment=16, space=cutlass.AddressSpace.rmem)
+    PERSIST_KV = A_CHUNKS <= _PERSIST_KV_MAX_CHUNKS
     a_row = lane % 16
     a_col = lane // 16
-    if is_sg0:
-        for kc in cutlass.range_constexpr(DQK_CHUNKS):
-            row = warp_local * 16 + a_row
-            col = kc * 16 + a_col * 8
-            ptr = sK.subview(row * cutlass.Int32(d_qk) + swizzle_xor_128b(row, col, elem_bytes=_ELEM_BYTES))
-            v = nvvm.ldmatrix(ptr.data_ptr(), 4, nvvm.MMALayout.ROW)
-            a_persist[kc * 4 + 0] = v[0]
-            a_persist[kc * 4 + 1] = v[1]
-            a_persist[kc * 4 + 2] = v[2]
-            a_persist[kc * 4 + 3] = v[3]
-    else:
-        for kc in cutlass.range_constexpr(DV_CHUNKS):
-            row = warp_local * 16 + a_row
-            col = kc * 16 + a_col * 8
-            ptr = sV.subview(row * cutlass.Int32(d_v) + swizzle_xor_128b(row, col, elem_bytes=_ELEM_BYTES))
-            v = nvvm.ldmatrix(ptr.data_ptr(), 4, nvvm.MMALayout.ROW)
-            a_persist[kc * 4 + 0] = v[0]
-            a_persist[kc * 4 + 1] = v[1]
-            a_persist[kc * 4 + 2] = v[2]
-            a_persist[kc * 4 + 3] = v[3]
-
-    # ---- accumulators (LOCAL, persistent across Q-loop) -------------------
-    # acc_grad: sg0 → dV[kv, d_v]; sg1 → dK[kv, d_qk].  Sized for the larger
-    # of the two N (d_qk != d_v on dsv3 → size to max; equal on llama/qwen).
-    # One m-block, N//8 n_frags.
-    GRAD_N = GRAD_DQK if cutlass.const_expr(d_qk >= d_v) else GRAD_DV
-    GRAD_NFRAGS = GRAD_N // 8
-    acc_grad = cutlass.Array(cutlass.Float32, GRAD_NFRAGS * 4, alignment=16, space=cutlass.AddressSpace.rmem)
-    for i in cutlass.range(GRAD_NFRAGS * 4, unroll_full=True):
-        acc_grad[i] = cutlass.Float32(0.0)
+    a_list = None
+    if cutlass.const_expr(PERSIST_KV):
+        a_persist = cutlass.Array(cutlass.Int32, A_CHUNKS * 4, alignment=16, space=cutlass.AddressSpace.rmem)
+        if is_sg0:
+            for kc in cutlass.range_constexpr(DQK_CHUNKS):
+                row = warp_local * 16 + a_row
+                col = kc * 16 + a_col * 8
+                ptr = sK.subview(row * cutlass.Int32(d_qk) + swizzle_xor_128b(row, col, elem_bytes=_ELEM_BYTES))
+                v = nvvm.ldmatrix(ptr.data_ptr(), 4, nvvm.MMALayout.ROW)
+                a_persist[kc * 4 + 0] = v[0]
+                a_persist[kc * 4 + 1] = v[1]
+                a_persist[kc * 4 + 2] = v[2]
+                a_persist[kc * 4 + 3] = v[3]
+        else:
+            for kc in cutlass.range_constexpr(DV_CHUNKS):
+                row = warp_local * 16 + a_row
+                col = kc * 16 + a_col * 8
+                ptr = sV.subview(row * cutlass.Int32(d_v) + swizzle_xor_128b(row, col, elem_bytes=_ELEM_BYTES))
+                v = nvvm.ldmatrix(ptr.data_ptr(), 4, nvvm.MMALayout.ROW)
+                a_persist[kc * 4 + 0] = v[0]
+                a_persist[kc * 4 + 1] = v[1]
+                a_persist[kc * 4 + 2] = v[2]
+                a_persist[kc * 4 + 3] = v[3]
+        a_list = [a_persist[i] for i in range(A_CHUNKS * 4)]
 
     # acc1: BMM1 result — sg0 → S[kv,q]; sg1 → dP[kv,q].  N = tile_q.
     S_NFRAGS = tile_q // 8
@@ -676,10 +671,11 @@ def _bprop_kernel(
     # [nf*2+1]=half2(bot); mma_step(k_step=kc) reads slots kc*4.. (n_frags 2kc,2kc+1).
     bmm2_a = cutlass.Array(cutlass.Int32, S_NFRAGS * 2, alignment=16, space=cutlass.AddressSpace.rmem)
     # dQ partial — N = DQ_N per sub-group, tiled DQ_M_BLOCKS along M (q-rows).
-    DQ_NFRAGS = DQ_N // 8
-    dq_acc = cutlass.Array(cutlass.Float32, DQ_M_BLOCKS * DQ_NFRAGS * 4, alignment=16, space=cutlass.AddressSpace.rmem)
-
-    a_list = [a_persist[i] for i in range(A_CHUNKS * 4)]
+    # Strip-mine along N for wide head dims so dQ accumulators do not spill.
+    DQ_STRIP_N = 16 if (not PERSIST_KV and DQ_N >= 16 and DQ_N % 16 == 0) else DQ_N
+    DQ_N_STRIPS = DQ_N // DQ_STRIP_N
+    DQ_STRIP_FRAGS = DQ_STRIP_N // 8
+    dq_acc = cutlass.Array(cutlass.Float32, DQ_M_BLOCKS * DQ_STRIP_FRAGS * 4, alignment=16, space=cutlass.AddressSpace.rmem)
 
     sg_d_base = grad_col_idx * cutlass.Int32(GRAD_DQK) + sg_id * cutlass.Int32(DQ_N)  # dQ d-col base for this sub-group
     # Q/dO row-gate bound (per-seq under THD) + packed seq origin for the GMEM
@@ -738,6 +734,18 @@ def _bprop_kernel(
         row_base=q_lo_base,
     )
     cp_async_commit()
+
+    # ---- accumulators (LOCAL, persistent across Q-loop) -------------------
+    # Initialized after the prologue cp.async so acc_grad's live range does not
+    # overlap the prologue address generation on wide head dims.
+    # acc_grad: sg0 → dV[kv, d_v]; sg1 → dK[kv, d_qk].  Sized for the larger
+    # of the two N (d_qk != d_v on dsv3 → size to max; equal on llama/qwen).
+    # One m-block, N//8 n_frags.
+    GRAD_N = GRAD_DQK if cutlass.const_expr(d_qk >= d_v) else GRAD_DV
+    GRAD_NFRAGS = GRAD_N // 8
+    acc_grad = cutlass.Array(cutlass.Float32, GRAD_NFRAGS * 4, alignment=16, space=cutlass.AddressSpace.rmem)
+    for i in cutlass.range(GRAD_NFRAGS * 4, unroll_full=True):
+        acc_grad[i] = cutlass.Float32(0.0)
 
     # =======================================================================
     # Q-loop.  qo_stages=2 → double-buffer (prefetch tile i+1 into the other
@@ -819,19 +827,40 @@ def _bprop_kernel(
             rope_rotate_smem_tile(q_cur, rope_cs_ptr, q_base, rows=tile_q, d_qk=d_qk, tidx=tidx, threads=threads, io_dtype=io_dtype, elem_bytes=_ELEM_BYTES)
             nvvm.barrier_cta_sync()
 
-        # ---- BMM1: acc1 = A_persist · Bᵀ.  sg0 → S=K·Qᵀ (B=Q, d_qk, DQK_CHUNKS);
-        # sg1 → dP=V·dOᵀ (B=dO, d_v, DV_CHUNKS).  Warp-uniform branch (sg_id is
-        # per-warp) — needed because B width + K-reduce trip differ at d_qk != d_v.
+        # ---- BMM1: acc1 = A · Bᵀ (A persisted when PERSIST_KV, streamed from sK/sV otherwise).
+        # sg0 → S=K·Qᵀ (B=Q, d_qk, DQK_CHUNKS); sg1 → dP=V·dOᵀ (B=dO, d_v, DV_CHUNKS).
+        # Warp-uniform branch (sg_id is per-warp) — needed because B width + K-reduce trip differ at d_qk != d_v.
         for i in cutlass.range_constexpr(S_NFRAGS * 4):
             acc1[i] = cutlass.Float32(0.0)
-        if is_sg0:
-            for kc in cutlass.range_constexpr(DQK_CHUNKS):
-                b = load_b_smem_x4(q_cur, k_step=kc, N=tile_q, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=False, lane=lane, swizzle=True)
-                mma_step(acc1, a_list, b, k_step=kc, M=16, N=tile_q, ab_dtype=io_dtype)
+        if cutlass.const_expr(PERSIST_KV):
+            if is_sg0:
+                for kc in cutlass.range_constexpr(DQK_CHUNKS):
+                    b = load_b_smem_x4(q_cur, k_step=kc, N=tile_q, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=False, lane=lane, swizzle=True)
+                    mma_step(acc1, a_list, b, k_step=kc, M=16, N=tile_q, ab_dtype=io_dtype)
+            else:
+                for kc in cutlass.range_constexpr(DV_CHUNKS):
+                    b = load_b_smem_x4(o_cur, k_step=kc, N=tile_q, sB_elems_per_row=cutlass.Int32(d_v), b_trans=False, lane=lane, swizzle=True)
+                    mma_step(acc1, a_list, b, k_step=kc, M=16, N=tile_q, ab_dtype=io_dtype)
         else:
-            for kc in cutlass.range_constexpr(DV_CHUNKS):
-                b = load_b_smem_x4(o_cur, k_step=kc, N=tile_q, sB_elems_per_row=cutlass.Int32(d_v), b_trans=False, lane=lane, swizzle=True)
-                mma_step(acc1, a_list, b, k_step=kc, M=16, N=tile_q, ab_dtype=io_dtype)
+            bmm1_row = warp_local * 16 + a_row
+            if is_sg0:
+                for kc in cutlass.range(DQK_CHUNKS, unroll=8):
+                    kc_base = kc * cutlass.Int32(16)
+                    kc_col = kc_base + a_col * cutlass.Int32(8)
+                    a_ptr = sK.subview(bmm1_row * cutlass.Int32(d_qk) + swizzle_xor_128b(bmm1_row, kc_col, elem_bytes=_ELEM_BYTES))
+                    va = nvvm.ldmatrix(a_ptr.data_ptr(), 4, nvvm.MMALayout.ROW)
+                    b = load_b_smem_x4(
+                        q_cur, k_step=0, N=tile_q, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=False, lane=lane, swizzle=True, col_base=kc_base
+                    )
+                    mma_step(acc1, [va[0], va[1], va[2], va[3]], b, k_step=0, M=16, N=tile_q, ab_dtype=io_dtype)
+            else:
+                for kc in cutlass.range(DV_CHUNKS, unroll=8):
+                    kc_base = kc * cutlass.Int32(16)
+                    kc_col = kc_base + a_col * cutlass.Int32(8)
+                    a_ptr = sV.subview(bmm1_row * cutlass.Int32(d_v) + swizzle_xor_128b(bmm1_row, kc_col, elem_bytes=_ELEM_BYTES))
+                    va = nvvm.ldmatrix(a_ptr.data_ptr(), 4, nvvm.MMALayout.ROW)
+                    b = load_b_smem_x4(o_cur, k_step=0, N=tile_q, sB_elems_per_row=cutlass.Int32(d_v), b_trans=False, lane=lane, swizzle=True, col_base=kc_base)
+                    mma_step(acc1, [va[0], va[1], va[2], va[3]], b, k_step=0, M=16, N=tile_q, ab_dtype=io_dtype)
 
         # ---- sg0: softmax recompute P = exp2(scale·S − LSE_q) → write sP ----
         if is_sg0:
@@ -1048,46 +1077,16 @@ def _bprop_kernel(
         nvvm.barrier_cta_sync()
 
         # ---- dQ += dSᵀ · K  (both sg; sg splits the d-cols, tiled DQ_M_BLOCKS
-        #      along q-rows).  A = dSᵀ[q,kv] (ldmatrix per m-block), B = K half-
-        #      column.  Each warp owns rows mb*M_STRIDE + warp_local*16 (+ a_row)
-        #      for mb in 0..DQ_M_BLOCKS — at tile_q=64 (llama) DQ_M_BLOCKS=1 so
-        #      this is the byte-identical single-m-block path.
-        for i in cutlass.range_constexpr(DQ_M_BLOCKS * DQ_NFRAGS * 4):
-            dq_acc[i] = cutlass.Float32(0.0)
-        for kc in cutlass.range_constexpr(KV_CHUNKS):
-            adst = [None] * (DQ_M_BLOCKS * 4)
-            col = kc * 16 + a_col * 8
-            for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
-                row = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + a_row
-                vv = nvvm.ldmatrix(sdST.subview(row * cutlass.Int32(tile_kv) + swizzle_xor(row, col, tile_kv, _ELEM_BYTES)).data_ptr(), 4, nvvm.MMALayout.ROW)
-                adst[mb * 4 + 0] = vv[0]
-                adst[mb * 4 + 1] = vv[1]
-                adst[mb * 4 + 2] = vv[2]
-                adst[mb * 4 + 3] = vv[3]
-            # dQ B = K[kv, sg_d_base : sg_d_base+DQ_N] — a half-column slice of
-            # the Swz128B sK tile.  Pass the d-col offset as `col_base` (swizzle
-            # on the TRUE column) rather than offsetting sB_base, so the read is
-            # correct for ANY d (a base-pointer offset only commutes with the
-            # XOR when sg_d_base % 64 == 0, i.e. d_qk//2 % 64 == 0 — breaks at
-            # d=64).  At d=128 (sg_d_base ∈ {0,64}) this is byte-identical.
-            # B is SHARED across the DQ_M_BLOCKS m-blocks (one ldmatrix-B load).
-            bk = load_b_smem_x4(sK, k_step=kc, N=DQ_N, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=True, lane=lane, swizzle=True, col_base=sg_d_base)
-            mma_step(dq_acc, adst, bk, k_step=0, M=16 * DQ_M_BLOCKS, N=DQ_N, ab_dtype=io_dtype)
-
-        # ---- dQ atomicAdd ---------------------------------------------------
-        # Deterministic relay (acquire): the fp32 dQ atomicAdds of a (seq, head,
-        # q_tile) land in DESCENDING kv_tile order, gated by a per-slot counter.
-        # A kv-tile's turn is its rank among the q-tile's visitors, counted from
-        # the highest.  The visitor set is contiguous in kv_tile: the causal q_lo
-        # skip removes only higher kv-tiles, the window q_hi cap removes only
-        # lower ones, so it ends at q_tile_kv_hi (the inverse of
-        # compute_q_loop_bounds' causal lo, capped at the last kv-tile that runs).  Descending order is what makes causal fast: a
-        # kv-tile starts at its diagonal q-tile, where it is the first visitor,
-        # and lower kv-tiles reach each q-tile exactly when their turn comes, so
-        # nobody waits once a sequence's kv-tiles are resident (ascending order
-        # stalled kv-tile k until tiles 0..k-1 walked up to its diagonal).
-        # Every visitor computes the same kv_hi, so acquire (== turn) and release
-        # (turn + 1) agree.  Folds out when deterministic=False.
+        #      along q-rows and optionally strip-mined along d-cols).  A = dSᵀ[q,kv]
+        #      (ldmatrix per m-block), B = K column slice.
+        #      Deterministic relay (acquire): the fp32 dQ atomicAdds of a (seq, head,
+        #      q_tile) land in DESCENDING kv_tile order, gated by a per-slot counter.
+        #      Every visitor computes the same kv_hi so acquire (== turn) and release
+        #      (turn + 1) agree.  When DQ_N_STRIPS > 1 on the direct atomicAdd path,
+        #      acquire once before the first strip so every strip writes in order.
+        #      Folds out when deterministic=False.
+        sem_ptr = None
+        relay_turn = cutlass.Int32(0)
         if cutlass.const_expr(deterministic):
             sem_idx = ((batch * cutlass.Int32(H) + head) * grad_dim_splits + grad_col_idx) * sem_q_stride + q_iter
             sem_ptr = Pointer(cutlass.make_array_view(DQ_SEM).data_ptr() + sem_idx, dtype=cutlass.Int32)
@@ -1103,32 +1102,96 @@ def _bprop_kernel(
                 window_right=right_bound,
             )
             relay_turn = relay_kv_hi - kv_tile
+        if cutlass.const_expr(deterministic and DQ_N_STRIPS > 1 and not (dq_smem_coalesce or has_rope)):
             if tidx == cutlass.Int32(0):
                 _dq_sem_wait(sem_ptr, relay_turn)
             nvvm.barrier_cta_sync()
-        if cutlass.const_expr(dq_smem_coalesce or has_rope):
-            # COALESCED via SMEM staging (sDQ).  Stage the dq_acc C-fragment into
-            # sDQ[tile_q, d_qk] (each sg writes its d-col half) as 8 B pairs at
-            # the bank-swizzled offsets of _sdq_off (the frag layout puts 8 rows
-            # under one warp store; unswizzled they share banks).  Then ALL
-            # threads atomicAdd sDQ → GMEM dQ in row-major order: consecutive
-            # lanes hit consecutive dQ columns, so each warp's atomic request
-            # coalesces to 4 L2 sectors (vs 8 direct) → halves the dQ atomic L2
-            # traffic.  Also the ONLY path that supports RoPE un-rotate (needs
-            # SMEM scratch).
-            for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
-                q_row_g = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + g_lane
-                q_row_g8 = q_row_g + 8
-                for nf in cutlass.range_constexpr(DQ_NFRAGS):
-                    col = sg_d_base + cutlass.Int32(nf * 8) + cutlass.Int32(2) * p_lane
-                    off = (mb * DQ_NFRAGS + nf) * 4
-                    # (col, col+1) is one 8 B pair -> a single st.shared.v2.f32.
-                    v_top = cutlass.Vector.from_elements((dq_acc[off + 0], dq_acc[off + 1]), cutlass.Float32)
-                    v_bot = cutlass.Vector.from_elements((dq_acc[off + 2], dq_acc[off + 3]), cutlass.Float32)
-                    Pointer(sDQ.subview(_sdq_off(q_row_g, col, d_qk)).data_ptr(), dtype=cutlass.Float32).store(v_top, alignment=8)
-                    Pointer(sDQ.subview(_sdq_off(q_row_g8, col, d_qk)).data_ptr(), dtype=cutlass.Float32).store(v_bot, alignment=8)
 
-            nvvm.barrier_cta_sync()  # sDQ fully staged (both sg)
+        adst_hoisted = None
+        if cutlass.const_expr(DQ_N_STRIPS > 1 and KV_CHUNKS == 1):
+            adst_hoisted = [None] * (DQ_M_BLOCKS * 4)
+            hoist_col = a_col * 8
+            for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
+                hoist_row = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + a_row
+                hoist_v = nvvm.ldmatrix(
+                    sdST.subview(hoist_row * cutlass.Int32(tile_kv) + swizzle_xor(hoist_row, hoist_col, tile_kv, _ELEM_BYTES)).data_ptr(),
+                    4,
+                    nvvm.MMALayout.ROW,
+                )
+                adst_hoisted[mb * 4 + 0] = hoist_v[0]
+                adst_hoisted[mb * 4 + 1] = hoist_v[1]
+                adst_hoisted[mb * 4 + 2] = hoist_v[2]
+                adst_hoisted[mb * 4 + 3] = hoist_v[3]
+
+        for strip_idx in cutlass.range(DQ_N_STRIPS, unroll=1):
+            strip_col_base = sg_d_base + cutlass.Int32(strip_idx) * cutlass.Int32(DQ_STRIP_N)
+            for i in cutlass.range_constexpr(DQ_M_BLOCKS * DQ_STRIP_FRAGS * 4):
+                dq_acc[i] = cutlass.Float32(0.0)
+            if cutlass.const_expr(DQ_N_STRIPS > 1 and KV_CHUNKS == 1):
+                bk = load_b_smem_x4(
+                    sK, k_step=0, N=DQ_STRIP_N, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=True, lane=lane, swizzle=True, col_base=strip_col_base
+                )
+                mma_step(dq_acc, adst_hoisted, bk, k_step=0, M=16 * DQ_M_BLOCKS, N=DQ_STRIP_N, ab_dtype=io_dtype)
+            else:
+                for kc in cutlass.range_constexpr(KV_CHUNKS):
+                    adst = [None] * (DQ_M_BLOCKS * 4)
+                    adst_col = kc * 16 + a_col * 8
+                    for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
+                        adst_row = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + a_row
+                        adst_v = nvvm.ldmatrix(
+                            sdST.subview(adst_row * cutlass.Int32(tile_kv) + swizzle_xor(adst_row, adst_col, tile_kv, _ELEM_BYTES)).data_ptr(),
+                            4,
+                            nvvm.MMALayout.ROW,
+                        )
+                        adst[mb * 4 + 0] = adst_v[0]
+                        adst[mb * 4 + 1] = adst_v[1]
+                        adst[mb * 4 + 2] = adst_v[2]
+                        adst[mb * 4 + 3] = adst_v[3]
+                    # Pass the d-col offset as `col_base` (swizzle on the TRUE column)
+                    # rather than offsetting sB_base, so any d is valid.
+                    bk = load_b_smem_x4(
+                        sK, k_step=kc, N=DQ_STRIP_N, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=True, lane=lane, swizzle=True, col_base=strip_col_base
+                    )
+                    mma_step(dq_acc, adst, bk, k_step=0, M=16 * DQ_M_BLOCKS, N=DQ_STRIP_N, ab_dtype=io_dtype)
+
+            if cutlass.const_expr(DQ_N_STRIPS == 1 and deterministic):
+                if tidx == cutlass.Int32(0):
+                    _dq_sem_wait(sem_ptr, relay_turn)
+                nvvm.barrier_cta_sync()
+
+            if cutlass.const_expr(dq_smem_coalesce or has_rope):
+                # Stage the dq_acc C-fragment into sDQ[tile_q, d_qk] as 8 B pairs at
+                # the bank-swizzled offsets of _sdq_off.
+                for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
+                    q_row_g = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + g_lane
+                    q_row_g8 = q_row_g + 8
+                    for nf in cutlass.range_constexpr(DQ_STRIP_FRAGS):
+                        dq_col = strip_col_base + cutlass.Int32(nf * 8) + cutlass.Int32(2) * p_lane
+                        dq_off = (mb * DQ_STRIP_FRAGS + nf) * 4
+                        v_top = cutlass.Vector.from_elements((dq_acc[dq_off + 0], dq_acc[dq_off + 1]), cutlass.Float32)
+                        v_bot = cutlass.Vector.from_elements((dq_acc[dq_off + 2], dq_acc[dq_off + 3]), cutlass.Float32)
+                        Pointer(sDQ.subview(_sdq_off(q_row_g, dq_col, d_qk)).data_ptr(), dtype=cutlass.Float32).store(v_top, alignment=8)
+                        Pointer(sDQ.subview(_sdq_off(q_row_g8, dq_col, d_qk)).data_ptr(), dtype=cutlass.Float32).store(v_bot, alignment=8)
+            else:
+                # DIRECT scattered atomicAdd from the dq_acc C-frag (no sDQ).
+                for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
+                    q_row_g = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + g_lane
+                    q_row_g8 = q_row_g + 8
+                    for nf in cutlass.range_constexpr(DQ_STRIP_FRAGS):
+                        dq_col = strip_col_base + cutlass.Int32(nf * 8) + cutlass.Int32(2) * p_lane
+                        dq_off = (mb * DQ_STRIP_FRAGS + nf) * 4
+                        for qrow, va, vb in ((q_row_g, dq_acc[dq_off + 0], dq_acc[dq_off + 1]), (q_row_g8, dq_acc[dq_off + 2], dq_acc[dq_off + 3])):
+                            g = ((q_row_origin + q_base + qrow) * cutlass.Int32(H) + head) * cutlass.Int32(d_qk) + dq_col
+                            if cutlass.const_expr(GATE_Q):
+                                if (q_base + qrow) < q_bound:
+                                    _atomic_add_f32(dQ_view.data_ptr() + g, va)
+                                    _atomic_add_f32(dQ_view.data_ptr() + g + cutlass.Int32(1), vb)
+                            else:
+                                _atomic_add_f32(dQ_view.data_ptr() + g, va)
+                                _atomic_add_f32(dQ_view.data_ptr() + g + cutlass.Int32(1), vb)
+
+        if cutlass.const_expr(dq_smem_coalesce or has_rope):
+            nvvm.barrier_cta_sync()  # sDQ fully staged (both sg, all strips)
 
             # ---- RoPE: un-rotate dQ' in sDQ (R(-pos_q)) before the atomicAdd. --
             if cutlass.const_expr(has_rope):
@@ -1149,6 +1212,11 @@ def _bprop_kernel(
                     sDQ[hi_off] = hi * c - lo * s
                 nvvm.barrier_cta_sync()
 
+            if cutlass.const_expr(deterministic and DQ_N_STRIPS > 1):
+                if tidx == cutlass.Int32(0):
+                    _dq_sem_wait(sem_ptr, relay_turn)
+                nvvm.barrier_cta_sync()
+
             # Coalesced atomicAdd: thread t owns elements {t, t+threads, ...}; a
             # warp's 32 lanes span 32 consecutive dQ cols -> one 4-sector request.
             # (Keep the lanes column-consecutive: a v4 read-back with 4 atomics
@@ -1166,26 +1234,6 @@ def _bprop_kernel(
                         _atomic_add_f32(dQ_view.data_ptr() + gaddr, val)
                 else:
                     _atomic_add_f32(dQ_view.data_ptr() + gaddr, val)
-        else:
-            # DIRECT scattered atomicAdd from the dq_acc C-frag (no sDQ — saves
-            # tile_q*d_qk*4 B so big-d, e.g. dsv3 192 / qwen 256, fits 164 KiB).
-            # 8 L2 sectors/req (vs 4 coalesced) — perf follow-up.  No RoPE here
-            # (rope routes to the sDQ branch above).
-            for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
-                q_row_g = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + g_lane
-                q_row_g8 = q_row_g + 8
-                for nf in cutlass.range_constexpr(DQ_NFRAGS):
-                    col = sg_d_base + cutlass.Int32(nf * 8) + cutlass.Int32(2) * p_lane
-                    off = (mb * DQ_NFRAGS + nf) * 4
-                    for qrow, va, vb in ((q_row_g, dq_acc[off + 0], dq_acc[off + 1]), (q_row_g8, dq_acc[off + 2], dq_acc[off + 3])):
-                        g = ((q_row_origin + q_base + qrow) * cutlass.Int32(H) + head) * cutlass.Int32(d_qk) + col
-                        if cutlass.const_expr(GATE_Q):
-                            if (q_base + qrow) < q_bound:
-                                _atomic_add_f32(dQ_view.data_ptr() + g, va)
-                                _atomic_add_f32(dQ_view.data_ptr() + g + cutlass.Int32(1), vb)
-                        else:
-                            _atomic_add_f32(dQ_view.data_ptr() + g, va)
-                            _atomic_add_f32(dQ_view.data_ptr() + g + cutlass.Int32(1), vb)
 
         # ---- Deterministic relay (release): the CTA barrier orders all 256
         #      threads' dQ atomicAdds before thread 0 (CTA scope), and the GPU-scope
@@ -1897,6 +1945,8 @@ def _bprop_host(
     else:
         n_kv_tiles = (SKV + tile_kv - 1) // tile_kv
         grid = (n_kv_tiles * grad_dim_splits, H, B)
+    # Floor occupancy at 1 CTA/SM for wide heads so ptxas does not trade register
+    # headroom for higher occupancy on narrow-CTA (.reqntid 64) kernels.
     _bprop_kernel(
         Q,
         K,
@@ -1945,7 +1995,12 @@ def _bprop_host(
         bias_bstride,
         sem_q_stride,
         grad_dim_splits,
-    ).launch(grid=grid, block=(threads, 1, 1), stream=stream)
+    ).launch(
+        grid=grid,
+        block=(threads, 1, 1),
+        stream=stream,
+        min_blocks_per_mp=1 if max(d_qk // 16, d_v // 16) > _PERSIST_KV_MAX_CHUNKS else 0,
+    )
 
 
 @cute.jit

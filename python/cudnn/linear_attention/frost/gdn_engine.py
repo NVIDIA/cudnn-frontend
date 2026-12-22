@@ -14,11 +14,12 @@ import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.buffers import data_ptr
+from cudnn.frost.buffers import data_ptr, dense_span, dtype_name, is_contiguous
 from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze, qk_l2norm_eps
 from .common.context import backward_context, forward_apply_context, forward_context
+from .common.gdp_slot import block_start_rows
 from .common.host import family_slots
 from .engine import (
     FrostLaPlan,
@@ -42,6 +43,24 @@ def dense_rows(t) -> bool:
             return False
         expect *= int(extent)
     return True
+
+
+def check_train_states_binding(plan_name, views, index, shape, others) -> None:
+    """Refuse a bound ``train_states`` buffer the state stores cannot take: fp32 of the declared shape, rows back to
+    back from a 16-byte aligned address, sharing no byte with another operand of the node (``others``: name, index)."""
+    states = views[index]
+    low, strides = states.data_ptr(), states.stride()
+    if dtype_name(states) != "float32" or list(states.shape) != shape or not is_contiguous(shape, strides) or low % 16:
+        raise ValueError(
+            f"{plan_name}: train_states must be bound to a contiguous, 16-byte aligned float32 buffer of the declared shape {shape}; got "
+            f"{dtype_name(states)} {list(states.shape)}, strides {list(strides)}, address % 16 = {low % 16}"
+        )
+    high = low + 4 * states.numel()
+    for name, slot in others:
+        other = views[slot]
+        start = other.data_ptr()
+        if start < high and low < start + dense_span(other.shape, other.stride()) * other.element_size():
+            raise ValueError(f"{plan_name}: train_states must not share bytes with {name}: the forward writes the buffer while it reads or writes {name}")
 
 
 def build_gdn(graph):
@@ -286,7 +305,8 @@ class CompiledGdn:
             self.pieces = 0
         self.open_chunk = "open_chunk" in node.inputs
         # call_invariant: one uncut item per sequence and head while no sequence can pass the anchored schedule's first boundary
-        self.anchored = self.call_invariant and not self.open_chunk and self.q_rows > ANCHOR_HI
+        # a train_states call keeps the uncut plan: its rows are placed per sequence
+        self.anchored = self.call_invariant and not self.open_chunk and "train_states" not in node.inputs and self.q_rows > ANCHOR_HI
         if self.call_invariant:
             self.pieces = anchor_slots(0, self.q_rows) if self.anchored else 0
         # the split form carries a sequence's state from its first slot to the chain in fp32 (a final state has the seed's type)
@@ -402,6 +422,17 @@ class CompiledGdn:
         if self.anchored:
             self.num_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows)
         self.tinv_pass = self.chain or self.call_invariant
+        self.train_states = "train_states" in node.inputs
+        if self.train_states and not (self.call_invariant and not self.open_chunk and "initial_state" not in node.inputs):
+            raise ValueError(f"{self.plan_name}: train_states is written by a call_invariant forward from the zero state, without slots")
+        if self.train_states:
+            self.train_shape = [int(d) for d in node.inputs["train_states"].dim]
+            need = block_start_rows(self.q_rows, B)
+            if self.train_shape[1:] != [HO, V, K] or self.train_shape[0] < need:
+                raise ValueError(
+                    f"{self.plan_name}: train_states must be [rows, {HO}, {V}, {K}] with rows >= {need}, the block starts of "
+                    f"{self.q_rows} tokens in {B} sequences; got {self.train_shape}"
+                )
         self.heads_k, self.heads_v = HK, int(v.dim[-2])
         # tokens a forward of an open_chunk plan may hold: each sequence's open block and the call's own tokens
         factor_tokens = self.q_rows + 64 * B if self.open_chunk else self.q_rows
@@ -748,6 +779,8 @@ class CompiledGdn:
             self.step_call = self.step_served and tokens == B
             self.step_launch = None
             self.fill_launch = None
+        if self.train_states:
+            regions.append(("train_base", layout.add(B * 4), "int32", (B,)))
         if self.use_qk_l2norm and not self.output_normalized_rows:
             regions.append(("q_n", layout.add(self.q_rows * HQ * K * 2), self.io_name, (self.q_rows, HQ, K)))
             if not self.has_k_normalized:
@@ -782,6 +815,8 @@ class CompiledGdn:
         self.index_positions = pos.get("positions")
         self.shaped_ports = tuple((name, pos[name], shape, kind) for name, (shape, kind) in self.declared.items() if name in pos)
         self.checks_shapes = self.open_chunk or self.anchored
+        self.index_train_states = pos.get("train_states")
+        self.train_others = [(name, slot) for name, slot in pos.items() if name != "train_states"]
         if self.chain:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
             if self.has_context:
@@ -889,7 +924,15 @@ class CompiledGdn:
         """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` plans and on the
         anchored ones: an operand of another element type than declared (``run`` refuses another shape) and every shape
         override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
-        rows apart, or names more bytes than the operand's producer holds (the regions are sized when the plan is built)."""
+        rows apart, or names more bytes than the operand's producer holds (the regions are sized when the plan is built).
+        A ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
+        if self.train_states:
+            slot, need = slots[self.index_train_states], 4 * math.prod(self.train_shape)
+            capacity = variant_pack.observed_bytes(slot)
+            if 0 <= capacity < need:
+                raise ValueError(f"{self.plan_name}: train_states storage holds {capacity} bytes, the declared {self.train_shape} needs {need}")
+            if tuple(variant_pack.observed_device(slot)) not in ((-1, -1), (2, self.device)):
+                raise ValueError(f"{self.plan_name}: train_states must be on cuda:{self.device}")
         overridden = variant_pack.overridden if self.call_invariant else ()
         if not (self.checks_shapes or overridden):
             return
@@ -935,6 +978,8 @@ class CompiledGdn:
                 raise ValueError(f"{self.plan_name}: the token strides of k, v and beta differ from those of the plan's first call")
         composed = views[self.index_composed] if self.index_composed is not None else None
         q = views[self.index_q]
+        if self.train_states:
+            check_train_states_binding(self.plan_name, views, self.index_train_states, self.train_shape, self.train_others)
         if self.chain and self.chain_launch is not None:
             carved = workspace.carve(self.carve)
             context_views = context.carve(self.context.carve) if self.has_context else ()
@@ -1036,6 +1081,9 @@ class CompiledGdn:
         )
         if self.call_invariant:
             buffers["factor_buffers"] = (region["tinv"], region["tinv_tensormaps"], region["tinv_rows"], region["tinv_row_count"])
+        if self.train_states:
+            buffers["train_states"] = views[self.index_train_states]
+            buffers["train_base"] = region["train_base"]
         # A cut tile's second item starts from the row its first item stored: the plan is levelled only while ONE buffer
         # is bound as the seed and as the final state.  Two buffers run the uncut build over the same regions.
         level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)

@@ -48,10 +48,10 @@ KNOB_GRID = {
 }
 
 
-# Heuristic entries known to crash the process (an illegal address kills the worker): the axis redraws instead of
-# serving them. Each entry names its open issue; drop it when the issue closes.
+# Heuristic entries that crash the process on backends below the version shown (an illegal address kills the worker):
+# the axis redraws instead of serving them. Drop an entry once no CI lane runs a backend below its version.
 KNOWN_CRASHES = {
-    ((9, 0), "eng9_k24=1_k27=0_k38=0_k40=3_k41=3"): "NVIDIA/cudnn-frontend#3385",
+    ((9, 0), "eng9_k24=1_k27=0_k38=0_k40=3_k41=3"): ("NVIDIA/cudnn-frontend#3385", 93000),
 }
 
 
@@ -133,8 +133,8 @@ def fuzz_plan(graph, cfg, apply_pin):
         pin = _candidate(rng, graph, n_heur, offered, owners, base)
         if pin is None:
             break
-        issue = KNOWN_CRASHES.get((torch.cuda.get_device_capability(), pin.get("name")))
-        if issue:
+        issue, fixed_in = KNOWN_CRASHES.get((torch.cuda.get_device_capability(), pin.get("name")), (None, 0))
+        if issue and cudnn.backend_version() < fixed_in:
             print(f"@@@@ fuzz plan skipped: {pin}: known crash, {issue}")
             continue
         cfg.plan_pin = pin

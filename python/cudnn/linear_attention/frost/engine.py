@@ -267,6 +267,7 @@ class FrostLaPlan(CompiledPlan):
         self.indices = None
         self.check_producers = getattr(compiled, "check_producers", None)
         self.context_size = int(getattr(compiled, "context_size", 0))
+        self.check_producers = getattr(compiled, "check_producers", None)
 
     def get_workspace_size(self) -> int:
         return self.compiled.workspace_bytes()
