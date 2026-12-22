@@ -122,7 +122,8 @@ from cudnn.sdpa.bwd.config_sm80 import LLAMA_CFG as _LLAMA_CFG  # noqa: E402
 _LOG2E = 1.4426950408889634
 _ELEM_BYTES = 2
 _COPY_ELEMS = 8  # 16-byte cp.async chunk (8 fp16)
-_PERSIST_KV_MAX_CHUNKS = 16  # 16 chunks (d <= 256); wider heads stream sK/sV instead of persisting a_persist
+# Head dims above 128 stream the BMM1 A operand from sK/sV: persisting it next to the dK/dV accumulator spills.
+_PERSIST_KV_MAX_CHUNKS = 8
 
 # Scheduler policy (compile-time).  The bprop parallel axis is the KV-tile; under
 # causal the lowest kv-tile is the heaviest (most q-iters after the causal
@@ -632,7 +633,7 @@ def _bprop_kernel(
     # Built once and reused every Q-iter when it fits the register budget.
     # For wide head dims (A_CHUNKS > _PERSIST_KV_MAX_CHUNKS), sK/sV remain intact
     # in SMEM across the Q-loop and BMM1 streams A on demand instead of holding
-    # 128+ registers live.
+    # A_CHUNKS*4 registers live.
     A_CHUNKS = DQK_CHUNKS if cutlass.const_expr(DQK_CHUNKS >= DV_CHUNKS) else DV_CHUNKS
     PERSIST_KV = A_CHUNKS <= _PERSIST_KV_MAX_CHUNKS
     a_row = lane % 16
