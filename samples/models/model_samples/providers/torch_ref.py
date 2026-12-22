@@ -560,10 +560,10 @@ def conv_silu_fp32(total: torch.Tensor) -> torch.Tensor:
     bf16 once, so what it rounds is not the correctly rounded SiLU.  Near the midpoint of two bf16 values a rounding of
     the exact value, be it one rounding from fp64 or two through fp32, then returns another bf16 value than the kernel
     far more often than this chain does, and one such element of a query or a key moves whole rows of the recurrent
-    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: its bf16 value is still another
-    than the kernel's at a few elements in a million, and those are left to the step's band.  The multiplication by
-    the reciprocal is the rule, never the division ``x / d``: the two differ in the last bit of the fp32 value at many
-    sums, and then in the bf16 value wherever that bit decides.
+    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: on the data it was compared on
+    its bf16 value is still another than the kernel's at about ten elements in a million, and those are left to the
+    step's band.  The multiplication by the reciprocal is the rule, never the division ``x / d``: the two differ in
+    the last bit of the fp32 value at many sums, and then in the bf16 value wherever that bit decides.
 
     It is ONE operation sequence on every device, and nothing of it is compiled at its first use: the exponential is
     evaluated in fp64 by the device's own library and rounded to fp32, and the other three are IEEE operations.  The
