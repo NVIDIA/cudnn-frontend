@@ -2295,7 +2295,10 @@ there; a block whose kernel row does not serve the run -- the multiply where the
 rows -- is a chain of this run like the others. "Judged" is read from the run's checks, not from the plan: it is
 said of the blocks a call of which they judged, and a block on a kernel row that a pass ran in front of a step the
 checks held, and of which they judged no call, fails the run
-by a line of its own (`blocks  the drafter's passes: no call of ... was judged`). "Ran" is read from the calls the
+by a line of its own (`blocks  the drafter's passes: no call of ... was judged`); so does a block that a prompt pass
+calls on a kernel row and of which a check that fed the passes again judged no call
+(`blocks  the prompt's passes: no call of ... was judged` in the checks of a run,
+`blocks of a pass  no call of ... was judged` in a check of the passes, per side where it holds two sizes). "Ran" is read from the calls the
 run's passes made, not from the plan either. A request that ends at its first new token runs the head of no pass: its
 checks ask for no judged call of the head's blocks, and
 the line then ends "; no pass of this run called the other 3 blocks of its plan (draft.head.quantize, draft.head,
