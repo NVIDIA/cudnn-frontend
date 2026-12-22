@@ -5373,7 +5373,9 @@ def _pass_kernel_band(lines):
 def _pass_kernel_rows(lines):
     """The blocks a run's table of a pass serves with a kernel row, in the order of the table: read from the tables of a pass
     among the run's lines -- a table that has the row of a block only a pass has -- and never from the table of a
-    step, which names the same entry for a block both have."""
+    step, which names the same entry for a block both have.  A row is read as ``_pass_has_the_kernel_row`` reads it: the
+    entry in the column of the entry, the fourth -- alone there or beside the other entries of its row, as in the row
+    that runs the conv and the gated norm on their entries --, and never in the row's last column."""
     named, table = [], []
     for line in lines:
         if line.startswith("served by ("):
@@ -5383,7 +5385,7 @@ def _pass_kernel_rows(lines):
             if any(columns[0] == PASS_KERNEL_BLOCK for columns in rows):
                 for columns in rows:
                     entry = PASS_KERNEL_ROWS.get(columns[0])
-                    if entry and any(column.startswith(entry) for column in columns[1:]) and columns[0] not in named:
+                    if entry and len(columns) > 3 and entry in columns[3] and columns[0] not in named:
                         named.append(columns[0])
             table = []
         else:
