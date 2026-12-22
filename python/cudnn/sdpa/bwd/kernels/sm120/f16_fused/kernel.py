@@ -442,7 +442,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         self.off_sdO = q_stages * Q_TILE * D_QK  # `do_stages` buffers
         self.off_sK = self.off_sdO + self.do_stages * Q_TILE * D_V
         self.off_sV = self.off_sK + KV_TILE * D_QK
-        self.off_sdS = self.off_sV  # aliases sV (V is in regs)
+        self.off_sdS = self.off_sV  # aliases the leading 2 * Q_TILE * KV_TILE elems of sV (copied to regs)
         self.off_sP = self.off_sV + Q_TILE * KV_TILE
         self.smem_elems = smem_elems
 
@@ -458,6 +458,40 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                     (chunk * self.chunk_elems, head, seq, batch),
                     mbar,
                 )
+
+    @cute.jit
+    def _q_block_bounds(self, kv_base, batch, seq_q_lens, seq_kv_lens, S_Q: cutlass.Constexpr[int], S_KV: cutlass.Constexpr[int]):
+        """Compute effective lengths and active Q-block loop bounds for one KV tile."""
+        Q_TILE, KV_TILE = self.q_tile, self.kv_tile
+        # Per-batch actual lengths (Padding mask)
+        seqlen_q = S_Q
+        seqlen_kv = S_KV
+        if cutlass.const_expr(self.seq_kv_lens_present):
+            seqlen_kv = cute.math.max(cutlass.Int32(0), cute.math.min(seq_kv_lens[batch], cutlass.Int32(S_KV)))
+        if cutlass.const_expr(self.seq_q_lens_present):
+            seqlen_q = cute.math.max(cutlass.Int32(0), cute.math.min(seq_q_lens[batch], cutlass.Int32(S_Q)))
+
+        q_block_max = ceil_div(seqlen_q, Q_TILE)
+        diag_off = cutlass.Int32(0)
+        if cutlass.const_expr(self.is_causal and not self.causal_top_left):
+            # The diagonal anchors at the actual lengths.
+            diag_off = cutlass.Int32(seqlen_kv - seqlen_q)
+        if cutlass.const_expr(self.is_causal):
+            # kv is visible to q when kv <= q + diag_off + right_slack
+            q_block_min = cute.math.max(kv_base - diag_off - self.right_slack, cutlass.Int32(0)) // Q_TILE
+        else:
+            q_block_min = cutlass.Int32(0)
+        if cutlass.const_expr(self.window_size_left is not None):
+            # q <= k - diag_off + W
+            last_q_row = kv_base + KV_TILE - 1 - diag_off + self.window_size_left
+            rows_hi = cute.math.max(last_q_row + 1, cutlass.Int32(0))
+            q_block_max = cute.math.min(q_block_max, ceil_div(rows_hi, Q_TILE))
+        num_q_blocks = cute.math.max(q_block_max - q_block_min, cutlass.Int32(0))
+        if cutlass.const_expr(self.seq_kv_lens_present):
+            # Fully-padded KV tile: skip the loop; the epilogue writes zero dK/dV.
+            if kv_base >= seqlen_kv:
+                num_q_blocks = cutlass.Int32(0)
+        return seqlen_q, seqlen_kv, diag_off, q_block_max, num_q_blocks
 
     @cute.kernel
     def kernel(
@@ -523,13 +557,11 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         Q_CHUNKS = Q_TILE // 16  # dK/dV k-reduce
         KV_CHUNKS = KV_TILE // 16  # dQ k-reduce
         V_ROW_BLOCKS = SDP_COLS // 16  # V-in-regs: 16-row ldmatrix.x4 blocks per D_V k-chunk
+        # sdS and sP occupy [0, 2 * Q_TILE * KV_TILE) inside chunk-major sV; keep only the overlapped
+        # leading swizzle chunks in registers and stream the untouched tail directly from sV.
+        V_REG_CHUNKS = min(D_V_CHUNKS, ceil_div(2 * Q_TILE, CHUNK_ELEMS) * (CHUNK_ELEMS // 16))
 
-        tidx, _, _ = cute.arch.thread_idx()
-        kv_block, q_head, batch = cute.arch.block_idx()
-        lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx()
-        g_lane = lane // 4
-        p_lane = lane % 4
 
         S_Q = q.shape[1]
         S_KV = k.shape[1]
@@ -537,36 +569,8 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         H_KV = k.shape[2]
         GROUP = H_Q // H_KV  # query heads per KV head (1 = plain MHA)
         S_Q_R = ceil_div(S_Q, ROW_ROUND) * ROW_ROUND
-        kv_base = kv_block * KV_TILE
         qk_row_stride = H_Q * D_QK  # row stride of H_Q-headed D_QK-wide BSHD tensors (Q; also dk_ws, whose head axis is H_Q)
         v_row_stride = H_Q * D_V  # row stride of H_Q-headed D_V-wide BSHD tensors (dO; also dv_ws)
-
-        # Per-batch actual lengths (Padding mask)
-        seqlen_q = S_Q
-        seqlen_kv = S_KV
-        if cutlass.const_expr(self.seq_kv_lens_present):
-            seqlen_kv = cute.math.max(cutlass.Int32(0), cute.math.min(seq_kv_lens[batch], cutlass.Int32(S_KV)))
-        if cutlass.const_expr(self.seq_q_lens_present):
-            seqlen_q = cute.math.max(cutlass.Int32(0), cute.math.min(seq_q_lens[batch], cutlass.Int32(S_Q)))
-
-        lse_ptr = lse.iterator.raw_ptr()
-        lse_batch_stride, lse_head_stride, lse_seq_stride = lse.stride
-        lse_strided = (lse_batch_stride, lse_head_stride, lse_seq_stride) != (H_Q * S_Q, S_Q, 1)
-        delta_ptr = delta.iterator.raw_ptr()
-        if cutlass.const_expr(not self.det_2k):
-            dq_accum_ptr = dq_accum.iterator.raw_ptr()
-        dk_ws_ptr = dk_ws.iterator.raw_ptr()
-        dv_ws_ptr = dv_ws.iterator.raw_ptr()
-        if cutlass.const_expr(self.deterministic and not self.det_2k):
-            dq_sem_ptr = dq_sem.iterator.raw_ptr()
-        if cutlass.const_expr(self.bias_present):
-            bias_ptr = bias.iterator.raw_ptr()
-            if cutlass.const_expr(bias.shape[0] == 1):  # broadcast
-                bias_hq_base = q_head * (S_Q * S_KV)
-            else:
-                bias_hq_base = (batch * H_Q + q_head) * (S_Q * S_KV)
-        if cutlass.const_expr(self.dbias_present):
-            dbias_ptr = dbias_accum.iterator.raw_ptr()
 
         PARTIAL_Q = (S_Q % Q_TILE) != 0
         PARTIAL_KV = (S_KV % KV_TILE) != 0
@@ -583,29 +587,6 @@ class SM120FusedMultiHeadAttentionFP16Backward:
             or self.bias_present
         )
 
-        q_block_max = ceil_div(seqlen_q, Q_TILE)
-        if cutlass.const_expr(self.is_causal or self.window_size_left is not None):
-            if cutlass.const_expr(self.is_causal and not self.causal_top_left):
-                # The diagonal anchors at the actual lengths.
-                diag_off = seqlen_kv - seqlen_q
-            else:
-                diag_off = cutlass.Int32(0)
-        if cutlass.const_expr(self.is_causal):
-            # kv is visible to q when kv <= q + diag_off + right_slack
-            q_block_min = cute.math.max(kv_base - diag_off - self.right_slack, cutlass.Int32(0)) // Q_TILE
-        else:
-            q_block_min = cutlass.Int32(0)
-        if cutlass.const_expr(self.window_size_left is not None):
-            # q <= k - diag_off + W
-            last_q_row = kv_base + KV_TILE - 1 - diag_off + self.window_size_left
-            rows_hi = cute.math.max(last_q_row + 1, cutlass.Int32(0))
-            q_block_max = cute.math.min(q_block_max, ceil_div(rows_hi, Q_TILE))
-        num_q_blocks = cute.math.max(q_block_max - q_block_min, cutlass.Int32(0))
-        if cutlass.const_expr(self.seq_kv_lens_present):
-            # Fully-padded KV tile: skip the loop; the epilogue writes zero dK/dV.
-            if kv_base >= seqlen_kv:
-                num_q_blocks = cutlass.Int32(0)
-
         smem = cutlass.Array(io_dtype, self.smem_elems, space=cutlass.AddressSpace.smem, alignment=128)
         sQ = smem  # Q_STAGES * Q_TILE * D_QK
         sdO = smem.subview(self.off_sdO)  # Q_TILE * D_V
@@ -619,6 +600,8 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         q_full = tma_mbar.subview(2)  # Q_STAGES barriers
         do_full = tma_mbar.subview(4)  # DO_STAGES barriers
 
+        # Initialize TMA mbarriers and sync before role-local index/pointer setup
+        # so scalar state does not cross barrier_cta_sync(0) and setmaxregister.
         if warp == self.load_warp_id:
             if prims.elect_sync():
                 prims.prefetch_tensormap(tma_k_desc.get_ptr())
@@ -636,17 +619,12 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync(0)
 
-        kv_head = q_head // GROUP
-        if cutlass.const_expr(lse_strided):
-            lse_base = wide_index(batch, lse) * lse_batch_stride + wide_index(q_head, lse) * lse_head_stride
-        else:
-            lse_base = (batch * H_Q + q_head) * S_Q
-        delta_base = (batch * H_Q + q_head) * S_Q_R
-        if cutlass.const_expr(self.deterministic and not self.det_2k):
-            relay_sem = dq_sem_ptr + (batch * H_Q + q_head) * ceil_div(S_Q, Q_TILE)
-
         if warp == self.load_warp_id:
             prims.setmaxregister(24, prims.SetMaxRegisterAction.DECREASE)
+            kv_block, q_head, batch = cute.arch.block_idx()
+            kv_base = kv_block * KV_TILE
+            kv_head = q_head // GROUP
+            _, _, _, q_block_max, num_q_blocks = self._q_block_bounds(kv_base, batch, seq_q_lens, seq_kv_lens, S_Q, S_KV)
             if prims.elect_sync():
                 prims.mbarrier_arrive_expect_tx(v_mbar, KV_TILE * D_V * io_dtype.bytes)
                 prims.mbarrier_arrive_expect_tx(k_mbar, KV_TILE * D_QK * io_dtype.bytes)
@@ -737,6 +715,36 @@ class SM120FusedMultiHeadAttentionFP16Backward:
 
         elif warp < self.load_warp_id:
             prims.setmaxregister(240, prims.SetMaxRegisterAction.INCREASE)
+            tidx, _, _ = cute.arch.thread_idx()
+            kv_block, q_head, batch = cute.arch.block_idx()
+            lane = cute.arch.lane_idx()
+            g_lane = lane // 4
+            p_lane = lane % 4
+            kv_base = kv_block * KV_TILE
+            seqlen_q, seqlen_kv, diag_off, q_block_max, num_q_blocks = self._q_block_bounds(kv_base, batch, seq_q_lens, seq_kv_lens, S_Q, S_KV)
+            lse_ptr = lse.iterator.raw_ptr()
+            lse_batch_stride, lse_head_stride, lse_seq_stride = lse.stride
+            lse_strided = (lse_batch_stride, lse_head_stride, lse_seq_stride) != (H_Q * S_Q, S_Q, 1)
+            if cutlass.const_expr(lse_strided):
+                lse_base = wide_index(batch, lse) * lse_batch_stride + wide_index(q_head, lse) * lse_head_stride
+            else:
+                lse_base = (batch * H_Q + q_head) * S_Q
+            delta_ptr = delta.iterator.raw_ptr()
+            delta_base = (batch * H_Q + q_head) * S_Q_R
+            if cutlass.const_expr(not self.det_2k):
+                dq_accum_ptr = dq_accum.iterator.raw_ptr()
+            dk_ws_ptr = dk_ws.iterator.raw_ptr()
+            dv_ws_ptr = dv_ws.iterator.raw_ptr()
+            if cutlass.const_expr(self.deterministic and not self.det_2k):
+                relay_sem = dq_sem.iterator.raw_ptr() + (batch * H_Q + q_head) * ceil_div(S_Q, Q_TILE)
+            if cutlass.const_expr(self.bias_present):
+                bias_ptr = bias.iterator.raw_ptr()
+                if cutlass.const_expr(bias.shape[0] == 1):  # broadcast
+                    bias_hq_base = q_head * (S_Q * S_KV)
+                else:
+                    bias_hq_base = (batch * H_Q + q_head) * (S_Q * S_KV)
+            if cutlass.const_expr(self.dbias_present):
+                dbias_ptr = dbias_accum.iterator.raw_ptr()
             # LSE for the first (highest) q-block: per-thread direct loads at
             # this thread's C-fragment rows
             math_warp = warp
@@ -796,9 +804,9 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                     zero_tile_rows(sK, seqlen_kv - kv_base, lane, rows=KV_TILE, cols=D_QK, chunk_elems=CHUNK_ELEMS, dtype=io_dtype)
                     zero_tile_rows(sV, seqlen_kv - kv_base, lane, rows=KV_TILE, cols=D_V, chunk_elems=CHUNK_ELEMS, dtype=io_dtype)
 
-            # V -> registers.
-            v_persist = cutlass.Array(cutlass.Int32, D_V_CHUNKS * V_ROW_BLOCKS * 4, alignment=16)
-            for k_chunk in cutlass.range_constexpr(D_V_CHUNKS):
+            # Overlapped sV prefix -> registers.
+            v_persist = cutlass.Array(cutlass.Int32, V_REG_CHUNKS * V_ROW_BLOCKS * 4, alignment=16)
+            for k_chunk in cutlass.range_constexpr(V_REG_CHUNKS):
                 for v_row_blk in cutlass.range_constexpr(V_ROW_BLOCKS):
                     n_frag = v_row_blk * 2
                     row = wn_sdp * SDP_COLS + (n_frag + lane // 16) * 8 + lane % 8
@@ -1020,7 +1028,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         sw0.store(pack_half2(p0, p1, io_dtype), alignment=4)
                         sw8.store(pack_half2(p2, p3, io_dtype), alignment=4)
 
-                # GEMM 2: acc_dp = dO @ V^T (V in registers).
+                # GEMM 2: acc_dp = dO @ V^T (aliased prefix in registers, intact tail streamed from sV).
                 for i in cutlass.range_constexpr(SDP_ROW_BLOCKS * SDP_COL_FRAGS * 4):
                     acc_dp[i] = cutlass.Float32(0.0)
                 for k_chunk in cutlass.range_constexpr(D_V_CHUNKS):
@@ -1035,15 +1043,31 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                             chunk_elems=CHUNK_ELEMS,
                         )
                         a_frag = a_frag + [dof[0], dof[1], dof[2], dof[3]]
-                    mma_abregs(
-                        acc_dp,
-                        a_frag,
-                        v_persist,
-                        b_k_step=k_chunk,
-                        M=16 * SDP_ROW_BLOCKS,
-                        N=SDP_COLS,
-                        ab_dtype=io_dtype,
-                    )
+                    if cutlass.const_expr(k_chunk < V_REG_CHUNKS):
+                        mma_abregs(
+                            acc_dp,
+                            a_frag,
+                            v_persist,
+                            b_k_step=k_chunk,
+                            M=16 * SDP_ROW_BLOCKS,
+                            N=SDP_COLS,
+                            ab_dtype=io_dtype,
+                        )
+                    else:
+                        mma_bstream(
+                            acc_dp,
+                            a_frag,
+                            sV,
+                            b_k_step=k_chunk,
+                            M=16 * SDP_ROW_BLOCKS,
+                            N=SDP_COLS,
+                            b_trans=False,
+                            b_rows=KV_TILE,
+                            b_chunk_elems=CHUNK_ELEMS,
+                            lane=lane,
+                            ab_dtype=io_dtype,
+                            row_base=wn_sdp * SDP_COLS,
+                        )
 
                 # dS = P * (dP - dP_sum)
                 for row_blk in cutlass.range_constexpr(SDP_ROW_BLOCKS):

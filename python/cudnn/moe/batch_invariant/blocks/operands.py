@@ -68,6 +68,8 @@ GROUPED_K_BLOCKS = 8
 K_BLOCKS_OF: Dict[str, Dict[str, Optional[int]]] = {
     "grouped": {"bf16": GROUPED_K_BLOCKS, "e4m3": None},
     "swapped": {"bf16": GROUPED_K_BLOCKS, "e4m3": GROUPED_K_BLOCKS},
+    # Double the K step when a W4A16 stage carries a narrow token tile and packed weights.
+    "swapped_k256": {"bf16": 2 * GROUPED_K_BLOCKS},
     "gather": {"bf16": None},
 }
 

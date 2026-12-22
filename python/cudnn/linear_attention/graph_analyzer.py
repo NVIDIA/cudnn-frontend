@@ -193,6 +193,8 @@ class LaGraphFacts:
     has_open_chunk: bool = False  # the open_chunk operand: the pool rows are slots (GDP)
     has_positions: bool = False  # the positions operand of the slots, or of a span call (GDP)
     has_open_piece: bool = False  # the open_piece operand of a span call (GDP)
+    has_train_states: bool = False  # the train_states operand: the block-start state series of a stateless call (GDP)
+    train_states_dtype: Optional[object] = None
     overwrite_initial_state: bool = False
     num_householder: int = 1
 
@@ -556,6 +558,8 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         has_open_chunk="open_chunk" in ins,
         has_positions="positions" in ins,
         has_open_piece="open_piece" in ins,
+        has_train_states="train_states" in ins,
+        train_states_dtype=in_dt.get("train_states"),
         overwrite_initial_state=overwrite_initial_state,
         num_householder=num_householder,
         has_d="d" in ins,

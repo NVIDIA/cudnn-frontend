@@ -129,7 +129,10 @@ def _check_replay_batch_and_golden(d512, dtype):
         finally:
             torch.cuda.set_sync_debug_mode("default")
     assert_bitwise(snapshot({**sources, **scalars}), before, "inputs preserved")
-    if d512._D in (512, 128, 64):
+    golden = getattr(d512, "_GOLDEN", None)
+    if golden is not None:
+        assert_golden(f"{golden}_" + str(dtype).split(".")[-1], before, baseline)
+    elif d512._D in (512, 128, 64):
         assert_golden(f"sdpa_d{d512._D}_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
     elif dtype == torch.bfloat16:
         assert_golden(f"sdpa_d256_fp8_bwd_{payload}_bf16", before, baseline)
