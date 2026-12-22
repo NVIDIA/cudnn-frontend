@@ -230,10 +230,12 @@ def test_the_norm_entry_holds_its_six_forms_at_the_rows_of_a_pass():
 def _passes(sequences, cases, layers=LAYERS, which=""):
     """Prompts of ``cases`` -- each a list of the tokens per sequence of its ``prefill`` calls -- through prompt passes on the
     stack ``fe-entries`` and through decode steps of the reference stack, on one load, in a fresh interpreter (the
-    program of the recurrence's cells, which names no block of its own): the run's lines."""
+    program of the recurrence's cells, which names no block of its own): the run's lines.  The session of the route
+    selects the row of the recurrence alone by the override of that module (``op.OVERRIDE``), as its cells do: the
+    norms are held beside that row here, and beside the row a pass takes by default in the cells of the route."""
     key = f"model sample qwen_dense prompt pass, the norms on the decode entry, {sequences} sequence{'s' if sequences > 1 else ''}{which}, stack fe-entries"
     # the program counts the kernel rows of the plans of its passes by the rule of that module (``op.KERNEL_ROWS``), as its cells have it
-    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=op.LONGEST, row_or_skip=_row_or_skip("[op]"))
+    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=op.LONGEST, row_or_skip=_row_or_skip("[op]"), override=op.OVERRIDE)
     return area._program(op.PASS_PROGRAM, "[op]", key, "run of prompt passes with the norms on the decode entry", kernel_rows=op.KERNEL_ROWS, **fields)
 
 
@@ -341,6 +343,7 @@ def test_the_longest_prompt_pass_with_its_norms_on_the_decode_entry_is_held_to_p
     the one pass and of the eight -- nine calls and seventy-two."""
     key = "model sample qwen_dense prompt pass, the norms on the decode entry, the longest pass against smaller passes, 1 sequence, stack fe-entries"
     fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"), kernel_rows=op.KERNEL_ROWS)
+    fields["override"] = op.OVERRIDE  # both sessions select the row of the recurrence alone, as the cells of that module do
     out = area._program(op.SIZES_PROGRAM, "[op]", key, "run of the longest prompt pass against smaller passes, the norms on the decode entry", **fields)
     lines = out.splitlines()
     found = re.search(r"^\[op\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE)
